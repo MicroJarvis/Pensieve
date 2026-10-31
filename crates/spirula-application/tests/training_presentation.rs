@@ -6,8 +6,9 @@ use std::path::PathBuf;
 fn tiny_dataset_training_produces_ui_host_frame() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
-    match produce_training_frame_once(&path, 1, 1, &CancelToken::new()) {
+    match produce_training_frame_once(&path, 2, 1, &CancelToken::new()) {
         Ok(frame) => {
+            assert_eq!(frame.frame_id, 2);
             assert!(frame.width > 0 && frame.height > 0);
             assert_eq!(frame.rgba8.len(), (frame.width * frame.height * 4) as usize);
             assert!(frame.copies.sync_points.contains(&"training-step"));

@@ -23,12 +23,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: spirula-training-preview <colmap-dataset>")?;
+    let steps = std::env::args()
+        .nth(2)
+        .map(|v| v.parse::<u64>())
+        .transpose()?
+        .unwrap_or(1);
+    let batch_size = std::env::args()
+        .nth(3)
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(1);
+    if steps == 0 || batch_size == 0 {
+        return Err("steps and batch size must be positive".into());
+    }
     let ui = TrainingPreview::new()?;
     let weak = ui.as_weak();
-    ui.set_status_text("training on GPU…".into());
+    ui.set_status_text(format!("training on GPU · steps={steps} batch={batch_size}…").into());
     std::thread::spawn(move || {
-        let result =
-            produce_training_frame_once(std::path::Path::new(&path), 1, 1, &CancelToken::new());
+        let result = produce_training_frame_once(
+            std::path::Path::new(&path),
+            steps,
+            batch_size,
+            &CancelToken::new(),
+        );
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
