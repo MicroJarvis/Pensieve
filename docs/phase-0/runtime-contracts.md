@@ -564,3 +564,9 @@ a row above explicitly changes them.
 Contract text is checked for internal consistency (every referenced code is in
 the catalog, every command has a terminal event, every state has a transition
 out) by the Phase 0 document/status checker.
+
+P4-F09 extends the existing narrow GPU compute family with
+`dispatch_projection_vjp` (projection-vjp v1 / parameter_vjp / layout1).
+The three-buffer ownership, context/generation, range, alias and retained-submit
+contracts are unchanged. Render owns shader packing, parameter derivatives and
+f32 capability/resource preflight; see [projection VJP](../phase-4/projection-vjp.md).

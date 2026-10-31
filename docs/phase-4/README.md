@@ -10,7 +10,7 @@
 | P4-F06 | readback 与预览输出 | [preview-output.md](preview-output.md) | 已完成 |
 | P4-F07 | 训练前向状态与索引契约 | [training-forward.md](training-forward.md) | 已完成 |
 | P4-F08 | 光栅化与合成反向传播 | [raster-vjp.md](raster-vjp.md) | 已完成 |
-| P4-F09 | 投影与 SH 反向传播 | (not started) | 当前 |
+| P4-F09 | 投影与 SH 反向传播 | [projection-vjp.md](projection-vjp.md) | 当前 |
 | P4-F10 | 梯度聚合与可微渲染验收 | (not started) | 未开始 |
 
 P4-F01 只建立 host 侧 scene/camera/render request 和 CPU projection reference；
@@ -126,3 +126,12 @@ clippy 通过，但两个既有 package 测试硬编码 worktree-local `target/d
 **8/8 通过（125.0 s）**，显式指定固定 C++ 参考 checkout；workspace tests
 完整执行（含 application presentation、真实 GPU、CLI 和隔离 package），
 fmt/check/test/clippy/diff 均通过。设备 Apple M5 Max / Metal、wgpu 30.0.1。
+
+P4-F09 实现与 focused 验证：CPU nalgebra reference + 真实 WGSL 参数 VJP，
+覆盖当前 3dgs/无畸变 pinhole/SH0 的所有可训练参数。10/10 focused 测试通过；
+完整门禁执行中。契约 [projection-vjp.md](projection-vjp.md)。
+
+P4-F09 完整验收：Apple M5 Max / Metal，固定 C++ baseline 检查通过，
+`SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify`
+**8/8 通过（90.1 s）**。workspace tests 完整执行，含新增 CPU/GPU 10/10、
+所有前向/预览回归及隔离 CLI package；fmt/check/test/clippy/diff 全部通过。

@@ -278,3 +278,10 @@ P4-F05's [compositing/depth contract](phase-4/compositing-depth.md) adds the
 `dispatch_compositing`. Public entries consume `RenderRequest` and chain
 F03→F04→F05; prepared bins/colors stay private. `wgpu*` types remain inside
 `spirula-gpu`. CLI image packaging stays P4-F06.
+
+P4-F09 adds the narrow `GpuContext::dispatch_projection_vjp` family on the
+existing three-buffer render ABI (uniform16, storage read, storage read-write).
+The family/version/entry/layout guards remain in `spirula-gpu`; the shader,
+parameter math and CPU reference stay in `spirula-render`. No `wgpu` type or
+new application/UI dependency crosses this boundary. See
+[projection VJP](phase-4/projection-vjp.md).

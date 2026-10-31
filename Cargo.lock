@@ -4181,6 +4181,7 @@ dependencies = [
 name = "spirula-render"
 version = "0.1.0"
 dependencies = [
+ "nalgebra",
  "sha2",
  "spirula-core",
  "spirula-gpu",

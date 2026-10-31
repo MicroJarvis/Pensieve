@@ -30,7 +30,9 @@ pub use sort_raster::{
 mod compositing;
 mod forward;
 mod gpu_compositing;
+mod gpu_projection_vjp;
 mod preview;
+mod projection_vjp;
 mod vjp;
 pub use compositing::{
     BackgroundPolicy, COMPOSITE_CONTRACT_VERSION, CompositeImage, CompositeOptions, CompositePixel,
@@ -41,11 +43,16 @@ pub use forward::{
     TrainingForwardOptions, TrainingForwardState,
 };
 pub use gpu_compositing::{CompositeMetrics, GpuCompositor};
+pub use gpu_projection_vjp::{GpuProjectionVjp, GpuProjectionVjpOptions, ProjectionVjpMetrics};
 pub use preview::{
     HeadlessPreviewMetrics, HeadlessPreviewResult, PREVIEW_FLOAT_BYTES_PER_PIXEL,
     PREVIEW_PACK_CONTRACT_VERSION, PREVIEW_RGB8_BYTES_PER_PIXEL, PreviewRgb8,
     pack_composite_to_preview_rgb8, preview_host_float_plus_rgb8_bytes, quantize_linear_channel_u8,
     run_headless_gpu_preview,
+};
+pub use projection_vjp::{
+    CpuProjectionVjp, PARAMETER_VJP_CONTRACT_VERSION, ParameterGradient, ParameterVjpOutput,
+    ProjectionVjpOptions,
 };
 pub use vjp::{
     CpuRasterVjp, PixelGradient, RASTER_VJP_CONTRACT_VERSION, RasterVjpOptions, RasterVjpOutput,
