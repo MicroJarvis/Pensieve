@@ -1,6 +1,9 @@
 //! P5-F02: image loss and a deterministic, full precision Adam update.
 
-use crate::{StepSchedule, TrainPlan, TrainingStep, TrainingStepResult};
+use crate::{
+    DatasetSummary, GpuCapabilitySnapshot, StepSchedule, TrainPlan, TrainingProgress, TrainingStep,
+    TrainingStepResult, TrainingWorker, TrainingWorkerOptions, resolve_train_plan_from_config,
+};
 use spirula_core::{CameraPose, Mat3, OpenCvDistortion, SplatSet};
 use spirula_core::{
     CancelToken, DomainError, ErrorCode, GaussianSplat, Vec3, quat_wxyz, try_quat_wxyz,
@@ -210,6 +213,150 @@ pub struct GpuTrainingStep {
     pub loss: LossOptions,
     pub adam_options: AdamOptions,
     pub thresholds: RenderThresholds,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuTrainingRunResult {
+    pub parameters: Vec<TrainableSplat>,
+    pub progress: TrainingProgress,
+    pub dropped_progress: u64,
+    pub plan: TrainPlan,
+}
+
+/// Run a bounded real-GPU training slice over an already parsed dataset.
+/// Dataset loading, plan validation and worker scheduling stay in their owner
+/// crates; the returned parameters are portable and can be rendered by either
+/// CLI or UI. Checkpoint persistence and densification remain later slices.
+pub fn run_gpu_dataset(
+    dataset: ParsedDataset,
+    config: spirula_core::TrainConfig,
+    steps: u64,
+    batch_size: usize,
+    cancel: &CancelToken,
+) -> Result<GpuTrainingRunResult, DomainError> {
+    if steps == 0 || steps > i32::MAX as u64 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "steps",
+            "steps must fit a positive i32",
+        ));
+    }
+    let max_width = dataset
+        .frames
+        .iter()
+        .map(|f| f.width)
+        .max()
+        .ok_or_else(|| {
+            err(
+                ErrorCode::InvalidArgument,
+                "dataset",
+                "dataset has no frames",
+            )
+        })?;
+    let max_height = dataset.frames.iter().map(|f| f.height).max().unwrap_or(0);
+    let summary = DatasetSummary {
+        dataset_id: dataset.dataset_dir.to_string_lossy().into_owned(),
+        train_images: dataset.split.train.len() as u64,
+        eval_images: dataset.split.eval.len() as u64,
+        validation_images: dataset.split.validation.len() as u64,
+        point_count: dataset.points.num() as u64,
+        max_width,
+        max_height,
+    };
+    let mut config = config;
+    config.num_iterations = steps as i32;
+    config.max_steps = Some(steps as i32);
+    let plan =
+        resolve_train_plan_from_config(config, summary, Some(GpuCapabilitySnapshot::host_test()))?;
+    let context =
+        GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()).map_err(|e| {
+            err(
+                ErrorCode::NoAdapter,
+                "gpu",
+                &format!("GPU open failed: {e:?}"),
+            )
+        })?;
+    let mut splats = Vec::with_capacity(dataset.points.num().max(1));
+    for point in &dataset.points.points {
+        let dc = spirula_core::Vec3::new(
+            (f64::from(point.rgb[0]) / 255.0 - 0.5) / spirula_core::SH_C0,
+            (f64::from(point.rgb[1]) / 255.0 - 0.5) / spirula_core::SH_C0,
+            (f64::from(point.rgb[2]) / 255.0 - 0.5) / spirula_core::SH_C0,
+        );
+        splats.push(GaussianSplat::try_new(
+            spirula_core::Vec3::new(point.xyz[0], point.xyz[1], point.xyz[2]),
+            try_quat_wxyz(1.0, 0.0, 0.0, 0.0)?,
+            spirula_core::Vec3::new(-1.0, -1.0, -1.0),
+            -1.0,
+            dc,
+        )?);
+    }
+    if splats.is_empty() {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "points",
+            "dataset has no seed points",
+        ));
+    }
+    let mut worker = TrainingWorker::new(
+        1,
+        plan.clone(),
+        dataset.clone(),
+        TrainingWorkerOptions {
+            batch_size,
+            ..TrainingWorkerOptions::default()
+        },
+    )?;
+    let mut step = GpuTrainingStep::new(
+        context,
+        splats,
+        LossOptions::default(),
+        AdamOptions::default(),
+    )?;
+    let (progress_tx, _progress_rx) = std::sync::mpsc::sync_channel(steps.min(1024) as usize + 1);
+    let report = worker.run(&mut step, cancel, &progress_tx)?;
+    Ok(GpuTrainingRunResult {
+        parameters: step.parameters,
+        progress: report.final_progress,
+        dropped_progress: report.dropped_progress,
+        plan,
+    })
+}
+
+pub fn render_gpu_parameters(
+    context: &mut GpuContext,
+    parameters: &[TrainableSplat],
+    dataset: &ParsedDataset,
+    frame_index: usize,
+    cancel: &CancelToken,
+) -> Result<CompositeImage, DomainError> {
+    let frame = dataset.frames.get(frame_index).ok_or_else(|| {
+        err(
+            ErrorCode::ValueOutOfRange,
+            "frame_index",
+            "frame index is out of range",
+        )
+    })?;
+    let request = gpu_request(
+        parameters,
+        RenderThresholds::default(),
+        dataset,
+        &LoadedRgbFrame {
+            frame_index,
+            image_id: frame.image_id,
+            width: frame.width,
+            height: frame.height,
+            path: frame.path.clone(),
+            rgb: Vec::new(),
+        },
+    )?;
+    let (state, _) = spirula_render::GpuTrainingForward::run_cancellable(
+        context,
+        &request,
+        TrainingForwardOptions::default(),
+        cancel,
+    )?;
+    Ok(state.image)
 }
 
 impl GpuTrainingStep {

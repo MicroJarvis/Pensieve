@@ -17,6 +17,11 @@ VJP → CPU projection VJP → Adam，并复用 P5-F01 的 `TrainingStep` 边界
 Adam；模型在步骤间通过现有资源边界重新上传，尚未做持久 device model buffer。
 训练命令仍未接入 CLI。
 
+`run_gpu_dataset` 已提供从 `ParsedDataset` 建立 TrainPlan、点云初始化、执行
+GPU batch 训练并返回 portable 参数的入口；`render_gpu_parameters` 可用同一
+参数重新生成 GPU `CompositeImage`，供 CLI/UI 接入。当前 API 仍不写 checkpoint，
+也不持有 application session。
+
 测试覆盖 loss 与 pixel VJP、Adam 首步和四元数归一化、非有限梯度、取消无发布，
 以及微型数据集的一步 CPU 和真实 Metal GPU forward→loss→VJP→Adam 调度。
 仍需完整 loss/schedule 支持、checkpoint 和 CLI 训练入口后才能完成。

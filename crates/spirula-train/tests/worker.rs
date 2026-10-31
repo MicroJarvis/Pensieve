@@ -99,6 +99,39 @@ fn gpu_step_chains_forward_backward_and_host_adam() {
     assert_eq!(step.context.resource_accounting().current_bytes, 0);
 }
 
+#[test]
+fn parsed_dataset_runs_real_gpu_training_slice() {
+    use spirula_train::run_gpu_dataset;
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+    let dataset = load_colmap_dataset(&path, &ColmapLoadConfig::default(), None).unwrap();
+    let result = run_gpu_dataset(dataset, TrainConfig::default(), 1, 1, &CancelToken::new());
+    match result {
+        Ok(result) => {
+            assert_eq!(result.progress.snapshot.step, 1);
+            assert_eq!(result.parameters.len(), 4);
+            let dataset = load_colmap_dataset(&path, &ColmapLoadConfig::default(), None).unwrap();
+            let mut context =
+                spirula_gpu::GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default())
+                    .unwrap();
+            let image = spirula_train::render_gpu_parameters(
+                &mut context,
+                &result.parameters,
+                &dataset,
+                0,
+                &CancelToken::new(),
+            )
+            .unwrap();
+            assert_eq!(image.pixels.len(), (image.width * image.height) as usize);
+            assert_eq!(context.resource_accounting().current_bytes, 0);
+        }
+        Err(error) => assert!(
+            std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+            "required GPU training failed: {error:?}"
+        ),
+    }
+}
+
 fn plan(ds: &ParsedDataset, steps: i32) -> TrainPlan {
     resolve_train_plan_from_config(
         TrainConfig {
