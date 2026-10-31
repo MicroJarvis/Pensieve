@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "spirula-presentation-probe"
 path = "src/bin/presentation_probe.rs"
 
+[[bin]]
+name = "spirula-training-preview"
+path = "src/bin/training_preview.rs"
+
 [dependencies]
 spirula-core = { path = "../spirula-core" }
 spirula-application = { path = "../spirula-application" }

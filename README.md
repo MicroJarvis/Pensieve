@@ -131,3 +131,6 @@ workspace verification (8/8, 96.7 s) on Apple M5 Max / Metal. Portable u32 CAS
 accumulation has measured floating-point variation and explicit resource bounds.
 P5-F01 owns bounded training worker scheduling; P5-F02 now owns the CPU loss/VJP/
 Adam reference chain. GPU update, checkpoint and UI training remain later.
+
+An early integration probe now connects the real GPU training slice to a Slint
+host-frame window; see [docs/phase-6/training-preview.md](docs/phase-6/training-preview.md).

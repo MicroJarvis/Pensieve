@@ -21,6 +21,7 @@ mod presentation;
 mod preview_ops;
 mod session;
 mod state;
+mod training_presentation;
 mod worker;
 
 pub use command::{Command, CommandPayload, SubmitOutcome};
@@ -42,4 +43,5 @@ pub use presentation::{
 pub use preview_ops::PreviewSummary;
 pub use session::{ApplicationService, SubscribeHandoffError};
 pub use state::SessionState;
+pub use training_presentation::produce_training_frame_once;
 pub use worker::{DatasetLoadOk, FakeWorkerBehavior, ImagePrepareOk, StallGate, WorkerEvent};

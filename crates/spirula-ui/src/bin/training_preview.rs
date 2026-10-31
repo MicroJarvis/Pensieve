@@ -1,0 +1,57 @@
+//! Small Slint host-frame viewer for the first real training slice.
+
+use slint::ComponentHandle;
+use spirula_application::produce_training_frame_once;
+use spirula_core::CancelToken;
+use spirula_ui::{image_from_presented_frame, mark_property_assigned};
+
+slint::slint! {
+    export component TrainingPreview inherits Window {
+        title: "Spirula training preview";
+        preferred-width: 800px;
+        preferred-height: 600px;
+        in-out property <image> frame-image;
+        in-out property <string> status-text: "starting…";
+        VerticalLayout { spacing: 8px; padding: 8px;
+            Text { text: root.status-text; }
+            Image { source: root.frame-image; image-fit: contain; }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args()
+        .nth(1)
+        .ok_or("usage: spirula-training-preview <colmap-dataset>")?;
+    let ui = TrainingPreview::new()?;
+    let weak = ui.as_weak();
+    ui.set_status_text("training on GPU…".into());
+    std::thread::spawn(move || {
+        let result =
+            produce_training_frame_once(std::path::Path::new(&path), 1, 1, &CancelToken::new());
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(frame) => match image_from_presented_frame(&frame) {
+                    Ok((image, mut evidence)) => {
+                        ui.set_frame_image(image);
+                        mark_property_assigned(&mut evidence);
+                        ui.set_status_text(
+                            format!(
+                                "trained step {} · {}×{} · {}",
+                                frame.frame_id, frame.width, frame.height, evidence.status
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(error) => ui.set_status_text(format!("frame error: {error}").into()),
+                },
+                Err(error) => ui.set_status_text(format!("training error: {error}").into()),
+            }
+        });
+    });
+    ui.run()?;
+    Ok(())
+}

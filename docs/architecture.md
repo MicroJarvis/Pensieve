@@ -297,3 +297,9 @@ P4-F10 adds `dispatch_raster_vjp` on the same narrow three-buffer ABI. It
 accepts only raster-vjp v1/layout1 clear+raster_vjp entries; render owns
 portable u32 CAS accumulation, replay, statistics and preflight. See
 [GPU backward](phase-4/gradient-aggregation.md).
+
+The early milestone probe `produce_training_frame_once` invokes the train
+service, converts the final host image into `PresentedFrame`, and lets
+`spirula-ui` assign the Slint `Image`. The UI probe does not parse datasets or
+own GPU resources; persistent runs, checkpoints, and session commands remain
+later integration work.
