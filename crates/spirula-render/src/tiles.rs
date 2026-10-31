@@ -1,6 +1,9 @@
 //! P4-F03 projection and conservative AABB tile intersections, before sorting.
 use crate::RenderRequest;
-use spirula_core::{ContextKey, DomainError, ErrorCode};
+use spirula_core::{
+    ContextKey, DomainError, ErrorCode, mat3_row_major, quat_to_rotation, try_mat_mul, try_mat_vec,
+    try_vec_sub, vec3_array,
+};
 
 pub const TILE_CONTRACT_VERSION: u32 = 2;
 pub(crate) const RECORD_WORDS: usize = 16;
@@ -313,8 +316,8 @@ fn project(
     let pose = request.camera.pose();
     let view = pose.rotation().transpose();
     let splat = &request.scene.splats()[i];
-    let gl = view.try_mul_vec((splat.mean() - pose.translation())?)?;
-    let depth = -gl.z();
+    let gl = try_mat_vec(view, try_vec_sub(splat.mean(), pose.translation())?)?;
+    let depth = -gl.z;
     if depth <= 0.0 {
         return Ok(None);
     }
@@ -323,11 +326,11 @@ fn project(
         return Ok(None);
     }
     let [fx, fy, cx, cy] = request.camera.intrinsics();
-    let pixel = [fx * gl.x() / depth + cx, -fy * gl.y() / depth + cy];
+    let pixel = [fx * gl.x / depth + cx, -fy * gl.y / depth + cy];
     let jx = [
         fx / depth,
         0.0,
-        (fx * gl.x() / depth).clamp(
+        (fx * gl.x / depth).clamp(
             -0.15 * f64::from(request.camera.width()) - cx,
             1.15 * f64::from(request.camera.width()) - cx,
         ) / depth,
@@ -336,13 +339,13 @@ fn project(
     let jy = [
         0.0,
         -fy / depth,
-        (-fy * gl.y() / depth).clamp(
+        (-fy * gl.y / depth).clamp(
             -0.15 * f64::from(request.camera.height()) - cy,
             1.15 * f64::from(request.camera.height()) - cy,
         ) / depth,
     ];
-    let axis = view.try_mul(splat.rotation().to_rotation())?.row_major();
-    let scales = splat.scales().to_array();
+    let axis = mat3_row_major(&try_mat_mul(view, quat_to_rotation(&splat.rotation()))?);
+    let scales = vec3_array(&splat.scales());
     let mut cov = [0.3, 0.0, 0.3];
     for k in 0..3 {
         let ax = (jx[0] * axis[k] + jx[1] * axis[3 + k] + jx[2] * axis[6 + k]) * scales[k];
@@ -393,7 +396,7 @@ fn project(
         source_index: i,
         pixel,
         depth,
-        ray_depth: (gl.x() * gl.x() + gl.y() * gl.y() + gl.z() * gl.z()).sqrt(),
+        ray_depth: (gl.x * gl.x + gl.y * gl.y + gl.z * gl.z).sqrt(),
         radius_px: radius,
         covariance: cov,
         opacity,

@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use spirula_core::{CancelReason, CancelToken, ErrorCode, GaussianSplat, Quat, SplatSet, Vec3};
+use spirula_core::{
+    CancelReason, CancelToken, ErrorCode, GaussianSplat, Quat, SplatSet, quat_wxyz, try_vec3,
+    vec3_array,
+};
 use spirula_io::{
     TempHarness, read_ply_splats, read_ply_splats_budgeted, write_ply_splats,
     write_ply_splats_budgeted,
@@ -21,16 +24,16 @@ fn tiny_fixture_decodes_raw_values_and_bounds() {
     let set = read_ply_splats(&fixture("tiny_splat.ply"), None).unwrap();
     assert_eq!(set.len(), 3);
     let (min, max) = set.bounds();
-    assert_eq!(min.to_array(), [-0.5, -0.5, 2.0]);
-    assert_eq!(max.to_array(), [0.5, 0.5, 4.0]);
+    assert_eq!(vec3_array(&min), [-0.5, -0.5, 2.0]);
+    assert_eq!(vec3_array(&max), [0.5, 0.5, 4.0]);
     let first = set.splats()[0];
-    assert_eq!(first.mean().to_array(), [0.0, 0.0, 2.0]);
+    assert_eq!(vec3_array(&first.mean()), [0.0, 0.0, 2.0]);
     assert!((first.opacity() - 0.8).abs() < 1e-6);
-    let color = first.base_color().to_array();
+    let color = vec3_array(&first.base_color());
     assert!((color[0] - 1.0).abs() < 1e-6);
     assert!(color[1].abs() < 1e-6);
     assert!(color[2].abs() < 1e-6);
-    assert_eq!(first.rotation().wxyz(), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(quat_wxyz(&first.rotation()), [1.0, 0.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -154,11 +157,11 @@ fn budget_and_cancel_are_observed_before_publish() {
 #[test]
 fn writer_rejects_nonrepresentable_f32_and_budget_before_touching_target() {
     let splat = GaussianSplat::try_new(
-        Vec3::try_new(1.0e300, 0.0, 0.0).unwrap(),
+        try_vec3(1.0e300, 0.0, 0.0).unwrap(),
         Quat::identity(),
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
         0.0,
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
     )
     .unwrap();
     let set = SplatSet::try_from_splats(vec![splat]).unwrap();

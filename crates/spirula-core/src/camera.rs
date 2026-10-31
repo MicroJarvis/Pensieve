@@ -5,7 +5,10 @@
 //! `docs/phase-1/geometry.md` and `docs/phase-3/camera.md`.
 
 use crate::DomainError;
-use crate::math::{Mat3, Vec2, Vec3, invalid, out_of_range};
+use crate::math::{
+    Mat3, Vec2, Vec3, invalid, out_of_range, try_mat_vec, try_rotation, try_vec_sub, try_vec2,
+    try_vec3,
+};
 
 /// OpenCV radial/tangential prefix. Slots after `p2` are not modeled here.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,7 +55,7 @@ pub struct CameraPose {
 impl CameraPose {
     pub fn try_new(rotation: Mat3, translation: Vec3) -> Result<Self, DomainError> {
         Ok(Self {
-            rotation: rotation.try_rotation()?,
+            rotation: try_rotation(rotation)?,
             translation,
         })
     }
@@ -60,7 +63,7 @@ impl CameraPose {
     pub fn identity() -> Self {
         Self {
             rotation: Mat3::identity(),
-            translation: Vec3::try_new(0.0, 0.0, 0.0).expect("zero"),
+            translation: try_vec3(0.0, 0.0, 0.0).expect("zero"),
         }
     }
 
@@ -149,14 +152,14 @@ impl PinholeCamera {
     /// OpenGL camera-space `z >= 0` is behind or on the plane and returns
     /// `SP-INP-003` with field `camera_z`. No pixel is produced.
     pub fn project_world(self, world: Vec3) -> Result<Vec2, DomainError> {
-        let delta = (world - self.pose.translation)?;
-        let gl = self.pose.rotation.transpose().try_mul_vec(delta)?;
-        if !gl.z().is_finite() || gl.z() >= 0.0 {
-            return Err(out_of_range("camera_z", "< 0", format!("{}", gl.z())));
+        let delta = try_vec_sub(world, self.pose.translation)?;
+        let gl = try_mat_vec(self.pose.rotation.transpose(), delta)?;
+        if !gl.z.is_finite() || gl.z >= 0.0 {
+            return Err(out_of_range("camera_z", "< 0", format!("{}", gl.z)));
         }
-        let depth = -gl.z();
-        let u = gl.x() / depth;
-        let v = -gl.y() / depth;
+        let depth = -gl.z;
+        let u = gl.x / depth;
+        let v = -gl.y / depth;
         if !(u.is_finite() && v.is_finite()) {
             return Err(invalid(
                 "projection",
@@ -164,6 +167,6 @@ impl PinholeCamera {
             ));
         }
         let (u_d, v_d) = self.distortion.apply(u, v)?;
-        Vec2::new_finite(self.fx * u_d + self.cx, self.fy * v_d + self.cy)
+        try_vec2(self.fx * u_d + self.cx, self.fy * v_d + self.cy)
     }
 }

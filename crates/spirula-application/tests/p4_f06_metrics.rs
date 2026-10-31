@@ -8,7 +8,7 @@ use std::time::Duration;
 use spirula_application::{
     ApplicationService, Command, CommandPayload, CommandResult, Event, SessionLimits, SubmitOutcome,
 };
-use spirula_core::{GaussianSplat, OutcomeView, Quat, SplatSet, Vec3};
+use spirula_core::{GaussianSplat, OutcomeView, SplatSet, try_quat_wxyz, try_vec3};
 use spirula_gpu::CapabilityRequest;
 use spirula_io::write_ply_splats;
 
@@ -30,11 +30,11 @@ fn pressure_splats() -> SplatSet {
     let splats = (0..65)
         .map(|i| {
             GaussianSplat::try_new(
-                Vec3::try_new((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
-                Quat::try_from_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
-                Vec3::try_new(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
+                try_vec3((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
+                try_quat_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
+                try_vec3(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap()
         })

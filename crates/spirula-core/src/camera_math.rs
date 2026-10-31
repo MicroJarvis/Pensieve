@@ -6,7 +6,7 @@
 
 use crate::DomainError;
 use crate::camera_model::{CameraModel, DISTORTION_PARAMS, DistortionTier, has_distortion};
-use crate::math::{Vec2, Vec3, invalid, out_of_range};
+use crate::math::{Vec2, Vec3, invalid, out_of_range, try_vec2, try_vec3};
 
 const PI: f64 = std::f64::consts::PI;
 const JAC_EPS: f64 = 1e-5;
@@ -184,7 +184,7 @@ fn norm3(x: f64, y: f64, z: f64) -> Result<Vec3, DomainError> {
     if l < 1e-12 {
         l = 1.0;
     }
-    Vec3::try_new(x / l, y / l, z / l)
+    try_vec3(x / l, y / l, z / l)
 }
 
 /// Normalized source coords → unit CV ray.
@@ -204,7 +204,7 @@ pub fn generate_ray(
             ));
         }
         let cl = v.cos();
-        return Vec3::try_new(cl * u.sin(), v.sin(), cl * u.cos());
+        return try_vec3(cl * u.sin(), v.sin(), cl * u.cos());
     }
     let (uu, vv) = if has_distortion(tier, d) {
         undistort_lens(u, v, tier, d)?
@@ -245,14 +245,14 @@ pub fn undistort_point(
     d: &[f64; DISTORTION_PARAMS],
 ) -> Result<(f64, f64), DomainError> {
     let ray = generate_ray(u, v, model, tier, d)?;
-    if ray.z() <= BEHIND_EPS {
+    if ray.z <= BEHIND_EPS {
         return Err(out_of_range(
             "undistort_point",
             "ray.z > 1e-12",
-            format!("{}", ray.z()),
+            format!("{}", ray.z),
         ));
     }
-    Ok((ray.x() / ray.z(), ray.y() / ray.z()))
+    Ok((ray.x / ray.z, ray.y / ray.z))
 }
 
 /// Ray → normalized source coordinates.
@@ -262,7 +262,7 @@ pub fn project_ray(
     tier: DistortionTier,
     d: &[f64; DISTORTION_PARAMS],
 ) -> Result<(f64, f64), DomainError> {
-    let (x, y, z) = (ray.x(), ray.y(), ray.z());
+    let (x, y, z) = (ray.x, ray.y, ray.z);
     if !(x.is_finite() && y.is_finite() && z.is_finite()) {
         return Err(out_of_range("ray", "finite", "nonfinite"));
     }
@@ -452,9 +452,9 @@ impl FrameCamera {
             crate::source_camera::project(
                 self.source_model,
                 &self.source_params,
-                ray.x(),
-                ray.y(),
-                ray.z(),
+                ray.x,
+                ray.y,
+                ray.z,
             )?
         } else {
             let (u, v) = project_ray(ray, self.model, self.tier, &self.coeffs)?;
@@ -496,7 +496,7 @@ impl FrameCamera {
 
     /// Numerical projection Jacobian 2×3 (`projection_jacobian`).
     pub fn projection_jacobian(self, ray: Vec3) -> Result<[[f64; 3]; 2], DomainError> {
-        let length = (ray.x().hypot(ray.y())).hypot(ray.z());
+        let length = (ray.x.hypot(ray.y)).hypot(ray.z);
         if !length.is_finite() || length <= 0.0 {
             return Err(out_of_range("ray", "nonzero finite", format!("{length}")));
         }
@@ -504,12 +504,12 @@ impl FrameCamera {
         let base = self.ray_pixel(ray)?;
         let mut jac = [[0.0; 3]; 2];
         for c in 0..3 {
-            let mut plus = [ray.x(), ray.y(), ray.z()];
+            let mut plus = [ray.x, ray.y, ray.z];
             let mut minus = plus;
             plus[c] += step;
             minus[c] -= step;
-            let pa = self.ray_pixel(Vec3::try_new(plus[0], plus[1], plus[2])?);
-            let pb = self.ray_pixel(Vec3::try_new(minus[0], minus[1], minus[2])?);
+            let pa = self.ray_pixel(try_vec3(plus[0], plus[1], plus[2])?);
+            let pb = self.ray_pixel(try_vec3(minus[0], minus[1], minus[2])?);
             let (delta, divisor) = match (pa, pb) {
                 (Ok(a), Ok(b)) => (self.pixel_difference(a, b), 2.0 * step),
                 (Ok(a), Err(_)) => (self.pixel_difference(a, base), step),
@@ -569,19 +569,19 @@ impl FrameCamera {
             let mut improved = false;
             for trial in 0..12 {
                 let scale = (-(trial as f64)).exp2();
-                let cand = Vec3::try_new(
-                    ray.x() - scale * (jac[0][0] * u + jac[1][0] * v),
-                    ray.y() - scale * (jac[0][1] * u + jac[1][1] * v),
-                    ray.z() - scale * (jac[0][2] * u + jac[1][2] * v),
+                let cand = try_vec3(
+                    ray.x - scale * (jac[0][0] * u + jac[1][0] * v),
+                    ray.y - scale * (jac[0][1] * u + jac[1][1] * v),
+                    ray.z - scale * (jac[0][2] * u + jac[1][2] * v),
                 );
                 let Ok(cand) = cand else {
                     continue;
                 };
-                let mut l = (cand.x().hypot(cand.y())).hypot(cand.z());
+                let mut l = (cand.x.hypot(cand.y)).hypot(cand.z);
                 if l < 1e-12 {
                     l = 1.0;
                 }
-                let Ok(cand) = Vec3::try_new(cand.x() / l, cand.y() / l, cand.z() / l) else {
+                let Ok(cand) = try_vec3(cand.x / l, cand.y / l, cand.z / l) else {
                     continue;
                 };
                 let Ok(next) = self.ray_pixel(cand) else {
@@ -618,7 +618,7 @@ impl FrameCamera {
 
     pub fn ray_to_pixel(self, ray: Vec3) -> Result<Vec2, DomainError> {
         let (u, v) = project_ray(ray, self.model, self.tier, &self.coeffs)?;
-        Vec2::new_finite(self.fx * u + self.cx, self.fy * v + self.cy)
+        try_vec2(self.fx * u + self.cx, self.fy * v + self.cy)
     }
 }
 

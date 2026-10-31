@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use serde_json::Value;
 use spirula_core::{
     COLMAP_EUCM, COLMAP_FOV, CameraModel, DistortionTier, DomainError, ErrorCode, FitOptions,
-    FittedWithSource, FrameCamera, K_EXACT_FIT_PX, Vec3, distort_point, fit_camera_auto,
-    generate_ray, project_ray, source_project, undistort_lens, undistort_point, valid_distortion,
+    FittedWithSource, FrameCamera, K_EXACT_FIT_PX, distort_point, fit_camera_auto, generate_ray,
+    project_ray, source_project, try_vec3, undistort_lens, undistort_point, valid_distortion,
 };
 
 fn fixture() -> PathBuf {
@@ -100,9 +100,9 @@ fn cpp_camera_math_golden_holdout() {
                     assert!(ray_ok, "{} expected ray fail", case["name"]);
                     let g = sample["ray"].as_array().unwrap();
                     assert!(
-                        close(ray.x(), g[0].as_f64().unwrap(), 1e-12)
-                            && close(ray.y(), g[1].as_f64().unwrap(), 1e-12)
-                            && close(ray.z(), g[2].as_f64().unwrap(), 1e-12),
+                        close(ray.x, g[0].as_f64().unwrap(), 1e-12)
+                            && close(ray.y, g[1].as_f64().unwrap(), 1e-12)
+                            && close(ray.z, g[2].as_f64().unwrap(), 1e-12),
                         "{} ray",
                         case["name"]
                     );
@@ -131,13 +131,13 @@ fn cpp_camera_math_golden_holdout() {
     for dom in doc["domain"].as_array().unwrap() {
         match dom["name"].as_str().unwrap() {
             "pinhole_behind" => {
-                let ray = Vec3::try_new(0.0, 0.0, -1.0).unwrap();
+                let ray = try_vec3(0.0, 0.0, -1.0).unwrap();
                 let z = [0.0; 8];
                 assert!(project_ray(ray, CameraModel::Pinhole, DistortionTier::None, &z).is_err());
                 assert!(!dom["project_ok"].as_bool().unwrap());
             }
             "pinhole_side_90" => {
-                let ray = Vec3::try_new(1.0, 0.0, 0.0).unwrap();
+                let ray = try_vec3(1.0, 0.0, 0.0).unwrap();
                 let z = [0.0; 8];
                 assert!(project_ray(ray, CameraModel::Pinhole, DistortionTier::None, &z).is_err());
                 assert!(!dom["project_ok"].as_bool().unwrap());
@@ -150,7 +150,7 @@ fn cpp_camera_math_golden_holdout() {
                 assert!(!dom["ray_ok"].as_bool().unwrap());
             }
             "equisolid_backaxis" => {
-                let ray = Vec3::try_new(0.0, 0.0, -1.0).unwrap();
+                let ray = try_vec3(0.0, 0.0, -1.0).unwrap();
                 let z = [0.0; 8];
                 assert!(
                     project_ray(ray, CameraModel::Equisolid, DistortionTier::None, &z).is_err()
@@ -166,13 +166,13 @@ fn cpp_camera_math_golden_holdout() {
                 assert!(dom["ray_ok"].as_bool().unwrap());
                 let g = dom["ray"].as_array().unwrap();
                 assert!(
-                    close(ray.x(), g[0].as_f64().unwrap(), 1e-12)
-                        && close(ray.y(), g[1].as_f64().unwrap(), 1e-12)
-                        && close(ray.z(), g[2].as_f64().unwrap(), 1e-12)
+                    close(ray.x, g[0].as_f64().unwrap(), 1e-12)
+                        && close(ray.y, g[1].as_f64().unwrap(), 1e-12)
+                        && close(ray.z, g[2].as_f64().unwrap(), 1e-12)
                 );
                 // Wide fisheye/equisolid rays may have negative Z; atan2 project must succeed.
                 if matches!(m, CameraModel::Fisheye | CameraModel::Equisolid) {
-                    assert!(ray.z() < 0.0, "{} expects negative Z", dom["name"]);
+                    assert!(ray.z < 0.0, "{} expects negative Z", dom["name"]);
                 }
                 let (pu, pv) = project_ray(ray, m, DistortionTier::None, &z).expect("project");
                 assert!(dom["project_ok"].as_bool().unwrap());
@@ -368,7 +368,7 @@ fn pixel_ray_uses_source_as_forward_truth() {
         params,
     )
     .unwrap();
-    let ray = Vec3::try_new(0.3, -0.2, 1.0).unwrap();
+    let ray = try_vec3(0.3, -0.2, 1.0).unwrap();
     let (px, py) = cam.ray_pixel(ray).unwrap();
     let recovered = cam.pixel_ray(px, py).unwrap();
     let (bx, by) = cam.ray_pixel(recovered).unwrap();

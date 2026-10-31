@@ -1,8 +1,9 @@
 //! P4-F05 focused acceptance (not the parent-owned independent review suite).
 use spirula_core::{
     CameraPose, CancelReason, CancelToken, ErrorCode, GaussianSplat, OpenCvDistortion,
-    PinholeCamera, Quat, SplatSet, Vec3,
+    PinholeCamera, Quat, SplatSet,
 };
+use spirula_core::{try_quat_wxyz, try_vec3};
 use spirula_gpu::{
     BufferDesc, BufferUsage, CapabilityRequest, ComputePipelineDesc, GpuContext, ResourceLabel,
     ScopeErrorInject, SpecConstants,
@@ -49,11 +50,11 @@ fn pressure_request() -> RenderRequest {
     let splats = (0..65)
         .map(|i| {
             GaussianSplat::try_new(
-                Vec3::try_new((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
-                Quat::try_from_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
-                Vec3::try_new(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
+                try_vec3((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
+                try_quat_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
+                try_vec3(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap()
         })
@@ -85,11 +86,11 @@ fn culled_p0_request(n: usize) -> RenderRequest {
         .map(|i| {
             GaussianSplat::try_new(
                 // z>0 → axial depth = -z ≤ 0 → fully culled (P=0).
-                Vec3::try_new(0.0, 0.0, 2.0 + i as f64 * 0.01).unwrap(),
+                try_vec3(0.0, 0.0, 2.0 + i as f64 * 0.01).unwrap(),
                 Quat::identity(),
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap()
         })
@@ -119,11 +120,11 @@ fn median_before_earlyout_keeps_median_when_t_stays_one() {
     )
     .unwrap();
     let splat = GaussianSplat::try_new(
-        Vec3::try_new(0.0, 0.0, -4.0).unwrap(),
-        Quat::try_from_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
-        Vec3::try_new(-30.0, -30.0, -30.0).unwrap(),
+        try_vec3(0.0, 0.0, -4.0).unwrap(),
+        try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+        try_vec3(-30.0, -30.0, -30.0).unwrap(),
         3.0_f64.ln(),
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
     )
     .unwrap();
     let request = RenderRequest::try_new(

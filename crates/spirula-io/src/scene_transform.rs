@@ -4,7 +4,8 @@ use std::path::Path;
 
 use serde_json::{Map, Number, Value};
 use spirula_core::{
-    CancelToken, ContextKey, DomainError, ErrorCode, Mat3, Quat, SceneTransform, Vec3,
+    CancelToken, ContextKey, DomainError, ErrorCode, Mat3, Quat, SceneTransform, mat3_row_major,
+    quat_wxyz, quat_xyzw, try_mat3_row_major, try_quat_wxyz, try_vec3, vec3_array,
 };
 
 use crate::atomic::{PublishOptions, publish_bytes_validated};
@@ -94,7 +95,7 @@ fn transposed4(m: [f64; 16]) -> [f64; 16] {
 
 /// Shepperd method; flip so `w >= 0` (C++ `rotation_to_quaternion`).
 pub fn rotation_to_quaternion(r: Mat3) -> Result<Quat, DomainError> {
-    let m = r.row_major();
+    let m = mat3_row_major(&r);
     let tr = m[0] + m[4] + m[8];
     let (mut w, mut x, mut y, mut z) = if tr > 0.0 {
         let s = (tr + 1.0).sqrt() * 2.0;
@@ -147,7 +148,7 @@ pub fn rotation_to_quaternion(r: Mat3) -> Result<Quat, DomainError> {
         y = -y;
         z = -z;
     }
-    Quat::try_from_wxyz(w, x, y, z)
+    try_quat_wxyz(w, x, y, z)
 }
 
 fn axis_index(c: u8) -> Option<usize> {
@@ -160,7 +161,7 @@ fn axis_index(c: u8) -> Option<usize> {
 }
 
 fn rotation_to_euler_intrinsic(r: Mat3, order: &str) -> [f64; 3] {
-    let m = r.row_major();
+    let m = mat3_row_major(&r);
     let bytes = order.as_bytes();
     let i = axis_index(bytes[0]).unwrap_or(0);
     let j = axis_index(bytes[1]).unwrap_or(1);
@@ -211,10 +212,10 @@ fn euler_block(r: Mat3) -> Value {
 
 fn similarity_object(t: SceneTransform) -> Result<Value, DomainError> {
     let r = t.rotation();
-    let rm = r.row_major();
+    let rm = mat3_row_major(&r);
     let q = rotation_to_quaternion(r)?;
-    let qw = q.wxyz();
-    let qx = q.xyzw();
+    let qw = quat_wxyz(&q);
+    let qx = quat_xyzw(&q);
     let sn = (qw[1] * qw[1] + qw[2] * qw[2] + qw[3] * qw[3]).sqrt();
     let angle = 2.0 * sn.atan2(qw[0]);
     let mut axis = [0.0, 0.0, 1.0];
@@ -222,13 +223,13 @@ fn similarity_object(t: SceneTransform) -> Result<Value, DomainError> {
         axis = [qw[1] / sn, qw[2] / sn, qw[3] / sn];
     }
     let rotvec = [axis[0] * angle, axis[1] * angle, axis[2] * angle];
-    let t_pre = t.translation_before_rotation()?.to_array();
+    let t_pre = vec3_array(&t.translation_before_rotation()?);
     let mut m4 = [0.0; 16];
     for row in 0..3 {
         for col in 0..3 {
             m4[row * 4 + col] = t.scale() * rm[row * 3 + col];
         }
-        m4[row * 4 + 3] = t.translation().to_array()[row];
+        m4[row * 4 + 3] = vec3_array(&t.translation())[row];
     }
     m4[15] = 1.0;
 
@@ -252,7 +253,7 @@ fn similarity_object(t: SceneTransform) -> Result<Value, DomainError> {
 
     let mut o = Map::new();
     o.insert("scale".into(), json_num(t.scale()));
-    o.insert("translation".into(), arr3(t.translation().to_array()));
+    o.insert("translation".into(), arr3(vec3_array(&t.translation())));
     o.insert("translation_before_rotation".into(), arr3(t_pre));
     o.insert("rotation".into(), Value::Object(rot));
     o.insert("matrix_4x4".into(), rows4(m4));
@@ -385,7 +386,7 @@ fn parse_similarity(obj: &Value, field: &str) -> Result<SceneTransform, DomainEr
     let rm = read_f64_arr(flat, 9, "matrix_3x3_flat_row_major")?;
     let mut m = [0.0; 9];
     m.copy_from_slice(&rm);
-    let r = Mat3::try_from_row_major(m)?;
+    let r = try_mat3_row_major(m)?;
     let t_arr = o.get("translation").ok_or_else(|| {
         err(
             ErrorCode::MalformedRecord,
@@ -394,7 +395,7 @@ fn parse_similarity(obj: &Value, field: &str) -> Result<SceneTransform, DomainEr
         )
     })?;
     let tv = read_f64_arr(t_arr, 3, "translation")?;
-    let t = Vec3::try_new(tv[0], tv[1], tv[2])?;
+    let t = try_vec3(tv[0], tv[1], tv[2])?;
     SceneTransform::try_new(r, t, scale)
 }
 
@@ -443,18 +444,16 @@ pub fn parse_scene_transform_bytes(bytes: &[u8]) -> Result<SceneTransformDoc, Do
         let inv = parse_similarity(wft, "world_from_train")?;
         let expect = train_from_world.inverse()?;
         let scale_delta = (inv.scale() - expect.scale()).abs();
-        let rotation_delta = inv
-            .rotation()
-            .row_major()
-            .into_iter()
-            .zip(expect.rotation().row_major())
+        let rotation_delta = mat3_row_major(&inv.rotation())
+            .iter()
+            .zip(mat3_row_major(&expect.rotation()))
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
         let translation_delta = inv
             .translation()
-            .to_array()
-            .into_iter()
-            .zip(expect.translation().to_array())
+            .as_slice()
+            .iter()
+            .zip(vec3_array(&expect.translation()))
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
         if scale_delta > 1e-9 || rotation_delta > 1e-9 || translation_delta > 1e-9 {
@@ -605,14 +604,14 @@ mod tests {
         let inv = doc.train_from_world.inverse().unwrap();
         let id = doc
             .train_from_world
-            .apply(inv.apply(Vec3::try_new(1.0, 2.0, 3.0).unwrap()).unwrap())
+            .apply(inv.apply(try_vec3(1.0, 2.0, 3.0).unwrap()).unwrap())
             .unwrap();
-        assert!((id.x() - 1.0).abs() < 1e-12);
-        let p = Vec3::try_new(1.0, 2.0, 3.0).unwrap();
+        assert!((id.x - 1.0).abs() < 1e-12);
+        let p = try_vec3(1.0, 2.0, 3.0).unwrap();
         let train = doc.train_from_world.apply(p).unwrap();
-        assert!((train.x() - 0.5).abs() < 1e-12);
-        assert!((train.y() + 1.5).abs() < 1e-12);
-        assert!((train.z() - 1.75).abs() < 1e-12);
+        assert!((train.x - 0.5).abs() < 1e-12);
+        assert!((train.y + 1.5).abs() < 1e-12);
+        assert!((train.z - 1.75).abs() < 1e-12);
         let geo = doc.georeference.as_ref().unwrap();
         assert!((geo.origin_lat - 47.6205).abs() < 1e-12);
     }
@@ -664,8 +663,8 @@ mod tests {
         assert_eq!(back.center_mode, doc.center_mode);
         assert_eq!(back.center_world, doc.center_world);
         assert!((back.train_from_world.scale() - doc.train_from_world.scale()).abs() < 1e-15);
-        let a = doc.train_from_world.rotation().row_major();
-        let b = back.train_from_world.rotation().row_major();
+        let a = mat3_row_major(&doc.train_from_world.rotation());
+        let b = mat3_row_major(&back.train_from_world.rotation());
         for i in 0..9 {
             assert!((a[i] - b[i]).abs() < 1e-12);
         }

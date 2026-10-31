@@ -1,8 +1,9 @@
 //! P4-F04 focused acceptance: stable GPU radix, tile ranges, conic coverage.
 use spirula_core::{
     CameraPose, CancelReason, CancelToken, ErrorCode, GaussianSplat, OpenCvDistortion,
-    PinholeCamera, Quat, SplatSet, Vec3,
+    PinholeCamera, SplatSet,
 };
+use spirula_core::{try_quat_wxyz, try_vec3};
 use spirula_gpu::{
     BufferDesc, BufferUsage, CapabilityRequest, ComputePipelineDesc, GpuContext, ResourceLabel,
     ScopeErrorInject, SpecConstants,
@@ -104,11 +105,11 @@ fn p4_f03_pressure_request() -> RenderRequest {
     let splats = (0..65)
         .map(|i| {
             GaussianSplat::try_new(
-                Vec3::try_new((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
-                Quat::try_from_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
-                Vec3::try_new(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
+                try_vec3((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
+                try_quat_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
+                try_vec3(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap()
         })

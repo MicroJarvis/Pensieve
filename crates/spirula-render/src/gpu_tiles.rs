@@ -3,7 +3,7 @@ use crate::tiles::{RECORD_WORDS, error, finish, validate_request};
 use crate::{
     PackedSplatData, ProjectedTileSplat, RenderRequest, TileBins, TileBuildOptions, TilePair,
 };
-use spirula_core::{CancelToken, DomainError, ErrorCode};
+use spirula_core::{CancelToken, DomainError, ErrorCode, mat3_row_major, quat_wxyz, vec3_array};
 use spirula_gpu::{
     BufferDesc, BufferHandle, BufferUsage, ComputePipelineDesc, ComputePipelineHandle, GpuContext,
     ResourceLabel, SpecConstants,
@@ -226,8 +226,10 @@ fn execute(
     let adapter = format!("{:?}/{}", report.backend, report.adapter.identity.name);
     let mut input = Vec::<u8>::with_capacity((record_bytes + 128) as usize);
     let mut header = [0f64; 32];
-    header[..9].copy_from_slice(&request.camera.pose().rotation().transpose().row_major());
-    header[9..12].copy_from_slice(&request.camera.pose().translation().to_array());
+    header[..9].copy_from_slice(&mat3_row_major(
+        &request.camera.pose().rotation().transpose(),
+    ));
+    header[9..12].copy_from_slice(&vec3_array(&request.camera.pose().translation()));
     header[12..16].copy_from_slice(&request.camera.intrinsics());
     header[16] = f64::from(request.camera.width());
     header[17] = f64::from(request.camera.height());
@@ -259,12 +261,10 @@ fn execute(
         ));
     }
     for splat in request.scene.splats() {
-        for value in splat
-            .mean()
-            .to_array()
+        for value in vec3_array(&splat.mean())
             .into_iter()
-            .chain(splat.scale_log().to_array())
-            .chain(splat.rotation().wxyz())
+            .chain(vec3_array(&splat.scale_log()))
+            .chain(quat_wxyz(&splat.rotation()))
         {
             if value != 0.0 && (value as f32) == 0.0 {
                 return Err(error(

@@ -14,7 +14,7 @@ use crate::{
     SortRasterOptions, SortedRaster, SortedTilePair, TileBins, TileBuildOptions, TileCoverage,
     TilePair, TileRange,
 };
-use spirula_core::{DomainError, ErrorCode, SH_C0};
+use spirula_core::{DomainError, ErrorCode, SH_C0, vec3_array};
 use std::mem::size_of;
 
 pub const COMPOSITE_CONTRACT_VERSION: u32 = 1;
@@ -352,7 +352,7 @@ fn validate_early_out(early_out: f64) -> Result<(), DomainError> {
 /// Walk scene SH0 without allocating a color table.
 pub(crate) fn preflight_scene_colors_f32(request: &RenderRequest) -> Result<(), DomainError> {
     for splat in request.scene.splats() {
-        let c = sh0_to_color(splat.dc().to_array())?;
+        let c = sh0_to_color(vec3_array(&splat.dc()))?;
         for ch in c {
             pack_f32(ch)?;
         }
@@ -366,7 +366,7 @@ pub(crate) fn collect_scene_sh0_colors(
     // Exact capacity=N (not Result<Vec>::collect growth). Host 24N peak assumes this.
     let mut colors = Vec::with_capacity(request.scene.len());
     for splat in request.scene.splats() {
-        colors.push(sh0_to_color(splat.dc().to_array())?);
+        colors.push(sh0_to_color(vec3_array(&splat.dc()))?);
     }
     Ok(colors)
 }
@@ -670,7 +670,7 @@ mod tests {
     use super::*;
     use crate::{ColorSpace, RenderPrimitive, RenderThresholds};
     use spirula_core::{
-        CameraPose, GaussianSplat, OpenCvDistortion, PinholeCamera, Quat, SplatSet, Vec3,
+        CameraPose, GaussianSplat, OpenCvDistortion, PinholeCamera, Quat, SplatSet, try_vec3,
     };
 
     #[test]
@@ -725,11 +725,11 @@ mod tests {
         let splats = (0..8)
             .map(|i| {
                 GaussianSplat::try_new(
-                    Vec3::try_new(0.0, 0.0, 2.0 + i as f64 * 0.01).unwrap(),
+                    try_vec3(0.0, 0.0, 2.0 + i as f64 * 0.01).unwrap(),
                     Quat::identity(),
-                    Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                    try_vec3(0.0, 0.0, 0.0).unwrap(),
                     0.0,
-                    Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                    try_vec3(0.0, 0.0, 0.0).unwrap(),
                 )
                 .unwrap()
             })
@@ -773,11 +773,11 @@ mod tests {
             let splats = (0..n)
                 .map(|i| {
                     GaussianSplat::try_new(
-                        Vec3::try_new(0.0, 0.0, 2.0 + i as f64 * 1e-6).unwrap(),
+                        try_vec3(0.0, 0.0, 2.0 + i as f64 * 1e-6).unwrap(),
                         Quat::identity(),
-                        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                        try_vec3(0.0, 0.0, 0.0).unwrap(),
                         0.0,
-                        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                        try_vec3(0.0, 0.0, 0.0).unwrap(),
                     )
                     .unwrap()
                 })
@@ -845,11 +845,11 @@ mod tests {
         )
         .unwrap();
         let splat = GaussianSplat::try_new(
-            Vec3::try_new(0.0, 0.0, -2.0).unwrap(),
+            try_vec3(0.0, 0.0, -2.0).unwrap(),
             Quat::identity(),
-            Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+            try_vec3(0.0, 0.0, 0.0).unwrap(),
             0.0,
-            Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+            try_vec3(0.0, 0.0, 0.0).unwrap(),
         )
         .unwrap();
         let request = RenderRequest::try_new(

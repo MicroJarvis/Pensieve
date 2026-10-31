@@ -4,7 +4,8 @@ use std::path::Path;
 
 use serde_json::{Map, Number, Value};
 use spirula_core::{
-    CancelToken, ContextKey, CsgOp, DomainError, ErrorCode, Mat3, Region, RegionGeom, Vec3,
+    CancelToken, ContextKey, CsgOp, DomainError, ErrorCode, Mat3, Region, RegionGeom,
+    mat3_row_major, try_mat3_row_major, try_vec3, vec3_array,
 };
 
 use crate::atomic::{PublishOptions, publish_bytes_validated};
@@ -118,7 +119,7 @@ fn read_rotation(obj: &Map<String, Value>) -> Result<Mat3, DomainError> {
             let flat = read_f64_n(v, 9, "rotation")?;
             let mut m = [0.0; 9];
             m.copy_from_slice(&flat);
-            Mat3::try_from_row_major(m)
+            try_mat3_row_major(m)
         }
     }
 }
@@ -142,16 +143,16 @@ fn leaf_to_value(kind: &str, geom: &RegionGeom) -> Value {
             half,
             rotation,
         } => {
-            o.insert("center".into(), arr_n(&center.to_array()));
-            o.insert("half".into(), arr_n(&half.to_array()));
-            o.insert("rotation".into(), arr_n(&rotation.row_major()));
+            o.insert("center".into(), arr_n(&vec3_array(center)));
+            o.insert("half".into(), arr_n(&vec3_array(half)));
+            o.insert("rotation".into(), arr_n(&mat3_row_major(rotation)));
         }
         RegionGeom::Sphere { center, radius } => {
-            o.insert("center".into(), arr_n(&center.to_array()));
+            o.insert("center".into(), arr_n(&vec3_array(center)));
             o.insert("radius".into(), json_num(*radius));
         }
         RegionGeom::Halfspace { normal, offset } => {
-            o.insert("normal".into(), arr_n(&normal.to_array()));
+            o.insert("normal".into(), arr_n(&vec3_array(normal)));
             o.insert("offset".into(), json_num(*offset));
         }
     }
@@ -212,11 +213,7 @@ pub fn region_from_value(v: &Value) -> Result<Region, DomainError> {
                 "half",
             )?;
             let r = read_rotation(obj)?;
-            Region::box_region(
-                Vec3::try_new(c[0], c[1], c[2])?,
-                Vec3::try_new(h[0], h[1], h[2])?,
-                r,
-            )
+            Region::box_region(try_vec3(c[0], c[1], c[2])?, try_vec3(h[0], h[1], h[2])?, r)
         }
         "sphere" => {
             let c = read_f64_arr(
@@ -234,7 +231,7 @@ pub fn region_from_value(v: &Value) -> Result<Region, DomainError> {
                 .get("radius")
                 .and_then(|x| x.as_f64())
                 .ok_or_else(|| err(ErrorCode::MalformedRecord, "radius", "sphere needs radius"))?;
-            Region::sphere(Vec3::try_new(c[0], c[1], c[2])?, radius)
+            Region::sphere(try_vec3(c[0], c[1], c[2])?, radius)
         }
         "ellipsoid" | "cylinder" => {
             let c = read_f64_arr(
@@ -260,8 +257,8 @@ pub fn region_from_value(v: &Value) -> Result<Region, DomainError> {
                 "half",
             )?;
             let r = read_rotation(obj)?;
-            let center = Vec3::try_new(c[0], c[1], c[2])?;
-            let half = Vec3::try_new(h[0], h[1], h[2])?;
+            let center = try_vec3(c[0], c[1], c[2])?;
+            let half = try_vec3(h[0], h[1], h[2])?;
             if ty == "ellipsoid" {
                 Region::ellipsoid(center, half, r)
             } else {
@@ -281,7 +278,7 @@ pub fn region_from_value(v: &Value) -> Result<Region, DomainError> {
                 "normal",
             )?;
             let offset = obj.get("offset").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            Region::halfspace(Vec3::try_new(n[0], n[1], n[2])?, offset)
+            Region::halfspace(try_vec3(n[0], n[1], n[2])?, offset)
         }
         "union" | "intersection" | "difference" => {
             let op = CsgOp::from_name(&ty)?;
@@ -356,24 +353,24 @@ mod tests {
 
     #[test]
     fn sphere_roundtrip() {
-        let r = Region::sphere(Vec3::try_new(1.0, 2.0, 3.0).unwrap(), 4.0).unwrap();
+        let r = Region::sphere(try_vec3(1.0, 2.0, 3.0).unwrap(), 4.0).unwrap();
         let json = region_to_json(&r).unwrap();
         let back = parse_region_bytes(json.as_bytes()).unwrap();
-        assert!(back.contains(Vec3::try_new(1.0, 2.0, 3.0).unwrap()));
-        assert!(!back.contains(Vec3::try_new(10.0, 0.0, 0.0).unwrap()));
+        assert!(back.contains(try_vec3(1.0, 2.0, 3.0).unwrap()));
+        assert!(!back.contains(try_vec3(10.0, 0.0, 0.0).unwrap()));
     }
 
     #[test]
     fn box_roundtrip_and_aabb() {
         let r = Region::box_region(
-            Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
-            Vec3::try_new(1.0, 1.0, 1.0).unwrap(),
+            try_vec3(0.0, 0.0, 0.0).unwrap(),
+            try_vec3(1.0, 1.0, 1.0).unwrap(),
             Mat3::identity(),
         )
         .unwrap();
         let back = parse_region_bytes(region_to_json(&r).unwrap().as_bytes()).unwrap();
         let aabb = back.try_aabb().unwrap();
-        assert_eq!(aabb.min.to_array(), [-1.0, -1.0, -1.0]);
+        assert_eq!(vec3_array(&aabb.min), [-1.0, -1.0, -1.0]);
     }
 
     #[test]
@@ -389,7 +386,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("spirula-region-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("roi.json");
-        let good = Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
+        let good = Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
         write_region_json(&path, &good, None).unwrap();
         let before = std::fs::read(&path).unwrap();
         // Directly call publish with invalid bytes after validate would fail —
@@ -402,11 +399,11 @@ mod tests {
 
     #[test]
     fn csg_union_roundtrip() {
-        let a = Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
-        let b = Region::sphere(Vec3::try_new(2.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
+        let a = Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
+        let b = Region::sphere(try_vec3(2.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
         let u = Region::csg(CsgOp::Union, vec![a, b]).unwrap();
         let back = parse_region_bytes(region_to_json(&u).unwrap().as_bytes()).unwrap();
-        assert!(back.contains(Vec3::try_new(0.0, 0.0, 0.0).unwrap()));
-        assert!(back.contains(Vec3::try_new(2.0, 0.0, 0.0).unwrap()));
+        assert!(back.contains(try_vec3(0.0, 0.0, 0.0).unwrap()));
+        assert!(back.contains(try_vec3(2.0, 0.0, 0.0).unwrap()));
     }
 }

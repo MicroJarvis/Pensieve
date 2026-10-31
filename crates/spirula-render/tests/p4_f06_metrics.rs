@@ -2,10 +2,11 @@
 //! Retained cleanup on injected wait timeout lives in `preview` unit tests
 //! (render-private on_context helper). Parent-owned `p4_f06_review.rs` is
 //! not edited here.
+use spirula_core::{try_quat_wxyz, try_vec3};
 use std::time::Instant;
 
 use spirula_core::{
-    CameraPose, CancelToken, GaussianSplat, OpenCvDistortion, PinholeCamera, Quat, SplatSet, Vec3,
+    CameraPose, CancelToken, GaussianSplat, OpenCvDistortion, PinholeCamera, SplatSet,
 };
 use spirula_gpu::CapabilityRequest;
 use spirula_render::{
@@ -45,11 +46,11 @@ fn pressure_request() -> RenderRequest {
     let splats = (0..65)
         .map(|i| {
             GaussianSplat::try_new(
-                Vec3::try_new((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
-                Quat::try_from_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
-                Vec3::try_new(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
+                try_vec3((i % 3) as f64 * 0.001, 0.0, -2.0).unwrap(),
+                try_quat_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
+                try_vec3(100.0_f64.ln(), 100.0_f64.ln(), 100.0_f64.ln()).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap()
         })

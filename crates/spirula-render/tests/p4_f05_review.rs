@@ -1,8 +1,7 @@
 //! Independent closed-form goldens from the pinned C++ compositing equations.
 //! Expected pixels come from the checked-in TSV, never from the CPU renderer.
-use spirula_core::{
-    CameraPose, GaussianSplat, OpenCvDistortion, PinholeCamera, Quat, SplatSet, Vec3,
-};
+use spirula_core::{CameraPose, GaussianSplat, OpenCvDistortion, PinholeCamera, SplatSet};
+use spirula_core::{try_quat_wxyz, try_vec3};
 use spirula_render::{
     BackgroundPolicy, ColorSpace, CompositeImage, CompositeOptions, CpuCompositor, GpuCompositor,
     RenderPrimitive, RenderRequest, RenderThresholds,
@@ -29,11 +28,11 @@ fn request(width: u32, cx: f64, layers: &[Layer], cutoff: f64, early_out: f64) -
             // sqrt(5), distinct from the sorting axial depth of 2.
             let x = if cx == 0.0 { 0.5 * depth } else { 0.0 };
             GaussianSplat::try_new(
-                Vec3::try_new(x, 0.0, -depth).unwrap(),
-                Quat::try_from_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
-                Vec3::try_new(-30.0, -30.0, -30.0).unwrap(),
+                try_vec3(x, 0.0, -depth).unwrap(),
+                try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+                try_vec3(-30.0, -30.0, -30.0).unwrap(),
                 logit,
-                Vec3::try_new(dc[0], dc[1], dc[2]).unwrap(),
+                try_vec3(dc[0], dc[1], dc[2]).unwrap(),
             )
             .unwrap()
         })

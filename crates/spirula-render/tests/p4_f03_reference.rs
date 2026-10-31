@@ -1,8 +1,7 @@
 //! Independent C++ output, rather than CPU/GPU agreement alone.
 
-use spirula_core::{
-    CameraPose, GaussianSplat, Mat3, OpenCvDistortion, PinholeCamera, Quat, SplatSet, Vec3,
-};
+use spirula_core::{CameraPose, GaussianSplat, OpenCvDistortion, PinholeCamera, Quat, SplatSet};
+use spirula_core::{try_mat3_row_major, try_quat_wxyz, try_vec3};
 use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_render::{
     ColorSpace, CpuTileBuilder, GpuTileBuilder, RenderPrimitive, RenderRequest, RenderThresholds,
@@ -26,8 +25,8 @@ fn samples() -> Vec<Vec<f64>> {
 
 fn request(rows: &[Vec<f64>]) -> RenderRequest {
     let pose = CameraPose::try_new(
-        Mat3::try_from_row_major([1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0]).unwrap(),
-        Vec3::try_new(0.0, 0.0, -4.0).unwrap(),
+        try_mat3_row_major([1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0]).unwrap(),
+        try_vec3(0.0, 0.0, -4.0).unwrap(),
     )
     .unwrap();
     let camera = PinholeCamera::try_new(
@@ -47,11 +46,11 @@ fn request(rows: &[Vec<f64>]) -> RenderRequest {
         .map(|(index, row)| {
             assert_eq!(row[0], index as f64);
             GaussianSplat::try_new(
-                Vec3::try_new(row[1], row[2], row[3]).unwrap(),
-                Quat::try_from_wxyz(row[4], row[5], row[6], row[7]).unwrap(),
-                Vec3::try_new(row[8], row[9], row[10]).unwrap(),
+                try_vec3(row[1], row[2], row[3]).unwrap(),
+                try_quat_wxyz(row[4], row[5], row[6], row[7]).unwrap(),
+                try_vec3(row[8], row[9], row[10]).unwrap(),
                 row[11],
-                Vec3::try_new(row[12], row[13], row[14]).unwrap(),
+                try_vec3(row[12], row[13], row[14]).unwrap(),
             )
             .unwrap()
         })
@@ -217,11 +216,11 @@ fn gpu_axis_depths_do_not_turn_roundoff_into_invalid_geometry() {
             .iter()
             .map(|depth| {
                 GaussianSplat::try_new(
-                    Vec3::try_new(0.0, 0.0, -*depth).unwrap(),
+                    try_vec3(0.0, 0.0, -*depth).unwrap(),
                     Quat::identity(),
-                    Vec3::try_new(-6.0, -6.0, -6.0).unwrap(),
+                    try_vec3(-6.0, -6.0, -6.0).unwrap(),
                     0.0,
-                    Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                    try_vec3(0.0, 0.0, 0.0).unwrap(),
                 )
                 .unwrap()
             })

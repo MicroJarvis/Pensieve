@@ -20,9 +20,9 @@ pinned commit, toolchain and build/test entry points are recorded in
 [docs/phase-0/reference-baseline.md](docs/phase-0/reference-baseline.md); set
 `SPIRULA_REFERENCE_REPO` to locate the checkout (default `../spirula-studio`).
 
-CPU linear algebra uses `nalgebra` for vectors, matrices, quaternions, and
-linear-system solves. Domain wrappers preserve the repository's finite-value
-validation and serialization conventions.
+CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
+and linear-system solves. Standalone validation and row-major/WXYZ conversion
+functions preserve the repository's finite-value and serialization contracts.
 
 Phase 0 and Phase 1 are complete. P2-F01–P2-F07 (adapter negotiate, device/
 queue/context, buffer/texture/readback, shader/pipeline/affine compute, GPU

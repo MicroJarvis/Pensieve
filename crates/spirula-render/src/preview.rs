@@ -373,7 +373,8 @@ mod tests {
     use crate::compositing::CpuCompositor;
     use crate::{ColorSpace, RenderPrimitive, RenderThresholds};
     use spirula_core::{
-        CameraPose, GaussianSplat, OpenCvDistortion, PinholeCamera, Quat, SplatSet, Vec3,
+        CameraPose, GaussianSplat, OpenCvDistortion, PinholeCamera, SplatSet, try_quat_wxyz,
+        try_vec3,
     };
 
     #[test]
@@ -467,11 +468,11 @@ mod tests {
         )
         .unwrap();
         let splat = GaussianSplat::try_new(
-            Vec3::try_new(0.0, 0.0, -1.0).unwrap(),
-            Quat::try_from_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
-            Vec3::try_new(-20.0, -20.0, -20.0).unwrap(),
+            try_vec3(0.0, 0.0, -1.0).unwrap(),
+            try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+            try_vec3(-20.0, -20.0, -20.0).unwrap(),
             0.0,
-            Vec3::try_new(0.5, 0.5, 0.5).unwrap(),
+            try_vec3(0.5, 0.5, 0.5).unwrap(),
         )
         .unwrap();
         let request = RenderRequest::try_new(
@@ -522,11 +523,11 @@ mod tests {
         )
         .unwrap();
         let splat = GaussianSplat::try_new(
-            Vec3::try_new(0.0, 0.0, -2.0).unwrap(),
-            Quat::try_from_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
-            Vec3::try_new(-20.0, -20.0, -20.0).unwrap(),
+            try_vec3(0.0, 0.0, -2.0).unwrap(),
+            try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+            try_vec3(-20.0, -20.0, -20.0).unwrap(),
             0.0,
-            Vec3::try_new(0.5, 0.5, 0.5).unwrap(),
+            try_vec3(0.5, 0.5, 0.5).unwrap(),
         )
         .unwrap();
         RenderRequest::try_new(

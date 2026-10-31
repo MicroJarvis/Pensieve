@@ -2,7 +2,8 @@
 
 `spirula-core` owns CPU `f64` vectors, matrices, quaternions, one pinhole
 camera, a similarity, and splat value checks. Numerical storage and operations
-use `nalgebra`; the domain adapters preserve the row-major and `wxyz` formats.
+use `nalgebra` directly; standalone validation functions preserve the
+row-major and `wxyz` formats.
 It does not read files, talk to the GPU, or fit lenses.
 
 ## Reference behavior

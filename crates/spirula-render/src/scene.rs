@@ -4,7 +4,9 @@
 //! kernels, sorting, rasterization, compositing and readback belong to later
 //! features and therefore do not appear in this API.
 
-use spirula_core::{DomainError, ErrorCode, PinholeCamera, SplatSet};
+use spirula_core::{
+    DomainError, ErrorCode, PinholeCamera, SplatSet, try_mat_vec, try_vec_sub, vec3_array,
+};
 
 pub const RENDER_CONTRACT_VERSION: u32 = 1;
 const SUPPORTED_SH_DEGREE: u8 = 0;
@@ -205,9 +207,9 @@ impl CpuReference {
             .iter()
             .enumerate()
             .map(|(source_index, splat)| {
-                let delta = (splat.mean() - translation)?;
-                let camera = rotation.try_mul_vec(delta)?;
-                if !camera.z().is_finite() || camera.z() >= 0.0 {
+                let delta = try_vec_sub(splat.mean(), translation)?;
+                let camera = try_mat_vec(rotation, delta)?;
+                if !camera.z.is_finite() || camera.z >= 0.0 {
                     return Err(error(
                         ErrorCode::ValueOutOfRange,
                         "camera_z",
@@ -218,10 +220,10 @@ impl CpuReference {
                 let base = splat.base_color();
                 Ok(ProjectedGaussian {
                     source_index,
-                    pixel: [pixel.x(), pixel.y()],
-                    depth: -camera.z(),
+                    pixel: [pixel.x, pixel.y],
+                    depth: -camera.z,
                     opacity: splat.opacity(),
-                    base_color: base.to_array(),
+                    base_color: vec3_array(&base),
                 })
             })
             .collect()
@@ -231,7 +233,7 @@ impl CpuReference {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spirula_core::{CameraPose, GaussianSplat, OpenCvDistortion, Quat, Vec3};
+    use spirula_core::{CameraPose, GaussianSplat, OpenCvDistortion, Quat, try_vec3};
 
     fn camera() -> PinholeCamera {
         PinholeCamera::try_new(
@@ -250,11 +252,11 @@ mod tests {
     fn scene() -> SplatSet {
         SplatSet::try_from_splats(vec![
             GaussianSplat::try_new(
-                Vec3::try_new(0.0, 0.0, -2.0).unwrap(),
+                try_vec3(0.0, 0.0, -2.0).unwrap(),
                 Quat::identity(),
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap(),
         ])
@@ -323,11 +325,11 @@ mod tests {
     fn behind_camera_is_rejected_without_partial_output() {
         let scene = SplatSet::try_from_splats(vec![
             GaussianSplat::try_new(
-                Vec3::try_new(0.0, 0.0, 2.0).unwrap(),
+                try_vec3(0.0, 0.0, 2.0).unwrap(),
                 Quat::identity(),
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap(),
         ])

@@ -1,7 +1,8 @@
 use spirula_core::{
     CameraPose, CancelReason, CancelToken, ErrorCode, GaussianSplat, OpenCvDistortion,
-    PinholeCamera, Quat, SplatSet, Vec3,
+    PinholeCamera, SplatSet,
 };
+use spirula_core::{try_quat_wxyz, try_vec3};
 use spirula_gpu::{BufferDesc, BufferUsage, CapabilityRequest, GpuContext, ResourceLabel};
 use spirula_render::{
     ColorSpace, CpuTileBuilder, GpuTileBuilder, RenderPrimitive, RenderRequest, RenderThresholds,
@@ -22,11 +23,11 @@ fn request(n: usize, scale: [f64; 3], mean: [f64; 3]) -> RenderRequest {
     let splats = (0..n)
         .map(|i| {
             GaussianSplat::try_new(
-                Vec3::try_new(mean[0] + (i % 3) as f64 * 0.001, mean[1], mean[2]).unwrap(),
-                Quat::try_from_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
-                Vec3::try_new(scale[0].ln(), scale[1].ln(), scale[2].ln()).unwrap(),
+                try_vec3(mean[0] + (i % 3) as f64 * 0.001, mean[1], mean[2]).unwrap(),
+                try_quat_wxyz(0.9238795325, 0.0, 0.0, 0.3826834324).unwrap(),
+                try_vec3(scale[0].ln(), scale[1].ln(), scale[2].ln()).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap()
         })

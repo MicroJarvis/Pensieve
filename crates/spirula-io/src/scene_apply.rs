@@ -4,8 +4,9 @@
 //! `ColmapParser.cpp` centering; `DatasetCommon.cpp` `compute_normalized_transform`.
 
 use spirula_core::{
-    CenterMode, ContextKey, DomainError, ErrorCode, Mat3, ResolvedCenter, SceneTransform, Vec3,
-    resolve_scene_center,
+    CenterMode, ContextKey, DomainError, ErrorCode, ResolvedCenter, SceneTransform, mat3_row_major,
+    resolve_scene_center, try_inverse, try_mat_vec, try_mat3_row_major, try_vec_scale, try_vec3,
+    vec3_array,
 };
 
 use crate::colmap::types::{ColmapPoints3D, LoadedFrame, ParsedDataset};
@@ -225,8 +226,8 @@ pub fn apply_scene_transform_to_dataset(
         frame.c2w = transform.apply_c2w(&frame.c2w)?;
     }
     for point in &mut ds.points.points {
-        let p = Vec3::try_new(point.xyz[0], point.xyz[1], point.xyz[2])?;
-        point.xyz = transform.apply(p)?.to_array();
+        let p = try_vec3(point.xyz[0], point.xyz[1], point.xyz[2])?;
+        point.xyz = vec3_array(&transform.apply(p)?);
     }
     Ok(())
 }
@@ -245,7 +246,7 @@ fn parse_center(
             ));
         }
         let mode = CenterMode::from_name(&cfg.center_mode)?;
-        let center = Vec3::try_new(c[0], c[1], c[2])?;
+        let center = try_vec3(c[0], c[1], c[2])?;
         return Ok(ResolvedCenter { mode, center });
     }
     resolve_scene_center(&cfg.center_mode, cfg.center_auto_threshold, c2w, points)
@@ -339,12 +340,12 @@ pub fn compute_normalized_transform(
 
 fn invert_affine4(m: &[f64; 16]) -> Result<[f64; 16], DomainError> {
     // Invert 3×3 R/s block + translation for affine last row [0,0,0,1].
-    let r = Mat3::try_from_row_major([m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]])?;
-    let r_inv = r.try_inverse()?;
-    let t = Vec3::try_new(m[3], m[7], m[11])?;
-    let t_inv = r_inv.try_mul_vec(t)?.try_scale(-1.0)?;
-    let rm = r_inv.row_major();
-    let ta = t_inv.to_array();
+    let r = try_mat3_row_major([m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]])?;
+    let r_inv = try_inverse(r)?;
+    let t = try_vec3(m[3], m[7], m[11])?;
+    let t_inv = try_vec_scale(try_mat_vec(r_inv, t)?, -1.0)?;
+    let rm = mat3_row_major(&r_inv);
+    let ta = vec3_array(&t_inv);
     Ok([
         rm[0], rm[1], rm[2], ta[0], rm[3], rm[4], rm[5], ta[1], rm[6], rm[7], rm[8], ta[2], 0.0,
         0.0, 0.0, 1.0,
@@ -375,7 +376,7 @@ pub fn apply_scene_to_dataset(
     let c2w = collect_c2w(&ds.frames);
     let pts = collect_points(&ds.points);
     let resolved = parse_center(cfg, &c2w, &pts)?;
-    let center = resolved.center.to_array();
+    let center = vec3_array(&resolved.center);
 
     // center_json = A @ center + b in the transforms.json / file frame.
     let center_json = applied.apply_point(center);
@@ -618,8 +619,8 @@ mod tests {
         }
         .with_identity_scene();
         let transform = SceneTransform::try_new(
-            Mat3::try_from_row_major([0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).unwrap(),
-            Vec3::try_new(10.0, 20.0, 30.0).unwrap(),
+            try_mat3_row_major([0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).unwrap(),
+            try_vec3(10.0, 20.0, 30.0).unwrap(),
             2.0,
         )
         .unwrap();

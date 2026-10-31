@@ -1,8 +1,9 @@
 //! Parent-owned independent preview packaging review. Expected bytes are fixed
 //! closed-form/C++ lround references, never produced by the CPU/GPU renderer.
+use spirula_core::try_vec3;
 use spirula_core::{
     CameraPose, CancelToken, ErrorCode, GaussianSplat, OpenCvDistortion, PinholeCamera, Quat,
-    SplatSet, Vec3,
+    SplatSet,
 };
 use spirula_render::{
     BackgroundPolicy, ColorSpace, CompositeImage, CompositeOptions, CompositePixel,
@@ -123,11 +124,11 @@ fn analytic_request(cx: f64) -> RenderRequest {
     )
     .unwrap();
     let splat = GaussianSplat::try_new(
-        Vec3::try_new(0.0, 0.0, -2.0).unwrap(),
+        try_vec3(0.0, 0.0, -2.0).unwrap(),
         Quat::identity(),
-        Vec3::try_new(-30.0, -30.0, -30.0).unwrap(),
+        try_vec3(-30.0, -30.0, -30.0).unwrap(),
         0.0,
-        Vec3::try_new(-2.0, 0.0, 2.0).unwrap(),
+        try_vec3(-2.0, 0.0, 2.0).unwrap(),
     )
     .unwrap();
     RenderRequest::try_new(

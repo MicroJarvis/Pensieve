@@ -1,6 +1,9 @@
 //! ROI region primitives and AABB (P3-F05). Pin: `Region.h` / `Region.cpp`.
 
-use crate::math::{invalid, out_of_range};
+use crate::math::{
+    invalid, mat3_row_major, out_of_range, try_mat_vec, try_rotation, try_vec_sub, try_vec3,
+    vec3_array,
+};
 use crate::{DomainError, Mat3, Vec3};
 
 /// Axis-aligned bounds in train/world space.
@@ -12,8 +15,8 @@ pub struct Aabb {
 
 impl Aabb {
     pub fn try_new(min: Vec3, max: Vec3) -> Result<Self, DomainError> {
-        let a = min.to_array();
-        let b = max.to_array();
+        let a = vec3_array(&min);
+        let b = vec3_array(&max);
         for d in 0..3 {
             if a[d] > b[d] {
                 return Err(invalid(
@@ -27,8 +30,8 @@ impl Aabb {
 
     pub fn empty() -> Self {
         Self {
-            min: Vec3::try_new(0.0, 0.0, 0.0).expect("zero"),
-            max: Vec3::try_new(0.0, 0.0, 0.0).expect("zero"),
+            min: try_vec3(0.0, 0.0, 0.0).expect("zero"),
+            max: try_vec3(0.0, 0.0, 0.0).expect("zero"),
         }
     }
 
@@ -45,26 +48,26 @@ impl Aabb {
             }
         }
         Self::try_new(
-            Vec3::try_new(mn[0], mn[1], mn[2])?,
-            Vec3::try_new(mx[0], mx[1], mx[2])?,
+            try_vec3(mn[0], mn[1], mn[2])?,
+            try_vec3(mx[0], mx[1], mx[2])?,
         )
     }
 
     pub fn contains(&self, p: Vec3) -> bool {
-        let a = self.min.to_array();
-        let b = self.max.to_array();
-        let v = p.to_array();
+        let a = vec3_array(&self.min);
+        let b = vec3_array(&self.max);
+        let v = vec3_array(&p);
         (0..3).all(|d| v[d] >= a[d] && v[d] <= b[d])
     }
 
     pub fn expand(&self, other: &Self) -> Result<Self, DomainError> {
-        let a = self.min.to_array();
-        let b = self.max.to_array();
-        let c = other.min.to_array();
-        let d = other.max.to_array();
+        let a = vec3_array(&self.min);
+        let b = vec3_array(&self.max);
+        let c = vec3_array(&other.min);
+        let d = vec3_array(&other.max);
         Self::try_new(
-            Vec3::try_new(a[0].min(c[0]), a[1].min(c[1]), a[2].min(c[2]))?,
-            Vec3::try_new(b[0].max(d[0]), b[1].max(d[1]), b[2].max(d[2]))?,
+            try_vec3(a[0].min(c[0]), a[1].min(c[1]), a[2].min(c[2]))?,
+            try_vec3(b[0].max(d[0]), b[1].max(d[1]), b[2].max(d[2]))?,
         )
     }
 }
@@ -135,12 +138,12 @@ impl CsgOp {
 
 /// `q = R * (p - center)` — rows of `R` are the frame axes (`Region.cpp::to_frame`).
 fn to_frame(center: Vec3, rotation: Mat3, p: Vec3) -> Result<Vec3, DomainError> {
-    let d = p.try_sub(center)?;
-    rotation.try_mul_vec(d)
+    let d = try_vec_sub(p, center)?;
+    try_mat_vec(rotation, d)
 }
 
 fn require_nonneg_half(half: Vec3) -> Result<(), DomainError> {
-    for (i, v) in half.to_array().iter().enumerate() {
+    for (i, v) in vec3_array(&half).iter().enumerate() {
         if *v < 0.0 || !v.is_finite() {
             return Err(out_of_range(
                 "region.half",
@@ -200,7 +203,7 @@ impl Region {
 
     pub fn box_region(center: Vec3, half: Vec3, rotation: Mat3) -> Result<Self, DomainError> {
         require_nonneg_half(half)?;
-        let rotation = rotation.try_rotation()?;
+        let rotation = try_rotation(rotation)?;
         Ok(Self::Leaf {
             kind: RegionKind::Box,
             geom: RegionGeom::Box {
@@ -227,7 +230,7 @@ impl Region {
 
     pub fn ellipsoid(center: Vec3, half: Vec3, rotation: Mat3) -> Result<Self, DomainError> {
         require_nonneg_half(half)?;
-        let rotation = rotation.try_rotation()?;
+        let rotation = try_rotation(rotation)?;
         Ok(Self::Leaf {
             kind: RegionKind::Ellipsoid,
             geom: RegionGeom::Ellipsoid {
@@ -240,7 +243,7 @@ impl Region {
 
     pub fn cylinder(center: Vec3, half: Vec3, rotation: Mat3) -> Result<Self, DomainError> {
         require_nonneg_half(half)?;
-        let rotation = rotation.try_rotation()?;
+        let rotation = try_rotation(rotation)?;
         Ok(Self::Leaf {
             kind: RegionKind::Cylinder,
             geom: RegionGeom::Cylinder {
@@ -255,7 +258,7 @@ impl Region {
         if !offset.is_finite() {
             return Err(out_of_range("region.offset", "finite", "nonfinite"));
         }
-        if normal.length() == 0.0 {
+        if normal.norm() == 0.0 {
             return Err(invalid(
                 "region.normal",
                 "halfspace normal must be non-zero",
@@ -284,15 +287,15 @@ impl Region {
                 let Ok(q) = to_frame(*center, *rotation, p) else {
                     return false;
                 };
-                let he = half.to_array();
-                let l = q.to_array();
+                let he = vec3_array(half);
+                let l = vec3_array(&q);
                 (0..3).all(|i| l[i].abs() <= he[i])
             }
             RegionGeom::Sphere { center, radius } => {
-                let Ok(d) = p.try_sub(*center) else {
+                let Ok(d) = try_vec_sub(p, *center) else {
                     return false;
                 };
-                d.length() <= *radius
+                d.norm() <= *radius
             }
             RegionGeom::Ellipsoid {
                 center,
@@ -302,8 +305,8 @@ impl Region {
                 let Ok(q) = to_frame(*center, *rotation, p) else {
                     return false;
                 };
-                let he = half.to_array();
-                let l = q.to_array();
+                let he = vec3_array(half);
+                let l = vec3_array(&q);
                 let mut s = 0.0;
                 for i in 0..3 {
                     if he[i] == 0.0 {
@@ -325,18 +328,18 @@ impl Region {
                 let Ok(q) = to_frame(*center, *rotation, p) else {
                     return false;
                 };
-                let he = half.to_array();
-                if q.z().abs() > he[2] {
+                let he = vec3_array(half);
+                if q.z.abs() > he[2] {
                     return false;
                 }
                 if he[0] == 0.0 || he[1] == 0.0 {
-                    return q.x() == 0.0 && q.y() == 0.0;
+                    return q.x == 0.0 && q.y == 0.0;
                 }
-                let u = q.x() / he[0];
-                let v = q.y() / he[1];
+                let u = q.x / he[0];
+                let v = q.y / he[1];
                 u * u + v * v <= 1.0
             }
-            RegionGeom::Halfspace { normal, offset } => normal.dot(p) + offset >= 0.0,
+            RegionGeom::Halfspace { normal, offset } => normal.dot(&p) + offset >= 0.0,
         }
     }
 
@@ -371,11 +374,11 @@ impl Region {
                     rotation,
                 } => {
                     // framed_bounds: e_j = sum_k |R[k,j]| * half[k]
-                    let he = half.to_array();
-                    let rm = rotation.row_major();
+                    let he = vec3_array(half);
+                    let rm = mat3_row_major(rotation);
                     let mut lo = [0.0; 3];
                     let mut hi = [0.0; 3];
-                    let c = center.to_array();
+                    let c = vec3_array(center);
                     for j in 0..3 {
                         let mut e = 0.0;
                         for k in 0..3 {
@@ -385,17 +388,17 @@ impl Region {
                         hi[j] = c[j] + e;
                     }
                     Aabb::try_new(
-                        Vec3::try_new(lo[0], lo[1], lo[2]).ok()?,
-                        Vec3::try_new(hi[0], hi[1], hi[2]).ok()?,
+                        try_vec3(lo[0], lo[1], lo[2]).ok()?,
+                        try_vec3(hi[0], hi[1], hi[2]).ok()?,
                     )
                     .ok()
                 }
                 RegionGeom::Sphere { center, radius } => {
-                    let c = center.to_array();
+                    let c = vec3_array(center);
                     let r = *radius;
                     Aabb::try_new(
-                        Vec3::try_new(c[0] - r, c[1] - r, c[2] - r).ok()?,
-                        Vec3::try_new(c[0] + r, c[1] + r, c[2] + r).ok()?,
+                        try_vec3(c[0] - r, c[1] - r, c[2] - r).ok()?,
+                        try_vec3(c[0] + r, c[1] + r, c[2] + r).ok()?,
                     )
                     .ok()
                 }
@@ -405,13 +408,13 @@ impl Region {
                     rotation,
                 } => {
                     // C++ ellipsoid AABB: e2_j = sum_k (R[k,j]*half[k])^2
-                    let he = half.to_array();
-                    let rm = rotation.row_major();
-                    let c = center.to_array();
+                    let he = vec3_array(half);
+                    let rm = mat3_row_major(rotation);
+                    let c = vec3_array(center);
                     let mut lo = [0.0; 3];
                     let mut hi = [0.0; 3];
                     for j in 0..3 {
-                        let mut e2 = 0.0;
+                        let mut e2: f64 = 0.0;
                         for k in 0..3 {
                             let t = rm[k * 3 + j] * he[k];
                             e2 += t * t;
@@ -421,8 +424,8 @@ impl Region {
                         hi[j] = c[j] + e;
                     }
                     Aabb::try_new(
-                        Vec3::try_new(lo[0], lo[1], lo[2]).ok()?,
-                        Vec3::try_new(hi[0], hi[1], hi[2]).ok()?,
+                        try_vec3(lo[0], lo[1], lo[2]).ok()?,
+                        try_vec3(hi[0], hi[1], hi[2]).ok()?,
                     )
                     .ok()
                 }
@@ -445,11 +448,11 @@ impl Region {
                         Some(acc)
                     }
                     CsgOp::Intersection => {
-                        let mut mn = bounds[0].min.to_array();
-                        let mut mx = bounds[0].max.to_array();
+                        let mut mn = vec3_array(&bounds[0].min);
+                        let mut mx = vec3_array(&bounds[0].max);
                         for b in bounds.iter().skip(1) {
-                            let a = b.min.to_array();
-                            let c = b.max.to_array();
+                            let a = vec3_array(&b.min);
+                            let c = vec3_array(&b.max);
                             for d in 0..3 {
                                 mn[d] = mn[d].max(a[d]);
                                 mx[d] = mx[d].min(c[d]);
@@ -459,8 +462,8 @@ impl Region {
                             Some(Aabb::empty())
                         } else {
                             Aabb::try_new(
-                                Vec3::try_new(mn[0], mn[1], mn[2]).ok()?,
-                                Vec3::try_new(mx[0], mx[1], mx[2]).ok()?,
+                                try_vec3(mn[0], mn[1], mn[2]).ok()?,
+                                try_vec3(mx[0], mx[1], mx[2]).ok()?,
                             )
                             .ok()
                         }
@@ -475,57 +478,57 @@ impl Region {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::try_mat3_row_major;
 
     #[test]
     fn sphere_contains_and_aabb() {
-        let r = Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), 2.0).unwrap();
-        assert!(r.contains(Vec3::try_new(1.0, 0.0, 0.0).unwrap()));
-        assert!(!r.contains(Vec3::try_new(3.0, 0.0, 0.0).unwrap()));
+        let r = Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), 2.0).unwrap();
+        assert!(r.contains(try_vec3(1.0, 0.0, 0.0).unwrap()));
+        assert!(!r.contains(try_vec3(3.0, 0.0, 0.0).unwrap()));
         let aabb = r.try_aabb().unwrap();
-        assert_eq!(aabb.min.to_array(), [-2.0, -2.0, -2.0]);
+        assert_eq!(vec3_array(&aabb.min), [-2.0, -2.0, -2.0]);
     }
 
     #[test]
     fn box_axis_aligned() {
         let r = Region::box_region(
-            Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
-            Vec3::try_new(1.0, 2.0, 3.0).unwrap(),
+            try_vec3(0.0, 0.0, 0.0).unwrap(),
+            try_vec3(1.0, 2.0, 3.0).unwrap(),
             Mat3::identity(),
         )
         .unwrap();
-        assert!(r.contains(Vec3::try_new(0.5, 1.5, 2.5).unwrap()));
-        assert!(!r.contains(Vec3::try_new(1.5, 0.0, 0.0).unwrap()));
+        assert!(r.contains(try_vec3(0.5, 1.5, 2.5).unwrap()));
+        assert!(!r.contains(try_vec3(1.5, 0.0, 0.0).unwrap()));
     }
 
     #[test]
     fn halfspace_ge_zero() {
-        let r = Region::halfspace(Vec3::try_new(1.0, 0.0, 0.0).unwrap(), 0.0).unwrap();
-        assert!(r.contains(Vec3::try_new(1.0, 0.0, 0.0).unwrap()));
-        assert!(!r.contains(Vec3::try_new(-1.0, 0.0, 0.0).unwrap()));
+        let r = Region::halfspace(try_vec3(1.0, 0.0, 0.0).unwrap(), 0.0).unwrap();
+        assert!(r.contains(try_vec3(1.0, 0.0, 0.0).unwrap()));
+        assert!(!r.contains(try_vec3(-1.0, 0.0, 0.0).unwrap()));
     }
 
     #[test]
     fn csg_difference() {
-        let a = Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), 2.0).unwrap();
-        let b = Region::sphere(Vec3::try_new(3.0, 0.0, 0.0).unwrap(), 2.0).unwrap();
+        let a = Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), 2.0).unwrap();
+        let b = Region::sphere(try_vec3(3.0, 0.0, 0.0).unwrap(), 2.0).unwrap();
         let d = Region::csg(CsgOp::Difference, vec![a, b]).unwrap();
-        assert!(d.contains(Vec3::try_new(0.0, 0.0, 0.0).unwrap()));
-        assert!(!d.contains(Vec3::try_new(1.5, 0.0, 0.0).unwrap()));
+        assert!(d.contains(try_vec3(0.0, 0.0, 0.0).unwrap()));
+        assert!(!d.contains(try_vec3(1.5, 0.0, 0.0).unwrap()));
     }
 
     #[test]
     fn reject_negative_radius() {
-        assert!(Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), -1.0).is_err());
+        assert!(Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), -1.0).is_err());
     }
 
     #[test]
     fn reject_non_rotation_region_frame() {
-        let stretched =
-            Mat3::try_from_row_major([2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        let stretched = try_mat3_row_major([2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
         assert!(
             Region::box_region(
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
-                Vec3::try_new(1.0, 1.0, 1.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(1.0, 1.0, 1.0).unwrap(),
                 stretched,
             )
             .is_err()

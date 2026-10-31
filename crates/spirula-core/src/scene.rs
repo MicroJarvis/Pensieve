@@ -4,7 +4,10 @@
 //! (P3-F05). PLY splat bytes stay in P3-F06. See `docs/phase-1/geometry.md`.
 
 use crate::DomainError;
-use crate::math::{Mat3, Quat, Vec3, invalid, out_of_range};
+use crate::math::{
+    Mat3, Quat, Vec3, invalid, mat3_row_major, out_of_range, try_mat_mul, try_mat_vec,
+    try_mat3_row_major, try_rotation, try_vec_add, try_vec_scale, try_vec3, vec3_array,
+};
 
 /// `C0` from the reference SH DC conversion.
 pub const SH_C0: f64 = 0.28209479177387814;
@@ -23,7 +26,7 @@ impl SceneTransform {
             return Err(out_of_range("scale", "positive finite", format!("{scale}")));
         }
         Ok(Self {
-            rotation: rotation.try_rotation()?,
+            rotation: try_rotation(rotation)?,
             translation,
             scale,
         })
@@ -43,20 +46,20 @@ impl SceneTransform {
 
     /// `R^T t / scale`, the shift applied before rotation.
     pub fn translation_before_rotation(self) -> Result<Vec3, DomainError> {
-        self.rotation
-            .transpose()
-            .try_mul_vec(self.translation)?
-            .try_scale(1.0 / self.scale)
+        try_vec_scale(
+            try_mat_vec(self.rotation.transpose(), self.translation)?,
+            1.0 / self.scale,
+        )
     }
 
     pub fn apply(self, world: Vec3) -> Result<Vec3, DomainError> {
-        let rotated = self.rotation.try_mul_vec(world)?.try_scale(self.scale)?;
-        rotated.try_add(self.translation)
+        let rotated = try_vec_scale(try_mat_vec(self.rotation, world)?, self.scale)?;
+        try_vec_add(rotated, self.translation)
     }
 
     /// Pure translation centering: `p_train = p_world - center` (`R=I`, `s=1`).
     pub fn from_center(center: Vec3) -> Result<Self, DomainError> {
-        let t = center.try_scale(-1.0)?;
+        let t = try_vec_scale(center, -1.0)?;
         Self::try_new(Mat3::identity(), t, 1.0)
     }
 
@@ -64,7 +67,7 @@ impl SceneTransform {
     pub fn identity() -> Self {
         Self::try_new(
             Mat3::identity(),
-            Vec3::try_new(0.0, 0.0, 0.0).expect("zero"),
+            try_vec3(0.0, 0.0, 0.0).expect("zero"),
             1.0,
         )
         .expect("identity")
@@ -74,30 +77,18 @@ impl SceneTransform {
     ///
     /// `R' = R_xf * R_c`, `t' = scale * R_xf * t_c + t_xf`.
     pub fn apply_c2w(self, c2w: &[f64; 12]) -> Result<[f64; 12], DomainError> {
-        let r_c = Mat3::try_from_row_major([
+        let r_c = try_mat3_row_major([
             c2w[0], c2w[1], c2w[2], c2w[4], c2w[5], c2w[6], c2w[8], c2w[9], c2w[10],
         ])?;
-        let t_c = Vec3::try_new(c2w[3], c2w[7], c2w[11])?;
-        let r_p = self.rotation.try_mul(r_c)?;
-        let t_p = self
-            .rotation
-            .try_mul_vec(t_c)?
-            .try_scale(self.scale)?
-            .try_add(self.translation)?;
-        let rm = r_p.row_major();
+        let t_c = try_vec3(c2w[3], c2w[7], c2w[11])?;
+        let r_p = try_mat_mul(self.rotation, r_c)?;
+        let t_p = try_vec_add(
+            try_vec_scale(try_mat_vec(self.rotation, t_c)?, self.scale)?,
+            self.translation,
+        )?;
+        let rm = mat3_row_major(&r_p);
         Ok([
-            rm[0],
-            rm[1],
-            rm[2],
-            t_p.x(),
-            rm[3],
-            rm[4],
-            rm[5],
-            t_p.y(),
-            rm[6],
-            rm[7],
-            rm[8],
-            t_p.z(),
+            rm[0], rm[1], rm[2], t_p.x, rm[3], rm[4], rm[5], t_p.y, rm[6], rm[7], rm[8], t_p.z,
         ])
     }
 
@@ -105,7 +96,7 @@ impl SceneTransform {
     pub fn inverse(self) -> Result<Self, DomainError> {
         let rotation = self.rotation.transpose();
         let scale = 1.0 / self.scale;
-        let translation = rotation.try_mul_vec(self.translation)?.try_scale(-scale)?;
+        let translation = try_vec_scale(try_mat_vec(rotation, self.translation)?, -scale)?;
         Self::try_new(rotation, translation, scale)
     }
 }
@@ -131,7 +122,7 @@ impl GaussianSplat {
         if !opacity_logit.is_finite() {
             return Err(out_of_range("opacity_logit", "finite", "nonfinite"));
         }
-        for axis in scale_log.to_array() {
+        for axis in vec3_array(&scale_log) {
             let activated = axis.exp();
             if !activated.is_finite() || activated == 0.0 {
                 return Err(out_of_range(
@@ -141,7 +132,7 @@ impl GaussianSplat {
                 ));
             }
         }
-        for axis in dc.to_array() {
+        for axis in vec3_array(&dc) {
             let color = axis * SH_C0 + 0.5;
             if !color.is_finite() {
                 return Err(out_of_range("dc", "finite base color", format!("{axis}")));
@@ -178,10 +169,10 @@ impl GaussianSplat {
 
     /// Activated scales. Construction already rejected a non-positive `exp`.
     pub fn scales(self) -> Vec3 {
-        Vec3::try_new(
-            self.scale_log.x().exp(),
-            self.scale_log.y().exp(),
-            self.scale_log.z().exp(),
+        try_vec3(
+            self.scale_log.x.exp(),
+            self.scale_log.y.exp(),
+            self.scale_log.z.exp(),
         )
         .expect("exp checked")
     }
@@ -197,10 +188,10 @@ impl GaussianSplat {
     }
 
     pub fn base_color(self) -> Vec3 {
-        Vec3::try_new(
-            self.dc.x() * SH_C0 + 0.5,
-            self.dc.y() * SH_C0 + 0.5,
-            self.dc.z() * SH_C0 + 0.5,
+        try_vec3(
+            self.dc.x * SH_C0 + 0.5,
+            self.dc.y * SH_C0 + 0.5,
+            self.dc.z * SH_C0 + 0.5,
         )
         .expect("dc checked")
     }
@@ -238,18 +229,18 @@ impl SplatSet {
     }
 
     pub fn bounds(&self) -> (Vec3, Vec3) {
-        let mut min = self.splats[0].mean().to_array();
+        let mut min = vec3_array(&self.splats[0].mean());
         let mut max = min;
         for splat in &self.splats[1..] {
             for axis in 0..3 {
-                let value = splat.mean().to_array()[axis];
+                let value = vec3_array(&splat.mean())[axis];
                 min[axis] = min[axis].min(value);
                 max[axis] = max[axis].max(value);
             }
         }
         (
-            Vec3::try_new(min[0], min[1], min[2]).expect("mean"),
-            Vec3::try_new(max[0], max[1], max[2]).expect("mean"),
+            try_vec3(min[0], min[1], min[2]).expect("mean"),
+            try_vec3(max[0], max[1], max[2]).expect("mean"),
         )
     }
 }

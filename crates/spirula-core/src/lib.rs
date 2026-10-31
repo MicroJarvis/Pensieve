@@ -61,7 +61,12 @@ pub use error::{
     UnknownErrorCode, UserAction, process_exit_code,
 };
 pub use json_doc::{JsonKind, JsonNumber, JsonValue, parse_json};
-pub use math::{Mat3, Quat, Vec2, Vec3};
+pub use math::{
+    Mat3, Quat, Vec2, Vec3, mat3_column_major, mat3_row_major, quat_rotate, quat_to_rotation,
+    quat_wxyz, quat_xyzw, try_inverse, try_mat_mul, try_mat_vec, try_mat3_column_major,
+    try_mat3_row_major, try_quat_wxyz, try_rotation, try_vec_add, try_vec_scale, try_vec_sub,
+    try_vec2, try_vec3, vec3_array,
+};
 pub use perf::{
     AccountedBytesTracker, AccountedMemory, DirtyStatus, EnvironmentInfo, PERF_REPORT_SCHEMA,
     PERF_REPORT_VERSION, PerfProvenance, PerfReport, PhaseTiming, SourceRevision,

@@ -1,6 +1,6 @@
 //! Scene-center modes (P3-F05). Pin: `SceneCenter.h` + `DatasetCommon.cpp`.
 
-use crate::math::{invalid, out_of_range};
+use crate::math::{invalid, out_of_range, try_vec3, vec3_array};
 use crate::{DomainError, Vec3};
 
 /// `--scene-center` / viewport centering menu names, in reference order.
@@ -98,7 +98,7 @@ fn mean_of(pos: &[[f64; 3]]) -> [f64; 3] {
 /// Weiszfeld geometric median from per-axis median init (~8 passes).
 pub fn geometric_median(points: &[[f64; 3]], max_samples: usize) -> Result<Vec3, DomainError> {
     if points.is_empty() {
-        return Vec3::try_new(0.0, 0.0, 0.0);
+        return try_vec3(0.0, 0.0, 0.0);
     }
     let step = sample_step(points.len(), max_samples);
     let mut y = [0.0; 3];
@@ -177,7 +177,7 @@ pub fn geometric_median(points: &[[f64; 3]], max_samples: usize) -> Result<Vec3,
             "nonfinite",
         ));
     }
-    Vec3::try_new(y[0], y[1], y[2])
+    try_vec3(y[0], y[1], y[2])
 }
 
 /// Camera origins from OpenGL c2w 3×4 rows (`[N*12]`).
@@ -189,7 +189,7 @@ pub fn camera_positions(c2w: &[[f64; 12]]) -> Vec<[f64; 3]> {
 pub fn focus_of_attention(c2w: &[[f64; 12]], init: [f64; 3]) -> Result<Vec3, DomainError> {
     let mut focus = init;
     if c2w.is_empty() {
-        return Vec3::try_new(focus[0], focus[1], focus[2]);
+        return try_vec3(focus[0], focus[1], focus[2]);
     }
     let org = camera_positions(c2w);
     let dir: Vec<[f64; 3]> = c2w.iter().map(|m| [-m[2], -m[6], -m[10]]).collect();
@@ -262,7 +262,7 @@ pub fn focus_of_attention(c2w: &[[f64; 12]], init: [f64; 3]) -> Result<Vec3, Dom
         }
         num_active = still;
     }
-    Vec3::try_new(focus[0], focus[1], focus[2])
+    try_vec3(focus[0], focus[1], focus[2])
 }
 
 /// Center for `mode` over cameras (`c2w` 3×4) and points. Cross-falls back when
@@ -294,11 +294,11 @@ pub fn scene_center(
         }
     }
     match mode {
-        CenterMode::None => Vec3::try_new(0.0, 0.0, 0.0),
+        CenterMode::None => try_vec3(0.0, 0.0, 0.0),
         CenterMode::PointMedian => geometric_median(points, 0),
         CenterMode::PointMean => {
             let mean = mean_of(points);
-            Vec3::try_new(mean[0], mean[1], mean[2])
+            try_vec3(mean[0], mean[1], mean[2])
         }
         CenterMode::CameraMedian => {
             let pos = camera_positions(c2w);
@@ -307,7 +307,7 @@ pub fn scene_center(
         CenterMode::CameraMean => {
             let pos = camera_positions(c2w);
             let mean = mean_of(&pos);
-            Vec3::try_new(mean[0], mean[1], mean[2])
+            try_vec3(mean[0], mean[1], mean[2])
         }
         CenterMode::CameraFocus => {
             let pos = camera_positions(c2w);
@@ -353,11 +353,11 @@ pub fn resolve_scene_center(
     if n > 0 {
         let cams = camera_positions(c2w);
         let c = geometric_median(&cams, 0)?;
-        let ca = c.to_array();
+        let ca = vec3_array(&c);
         if !far_from_origin(&cams, ca, auto_threshold, 1) {
             return Ok(ResolvedCenter {
                 mode: CenterMode::None,
-                center: Vec3::try_new(0.0, 0.0, 0.0)?,
+                center: try_vec3(0.0, 0.0, 0.0)?,
             });
         }
         if m == 0 {
@@ -370,17 +370,17 @@ pub fn resolve_scene_center(
     if m == 0 {
         return Ok(ResolvedCenter {
             mode: CenterMode::None,
-            center: Vec3::try_new(0.0, 0.0, 0.0)?,
+            center: try_vec3(0.0, 0.0, 0.0)?,
         });
     }
     const K_SAMPLES: usize = 1 << 18;
     let c = geometric_median(points, K_SAMPLES)?;
-    let ca = c.to_array();
+    let ca = vec3_array(&c);
     let step = sample_step(m, K_SAMPLES);
     if !far_from_origin(points, ca, auto_threshold, step) {
         return Ok(ResolvedCenter {
             mode: CenterMode::None,
-            center: Vec3::try_new(0.0, 0.0, 0.0)?,
+            center: try_vec3(0.0, 0.0, 0.0)?,
         });
     }
     let center = if m <= K_SAMPLES {
@@ -411,23 +411,23 @@ mod tests {
     #[test]
     fn none_is_origin() {
         let c = scene_center(CenterMode::None, &[], &[]).unwrap();
-        assert_eq!(c.to_array(), [0.0, 0.0, 0.0]);
+        assert_eq!(vec3_array(&c), [0.0, 0.0, 0.0]);
     }
 
     #[test]
     fn point_mean_and_median() {
         let pts = [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
         let mean = scene_center(CenterMode::PointMean, &[], &pts).unwrap();
-        assert!((mean.x() - 104.0 / 3.0).abs() < 1e-12);
+        assert!((mean.x - 104.0 / 3.0).abs() < 1e-12);
         let med = scene_center(CenterMode::PointMedian, &[], &pts).unwrap();
-        assert!((med.x() - 3.0).abs() < 1e-6);
+        assert!((med.x - 3.0).abs() < 1e-6);
     }
 
     #[test]
     fn point_mode_falls_back_to_cameras() {
         let c2w = [[1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]];
         let c = scene_center(CenterMode::PointMean, &c2w, &[]).unwrap();
-        assert_eq!(c.to_array(), [2.0, 0.0, 0.0]);
+        assert_eq!(vec3_array(&c), [2.0, 0.0, 0.0]);
     }
 
     #[test]

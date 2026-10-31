@@ -727,7 +727,7 @@ fn compute_splits_table_smoke_exported() {
 
 #[test]
 fn pin_bake_host_golden_holdout() {
-    use spirula_core::{FrameCamera, Vec3};
+    use spirula_core::{FrameCamera, try_vec3};
     use spirula_io::colmap::{COLMAP_MODELS, colmap_to_c2w};
     let expected =
         fs::read_to_string(fixtures().join("datasets/colmap-goldens/bake-pin/expected.txt"))
@@ -860,12 +860,12 @@ fn pin_bake_host_golden_holdout() {
         // may differ from baked FrameCamera by about fit_max_px.
         let ray_atol = g_fit.max(0.0) + 1.0;
         for (ri, &(x, y, z)) in RAYS.iter().enumerate() {
-            let ray = Vec3::try_new(x, y, z).unwrap();
+            let ray = try_vec3(x, y, z).unwrap();
             let p = frame
                 .ray_to_pixel(ray)
                 .unwrap_or_else(|e| panic!("{} baked ray: {e}", info.name));
-            let px = p.x();
-            let py = p.y();
+            let px = p.x;
+            let py = p.y;
             let gpx = g_ray[ri * 2];
             let gpy = g_ray[ri * 2 + 1];
             assert!(

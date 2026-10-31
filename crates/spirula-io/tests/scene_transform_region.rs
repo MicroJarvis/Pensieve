@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use spirula_core::{
     Aabb, CancelReason, CancelToken, CenterMode, CsgOp, ErrorCode, GaussianSplat, Mat3, Quat,
-    Region, SceneTransform, SplatSet, Vec3, resolve_scene_center, scene_center,
+    Region, SceneTransform, SplatSet, resolve_scene_center, scene_center, try_vec3, vec3_array,
 };
 use spirula_io::colmap::{
     ColmapPoint3D, ColmapPoints3D, DatasetFormat, DatasetLoadSummary, LoadedFrame, ParsedDataset,
@@ -45,16 +45,16 @@ fn scene_transform_fixture_matches_golden_samples() {
     for sample in golden["samples"].as_array().unwrap() {
         let w = sample["world"].as_array().unwrap();
         let t = sample["train"].as_array().unwrap();
-        let world = Vec3::try_new(
+        let world = try_vec3(
             w[0].as_f64().unwrap(),
             w[1].as_f64().unwrap(),
             w[2].as_f64().unwrap(),
         )
         .unwrap();
         let train = doc.train_from_world.apply(world).unwrap();
-        assert!((train.x() - t[0].as_f64().unwrap()).abs() < 1e-12);
-        assert!((train.y() - t[1].as_f64().unwrap()).abs() < 1e-12);
-        assert!((train.z() - t[2].as_f64().unwrap()).abs() < 1e-12);
+        assert!((train.x - t[0].as_f64().unwrap()).abs() < 1e-12);
+        assert!((train.y - t[1].as_f64().unwrap()).abs() < 1e-12);
+        assert!((train.z - t[2].as_f64().unwrap()).abs() < 1e-12);
     }
     let cpp = serde_json::from_str::<serde_json::Value>(
         &std::fs::read_to_string(fixture("fixtures/golden/scene_cpp_compare.json")).unwrap(),
@@ -68,27 +68,27 @@ fn scene_transform_fixture_matches_golden_samples() {
 fn inverse_composition_identity() {
     let doc = read_scene_transform_json(&fixture("fixtures/scene/scene_transform.json")).unwrap();
     let inv = doc.train_from_world.inverse().unwrap();
-    let p = Vec3::try_new(7.0, -3.0, 1.25).unwrap();
+    let p = try_vec3(7.0, -3.0, 1.25).unwrap();
     let back = inv.apply(doc.train_from_world.apply(p).unwrap()).unwrap();
-    assert!((back.x() - p.x()).abs() < 1e-12);
-    assert!((back.y() - p.y()).abs() < 1e-12);
-    assert!((back.z() - p.z()).abs() < 1e-12);
+    assert!((back.x - p.x).abs() < 1e-12);
+    assert!((back.y - p.y).abs() < 1e-12);
+    assert!((back.z - p.z).abs() < 1e-12);
 }
 
 #[test]
 fn empty_and_degenerate_center_modes() {
     let origin = scene_center(CenterMode::None, &[], &[]).unwrap();
-    assert_eq!(origin.to_array(), [0.0, 0.0, 0.0]);
+    assert_eq!(vec3_array(&origin), [0.0, 0.0, 0.0]);
     // Degenerate: single point.
     let pts = [[5.0, 5.0, 5.0]];
     let m = scene_center(CenterMode::PointMean, &[], &pts).unwrap();
-    assert_eq!(m.to_array(), [5.0, 5.0, 5.0]);
+    assert_eq!(vec3_array(&m), [5.0, 5.0, 5.0]);
     let med = scene_center(CenterMode::PointMedian, &[], &pts).unwrap();
-    assert_eq!(med.to_array(), [5.0, 5.0, 5.0]);
+    assert_eq!(vec3_array(&med), [5.0, 5.0, 5.0]);
     // Camera focus with one camera: stays at init mean.
     let c2w = [[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0]];
     let f = scene_center(CenterMode::CameraFocus, &c2w, &[]).unwrap();
-    assert_eq!(f.to_array(), [1.0, 2.0, 3.0]);
+    assert_eq!(vec3_array(&f), [1.0, 2.0, 3.0]);
 }
 
 #[test]
@@ -100,35 +100,35 @@ fn nonfinite_center_threshold_rejected() {
 #[test]
 fn region_fixture_and_bounds() {
     let r = read_region_json(&fixture("fixtures/scene/region_sphere.json")).unwrap();
-    assert!(r.contains(Vec3::try_new(0.0, 0.0, 0.0).unwrap()));
-    assert!(!r.contains(Vec3::try_new(3.0, 0.0, 0.0).unwrap()));
+    assert!(r.contains(try_vec3(0.0, 0.0, 0.0).unwrap()));
+    assert!(!r.contains(try_vec3(3.0, 0.0, 0.0).unwrap()));
     let aabb = r.try_aabb().unwrap();
-    assert_eq!(aabb.min.to_array(), [-2.0, -2.0, -2.0]);
-    assert_eq!(aabb.max.to_array(), [2.0, 2.0, 2.0]);
+    assert_eq!(vec3_array(&aabb.min), [-2.0, -2.0, -2.0]);
+    assert_eq!(vec3_array(&aabb.max), [2.0, 2.0, 2.0]);
 }
 
 #[test]
 fn region_types_roundtrip() {
     let kinds = [
         Region::box_region(
-            Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
-            Vec3::try_new(1.0, 2.0, 3.0).unwrap(),
+            try_vec3(0.0, 0.0, 0.0).unwrap(),
+            try_vec3(1.0, 2.0, 3.0).unwrap(),
             Mat3::identity(),
         )
         .unwrap(),
         Region::ellipsoid(
-            Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
-            Vec3::try_new(1.0, 2.0, 3.0).unwrap(),
+            try_vec3(0.0, 0.0, 0.0).unwrap(),
+            try_vec3(1.0, 2.0, 3.0).unwrap(),
             Mat3::identity(),
         )
         .unwrap(),
         Region::cylinder(
-            Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
-            Vec3::try_new(1.0, 1.0, 2.0).unwrap(),
+            try_vec3(0.0, 0.0, 0.0).unwrap(),
+            try_vec3(1.0, 1.0, 2.0).unwrap(),
             Mat3::identity(),
         )
         .unwrap(),
-        Region::halfspace(Vec3::try_new(0.0, 0.0, 1.0).unwrap(), -1.0).unwrap(),
+        Region::halfspace(try_vec3(0.0, 0.0, 1.0).unwrap(), -1.0).unwrap(),
     ];
     for r in kinds {
         let back = parse_region_bytes(region_to_json(&r).unwrap().as_bytes()).unwrap();
@@ -137,20 +137,20 @@ fn region_types_roundtrip() {
     let u = Region::csg(
         CsgOp::Union,
         vec![
-            Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap(),
-            Region::sphere(Vec3::try_new(2.0, 0.0, 0.0).unwrap(), 1.0).unwrap(),
+            Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap(),
+            Region::sphere(try_vec3(2.0, 0.0, 0.0).unwrap(), 1.0).unwrap(),
         ],
     )
     .unwrap();
     let back = parse_region_bytes(region_to_json(&u).unwrap().as_bytes()).unwrap();
-    assert!(back.contains(Vec3::try_new(0.0, 0.0, 0.0).unwrap()));
+    assert!(back.contains(try_vec3(0.0, 0.0, 0.0).unwrap()));
 }
 
 #[test]
 fn illegal_region_write_does_not_clobber() {
     let h = TempHarness::new().unwrap();
     let path = h.path().join("roi.json");
-    let good = Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
+    let good = Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
     write_region_json(&path, &good, None).unwrap();
     let before = std::fs::read(&path).unwrap();
     // Force a validate-fail path: publish_bytes_validated with bad payload is
@@ -194,27 +194,27 @@ fn scene_transform_failed_validate_leaves_file() {
 fn splat_bounds_and_region_filter() {
     let q = Quat::identity();
     let s0 = GaussianSplat::try_new(
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
         q,
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
         0.0,
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
     )
     .unwrap();
     let s1 = GaussianSplat::try_new(
-        Vec3::try_new(5.0, 0.0, 0.0).unwrap(),
+        try_vec3(5.0, 0.0, 0.0).unwrap(),
         q,
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
         0.0,
-        Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+        try_vec3(0.0, 0.0, 0.0).unwrap(),
     )
     .unwrap();
     let set = SplatSet::try_from_splats(vec![s0, s1]).unwrap();
     let (mn, mx) = set.bounds();
-    assert_eq!(mn.to_array(), [0.0, 0.0, 0.0]);
-    assert_eq!(mx.to_array(), [5.0, 0.0, 0.0]);
+    assert_eq!(vec3_array(&mn), [0.0, 0.0, 0.0]);
+    assert_eq!(vec3_array(&mx), [5.0, 0.0, 0.0]);
     let aabb = Aabb::try_new(mn, mx).unwrap();
-    let region = Region::sphere(Vec3::try_new(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
+    let region = Region::sphere(try_vec3(0.0, 0.0, 0.0).unwrap(), 1.0).unwrap();
     let inside: Vec<_> = set
         .splats()
         .iter()
@@ -293,7 +293,7 @@ fn load_dataset_applies_explicit_center() {
     assert_eq!(ds.center, [4.0, 0.0, 0.0]);
     assert!((ds.frames[0].c2w[3]).abs() < 1e-12);
     assert_eq!(ds.points.points[0].xyz, [0.0, 0.0, 0.0]);
-    let t = xf.translation().to_array();
+    let t = vec3_array(&xf.translation());
     assert_eq!(t, [-4.0, 0.0, 0.0]);
     let _ = ColmapLoadConfig::default();
     let _ = AppliedTransform::identity();

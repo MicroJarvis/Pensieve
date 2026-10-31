@@ -17,8 +17,8 @@ use std::time::Instant;
 use image::ColorType;
 use serde_json::Value;
 use spirula_core::{
-    CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, Mat3, OpenCvDistortion,
-    PinholeCamera, SplatSet, Vec3,
+    CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, OpenCvDistortion, PinholeCamera,
+    SplatSet, try_mat3_row_major, try_vec3,
 };
 
 use crate::atomic::{PublishOptions, PublishOutcome, publish_bytes_validated};
@@ -359,11 +359,11 @@ fn parse_camera(cam: &Value, budgets: PreviewBudgets) -> Result<PinholeCamera, D
         "camera.c2w.translation",
     )?;
     // Finite matrix first, then CameraPose::try_new → try_rotation (orthonormal).
-    let mat = Mat3::try_from_row_major(r)
+    let mat = try_mat3_row_major(r)
         .map_err(|e| err(e.code(), "camera.c2w.rotation", e.message().to_owned()))?;
     let pose = CameraPose::try_new(
         mat,
-        Vec3::try_new(translation[0], translation[1], translation[2])?,
+        try_vec3(translation[0], translation[1], translation[2])?,
     )?;
     PinholeCamera::try_new(
         width as u32,

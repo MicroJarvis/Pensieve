@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use spirula_core::{ContextKey, DomainError, ErrorCode, SplatSet};
+use spirula_core::{ContextKey, DomainError, ErrorCode, SplatSet, quat_wxyz, vec3_array};
 use spirula_gpu::{
     BufferDesc, BufferHandle, BufferUsage, ContextGeneration, ContextId, GpuContext, ResourceLabel,
     SubmissionHandle,
@@ -115,10 +115,10 @@ impl PackedSplatData {
             put_vec4(
                 &mut bytes,
                 base + layout.mean_offset as usize,
-                splat.mean().to_array(),
+                vec3_array(&splat.mean()),
                 0.0,
             )?;
-            let q = splat.rotation().wxyz();
+            let q = quat_wxyz(&splat.rotation());
             put_vec4(
                 &mut bytes,
                 base + layout.rotation_offset as usize,
@@ -128,10 +128,10 @@ impl PackedSplatData {
             put_vec4(
                 &mut bytes,
                 base + layout.scale_log_offset as usize,
-                splat.scale_log().to_array(),
+                vec3_array(&splat.scale_log()),
                 0.0,
             )?;
-            let dc = splat.dc().to_array();
+            let dc = vec3_array(&splat.dc());
             put_vec4(
                 &mut bytes,
                 base + layout.opacity_dc_offset as usize,
@@ -319,7 +319,7 @@ impl GpuSplatBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spirula_core::{GaussianSplat, Quat, Vec3};
+    use spirula_core::{GaussianSplat, Quat, try_vec3};
     use spirula_gpu::{
         AdapterCapabilities, AdapterClass, AdapterIdentity, AdapterLimits, BackendKind,
         CapabilityRequest, FeatureBits, FieldAvailability,
@@ -328,11 +328,11 @@ mod tests {
     fn scene() -> SplatSet {
         SplatSet::try_from_splats(vec![
             GaussianSplat::try_new(
-                Vec3::try_new(1.0, 2.0, 3.0).unwrap(),
+                try_vec3(1.0, 2.0, 3.0).unwrap(),
                 Quat::identity(),
-                Vec3::try_new(-1.0, -2.0, -3.0).unwrap(),
+                try_vec3(-1.0, -2.0, -3.0).unwrap(),
                 0.25,
-                Vec3::try_new(0.1, 0.2, 0.3).unwrap(),
+                try_vec3(0.1, 0.2, 0.3).unwrap(),
             )
             .unwrap(),
         ])
@@ -401,11 +401,11 @@ mod tests {
 
         let huge = SplatSet::try_from_splats(vec![
             GaussianSplat::try_new(
-                Vec3::try_new(1e300, 0.0, 0.0).unwrap(),
+                try_vec3(1e300, 0.0, 0.0).unwrap(),
                 Quat::identity(),
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
                 0.0,
-                Vec3::try_new(0.0, 0.0, 0.0).unwrap(),
+                try_vec3(0.0, 0.0, 0.0).unwrap(),
             )
             .unwrap(),
         ])

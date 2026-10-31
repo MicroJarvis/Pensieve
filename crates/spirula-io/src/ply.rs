@@ -10,7 +10,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use spirula_core::{CancelToken, ErrorCode, GaussianSplat, Quat, SplatSet, Vec3};
+use spirula_core::{
+    CancelToken, ErrorCode, GaussianSplat, SplatSet, quat_wxyz, try_quat_wxyz, try_vec3, vec3_array,
+};
 
 use crate::atomic::{PublishOptions, publish_bytes_validated};
 use crate::colmap::budget::{
@@ -846,11 +848,11 @@ fn parse_splat_bytes(
             .expect("message"));
         }
         let splat = GaussianSplat::try_new(
-            Vec3::try_new(row[0], row[1], row[2])?,
-            Quat::try_from_wxyz(row[13], row[14], row[15], row[16])?,
-            Vec3::try_new(row[10], row[11], row[12])?,
+            try_vec3(row[0], row[1], row[2])?,
+            try_quat_wxyz(row[13], row[14], row[15], row[16])?,
+            try_vec3(row[10], row[11], row[12])?,
             row[9],
-            Vec3::try_new(row[6], row[7], row[8])?,
+            try_vec3(row[6], row[7], row[8])?,
         )?;
         splats.push(splat);
     }
@@ -946,14 +948,14 @@ fn splat_bytes(
     })?;
     for splat in set.splats() {
         cp.tick(1)?;
-        let mean = splat.mean().to_array();
+        let mean = vec3_array(&splat.mean());
         let mut raw = Vec::with_capacity(17);
         raw.extend_from_slice(&mean);
         raw.extend_from_slice(&[0.0; 3]);
-        raw.extend_from_slice(&splat.dc().to_array());
+        raw.extend_from_slice(&vec3_array(&splat.dc()));
         raw.push(splat.opacity_logit());
-        raw.extend_from_slice(&splat.scale_log().to_array());
-        raw.extend_from_slice(&splat.rotation().wxyz());
+        raw.extend_from_slice(&vec3_array(&splat.scale_log()));
+        raw.extend_from_slice(&quat_wxyz(&splat.rotation()));
         if raw.iter().any(|value| !(*value as f32).is_finite()) {
             return Err(spirula_core::DomainError::try_new(
                 ErrorCode::ValueOutOfRange,
@@ -967,14 +969,14 @@ fn splat_bytes(
         for _ in 0..3 {
             write_f32(&mut out, 0.0);
         }
-        for value in splat.dc().to_array() {
+        for value in vec3_array(&splat.dc()) {
             write_f32(&mut out, value);
         }
         write_f32(&mut out, splat.opacity_logit());
-        for value in splat.scale_log().to_array() {
+        for value in vec3_array(&splat.scale_log()) {
             write_f32(&mut out, value);
         }
-        for value in splat.rotation().wxyz() {
+        for value in quat_wxyz(&splat.rotation()) {
             write_f32(&mut out, value);
         }
     }
