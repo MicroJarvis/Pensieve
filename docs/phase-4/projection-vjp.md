@@ -1,6 +1,6 @@
 # P4-F09：投影与 SH 参数反向传播
 
-状态：**进行中**（实现与完整门禁已通过，待计划收尾）。Owner：
+状态：**已完成**。代码 tip `8cde820`。Owner：
 `spirula-render`，`spirula-gpu` 只承载新的窄 dispatch 家族。前置验收修复
 已合入 main，tip `01367cb`。公开入口 `CpuProjectionVjp` /
 `GpuProjectionVjp`，`PARAMETER_VJP_CONTRACT_VERSION = 1`。

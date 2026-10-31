@@ -10,8 +10,8 @@
 | P4-F06 | readback 与预览输出 | [preview-output.md](preview-output.md) | 已完成 |
 | P4-F07 | 训练前向状态与索引契约 | [training-forward.md](training-forward.md) | 已完成 |
 | P4-F08 | 光栅化与合成反向传播 | [raster-vjp.md](raster-vjp.md) | 已完成 |
-| P4-F09 | 投影与 SH 反向传播 | [projection-vjp.md](projection-vjp.md) | 当前 |
-| P4-F10 | 梯度聚合与可微渲染验收 | (not started) | 未开始 |
+| P4-F09 | 投影与 SH 反向传播 | [projection-vjp.md](projection-vjp.md) | 已完成 |
+| P4-F10 | 梯度聚合与可微渲染验收 | (not started) | 当前 |
 
 P4-F01 只建立 host 侧 scene/camera/render request 和 CPU projection reference；
 后续功能再接入 GPU resource、kernel、raster、readback 和训练前向。
@@ -50,7 +50,7 @@ reference 管线，提供
 P4-F08 已完成（代码 tip `4f524b4`）：`CpuRasterVjp` 在保存的 CPU 前向状态上
 回传 RGB/alpha/expected-depth 梯度到颜色、opacity、屏幕位置、协方差和 ray
 depth，并保留硬 cutoff/early-out 语义。契约见
-[raster-vjp.md](raster-vjp.md)。当前功能为 P4-F09。
+[raster-vjp.md](raster-vjp.md)。当前功能为 P4-F10。
 
 P4-F05 已完成并合入 main：代码 tip `74c537e5d97c150979cf681e480de58777cbea8d`，
 合并提交 `9ea81be6d95e28a0944964fcbc7c4bc65e814026`。契约
@@ -102,7 +102,7 @@ host Vec 复制同量（非总线计数器）；实测 CLI 进程 wall1.08463895
 package-run 的 preview3×2/full RGB golden、Metal smoke `cpu_exact` 均通过，
 smoke current=0。包内不依赖源码、Cargo、C++ 或 Python。
 
-P4-F07 与 P4-F08 已在独立 worktree 完成并保留其契约；当前功能继续推进 P4-F09。
+P4-F07 与 P4-F08 已在独立 worktree 完成并保留其契约；当前功能继续推进 P4-F10。
 
 完成状态、capability matrix 与唯一当前行同步后，main 上同一 GPU 必需 verify
 复核 **8/8（118.7 s）**。
@@ -112,7 +112,7 @@ P4-F07 与 P4-F08 已在独立 worktree 完成并保留其契约；当前功能�
 `GpuTrainingForward`，绑定原始请求，分配前检查阶段/保存预算；修复 CPU
 expected-depth 反向符号、分母夹取和 alpha clamp，补多层/跨 tile 数值证明。
 GPU focused **3/3**，CPU forward **4/4**，CPU raster VJP **9/9**。新增证据与
-限制见各契约；P4-F09 仍为唯一当前功能，GPU 参数反向与聚合尚未完成。
+限制见各契约；当次修复时 P4-F09 为唯一当前功能，GPU 参数反向与聚合尚未完成。
 
 CPU raster 30 参数中心差分最大绝对误差 **1.2761812939743322e-8**，
 `eps=1e-5`，验收容限 `1e-6 + 2e-5*abs(reference)`；该样本 backward
@@ -129,9 +129,13 @@ fmt/check/test/clippy/diff 均通过。设备 Apple M5 Max / Metal、wgpu 30.0.1
 
 P4-F09 实现与 focused 验证：CPU nalgebra reference + 真实 WGSL 参数 VJP，
 覆盖当前 3dgs/无畸变 pinhole/SH0 的所有可训练参数。10/10 focused 测试通过；
-完整门禁执行中。契约 [projection-vjp.md](projection-vjp.md)。
+完整门禁已通过。契约 [projection-vjp.md](projection-vjp.md)。
 
 P4-F09 完整验收：Apple M5 Max / Metal，固定 C++ baseline 检查通过，
 `SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify`
 **8/8 通过（90.1 s）**。workspace tests 完整执行，含新增 CPU/GPU 10/10、
 所有前向/预览回归及隔离 CLI package；fmt/check/test/clippy/diff 全部通过。
+
+P4-F09 收尾：代码 tip `8cde820`，在独立 worktree 的完整验证通过后以
+fast-forward 合入 main（基线 `01367cb`）。计划与能力状态同步为已完成，
+唯一当前功能移到 P4-F10；不宣称已完成训练 worker 或 GUI 训练。
