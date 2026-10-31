@@ -53,7 +53,7 @@ shader 位于 `crates/spirula-render/shaders/projection-vjp.wgsl`。
 写竞争。设备浮点/FMA 差异仍按容差验证，不承诺跨设备逐位相等。
 
 GPU 输入 `128+128N` B、输出 `64N` B。预检阶段峰值：
-GPU `2*input + 2*output + 4096` B；host `2*input + output + retained + 4096` B。
+GPU `2*input + 2*output + 4096` B；host `2*input + output + retained + 4096 + 2*shader_source_bytes` B。
 CPU reference 的 host 上界为 `retained+4096` B（固定 nalgebra 栈矩阵）。
 输入 request/raster adjoint 属于 caller-owned，不重复计入；host/GPU 预算、
 context 剩余预算、storage binding 和 dispatch limit 在打包/分配前检查。
@@ -95,3 +95,6 @@ shader 每源显式写输出和 status，非有限结果稳定失败。无文件
 前后向并验收，之后才能进入 P5-F02 的 loss/Adam 一步更新。
 
 完整门禁 **8/8（90.1 s）**，见 [Phase 4 README](README.md)。
+
+P4-F10 预算审计补计 WGSL source pack，三源 GPU host 上界由初始 5928 B
+改为 **15216 B**；GPU/数值执行行为不变。

@@ -315,7 +315,7 @@ fn pipe(ctx: &mut GpuContext) -> Result<ComputePipelineHandle, DomainError> {
     })
 }
 
-fn pack_input(
+pub(crate) fn pack_input(
     bins: &TileBins,
     sorted: &SortedRaster,
     colors: &[[f64; 3]],

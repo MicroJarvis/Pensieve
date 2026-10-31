@@ -162,6 +162,39 @@ fn synthetic_affine_non_wg_multiple_and_mode_change() {
 }
 
 #[test]
+fn cached_pipeline_preserves_fault_for_next_resource_scope() {
+    let mut ctx = open_ctx();
+    let pipeline = ctx.obtain_affine_u32_pipeline(0).unwrap();
+    ctx.inject_next_scope_error(spirula_gpu::ScopeErrorInject::OutOfMemory {
+        requested_bytes: Some(16),
+        current_bytes: Some(0),
+        budget_bytes: Some(1),
+    });
+    let cached = ctx.obtain_affine_u32_pipeline(0).unwrap();
+    assert_eq!(pipeline.id(), cached.id());
+    let error = ctx
+        .create_buffer(BufferDesc {
+            label: label("spirula:gpu:buffer:cache-hit-fault"),
+            size: 16,
+            usage: BufferUsage::UNIFORM_UPLOAD,
+        })
+        .err()
+        .expect("cache hit must preserve the injected allocation failure");
+    assert_eq!(error.code(), ErrorCode::AllocationFailed);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    // The injected scope is consumed once; retrying can allocate normally.
+    let buffer = ctx
+        .create_buffer(BufferDesc {
+            label: label("spirula:gpu:buffer:cache-hit-retry"),
+            size: 16,
+            usage: BufferUsage::UNIFORM_UPLOAD,
+        })
+        .unwrap();
+    drop(buffer);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
 fn synthetic_pipeline_key_fields_and_cache_hit() {
     let mut ctx = open_ctx();
     let base = AFFINE_U32_WGSL;

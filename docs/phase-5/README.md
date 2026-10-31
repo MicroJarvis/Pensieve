@@ -2,7 +2,7 @@
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
-| P5-F01 | 训练 worker 与 step 调度 | (not started) | 未开始 |
+| P5-F01 | 训练 worker 与 step 调度 | (not started) | 当前 |
 | P5-F02 | loss 与优化器 | (not started) | 未开始 |
 | P5-F03 | densification 与剪枝 | (not started) | 未开始 |
 | P5-F04 | 评估与进度事件 | (not started) | 未开始 |

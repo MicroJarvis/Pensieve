@@ -11,7 +11,7 @@
 | P4-F07 | 训练前向状态与索引契约 | [training-forward.md](training-forward.md) | 已完成 |
 | P4-F08 | 光栅化与合成反向传播 | [raster-vjp.md](raster-vjp.md) | 已完成 |
 | P4-F09 | 投影与 SH 反向传播 | [projection-vjp.md](projection-vjp.md) | 已完成 |
-| P4-F10 | 梯度聚合与可微渲染验收 | (not started) | 当前 |
+| P4-F10 | 梯度聚合与可微渲染验收 | [gradient-aggregation.md](gradient-aggregation.md) | 已完成 |
 
 P4-F01 只建立 host 侧 scene/camera/render request 和 CPU projection reference；
 后续功能再接入 GPU resource、kernel、raster、readback 和训练前向。
@@ -50,7 +50,7 @@ reference 管线，提供
 P4-F08 已完成（代码 tip `4f524b4`）：`CpuRasterVjp` 在保存的 CPU 前向状态上
 回传 RGB/alpha/expected-depth 梯度到颜色、opacity、屏幕位置、协方差和 ray
 depth，并保留硬 cutoff/early-out 语义。契约见
-[raster-vjp.md](raster-vjp.md)。当前功能为 P4-F10。
+[raster-vjp.md](raster-vjp.md)。当前功能为 P5-F01。
 
 P4-F05 已完成并合入 main：代码 tip `74c537e5d97c150979cf681e480de58777cbea8d`，
 合并提交 `9ea81be6d95e28a0944964fcbc7c4bc65e814026`。契约
@@ -102,7 +102,7 @@ host Vec 复制同量（非总线计数器）；实测 CLI 进程 wall1.08463895
 package-run 的 preview3×2/full RGB golden、Metal smoke `cpu_exact` 均通过，
 smoke current=0。包内不依赖源码、Cargo、C++ 或 Python。
 
-P4-F07 与 P4-F08 已在独立 worktree 完成并保留其契约；当前功能继续推进 P4-F10。
+P4-F07 与 P4-F08 已在独立 worktree 完成并保留其契约；后续 P4-F10 已完成。
 
 完成状态、capability matrix 与唯一当前行同步后，main 上同一 GPU 必需 verify
 复核 **8/8（118.7 s）**。
@@ -139,3 +139,40 @@ P4-F09 完整验收：Apple M5 Max / Metal，固定 C++ baseline 检查通过，
 P4-F09 收尾：代码 tip `8cde820`，在独立 worktree 的完整验证通过后以
 fast-forward 合入 main（基线 `01367cb`）。计划与能力状态同步为已完成，
 唯一当前功能移到 P4-F10；不宣称已完成训练 worker 或 GUI 训练。
+
+P4-F10 实现中：真实 GPU raster/compositing VJP、u32 CAS full-source
+聚合、refinement 统计与 GPU 参数 VJP 串联。初次 focused 6/6，完整门禁执行中。
+证据和数值失败诊断见 [gradient-aggregation.md](gradient-aggregation.md)。
+
+P4-F10 最终门禁暂未通过（2026-10-31）：沙箱外真实 GPU verify 的审批
+先超时，重试返回自动审批服务用量限制，命令未执行。该拒绝是审批服务故障，
+不是 unsafe 判定；未绕过审批，也未标完成或合入 main。首轮 GPU focused
+6/6 的证据只覆盖当时版本；随后补的 combined-budget、refinement validation
+及 OOM/submit 测试仍须真实 GPU 复验。
+
+最新版本在沙箱内执行唯一 verify：fixtures/docs/policy/reference、fmt、
+workspace check、workspace clippy、diff 通过；workspace test 在
+`spirula-application/tests/presentation_path.rs:254` 因 `NoAdapter /
+no adapters enumerated on host` 失败并提前结束，后续 suite 未完整运行，
+不能宣称只有这一项失败。独立 render unit 35/35 通过（其中依赖设备的测试
+在沙箱内会跳过，不能作为 GPU 证据）。保留独立功能 worktree 和未提交实现，
+审批恢复后先运行 GPU 必需完整门禁，再决定收尾与合并。
+
+P4-F10 继续开发记录：沙箱外最终 verify 的自动审批两次超时，命令未启动。
+继续补齐回读解码取消和统计一致性：全局接受层数与源贡献计数守恒、early-out
+计数范围以及无贡献源零梯度。先复现两个错误输入被错误接受，再修复；新增
+host-only 回归 **3/3**，render/gpu all-target clippy 与 diff 检查通过。
+不作新的 GPU 通过声明，保持独立 worktree 未提交、未合入。
+
+最近一次状态核验：render unit runner 38/38 返回成功，仍有依赖设备的跳过
+路径；P4-F09 integration runner 10/10 返回成功，其中五个 GPU 用例跳过，
+五个 CPU 用例执行。CPU 全参数有限差分最大绝对误差约 `1.38e-8`。本轮两次
+沙箱外完整门禁请求均在启动前自动审批超时，未产生新的 GPU 验收结果。
+
+P4-F10 最终验收（权限恢复后）：首先在真实 Metal 发现并修复 pipeline cache
+hit 吞掉 scope 故障注入的问题；新增无设备 regression 先失败后通过。完整
+GPU backward focused **6/6**，GPU 必需唯一 verify **8/8（96.7 s）**，
+workspace tests 完整执行且没有依赖 GPU 的 skip。设备 Apple M5 Max / Metal，
+wgpu 30.0.1；数值、压力、CAS 变化和资源回收见功能契约。
+代码与完成文档同属 `feat(P4-F10): add GPU raster gradient aggregation`，
+独立 worktree 基线 `8a1898b`，合并方式 fast-forward；计划当前移至 P5-F01。

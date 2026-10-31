@@ -285,3 +285,8 @@ The family/version/entry/layout guards remain in `spirula-gpu`; the shader,
 parameter math and CPU reference stay in `spirula-render`. No `wgpu` type or
 new application/UI dependency crosses this boundary. See
 [projection VJP](phase-4/projection-vjp.md).
+
+P4-F10 adds `dispatch_raster_vjp` on the same narrow three-buffer ABI. It
+accepts only raster-vjp v1/layout1 clear+raster_vjp entries; render owns
+portable u32 CAS accumulation, replay, statistics and preflight. See
+[GPU backward](phase-4/gradient-aggregation.md).

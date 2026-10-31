@@ -36,7 +36,7 @@ impl PixelGradient {
         median_depth: 0.0,
     };
 
-    fn validate(self) -> Result<(), DomainError> {
+    pub(crate) fn validate(self) -> Result<(), DomainError> {
         if self
             .rgb
             .iter()

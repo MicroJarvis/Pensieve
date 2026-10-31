@@ -570,3 +570,8 @@ P4-F09 extends the existing narrow GPU compute family with
 The three-buffer ownership, context/generation, range, alias and retained-submit
 contracts are unchanged. Render owns shader packing, parameter derivatives and
 f32 capability/resource preflight; see [projection VJP](../phase-4/projection-vjp.md).
+
+P4-F10 raster-vjp v1/layout1 explicitly clears then accumulates full-source
+f32 gradients using portable u32 CAS. Numerical nondeterminism is measured;
+accepted timeout resources remain context-owned until settled. See
+[GPU backward](../phase-4/gradient-aggregation.md).

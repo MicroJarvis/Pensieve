@@ -37,7 +37,7 @@ validated executable TrainPlan and capability checks are complete (see
 [docs/phase-5/train-plan.md](docs/phase-5/train-plan.md)); P4-F07 training
 forward state and visible/full index mapping are complete (see
 [docs/phase-4/training-forward.md](docs/phase-4/training-forward.md)); the current feature
-is **P4-F10**. Phase 2 exit is not closed
+is **P5-F01**. Phase 2 exit is not closed
 (surface present still unverified) — **P2-F08** owns that remaining condition
 and is the only unstarted Phase 2 ID
 ([docs/phase-2/gpu-surface-present.md](docs/phase-2/gpu-surface-present.md)).
@@ -87,7 +87,7 @@ adapter (help/capabilities, fake probe, SIGINT, optional disk diagnostics);
 real headless GPU preview is available (P4-F06); P4-F07 supplies CPU and real GPU
 training-forward saved state and P4-F08 supplies the CPU raster/compositing
 VJP reference. Training remains later.
-Plan current work is **P4-F10** in
+Plan current work is **P5-F01** in
 [docs/project-plan.md](docs/project-plan.md). GPU diagnose (enumerate,
 `--device`, `--resources`, or `--compute`) and smoke (`spirula-gpu-smoke`;
 not application/train/UI readiness; surface remains honest unsupported / not a
@@ -123,5 +123,10 @@ request identity and allocation preflight. P4-F08 has multilayer CPU numerical
 VJP checks, including production cutoff/early-out and normalized depth.
 P4-F09 adds CPU and real GPU
 projection/covariance/normalized-quaternion/log-scale/logit/SH0 parameter VJPs,
-validated against every stored parameter. GPU raster backward, full gradient
-aggregation and the training worker are still pending.
+validated against every stored parameter. P4-F10 completes GPU raster backward,
+full-source gradient aggregation and refinement statistics.
+
+P4-F10 passed all six real-GPU focused tests and the complete required-GPU
+workspace verification (8/8, 96.7 s) on Apple M5 Max / Metal. Portable u32 CAS
+accumulation has measured floating-point variation and explicit resource bounds.
+P5-F01 now owns training worker scheduling; loss/Adam and UI training remain later.

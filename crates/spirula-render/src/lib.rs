@@ -31,6 +31,7 @@ mod compositing;
 mod forward;
 mod gpu_compositing;
 mod gpu_projection_vjp;
+mod gpu_raster_vjp;
 mod preview;
 mod projection_vjp;
 mod vjp;
@@ -44,6 +45,10 @@ pub use forward::{
 };
 pub use gpu_compositing::{CompositeMetrics, GpuCompositor};
 pub use gpu_projection_vjp::{GpuProjectionVjp, GpuProjectionVjpOptions, ProjectionVjpMetrics};
+pub use gpu_raster_vjp::{
+    GPU_GRADIENT_STRATEGY, GpuBackward, GpuBackwardOutput, GpuRasterVjp, GpuRasterVjpOptions,
+    GpuRasterVjpOutput, RasterVjpMetrics, RefinementStat,
+};
 pub use preview::{
     HeadlessPreviewMetrics, HeadlessPreviewResult, PREVIEW_FLOAT_BYTES_PER_PIXEL,
     PREVIEW_PACK_CONTRACT_VERSION, PREVIEW_RGB8_BYTES_PER_PIXEL, PreviewRgb8,

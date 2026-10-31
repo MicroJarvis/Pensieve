@@ -94,32 +94,7 @@ impl GpuProjectionVjp {
                 "source count exceeds u32",
             )
         })?;
-        let input_bytes = 128u64
-            .checked_mul(u64::from(n))
-            .and_then(|v| v.checked_add(128))
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::ValueOutOfRange,
-                    "host_bytes",
-                    "input size overflow",
-                )
-            })?;
-        let output_bytes = 64 * u64::from(n);
-        let gpu_peak = input_bytes
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(2 * output_bytes + 4096))
-            .ok_or_else(|| error(ErrorCode::ValueOutOfRange, "gpu_bytes", "GPU peak overflow"))?;
-        let host_peak = input_bytes
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(output_bytes))
-            .and_then(|v| v.checked_add(retained + 4096))
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::ValueOutOfRange,
-                    "host_bytes",
-                    "host peak overflow",
-                )
-            })?;
+        let (input_bytes, output_bytes, host_peak, gpu_peak) = gpu_projection_byte_bounds(n)?;
         if host_peak > options.projection.max_host_bytes {
             return Err(error(
                 ErrorCode::ValueOutOfRange,
@@ -171,6 +146,37 @@ impl GpuProjectionVjp {
         }
         result
     }
+}
+
+pub(crate) fn gpu_projection_byte_bounds(n: u32) -> Result<(u64, u64, u64, u64), DomainError> {
+    let retained = u64::from(n) * std::mem::size_of::<ParameterGradient>() as u64 + 256;
+    let input_bytes = 128u64
+        .checked_mul(u64::from(n))
+        .and_then(|v| v.checked_add(128))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "input size overflow",
+            )
+        })?;
+    let output_bytes = 64 * u64::from(n);
+    let gpu_peak = input_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(2 * output_bytes + 4096))
+        .ok_or_else(|| error(ErrorCode::ValueOutOfRange, "gpu_bytes", "GPU peak overflow"))?;
+    let host_peak = input_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(output_bytes))
+        .and_then(|v| v.checked_add(retained + 4096 + 2 * WGSL.len() as u64))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "host peak overflow",
+            )
+        })?;
+    Ok((input_bytes, output_bytes, host_peak, gpu_peak))
 }
 
 fn pack(
