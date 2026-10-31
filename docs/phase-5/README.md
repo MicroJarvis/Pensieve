@@ -2,8 +2,8 @@
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
-| P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 当前 |
-| P5-F02 | loss 与优化器 | (not started) | 未开始 |
+| P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |
+| P5-F02 | loss 与优化器 | [loss-optimizer.md](loss-optimizer.md) | 当前 |
 | P5-F03 | densification 与剪枝 | (not started) | 未开始 |
 | P5-F04 | 评估与进度事件 | (not started) | 未开始 |
 | P5-F05 | checkpoint 保存与 resume | (not started) | 未开始 |
@@ -24,6 +24,6 @@ cargo run -p spirula-xtask -- verify
 
 P5-F08 合并提交和 verify 结果在该功能契约及主线提交记录中维护。
 
-P5-F01 实现中：训练调度复用 P3-F08 的有界 RGB8 loader/sampler，fake 与
+P5-F01 已完成：训练调度复用 P3-F08 的有界 RGB8 loader/sampler，fake 与
 真实 GPU forward 诊断使用同一 step 接口，进度适配进入现有 application
-owner。loss/Adam、训练命令与完整 UI 尚未接入，不把调度测试称为真实训练。
+owner。P5-F02 正在接入 loss、VJP 和 Adam；训练命令与完整 UI 尚未接入。

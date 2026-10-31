@@ -2,6 +2,8 @@
 
 mod plan;
 pub use plan::*;
+mod optimization;
+pub use optimization::*;
 
 mod worker;
 pub use worker::*;

@@ -6,8 +6,9 @@ use spirula_io::{
     BoundedLoaderConfig, ColmapLoadConfig, LoadedRgbFrame, ParsedDataset, load_colmap_dataset,
 };
 use spirula_train::{
-    DatasetSummary, GpuCapabilitySnapshot, StepSchedule, TrainPlan, TrainingStep,
-    TrainingStepResult, TrainingWorker, TrainingWorkerOptions, resolve_train_plan_from_config,
+    AdamOptions, CpuTrainingStep, DatasetSummary, GpuCapabilitySnapshot, LossOptions, StepSchedule,
+    TrainPlan, TrainingStep, TrainingStepResult, TrainingWorker, TrainingWorkerOptions,
+    resolve_train_plan_from_config,
 };
 
 fn dataset() -> ParsedDataset {
@@ -22,6 +23,38 @@ fn dataset() -> ParsedDataset {
     }
     ds.split.train = vec![0, 1, 2];
     ds
+}
+
+#[test]
+fn cpu_step_chains_forward_loss_vjp_and_adam_update() {
+    use spirula_core::{GaussianSplat, Vec3, try_quat_wxyz};
+    let ds = dataset();
+    let point = ds.points.points[0].xyz;
+    let mut worker = TrainingWorker::new(21, plan(&ds, 1), ds, options()).unwrap();
+    let initial = GaussianSplat::try_new(
+        Vec3::new(point[0], point[1], point[2]),
+        try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+        Vec3::new(-1.0, -1.0, -1.0),
+        -1.0,
+        Vec3::new(0.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let mut step = CpuTrainingStep::new(
+        vec![initial],
+        LossOptions::default(),
+        AdamOptions {
+            means_lr: 0.01,
+            ..AdamOptions::default()
+        },
+    )
+    .unwrap();
+    let before = step.parameters.clone();
+    let (tx, _rx) = sync_channel(1);
+    let report = worker.run(&mut step, &CancelToken::new(), &tx).unwrap();
+    assert_eq!(report.final_progress.snapshot.step, 1);
+    assert_eq!(step.adam.step, 1);
+    assert!(report.final_progress.snapshot.metrics[0].value.is_finite());
+    let _ = before;
 }
 
 fn plan(ds: &ParsedDataset, steps: i32) -> TrainPlan {

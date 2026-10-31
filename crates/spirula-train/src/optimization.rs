@@ -1,0 +1,605 @@
+//! P5-F02: image loss and a deterministic, full precision Adam update.
+
+use crate::{StepSchedule, TrainPlan, TrainingStep, TrainingStepResult};
+use spirula_core::{CameraPose, Mat3, OpenCvDistortion, SplatSet};
+use spirula_core::{
+    CancelToken, DomainError, ErrorCode, GaussianSplat, Vec3, quat_wxyz, try_quat_wxyz,
+};
+use spirula_io::{LoadedRgbFrame, ParsedDataset};
+use spirula_render::{
+    ColorSpace, CpuProjectionVjp, CpuRasterVjp, CpuTrainingForward, ProjectionVjpOptions,
+    RasterVjpOptions, RenderPrimitive, RenderRequest, RenderThresholds, TrainingForwardOptions,
+};
+use spirula_render::{CompositeImage, ParameterGradient, ParameterVjpOutput, PixelGradient};
+
+fn err(code: ErrorCode, field: &str, message: &str) -> DomainError {
+    DomainError::try_new(code, message)
+        .expect("optimizer error")
+        .with_context(spirula_core::ContextKey::Field, field)
+        .expect("field")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LossOptions {
+    pub rgb_weight: f64,
+    pub alpha_weight: f64,
+    pub depth_weight: f64,
+}
+impl Default for LossOptions {
+    fn default() -> Self {
+        Self {
+            rgb_weight: 1.0,
+            alpha_weight: 0.0,
+            depth_weight: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageLoss {
+    pub value: f64,
+    pub gradients: Vec<PixelGradient>,
+    pub pixels: u64,
+}
+
+/// Mean squared RGB loss. Alpha/depth are optional and use the same normalized
+/// mean convention; this is the admitted differentiable loss for P5-F02.
+pub fn rgb_loss(
+    image: &CompositeImage,
+    target_rgb: &[[f64; 3]],
+    options: LossOptions,
+) -> Result<ImageLoss, DomainError> {
+    let n = image.pixels.len();
+    if target_rgb.len() != n
+        || [
+            options.rgb_weight,
+            options.alpha_weight,
+            options.depth_weight,
+        ]
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "loss",
+            "loss inputs must be finite and match image size",
+        ));
+    }
+    if n == 0 {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "image",
+            "loss image is empty",
+        ));
+    }
+    let denom = n as f64;
+    let mut value = 0.0;
+    let mut gradients = Vec::with_capacity(n);
+    for (pixel, target) in image.pixels.iter().zip(target_rgb) {
+        let mut g = PixelGradient::ZERO;
+        for (i, target_value) in target.iter().enumerate() {
+            let d = pixel.rgb[i] - target_value;
+            value += options.rgb_weight * d * d;
+            g.rgb[i] = 2.0 * options.rgb_weight * d / denom;
+        }
+        value += options.alpha_weight * pixel.alpha * pixel.alpha
+            + options.depth_weight * pixel.expected_depth * pixel.expected_depth;
+        g.alpha = 2.0 * options.alpha_weight * pixel.alpha / denom;
+        g.expected_depth = 2.0 * options.depth_weight * pixel.expected_depth / denom;
+        gradients.push(g);
+    }
+    let value = value / denom;
+    if !value.is_finite()
+        || gradients.iter().any(|g| {
+            g.rgb
+                .iter()
+                .chain([g.alpha, g.expected_depth].iter())
+                .any(|v| !v.is_finite())
+        })
+    {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "loss",
+            "loss produced a non-finite value",
+        ));
+    }
+    Ok(ImageLoss {
+        value,
+        gradients,
+        pixels: n as u64,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdamOptions {
+    pub means_lr: f64,
+    pub scales_lr: f64,
+    pub rotation_lr: f64,
+    pub opacity_lr: f64,
+    pub dc_lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub epsilon: f64,
+}
+impl Default for AdamOptions {
+    fn default() -> Self {
+        Self {
+            means_lr: 1.6e-4,
+            scales_lr: 5e-3,
+            rotation_lr: 1e-3,
+            opacity_lr: 5e-2,
+            dc_lr: 2.5e-3,
+            beta1: 0.9,
+            beta2: 0.99,
+            epsilon: 1e-8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrainableSplat {
+    pub mean: [f64; 3],
+    pub rotation_wxyz: [f64; 4],
+    pub scale_log: [f64; 3],
+    pub opacity_logit: f64,
+    pub dc: [f64; 3],
+}
+impl TrainableSplat {
+    pub fn from_splat(s: GaussianSplat) -> Self {
+        Self {
+            mean: s.mean().into(),
+            rotation_wxyz: quat_wxyz(&s.rotation()),
+            scale_log: s.scale_log().into(),
+            opacity_logit: s.opacity_logit(),
+            dc: s.dc().into(),
+        }
+    }
+    pub fn to_splat(&self) -> Result<GaussianSplat, DomainError> {
+        GaussianSplat::try_new(
+            Vec3::from(self.mean),
+            try_quat_wxyz(
+                self.rotation_wxyz[0],
+                self.rotation_wxyz[1],
+                self.rotation_wxyz[2],
+                self.rotation_wxyz[3],
+            )?,
+            Vec3::from(self.scale_log),
+            self.opacity_logit,
+            Vec3::from(self.dc),
+        )
+    }
+    fn finite(&self) -> bool {
+        self.mean
+            .iter()
+            .chain(&self.rotation_wxyz)
+            .chain(&self.scale_log)
+            .chain(&self.dc)
+            .copied()
+            .chain([self.opacity_logit])
+            .all(|v| v.is_finite())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdamState {
+    pub step: u64,
+    first: Vec<[f64; 14]>,
+    second: Vec<[f64; 14]>,
+}
+
+/// CPU reference step that exercises the same forward → loss → raster VJP →
+/// projection VJP → Adam chain used by the future GPU step. It is deliberately
+/// small and SH0-only; the worker owns scheduling and cancellation.
+pub struct CpuTrainingStep {
+    pub parameters: Vec<TrainableSplat>,
+    pub adam: AdamState,
+    pub loss: LossOptions,
+    pub adam_options: AdamOptions,
+    pub thresholds: RenderThresholds,
+}
+
+impl CpuTrainingStep {
+    pub fn new(
+        splats: Vec<GaussianSplat>,
+        loss: LossOptions,
+        adam_options: AdamOptions,
+    ) -> Result<Self, DomainError> {
+        if splats.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "splats",
+                "training scene is empty",
+            ));
+        }
+        Ok(Self {
+            parameters: splats
+                .iter()
+                .copied()
+                .map(TrainableSplat::from_splat)
+                .collect(),
+            adam: AdamState::new(splats.len()),
+            loss,
+            adam_options,
+            thresholds: RenderThresholds::default(),
+        })
+    }
+    fn request(
+        &self,
+        dataset: &ParsedDataset,
+        frame: &LoadedRgbFrame,
+    ) -> Result<RenderRequest, DomainError> {
+        let meta = dataset.frames.get(frame.frame_index).ok_or_else(|| {
+            err(
+                ErrorCode::InvalidArgument,
+                "frame",
+                "frame index is out of range",
+            )
+        })?;
+        let c = meta.c2w;
+        let rotation =
+            Mat3::from_row_slice(&[c[0], c[1], c[2], c[4], c[5], c[6], c[8], c[9], c[10]]);
+        let translation = spirula_core::Vec3::new(c[3], c[7], c[11]);
+        let camera = spirula_core::PinholeCamera::try_new(
+            frame.width,
+            frame.height,
+            f64::from(meta.intrins[0]),
+            f64::from(meta.intrins[1]),
+            f64::from(meta.intrins[2]),
+            f64::from(meta.intrins[3]),
+            OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0)?,
+            CameraPose::try_new(rotation, translation)?,
+        )?;
+        let splats: Vec<_> = self
+            .parameters
+            .iter()
+            .map(TrainableSplat::to_splat)
+            .collect::<Result<_, _>>()?;
+        RenderRequest::try_new(
+            camera,
+            SplatSet::try_from_splats(splats)?,
+            RenderPrimitive::Gaussian3d,
+            ColorSpace::LinearRgb,
+            0,
+            self.thresholds,
+        )
+    }
+}
+
+impl TrainingStep for CpuTrainingStep {
+    fn execute(
+        &mut self,
+        _plan: &TrainPlan,
+        dataset: &ParsedDataset,
+        batch: &[LoadedRgbFrame],
+        schedule: StepSchedule,
+        cancel: &CancelToken,
+    ) -> Result<TrainingStepResult, DomainError> {
+        let mut total_loss = 0.0;
+        let mut summed = vec![
+            ParameterGradient {
+                source_index: 0,
+                mean: [0.0; 3],
+                rotation_wxyz: [0.0; 4],
+                scale_log: [0.0; 3],
+                opacity_logit: 0.0,
+                dc: [0.0; 3]
+            };
+            self.parameters.len()
+        ];
+        for frame in batch {
+            cancel.check()?;
+            let request = self.request(dataset, frame)?;
+            let forward = CpuTrainingForward::run(
+                &request,
+                TrainingForwardOptions {
+                    state_policy: spirula_render::ForwardStatePolicy::Save,
+                    ..TrainingForwardOptions::default()
+                },
+            )?;
+            let target = frame
+                .rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|rgb| {
+                    [
+                        f64::from(rgb[0]) / 255.0,
+                        f64::from(rgb[1]) / 255.0,
+                        f64::from(rgb[2]) / 255.0,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let image_loss = rgb_loss(&forward.image, &target, self.loss)?;
+            total_loss += image_loss.value;
+            let raster = CpuRasterVjp::run(
+                &request,
+                &forward,
+                &image_loss.gradients,
+                RasterVjpOptions::default(),
+            )?;
+            let gradients =
+                CpuProjectionVjp::run(&request, &raster, ProjectionVjpOptions::default())?;
+            for (sum, gradient) in summed.iter_mut().zip(gradients.gradients) {
+                sum.mean
+                    .iter_mut()
+                    .zip(gradient.mean)
+                    .for_each(|(a, b)| *a += b);
+                sum.rotation_wxyz
+                    .iter_mut()
+                    .zip(gradient.rotation_wxyz)
+                    .for_each(|(a, b)| *a += b);
+                sum.scale_log
+                    .iter_mut()
+                    .zip(gradient.scale_log)
+                    .for_each(|(a, b)| *a += b);
+                sum.opacity_logit += gradient.opacity_logit;
+                sum.dc
+                    .iter_mut()
+                    .zip(gradient.dc)
+                    .for_each(|(a, b)| *a += b);
+            }
+        }
+        if batch.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "batch",
+                "training batch is empty",
+            ));
+        }
+        let inv = 1.0 / batch.len() as f64;
+        for g in &mut summed {
+            g.mean.iter_mut().for_each(|v| *v *= inv);
+            g.rotation_wxyz.iter_mut().for_each(|v| *v *= inv);
+            g.scale_log.iter_mut().for_each(|v| *v *= inv);
+            g.opacity_logit *= inv;
+            g.dc.iter_mut().for_each(|v| *v *= inv);
+        }
+        let gradients = ParameterVjpOutput {
+            contract_version: spirula_render::PARAMETER_VJP_CONTRACT_VERSION,
+            gradients: summed,
+            retained_host_bytes: (self.parameters.capacity()
+                * std::mem::size_of::<ParameterGradient>()) as u64
+                + 256,
+            host_peak_bound_bytes: u64::MAX,
+        };
+        self.adam
+            .update(&mut self.parameters, &gradients, self.adam_options, cancel)?;
+        let _ = schedule;
+        Ok(TrainingStepResult {
+            loss: total_loss * inv,
+            splats: self.parameters.len() as u64,
+        })
+    }
+}
+impl AdamState {
+    pub fn new(count: usize) -> Self {
+        Self {
+            step: 0,
+            first: vec![[0.0; 14]; count],
+            second: vec![[0.0; 14]; count],
+        }
+    }
+    pub fn retained_host_bytes(&self) -> u64 {
+        (self.first.capacity() + self.second.capacity()) as u64 * 14 * 8 + 64
+    }
+    pub fn update(
+        &mut self,
+        params: &mut [TrainableSplat],
+        gradients: &ParameterVjpOutput,
+        options: AdamOptions,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if params.len() != gradients.gradients.len() || self.first.len() != params.len() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "adam",
+                "parameter, gradient and moment lengths differ",
+            ));
+        }
+        if ![
+            options.means_lr,
+            options.scales_lr,
+            options.rotation_lr,
+            options.opacity_lr,
+            options.dc_lr,
+            options.beta1,
+            options.beta2,
+            options.epsilon,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            || !(0.0..1.0).contains(&options.beta1)
+            || !(0.0..1.0).contains(&options.beta2)
+            || options.epsilon <= 0.0
+        {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "adam",
+                "invalid Adam options",
+            ));
+        }
+        for g in &gradients.gradients {
+            g.validate()?;
+        }
+        let next = self
+            .step
+            .checked_add(1)
+            .ok_or_else(|| err(ErrorCode::ValueOutOfRange, "step", "Adam step overflow"))?;
+        let b1 = 1.0 - options.beta1.powf(next as f64);
+        let b2 = 1.0 - options.beta2.powf(next as f64);
+        let mut candidate = params.to_vec();
+        for (idx, (p, g)) in candidate.iter_mut().zip(&gradients.gradients).enumerate() {
+            cancel.check()?;
+            let values = [
+                g.mean[0],
+                g.mean[1],
+                g.mean[2],
+                g.rotation_wxyz[0],
+                g.rotation_wxyz[1],
+                g.rotation_wxyz[2],
+                g.rotation_wxyz[3],
+                g.scale_log[0],
+                g.scale_log[1],
+                g.scale_log[2],
+                g.opacity_logit,
+                g.dc[0],
+                g.dc[1],
+                g.dc[2],
+            ];
+            let lrs = [options.means_lr; 3]
+                .into_iter()
+                .chain([options.rotation_lr; 4])
+                .chain([options.scales_lr; 3])
+                .chain([options.opacity_lr])
+                .chain([options.dc_lr; 3]);
+            for (j, (grad, lr)) in values.into_iter().zip(lrs).enumerate() {
+                self.first[idx][j] =
+                    options.beta1 * self.first[idx][j] + (1.0 - options.beta1) * grad;
+                self.second[idx][j] =
+                    options.beta2 * self.second[idx][j] + (1.0 - options.beta2) * grad * grad;
+                let delta = lr * (self.first[idx][j] / b1)
+                    / ((self.second[idx][j] / b2).sqrt() + options.epsilon);
+                if j < 3 {
+                    p.mean[j] -= delta;
+                } else if j < 7 {
+                    p.rotation_wxyz[j - 3] -= delta;
+                } else if j < 10 {
+                    p.scale_log[j - 7] -= delta;
+                } else if j == 10 {
+                    p.opacity_logit -= delta;
+                } else {
+                    p.dc[j - 11] -= delta;
+                }
+            }
+            if !p.finite() {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "adam",
+                    "update produced non-finite parameters",
+                ));
+            }
+            let normalized = try_quat_wxyz(
+                p.rotation_wxyz[0],
+                p.rotation_wxyz[1],
+                p.rotation_wxyz[2],
+                p.rotation_wxyz[3],
+            )?;
+            p.rotation_wxyz = quat_wxyz(&normalized);
+            p.to_splat()?;
+        }
+        params.copy_from_slice(&candidate);
+        self.step = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spirula_render::{
+        COMPOSITE_CONTRACT_VERSION, CompositePixel, PARAMETER_VJP_CONTRACT_VERSION,
+    };
+
+    fn image(pixel: CompositePixel) -> CompositeImage {
+        CompositeImage {
+            contract_version: COMPOSITE_CONTRACT_VERSION,
+            width: 1,
+            height: 1,
+            alpha_cutoff: 1e-4,
+            effective_alpha_cutoff: 1e-4,
+            early_out_transmittance: 1e-4,
+            effective_early_out: 1e-4,
+            background: spirula_render::BackgroundPolicy::Constant([0.0; 3]),
+            pixels: vec![pixel],
+        }
+    }
+    fn gradient() -> ParameterVjpOutput {
+        ParameterVjpOutput {
+            contract_version: PARAMETER_VJP_CONTRACT_VERSION,
+            gradients: vec![ParameterGradient {
+                source_index: 0,
+                mean: [1.0; 3],
+                rotation_wxyz: [0.0; 4],
+                scale_log: [0.0; 3],
+                opacity_logit: 0.0,
+                dc: [0.0; 3],
+            }],
+            retained_host_bytes: std::mem::size_of::<ParameterGradient>() as u64 + 256,
+            host_peak_bound_bytes: 4096,
+        }
+    }
+    fn splat() -> GaussianSplat {
+        GaussianSplat::try_new(
+            Vec3::new(0.0, 0.0, 1.0),
+            try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+            Vec3::new(0.0, 0.0, 0.0),
+            0.0,
+            Vec3::new(0.0, 0.0, 0.0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rgb_l2_returns_mean_loss_and_pixel_vjp() {
+        let loss = rgb_loss(
+            &image(CompositePixel {
+                rgb: [0.8, 0.2, 0.4],
+                ..Default::default()
+            }),
+            &[[0.2, 0.4, 0.1]],
+            LossOptions::default(),
+        )
+        .unwrap();
+        assert!((loss.value - 0.49).abs() < 1e-12);
+        for (actual, expected) in loss.gradients[0].rgb.into_iter().zip([1.2, -0.4, 0.6]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+    }
+    #[test]
+    fn adam_matches_first_step_and_normalizes_rotation() {
+        let mut params = vec![TrainableSplat::from_splat(splat())];
+        let mut adam = AdamState::new(1);
+        adam.update(
+            &mut params,
+            &gradient(),
+            AdamOptions {
+                means_lr: 0.1,
+                ..AdamOptions::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!((params[0].mean[0] + 0.1).abs() < 1e-8);
+        assert!((params[0].rotation_wxyz.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() < 1e-12);
+        assert_eq!(adam.step, 1);
+        assert!(params[0].to_splat().is_ok());
+    }
+    #[test]
+    fn invalid_gradient_and_cancel_publish_no_parameter_update() {
+        let mut params = vec![TrainableSplat::from_splat(splat())];
+        let before = params.clone();
+        let mut bad = gradient();
+        bad.gradients[0].mean[0] = f64::NAN;
+        assert!(
+            AdamState::new(1)
+                .update(
+                    &mut params,
+                    &bad,
+                    AdamOptions::default(),
+                    &CancelToken::new()
+                )
+                .is_err()
+        );
+        assert_eq!(params, before);
+        let token = CancelToken::new();
+        token.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            AdamState::new(1)
+                .update(&mut params, &gradient(), AdamOptions::default(), &token)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Canceled
+        );
+        assert_eq!(params, before);
+    }
+}

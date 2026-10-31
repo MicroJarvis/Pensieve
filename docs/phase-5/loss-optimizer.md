@@ -1,0 +1,20 @@
+# P5-F02：loss 与 Adam 一步更新
+
+状态：**进行中**。基线 `9ffb71f`，owner `spirula-train`。
+
+`rgb_loss` 对每个输出像素计算 mean RGB L2，并可选加入 alpha、expected-depth
+平方项，返回与 P4-F08 兼容的 `PixelGradient`。当前执行范围是 RGB L2 与可选
+alpha/depth；SSIM、LPIPS、YUV 和其他参考损失仍需单独接入执行计划。
+
+`AdamState` 为每个 full-source 参数保存 14 个一阶和二阶矩，执行 bias
+correction、分组学习率和四元数归一化。更新先复制候选参数；梯度、选项、
+取消和新参数检查通过后才发布参数和 step，失败不会发布部分参数。P5-F03
+增长/剪枝必须迁移这些状态。
+
+`CpuTrainingStep` 串联 RGB8 batch → CPU training forward → loss → CPU raster
+VJP → CPU projection VJP → Adam，并复用 P5-F01 的 `TrainingStep` 边界。当前仍
+是 CPU 数值参考，尚未接入 `GpuBackward` 或真实 CLI 训练命令。
+
+测试覆盖 loss 与 pixel VJP、Adam 首步和四元数归一化、非有限梯度、取消无发布，
+以及微型数据集的一步 forward→loss→VJP→Adam 调度。P5-F02 仍需要真实 GPU
+一步更新对照和完整 loss/schedule 支持后才能完成。
