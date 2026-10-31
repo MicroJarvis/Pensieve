@@ -12,9 +12,11 @@ correction、分组学习率和四元数归一化。更新先复制候选参数�
 增长/剪枝必须迁移这些状态。
 
 `CpuTrainingStep` 串联 RGB8 batch → CPU training forward → loss → CPU raster
-VJP → CPU projection VJP → Adam，并复用 P5-F01 的 `TrainingStep` 边界。当前仍
-是 CPU 数值参考，尚未接入 `GpuBackward` 或真实 CLI 训练命令。
+VJP → CPU projection VJP → Adam，并复用 P5-F01 的 `TrainingStep` 边界。
+`GpuTrainingStep` 已串联真实 GPU forward → GPU raster/parameter VJP → host
+Adam；模型在步骤间通过现有资源边界重新上传，尚未做持久 device model buffer。
+训练命令仍未接入 CLI。
 
 测试覆盖 loss 与 pixel VJP、Adam 首步和四元数归一化、非有限梯度、取消无发布，
-以及微型数据集的一步 forward→loss→VJP→Adam 调度。P5-F02 仍需要真实 GPU
-一步更新对照和完整 loss/schedule 支持后才能完成。
+以及微型数据集的一步 CPU 和真实 Metal GPU forward→loss→VJP→Adam 调度。
+仍需完整 loss/schedule 支持、checkpoint 和 CLI 训练入口后才能完成。

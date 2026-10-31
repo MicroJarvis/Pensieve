@@ -5,12 +5,14 @@ use spirula_core::{CameraPose, Mat3, OpenCvDistortion, SplatSet};
 use spirula_core::{
     CancelToken, DomainError, ErrorCode, GaussianSplat, Vec3, quat_wxyz, try_quat_wxyz,
 };
+use spirula_gpu::GpuContext;
 use spirula_io::{LoadedRgbFrame, ParsedDataset};
 use spirula_render::{
     ColorSpace, CpuProjectionVjp, CpuRasterVjp, CpuTrainingForward, ProjectionVjpOptions,
     RasterVjpOptions, RenderPrimitive, RenderRequest, RenderThresholds, TrainingForwardOptions,
 };
 use spirula_render::{CompositeImage, ParameterGradient, ParameterVjpOutput, PixelGradient};
+use spirula_render::{GpuBackward, GpuRasterVjpOptions};
 
 fn err(code: ErrorCode, field: &str, message: &str) -> DomainError {
     DomainError::try_new(code, message)
@@ -196,6 +198,192 @@ pub struct CpuTrainingStep {
     pub loss: LossOptions,
     pub adam_options: AdamOptions,
     pub thresholds: RenderThresholds,
+}
+
+/// GPU forward/backward with host Adam. Parameters are re-uploaded at the
+/// next step through the existing render boundary; the persistent device model
+/// buffer is owned by a later optimization slice.
+pub struct GpuTrainingStep {
+    pub context: GpuContext,
+    pub parameters: Vec<TrainableSplat>,
+    pub adam: AdamState,
+    pub loss: LossOptions,
+    pub adam_options: AdamOptions,
+    pub thresholds: RenderThresholds,
+}
+
+impl GpuTrainingStep {
+    pub fn new(
+        context: GpuContext,
+        splats: Vec<GaussianSplat>,
+        loss: LossOptions,
+        adam_options: AdamOptions,
+    ) -> Result<Self, DomainError> {
+        if splats.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "splats",
+                "training scene is empty",
+            ));
+        }
+        Ok(Self {
+            context,
+            parameters: splats
+                .iter()
+                .copied()
+                .map(TrainableSplat::from_splat)
+                .collect(),
+            adam: AdamState::new(splats.len()),
+            loss,
+            adam_options,
+            thresholds: RenderThresholds::default(),
+        })
+    }
+}
+
+fn gpu_request(
+    parameters: &[TrainableSplat],
+    thresholds: RenderThresholds,
+    dataset: &ParsedDataset,
+    frame: &LoadedRgbFrame,
+) -> Result<RenderRequest, DomainError> {
+    let meta = dataset.frames.get(frame.frame_index).ok_or_else(|| {
+        err(
+            ErrorCode::InvalidArgument,
+            "frame",
+            "frame index is out of range",
+        )
+    })?;
+    let c = meta.c2w;
+    let rotation = Mat3::from_row_slice(&[c[0], c[1], c[2], c[4], c[5], c[6], c[8], c[9], c[10]]);
+    let translation = spirula_core::Vec3::new(c[3], c[7], c[11]);
+    let camera = spirula_core::PinholeCamera::try_new(
+        frame.width,
+        frame.height,
+        f64::from(meta.intrins[0]),
+        f64::from(meta.intrins[1]),
+        f64::from(meta.intrins[2]),
+        f64::from(meta.intrins[3]),
+        OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0)?,
+        CameraPose::try_new(rotation, translation)?,
+    )?;
+    let splats: Vec<_> = parameters
+        .iter()
+        .map(TrainableSplat::to_splat)
+        .collect::<Result<_, _>>()?;
+    RenderRequest::try_new(
+        camera,
+        SplatSet::try_from_splats(splats)?,
+        RenderPrimitive::Gaussian3d,
+        ColorSpace::LinearRgb,
+        0,
+        thresholds,
+    )
+}
+
+impl TrainingStep for GpuTrainingStep {
+    fn execute(
+        &mut self,
+        _plan: &TrainPlan,
+        dataset: &ParsedDataset,
+        batch: &[LoadedRgbFrame],
+        _schedule: StepSchedule,
+        cancel: &CancelToken,
+    ) -> Result<TrainingStepResult, DomainError> {
+        let mut total_loss = 0.0;
+        let mut summed = vec![
+            ParameterGradient {
+                source_index: 0,
+                mean: [0.0; 3],
+                rotation_wxyz: [0.0; 4],
+                scale_log: [0.0; 3],
+                opacity_logit: 0.0,
+                dc: [0.0; 3]
+            };
+            self.parameters.len()
+        ];
+        for frame in batch {
+            cancel.check()?;
+            let request = gpu_request(&self.parameters, self.thresholds, dataset, frame)?;
+            let (forward, _) = spirula_render::GpuTrainingForward::run_cancellable(
+                &mut self.context,
+                &request,
+                TrainingForwardOptions::default(),
+                cancel,
+            )?;
+            let target = frame
+                .rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|rgb| {
+                    [
+                        f64::from(rgb[0]) / 255.0,
+                        f64::from(rgb[1]) / 255.0,
+                        f64::from(rgb[2]) / 255.0,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let image_loss = rgb_loss(&forward.image, &target, self.loss)?;
+            total_loss += image_loss.value;
+            let backward = GpuBackward::run(
+                &mut self.context,
+                &request,
+                &forward,
+                &image_loss.gradients,
+                GpuRasterVjpOptions::default(),
+                cancel,
+            )?;
+            for (sum, gradient) in summed.iter_mut().zip(backward.parameters.gradients) {
+                sum.mean
+                    .iter_mut()
+                    .zip(gradient.mean)
+                    .for_each(|(a, b)| *a += b);
+                sum.rotation_wxyz
+                    .iter_mut()
+                    .zip(gradient.rotation_wxyz)
+                    .for_each(|(a, b)| *a += b);
+                sum.scale_log
+                    .iter_mut()
+                    .zip(gradient.scale_log)
+                    .for_each(|(a, b)| *a += b);
+                sum.opacity_logit += gradient.opacity_logit;
+                sum.dc
+                    .iter_mut()
+                    .zip(gradient.dc)
+                    .for_each(|(a, b)| *a += b);
+            }
+        }
+        if batch.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "batch",
+                "training batch is empty",
+            ));
+        }
+        let inv = 1.0 / batch.len() as f64;
+        for g in &mut summed {
+            g.mean.iter_mut().for_each(|v| *v *= inv);
+            g.rotation_wxyz.iter_mut().for_each(|v| *v *= inv);
+            g.scale_log.iter_mut().for_each(|v| *v *= inv);
+            g.opacity_logit *= inv;
+            g.dc.iter_mut().for_each(|v| *v *= inv);
+        }
+        let gradients = ParameterVjpOutput {
+            contract_version: spirula_render::PARAMETER_VJP_CONTRACT_VERSION,
+            gradients: summed,
+            retained_host_bytes: (self.parameters.capacity()
+                * std::mem::size_of::<ParameterGradient>()) as u64
+                + 256,
+            host_peak_bound_bytes: u64::MAX,
+        };
+        self.adam
+            .update(&mut self.parameters, &gradients, self.adam_options, cancel)?;
+        Ok(TrainingStepResult {
+            loss: total_loss * inv,
+            splats: self.parameters.len() as u64,
+        })
+    }
 }
 
 impl CpuTrainingStep {
