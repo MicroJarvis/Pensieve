@@ -8,6 +8,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+sha2.workspace = true
 spirula-core = { path = "../spirula-core" }
 spirula-gpu = { path = "../spirula-gpu" }
 

@@ -207,7 +207,7 @@ verify 8/8（23.2 s），独立审核通过。P4-F05 已完成（代码 tip `74c
 expected 与 median ray depth、独立 golden、清除与资源失败回收证据；GPU 必需
 verify 8/8（29.1 s），独立审核通过。P4-F06 已完成 readback 与真实 CLI 预览；P4-F07
 已完成训练前向状态契约（代码 tip `d76078e`），P4-F08 已完成 CPU raster/compositing
-VJP（代码 tip `20bce14`）；当前为 P4-F09。
+VJP（代码 tip `4f524b4`）；当前为 P4-F09。
 
 预览里程碑：P4-F01 至 P4-F06 经早期 application/CLI 生成稳定预览，
 CPU/GPU 和图像容差通过。P4-F07 已补齐 CPU 训练前向状态与索引契约，P4-F08
@@ -504,3 +504,9 @@ CLI → 原子 PNG；schema 2 隔离包附带 request/PLY 样本，schema 1 保�
 package-check、无源码 package-run 的真实预览 golden 和 Metal smoke 均通过。
 P4-F07 随后补齐 CPU 训练前向状态、visible/full 映射、Save/Recompute 策略和
 保留字节预算；P4-F08 补齐 CPU raster/compositing VJP；当前继续推进 P4-F09。
+
+
+2026-10-31 P4-F07/P4-F08 验收修复：CPU-only 初始实现不足以证明整条训练路径。
+现已补真实 GPU 保存状态/CPU/preview 对照、请求身份、资源分配前预检，修正
+expected-depth VJP 并覆盖多层/跨 tile/生产阈值；精确结果见 Phase 4 契约。
+P4-F09 仍为当前，P4-F10 继续负责 GPU 梯度能力、聚合与完整可微渲染验收。

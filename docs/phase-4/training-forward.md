@@ -1,43 +1,68 @@
 # P4-F07：训练前向状态与索引契约
 
-状态：**已完成**。Owner：`spirula-render`。代码入口为
-`CpuTrainingForward`，公开契约版本为
-`TRAINING_FORWARD_CONTRACT_VERSION = 1`。
+状态：**已完成**。Owner：`spirula-render`。入口为 `CpuTrainingForward` 和
+`GpuTrainingForward`，`TRAINING_FORWARD_CONTRACT_VERSION = 2`。初始 CPU
+实现 tip `d76078e`；2026-10-31 验收补齐真实 GPU 保存路径与请求身份检查。
 
-本功能固定训练前向的状态边界，不实现 loss、VJP、优化器或 application
-worker。它复用 P4-F03 至 P4-F05 的 CPU reference 管线，因此后续反向路径
-可以使用与预览相同的投影、tile、排序、覆盖和浮点合成结果。
+## 参考和执行路径
 
-## 状态布局
+复用 P4-F03 至 P4-F05 的投影、tile、排序和合成约定。C++ 固定参考为
+`9a24f099…`，`engine/EngineForward.cpp` 与
+`kernels/raster/RasterizationEval3DFwd_kernel.cuh:145-322`。不实现 loss、
+参数 VJP、优化器或 application worker。
 
-`TrainingForwardState` 不拥有调用者的 `RenderRequest` 或场景；它只拥有本次
-前向生成的中间结果和浮点图像：
+CPU 训练前向与公开 CPU preview 完全一致；GPU 训练前向复用
+`GpuCompositor` 的同一次真实 projection → scan → emission → radix →
+composite 调用，保存该调用的中间结果，浮点图像与公开 GPU preview 完全一致。
+GPU 阶段仍经 host readback 交接，返回时 GPU buffer/staging 已释放；这是
+有界的正确性基线，尚不是 device-resident 训练路径。
 
-- `visible_to_full`：可见 splat 的紧凑索引到完整场景索引；
-- `full_to_visible`：完整场景索引到紧凑索引，`NO_SOURCE` 表示被裁剪；
-- `TileBins` 和 `SortedRaster`：仅在 `ForwardStatePolicy::Save` 下保留；
-- `CompositeImage`：浮点 RGB、transmittance、alpha、expected depth 和 median depth；
-- `retained_host_bytes`：按 Vec capacity 和元素布局核算的最终保留字节数。
+## 状态和生命周期
 
-`ForwardStatePolicy::Recompute` 只保留图像和索引元数据；调用
-`TrainingForwardState::recompute` 或重新调用 `CpuTrainingForward::run` 可得到
-保存中间状态。状态在构造和公开 `validate` 入口均检查版本、尺寸、索引双射、
-中间 buffer 结构和预算。
+`TrainingForwardState` 拥有中间结果和浮点图像，不复制调用者场景：
 
-## 验收
+- 私有 SHA-256 digest 绑定相机、位姿、所有场景参数、模式和阈值；反向拒绝
+  同数量但内容已变的请求，避免旧投影和新颜色混用。
+- `visible_to_full` / `full_to_visible` 是投影候选到完整场景的映射，
+  `NO_SOURCE` 表示被裁剪；“visible”不保证该 splat 最终贡献像素。
+- `TileBins` / `SortedRaster` 仅在 `ForwardStatePolicy::Save` 保留。
+- `CompositeImage` 保留浮点 RGB、T、alpha、expected/median depth。
+- `ForwardStatePolicy::Recompute` 丢弃中间结果。再次运行相同 request/options
+  可重算；`TrainingForwardState::recompute` 是 CPU Save 重算入口。
+- `retained_host_bytes` 按实际 Vec capacity 核算；克隆重新核算新容量。
+  `validate` 检查版本、尺寸、索引双射、映射/投影一致、阈值、有限像素、
+  中间结构和保留字节计数。
 
-```text
-cargo fmt --all -- --check
-cargo test -p spirula-render forward -- --nocapture
-cargo clippy -p spirula-render --all-targets --all-features -- -D warnings
-```
+沿用 `SplatSet` 的非空场景契约；零 splat 输入仍被领域入口拒绝。全量被裁剪
+时，紧凑映射为空、全量映射全为 `NO_SOURCE`，GPU 合成 shader 写出背景。
 
-覆盖项包括：
+## 资源和取消
 
-1. 训练前向浮点图像与公开 CPU preview compositor 完全一致；
-2. 一个可见 splat 与一个相机后 splat 的 visible/full 映射；
-3. Save/Recompute 生命周期和重算一致性；
-4. 保留状态预算不足时的稳定拒绝。
+执行前以 `N`、`P_upper=min(N*T,max_pairs)`、tile 数 `T` 和像素数 `M`
+保守预检阶段峰值与最终状态。retained 上界包含双份 F03 Vec 增长余量、
+F04 pairs/ranges/pixels、浮点图像和两份映射；Recompute 只计图像和映射。
+整个调用的 `composite.max_host_bytes` 还包括阶段 scratch，不能只检查返回值。
+预算不足在进入投影/排序/GPU 分配前拒绝；嵌套阶段预算保留映射开销。
 
-GPU 前向 buffer 的保存与 GPU VJP 属于 P4-F08 至 P4-F10；本功能不把 CPU
-reference 结果冒充 GPU 训练完成。
+`run_cancellable` 在入场、阶段交接与返回前检查取消；CPU 合成逐行检查。
+CPU tile/sort 阶段本身不可抢占，GPU 已提交工作沿用有界 wait/owner 回收契约，
+取消不发布部分状态。无额外持久化产物或后台队列。
+
+## 验收证据（2026-10-31）
+
+唯一完整门禁：`SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify`。
+GPU 测试必须在允许访问 Metal 的环境执行；本机沙箱内 `EnumerateEmpty`，
+沙箱外设备诊断确认 Apple M5 Max / Metal、wgpu 30.0.1。
+
+定位测试：`cargo test -p spirula-render --test p4_f07_training_forward -- --nocapture`。
+真实 GPU 3/3：保存状态/CPU/preview 对照、全裁剪背景、取消和 host/state/GPU
+预算拒绝后重试。CPU forward 4/4：映射、Save/Recompute、预算、克隆与元数据。
+
+160×120、65 sources（64 candidates）、19200 pairs：retained **2009840 B**，
+host 阶段上界 **3601944 B**，GPU 阶段上界 **1860544 B**，CPU f64 与 GPU
+f32 最大绝对误差 **6.634630973501032e-7**（RGB/T/expected/median；容限
+`2e-5`）；GPU preview 像素逐位相等。返回后 GPU current/pending 均为零，
+Save 丢弃和 Recompute 均经测试。字节为 buffer/staging/Vec payload 记账，
+不代表设备整体显存或进程 RSS；不作性能优化或训练吞吐声明。
+
+完整门禁结果见 [Phase 4 README](README.md) 的验收补齐记录。

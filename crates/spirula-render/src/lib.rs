@@ -37,7 +37,7 @@ pub use compositing::{
     CpuCompositor, sh0_to_color,
 };
 pub use forward::{
-    CpuTrainingForward, ForwardStatePolicy, TRAINING_FORWARD_CONTRACT_VERSION,
+    CpuTrainingForward, ForwardStatePolicy, GpuTrainingForward, TRAINING_FORWARD_CONTRACT_VERSION,
     TrainingForwardOptions, TrainingForwardState,
 };
 pub use gpu_compositing::{CompositeMetrics, GpuCompositor};

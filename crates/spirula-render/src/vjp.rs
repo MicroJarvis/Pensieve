@@ -6,7 +6,7 @@
 
 use crate::sort_raster::coverage_alpha;
 use crate::{ProjectedTileSplat, RenderRequest, TrainingForwardState};
-use spirula_core::{ContextKey, DomainError, ErrorCode};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use std::mem::size_of;
 
 pub const RASTER_VJP_CONTRACT_VERSION: u32 = 1;
@@ -110,6 +110,9 @@ pub struct RasterVjpOutput {
     pub cutoff_skipped_layers: u64,
     pub early_out_pixels: u64,
     pub retained_host_bytes: u64,
+    /// Call-owned output, color table, reusable layer stack and validation scratch.
+    /// Excludes caller-owned saved forward state and pixel gradients.
+    pub host_peak_bound_bytes: u64,
 }
 
 impl RasterVjpOutput {
@@ -135,7 +138,19 @@ impl RasterVjpOutput {
                     "image size overflows usize",
                 )
             })?;
-        if self.gradients.len() != full_splat_count || self.processed_pixels as usize != pixels {
+        if self.width == 0
+            || self.height == 0
+            || self.gradients.len() != full_splat_count
+            || self.processed_pixels != pixels as u64
+            || self
+                .gradients
+                .iter()
+                .enumerate()
+                .any(|(i, gradient)| gradient.source_index as usize != i)
+            || self.host_peak_bound_bytes < self.retained_host_bytes
+            || self.retained_host_bytes
+                != (self.gradients.capacity() * size_of::<SourceGradient>()) as u64 + 256
+        {
             return Err(error(
                 ErrorCode::InvalidArgument,
                 "output",
@@ -172,7 +187,24 @@ impl CpuRasterVjp {
         pixel_gradients: &[PixelGradient],
         options: RasterVjpOptions,
     ) -> Result<RasterVjpOutput, DomainError> {
-        state.validate()?;
+        Self::run_cancellable(
+            request,
+            state,
+            pixel_gradients,
+            options,
+            &CancelToken::new(),
+        )
+    }
+
+    pub fn run_cancellable(
+        request: &RenderRequest,
+        state: &TrainingForwardState,
+        pixel_gradients: &[PixelGradient],
+        options: RasterVjpOptions,
+        cancel: &CancelToken,
+    ) -> Result<RasterVjpOutput, DomainError> {
+        cancel.check()?;
+        request.validate()?;
         let (Some(bins), Some(sorted)) = (&state.bins, &state.sorted) else {
             return Err(error(
                 ErrorCode::InvalidArgument,
@@ -221,17 +253,37 @@ impl CpuRasterVjp {
                     "gradient bytes overflow",
                 )
             })?;
-        if gradient_bytes > options.max_host_bytes {
+        let max_layers = sorted
+            .tile_ranges
+            .iter()
+            .map(|range| range.count as usize)
+            .max()
+            .unwrap_or(0);
+        // Includes the saved-state validator's pair bitmap and all call-owned
+        // scratch. The caller-owned request/state/pixel gradients are excluded.
+        let peak_bytes = gradient_bytes
+            .checked_add(
+                (request.scene.len() as u64)
+                    .checked_mul(size_of::<[f64; 3]>() as u64)
+                    .ok_or_else(|| range("host_bytes"))?,
+            )
+            .and_then(|v| {
+                v.checked_add((max_layers as u64).checked_mul(size_of::<Layer>() as u64)?)
+            })
+            .and_then(|v| v.checked_add(sorted.pairs.len() as u64))
+            .ok_or_else(|| range("host_bytes"))?;
+        if peak_bytes > options.max_host_bytes {
             return Err(error(
                 ErrorCode::ValueOutOfRange,
                 "max_host_bytes",
                 format!(
-                    "raster-vjp needs {gradient_bytes} bytes, budget is {}",
+                    "raster-vjp peak needs {peak_bytes} bytes, budget is {}",
                     options.max_host_bytes
                 ),
             ));
         }
 
+        state.validate_for_request(request)?;
         let colors = crate::compositing::collect_scene_sh0_colors(request)?;
         let mut gradients = (0..request.scene.len())
             .map(|source| SourceGradient::zero(source as u32))
@@ -240,16 +292,24 @@ impl CpuRasterVjp {
         let mut cutoff_skipped_layers = 0u64;
         let mut early_out_pixels = 0u64;
 
+        let mut layers = Vec::with_capacity(max_layers);
         for (pixel_index, pixel_gradient) in pixel_gradients.iter().copied().enumerate() {
+            cancel.check()?;
+            layers.clear();
             let x = (pixel_index as u32) % state.width;
             let y = (pixel_index as u32) / state.width;
             let tile = (y / sorted.tile_size) * bins.tiles_x + (x / sorted.tile_size);
             let tile_range = sorted.tile_ranges[tile as usize];
             let end = (tile_range.start + tile_range.count) as usize;
             let px = [f64::from(x) + 0.5, f64::from(y) + 0.5];
-            let mut layers = Vec::new();
             let mut t = 1.0_f64;
-            for pair in &sorted.pairs[tile_range.start as usize..end] {
+            for (layer_index, pair) in sorted.pairs[tile_range.start as usize..end]
+                .iter()
+                .enumerate()
+            {
+                if layer_index % 256 == 0 {
+                    cancel.check()?;
+                }
                 let projected = bins.projected[pair.source_index as usize]
                     .as_ref()
                     .ok_or_else(|| range("pair_source"))?;
@@ -298,6 +358,7 @@ impl CpuRasterVjp {
             cutoff_skipped_layers,
             early_out_pixels,
             retained_host_bytes: gradient_bytes,
+            host_peak_bound_bytes: peak_bytes,
         };
         output.validate(request.scene.len())?;
         Ok(output)
@@ -336,10 +397,11 @@ fn backprop_pixel(
         .map(|(gradient, bg)| gradient * bg)
         .sum::<f64>()
         - pixel_gradient.alpha;
-    let mut d_depth_acc = 0.0;
+    let denominator = weight.max(1e-10);
+    let d_depth_acc = pixel_gradient.expected_depth / denominator;
     if weight > 1e-10 {
-        d_depth_acc += pixel_gradient.expected_depth / weight;
-        d_t -= pixel_gradient.expected_depth * depth_acc / (weight * weight);
+        // d(C / (1-T))/dT is positive; below the clamp only C varies.
+        d_t += pixel_gradient.expected_depth * depth_acc / (weight * weight);
     }
 
     for layer in layers.iter().rev() {
@@ -395,7 +457,7 @@ fn alpha_derivatives(
     let c = xx * inv_det;
     let sigma = 0.5 * (a * dx * dx + c * dy * dy) - b * dx * dy;
     let raw = projected.opacity * (-sigma).exp();
-    if alpha >= 0.999 - 1e-12 || raw >= 0.999 {
+    if raw >= 0.999 {
         return Ok(AlphaDerivatives {
             d_opacity: 0.0,
             d_sigma_d_pixel: [0.0; 2],
@@ -576,5 +638,290 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+    }
+
+    fn layered_request(width: u32, height: u32) -> RenderRequest {
+        let mut req = request(0.0, [0.3, 0.1, 0.0]);
+        req.camera = PinholeCamera::try_new(
+            width,
+            height,
+            4.0,
+            4.2,
+            width as f64 / 2.0,
+            height as f64 / 2.0,
+            OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0).unwrap(),
+            CameraPose::identity(),
+        )
+        .unwrap();
+        req.scene = SplatSet::try_from_splats(
+            (0..3)
+                .map(|i| {
+                    GaussianSplat::try_new(
+                        try_vec3(0.12, -0.08, -1.2 - i as f64 * 0.7).unwrap(),
+                        Quat::identity(),
+                        try_vec3(0.2, -0.1, 0.0).unwrap(),
+                        -0.4 + i as f64 * 0.1,
+                        try_vec3(0.2 + i as f64 * 0.2, -0.3, 0.1).unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap();
+        req
+    }
+
+    #[test]
+    fn multilayer_projected_vjp_matches_finite_differences_across_tiles() {
+        // Different depths/colors, off-center anisotropic footprints and 6
+        // tiles exercise occlusion plus accumulation of the same full source.
+        let req = layered_request(17, 9);
+        let saved = state(&req);
+        let pixel = PixelGradient {
+            rgb: [0.3, -0.2, 0.4],
+            alpha: -0.1,
+            expected_depth: 0.7,
+            ..PixelGradient::ZERO
+        };
+        let output = CpuRasterVjp::run(
+            &req,
+            &saved,
+            &vec![pixel; 17 * 9],
+            RasterVjpOptions::default(),
+        )
+        .unwrap();
+        let sorted = saved.sorted.as_ref().unwrap();
+        let colors = crate::compositing::collect_scene_sh0_colors(&req).unwrap();
+        let objective = |bins: &crate::TileBins, colors: &[[f64; 3]]| {
+            let image = crate::compositing::compose_from_sorted(
+                bins,
+                sorted,
+                colors,
+                req.thresholds.alpha_cutoff,
+                req.thresholds.early_out_transmittance,
+                crate::CompositeOptions {
+                    background: saved.image.background,
+                    ..crate::CompositeOptions::default()
+                },
+            )
+            .unwrap();
+            image
+                .pixels
+                .iter()
+                .map(|p| {
+                    p.rgb.iter().zip(pixel.rgb).map(|(v, g)| v * g).sum::<f64>()
+                        + p.alpha * pixel.alpha
+                        + p.expected_depth * pixel.expected_depth
+                })
+                .sum::<f64>()
+        };
+        let eps = 1e-5;
+        let mut max_absolute_error = 0.0_f64;
+        for source in 0..3 {
+            let g = output.gradients[source];
+            let analytic = [
+                g.pixel[0],
+                g.pixel[1],
+                g.covariance[0],
+                g.covariance[1],
+                g.covariance[2],
+                g.opacity,
+                g.ray_depth,
+                g.color[0],
+                g.color[1],
+                g.color[2],
+            ];
+            for (parameter, expected) in analytic.into_iter().enumerate() {
+                let evaluate = |delta: f64| {
+                    let mut bins = saved.bins.as_ref().unwrap().clone();
+                    let mut colors = colors.clone();
+                    let p = bins.projected[source].as_mut().unwrap();
+                    match parameter {
+                        0..=1 => p.pixel[parameter] += delta,
+                        2..=4 => p.covariance[parameter - 2] += delta,
+                        5 => p.opacity += delta,
+                        6 => p.ray_depth += delta,
+                        _ => colors[source][parameter - 7] += delta,
+                    }
+                    objective(&bins, &colors)
+                };
+                let finite = (evaluate(eps) - evaluate(-eps)) / (2.0 * eps);
+                max_absolute_error = max_absolute_error.max((expected - finite).abs());
+                let tolerance = 1e-6 + 2e-5 * finite.abs();
+                assert!(
+                    (expected - finite).abs() < tolerance,
+                    "source={source} parameter={parameter} analytic={expected} finite={finite} tolerance={tolerance}"
+                );
+            }
+        }
+        eprintln!(
+            "raster_vjp_f64 parameters=30 eps={eps:e} max_absolute_error={max_absolute_error:e} tolerance=1e-6+2e-5*abs(reference) host_peak={} retained={}",
+            output.host_peak_bound_bytes, output.retained_host_bytes
+        );
+        assert!(
+            CpuRasterVjp::run(
+                &req,
+                &saved,
+                &vec![pixel; 17 * 9],
+                RasterVjpOptions {
+                    max_host_bytes: output.retained_host_bytes
+                }
+            )
+            .is_err(),
+            "budget must cover layer/color/validation scratch as well as output"
+        );
+    }
+
+    #[test]
+    fn normalized_single_layer_depth_has_zero_opacity_derivative() {
+        let req = request(0.35, [0.3, 0.1, 0.0]);
+        let output = CpuRasterVjp::run(
+            &req,
+            &state(&req),
+            &[PixelGradient {
+                expected_depth: 1.0,
+                ..PixelGradient::ZERO
+            }],
+            RasterVjpOptions::default(),
+        )
+        .unwrap();
+        assert!(output.gradients[0].opacity.abs() < 1e-12);
+        assert!((output.gradients[0].ray_depth - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tiny_depth_weight_keeps_numerator_derivative_below_denominator_clamp() {
+        let mut req = request(-30.0, [0.0; 3]);
+        req.thresholds.alpha_cutoff = 1e-15;
+        let saved = state(&req);
+        let output = CpuRasterVjp::run(
+            &req,
+            &saved,
+            &[PixelGradient {
+                expected_depth: 1.0,
+                ..PixelGradient::ZERO
+            }],
+            RasterVjpOptions::default(),
+        )
+        .unwrap();
+        let opacity = req.scene.splats()[0].opacity();
+        assert!(1.0 - saved.image.pixels[0].transmittance < 1e-10);
+        assert!((output.gradients[0].opacity / 1e10 - 1.0).abs() < 1e-12);
+        assert!((output.gradients[0].ray_depth - opacity / 1e-10).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hard_cutoff_early_out_and_alpha_clamp_keep_production_branches() {
+        let mut req = request(0.0, [0.2; 3]);
+        req.thresholds.alpha_cutoff = 0.5;
+        let output = CpuRasterVjp::run(
+            &req,
+            &state(&req),
+            &[PixelGradient {
+                rgb: [1.0; 3],
+                ..PixelGradient::ZERO
+            }],
+            RasterVjpOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(output.gradients, vec![SourceGradient::zero(0)]);
+
+        let base = req.scene.splats()[0];
+        req.thresholds = RenderThresholds {
+            alpha_cutoff: 1e-4,
+            early_out_transmittance: 0.25,
+        };
+        req.scene = SplatSet::try_from_splats(vec![base; 3]).unwrap();
+        let output = CpuRasterVjp::run(
+            &req,
+            &state(&req),
+            &[PixelGradient {
+                rgb: [1.0; 3],
+                ..PixelGradient::ZERO
+            }],
+            RasterVjpOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(output.processed_layers, 1);
+        assert_eq!(output.early_out_pixels, 1);
+        assert_eq!(output.gradients[1], SourceGradient::zero(1));
+        assert_eq!(output.gradients[2], SourceGradient::zero(2));
+
+        let req = request(20.0, [0.0; 3]);
+        let output = CpuRasterVjp::run(
+            &req,
+            &state(&req),
+            &[PixelGradient {
+                alpha: 1.0,
+                ..PixelGradient::ZERO
+            }],
+            RasterVjpOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(output.gradients[0].opacity, 0.0);
+        let mut projected = state(&req).bins.unwrap().projected[0].unwrap();
+        projected.opacity = 0.999 - 5e-13;
+        let alpha = coverage_alpha(projected, [0.5; 2]).unwrap();
+        assert_eq!(
+            alpha_derivatives(projected, alpha, 1e-4, [0.5; 2])
+                .unwrap()
+                .d_opacity,
+            1.0
+        );
+    }
+
+    #[test]
+    fn changed_request_corrupt_state_and_nonfinite_gradient_are_rejected() {
+        let req = request(0.0, [0.3, 0.1, 0.0]);
+        let saved = state(&req);
+        let check = |req: &RenderRequest, saved: &TrainingForwardState, g| {
+            CpuRasterVjp::run(req, saved, &[g], RasterVjpOptions::default()).unwrap_err()
+        };
+        assert_eq!(
+            check(&request(0.1, [0.3, 0.1, 0.0]), &saved, PixelGradient::ZERO).code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            check(&request(0.0, [0.4, 0.1, 0.0]), &saved, PixelGradient::ZERO).code(),
+            ErrorCode::InvalidArgument
+        );
+        let mut changed = req.clone();
+        changed.thresholds.early_out_transmittance = 0.1;
+        assert_eq!(
+            check(&changed, &saved, PixelGradient::ZERO).code(),
+            ErrorCode::InvalidArgument
+        );
+        let mut corrupt = saved.clone();
+        corrupt.image.pixels[0].rgb[0] = f64::NAN;
+        assert_eq!(
+            check(&req, &corrupt, PixelGradient::ZERO).code(),
+            ErrorCode::ValueOutOfRange
+        );
+        assert_eq!(
+            check(
+                &req,
+                &saved,
+                PixelGradient {
+                    alpha: f64::NAN,
+                    ..PixelGradient::ZERO
+                }
+            )
+            .code(),
+            ErrorCode::ValueOutOfRange
+        );
+        let cancel = CancelToken::new();
+        cancel.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            CpuRasterVjp::run_cancellable(
+                &req,
+                &saved,
+                &[PixelGradient::ZERO],
+                RasterVjpOptions::default(),
+                &cancel
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::Canceled
+        );
     }
 }

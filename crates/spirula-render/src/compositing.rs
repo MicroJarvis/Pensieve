@@ -537,6 +537,27 @@ pub(crate) fn compose_from_sorted(
     early_out: f64,
     options: CompositeOptions,
 ) -> Result<CompositeImage, DomainError> {
+    compose_from_sorted_cancellable(
+        bins,
+        sorted,
+        colors,
+        cutoff,
+        early_out,
+        options,
+        &spirula_core::CancelToken::new(),
+    )
+}
+
+pub(crate) fn compose_from_sorted_cancellable(
+    bins: &TileBins,
+    sorted: &SortedRaster,
+    colors: &[[f64; 3]],
+    cutoff: f64,
+    early_out: f64,
+    options: CompositeOptions,
+    cancel: &spirula_core::CancelToken,
+) -> Result<CompositeImage, DomainError> {
+    cancel.check()?;
     bins.validate()?;
     sorted.validate_against(bins)?;
     validate_cutoff(cutoff)?;
@@ -564,6 +585,7 @@ pub(crate) fn compose_from_sorted(
     let bg = options.background.rgb();
     let mut pixels = Vec::with_capacity(m as usize);
     for y in 0..sorted.height {
+        cancel.check()?;
         for x in 0..sorted.width {
             pixels.push(composite_pixel(
                 bins, sorted, colors, x, y, cutoff, early_out, bg,

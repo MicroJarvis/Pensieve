@@ -149,6 +149,16 @@ impl GpuCompositor {
         options: CompositeOptions,
         cancel: &CancelToken,
     ) -> Result<(CompositeImage, CompositeMetrics), DomainError> {
+        Self::compose_saved_cancellable(ctx, request, options, cancel)
+            .map(|(image, metrics, _, _)| (image, metrics))
+    }
+
+    pub(crate) fn compose_saved_cancellable(
+        ctx: &mut GpuContext,
+        request: &RenderRequest,
+        options: CompositeOptions,
+        cancel: &CancelToken,
+    ) -> Result<(CompositeImage, CompositeMetrics, TileBins, SortedRaster), DomainError> {
         request.validate()?;
         let options = options.capped();
         options.background.validate()?;
@@ -574,7 +584,7 @@ fn execute(
     early_out: f64,
     entry_peak: u64,
     cancel: &CancelToken,
-) -> Result<(CompositeImage, CompositeMetrics), DomainError> {
+) -> Result<(CompositeImage, CompositeMetrics, TileBins, SortedRaster), DomainError> {
     let (bins, tile_metrics) =
         GpuTileBuilder::build_cancellable(ctx, request, options.tile, cancel)?;
     require_empty_pending(ctx)?;
@@ -607,7 +617,7 @@ fn execute(
 
     let colors = collect_scene_sh0_colors(request)?;
     // Always dispatch composite — including P=0 — so every pixel is shader-written.
-    dispatch_composite(
+    let (image, metrics) = dispatch_composite(
         ctx,
         &bins,
         &sorted,
@@ -620,5 +630,6 @@ fn execute(
         tile_metrics.dispatch_count + sort_metrics.dispatch_count,
         entry_peak.max(mid_peak),
         cancel,
-    )
+    )?;
+    Ok((image, metrics, bins, sorted))
 }

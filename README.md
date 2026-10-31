@@ -84,8 +84,8 @@ facade and IO request/PNG adapters; presentation keeps its narrow GPU edge.
 P1-F08 adds versioned performance reports and the `spirula-perf-sample`
 binary in `spirula-core`/`spirula-io`. `spirula-cli` is the P1-F09 process
 adapter (help/capabilities, fake probe, SIGINT, optional disk diagnostics);
-real headless GPU preview is available (P4-F06); P4-F07 supplies the CPU
-training-forward state contract and P4-F08 supplies the CPU raster/compositing
+real headless GPU preview is available (P4-F06); P4-F07 supplies CPU and real GPU
+training-forward saved state and P4-F08 supplies the CPU raster/compositing
 VJP reference. Training remains later.
 Plan current work is **P4-F09** in
 [docs/project-plan.md](docs/project-plan.md). GPU diagnose (enumerate,
@@ -118,5 +118,7 @@ output to opaque RGB8 PNG through the shared session, with atomic publication,
 cancellation, resource recovery and a source-free runnable package sample.
 Required-GPU verify passed **8/8 (80.1 s)**; the reviewed commit also passed
 clean archive packaging and isolated preview/smoke. P4-F07 adds the versioned
-CPU training-forward state, visible/full mapping, Save/Recompute policy and
-retained-byte budget for the later VJP stages.
+CPU/GPU training-forward state, visible/full mapping, Save/Recompute policy,
+request identity and allocation preflight. P4-F08 has multilayer CPU numerical
+VJP checks, including production cutoff/early-out and normalized depth; GPU
+backward and the training worker are still pending.

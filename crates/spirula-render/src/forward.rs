@@ -1,18 +1,18 @@
 //! P4-F07: versioned training-forward outputs and visible/full index mapping.
 //!
-//! The forward state owns render intermediates, but never owns the caller's
-//! scene. This keeps the state cheap to drop and gives the later backward path
-//! an explicit lifetime boundary. GPU backward kernels are P4-F08+; this
-//! feature establishes the CPU reference state and its parity contract first.
+//! The forward state owns render intermediates and binds them to a digest of
+//! the caller's scene/camera. CPU and GPU runs share this ownership boundary.
 
 use crate::compositing::{
-    CompositeImage, CompositeOptions, CpuCompositor, bins_payload_bytes, compose_from_sorted,
+    CompositeImage, CompositeOptions, CpuCompositor, bins_payload_bytes,
+    compose_from_sorted_cancellable,
 };
 use crate::{CpuSortRaster, CpuTileBuilder, NO_SOURCE, RenderRequest, SortedRaster, TileBins};
-use spirula_core::{ContextKey, DomainError, ErrorCode};
+use sha2::{Digest, Sha256};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use std::mem::size_of;
 
-pub const TRAINING_FORWARD_CONTRACT_VERSION: u32 = 1;
+pub const TRAINING_FORWARD_CONTRACT_VERSION: u32 = 2;
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -36,8 +36,8 @@ pub enum ForwardStatePolicy {
 pub struct TrainingForwardOptions {
     pub composite: CompositeOptions,
     pub state_policy: ForwardStatePolicy,
-    /// Final retained state budget. Stage allocations use
-    /// `composite.max_host_bytes` and are released before this is checked.
+    /// Retained state budget, conservatively checked before stage allocations.
+    /// The full call peak is capped separately by `composite.max_host_bytes`.
     pub max_state_host_bytes: u64,
 }
 
@@ -52,9 +52,12 @@ impl Default for TrainingForwardOptions {
 }
 
 /// Forward outputs that are stable enough for a later loss/VJP stage.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct TrainingForwardState {
     pub contract_version: u32,
+    // Bind backward to exact camera/scene/threshold values without duplicating
+    // the full scene or depending on its allocation address.
+    request_digest: [u8; 32],
     pub state_policy: ForwardStatePolicy,
     pub width: u32,
     pub height: u32,
@@ -71,6 +74,35 @@ pub struct TrainingForwardState {
     /// Floating-point forward output used by the loss stage.
     pub image: CompositeImage,
     pub retained_host_bytes: u64,
+}
+
+impl Clone for TrainingForwardState {
+    fn clone(&self) -> Self {
+        let mut cloned = Self {
+            contract_version: self.contract_version,
+            request_digest: self.request_digest,
+            state_policy: self.state_policy,
+            width: self.width,
+            height: self.height,
+            full_splat_count: self.full_splat_count,
+            visible_to_full: self.visible_to_full.clone(),
+            full_to_visible: self.full_to_visible.clone(),
+            bins: self.bins.clone(),
+            sorted: self.sorted.clone(),
+            image: self.image.clone(),
+            retained_host_bytes: 0,
+        };
+        // Vec::clone may shrink spare capacity; account the new allocations.
+        cloned.retained_host_bytes = retained_bytes(
+            &cloned.visible_to_full,
+            &cloned.full_to_visible,
+            cloned.bins.as_ref(),
+            cloned.sorted.as_ref(),
+            &cloned.image,
+        )
+        .expect("cloned state fits the source address space");
+        cloned
+    }
 }
 
 impl TrainingForwardState {
@@ -91,17 +123,15 @@ impl TrainingForwardState {
                 "visible/full index mapping has an invalid length",
             ));
         }
-        let mut seen = vec![false; full];
         for (visible, &source) in self.visible_to_full.iter().enumerate() {
             let source = source as usize;
-            if source >= full || seen[source] || self.full_to_visible[source] != visible as u32 {
+            if source >= full || self.full_to_visible[source] != visible as u32 {
                 return Err(error(
                     ErrorCode::InvalidArgument,
                     "index_mapping",
                     "visible/full index mapping is not bijective",
                 ));
             }
-            seen[source] = true;
         }
         for (source, &visible) in self.full_to_visible.iter().enumerate() {
             if visible != NO_SOURCE {
@@ -117,7 +147,10 @@ impl TrainingForwardState {
                 }
             }
         }
-        if self.image.width != self.width
+        if self.width == 0
+            || self.height == 0
+            || self.image.contract_version != crate::COMPOSITE_CONTRACT_VERSION
+            || self.image.width != self.width
             || self.image.height != self.height
             || self.image.pixels.len() != self.width as usize * self.height as usize
         {
@@ -126,6 +159,29 @@ impl TrainingForwardState {
                 "image",
                 "training-forward image dimensions do not match state",
             ));
+        }
+        self.image.background.validate()?;
+        let thresholds = crate::RenderThresholds {
+            alpha_cutoff: self.image.alpha_cutoff,
+            early_out_transmittance: self.image.early_out_transmittance,
+        };
+        if !thresholds.alpha_cutoff.is_finite()
+            || thresholds.alpha_cutoff <= 0.0
+            || thresholds.alpha_cutoff > 1.0
+            || !thresholds.early_out_transmittance.is_finite()
+            || thresholds.early_out_transmittance <= 0.0
+            || thresholds.early_out_transmittance > 1.0
+            || self.image.effective_alpha_cutoff != thresholds.alpha_cutoff as f32
+            || self.image.effective_early_out != thresholds.early_out_transmittance as f32
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "thresholds",
+                "invalid saved thresholds",
+            ));
+        }
+        for pixel in &self.image.pixels {
+            pixel.validate_finite()?;
         }
         if self.state_policy == ForwardStatePolicy::Save {
             let (Some(bins), Some(sorted)) = (&self.bins, &self.sorted) else {
@@ -140,6 +196,15 @@ impl TrainingForwardState {
             if bins.projected.len() != full
                 || sorted.width != self.width
                 || sorted.height != self.height
+                || bins.projection_alpha_cutoff != self.image.alpha_cutoff
+                || sorted.alpha_cutoff != self.image.alpha_cutoff
+                || bins
+                    .projected
+                    .iter()
+                    .enumerate()
+                    .any(|(source, projected)| {
+                        projected.is_some() != (self.full_to_visible[source] != NO_SOURCE)
+                    })
             {
                 return Err(error(
                     ErrorCode::InvalidArgument,
@@ -154,7 +219,39 @@ impl TrainingForwardState {
                 "recompute state must not retain intermediates",
             ));
         }
+        if self.retained_host_bytes
+            != retained_bytes(
+                &self.visible_to_full,
+                &self.full_to_visible,
+                self.bins.as_ref(),
+                self.sorted.as_ref(),
+                &self.image,
+            )?
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "retained_host_bytes",
+                "incorrect saved-state accounting",
+            ));
+        }
         Ok(())
+    }
+
+    pub(crate) fn validate_for_request(&self, request: &RenderRequest) -> Result<(), DomainError> {
+        request.validate()?;
+        if self.request_digest != request_digest(request)
+            || self.width != request.camera.width()
+            || self.height != request.camera.height()
+            || self.image.alpha_cutoff != request.thresholds.alpha_cutoff
+            || self.image.early_out_transmittance != request.thresholds.early_out_transmittance
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "request",
+                "backward request differs from saved forward",
+            ));
+        }
+        self.validate()
     }
 
     pub fn has_saved_intermediates(&self) -> bool {
@@ -173,6 +270,47 @@ impl TrainingForwardState {
 
 pub struct CpuTrainingForward;
 
+/// Real GPU projection, sorting and compositing with saved host intermediates.
+/// Stages currently read back and release their GPU buffers; this is a bounded
+/// baseline, not a device-resident or zero-copy training path.
+pub struct GpuTrainingForward;
+
+impl GpuTrainingForward {
+    pub fn run(
+        ctx: &mut spirula_gpu::GpuContext,
+        request: &RenderRequest,
+        options: TrainingForwardOptions,
+    ) -> Result<(TrainingForwardState, crate::CompositeMetrics), DomainError> {
+        Self::run_cancellable(ctx, request, options, &CancelToken::new())
+    }
+
+    pub fn run_cancellable(
+        ctx: &mut spirula_gpu::GpuContext,
+        request: &RenderRequest,
+        options: TrainingForwardOptions,
+        cancel: &CancelToken,
+    ) -> Result<(TrainingForwardState, crate::CompositeMetrics), DomainError> {
+        cancel.check()?;
+        request.validate()?;
+        let composite = preflight(request, options)?;
+        let (image, mut metrics, bins, sorted) =
+            crate::GpuCompositor::compose_saved_cancellable(ctx, request, composite, cancel)?;
+        cancel.check()?;
+        let state = finish_state(request, options, bins, sorted, image)?;
+        metrics.host_peak_bound_bytes = metrics
+            .host_peak_bound_bytes
+            .checked_add(request.scene.len() as u64 * 8 + 256)
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "host_bytes",
+                    "forward byte overflow",
+                )
+            })?;
+        Ok((state, metrics))
+    }
+}
+
 impl CpuTrainingForward {
     /// Run the CPU reference pipeline and retain the contract needed by the
     /// later loss/VJP stages. The caller retains ownership of `request.scene`.
@@ -180,6 +318,15 @@ impl CpuTrainingForward {
         request: &RenderRequest,
         options: TrainingForwardOptions,
     ) -> Result<TrainingForwardState, DomainError> {
+        Self::run_cancellable(request, options, &CancelToken::new())
+    }
+
+    pub fn run_cancellable(
+        request: &RenderRequest,
+        options: TrainingForwardOptions,
+        cancel: &CancelToken,
+    ) -> Result<TrainingForwardState, DomainError> {
+        cancel.check()?;
         request.validate()?;
         if options.max_state_host_bytes == 0 {
             return Err(error(
@@ -188,7 +335,7 @@ impl CpuTrainingForward {
                 "state budget must be greater than zero",
             ));
         }
-        let composite = options.composite.capped();
+        let composite = preflight(request, options)?;
         let cutoff = request.thresholds.alpha_cutoff;
         let bins = CpuTileBuilder::build(request, composite.tile)?;
         let bins_bytes = bins_payload_bytes(&bins)?;
@@ -196,82 +343,23 @@ impl CpuTrainingForward {
         sort_options.max_host_bytes = sort_options
             .max_host_bytes
             .min(composite.max_host_bytes.saturating_sub(bins_bytes));
+        cancel.check()?;
         let sorted = CpuSortRaster::build(&bins, cutoff, sort_options)?;
+        cancel.check()?;
         let colors = crate::compositing::collect_scene_sh0_colors(request)?;
-        let image = compose_from_sorted(
+        let image = compose_from_sorted_cancellable(
             &bins,
             &sorted,
             &colors,
             cutoff,
             request.thresholds.early_out_transmittance,
             composite,
+            cancel,
         )?;
 
-        let full_splat_count = u32::try_from(request.scene.len()).map_err(|_| {
-            error(
-                ErrorCode::ValueOutOfRange,
-                "full_splat_count",
-                "full splat count exceeds u32",
-            )
-        })?;
-        let mut visible_to_full = Vec::new();
-        let mut full_to_visible = vec![NO_SOURCE; request.scene.len()];
-        for (source, projected) in bins.projected.iter().enumerate() {
-            if projected.is_some() {
-                let visible = u32::try_from(visible_to_full.len()).map_err(|_| {
-                    error(
-                        ErrorCode::ValueOutOfRange,
-                        "index_mapping",
-                        "visible index exceeds u32",
-                    )
-                })?;
-                visible_to_full.push(u32::try_from(source).map_err(|_| {
-                    error(
-                        ErrorCode::ValueOutOfRange,
-                        "index_mapping",
-                        "full source index exceeds u32",
-                    )
-                })?);
-                full_to_visible[source] = visible;
-            }
-        }
-
-        let (saved_bins, saved_sorted) = match options.state_policy {
-            ForwardStatePolicy::Save => (Some(bins), Some(sorted)),
-            ForwardStatePolicy::Recompute => (None, None),
-        };
-        let retained_host_bytes = retained_bytes(
-            &visible_to_full,
-            &full_to_visible,
-            saved_bins.as_ref(),
-            saved_sorted.as_ref(),
-            &image,
-        )?;
-        if retained_host_bytes > options.max_state_host_bytes {
-            return Err(error(
-                ErrorCode::ValueOutOfRange,
-                "max_state_host_bytes",
-                format!(
-                    "retained forward state needs {retained_host_bytes} bytes, budget is {}",
-                    options.max_state_host_bytes
-                ),
-            ));
-        }
-        let state = TrainingForwardState {
-            contract_version: TRAINING_FORWARD_CONTRACT_VERSION,
-            state_policy: options.state_policy,
-            width: request.camera.width(),
-            height: request.camera.height(),
-            full_splat_count,
-            visible_to_full,
-            full_to_visible,
-            bins: saved_bins,
-            sorted: saved_sorted,
-            image,
-            retained_host_bytes,
-        };
-        state.validate()?;
-        Ok(state)
+        drop(colors);
+        cancel.check()?;
+        finish_state(request, options, bins, sorted, image)
     }
 
     /// Reference parity check against the public preview compositor.
@@ -296,6 +384,229 @@ impl CpuTrainingForward {
         }
         Ok(state)
     }
+}
+
+fn finish_state(
+    request: &RenderRequest,
+    options: TrainingForwardOptions,
+    bins: TileBins,
+    sorted: SortedRaster,
+    image: CompositeImage,
+) -> Result<TrainingForwardState, DomainError> {
+    let full_splat_count = u32::try_from(request.scene.len()).map_err(|_| {
+        error(
+            ErrorCode::ValueOutOfRange,
+            "full_splat_count",
+            "full splat count exceeds u32",
+        )
+    })?;
+    let mut visible_to_full =
+        Vec::with_capacity(bins.projected.iter().filter(|p| p.is_some()).count());
+    let mut full_to_visible = vec![NO_SOURCE; request.scene.len()];
+    for (source, projected) in bins.projected.iter().enumerate() {
+        if projected.is_some() {
+            let visible = u32::try_from(visible_to_full.len()).map_err(|_| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "index_mapping",
+                    "visible index exceeds u32",
+                )
+            })?;
+            visible_to_full.push(u32::try_from(source).map_err(|_| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "index_mapping",
+                    "full source index exceeds u32",
+                )
+            })?);
+            full_to_visible[source] = visible;
+        }
+    }
+
+    let (saved_bins, saved_sorted) = match options.state_policy {
+        ForwardStatePolicy::Save => (Some(bins), Some(sorted)),
+        ForwardStatePolicy::Recompute => (None, None),
+    };
+    let retained_host_bytes = retained_bytes(
+        &visible_to_full,
+        &full_to_visible,
+        saved_bins.as_ref(),
+        saved_sorted.as_ref(),
+        &image,
+    )?;
+    if retained_host_bytes > options.max_state_host_bytes {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "max_state_host_bytes",
+            format!(
+                "retained forward state needs {retained_host_bytes} bytes, budget is {}",
+                options.max_state_host_bytes
+            ),
+        ));
+    }
+    let state = TrainingForwardState {
+        contract_version: TRAINING_FORWARD_CONTRACT_VERSION,
+        request_digest: request_digest(request),
+        state_policy: options.state_policy,
+        width: request.camera.width(),
+        height: request.camera.height(),
+        full_splat_count,
+        visible_to_full,
+        full_to_visible,
+        bins: saved_bins,
+        sorted: saved_sorted,
+        image,
+        retained_host_bytes,
+    };
+    state.validate()?;
+    Ok(state)
+}
+
+fn request_digest(request: &RenderRequest) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"spirula-training-request-v2");
+    for value in [
+        request.contract_version,
+        request.camera.width(),
+        request.camera.height(),
+        request.primitive as u32,
+        request.color_space as u32,
+        u32::from(request.sh_degree),
+    ] {
+        hash.update(value.to_le_bytes());
+    }
+    for value in request
+        .camera
+        .intrinsics()
+        .into_iter()
+        .chain(request.camera.distortion().coefficients())
+        .chain(request.camera.pose().rotation().iter().copied())
+        .chain(request.camera.pose().translation().iter().copied())
+        .chain([
+            request.thresholds.alpha_cutoff,
+            request.thresholds.early_out_transmittance,
+        ])
+    {
+        hash.update(value.to_bits().to_le_bytes());
+    }
+    hash.update((request.scene.len() as u64).to_le_bytes());
+    for splat in request.scene.splats() {
+        for value in splat
+            .mean()
+            .iter()
+            .chain(splat.rotation().coords.iter())
+            .chain(splat.scale_log().iter())
+            .chain(splat.dc().iter())
+            .copied()
+            .chain([splat.opacity_logit()])
+        {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+fn preflight(
+    request: &RenderRequest,
+    options: TrainingForwardOptions,
+) -> Result<CompositeOptions, DomainError> {
+    let mut composite = options.composite.capped();
+    composite.background.validate()?;
+    composite.background.preflight_f32()?;
+    let n = request.scene.len() as u64;
+    let (tx, ty) = composite.tile.dimensions(
+        request.camera.width(),
+        request.camera.height(),
+        request.scene.len(),
+    )?;
+    let t = u64::from(tx) * u64::from(ty);
+    let m = u64::from(request.camera.width()) * u64::from(request.camera.height());
+    let p = n
+        .checked_mul(t)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "pair upper bound overflow",
+            )
+        })?
+        .min(composite.max_pairs);
+    let mappings = n
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(256))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "mapping bytes overflow",
+            )
+        })?;
+    // The compositor bound includes all saved buffers and image; mappings are
+    // produced only after its color/scratch allocations have been released.
+    let stage_peak = crate::compositing::host_peak_bound(n, p, t, m)?
+        .checked_add(mappings)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "forward bytes overflow",
+            )
+        })?;
+    let retained_upper = retained_upper_bytes(n, p, t, m, options.state_policy)?;
+    if m > composite.max_pixels
+        || stage_peak > composite.max_host_bytes
+        || retained_upper > options.max_state_host_bytes
+    {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "host_bytes",
+            format!(
+                "training forward needs host peak {stage_peak} and retained bound {retained_upper}"
+            ),
+        ));
+    }
+    // Reserve mapping overhead from the nested stage budgets as well.
+    composite.max_host_bytes = composite.max_host_bytes.saturating_sub(mappings);
+    Ok(composite.capped())
+}
+
+fn retained_upper_bytes(
+    n: u64,
+    p: u64,
+    t: u64,
+    m: u64,
+    policy: ForwardStatePolicy,
+) -> Result<u64, DomainError> {
+    let base = n
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(m.checked_mul(size_of::<crate::CompositePixel>() as u64)?))
+        .and_then(|v| v.checked_add(512));
+    let saved = if policy == ForwardStatePolicy::Save {
+        // F03 permits Vec growth up to twice its length. F04 uses exact capacity.
+        n.checked_mul(
+            (size_of::<Option<crate::ProjectedTileSplat>>()
+                + size_of::<crate::TileCoverage>()
+                + size_of::<u32>()) as u64
+                * 2,
+        )
+        .and_then(|v| {
+            v.checked_add(p.checked_mul(
+                (2 * size_of::<crate::TilePair>() + size_of::<crate::SortedTilePair>()) as u64,
+            )?)
+        })
+        .and_then(|v| v.checked_add(t.checked_mul(size_of::<crate::TileRange>() as u64)?))
+        .and_then(|v| v.checked_add(m.checked_mul(size_of::<crate::PixelCoverage>() as u64)?))
+        .and_then(|v| v.checked_add(512))
+    } else {
+        Some(0)
+    };
+    base.and_then(|v| v.checked_add(saved?)).ok_or_else(|| {
+        error(
+            ErrorCode::ValueOutOfRange,
+            "host_bytes",
+            "state bytes overflow",
+        )
+    })
 }
 
 fn retained_bytes(
@@ -463,5 +774,46 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+    }
+
+    #[test]
+    fn cloned_state_reaccounts_capacity_and_rejects_corrupt_metadata() {
+        let request = request();
+        let saved = CpuTrainingForward::run(&request, TrainingForwardOptions::default()).unwrap();
+        let mut cloned = saved.clone();
+        cloned.validate().unwrap();
+        cloned.full_to_visible[1] = 0;
+        assert!(cloned.validate().is_err());
+        let mut cloned = saved.clone();
+        cloned.retained_host_bytes += 1;
+        assert!(cloned.validate().is_err());
+        let mut cloned = saved.clone();
+        cloned.image.contract_version += 1;
+        assert!(cloned.validate().is_err());
+        let mut changed = request.clone();
+        changed.camera = PinholeCamera::try_new(
+            16,
+            12,
+            17.0,
+            16.0,
+            8.0,
+            6.0,
+            OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0).unwrap(),
+            CameraPose::identity(),
+        )
+        .unwrap();
+        assert!(saved.validate_for_request(&changed).is_err());
+        let cancel = CancelToken::new();
+        cancel.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            CpuTrainingForward::run_cancellable(
+                &request,
+                TrainingForwardOptions::default(),
+                &cancel
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::Canceled
+        );
     }
 }

@@ -47,7 +47,7 @@ reference 管线，提供
 版本化 `TrainingForwardState`、visible/full 索引映射、Save/Recompute 策略和
 按最终 Vec capacity 核算的 retained host bytes。契约见
 [training-forward.md](training-forward.md)。
-P4-F08 已完成（代码 tip `20bce14`）：`CpuRasterVjp` 在保存的 CPU 前向状态上
+P4-F08 已完成（代码 tip `4f524b4`）：`CpuRasterVjp` 在保存的 CPU 前向状态上
 回传 RGB/alpha/expected-depth 梯度到颜色、opacity、屏幕位置、协方差和 ray
 depth，并保留硬 cutoff/early-out 语义。契约见
 [raster-vjp.md](raster-vjp.md)。当前功能为 P4-F09。
@@ -106,3 +106,23 @@ P4-F07 与 P4-F08 已在独立 worktree 完成并保留其契约；当前功能�
 
 完成状态、capability matrix 与唯一当前行同步后，main 上同一 GPU 必需 verify
 复核 **8/8（118.7 s）**。
+
+
+2026-10-31 P4-F07/P4-F08 验收补齐：训练前向状态升级 v2，新增真实
+`GpuTrainingForward`，绑定原始请求，分配前检查阶段/保存预算；修复 CPU
+expected-depth 反向符号、分母夹取和 alpha clamp，补多层/跨 tile 数值证明。
+GPU focused **3/3**，CPU forward **4/4**，CPU raster VJP **9/9**。新增证据与
+限制见各契约；P4-F09 仍为唯一当前功能，GPU 参数反向与聚合尚未完成。
+
+CPU raster 30 参数中心差分最大绝对误差 **1.2761812939743322e-8**，
+`eps=1e-5`，验收容限 `1e-6 + 2e-5*abs(reference)`；该样本 backward
+host 峰值上界 **1136 B**，retained gradients **520 B**（不含 caller-owned
+forward state）。首次完整 verify 使用共享 `CARGO_TARGET_DIR`，核心测试和
+clippy 通过，但两个既有 package 测试硬编码 worktree-local `target/debug`，
+因而找不到二进制；已改用默认 worktree target 重新执行，不修改 package 逻辑。
+
+默认 worktree target 重跑结果：
+`SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify`
+**8/8 通过（125.0 s）**，显式指定固定 C++ 参考 checkout；workspace tests
+完整执行（含 application presentation、真实 GPU、CLI 和隔离 package），
+fmt/check/test/clippy/diff 均通过。设备 Apple M5 Max / Metal、wgpu 30.0.1。
