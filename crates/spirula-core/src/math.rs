@@ -1,6 +1,10 @@
 //! Finite `f64` vectors, row-major matrices, and `wxyz` quaternions.
 //!
-//! The conventions are pinned in `docs/phase-1/geometry.md`.
+//! Numerical storage and operations are provided by `nalgebra`. This module
+//! keeps the domain validation and row-major/`wxyz` interchange boundary used
+//! by the rest of the workspace.
+
+use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector2, Vector3};
 
 use crate::{ContextKey, DomainError, ErrorCode};
 
@@ -39,80 +43,71 @@ fn finite(value: f64) -> bool {
     value.is_finite()
 }
 
-fn near_identity(matrix: Mat3) -> bool {
-    let identity = Mat3::identity().m;
-    matrix
-        .m
-        .iter()
-        .zip(identity)
-        .all(|(actual, expected)| finite(*actual) && (actual - expected).abs() <= ROTATION_TOL)
+fn finite_slice(values: impl IntoIterator<Item = f64>) -> bool {
+    values.into_iter().all(finite)
 }
 
-/// Finite 3-vector.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Vec3 {
-    x: f64,
-    y: f64,
-    z: f64,
+fn matrix_to_row_major(matrix: &Matrix3<f64>) -> [f64; 9] {
+    let mut out = [0.0; 9];
+    for row in 0..3 {
+        for column in 0..3 {
+            out[row * 3 + column] = matrix[(row, column)];
+        }
+    }
+    out
 }
+
+/// Finite `nalgebra::Vector3` with the domain's checked construction boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vec3(Vector3<f64>);
 
 impl Vec3 {
     pub fn try_new(x: f64, y: f64, z: f64) -> Result<Self, DomainError> {
-        if finite(x) && finite(y) && finite(z) {
-            Ok(Self { x, y, z })
+        if finite_slice([x, y, z]) {
+            Ok(Self(Vector3::new(x, y, z)))
         } else {
             Err(out_of_range("vector", "finite", "nonfinite"))
         }
     }
 
-    pub const fn x(self) -> f64 {
-        self.x
+    pub fn x(self) -> f64 {
+        self.0.x
     }
-
-    pub const fn y(self) -> f64 {
-        self.y
+    pub fn y(self) -> f64 {
+        self.0.y
     }
-
-    pub const fn z(self) -> f64 {
-        self.z
+    pub fn z(self) -> f64 {
+        self.0.z
     }
-
-    pub const fn to_array(self) -> [f64; 3] {
-        [self.x, self.y, self.z]
+    pub fn to_array(self) -> [f64; 3] {
+        [self.0.x, self.0.y, self.0.z]
     }
 
     pub fn dot(self, other: Self) -> f64 {
-        self.x * other.x + self.y * other.y + self.z * other.z
+        self.0.dot(&other.0)
     }
-
     pub fn try_cross(self, other: Self) -> Result<Self, DomainError> {
-        Self::try_new(
-            self.y * other.z - self.z * other.y,
-            self.z * other.x - self.x * other.z,
-            self.x * other.y - self.y * other.x,
-        )
+        Self::try_from_vector(self.0.cross(&other.0))
     }
-
     pub fn length(self) -> f64 {
-        self.dot(self).sqrt()
+        self.0.norm()
     }
-
     pub fn try_scale(self, factor: f64) -> Result<Self, DomainError> {
-        Self::try_new(self.x * factor, self.y * factor, self.z * factor)
+        Self::try_from_vector(self.0 * factor)
     }
-
     pub fn try_add(self, other: Self) -> Result<Self, DomainError> {
-        Self::try_new(self.x + other.x, self.y + other.y, self.z + other.z)
+        Self::try_from_vector(self.0 + other.0)
     }
-
     pub fn try_sub(self, other: Self) -> Result<Self, DomainError> {
-        Self::try_new(self.x - other.x, self.y - other.y, self.z - other.z)
+        Self::try_from_vector(self.0 - other.0)
+    }
+    fn try_from_vector(value: Vector3<f64>) -> Result<Self, DomainError> {
+        Self::try_new(value.x, value.y, value.z)
     }
 }
 
 impl std::ops::Add for Vec3 {
     type Output = Result<Self, DomainError>;
-
     fn add(self, other: Self) -> Self::Output {
         self.try_add(other)
     }
@@ -120,156 +115,119 @@ impl std::ops::Add for Vec3 {
 
 impl std::ops::Sub for Vec3 {
     type Output = Result<Self, DomainError>;
-
     fn sub(self, other: Self) -> Self::Output {
         self.try_sub(other)
     }
 }
 
-/// Finite 2-vector, used for pixels and normalized image coordinates.
+/// Finite `nalgebra::Vector2`, used for pixels and normalized image coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Vec2 {
-    x: f64,
-    y: f64,
-}
+pub struct Vec2(Vector2<f64>);
 
 impl Vec2 {
     pub fn try_new(x: f64, y: f64) -> Result<Self, DomainError> {
-        if finite(x) && finite(y) {
-            Ok(Self { x, y })
+        if finite_slice([x, y]) {
+            Ok(Self(Vector2::new(x, y)))
         } else {
             Err(out_of_range("vector", "finite", "nonfinite"))
         }
     }
-
     pub(crate) fn new_finite(x: f64, y: f64) -> Result<Self, DomainError> {
         Self::try_new(x, y)
     }
-
-    pub const fn x(self) -> f64 {
-        self.x
+    pub fn x(self) -> f64 {
+        self.0.x
     }
-
-    pub const fn y(self) -> f64 {
-        self.y
+    pub fn y(self) -> f64 {
+        self.0.y
     }
 }
 
-/// Row-major 3×3 matrix. Element `(row, column)` is index `row * 3 + column`.
+/// Row-major 3×3 matrix backed by `nalgebra::Matrix3`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Mat3 {
-    m: [f64; 9],
-}
+pub struct Mat3(Matrix3<f64>);
 
 impl Mat3 {
     pub fn identity() -> Self {
-        Self {
-            m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-        }
+        Self(Matrix3::identity())
     }
 
     pub fn try_from_row_major(m: [f64; 9]) -> Result<Self, DomainError> {
-        if m.iter().all(|value| finite(*value)) {
-            Ok(Self { m })
+        if finite_slice(m) {
+            Ok(Self(Matrix3::from_row_slice(&m)))
         } else {
             Err(out_of_range("matrix", "finite", "nonfinite"))
         }
     }
 
-    /// Column-major storage is the transpose of the row-major matrix.
     pub fn try_from_column_major(column_major: [f64; 9]) -> Result<Self, DomainError> {
-        let mut m = [0.0; 9];
+        let mut row_major = [0.0; 9];
         for row in 0..3 {
             for column in 0..3 {
-                m[row * 3 + column] = column_major[column * 3 + row];
+                row_major[row * 3 + column] = column_major[column * 3 + row];
             }
         }
-        Self::try_from_row_major(m)
+        Self::try_from_row_major(row_major)
     }
 
-    pub const fn row_major(self) -> [f64; 9] {
-        self.m
+    pub fn row_major(self) -> [f64; 9] {
+        let mut out = [0.0; 9];
+        for row in 0..3 {
+            for column in 0..3 {
+                out[row * 3 + column] = self.0[(row, column)];
+            }
+        }
+        out
     }
 
     pub fn column_major(self) -> [f64; 9] {
         let mut out = [0.0; 9];
         for row in 0..3 {
             for column in 0..3 {
-                out[column * 3 + row] = self.m[row * 3 + column];
+                out[column * 3 + row] = self.0[(row, column)];
             }
         }
         out
     }
 
     pub fn try_mul_vec(self, vector: Vec3) -> Result<Vec3, DomainError> {
-        let m = &self.m;
-        let x = vector.x();
-        let y = vector.y();
-        let z = vector.z();
-        Vec3::try_new(
-            m[0] * x + m[1] * y + m[2] * z,
-            m[3] * x + m[4] * y + m[5] * z,
-            m[6] * x + m[7] * y + m[8] * z,
-        )
+        Vec3::try_from_vector(self.0 * vector.0)
     }
-
     pub fn transpose(self) -> Self {
-        Self {
-            m: self.column_major(),
-        }
+        Self(self.0.transpose())
     }
-
     pub fn determinant(self) -> f64 {
-        let m = &self.m;
-        m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
-            + m[2] * (m[3] * m[7] - m[4] * m[6])
+        self.0.determinant()
     }
-
     pub fn try_mul(self, other: Self) -> Result<Self, DomainError> {
-        let mut m = [0.0; 9];
-        for row in 0..3 {
-            for column in 0..3 {
-                m[row * 3 + column] = self.m[row * 3] * other.m[column]
-                    + self.m[row * 3 + 1] * other.m[3 + column]
-                    + self.m[row * 3 + 2] * other.m[6 + column];
-            }
-        }
-        Self::try_from_row_major(m)
+        Self::try_from_row_major(matrix_to_row_major(&(self.0 * other.0)))
     }
-
     pub fn try_inverse(self) -> Result<Self, DomainError> {
         let det = self.determinant();
         if !finite(det) || det.abs() < SINGULAR {
             return Err(out_of_range("determinant", "nonzero", format!("{det}")));
         }
-        let m = &self.m;
-        let inv = [
-            (m[4] * m[8] - m[5] * m[7]) / det,
-            (m[2] * m[7] - m[1] * m[8]) / det,
-            (m[1] * m[5] - m[2] * m[4]) / det,
-            (m[5] * m[6] - m[3] * m[8]) / det,
-            (m[0] * m[8] - m[2] * m[6]) / det,
-            (m[2] * m[3] - m[0] * m[5]) / det,
-            (m[3] * m[7] - m[4] * m[6]) / det,
-            (m[1] * m[6] - m[0] * m[7]) / det,
-            (m[0] * m[4] - m[1] * m[3]) / det,
-        ];
-        Self::try_from_row_major(inv)
+        let Some(inverse) = self.0.try_inverse() else {
+            return Err(out_of_range("determinant", "nonzero", format!("{det}")));
+        };
+        Self::try_from_row_major(matrix_to_row_major(&inverse))
     }
 
     /// Proper rotation: both Gram matrices near `I`, determinant +1.
-    ///
-    /// Checking only `R^T R` is not transpose-stable under `1e-9` element
-    /// tolerances, so `R R^T` is required as well.
     pub fn try_rotation(self) -> Result<Self, DomainError> {
-        let gram_left = self
-            .transpose()
-            .try_mul(self)
-            .map_err(|_| invalid("rotation", "matrix is not a proper rotation within 1e-9"))?;
-        let gram_right = self
-            .try_mul(self.transpose())
-            .map_err(|_| invalid("rotation", "matrix is not a proper rotation within 1e-9"))?;
-        if !near_identity(gram_left) || !near_identity(gram_right) {
+        let identity = Matrix3::identity();
+        let gram_left = self.0.transpose() * self.0;
+        let gram_right = self.0 * self.0.transpose();
+        let near = |matrix: Matrix3<f64>| {
+            (0..3).all(|row| {
+                (0..3).all(|column| {
+                    let actual: f64 = matrix[(row, column)];
+                    let expected: f64 = identity[(row, column)];
+                    finite(actual) && (actual - expected).abs() <= ROTATION_TOL
+                })
+            })
+        };
+        if !near(gram_left) || !near(gram_right) {
             return Err(invalid(
                 "rotation",
                 "matrix is not a proper rotation within 1e-9",
@@ -288,121 +246,64 @@ impl Mat3 {
 
 impl std::ops::Mul for Mat3 {
     type Output = Result<Self, DomainError>;
-
     fn mul(self, other: Self) -> Self::Output {
         self.try_mul(other)
     }
 }
 
-/// Unit quaternion in `(w, x, y, z)` order.
+/// Unit quaternion backed by `nalgebra::UnitQuaternion` in `(w, x, y, z)` order.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Quat {
-    w: f64,
-    x: f64,
-    y: f64,
-    z: f64,
-}
+pub struct Quat(UnitQuaternion<f64>);
 
 impl Quat {
     pub fn identity() -> Self {
-        Self {
-            w: 1.0,
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        }
+        Self(UnitQuaternion::identity())
     }
 
-    /// Normalize a finite nonzero quaternion.
-    ///
-    /// Scales by the largest absolute component first so values such as
-    /// `(1e200, 0, 0, 0)` and `(1e-13, 0, 0, 0)` stay finite and nonzero.
+    /// Normalize a finite nonzero quaternion with scale-safe input handling.
     pub fn try_from_wxyz(w: f64, x: f64, y: f64, z: f64) -> Result<Self, DomainError> {
-        if !(finite(w) && finite(x) && finite(y) && finite(z)) {
+        if !finite_slice([w, x, y, z]) {
             return Err(out_of_range("quaternion", "finite", "nonfinite"));
         }
         let max = w.abs().max(x.abs()).max(y.abs()).max(z.abs());
         if max == 0.0 {
             return Err(out_of_range("quaternion", "nonzero length", "0"));
         }
-        let w = w / max;
-        let x = x / max;
-        let y = y / max;
-        let z = z / max;
-        let length = (w * w + x * x + y * y + z * z).sqrt();
-        if !finite(length) || length == 0.0 {
+        let q = Quaternion::new(w / max, x / max, y / max, z / max);
+        let norm = q.norm();
+        if !finite(norm) || norm == 0.0 {
             return Err(out_of_range(
                 "quaternion",
                 "nonzero length",
-                format!("{length}"),
+                format!("{norm}"),
             ));
         }
-        Ok(Self {
-            w: w / length,
-            x: x / length,
-            y: y / length,
-            z: z / length,
-        })
+        Ok(Self(UnitQuaternion::new_normalize(q)))
     }
 
-    pub const fn wxyz(self) -> [f64; 4] {
-        [self.w, self.x, self.y, self.z]
+    pub fn wxyz(self) -> [f64; 4] {
+        let q = self.0.quaternion();
+        [q.w, q.i, q.j, q.k]
     }
-
-    pub const fn xyzw(self) -> [f64; 4] {
-        [self.x, self.y, self.z, self.w]
+    pub fn xyzw(self) -> [f64; 4] {
+        let q = self.0.quaternion();
+        [q.i, q.j, q.k, q.w]
     }
-
     pub fn conjugate(self) -> Self {
-        Self {
-            w: self.w,
-            x: -self.x,
-            y: -self.y,
-            z: -self.z,
-        }
+        Self(self.0.conjugate())
     }
-
     pub fn to_rotation(self) -> Mat3 {
-        let (w, x, y, z) = (self.w, self.x, self.y, self.z);
-        let xx = x * x;
-        let yy = y * y;
-        let zz = z * z;
-        let xy = x * y;
-        let xz = x * z;
-        let yz = y * z;
-        let wx = w * x;
-        let wy = w * y;
-        let wz = w * z;
-        Mat3::try_from_row_major([
-            1.0 - 2.0 * (yy + zz),
-            2.0 * (xy - wz),
-            2.0 * (xz + wy),
-            2.0 * (xy + wz),
-            1.0 - 2.0 * (xx + zz),
-            2.0 * (yz - wx),
-            2.0 * (xz - wy),
-            2.0 * (yz + wx),
-            1.0 - 2.0 * (xx + yy),
-        ])
-        .expect("unit quaternion yields a finite rotation")
+        Mat3::try_from_row_major(matrix_to_row_major(self.0.to_rotation_matrix().matrix()))
+            .expect("unit quaternion yields a finite rotation")
     }
-
     pub fn try_rotate(self, vector: Vec3) -> Result<Vec3, DomainError> {
-        self.to_rotation().try_mul_vec(vector)
+        Vec3::try_from_vector(self.0.transform_vector(&vector.0))
     }
 }
 
 impl std::ops::Mul for Quat {
     type Output = Self;
-
-    /// Hamilton product. `self * other` applies `other` first.
-    ///
-    /// The product is renormalized so repeated multiplication stays unit.
     fn mul(self, other: Self) -> Self {
-        let w = self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z;
-        let x = self.w * other.x + self.x * other.w + self.y * other.z - self.z * other.y;
-        let y = self.w * other.y - self.x * other.z + self.y * other.w + self.z * other.x;
-        let z = self.w * other.z + self.x * other.y - self.y * other.x + self.z * other.w;
-        Self::try_from_wxyz(w, x, y, z).expect("unit quaternion product is nonzero")
+        Self(self.0 * other.0)
     }
 }

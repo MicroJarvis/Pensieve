@@ -11,6 +11,7 @@ use crate::camera_model::{
     redistort_decision,
 };
 use crate::math::out_of_range;
+use nalgebra::{DMatrix, DVector};
 
 /// Alias of [`crate::camera_model::EXACT_FIT_PX`] (`dsfit::kExactFitPx`).
 pub use crate::camera_model::EXACT_FIT_PX as K_EXACT_FIT_PX;
@@ -255,36 +256,19 @@ fn distortion_invertible(u: f64, v: f64, c: &[f64; NC]) -> bool {
 }
 
 fn solve_spd(n: usize, a: &mut [f64], b: &mut [f64]) -> bool {
-    for i in 0..n {
-        for j in 0..=i {
-            let mut s = a[i * n + j];
-            for k in 0..j {
-                s -= a[i * n + k] * a[j * n + k];
-            }
-            if i == j {
-                if s <= 0.0 {
-                    return false;
-                }
-                a[i * n + i] = s.sqrt();
-            } else {
-                a[i * n + j] = s / a[j * n + j];
-            }
-        }
+    if n == 0 || a.len() < n * n || b.len() < n {
+        return false;
     }
-    for i in 0..n {
-        let mut s = b[i];
-        for k in 0..i {
-            s -= a[i * n + k] * b[k];
-        }
-        b[i] = s / a[i * n + i];
+    let matrix = DMatrix::from_row_slice(n, n, &a[..n * n]);
+    let Some(cholesky) = matrix.cholesky() else {
+        return false;
+    };
+    let rhs = DVector::from_row_slice(&b[..n]);
+    let solution = cholesky.solve(&rhs);
+    if solution.iter().any(|value| !value.is_finite()) {
+        return false;
     }
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for k in (i + 1)..n {
-            s -= a[k * n + i] * b[k];
-        }
-        b[i] = s / a[i * n + i];
-    }
+    b[..n].copy_from_slice(solution.as_slice());
     true
 }
 

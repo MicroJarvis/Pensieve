@@ -27,6 +27,7 @@
 - 语言与构建：Rust 2024 workspace，使用 Cargo resolver 3。
 - 桌面 UI：Slint，集中在 `spirula-ui`。UI 只经 application 的 presentation 和 session 访问业务，不直接访问 GPU 或 IO。渲染后端的固定方式见 [docs/phase-6/presentation-path.md](docs/phase-6/presentation-path.md)。
 - GPU：`wgpu` 限定在 `spirula-gpu` 内，shader 使用 WGSL。`wgpu*` 类型不得暴露给 UI 或 core。application 只允许 AD-P6-F07-01 规定的窄边。
+- 线性代数：向量、矩阵、四元数和线性方程求解等常用概念统一使用 `nalgebra` 的数据结构与算法；只有 `nalgebra` 不提供的领域结构或边界适配才允许手写实现。
 - 不引入直接 Vulkan 或 CUDA 运行时路径。
 - C++ 仓库只作为行为参考，不是 Rust 运行时依赖。
 - 技术栈变化时，同步更新本节、根目录 README 和架构文档。

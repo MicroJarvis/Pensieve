@@ -189,6 +189,9 @@ primitive contract is [docs/phase-1/cancellation.md](phase-1/cancellation.md).
 P1-F04 adds the CPU math, pinhole projection, similarity, and splat value
 checks in [docs/phase-1/geometry.md](phase-1/geometry.md). Fisheye and other
 lenses stay in P3-F01; scene files stay in P3-F05; splat files stay in P3-F06.
+The CPU vector, matrix, quaternion, and linear-system implementations use
+`nalgebra`; `spirula-core` retains only the domain validation and row-major /
+`wxyz` boundary adapters required by the existing contracts.
 P1-F06 fixes the workspace verification entry, lint inheritance, architecture
 path-edge policy, and CLI entry-adapter rule in
 [docs/phase-1/workspace-checks.md](phase-1/workspace-checks.md). P1-F08 adds
