@@ -1,0 +1,278 @@
+//! P5-F05 foundation: atomic single-file resume snapshot.
+
+use crate::{AdamState, TrainPlan, TrainableSplat};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
+use spirula_io::{
+    SamplerState,
+    atomic::{PublishOptions, publish_bytes},
+};
+use std::path::Path;
+
+const VERSION: u64 = 1;
+
+fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
+    DomainError::try_new(code, message)
+        .expect("checkpoint error")
+        .with_context(ContextKey::Field, field)
+        .expect("checkpoint field")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainingCheckpoint {
+    pub schema_version: u64,
+    pub plan_digest: String,
+    pub sampler: SamplerState,
+    pub parameters: Vec<TrainableSplat>,
+    pub adam: AdamState,
+}
+
+impl TrainingCheckpoint {
+    pub fn new(
+        plan: &TrainPlan,
+        sampler: SamplerState,
+        parameters: Vec<TrainableSplat>,
+        adam: AdamState,
+    ) -> Result<Self, DomainError> {
+        plan.verify_digest()?;
+        if parameters.is_empty() || adam.first_len() != parameters.len() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "parameters",
+                "checkpoint parameter and Adam counts differ",
+            ));
+        }
+        Ok(Self {
+            schema_version: VERSION,
+            plan_digest: plan.digest.clone(),
+            sampler,
+            parameters,
+            adam,
+        })
+    }
+
+    pub fn save(
+        &self,
+        path: &Path,
+        plan: &TrainPlan,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        plan.verify_digest()?;
+        if self.plan_digest != plan.digest {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "plan_digest",
+                "checkpoint belongs to another plan",
+            ));
+        }
+        cancel.check()?;
+        let value = serde_json::json!({
+            "schema_version": self.schema_version,
+            "plan_digest": self.plan_digest,
+            "sampler": self.sampler.to_json(),
+            "parameters": self.parameters.iter().map(|p| serde_json::json!({"mean":p.mean,"rotation_wxyz":p.rotation_wxyz,"scale_log":p.scale_log,"opacity_logit":p.opacity_logit,"dc":p.dc})).collect::<Vec<_>>(),
+            "adam": self.adam.checkpoint_value(),
+        });
+        let bytes = serde_json::to_vec(&value).map_err(|_| {
+            err(
+                ErrorCode::Internal,
+                "checkpoint",
+                "checkpoint serialization failed",
+            )
+        })?;
+        publish_bytes(path, &bytes, PublishOptions::default().with_cancel(cancel)).map(|_| ())
+    }
+
+    pub fn load(path: &Path, plan: &TrainPlan, cancel: &CancelToken) -> Result<Self, DomainError> {
+        plan.verify_digest()?;
+        cancel.check()?;
+        let bytes = std::fs::read(path).map_err(|_| {
+            err(
+                ErrorCode::ReadFailed,
+                "checkpoint",
+                "checkpoint read failed",
+            )
+        })?;
+        cancel.check()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+            err(
+                ErrorCode::MalformedRecord,
+                "checkpoint",
+                "checkpoint JSON is malformed",
+            )
+        })?;
+        let object = value.as_object().ok_or_else(|| {
+            err(
+                ErrorCode::MalformedRecord,
+                "checkpoint",
+                "checkpoint must be an object",
+            )
+        })?;
+        if object
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(VERSION)
+        {
+            return Err(err(
+                ErrorCode::UnsupportedVersion,
+                "schema_version",
+                "unsupported checkpoint version",
+            ));
+        }
+        if object
+            .get("plan_digest")
+            .and_then(serde_json::Value::as_str)
+            != Some(plan.digest.as_str())
+        {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "plan_digest",
+                "checkpoint plan digest differs",
+            ));
+        }
+        let sampler = SamplerState::from_json(object.get("sampler").ok_or_else(|| {
+            err(
+                ErrorCode::MalformedRecord,
+                "sampler",
+                "sampler state missing",
+            )
+        })?)?;
+        let parameters = object
+            .get("parameters")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::MalformedRecord,
+                    "parameters",
+                    "checkpoint parameters missing",
+                )
+            })?
+            .iter()
+            .map(parse_parameter)
+            .collect::<Result<Vec<_>, _>>()?;
+        let adam = AdamState::from_checkpoint_value(
+            object
+                .get("adam")
+                .ok_or_else(|| err(ErrorCode::MalformedRecord, "adam", "Adam state missing"))?,
+            parameters.len(),
+        )?;
+        Self::new(plan, sampler, parameters, adam)
+    }
+}
+
+fn parse_parameter(value: &serde_json::Value) -> Result<TrainableSplat, DomainError> {
+    let object = value.as_object().ok_or_else(|| {
+        err(
+            ErrorCode::MalformedRecord,
+            "parameter",
+            "parameter must be an object",
+        )
+    })?;
+    let array = |key: &str, count: usize| -> Result<Vec<f64>, DomainError> {
+        let values = object
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| err(ErrorCode::MalformedRecord, key, "parameter array missing"))?;
+        if values.len() != count {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                key,
+                "parameter array length differs",
+            ));
+        }
+        values
+            .iter()
+            .map(|value| {
+                value.as_f64().ok_or_else(|| {
+                    err(ErrorCode::MalformedRecord, key, "parameter is not a number")
+                })
+            })
+            .collect()
+    };
+    let mean = array("mean", 3)?;
+    let rotation = array("rotation_wxyz", 4)?;
+    let scale = array("scale_log", 3)?;
+    let dc = array("dc", 3)?;
+    let opacity = object
+        .get("opacity_logit")
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::MalformedRecord,
+                "opacity_logit",
+                "opacity missing",
+            )
+        })?;
+    let p = TrainableSplat {
+        mean: mean.try_into().unwrap(),
+        rotation_wxyz: rotation.try_into().unwrap(),
+        scale_log: scale.try_into().unwrap(),
+        opacity_logit: opacity,
+        dc: dc.try_into().unwrap(),
+    };
+    p.to_splat()?;
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DatasetSummary, GpuCapabilitySnapshot, resolve_train_plan_from_config};
+    use spirula_core::TrainConfig;
+
+    fn plan() -> TrainPlan {
+        resolve_train_plan_from_config(
+            TrainConfig {
+                num_iterations: 2,
+                max_steps: Some(2),
+                ..TrainConfig::default()
+            },
+            DatasetSummary {
+                dataset_id: "checkpoint-test".into(),
+                train_images: 1,
+                eval_images: 0,
+                validation_images: 0,
+                point_count: 1,
+                max_width: 4,
+                max_height: 4,
+            },
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn atomic_roundtrip_binds_plan_and_rejects_tampering() {
+        let plan = plan();
+        let sampler = SamplerState::new(7, &[0]).unwrap();
+        let parameter = TrainableSplat {
+            mean: [0.0, 0.0, 1.0],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            scale_log: [-1.0; 3],
+            opacity_logit: -1.0,
+            dc: [0.0; 3],
+        };
+        let checkpoint =
+            TrainingCheckpoint::new(&plan, sampler.clone(), vec![parameter], AdamState::new(1))
+                .unwrap();
+        let harness = spirula_io::TempHarness::new().unwrap();
+        let path = harness.path().join("train.json");
+        checkpoint.save(&path, &plan, &CancelToken::new()).unwrap();
+        let loaded = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap();
+        assert_eq!(loaded.sampler, sampler);
+        assert_eq!(loaded.parameters, vec![parameter]);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push(' ');
+        std::fs::write(&path, text).unwrap();
+        // Whitespace remains valid JSON; tamper a semantic field instead.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["plan_digest"] = serde_json::Value::String("wrong".into());
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            TrainingCheckpoint::load(&path, &plan, &CancelToken::new())
+                .unwrap_err()
+                .code(),
+            ErrorCode::IntegrityMismatch
+        );
+    }
+}

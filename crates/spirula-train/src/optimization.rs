@@ -707,6 +707,9 @@ impl TrainingStep for CpuTrainingStep {
     }
 }
 impl AdamState {
+    pub(crate) fn first_len(&self) -> usize {
+        self.first.len()
+    }
     pub fn new(count: usize) -> Self {
         Self {
             step: 0,
@@ -716,6 +719,81 @@ impl AdamState {
     }
     pub fn retained_host_bytes(&self) -> u64 {
         (self.first.capacity() + self.second.capacity()) as u64 * 14 * 8 + 64
+    }
+
+    pub(crate) fn checkpoint_value(&self) -> serde_json::Value {
+        serde_json::json!({"step": self.step, "first": self.first, "second": self.second})
+    }
+
+    pub(crate) fn from_checkpoint_value(
+        value: &serde_json::Value,
+        count: usize,
+    ) -> Result<Self, DomainError> {
+        let object = value.as_object().ok_or_else(|| {
+            err(
+                ErrorCode::MalformedRecord,
+                "adam",
+                "Adam state must be an object",
+            )
+        })?;
+        let step = object
+            .get("step")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| err(ErrorCode::MalformedRecord, "adam.step", "Adam step missing"))?;
+        let parse = |key: &str| -> Result<Vec<[f64; 14]>, DomainError> {
+            let rows = object
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| err(ErrorCode::MalformedRecord, key, "Adam moment array missing"))?;
+            if rows.len() != count {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    key,
+                    "Adam moment count differs from parameters",
+                ));
+            }
+            rows.iter()
+                .map(|row| {
+                    let values = row.as_array().ok_or_else(|| {
+                        err(
+                            ErrorCode::MalformedRecord,
+                            key,
+                            "Adam moment row is not an array",
+                        )
+                    })?;
+                    if values.len() != 14 {
+                        return Err(err(
+                            ErrorCode::IntegrityMismatch,
+                            key,
+                            "Adam moment row must contain 14 values",
+                        ));
+                    }
+                    let mut out = [0.0; 14];
+                    for (index, value) in values.iter().enumerate() {
+                        out[index] = value.as_f64().ok_or_else(|| {
+                            err(
+                                ErrorCode::MalformedRecord,
+                                key,
+                                "Adam moment is not a number",
+                            )
+                        })?;
+                    }
+                    if out.iter().any(|value| !value.is_finite()) {
+                        return Err(err(
+                            ErrorCode::ValueOutOfRange,
+                            key,
+                            "Adam moment is non-finite",
+                        ));
+                    }
+                    Ok(out)
+                })
+                .collect()
+        };
+        Ok(Self {
+            step,
+            first: parse("first")?,
+            second: parse("second")?,
+        })
     }
     pub fn update(
         &mut self,

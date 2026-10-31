@@ -223,7 +223,7 @@ P4-F10 已补齐 GPU raster VJP、梯度聚合和完整数值验证。Phase 4 �
 | P5-F02 | loss 与优化器 | `spirula-train` | P5-F01, P4-F10 | 实现已支持 loss 及导数；Adam moments/计数/逐参数 LR 与 schedule；串联前向/VJP/更新；记录资源峰值 | 微型 CPU 一步更新对照；参数/梯度/状态有限；容差与设备记录；不支持 loss 显式拒绝 | 当前 |
 | P5-F03 | densification 与剪枝 | `spirula-train` | P5-F02 | 触发统计/增长/剪枝/上限；同步重映射参数、Adam 和统计；增长前资源预检；RNG/采样状态 | 可复现样本及 split/prune 状态对照；资源不足不发布半更新；空结果/重复执行有定义 | 未开始 |
 | P5-F04 | 评估与进度事件 | `spirula-train` | P5-F02 | 固定 eval split/指标/采样；事件频率与实际 step；异步快照；GPU 时间和 host 时间分开 | 慢 UI/CLI 不阻塞训练；估算进度与实际迭代分开；质量及时间样本归档 | 未开始 |
-| P5-F05 | checkpoint 保存与 resume | `spirula-train`/`spirula-io` | P1-F05, P3-F07, P5-F02, P5-F03 | 模型/Adam/step/schedule/RNG/sampler/refinement/数据及计划 digest；generation/manifest/marker/指针提交；版本与恢复模式 | 各发布边界故障注入；旧完整版本保留；新进程状态恢复；区分模型重启/容差恢复/位级恢复 | 未开始 |
+| P5-F05 | checkpoint 保存与 resume | `spirula-train`/`spirula-io` | P1-F05, P3-F07, P5-F02, P5-F03 | 模型/Adam/step/schedule/RNG/sampler/refinement/数据及计划 digest；generation/manifest/marker/指针提交；版本与恢复模式 | 各发布边界故障注入；旧完整版本保留；新进程状态恢复；区分模型重启/容差恢复/位级恢复 | 进行中 |
 | P5-F06 | stop、cancel 与部分失败 | `spirula-train` | P5-F01, P5-F05 | 实现合作式 stop/cancel；区分用户取消、可重试和不可恢复错误；验证已保存结果和清理 | 合作式取消、重试、终止状态和已保存结果有测试 | 未开始 |
 | P5-F07 | 训练端到端验收 | application/CLI/`spirula-train` | P5-F01, P5-F02, P5-F03, P5-F04, P5-F05, P5-F06 | 真实微型数据集经 CLI 加载/预览/训练/保存；新进程 N→保存→M 对比连续 N+M；更新隔离 CLI 包 | 参数/Adam/采样/指标按声明容差比较；真实取消/损坏/资源失败；完整工作流与测量证据 | 未开始 |
 | P5-F08 | 可执行 TrainPlan 与能力校验 | `spirula-train`/application | P1-F02, P2-F01, P3-F03 | 兼容配置+数据摘要+GPU 能力→生效训练计划；数值/能力/组合/预算验证；规范化序列化和版本化 digest | 251 字段兼容读取不变；不支持项/非有限值/冲突显式拒绝；resolved plan 可保存并重算 digest | 已完成 |

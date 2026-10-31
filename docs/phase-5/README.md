@@ -6,7 +6,7 @@
 | P5-F02 | loss 与优化器 | [loss-optimizer.md](loss-optimizer.md) | 当前 |
 | P5-F03 | densification 与剪枝 | (not started) | 未开始 |
 | P5-F04 | 评估与进度事件 | (not started) | 未开始 |
-| P5-F05 | checkpoint 保存与 resume | (not started) | 未开始 |
+| P5-F05 | checkpoint 保存与 resume | [checkpoint.md](checkpoint.md) | 进行中 |
 | P5-F06 | stop、cancel 与部分失败 | (not started) | 未开始 |
 | P5-F07 | 训练端到端验收 | (not started) | 未开始 |
 | P5-F08 | 可执行 TrainPlan 与能力校验 | [train-plan.md](train-plan.md) | 已完成 |
