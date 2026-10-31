@@ -34,8 +34,10 @@ Nerfstudio/Metashape, scene transform/region, splat PLY, checkpoint metadata,
 and bounded training data loading; see
 [docs/phase-3/README.md](docs/phase-3/README.md)) are complete; P5-F08
 validated executable TrainPlan and capability checks are complete (see
-[docs/phase-5/train-plan.md](docs/phase-5/train-plan.md)); the current feature
-is **P4-F07**. Phase 2 exit is not closed
+[docs/phase-5/train-plan.md](docs/phase-5/train-plan.md)); P4-F07 training
+forward state and visible/full index mapping are complete (see
+[docs/phase-4/training-forward.md](docs/phase-4/training-forward.md)); the current feature
+is **P4-F08**. Phase 2 exit is not closed
 (surface present still unverified) — **P2-F08** owns that remaining condition
 and is the only unstarted Phase 2 ID
 ([docs/phase-2/gpu-surface-present.md](docs/phase-2/gpu-surface-present.md)).
@@ -82,8 +84,9 @@ facade and IO request/PNG adapters; presentation keeps its narrow GPU edge.
 P1-F08 adds versioned performance reports and the `spirula-perf-sample`
 binary in `spirula-core`/`spirula-io`. `spirula-cli` is the P1-F09 process
 adapter (help/capabilities, fake probe, SIGINT, optional disk diagnostics);
-real headless GPU preview is available (P4-F06); training remains later.
-Plan current work is **P4-F07** in
+real headless GPU preview is available (P4-F06); P4-F07 now supplies the CPU
+training-forward state contract and training remains later.
+Plan current work is **P4-F08** in
 [docs/project-plan.md](docs/project-plan.md). GPU diagnose (enumerate,
 `--device`, `--resources`, or `--compute`) and smoke (`spirula-gpu-smoke`;
 not application/train/UI readiness; surface remains honest unsupported / not a
@@ -113,5 +116,6 @@ independent goldens and resource/failure proof. P4-F06 is complete:
 output to opaque RGB8 PNG through the shared session, with atomic publication,
 cancellation, resource recovery and a source-free runnable package sample.
 Required-GPU verify passed **8/8 (80.1 s)**; the reviewed commit also passed
-clean archive packaging and isolated preview/smoke. Development stops after
-this feature for the current request; P4-F07 has not been implemented.
+clean archive packaging and isolated preview/smoke. P4-F07 adds the versioned
+CPU training-forward state, visible/full mapping, Save/Recompute policy and
+retained-byte budget for the later VJP stages.

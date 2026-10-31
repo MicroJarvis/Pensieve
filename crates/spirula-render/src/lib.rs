@@ -28,11 +28,16 @@ pub use sort_raster::{
 };
 
 mod compositing;
+mod forward;
 mod gpu_compositing;
 mod preview;
 pub use compositing::{
     BackgroundPolicy, COMPOSITE_CONTRACT_VERSION, CompositeImage, CompositeOptions, CompositePixel,
     CpuCompositor, sh0_to_color,
+};
+pub use forward::{
+    CpuTrainingForward, ForwardStatePolicy, TRAINING_FORWARD_CONTRACT_VERSION,
+    TrainingForwardOptions, TrainingForwardState,
 };
 pub use gpu_compositing::{CompositeMetrics, GpuCompositor};
 pub use preview::{

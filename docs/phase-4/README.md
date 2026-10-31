@@ -8,8 +8,8 @@
 | P4-F04 | 排序与光栅化 | [sort-raster.md](sort-raster.md) | 已完成 |
 | P4-F05 | 合成与深度 | [compositing-depth.md](compositing-depth.md) | 已完成 |
 | P4-F06 | readback 与预览输出 | [preview-output.md](preview-output.md) | 已完成 |
-| P4-F07 | 训练前向状态与索引契约 | (planned; implementation not started) | 当前 |
-| P4-F08 | 光栅化与合成反向传播 | (not started) | 未开始 |
+| P4-F07 | 训练前向状态与索引契约 | [training-forward.md](training-forward.md) | 已完成 |
+| P4-F08 | 光栅化与合成反向传播 | (not started) | 当前 |
 | P4-F09 | 投影与 SH 反向传播 | (not started) | 未开始 |
 | P4-F10 | 梯度聚合与可微渲染验收 | (not started) | 未开始 |
 
@@ -42,7 +42,11 @@ GPU 审核 4/4、排序/覆盖/失败路径 6/6。GPU F03→F04 的 800×600、6
 16575104 B，accounted 峰值 32373472 B（上界 32375968 B），返回后 current
 与 retained submissions 均为零。此为 buffers+staging 记账，非设备整体显存。
 完成状态与上述文档同步后，同一 GPU 必需 verify 复核 **8/8（22.0 s）**。
-当前功能为 P4-F07：训练前向状态与索引契约（本轮未开始实现）。
+P4-F07 已完成（代码 tip `4485931`）：`CpuTrainingForward` 复用 F03–F05 CPU
+reference 管线，提供
+版本化 `TrainingForwardState`、visible/full 索引映射、Save/Recompute 策略和
+按最终 Vec capacity 核算的 retained host bytes。契约见
+[training-forward.md](training-forward.md)。当前功能为 P4-F08。
 
 P4-F05 已完成并合入 main：代码 tip `74c537e5d97c150979cf681e480de58777cbea8d`，
 合并提交 `9ea81be6d95e28a0944964fcbc7c4bc65e814026`。契约
@@ -94,8 +98,7 @@ host Vec 复制同量（非总线计数器）；实测 CLI 进程 wall1.08463895
 package-run 的 preview3×2/full RGB golden、Metal smoke `cpu_exact` 均通过，
 smoke current=0。包内不依赖源码、Cargo、C++ 或 Python。
 
-按用户要求，完成本功能后停止；计划唯一当前行移到 P4-F07，但不开展开发。
-工作树与分支保留，未经确认不删除。
+P4-F07 已在独立 worktree 完成并保留其契约；当前功能继续推进 P4-F08。
 
 完成状态、capability matrix 与唯一当前行同步后，main 上同一 GPU 必需 verify
 复核 **8/8（118.7 s）**。
