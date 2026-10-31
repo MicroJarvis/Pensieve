@@ -16,6 +16,8 @@ spirula-gpu = { path = "../spirula-gpu" }
 spirula-io = { path = "../spirula-io" }
 # P4-F06: headless preview via render-owned GPU facade (not presentation GpuContext).
 spirula-render = { path = "../spirula-render" }
+# P5-F01: typed training progress enters the existing session owner mailbox.
+spirula-train = { path = "../spirula-train" }
 
 [dev-dependencies]
 libc = "0.2"

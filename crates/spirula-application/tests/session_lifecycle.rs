@@ -274,6 +274,53 @@ fn subscribe_snapshot_share_boundary_and_progress_gaps_are_not_resync() {
 }
 
 #[test]
+fn training_progress_uses_existing_owner_and_late_run_filter() {
+    let mut limits = SessionLimits::for_test();
+    limits.heartbeat_interval = Duration::from_secs(10);
+    let app = ApplicationService::start(limits);
+    accept(
+        &app,
+        CommandPayload::ProbeLoad {
+            label: "worker-adapter".into(),
+        },
+    );
+    wait_ready(&app);
+    app.stall_gate().set_stalled(true);
+    let (sub, _) = app.subscribe().unwrap();
+    let command_id = accept(&app, CommandPayload::ProbeRun { steps: 10 });
+    assert!(app.wait_until(Duration::from_secs(1), |s| s.state == SessionState::Running));
+    let run_id = app.snapshot().active_run.unwrap();
+    let progress = spirula_train::TrainingProgress {
+        run_tag: run_id.get(),
+        epoch: 0,
+        batch_frames: 1,
+        evaluate_due: false,
+        snapshot: ProgressSnapshot::try_new(1, Some(10), 4, 1, None, vec![]).unwrap(),
+    };
+    app.inject_worker_event(WorkerEvent::training_progress(command_id, progress.clone()))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let event = sub
+            .recv_timeout(remaining)
+            .expect("owner must forward training progress");
+        if matches!(event.event, Event::Progress(ref p) if p.step == 1) {
+            assert_eq!(event.command_id, Some(command_id));
+            assert_eq!(event.run_id, Some(run_id));
+            break;
+        }
+    }
+    accept(&app, CommandPayload::Stop { save: false });
+    wait_ready(&app);
+    let before = app.snapshot().drops.stale_worker;
+    app.inject_worker_event(WorkerEvent::training_progress(command_id, progress))
+        .unwrap();
+    assert!(app.wait_until(Duration::from_secs(1), |s| s.drops.stale_worker > before));
+    assert_eq!(app.snapshot().state, SessionState::Ready);
+}
+
+#[test]
 fn stale_worker_events_rejected() {
     let app = service();
     accept(&app, CommandPayload::ProbeLoad { label: "a".into() });

@@ -4138,6 +4138,7 @@ dependencies = [
  "spirula-gpu",
  "spirula-io",
  "spirula-render",
+ "spirula-train",
 ]
 
 [[package]]
@@ -4195,6 +4196,8 @@ dependencies = [
  "sha2",
  "spirula-core",
  "spirula-gpu",
+ "spirula-io",
+ "spirula-render",
 ]
 
 [[package]]

@@ -9,9 +9,13 @@ path = "src/lib.rs"
 
 [dependencies]
 spirula-core = { path = "../spirula-core" }
+spirula-io = { path = "../spirula-io" }
 spirula-gpu = { path = "../spirula-gpu" }
 sha2.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+spirula-render = { path = "../spirula-render" }
 
 
 [lints]

@@ -77,6 +77,13 @@ legacy field acceptance does not imply implemented training behavior. It calls
 render and GPU services through explicit interfaces and never knows about
 Slint widgets.
 
+P5-F01 adds `TrainingWorker` on the application-owned thread. It calls the
+existing `spirula-io` bounded loader and sampler, commits sampling only after a
+successful `TrainingStep`, and sends bounded progress with nonblocking delivery.
+The application adapter reuses existing run/command identity and stale-event
+checks. It introduces no second application state machine; loss/Adam and the
+full training command remain later slices.
+
 ### `spirula-application`
 
 Unique logical session owner: command admission, Stop/Shutdown control, cancel

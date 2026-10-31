@@ -699,7 +699,7 @@ fn first_disallowed_nonfinite(value: &spirula_core::JsonValue, path: &str) -> Op
     }
 }
 
-fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> {
+pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> {
     validate_digest_version(&plan.digest_version)?;
     plan.dataset.validate()?;
     plan.budget.validate()?;

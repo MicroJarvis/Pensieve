@@ -76,7 +76,7 @@ refer to [fixtures.md](fixtures.md).
 
 | ID | capability | reference | input | output | compatibility assumption | verification (target) | owner | state |
 |---|---|---|---|---|---|---|---|---|
-| C-TRN-01 | training worker and scheduling | `TrainerCore.cpp:1227-1893` | config + dataset | events + checkpoint | loading/ready/training/evaluating/done/failed | P1-F07 application owner + P5-F01 step tests | `spirula-train` | 未开始 |
+| C-TRN-01 | training worker and scheduling | `TrainerCore.cpp:1227-1893` | config + dataset | scheduled batches + progress (checkpoint later) | single application owner; scheduler commits batch cursor only after step success | P1-F07 owner + [P5-F01](../phase-5/training-worker.md) batch/epoch/retry/cancel/backpressure and GPU-forward diagnostic, owner late-run regression; full gate pending | `spirula-train` | 进行中 |
 | C-TRN-02 | per-pixel loss | `EngineLoss.cpp:929-963` | render + GT | loss dict | L1/L2/YUV, SSIM/FLIP/DeltaE, depth/normal/alpha, regularizers | P5-F02 micro fixture | `spirula-train` | 未开始 |
 | C-TRN-03 | optimizer | `EngineOptim.cpp:667,768`, `TrainerCore.cpp:182-192` | gradients | updated state | Adam beta/eps, scheduled LR + warmup, fused path optional | P5-F02 determinism test | `spirula-train` | 未开始 |
 | C-TRN-04 | densification/pruning | `EngineConfig.h:209-290`, `EngineDensify.cpp:156` | step + stats | grown/pruned set | schedules, caps, opacity floor, relocation | P5-F03 reproducibility | `spirula-train` | 未开始 |

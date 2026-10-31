@@ -215,6 +215,21 @@ pub enum WorkerEvent {
     },
 }
 
+impl WorkerEvent {
+    /// P5-F01 adapter into the existing owner mailbox and stale-run checks.
+    /// Callers retain command identity; the scheduler preserves owner run ID.
+    pub fn training_progress(
+        command_id: CommandId,
+        progress: spirula_train::TrainingProgress,
+    ) -> Self {
+        Self::Progress {
+            run_id: RunId::new(progress.run_tag),
+            command_id,
+            snapshot: progress.snapshot,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WorkerHandle {
     tx: std::sync::mpsc::Sender<WorkerRequest>,
