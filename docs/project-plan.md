@@ -207,7 +207,7 @@ verify 8/8（23.2 s），独立审核通过。P4-F05 已完成（代码 tip `74c
 expected 与 median ray depth、独立 golden、清除与资源失败回收证据；GPU 必需
 verify 8/8（29.1 s），独立审核通过。P4-F06 已完成 readback 与真实 CLI 预览；P4-F07
 已完成训练前向状态契约（代码 tip `d76078e`），P4-F08 已完成 CPU raster/compositing
-VJP（代码 tip `4f524b4`）；P4-F10 已完成，当前为 P5-F01。
+VJP（代码 tip `4f524b4`）；P4-F10 已完成，当前为 P5-F02。
 
 预览里程碑：P4-F01 至 P4-F06 经早期 application/CLI 生成稳定预览，
 CPU/GPU 和图像容差通过。P4-F07 已补齐 CPU 训练前向状态与索引契约，P4-F08
@@ -219,8 +219,8 @@ P4-F10 已补齐 GPU raster VJP、梯度聚合和完整数值验证。Phase 4 �
 
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |
 |---|---|---|---|---|---|---|
-| P5-F01 | 训练 worker 与 step 调度 | `spirula-train` | P1-F07, P4-F06, P5-F08, P3-F08 | 消费 TrainPlan 和有界 batch；step/schedule、工作状态和安全边界；向唯一应用 owner 报告事件 | 不复制应用状态机；fake/真实 worker 接口一致；step 边界、取消与迟到事件有测试 | 当前 |
-| P5-F02 | loss 与优化器 | `spirula-train` | P5-F01, P4-F10 | 实现已支持 loss 及导数；Adam moments/计数/逐参数 LR 与 schedule；串联前向/VJP/更新；记录资源峰值 | 微型 CPU 一步更新对照；参数/梯度/状态有限；容差与设备记录；不支持 loss 显式拒绝 | 未开始 |
+| P5-F01 | 训练 worker 与 step 调度 | `spirula-train` | P1-F07, P4-F06, P5-F08, P3-F08 | 消费 TrainPlan 和有界 batch；step/schedule、工作状态和安全边界；向唯一应用 owner 报告事件 | 不复制应用状态机；fake/真实 worker 接口一致；step 边界、取消与迟到事件有测试 | 已完成 |
+| P5-F02 | loss 与优化器 | `spirula-train` | P5-F01, P4-F10 | 实现已支持 loss 及导数；Adam moments/计数/逐参数 LR 与 schedule；串联前向/VJP/更新；记录资源峰值 | 微型 CPU 一步更新对照；参数/梯度/状态有限；容差与设备记录；不支持 loss 显式拒绝 | 当前 |
 | P5-F03 | densification 与剪枝 | `spirula-train` | P5-F02 | 触发统计/增长/剪枝/上限；同步重映射参数、Adam 和统计；增长前资源预检；RNG/采样状态 | 可复现样本及 split/prune 状态对照；资源不足不发布半更新；空结果/重复执行有定义 | 未开始 |
 | P5-F04 | 评估与进度事件 | `spirula-train` | P5-F02 | 固定 eval split/指标/采样；事件频率与实际 step；异步快照；GPU 时间和 host 时间分开 | 慢 UI/CLI 不阻塞训练；估算进度与实际迭代分开；质量及时间样本归档 | 未开始 |
 | P5-F05 | checkpoint 保存与 resume | `spirula-train`/`spirula-io` | P1-F05, P3-F07, P5-F02, P5-F03 | 模型/Adam/step/schedule/RNG/sampler/refinement/数据及计划 digest；generation/manifest/marker/指针提交；版本与恢复模式 | 各发布边界故障注入；旧完整版本保留；新进程状态恢复；区分模型重启/容差恢复/位级恢复 | 未开始 |
@@ -302,7 +302,7 @@ Phase 9 退出条件：P9-F01 至 P9-F05 的发布清单可复现，性能结果
 已完成 P0-F01–P0-F06、P1-F01–P1-F09、P2-F01–P2-F07、提前执行的 P6-F07、
 P3-F01、P3-F02、P3-F03、P3-F04、P3-F05、P3-F06、P3-F07、P3-F08；Phase 1 退出条件已满足，Phase 2 退出条件尚未满足（surface
 present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成而推断 Phase 2
-出口通过）。**当前功能为 P5-F01**。计划编号总数 **75**（**P2-F08** 未开始）。
+出口通过）。**当前功能为 P5-F02**。计划编号总数 **75**（**P2-F08** 未开始）。
 后续按依赖推进，每个编号独立 worktree、实现和验收；下列分组只是执行顺序，
 不会把组内多个编号合并成一个已完成功能：
 
@@ -325,7 +325,7 @@ present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成�
    P5-F08、P4-F01 以及几乎所有 P3 后续编号都直接或间接依赖它。
 5. **P5-F08：可执行训练计划（已完成）** → **P4-F01：渲染场景与相机接口（已完成）** → **P4-F02：splat 上传与资源绑定（已完成）** → **P4-F03：投影与 tile/bin 构建（已完成）** → **P4-F04：排序与光栅化（已完成）** → **P4-F05：合成与深度（已完成）** → **P4-F06：readback 与预览输出（已完成）** → **P4-F07：训练前向状态与索引契约（已完成）** → **P4-F08：光栅化与合成反向传播（已完成）**，经共享 CLI 输出真实预览并复用 CPU reference。
 6. P4-F09（已完成）：CPU/GPU 投影/SH0 VJP → P4-F10（已完成）：GPU raster VJP、梯度聚合与数值验收。
-7. P5-F01–P5-F04：训练调度、一步优化、增长/剪枝和评估。
+7. P5-F01（已完成）→ P5-F02（当前）→ P5-F04：训练调度、一步优化、增长/剪枝和评估。
 8. P5-F05/P5-F06 → P5-F07：完整检查点、新进程恢复与微型训练包。
 9. P6-F01–P6-F06：完善业务集成、完整 CLI 和 Slint，共享同一会话。
 10. **P2-F08（surface present 验证）**：与第 4–9 步并行，不阻塞数据/渲染/训练
@@ -477,7 +477,7 @@ source `-1` vs original metadata；golden 已在 `fixtures/manifest.json`
 第三方 `image` mid-decode Non-claim 不阻塞 READY）。**P3-F03 已完成（独立
 READY）**（代码 tip `813729f8238f6730ad0235416371197fc4bd985a`；契约
 [phase-3/colmap.md](phase-3/colmap.md)；C-DATA-01..03 / C-DATA-06）。按原路线
-**当前功能为 P5-F01**。计划编号总数仍为 **75**。**诚实边界**：P2-F01–P2-F07
+**当前功能为 P5-F02**。计划编号总数仍为 **75**。**诚实边界**：P2-F01–P2-F07
 与 P6-F07 tip 全部完成 **不** 等于 Phase 2 出口通过——surface present 仍未
 验证（**P2-F08 未开始**）；正式 UI / train / P6-F03 导航未接入；P4-F06 已接入 headless CLI preview；不声称
 真实硬件 OOM；60 s watchdog 仍 deferred；dense `fit_model` 单次 LM 不可抢占；
