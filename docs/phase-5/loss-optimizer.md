@@ -20,3 +20,7 @@ Adam；模型在步骤间通过现有资源边界重新上传，尚未做持久 
 测试覆盖 loss 与 pixel VJP、Adam 首步和四元数归一化、非有限梯度、取消无发布，
 以及微型数据集的一步 CPU 和真实 Metal GPU forward→loss→VJP→Adam 调度。
 仍需完整 loss/schedule 支持、checkpoint 和 CLI 训练入口后才能完成。
+
+最后一次唯一门禁：固定参考 checkout、Apple M5 Max / Metal、`wgpu 30.0.1`，
+`SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify` **8/8（81.8 s）**；
+workspace tests、真实 GPU、隔离 CLI/package、fmt/check/clippy/diff 全部通过。
