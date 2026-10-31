@@ -616,6 +616,8 @@ impl AdamState {
         let b1 = 1.0 - options.beta1.powf(next as f64);
         let b2 = 1.0 - options.beta2.powf(next as f64);
         let mut candidate = params.to_vec();
+        let mut first = self.first.clone();
+        let mut second = self.second.clone();
         for (idx, (p, g)) in candidate.iter_mut().zip(&gradients.gradients).enumerate() {
             cancel.check()?;
             let values = [
@@ -641,12 +643,11 @@ impl AdamState {
                 .chain([options.opacity_lr])
                 .chain([options.dc_lr; 3]);
             for (j, (grad, lr)) in values.into_iter().zip(lrs).enumerate() {
-                self.first[idx][j] =
-                    options.beta1 * self.first[idx][j] + (1.0 - options.beta1) * grad;
-                self.second[idx][j] =
-                    options.beta2 * self.second[idx][j] + (1.0 - options.beta2) * grad * grad;
-                let delta = lr * (self.first[idx][j] / b1)
-                    / ((self.second[idx][j] / b2).sqrt() + options.epsilon);
+                first[idx][j] = options.beta1 * first[idx][j] + (1.0 - options.beta1) * grad;
+                second[idx][j] =
+                    options.beta2 * second[idx][j] + (1.0 - options.beta2) * grad * grad;
+                let delta =
+                    lr * (first[idx][j] / b1) / ((second[idx][j] / b2).sqrt() + options.epsilon);
                 if j < 3 {
                     p.mean[j] -= delta;
                 } else if j < 7 {
@@ -676,6 +677,8 @@ impl AdamState {
             p.to_splat()?;
         }
         params.copy_from_slice(&candidate);
+        self.first = first;
+        self.second = second;
         self.step = next;
         Ok(())
     }
@@ -789,5 +792,27 @@ mod tests {
             ErrorCode::Canceled
         );
         assert_eq!(params, before);
+    }
+
+    #[test]
+    fn invalid_later_parameter_does_not_publish_earlier_moments() {
+        let mut params = vec![TrainableSplat::from_splat(splat()); 2];
+        params[1].scale_log = [1000.0; 3];
+        let before_params = params.clone();
+        let mut gradients = gradient();
+        gradients.gradients.push(gradients.gradients[0]);
+        let mut adam = AdamState::new(2);
+        let before_adam = adam.clone();
+        assert!(
+            adam.update(
+                &mut params,
+                &gradients,
+                AdamOptions::default(),
+                &CancelToken::new()
+            )
+            .is_err()
+        );
+        assert_eq!(params, before_params);
+        assert_eq!(adam, before_adam);
     }
 }
