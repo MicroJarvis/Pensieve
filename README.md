@@ -37,7 +37,7 @@ validated executable TrainPlan and capability checks are complete (see
 [docs/phase-5/train-plan.md](docs/phase-5/train-plan.md)); P4-F07 training
 forward state and visible/full index mapping are complete (see
 [docs/phase-4/training-forward.md](docs/phase-4/training-forward.md)); the current feature
-is **P4-F08**. Phase 2 exit is not closed
+is **P4-F09**. Phase 2 exit is not closed
 (surface present still unverified) — **P2-F08** owns that remaining condition
 and is the only unstarted Phase 2 ID
 ([docs/phase-2/gpu-surface-present.md](docs/phase-2/gpu-surface-present.md)).
@@ -84,9 +84,10 @@ facade and IO request/PNG adapters; presentation keeps its narrow GPU edge.
 P1-F08 adds versioned performance reports and the `spirula-perf-sample`
 binary in `spirula-core`/`spirula-io`. `spirula-cli` is the P1-F09 process
 adapter (help/capabilities, fake probe, SIGINT, optional disk diagnostics);
-real headless GPU preview is available (P4-F06); P4-F07 now supplies the CPU
-training-forward state contract and training remains later.
-Plan current work is **P4-F08** in
+real headless GPU preview is available (P4-F06); P4-F07 supplies the CPU
+training-forward state contract and P4-F08 supplies the CPU raster/compositing
+VJP reference. Training remains later.
+Plan current work is **P4-F09** in
 [docs/project-plan.md](docs/project-plan.md). GPU diagnose (enumerate,
 `--device`, `--resources`, or `--compute`) and smoke (`spirula-gpu-smoke`;
 not application/train/UI readiness; surface remains honest unsupported / not a

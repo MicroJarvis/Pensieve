@@ -31,6 +31,7 @@ mod compositing;
 mod forward;
 mod gpu_compositing;
 mod preview;
+mod vjp;
 pub use compositing::{
     BackgroundPolicy, COMPOSITE_CONTRACT_VERSION, CompositeImage, CompositeOptions, CompositePixel,
     CpuCompositor, sh0_to_color,
@@ -45,4 +46,8 @@ pub use preview::{
     PREVIEW_PACK_CONTRACT_VERSION, PREVIEW_RGB8_BYTES_PER_PIXEL, PreviewRgb8,
     pack_composite_to_preview_rgb8, preview_host_float_plus_rgb8_bytes, quantize_linear_channel_u8,
     run_headless_gpu_preview,
+};
+pub use vjp::{
+    CpuRasterVjp, PixelGradient, RASTER_VJP_CONTRACT_VERSION, RasterVjpOptions, RasterVjpOutput,
+    SourceGradient,
 };
