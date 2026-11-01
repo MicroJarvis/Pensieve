@@ -1,5 +1,10 @@
 use spirula_application::produce_training_frame_with_checkpoint;
 use spirula_core::CancelToken;
+use spirula_core::TrainConfig;
+use spirula_io::{ColmapLoadConfig, load_colmap_dataset};
+use spirula_train::{
+    DatasetSummary, GpuCapabilitySnapshot, TrainingCheckpoint, resolve_train_plan_from_config,
+};
 use std::path::PathBuf;
 
 #[test]
@@ -18,7 +23,30 @@ fn training_preview_can_publish_checkpoint_atomically() {
         Ok(frame) => {
             assert_eq!(frame.frame_id, 1);
             assert!(checkpoint.exists());
-            assert!(std::fs::metadata(checkpoint).unwrap().len() > 0);
+            assert!(std::fs::metadata(&checkpoint).unwrap().len() > 0);
+            let loaded = load_colmap_dataset(&dataset, &ColmapLoadConfig::default(), None).unwrap();
+            let summary = DatasetSummary {
+                dataset_id: loaded.dataset_dir.to_string_lossy().into_owned(),
+                train_images: loaded.split.train.len() as u64,
+                eval_images: loaded.split.eval.len() as u64,
+                validation_images: loaded.split.validation.len() as u64,
+                point_count: loaded.points.num() as u64,
+                max_width: loaded.frames.iter().map(|f| f.width).max().unwrap(),
+                max_height: loaded.frames.iter().map(|f| f.height).max().unwrap(),
+            };
+            let plan = resolve_train_plan_from_config(
+                TrainConfig {
+                    num_iterations: 1,
+                    max_steps: Some(1),
+                    ..TrainConfig::default()
+                },
+                summary,
+                Some(GpuCapabilitySnapshot::host_test()),
+            )
+            .unwrap();
+            let restored =
+                TrainingCheckpoint::load(&checkpoint, &plan, &CancelToken::new()).unwrap();
+            assert_eq!(restored.parameters.len(), loaded.points.num());
         }
         Err(error) => assert!(
             std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
