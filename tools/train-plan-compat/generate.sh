@@ -11,7 +11,8 @@ trap 'rm -rf "$compat_tmp"' EXIT
 for compat_case in \
   legacy-v1:cdfeb64a9864b0ebed866279a1f49ed15fbd7435 \
   strategy-initial-v1:51b1798ce00f0f8a1fc31ec6706f6ce60ec4b31c \
-  strategy-v1:4297462ea49384befe83d2bf1d315139bc185617; do
+  strategy-v1:4297462ea49384befe83d2bf1d315139bc185617 \
+  strategy-v2:8244a0cac7b1ae0cbbb2950b836f3216ad4ded57; do
   compat_family="${compat_case%%:*}"
   compat_revision="${compat_case#*:}"
   compat_source="$compat_tmp/$compat_family/source"

@@ -36,16 +36,16 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
   `GpuCapabilitySnapshot::from_device_report` 准入，并拒绝 `host_test`；
   `host_test()` 仅供单测。application 经 `train_capability_from_context` /
   `admit_train_plan` 取得同一窄快照，UI 不直接碰 GPU/IO。
-- `TrainPlan::memory_breakdown()` 当前给出 checked arithmetic 的粗略估计，
-  **尚未满足 S01.3 的同时存活预算验收**：代码假设的 64 候选/像素并非 render
-  保证；56 字节模型估计不代表当前 f64 host 参数布局；还把 aggregate device
-  峰值与单个 `max_buffer_size` 混用。[GPU step 运行时修复](training-step-budgets.md)
+- `TrainPlan::memory_breakdown()` 的新计划实现已接入
+  [owner-based admission](owner-memory-admission.md)：按当前 f64 host 类型计数，
+  复用 render source×tile/pair-cap 界限，并分开总 device 峰值与单 buffer limit。
+  schema 3 的 `existing-sh0-step-payload-v1` 明确只涵盖现有 step payload；
+  **尚未满足完整 S01.3 的同时存活预算验收**。[GPU step 运行时修复](training-step-budgets.md)
   已接通 worker 剩余 host 预算及扣除存活资源后的 device 预算，复用 render
-  preflight，计入实际 f64 参数/Adam、保存态及 update 临时数组。计划层仍须
-  接入 owner 的真实界限并覆盖初始化/增长/快照生命周期；不能用现有精确边界
-  单测证明估计式本身正确。
-  [render owner 查询](render-resource-bounds.md)已提供 source×tile/pair-cap 的
-  无分配阶段字节界限，并区分最大单 buffer 与总 GPU 峰值；尚待新版本计划接入。
+  preflight，计入实际 f64 参数/Adam、保存态及 update 临时数组。仍须扩展到
+  初始化/loader/增长/快照生命周期；不只用估计式边界单测，另有实际 GPU 峰值
+  和一步更新对照。
+  旧 schema 的错误估计只保留在兼容读取中，不作为新计划准入依据。
 
 **执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
 不是实际训练消费者的能力证明。当前训练仍强制 SH0、默认 L2/Adam，GPU step
@@ -63,11 +63,11 @@ adapter 身份返回 `SP-GPU-001`；不支持的训练选项返回 `SP-INP-004`�
 
 ## 持久化与恢复
 
-`TrainPlan::to_json` 对新计划输出 schema version 2、digest version
+`TrainPlan::to_json` 对新计划输出 schema version 3、digest version
 `sha256-canonical-json-v1`、规范化 payload 和 SHA-256 digest。
 `TrainPlan::from_json` 验证 schema/digest 版本、payload digest、未知字段 JSON、
 预算、resolved 选项、字段 consumer、资源估算和配置可读性；修改 payload 或版本会稳定失败。
-[兼容读取契约](train-plan-compatibility.md)覆盖三个历史 schema-1 writer，保留
+[兼容读取契约](train-plan-compatibility.md)覆盖三个历史 schema-1 writer 和 schema 2，保留
 字段存在性、旧迭代语义、旧预算与原 digest；不补造 ledger 或静默迁移检查点。
 不完整的新布局拒绝。`re_admit` 是显式的真实 GPU 重新准入，产生新版本和摘要，
 不修改旧 plan/checkpoint。重新读取后 `to_json` 保持原规范化文本。

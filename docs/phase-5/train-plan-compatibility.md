@@ -8,8 +8,8 @@ canonical digest and cannot repair an existing checkpoint association.
 
 ## Reader and writer contract
 
-New plans use **schema 2**, retaining `sha256-canonical-json-v1`. The codec
-recognizes three historical schema-1 writer families, covered by
+New plans use **schema 3** ([owner-based step memory](owner-memory-admission.md)), retaining `sha256-canonical-json-v1`. The codec
+recognizes three historical schema-1 writer families and schema 2, covered by
 [actual writer fixtures](../../tools/train-plan-compat/README.md):
 
 | Family | Layout and validation |
@@ -17,6 +17,7 @@ recognizes three historical schema-1 writer families, covered by
 | Pre-S01 | Neither ledger nor resolved max_steps; frozen original host/device estimates; historical max_steps determines termination |
 | Initial S01 | Both ledger and resolved max_steps; original memory estimates; independent termination/LR horizons |
 | Later S01 | Both strategy fields; later memory estimator; independent horizons |
+| Schema 2 | Versioned writer introduced by the compatibility repair; same historical memory estimator |
 
 The private decoded format controls serialization and validation. An old plan
 keeps its original schema, field presence, config, horizons, memory formula and
@@ -28,8 +29,9 @@ rejected; it cannot fall back to an older default. Unknown versions fail.
 The historical estimates are compatibility rules, not corrected memory bounds.
 `memory_breakdown()` reports `UnsupportedVersion` for families that only had
 the original aggregate estimator. Existing step-level runtime preflights still
-apply. The current schema-2 estimator remains subject to the documented S01.3
-repair; format preservation does not make that estimator correct. Future
+apply. The schema-1/schema-2 estimator remains frozen for old payloads only; new
+schema-3 planning uses the explicit existing-step scope. Format preservation
+does not make a historical estimate correct. Future
 semantic payload/budget changes need a new version rather than changing these
 historical contracts in place.
 
@@ -57,7 +59,7 @@ plan/worker/checkpoint APIs accept the original plan. Full reference resume is
 still pending under S18/P5-F05.
 
 Rollback is additive: no existing file is rewritten and old schema-1 bytes
-remain intact. Older binaries cannot read newly written schema 2; do not
+remain intact. Older binaries cannot read newly written schema 3; do not
 downgrade its version tag or relabel its checkpoint. Keep the old plan and its
 matching checkpoint when rollback is required.
 
@@ -65,7 +67,7 @@ matching checkpoint when rollback is required.
 
 The historical writer tool exports exact commits, invokes their real resolver,
 performs one Adam update, then writes checkpoints with sampler cursor one.
-There are six plan/checkpoint pairs across three writer revisions. Tests cover
+There are eight plan/checkpoint pairs across four writer revisions. Tests cover
 exact canonical bytes/digests, stop/LR horizons, moments and sampler round-trip,
 malformed layout/version/max_steps, public-format mutations, unsupported legacy
 breakdown and explicit real-GPU re-admission without checkpoint relabeling.

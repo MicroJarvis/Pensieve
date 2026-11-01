@@ -3,7 +3,8 @@
 This repair enforces the worker's remaining host budget and the plan's total
 device budget in the existing SH0 GPU forward/backward plus host Adam path.
 It does not complete S01.3, reference initialization, growth migration, or a
-device-resident optimizer. The old plan estimator remains unproven; see
+device-resident optimizer. The historical estimator remains frozen; new plans use the limited
+[owner-based step contract](owner-memory-admission.md). For broader gaps see
 [TrainPlan limitations](train-plan.md).
 
 ## Reproduced failure
@@ -68,10 +69,9 @@ moments, and successful retry after restoring budget. It also checks spare
 parameter capacity, cancellation and malformed RGB8 payloads. Set
 `SPIRULA_REQUIRE_RENDER_GPU=1` to prohibit GPU skips.
 
-S01.3 still needs allocation-free owner bounds in plan admission, removal of
-the invented 64-candidate estimate, separate per-buffer negotiation, correct
-initial seed/preallocation counts, remaining host owners and full reference
-growth/snapshot lifetimes. Constructor-time model allocation and the CPU
+Schema-3 admission now uses allocation-free owner bounds and separate
+per-buffer negotiation. S01.3 still needs correct reference initialization/
+preallocation counts, remaining host owners and growth/snapshot lifetimes. Constructor-time model allocation and the CPU
 reference step are outside this repair. Passing these runtime regressions
 does not prove complete training memory admission or the final PSNR/time gate.
 

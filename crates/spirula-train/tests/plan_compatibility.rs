@@ -13,6 +13,10 @@ const STRATEGY_INITIAL: &str =
     include_str!("../../../fixtures/train-plan/strategy-initial-v1/default.plan.json");
 const STRATEGY_INITIAL_HORIZONS: &str =
     include_str!("../../../fixtures/train-plan/strategy-initial-v1/separate-horizons.plan.json");
+const STRATEGY_V2: &str =
+    include_str!("../../../fixtures/train-plan/strategy-v2/default.plan.json");
+const STRATEGY_V2_HORIZONS: &str =
+    include_str!("../../../fixtures/train-plan/strategy-v2/separate-horizons.plan.json");
 
 #[test]
 fn actual_schema1_writers_remain_readable_without_digest_or_payload_changes() {
@@ -23,10 +27,15 @@ fn actual_schema1_writers_remain_readable_without_digest_or_payload_changes() {
         (STRATEGY_HORIZONS, 100),
         (STRATEGY_INITIAL, 100),
         (STRATEGY_INITIAL_HORIZONS, 100),
+        (STRATEGY_V2, 100),
+        (STRATEGY_V2_HORIZONS, 100),
     ] {
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
         let plan = TrainPlan::from_json(text).unwrap();
-        assert_eq!(plan.schema_version, 1);
+        assert_eq!(
+            plan.schema_version,
+            original["schema_version"].as_u64().unwrap()
+        );
         assert_eq!(plan.resolved.iterations, iterations);
         assert_eq!(plan.digest, original["digest"].as_str().unwrap());
         plan.verify_digest().unwrap();
@@ -36,7 +45,12 @@ fn actual_schema1_writers_remain_readable_without_digest_or_payload_changes() {
 
 #[test]
 fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
-    for family in ["legacy-v1", "strategy-initial-v1", "strategy-v1"] {
+    for family in [
+        "legacy-v1",
+        "strategy-initial-v1",
+        "strategy-v1",
+        "strategy-v2",
+    ] {
         for name in ["default", "separate-horizons"] {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../fixtures/train-plan")
@@ -66,7 +80,7 @@ fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
 
 #[test]
 fn malformed_strategy_layout_cannot_fall_back_to_legacy_defaults() {
-    for text in [LEGACY, STRATEGY] {
+    for text in [LEGACY, STRATEGY, STRATEGY_V2] {
         for mutation in ["schema", "ledger", "max_steps", "required_bytes", "stop"] {
             let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
             match mutation {
@@ -146,6 +160,7 @@ fn live_readmission_is_explicit_and_keeps_old_checkpoint_identity() {
         LEGACY_HORIZONS,
         STRATEGY_INITIAL_HORIZONS,
         STRATEGY_HORIZONS,
+        STRATEGY_V2_HORIZONS,
     ] {
         let old = TrainPlan::from_json(text).unwrap();
         assert!(old.is_legacy());
@@ -155,7 +170,10 @@ fn live_readmission_is_explicit_and_keeps_old_checkpoint_identity() {
             ))
             .unwrap();
         assert!(!current.is_legacy());
-        assert_eq!(current.schema_version, 2);
+        assert_eq!(
+            current.schema_version,
+            spirula_train::TRAIN_PLAN_SCHEMA_VERSION
+        );
         assert_eq!(current.resolved.iterations, 100);
         assert_eq!(current.resolved.max_steps, 3);
         assert_ne!(old.digest, current.digest);
@@ -193,6 +211,7 @@ fn historical_worker_resume_preserves_stop_horizon_and_restored_adam() {
         ("legacy-v1", 3),
         ("strategy-initial-v1", 100),
         ("strategy-v1", 100),
+        ("strategy-v2", 100),
     ] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         let dir = root.join("train-plan").join(family);

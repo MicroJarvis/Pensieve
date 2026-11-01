@@ -352,6 +352,26 @@
       "path": "train-plan/strategy-v1/separate-horizons.plan.json",
       "bytes": 35392,
       "sha256": "20c2bbb8a7f17404c50a71668d3ef99e455e970a82fa3d69bef4c1f5f82693af"
+    },
+    {
+      "path": "train-plan/strategy-v2/default.checkpoint.json",
+      "bytes": 2133,
+      "sha256": "05eb79026c544bb23a2e7a6f6af1ee5a8a1b10671417762404483aefde3f441d"
+    },
+    {
+      "path": "train-plan/strategy-v2/default.plan.json",
+      "bytes": 35399,
+      "sha256": "0db3fb0a643c2484069971d296a00b55386630f6ee771ac57550a1256a11e831"
+    },
+    {
+      "path": "train-plan/strategy-v2/separate-horizons.checkpoint.json",
+      "bytes": 2133,
+      "sha256": "9c396d6a288c164194445d076ea662c063db690b640da1f7bb390aa655b29458"
+    },
+    {
+      "path": "train-plan/strategy-v2/separate-horizons.plan.json",
+      "bytes": 35392,
+      "sha256": "62fa9ceaf08374d1712fa16a9d10a2b9fbc81d19bcdb8356fb0c8a0eba727f44"
     }
   ]
 }
