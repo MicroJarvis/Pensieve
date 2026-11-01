@@ -67,6 +67,12 @@ bounds with actual execution and separates total peaks from per-buffer limits;
 bounds and actual f64 payloads. Complete initialization/loader/growth/snapshot
 memory coverage remains open.
 
+[Reference seed math](docs/phase-5/seed-initialization.md) now implements
+cap/repeat/pick, exact KNN, model RNG and native SH/SB initialization layouts
+against 19 pinned source cases. Production model-count/capacity/color/SH and
+plan admission integration remain open; the training entry still uses its
+older uniform initialization.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.

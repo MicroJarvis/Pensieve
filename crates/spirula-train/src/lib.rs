@@ -11,3 +11,11 @@ pub use checkpoint::*;
 
 mod worker;
 pub use worker::*;
+
+mod seed_knn;
+mod seed_rng;
+pub use seed_knn::{seed_knn_distances, seed_knn_host_bytes};
+mod initialization;
+pub use initialization::{
+    SEED_RNG_PROFILE, SeedInitialization, SeedLayout, initialize_seed_points,
+};

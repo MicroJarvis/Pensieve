@@ -40,6 +40,10 @@ source×tile/pair-cap 界限、阶段同时存活 payload 和单 buffer/总 GPU 
 历史 schema 1/2 保留原摘要。初始化、loader/解析数据、增长和快照等全生命周期
 预算仍未验收；不把现有 SH0 step 范围冒充完整训练内存准入。
 
+S03 的[参考种子数值实现](seed-initialization.md)已有 19 组固定源码对照，
+包含 KNN、cap/repeat/pick、RNG 和 SH0–4/SB 布局。生产模型/预算/颜色及
+入口接入仍开放；它不关闭 S03 或 P5-F02。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |
