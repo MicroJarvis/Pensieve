@@ -43,6 +43,10 @@ data, configuration, validation, errors, IDs, progress values, and stable
 serialization models. It must not depend on Slint, `wgpu`, an operating system,
 or a specific dataset parser.
 
+`ColorBasis` and `ActiveColorBasis` describe stored SH/SB rows and per-launch
+activation without changing the stored stride or SB offset. These domain
+layouts are independent of a renderer implementation.
+
 ### `spirula-io`
 
 Dataset readers and writers, image and point-cloud access, checkpoint formats,
@@ -91,6 +95,12 @@ The existing RGB8 training/resume entries now consume IO-owned
 and decodes one owned byte buffer, while the worker binds the content digest
 to its plan. Parsed metadata is shared without a full-scene clone. This does
 not establish preprocessing/auxiliary-input parity or complete resume.
+
+The [native initialized model contract](phase-5/initialized-model.md) is owned
+by train: `ReferenceSplatModel` moves all f32 seed tensors, retaining raw WXYZ,
+full colors and inactive capacity. It exposes immutable layout/tensor views;
+the historical SH0/f64 step, result and checkpoint have not adopted it yet.
+Their representations are not silently interconverted.
 
 The [3dgs strategy parity plan](phase-5/spirula-3dgs-parity-plan.md) specifies
 the next training boundary: extend the existing TrainPlan with effective

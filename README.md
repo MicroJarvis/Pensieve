@@ -59,7 +59,7 @@ remain open; controlled tests localize near-zero VJP amplification without
 closing reference optimizer or resume parity.
 
 [Plan compatibility](docs/phase-5/train-plan-compatibility.md) preserves the
-three historical schema-1 writer contracts, schema 2 and matching checkpoint digests.
+three historical schema-1 writer contracts, schema 2, archived schema 3 and matching checkpoint digests.
 New plans use schema 3; re-admission is explicit and does not rewrite checkpoints.
 The [render resource query](docs/phase-5/render-resource-bounds.md) shares byte
 bounds with actual execution and separates total peaks from per-buffer limits;
@@ -69,7 +69,9 @@ memory coverage remains open.
 
 [Reference seed math](docs/phase-5/seed-initialization.md) now implements
 cap/repeat/pick, exact KNN, model RNG and native SH/SB initialization layouts
-against 19 pinned source cases. Production model-count/capacity/color/SH and
+against 20 pinned source cases. The [native model contract](docs/phase-5/initialized-model.md)
+retains all f32/WXYZ arrays, SH/SB identity and inactive capacity without tensor copies.
+Production model-count/capacity/color/SH and
 plan admission integration remain open; the training entry still uses its
 older uniform initialization.
 

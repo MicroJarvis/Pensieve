@@ -80,7 +80,16 @@ Vec 使用 fallible reserve；初始化、shuffle、KNN build/search/query 和�
 布局不在其内。完整 S01.3 必须使用该 owner 查询并计入阶段重叠，不能沿用
 原始点数裁 cap 的旧估算或拿这些 payload 数字冒充端到端 RSS。
 
+后续的[原生模型 owner](initialized-model.md)补充明确的 stored/active SH/SB
+布局与完整张量移交。`SeedLayout` 现在同时保存 ColorBasis，不能把相同 K 的
+SH2/SB0 与 SH0/SB4 当作同一布局。其预算公式未改，生产 plan 仍未消费该模型。
+
 ## 可复算证据
+
+本节记录最初数值切片的 19 组证据。当前 fixture 随
+[初始化模型契约](initialized-model.md)扩充为 **20 组、19 组输出、3,578 个
+f32 和 140 个活动布局描述**；原先 19 组的已有字段与数值保持不变。新增
+SH4+8 SB/预分配组合及 `color_spec` 的新鲜原生观测不改变下列历史验收结论。
 
 `fixtures/train-init/seed-splats.json` 包含 **19 组**，其中 18 组完整 native
 输出加空输入拒绝；所有 native 数组以 f32 bits/u32 保存，包括零容量尾部。

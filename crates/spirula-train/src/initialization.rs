@@ -1,7 +1,7 @@
 //! P5-F02 / S03 seed-point initialization. The source cloud is already in the
 //! training coordinate frame. Configuration must already have macros resolved.
 use nalgebra::Vector3;
-use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
+use spirula_core::{CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, TrainConfig};
 use spirula_io::colmap::ColmapPoints3D;
 
 use crate::seed_rng::SeedRng;
@@ -31,6 +31,7 @@ pub struct SeedLayout {
     pub distinct_count: usize,
     pub count: usize,
     pub capacity: usize,
+    pub color_basis: ColorBasis,
     pub color_coefficients: usize,
     pub retained_payload_bytes: u64,
     pub host_peak_bound_bytes: u64,
@@ -63,8 +64,8 @@ impl SeedLayout {
         } else {
             count
         };
-        let degree = config.sh_degree as usize;
-        let coefficients = degree * (degree + 2) + config.sb_lobes as usize * 2;
+        let color_basis = ColorBasis::try_new(config.sh_degree as u32, config.sb_lobes as u32)?;
+        let coefficients = color_basis.row_cells();
         let floats = 14u64
             .checked_add(3 * coefficients as u64)
             .ok_or_else(overflow)?;
@@ -86,6 +87,7 @@ impl SeedLayout {
             distinct_count: distinct,
             count,
             capacity,
+            color_basis,
             color_coefficients: coefficients,
             retained_payload_bytes: retained,
             host_peak_bound_bytes: peak,
@@ -249,7 +251,7 @@ pub fn initialize_seed_points(
             result.features_dc[i][axis] = (color - 0.5) / 0.282_094_8_f32;
         }
     }
-    let sh_coefficients = config.sh_degree as usize * (config.sh_degree as usize + 2);
+    let sh_coefficients = layout.color_basis.sh_cells();
     for i in 0..layout.count {
         if i % 1024 == 0 {
             cancel.check()?;
@@ -374,39 +376,28 @@ fn validate(config: &TrainConfig) -> Result<(), DomainError> {
             ));
         }
     }
-    let unset = |s: &str| s.is_empty() || s == "none";
-    let gamut = |s: &str| {
-        if s == "Rec.709" || unset(s) {
-            String::new()
-        } else {
-            s.to_owned()
-        }
-    };
+    fn unset(s: &str) -> bool {
+        s.is_empty() || s == "none"
+    }
+    fn gamut(s: &str) -> &str {
+        if s == "Rec.709" || unset(s) { "" } else { s }
+    }
+    fn fallback<'a>(declared: &'a str, image: &'a str) -> &'a str {
+        if unset(declared) { image } else { declared }
+    }
     let image_gamut = gamut(&config.image_color_gamut);
-    let resolved_gamut = |s: &str| {
-        if unset(s) {
-            image_gamut.clone()
-        } else {
-            gamut(s)
-        }
-    };
     let image_transfer = if unset(&config.image_color_transfer) {
         "srgb"
     } else {
         &config.image_color_transfer
     };
-    let transfer = |s: &str| {
-        if unset(s) {
-            image_transfer.to_owned()
-        } else {
-            s.to_owned()
-        }
-    };
     let image_linear = config.image_color_is_linear.unwrap_or(false);
     if config.point_color_is_linear.unwrap_or(image_linear)
         != config.splat_color_is_linear.unwrap_or(image_linear)
-        || resolved_gamut(&config.point_color_gamut) != resolved_gamut(&config.splat_color_gamut)
-        || transfer(&config.point_color_transfer) != transfer(&config.splat_color_transfer)
+        || gamut(fallback(&config.point_color_gamut, image_gamut))
+            != gamut(fallback(&config.splat_color_gamut, image_gamut))
+        || fallback(&config.point_color_transfer, image_transfer)
+            != fallback(&config.splat_color_transfer, image_transfer)
     {
         return Err(error(
             ErrorCode::UnimplementedOption,
