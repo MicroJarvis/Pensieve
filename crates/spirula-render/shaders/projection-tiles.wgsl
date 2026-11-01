@@ -24,7 +24,7 @@ fn project(@builtin(global_invocation_id) gid:vec3<u32>){
  let jx=vec3<f32>(fx/depth,0.0,clamp(fx*c.x/depth,-0.15*w-cx,1.15*w-cx)/depth);
  let jy=vec3<f32>(0.0,-fy/depth,clamp(-fy*c.y/depth,-0.15*h-cy,1.15*h-cy)/depth);
  let raw_q=vec4<f32>(f(s+4u),f(s+5u),f(s+6u),f(s+7u));
- var q=raw_q;if f(20u)==0.0{q=normalize(raw_q);}
+ let q=normalize(raw_q);
  let qw=q.x;let x=q.y;let y=q.z;let z=q.w;
  let axes=array<vec3<f32>,3>(vec3<f32>(1.0-2.0*(y*y+z*z),2.0*(x*y+qw*z),2.0*(x*z-qw*y)),
   vec3<f32>(2.0*(x*y-qw*z),1.0-2.0*(x*x+z*z),2.0*(y*z+qw*x)),

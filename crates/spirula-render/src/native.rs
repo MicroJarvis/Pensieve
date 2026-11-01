@@ -91,10 +91,13 @@ impl<'a> NativeRenderRequest<'a> {
                 .chain(&t.features_sh[i * stride..(i + 1) * stride]);
             if values.clone().any(|v| !v.is_finite())
                 || (i >= self.count && values.clone().any(|v| v.to_bits() != 0))
-                || (i < self.count && t.quats_wxyz[i].iter().all(|v| *v == 0.0))
+                || (i < self.count && {
+                    let norm = nalgebra::Vector4::from_row_slice(&t.quats_wxyz[i]).norm_squared();
+                    !norm.is_finite() || norm <= 0.0
+                })
             {
                 return Err(color_error(
-                    "native values must be finite, with nonzero active quaternions and positive-zero padding",
+                    "native values must be finite, with fp32-normalizable active quaternions and positive-zero padding",
                 ));
             }
         }
@@ -102,7 +105,7 @@ impl<'a> NativeRenderRequest<'a> {
     }
     fn digest(&self, cancel: &CancelToken) -> Result<[u8; 32], DomainError> {
         let mut hash = Sha256::new();
-        hash.update(b"native-fp32-render-request-v1");
+        hash.update(b"native-fp32-render-request-v2-normalized-wxyz");
         for value in [
             self.count as u64,
             self.capacity() as u64,
@@ -655,3 +658,7 @@ fn finish_gradients(
     cancel.check()?;
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "native_projection_tests.rs"]
+mod projection_tests;

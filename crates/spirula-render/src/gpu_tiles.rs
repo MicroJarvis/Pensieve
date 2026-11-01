@@ -247,7 +247,7 @@ fn execute(
     header[17] = f64::from(request.camera.height());
     header[18] = f64::from(options.tile_size);
     header[19] = request.thresholds.alpha_cutoff;
-    header[20] = if request.raw_rotation() { 1.0 } else { 0.0 };
+    header[20] = 0.0; // Reserved; all projection paths normalize WXYZ.
     for value in header {
         if value != 0.0 && (value as f32) == 0.0 {
             return Err(error(
@@ -289,7 +289,7 @@ fn execute(
         }
     }
     let mut packed = PackedSplatData::from_scene(&request.scene)?;
-    if request.raw_rotation() {
+    if request.native_storage() {
         for i in 0..request.scene.len() {
             for (j, value) in request.quaternion(i).into_iter().enumerate() {
                 packed.bytes[i * 64 + 16 + j * 4..i * 64 + 20 + j * 4]

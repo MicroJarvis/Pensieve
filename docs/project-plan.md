@@ -273,6 +273,8 @@ writer/checkpoint 已归档。生产消费和新版本预算仍开放，状态�
 完整 image/GT/GPU 颜色与生产训练入口接入仍开放。
 [原生颜色渲染消费](phase-5/native-color-rendering.md)已实现初始化 SoA 模型→真实
 CPU/GPU SH0–4/SB0–8 图像→完整容量梯度，保留 raw WXYZ 和 stored/active 布局。
+[投影归一化修正](phase-5/projection-normalization.md)已按原生 Vulkan 调用点
+修正四元数前向/存储参数 VJP；保留 raw 张量不表示投影跳过 normalize。
 它不关闭 S05/P5-F02；生产 native 更新、版本化生命周期准入与最终质量/耗时未验收。
 [原生 fp32 优化器 oracle](phase-5/native-optimizer-oracle.md)固定 17 组真实
 kernel 张量输出，并定位 Apple/MoltenVK 的 SAM/score 更新后尺度读取；Rust

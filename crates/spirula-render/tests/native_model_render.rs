@@ -451,19 +451,33 @@ fn native_high_overlap_pressure_and_bounds() {
 }
 
 #[test]
-fn native_tiny_raw_quaternion_does_not_require_a_normalizable_norm() {
-    let Some(mut ctx) = host() else { return };
+fn native_non_normalizable_fp32_quaternion_rejects_before_render() {
     let mut model = Model::new(1, 1);
-    model.q[0] = [1e-30, 0.0, 0.0, 0.0];
-    let request = model.request(1);
-    let options = NativeRenderOptions::default();
-    let cancel = CancelToken::new();
-    let state = NativeRenderer::forward_gpu(&mut ctx, &request, options, &cancel).unwrap();
-    let cpu = NativeRenderer::backward_cpu(&request, &state, &pixels(), options, &cancel).unwrap();
-    let gpu = NativeRenderer::backward_gpu(&mut ctx, &request, &state, &pixels(), options, &cancel)
-        .unwrap();
-    for (a, b) in all_gradients(&cpu).iter().zip(all_gradients(&gpu)) {
-        assert!((a - b).abs() < 3e-5);
+    for quaternion in [[1e-30, 0.0, 0.0, 0.0], [f32::MAX, 0.0, 0.0, 0.0], [0.0; 4]] {
+        model.q[0] = quaternion;
+        let request = NativeRenderRequest::try_new(
+            camera(),
+            ReferenceModelTensors {
+                means: &model.means,
+                quats_wxyz: &model.q,
+                scales_log: &model.scales,
+                opacities_logit: &model.opacity,
+                features_dc: &model.dc,
+                features_sh: &model.row,
+            },
+            model.count,
+            ColorBasis::try_new(1, 1).unwrap().activate_sh(1),
+            WorkingColorSpace {
+                gamut: ColorGamut::Rec709,
+                linear: true,
+                transfer: ColorTransfer::Srgb,
+            },
+            RenderThresholds::default(),
+            &CancelToken::new(),
+        );
+        assert!(
+            request.is_err(),
+            "invalid normalization input {quaternion:?}"
+        );
     }
-    assert_eq!(ctx.resource_accounting().current_bytes, 0);
 }

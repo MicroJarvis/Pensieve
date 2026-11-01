@@ -190,7 +190,7 @@ fn pack(
     header[0] = request.camera.width();
     header[1] = request.camera.height();
     header[2] = request.scene.len() as u32;
-    header[3] = u32::from(request.raw_rotation());
+    header[3] = 0; // Reserved; all projection paths include normalization VJP.
     for (i, value) in request.camera.intrinsics().into_iter().enumerate() {
         header[4 + i] = pack_f32(value)?;
     }
@@ -228,7 +228,7 @@ fn pack(
         }
         let rotation = splat.rotation();
         if !rotation.coords.iter().all(|v| v.is_finite())
-            || (!request.raw_rotation() && (rotation.norm_squared() - 1.0).abs() > 1e-9)
+            || (!request.native_storage() && (rotation.norm_squared() - 1.0).abs() > 1e-9)
         {
             return Err(error(
                 ErrorCode::ValueOutOfRange,
