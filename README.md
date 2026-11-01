@@ -91,6 +91,12 @@ now pins 17 real Vulkan/MoltenVK update cases and the observed post-scale
 buffer-read timing of SAM/score on Apple GPU. Rust native model updates,
 persistent training and full strategy quality/time acceptance remain pending.
 
+The [native view-radius statistics](docs/phase-5/native-view-radius.md) now come
+from real CPU/GPU projection with a full-capacity borrowed iterator. Original
+Vulkan samples cover per-camera radii, max accumulation, culls and preserved
+prior values. This is dimensionless support-sphere radius, separate from pixel
+footprint; native optimizer SAM/screen integration remains open.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.

@@ -5,10 +5,12 @@ implementation stays in `spirula-gpu`. Sorting/raster coverage is P4-F04; no
 compositing, image preview, SH>0, mip/3dgut, antialias compensation, or
 distorted camera execution is claimed here.
 
-**Compatibility:** `TileBins` is now contract **v2** (P4-F04): adds
-`projection_alpha_cutoff`. Empty bins may use `0.0`; non-empty bins reject a
-zero cutoff. v1 was a non-persistent internal buffer without that field and is
-typed-rejected by P4-F04 consumers. See [sort-raster.md](sort-raster.md).
+**Compatibility:** `TileBins` is now contract **v3** (P5-F02): adds the
+dimensionless `ProjectedTileSplat.normalized_radius`, distinct from pixel radii.
+v2 introduced `projection_alpha_cutoff`; empty bins may use `0.0`, non-empty bins
+reject zero cutoff. Older non-persistent internal versions are typed-rejected
+by consumers; no saved plan/checkpoint format is rewritten. See
+[sort-raster.md](sort-raster.md) and [native view radii](../phase-5/native-view-radius.md).
 
 ## Recorded reference and deliberate differences
 
@@ -73,9 +75,9 @@ Vulkan runtime dependency is introduced into Rust.
   GPU evidence. Devices beyond storage/dispatch limits return `SP-GPU-001`;
   no implicit CPU fallback changes the execution path.
 - All shader operations guard non-multiple workgroups (64 threads). A projected
-  record is 16 little-endian words: pixel xy, axial depth, ray depth, radii xy,
+  record is 17 little-endian words: pixel xy, axial depth, ray depth, radii xy,
   covariance xx/xy/yy, opacity, tile bounds xmin/ymin/xmax/ymax, inclusive count,
-  status (0 culled, 1 visible, 2 invalid). Float values use f32 bit patterns.
+  status (0 culled, 1 visible, 2 invalid), normalized view radius. Float values use f32 bit patterns.
   Nonfinite covariance/determinant/depth is rejected, not published.
   GPU ray length is clamped up to axial depth against downward f32 roundoff.
 - Camera header is 32 f32 words (view rotation 9, world camera translation 3,
@@ -88,10 +90,11 @@ Vulkan runtime dependency is introduced into Rust.
   two u32 GPU words (tile id, source index); host uses usize fields.
   `TileBins::validate` checks dimensions, SPD/finite geometry, bounds, source
   ids, exact source counts, scan offsets and every emitted tile/source pair.
-- `dispatch_projection_tiles` accepts only the v1 shader family and named
+- `dispatch_projection_tiles` accepts only shader/layout pairs v1/1 and v2/2 and named
   project/scan/emit entries. It checks context/generation, aliasing, usage,
   byte ranges and enabled limits through opaque handles; wgpu types stay in
-  GPU. It reuses the v1 uniform16 + storage-read + storage-readwrite binding
+  GPU. Current v2 uses 17-word records; legacy v1 remains admitted for compatibility.
+  Both reuse the uniform16 + storage-read + storage-readwrite binding
   ABI/cache proven by P2-F04; algorithm WGSL belongs to render.
 
 ## Budgets, failure and cancellation
@@ -109,8 +112,8 @@ Host preflight is `256*N + 32*P + 4096`, a conservative bound on owned Vec
 payloads (including packing/readback/metadata); it is **not process RSS**,
 allocator metadata or a bound on caller-owned scene memory. GPU peak bounds:
 
-- projection/scan/count readback: `320*N + 256 + 32*(scan_steps+1)`;
-- emission/readback: `64*N + 16*P + 32`.
+- projection/scan/count readback: `340*N + 256 + 32*(scan_steps+1)`;
+- emission/readback: `68*N + 16*P + 32`.
 
 Both are checked against the per-call cap, separately from existing context
 current bytes and its global budget. Buffers, upload staging, readback staging,

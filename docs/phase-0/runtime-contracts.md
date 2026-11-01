@@ -449,6 +449,11 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
   [sort/raster](../phase-4/sort-raster.md)); compilation, pipeline cache,
   opaque bindings and dispatch remain in `spirula-gpu`. Admitted render
   families reuse the private v1 three-buffer ABI without exposing `wgpu*`;
+- P5-F02 projection-tiles v2/layout2 retains the same three binding kinds but
+  expands projected output records from 16 to 17 words for normalized view radius.
+  Its source input remains 16 words. Only matching shader/layout pairs v1/1 and
+  v2/2 are admitted; project/scan/emit advance together. See
+  [native view radii](../phase-5/native-view-radius.md) for semantics and bounds;
 - planned P5-F02/P5-F03 loss/optimizer/refinement families are owned by
   `crates/spirula-train/shaders/<name>.wgsl`, as specified in the
   [3dgs strategy parity plan](../phase-5/spirula-3dgs-parity-plan.md).

@@ -109,6 +109,7 @@ impl TrainingRenderBounds {
         );
         let max_buffer_bytes = [
             64 * sources + 128,
+            (crate::tiles::RECORD_WORDS * 4) as u64 * sources,
             8 * pairs,
             sort.state,
             sort.input,

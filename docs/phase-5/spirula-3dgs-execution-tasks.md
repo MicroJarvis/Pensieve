@@ -106,7 +106,7 @@ P5-F02 只有 S00–S11 的全部适用条款通过才可关闭。
 | S07.1 辅助监督 | s_cielab/FLIP、alpha/depth/normal/mean-median/distortion 与 warmup，依赖 S05 的真实通道 | scalar/VJP/map golden；缺输入/关闭项与参考一致，无占位零梯度 |
 | S07.2 评分图 | 区分训练梯度和 refine score；loss_full、SSIM full/cs/structure、edge/robust-edge、NMS/clip/power/归一化，输出所需 sum/max/avg | 对照完整图和统计；后续 S12 消费真实输出，不以屏幕绝对梯度替代 |
 | S08.1 参数更新 | optimizer 模块：分组 LR/bias correction/per-splat birth step/grad_scale、Riemannian quaternion、mean 尺度修正 | 逐参数 data gradient/m1/m2/counter/delta/new-value；零/微小/不可见/新生点、100 步轨迹；[实际投影 normalize 证据](projection-normalization.md)保留 raw 存储但包含归一化 VJP；raw/tangent 表示与投影阶段、VJP 残差→delta 放大须组合对照，不能仅验单算子绝对误差 |
-| S08.2 正则/trust-region | 在参考规定阶段加入 opacity/scale/shape/erank/quat/DC/SH/screen/world-size 正则、时间衰减及 reg_rendered_only | 单项与组合 gradient/一步状态；不以 Adam 后 normalize 替代参考切空间更新 |
+| S08.2 正则/trust-region | 在参考规定阶段加入 opacity/scale/shape/erank/quat/DC/SH/screen/world-size 正则、时间衰减及 reg_rendered_only；[native view-radius](native-view-radius.md)提供投影统计，尚需实际同 owner 累积/消费 | 单项与组合 gradient/一步状态；不以 Adam 后 normalize 替代参考切空间更新；SAM/screen 使用原生无量纲 radius，覆盖多相机 max/首相机清零/culled 旧值保留，不能替换为像素 footprint |
 | S09.1 常驻设备状态 | train 拥有模型/梯度/moments/counter，render 提供不透明设备前后向句柄，gpu 限定 family/version/layout/context；loss→VJP→optim 共享 buffer | 无每阶段全量 host 往返；每步上传/读回/同步及峰值报告；f64 host update 只保留诊断用途 |
 | S09.2 提交/失败契约 | 更新 TrainingStep 的可继续性约定：提交前失败可重试，原地更新后失败标记 run 不可继续并要求完整恢复；application 保持唯一终态 owner | 在每个 GPU submit/wait/readback/update 边界注入故障；sampler 与模型不会错一帧；禁止只回滚游标继续 |
 | S10.1 appearance 状态 | 背景模式、transfer/gamut、PPISP、bilateral grid affine/ppisp/loglinear、EXIF exposure/per-camera/warp-slot；初始化/forward/VJP/update/eval bypass 成套实现 | 独立 LR/warmup/Adam或AdaGrad/TV 等正则，全部计入预算与快照；逐相机隔离、饱和/HDR golden |

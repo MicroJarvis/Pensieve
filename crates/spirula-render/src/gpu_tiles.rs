@@ -17,7 +17,7 @@ pub(crate) fn tile_gpu_peaks(n: u32, pairs: u64) -> Result<(u64, u64), DomainErr
     } else {
         32 - (n - 1).leading_zeros()
     };
-    let records = u64::from(n) * 64;
+    let records = u64::from(n) * (RECORD_WORDS * 4) as u64;
     let first = records * 5 + 256 + 32 * u64::from(steps + 1);
     let second = pairs
         .checked_mul(16)
@@ -162,7 +162,7 @@ fn pipeline(ctx: &mut GpuContext, entry: &str) -> Result<ComputePipelineHandle, 
         source: SOURCE.to_owned(),
         entry_point: entry.to_owned(),
         spec: SpecConstants::empty(),
-        bind_layout_version: 1,
+        bind_layout_version: 2,
         label: ResourceLabel::parse(&format!("spirula:render:pipeline:tiles-{entry}"))
             .expect("pipeline label"),
     })
@@ -219,7 +219,7 @@ fn execute(
     } else {
         32 - (n - 1).leading_zeros()
     };
-    let record_bytes = u64::from(n) * 64;
+    let record_bytes = u64::from(n) * (RECORD_WORDS * 4) as u64;
     let (first_peak, _) = tile_gpu_peaks(n, 0)?;
     preflight(ctx, options, first_peak)?;
     let report = ctx
@@ -378,6 +378,7 @@ fn execute(
                 depth: f(2),
                 ray_depth: f(3),
                 radius_px: [f(4), f(5)],
+                normalized_radius: f(16),
                 covariance: [f(6), f(7), f(8)],
                 opacity: f(9),
                 tile_bounds: [r[10], r[11], r[12], r[13]],

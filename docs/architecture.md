@@ -308,7 +308,13 @@ depth/normal in `spirula-io` with admitted session commands).
 
 P4-F03's [projection/tile contract](phase-4/projection-tiles.md) places domain
 projection math and WGSL source in `spirula-render`; `spirula-gpu` owns the
-opaque v1 three-buffer pipeline dispatch and resource validation. No public
+opaque three-buffer pipeline dispatch and resource validation. Projection shader
+v2/layout2 adds a seventeenth output word for dimensionless native view radius;
+source splat input remains 64 bytes and legacy v1/layout1 is still admitted.
+Render owns its formula and clipped-AABB gate; `NativeForwardState` exposes a
+borrowed full-capacity iterator, and train owns future camera-max accumulation
+and optimizer consumption. See [native view radii](phase-5/native-view-radius.md).
+No public
 wgpu boundary changes. CPU f64 reference, f32 GPU, capability rejection,
 checked count preflight, explicit readback and scoped byte accounting remain
 mandatory; source-major output is sorted only in P4-F04.

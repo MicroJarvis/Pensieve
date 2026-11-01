@@ -113,6 +113,7 @@ fn pinned_native_projection_normalizes_stored_wxyz_forward_and_vjp() {
         let cov = inv.try_inverse().unwrap();
         close(p.pixel[0], s[0] as f64, 2e-6);
         close(p.pixel[1], s[1] as f64, 2e-6);
+        close(p.normalized_radius, values(&c["radii"])[i] as f64, 3e-6);
         close(p.covariance[0], cov[(0, 0)], 3e-5);
         close(p.covariance[1], cov[(0, 1)], 3e-5);
         close(p.covariance[2], cov[(1, 1)], 3e-5);
@@ -190,6 +191,7 @@ fn pinned_native_projection_normalizes_stored_wxyz_forward_and_vjp() {
     let (gpu_bins, _) = GpuTileBuilder::build(&mut ctx, &request, Default::default()).unwrap();
     for i in 0..5 {
         let p = gpu_bins.projected[i].unwrap();
+        close(p.normalized_radius, values(&c["radii"])[i] as f64, 3e-6);
         let s = &native[10 * i..10 * i + 10];
         let inv = Matrix2::new(s[2] as f64, s[3] as f64, s[3] as f64, s[4] as f64);
         let cov = inv.try_inverse().unwrap();

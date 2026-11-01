@@ -832,14 +832,22 @@ impl GpuContext {
     ) -> Result<(), DomainError> {
         self.require_live_for_pipeline()?;
         if pipeline.key().shader_name != "projection-tiles"
-            || pipeline.key().shader_version != 1
-            || pipeline.key().bind_layout_version != 1
+            || !matches!(
+                (
+                    pipeline.key().shader_version,
+                    pipeline.key().bind_layout_version
+                ),
+                (1, 1) | (2, 2)
+            )
             || !matches!(
                 pipeline.key().entry_point.as_str(),
                 "project" | "scan" | "emit"
             )
         {
-            return Err(inp("not a projection-tiles v1 pipeline", "pipeline"));
+            return Err(inp(
+                "not a projection-tiles v1/layout1 or v2/layout2 pipeline",
+                "pipeline",
+            ));
         }
         self.dispatch_render_three_buffer(
             pipeline,
