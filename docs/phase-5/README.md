@@ -26,6 +26,10 @@ S01.3 的[GPU step 预算修复](training-step-budgets.md)接通 worker 的剩�
 host 预算及实际存活 GPU 资源扣减，复用 forward/backward owner 的 preflight，
 覆盖拒绝、状态不变与恢复预算后重试。计划层估计式、初始化和增长预算仍开放。
 
+S01 的[历史计划兼容修复](train-plan-compatibility.md)保留三个 schema-1 writer
+的 payload、摘要、迭代语义和匹配检查点；新计划使用 schema 2，真实 GPU
+重新准入显式生成新摘要。完整 CLI 历史恢复和计划内存估算仍未验收。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |

@@ -53,6 +53,10 @@ hidden `academic-baseline` preset. Explicit user fields survive preset expansion
 Training memory admission and prepared-data production integration remain open;
 these configuration checks do not establish executable strategy parity.
 
+[Plan compatibility](docs/phase-5/train-plan-compatibility.md) preserves the
+three historical schema-1 writer contracts and matching checkpoint digests.
+New plans use schema 2; re-admission is explicit and does not rewrite checkpoints.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.
