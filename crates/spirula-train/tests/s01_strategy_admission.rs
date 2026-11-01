@@ -1,0 +1,255 @@
+//! S01.1 / S01.2 focused admission tests (CPU + optional live GPU).
+
+use std::collections::BTreeSet;
+
+use spirula_core::{CancelReason, CancelToken, ErrorCode, LoadedTrainConfig, TrainConfig};
+use spirula_gpu::{AdapterLimits, BackendKind, CapabilityRequest, FeatureBits, GpuContext};
+use spirula_train::{
+    DatasetSummary, GpuCapabilitySnapshot, PlanBudget, TrainPlanRequest, expand_train_config,
+    resolve_train_plan,
+};
+
+fn tiny_dataset() -> DatasetSummary {
+    DatasetSummary {
+        dataset_id: "s01-tiny".into(),
+        train_images: 1,
+        eval_images: 0,
+        validation_images: 0,
+        point_count: 4,
+        max_width: 32,
+        max_height: 18,
+    }
+}
+
+#[test]
+fn quality_expansion_matches_s00_table_and_changes_digest() {
+    let mut digests = BTreeSet::new();
+    for (quality, cap, iters) in [
+        ("low", 200_000_u64, 15_000_u64),
+        ("medium", 1_000_000, 30_000),
+        ("high", 3_000_000, 50_000),
+        ("ultra", 10_000_000, 80_000),
+    ] {
+        let mut explicit = BTreeSet::new();
+        explicit.insert("quality".into());
+        let config = TrainConfig {
+            quality: quality.into(),
+            ..TrainConfig::default()
+        };
+        let mut request = TrainPlanRequest::new(
+            config,
+            tiny_dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        );
+        request.explicit_fields = explicit;
+        request.materialize_strategy = true;
+        let plan = resolve_train_plan(&request).unwrap();
+        assert_eq!(plan.resolved.max_splats, cap, "{quality}");
+        assert_eq!(plan.resolved.iterations, iters, "{quality}");
+        assert!(
+            digests.insert(plan.digest.clone()),
+            "quality {quality} must change strategy digest"
+        );
+        let quality_binding = plan
+            .field_consumers
+            .iter()
+            .find(|b| b.field == "quality")
+            .expect("quality consumer");
+        assert_eq!(quality_binding.consumer, "strategy.quality_macro");
+        assert_eq!(quality_binding.resolved.as_deref(), Some(quality));
+    }
+}
+
+#[test]
+fn num_iterations_and_max_steps_are_independent() {
+    let config = TrainConfig {
+        num_iterations: 100,
+        max_steps: Some(30_000),
+        ..TrainConfig::default()
+    };
+    let plan = resolve_train_plan(&TrainPlanRequest::new(
+        config,
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    ))
+    .unwrap();
+    assert_eq!(plan.resolved.iterations, 100);
+    assert_eq!(plan.resolved.max_steps, 30_000);
+    let stop = plan
+        .field_consumers
+        .iter()
+        .find(|b| b.field == "num_iterations")
+        .unwrap();
+    let lr = plan
+        .field_consumers
+        .iter()
+        .find(|b| b.field == "max_steps")
+        .unwrap();
+    assert_eq!(stop.consumer, "worker.stop_iterations");
+    assert_eq!(lr.consumer, "schedule.lr_max_steps");
+    assert_ne!(stop.resolved, lr.resolved);
+}
+
+#[test]
+fn production_guard_rejects_host_test_and_missing_gpu() {
+    let err = resolve_train_plan(
+        &TrainPlanRequest::new(
+            TrainConfig::default(),
+            tiny_dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .with_production_gpu_guard(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NoAdapter);
+
+    let err = resolve_train_plan(&TrainPlanRequest::new(
+        TrainConfig::default(),
+        tiny_dataset(),
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NoAdapter);
+}
+
+#[test]
+fn insufficient_device_limit_and_budget_fail_stably() {
+    let tiny_gpu = GpuCapabilitySnapshot {
+        adapter_name: "tiny-adapter".into(),
+        backend: BackendKind::Metal,
+        features: FeatureBits::default(),
+        limits: AdapterLimits {
+            max_buffer_size: 64,
+            max_storage_buffers_per_shader_stage: 8,
+            max_compute_workgroup_storage_size: 16_384,
+        },
+    };
+    let err = resolve_train_plan(&TrainPlanRequest::new(
+        TrainConfig::default(),
+        tiny_dataset(),
+        Some(tiny_gpu),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NoAdapter);
+
+    let mut request = TrainPlanRequest::new(
+        TrainConfig::default(),
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    request.budget = PlanBudget {
+        host_bytes: 1,
+        device_bytes: 1 << 30,
+    };
+    let err = resolve_train_plan(&request).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+    assert_eq!(
+        err.context_value(spirula_core::ContextKey::Field),
+        Some("host_bytes")
+    );
+}
+
+#[test]
+fn unsupported_preset_and_primitive_are_rejected() {
+    let err =
+        expand_train_config(TrainConfig::default(), "not-a-preset", &BTreeSet::new()).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+
+    let mut request = TrainPlanRequest::new(
+        TrainConfig {
+            primitive: "2dgs".into(),
+            ..TrainConfig::default()
+        },
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    request.materialize_strategy = true;
+    let err = resolve_train_plan(&request).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+}
+
+#[test]
+fn loaded_quality_only_document_expands_like_s00() {
+    let loaded = LoadedTrainConfig::parse(r#"{"quality":"low","preset":"3dgs"}"#).unwrap();
+    let request = TrainPlanRequest::from_loaded_config(
+        &loaded,
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    // from_loaded_config refuses host_test; allow for this CPU fixture.
+    let mut request = request;
+    request.allow_synthetic_gpu = true;
+    let plan = resolve_train_plan(&request).unwrap();
+    assert_eq!(plan.resolved.iterations, 15_000);
+    assert_eq!(plan.resolved.max_splats, 200_000);
+    assert!(!plan.unknown_fields.iter().any(|f| f.name == "preset"));
+}
+
+#[test]
+fn non_string_preset_is_rejected_instead_of_defaulting() {
+    let loaded = LoadedTrainConfig::parse(r#"{"preset":42}"#).unwrap();
+    let request = TrainPlanRequest::from_loaded_config(
+        &loaded,
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    let mut request = request;
+    request.allow_synthetic_gpu = true;
+    let err = resolve_train_plan(&request).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+    assert_eq!(
+        err.context_value(spirula_core::ContextKey::Field),
+        Some("preset")
+    );
+}
+
+#[test]
+fn cancel_before_live_gpu_admission_is_stable() {
+    let cancel = CancelToken::new();
+    assert!(cancel.request(CancelReason::User));
+    // Planning itself is CPU-only; cancel is enforced by application admit /
+    // production open paths. Here we only assert the token reports canceled.
+    assert!(cancel.check().is_err());
+    assert_eq!(cancel.check().unwrap_err().code(), ErrorCode::Canceled);
+}
+
+#[test]
+fn live_gpu_capability_admission_and_resource_release() {
+    let cancel = CancelToken::new();
+    let context = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_some() {
+                panic!("required GPU unavailable: {err:?}");
+            }
+            eprintln!("skip live GPU S01 admission: {err:?}");
+            return;
+        }
+    };
+    cancel.check().unwrap();
+    let report = context.report().expect("device report");
+    let gpu = GpuCapabilitySnapshot::from_device_report(report);
+    assert!(!gpu.is_synthetic_host_test());
+    assert_ne!(gpu.adapter_name, "host-test");
+    let before = context.resource_accounting();
+    let plan = resolve_train_plan(
+        &TrainPlanRequest::new(
+            TrainConfig {
+                num_iterations: 2,
+                max_steps: Some(30_000),
+                ..TrainConfig::default()
+            },
+            tiny_dataset(),
+            Some(gpu.clone()),
+        )
+        .with_production_gpu_guard(),
+    )
+    .unwrap();
+    assert_eq!(plan.resolved.iterations, 2);
+    assert_eq!(plan.resolved.max_steps, 30_000);
+    assert_eq!(plan.gpu.adapter_name, gpu.adapter_name);
+    let after = context.resource_accounting();
+    // Planning allocates no tracked GPU buffers.
+    assert_eq!(before.current_bytes, after.current_bytes);
+    drop(context);
+}

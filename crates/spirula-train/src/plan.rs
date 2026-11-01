@@ -5,16 +5,20 @@
 //! exposed here. Compatibility fields stay in the canonical payload, while
 //! only explicitly resolved fields are executable behavior.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use spirula_core::{
-    ContextKey, DomainError, ErrorCode, JsonKind, JsonNumber, LoadedTrainConfig, TrainConfig,
-    UnknownField, parse_json,
+    ContextKey, DomainError, ErrorCode, JsonKind, JsonNumber, LoadedTrainConfig,
+    TRAIN_CONFIG_FIELDS, TrainConfig, UnknownField, parse_json,
 };
 use spirula_gpu::{
     AdapterCapabilities, AdapterClass, AdapterIdentity, AdapterLimits, BackendKind, CapabilityId,
-    CapabilityRequest, FeatureBits, FieldAvailability, LimitFloor, negotiate,
+    CapabilityRequest, DeviceOpenReport, FeatureBits, FieldAvailability, LimitFloor, negotiate,
 };
+
+use crate::strategy::expand_train_config;
 
 pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 1;
 pub const TRAIN_PLAN_DIGEST_VERSION: &str = "sha256-canonical-json-v1";
@@ -92,6 +96,28 @@ impl GpuCapabilitySnapshot {
         }
     }
 
+    /// Narrow capability copy from a live device open report. Production
+    /// planning must use this (or [`Self::from_adapter`] on a real adapter),
+    /// never [`Self::host_test`].
+    pub fn from_device_report(report: &DeviceOpenReport) -> Self {
+        Self {
+            adapter_name: report.adapter.identity.name.clone(),
+            backend: report.backend,
+            features: report.enabled_features,
+            limits: AdapterLimits {
+                max_buffer_size: report.device_limits.max_buffer_size,
+                max_storage_buffers_per_shader_stage: report
+                    .device_limits
+                    .max_storage_buffers_per_shader_stage,
+                max_compute_workgroup_storage_size: report
+                    .device_limits
+                    .max_compute_workgroup_storage_size,
+            },
+        }
+    }
+
+    /// Synthetic capability for unit tests only. Production `run_gpu_dataset`
+    /// and application training paths must not call this.
     pub fn host_test() -> Self {
         Self {
             adapter_name: "host-test".into(),
@@ -103,6 +129,10 @@ impl GpuCapabilitySnapshot {
                 max_compute_workgroup_storage_size: 16_384,
             },
         }
+    }
+
+    pub fn is_synthetic_host_test(&self) -> bool {
+        self.adapter_name == "host-test" && self.backend == BackendKind::Noop
     }
 
     fn as_adapter(&self) -> AdapterCapabilities {
@@ -171,6 +201,14 @@ pub struct TrainPlanRequest {
     pub dataset: DatasetSummary,
     pub gpu: Option<GpuCapabilitySnapshot>,
     pub budget: PlanBudget,
+    /// Named preset (`3dgs`, …). Consumed when [`Self::materialize_strategy`] is set.
+    pub preset: String,
+    /// Document/CLI fields that macros must not overwrite.
+    pub explicit_fields: BTreeSet<String>,
+    /// Run preset → macros before admission (S01.1).
+    pub materialize_strategy: bool,
+    /// When false, reject synthetic [`GpuCapabilitySnapshot::host_test`].
+    pub allow_synthetic_gpu: bool,
 }
 
 impl TrainPlanRequest {
@@ -185,6 +223,12 @@ impl TrainPlanRequest {
             dataset,
             gpu,
             budget: PlanBudget::default(),
+            preset: "3dgs".into(),
+            explicit_fields: BTreeSet::new(),
+            // Callers that build a final TrainConfig (tests / short runs) skip
+            // re-expansion; use from_loaded_config / strategy helpers to expand.
+            materialize_strategy: false,
+            allow_synthetic_gpu: true,
         }
     }
 
@@ -195,13 +239,37 @@ impl TrainPlanRequest {
         dataset: DatasetSummary,
         gpu: Option<GpuCapabilitySnapshot>,
     ) -> Self {
+        let mut unknown_fields = loaded.unknown_fields();
+        let preset = take_preset_unknown(&mut unknown_fields).unwrap_or_else(|| "3dgs".into());
         Self {
             config: loaded.config.clone(),
-            unknown_fields: loaded.unknown_fields(),
+            unknown_fields,
             dataset,
             gpu,
             budget: PlanBudget::default(),
+            preset,
+            explicit_fields: loaded.explicit_field_names(),
+            materialize_strategy: true,
+            allow_synthetic_gpu: false,
         }
+    }
+
+    pub fn with_production_gpu_guard(mut self) -> Self {
+        self.allow_synthetic_gpu = false;
+        self
+    }
+}
+
+fn take_preset_unknown(fields: &mut Vec<UnknownField>) -> Option<String> {
+    let index = fields.iter().position(|field| field.name == "preset")?;
+    let raw = fields.remove(index).raw;
+    let value = parse_json(&raw).ok()?;
+    match value.kind {
+        JsonKind::String(text) => Some(text),
+        // Keep the field out of the compatibility payload only after routing
+        // it through the strategy resolver. A valid non-string JSON value must
+        // fail admission instead of silently falling back to the default.
+        _ => Some("__invalid_preset_type__".into()),
     }
 }
 
@@ -209,13 +277,28 @@ impl TrainPlanRequest {
 pub struct ResolvedTrainOptions {
     pub primitive: String,
     pub sh_degree: u32,
+    /// Training termination horizon from `num_iterations` only.
     pub iterations: u64,
+    /// LR / schedule time domain from `max_steps`, defaulting to `num_iterations`
+    /// when unset. Must not be conflated with [`Self::iterations`].
+    pub max_steps: u64,
     pub eval_interval: u64,
     pub train_split_percent: u32,
     pub validation_split_percent: u32,
     pub max_splats: u64,
     pub max_train_batch_size: u64,
     pub loss: String,
+}
+
+/// Per-field binding from compatibility config to the actual plan consumer.
+/// Retained fields stay in the config payload without claiming execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldConsumerBinding {
+    pub field: String,
+    /// `executable`, `admission_resolved`, `planned`, or `retained_compat`.
+    pub role: String,
+    pub consumer: String,
+    pub resolved: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,6 +322,7 @@ pub struct TrainPlan {
     pub unknown_fields: Vec<UnknownField>,
     pub dataset: DatasetSummary,
     pub resolved: ResolvedTrainOptions,
+    pub field_consumers: Vec<FieldConsumerBinding>,
     pub gpu: ResolvedGpuPlan,
     pub budget: PlanBudget,
     pub required_device_bytes: u64,
@@ -246,16 +330,29 @@ pub struct TrainPlan {
 }
 
 /// Resolve compatibility config into an executable, capability-checked plan.
+///
+/// A successful plan admits a strategy; it does **not** claim the run is
+/// trainable end-to-end (S02–S11 still own execution consumers).
 pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, DomainError> {
     request.dataset.validate()?;
+    let config = if request.materialize_strategy {
+        expand_train_config(
+            request.config.clone(),
+            &request.preset,
+            &request.explicit_fields,
+        )?
+    } else {
+        request.config.clone()
+    };
     // Resolve plan-owned unsupported combinations before the compatibility
     // writer reports a generic closed-choice error for the same field.
-    validate_numeric_and_combinations(&request.config)?;
-    request.config.validate()?;
-    validate_nonfinite_config(&request.config)?;
+    validate_numeric_and_combinations(&config)?;
+    config.validate()?;
+    validate_nonfinite_config(&config)?;
     request.budget.validate()?;
     validate_unknown_fields(&request.unknown_fields)?;
-    let resolved = resolve_options(&request.config)?;
+    let resolved = resolve_options(&config)?;
+    let field_consumers = build_field_consumers(&config, &resolved, &request.preset);
     let required_host = required_host_bytes(&request.dataset)?;
     let required_device = required_device_bytes(&request.dataset, &resolved)?;
     if required_host > request.budget.host_bytes {
@@ -282,6 +379,16 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
         .gpu
         .as_ref()
         .ok_or_else(|| no_gpu("no GPU capability snapshot was supplied"))?;
+    if !request.allow_synthetic_gpu && gpu.is_synthetic_host_test() {
+        return Err(no_gpu(
+            "synthetic host_test capability is not admitted for production planning",
+        ));
+    }
+    if gpu.adapter_name.trim().is_empty() {
+        return Err(no_gpu(
+            "GPU capability snapshot is missing adapter identity",
+        ));
+    }
     let required = LimitFloor {
         max_buffer_size: Some(required_device),
         max_storage_buffers_per_shader_stage: Some(4),
@@ -324,14 +431,15 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
             .max_compute_workgroup_storage_size
             .effective,
     };
-    let config = request.config.to_current_json()?;
+    let config_json = config.to_current_json()?;
     let mut plan = TrainPlan {
         schema_version: TRAIN_PLAN_SCHEMA_VERSION,
         digest_version: TRAIN_PLAN_DIGEST_VERSION.to_owned(),
-        config,
+        config: config_json,
         unknown_fields: request.unknown_fields.clone(),
         dataset: request.dataset.clone(),
         resolved,
+        field_consumers,
         gpu: resolved_gpu,
         budget: request.budget.clone(),
         required_device_bytes: required_device,
@@ -437,6 +545,7 @@ impl TrainPlan {
             .to_owned();
         let dataset = parse_dataset(object.get("dataset"))?;
         let resolved = parse_resolved(object.get("resolved"))?;
+        let field_consumers = parse_field_consumers(object.get("field_consumers"))?;
         let gpu = parse_gpu(object.get("gpu"))?;
         let budget = parse_budget(object.get("budget"))?;
         let required_device_bytes = object
@@ -469,6 +578,7 @@ impl TrainPlan {
             unknown_fields,
             dataset,
             resolved,
+            field_consumers,
             gpu,
             budget,
             required_device_bytes,
@@ -499,7 +609,15 @@ impl TrainPlan {
             "config": self.config,
             "unknown_fields": unknown,
             "dataset": {"dataset_id": self.dataset.dataset_id, "train_images": self.dataset.train_images, "eval_images": self.dataset.eval_images, "validation_images": self.dataset.validation_images, "point_count": self.dataset.point_count, "max_width": self.dataset.max_width, "max_height": self.dataset.max_height},
-            "resolved": {"primitive": self.resolved.primitive, "sh_degree": self.resolved.sh_degree, "iterations": self.resolved.iterations, "eval_interval": self.resolved.eval_interval, "train_split_percent": self.resolved.train_split_percent, "validation_split_percent": self.resolved.validation_split_percent, "max_splats": self.resolved.max_splats, "max_train_batch_size": self.resolved.max_train_batch_size, "loss": self.resolved.loss},
+            "resolved": {"primitive": self.resolved.primitive, "sh_degree": self.resolved.sh_degree, "iterations": self.resolved.iterations, "max_steps": self.resolved.max_steps, "eval_interval": self.resolved.eval_interval, "train_split_percent": self.resolved.train_split_percent, "validation_split_percent": self.resolved.validation_split_percent, "max_splats": self.resolved.max_splats, "max_train_batch_size": self.resolved.max_train_batch_size, "loss": self.resolved.loss},
+            "field_consumers": self.field_consumers.iter().map(|binding| {
+                json!({
+                    "field": binding.field,
+                    "role": binding.role,
+                    "consumer": binding.consumer,
+                    "resolved": binding.resolved,
+                })
+            }).collect::<Vec<_>>(),
             "gpu": {"adapter_name": self.gpu.adapter_name, "backend": self.gpu.backend, "subgroup": self.gpu.subgroup, "shader_f16": self.gpu.shader_f16, "timestamp_query": self.gpu.timestamp_query, "float32_atomic_add": self.gpu.float32_atomic_add, "max_buffer_size": self.gpu.max_buffer_size, "max_storage_buffers_per_shader_stage": self.gpu.max_storage_buffers_per_shader_stage, "max_compute_workgroup_storage_size": self.gpu.max_compute_workgroup_storage_size},
             "budget": {"host_bytes": self.budget.host_bytes, "device_bytes": self.budget.device_bytes},
             "required_device_bytes": self.required_device_bytes,
@@ -746,6 +864,20 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
             "resolved options do not match the compatibility config",
         ));
     }
+    let preset = plan
+        .field_consumers
+        .iter()
+        .find(|binding| binding.field == "preset")
+        .and_then(|binding| binding.resolved.clone())
+        .unwrap_or_else(|| "3dgs".into());
+    let expected_consumers = build_field_consumers(&loaded.config, &expected_resolved, &preset);
+    if expected_consumers != plan.field_consumers {
+        return Err(error(
+            ErrorCode::IntegrityMismatch,
+            "field_consumers",
+            "field consumers do not match the compatibility config",
+        ));
+    }
     Ok(())
 }
 
@@ -757,7 +889,11 @@ fn validate_resolved_options(options: &ResolvedTrainOptions) -> Result<(), Domai
             "only 3dgs is executable in this plan",
         ));
     }
-    if options.sh_degree > 3 || options.iterations == 0 || options.eval_interval == 0 {
+    if options.sh_degree > 3
+        || options.iterations == 0
+        || options.max_steps == 0
+        || options.eval_interval == 0
+    {
         return Err(error(
             ErrorCode::ValueOutOfRange,
             "resolved",
@@ -785,18 +921,28 @@ fn validate_resolved_options(options: &ResolvedTrainOptions) -> Result<(), Domai
 }
 
 fn resolve_options(config: &TrainConfig) -> Result<ResolvedTrainOptions, DomainError> {
-    let iterations = config.max_steps.unwrap_or(config.num_iterations);
-    if iterations <= 0 {
+    // Stop horizon and LR time domain are independent. `max_steps` never
+    // overrides training termination (`num_iterations`).
+    if config.num_iterations <= 0 {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "num_iterations",
+            "effective iterations must be positive",
+        ));
+    }
+    let max_steps = config.max_steps.unwrap_or(config.num_iterations);
+    if max_steps <= 0 {
         return Err(error(
             ErrorCode::ValueOutOfRange,
             "max_steps",
-            "effective iterations must be positive",
+            "lr max_steps must be positive when supplied",
         ));
     }
     Ok(ResolvedTrainOptions {
         primitive: config.primitive.clone(),
         sh_degree: config.sh_degree as u32,
-        iterations: iterations as u64,
+        iterations: config.num_iterations as u64,
+        max_steps: max_steps as u64,
         eval_interval: config.eval_interval as u64,
         train_split_percent: (config.train_split_fraction * 100.0).round() as u32,
         validation_split_percent: (config.validation_fraction * 100.0).round() as u32,
@@ -812,6 +958,111 @@ fn resolve_options(config: &TrainConfig) -> Result<ResolvedTrainOptions, DomainE
             config.perceptual_loss.clone()
         },
     })
+}
+
+fn binding(
+    field: &str,
+    role: &str,
+    consumer: &str,
+    resolved: impl Into<String>,
+) -> FieldConsumerBinding {
+    FieldConsumerBinding {
+        field: field.to_owned(),
+        role: role.to_owned(),
+        consumer: consumer.to_owned(),
+        resolved: Some(resolved.into()),
+    }
+}
+
+fn build_field_consumers(
+    config: &TrainConfig,
+    resolved: &ResolvedTrainOptions,
+    preset: &str,
+) -> Vec<FieldConsumerBinding> {
+    // Catalog order matches TRAIN_CONFIG_FIELDS so digests stay stable.
+    TRAIN_CONFIG_FIELDS
+        .iter()
+        .map(|spec| match spec.name {
+            "primitive" => binding(
+                spec.name,
+                "admission_resolved",
+                "plan.resolved.primitive",
+                &resolved.primitive,
+            ),
+            "sh_degree" => binding(
+                spec.name,
+                "admission_resolved",
+                "plan.resolved.sh_degree",
+                resolved.sh_degree.to_string(),
+            ),
+            "num_iterations" => binding(
+                spec.name,
+                "executable",
+                "worker.stop_iterations",
+                resolved.iterations.to_string(),
+            ),
+            "max_steps" => binding(
+                spec.name,
+                "planned",
+                "schedule.lr_max_steps",
+                resolved.max_steps.to_string(),
+            ),
+            "eval_interval" => binding(
+                spec.name,
+                "executable",
+                "worker.evaluate_after",
+                resolved.eval_interval.to_string(),
+            ),
+            "train_split_fraction" => binding(
+                spec.name,
+                "admission_resolved",
+                "plan.resolved.train_split_percent",
+                resolved.train_split_percent.to_string(),
+            ),
+            "validation_fraction" => binding(
+                spec.name,
+                "admission_resolved",
+                "plan.resolved.validation_split_percent",
+                resolved.validation_split_percent.to_string(),
+            ),
+            "cap_max" => binding(
+                spec.name,
+                "admission_resolved",
+                "plan.resolved.max_splats",
+                resolved.max_splats.to_string(),
+            ),
+            "max_train_batch_size" => binding(
+                spec.name,
+                "executable",
+                "worker.batch_cap",
+                resolved.max_train_batch_size.to_string(),
+            ),
+            "perceptual_loss" => binding(
+                spec.name,
+                "admission_resolved",
+                "plan.resolved.loss",
+                &resolved.loss,
+            ),
+            "quality" => binding(
+                spec.name,
+                "planned",
+                "strategy.quality_macro",
+                &config.quality,
+            ),
+            _ => FieldConsumerBinding {
+                field: spec.name.to_owned(),
+                role: "retained_compat".into(),
+                consumer: "config_payload_retained".into(),
+                resolved: None,
+            },
+        })
+        .chain(std::iter::once(binding(
+            "preset",
+            "planned",
+            "strategy.preset",
+            preset,
+        )))
+        .collect()
 }
 
 fn required_host_bytes(dataset: &DatasetSummary) -> Result<u64, DomainError> {
@@ -909,11 +1160,18 @@ fn parse_resolved(value: Option<&Value>) -> Result<ResolvedTrainOptions, DomainE
             "resolved section missing",
         )
     })?;
+    let iterations = required_u64(o, "iterations")?;
+    // Older plans without max_steps default the LR horizon to iterations.
+    let max_steps = o
+        .get("max_steps")
+        .and_then(Value::as_u64)
+        .unwrap_or(iterations);
     Ok(ResolvedTrainOptions {
         primitive: required_str(o, "primitive")?,
         sh_degree: u32::try_from(required_u64(o, "sh_degree")?)
             .map_err(|_| error(ErrorCode::ValueOutOfRange, "sh_degree", "invalid sh degree"))?,
-        iterations: required_u64(o, "iterations")?,
+        iterations,
+        max_steps,
         eval_interval: required_u64(o, "eval_interval")?,
         train_split_percent: u32::try_from(required_u64(o, "train_split_percent")?).map_err(
             |_| {
@@ -936,6 +1194,49 @@ fn parse_resolved(value: Option<&Value>) -> Result<ResolvedTrainOptions, DomainE
         max_train_batch_size: required_u64(o, "max_train_batch_size")?,
         loss: required_str(o, "loss")?,
     })
+}
+
+fn parse_field_consumers(value: Option<&Value>) -> Result<Vec<FieldConsumerBinding>, DomainError> {
+    let Some(value) = value else {
+        // Pre-S01 plans omit the ledger; integrity check rebuilds it.
+        return Ok(Vec::new());
+    };
+    let array = value.as_array().ok_or_else(|| {
+        error(
+            ErrorCode::MalformedRecord,
+            "field_consumers",
+            "field_consumers must be an array",
+        )
+    })?;
+    array
+        .iter()
+        .map(|entry| {
+            let o = entry.as_object().ok_or_else(|| {
+                error(
+                    ErrorCode::MalformedRecord,
+                    "field_consumers",
+                    "field consumer must be an object",
+                )
+            })?;
+            let resolved = match o.get("resolved") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(error(
+                        ErrorCode::MalformedRecord,
+                        "field_consumers",
+                        "resolved must be string or null",
+                    ));
+                }
+            };
+            Ok(FieldConsumerBinding {
+                field: required_str(o, "field")?,
+                role: required_str(o, "role")?,
+                consumer: required_str(o, "consumer")?,
+                resolved,
+            })
+        })
+        .collect()
 }
 fn parse_gpu(value: Option<&Value>) -> Result<ResolvedGpuPlan, DomainError> {
     let o = value
@@ -1158,11 +1459,13 @@ mod tests {
             r#"{"schema_version":1,"primitive":"3dgs","future_option":{"enabled":true}}"#,
         )
         .unwrap();
-        let request = TrainPlanRequest::from_loaded_config(
+        let mut request = TrainPlanRequest::from_loaded_config(
             &loaded,
             dataset(),
             Some(GpuCapabilitySnapshot::host_test()),
         );
+        // Unit test exercises unknown-field digests; production paths keep the guard.
+        request.allow_synthetic_gpu = true;
         let plan = resolve_train_plan(&request).unwrap();
         assert_eq!(plan.unknown_fields.len(), 1);
         let text = plan.to_json().unwrap();
@@ -1232,5 +1535,159 @@ mod tests {
         value["digest"] = Value::String(hex_digest(&serde_json::to_vec(&payload).unwrap()));
         let err = TrainPlan::from_json(&serde_json::to_string(&value).unwrap()).unwrap_err();
         assert_eq!(err.code(), ErrorCode::IntegrityMismatch);
+    }
+
+    #[test]
+    fn loaded_config_rejects_synthetic_host_test_gpu() {
+        let loaded =
+            LoadedTrainConfig::parse(r#"{"schema_version":1,"primitive":"3dgs"}"#).unwrap();
+        let request = TrainPlanRequest::from_loaded_config(
+            &loaded,
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        );
+        let err = resolve_train_plan(&request).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoAdapter);
+        assert!(err.message().contains("host_test"));
+    }
+
+    #[test]
+    fn num_iterations_and_max_steps_stay_independent() {
+        let plan = resolve_train_plan_from_config(
+            TrainConfig {
+                num_iterations: 8,
+                max_steps: Some(30_000),
+                ..TrainConfig::default()
+            },
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        assert_eq!(plan.resolved.iterations, 8);
+        assert_eq!(plan.resolved.max_steps, 30_000);
+        let num = plan
+            .field_consumers
+            .iter()
+            .find(|b| b.field == "num_iterations")
+            .unwrap();
+        let max = plan
+            .field_consumers
+            .iter()
+            .find(|b| b.field == "max_steps")
+            .unwrap();
+        assert_eq!(num.consumer, "worker.stop_iterations");
+        assert_eq!(num.resolved.as_deref(), Some("8"));
+        assert_eq!(max.consumer, "schedule.lr_max_steps");
+        assert_eq!(max.resolved.as_deref(), Some("30000"));
+        // 251 catalog fields + synthetic preset binding.
+        assert_eq!(plan.field_consumers.len(), TRAIN_CONFIG_FIELDS.len() + 1);
+    }
+
+    #[test]
+    fn field_change_updates_consumer_digest_or_rejects() {
+        let base = resolve_train_plan_from_config(
+            TrainConfig::default(),
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        let changed_stop = resolve_train_plan_from_config(
+            TrainConfig {
+                num_iterations: 4,
+                max_steps: Some(30_000),
+                ..TrainConfig::default()
+            },
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        assert_ne!(base.digest, changed_stop.digest);
+        assert_eq!(changed_stop.resolved.iterations, 4);
+        assert_eq!(changed_stop.resolved.max_steps, 30_000);
+
+        let retained = resolve_train_plan_from_config(
+            TrainConfig {
+                means_lr: 0.001,
+                ..TrainConfig::default()
+            },
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        assert_ne!(base.digest, retained.digest);
+        assert_eq!(base.resolved, retained.resolved);
+
+        let unsupported = resolve_train_plan_from_config(
+            TrainConfig {
+                primitive: "2dgs".into(),
+                ..TrainConfig::default()
+            },
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap_err();
+        assert_eq!(unsupported.code(), ErrorCode::UnimplementedOption);
+    }
+
+    #[test]
+    fn budget_and_device_limit_failures_are_stable() {
+        let mut request = TrainPlanRequest::new(
+            TrainConfig::default(),
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        );
+        request.budget.device_bytes = 1;
+        let err = resolve_train_plan(&request).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+        assert_eq!(err.context_value(ContextKey::Field), Some("device_bytes"));
+
+        let tiny = GpuCapabilitySnapshot {
+            adapter_name: "tiny".into(),
+            backend: BackendKind::Noop,
+            features: FeatureBits::default(),
+            limits: AdapterLimits {
+                max_buffer_size: 16,
+                max_storage_buffers_per_shader_stage: 8,
+                max_compute_workgroup_storage_size: 16_384,
+            },
+        };
+        let err = resolve_train_plan_from_config(TrainConfig::default(), dataset(), Some(tiny))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoAdapter);
+
+        let blank = GpuCapabilitySnapshot {
+            adapter_name: "  ".into(),
+            ..GpuCapabilitySnapshot::host_test()
+        };
+        let err = resolve_train_plan_from_config(TrainConfig::default(), dataset(), Some(blank))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NoAdapter);
+    }
+
+    #[test]
+    fn default_plan_consumers_cover_catalog_and_roundtrip() {
+        let plan = resolve_train_plan_from_config(
+            TrainConfig::default(),
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        assert_eq!(plan.field_consumers.len(), TRAIN_CONFIG_FIELDS.len() + 1);
+        assert!(
+            plan.field_consumers
+                .iter()
+                .any(|b| b.role == "retained_compat")
+        );
+        assert!(
+            plan.field_consumers
+                .iter()
+                .any(|b| b.field == "preset" && b.resolved.as_deref() == Some("3dgs"))
+        );
+        let text = plan.to_json().unwrap();
+        assert!(text.contains("field_consumers"));
+        assert!(text.contains("\"max_steps\""));
+        let restored = TrainPlan::from_json(&text).unwrap();
+        assert_eq!(restored.field_consumers, plan.field_consumers);
+        assert_eq!(restored.resolved.max_steps, plan.resolved.iterations);
     }
 }

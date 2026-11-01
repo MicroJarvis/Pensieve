@@ -137,6 +137,20 @@ impl LoadedTrainConfig {
             .collect()
     }
 
+    /// Known catalog fields present in the source document (explicit overrides).
+    ///
+    /// Used by train plan macro expansion so named quality/preset macros do not
+    /// overwrite values the user already set.
+    pub fn explicit_field_names(&self) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter_map(|slot| match slot {
+                RootSlot::Known(name) => Some((*name).to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Save without inserting untouched defaults or a missing `schema_version`.
     ///
     /// An unchanged valid config returns the original text. Edited fields that
