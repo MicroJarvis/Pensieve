@@ -71,7 +71,10 @@ memory coverage remains open.
 cap/repeat/pick, exact KNN, model RNG and native SH/SB initialization layouts
 against 20 pinned source cases. The [native model contract](docs/phase-5/initialized-model.md)
 retains all f32/WXYZ arrays, SH/SB identity and inactive capacity without tensor copies.
-Production model-count/capacity/color/SH and
+The [point-to-splat color conversion](docs/phase-5/seed-color-conversion.md) now
+handles all 3,600 pairs of reference gamut/transfer/encoding profiles during
+CPU initialization; model v2 retains the target color space.
+Production model-count/capacity/full-color/SH and
 plan admission integration remain open; the training entry still uses its
 older uniform initialization.
 

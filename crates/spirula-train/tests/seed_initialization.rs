@@ -359,6 +359,7 @@ fn native_model_accounts_actual_vec_capacity_and_retries_after_rejection() {
 
 #[test]
 fn layout_queries_keep_reference_color_fallback_and_explicit_rec709_distinct() {
+    use spirula_core::{ColorGamut, TrainingColorSpaces};
     let config = TrainConfig {
         cap_max: 16,
         sh_degree: 0,
@@ -372,24 +373,20 @@ fn layout_queries_keep_reference_color_fallback_and_explicit_rec709_distinct() {
     let layout = ReferenceModelLayout::for_points(4, &config).unwrap();
     let mut explicit = config.clone();
     explicit.point_color_gamut = "Rec.709".into();
-    assert_eq!(
-        ReferenceModelLayout::for_points(4, &explicit)
-            .unwrap_err()
-            .code(),
-        ErrorCode::UnimplementedOption
-    );
-    explicit.splat_color_gamut = "Rec.709".into();
+    let colors = TrainingColorSpaces::resolve(&explicit).unwrap();
+    assert_eq!(colors.point.gamut, ColorGamut::Rec709);
+    assert_ne!(colors.point, colors.splat);
     assert_eq!(
         ReferenceModelLayout::for_points(4, &explicit).unwrap(),
         layout
     );
-    explicit.point_color_transfer = "srgb".into();
-    assert_eq!(
-        ReferenceModelLayout::for_points(4, &explicit)
-            .unwrap_err()
-            .code(),
-        ErrorCode::UnimplementedOption
+    explicit.splat_color_gamut = "Rec.709".into();
+    assert_ne!(
+        ReferenceModelLayout::for_points(4, &explicit).unwrap(),
+        layout
     );
+    explicit.point_color_transfer = "srgb".into();
+    assert!(ReferenceModelLayout::for_points(4, &explicit).is_ok());
 }
 
 #[test]
@@ -441,12 +438,7 @@ fn seed_budget_cancel_and_invalid_inputs_never_publish_partial_output() {
     );
     config.scale_init = Some(0.35);
     config.point_color_is_linear = Some(true);
-    assert_eq!(
-        SeedLayout::for_points(points.num(), &config)
-            .unwrap_err()
-            .code(),
-        ErrorCode::UnimplementedOption
-    );
+    assert!(SeedLayout::for_points(points.num(), &config).is_ok());
     config.splat_color_is_linear = Some(true);
     assert!(SeedLayout::for_points(points.num(), &config).is_ok());
     let mut invalid = points.clone();

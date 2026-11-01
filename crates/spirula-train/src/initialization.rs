@@ -1,7 +1,10 @@
 //! P5-F02 / S03 seed-point initialization. The source cloud is already in the
 //! training coordinate frame. Configuration must already have macros resolved.
 use nalgebra::Vector3;
-use spirula_core::{CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, TrainConfig};
+use spirula_core::{
+    CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, PointToSplatTransform,
+    TrainConfig, TrainingColorSpaces, WorkingColorSpace,
+};
 use spirula_io::colmap::ColmapPoints3D;
 
 use crate::seed_rng::SeedRng;
@@ -32,6 +35,7 @@ pub struct SeedLayout {
     pub count: usize,
     pub capacity: usize,
     pub color_basis: ColorBasis,
+    pub splat_color_space: WorkingColorSpace,
     pub color_coefficients: usize,
     pub retained_payload_bytes: u64,
     pub host_peak_bound_bytes: u64,
@@ -41,7 +45,7 @@ impl SeedLayout {
     /// Input must be an effective configuration. The query does not expand
     /// presets, allocate scene arrays, modify points, or open a GPU context.
     pub fn for_points(source_count: usize, config: &TrainConfig) -> Result<Self, DomainError> {
-        validate(config)?;
+        let colors = validate(config)?;
         if source_count == 0 || source_count > i32::MAX as usize {
             return Err(error(
                 ErrorCode::ValueOutOfRange,
@@ -88,6 +92,7 @@ impl SeedLayout {
             count,
             capacity,
             color_basis,
+            splat_color_space: colors.splat,
             color_coefficients: coefficients,
             retained_payload_bytes: retained,
             host_peak_bound_bytes: peak,
@@ -111,9 +116,9 @@ pub struct SeedInitialization {
     pub rng_draws: u64,
 }
 
-/// Reproduce the pinned CPU seed algorithm for equal resolved point/splat color
-/// spaces. Mismatched spaces are explicitly rejected until the shared color
-/// conversion owner is implemented; no RGB identity fallback is applied.
+/// Reproduce the pinned CPU seed algorithm, including point→splat conversion
+/// through the shared color owner. Storage encoding and output tone curves
+/// remain independent; equal curves skip the clipped tone roundtrip.
 /// This API does not initialize from a trained splat PLY or generate random
 /// source clouds. Those are distinct reference entry points.
 pub fn initialize_seed_points(
@@ -131,6 +136,7 @@ pub fn initialize_seed_points(
             "seed initialization exceeds host payload budget",
         ));
     }
+    let to_splat = PointToSplatTransform::from_config(config)?;
     for (i, point) in points.points.iter().enumerate() {
         if i % 1024 == 0 {
             cancel.check()?;
@@ -242,14 +248,16 @@ pub fn initialize_seed_points(
         if i % 1024 == 0 {
             cancel.check()?;
         }
-        for axis in 0..3 {
-            let color = if all_same {
+        let color = Vector3::from_fn(|axis, _| {
+            if all_same {
                 rng.uniform()
             } else {
                 f32::from(points.points[source].rgb[axis]) / 255.0
-            };
-            result.features_dc[i][axis] = (color - 0.5) / 0.282_094_8_f32;
-        }
+            }
+        });
+        result.features_dc[i] = to_splat
+            .apply(color)?
+            .map(|value| (value - 0.5) / 0.282_094_8_f32);
     }
     let sh_coefficients = layout.color_basis.sh_cells();
     for i in 0..layout.count {
@@ -311,7 +319,7 @@ fn zeroed<T: Clone>(count: usize, value: T, cancel: &CancelToken) -> Result<Vec<
     Ok(values)
 }
 
-fn validate(config: &TrainConfig) -> Result<(), DomainError> {
+fn validate(config: &TrainConfig) -> Result<TrainingColorSpaces, DomainError> {
     if config.cap_max <= 0
         || !(0..=4).contains(&config.sh_degree)
         || !(0..=8).contains(&config.sb_lobes)
@@ -329,81 +337,5 @@ fn validate(config: &TrainConfig) -> Result<(), DomainError> {
             "invalid seed count, color basis, scale or opacity",
         ));
     }
-    for name in [
-        &config.image_color_gamut,
-        &config.point_color_gamut,
-        &config.splat_color_gamut,
-    ] {
-        if ![
-            "",
-            "none",
-            "Rec.709",
-            "ACES2065-1",
-            "ACEScg",
-            "Rec.2020",
-            "AdobeRGB",
-            "DCI-P3",
-        ]
-        .contains(&name.as_str())
-        {
-            return Err(error(
-                ErrorCode::ValueOutOfRange,
-                "seed_color",
-                "unknown seed color gamut",
-            ));
-        }
-    }
-    for name in [
-        &config.image_color_transfer,
-        &config.point_color_transfer,
-        &config.splat_color_transfer,
-    ] {
-        if ![
-            "",
-            "none",
-            "srgb",
-            "srgb-clamped",
-            "aces",
-            "filmic",
-            "uncharted2",
-        ]
-        .contains(&name.as_str())
-        {
-            return Err(error(
-                ErrorCode::ValueOutOfRange,
-                "seed_color",
-                "unknown seed color transfer",
-            ));
-        }
-    }
-    fn unset(s: &str) -> bool {
-        s.is_empty() || s == "none"
-    }
-    fn gamut(s: &str) -> &str {
-        if s == "Rec.709" || unset(s) { "" } else { s }
-    }
-    fn fallback<'a>(declared: &'a str, image: &'a str) -> &'a str {
-        if unset(declared) { image } else { declared }
-    }
-    let image_gamut = gamut(&config.image_color_gamut);
-    let image_transfer = if unset(&config.image_color_transfer) {
-        "srgb"
-    } else {
-        &config.image_color_transfer
-    };
-    let image_linear = config.image_color_is_linear.unwrap_or(false);
-    if config.point_color_is_linear.unwrap_or(image_linear)
-        != config.splat_color_is_linear.unwrap_or(image_linear)
-        || gamut(fallback(&config.point_color_gamut, image_gamut))
-            != gamut(fallback(&config.splat_color_gamut, image_gamut))
-        || fallback(&config.point_color_transfer, image_transfer)
-            != fallback(&config.splat_color_transfer, image_transfer)
-    {
-        return Err(error(
-            ErrorCode::UnimplementedOption,
-            "seed_color",
-            "point-to-splat color conversion is not implemented",
-        ));
-    }
-    Ok(())
+    TrainingColorSpaces::resolve(config)
 }

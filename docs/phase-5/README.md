@@ -49,6 +49,10 @@ S03 的[原生初始化模型 owner](initialized-model.md)保存完整 f32/WXYZ�
 张量。schema-3 真实 writer/checkpoint 已归档。生产仍使用旧 SH0/f64 step，
 新模型消费路径和版本化生命周期预算尚未接入。
 
+S02/S03 的[共享 point→splat CPU 颜色转换](seed-color-conversion.md)已接入
+初始化，覆盖六 gamut/五 transfer/线性编码的 3,600 对原生转换，模型 v2
+保存目标颜色空间；完整 image/GT/HDR/GPU 颜色管线仍开放。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |

@@ -47,6 +47,11 @@ or a specific dataset parser.
 activation without changing the stored stride or SB offset. These domain
 layouts are independent of a renderer implementation.
 
+`TrainingColorSpaces`, `WorkingColorSpace` and `PointToSplatTransform` own pure
+CPU color declaration resolution and seed conversion using nalgebra. Transfer
+curves are independent of storage encoding; IO/render must adopt the same
+semantics for their future image/GT/GPU consumers.
+
 ### `spirula-io`
 
 Dataset readers and writers, image and point-cloud access, checkpoint formats,
@@ -101,6 +106,8 @@ by train: `ReferenceSplatModel` moves all f32 seed tensors, retaining raw WXYZ,
 full colors and inactive capacity. It exposes immutable layout/tensor views;
 the historical SH0/f64 step, result and checkpoint have not adopted it yet.
 Their representations are not silently interconverted.
+The native model v2 retains the target color space; its CPU initializer uses
+the [shared point-to-splat conversion](phase-5/seed-color-conversion.md).
 
 The [3dgs strategy parity plan](phase-5/spirula-3dgs-parity-plan.md) specifies
 the next training boundary: extend the existing TrainPlan with effective

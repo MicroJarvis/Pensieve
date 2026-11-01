@@ -42,7 +42,10 @@ def main():
     if output(["git", "-C", reference, "rev-parse", f"{PIN}^{{commit}}"]) != PIN:
         raise SystemExit("pinned reference commit not found")
     compiler = shlex.split(os.environ.get("CXX", "c++"))
-    driver = Path(__file__).resolve().with_name("main.cpp")
+    mode = sys.argv[1] if len(sys.argv) == 2 else "seed"
+    if len(sys.argv) > 2 or mode not in ("seed", "colors"):
+        raise SystemExit("usage: build.py [seed|colors]")
+    driver = Path(__file__).resolve().with_name("colors.cpp" if mode == "colors" else "main.cpp")
     with tempfile.TemporaryDirectory(prefix="spirula-seed-golden-") as directory:
         root = Path(directory)
         archive = root / "source.tar"
@@ -61,6 +64,15 @@ def main():
         flags = ["-std=gnu++17", "-O3", "-DNDEBUG", "-DSS_BACKEND_VULKAN", "-DSS_DEFAULT_LANG=en",
                  "-ffunction-sections", "-fdata-sections", "-I" + str(root / "src"), "-I" + str(root)]
         original = root / "src/app/TrainerCore.cpp"
+        if mode == "colors":
+            # Exact production class; the original TU also retains it inside
+            # seed_splats. This seam observes arbitrary float inputs without
+            # replacing the seeding implementation or linking a GPU runtime.
+            (root / "point_color_observer.h").write_text(
+                "namespace spirula {\n"
+                + original_block(original.read_text(), "class PointToSplat {", ";")
+                + "\n}\n"
+            )
         for source, name in [(original, "reference"), (driver, "observer")]:
             subprocess.run(compiler + flags + ["-c", str(source), "-o", str(root / (name + ".o"))], check=True)
         binary = root / "oracle"
@@ -68,7 +80,7 @@ def main():
                                   str(root / "observer.o"), "-o", str(binary)], check=True)
         result = json.loads(output([str(binary)]))
         result.update({
-            "schema": "spirula.seed_splats_golden.v1",
+            "schema": "spirula.seed_colors_golden.v1" if mode == "colors" else "spirula.seed_splats_golden.v1",
             "reference_commit": PIN,
             "reference_src_tree": output(["git", "-C", reference, "rev-parse", f"{PIN}:src"]),
             "reference_source_sha256": hashlib.sha256(original.read_bytes()).hexdigest(),
@@ -80,6 +92,11 @@ def main():
             "compiler_version": output(compiler + ["--version"]).splitlines()[0],
             "tensor_encoding": "f32 bit patterns as u32; native arrays including zero capacity tail; WXYZ",
         })
+        if mode == "colors":
+            result.update({
+                "reference_color_space_sha256": hashlib.sha256((root / "src/core/ColorSpace.h").read_bytes()).hexdigest(),
+                "point_to_splat_seam_sha256": hashlib.sha256((root / "point_color_observer.h").read_bytes()).hexdigest(),
+            })
         json.dump(result, sys.stdout, indent=2)
         sys.stdout.write("\n")
 
