@@ -2,15 +2,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use spirula_core::{
-    CancelToken, ContextKey, DomainError, ErrorCode, FrameCopyReport, PresentationPathKind,
-    PresentedFrame, TrainConfig,
+    CancelToken, ContextKey, DomainError, ErrorCode, FrameCopyReport, LoadedTrainConfig,
+    PresentationPathKind, PresentedFrame, TrainConfig,
 };
 use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{
     ColmapLoadConfig, encode_preview_png_rgb8, load_colmap_dataset, publish_preview_png,
 };
 use spirula_train::TrainingCheckpoint;
-use spirula_train::{render_gpu_parameters, run_gpu_dataset, run_gpu_dataset_from_checkpoint};
+use spirula_train::{
+    DatasetSummary, GpuCapabilitySnapshot, PlanBudget, TrainPlan, TrainPlanRequest,
+    render_gpu_parameters, resolve_train_plan, run_gpu_dataset, run_gpu_dataset_from_checkpoint,
+};
 
 /// Cap for training RGB staging length and encoded PNG size (early CLI path).
 /// Not a whole-call host peak; concurrent encode/publish peaks stay for S02.
@@ -189,6 +192,58 @@ fn training_png_err(code: ErrorCode, field: &str, message: impl Into<String>) ->
         .expect("message")
         .with_context(ContextKey::Field, field)
         .expect("field")
+}
+
+/// Narrow train capability snapshot from an opened application-owned context.
+/// Production planning must use this real device report, never a host_test stub.
+pub fn train_capability_from_context(
+    context: &GpuContext,
+) -> Result<GpuCapabilitySnapshot, DomainError> {
+    let report = context.report().ok_or_else(|| {
+        training_png_err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            "GPU context has no device capability report",
+        )
+    })?;
+    Ok(GpuCapabilitySnapshot::from_device_report(report))
+}
+
+/// Application-owned S01.2 admission: open a real context, snapshot capability,
+/// resolve the train plan, then drop the context (peak/release for planning).
+///
+/// UI/CLI must call this (or an equivalent session path) instead of touching
+/// GPU/IO directly. A resolved plan is not a trainability claim.
+pub fn admit_train_plan(
+    loaded: &LoadedTrainConfig,
+    dataset: DatasetSummary,
+    budget: PlanBudget,
+    cancel: &CancelToken,
+) -> Result<TrainPlan, DomainError> {
+    cancel.check()?;
+    let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
+        training_png_err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            format!("GPU open failed during plan admission: {e:?}"),
+        )
+    })?;
+    cancel.check()?;
+    let gpu = train_capability_from_context(&context)?;
+    if gpu.is_synthetic_host_test() {
+        return Err(training_png_err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            "synthetic host_test capability is not admitted for production planning",
+        ));
+    }
+    let mut request = TrainPlanRequest::from_loaded_config(loaded, dataset, Some(gpu));
+    request.budget = budget;
+    let plan = resolve_train_plan(&request)?;
+    cancel.check()?;
+    // Context drops here: planning must not retain device resources.
+    drop(context);
+    Ok(plan)
 }
 
 /// Encode a training host frame as opaque RGB8 PNG and atomically publish it.

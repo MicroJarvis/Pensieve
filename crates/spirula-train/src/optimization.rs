@@ -1,15 +1,15 @@
 //! P5-F02: image loss and a deterministic, full precision Adam update.
 
 use crate::{
-    DatasetSummary, GpuCapabilitySnapshot, StepSchedule, TrainPlan, TrainingCheckpoint,
-    TrainingProgress, TrainingStep, TrainingStepResult, TrainingWorker, TrainingWorkerOptions,
-    resolve_train_plan_from_config,
+    DatasetSummary, GpuCapabilitySnapshot, StepSchedule, TrainPlan, TrainPlanRequest,
+    TrainingCheckpoint, TrainingProgress, TrainingStep, TrainingStepResult, TrainingWorker,
+    TrainingWorkerOptions, resolve_train_plan,
 };
 use spirula_core::{CameraPose, Mat3, OpenCvDistortion, SplatSet};
 use spirula_core::{
     CancelToken, DomainError, ErrorCode, GaussianSplat, Vec3, quat_wxyz, try_quat_wxyz,
 };
-use spirula_gpu::GpuContext;
+use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{LoadedRgbFrame, ParsedDataset};
 use spirula_render::{
     ColorSpace, CpuProjectionVjp, CpuRasterVjp, CpuTrainingForward, ProjectionVjpOptions,
@@ -267,18 +267,36 @@ pub fn run_gpu_dataset(
         max_height,
     };
     let mut config = config;
+    // Short-run stop horizon. Preserve caller `max_steps` as the LR time domain
+    // when set; otherwise default LR horizon to this run length.
     config.num_iterations = steps as i32;
-    config.max_steps = Some(steps as i32);
-    let plan =
-        resolve_train_plan_from_config(config, summary, Some(GpuCapabilitySnapshot::host_test()))?;
-    let context =
-        GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()).map_err(|e| {
-            err(
-                ErrorCode::NoAdapter,
-                "gpu",
-                &format!("GPU open failed: {e:?}"),
-            )
-        })?;
+    if config.max_steps.is_none() {
+        config.max_steps = Some(steps as i32);
+    }
+    cancel.check()?;
+    let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
+        err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            &format!("GPU open failed: {e:?}"),
+        )
+    })?;
+    cancel.check()?;
+    let report = context.report().ok_or_else(|| {
+        err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            "opened GPU context has no device capability report",
+        )
+    })?;
+    let gpu = GpuCapabilitySnapshot::from_device_report(report);
+    debug_assert!(
+        !gpu.is_synthetic_host_test(),
+        "production GPU path must not admit host_test"
+    );
+    let plan = resolve_train_plan(
+        &TrainPlanRequest::new(config, summary, Some(gpu)).with_production_gpu_guard(),
+    )?;
     let mut splats = Vec::with_capacity(dataset.points.num().max(1));
     for point in &dataset.points.points {
         let dc = spirula_core::Vec3::new(
@@ -332,6 +350,7 @@ fn dataset_plan(
     dataset: &ParsedDataset,
     mut config: spirula_core::TrainConfig,
     steps: u64,
+    gpu: GpuCapabilitySnapshot,
 ) -> Result<TrainPlan, DomainError> {
     if steps == 0 || steps > i32::MAX as u64 {
         return Err(err(
@@ -341,7 +360,9 @@ fn dataset_plan(
         ));
     }
     config.num_iterations = steps as i32;
-    config.max_steps = Some(steps as i32);
+    if config.max_steps.is_none() {
+        config.max_steps = Some(steps as i32);
+    }
     let max_width = dataset
         .frames
         .iter()
@@ -363,7 +384,9 @@ fn dataset_plan(
         max_width,
         max_height: dataset.frames.iter().map(|f| f.height).max().unwrap_or(0),
     };
-    resolve_train_plan_from_config(config, summary, Some(GpuCapabilitySnapshot::host_test()))
+    resolve_train_plan(
+        &TrainPlanRequest::new(config, summary, Some(gpu)).with_production_gpu_guard(),
+    )
 }
 
 pub fn run_gpu_dataset_from_checkpoint(
@@ -374,16 +397,26 @@ pub fn run_gpu_dataset_from_checkpoint(
     checkpoint_path: &std::path::Path,
     cancel: &CancelToken,
 ) -> Result<GpuTrainingRunResult, DomainError> {
-    let plan = dataset_plan(&dataset, config, steps)?;
+    cancel.check()?;
+    let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
+        err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            &format!("GPU open failed: {e:?}"),
+        )
+    })?;
+    cancel.check()?;
+    let report = context.report().ok_or_else(|| {
+        err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            "opened GPU context has no device capability report",
+        )
+    })?;
+    let gpu = GpuCapabilitySnapshot::from_device_report(report);
+    debug_assert!(!gpu.is_synthetic_host_test());
+    let plan = dataset_plan(&dataset, config, steps, gpu)?;
     let checkpoint = TrainingCheckpoint::load(checkpoint_path, &plan, cancel)?;
-    let context =
-        GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()).map_err(|e| {
-            err(
-                ErrorCode::NoAdapter,
-                "gpu",
-                &format!("GPU open failed: {e:?}"),
-            )
-        })?;
     let mut worker = TrainingWorker::new(
         1,
         plan.clone(),

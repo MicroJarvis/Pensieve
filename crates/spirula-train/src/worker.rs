@@ -42,7 +42,10 @@ impl Default for TrainingWorkerOptions {
 pub struct StepSchedule {
     /// Zero-based step about to execute; the first update is step 0, matching C++.
     pub step: u64,
+    /// Training termination horizon (`num_iterations` / plan.resolved.iterations).
     pub total_steps: u64,
+    /// LR / schedule time domain (`max_steps`). Independent of [`Self::total_steps`].
+    pub lr_max_steps: u64,
     pub epoch: u64,
     /// Signals evaluation due after this successful update. Evaluation itself
     /// belongs to P5-F04, and does not run in the scheduler.
@@ -306,6 +309,7 @@ impl TrainingWorker {
         let schedule = StepSchedule {
             step: self.completed_steps,
             total_steps: self.plan.resolved.iterations,
+            lr_max_steps: self.plan.resolved.max_steps,
             epoch: candidate.epoch,
             evaluate_after,
             kernel_host_byte_budget: self.plan.budget.host_bytes - self.host_payload_peak_bound,

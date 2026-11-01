@@ -1,12 +1,12 @@
 use spirula_application::{
     produce_training_frame_from_checkpoint, produce_training_frame_with_checkpoint,
+    train_capability_from_context,
 };
 use spirula_core::CancelToken;
 use spirula_core::TrainConfig;
+use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{ColmapLoadConfig, load_colmap_dataset};
-use spirula_train::{
-    DatasetSummary, GpuCapabilitySnapshot, TrainingCheckpoint, resolve_train_plan_from_config,
-};
+use spirula_train::{DatasetSummary, TrainPlanRequest, TrainingCheckpoint, resolve_train_plan};
 use std::path::PathBuf;
 
 #[test]
@@ -36,14 +36,19 @@ fn training_preview_can_publish_checkpoint_atomically() {
                 max_width: loaded.frames.iter().map(|f| f.width).max().unwrap(),
                 max_height: loaded.frames.iter().map(|f| f.height).max().unwrap(),
             };
-            let plan = resolve_train_plan_from_config(
-                TrainConfig {
-                    num_iterations: 1,
-                    max_steps: Some(1),
-                    ..TrainConfig::default()
-                },
-                summary,
-                Some(GpuCapabilitySnapshot::host_test()),
+            let context = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();
+            let gpu = train_capability_from_context(&context).unwrap();
+            let plan = resolve_train_plan(
+                &TrainPlanRequest::new(
+                    TrainConfig {
+                        num_iterations: 1,
+                        max_steps: Some(1),
+                        ..TrainConfig::default()
+                    },
+                    summary,
+                    Some(gpu),
+                )
+                .with_production_gpu_guard(),
             )
             .unwrap();
             let restored =

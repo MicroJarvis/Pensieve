@@ -137,7 +137,8 @@ fn plan(ds: &ParsedDataset, steps: i32) -> TrainPlan {
     resolve_train_plan_from_config(
         TrainConfig {
             num_iterations: steps,
-            max_steps: Some(steps),
+            // Keep LR horizon distinct from the short worker stop count.
+            max_steps: Some(30_000),
             max_train_batch_size: 2,
             eval_interval: 2,
             sh_degree: 0,
@@ -189,6 +190,8 @@ impl TrainingStep for FakeStep {
         cancel: &CancelToken,
     ) -> Result<TrainingStepResult, DomainError> {
         assert!(schedule.kernel_host_byte_budget > 0);
+        assert_eq!(schedule.lr_max_steps, 30_000);
+        assert!(schedule.total_steps < schedule.lr_max_steps);
         assert!(
             frames
                 .iter()
