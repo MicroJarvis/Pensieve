@@ -4192,6 +4192,7 @@ dependencies = [
 name = "spirula-train"
 version = "0.1.0"
 dependencies = [
+ "nalgebra",
  "serde_json",
  "sha2",
  "spirula-core",

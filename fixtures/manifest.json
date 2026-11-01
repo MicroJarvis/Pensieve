@@ -289,6 +289,11 @@
       "sha256": "a25f1c0698ffa9e4e8372f858149a968905b144c3e27fcf7eb484a92ee8c239c"
     },
     {
+      "path": "train-init/seed-splats.json",
+      "bytes": 137956,
+      "sha256": "589a1c386322c91ea19c4fe62bf4aaf9e1fd045fd4f7ac9187ef516e41e6fe77"
+    },
+    {
       "path": "train-plan/README.md",
       "bytes": 635,
       "sha256": "36e0d602d39cc07f828332b52b401bafe57adfa4b18b3f942d7bd96df51f1c84"

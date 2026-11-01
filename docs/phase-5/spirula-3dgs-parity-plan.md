@@ -301,6 +301,10 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
 - 验收：0/1/少量/重复/稠密点、cap/扩充/同色；同随机输入逐参数 golden；
   实际大点云的内存/时间有证据。
 
+S03 的[参考种子数值切片](seed-initialization.md)已具备可复算实现，
+但训练入口、真实初始化数量/capacity 的预算和共享颜色基模型尚未采用；
+不能据 CPU seed golden 提前完成生产初始化或质量/耗时门禁。
+
 ### 第二组：采样、渲染、loss 和优化器
 
 **S04 — step 配置与采样（P5-F02，补强 P5-F01）**
@@ -324,7 +328,7 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
 
 **S05 — 3dgs 前后向完整范围（P5-F02，补强 P4）**
 
-- 扩展 SH 1–3/VJP、viewdir→mean、颜色 clamp 分支、active SH 和最大 buffer stride；
+- 扩展 SH 1–4/VJP（固定 ColorBasis 和原生 seed degree-4 布局已确认）、viewdir→mean、颜色 clamp 分支、active SH 和最大 buffer stride；
   sb_lobes 等颜色基若在 3dgs 可达则纳入，否则保存参考拒绝证据。补实际相机/
   畸变或 warp 路径，不能把 P3 解析相机成功当作训练支持。
 - 对齐 covariance/filter、footprint/椭圆 tile 拒绝、depth key/ties、cutoff/

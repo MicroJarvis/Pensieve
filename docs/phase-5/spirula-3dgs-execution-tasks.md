@@ -79,7 +79,7 @@ S00 的出口是完整身份链、真实账本、健康 typed 张量、随机 tr
 | S02.1 prepared dataset | io 复用解析/变换/loader，绑定 image/camera/split/transform/warp-slot/辅助输入内容 hash，train 消费只读准备结果 | 同一内容换目录仍能核对身份；修改相机/图像/split 必须改变 digest；相机和点/监督处在同一坐标系。[RGB8 生产绑定证据](prepared-dataset.md)已具备，辅助输入/warp/完整像素语义仍开放 |
 | S02.2 像素语义 | 对齐 EXIF/缩放取整、alpha/mask、色域/transfer、F16/F32/HDR、depth/normal 单位及畸变/warp，不将输入统一压成 RGB8 | 方向/饱和/边界/混尺寸/缺监督的逐像素与射线 golden；resize 后 GT 与内参一致 |
 | S02.3 有界流式输入 | cache、解码、预取、上传共享预算；输出尺寸/导出能力在开始前预检；失败不误报已提交 sampler | 区分参考 CPU/磁盘完成顺序与 Rust 有序增强；记录发号和实际消费 trace；损坏/超预算/取消/慢上传释放；保留预览上限的明确边界 |
-| S03.1 精确 seed CPU | 按需要从 `optimization.rs` 提取 initialization；复用 io 点/PLY；实现参考 cap/pick、KNN、repeat/jitter、quaternion、opacity、DC/SH 及 RNG 后态 | 所有参数/有效数/容量/填充/SH stride 对照 S00；覆盖单点扩成多高斯、超 cap 抽取和预分配开关；替换生产统一 -1 scale/logit 和 identity rotation |
+| S03.1 精确 seed CPU | 按需要从 `optimization.rs` 提取 initialization；复用 io 点/PLY；实现参考 cap/pick、KNN、repeat/jitter、quaternion、opacity、DC/SH 及 RNG 后态 | [原生 seed 数值实现](seed-initialization.md)已有独立 fixture，生产接入仍开放；所有参数/有效数/容量/填充/SH stride 对照 S00；覆盖单点扩成多高斯、超 cap 抽取和预分配开关；替换生产统一 -1 scale/logit 和 identity rotation |
 | S03.2 扩展初始来源 | random never/auto/always、seed cloud、init-ply/add-points、relative scale、resume 优先级各有参考分支 | 空/单点/重复/超 cap、同色/不同色、PLY SH 不匹配测试；读取点云与初始化高斯 PLY 不混用 |
 | S03.3 可扩展 KNN | 小数据穷举作独立 oracle，再以精确空间索引实现大点云；使用 nalgebra 的通用数学结构 | 与小样本结果一致；远离群点/退化重复点压力报告内存和时间；不用无证明的近似搜索 |
 | S04.1 调度纯函数 | 扩展 worker StepSchedule，plan + committed step/epoch→分组 LR、active SH、divisor/cap、loss warmup、eval/save/refine/noise 触发；执行者消费这一份值 | 0/1、所有触发点前后一步及 max_steps 边界 golden；禁止 GPU execute 丢弃 schedule |
@@ -100,7 +100,7 @@ P5-F02 只有 S00–S11 的全部适用条款通过才可关闭。
 
 | 子任务 | 实现方案 | 验收与状态影响 |
 |---|---|---|
-| S05.1 颜色基/相机 | render 扩展 SH1–3、viewdir→mean VJP、active/max stride、clamp；实现可达 sb_lobes 和实际畸变/warp 路径 | 每基/参数 CPU/参考/GPU 前后向；无效组合保留参考拒绝；不能从现有 SH0/pinhole 外推 |
+| S05.1 颜色基/相机 | render 扩展 SH1–4（固定 ColorBasis/原生 seed 已确认 degree 4 布局）、viewdir→mean VJP、active/max stride、clamp；实现可达 sb_lobes 和实际畸变/warp 路径 | 每基/参数 CPU/参考/GPU 前后向；无效组合保留参考拒绝；不能从现有 SH0/pinhole 外推 |
 | S05.2 辅助通道/光栅 | covariance/filter、tile 拒绝/排序 ties、cutoff/early-out、expected/median depth、normal/distortion、mask tile skip；每通道保存态/VJP 同步 | 非光滑分支两侧、全遮挡/全裁剪/高重叠/大 footprint；保存态 identity、版本、峰值及取消；各向同性/近各向同性的 VJP→optimizer 组合门禁见[实测](isotropic-update-evidence.md) |
 | S06.1 基础 loss | train loss 模块及 shaders：RGB/YUV L1/L2、权重/reduction、SSIM 与 blur-tolerant/多尺度；不要用现有 depth 平方项替代 | scalar、逐像素 gradient、FD，黑图/常量/小尺寸/全 mask；实际 config 切换路径 |
 | S07.1 辅助监督 | s_cielab/FLIP、alpha/depth/normal/mean-median/distortion 与 warmup，依赖 S05 的真实通道 | scalar/VJP/map golden；缺输入/关闭项与参考一致，无占位零梯度 |
