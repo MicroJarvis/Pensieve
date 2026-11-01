@@ -371,6 +371,10 @@ S03 的[参考种子数值切片](seed-initialization.md)已具备可复算实�
   微小梯度、不可见/新生/非有限参数；触发边界和 100 步轨迹。记录 raw/tangent
   梯度表示和实际切向投影阶段，单算子 VJP 容差不能代替零/近零方向的组合
   delta/new-value 门禁；不按 Rust 当前噪声增大 epsilon 或新增经验截断。
+- [原生 fp32 runtime oracle](native-optimizer-oracle.md)已定位 Apple/MoltenVK 的
+  SAM mean m1/score 读取更新后 scale、入口 normalized quat/opacity；实现和数值
+  对照须显式绑定执行 profile。不能只据 Slang/SPIR-V 的旧局部值推断实际设备
+  读写时序，也不把该设备观测推广为其它 backend 已验证行为。
 
 **S09 — 设备常驻闭环（P5-F02）**
 

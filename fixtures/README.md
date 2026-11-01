@@ -15,6 +15,7 @@ fixtures/
   config/defaults.json                # current default document
   config/strategy-expansion.json      # pinned native preset/macro output (P5-F02 / S01.1)
   train-init/                         # archived native seed/RNG/KNN output
+  train-optim/                        # real native fp32 optimizer tensor output
   train-plan/                         # real historical Rust plan/checkpoint writers
   datasets/tiny-colmap/               # COLMAP text dataset + 64x48 PNG
   scene/scene_transform.json          # every similarity spelling + georeference

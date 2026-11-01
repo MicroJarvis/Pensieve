@@ -83,6 +83,11 @@ Production model-count/capacity/full-color/SH and
 plan admission integration remain open; the training entry still uses its
 older uniform initialization.
 
+The [native fp32 optimizer oracle](docs/phase-5/native-optimizer-oracle.md)
+now pins 17 real Vulkan/MoltenVK update cases and the observed post-scale
+buffer-read timing of SAM/score on Apple GPU. Rust native model updates,
+persistent training and full strategy quality/time acceptance remain pending.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.

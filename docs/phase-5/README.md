@@ -58,6 +58,11 @@ S05 的[原生颜色渲染消费](native-color-rendering.md)已将初始化 SoA 
 保存身份和阶段资源界限。生产 native update、全生命周期新版本准入及完整
 image/GT/HDR 颜色链仍开放；不提升 P5-F02 或最终质量/耗时/UI 出口状态。
 
+S00/S08 的[原生 fp32 优化器 oracle](native-optimizer-oracle.md)已采集 17 组
+真实 Vulkan/MoltenVK 更新，并以实际生成的 Metal 代码定位 SAM/score 的新尺度
+读取时序。样本、原始 shader 身份和独立回归用于下一步 native owner 更新，
+尚未实现 Rust 新优化器，不关闭生产更新、GPU 常驻或量化门禁。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |

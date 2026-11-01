@@ -304,6 +304,11 @@
       "sha256": "3c3f98f9b4d92982ffa9fe101b6535dee76b111629e6ab403b2df3a710f8db6e"
     },
     {
+      "path": "train-optim/native-fp32.json",
+      "bytes": 1041972,
+      "sha256": "329327e41c7277208b82aed6f174320bc63be584a2ffa776f513d8d612300217"
+    },
+    {
       "path": "train-plan/README.md",
       "bytes": 862,
       "sha256": "f4fda48fc4ab3f3098b699d016b6c68f9ea733858e3fe0e4807518a45ceb5932"
