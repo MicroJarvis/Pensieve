@@ -11,6 +11,27 @@ use spirula_gpu::{
 use std::time::{Duration, Instant};
 const SOURCE: &str = include_str!("../shaders/projection-tiles.wgsl");
 
+pub(crate) fn tile_gpu_peaks(n: u32, pairs: u64) -> Result<(u64, u64), DomainError> {
+    let steps = if n <= 1 {
+        0
+    } else {
+        32 - (n - 1).leading_zeros()
+    };
+    let records = u64::from(n) * 64;
+    let first = records * 5 + 256 + 32 * u64::from(steps + 1);
+    let second = pairs
+        .checked_mul(16)
+        .and_then(|bytes| bytes.checked_add(records + 32))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "gpu_bytes",
+                "tile emission bound overflow",
+            )
+        })?;
+    Ok((first, second))
+}
+
 #[derive(Clone, Debug)]
 pub struct TileBuildMetrics {
     pub intersection_peak: u64,
@@ -199,16 +220,7 @@ fn execute(
         32 - (n - 1).leading_zeros()
     };
     let record_bytes = u64::from(n) * 64;
-    let first_peak = record_bytes
-        .checked_mul(5)
-        .and_then(|v| v.checked_add(256 + 32 * u64::from(steps + 1)))
-        .ok_or_else(|| {
-            error(
-                ErrorCode::ValueOutOfRange,
-                "gpu_bytes",
-                "projection byte count overflow",
-            )
-        })?;
+    let (first_peak, _) = tile_gpu_peaks(n, 0)?;
     preflight(ctx, options, first_peak)?;
     let report = ctx
         .report()
@@ -365,7 +377,7 @@ fn execute(
     }
     let total = u64::from(*offsets.last().expect("nonempty render scene"));
     options.pair_preflight(total, n as usize)?;
-    let second_peak = record_bytes + total * 16 + 32;
+    let (_, second_peak) = tile_gpu_peaks(n, total)?;
     if second_peak > options.max_gpu_bytes {
         return Err(error(
             ErrorCode::AllocationFailed,

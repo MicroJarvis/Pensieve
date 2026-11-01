@@ -34,6 +34,7 @@ mod gpu_projection_vjp;
 mod gpu_raster_vjp;
 mod preview;
 mod projection_vjp;
+mod training_bounds;
 mod vjp;
 pub use compositing::{
     BackgroundPolicy, COMPOSITE_CONTRACT_VERSION, CompositeImage, CompositeOptions, CompositePixel,
@@ -59,6 +60,7 @@ pub use projection_vjp::{
     CpuProjectionVjp, PARAMETER_VJP_CONTRACT_VERSION, ParameterGradient, ParameterVjpOutput,
     ProjectionVjpOptions,
 };
+pub use training_bounds::TrainingRenderBounds;
 pub use vjp::{
     CpuRasterVjp, PixelGradient, RASTER_VJP_CONTRACT_VERSION, RasterVjpOptions, RasterVjpOutput,
     SourceGradient,

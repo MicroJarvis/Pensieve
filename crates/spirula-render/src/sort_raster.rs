@@ -100,6 +100,47 @@ pub(crate) struct RasterPlan {
     pub raster_tests: u64,
 }
 
+pub(crate) struct SortBufferBounds {
+    pub state: u64,
+    pub input: u64,
+    pub readback: u64,
+    pub first_peak: u64,
+    pub second_peak: u64,
+}
+
+pub(crate) fn sort_buffer_bounds(
+    n: u64,
+    p: u64,
+    t: u64,
+    m: u64,
+) -> Result<SortBufferBounds, DomainError> {
+    let calculate = || -> Option<SortBufferBounds> {
+        let state = 32_u64
+            .checked_add(16_u64.checked_mul(p)?)?
+            .checked_add(64_u64.checked_mul(p.div_ceil(64))?)?
+            .checked_add(8_u64.checked_mul(t)?)?
+            .checked_add(64_u64.checked_mul(n)?)?;
+        let input = 32_u64
+            .checked_add(64_u64.checked_mul(n)?)?
+            .checked_add(8_u64.checked_mul(p)?)?;
+        let readback = 16_u64.checked_mul(p)?.checked_add(8_u64.checked_mul(t)?)?;
+        Some(SortBufferBounds {
+            state,
+            input,
+            readback,
+            first_peak: input
+                .checked_mul(2)?
+                .checked_add(state.checked_mul(2)?)?
+                .checked_add(readback)?
+                .checked_add(4096)?,
+            second_peak: state
+                .checked_add(32_u64.checked_mul(m)?)?
+                .checked_add(256)?,
+        })
+    };
+    calculate().ok_or_else(|| range("gpu_bytes"))
+}
+
 pub(crate) fn range(field: &str) -> DomainError {
     error(
         ErrorCode::ValueOutOfRange,
@@ -192,32 +233,20 @@ impl SortRasterOptions {
             return Err(range("host_bytes"));
         }
         let groups = p.div_ceil(64);
-        let state = 32 + 16 * p + 64 * groups + 8 * t + 64 * n;
-        let input = 32 + 64 * n + 8 * p;
-        let readback = 16 * p + 8 * t;
         // Conservative accounted peaks: live ping-pong state, input (+upload
         // staging), uniforms, and sort/raster readback staging. Not VRAM.
-        let first_gpu_peak = input
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(state.checked_mul(2)?))
-            .and_then(|v| v.checked_add(readback))
-            .and_then(|v| v.checked_add(4096))
-            .ok_or_else(|| range("gpu_bytes"))?;
-        let second_gpu_peak = state
-            .checked_add(32 * m)
-            .and_then(|v| v.checked_add(256))
-            .ok_or_else(|| range("gpu_bytes"))?;
+        let buffers = sort_buffer_bounds(n, p, t, m)?;
         Ok(RasterPlan {
             n: n as u32,
             p: p as u32,
             t: t as u32,
             m: m as u32,
             groups: groups as u32,
-            state_bytes: state,
-            input_bytes: input,
-            sort_readback_bytes: readback,
-            first_gpu_peak,
-            second_gpu_peak,
+            state_bytes: buffers.state,
+            input_bytes: buffers.input,
+            sort_readback_bytes: buffers.readback,
+            first_gpu_peak: buffers.first_peak,
+            second_gpu_peak: buffers.second_peak,
             raster_tests: tests,
         })
     }

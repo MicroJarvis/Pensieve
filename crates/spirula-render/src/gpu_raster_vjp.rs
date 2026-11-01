@@ -125,6 +125,86 @@ pub struct RasterVjpMetrics {
     pub sync_ns: u128,
 }
 
+pub(crate) struct RasterByteBounds {
+    pub input: u64,
+    pub output: u64,
+    pub retained: u64,
+    pub host_peak: u64,
+    pub gpu_peak: u64,
+}
+
+pub(crate) fn raster_byte_bounds(
+    n: u64,
+    pairs: u64,
+    tiles: u64,
+    m: u64,
+) -> Result<RasterByteBounds, DomainError> {
+    let input_bytes = n
+        .checked_mul(64)
+        .and_then(|v| v.checked_add(pairs.checked_mul(16)?))
+        .and_then(|v| v.checked_add(tiles.checked_mul(8)?))
+        .and_then(|v| v.checked_add(m.checked_mul(32)?))
+        .and_then(|v| v.checked_add(64))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "raster input size overflow",
+            )
+        })?;
+    let output_bytes = n
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(64))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "gpu_bytes",
+                "raster output overflow",
+            )
+        })?;
+    let retained = n
+        .checked_mul((size_of::<SourceGradient>() + size_of::<RefinementStat>()) as u64)
+        .and_then(|v| v.checked_add(512))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "raster retained overflow",
+            )
+        })?;
+    let host_peak = input_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(output_bytes))
+        .and_then(|v| v.checked_add(retained))
+        .and_then(|v| v.checked_add(pairs))
+        .and_then(|v| v.checked_add(n.checked_mul(24)?))
+        .and_then(|v| v.checked_add(4096 + 2 * WGSL.len() as u64))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "raster host peak overflow",
+            )
+        })?;
+    let gpu_peak = input_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(2 * output_bytes + 4096))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "gpu_bytes",
+                "raster GPU peak overflow",
+            )
+        })?;
+    Ok(RasterByteBounds {
+        input: input_bytes,
+        output: output_bytes,
+        retained,
+        host_peak,
+        gpu_peak,
+    })
+}
+
 pub struct GpuRasterVjp;
 
 impl GpuRasterVjp {
@@ -187,63 +267,14 @@ impl GpuRasterVjp {
                 "GPU raster dimensions, pixel gradients or visit budget exceeded",
             ));
         }
-        let input_bytes = n
-            .checked_mul(64)
-            .and_then(|v| v.checked_add(pairs.checked_mul(16)?))
-            .and_then(|v| v.checked_add(tiles.checked_mul(8)?))
-            .and_then(|v| v.checked_add(m.checked_mul(32)?))
-            .and_then(|v| v.checked_add(64))
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::ValueOutOfRange,
-                    "host_bytes",
-                    "raster input size overflow",
-                )
-            })?;
-        let output_bytes = n
-            .checked_add(1)
-            .and_then(|v| v.checked_mul(64))
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::ValueOutOfRange,
-                    "gpu_bytes",
-                    "raster output overflow",
-                )
-            })?;
-        let retained = n
-            .checked_mul((size_of::<SourceGradient>() + size_of::<RefinementStat>()) as u64)
-            .and_then(|v| v.checked_add(512))
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::ValueOutOfRange,
-                    "host_bytes",
-                    "raster retained overflow",
-                )
-            })?;
-        let host_peak = input_bytes
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(output_bytes))
-            .and_then(|v| v.checked_add(retained))
-            .and_then(|v| v.checked_add(pairs))
-            .and_then(|v| v.checked_add(n.checked_mul(24)?))
-            .and_then(|v| v.checked_add(4096 + 2 * WGSL.len() as u64))
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::ValueOutOfRange,
-                    "host_bytes",
-                    "raster host peak overflow",
-                )
-            })?;
-        let gpu_peak = input_bytes
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(2 * output_bytes + 4096))
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::ValueOutOfRange,
-                    "gpu_bytes",
-                    "raster GPU peak overflow",
-                )
-            })?;
+        let bounds = raster_byte_bounds(n, pairs, tiles, m)?;
+        let RasterByteBounds {
+            input: input_bytes,
+            output: output_bytes,
+            retained: _,
+            host_peak,
+            gpu_peak,
+        } = bounds;
         if host_peak > options.max_host_bytes {
             return Err(error(
                 ErrorCode::ValueOutOfRange,

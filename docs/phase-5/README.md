@@ -30,6 +30,10 @@ S01 的[历史计划兼容修复](train-plan-compatibility.md)保留三个 schem
 的 payload、摘要、迭代语义和匹配检查点；新计划使用 schema 2，真实 GPU
 重新准入显式生成新摘要。完整 CLI 历史恢复和计划内存估算仍未验收。
 
+S01.3 的[render owner 查询](render-resource-bounds.md)复用实际前后向执行的
+字节界限，并有 CPU pair/GPU 资源计数对照；下一步以新计划版本接入，保留
+已冻结的旧 schema 语义。该查询不等于完整训练内存准入已完成。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |
