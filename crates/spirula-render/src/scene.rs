@@ -175,7 +175,10 @@ impl RenderRequest {
             && (native.raw_quats.len() != self.scene.len()
                 || native.colors.len() != self.scene.len()
                 || native.raw_quats.iter().flatten().any(|v| !v.is_finite())
-                || native.raw_quats.iter().any(|q| q.iter().all(|v| *v == 0.0))
+                || native.raw_quats.iter().any(|q| {
+                    let norm = nalgebra::Vector4::from_row_slice(q).norm_squared();
+                    !norm.is_finite() || norm <= 0.0
+                })
                 || native.colors.iter().flatten().any(|v| !v.is_finite()))
         {
             return Err(error(
@@ -200,7 +203,7 @@ impl RenderRequest {
         }
         Ok(())
     }
-    pub(crate) fn raw_rotation(&self) -> bool {
+    pub(crate) fn native_storage(&self) -> bool {
         self.native.is_some()
     }
     pub(crate) fn quaternion(&self, index: usize) -> [f64; 4] {
@@ -215,12 +218,9 @@ impl RenderRequest {
             return spirula_core::quat_to_rotation(&self.scene.splats()[index].rotation());
         }
         let q = self.quaternion(index);
-        let v = nalgebra::Vector3::new(q[1], q[2], q[3]);
-        // Reference R = I + 2(vv' - (v.v)I + w[v]x), without normalization.
-        nalgebra::Matrix3::identity()
-            + 2.0
-                * (v * v.transpose() - v.norm_squared() * nalgebra::Matrix3::identity()
-                    + q[0] * v.cross_matrix())
+        nalgebra::UnitQuaternion::new_normalize(nalgebra::Quaternion::new(q[0], q[1], q[2], q[3]))
+            .to_rotation_matrix()
+            .into_inner()
     }
 }
 

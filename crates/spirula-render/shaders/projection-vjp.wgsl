@@ -37,14 +37,9 @@ fn parameter_vjp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ray = length(c);
     if !finite(d) || d<=0.0 || !finite(ray) || ray<=0.0 { dst[out+15u]=1u; return; }
     let raw_q = vec4<f32>(f(at+4u),f(at+5u),f(at+6u),f(at+7u));
-    let native_raw = src[3u]!=0u;
-    var qnorm = 1.0;
-    var q = raw_q;
-    if !native_raw {
-        qnorm = length(raw_q);
-        if !finite(qnorm) || qnorm<=0.0 { dst[out+15u]=1u; return; }
-        q = raw_q/qnorm;
-    }
+    let qnorm = length(raw_q);
+    if !finite(qnorm) || qnorm<=0.0 { dst[out+15u]=1u; return; }
+    let q = raw_q/qnorm;
     let qw=q.x; let x=q.y; let y=q.z; let z=q.w;
     let rotation = mat3x3<f32>(
         vec3<f32>(1.0-2.0*(y*y+z*z),2.0*(x*y+qw*z),2.0*(x*z-qw*y)),
@@ -77,15 +72,15 @@ fn parameter_vjp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mean_g=transpose(view)*gcam;
     let qv=q.yzw;
     var gq=vec4<f32>(0.0);
-    var dw=identity()*(2.0*qw)+skew(qv)*2.0; if native_raw {dw=skew(qv)*2.0;}
+    let dw=identity()*(2.0*qw)+skew(qv)*2.0;
     gq.x=frobenius(gr,dw);
     for (var axis=0u; axis<3u; axis++) {
         var e=vec3<f32>(0.0); e[axis]=1.0;
-        let factor=select(-2.0,-4.0,native_raw);
+        let factor=-2.0;
         let dr=identity()*(factor*qv[axis])+(outer(e,qv)+outer(qv,e))*2.0+skew(e)*(2.0*qw);
         gq[axis+1u]=frobenius(gr,dr);
     }
-    var quat_g=(gq-q*dot(q,gq))/qnorm; if native_raw {quat_g=gq;}
+    let quat_g=(gq-q*dot(q,gq))/qnorm;
     let logit=f(at+11u);
     let e=exp(-abs(logit));
     let opacity=select(e/(1.0+e),1.0/(1.0+e),logit>=0.0);

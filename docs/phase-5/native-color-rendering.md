@@ -14,11 +14,10 @@
   positive-zero；原始调用者须提供正确的布局元数据。train 接入测试直接使用
   model owner 的 layout/tensors，不改标签。
 - 每个视角生成有界、不可变的几何/颜色适配快照。均值/尺度/DC 临时转为旧几何
-  owner 所需 f64，但原始 WXYZ 另存，不通过 UnitQuaternion 归一化。旧 SH0
-  公共路径保持原语义，新内部 raw 分支使用参考 `I+2(vv'−(v.v)I+w[v]x)`。
-  raw VJP 的 w 无对角项，向量分量为 `−4vᵢI+2(eᵢv'+veᵢ')+2w[eᵢ]x`，
-  不再错误地套 normalization/tangent VJP。极小非零 raw 四元数也不要求可归一化
-  的 f32 范数：`[1e-30,0,0,0]` 的合法原生投影/反向回归已先复现旧检查失败。
+  owner 所需 f64，raw WXYZ 另存以保留模型参数；实际投影先 normalize，VJP
+  包含 normalization 回到原存储值。此前 raw 数学分支的解释已由
+  [原生投影入口回归](projection-normalization.md)证明错误并修正。
+  活动 WXYZ 须有可归一化的 f32 norm；极小平方下溢/溢出输入在准入拒绝。
 - 先投影/排序，只对存在有效投影的行执行颜色；被剔除行输出及梯度为零。
   CPU/GPU 都复用既有合成与 raster owners，GPU 无 CPU 排序/颜色/VJP 回填。
   GPU 颜色每行一个 invocation，输出包括完整存储行梯度。
@@ -106,7 +105,8 @@ pipeline 准备，不作为最终训练时间对比。完整记录见下节最�
 2026-11-02，Apple M5 Max / Metal / Rust 1.99.0：
 
 - focused render **9/9**；真实初始化 owner→GPU 图像/完整颜色梯度 **1/1**。
-  极小 raw 四元数回归先失败，再移除原生分支的范数要求后通过。
+  此为原接入版本的历史门禁；其极小 raw 四元数合法性解释已撤回，实际投影
+  归一化的修正与新门禁见[修正契约](projection-normalization.md)。
 - 完整命令 `SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify`，
   同时指定 `SPIRULA_REFERENCE_REPO` 为固定 pin checkout；最终 **8/8 通过，
   128.7 秒**，完整 workspace test **122.7 秒**。fixtures **81 files / 8 format

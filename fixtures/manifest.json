@@ -264,6 +264,11 @@
       "sha256": "af3e8b9badd67ff11fccde1c9350e3dc170ad4648a6345f9967f7f6a5cd57fca"
     },
     {
+      "path": "render/native-projection-normalization.json",
+      "bytes": 12713,
+      "sha256": "7e14736dca66a6288278411e616f06f8da1f609206addf3ff72492a3645cd383"
+    },
+    {
       "path": "render/tiny_render.json",
       "bytes": 1056,
       "sha256": "56b8c5784a2ff86887e9807268df93ec84ece5cf81cac672826515b2fb966919"

@@ -55,7 +55,9 @@ S02/S03 的[共享 point→splat CPU 颜色转换](seed-color-conversion.md)已�
 
 S05 的[原生颜色渲染消费](native-color-rendering.md)已将初始化 SoA 模型接入
 真实 CPU/GPU SH0–4/SB0–8 合成和完整容量梯度，保留 raw WXYZ、暖启动布局、
-保存身份和阶段资源界限。生产 native update、全生命周期新版本准入及完整
+保存身份和阶段资源界限。[原生投影归一化修正](projection-normalization.md)
+以实际 Vulkan forward/backward 撤回此前 raw 旋转公式解释，保留存储值并
+在投影处 normalize，VJP 回到存储参数。生产 native update、全生命周期新版本准入及完整
 image/GT/HDR 颜色链仍开放；不提升 P5-F02 或最终质量/耗时/UI 出口状态。
 
 S00/S08 的[原生 fp32 优化器 oracle](native-optimizer-oracle.md)已采集 17 组

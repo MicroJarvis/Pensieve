@@ -76,7 +76,10 @@ handles all 3,600 pairs of reference gamut/transfer/encoding profiles during
 CPU initialization; model v2 retains the target color space.
 The [native render consumer](docs/phase-5/native-color-rendering.md) now uses
 initialized f32 SoA models for real CPU/GPU SH0–4/SB0–8 pixels and full-capacity
-gradients, preserving raw WXYZ and stored/active color layouts. It remains a
+gradients, preserving raw WXYZ storage and stored/active color layouts. The
+[projection correction](docs/phase-5/projection-normalization.md) normalizes WXYZ
+at the production projection boundary and includes normalization in its VJP,
+verified against original Vulkan forward/backward launches. It remains a
 bounded stage path with upload/readback; the production training loop and
 native optimizer/lifecycle admission are still open.
 Production model-count/capacity/full-color/SH and

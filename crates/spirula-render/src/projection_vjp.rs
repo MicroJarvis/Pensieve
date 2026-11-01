@@ -16,7 +16,7 @@ fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainErro
 }
 
 /// Gradients in the stored splat parameterization, in full-scene order.
-/// Rotation is wxyz at the current unit quaternion, including the derivative
+/// Rotation is stored wxyz (native values may be non-unit), including the derivative
 /// of normalization. An optimizer must normalize the updated quaternion.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParameterGradient {
@@ -224,9 +224,13 @@ fn parameter_vjp(
             "nonzero adjoint for invalid/behind-camera projection",
         ));
     }
-    let q = Vector4::from_row_slice(&request.quaternion(g.source_index as usize));
-    if !q.iter().all(|v| v.is_finite())
-        || (!request.raw_rotation() && (q.norm_squared() - 1.0).abs() > 1e-9)
+    let raw_q = Vector4::from_row_slice(&request.quaternion(g.source_index as usize));
+    let qnorm = raw_q.norm();
+    let q = raw_q / qnorm;
+    if !qnorm.is_finite()
+        || qnorm <= 0.0
+        || !q.iter().all(|v| v.is_finite())
+        || (!request.native_storage() && (raw_q.norm_squared() - 1.0).abs() > 1e-9)
     {
         return Err(error(
             ErrorCode::ValueOutOfRange,
@@ -290,31 +294,20 @@ fn parameter_vjp(
     let mean = view.transpose() * gcamera;
     out.mean = [mean.x, mean.y, mean.z];
 
-    // Legacy R(q) has normalization VJP; native raw R(q) has a constant
-    // identity term and no normalization. Their derivatives differ off-unit.
+    // Both production projection paths normalize stored WXYZ. Differentiate
+    // the unit-quaternion rotation, then normalization back to stored values.
     let vector = Vec3::new(q[1], q[2], q[3]);
     let mut gq = Vector4::zeros();
-    gq[0] = gr.dot(
-        &(if request.raw_rotation() {
-            2.0 * vector.cross_matrix()
-        } else {
-            2.0 * q[0] * Mat3::identity() + 2.0 * vector.cross_matrix()
-        }),
-    );
+    gq[0] = gr.dot(&(2.0 * q[0] * Mat3::identity() + 2.0 * vector.cross_matrix()));
     for axis in 0..3 {
         let mut e = Vec3::zeros();
         e[axis] = 1.0;
-        let dr =
-            (if request.raw_rotation() { -4.0 } else { -2.0 }) * vector[axis] * Mat3::identity()
-                + 2.0 * (e * vector.transpose() + vector * e.transpose())
-                + 2.0 * q[0] * e.cross_matrix();
+        let dr = -2.0 * vector[axis] * Mat3::identity()
+            + 2.0 * (e * vector.transpose() + vector * e.transpose())
+            + 2.0 * q[0] * e.cross_matrix();
         gq[axis + 1] = gr.dot(&dr);
     }
-    let tangent = if request.raw_rotation() {
-        gq
-    } else {
-        gq - q * q.dot(&gq)
-    };
+    let tangent = (gq - q * q.dot(&gq)) / qnorm;
     out.rotation_wxyz = [tangent[0], tangent[1], tangent[2], tangent[3]];
     let opacity = splat.opacity();
     out.opacity_logit = g.opacity * opacity * (1.0 - opacity);
