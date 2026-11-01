@@ -30,7 +30,8 @@
 
 范围包括默认 medium，以及 low/high/ultra 和用户覆写后仍走 3dgs 的实际分支：
 SH/可达颜色基、背景、色彩/曝光校正、mask、辅助几何监督、相机/warp、采样、
-渐进分辨率/预算、量化、fused/split/offload、ROI 权重和恢复。先默认后可选，
+渐进分辨率/预算、量化、fused/split 执行变体、offload 等选项的准入/拒绝语义、
+ROI 权重和恢复。先默认后可选，
 最后统一关门；SH0/L2 只作为中间检查点。参考自身的 stub/非法组合按原行为测试，
 不因配置名字发明新算法。SfM/深度/法线模型生成、视频解码、网格和其它 primitive
 训练不在本目标；消费已有位姿/点云/辅助图及其训练效果在范围内。
@@ -64,6 +65,15 @@ fallback 才是 0.5。不能拿旧二进制的帮助、默认值和输出替代�
 大型数据和产物不提交 Git；用不可变来源、hash、命令、小型 golden 建立证据，
 不提交机器专属绝对路径。
 
+本次复核已在干净的固定提交 worktree 上确认新构建程序报告
+`2026.10.16 (9a24f09)`，本机 Release Vulkan/MoltenVK 构建的 SHA-256 为
+`9fcd759833cca549af689b8cc2696103028d91f242d499e23ea99380d400f275`。
+这只是一个已核验的本机构建样本，不要求其它工具链产出相同 binary hash，也不
+等于 oracle 张量或 S00 已验收。构建命令、工具链和依赖 hash 必须随采集 manifest
+归档。主线 `tools/reference-baseline.sh` 仍以 `.git` 是目录判断 checkout，会拒绝
+合法的 Git worktree；`verify` 的 baseline note 失败只警告。S00 必须补严格校验，
+不能从 workspace verify 8/8 推断参考身份已通过。
+
 ## 3. 参考入口和差异账本
 
 下表路径相对固定 C++ checkout；行号仅帮助定位，以提交和符号为准。
@@ -91,6 +101,24 @@ fixture/golden、验证结果和已知差异。盘点实际宏及展开结果后
 触发条件、错误差异和对正常训练轨迹无影响的证据。
 默认关闭项用单项激活测试，组合按共享状态/互斥/消费链做成对和边界测试，另跑
 全部默认路径；不能只测几组 preset 声称完全覆盖。
+
+### 3.1 已核对的范围边界
+
+固定提交 `TrainerCore.cpp::train_config_unsupported` 的实际准入优先于配置名和
+底层 kernel 是否存在。以下是已核对的边界，完整账本还须补其它校验及调用链。
+
+| 配置或组合 | 固定参考行为 | Rust 实现任务 |
+|---|---|---|
+| `use_bvh=true`、`use_camera_optimizer=true`、`deblur_training_images=true` | 训练入口拒绝 | 保存拒绝 fixture；不另行开发这些算法作为本目标前置 |
+| 非空 `optimizer_offload`、`cache_images=gpu`、`train_frame!=points` | 训练入口拒绝 | 兼容读取后执行准入拒绝；不静默回退 |
+| `quantization_level` 不为 0 或 1 | 拒绝 | 0/1 各走真实生产分支；其它值边界测试 |
+| `dead_criterion!=opacity` 且关闭 revised | 拒绝 | revised/MCMC 组合测试；不能单独激活无效组合 |
+| learned score 与 revised/loss map/world-gradient/power 不兼容 | 拒绝 | 把完整谓词记入账本，逐条件反例及合法正例 |
+| `sb_lobes>0` | Vulkan backend 可达，非 Vulkan 拒绝；另有范围校验 | 记录后端能力；不能因默认 0 排除其实现范围 |
+
+直接盘点 `SS_CONFIG_FIELDS` 宏得到 **251 个唯一字段**，与旧 Rust catalog 数量一致。
+这只证明字段集合可比对；分支数、消费覆盖率和实现完成率均不得由 251 推算。
+primitive 的文字搜索、生成文件中的注释命中也不构成执行分支证据。
 
 ## 4. 接口和模块方案
 
@@ -179,6 +207,41 @@ fixture / evidence / difference`；未确定默认值填待核验并阻止该条
 端点/缓存/重复次序、metrics 原值与产物 hash。不要把计划中的这些字段名描述为
 当前已支持的生产 schema。
 
+### 5.2 首轮实现任务书与交付顺序
+
+以下是先执行的提交级任务；它们仍归属 S00–S04，不增加全局功能编号。
+每项先提交可审查产物和原始验证记录，依赖项通过后才启动其生产路径实现。
+
+| 顺序 | 具体实现与边界 | 必交产物及验收 |
+|---|---|---|
+| A：S00 身份校验 | 修复 `tools/reference-baseline.sh` 的 normal checkout/worktree 识别；验证规范化根目录、固定 commit、允许的 origin 和 tracked cleanliness。独立核对实际执行 binary 的版本/hash/构建来源 | 正常 repo/worktree 正例；错误 commit/origin、脏 tracked file、非仓库/仓库子目录、错 binary 反例均失败。不能只改路径指向旧 binary |
+| B：S00 观测器 | 离线 adapter 链接固定 reference 的生产对象/API，调用 preset/resolve、seed、step config 和 engine；不复制公式、不修改训练算法 | observer 源码/编译参数/hash、输入 recipe、原始输出、退出码；只读采集的生产行为证据 |
+| C：S00 账本与重放 | 对每个字段记录默认/预设/显式覆盖、准入、实际 consumer/条件、owner/切片及 fixture。Rust harness 严格校验小 golden manifest 后重放 | 251 字段集合一致且无遗漏；每个行为分支独立记录；缺张量/错长度/hash/次序/身份不得继续。普通测试不启动 C++ 构建 |
+| D：S00 数值基线 | 默认及 low/medium/high/ultra 配置，tiny 初始化/step，以及代表性 forward/loss/VJP/moments/update/refine 实测；重复参考样本冻结逐算子门禁 | 原始与规范化配置、输入和输出张量、RNG 状态/随机输入、重复误差报告。仅 host config dump 不关闭 S00 |
+| E：S01 生效计划 | 在现有 `plan.rs` 上接真实 GPU capability，保存 input→resolved→consumer 映射和预算项；生产 step 消费同一 plan | 每个轨迹字段改变要么改变实际执行，要么在准入拒绝；分别测支持范围、设备限制与用户预算；无 `host_test` 生产替代 |
+| F：S02 数据准备 | 复用 io loader，生成稳定 image/camera/split/transform/监督通道 digest；各阶段共享有界预算 | 逐像素/逐相机 oracle；GT 与相机变换匹配；损坏/取消/超预算不提交 sampler；导出上限训练前诊断 |
+| G：S03 初始化 | 在 train 增加初始化模块，复用 io 读取点/PLY；先精确小样本 KNN，再实现可扩展搜索；输出模型及 RNG 后态 | 不足邻居/重复点/cap/随机补点 golden；所有参数、SH stride、optimizer 初态可比；替换均匀 scale/logit/rotation 的现有生产 seed |
+| H：S04 调度落地 | 将 step schedule/采样与参考 epoch 状态接入现有 worker；执行者消费 batch/SH/divisor/LR/触发谓词 | 至少跨 epoch、SH/warmup/refine 前后一步的 trace；失败重试/预取乱序和恢复一致；不再忽略 `_schedule` |
+
+S00 采集和读取还必须明确以下细节，以免 golden 自身改变参考行为：
+
+- 命名 quality 的 resolved config 保持完整默认；tiny recipe 若关闭预分配或降低
+  splat cap，只作用于该 recipe，逐项列出 override，不能改写默认质量配置。
+- 保存 reference 原始配置字节。其 `JsonField.h::emit(float)` 使用 `Infinity` /
+  `-Infinity` 扩展字面量；严格 JSON manifest 另用明确的带类型 sentinel 表示。
+  只允许字段白名单及可往返转换；不能把 `inf`、NaN、null 或截断常量互相替代。
+- 每个张量包含 dtype、endianness、shape、stride/order、单位、字节数和 hash；
+  先以 checked arithmetic 验证 shape×dtype/stride，检测短读写。四元数次序以
+  生产存储为准，附旋转矩阵样例；元数据不得同时宣称不同次序。
+- tiny 点云输入也持久化内容/hash，记录 compiler/标准库/RNG 算法与状态；
+  固定 seed 不能替代固定 draw，也不能证明跨语言随机分布实现相同。
+- 触发 trace 调用生产 `densify_grows_at` 等谓词，覆盖边界前/当步/后一步。
+  `refine_start+refine_every` 不一定是首个 refine，不能用推算标签冒充观测。
+- 原生 `engine_train_parity` 使用人工配置、固定 bin/tile 且关闭 densify；它可作
+  该 recipe 的 engine golden，不能冒充 TrainerSession 的默认采样、初始化或增长。
+- A–D 是同一 S00 的证据链；某一步验证通过不提升 P5-F02 状态。量化/appearance/
+  refinement 的完整分支仍在所属切片补齐并于 S24 关账，S00 不宣称已全部覆盖。
+
 ### 第一组：固定参考、输入和初始化
 
 **S00 — oracle 身份与覆盖账本（P5-F02，沿用 P0-F01 基线）**
@@ -247,8 +310,8 @@ fixture / evidence / difference`；未确定默认值填待核验并阻止该条
   畸变或 warp 路径，不能把 P3 解析相机成功当作训练支持。
 - 对齐 covariance/filter、footprint/椭圆 tile 拒绝、depth key/ties、cutoff/
   early-out、expected/median/法线/畸变 moments、mask tile skip 及导数，分别证明
-  packed/unpacked/BVH、bin/tile 自适应搜索的可达行为和状态，不外推已有
-  SH0/pinhole 的完成范围。
+  packed/unpacked、bin/tile 自适应搜索的可达行为和状态；BVH 保留参考入口
+  拒绝证据，不增加 BVH 算法任务。不外推已有 SH0/pinhole 的完成范围。
 - 验收：中间 buffer/VJP/逐参数 FD、硬阈值两侧、空可见/高重叠/大 footprint，
   每个新通道都有独立参考输出。
 
@@ -308,7 +371,8 @@ fixture / evidence / difference`；未确定默认值填待核验并阻止该条
   optimizer state、SH value，block bounds/rounding/饱和与实际 4/8/16/32-bit
   组合；不支持组合按参考拒绝。缺原生 f16 可用经证明等价的位打包，未证明时
   该设备仍不满足完整覆盖，不能静默改变生产算法。
-- 补 fused projection-bwd-optim、split/packed/offload 的更新时序和生命周期；
+- 补 fused projection-bwd-optim、split/packed 的更新时序和生命周期；
+  非空 offload 在固定参考入口被拒绝，只复刻准入错误，不开发 offload 更新路径。
   counter 每步只增一次，量化 bounds 在增长/复制/清零/恢复保持一致。
 - 验收：codec/尾块/共享 word 写 golden、量化误差、参考量化一步状态，各融合
   路径分别对照；不得假定 fused/nonfused 天然逐 bit 相同。
@@ -364,6 +428,8 @@ fixture / evidence / difference`；未确定默认值填待核验并阻止该条
 - 最终主 PSNR 定义在 S00 冻结：共同评估器对两端同 ID 的 held-out 渲染使用
   相同色彩/动态范围和 MSE→dB 聚合。未校正 PSNR 与颜色拟合后指标分别列出，
   不在看到结果后更换主指标，也不在测试集上调参或选择最佳 checkpoint。
+  已核对的参考公式和 padding 见第 7.1 节；正式验收消费量化前 float 图像，
+  PNG 图像只承担展示及另外标明的诊断。
 - 输出 metrics/config/manifest，分清 sampled train loss、训练图和 held-out。
   增加 eval frame/split 入口，替代临时 checkpoint 适配器；eval 不消耗训练 RNG。
 - 验收：单图/空 eval/错序/尺寸/色彩误配、评估前后训练状态一致。P5-F02 可先行
@@ -438,7 +504,7 @@ fixture / evidence / difference`；未确定默认值填待核验并阻止该条
 
 - 逐行关闭账本：quality、HDR/线性、perception、warp/畸变/混尺寸、随机/PLY、
   mask/辅助监督、background/校正、deficit、渐进预算、revised/MCMC/ROI/learned
-  score、量化/fused/offload 和 resume 适配；参考 stub/拒绝分支保存相同证据。
+  score、量化/fused 和 resume 适配；offload 等参考 stub/拒绝分支保存相同证据。
 - 验收：每个可达字段有启用/关闭/边界和相关组合测试，无静默 ignore、无未归属
   项，不以默认关闭或仅保留兼容字段豁免有效分支。
 
@@ -483,6 +549,8 @@ fixture / evidence / difference`；未确定默认值填待核验并阻止该条
 
 技术依赖：S00→S01→S02→S03→S04→S05→S06→S08→S09。
 S07 在所需 render 通道完成后接入，S10/S11 完成默认 appearance/数值路径；
+具体补充依赖为 S05→S10、S06/S05 辅助通道→S07、S08/S09/S10→S11；
+实现量化/融合前先取得对应非融合状态 golden，评分进入 S12 前须消费 S07 真实图。
 关闭 P5-F02 前 S00–S11 均需相应证据。之后 S12→S13→S14→S15，refinement
 必须先具备真实评分消费者，不能用 L2 梯度或另一算法的统计替代。
 S16 的只读固定视角诊断/状态导出可在 P5-F02 先行，正式 P5-F04 验收不提前。
@@ -528,6 +596,44 @@ regularizer→optimizer→refine/noise→eval/resume”保存首个分歧，不�
 门禁或记录暂不能验收；不以任意宽容差证明 100%。最终图像质量通过也不能
 替代算子、梯度、随机、事件和覆盖账本。
 
+### 7.1 正式评估口径：已核对的固定行为
+
+以固定提交的 `EvalMetrics.h/.cpp`、`TrainerCore.cpp::score_view` 和 eval 聚合
+为依据，下列口径已核对，不再作为可任意选择的候选标准；实现及对照验收仍待 S16。
+
+| 项目 | 必须复刻的计算和验证 |
+|---|---|
+| 输入 | eval 生产色彩链输出的量化前 float GT/pred，HWC，对应同一 frame ID、H/W/C；`data_range=1`。不得读回 PNG 后替代，也不额外修改 clamp/transfer |
+| 单图 PSNR | 逐元素差转 double，累加平方后除以 `max(H×W×C,1)`，再 `10×log10(1/MSE)`，返回 float；MSE≤0 返回正无穷，须有明确存储方式 |
+| 场景主 PSNR | 每图 PSNR 返回值先按参考聚合到 double 求和，再取图像数的算术平均并返回 float。不能先合并所有像素 MSE 再转 dB；不同尺寸不得暗改图像权重 |
+| L1 | double 累加逐元素绝对差，按元素数平均，返回 float；保存逐图值和 `avg_l1` |
+| SSIM | 11×11 Gaussian，sigma=1.5，K1=0.01/K2=0.03，reflect pad=5，逐通道/full H×W map 平均；尺寸小于 11 的参考错误行为另测，不改成 valid crop |
+| 颜色校正 | `cc_*` 是独立指标，按参考二次展开/最小二乘/饱和筛选迭代；不能用 `cc_psnr` 替代主 `psnr` |
+| LPIPS | 参考在 LPIPS 分支量化到 8 bit，与主 PSNR 路径区分；模型/权重/预处理和不可用状态独立记录 |
+
+共同评估器须先读取相同 float fixture 对照 reference metrics，覆盖相同图、不同
+误差分布、不同尺寸、边界和错 ID；再消费两端真实 held-out 输出。旧 8-bit PNG
+PSNR/valid-crop SSIM 数字保留诊断标签，不能与正式指标合并成一条质量曲线。
+
+### 7.2 切片审查包与停止条件
+
+每次交付至少带以下可审查结果，文件名可随现有工具调整，不先引入通用平台：
+
+1. **任务与差异**：S 编号、全局 owner、输入依赖、改动模块和参考符号；账本中
+   本次关闭及仍缺证据的行，区分计划承认与生产 consumer。
+2. **可重放 recipe**：两端 commit/binary/build/backend、数据/config/hash、seed/
+   RNG、执行命令、退出码和 artifact 索引；未执行的项写明，不能把 skip 当通过。
+3. **逐阶段结果**：输入与输出张量/离散 trace、首个分歧、逐通道原始误差和预先
+   冻结的阈值；f64 FD、reference f32 和真实 WGSL 各自有证据。
+4. **生命周期结果**：预算/同时存活峰值、取消及失败注入、状态提交/释放、恢复
+   前提；GPU 不可用时保留未验收，不能从 CPU pass 外推。
+5. **合并条件**：focused tests、唯一完整 verify、适用真实 GPU/E2E 全通过，
+   文档与代码一致，独立审查后合并；只有所属全局功能的全部条款通过才推进状态。
+
+本次计划文档交付的停止条件是上述方案和入口同步、文档检查与完整 verify 的
+实际结果已记录；它不代表 S00–S27 实现完成。后续实现应从 A 的严格身份链开始，
+不在 oracle 未验收时直接调 loss/学习率追赶旧跑分。
+
 ## 8. 文档、运行入口和当前下一步
 
 每个切片交付契约/实现/API/fixtures/CPU+真实 GPU/失败路径/资源证据。更新
@@ -553,9 +659,9 @@ SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify
 普通 Rust 测试读取已提交小 golden，不隐式编译/调用 C++。真实 GPU 缺失的 skip
 不能当 GPU 通过，原始日志/return code 与未执行项必须写明。
 
-下一次实现继续 **S00**：CLI 输出依赖前置已由 `648ab53` 修复，接下来核验
-固定源码构建所需工具，建立参考 binary identity、resolved config 和初始化/
-单步观测产物，再执行 S01–S03。P5-F02 保持当前；
+下一次实现继续 **S00**：CLI 输出依赖前置已由 `648ab53` 修复，本机固定源码
+binary 身份已核对；从第 5.2 节 A–D 完成严格 provenance 校验和可重放 oracle，
+再依次执行 E–H 的真实计划/预处理/初始化/调度。P5-F02 保持当前；
 本次只是计划更新，不改变任何实现完成状态，也不宣布训练里程碑完成。
 
 ## 9. 本次文档变更的验证记录
@@ -587,3 +693,24 @@ SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify
   指向旧树，该次结果不计作文档验收，强制重编译后才记录本次通过。
   完整策略的数值/GPU/产品/质量和速度验收仍待各切片执行，不从本次
   workspace verify 或历史测试结果继承。
+
+### 9.1 源码复核与任务书补充验证（2026-11-01）
+
+本次仅更新主计划、本文、Phase 5 README、能力矩阵和根 README，共五份文档；
+没有实现新算法，也不提升任何功能状态。
+
+- 从固定提交独立核对 `train_config_unsupported`、`densify_grows_at`、
+  `JsonField.h` 与 eval 计算/聚合，补入第 3.1、5.2、7.1、7.2 节；本机新构建
+  `--version`/SHA-256、HEAD 和 tracked cleanliness 已重新核对。观测器和完整
+  张量证据仍待 S00 验收，不能从这次源码复核继承通过结论。
+- `cargo run -p spirula-xtask -- docs` 通过：75 features、66 files、345 links、
+  26 error codes；独立检查 S00–S27 连续共 28 个切片，唯一当前仍为 P5-F02。
+- 在本次独立 worktree 运行第 8 节命令（`SPIRULA_REQUIRE_RENDER_GPU=1`，
+  reference 指向干净的固定提交 worktree）：完整 verify **8/8，168.2 s**，
+  fixtures/docs/policy/fmt/check/workspace tests/clippy/diff 通过。
+  编译入口日志确认来自本次 worktree；日志文件为 `artifacts/plan-audit/verify.log`。
+- 同次日志包含 `reference baseline: warning (not a verify failure)`：主线脚本
+  把合法 worktree 的 `.git` 文件误判为缺少 checkout。这是已知 S00 前置缺口，
+  此次不修改脚本或弱化门禁；**verify 通过不包含严格 reference provenance 验收**。
+- `git diff --check` 通过；本次不以 workspace/GPU 历史测试代替完整策略、正式
+  数据集质量/速度、新进程恢复或 UI 交互的后续验收。

@@ -28,9 +28,12 @@ defines 28 slices and separate coverage, numerical, RNG and product gates.
 The final paired benchmark requires held-out PSNR at least as high as Spirula
 and complete training wall time no longer than Spirula on every scene.
 **P5-F02 remains current**; existing SH0/L2 training, CLI train/resume and Slint
-frame probes are partial implementations, not full strategy parity. The old
-benchmark binary (`6b70e20`) differs from the pinned source (`9a24f099`); rebuilding
-and identifying the reference oracle is the first implementation step.
+frame probes are partial implementations, not full strategy parity. A fresh
+pinned reference build has been identified locally; strict provenance validation,
+consumer coverage and replayable tensor goldens remain the first implementation
+gate. Section 5.2 of the plan gives the initial A–H implementation tasks, and
+section 7.1 fixes formal metrics to pre-quantization float images and mean
+per-image PSNR. Earlier PNG benchmarks remain diagnostic results.
 
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion

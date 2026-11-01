@@ -35,8 +35,12 @@ owner。P5-F02 已有 CPU L2/Adam 和 GPU forward/VJP→host update，CLI train/
 及 Slint 训练帧已有早期探针；完整参考配置、优化策略、refinement/eval、全状态
 恢复和交互模型展示仍待实现。P5-F08 计划当前承认的范围不能替代执行支持。
 
-S00 的 CLI→io 前置门禁已在 `648ab53` 修复；下一步从固定 `9a24f099` 重建 oracle，解决旧跑分二进制 `6b70e20`
-与源码身份不一致，再接 S01 生效配置/真实预算、S02 输入、S03 初始化。
+S00 的 CLI→io 前置门禁已在 `648ab53` 修复；本机固定 `9a24f099` 新构建 binary
+已核对版本/hash，但严格采集校验、账本与张量 oracle 尚未验收。接下来按
+[首轮任务书](spirula-3dgs-parity-plan.md#52-首轮实现任务书与交付顺序) A–H 推进：
+worktree/provenance→生产 API 观测→字段消费账本/重放→参考数值基线→生效计划/
+真实预算→预处理→初始化→采样调度。正式 float PSNR/SSIM 口径见
+[评估契约](spirula-3dgs-parity-plan.md#71-正式评估口径已核对的固定行为)。
 原阶段代码 tip 和历史 verify 保留在各契约；它们不代表新复刻目标已通过。
 
 本次文档修改的验证记录统一见
