@@ -299,11 +299,6 @@
       "sha256": "27ef2c72441b50a77f6da00434b97e17309a224963bbc1b72bc6977816ad41b9"
     },
     {
-      "path": "train-plan/legacy-v1/default.checkpoint.json.spirula-lock",
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
       "path": "train-plan/legacy-v1/default.plan.json",
       "bytes": 7957,
       "sha256": "05c5f2dbe6f296ad36f79ca2becf9a5a3936a56fb848458f6ae1bd0e7c1db896"
@@ -312,11 +307,6 @@
       "path": "train-plan/legacy-v1/separate-horizons.checkpoint.json",
       "bytes": 2133,
       "sha256": "c26eceee3c4aa7221fe046b0a57ddeadd3205278af5ebad606ab3be989b2a695"
-    },
-    {
-      "path": "train-plan/legacy-v1/separate-horizons.checkpoint.json.spirula-lock",
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": "train-plan/legacy-v1/separate-horizons.plan.json",
@@ -329,11 +319,6 @@
       "sha256": "ba010bbe10a26791cf089dd591f2b4dbe6e9e69deb5c053e6cbd985ebd5afde1"
     },
     {
-      "path": "train-plan/strategy-initial-v1/default.checkpoint.json.spirula-lock",
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
       "path": "train-plan/strategy-initial-v1/default.plan.json",
       "bytes": 35397,
       "sha256": "f0cdec4eb60333ea186dab2a807368ccc0b14d90e750fb8e9c5e050a819600e8"
@@ -342,11 +327,6 @@
       "path": "train-plan/strategy-initial-v1/separate-horizons.checkpoint.json",
       "bytes": 2133,
       "sha256": "b6bca3ed303363cffab249e445d429a0e9924bd54b0937956804d3d35804294e"
-    },
-    {
-      "path": "train-plan/strategy-initial-v1/separate-horizons.checkpoint.json.spirula-lock",
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": "train-plan/strategy-initial-v1/separate-horizons.plan.json",
@@ -359,11 +339,6 @@
       "sha256": "71da2e289d2d262a5cb93e4474af58fd99279b08684d3b295ad9c2faa86f83c6"
     },
     {
-      "path": "train-plan/strategy-v1/default.checkpoint.json.spirula-lock",
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
       "path": "train-plan/strategy-v1/default.plan.json",
       "bytes": 35399,
       "sha256": "7a48cdfbc6de7a08c20c77ba06b6855c0b44871a6e0f13dad055ee9677090a10"
@@ -372,11 +347,6 @@
       "path": "train-plan/strategy-v1/separate-horizons.checkpoint.json",
       "bytes": 2133,
       "sha256": "d6156a9de03ba532d9c5fee57dec077f494c2120285364715da714177e851462"
-    },
-    {
-      "path": "train-plan/strategy-v1/separate-horizons.checkpoint.json.spirula-lock",
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": "train-plan/strategy-v1/separate-horizons.plan.json",

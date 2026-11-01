@@ -32,4 +32,7 @@ spirula-train = { path = "$compat_source/crates/spirula-train" }
 EOF
   cargo run --offline --manifest-path "$compat_driver/Cargo.toml" -- \
     "$compat_output/$compat_family"
+  # The writer has exited. Its empty advisory-lock sidecars are not fixtures.
+  rm "$compat_output/$compat_family/default.checkpoint.json.spirula-lock" \
+     "$compat_output/$compat_family/separate-horizons.checkpoint.json.spirula-lock"
 done
