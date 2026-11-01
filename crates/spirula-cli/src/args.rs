@@ -44,6 +44,14 @@ pub enum CliAction {
         output: PathBuf,
         log_dir: Option<PathBuf>,
     },
+    Train {
+        dataset: PathBuf,
+        steps: u64,
+        batch_size: usize,
+        output: PathBuf,
+        checkpoint: Option<PathBuf>,
+        resume: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -72,14 +80,7 @@ pub fn parse_args(args: &[&str]) -> Result<CliAction, ParseError> {
         "probe" => parse_probe(&mut iter),
         "load-dataset" => parse_load_dataset(&mut iter),
         "preview" => parse_preview(&mut iter),
-        "train" => Err(ParseError::Usage(
-            usage_error(
-                ErrorCode::UnimplementedOption,
-                "train is not available in this build (wired later)",
-            )
-            .with_context(spirula_core::ContextKey::Command, "train")
-            .expect("command"),
-        )),
+        "train" => parse_train(&mut iter),
         other if other.starts_with('-') => Err(ParseError::Usage(usage_error(
             ErrorCode::UnknownCommand,
             &format!("unknown flag '{other}'"),
@@ -89,6 +90,68 @@ pub fn parse_args(args: &[&str]) -> Result<CliAction, ParseError> {
             &format!("unknown command '{other}'"),
         ))),
     }
+}
+
+fn parse_train<'a, I>(iter: &mut std::iter::Peekable<I>) -> Result<CliAction, ParseError>
+where
+    I: Iterator<Item = &'a str>,
+{
+    let mut dataset = None;
+    let mut steps = 1;
+    let mut batch_size = 1;
+    let mut output = None;
+    let mut checkpoint = None;
+    let mut resume = false;
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--dataset" => dataset = Some(PathBuf::from(require_value(iter, "--dataset")?)),
+            "--steps" => steps = parse_u64(require_value(iter, "--steps")?, "steps")?,
+            "--batch-size" => {
+                batch_size = require_value(iter, "--batch-size")?.parse().map_err(|_| {
+                    ParseError::Usage(usage_error(
+                        ErrorCode::ValueOutOfRange,
+                        "batch-size must be a positive integer",
+                    ))
+                })?
+            }
+            "--out" => output = Some(PathBuf::from(require_value(iter, "--out")?)),
+            "--checkpoint" => {
+                checkpoint = Some(PathBuf::from(require_value(iter, "--checkpoint")?))
+            }
+            "--resume" => resume = true,
+            "--help" | "-h" => return Err(ParseError::Help),
+            other => {
+                return Err(ParseError::Usage(usage_error(
+                    ErrorCode::UnknownCommand,
+                    &format!("unknown train flag '{other}'"),
+                )));
+            }
+        }
+    }
+    if steps == 0 || batch_size == 0 {
+        return Err(ParseError::Usage(usage_error(
+            ErrorCode::ValueOutOfRange,
+            "steps and batch-size must be positive",
+        )));
+    }
+    Ok(CliAction::Train {
+        dataset: dataset.ok_or_else(|| {
+            ParseError::Usage(usage_error(
+                ErrorCode::InvalidArgument,
+                "train requires --dataset",
+            ))
+        })?,
+        steps,
+        batch_size,
+        output: output.ok_or_else(|| {
+            ParseError::Usage(usage_error(
+                ErrorCode::InvalidArgument,
+                "train requires --out",
+            ))
+        })?,
+        checkpoint,
+        resume,
+    })
 }
 
 /// `help` / `capabilities` take no options; unknown trailing flags are usage.
@@ -418,14 +481,12 @@ mod tests {
     }
 
     #[test]
-    fn train_unavailable_before_session() {
-        let err = parse_args(&["train"]).unwrap_err();
-        match err {
-            ParseError::Usage(e) => {
-                assert_eq!(e.code(), ErrorCode::UnimplementedOption);
-            }
-            ParseError::Help => panic!("expected usage"),
-        }
+    fn train_requires_dataset_and_output() {
+        assert!(matches!(parse_args(&["train"]), Err(ParseError::Usage(_))));
+        assert!(matches!(
+            parse_args(&["train", "--dataset", "x", "--out", "y"]),
+            Ok(CliAction::Train { .. })
+        ));
     }
 
     #[test]

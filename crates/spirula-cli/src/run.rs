@@ -15,7 +15,12 @@ use spirula_application::{
     DiskLogLimits, Event, EventCursor, EventEnvelope, FakeWorkerBehavior, ReplayOutcome,
     RunOutcome, SessionLimits, SubmitOutcome,
 };
+use spirula_application::{
+    produce_training_frame_from_checkpoint, produce_training_frame_with_checkpoint,
+};
+use spirula_core::CancelToken;
 use spirula_core::{DomainError, EXIT_CANCELED, EXIT_SUCCESS, ErrorCode, ProcessStage};
+use spirula_io::{encode_preview_png_rgb8, publish_preview_png};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::RecvTimeoutError;
@@ -178,7 +183,74 @@ pub fn run_action(action: CliAction) -> CliExit {
             step_delay_ms: None,
             save_on_stop: true,
         }),
+        CliAction::Train {
+            dataset,
+            steps,
+            batch_size,
+            output,
+            checkpoint,
+            resume,
+        } => run_train(dataset, steps, batch_size, output, checkpoint, resume),
     }
+}
+
+fn run_train(
+    dataset: PathBuf,
+    steps: u64,
+    batch_size: usize,
+    output: PathBuf,
+    checkpoint: Option<PathBuf>,
+    resume: bool,
+) -> CliExit {
+    let cancel = CancelToken::new();
+    let frame = match (resume, checkpoint.as_deref()) {
+        (true, Some(path)) => {
+            produce_training_frame_from_checkpoint(&dataset, steps, batch_size, path, &cancel)
+        }
+        _ => produce_training_frame_with_checkpoint(
+            &dataset,
+            steps,
+            batch_size,
+            checkpoint.as_deref(),
+            &cancel,
+        ),
+    };
+    let frame = match frame {
+        Ok(frame) => frame,
+        Err(error) => {
+            return CliExit::Error {
+                error,
+                stage: ProcessStage::InSession,
+            };
+        }
+    };
+    let mut rgb8 = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 3);
+    for pixel in frame.rgba8.as_chunks::<4>().0 {
+        rgb8.extend_from_slice(&pixel[..3]);
+    }
+    let png = match encode_preview_png_rgb8(frame.width, frame.height, &rgb8, 512 << 20) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return CliExit::Error {
+                error,
+                stage: ProcessStage::InSession,
+            };
+        }
+    };
+    if let Err(error) = publish_preview_png(&output, &png, Some(&cancel)) {
+        return CliExit::Error {
+            error,
+            stage: ProcessStage::InSession,
+        };
+    }
+    present::write_stdout(&format!(
+        "trained step={} {}x{} output={}\n",
+        frame.frame_id,
+        frame.width,
+        frame.height,
+        output.display()
+    ));
+    CliExit::Code(EXIT_SUCCESS)
 }
 
 struct DatasetPlan {

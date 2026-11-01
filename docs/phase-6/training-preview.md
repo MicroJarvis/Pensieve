@@ -17,3 +17,16 @@ fixture 1 step 通过；返回 RGBA8 长度与尺寸一致，包含 `training-st
 `cargo check -p spirula-ui --bin spirula-training-preview` 通过。该证据证明
 加载→GPU step→最终 host frame→Slint Image 的数据路径，不宣称真实 wgpu
 surface present。
+
+CLI 同一入口：
+
+```sh
+spirula train --dataset <colmap-dir> --steps 10 --batch-size 1 \
+  --out result.png --checkpoint train.json
+spirula train --dataset <colmap-dir> --steps 10 --batch-size 1 \
+  --out resumed.png --checkpoint train.json --resume
+```
+
+CLI 使用 application training bridge 和同一 checkpoint 格式；不会复制训练
+算法。tiny COLMAP 的真实 Metal smoke 已生成 `64×48` RGB PNG，并成功执行
+resume 输出。
