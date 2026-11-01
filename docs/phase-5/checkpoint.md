@@ -7,8 +7,9 @@ resolved TrainPlan digest、完整 sampler JSON、full-source 参数和 Adam ste
 的 Gaussian，再发布恢复对象。
 
 当前 API 由 `spirula-train` 持有，不改变 application session 状态，也不把
-checkpoint 写入 GPU。generation marker、多文件 durability、训练 worker resume
-入口和旧格式兼容仍待补齐。
+checkpoint 写入 GPU。`TrainingWorker::resume_from_state` 已验证 sampler cursor
+和 committed step 恢复，并拒绝与数据集 train split 不匹配的快照；generation
+marker、多文件 durability、application resume command 和旧格式兼容仍待补齐。
 
 测试覆盖 atomic round-trip、plan digest 绑定、参数/moment 长度校验和 semantic
 tampering rejection。完整训练恢复和新进程 `N+M` 对照属于 P5-F07。

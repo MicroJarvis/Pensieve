@@ -3,7 +3,8 @@ use std::sync::mpsc::sync_channel;
 
 use spirula_core::{CancelReason, CancelToken, DomainError, ErrorCode, TrainConfig};
 use spirula_io::{
-    BoundedLoaderConfig, ColmapLoadConfig, LoadedRgbFrame, ParsedDataset, load_colmap_dataset,
+    BoundedLoaderConfig, ColmapLoadConfig, LoadedRgbFrame, ParsedDataset, SamplerState,
+    load_colmap_dataset,
 };
 use spirula_train::{
     AdamOptions, CpuTrainingStep, DatasetSummary, GpuCapabilitySnapshot, GpuTrainingStep,
@@ -301,6 +302,31 @@ fn execution_failure_and_cancellation_preserve_sampling_then_retry() {
         .unwrap();
     assert_eq!(fake.calls[0].1, initial.frame_indices[..2]);
     assert_eq!(progress.snapshot.step, 1);
+}
+
+#[test]
+fn resume_restores_sampler_and_step_boundary_before_next_update() {
+    let ds = dataset();
+    let mut worker = TrainingWorker::new(31, plan(&ds, 4), ds.clone(), options()).unwrap();
+    let mut fake = FakeStep::default();
+    worker.advance(&mut fake, &CancelToken::new()).unwrap();
+    let sampler = worker.sampler().clone();
+    let restored = TrainingWorker::new(32, plan(&ds, 4), ds, options())
+        .unwrap()
+        .resume_from_state(sampler.clone(), 1)
+        .unwrap();
+    assert_eq!(restored.completed_steps(), 1);
+    assert_eq!(restored.sampler(), &sampler);
+    assert_eq!(restored.latest().snapshot.step, 1);
+    let mut restored = restored;
+    restored.advance(&mut fake, &CancelToken::new()).unwrap();
+    assert_eq!(restored.completed_steps(), 2);
+    assert!(
+        TrainingWorker::new(33, plan(&dataset(), 4), dataset(), options())
+            .unwrap()
+            .resume_from_state(SamplerState::new(9, &[0, 99]).unwrap(), 1)
+            .is_err()
+    );
 }
 
 #[test]

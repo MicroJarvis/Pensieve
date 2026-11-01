@@ -209,6 +209,52 @@ impl TrainingWorker {
     pub fn completed_steps(&self) -> u64 {
         self.completed_steps
     }
+
+    /// Restore the committed sampler/step boundary from a validated snapshot.
+    /// The dataset order must match the loader's train split; the next call to
+    /// `advance` continues at the first unconsumed frame.
+    pub fn resume_from_state(
+        mut self,
+        sampler: SamplerState,
+        completed_steps: u64,
+    ) -> Result<Self, DomainError> {
+        if completed_steps > self.plan.resolved.iterations {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "step",
+                "checkpoint step exceeds plan iterations",
+            ));
+        }
+        let expected = self.loader.dataset().split.train.clone();
+        let mut actual = sampler.frame_indices.clone();
+        let mut sorted_expected = expected;
+        actual.sort_unstable();
+        sorted_expected.sort_unstable();
+        if actual != sorted_expected || sampler.cursor > sampler.frame_indices.len() {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "sampler",
+                "checkpoint sampler does not match dataset train split",
+            ));
+        }
+        self.sampler = sampler;
+        self.completed_steps = completed_steps;
+        self.latest = TrainingProgress {
+            run_tag: self.latest.run_tag,
+            epoch: self.sampler.epoch,
+            batch_frames: 0,
+            evaluate_due: false,
+            snapshot: ProgressSnapshot::try_new(
+                completed_steps,
+                Some(self.plan.resolved.iterations),
+                0,
+                0,
+                None,
+                vec![],
+            )?,
+        };
+        Ok(self)
+    }
     pub fn retry_failed_frame(&self, frame_index: usize) -> Result<bool, DomainError> {
         self.loader.retry_failed(frame_index)
     }
