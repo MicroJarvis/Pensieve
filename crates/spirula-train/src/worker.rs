@@ -9,7 +9,8 @@ use spirula_core::{
     CancelToken, ContextKey, DomainError, ErrorCode, ProgressMetric, ProgressSnapshot,
 };
 use spirula_io::{
-    BoundedDatasetLoader, BoundedLoaderConfig, LoadedRgbFrame, ParsedDataset, SamplerState,
+    BoundedDatasetLoader, BoundedLoaderConfig, LoadedRgbFrame, ParsedDataset, PreparedDataset,
+    SamplerState,
 };
 
 use crate::TrainPlan;
@@ -108,11 +109,56 @@ pub struct TrainingWorker {
     kernel_contract_broken: bool,
 }
 
+enum WorkerDataset {
+    Parsed(Box<ParsedDataset>),
+    Prepared(PreparedDataset),
+}
+
+impl WorkerDataset {
+    fn dataset(&self) -> &ParsedDataset {
+        match self {
+            Self::Parsed(dataset) => dataset,
+            Self::Prepared(prepared) => prepared.dataset(),
+        }
+    }
+}
+
 impl TrainingWorker {
     pub fn new(
         run_tag: u64,
         plan: TrainPlan,
         dataset: ParsedDataset,
+        options: TrainingWorkerOptions,
+    ) -> Result<Self, DomainError> {
+        Self::new_inner(
+            run_tag,
+            plan,
+            WorkerDataset::Parsed(Box::new(dataset)),
+            options,
+        )
+    }
+
+    /// Content-bound production input. Historical callers may still use `new`.
+    pub fn new_prepared(
+        run_tag: u64,
+        plan: TrainPlan,
+        prepared: PreparedDataset,
+        options: TrainingWorkerOptions,
+    ) -> Result<Self, DomainError> {
+        if plan.dataset.dataset_id != prepared.identity().digest {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "dataset_id",
+                "prepared content differs from the training plan",
+            ));
+        }
+        Self::new_inner(run_tag, plan, WorkerDataset::Prepared(prepared), options)
+    }
+
+    fn new_inner(
+        run_tag: u64,
+        plan: TrainPlan,
+        input: WorkerDataset,
         options: TrainingWorkerOptions,
     ) -> Result<Self, DomainError> {
         plan.verify_digest()?;
@@ -127,7 +173,8 @@ impl TrainingWorker {
                 "run tag and batch size must be positive and within the plan",
             ));
         }
-        validate_dataset(&plan, &dataset)?;
+        let dataset = input.dataset();
+        validate_dataset(&plan, dataset)?;
         let batch_size = options.batch_size.min(dataset.split.train.len());
         let max_rgb = u64::from(plan.dataset.max_width)
             .checked_mul(u64::from(plan.dataset.max_height))
@@ -138,6 +185,10 @@ impl TrainingWorker {
             .map(|f| f.path.as_os_str().len())
             .max()
             .unwrap_or(0) as u64;
+        let image_identity_bytes = match &input {
+            WorkerDataset::Prepared(prepared) => prepared.image_identity_bytes(),
+            WorkerDataset::Parsed(_) => 0,
+        };
         let peak = max_rgb
             .and_then(|v| v.checked_add(size_of::<LoadedRgbFrame>() as u64 + max_path))
             .and_then(|v| v.checked_mul(batch_size as u64))
@@ -150,6 +201,7 @@ impl TrainingWorker {
                 )
             })
             .and_then(|v| v.checked_add(4096))
+            .and_then(|v| v.checked_add(image_identity_bytes))
             .ok_or_else(|| {
                 error(
                     ErrorCode::ValueOutOfRange,
@@ -165,9 +217,14 @@ impl TrainingWorker {
                 "loader, batch and sampler leave no kernel host budget",
             ));
         }
-        validate_splits(&plan, &dataset)?;
+        validate_splits(&plan, dataset)?;
         // No loader threads or image allocation before the aggregate preflight.
-        let loader = BoundedDatasetLoader::new(dataset, options.loader)?;
+        let loader = match input {
+            WorkerDataset::Parsed(dataset) => BoundedDatasetLoader::new(*dataset, options.loader)?,
+            WorkerDataset::Prepared(dataset) => {
+                BoundedDatasetLoader::new_prepared(dataset, options.loader)?
+            }
+        };
         let sampler = loader.new_sampler()?;
         let latest = TrainingProgress {
             run_tag,

@@ -19,8 +19,10 @@ trace，但跨增长重复仍有状态/relocation 差异待定位。既有“乱
 S01.1 修复 preset 覆盖显式字段的问题，并纳入 CLI 实际可达的隐藏
 `academic-baseline`。[配置 oracle](../../tools/strategy-golden/README.md)
 覆盖 16 组 × 251 字段；[边界与验证](train-plan.md)明确区分配置展开、
-实际训练消费和仍未验收的 S01.3 预算。S02.1 当前只有未接入生产训练的
-prepared identity helper；不可把该 helper 或测试通过视为输入链路已经完成。
+实际训练消费和仍未验收的 S01.3 预算。S02.1 的
+[prepared RGB8 身份链路](prepared-dataset.md)已接入生产训练/恢复，加载时验证并
+解码同一份字节；辅助输入和完整预处理身份仍未验收。默认各向同性种子的 GPU
+连续/恢复差异已记录，不能以本切片的非退化测试完成恢复轨迹验收。
 
 S01.3 的[GPU step 预算修复](training-step-budgets.md)接通 worker 的剩余
 host 预算及实际存活 GPU 资源扣减，复用 forward/backward owner 的 preflight，
@@ -76,7 +78,7 @@ worktree/provenance→生产 API 观测→字段消费账本/重放→参考数�
 
 S02.1 的只读 prepared dataset 身份契约见
 [prepared-dataset.md](prepared-dataset.md)；它只绑定解析后的相机、点、split、变换和
-引用图像内容，不提前完成像素语义或流式 sampler。
+引用图像内容，并接入既有 RGB8 loader/worker；不提前完成像素语义或参考流式 sampler。
 
 本次文档修改的验证记录统一见
 [详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。

@@ -5,7 +5,7 @@ use spirula_application::{
 use spirula_core::CancelToken;
 use spirula_core::TrainConfig;
 use spirula_gpu::{CapabilityRequest, GpuContext};
-use spirula_io::{ColmapLoadConfig, load_colmap_dataset};
+use spirula_io::{ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
 use spirula_train::{DatasetSummary, TrainPlanRequest, TrainingCheckpoint, resolve_train_plan};
 use std::path::PathBuf;
 
@@ -28,7 +28,11 @@ fn training_preview_can_publish_checkpoint_atomically() {
             assert!(std::fs::metadata(&checkpoint).unwrap().len() > 0);
             let loaded = load_colmap_dataset(&dataset, &ColmapLoadConfig::default(), None).unwrap();
             let summary = DatasetSummary {
-                dataset_id: loaded.dataset_dir.to_string_lossy().into_owned(),
+                dataset_id: PreparedDataset::prepare(loaded.clone(), &CancelToken::new())
+                    .unwrap()
+                    .identity()
+                    .digest
+                    .clone(),
                 train_images: loaded.split.train.len() as u64,
                 eval_images: loaded.split.eval.len() as u64,
                 validation_images: loaded.split.validation.len() as u64,

@@ -76,7 +76,7 @@ S00 的出口是完整身份链、真实账本、健康 typed 张量、随机 tr
 | S01.1 生效策略 | 扩展 train `plan.rs`：input config→preset/quality/macros→显式覆写→准入→resolved strategy；记录每个字段的实际 consumer 和语义 digest | 与 S00 配置 golden 一致；逐字段改变真实执行或明确拒绝；解析成功不等于可训练 |
 | S01.2 真设备准入 | application 取得 context 窄能力快照，train 据此生成计划；移除生产 `host_test` 替代值。训练结束步数与 LR 的 max_steps 时域分开 | 没有 adapter/缺 limit/不支持字段/用户预算不足分别报稳定原因；测试 num_iterations 与 max_steps 不同的情况 |
 | S01.3 同时存活预算 | 模型/最大 SH/Adam/量化/图像及监督/sort pairs/前后向保存态/增长迁移/快照按生命周期列账；候选 plan 不先分配大数组 | 精确边界和超限拒绝，原尺寸 Truck 的瓶颈可定位；不无条件抬用户预算或把机器总内存当显存 |
-| S02.1 prepared dataset | io 复用解析/变换/loader，绑定 image/camera/split/transform/warp-slot/辅助输入内容 hash，train 消费只读准备结果 | 同一内容换目录仍能核对身份；修改相机/图像/split 必须改变 digest；相机和点/监督处在同一坐标系 |
+| S02.1 prepared dataset | io 复用解析/变换/loader，绑定 image/camera/split/transform/warp-slot/辅助输入内容 hash，train 消费只读准备结果 | 同一内容换目录仍能核对身份；修改相机/图像/split 必须改变 digest；相机和点/监督处在同一坐标系。[RGB8 生产绑定证据](prepared-dataset.md)已具备，辅助输入/warp/完整像素语义仍开放 |
 | S02.2 像素语义 | 对齐 EXIF/缩放取整、alpha/mask、色域/transfer、F16/F32/HDR、depth/normal 单位及畸变/warp，不将输入统一压成 RGB8 | 方向/饱和/边界/混尺寸/缺监督的逐像素与射线 golden；resize 后 GT 与内参一致 |
 | S02.3 有界流式输入 | cache、解码、预取、上传共享预算；输出尺寸/导出能力在开始前预检；失败不误报已提交 sampler | 区分参考 CPU/磁盘完成顺序与 Rust 有序增强；记录发号和实际消费 trace；损坏/超预算/取消/慢上传释放；保留预览上限的明确边界 |
 | S03.1 精确 seed CPU | 按需要从 `optimization.rs` 提取 initialization；复用 io 点/PLY；实现参考 cap/pick、KNN、repeat/jitter、quaternion、opacity、DC/SH 及 RNG 后态 | 所有参数/有效数/容量/填充/SH stride 对照 S00；覆盖单点扩成多高斯、超 cap 抽取和预分配开关；替换生产统一 -1 scale/logit 和 identity rotation |

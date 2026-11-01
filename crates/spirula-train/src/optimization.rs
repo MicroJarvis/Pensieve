@@ -10,7 +10,7 @@ use spirula_core::{
     CancelToken, DomainError, ErrorCode, GaussianSplat, Vec3, quat_wxyz, try_quat_wxyz,
 };
 use spirula_gpu::{CapabilityRequest, GpuContext};
-use spirula_io::{LoadedRgbFrame, ParsedDataset};
+use spirula_io::{LoadedRgbFrame, ParsedDataset, PreparedDataset};
 use spirula_render::{
     ColorSpace, CpuProjectionVjp, CpuRasterVjp, CpuTrainingForward, ProjectionVjpOptions,
     RasterVjpOptions, RenderPrimitive, RenderRequest, RenderThresholds, TrainingForwardOptions,
@@ -244,35 +244,7 @@ pub fn run_gpu_dataset(
             "steps must fit a positive i32",
         ));
     }
-    let max_width = dataset
-        .frames
-        .iter()
-        .map(|f| f.width)
-        .max()
-        .ok_or_else(|| {
-            err(
-                ErrorCode::InvalidArgument,
-                "dataset",
-                "dataset has no frames",
-            )
-        })?;
-    let max_height = dataset.frames.iter().map(|f| f.height).max().unwrap_or(0);
-    let summary = DatasetSummary {
-        dataset_id: dataset.dataset_dir.to_string_lossy().into_owned(),
-        train_images: dataset.split.train.len() as u64,
-        eval_images: dataset.split.eval.len() as u64,
-        validation_images: dataset.split.validation.len() as u64,
-        point_count: dataset.points.num() as u64,
-        max_width,
-        max_height,
-    };
-    let mut config = config;
-    // Short-run stop horizon. Preserve caller `max_steps` as the LR time domain
-    // when set; otherwise default LR horizon to this run length.
-    config.num_iterations = steps as i32;
-    if config.max_steps.is_none() {
-        config.max_steps = Some(steps as i32);
-    }
+    let prepared = PreparedDataset::prepare(dataset, cancel)?;
     cancel.check()?;
     let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
         err(
@@ -294,9 +266,8 @@ pub fn run_gpu_dataset(
         !gpu.is_synthetic_host_test(),
         "production GPU path must not admit host_test"
     );
-    let plan = resolve_train_plan(
-        &TrainPlanRequest::new(config, summary, Some(gpu)).with_production_gpu_guard(),
-    )?;
+    let plan = dataset_plan(&prepared, config, steps, gpu)?;
+    let dataset = prepared.dataset();
     let mut splats = Vec::with_capacity(dataset.points.num().max(1));
     for point in &dataset.points.points {
         let dc = spirula_core::Vec3::new(
@@ -319,10 +290,10 @@ pub fn run_gpu_dataset(
             "dataset has no seed points",
         ));
     }
-    let mut worker = TrainingWorker::new(
+    let mut worker = TrainingWorker::new_prepared(
         1,
         plan.clone(),
-        dataset.clone(),
+        prepared,
         TrainingWorkerOptions {
             batch_size,
             ..TrainingWorkerOptions::default()
@@ -347,7 +318,7 @@ pub fn run_gpu_dataset(
 }
 
 fn dataset_plan(
-    dataset: &ParsedDataset,
+    prepared: &PreparedDataset,
     mut config: spirula_core::TrainConfig,
     steps: u64,
     gpu: GpuCapabilitySnapshot,
@@ -363,6 +334,7 @@ fn dataset_plan(
     if config.max_steps.is_none() {
         config.max_steps = Some(steps as i32);
     }
+    let dataset = prepared.dataset();
     let max_width = dataset
         .frames
         .iter()
@@ -376,7 +348,7 @@ fn dataset_plan(
             )
         })?;
     let summary = DatasetSummary {
-        dataset_id: dataset.dataset_dir.to_string_lossy().into_owned(),
+        dataset_id: prepared.identity().digest.clone(),
         train_images: dataset.split.train.len() as u64,
         eval_images: dataset.split.eval.len() as u64,
         validation_images: dataset.split.validation.len() as u64,
@@ -397,6 +369,7 @@ pub fn run_gpu_dataset_from_checkpoint(
     checkpoint_path: &std::path::Path,
     cancel: &CancelToken,
 ) -> Result<GpuTrainingRunResult, DomainError> {
+    let prepared = PreparedDataset::prepare(dataset, cancel)?;
     cancel.check()?;
     let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
         err(
@@ -415,12 +388,12 @@ pub fn run_gpu_dataset_from_checkpoint(
     })?;
     let gpu = GpuCapabilitySnapshot::from_device_report(report);
     debug_assert!(!gpu.is_synthetic_host_test());
-    let plan = dataset_plan(&dataset, config, steps, gpu)?;
+    let plan = dataset_plan(&prepared, config, steps, gpu)?;
     let checkpoint = TrainingCheckpoint::load(checkpoint_path, &plan, cancel)?;
-    let mut worker = TrainingWorker::new(
+    let mut worker = TrainingWorker::new_prepared(
         1,
         plan.clone(),
-        dataset.clone(),
+        prepared,
         TrainingWorkerOptions {
             batch_size,
             ..TrainingWorkerOptions::default()

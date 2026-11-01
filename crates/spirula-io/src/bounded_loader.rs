@@ -4,7 +4,9 @@
 //! task queue and decode workers; no application, training, UI, or GPU types
 //! cross this module. A frame's expected `width * height * 3` bytes are
 //! reserved before enqueue and released after decode, while packed cache bytes
-//! are accounted independently.
+//! are accounted independently. Prepared inputs additionally reserve the encoded
+//! payload and read scratch, and decode only verified owned bytes. Decoder
+//! internal allocations are outside these payload counters.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,7 +20,8 @@ use serde_json::Value;
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 
 use crate::colmap::{LoadedFrame, ParsedDataset};
-use crate::decode_rgb8;
+use crate::prepared::{FrameContent, verified_image_bytes};
+use crate::{PreparedDataset, decode_rgb8, decode_rgb8_bytes_hinted};
 
 const STATE_WAIT: Duration = Duration::from_millis(10);
 const SAMPLER_VERSION: u32 = 1;
@@ -42,7 +45,8 @@ fn canceled(cancel: Option<&CancelToken>) -> Result<(), DomainError> {
 pub struct BoundedLoaderConfig {
     /// Maximum packed RGB8 bytes retained in the cache.
     pub cache_byte_cap: u64,
-    /// Maximum bytes reserved by queued and currently decoding frames.
+    /// Maximum payload bytes reserved by queued and currently decoding frames.
+    /// Prepared input includes encoded bytes and read scratch as well as RGB8.
     pub in_flight_decode_byte_cap: u64,
     /// Maximum number of decode tasks accepted but not yet picked by a worker.
     pub prefetch_queue_cap: usize,
@@ -369,6 +373,7 @@ struct Task {
 
 struct Inner {
     dataset: Arc<ParsedDataset>,
+    images: Option<Arc<Vec<FrameContent>>>,
     config: BoundedLoaderConfig,
     state: Mutex<LoaderState>,
     changed: Condvar,
@@ -395,6 +400,24 @@ impl std::fmt::Debug for BoundedDatasetLoader {
 
 impl BoundedDatasetLoader {
     pub fn new(dataset: ParsedDataset, config: BoundedLoaderConfig) -> Result<Self, DomainError> {
+        Self::new_inner(Arc::new(dataset), None, config)
+    }
+
+    /// Decode only bytes matching the prepared content identity. The encoded
+    /// payload and RGB8 output are both reserved before scheduling a task.
+    pub fn new_prepared(
+        dataset: PreparedDataset,
+        config: BoundedLoaderConfig,
+    ) -> Result<Self, DomainError> {
+        let (dataset, images) = dataset.into_parts();
+        Self::new_inner(dataset, Some(images), config)
+    }
+
+    fn new_inner(
+        dataset: Arc<ParsedDataset>,
+        images: Option<Arc<Vec<FrameContent>>>,
+        config: BoundedLoaderConfig,
+    ) -> Result<Self, DomainError> {
         config.validate()?;
         if dataset.split.train.is_empty() {
             return Err(err(
@@ -422,6 +445,7 @@ impl BoundedDatasetLoader {
                     ),
                 ));
             }
+            let bytes = decode_reservation(bytes, images.as_ref().map(|images| &images[index]))?;
             if bytes > config.in_flight_decode_byte_cap {
                 return Err(err(
                     ErrorCode::ValueOutOfRange,
@@ -434,7 +458,8 @@ impl BoundedDatasetLoader {
             }
         }
         let inner = Arc::new(Inner {
-            dataset: Arc::new(dataset),
+            dataset,
+            images,
             config: config.clone(),
             state: Mutex::new(LoaderState::new(config.worker_count)),
             changed: Condvar::new(),
@@ -622,7 +647,10 @@ impl BoundedDatasetLoader {
                 format!("frame index {index} is out of range"),
             )
         })?;
-        let bytes = expected_bytes(frame)?;
+        let bytes = decode_reservation(
+            expected_bytes(frame)?,
+            self.inner.images.as_ref().map(|images| &images[index]),
+        )?;
         let mut state = lock_state(&self.inner.state);
         if state.cache.contains_key(&index) || state.pending.contains(&index) {
             return Ok(false);
@@ -800,7 +828,33 @@ fn worker_loop(inner: Arc<Inner>) {
                 continue;
             }
         };
-        let result = catch_unwind(AssertUnwindSafe(|| decode_rgb8(&frame.path)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(images) = &inner.images {
+                let bytes = verified_image_bytes(&frame.path, &images[task.index], &inner.cancel)?;
+                let hint = frame
+                    .path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase);
+                // Check the verified header against the reserved dimensions
+                // before the decoder allocates a destination for other sizes.
+                let size =
+                    crate::image_probe::probe_image_size_bytes_hinted(&bytes, hint.as_deref())?;
+                if size != (frame.width, frame.height) {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "image",
+                        "prepared image header differs from reserved frame dimensions",
+                    ));
+                }
+                inner.cancel.check()?;
+                let decoded = decode_rgb8_bytes_hinted(&bytes, hint.as_deref())?;
+                inner.cancel.check()?;
+                Ok(decoded)
+            } else {
+                decode_rgb8(&frame.path)
+            }
+        }));
         let result = match result {
             Ok(result) => result,
             Err(_) => Err(err(ErrorCode::Internal, "decode", "image decoder panicked")),
@@ -921,6 +975,19 @@ fn is_backpressure(error: &DomainError) -> bool {
         error.context_value(ContextKey::Field),
         Some("prefetch_queue_cap") | Some("in_flight_decode_byte_cap")
     )
+}
+
+fn decode_reservation(rgb_bytes: u64, content: Option<&FrameContent>) -> Result<u64, DomainError> {
+    rgb_bytes
+        .max(if content.is_some() { 64 * 1024 } else { 0 })
+        .checked_add(content.map_or(0, |content| content.encoded_len))
+        .ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "in_flight_decode_byte_cap",
+                "decode reservation overflow",
+            )
+        })
 }
 
 fn expected_bytes(frame: &LoadedFrame) -> Result<u64, DomainError> {
