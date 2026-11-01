@@ -1,4 +1,6 @@
-use spirula_application::produce_training_frame_with_checkpoint;
+use spirula_application::{
+    produce_training_frame_from_checkpoint, produce_training_frame_with_checkpoint,
+};
 use spirula_core::CancelToken;
 use spirula_core::TrainConfig;
 use spirula_io::{ColmapLoadConfig, load_colmap_dataset};
@@ -47,6 +49,15 @@ fn training_preview_can_publish_checkpoint_atomically() {
             let restored =
                 TrainingCheckpoint::load(&checkpoint, &plan, &CancelToken::new()).unwrap();
             assert_eq!(restored.parameters.len(), loaded.points.num());
+            let resumed = produce_training_frame_from_checkpoint(
+                &dataset,
+                1,
+                1,
+                &checkpoint,
+                &CancelToken::new(),
+            )
+            .unwrap();
+            assert_eq!(resumed.frame_id, 1);
         }
         Err(error) => assert!(
             std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),

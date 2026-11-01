@@ -1,8 +1,9 @@
 //! P5-F02: image loss and a deterministic, full precision Adam update.
 
 use crate::{
-    DatasetSummary, GpuCapabilitySnapshot, StepSchedule, TrainPlan, TrainingProgress, TrainingStep,
-    TrainingStepResult, TrainingWorker, TrainingWorkerOptions, resolve_train_plan_from_config,
+    DatasetSummary, GpuCapabilitySnapshot, StepSchedule, TrainPlan, TrainingCheckpoint,
+    TrainingProgress, TrainingStep, TrainingStepResult, TrainingWorker, TrainingWorkerOptions,
+    resolve_train_plan_from_config,
 };
 use spirula_core::{CameraPose, Mat3, OpenCvDistortion, SplatSet};
 use spirula_core::{
@@ -327,6 +328,85 @@ pub fn run_gpu_dataset(
     })
 }
 
+fn dataset_plan(
+    dataset: &ParsedDataset,
+    mut config: spirula_core::TrainConfig,
+    steps: u64,
+) -> Result<TrainPlan, DomainError> {
+    if steps == 0 || steps > i32::MAX as u64 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "steps",
+            "steps must fit a positive i32",
+        ));
+    }
+    config.num_iterations = steps as i32;
+    config.max_steps = Some(steps as i32);
+    let max_width = dataset
+        .frames
+        .iter()
+        .map(|f| f.width)
+        .max()
+        .ok_or_else(|| {
+            err(
+                ErrorCode::InvalidArgument,
+                "dataset",
+                "dataset has no frames",
+            )
+        })?;
+    let summary = DatasetSummary {
+        dataset_id: dataset.dataset_dir.to_string_lossy().into_owned(),
+        train_images: dataset.split.train.len() as u64,
+        eval_images: dataset.split.eval.len() as u64,
+        validation_images: dataset.split.validation.len() as u64,
+        point_count: dataset.points.num() as u64,
+        max_width,
+        max_height: dataset.frames.iter().map(|f| f.height).max().unwrap_or(0),
+    };
+    resolve_train_plan_from_config(config, summary, Some(GpuCapabilitySnapshot::host_test()))
+}
+
+pub fn run_gpu_dataset_from_checkpoint(
+    dataset: ParsedDataset,
+    config: spirula_core::TrainConfig,
+    steps: u64,
+    batch_size: usize,
+    checkpoint_path: &std::path::Path,
+    cancel: &CancelToken,
+) -> Result<GpuTrainingRunResult, DomainError> {
+    let plan = dataset_plan(&dataset, config, steps)?;
+    let checkpoint = TrainingCheckpoint::load(checkpoint_path, &plan, cancel)?;
+    let context =
+        GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()).map_err(|e| {
+            err(
+                ErrorCode::NoAdapter,
+                "gpu",
+                &format!("GPU open failed: {e:?}"),
+            )
+        })?;
+    let mut worker = TrainingWorker::new(
+        1,
+        plan.clone(),
+        dataset.clone(),
+        TrainingWorkerOptions {
+            batch_size,
+            ..TrainingWorkerOptions::default()
+        },
+    )?
+    .resume_from_state(checkpoint.sampler.clone(), checkpoint.adam.step)?;
+    let mut step = GpuTrainingStep::from_parts(context, checkpoint.parameters, checkpoint.adam)?;
+    let (progress_tx, _progress_rx) = std::sync::mpsc::sync_channel(steps.min(1024) as usize + 1);
+    let report = worker.run(&mut step, cancel, &progress_tx)?;
+    Ok(GpuTrainingRunResult {
+        parameters: step.parameters,
+        adam: step.adam,
+        sampler: worker.sampler().clone(),
+        progress: report.final_progress,
+        dropped_progress: report.dropped_progress,
+        plan,
+    })
+}
+
 pub fn render_gpu_parameters(
     context: &mut GpuContext,
     parameters: &[TrainableSplat],
@@ -387,6 +467,28 @@ impl GpuTrainingStep {
             adam: AdamState::new(splats.len()),
             loss,
             adam_options,
+            thresholds: RenderThresholds::default(),
+        })
+    }
+
+    pub fn from_parts(
+        context: GpuContext,
+        parameters: Vec<TrainableSplat>,
+        adam: AdamState,
+    ) -> Result<Self, DomainError> {
+        if parameters.is_empty() || adam.first_len() != parameters.len() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "checkpoint",
+                "checkpoint parameters and Adam state differ",
+            ));
+        }
+        Ok(Self {
+            context,
+            parameters,
+            adam,
+            loss: LossOptions::default(),
+            adam_options: AdamOptions::default(),
             thresholds: RenderThresholds::default(),
         })
     }
