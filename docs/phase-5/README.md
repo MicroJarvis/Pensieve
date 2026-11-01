@@ -16,6 +16,12 @@ S00/S04 新增[实际采样与参考重复证据](sampling-order-evidence.md)：
 trace，但跨增长重复仍有状态/relocation 差异待定位。既有“乱序预取不改变
 训练顺序”的要求不能冒充参考默认行为；完整策略和正式基准门禁保持不变。
 
+S01.1 修复 preset 覆盖显式字段的问题，并纳入 CLI 实际可达的隐藏
+`academic-baseline`。[配置 oracle](../../tools/strategy-golden/README.md)
+覆盖 16 组 × 251 字段；[边界与验证](train-plan.md)明确区分配置展开、
+实际训练消费和仍未验收的 S01.3 预算。S02.1 当前只有未接入生产训练的
+prepared identity helper；不可把该 helper 或测试通过视为输入链路已经完成。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |

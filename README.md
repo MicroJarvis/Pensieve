@@ -47,6 +47,12 @@ jobs in completion order: a controlled sampler seed alone does not fix consumed
 frames. CPU-cache diagnostics and default disk semantics have separate gates;
 Rust's ordered prefetch must be recorded as a difference until parity is proven.
 
+The [configuration oracle](tools/strategy-golden/README.md) now checks all 251
+effective fields across sixteen preset/override cases, including the reachable
+hidden `academic-baseline` preset. Explicit user fields survive preset expansion.
+Training memory admission and prepared-data production integration remain open;
+these configuration checks do not establish executable strategy parity.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.

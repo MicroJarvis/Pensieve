@@ -227,6 +227,113 @@ fn loaded_quality_only_document_expands_like_s00() {
 }
 
 #[test]
+fn explicit_fields_survive_preset_and_macro_expansion() {
+    let loaded = LoadedTrainConfig::parse(
+        r#"{"preset":"centered-object","quality":"low","cap_max":1234,
+            "background_mode":"random","apply_loss_for_mask":false,
+            "depth_distortion_reg":0.125}"#,
+    )
+    .unwrap();
+    let effective = expand_train_config(
+        loaded.config.clone(),
+        "centered-object",
+        &loaded.explicit_field_names(),
+    )
+    .unwrap();
+    assert_eq!(effective.cap_max, 1234);
+    assert_eq!(effective.background_mode, "random");
+    assert_eq!(effective.apply_loss_for_mask, Some(false));
+    assert_eq!(effective.depth_distortion_reg, 0.125);
+    assert_eq!(effective.num_iterations, 15_000);
+    assert_eq!(effective.center_method, "focus");
+}
+
+#[test]
+fn every_explicit_catalog_field_survives_each_preset() {
+    let input = TrainConfig::default();
+    let explicit = spirula_core::TRAIN_CONFIG_FIELDS
+        .iter()
+        .map(|field| field.name.to_owned())
+        .collect();
+    for preset in [
+        "3dgs",
+        "360-camera",
+        "in-the-wild",
+        "centered-object",
+        "hdr",
+        "synthetic",
+        "meshing",
+        "academic-baseline",
+    ] {
+        let effective = expand_train_config(input.clone(), preset, &explicit).unwrap();
+        assert_eq!(
+            effective.to_current_json().unwrap(),
+            input.to_current_json().unwrap(),
+            "preset {preset}"
+        );
+    }
+}
+
+#[test]
+fn expansion_matches_pinned_native_config_oracle() {
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/config/strategy-expansion.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        golden["reference_commit"],
+        "9a24f09927944a795e7ba1bd8243a625bf419479"
+    );
+    let cases = golden["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 16);
+    for case in cases {
+        let preset = case["preset"].as_str().unwrap();
+        let input = LoadedTrainConfig::parse(case["input_json"].as_str().unwrap()).unwrap();
+        let expected = LoadedTrainConfig::parse(case["effective_json"].as_str().unwrap()).unwrap();
+        assert_eq!(expected.explicit_field_names().len(), 251);
+        let effective =
+            expand_train_config(input.config.clone(), preset, &input.explicit_field_names())
+                .unwrap();
+        assert_eq!(
+            effective.to_current_json().unwrap(),
+            expected.config.to_current_json().unwrap(),
+            "preset {preset}, input {}",
+            case["input_json"]
+        );
+    }
+}
+
+#[test]
+fn hidden_academic_preset_retains_reference_infinity_sentinel() {
+    let loaded = LoadedTrainConfig::parse(r#"{"preset":"academic-baseline"}"#).unwrap();
+    let mut request = TrainPlanRequest::from_loaded_config(
+        &loaded,
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    request.allow_synthetic_gpu = true;
+    let plan = resolve_train_plan(&request).unwrap();
+    let effective = LoadedTrainConfig::parse(&plan.config).unwrap().config;
+    assert_eq!(effective.max_screen_size, f32::INFINITY);
+    assert_eq!(effective.quantization_level, 0);
+    assert_eq!(effective.max_steps, Some(30_000));
+    assert!(!effective.use_scale_agnostic_mean);
+    assert!(!effective.use_per_splat_bias_correction);
+    assert_eq!(plan.resolved.max_steps, 30_000);
+    let restored = spirula_train::TrainPlan::from_json(&plan.to_json().unwrap()).unwrap();
+    assert_eq!(restored.digest, plan.digest);
+
+    for invalid in [f32::NEG_INFINITY, f32::NAN] {
+        request.config.max_screen_size = invalid;
+        request.explicit_fields.insert("max_screen_size".into());
+        assert_eq!(
+            resolve_train_plan(&request).unwrap_err().code(),
+            ErrorCode::ValueOutOfRange
+        );
+    }
+}
+
+#[test]
 fn non_string_preset_is_rejected_instead_of_defaulting() {
     let loaded = LoadedTrainConfig::parse(r#"{"preset":42}"#).unwrap();
     let request = TrainPlanRequest::from_loaded_config(

@@ -406,8 +406,10 @@ server (`src/app/gui/Automation.cpp:734-746`,
   rewrite contract makes them cooperative at file/step boundaries.
 - Checkpoint writes are not atomic in the reference. The rewrite must add
   atomic replacement (P1-F05) while still reading existing checkpoints.
-- `academic-baseline` is mentioned in a reference comment but is not in the
-  preset table; the table is authoritative.
+- `academic-baseline` is hidden from the preset table, but
+  `TrainConfig.h::train_apply_preset` accepts it and CLI `main.cpp` calls that
+  function directly. It is reachable and belongs to strategy parity coverage;
+  see the [configuration oracle](../../tools/strategy-golden/README.md).
 - The GUI's auxiliary editors (mask/edit/render/pick sheets) were inventoried
   only at the screen/panel boundary, not widget by widget.
 - CUDA was not built or exercised in this environment; see

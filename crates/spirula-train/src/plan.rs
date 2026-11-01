@@ -842,6 +842,7 @@ fn first_disallowed_nonfinite(value: &spirula_core::JsonValue, path: &str) -> Op
                 (path, number),
                 ("outlier_threshold", JsonNumber::Infinity)
                     | ("max_world_size", JsonNumber::Infinity)
+                    | ("max_screen_size", JsonNumber::Infinity)
             );
             (!allowed).then(|| path.to_owned())
         }

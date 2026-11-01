@@ -1,11 +1,13 @@
 //! Preset / quality / macro expansion for S01.1 strategy resolution.
 //!
-//! Order matches pinned `TrainConfig.h`: defaults → preset → macros, where
-//! macros never overwrite fields present in `explicit_flags`.
+//! Order matches pinned CLI: defaults → preset → explicit fields → macros,
+//! where macros never overwrite fields present in `explicit_flags`.
 
 use std::collections::BTreeSet;
 
-use spirula_core::{ContextKey, DomainError, ErrorCode, TrainConfig};
+use spirula_core::{
+    ContextKey, DomainError, ErrorCode, JsonKind, LoadedTrainConfig, TrainConfig, parse_json,
+};
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -89,6 +91,60 @@ pub fn apply_preset(config: &mut TrainConfig, name: &str) -> Result<(), DomainEr
             config.median_render_normal_reg_weight = 0.01;
             config.erank_reg = 0.01;
             config.erank_reg_s3 = 0.01;
+            Ok(())
+        }
+        // Hidden from kTrainPresets, but accepted by train_apply_preset and CLI.
+        "academic-baseline" => {
+            config.eval_mode = "interval".into();
+            config.eval_interval = 8;
+            config.center_method = "gsplat".into();
+            config.orientation_method = "gsplat".into();
+            config.max_batch_per_epoch = 387_420_489;
+            config.load_depths = false;
+            config.load_normals = false;
+            config.primitive = "3dgs".into();
+            config.relative_scale = Some(1.0);
+            config.use_bilateral_grid = false;
+            config.use_bilateral_grid_for_geometry = false;
+            config.use_ppisp = false;
+            config.use_revised_densification = false;
+            config.reg_rendered_only = false;
+            config.dead_after_epochs = 0.0;
+            config.split_weight_by_renders = false;
+            config.max_split_fraction = 1.0;
+            config.densify_loss_map_mode = "none".into();
+            config.use_long_axis_split = false;
+            config.use_fused_proj_bwd_optim = false;
+            config.quantization_level = 0;
+            config.max_screen_size = f32::INFINITY;
+            config.max_world_size = f32::INFINITY;
+            config.suppress_initial_scales = false;
+            config.scale_init = Some(0.1);
+            config.opacity_init = Some(0.5);
+            config.depth_distortion_reg = 0.0;
+            config.normal_reg_weight = 0.0;
+            config.alpha_reg_weight = 0.0;
+            config.alpha_loss_weight = 0.0;
+            config.alpha_loss_weight_under = 0.0;
+            config.erank_reg = 0.0;
+            config.erank_reg_s3 = 0.0;
+            config.quat_norm_reg = 0.0;
+            config.dc_reg = 0.0;
+            config.sh_reg = 0.0;
+            config.normal_supervision_weight = 0.0;
+            config.opacity_reg = 0.01;
+            config.scale_reg = 0.01;
+            config.max_steps = Some(30_000);
+            config.use_scale_agnostic_mean = false;
+            config.use_per_splat_bias_correction = false;
+            config.means_lr = 0.00016;
+            config.means_lr_final = Some(1.6e-6);
+            config.scales_lr = 0.005;
+            config.scales_lr_final = None;
+            config.quats_lr = 0.001;
+            config.opacities_lr = 0.05;
+            config.features_dc_lr = 0.0025;
+            config.features_sh_lr = 0.000125;
             Ok(())
         }
         other => Err(error(
@@ -235,7 +291,42 @@ pub fn expand_train_config(
     preset: &str,
     explicit_flags: &BTreeSet<String>,
 ) -> Result<TrainConfig, DomainError> {
+    if explicit_flags.is_empty() {
+        apply_preset(&mut config, preset)?;
+        resolve_macros(&mut config, explicit_flags)?;
+        return Ok(config);
+    }
+    let input = config.to_current_json()?;
     apply_preset(&mut config, preset)?;
+    // The CLI applies the preset before reading user flags. Restore every
+    // explicit field, including optional/null values, through the existing
+    // config codec so this cannot drift from its 251-field catalog.
+    let JsonKind::Object(input_fields) = parse_json(&input)?.kind else {
+        unreachable!("TrainConfig codec emits an object")
+    };
+    let JsonKind::Object(preset_fields) = parse_json(&config.to_current_json()?)?.kind else {
+        unreachable!("TrainConfig codec emits an object")
+    };
+    let mut merged = String::from("{");
+    for (index, (name, value)) in preset_fields.iter().enumerate() {
+        if index != 0 {
+            merged.push(',');
+        }
+        merged.push_str(&serde_json::to_string(name).expect("string serializes"));
+        merged.push(':');
+        let value = if explicit_flags.contains(name) {
+            &input_fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .expect("same config catalog")
+                .1
+        } else {
+            value
+        };
+        merged.push_str(value.raw());
+    }
+    merged.push('}');
+    config = LoadedTrainConfig::parse(&merged)?.config;
     resolve_macros(&mut config, explicit_flags)?;
     Ok(config)
 }

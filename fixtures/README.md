@@ -13,6 +13,7 @@ fixtures/
   camera/cpp-golden/camera_math.json  # C++ CameraMath holdout (P3-F01; not in Phase-0 required set)
   config/catalog.json                 # all 251 training-config fields
   config/defaults.json                # current default document
+  config/strategy-expansion.json      # pinned native preset/macro output (P5-F02 / S01.1)
   datasets/tiny-colmap/               # COLMAP text dataset + 64x48 PNG
   scene/scene_transform.json          # every similarity spelling + georeference
   splats/tiny_splat.ply               # 3 Gaussian splats, binary little-endian
