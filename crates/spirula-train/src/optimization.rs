@@ -218,6 +218,8 @@ pub struct GpuTrainingStep {
 #[derive(Clone, Debug)]
 pub struct GpuTrainingRunResult {
     pub parameters: Vec<TrainableSplat>,
+    pub adam: AdamState,
+    pub sampler: spirula_io::SamplerState,
     pub progress: TrainingProgress,
     pub dropped_progress: u64,
     pub plan: TrainPlan,
@@ -317,6 +319,8 @@ pub fn run_gpu_dataset(
     let report = worker.run(&mut step, cancel, &progress_tx)?;
     Ok(GpuTrainingRunResult {
         parameters: step.parameters,
+        adam: step.adam,
+        sampler: worker.sampler().clone(),
         progress: report.final_progress,
         dropped_progress: report.dropped_progress,
         plan,

@@ -8,7 +8,7 @@ application 只向 UI 暴露 host RGBA8、尺寸和复制/同步证据。
 `spirula-ui` 的 `spirula-training-preview` 二进制在后台线程调用该 application
 入口，将 `PresentedFrame` 通过既有 `image_from_presented_frame` 转成 Slint
 `Image`，然后设置窗口属性。UI 不解析数据集、不创建 GPU pipeline，也不持有
-`GpuContext`。命令行参数为 `<colmap-dataset> [steps] [batch-size]`，默认 1/1；训练命令、
+`GpuContext`。命令行参数为 `<colmap-dataset> [steps] [batch-size] [checkpoint-path]`，默认 1/1；传入 checkpoint path 会在训练完成后原子保存恢复快照。训练命令、
 暂停/停止、checkpoint 和连续进度仍待后续接入。
 
 Metal 证据：`SPIRULA_REQUIRE_RENDER_GPU=1 cargo test -p

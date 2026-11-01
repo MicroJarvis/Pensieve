@@ -1,7 +1,7 @@
 //! Small Slint host-frame viewer for the first real training slice.
 
 use slint::ComponentHandle;
-use spirula_application::produce_training_frame_once;
+use spirula_application::produce_training_frame_with_checkpoint;
 use spirula_core::CancelToken;
 use spirula_ui::{image_from_presented_frame, mark_property_assigned};
 
@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse::<usize>())
         .transpose()?
         .unwrap_or(1);
+    let checkpoint = std::env::args().nth(4).map(std::path::PathBuf::from);
     if steps == 0 || batch_size == 0 {
         return Err("steps and batch size must be positive".into());
     }
@@ -40,10 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = ui.as_weak();
     ui.set_status_text(format!("training on GPU · steps={steps} batch={batch_size}…").into());
     std::thread::spawn(move || {
-        let result = produce_training_frame_once(
+        let result = produce_training_frame_with_checkpoint(
             std::path::Path::new(&path),
             steps,
             batch_size,
+            checkpoint.as_deref(),
             &CancelToken::new(),
         );
         let _ = slint::invoke_from_event_loop(move || {
