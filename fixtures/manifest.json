@@ -39,6 +39,11 @@
       "sha256": "50259f7b2d854bcb681474153f727b0f95466a24a77881a49cfc33b8deb04a74"
     },
     {
+      "path": "config/strategy-expansion.json",
+      "bytes": 115392,
+      "sha256": "282db63f2f42fd44cfd767370283095d2ec823456564914f9e06e2af74489d44"
+    },
+    {
       "path": "datasets/colmap-goldens/bake-pin/README.md",
       "bytes": 1117,
       "sha256": "36433abc5a4d9d2ee28cad6c61cbd7cf246d8f2d7c5989926059f34649be2898"

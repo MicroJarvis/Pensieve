@@ -18,9 +18,13 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
 
 **S01.1 / S01.2 补强（归属 P5-F02，不关闭 P5-F08）**：
 
-- 解析次序：input → preset → quality/macros → 显式字段（`explicit_fields`）→
+- 解析次序：defaults → preset → 显式字段（`explicit_fields`）→ quality/macros →
   准入 → resolved strategy（`TrainPlanRequest::materialize_strategy` /
-  `expand_train_config`）。解析成功不等于可训练。
+  `expand_train_config`）。macro 不覆盖显式字段，因此显式字段优先级最高。
+  修复前 preset 会覆盖用户值，例如 `centered-object` 把显式 `cap_max=1234`
+  改为 `200000`；现在通过现有 251 字段 codec 恢复显式值，再展开 macro。
+  除七个公开 preset，也覆盖参考 CLI 接受但列表隐藏的 `academic-baseline`。
+  解析成功不等于可训练。
 - `num_iterations` 只决定训练终止步数（`resolved.iterations` /
   `StepSchedule.total_steps`）。
 - `max_steps` 只决定 LR / 调度时域（`resolved.max_steps` /
@@ -32,12 +36,12 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
   `GpuCapabilitySnapshot::from_device_report` 准入，并拒绝 `host_test`；
   `host_test()` 仅供单测。application 经 `train_capability_from_context` /
   `admit_train_plan` 取得同一窄快照，UI 不直接碰 GPU/IO。
-- `TrainPlan::memory_breakdown()` 在分配前按同时存活的模型参数、SH、Adam、图像/
-  监督、排序对、前向状态、下一次增长迁移和快照分别计数，使用 checked arithmetic
-  产生 `host_peak_bytes` / `device_peak_bytes`。候选计划在这两个峰值分别超过用户
-  `PlanBudget` 或设备 limit 时拒绝；64 候选/像素只是当前 render owner 的计划上界，
-  实际 tile pair 仍由 render 阶段再次核算。该切片不把 `cap_max` 当作已经分配的数组，
-  只按当前点数和一次增长迁移计入峰值。
+- `TrainPlan::memory_breakdown()` 当前给出 checked arithmetic 的粗略估计，
+  **尚未满足 S01.3 的同时存活预算验收**：代码假设的 64 候选/像素并非 render
+  保证；56 字节模型估计不代表当前 f64 host 参数布局；还把 aggregate device
+  峰值与单个 `max_buffer_size` 混用。GPU step 当前使用 render 默认预算，未消费
+  worker 传入的剩余预算。后续须复用 render owner 的真实 preflight，并接通训练
+  生命周期预算，不能用现有精确边界单测证明估计式本身正确。
 
 **执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
 不是实际训练消费者的能力证明。当前训练仍强制 SH0、默认 L2/Adam，GPU step
@@ -47,7 +51,8 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
 保留原计划序列化/校验契约，新补强在当前 P5-F02 实施。
 
 计划在解析前检查可执行数字的有限性、范围和组合关系；配置中的非有限值会被
-拒绝，兼容格式定义的 `outlier_threshold` 与 `max_world_size` 正无穷哨兵保留。
+拒绝，参考定义的 `outlier_threshold`、`max_world_size` 与 `max_screen_size`
+正无穷哨兵保留（最后一项由 `academic-baseline` 使用）；负无穷与 NaN 仍拒绝。
 资源估算使用 checked arithmetic，host/device 预算不足返回 `SP-INP-003`。
 GPU 能力通过 `spirula-gpu::negotiate` 的窄类型检查，缺少 required limit 或
 adapter 身份返回 `SP-GPU-001`；不支持的训练选项返回 `SP-INP-004`。
@@ -70,3 +75,20 @@ Focused：`cargo test -p spirula-train --test s01_strategy_admission`、
 `cargo test -p spirula-application --test s01_admit_plan`（可加
 `SPIRULA_REQUIRE_RENDER_GPU=1`）。本切片未推进 project-plan，未宣称完整
 PSNR/耗时门禁；S01.3 与 S02–S04 仍开放。
+
+### S01.1 配置优先级修复（2026-11-01）
+
+[离线生成器](../../tools/strategy-golden/README.md) 直接调用固定 pin 的
+`train_apply_preset` / `train_resolve_macros` / `train_config_json_pairs`；
+使用 `git archive` 编译五个已提交的 header，不修改参考源码。
+[golden](../../fixtures/config/strategy-expansion.json) 记录八个可达 preset
+各自的默认和五字段显式覆盖结果，共 16 × 251 个字段；Rust codec 规范化后
+逐字段一致。另有全部 251 字段显式覆盖、infinity 哨兵与 round-trip 回归。
+这不是完整 macro/resume/GUI 编辑或训练执行验收。
+
+验证：2026-11-01，macOS / Apple M5 Max / Metal，使用
+`SPIRULA_REFERENCE_REPO` 指向干净的固定参考 checkout，并设置
+`SPIRULA_REQUIRE_RENDER_GPU=1` 执行 `cargo run -p spirula-xtask -- verify`：
+**8/8 通过，106.8 秒**（fixture、文档、策略、参考基线、fmt、check、workspace
+tests、clippy、diff 均通过；train admission 集成测试 14/14）。
+本修复不推进 P5-F02 状态，也未验收 PSNR 或完整训练耗时。
