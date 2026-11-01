@@ -948,6 +948,37 @@ impl GpuContext {
         )
     }
 
+    /// Native fp32 stored SH/SB forward and VJP, three-buffer ABI v1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_view_color(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        input: &BufferHandle,
+        output: &BufferHandle,
+        input_bytes: u64,
+        output_bytes: u64,
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        if pipeline.key().shader_name != "view-color"
+            || pipeline.key().shader_version != 1
+            || pipeline.key().bind_layout_version != 1
+            || pipeline.key().entry_point != "view_color"
+        {
+            return Err(inp("not a view-color v1 pipeline", "pipeline"));
+        }
+        self.dispatch_render_three_buffer(
+            pipeline,
+            params,
+            input,
+            output,
+            input_bytes,
+            output_bytes,
+            invocations,
+        )
+    }
+
     /// P4-F10 pixel backward with portable u32 CAS accumulation.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_raster_vjp(
@@ -1322,6 +1353,7 @@ fn enrich_shader_error(err: DomainError, name: &str) -> DomainError {
                     | "compositing"
                     | "projection-vjp"
                     | "raster-vjp"
+                    | "view-color"
             ) {
                 format!("crates/spirula-render/shaders/{name}.wgsl")
             } else {

@@ -1,8 +1,8 @@
 //! P4-F03 projection and conservative AABB tile intersections, before sorting.
 use crate::RenderRequest;
 use spirula_core::{
-    ContextKey, DomainError, ErrorCode, mat3_row_major, quat_to_rotation, try_mat_mul, try_mat_vec,
-    try_vec_sub, vec3_array,
+    ContextKey, DomainError, ErrorCode, mat3_row_major, try_mat_mul, try_mat_vec, try_vec_sub,
+    vec3_array,
 };
 
 pub const TILE_CONTRACT_VERSION: u32 = 2;
@@ -344,7 +344,7 @@ fn project(
             1.15 * f64::from(request.camera.height()) - cy,
         ) / depth,
     ];
-    let axis = mat3_row_major(&try_mat_mul(view, quat_to_rotation(&splat.rotation()))?);
+    let axis = mat3_row_major(&try_mat_mul(view, request.rotation_matrix(i))?);
     let scales = vec3_array(&splat.scales());
     let mut cov = [0.3, 0.0, 0.3];
     for k in 0..3 {

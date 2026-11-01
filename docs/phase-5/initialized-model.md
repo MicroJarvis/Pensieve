@@ -114,3 +114,9 @@ P5-F02 状态保持当前，默认各向同性更新
 的[组合数值问题](isotropic-update-evidence.md)、完整 SH/SB renderer/optimizer、
 新计划准入、其它初始化来源、完整 image/GT/GPU 颜色和新模型持久化均未关闭。最终同数据集
 PSNR/完整 wall time 以及 UI 模型可视化目标不因这组契约测试而降低。
+
+
+后续 [native render consumer](native-color-rendering.md) 已通过 core 的
+`ReferenceModelTensors` 只读借用（train 保留 re-export），实际接入 CPU/GPU
+SH0–4/SB0–8 合成与完整容量梯度，输入 owner 不变。旧生产训练循环仍未改用
+这个 owner；native update、版本化全生命周期预算及持久化/视口统一消费待完成。

@@ -4,7 +4,7 @@ use crate::{
     PARAMETER_VJP_CONTRACT_VERSION, ParameterGradient, ParameterVjpOutput, ProjectionVjpOptions,
     RasterVjpOutput, RenderRequest,
 };
-use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, mat3_row_major, quat_wxyz};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, mat3_row_major};
 use spirula_gpu::{
     BufferDesc, BufferHandle, BufferUsage, ComputePipelineDesc, GpuContext, ResourceLabel,
     SpecConstants,
@@ -190,6 +190,7 @@ fn pack(
     header[0] = request.camera.width();
     header[1] = request.camera.height();
     header[2] = request.scene.len() as u32;
+    header[3] = u32::from(request.raw_rotation());
     for (i, value) in request.camera.intrinsics().into_iter().enumerate() {
         header[4 + i] = pack_f32(value)?;
     }
@@ -212,7 +213,13 @@ fn pack(
     for word in header {
         data.extend_from_slice(&word.to_le_bytes());
     }
-    for (splat, g) in request.scene.splats().iter().zip(&raster.gradients) {
+    for (index, (splat, g)) in request
+        .scene
+        .splats()
+        .iter()
+        .zip(&raster.gradients)
+        .enumerate()
+    {
         cancel.check()?;
         // Scale activation and quaternion must be representable before any GPU
         // allocations. Overflow inside the kernel remains a typed status error.
@@ -221,7 +228,7 @@ fn pack(
         }
         let rotation = splat.rotation();
         if !rotation.coords.iter().all(|v| v.is_finite())
-            || (rotation.norm_squared() - 1.0).abs() > 1e-9
+            || (!request.raw_rotation() && (rotation.norm_squared() - 1.0).abs() > 1e-9)
         {
             return Err(error(
                 ErrorCode::ValueOutOfRange,
@@ -237,7 +244,7 @@ fn pack(
             words[16 + i] = pack_f32(g.color[i])?;
             words[22 + i] = pack_f32(g.covariance[i])?;
         }
-        for (i, value) in quat_wxyz(&rotation).into_iter().enumerate() {
+        for (i, value) in request.quaternion(index).into_iter().enumerate() {
             words[4 + i] = pack_f32(value)?;
         }
         words[11] = pack_f32(splat.opacity_logit())?;

@@ -74,7 +74,7 @@ impl Default for RenderThresholds {
 }
 
 impl RenderThresholds {
-    fn validate(self) -> Result<(), DomainError> {
+    pub(crate) fn validate(self) -> Result<(), DomainError> {
         if !self.alpha_cutoff.is_finite() || !(0.0..=1.0).contains(&self.alpha_cutoff) {
             return Err(error(
                 ErrorCode::ValueOutOfRange,
@@ -106,6 +106,15 @@ pub struct RenderRequest {
     pub color_space: ColorSpace,
     pub sh_degree: u8,
     pub thresholds: RenderThresholds,
+    pub(crate) native: Option<NativeSnapshot>,
+}
+
+/// Internal immutable render adaptation, never a second trainable model.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NativeSnapshot {
+    pub raw_quats: Vec<[f32; 4]>,
+    pub colors: Vec<[f64; 3]>,
+    pub source_digest: [u8; 32],
 }
 
 impl RenderRequest {
@@ -125,6 +134,7 @@ impl RenderRequest {
             color_space,
             sh_degree,
             thresholds,
+            native: None,
         };
         request.validate()?;
         Ok(request)
@@ -161,6 +171,19 @@ impl RenderRequest {
             ));
         }
         self.thresholds.validate()?;
+        if let Some(native) = &self.native
+            && (native.raw_quats.len() != self.scene.len()
+                || native.colors.len() != self.scene.len()
+                || native.raw_quats.iter().flatten().any(|v| !v.is_finite())
+                || native.raw_quats.iter().any(|q| q.iter().all(|v| *v == 0.0))
+                || native.colors.iter().flatten().any(|v| !v.is_finite()))
+        {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "native_snapshot",
+                "invalid native render adaptation",
+            ));
+        }
         if self.scene.is_empty() {
             return Err(error(
                 ErrorCode::InvalidArgument,
@@ -176,6 +199,28 @@ impl RenderRequest {
             ));
         }
         Ok(())
+    }
+    pub(crate) fn raw_rotation(&self) -> bool {
+        self.native.is_some()
+    }
+    pub(crate) fn quaternion(&self, index: usize) -> [f64; 4] {
+        if let Some(native) = &self.native {
+            native.raw_quats[index].map(f64::from)
+        } else {
+            spirula_core::quat_wxyz(&self.scene.splats()[index].rotation())
+        }
+    }
+    pub(crate) fn rotation_matrix(&self, index: usize) -> nalgebra::Matrix3<f64> {
+        if self.native.is_none() {
+            return spirula_core::quat_to_rotation(&self.scene.splats()[index].rotation());
+        }
+        let q = self.quaternion(index);
+        let v = nalgebra::Vector3::new(q[1], q[2], q[3]);
+        // Reference R = I + 2(vv' - (v.v)I + w[v]x), without normalization.
+        nalgebra::Matrix3::identity()
+            + 2.0
+                * (v * v.transpose() - v.norm_squared() * nalgebra::Matrix3::identity()
+                    + q[0] * v.cross_matrix())
     }
 }
 

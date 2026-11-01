@@ -65,3 +65,15 @@ pub use vjp::{
     CpuRasterVjp, PixelGradient, RASTER_VJP_CONTRACT_VERSION, RasterVjpOptions, RasterVjpOutput,
     SourceGradient,
 };
+
+mod view_color;
+pub use view_color::{MAX_COLOR_ROW_FLOATS, ViewColorInput, ViewColorOutput, evaluate_view_color};
+
+mod gpu_view_color;
+pub use gpu_view_color::{GpuViewColor, ViewColorMetrics, ViewColorOptions, view_color_bounds};
+
+mod native;
+pub use native::{
+    NativeForwardState, NativeModelGradients, NativeRenderBounds, NativeRenderOptions,
+    NativeRenderRequest, NativeRenderer,
+};

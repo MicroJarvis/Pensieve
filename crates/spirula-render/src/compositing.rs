@@ -351,6 +351,12 @@ fn validate_early_out(early_out: f64) -> Result<(), DomainError> {
 
 /// Walk scene SH0 without allocating a color table.
 pub(crate) fn preflight_scene_colors_f32(request: &RenderRequest) -> Result<(), DomainError> {
+    if let Some(native) = &request.native {
+        for &value in native.colors.iter().flatten() {
+            pack_f32(value)?;
+        }
+        return Ok(());
+    }
     for splat in request.scene.splats() {
         let c = sh0_to_color(vec3_array(&splat.dc()))?;
         for ch in c {
@@ -363,6 +369,9 @@ pub(crate) fn preflight_scene_colors_f32(request: &RenderRequest) -> Result<(), 
 pub(crate) fn collect_scene_sh0_colors(
     request: &RenderRequest,
 ) -> Result<Vec<[f64; 3]>, DomainError> {
+    if let Some(native) = &request.native {
+        return Ok(native.colors.clone());
+    }
     // Exact capacity=N (not Result<Vec>::collect growth). Host 24N peak assumes this.
     let mut colors = Vec::with_capacity(request.scene.len());
     for splat in request.scene.splats() {

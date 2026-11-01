@@ -386,7 +386,7 @@ impl CpuTrainingForward {
     }
 }
 
-fn finish_state(
+pub(crate) fn finish_state(
     request: &RenderRequest,
     options: TrainingForwardOptions,
     bins: TileBins,
@@ -503,10 +503,20 @@ fn request_digest(request: &RenderRequest) -> [u8; 32] {
             hash.update(value.to_bits().to_le_bytes());
         }
     }
+    if let Some(native) = &request.native {
+        hash.update(b"native-fp32-render-v1");
+        hash.update(native.source_digest);
+        for &value in native.raw_quats.iter().flatten() {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        for &value in native.colors.iter().flatten() {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+    }
     hash.finalize().into()
 }
 
-fn preflight(
+pub(crate) fn preflight(
     request: &RenderRequest,
     options: TrainingForwardOptions,
 ) -> Result<CompositeOptions, DomainError> {

@@ -114,3 +114,8 @@ libc++、ColorSpace header 与 class seam 的 SHA-256。
 来源和 result/checkpoint/viewport 的统一消费仍开放。默认各向同性组合更新
 问题仍按[受控审计](isotropic-update-evidence.md)处理，不以 epsilon 调整或
 容差放宽关闭。S02/S03/P5-F02 与最终同数据集质量/完整 wall time 门禁不升级。
+
+
+后续 [native render consumer](native-color-rendering.md) 已实际消费初始化模型的
+SH/SB 颜色并返回 CPU/GPU 梯度；上面的验证记录仍属于本 CPU 初始化切片。
+完整 image/GT/appearance 颜色链、native optimizer 和生产生命周期准入仍开放。
