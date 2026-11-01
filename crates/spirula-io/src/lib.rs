@@ -30,6 +30,7 @@ pub mod metashape;
 pub mod nerfstudio;
 pub mod perf;
 pub mod ply;
+pub mod prepared;
 pub mod preview;
 pub mod region_io;
 pub mod sample_workload;
@@ -57,6 +58,7 @@ pub use ply::{
     read_ply_points, read_ply_points_budgeted, read_ply_splats, read_ply_splats_budgeted,
     write_ply_splats, write_ply_splats_budgeted,
 };
+pub use prepared::{PREPARED_DATASET_SCHEMA, PreparedDataset, PreparedDatasetIdentity};
 pub use preview::{
     LoadedPreviewScene, PREVIEW_REQUEST_HARDCAP_BYTES, PREVIEW_REQUEST_SCHEMA,
     PREVIEW_REQUEST_VERSION, PreviewBudgets, PreviewRequestV1, decode_preview_png_rgb8,

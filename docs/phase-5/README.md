@@ -54,5 +54,9 @@ worktree/provenance→生产 API 观测→字段消费账本/重放→参考数�
 [评估契约](spirula-3dgs-parity-plan.md#71-正式评估口径已核对的固定行为)。
 原阶段代码 tip 和历史 verify 保留在各契约；它们不代表新复刻目标已通过。
 
+S02.1 的只读 prepared dataset 身份契约见
+[prepared-dataset.md](prepared-dataset.md)；它只绑定解析后的相机、点、split、变换和
+引用图像内容，不提前完成像素语义或流式 sampler。
+
 本次文档修改的验证记录统一见
 [详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。
