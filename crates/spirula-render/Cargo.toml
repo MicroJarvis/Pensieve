@@ -16,3 +16,6 @@ spirula-gpu = { path = "../spirula-gpu" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

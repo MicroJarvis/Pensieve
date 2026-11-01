@@ -456,7 +456,7 @@ fn decode_image(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_composite(
+pub(crate) fn dispatch_composite(
     ctx: &mut GpuContext,
     bins: &TileBins,
     sorted: &SortedRaster,

@@ -47,11 +47,16 @@ S03 的[参考种子数值实现](seed-initialization.md)已有 20 组固定源�
 S03 的[原生初始化模型 owner](initialized-model.md)保存完整 f32/WXYZ、SH/SB
 及 inactive 容量，区分源数量/n/capacity 和 stored/active 颜色布局；移交不复制
 张量。schema-3 真实 writer/checkpoint 已归档。生产仍使用旧 SH0/f64 step，
-新模型消费路径和版本化生命周期预算尚未接入。
+生产训练循环的新模型消费和版本化生命周期预算尚未接入。
 
 S02/S03 的[共享 point→splat CPU 颜色转换](seed-color-conversion.md)已接入
 初始化，覆盖六 gamut/五 transfer/线性编码的 3,600 对原生转换，模型 v2
 保存目标颜色空间；完整 image/GT/HDR/GPU 颜色管线仍开放。
+
+S05 的[原生颜色渲染消费](native-color-rendering.md)已将初始化 SoA 模型接入
+真实 CPU/GPU SH0–4/SB0–8 合成和完整容量梯度，保留 raw WXYZ、暖启动布局、
+保存身份和阶段资源界限。生产 native update、全生命周期新版本准入及完整
+image/GT/HDR 颜色链仍开放；不提升 P5-F02 或最终质量/耗时/UI 出口状态。
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|

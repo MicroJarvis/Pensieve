@@ -3,7 +3,6 @@ use crate::{RasterVjpOutput, RenderRequest, SourceGradient};
 use nalgebra::{Matrix2, SMatrix, Vector4};
 use spirula_core::{
     CancelToken, ContextKey, DomainError, ErrorCode, GaussianSplat, Mat3, SH_C0, Vec3,
-    quat_to_rotation, quat_wxyz,
 };
 use std::mem::size_of;
 
@@ -225,8 +224,10 @@ fn parameter_vjp(
             "nonzero adjoint for invalid/behind-camera projection",
         ));
     }
-    let q = Vector4::from_row_slice(&quat_wxyz(&splat.rotation()));
-    if !q.iter().all(|v| v.is_finite()) || (q.norm_squared() - 1.0).abs() > 1e-9 {
+    let q = Vector4::from_row_slice(&request.quaternion(g.source_index as usize));
+    if !q.iter().all(|v| v.is_finite())
+        || (!request.raw_rotation() && (q.norm_squared() - 1.0).abs() > 1e-9)
+    {
         return Err(error(
             ErrorCode::ValueOutOfRange,
             "rotation",
@@ -247,7 +248,7 @@ fn parameter_vjp(
     let mu = if u > xlo && u < xhi { 1.0 } else { 0.0 };
     let mv = if v > ylo && v < yhi { 1.0 } else { 0.0 };
     let j = SMatrix::<f64, 2, 3>::from_row_slice(&[fx / d, 0.0, cu / d, 0.0, -fy / d, cv / d]);
-    let rotation = quat_to_rotation(&splat.rotation());
+    let rotation = request.rotation_matrix(g.source_index as usize);
     let axes = view * rotation;
     let scales = splat.scales();
     let diagonal = Mat3::from_diagonal(&scales);
@@ -289,19 +290,31 @@ fn parameter_vjp(
     let mean = view.transpose() * gcamera;
     out.mean = [mean.x, mean.y, mean.z];
 
-    // R(q) = (w²-v.v)I + 2vv' + 2w[v]x, followed by q normalization.
+    // Legacy R(q) has normalization VJP; native raw R(q) has a constant
+    // identity term and no normalization. Their derivatives differ off-unit.
     let vector = Vec3::new(q[1], q[2], q[3]);
     let mut gq = Vector4::zeros();
-    gq[0] = gr.dot(&(2.0 * q[0] * Mat3::identity() + 2.0 * vector.cross_matrix()));
+    gq[0] = gr.dot(
+        &(if request.raw_rotation() {
+            2.0 * vector.cross_matrix()
+        } else {
+            2.0 * q[0] * Mat3::identity() + 2.0 * vector.cross_matrix()
+        }),
+    );
     for axis in 0..3 {
         let mut e = Vec3::zeros();
         e[axis] = 1.0;
-        let dr = -2.0 * vector[axis] * Mat3::identity()
-            + 2.0 * (e * vector.transpose() + vector * e.transpose())
-            + 2.0 * q[0] * e.cross_matrix();
+        let dr =
+            (if request.raw_rotation() { -4.0 } else { -2.0 }) * vector[axis] * Mat3::identity()
+                + 2.0 * (e * vector.transpose() + vector * e.transpose())
+                + 2.0 * q[0] * e.cross_matrix();
         gq[axis + 1] = gr.dot(&dr);
     }
-    let tangent = gq - q * q.dot(&gq);
+    let tangent = if request.raw_rotation() {
+        gq
+    } else {
+        gq - q * q.dot(&gq)
+    };
     out.rotation_wxyz = [tangent[0], tangent[1], tangent[2], tangent[3]];
     let opacity = splat.opacity();
     out.opacity_logit = g.opacity * opacity * (1.0 - opacity);

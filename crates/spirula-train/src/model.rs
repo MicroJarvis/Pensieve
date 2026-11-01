@@ -7,6 +7,8 @@ use spirula_core::{
 };
 use spirula_io::colmap::ColmapPoints3D;
 
+pub use spirula_core::ReferenceModelTensors;
+
 use crate::{SeedInitialization, SeedLayout, initialize_seed_points};
 
 pub const REFERENCE_MODEL_CONTRACT: &str = "reference-f32-soa-v2";
@@ -67,19 +69,6 @@ impl ReferenceModelLayout {
     pub fn initialization_peak_bytes(self) -> u64 {
         self.seed.host_peak_bound_bytes
     }
-}
-
-/// Borrowed native storage, including zero-filled inactive rows. WXYZ remains
-/// raw f32: creating this view never normalizes via a f64 UnitQuaternion.
-/// `features_sh` is row-major with `layout.basis().row_floats()` scalars/row.
-#[derive(Clone, Copy, Debug)]
-pub struct ReferenceModelTensors<'a> {
-    pub means: &'a [Vector3<f32>],
-    pub quats_wxyz: &'a [[f32; 4]],
-    pub scales_log: &'a [Vector3<f32>],
-    pub opacities_logit: &'a [f32],
-    pub features_dc: &'a [Vector3<f32>],
-    pub features_sh: &'a [f32],
 }
 
 /// Initialized native parameter state. Moving an initializer into this owner

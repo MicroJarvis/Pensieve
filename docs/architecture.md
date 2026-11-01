@@ -344,3 +344,11 @@ own GPU resources; persistent runs, checkpoints, and session commands remain
 later integration work. Early CLI `train` uses the same application owner via
 `produce_training_png_*` so PNG encode/atomic publish stay behind the
 application→io edge rather than a CLI→io dependency.
+
+
+P5-F02 的[原生模型渲染消费](phase-5/native-color-rendering.md)将只读
+`ReferenceModelTensors` 领域借用置于 core，由 train 保留模型 owner 并 re-export
+旧路径。render 的 bounded snapshot 复用投影/排序/合成/raster owners，新增
+SH/SB 颜色 WGSL family 和 raw-WXYZ 内部分支；UI/application 不直接访问这些
+张量。它不是第二个训练状态机，亦不替代尚未接入的 native optimizer/生命周期
+预算及完整结果/checkpoint/viewport owner。

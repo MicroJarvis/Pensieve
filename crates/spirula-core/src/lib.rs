@@ -98,3 +98,6 @@ pub use source_camera::{
     SKEW_BASE_FISHEYE, SKEW_BASE_PERSPECTIVE, SKEW_RADIAL_POLYNOMIAL, SKEW_RADIAL_RATIONAL, SKEWED,
     is_supported_source_model, project as source_project, rescale as source_rescale,
 };
+
+mod model_tensors;
+pub use model_tensors::ReferenceModelTensors;
