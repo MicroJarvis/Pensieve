@@ -4,6 +4,11 @@
 功能状态唯一来源为 [project-plan.md](../project-plan.md)，当前仍为 **P5-F02**。
 参考身份以 [reference-baseline.md](../phase-0/reference-baseline.md) 为准。
 
+提交级实现顺序、模块/状态方案、逐任务测试和合并条件见
+[执行任务书](spirula-3dgs-execution-tasks.md)。该任务书沿用 S00–S27，补充严格
+oracle、生产采样随机控制、初始化边界与 GPU 原地更新失败契约；未合并的工作
+不计入主线进度。本文定义范围/出口，任务书定义下一步如何实施。
+
 ## 1. 目标、范围和完成定义
 
 完整复刻固定提交 `9a24f09927944a795e7ba1bd8243a625bf419479` 中
@@ -237,8 +242,13 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
   固定 seed 不能替代固定 draw，也不能证明跨语言随机分布实现相同。
 - 触发 trace 调用生产 `densify_grows_at` 等谓词，覆盖边界前/当步/后一步。
   `refine_start+refine_every` 不一定是首个 refine，不能用推算标签冒充观测。
-- 原生 `engine_train_parity` 使用人工配置、固定 bin/tile 且关闭 densify；它可作
-  该 recipe 的 engine golden，不能冒充 TrainerSession 的默认采样、初始化或增长。
+- 原生 `engine_train_parity` 使用人工配置、固定 bin/tile 且关闭增长，不能冒充
+  TrainerSession 默认采样、初始化或增长。该人工配置还可能通过每步 size clip
+  产生非有限 scale；必须先审计原始张量与 recipe。PASS 或忽略非有限值的比较
+  不能使其成为健康更新 golden，详见[执行任务书 §2.1](spirula-3dgs-execution-tasks.md#21-已核对必须落实的参考陷阱)。
+- `seed_splats` 的固定 seed 不控制 DataManager 的时钟采样 seed；同命令重复
+  不能直接算作同 seed 配对。S00 必须先验收生产随机控制接缝和 frame trace，
+  正式质量/速度测试不得用回放 batch 替代完整生产采样工作量。
 - A–D 是同一 S00 的证据链；某一步验证通过不提升 P5-F02 状态。量化/appearance/
   refinement 的完整分支仍在所属切片补齐并于 S24 关账，S00 不宣称已全部覆盖。
 
@@ -298,6 +308,9 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
 - 对齐 uniform/deficit、尺寸 group 抽样、batch/split_batch、max_batch_per_epoch、
   epoch/渐进分辨率 setpoint/渐进 cap；保存 CPU/GPU RNG、group/游标/deficit 状态，
   不只保存 seed。记录每步 frame/slot/divisor；预取完成顺序不得改变提交顺序。
+- 初始化 mt19937(42) 与 DataManager mt19937_64 分流核验；后者配置 seed=0
+  时使用 steady_clock，TrainerSession setup 没有赋非零 seed。依赖 S00 的实际
+  生产控制接缝，不虚构 CLI seed 参数；受控训练、固定 draw 重放和未控重复分报。
 - 明确零起始 step、显示步数、Adam counter、SH/warmup/save/eval/refine 边界；
   max_steps 的 LR 时域不能混作训练终止步数。不能以同 seed 的 Rust StdRng
   替代参考 RNG/分布。batch reduction 与 loss 分母按参考，不默认平均即相同。
@@ -352,6 +365,9 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
 - 窄化 train kernel families/version/layout，继承 context/generation、submit/
   timeout/OOM 契约。取消在安全边界生效；原地 GPU 更新后出错必须使该 run 不可
   继续，并从完整状态恢复，不能宣称没有实际实现的回滚。
+- 同步迁移当前 `worker.rs::TrainingStep` 的“任何 Err 不改状态”约定：明确
+  提交前可重试失败与原地写入后不可继续失败，application 统一终态与恢复，
+  不在升级设备常驻时保留无法兑现的无条件原子性承诺。
 - 验收：CPU/WGSL 一步/多步、故障/释放/快照一致性，每步上传/读回/同步计数，
   cold/warm pipeline 分开测。
 
@@ -663,6 +679,9 @@ SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify
 binary 身份已核对；从第 5.2 节 A–D 完成严格 provenance 校验和可重放 oracle，
 再依次执行 E–H 的真实计划/预处理/初始化/调度。P5-F02 保持当前；
 本次只是计划更新，不改变任何实现完成状态，也不宣布训练里程碑完成。
+实际提交采用[任务书](spirula-3dgs-execution-tasks.md)中的子任务：S00.1–S00.7
+先验收身份/采集/typed manifest，再完成健康生产张量、随机控制及门禁冻结；
+其后按六批依赖顺序推进。没有 S00 的可重放依据，不以旧 Truck 跑分调参替代。
 
 ## 9. 本次文档变更的验证记录
 
@@ -714,3 +733,23 @@ binary 身份已核对；从第 5.2 节 A–D 完成严格 provenance 校验和�
   此次不修改脚本或弱化门禁；**verify 通过不包含严格 reference provenance 验收**。
 - `git diff --check` 通过；本次不以 workspace/GPU 历史测试代替完整策略、正式
   数据集质量/速度、新进程恢复或 UI 交互的后续验收。
+
+### 9.2 提交级实现任务书验证（2026-11-01）
+
+本次在 `31a3627` 上新增执行任务书并同步五份入口/计划文档，共六份 Markdown。
+将 28 个 S 切片分解为 52 个唯一子任务，补入实际采样随机源、健康生产 oracle、
+初始化边界和 worker 原地更新失败契约；未修改 Rust/Cargo/WGSL，不提升状态。
+
+- 独立脚本核对 52 个子任务 ID 无重复，S00–S27 全覆盖；全局 ID 仍为 75 个，
+  唯一当前仍为 P5-F02。参考源码 HEAD 与 tracked cleanliness 已核对，源码中
+  的 seed/KNN/all_same/每步 size clip 和现有 Rust consumer 已逐项复查。
+- 在本次独立 worktree 运行第 8 节完整命令，reference 指向干净固定提交
+  worktree，设置 `SPIRULA_REQUIRE_RENDER_GPU=1`：**verify 8/8，143.1 s**。
+  fixtures/docs/policy/fmt/check/workspace tests/clippy/diff 通过；入口和编译
+  日志确认来自本次工作树。原始日志为 `artifacts/execution-plan/verify.log`。
+- 同次仍有 `reference baseline: warning (not a verify failure)`：主线脚本
+  对 `.git` 文件的已知误判尚待 S00.1 修复。这里的 verify 通过不包含严格
+  provenance、健康训练张量或完整策略的对照验收；没有弱化该缺口。
+- 收尾后重新运行 docs 与 `git diff --check`：文档检查通过，75 features、
+  67 files、354 links、26 error codes；本次只完成计划文档交付，后续实现
+  从 S00.1–S00.7 开始验收。

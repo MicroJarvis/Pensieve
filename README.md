@@ -35,6 +35,13 @@ gate. Section 5.2 of the plan gives the initial A–H implementation tasks, and
 section 7.1 fixes formal metrics to pre-quantization float images and mean
 per-image PSNR. Earlier PNG benchmarks remain diagnostic results.
 
+The [commit-level task book](docs/phase-5/spirula-3dgs-execution-tasks.md)
+defines 52 subtasks with code seams, state migrations and acceptance tests.
+The first gate covers strict provenance, safe capture, typed production goldens
+and RNG control: the reference's fixed initialization seed does not control its
+default clock-seeded image sampler. Unmerged oracle work and native test PASS
+messages do not establish healthy production training or paired-seed parity.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.

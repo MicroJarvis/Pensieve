@@ -246,3 +246,13 @@ rebuild the oracle and bind effective defaults, source/build/binary/data hashes
 before generating new acceptance goldens. The earlier Truck diagnostic is not
 a final parity gate. Each reachable optional branch needs execution evidence;
 being default-off or explicitly rejected in Rust does not complete coverage.
+
+The [commit-level task book](../phase-5/spirula-3dgs-execution-tasks.md) specifies
+implementation seams and acceptance per slice. C-TRN-10 must preserve exact
+selected-row KNN/repeat semantics and the reference's actual uniform-color
+predicate. C-TRN-11 must control and record the production sampler RNG; model
+initialization seed 42 does not control the default clock-seeded DataManager.
+C-TRN-12 must migrate the existing unconditional no-mutation-on-error worker
+contract before using in-place GPU updates. These remain requirements, not
+new completion evidence; native parity PASS without raw finite-state auditing
+does not close the production oracle gate.
