@@ -18,6 +18,7 @@ recognizes three historical schema-1 writer families and schema 2, covered by
 | Initial S01 | Both ledger and resolved max_steps; original memory estimates; independent termination/LR horizons |
 | Later S01 | Both strategy fields; later memory estimator; independent horizons |
 | Schema 2 | Versioned writer introduced by the compatibility repair; same historical memory estimator |
+| Schema 3 (current) | Explicit existing-SH0-step payload scope, real f64 layouts and render owner stage/per-buffer limits; archived before initialized model admission changes |
 
 The private decoded format controls serialization and validation. An old plan
 keeps its original schema, field presence, config, horizons, memory formula and
@@ -67,7 +68,7 @@ matching checkpoint when rollback is required.
 
 The historical writer tool exports exact commits, invokes their real resolver,
 performs one Adam update, then writes checkpoints with sampler cursor one.
-There are eight plan/checkpoint pairs across four writer revisions. Tests cover
+There are ten plan/checkpoint pairs across five writer revisions. Tests cover
 exact canonical bytes/digests, stop/LR horizons, moments and sampler round-trip,
 malformed layout/version/max_steps, public-format mutations, unsupported legacy
 breakdown and explicit real-GPU re-admission without checkpoint relabeling.
@@ -90,3 +91,9 @@ wall-time, initialization, memory-plan correctness or full checkpoint resume.
   performs a real CPU training update to step two, and checks original stop
   and LR horizons, moments and sampler continuation. The required-GPU test
   in that suite performs real device re-admission without allocations.
+
+The subsequent [initialized model contract](initialized-model.md) adds actual
+schema-3 writer/checkpoint fixtures from `0cfb101`, including CPU worker
+continuation and live GPU re-admission. The writer is still schema 3; this
+addition freezes its current bytes before any future initialized-count/capacity
+formula change. It does not make schema 3 use the new native model.

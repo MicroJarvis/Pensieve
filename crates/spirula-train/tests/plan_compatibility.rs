@@ -17,9 +17,12 @@ const STRATEGY_V2: &str =
     include_str!("../../../fixtures/train-plan/strategy-v2/default.plan.json");
 const STRATEGY_V2_HORIZONS: &str =
     include_str!("../../../fixtures/train-plan/strategy-v2/separate-horizons.plan.json");
+const STEP_V3: &str = include_str!("../../../fixtures/train-plan/step-v3/default.plan.json");
+const STEP_V3_HORIZONS: &str =
+    include_str!("../../../fixtures/train-plan/step-v3/separate-horizons.plan.json");
 
 #[test]
-fn actual_schema1_writers_remain_readable_without_digest_or_payload_changes() {
+fn actual_archived_writers_remain_readable_without_digest_or_payload_changes() {
     for (text, iterations) in [
         (LEGACY, 100),
         (LEGACY_HORIZONS, 3),
@@ -29,6 +32,8 @@ fn actual_schema1_writers_remain_readable_without_digest_or_payload_changes() {
         (STRATEGY_INITIAL_HORIZONS, 100),
         (STRATEGY_V2, 100),
         (STRATEGY_V2_HORIZONS, 100),
+        (STEP_V3, 100),
+        (STEP_V3_HORIZONS, 100),
     ] {
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
         let plan = TrainPlan::from_json(text).unwrap();
@@ -50,6 +55,7 @@ fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
         "strategy-initial-v1",
         "strategy-v1",
         "strategy-v2",
+        "step-v3",
     ] {
         for name in ["default", "separate-horizons"] {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -80,7 +86,7 @@ fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
 
 #[test]
 fn malformed_strategy_layout_cannot_fall_back_to_legacy_defaults() {
-    for text in [LEGACY, STRATEGY, STRATEGY_V2] {
+    for text in [LEGACY, STRATEGY, STRATEGY_V2, STEP_V3] {
         for mutation in ["schema", "ledger", "max_steps", "required_bytes", "stop"] {
             let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
             match mutation {
@@ -156,14 +162,15 @@ fn live_readmission_is_explicit_and_keeps_old_checkpoint_identity() {
             return;
         }
     };
-    for text in [
-        LEGACY_HORIZONS,
-        STRATEGY_INITIAL_HORIZONS,
-        STRATEGY_HORIZONS,
-        STRATEGY_V2_HORIZONS,
+    for (text, historical) in [
+        (LEGACY_HORIZONS, true),
+        (STRATEGY_INITIAL_HORIZONS, true),
+        (STRATEGY_HORIZONS, true),
+        (STRATEGY_V2_HORIZONS, true),
+        (STEP_V3_HORIZONS, false),
     ] {
         let old = TrainPlan::from_json(text).unwrap();
-        assert!(old.is_legacy());
+        assert_eq!(old.is_legacy(), historical);
         let current = old
             .re_admit(GpuCapabilitySnapshot::from_device_report(
                 context.report().unwrap(),
@@ -212,6 +219,7 @@ fn historical_worker_resume_preserves_stop_horizon_and_restored_adam() {
         ("strategy-initial-v1", 100),
         ("strategy-v1", 100),
         ("strategy-v2", 100),
+        ("step-v3", 100),
     ] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         let dir = root.join("train-plan").join(family);

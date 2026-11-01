@@ -18,6 +18,7 @@ mod camera;
 mod camera_math;
 mod camera_model;
 mod cancel;
+mod color_basis;
 mod config;
 mod config_bind;
 mod config_doc;
@@ -44,6 +45,7 @@ pub use camera_model::{
     demote_distortion, has_distortion, is_compiled_pair, promote_distortion, redistort_decision,
 };
 pub use cancel::{CancelReason, CancelToken};
+pub use color_basis::{ActiveColorBasis, ColorBasis};
 pub use config::{
     ChoiceKind, FieldSpec, FieldType, TRAIN_CONFIG_FIELD_COUNT, TRAIN_CONFIG_FIELDS,
     TRAIN_CONFIG_SECTIONS, TRAIN_CONFIG_TIERS, TrainConfig, field_spec,

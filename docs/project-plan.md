@@ -265,6 +265,9 @@ Phase 5 退出条件：P5-F01 至 P5-F08 全部有 session 事件和 checkpoint 
 已有 SH0/pinhole 实现和早期 train/resume/Slint 探针不提升完整功能状态。
 [参考种子数值实现](phase-5/seed-initialization.md)已有原生对照，生产模型数量/
 容量/颜色基和预算接入仍开放，不提升 P5-F02 或完整训练状态。
+[原生初始化模型契约](phase-5/initialized-model.md)已提供完整 f32/WXYZ 数组
+所有权与 stored/active SH/SB 布局，保留 inactive 容量；真实 schema-3
+writer/checkpoint 已归档。生产消费和新版本预算仍开放，状态保持 P5-F02 当前。
 [prepared RGB8 内容绑定](phase-5/prepared-dataset.md)已进入生产训练/恢复并验证
 同一字节缓冲；完整预处理/辅助输入和默认各向同性 GPU 恢复轨迹仍未验收。
 

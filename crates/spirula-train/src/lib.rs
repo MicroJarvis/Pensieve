@@ -19,3 +19,7 @@ mod initialization;
 pub use initialization::{
     SEED_RNG_PROFILE, SeedInitialization, SeedLayout, initialize_seed_points,
 };
+mod model;
+pub use model::{
+    REFERENCE_MODEL_CONTRACT, ReferenceModelLayout, ReferenceModelTensors, ReferenceSplatModel,
+};

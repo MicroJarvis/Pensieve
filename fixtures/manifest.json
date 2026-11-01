@@ -290,13 +290,13 @@
     },
     {
       "path": "train-init/seed-splats.json",
-      "bytes": 137956,
-      "sha256": "589a1c386322c91ea19c4fe62bf4aaf9e1fd045fd4f7ac9187ef516e41e6fe77"
+      "bytes": 175282,
+      "sha256": "3c3f98f9b4d92982ffa9fe101b6535dee76b111629e6ab403b2df3a710f8db6e"
     },
     {
       "path": "train-plan/README.md",
-      "bytes": 635,
-      "sha256": "36e0d602d39cc07f828332b52b401bafe57adfa4b18b3f942d7bd96df51f1c84"
+      "bytes": 862,
+      "sha256": "f4fda48fc4ab3f3098b699d016b6c68f9ea733858e3fe0e4807518a45ceb5932"
     },
     {
       "path": "train-plan/legacy-v1/default.checkpoint.json",
@@ -317,6 +317,26 @@
       "path": "train-plan/legacy-v1/separate-horizons.plan.json",
       "bytes": 7952,
       "sha256": "c67d14fca11815d2a24bb87e69bd64bae651be5bee56ee18ba30104b1302aa14"
+    },
+    {
+      "path": "train-plan/step-v3/default.checkpoint.json",
+      "bytes": 2133,
+      "sha256": "0bfa74aa57929b8c656e0a4796b03934bdc52e06052ff87bde45a1ed563e6e72"
+    },
+    {
+      "path": "train-plan/step-v3/default.plan.json",
+      "bytes": 35447,
+      "sha256": "f96692d1a229bfd1d0b5be0e33c324af56027fd7c30589630875f4eab1ebc263"
+    },
+    {
+      "path": "train-plan/step-v3/separate-horizons.checkpoint.json",
+      "bytes": 2133,
+      "sha256": "f9468f5ea88d38d5e09d522acff40d55533853121f6561d41fe21a92d535d570"
+    },
+    {
+      "path": "train-plan/step-v3/separate-horizons.plan.json",
+      "bytes": 35440,
+      "sha256": "7c87a9051c6b1b31a7f7edac30d317e13e7d3cdfc0b5fe356d7da6a59555c286"
     },
     {
       "path": "train-plan/strategy-initial-v1/default.checkpoint.json",

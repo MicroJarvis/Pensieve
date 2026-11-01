@@ -9,3 +9,7 @@ original digest association; reading never silently re-admits or migrates them.
 The family and writer commit are recorded in the generator README. These are
 small synthetic Rust compatibility examples, not reference-Spirula training
 goldens or final PSNR/time benchmark data.
+
+Five writer families cover schema 1/2/3. `step-v3` was captured from the actual
+`0cfb101` writer before changing initialized model/count/capacity admission;
+the current schema-3 writer and its memory formula remain unchanged.

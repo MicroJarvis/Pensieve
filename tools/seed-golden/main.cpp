@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "color_spec_observer.h"
 
 #ifndef _LIBCPP_VERSION
 #error This fixture profile requires libc++; another standard library is a separate RNG oracle.
@@ -61,7 +62,18 @@ void emit(const Case& c) {
     if(config.scale_init) std::cout << *config.scale_init; else std::cout << "null";
     std::cout << ",\"opacity_init\":";
     if(config.opacity_init) std::cout << *config.opacity_init; else std::cout << "null";
-    std::cout << "}"
+    const ColorBasis basis{c.sh, c.lobes};
+    std::cout << "},\"stored_basis\":{\"sh_cells\":" << basis.sh_coeffs()
+        << ",\"sb_cells\":" << basis.sb_coeffs() << ",\"launches\":[";
+    bool first = true;
+    for (int requested : {-1, 0, 1, 2, 3, 4, 99}) {
+        const auto spec = vkk::color_spec(ColorBasis{requested, c.lobes}, basis.coeffs());
+        std::cout << (first ? "" : ",") << "{\"requested\":" << requested
+            << ",\"sh_degree\":" << spec.sh_degree << ",\"sb_lobes\":" << spec.sb_lobes
+            << ",\"sb_base\":" << spec.sb_base << '}';
+        first = false;
+    }
+    std::cout << "]}"
         << ",\"color\":{\"point_is_splat\":" << (color.point_is_splat()?"true":"false")
         << ",\"point_linear\":" << (color.point_linear?"true":"false")
         << ",\"splat_linear\":" << (color.splat_linear?"true":"false") << "}";
@@ -123,6 +135,7 @@ int main() {
     cases.push_back({"degree-one",xyz,rgb,16,0.25f,false,1});
     cases.push_back({"degree-two",xyz,rgb,16,0.25f,false,2});
     cases.push_back({"eight-lobes",xyz,rgb,16,0.25f,false,0,8});
+    cases.push_back({"mixed-sh4-eight-lobes-preallocated",xyz,rgb,8,0.25f,true,4,8});
     std::cout << "{\"libcpp_version\":" << _LIBCPP_VERSION << ",\"cases\":[";
     for (size_t i=0;i<cases.size();++i) { if(i) std::cout << ',';emit(cases[i]); }
     std::cout << "],\"rng\":{\"seed\":42,\"mt19937_u32\":";
