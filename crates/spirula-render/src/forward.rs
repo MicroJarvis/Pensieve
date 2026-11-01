@@ -570,7 +570,7 @@ fn preflight(
     Ok(composite.capped())
 }
 
-fn retained_upper_bytes(
+pub(crate) fn retained_upper_bytes(
     n: u64,
     p: u64,
     t: u64,

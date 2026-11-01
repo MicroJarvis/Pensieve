@@ -44,6 +44,8 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
   preflight，计入实际 f64 参数/Adam、保存态及 update 临时数组。计划层仍须
   接入 owner 的真实界限并覆盖初始化/增长/快照生命周期；不能用现有精确边界
   单测证明估计式本身正确。
+  [render owner 查询](render-resource-bounds.md)已提供 source×tile/pair-cap 的
+  无分配阶段字节界限，并区分最大单 buffer 与总 GPU 峰值；尚待新版本计划接入。
 
 **执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
 不是实际训练消费者的能力证明。当前训练仍强制 SH0、默认 L2/Adam，GPU step
