@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Offline historical Rust writers; no hand-authored plan digest or moments.
+set -euo pipefail
+compat_tool="$(cd "$(dirname "$0")" && pwd)"
+compat_repo="$(git -C "$compat_tool" rev-parse --show-toplevel)"
+compat_output="${1:?pass a fresh output directory}"
+mkdir "$compat_output"
+compat_output="$(cd "$compat_output" && pwd)"
+compat_tmp="$(mktemp -d "${TMPDIR:-/tmp}/spirula-plan-compat.XXXXXX")"
+trap 'rm -rf "$compat_tmp"' EXIT
+for compat_case in \
+  legacy-v1:cdfeb64a9864b0ebed866279a1f49ed15fbd7435 \
+  strategy-initial-v1:51b1798ce00f0f8a1fc31ec6706f6ce60ec4b31c \
+  strategy-v1:4297462ea49384befe83d2bf1d315139bc185617; do
+  compat_family="${compat_case%%:*}"
+  compat_revision="${compat_case#*:}"
+  compat_source="$compat_tmp/$compat_family/source"
+  compat_driver="$compat_tmp/$compat_family/driver"
+  mkdir -p "$compat_source" "$compat_driver/src"
+  git -C "$compat_repo" archive "$compat_revision" | tar -x -C "$compat_source"
+  cp "$compat_tool/main.rs" "$compat_driver/src/main.rs"
+  cat > "$compat_driver/Cargo.toml" <<EOF
+[package]
+name = "spirula-plan-compat-writer"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+spirula-core = { path = "$compat_source/crates/spirula-core" }
+spirula-io = { path = "$compat_source/crates/spirula-io" }
+spirula-render = { path = "$compat_source/crates/spirula-render" }
+spirula-train = { path = "$compat_source/crates/spirula-train" }
+EOF
+  cargo run --offline --manifest-path "$compat_driver/Cargo.toml" -- \
+    "$compat_output/$compat_family"
+done

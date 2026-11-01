@@ -61,12 +61,14 @@ adapter 身份返回 `SP-GPU-001`；不支持的训练选项返回 `SP-INP-004`�
 
 ## 持久化与恢复
 
-`TrainPlan::to_json` 输出 schema version 1、digest version
+`TrainPlan::to_json` 对新计划输出 schema version 2、digest version
 `sha256-canonical-json-v1`、规范化 payload 和 SHA-256 digest。
 `TrainPlan::from_json` 验证 schema/digest 版本、payload digest、未知字段 JSON、
 预算、resolved 选项、字段 consumer、资源估算和配置可读性；修改 payload 或版本会稳定失败。
-缺少 `max_steps` 的旧 resolved 段会回落到 `iterations`；缺少 `field_consumers`
-时完整性校验会拒绝。重新读取后再次 `to_json` 会得到相同的 digest 和规范化文本。
+[兼容读取契约](train-plan-compatibility.md)覆盖三个历史 schema-1 writer，保留
+字段存在性、旧迭代语义、旧预算与原 digest；不补造 ledger 或静默迁移检查点。
+不完整的新布局拒绝。`re_admit` 是显式的真实 GPU 重新准入，产生新版本和摘要，
+不修改旧 plan/checkpoint。重新读取后 `to_json` 保持原规范化文本。
 
 ## 证据
 

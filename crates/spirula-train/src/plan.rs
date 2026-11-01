@@ -20,7 +20,7 @@ use spirula_gpu::{
 
 use crate::strategy::expand_train_config;
 
-pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 1;
+pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 2;
 pub const TRAIN_PLAN_DIGEST_VERSION: &str = "sha256-canonical-json-v1";
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
@@ -349,6 +349,7 @@ pub struct ResolvedGpuPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrainPlan {
+    format: PlanFormat,
     pub schema_version: u64,
     pub digest_version: String,
     pub config: String,
@@ -360,6 +361,48 @@ pub struct TrainPlan {
     pub budget: PlanBudget,
     pub required_device_bytes: u64,
     pub digest: String,
+}
+
+// Three incompatible writers used schema 1. Keep the decoded family private so
+// mutating public fields cannot silently switch its signed payload layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanFormat {
+    LegacyV1,
+    StrategyInitialV1,
+    StrategyV1,
+    CurrentV2,
+}
+
+impl PlanFormat {
+    fn schema_version(self) -> u64 {
+        match self {
+            Self::LegacyV1 | Self::StrategyInitialV1 | Self::StrategyV1 => 1,
+            Self::CurrentV2 => TRAIN_PLAN_SCHEMA_VERSION,
+        }
+    }
+
+    fn read(schema: u64, object: &Map<String, Value>) -> Result<Self, DomainError> {
+        let ledger = object.contains_key("field_consumers");
+        let max_steps = object
+            .get("resolved")
+            .and_then(Value::as_object)
+            .is_some_and(|resolved| resolved.contains_key("max_steps"));
+        match (schema, ledger, max_steps) {
+            (1, false, false) => Ok(Self::LegacyV1),
+            (1, true, true) => Ok(Self::StrategyV1),
+            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV2),
+            (1 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
+                ErrorCode::MalformedRecord,
+                "plan_layout",
+                "plan contains incomplete strategy fields",
+            )),
+            _ => Err(error(
+                ErrorCode::UnsupportedVersion,
+                "schema_version",
+                "unsupported train plan version",
+            )),
+        }
+    }
 }
 
 /// Resolve compatibility config into an executable, capability-checked plan.
@@ -465,6 +508,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     };
     let config_json = config.to_current_json()?;
     let mut plan = TrainPlan {
+        format: PlanFormat::CurrentV2,
         schema_version: TRAIN_PLAN_SCHEMA_VERSION,
         digest_version: TRAIN_PLAN_DIGEST_VERSION.to_owned(),
         config: config_json,
@@ -495,6 +539,7 @@ impl TrainPlan {
     }
 
     pub fn compute_digest(&self) -> Result<String, DomainError> {
+        self.validate_format()?;
         validate_digest_version(&self.digest_version)?;
         let bytes = serde_json::to_vec(&self.payload_value()).map_err(|_| {
             error(
@@ -521,7 +566,68 @@ impl TrainPlan {
     /// Recompute the checked simultaneous-lifetime estimate for diagnostics
     /// without allocating any model, image, or GPU buffers.
     pub fn memory_breakdown(&self) -> Result<PlanMemoryBreakdown, DomainError> {
+        if matches!(
+            self.format,
+            PlanFormat::LegacyV1 | PlanFormat::StrategyInitialV1
+        ) {
+            return Err(error(
+                ErrorCode::UnsupportedVersion,
+                "memory_breakdown",
+                "legacy plans have historical aggregate estimates; re-admit explicitly for a current breakdown",
+            ));
+        }
         estimate_memory(&self.dataset, &self.resolved)
+    }
+
+    /// Old plans keep their signed payload, historical estimates, and stop
+    /// horizon. Re-admission is explicit and changes checkpoint identity.
+    pub fn is_legacy(&self) -> bool {
+        self.format != PlanFormat::CurrentV2
+    }
+
+    /// Resolve the stored effective config against a new live GPU snapshot.
+    /// Does not mutate this plan or rewrite checkpoints belonging to it.
+    pub fn re_admit(&self, gpu: GpuCapabilitySnapshot) -> Result<Self, DomainError> {
+        self.verify_digest()?;
+        validate_loaded_plan(self)?;
+        let loaded = LoadedTrainConfig::parse(&self.config)?;
+        let mut request = TrainPlanRequest::new(loaded.config, self.dataset.clone(), Some(gpu))
+            .with_production_gpu_guard();
+        request.unknown_fields = self.unknown_fields.clone();
+        request.budget = self.budget.clone();
+        let mut result = resolve_train_plan(&request)?;
+        // Config is already effective: record its original preset without
+        // applying that preset (and overwriting edits) a second time.
+        if let Some(preset) = self
+            .field_consumers
+            .iter()
+            .find(|entry| entry.field == "preset")
+        {
+            if let Some(target) = result
+                .field_consumers
+                .iter_mut()
+                .find(|entry| entry.field == "preset")
+            {
+                target.resolved.clone_from(&preset.resolved);
+            }
+            result.digest = result.compute_digest()?;
+        }
+        Ok(result)
+    }
+
+    fn validate_format(&self) -> Result<(), DomainError> {
+        if self.schema_version != self.format.schema_version()
+            || (self.format == PlanFormat::LegacyV1
+                && (!self.field_consumers.is_empty()
+                    || self.resolved.max_steps != self.resolved.iterations))
+        {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "plan_layout",
+                "plan fields do not match the decoded format",
+            ));
+        }
+        Ok(())
     }
 
     pub fn to_json(&self) -> Result<String, DomainError> {
@@ -567,13 +673,7 @@ impl TrainPlan {
                     "schema version missing",
                 )
             })?;
-        if schema_version != TRAIN_PLAN_SCHEMA_VERSION {
-            return Err(error(
-                ErrorCode::UnsupportedVersion,
-                "schema_version",
-                "unsupported train plan version",
-            ));
-        }
+        let mut format = PlanFormat::read(schema_version, object)?;
         // Rebuilding the typed view is intentionally strict; the canonical
         // resolver remains the authority for creating new plans.
         let config = object
@@ -596,6 +696,11 @@ impl TrainPlan {
                     "required device bytes missing",
                 )
             })?;
+        if format == PlanFormat::StrategyV1
+            && required_device_bytes == legacy_memory_requirements(&dataset, &resolved)?.1
+        {
+            format = PlanFormat::StrategyInitialV1;
+        }
         let unknown_fields = parse_unknown(object.get("unknown_fields"))?;
         let digest_version = object
             .get("digest_version")
@@ -610,6 +715,7 @@ impl TrainPlan {
             .to_owned();
         validate_digest_version(&digest_version)?;
         let plan = Self {
+            format,
             schema_version,
             digest_version,
             config,
@@ -641,7 +747,7 @@ impl TrainPlan {
             .iter()
             .map(|field| json!({"name": field.name, "raw": field.raw}))
             .collect::<Vec<_>>();
-        json!({
+        let mut payload = json!({
             "schema_version": self.schema_version,
             "digest_version": self.digest_version,
             "config": self.config,
@@ -659,7 +765,16 @@ impl TrainPlan {
             "gpu": {"adapter_name": self.gpu.adapter_name, "backend": self.gpu.backend, "subgroup": self.gpu.subgroup, "shader_f16": self.gpu.shader_f16, "timestamp_query": self.gpu.timestamp_query, "float32_atomic_add": self.gpu.float32_atomic_add, "max_buffer_size": self.gpu.max_buffer_size, "max_storage_buffers_per_shader_stage": self.gpu.max_storage_buffers_per_shader_stage, "max_compute_workgroup_storage_size": self.gpu.max_compute_workgroup_storage_size},
             "budget": {"host_bytes": self.budget.host_bytes, "device_bytes": self.budget.device_bytes},
             "required_device_bytes": self.required_device_bytes,
-        })
+        });
+        if self.format == PlanFormat::LegacyV1 {
+            let object = payload.as_object_mut().expect("plan object");
+            object.remove("field_consumers");
+            object["resolved"]
+                .as_object_mut()
+                .expect("resolved object")
+                .remove("max_steps");
+        }
+        payload
     }
 }
 
@@ -857,6 +972,7 @@ fn first_disallowed_nonfinite(value: &spirula_core::JsonValue, path: &str) -> Op
 }
 
 pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> {
+    plan.validate_format()?;
     validate_digest_version(&plan.digest_version)?;
     plan.dataset.validate()?;
     plan.budget.validate()?;
@@ -872,17 +988,25 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
         return Err(no_gpu("resolved GPU limits are insufficient"));
     }
     validate_resolved_options(&plan.resolved)?;
-    let memory = estimate_memory(&plan.dataset, &plan.resolved)?;
-    if memory.host_peak_bytes > plan.budget.host_bytes {
+    let (required_host, required_device) = if matches!(
+        plan.format,
+        PlanFormat::LegacyV1 | PlanFormat::StrategyInitialV1
+    ) {
+        legacy_memory_requirements(&plan.dataset, &plan.resolved)?
+    } else {
+        let memory = estimate_memory(&plan.dataset, &plan.resolved)?;
+        (memory.host_peak_bytes, memory.device_peak_bytes)
+    };
+    if required_host > plan.budget.host_bytes {
         return Err(error(
             ErrorCode::IntegrityMismatch,
             "host_bytes",
             "resolved host budget does not match the plan",
         ));
     }
-    if memory.device_peak_bytes != plan.required_device_bytes
-        || memory.device_peak_bytes > plan.budget.device_bytes
-        || memory.device_peak_bytes > plan.gpu.max_buffer_size
+    if required_device != plan.required_device_bytes
+        || required_device > plan.budget.device_bytes
+        || required_device > plan.gpu.max_buffer_size
     {
         return Err(error(
             ErrorCode::IntegrityMismatch,
@@ -894,13 +1018,21 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
     loaded.config.validate()?;
     validate_nonfinite_config(&loaded.config)?;
     validate_numeric_and_combinations(&loaded.config)?;
-    let expected_resolved = resolve_options(&loaded.config)?;
+    let mut expected_resolved = resolve_options(&loaded.config)?;
+    if plan.format == PlanFormat::LegacyV1 {
+        // Historical writer used max_steps as termination, before separating
+        // stop and LR horizons. Reading cannot change a checkpoint's meaning.
+        expected_resolved.iterations = expected_resolved.max_steps;
+    }
     if expected_resolved != plan.resolved {
         return Err(error(
             ErrorCode::IntegrityMismatch,
             "resolved",
             "resolved options do not match the compatibility config",
         ));
+    }
+    if plan.format == PlanFormat::LegacyV1 {
+        return Ok(());
     }
     let preset = plan
         .field_consumers
@@ -917,6 +1049,38 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
         ));
     }
     Ok(())
+}
+
+// Frozen cdfeb64 writer contract, retained solely for validating old plans.
+// These aggregate estimates are not current runtime allocation guarantees.
+fn legacy_memory_requirements(
+    dataset: &DatasetSummary,
+    resolved: &ResolvedTrainOptions,
+) -> Result<(u64, u64), DomainError> {
+    let pixels = u64::from(dataset.max_width)
+        .checked_mul(u64::from(dataset.max_height))
+        .and_then(|count| count.checked_mul(dataset.train_images));
+    let host = pixels
+        .and_then(|count| count.checked_mul(3))
+        .and_then(|bytes| bytes.checked_add(dataset.point_count.checked_mul(32)?))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "legacy host estimate overflow",
+            )
+        })?;
+    let device = pixels
+        .and_then(|count| count.checked_mul(16))
+        .and_then(|bytes| bytes.checked_add(resolved.max_splats.checked_mul(64)?))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "device_bytes",
+                "legacy device estimate overflow",
+            )
+        })?;
+    Ok((host, device))
 }
 
 fn validate_resolved_options(options: &ResolvedTrainOptions) -> Result<(), DomainError> {
@@ -1317,11 +1481,13 @@ fn parse_resolved(value: Option<&Value>) -> Result<ResolvedTrainOptions, DomainE
         )
     })?;
     let iterations = required_u64(o, "iterations")?;
-    // Older plans without max_steps default the LR horizon to iterations.
-    let max_steps = o
-        .get("max_steps")
-        .and_then(Value::as_u64)
-        .unwrap_or(iterations);
+    // Only the pre-strategy schema-1 layout omits max_steps. Present malformed
+    // values must fail instead of being silently defaulted.
+    let max_steps = if o.contains_key("max_steps") {
+        required_u64(o, "max_steps")?
+    } else {
+        iterations
+    };
     Ok(ResolvedTrainOptions {
         primitive: required_str(o, "primitive")?,
         sh_degree: u32::try_from(required_u64(o, "sh_degree")?)
@@ -1354,7 +1520,7 @@ fn parse_resolved(value: Option<&Value>) -> Result<ResolvedTrainOptions, DomainE
 
 fn parse_field_consumers(value: Option<&Value>) -> Result<Vec<FieldConsumerBinding>, DomainError> {
     let Some(value) = value else {
-        // Pre-S01 plans omit the ledger; integrity check rebuilds it.
+        // Pre-S01 plans retain an absent ledger; never invent signed fields.
         return Ok(Vec::new());
     };
     let array = value.as_array().ok_or_else(|| {
@@ -1506,7 +1672,7 @@ mod tests {
             Some(GpuCapabilitySnapshot::host_test()),
         )
         .unwrap();
-        assert_eq!(plan.schema_version, 1);
+        assert_eq!(plan.schema_version, TRAIN_PLAN_SCHEMA_VERSION);
         plan.verify_digest().unwrap();
         let text = plan.to_json().unwrap();
         let restored = TrainPlan::from_json(&text).unwrap();
