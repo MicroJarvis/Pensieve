@@ -2,9 +2,15 @@
 
 状态：**进行中**。基线 `9ffb71f`，owner `spirula-train`。
 
+本页描述当前已有实现；完整参考策略的后续要求由
+[复刻计划 S00–S11](spirula-3dgs-parity-plan.md) 定义。当前功能状态为主计划
+唯一的 P5-F02。基础 loss/Adam 测试不能关闭新增的配置/初始化/策略覆盖门禁。
+
 `rgb_loss` 对每个输出像素计算 mean RGB L2，并可选加入 alpha、expected-depth
 平方项，返回与 P4-F08 兼容的 `PixelGradient`。当前执行范围是 RGB L2 与可选
-alpha/depth；SSIM、LPIPS、YUV 和其他参考损失仍需单独接入执行计划。
+alpha/depth 平方项，尚不等价于参考 alpha/geometry 监督；SSIM、YUV、参考感知
+损失、正则及 densify 评分图需单独接入执行计划。LPIPS 属于评估项，不因本页
+的 RGB loss 支持而被声明可用。
 
 `AdamState` 为每个 full-source 参数保存 14 个一阶和二阶矩，执行 bias
 correction、分组学习率和四元数归一化。更新先复制候选参数；梯度、选项、
@@ -15,7 +21,9 @@ correction、分组学习率和四元数归一化。更新先复制候选参数�
 VJP → CPU projection VJP → Adam，并复用 P5-F01 的 `TrainingStep` 边界。
 `GpuTrainingStep` 已串联真实 GPU forward → GPU raster/parameter VJP → host
 Adam；模型在步骤间通过现有资源边界重新上传，尚未做持久 device model buffer。
-训练命令仍未接入 CLI。
+早期 CLI train/resume 已接入该路径；它不证明正式 eval、完整配置执行和
+Spirula 策略对齐。GPU step 当前忽略 StepSchedule，并使用默认 LossOptions/
+AdamOptions；参考 Riemannian quaternion update、LR schedule 和默认量化待补齐。
 
 `run_gpu_dataset` 已提供从 `ParsedDataset` 建立 TrainPlan、点云初始化、执行
 GPU batch 训练并返回 portable 参数的入口；`render_gpu_parameters` 可用同一
@@ -24,8 +32,10 @@ GPU batch 训练并返回 portable 参数的入口；`render_gpu_parameters` 可
 
 测试覆盖 loss 与 pixel VJP、Adam 首步和四元数归一化、非有限梯度、取消无发布，
 以及微型数据集的一步 CPU 和真实 Metal GPU forward→loss→VJP→Adam 调度。
-仍需完整 loss/schedule 支持、checkpoint 和 CLI 训练入口后才能完成。
+单文件 checkpoint 和早期 CLI 入口已有；仍需按复刻计划补齐真实预算/初始化、
+完整 loss/schedule/appearance/量化/GPU 常驻及逐阶段参考证据后才能完成。
 
-最后一次唯一门禁：固定参考 checkout、Apple M5 Max / Metal、`wgpu 30.0.1`，
+以下是原实现的历史门禁，不是本次计划或新策略覆盖的验收：固定参考 checkout、
+Apple M5 Max / Metal、`wgpu 30.0.1`，
 `SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify` **8/8（81.8 s）**；
 workspace tests、真实 GPU、隔离 CLI/package、fmt/check/clippy/diff 全部通过。

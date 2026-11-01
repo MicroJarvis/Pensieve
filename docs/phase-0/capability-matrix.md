@@ -77,14 +77,19 @@ refer to [fixtures.md](fixtures.md).
 | ID | capability | reference | input | output | compatibility assumption | verification (target) | owner | state |
 |---|---|---|---|---|---|---|---|---|
 | C-TRN-01 | training worker and scheduling | `TrainerCore.cpp:1227-1893` | config + dataset | scheduled batches + progress (checkpoint later) | single application owner; scheduler commits batch cursor only after step success | P1-F07 owner + [P5-F01](../phase-5/training-worker.md) batch/epoch/retry/cancel/backpressure and GPU-forward diagnostic, owner late-run regression; full verify 8/8 | `spirula-train` | 已完成 |
-| C-TRN-02 | per-pixel loss | `EngineLoss.cpp:929-963` | render + GT | RGB L2 + pixel VJP (alpha/depth weights) | unsupported loss families remain explicit | P5-F02 CPU micro fixture; full loss family pending | `spirula-train` | 进行中 |
-| C-TRN-03 | optimizer | `EngineOptim.cpp:667,768`, `TrainerCore.cpp:182-192` | gradients | updated state | Adam beta/eps, scheduled LR + warmup, fused path optional | P5-F02 Adam moments/normalization/cancel and CPU + real GPU forward→VJP→host update chain; persistent device optimizer state pending | `spirula-train` | 进行中 |
-| C-TRN-04 | densification/pruning | `EngineConfig.h:209-290`, `EngineDensify.cpp:156` | step + stats | grown/pruned set | schedules, caps, opacity floor, relocation | P5-F03 reproducibility | `spirula-train` | 未开始 |
-| C-TRN-05 | evaluation and metrics | `TrainerCore.cpp:1994-2349`, `EvalMetrics.h` | eval split | `metrics.json` | l1/psnr/ssim + color-corrected variants, optional LPIPS | P5-F04/P5-F07 | `spirula-train` | 未开始 |
+| C-TRN-02 | per-pixel loss | `EngineLoss.cpp:929-963` | render + GT | RGB L2 + pixel VJP (alpha/depth weights) | unsupported loss families remain explicit | [P5-F02](../phase-5/spirula-3dgs-parity-plan.md) S06–S07: current host RGB L2 only; reference loss/regularizer/map consumers and CPU/GPU goldens pending | `spirula-train` | 进行中 |
+| C-TRN-03 | optimizer | `EngineOptim.cpp:667,768`, `TrainerCore.cpp:182-192` | gradients | updated state | Adam beta/eps, scheduled LR + warmup, fused path optional | [P5-F02](../phase-5/spirula-3dgs-parity-plan.md) S08–S11: host Adam chain exists; reference Riemannian update/LR/regularizers/trust-region/device/quantized paths pending | `spirula-train` | 进行中 |
+| C-TRN-04 | densification/pruning | `EngineConfig.h:209-290`, `EngineDensify.cpp:156` | step + stats | grown/pruned set | schedules, caps, opacity floor, relocation | [P5-F03](../phase-5/spirula-3dgs-parity-plan.md) S12–S15: revised relocation/long-axis split, MCMC/noise/ROI, score/visit/max-weight and all-state migration goldens pending | `spirula-train` | 未开始 |
+| C-TRN-05 | evaluation and metrics | `TrainerCore.cpp:1994-2349`, `EvalMetrics.h` | eval split | `metrics.json` | l1/psnr/ssim + color-corrected variants, optional LPIPS | [P5-F04/P5-F07](../phase-5/spirula-3dgs-parity-plan.md) S16/S23–S25: ID-bound held-out/reference metrics; benchmark adapter is not product eval | `spirula-train` | 未开始 |
 | C-TRN-06 | progress events | `TrainerCore.h:178-186,219-227` | step | typed event | step/latency/splats/metrics, called outside engine lock | P5-F04/P6-F01 | `spirula-train` | 未开始 |
 | C-TRN-07 | stop/pause/save-on-stop | `TrainerCore.h:270-280`, `TrainerCore.cpp:1764-1893` | command | final checkpoint | cooperative stop at step boundary, 130 on SIGINT | P5-F06 cancellation tests | `spirula-train` | 未开始 |
 | C-TRN-08 | divergence detection | `TrainerCore.cpp:1644-1660` | loss/latency | warning event | non-finite or `rgb_loss > 1e3` logged once | P5-F06 | `spirula-train` | 未开始 |
-| C-TRN-09 | validated executable TrainPlan | (new; reference config compatibility retained) | legacy config + dataset/GPU capabilities | resolved plan + digest | unsupported options fail; config acceptance is not execution support | P5-F08 `spirula-train` plan tests; canonical JSON/digest round-trip and budget/capability rejection | `spirula-train`/`spirula-application` | 已完成 |
+| C-TRN-09 | validated executable TrainPlan | (new; reference config compatibility retained) | legacy config + dataset/GPU capabilities | resolved plan + digest | config admission is not execution support | P5-F08 original plan contract complete; [S00–S04 follow-up](../phase-5/spirula-3dgs-parity-plan.md) must bind every effective option, actual GPU capability and data content; current GPU step ignores schedule | `spirula-train`/`spirula-application` | 已完成 |
+| C-TRN-10 | reference splat initialization | `src/app/TrainerCore.cpp:230-425`, `src/data/RandomPoints.cpp` | points/cameras/config/RNG/PLY | initial model + RNG state | effective defaults, exact KNN meaning, cap/min-count/jitter/DC/opacity/rotation | [P5-F02 S03](../phase-5/spirula-3dgs-parity-plan.md): current uniform log-scale/logit seed exists; reference golden pending | `spirula-train`/`spirula-io` | 进行中 |
+| C-TRN-11 | reference sampling and schedules | `src/data/DataManager.cpp`, `src/engine/EngineDataManager.cpp`, `TrainerCore.cpp` | dataset/committed step/RNG | batches/slots/divisors/step config | uniform/deficit/group/progressive and exact trigger/reduction semantics | [P5-F02 S04](../phase-5/spirula-3dgs-parity-plan.md): bounded sampler exists; reference sequence and consumed schedule pending | `spirula-train`/`spirula-io` | 进行中 |
+| C-TRN-12 | GPU-resident training update | `src/engine/EngineTrainStep.cpp`, `EngineOptim.cpp` | device forward/loss/gradients/state | committed device model | narrow validated kernels, no implicit host optimizer substitute | [P5-F02 S09](../phase-5/spirula-3dgs-parity-plan.md): current stage uploads/readbacks and host Adam; persistent closed loop pending | `spirula-train`/`spirula-render`/`spirula-gpu` | 未开始 |
+| C-TRN-13 | appearance training state | `EngineColorSpace.cpp`, `EngineBilagrid.cpp`, `EnginePpisp.cpp`, `TrainerCore.cpp` | photo slots/color config/EXIF | trained background/grid/PPISP + gradients | full init/forward/backward/optim/eval/resume chain | [P5-F02 S10](../phase-5/spirula-3dgs-parity-plan.md); rendering facet C-REN-08 | `spirula-train`/`spirula-render` | 未开始 |
+| C-TRN-14 | quantized/fused optimizer variants | `backend/vulkan/shaders/optim_quant.slang`, `optim_geometry.slang`, `optimizer.slang` | state/gradients/layout/plan | updated encoded state | reference rounding, block bounds, counters and relocation copy/reset semantics | [P5-F02 S11 / P5-F03 S13](../phase-5/spirula-3dgs-parity-plan.md): default quantization and execution variants pending | `spirula-train`/`spirula-gpu` | 未开始 |
 
 ## UI
 
@@ -105,13 +110,13 @@ refer to [fixtures.md](fixtures.md).
 |---|---|---|---|---|---|---|---|---|
 | C-CLI-01 | flat flag parsing | `cli/main.cpp:82-135,499-527` | argv | `TrainConfig` | flag names, `-`/`_` equal, bools take values | P6-F02 golden parse | `spirula-cli` | 未开始 |
 | C-CLI-02 | presets | `config/TrainConfig.h:440-600` | preset name | config | 7 named presets + GUI preset files | P6-F02/P6-F03 | `spirula-core`/`spirula-cli` | 未开始 |
-| C-CLI-03 | train command flow | `cli/main.cpp:468-642` | args | run + logs | load -> setup -> train -> eval; `--help`/`--help-all` | P6-F02 | `spirula-cli` | 未开始 |
+| C-CLI-03 | train command flow | `cli/main.cpp:468-642` | args | run + logs | load -> setup -> train -> eval; `--help`/`--help-all` | Early train/resume exists; full effective config/eval/help alignment in P6-F02 / parity S21 | `spirula-cli` | 进行中 |
 | C-CLI-04 | exit codes and error text | `cli/main.cpp:626-642`, `Main.cpp:266-273` | outcome | 0/1/2/130 | `error: <msg>` on stderr; usage 2; SIGINT 130 | P6-F02 | `spirula-cli` | 未开始 |
 | C-CLI-05 | device selection flag | `cli/main.cpp:287-349` | index/name/uuid/auto | device | prints a table, warns on known-bad devices | P6-F02/P2-F01 | `spirula-cli`/`spirula-gpu` | 未开始 |
 | C-CLI-06 | resume command | `cli/main.cpp:539-542`, `checkpoint/Resume.h` | run dir/checkpoint | resumed session | explicit flags override checkpoint config | P6-F02/P5-F05 | `spirula-cli` | 未开始 |
 | C-CLI-07 | subcommands other than train | `Main.cpp:71-106`, `Tools.h:52-62` | argv | tool output | sfm/sam/mesh/geometry/dense/e57/lidar/partition/encode later | P8/P7 target features | `spirula-cli` | 未开始 |
-| C-APP-01 | command/event session API | (new; reference is `TrainerSession` + GUI worker) | commands | events | one application owner, bounded history/snapshots, source seq gaps and resync | P1-F07/P6-F01 | `spirula-application` | 进行中（P1-F07 fake probe owner；真实业务 P6-F01） |
-| C-APP-02 | cancellation and progress | (new; reference atomics) | token | events | cooperative, idempotent cancel, defined terminal event | P1-F03/P1-F07/P1-F09/P5-F06/P6-F01 | `spirula-core`/`spirula-application` | 进行中（P1-F03+P1-F07+P1-F09 SIGINT；训练取消 P5-F06） |
+| C-APP-01 | command/event session API | (new; reference is `TrainerSession` + GUI worker) | commands | events | one application owner, bounded history/snapshots, source seq gaps and resync | P1-F07 fake probe owner；真实业务 P6-F01 | `spirula-application` | 进行中 |
+| C-APP-02 | cancellation and progress | (new; reference atomics) | token | events | cooperative, idempotent cancel, defined terminal event | P1-F03/P1-F07/P1-F09/P5-F06/P6-F01 | `spirula-core`/`spirula-application` | 进行中 |
 
 ## Cross-cutting
 
@@ -120,7 +125,7 @@ refer to [fixtures.md](fixtures.md).
 | C-X-01 | error taxonomy | `runtime_error` everywhere; CLI text | failure | typed error | stable codes, category, retryability, context | P1-F01 | `spirula-core` | 已完成 |
 | C-X-02 | logging and diagnostics | `TrainerCore.cpp:775-779`, `Log.h` | events | text | stable message content for scripts | P6-F02/P9-F05 | `spirula-application` | 未开始 |
 | C-X-03 | catalog versioning | none in reference config/checkpoint | file | version + migration | add versions; keep unversioned readers | P1-F02/P3-F07 | `spirula-core`/`spirula-io` | 进行中 |
-| C-X-04 | performance baseline | `docs/testing.md` (reference) | workload | metrics | per-slice resource/time records, quality/convergence and resume | P1-F08/P9-F02 | workspace | 进行中（P1-F08 报告格式/CPU 样本已完成；逐功能基线与 P9 汇总未开始） |
+| C-X-04 | performance baseline | `docs/testing.md` (reference) | workload | metrics | per-slice resource/time records, quality/convergence and resume | P1-F08 报告格式/CPU 样本已完成；逐功能基线与 P9 汇总未开始 | workspace | 进行中 |
 | C-X-05 | cross-platform adapter coverage | CI matrix | platform | report | macOS/Linux/Windows records, skip reasons | P9-F01 | `spirula-gpu` | 未开始 |
 | C-X-06 | minimal CLI package | (new) | clean checkout | isolated runnable package | `spirula-xtask package`/`check`/`run`: locked archive build, MANIFEST+NOTICE+allowlist, canonical `bin/<name>`, one-shot NOREPLACE rename; macOS tested (Metal smoke); Linux implemented untested; Windows publish unsupported; no signed installer (P9-F04); P4-F06 schema2 preview sample/full golden and clean-ref source-free run pass; schema1 reader retained; train sample later (P5-F07) | P2-F07/P4-F06/P5-F07 | `spirula-xtask` | 已完成 |
 | C-X-07 | pinned tool/process management | reference auxiliary commands; OOOSplat engine/process policies as secondary reference | versioned runtime artifact/request | verified installation + validated output | existing stack rules remain; bounded logs, process-tree cancel and rollback | P8-F07 isolated tests + platform acceptance | `spirula-io`/`spirula-application` | 未开始 |
@@ -133,7 +138,7 @@ refer to [fixtures.md](fixtures.md).
 | `spirula-io` | C-DATA-01..10, C-DATA-17..26, C-X-03, C-X-07 | P1-F05, P3-F02..F07 |
 | `spirula-gpu` | C-GPU-01..07, C-REN-14, C-UI-08, C-CLI-05, C-X-05 | P2-F01..F06, P2-F08 |
 | `spirula-render` | C-REN-01..14 | P4-F01..F10 |
-| `spirula-train` | C-TRN-01..09 | P5-F08 validation first, P5-F01..F07 |
+| `spirula-train` | C-TRN-01..14 | P5-F08 validation first, P5-F01..F07 |
 | `spirula-ui` | C-UI-01..06, C-UI-08 | P6-F07 early, P6-F03..F06 |
 | `spirula-cli` | C-CLI-01..07 | P1-F09 early, P6-F02 |
 | `spirula-application` | C-APP-01..02, C-TRN-09, C-UI-07..08, C-X-02, C-X-07 | P1-F07 early, P6-F01 |
@@ -192,7 +197,7 @@ refer to [fixtures.md](fixtures.md).
   completeness checks, POSIX rename / Windows `MoveFileExW` replace, orphan
   recovery, and the temp harness. Config save/migration with `{path}.bak`
   finishes the P1-F02 filesystem contract. Checkpoint bundle schema and
-  completion markers remain P5-F05, so `C-DATA-20` stays `未开始`.
+  completion markers remain P5-F05; `C-DATA-20` is `进行中` with an early atomic schema1 snapshot.
 - The workspace verify gate is implemented by `spirula-xtask` (P1-F06):
   inherited lints, architecture edges, declared feature combinations, and
   compile steps pinned to the rustc host via `--target`. That gate is not
@@ -223,3 +228,21 @@ refer to [fixtures.md](fixtures.md).
   review; GPU-required verify **8/8 (80.1 s)**; clean archived revision package
   preview and Metal smoke pass. `C-X-06` gains the schema2 sample while schema1
   remains readable. This does not close surface present, UI preview or training.
+
+
+## 2026-11-01: full 3dgs training strategy target
+
+[The implementation plan](../phase-5/spirula-3dgs-parity-plan.md) defines S00–S27,
+the reference branch ledger and separate coverage/numerical/RNG/product gates.
+These are pending requirements. Existing completed rows retain only their
+explicit admitted scope; SH0/pinhole proofs do not establish higher-SH,
+distorted-camera, full loss or training-strategy equivalence. P5-F02 remains
+current in the main plan, and original P5-F01/P5-F08 acceptance is not silently
+extended to all reference training fields.
+
+The old benchmark binary reports `6b70e20`, while the pinned source is
+`9a24f099`. Source checking alone is insufficient binary provenance. S00 must
+rebuild the oracle and bind effective defaults, source/build/binary/data hashes
+before generating new acceptance goldens. The earlier Truck diagnostic is not
+a final parity gate. Each reachable optional branch needs execution evidence;
+being default-off or explicitly rejected in Rust does not complete coverage.

@@ -1,11 +1,16 @@
 # Phase 5：训练与恢复
 
+训练目标为固定 Spirula 版本的 **3dgs 策略完整复刻**。执行方案见
+[spirula-3dgs-parity-plan.md](spirula-3dgs-parity-plan.md)：S00–S27 共 28 个内部
+切片，含源码入口、模块/API、golden、失败语义、资源及最终覆盖门禁。
+功能状态仍以主计划为准；本次文档变更没有完成新的训练能力。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |
-| P5-F02 | loss 与优化器 | [loss-optimizer.md](loss-optimizer.md) | 当前 |
-| P5-F03 | densification 与剪枝 | (not started) | 未开始 |
-| P5-F04 | 评估与进度事件 | (not started) | 未开始 |
+| P5-F02 | 参考初始化、loss 与优化器 | [现状契约](loss-optimizer.md)；[S00–S11 方案](spirula-3dgs-parity-plan.md) | 当前 |
+| P5-F03 | refinement 与剪枝语义 | [S12–S15 实施方案](spirula-3dgs-parity-plan.md)；实现未开始 | 未开始 |
+| P5-F04 | 参考评估与进度事件 | [S16–S17 实施方案](spirula-3dgs-parity-plan.md)；实现未开始 | 未开始 |
 | P5-F05 | checkpoint 保存与 resume | [checkpoint.md](checkpoint.md) | 进行中 |
 | P5-F06 | stop、cancel 与部分失败 | (not started) | 未开始 |
 | P5-F07 | 训练端到端验收 | (not started) | 未开始 |
@@ -26,4 +31,13 @@ P5-F08 合并提交和 verify 结果在该功能契约及主线提交记录中�
 
 P5-F01 已完成：训练调度复用 P3-F08 的有界 RGB8 loader/sampler，fake 与
 真实 GPU forward 诊断使用同一 step 接口，进度适配进入现有 application
-owner。P5-F02 正在接入 loss、VJP 和 Adam；训练命令与完整 UI 尚未接入。
+owner。P5-F02 已有 CPU L2/Adam 和 GPU forward/VJP→host update，CLI train/resume
+及 Slint 训练帧已有早期探针；完整参考配置、优化策略、refinement/eval、全状态
+恢复和交互模型展示仍待实现。P5-F08 计划当前承认的范围不能替代执行支持。
+
+S00 的 CLI→io 前置门禁已在 `648ab53` 修复；下一步从固定 `9a24f099` 重建 oracle，解决旧跑分二进制 `6b70e20`
+与源码身份不一致，再接 S01 生效配置/真实预算、S02 输入、S03 初始化。
+原阶段代码 tip 和历史 verify 保留在各契约；它们不代表新复刻目标已通过。
+
+本次文档修改的验证记录统一见
+[详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。

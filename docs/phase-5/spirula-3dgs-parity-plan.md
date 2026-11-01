@@ -1,0 +1,589 @@
+# Spirula 3DGS 训练策略完整复刻计划
+
+日期：2026-11-01。本文是后续实现方案，**不代表这些能力已实现或通过验收**。
+功能状态唯一来源为 [project-plan.md](../project-plan.md)，当前仍为 **P5-F02**。
+参考身份以 [reference-baseline.md](../phase-0/reference-baseline.md) 为准。
+
+## 1. 目标、范围和完成定义
+
+完整复刻固定提交 `9a24f09927944a795e7ba1bd8243a625bf419479` 中
+`spirula train 3dgs` 的生效训练行为，保留 Rust / Slint / wgpu / WGSL。
+目标包含 Spirula 的实际策略，不限于原始 3DGS 论文的 clone/split/prune。
+
+“100%”分三层，必须分别报告，不能互相替代：
+
+1. **策略覆盖**：primitive=3dgs 可达的训练选项、默认值、预设展开、分支和顺序
+   都有 owner、实现和测试。兼容读取、默认关闭、显式 unsupported 不算实现；
+   任何参考可执行分支仍不支持时，不能宣布完整复刻。
+2. **行为和数值**：同数据、配置、初始状态及随机输入，逐阶段比较前向、loss/VJP、
+   optimizer、refinement 和恢复轨迹。离散决策一致，连续量满足预先固定的门禁。
+   CPU f64 oracle、参考 f32 和 WGSL f32 分开评价，不能仅看最终 PSNR。
+3. **产品闭环**：加载→训练→正式测试集评估→保存→新进程恢复→UI 真实模型展示；
+   CLI/UI 共用 application/session，资源不足可解释，失败不发布半状态。
+
+跨编译器随机分布实现、浮点原子归约、FMA/超越函数、不同 GPU 后端不能直接
+承诺逐 bit 相同。随机数算法/序列与离散行为仍是复刻对象；固定随机输入的算子
+测试不能替代生产 RNG。跨设备数值门禁未通过则该设备保留差异，不降低总体目标。
+性能另设门禁，不能用性能通过或画面相似替代策略覆盖。最终交付还必须同时满足
+**同数据集、同策略的 held-out PSNR 不低于 Spirula，训练耗时不长于 Spirula**；
+数值容差不是允许降低这两个产品目标的额度。
+
+范围包括默认 medium，以及 low/high/ultra 和用户覆写后仍走 3dgs 的实际分支：
+SH/可达颜色基、背景、色彩/曝光校正、mask、辅助几何监督、相机/warp、采样、
+渐进分辨率/预算、量化、fused/split/offload、ROI 权重和恢复。先默认后可选，
+最后统一关门；SH0/L2 只作为中间检查点。参考自身的 stub/非法组合按原行为测试，
+不因配置名字发明新算法。SfM/深度/法线模型生成、视频解码、网格和其它 primitive
+训练不在本目标；消费已有位姿/点云/辅助图及其训练效果在范围内。
+
+## 2. 当前事实与必须先关闭的缺口
+
+Rust 已有真实 GPU 前向/VJP、有界 worker、host RGB L2/Adam、单文件参数/Adam/
+sampler 快照，以及早期 CLI train/resume 和 Slint 训练帧探针。训练仍固定初始
+log-scale=-1、opacity-logit=-1、identity quaternion 和 SH0；`run_gpu_dataset`
+使用默认 LossOptions/AdamOptions 与 host_test GPU capability，GPU step 忽略
+StepSchedule。没有完整参考 loss/schedule、refinement 或正式 eval。
+P5-F01/P5-F08 已完成只表示原契约，不代表新的策略覆盖已经通过。
+
+2026-11-01 Truck 诊断：14 train / 2 eval、320×180、初始 500 高斯，1,000 步
+Rust 14.742 dB，旧参考 SH0 基线 16.925 dB，约束配置 15.069 dB。参考基线增长
+到 606 高斯，Rust 保持 500。此数据仅定位问题，不是本计划的验收阈值。
+曾复现完整输入估算 8,638,509,392 B 被 1 GiB 预算拒绝、原尺寸 tile 资源错误和
+979×546 PNG 超过 480,000 像素限制。缩小输入不算解决这些阻碍。
+
+本次计划初验复现主线 `dfb99ce` 既有依赖违规：`spirula-cli` normal dependency
+包含 `spirula-io`，`src/run.rs` 直接编码/发布训练 PNG，导致 workspace policy
+失败。前置修复 `648ab53` 已把编码/发布移入 application 并恢复 policy；未放宽
+架构 allowlist。该修复仅关闭 S00 的依赖前置，不完成 oracle 或策略覆盖。
+独立 smoke 还确认现有 resume 将 `--steps` 1→2 视为 plan digest 不匹配；同预算
+恢复可加载/导出但未证明继续新增 step。help/capabilities 仍有 train unavailable
+旧文案，分别留给 S18–S21，不能把现有命令存在算作完整恢复与配置执行。
+
+**参考身份必须先一致**：旧跑分二进制报告 `2026.9.24 (6b70e20)`，固定源码是
+`9a24f099`。例如固定 TrainConfig 的 scale_init 默认为 0.35，seeding 对空值的
+fallback 才是 0.5。不能拿旧二进制的帮助、默认值和输出替代新 oracle。
+大型数据和产物不提交 Git；用不可变来源、hash、命令、小型 golden 建立证据，
+不提交机器专属绝对路径。
+
+## 3. 参考入口和差异账本
+
+下表路径相对固定 C++ checkout；行号仅帮助定位，以提交和符号为准。
+
+| 行为族 | 参考入口 | Rust owner / 主要位置 |
+|---|---|---|
+| 配置/quality/覆盖次序 | `src/config/TrainConfig.h`、CLI 配置合并 | core 兼容配置；train `plan.rs`；application 准入 |
+| 数据/变换/随机点 | `src/data/parsers/DatasetCommon.cpp`、`ColmapParser.cpp`、`RandomPoints.cpp`、`PostSplit.cpp` | io 数据准备；core 相机/变换 |
+| KNN/PLY 初始高斯 | `src/app/TrainerCore.cpp:230-425`，seed_splats / seed_splats_from_ply | train 初始化；io PLY；nalgebra |
+| batch/采样/渐进 | `src/data/DataManager.cpp`、`src/engine/EngineDataManager.cpp`、TrainerCore setup | io loader/sampler；train worker/schedule |
+| 步配置与训练次序 | `src/app/TrainerCore.cpp:510-733`，build_step_config；`src/engine/EngineTrainStep.cpp` | train step/strategy；application session |
+| 前后向/appearance | `src/engine/EngineForward.cpp`、`src/engine/EngineColorSpace.cpp`、`src/engine/EngineBilagrid.cpp`、`src/engine/EnginePpisp.cpp` | render 前向/VJP；train appearance 状态 |
+| loss/误差图 | `src/engine/EngineLoss.cpp`、`src/backend/vulkan/shaders/multi_scale_loss.slang`、`src/kernels/loss/*` | train CPU/WGSL loss；render 辅助通道 |
+| 更新/参数正则 | `src/engine/EngineOptim.cpp`、`src/backend/vulkan/shaders/{optim_geometry,optim_color,optimizer,optim_quant}.slang` | train optimizer；gpu 窄 dispatch |
+| revised/MCMC/noise/ROI | `src/engine/EngineDensify.cpp`、`src/engine/EngineConfig.h`、`src/kernels/densify/*`、`src/backend/vulkan/shaders/densify.slang` | train refinement；render 统计 |
+| eval/停止/恢复 | `src/app/TrainerCore.cpp` eval/train/save/restore、`src/engine/EngineCheckpoint.cpp`、`src/checkpoint/Resume.cpp` | train 生命周期；io 格式/原子发布 |
+
+S00 生成字段/分支账本，每条记录包含：reference commit、字段/分支、默认值来源、
+preset/quality/CLI 覆写、触发条件、轨迹影响、Rust consumer、feature/slice、
+fixture/golden、验证结果和已知差异。盘点实际宏及展开结果后确定条目数，不把
+旧的 251 字段兼容读取数量当作参考全量范围。
+每个接受的训练字段必须有真实 consumer，静默 ignore 是失败。参考注释/帮助/
+默认声明与实际执行有冲突时，用固定 oracle 的可观测行为核验并单列差异；
+不能在复刻途中悄悄“修正”参考算法。必须的 Rust 安全增强保留，但要明确其
+触发条件、错误差异和对正常训练轨迹无影响的证据。
+默认关闭项用单项激活测试，组合按共享状态/互斥/消费链做成对和边界测试，另跑
+全部默认路径；不能只测几组 preset 声称完全覆盖。
+
+## 4. 接口和模块方案
+
+以下是建议位置，尚非已经存在的 API；复用现有边界，不另造训练引擎/配置系统。
+
+- 扩展现有 TrainPlan 的版本化 payload：生效策略、字段 consumer、reference
+  identity、数据内容/相机/划分/预处理 digest、数值模式及必需能力；保留旧 schema
+  读取。StepSchedule 由纯函数从 plan + committed step + 参考 epoch 状态导出，
+  step 必须实际消费；配置承认与执行支持分开。
+- 按切片需要，从 `spirula-train/src/optimization.rs` 分出 initialization、schedule、
+  loss、optimizer、refinement 模块；只做任务需要的提取，保留 run_gpu_dataset /
+  render_gpu_parameters 兼容入口。
+- train 拥有参数、Adam、appearance、采样/增长状态和 loss/optimizer/refinement
+  WGSL；render 拥有投影/排序/合成/VJP WGSL；gpu 拥有不透明资源及 family/version/
+  layout/context 校验。训练 shader 目录是本计划新增的所有权约定，规则见
+  [runtime-contracts.md](../phase-0/runtime-contracts.md)，不开放任意 shader 绕过校验。
+- 扩展 render 设备态前向/反向接口，loss→VJP→optimizer 共用不透明 buffer；保留
+  host readback/f64 oracle 作诊断。CPU f64 Adam 不作为参考生产更新的最终替代。
+- application 统一准入/训练/恢复/eval/事件和已提交模型快照；UI/CLI 不直接 IO/GPU。
+  视口只读快照，改变观察相机不得改变训练 sampler/RNG。
+
+### 4.1 状态载荷和执行契约
+
+| 边界（建议名称） | 输入→输出 | 必须保持的不变量 |
+|---|---|---|
+| resolve strategy | loaded config + prepared dataset summary + actual capability + budget → 扩展的 TrainPlan | 每个生效字段有 consumer；保留输入/展开值/身份；不创建大张量 |
+| initialize training state | plan + prepared points/cameras/PLY + RNG → model/optimizer/appearance/refinement/sampler 初态 | 所有数组相同 full-source 身份；dtype/SH stride/容量/随机流可核对 |
+| schedule step | plan + committed step/epoch + sampler/deficit → 候选 batch/slot/divisor/StepSchedule | 不提前提交 sampler；执行者不能自行重算另一份 LR/SH/触发规则 |
+| execute step | device state + bounded batch + StepSchedule → 新 generation + 有来源 step 的指标/统计 | data gradient、正则、更新、refine/noise 顺序与参考相同；安全失败边界明确 |
+| snapshot/evaluate/save | committed generation + plan/dataset identity → 有界只读快照/指标/完整 generation | 不消耗训练随机流；不读取正在更新的半模型 |
+
+建议运行态分为只读 Plan、可持久化 LogicalState（采样/计数/RNG/阶段）及
+DeviceTrainingState（模型/梯度/Adam/appearance/refinement）。checkpoint 是
+两类状态在同一提交边界的表示；不能只序列化 DeviceTrainingState 的均值和颜色。
+具体 Rust 类型沿用或扩展现有结构，不为上述每个表行创建通用抽象框架。
+
+参考非 fused 的逻辑顺序为：准备候选 batch/step config→前向及 appearance→
+loss/评分图→appearance/raster/projection backward→splat/background/grid/PPISP
+更新→refinement/每步噪声→发布 committed generation/采样游标/事件。
+fused 路径在反向内嵌更新，须单独导出 golden；不能机械套用非 fused 的清零/更新
+时序。原地更新之后失败需转不可继续状态并恢复，禁止假装可以只回滚采样游标。
+
+两个易错的参考规则必须有小型独立 golden：
+
+- `scheduled_lr` 在初末值非零且 final 存在时采用
+  `lr * (final/lr)^min(step/max(max_steps,1),1)`；存在 warmup 时，再取与
+  `lr * min(step/max(warmup,1),1)` 的较小值。缺 final、零值、边界与有效配置
+  校验分别测试，不能把所有 LR 一概线性衰减或把 max_steps 当成终止步数。
+- split batch 的数据梯度按参考聚合后统一归一化，参数正则在相应更新阶段加入；
+  每子批次重复添加正则再平均可能不等价。每步一次 EMA 在子批次中的衰减需按
+  参考转换（如 beta^(1/B)），评分统计按各自 max/sum/avg 规则合并。split 与
+  fused 的有效/拒绝组合按 build_step_config 和实际 engine 分支共同核验。
+
+## 5. 详细切片
+
+S00–S27 为本文内部工作项，不是新增全局 feature ID，不改变 75 个编号。
+除静态参考盘点外，后续切片以其实际依赖的已验收产物为输入，不先写占位 API
+再宣称覆盖。下面的文件落点是任务定位建议，实施前检查现有结构并优先复用。
+每个切片独立提交/worktree、可回滚。当前保持 P5-F02；先行验证不提前提升其它
+功能状态。owner 是原功能责任归属，跨层改动仍须遵守架构。
+
+### 5.1 提交级交付与优先落点
+
+每个 S 项可拆成 CPU/reference、WGSL/device、application/入口三个顺序提交，
+但只有三者适用部分全部通过才关闭该 S 项。先记录参考和 oracle，再写 CPU 与
+独立导数测试，再接 GPU/生产路径，最后作真实配置/故障/资源验收。不得只合入
+一份函数测试就把整个切片标完成，也不要求无需求的层都增加代码。
+
+| 切片 | 优先落点（相对 workspace） | 提交级产物 |
+|---|---|---|
+| S00–S01 | `fixtures/` 小型 oracle；`tools/xtask` 既有检查；`spirula-train/src/plan.rs`；application | 字段/分支账本、身份 manifest、版本化 effective plan 与逐字段消费测试 |
+| S02–S04 | `spirula-io` loader/sampler；train 从 `optimization.rs` 提取所需 initialization/schedule | prepared dataset digest、初态/抽样/触发 golden、预算与失败/恢复测试 |
+| S05 | `spirula-render/src/` 既有 forward/VJP 与 shaders；`spirula-gpu` 窄 family | 完整通道/SH/相机 CPU/GPU 对照；保存态和布局版本兼容 |
+| S06–S08 | `spirula-train/src/` loss/optimizer；`spirula-train/shaders/` | loss/map/gradient 与 moments/delta golden，分组 LR/正则/四元数逐步测试 |
+| S09–S11 | train state/shaders；render device handles；gpu validated dispatch | 常驻资源生命周期、复制/同步计数、appearance/量化/fused 路径证据 |
+| S12–S15 | train refinement/shaders；render 统计；gpu resource boundary | 分数→采样→迁移→提交黄金轨迹，增长失败/取消/峰值报告 |
+| S16–S20 | train eval/checkpoint/worker；io schema/原子写入；application | 正式 metrics manifest、全状态 schema、新进程恢复和故障矩阵 |
+| S21–S22 | application session/presentation；CLI adapter；Slint view model | 共享命令/事件及真实交互模型视口，隔离包和 UI 验收 |
+| S23–S27 | fixtures 小报告；离线 benchmark runner；phase evidence docs | 多场景配对原始结果、覆盖审计、重放命令与结论；大型产物留外部 |
+
+参考清单建议以版本化小 JSON 保存，键至少为 `reference_commit / behavior_id /
+config_field / trigger / expected / rust_consumer / owner_feature / slice /
+fixture / evidence / difference`；未确定默认值填待核验并阻止该条关闭，不能写成
+猜测常量。benchmark manifest 至少绑定两端 commit/binary hash/build flags、
+硬件/backend/driver、数据/相机/split/预处理 hash、resolved config/seed、计时
+端点/缓存/重复次序、metrics 原值与产物 hash。不要把计划中的这些字段名描述为
+当前已支持的生产 schema。
+
+### 第一组：固定参考、输入和初始化
+
+**S00 — oracle 身份与覆盖账本（P5-F02，沿用 P0-F01 基线）**
+
+- 先修复已知 CLI→io 门禁（P6-F02 早期入口修正）：PNG 编码/原子发布由
+  application 编排其 io 依赖，CLI 只传路径/选项和展示结果，移除 normal io
+  dependency 并同步 lockfile。保留既有参数/输出/取消语义；子进程输出 golden、
+  policy 和完整 verify 恢复通过，不能新增 CLI→io 例外。这不提前完成 P6-F02。
+- 从干净 9a24f099 按参考构建入口重建离线程序，记录源码、工具链/backend、编译
+  参数、binary hash/version、完整配置和数据 hash。使用既有 parity/test API；
+  必要的观测适配器独立且带 hash，不改算法，不引入 Rust 运行时 C++/CUDA 依赖。
+- 导出默认 3dgs/各 quality 的 config、初始张量、step config、batch/随机输入、
+  前向/梯度/moments/更新/refinement 状态；golden 有 dtype/shape/单位/次序/version。
+  Rust 自己生成的结果不能是唯一 oracle。
+- 验收：身份不符即失败；训练字段无未归属项。缺构建依赖可先静态盘点，但 S00
+  不通过，不能发布新的训练对齐结论。
+
+**S01 — 生效策略和真实预算（P5-F02，补强 P5-F08）**
+
+- 按参考次序展开 preset/quality/显式覆盖，建立所有训练字段 consumer。替换
+  host_test capability，使用实际 context 的窄能力值；设备限制、用户预算与估算
+  上界分开。核算参数/SH/Adam/量化/前后向/sort/暂存/增长/快照的同时存活峰值。
+- 大分配/上传在准入之后；未支持项报稳定字段错误，不回退 L2/SH0。默认预算
+  不可无条件覆盖用户设置，也不以设备总内存冒充可分配显存。
+- 验收：轨迹字段改变会改变计划或被拒绝；真实设备、超预算、Truck 失败有分项
+  估算/限制/字段和可执行尺寸诊断；失败无部分训练状态。
+
+**S02 — 输入与预处理对齐（P5-F02，复用 P3）**
+
+- 对齐解码尺寸与 metadata 的缩放、EXIF、mask/alpha、深度/法线、位深、色域/
+  transfer、rounding、split、center/train-frame/relative_scale/outlier/ROI，
+  以及 warp 后 slot→原相机映射；不能对畸变相机强制用零畸变 pinhole。
+- loader 按参考需求支持有界 F16/F32/辅助通道，不统一压 RGB8；cache/预取/上传
+  共用字节预算。训练导出独立声明受预算限制的能力，与 decode 一致预检，保留
+  既有预览安全上限，不简单删除限制。
+- 验收：尺寸不匹配/方向/色彩/mask/深度单位逐像素 golden，变换后的射线/点/
+  监督一致；损坏/取消不推进采样；训练通过后不能才发现 PNG 尺寸不可导出。
+
+**S03 — KNN/点云/随机/PLY 初始化（P5-F02）**
+
+- 对齐 cap/min_init_fraction 的取点、重复和 jitter；4-NN 的距离定义、自身排除、
+  重复点/不足邻居按 oracle；log-scale 使用生效 scale_init×参考距离+epsilon，
+  opacity 用参考 logit，随机 quaternion、RGB→DC、全同色随机化一致。
+- 支持无点云 never/auto/always 的分布/中心/spread，seed cloud、init-ply/
+  add-points、relative-scale 与 resume 优先级；公共数学用 nalgebra。先小型精确
+  KNN oracle，再做可扩展精确搜索，不无证据地改近似 KNN。
+- 验收：0/1/少量/重复/稠密点、cap/扩充/同色；同随机输入逐参数 golden；
+  实际大点云的内存/时间有证据。
+
+### 第二组：采样、渲染、loss 和优化器
+
+**S04 — step 配置与采样（P5-F02，补强 P5-F01）**
+
+- 对齐 uniform/deficit、尺寸 group 抽样、batch/split_batch、max_batch_per_epoch、
+  epoch/渐进分辨率 setpoint/渐进 cap；保存 CPU/GPU RNG、group/游标/deficit 状态，
+  不只保存 seed。记录每步 frame/slot/divisor；预取完成顺序不得改变提交顺序。
+- 明确零起始 step、显示步数、Adam counter、SH/warmup/save/eval/refine 边界；
+  max_steps 的 LR 时域不能混作训练终止步数。不能以同 seed 的 Rust StdRng
+  替代参考 RNG/分布。batch reduction 与 loss 分母按参考，不默认平均即相同。
+- 验收：0/1、各触发点前后一步、跨 epoch、混尺寸/预取乱序、失败重试和恢复。
+
+**S05 — 3dgs 前后向完整范围（P5-F02，补强 P4）**
+
+- 扩展 SH 1–3/VJP、viewdir→mean、颜色 clamp 分支、active SH 和最大 buffer stride；
+  sb_lobes 等颜色基若在 3dgs 可达则纳入，否则保存参考拒绝证据。补实际相机/
+  畸变或 warp 路径，不能把 P3 解析相机成功当作训练支持。
+- 对齐 covariance/filter、footprint/椭圆 tile 拒绝、depth key/ties、cutoff/
+  early-out、expected/median/法线/畸变 moments、mask tile skip 及导数，分别证明
+  packed/unpacked/BVH、bin/tile 自适应搜索的可达行为和状态，不外推已有
+  SH0/pinhole 的完成范围。
+- 验收：中间 buffer/VJP/逐参数 FD、硬阈值两侧、空可见/高重叠/大 footprint，
+  每个新通道都有独立参考输出。
+
+**S06 — RGB/YUV/SSIM 基础 loss（P5-F02）**
+
+- 按 build_loss_weights 实现 RGB L1/L2、Y L1/L2、U/V L2 和混合权重归一化；
+  对齐通道/像素/mask/batch reduction、L1 零点、饱和和亮度归一化。
+- 实现 SSIM 与默认 ssim_blur_tolerant：窗口、padding、尺度、常数、score→loss、
+  解析导数、多尺度下采样和最小像素规则；先 CPU oracle 后 WGSL。
+- 验收：scalar/pixel gradient 对照及 FD；黑图/常量/边缘/单像素/全 mask；
+  配置选择器真正切换执行实现，不将现有 alpha/depth 平方项冒充参考监督。
+
+**S07 — 感知/几何监督与评分图（P5-F02）**
+
+- 补 s_cielab/FLIP、多尺度、alpha 上下界、depth/normal/畸变/mean-median 等参考
+  实际支持项和 warmup；缺辅助输入和无效组合按参考处理。
+- 分清训练梯度、诊断和 densify 评分图；实现 loss_full、SSIM full/cs/structure、
+  edge/robust-edge、感知图及 NMS、clip quantile/power/normalization，输出各
+  max/sum/avg 需要的统计，不用当前绝对屏幕梯度替代参考误差图。
+- 验收：每项 scalar/gradient/map golden，关闭项无梯度；median/normal 缺输出时
+  先完成 S05 的通道/VJP，不用占位零值绕过验收。
+
+**S08 — 参考更新和参数正则（P5-F02）**
+
+- 对齐分组 LR/指数衰减/warmup、train-frame/scale-agnostic mean、bias correction/
+  per-splat birth step、beta/epsilon、grad_scale、未渲染项和非有限输入处理。
+  GPU 未写 buffer 的故障仍须失败，数值 self-heal 不能掩盖 dispatch 错误。
+- quaternion 按切空间投影/Riemannian update，普通 Adam 后 normalize 不算等价；
+  对齐 opacity/scale decay、shape/erank/quat/DC/SH/screen/world size 正则、
+  reg_rendered_only、时间衰减及颜色 trust-region。
+- 验收：逐参数 data/reg gradient、m1/m2/counter/delta/new-value golden；零/
+  微小梯度、不可见/新生/非有限参数；触发边界和 100 步轨迹。
+
+**S09 — 设备常驻闭环（P5-F02）**
+
+- GPU-owned 参数/梯度/moments/counter 与设备态前后向；loss→VJP→optimizer
+  共用 buffer，无逐阶段全量 host 往返；只读有界指标、显式快照和 checkpoint。
+- 窄化 train kernel families/version/layout，继承 context/generation、submit/
+  timeout/OOM 契约。取消在安全边界生效；原地 GPU 更新后出错必须使该 run 不可
+  继续，并从完整状态恢复，不能宣称没有实际实现的回滚。
+- 验收：CPU/WGSL 一步/多步、故障/释放/快照一致性，每步上传/读回/同步计数，
+  cold/warm pipeline 分开测。
+
+**S10 — appearance 全链（P5-F02）**
+
+- 以 EngineTrainStep 实际次序实现 constant/noise/pseudorandom/random/SH 背景、
+  transfer/gamut、PPISP、bilateral grid affine/ppisp/loglinear、geometry 校正。
+  包含 EXIF exposure 初始化、per-camera/warp-slot 状态、TV/颜色偏移/PPISP 正则、
+  Adam/AdaGrad 与独立 warmup/LR，不能只关默认开关声明默认策略通过。
+- 初始化/前向/VJP/更新/eval bypass 成套迁移，状态进入预算/快照/恢复；UI 显示
+  和评估/导出遵循各自参考色彩链，不把工作色空间直接当显示编码。
+- 验收：每相机隔离、开关/顺序、线性/HDR/饱和/色域、梯度/单步状态和共享快照。
+
+**S11 — 量化与执行变体（P5-F02）**
+
+- 先参考 FP32 非 fused，再补默认 quantization_level 的图像、梯度、非 SH/SH
+  optimizer state、SH value，block bounds/rounding/饱和与实际 4/8/16/32-bit
+  组合；不支持组合按参考拒绝。缺原生 f16 可用经证明等价的位打包，未证明时
+  该设备仍不满足完整覆盖，不能静默改变生产算法。
+- 补 fused projection-bwd-optim、split/packed/offload 的更新时序和生命周期；
+  counter 每步只增一次，量化 bounds 在增长/复制/清零/恢复保持一致。
+- 验收：codec/尾块/共享 word 写 golden、量化误差、参考量化一步状态，各融合
+  路径分别对照；不得假定 fused/nonfused 天然逐 bit 相同。
+
+### 第三组：Spirula 实际 refinement
+
+**S12 — 累积评分与死亡判据（P5-F03）**
+
+- 接入 alpha×T、loss-map/world-gradient、render visit、radii/oversize、max-weight
+  half-life/rebase；当前绝对屏幕梯度不是完整参考评分。实现 mean/max/median/geom、
+  blend/power/clip、learned score 状态/延迟、split_weight_by_renders。
+  learned score 按 `_learned_score_step` 的阻尼 Richardson–Lucy 更新、ratio map、
+  Avg 权重和一步延迟 prior 读回实现；不是凭名字另接一个神经网络打分器。
+- 对齐 opacity/max_weight/either、dead_after_epochs→steps、rendered/never-rendered
+  与阈值、半衰期缩放、清空时机，不能只根据当前帧可见性判 dead。
+- 验收：跨 tile/相机/step 的统计 oracle、触发点/重置、零权重/长时间未访问，
+  learned prior 异步延迟的可控状态 fixture。
+
+**S13 — revised relocation/长轴分裂/增长（P5-F03）**
+
+- 对齐 donor 加权采样、dead→relocation、长轴/位移/尺度/opacity 公式、split k
+  调度、growth target/cap、max_split_fraction 和 relocation 先消耗 split 预算。
+  oversize 先抽、普通 score 后抽及新槽 score 清零严格依参考顺序。
+- 参数/DC/SH、m1/m2、per-splat counter、visit/max_weight/score、量化和 src/dst
+  同步迁移；参考保留/清零/继承的每类状态单独核对，不能统一重置 Adam。
+- 验收：固定 draw 下 donor/dst/count 精确相同，连续张量在容差内；单 donor
+  多次复制、cap 满、零分数、全 dead、增长预检失败不发布半迁移。
+
+**S14 — MCMC 旧分支、每步噪声、ROI（P5-F03）**
+
+- 实现 revised=false 的 relocation/add，revised/MCMC 各自噪声/衰减/协方差依赖/
+  RNG/hash/step 流；不能只在 refine 触发步加噪声，也不能自行假设停止增长后
+  就没有噪声，范围以实际调用链为准。
+- 补 screen/world-size clip、ROI/region 权重/opacity fade 对 donor 采样的影响；
+  消费已有 region 即可，不扩成完整编辑 UI。
+- 验收：固定随机输入的迁移/noise golden，生产 RNG 序列和重复统计检验；
+  ROI 边界/极小 opacity/refine start-stop/零新增但仍有噪声。
+
+**S15 — 状态发布与压力（P5-F03）**
+
+- 重映射/增长作为提交边界，维护 scratch/capacity/快照 generation；参考重定位
+  而非删点的分支保留真实数量语义，不擅自添加论文式 pruning。
+- 验收：首次 refine、至少两次增长、cap/渐进 cap、量化 block 跨界、all-dead/
+  empty 参考行为、取消/OOM/device lost；对照 num_dead/relocated/added 和状态轨迹。
+
+### 第四组：评估、恢复与产品接入
+
+**S16 — 正式 eval 与共同指标（P5-F04）**
+
+- 固定 train/eval/validation ID，渲染与 GT 关联不依赖异步输出编号；复刻参考
+  L1/PSNR/SSIM、颜色校正版及拟合规则。LPIPS 的可选入口若可达，固定权重/版本/
+  预处理；参考本身不可用的配置保留对应行为，不能冒充已计算。
+- 最终主 PSNR 定义在 S00 冻结：共同评估器对两端同 ID 的 held-out 渲染使用
+  相同色彩/动态范围和 MSE→dB 聚合。未校正 PSNR 与颜色拟合后指标分别列出，
+  不在看到结果后更换主指标，也不在测试集上调参或选择最佳 checkpoint。
+- 输出 metrics/config/manifest，分清 sampled train loss、训练图和 held-out。
+  增加 eval frame/split 入口，替代临时 checkpoint 适配器；eval 不消耗训练 RNG。
+- 验收：单图/空 eval/错序/尺寸/色彩误配、评估前后训练状态一致。P5-F02 可先行
+  做只读固定视角诊断，正式 eval 状态仍由 P5-F04 验收。
+
+**S17 — 进度、快照与测量（P5-F04）**
+
+- 发布 committed step、actual SH/divisor、ran/next splat count、loss 分项、
+  train/eval/save CPU 时间、可用 GPU timestamp、readback/sync 和可核算峰值。
+  异步指标带来源 step/延迟，不把旧 loss 无标记地对应新模型。
+- UI latest-model 使用有界只读快照和独立频率；eval/save 一致快照计入预算，
+  慢消费者不得阻塞训练或无限堆积。
+- 验收：满队列/迟到事件/慢 UI、暂停时钟、取消延迟和持续压力下资源稳定。
+
+**S18 — 全状态 schema 与兼容（P5-F05）**
+
+- 包含模型/active SH、optimizer/量化/appearance、global/per-splat step、LR/schedule、
+  CPU/GPU RNG、group/deficit sampler/预取承诺边界、score/learned prior/visit/
+  max-weight、渐进阶段、数据内容/相机/划分/strategy/能力 digest、reference 身份。
+- 核验参考 checkpoint 实际保存的每个状态：可映射则兼容读取，未保存的隐藏
+  状态不能伪造。区分模型重启/容差恢复/可重放恢复；严格恢复缺关键状态即拒绝。
+  保留 Rust schema1 reader，但不能自动提升为完整参考训练策略恢复。
+- 验收：reference→Rust 状态、Rust 兼容导出→reference 可表达部分；明确格式
+  无法容纳的状态，不以静默缺省值代替。
+
+**S19 — 原子发布与新进程恢复（P5-F05）**
+
+- 按 generation/manifest/hash/completion-marker/原子指针发布；安全 step 边界
+  排空或保存在途预取/GPU 状态，io 管持久化、train 管训练语义。
+- 验收：N+M 与 N→保存→退出→恢复→M，跨 SH/warmup/epoch/refine/分辨率切换，
+  覆盖 FP32/默认量化/appearance；各写入边界注入故障、损坏，保留旧完整版本。
+  同机/跨 GPU 允许的恢复级别分开，不声称未证明的跨设备位级一致。
+
+**S20 — stop/cancel/异常（P5-F06）**
+
+- 明确 Stop 的安全边界/save-on-stop、Cancel、Pause/Resume、数据解码重试、
+  timeout/device lost、发散和不可重试错误；对齐可观察语义，保留原子发布等
+  Rust 安全增强，增强点单独列账。
+- 验收：加载/前向/loss/更新/refine/eval/save 注入故障，单终态、退出码、取消后
+  checkpoint 可读、下次训练资源可回收；不可把部分更新继续用于训练。
+
+**S21 — 共享服务与 CLI（P5-F07；P6-F01/P6-F02）**
+
+- 现有一次性 training presentation 探针接入 application 服务；同一 plan 驱动
+  start/stop/resume/eval/export。支持 config/覆写、split/尺寸/预算/seed/输出策略，
+  导出输入和 resolved config；help/capabilities 对应真实支持项。
+- 保持旧 train/resume 参数兼容或明确迁移信息；CLI 不新增 io/render/gpu 依赖，
+  无源码训练包能跑加载/训练/eval/保存/新进程恢复。
+- 验收：子进程冲突/非法组合/中断/恢复，CLI/application 的状态/错误/结果一致；
+  P6 完整完成仍需其余集成门禁，不因早期命令存在而提前标记。
+
+**S22 — Slint 真实训练可视化（P6-F03–P6-F06）**
+
+- 数据目录/相机摘要、配置/资源预检、start/stop/resume/eval/指标经 application。
+  显示已提交的 3D 高斯模型，可交互观察相机并选择训练/测试视角；一次训练结束
+  PNG 或 host-frame 探针不算完成。
+- 快照带 version/step，视口尺寸/刷新频率有预算；独立视口不改变训练 RNG；
+  沿用既定呈现路径，不把 readback 展示当 P2-F08 surface present 通过。
+- 验收：UI/CLI 同配置状态/指标/保存结果一致，训练中交互/慢窗口/关闭/恢复，
+  真实可见性和每帧复制/同步/延迟证据。
+
+### 第五组：范围收口、质量和性能
+
+**S23 — 默认策略端到端（P5-F07）**
+
+- 使用固定源码 oracle 的默认 3dgs medium，保留实际默认选项；核验初始化、
+  loss/参数/moments、首次 refine、跨 warmup/增长、eval/resume。
+- tiny→完整 Truck；短跑未触发的默认项不算覆盖。通过后仅称默认路径对齐，
+  可选分支未完成时不宣布 100%。
+
+**S24 — 全部可选分支和组合（P5-F07）**
+
+- 逐行关闭账本：quality、HDR/线性、perception、warp/畸变/混尺寸、随机/PLY、
+  mask/辅助监督、background/校正、deficit、渐进预算、revised/MCMC/ROI/learned
+  score、量化/fused/offload 和 resume 适配；参考 stub/拒绝分支保存相同证据。
+- 验收：每个可达字段有启用/关闭/边界和相关组合测试，无静默 ignore、无未归属
+  项，不以默认关闭或仅保留兼容字段豁免有效分支。
+
+**S25 — 多数据集质量与轨迹（P5-F07；P9-F02 汇总）**
+
+- 基准集首选完整 Tanks & Temples Truck、Mip-NeRF 360 bicycle（室外）和
+  room（室内）；来源/许可/容量先核验，不能获取时只在跑分前登记替代场景及
+  理由。固定来源/hash/split、
+  参考默认训练步数、相同分辨率/SH/quality/预算。镜像尺寸变化进入 manifest，
+  不与官方未修改输入混称；小图诊断不替代完整场景。
+- 每场景至少三次同 seed 配对运行，记录短程状态、最终 held-out PSNR/SSIM/L1/
+  可达 LPIPS、增长曲线/事件；区分随机重放与生产运行。每场景的配对 PSNR 差
+  `PSNR_Rust - PSNR_Spirula >= 0`，配对均值也须非负，不能跨场景抵消下降。
+  配方与主 checkpoint 选择在训练前冻结，不用 held-out 指标反复挑参数。
+  reference 自身重复提供噪声底；存在未解释波动或置信不足时增加重复并定位，
+  不能改为允许 -0.1 dB 后宣布达标。
+
+**S26 — 性能/资源（P9-F02；P5 各切片持续测量）**
+
+- 同机 release、同策略/质量/尺寸/seed/高斯预算，预热且区分 cold/warm，至少
+  三次；测 time-to-quality、step 分布、分阶段 CPU/GPU、IO/保存、同步和峰值。
+  不用估算当显存实测，不对 debug 与 release 发布速度倍率。
+- 主计时是 CLI 进程启动→数据准备/初始化→完整训练→同等最终 eval/产物发布→
+  GPU 排空后退出的 wall time；同步报告纯训练 wall time，编译/数据下载不计入。
+  两端相同 eval/save 频率、产物和缓存状态，不能只在 Rust 端剔除初始化、读回
+  或保存；若参考需要单独 eval，外部 runner 以相同端点合计。
+- 每场景至少三次同 seed 配对、交替执行，禁止两端并发争 GPU；使用同一设备
+  和正常生产后端，不人为选择较慢的参考路径。每对及均值均要求
+  `T_Rust / T_Spirula <= 1.0`，同时通过 S25 的 PSNR 要求；cold/warm 分别报告，
+  不用 warm Rust 对 cold Spirula。热降频/后台负载异常可按预先固定规则重测，
+  不挑最快单次。策略未对齐时只能报告诊断速度。
+- 优化必须重跑相关 golden/质量门禁；性能通过不豁免策略或数值缺项。
+
+**S27 — 最终复核与声明（P5-F07；P6-F06/P9-F02）**
+
+- 导出策略覆盖、provenance、数值/RNG/恢复/资源/性能/UI 证据清单；差异要么
+  修复，要么明确未达到目标，不能带有效未实现项宣布完整复刻。
+- 唯一 verify + 离线 oracle replay + 真实 GPU + 产品 E2E 全部适用门禁通过才关门。
+  upstream 更新是新的基线迁移，不能自动继承旧的完整复刻声明。
+
+## 6. 依赖、顺序与阶段出口
+
+技术依赖：S00→S01→S02→S03→S04→S05→S06→S08→S09。
+S07 在所需 render 通道完成后接入，S10/S11 完成默认 appearance/数值路径；
+关闭 P5-F02 前 S00–S11 均需相应证据。之后 S12→S13→S14→S15，refinement
+必须先具备真实评分消费者，不能用 L2 梯度或另一算法的统计替代。
+S16 的只读固定视角诊断/状态导出可在 P5-F02 先行，正式 P5-F04 验收不提前。
+
+后续 S16/S17→S18/S19→S20→S21/S22→S23/S24/S25→S27；S26 持续记录。
+每个全局功能仍独立 worktree/提交/完整门禁后再推进状态；上述技术依赖不授权
+未经用户要求的多 agent 并行开发。P2-F08 独立，不用训练对齐关闭其出口。
+
+| 检查点 | 必须可核验的结果 | 不足时处理 |
+|---|---|---|
+| A：参考固定 | 从固定源码构建的程序、配置、数据和张量 golden | 先解决 oracle，不宣布数值对齐 |
+| B：固定数量 | 输入/初始化/采样/前后向/loss/更新逐项对照 | 定位首个分歧，不靠增加步数掩盖 |
+| C：完整策略 | 默认 appearance/量化、revised/MCMC/noise、全部状态迁移 | 保持对应功能未完成 |
+| D：产品闭环 | 正式 eval、新进程恢复、CLI/UI 真实模型展示 | 探针不替代完整功能 |
+| E：完整范围 | 全可达字段/分支、组合、数据集和设备报告无缺项 | 有缺项就不使用 100% 完成声明 |
+| F：质量与速度 | 每场景同 seed 配对 PSNR 差及均值 ≥ 0，完整耗时比及均值 ≤ 1.0 | 任一未达标，继续定位/开发，不以近似对齐关闭目标 |
+
+## 7. 对照测试和数值门禁
+
+按“输入→初始化→schedule/batch→forward→loss/map→raster/projection VJP→
+regularizer→optimizer→refine/noise→eval/resume”保存首个分歧，不只打印最终图。
+每次报告 raw error、absolute/relative tolerance、归一化方法、seed/draw、
+硬阈值分支、dtype、设备/backend、时间/峰值与 artifact hash。
+
+以下是**待 S00 用 reference 重复样本校准并冻结的候选门禁**，不是已经通过的
+数值结论。PSNR/耗时硬目标不在可放宽的候选值之内。S00 必须把最终每算子/
+通道阈值、理由及异常样本提交，再开始 Rust
+对齐；不能在看到 Rust 失败后只放宽阈值。量纲大的坐标/梯度按固定场景尺度
+归一化，同时保留原始误差，不能用单一全局误差掩盖某类参数失配。
+
+| 层级 | 比较内容与候选标准 |
+|---|---|
+| 配置/离散 | 默认展开、触发步、batch ID/slot、RNG 原始序列、固定 draw 的 donor/dst/count、schema/hash 必须精确一致 |
+| 编码 | 相同 f32 输入的量化 codec/rounding/布局 golden 精确匹配；浮点前处理误差与 codec 本身分开 |
+| CPU 数学/导数 | 远离硬边界的光滑算子 f64 参考初值 atol=1e-8/rtol=1e-6；独立 FD；硬阈值两侧另测 |
+| 参考 f32 ↔ WGSL | 归一化连续量初值 atol=1e-5/rtol=1e-3；逐参数 m1/m2/delta 检查，CAS 高重叠单列上界与重复误差 |
+| 随机 refinement | 固定 draw 的离散决策精确；生产 RNG 单独序列/分布测试；原子次序引起临界决策差异必须定位，不能以最终分数接近直接豁免 |
+| 最终 held-out | PSNR 是硬目标：每场景至少三次同 seed 配对，差值及均值 ≥ 0 dB；SSIM/L1 候选行为偏差为 abs(SSIM)≤0.002、abs(L1)≤0.002（RGB [0,1]），先以 oracle 冻结；报告各次/方差，不跨场景抵消回归 |
+| 完整训练耗时 | 按 S26 相同端点计时：每场景配对耗时比及均值 ≤ 1.0，同时满足 PSNR 硬目标；纯训练、cold/warm、time-to-quality 作附加诊断 |
+| 恢复 | 同机可控重放的离散状态精确；连续状态使用已冻结算子/多步门禁；完整增长/appearance/量化恢复必须覆盖 |
+
+若 reference 自身波动超过候选值，先复现/控制随机源和执行配置，校准有证据的
+门禁或记录暂不能验收；不以任意宽容差证明 100%。最终图像质量通过也不能
+替代算子、梯度、随机、事件和覆盖账本。
+
+## 8. 文档、运行入口和当前下一步
+
+每个切片交付契约/实现/API/fixtures/CPU+真实 GPU/失败路径/资源证据。更新
+主计划、Phase 5 索引、能力矩阵、README；新 shader/状态 schema 同步架构与
+runtime 契约。旧 fixture/reader 在证明替代之前保留，跨格式恢复能力不夸大。
+
+执行分工按已授权方式推进：Cursor 在独立 worktree 实现；Codex 拆任务、固定
+验收输入、独立检查 diff/原始日志/产物并复跑关键验证。每份任务书必须包含
+基线、允许改动的模块、参考行为、API/状态迁移、边界与失败测试、资源及完成
+条件。实现者停在可审查结果，不自行推进全局状态；审查发现首个分歧即返回
+具体修正任务。分工不改变唯一 verify、真实 GPU 和最终质量/速度门禁，也不
+授权额外多 agent 并发或绕过权限。
+
+唯一完整本地门禁：
+
+```sh
+SPIRULA_REFERENCE_REPO=/path/to/pinned-spirula \
+SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify
+```
+
+后续离线 oracle/数据集训练/replay 命令由 S00/S23–S25 固化并归档；**它们尚未
+实现为 xtask 子命令**，现有 verify 通过不等于本计划的对齐门禁通过。
+普通 Rust 测试读取已提交小 golden，不隐式编译/调用 C++。真实 GPU 缺失的 skip
+不能当 GPU 通过，原始日志/return code 与未执行项必须写明。
+
+下一次实现继续 **S00**：CLI 输出依赖前置已由 `648ab53` 修复，接下来核验
+固定源码构建所需工具，建立参考 binary identity、resolved config 和初始化/
+单步观测产物，再执行 S01–S03。P5-F02 保持当前；
+本次只是计划更新，不改变任何实现完成状态，也不宣布训练里程碑完成。
+
+## 9. 本次文档变更的验证记录
+
+本次计划提交仅修改文档，不改 Rust/Cargo/WGSL，实现状态不提升；前置代码
+修复单独提交为 `648ab53`。
+
+- 文档检查通过：`cargo run -p spirula-xtask -- docs`；75 features，66 Markdown
+  files，343 links，26 error codes；`cargo test -p spirula-xtask --test docs`
+  通过。切片内容/依赖与修改后的链接均已复查。
+- 切片/状态检查通过：S00–S27 唯一连续，28 个切片；75 个全局 ID 保持不变，
+  唯一当前仍是 P5-F02；`git diff --check` 通过。
+- **修复前初验**完整执行了上文 required-GPU verify：fixtures、docs、reference baseline、fmt、
+  check、clippy、diff 通过；**policy 和 workspace test 未通过**。错误是
+  `architecture boundary violation: spirula-cli → spirula-io (normal)`；
+  `tools/xtask/tests/policy.rs::workspace_policy_matches_live_manifests` 同样失败。
+  测试在此失败终止，后续未运行部分不宣称通过。
+- 在未修改文档的原主线 `dfb99ce` 运行 `cargo run -p spirula-xtask -- policy`
+  得到同一错误，确认该违规不是文档引入。复现日志文件名为
+  `spirula-training-parity-plan-verify.log`；不把本机日志绝对路径提交到仓库。
+- S00 前置修复 `648ab53` 由 Cursor 实现，经独立 diff 审查、两轮真实 GPU
+  verify 8/8（155.8 s、102.7 s）、PNG/CLI 8 个 focused tests 及独立 train/
+  同 plan resume smoke；证据范围见 [training-preview.md](../phase-6/training-preview.md)。
+  本文档提交只改计划，不提升任何训练功能状态。
+- 最终组合工作树在 Apple M5 Max / Metal 上重新执行 required-GPU 完整
+  verify：**8/8（92.8 s）**，fixtures/docs/policy/reference/fmt/check/
+  workspace tests/clippy/diff 通过；日志 `spirula-training-parity-plan-final-verify.log`。
+  已确认入口编译于本工作树、文档数为 66（343 links）；共享缓存一度使入口
+  指向旧树，该次结果不计作文档验收，强制重编译后才记录本次通过。
+  完整策略的数值/GPU/产品/质量和速度验收仍待各切片执行，不从本次
+  workspace verify 或历史测试结果继承。

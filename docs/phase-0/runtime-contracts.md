@@ -449,9 +449,15 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
   [sort/raster](../phase-4/sort-raster.md)); compilation, pipeline cache,
   opaque bindings and dispatch remain in `spirula-gpu`. Admitted render
   families reuse the private v1 three-buffer ABI without exposing `wgpu*`;
+- planned P5-F02/P5-F03 loss/optimizer/refinement families are owned by
+  `crates/spirula-train/shaders/<name>.wgsl`, as specified in the
+  [3dgs strategy parity plan](../phase-5/spirula-3dgs-parity-plan.md).
+  Each requires the same versioned header/layout, narrow family admission,
+  CPU/reference golden, resource preflight and failure tests before use;
+  this directory convention does not imply these kernels already exist;
 - each file starts with `// spirula-shader: <name> version: <n>`;
 - entry points and bind group layout are declared in a companion contract (the
-  render interface), not discovered by string convention at runtime;
+  render or training interface), not discovered by string convention at runtime;
 - uniform/storage structs use explicit alignment; layout version is a
   constant in the pipeline key;
 - pipeline key =

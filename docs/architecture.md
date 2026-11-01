@@ -17,7 +17,7 @@ spirula-cli ──────┼──> spirula-application
                   │          ├──> spirula-gpu     (P6-F07: presentation produce only)
                   │          ├──> spirula-render  (P4-F06: headless preview facade)
                   │          ├──> spirula-io      (dataset + preview request/PNG)
-                  │          ├──> spirula-train ──> spirula-render ──> spirula-gpu  (later)
+                  │          ├──> spirula-train ──> spirula-render ──> spirula-gpu
                   │          └──> spirula-core
                   └──> spirula-core
 ```
@@ -82,7 +82,22 @@ existing `spirula-io` bounded loader and sampler, commits sampling only after a
 successful `TrainingStep`, and sends bounded progress with nonblocking delivery.
 The application adapter reuses existing run/command identity and stale-event
 checks. It introduces no second application state machine; loss/Adam and the
-full training command remain later slices.
+complete reference training strategy remain later slices. A bounded GPU
+forward/backward → host L2/Adam path, schema1 snapshot and early CLI/UI probes
+already exist; these do not complete the strategy or product lifecycle.
+
+The [3dgs strategy parity plan](phase-5/spirula-3dgs-parity-plan.md) specifies
+the next training boundary: extend the existing TrainPlan with effective
+strategy consumers and source/data identities; train owns loss, optimizer,
+refinement, appearance state and their planned WGSL families under
+`crates/spirula-train/shaders/`. Render continues to own projection/raster/VJP
+math and shaders. GPU owns opaque buffers and validated family/version/layout
+dispatch. Planned device-resident forward/loss/VJP/update share opaque handles;
+`wgpu*` types remain entirely in `spirula-gpu`. No second configuration engine,
+application state machine or reference runtime dependency is introduced.
+Only committed model generations are exposed to eval/checkpoint/viewport
+readers, with bounded snapshots and explicit in-flight failure semantics.
+These are design requirements, not implemented GPU residency claims.
 
 ### `spirula-application`
 
@@ -95,8 +110,9 @@ and (P4-F06) one `Preview` command that loads via `spirula-io` and renders via
 the render-owned headless facade. State mutations are serialized through one
 owner mutex (callers and the mailbox loop); UI/CLI must not duplicate the
 business state machine. Public deps: `spirula-core`, narrow `spirula-gpu` for
-presentation (AD-P6-F07-01), `spirula-io`, and `spirula-render` for preview;
-train edges remain for later. Bindings:
+presentation (AD-P6-F07-01), `spirula-io`, `spirula-render` for preview and
+`spirula-train` for early training/snapshot/resume bridges. Complete shared
+training/eval lifecycle integration remains pending under P6-F01. Bindings:
 [phase-1/application.md](phase-1/application.md),
 [phase-1/cli.md](phase-1/cli.md),
 [phase-4/preview-output.md](phase-4/preview-output.md),

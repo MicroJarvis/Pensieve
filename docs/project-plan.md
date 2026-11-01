@@ -13,6 +13,15 @@
 
 原 C++ 项目是行为参考。重构期间先建立架构和兼容性基线，再逐项接入功能，避免一次性重写导致行为无法核对。
 
+2026-11-01 起，训练主线以**完整复刻固定 Spirula 版本的 3dgs 训练策略**为目标。
+详细切片、源码入口、接口方案和验收见
+[Spirula 3DGS 训练策略完整复刻计划](phase-5/spirula-3dgs-parity-plan.md)。
+覆盖所有实际可达的默认/可选训练分支；SH0/L2 小样本只是中间检查点。
+策略覆盖、逐阶段数值、随机/refinement/恢复及 CLI/UI 产品闭环分别验收，
+跨 GPU 浮点容差不等于逐 bit 相同。当前仍为 P5-F02，原 75 个功能编号不变；
+本次计划更新不把任何实现标为完成。最终硬目标：同场景/配置的正式测试
+PSNR 不低于 Spirula，完整训练耗时不长于 Spirula；逐场景配对验收，不跨场景抵消。
+
 ## 2. 目标架构
 
 ```text
@@ -220,12 +229,12 @@ P4-F10 已补齐 GPU raster VJP、梯度聚合和完整数值验证。Phase 4 �
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |
 |---|---|---|---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | `spirula-train` | P1-F07, P4-F06, P5-F08, P3-F08 | 消费 TrainPlan 和有界 batch；step/schedule、工作状态和安全边界；向唯一应用 owner 报告事件 | 不复制应用状态机；fake/真实 worker 接口一致；step 边界、取消与迟到事件有测试 | 已完成 |
-| P5-F02 | loss 与优化器 | `spirula-train` | P5-F01, P4-F10 | 实现已支持 loss 及导数；Adam moments/计数/逐参数 LR 与 schedule；串联前向/VJP/更新；记录资源峰值 | 微型 CPU 一步更新对照；参数/梯度/状态有限；容差与设备记录；不支持 loss 显式拒绝 | 当前 |
-| P5-F03 | densification 与剪枝 | `spirula-train` | P5-F02 | 触发统计/增长/剪枝/上限；同步重映射参数、Adam 和统计；增长前资源预检；RNG/采样状态 | 可复现样本及 split/prune 状态对照；资源不足不发布半更新；空结果/重复执行有定义 | 未开始 |
-| P5-F04 | 评估与进度事件 | `spirula-train` | P5-F02 | 固定 eval split/指标/采样；事件频率与实际 step；异步快照；GPU 时间和 host 时间分开 | 慢 UI/CLI 不阻塞训练；估算进度与实际迭代分开；质量及时间样本归档 | 未开始 |
-| P5-F05 | checkpoint 保存与 resume | `spirula-train`/`spirula-io` | P1-F05, P3-F07, P5-F02, P5-F03 | 模型/Adam/step/schedule/RNG/sampler/refinement/数据及计划 digest；generation/manifest/marker/指针提交；版本与恢复模式 | 各发布边界故障注入；旧完整版本保留；新进程状态恢复；区分模型重启/容差恢复/位级恢复 | 进行中 |
-| P5-F06 | stop、cancel 与部分失败 | `spirula-train` | P5-F01, P5-F05 | 实现合作式 stop/cancel；区分用户取消、可重试和不可恢复错误；验证已保存结果和清理 | 合作式取消、重试、终止状态和已保存结果有测试 | 未开始 |
-| P5-F07 | 训练端到端验收 | application/CLI/`spirula-train` | P5-F01, P5-F02, P5-F03, P5-F04, P5-F05, P5-F06 | 真实微型数据集经 CLI 加载/预览/训练/保存；新进程 N→保存→M 对比连续 N+M；更新隔离 CLI 包 | 参数/Adam/采样/指标按声明容差比较；真实取消/损坏/资源失败；完整工作流与测量证据 | 未开始 |
+| P5-F02 | 参考 3dgs 初始化、loss 与优化器 | `spirula-train`/render/gpu/io | P5-F01, P4-F10 | 对齐计划 S00–S11：固定源码 oracle；生效配置/真实预算；预处理/KNN/采样；完整 SH/相机前后向；loss/评分图；Riemannian Adam/正则/LR；GPU 常驻；appearance/量化变体 | 每个可达选项有 consumer 与 golden；参考初始化/梯度/moments/一步和短程轨迹；CPU+真实 GPU、资源/失败证据；默认与可选分支不静默忽略 | 当前 |
+| P5-F03 | Spirula refinement 与剪枝语义 | `spirula-train`/render/gpu | P5-F02 | 对齐计划 S12–S15：评分/visit/max-weight/learned score；revised relocation/长轴 split；MCMC/noise/ROI；增长 cap；参数/Adam/量化/统计迁移 | 固定随机输入的 donor/dst/触发/计数对照；生产 RNG；多轮增长及压力；预检/发布/取消失败完整性；按参考区分重定位与删除 | 未开始 |
+| P5-F04 | 参考评估与进度事件 | `spirula-train` | P5-F02 | 对齐计划 S16–S17：按 ID 固定 eval；参考指标/颜色校正；只读快照与指标来源 step；GPU/host/IO 分开测量 | held-out 不参与训练/不消耗 RNG；指标独立复算；错序/色彩误配检出；慢 UI 不阻塞；质量和时间归档 | 未开始 |
+| P5-F05 | checkpoint 保存与 resume | `spirula-train`/`spirula-io` | P1-F05, P3-F07, P5-F02, P5-F03 | 对齐计划 S18–S19：模型/量化/appearance/全 optimizer/per-splat counter；RNG/采样/渐进/refinement/内容身份；generation/manifest/marker/指针与旧格式映射 | 各发布边界故障注入；旧完整版本保留；新进程状态恢复；区分模型重启/容差恢复/位级恢复 | 进行中 |
+| P5-F06 | stop、cancel 与部分失败 | `spirula-train` | P5-F01, P5-F05 | 对齐计划 S20：Stop/Cancel/Pause/Resume/save-on-stop；解码重试/GPU 故障/发散；安全提交边界、单终态和完整结果保留 | 合作式取消、重试、终止状态和已保存结果有测试 | 未开始 |
+| P5-F07 | 训练端到端验收 | application/CLI/`spirula-train` | P5-F01, P5-F02, P5-F03, P5-F04, P5-F05, P5-F06 | 对齐计划 S21/S23–S25/S27：默认及所有可达选项/组合；tiny→完整 Truck/室内/室外；正式 eval/三次运行；跨增长/量化/appearance 的新进程恢复；隔离训练包 | 源码/二进制身份和覆盖账本无缺项；逐阶段连续量/离散事件/RNG/恢复门禁；真实取消/损坏/资源失败；完整工作流证据，不以 PSNR 单项替代 | 未开始 |
 | P5-F08 | 可执行 TrainPlan 与能力校验 | `spirula-train`/application | P1-F02, P2-F01, P3-F03 | 兼容配置+数据摘要+GPU 能力→生效训练计划；数值/能力/组合/预算验证；规范化序列化和版本化 digest | 251 字段兼容读取不变；不支持项/非有限值/冲突显式拒绝；resolved plan 可保存并重算 digest | 已完成 |
 
 P5-F08 已完成：`spirula-train` 提供 `TrainPlanRequest`、`TrainPlan`、
@@ -236,17 +245,26 @@ P5-F08 已完成：`spirula-train` 提供 `TrainPlanRequest`、`TrainPlan`、
 [docs/phase-5/train-plan.md](phase-5/train-plan.md)。
 
 Phase 5 退出条件：P5-F01 至 P5-F08 全部有 session 事件和 checkpoint 证据，
-训练复用渲染接口且可从失败或取消状态安全恢复。
+训练复用渲染接口且可从失败或取消状态安全恢复；同时通过
+[完整复刻计划](phase-5/spirula-3dgs-parity-plan.md) 的默认和全部可达可选分支覆盖、
+逐阶段数值/RNG/refinement/恢复及多数据集门禁。完整 CLI/UI 出口由 P6 各自关闭。
+已有 SH0/pinhole 实现和早期 train/resume/Slint 探针不提升完整功能状态。
+
+后续切片归属：P5-F02 执行 S00–S11，P5-F03 执行 S12–S15，P5-F04 执行
+S16–S17，P5-F05 执行 S18–S19，P5-F06 执行 S20，P5-F07 执行 S21/S23–S25/S27，
+P6 承接 S21–S22 的共享服务/交互视口，P9-F02 汇总 S26。S 编号仅在详细计划
+内部使用，不新增全局功能。P5-F01/P5-F08 保留原契约的已完成状态，其新对齐
+补强项随 P5-F02 实施，不能把计划校验通过当成所有字段已接入执行。
 
 ### Phase 6：CLI 与 Slint 应用壳
 
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |
 |---|---|---|---|---|---|---|
 | P6-F01 | application/session 完整业务集成 | `spirula-application` | P1-F07, P5-F07 | 扩展早期唯一 owner 接入已实现加载/训练/恢复/评估；为 P7/P8 留 capability 挂接入口；统一 UI/CLI 状态和终态 | 真实服务的迟到事件/失败/订阅恢复通过；保留 P1-F07 背压与取消保证 | 未开始 |
-| P6-F02 | CLI 命令与文本事件 | `spirula-cli` | P1-F09, P6-F01 | 完善早期 CLI 的加载/预览/训练/停止/恢复/导出；稳定错误和退出码；完整 help 与事件输出 | 各命令通过共享业务服务；配置和 capability 一致；子进程生命周期测试通过 | 未开始 |
+| P6-F02 | CLI 命令与文本事件 | `spirula-cli` | P1-F09, P6-F01 | 对齐计划 S21：生效配置/覆写/真实 capability；加载/训练/停止/恢复/eval/导出；input/resolved config、help、事件和退出码一致 | 各命令通过共享业务服务；配置和 capability 一致；子进程生命周期测试通过 | 未开始 |
 | P6-F03 | Slint 窗口与导航 | `spirula-ui` | P6-F01, P6-F07 | 窗口/导航和视图状态；绑定日志/校验/错误；配置项来自已实现 capability；沿用验证后的呈现接口 | 不直接 IO/GPU；未实现配置不可启动；显示路径有拷贝/延迟/释放记录 | 未开始 |
 | P6-F04 | 数据集加载与预览 | `spirula-ui`/application | P4-F06, P6-F01, P6-F03 | 绑定数据集选择和加载命令；显示相机/场景摘要；在共享 session 上展示 P3/P4 fixture 预览 | 通过共享 session 加载 P3 fixture 并显示稳定预览 | 未开始 |
-| P6-F05 | 训练 start/stop/resume | `spirula-ui`/application | P5-F05, P6-F01, P6-F03 | 绑定 start/stop/resume；显示 step、指标和错误；验证取消后可保存并恢复 | UI 命令映射到同一 session，进度、取消和失败可见 | 未开始 |
+| P6-F05 | 训练 start/stop/resume | `spirula-ui`/application | P5-F05, P6-F01, P6-F03 | 对齐计划 S22：共享 start/stop/resume/eval；已提交 3D 模型交互视口/训练测试相机；step/指标/错误；快照和刷新预算；取消保存恢复 | 同一 session；真实训练中可交互模型、快照 step 与指标一致；进度/取消/失败可见；结束 PNG 或单帧探针不算完成 | 未开始 |
 | P6-F06 | CLI/UI 共享事件验收 | application/CLI/UI | P6-F02–P6-F05 | 用同一 fixture 运行 CLI 和 UI；比较命令、状态、事件和输出；覆盖连接断开和 session 失败 | 同一 fixture 下两入口状态、错误和恢复结果一致 | 未开始 |
 | P6-F07 | Slint 与 wgpu 显示路径验证 | `spirula-ui`/application/`spirula-gpu` | P2-F06, P1-F07, P1-F08 | 在完整 UI 前验证最小图像/不透明呈现接口；renderer/backend/版本、线程和纹理所有权；共享或 readback 回退 | 记录每帧复制字节/同步/延迟；尺寸变化和关闭释放正确；无证据不宣称零复制；不暴露 wgpu 给 UI | 已完成 |
 
@@ -289,7 +307,7 @@ Phase 8 退出条件：P8-F01 至 P8-F07 各有隔离测试、能力矩阵和失
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |
 |---|---|---|---|---|---|---|
 | P9-F01 | 跨平台 adapter 验证 | `spirula-gpu`/CI | P2-F06 | 在三平台枚举 adapter；记录 backend、limits 和 feature；归档不可用设备原因 | macOS、Linux、Windows 的设备能力和不可用结果有记录 | 未开始 |
-| P9-F02 | 正确性与性能基线汇总 | workspace | P1-F08, P4-F10, P5-F07 | 汇总逐功能测量；固定质量/收敛、step 分布、CPU/GPU 峰值、同步、启动、保存/恢复和取消延迟 | 同设备/数据/recipe 可复现；算子对照与端到端 time-to-quality 分开；不把编译或测试存在视为 GPU 实测 | 未开始 |
+| P9-F02 | 正确性与性能基线汇总 | workspace | P1-F08, P4-F10, P5-F07 | 对齐计划 S26：同机 release/同策略和预算、预热/至少三次；质量/轨迹/time-to-quality、step 分布、CPU/GPU/IO/峰值/同步/保存恢复与取消 | 同设备/数据/recipe 可复现；算子对照与端到端 time-to-quality 分开；不把编译或测试存在视为 GPU 实测 | 未开始 |
 | P9-F03 | profiling 与 GPU 缓存 | `spirula-gpu`/`spirula-render` | P9-F02 | 采集 profile 和热点；实现 shader/pipeline 缓存；用同一基线解释性能收益和回归 | 先有基线，再用 profile 证明 shader/pipeline 缓存和优化没有未解释回归 | 未开始 |
 | P9-F04 | 完整安装包与发布清单 | workspace/CI | P2-F07, P6-F02, P6-F03, P7-F05 | 在最小 CLI 包上完成 Slint 安装包/三平台矩阵/签名政策；版本/hash、能力/依赖/许可证清单；干净环境验证 | 隔离安装后微型真实流程可复现；平台未实测范围明确；不得由构建成功推断训练可用 | 未开始 |
 | P9-F05 | 崩溃报告与已知差异 | application/文档 | P6-F01, P9-F01 | 定义崩溃报告字段和隐私边界；记录平台差异和已知限制；编写回滚和问题复现步骤 | 崩溃信息、隐私边界、已知平台差异和回滚步骤有文档 | 未开始 |
@@ -325,7 +343,7 @@ present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成�
    P5-F08、P4-F01 以及几乎所有 P3 后续编号都直接或间接依赖它。
 5. **P5-F08：可执行训练计划（已完成）** → **P4-F01：渲染场景与相机接口（已完成）** → **P4-F02：splat 上传与资源绑定（已完成）** → **P4-F03：投影与 tile/bin 构建（已完成）** → **P4-F04：排序与光栅化（已完成）** → **P4-F05：合成与深度（已完成）** → **P4-F06：readback 与预览输出（已完成）** → **P4-F07：训练前向状态与索引契约（已完成）** → **P4-F08：光栅化与合成反向传播（已完成）**，经共享 CLI 输出真实预览并复用 CPU reference。
 6. P4-F09（已完成）：CPU/GPU 投影/SH0 VJP → P4-F10（已完成）：GPU raster VJP、梯度聚合与数值验收。
-7. P5-F01（已完成）→ P5-F02（当前）→ P5-F04：训练调度、一步优化、增长/剪枝和评估。
+7. P5-F01（已完成）→ P5-F02（当前，先 S00 固定参考 oracle）→ P5-F03 → P5-F04：按完整复刻计划依次完成训练策略、refinement 与评估；固定视角只读诊断可先行，不提前完成正式 eval。
 8. P5-F05/P5-F06 → P5-F07：完整检查点、新进程恢复与微型训练包。
 9. P6-F01–P6-F06：完善业务集成、完整 CLI 和 Slint，共享同一会话。
 10. **P2-F08（surface present 验证）**：与第 4–9 步并行，不阻塞数据/渲染/训练

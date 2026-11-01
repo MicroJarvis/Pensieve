@@ -5,6 +5,16 @@
 [OOOSplat / Brush 审查](research/ooosplat-brush-review.md) 形成这些调整。
 新增要求尚未实现，不能因文档写入而标为完成。
 
+2026-11-01 训练目标补充：以
+[Spirula 3DGS 完整复刻计划](phase-5/spirula-3dgs-parity-plan.md) 的 S00–S27
+为细化实施与门禁。固定源码重建的 oracle 身份、全可达字段/分支 consumer、
+初始化/采样/loss/optimizer/refinement/恢复的逐阶段证据是独立验收条件。
+历史 SH0/pinhole、L2/host Adam 或早期 CLI/UI 探针通过不豁免完整参考策略；
+旧跑分二进制的身份不匹配问题必须先关闭，不能沿用其默认值或质量数字当 golden。
+数值门禁须在参考重复样本上校准并冻结，不能用任意宽容差替代复刻。
+最终逐场景同 seed 配对要求 PSNR 差及均值 ≥ 0，完整训练耗时比及均值 ≤ 1.0；
+相同计时端点和缓存状态、同设备 release，质量与速度必须同时通过。
+
 ## 1. 最小应用骨架与垂直切片
 
 - P1-F07 建立 `spirula-application`，唯一持有应用状态、命令准入、取消、
@@ -82,9 +92,8 @@ readback→host→Slint `Image` 上传；已记录每帧复制字节、同步点
 `PresentedFrame`，不直接 GPU/IO。app software rendering notifier 在
 `Unsupported` 时保持 unverified，与 CUA 人工可见软件绘制分别记录；
 software paint ≠ wgpu surface present；不能宣称零复制；Phase 2 出口仍 open。
-正式 UI / train/preview / P6-F03 未接入。契约
-[phase-6/presentation-path.md](phase-6/presentation-path.md)。计划当前为
-P4-F07（P3-F01 至 P3-F08、P4-F01 至 P4-F06 已落地 main）。
+正式交互训练 UI / P6-F03 尚未验收；早期帧探针不等于完整视口。契约
+[phase-6/presentation-path.md](phase-6/presentation-path.md)。当前功能以主计划唯一的 `当前` 行为准，历史呈现验证不代表训练能力。
 
 P2-F08（2026-10-27 评审新增）是 Phase 2 出口唯一剩余条件的负责人。
 P2-F06 交付的是 unsupported 门禁，不是 present 通过；不得因为 P2-F06

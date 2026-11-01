@@ -20,6 +20,18 @@ pinned commit, toolchain and build/test entry points are recorded in
 [docs/phase-0/reference-baseline.md](docs/phase-0/reference-baseline.md); set
 `SPIRULA_REFERENCE_REPO` to locate the checkout (default `../spirula-studio`).
 
+The training target is full behavioral coverage of the pinned Spirula **3dgs**
+strategy, including initialization, sampling/schedules, losses, optimizer,
+appearance, quantization, revised/MCMC refinement, evaluation and full resume.
+The [detailed implementation plan](docs/phase-5/spirula-3dgs-parity-plan.md)
+defines 28 slices and separate coverage, numerical, RNG and product gates.
+The final paired benchmark requires held-out PSNR at least as high as Spirula
+and complete training wall time no longer than Spirula on every scene.
+**P5-F02 remains current**; existing SH0/L2 training, CLI train/resume and Slint
+frame probes are partial implementations, not full strategy parity. The old
+benchmark binary (`6b70e20`) differs from the pinned source (`9a24f099`); rebuilding
+and identifying the reference oracle is the first implementation step.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.
@@ -86,7 +98,8 @@ binary in `spirula-core`/`spirula-io`. `spirula-cli` is the P1-F09 process
 adapter (help/capabilities, fake probe, SIGINT, optional disk diagnostics);
 real headless GPU preview is available (P4-F06); P4-F07 supplies CPU and real GPU
 training-forward saved state and P4-F08 supplies the CPU raster/compositing
-VJP reference. Training remains later.
+VJP reference. A bounded GPU training path with host L2/Adam and early CLI/UI
+probes exists; complete reference training strategy parity remains pending.
 Plan current work is **P5-F02** in
 [docs/project-plan.md](docs/project-plan.md). GPU diagnose (enumerate,
 `--device`, `--resources`, or `--compute`) and smoke (`spirula-gpu-smoke`;
@@ -129,8 +142,10 @@ full-source gradient aggregation and refinement statistics.
 P4-F10 passed all six real-GPU focused tests and the complete required-GPU
 workspace verification (8/8, 96.7 s) on Apple M5 Max / Metal. Portable u32 CAS
 accumulation has measured floating-point variation and explicit resource bounds.
-P5-F01 owns bounded training worker scheduling; P5-F02 now owns the CPU loss/VJP/
-Adam reference chain. GPU update, checkpoint and UI training remain later.
+P5-F01 owns bounded training worker scheduling; P5-F02 owns the CPU loss/VJP/Adam
+reference chain and GPU forward/backward with host updates. Full GPU-resident
+optimization, complete-state checkpoint semantics and interactive training UI
+remain pending; early snapshot/resume and display probes do not close them.
 
 An early integration probe now connects the real GPU training slice to a Slint
 host-frame window; see [docs/phase-6/training-preview.md](docs/phase-6/training-preview.md).

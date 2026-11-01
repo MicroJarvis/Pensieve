@@ -154,6 +154,18 @@ them on a machine where the toolchain exists before it is marked complete.
 
 ## 6. Drift policy
 
+2026-11-01 training-parity planning note: the benchmark executable previously
+used reports `2026.9.24 (6b70e20)`, while this document pins `9a24f099`.
+Checking the source checkout alone does **not** establish that an existing
+binary was built from it. Those scores remain diagnostic, not acceptance for
+the pinned strategy. The first slice of the
+[3dgs parity plan](../phase-5/spirula-3dgs-parity-plan.md) rebuilds and binds the
+oracle's source identity, resolved defaults, build provenance and binary hash.
+Defaults must come from that pinned config and its override order; for example,
+`scale_init=0.35` in the pinned TrainConfig differs from the seeding function's
+`0.5` fallback for an absent optional value. Do not substitute the old binary's
+help or fallback constants for effective defaults.
+
 - The reference commit is pinned. Moving to a newer reference commit is its
   own change: record the new commit, re-run the inventory/matrix, and call out
   behavior differences in the affected feature records.

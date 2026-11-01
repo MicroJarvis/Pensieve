@@ -9,7 +9,13 @@ resolved TrainPlan digest、完整 sampler JSON、full-source 参数和 Adam ste
 当前 API 由 `spirula-train` 持有，不改变 application session 状态，也不把
 checkpoint 写入 GPU。`TrainingWorker::resume_from_state` 已验证 sampler cursor
 和 committed step 恢复，并拒绝与数据集 train split 不匹配的快照；generation
-marker、多文件 durability、application resume command 和旧格式兼容仍待补齐。
+marker、多文件 durability、完整共享会话恢复验收和旧格式兼容仍待补齐。
+
+早期 application/CLI/UI resume 入口已经存在，尚未完成完整参考策略状态恢复、
+跨格式映射、新进程全策略对照和 generation 发布。
+[复刻计划 S18–S20](spirula-3dgs-parity-plan.md) 列出 appearance/量化、per-splat
+counter、refinement、CPU/GPU RNG、渐进/采样和内容身份等缺项。保留 schema1
+读取，但不能把其加载成功提升为完整策略恢复；严格恢复缺关键状态须拒绝。
 
 测试覆盖 atomic round-trip、plan digest 绑定、参数/moment 长度校验和 semantic
 tampering rejection。完整训练恢复和新进程 `N+M` 对照属于 P5-F07。

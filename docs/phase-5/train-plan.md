@@ -17,6 +17,13 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
 表示由计划选用一个有界默认值。其他兼容字段仍保留在 config payload，待对应
 训练功能实现后再接入。
 
+**执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
+不是实际训练消费者的能力证明。当前训练仍强制 SH0、默认 L2/Adam，GPU step
+未消费 schedule；因此 plan 承认 SH 1–3 或 perceptual loss 不代表它们已执行。
+[完整复刻计划 S00–S04](spirula-3dgs-parity-plan.md) 要求逐字段 consumer/覆盖
+账本、真实 GPU 能力和内容 digest，后续不允许静默 ignore。P5-F08 已完成只
+保留原计划序列化/校验契约，新补强在当前 P5-F02 实施。
+
 计划在解析前检查可执行数字的有限性、范围和组合关系；配置中的非有限值会被
 拒绝，兼容格式定义的 `outlier_threshold` 与 `max_world_size` 正无穷哨兵保留。
 资源估算使用 checked arithmetic，host/device 预算不足返回 `SP-INP-003`。
