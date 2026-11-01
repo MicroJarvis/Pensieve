@@ -32,7 +32,8 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
   终止步数。
 - 计划 payload 含全部 251 字段 + `preset` 的 `field_consumers`（`executable` /
   `admission_resolved` / `planned` / `retained_compat`）并进入语义 digest。
-- 生产路径（`run_gpu_dataset*` / `admit_train_plan`）先打开真实 `GpuContext`，用
+- 生产训练路径 `run_gpu_dataset*` 先准备[内容身份](prepared-dataset.md)，再打开
+  真实 `GpuContext`；它与 `admit_train_plan` 均用
   `GpuCapabilitySnapshot::from_device_report` 准入，并拒绝 `host_test`；
   `host_test()` 仅供单测。application 经 `train_capability_from_context` /
   `admit_train_plan` 取得同一窄快照，UI 不直接碰 GPU/IO。

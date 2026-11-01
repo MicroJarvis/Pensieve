@@ -86,6 +86,12 @@ complete reference training strategy remain later slices. A bounded GPU
 forward/backward → host L2/Adam path, schema1 snapshot and early CLI/UI probes
 already exist; these do not complete the strategy or product lifecycle.
 
+The existing RGB8 training/resume entries now consume IO-owned
+[prepared content identity](phase-5/prepared-dataset.md): the loader verifies
+and decodes one owned byte buffer, while the worker binds the content digest
+to its plan. Parsed metadata is shared without a full-scene clone. This does
+not establish preprocessing/auxiliary-input parity or complete resume.
+
 The [3dgs strategy parity plan](phase-5/spirula-3dgs-parity-plan.md) specifies
 the next training boundary: extend the existing TrainPlan with effective
 strategy consumers and source/data identities; train owns loss, optimizer,
