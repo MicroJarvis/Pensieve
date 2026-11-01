@@ -44,7 +44,8 @@ pub use preview_ops::PreviewSummary;
 pub use session::{ApplicationService, SubscribeHandoffError};
 pub use state::SessionState;
 pub use training_presentation::{
-    produce_training_frame_from_checkpoint, produce_training_frame_once,
-    produce_training_frame_with_checkpoint,
+    TrainingPngSummary, produce_training_frame_from_checkpoint, produce_training_frame_once,
+    produce_training_frame_with_checkpoint, produce_training_png_from_checkpoint,
+    produce_training_png_with_checkpoint, publish_training_frame_png,
 };
 pub use worker::{DatasetLoadOk, FakeWorkerBehavior, ImagePrepareOk, StallGate, WorkerEvent};

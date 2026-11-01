@@ -302,4 +302,6 @@ The early milestone probe `produce_training_frame_once` invokes the train
 service, converts the final host image into `PresentedFrame`, and lets
 `spirula-ui` assign the Slint `Image`. The UI probe does not parse datasets or
 own GPU resources; persistent runs, checkpoints, and session commands remain
-later integration work.
+later integration work. Early CLI `train` uses the same application owner via
+`produce_training_png_*` so PNG encode/atomic publish stay behind the
+application→io edge rather than a CLI→io dependency.

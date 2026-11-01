@@ -17,7 +17,6 @@ path = "src/main.rs"
 [dependencies]
 spirula-core = { path = "../spirula-core" }
 spirula-application = { path = "../spirula-application" }
-spirula-io = { path = "../spirula-io" }
 libc = "0.2"
 
 [dev-dependencies]

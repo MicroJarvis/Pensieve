@@ -28,5 +28,22 @@ spirula train --dataset <colmap-dir> --steps 10 --batch-size 1 \
 ```
 
 CLI 使用 application training bridge 和同一 checkpoint 格式；不会复制训练
-算法。tiny COLMAP 的真实 Metal smoke 已生成 `64×48` RGB PNG，并成功执行
-resume 输出。
+算法。训练 PNG 的 RGBA→RGB8 编码与原子发布由 application 编排其
+`spirula-io` 依赖（`produce_training_png_*` / `publish_training_frame_png`）；
+CLI 只传 dataset/steps/batch/output/checkpoint/resume 并展示返回的元数据，
+不持有 `spirula-io` normal dependency。UI 仍走既有 `produce_training_frame_*`
+host 帧路径。tiny COLMAP 的真实 Metal smoke 已生成 `64×48` RGB PNG，并成功
+执行 resume 输出。
+
+2026-11-01 S00 前置边界修正：CLI 移除 normal `spirula-io` 依赖；application
+在分配 RGB staging 前检查尺寸、精确 RGBA 长度、预算与取消，并复用既有
+PNG 原子发布。PNG 边界回归 6/6、CLI 输出回归 2/2；Apple M5 Max / Metal，
+`SPIRULA_REFERENCE_REPO` 固定参考且 `SPIRULA_REQUIRE_RENDER_GPU=1` 的完整
+verify 两轮通过，分别 8/8（155.8 s、102.7 s）。审查后的注释/测试计时清理
+另经上述 8 个 focused tests、clippy 和 diff 检查通过。
+
+独立 CLI smoke：1 步训练保存、新进程同 plan 恢复均输出 64×48 RGB8 PNG；
+将 `--steps` 从 1 改为 2 的恢复被现有 plan digest 拒绝，未生成 PNG。
+这只验证现有输出委托/拒绝语义，不证明 N+M 连续训练恢复。help/capabilities
+仍有旧的 train unavailable 文案，完整配置/生命周期与文案同步留在 P6-F02。
+P5-F02 保持当前，未提前完成 P5/P6 功能。

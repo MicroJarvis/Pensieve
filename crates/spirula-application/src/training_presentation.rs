@@ -1,13 +1,30 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use spirula_core::{
-    CancelToken, FrameCopyReport, PresentationPathKind, PresentedFrame, TrainConfig,
+    CancelToken, ContextKey, DomainError, ErrorCode, FrameCopyReport, PresentationPathKind,
+    PresentedFrame, TrainConfig,
 };
 use spirula_gpu::{CapabilityRequest, GpuContext};
-use spirula_io::{ColmapLoadConfig, load_colmap_dataset};
+use spirula_io::{
+    ColmapLoadConfig, encode_preview_png_rgb8, load_colmap_dataset, publish_preview_png,
+};
 use spirula_train::TrainingCheckpoint;
 use spirula_train::{render_gpu_parameters, run_gpu_dataset, run_gpu_dataset_from_checkpoint};
+
+/// Cap for training RGB staging length and encoded PNG size (early CLI path).
+/// Not a whole-call host peak; concurrent encode/publish peaks stay for S02.
+const TRAINING_PNG_MAX_IMAGE_BYTES: u64 = 512 << 20;
+
+/// Bounded metadata returned after training PNG encode + atomic publish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrainingPngSummary {
+    pub step: u64,
+    pub width: u32,
+    pub height: u32,
+    pub output_path: PathBuf,
+    pub png_bytes: u64,
+}
 
 /// Application-owned bridge for a complete tiny training preview. UI receives
 /// only a host `PresentedFrame`; it never parses datasets or owns GPU handles.
@@ -165,4 +182,158 @@ pub fn produce_training_frame_from_checkpoint(
         },
         device_label: "training-gpu-readback".into(),
     })
+}
+
+fn training_png_err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
+    DomainError::try_new(code, message)
+        .expect("message")
+        .with_context(ContextKey::Field, field)
+        .expect("field")
+}
+
+/// Encode a training host frame as opaque RGB8 PNG and atomically publish it.
+///
+/// Reuses the shared `spirula-io` preview encode/publish helpers so CLI/UI do
+/// not own IO edges. Validates extent / exact RGBA length / RGB staging and
+/// encoded-PNG byte caps and cancel **before** any large reserve. On cancel
+/// or invalid bytes the destination is left untouched (no partial publication).
+pub fn publish_training_frame_png(
+    frame: &PresentedFrame,
+    output: &Path,
+    cancel: &CancelToken,
+) -> Result<TrainingPngSummary, DomainError> {
+    cancel.check()?;
+    if frame.width == 0 || frame.height == 0 {
+        return Err(training_png_err(
+            ErrorCode::ValueOutOfRange,
+            "extent",
+            "width and height must be > 0",
+        ));
+    }
+    let expected_rgba =
+        PresentedFrame::expected_bytes(frame.width, frame.height).ok_or_else(|| {
+            training_png_err(
+                ErrorCode::ValueOutOfRange,
+                "rgba8",
+                "width*height*4 overflow",
+            )
+        })?;
+    let rgb_len_u64 = u64::from(frame.width)
+        .checked_mul(u64::from(frame.height))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| {
+            training_png_err(
+                ErrorCode::ValueOutOfRange,
+                "rgb8",
+                "width*height*3 overflow",
+            )
+        })?;
+    if rgb_len_u64 > TRAINING_PNG_MAX_IMAGE_BYTES {
+        return Err(training_png_err(
+            ErrorCode::ValueOutOfRange,
+            "max_image_bytes",
+            "training RGB staging exceeds encoded PNG byte cap",
+        ));
+    }
+    if frame.rgba8.len() != expected_rgba {
+        return Err(training_png_err(
+            ErrorCode::InvalidArgument,
+            "rgba8",
+            format!(
+                "rgba8 len {} != expected {expected_rgba}",
+                frame.rgba8.len()
+            ),
+        ));
+    }
+    let rgb_len = usize::try_from(rgb_len_u64).map_err(|_| {
+        training_png_err(
+            ErrorCode::ValueOutOfRange,
+            "rgb8",
+            "rgb8 length exceeds usize",
+        )
+    })?;
+    // Exact RGBA length already implies no trailing remainder; reject anyway if
+    // the slice shape ever diverges so we never silently drop bytes.
+    let (pixels, remainder) = frame.rgba8.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(training_png_err(
+            ErrorCode::InvalidArgument,
+            "rgba8",
+            format!(
+                "rgba8 trailing {} byte(s) after RGBA packing",
+                remainder.len()
+            ),
+        ));
+    }
+    cancel.check()?;
+
+    let mut rgb8 = Vec::new();
+    rgb8.try_reserve_exact(rgb_len).map_err(|_| {
+        training_png_err(
+            ErrorCode::AllocationFailed,
+            "rgb8",
+            "host rgb8 allocation failed",
+        )
+    })?;
+    for pixel in pixels {
+        rgb8.extend_from_slice(&pixel[..3]);
+    }
+    debug_assert_eq!(rgb8.len(), rgb_len);
+    cancel.check()?;
+
+    let png = encode_preview_png_rgb8(
+        frame.width,
+        frame.height,
+        &rgb8,
+        TRAINING_PNG_MAX_IMAGE_BYTES,
+    )?;
+    publish_preview_png(output, &png, Some(cancel))?;
+    Ok(TrainingPngSummary {
+        step: frame.frame_id,
+        width: frame.width,
+        height: frame.height,
+        output_path: output.to_path_buf(),
+        png_bytes: png.len() as u64,
+    })
+}
+
+/// Train (optionally checkpoint), render a host frame, then publish PNG.
+///
+/// CLI passes dataset/steps/batch/output/checkpoint/resume only; encode and
+/// atomic publish stay inside application.
+pub fn produce_training_png_with_checkpoint(
+    dataset_path: &Path,
+    steps: u64,
+    batch_size: usize,
+    output: &Path,
+    checkpoint_path: Option<&Path>,
+    cancel: &CancelToken,
+) -> Result<TrainingPngSummary, spirula_core::DomainError> {
+    let frame = produce_training_frame_with_checkpoint(
+        dataset_path,
+        steps,
+        batch_size,
+        checkpoint_path,
+        cancel,
+    )?;
+    publish_training_frame_png(&frame, output, cancel)
+}
+
+/// Resume from checkpoint, render a host frame, then publish PNG.
+pub fn produce_training_png_from_checkpoint(
+    dataset_path: &Path,
+    steps: u64,
+    batch_size: usize,
+    output: &Path,
+    checkpoint_path: &Path,
+    cancel: &CancelToken,
+) -> Result<TrainingPngSummary, spirula_core::DomainError> {
+    let frame = produce_training_frame_from_checkpoint(
+        dataset_path,
+        steps,
+        batch_size,
+        checkpoint_path,
+        cancel,
+    )?;
+    publish_training_frame_png(&frame, output, cancel)
 }

@@ -16,11 +16,10 @@ use spirula_application::{
     RunOutcome, SessionLimits, SubmitOutcome,
 };
 use spirula_application::{
-    produce_training_frame_from_checkpoint, produce_training_frame_with_checkpoint,
+    produce_training_png_from_checkpoint, produce_training_png_with_checkpoint,
 };
 use spirula_core::CancelToken;
 use spirula_core::{DomainError, EXIT_CANCELED, EXIT_SUCCESS, ErrorCode, ProcessStage};
-use spirula_io::{encode_preview_png_rgb8, publish_preview_png};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::RecvTimeoutError;
@@ -203,20 +202,21 @@ fn run_train(
     resume: bool,
 ) -> CliExit {
     let cancel = CancelToken::new();
-    let frame = match (resume, checkpoint.as_deref()) {
-        (true, Some(path)) => {
-            produce_training_frame_from_checkpoint(&dataset, steps, batch_size, path, &cancel)
-        }
-        _ => produce_training_frame_with_checkpoint(
+    let summary = match (resume, checkpoint.as_deref()) {
+        (true, Some(path)) => produce_training_png_from_checkpoint(
+            &dataset, steps, batch_size, &output, path, &cancel,
+        ),
+        _ => produce_training_png_with_checkpoint(
             &dataset,
             steps,
             batch_size,
+            &output,
             checkpoint.as_deref(),
             &cancel,
         ),
     };
-    let frame = match frame {
-        Ok(frame) => frame,
+    let summary = match summary {
+        Ok(summary) => summary,
         Err(error) => {
             return CliExit::Error {
                 error,
@@ -224,31 +224,12 @@ fn run_train(
             };
         }
     };
-    let mut rgb8 = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 3);
-    for pixel in frame.rgba8.as_chunks::<4>().0 {
-        rgb8.extend_from_slice(&pixel[..3]);
-    }
-    let png = match encode_preview_png_rgb8(frame.width, frame.height, &rgb8, 512 << 20) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return CliExit::Error {
-                error,
-                stage: ProcessStage::InSession,
-            };
-        }
-    };
-    if let Err(error) = publish_preview_png(&output, &png, Some(&cancel)) {
-        return CliExit::Error {
-            error,
-            stage: ProcessStage::InSession,
-        };
-    }
     present::write_stdout(&format!(
         "trained step={} {}x{} output={}\n",
-        frame.frame_id,
-        frame.width,
-        frame.height,
-        output.display()
+        summary.step,
+        summary.width,
+        summary.height,
+        summary.output_path.display()
     ));
     CliExit::Code(EXIT_SUCCESS)
 }
