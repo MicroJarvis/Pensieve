@@ -39,9 +39,11 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
 - `TrainPlan::memory_breakdown()` 当前给出 checked arithmetic 的粗略估计，
   **尚未满足 S01.3 的同时存活预算验收**：代码假设的 64 候选/像素并非 render
   保证；56 字节模型估计不代表当前 f64 host 参数布局；还把 aggregate device
-  峰值与单个 `max_buffer_size` 混用。GPU step 当前使用 render 默认预算，未消费
-  worker 传入的剩余预算。后续须复用 render owner 的真实 preflight，并接通训练
-  生命周期预算，不能用现有精确边界单测证明估计式本身正确。
+  峰值与单个 `max_buffer_size` 混用。[GPU step 运行时修复](training-step-budgets.md)
+  已接通 worker 剩余 host 预算及扣除存活资源后的 device 预算，复用 render
+  preflight，计入实际 f64 参数/Adam、保存态及 update 临时数组。计划层仍须
+  接入 owner 的真实界限并覆盖初始化/增长/快照生命周期；不能用现有精确边界
+  单测证明估计式本身正确。
 
 **执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
 不是实际训练消费者的能力证明。当前训练仍强制 SH0、默认 L2/Adam，GPU step

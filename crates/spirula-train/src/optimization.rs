@@ -553,10 +553,10 @@ fn gpu_request(
         OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0)?,
         CameraPose::try_new(rotation, translation)?,
     )?;
-    let splats: Vec<_> = parameters
-        .iter()
-        .map(TrainableSplat::to_splat)
-        .collect::<Result<_, _>>()?;
+    let mut splats = Vec::with_capacity(parameters.len());
+    for parameter in parameters {
+        splats.push(parameter.to_splat()?);
+    }
     RenderRequest::try_new(
         camera,
         SplatSet::try_from_splats(splats)?,
@@ -567,15 +567,78 @@ fn gpu_request(
     )
 }
 
+fn payload_bytes<T>(count: usize) -> Result<u64, DomainError> {
+    (count as u64)
+        .checked_mul(std::mem::size_of::<T>() as u64)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "step payload overflow",
+            )
+        })
+}
+
+fn payload_sum(parts: &[u64]) -> Result<u64, DomainError> {
+    parts.iter().try_fold(0_u64, |sum, part| {
+        sum.checked_add(*part).ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "step payload overflow",
+            )
+        })
+    })
+}
+
+fn host_remainder(budget: u64, retained: u64) -> Result<u64, DomainError> {
+    budget.checked_sub(retained).ok_or_else(|| {
+        err(
+            ErrorCode::ValueOutOfRange,
+            "host_bytes",
+            "training step host payload exceeds remaining budget",
+        )
+    })
+}
+
+fn device_remainder(context: &GpuContext, budget: u64) -> Result<u64, DomainError> {
+    budget
+        .checked_sub(context.resource_accounting().current_bytes)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "device_bytes",
+                "live GPU resources exhaust training device budget",
+            )
+        })
+}
+
 impl TrainingStep for GpuTrainingStep {
     fn execute(
         &mut self,
-        _plan: &TrainPlan,
+        plan: &TrainPlan,
         dataset: &ParsedDataset,
         batch: &[LoadedRgbFrame],
-        _schedule: StepSchedule,
+        schedule: StepSchedule,
         cancel: &CancelToken,
     ) -> Result<TrainingStepResult, DomainError> {
+        cancel.check()?;
+        if batch.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "batch",
+                "training batch is empty",
+            ));
+        }
+        let host_budget = schedule.kernel_host_byte_budget.min(plan.budget.host_bytes);
+        let persistent = payload_sum(&[
+            payload_bytes::<TrainableSplat>(self.parameters.capacity())?,
+            self.adam.retained_host_bytes(),
+        ])?;
+        let summed_bytes = payload_bytes::<ParameterGradient>(self.parameters.len())?;
+        let base_host = payload_sum(&[persistent, summed_bytes, 256])?;
+        host_remainder(host_budget, base_host)?;
+        device_remainder(&self.context, plan.budget.device_bytes)?;
         let mut total_loss = 0.0;
         let mut summed = vec![
             ParameterGradient {
@@ -590,13 +653,49 @@ impl TrainingStep for GpuTrainingStep {
         ];
         for frame in batch {
             cancel.check()?;
+            let pixels = u64::from(frame.width)
+                .checked_mul(u64::from(frame.height))
+                .ok_or_else(|| err(ErrorCode::ValueOutOfRange, "image", "pixel count overflow"))?;
+            if pixels.checked_mul(3) != Some(frame.rgb.len() as u64) {
+                return Err(err(
+                    ErrorCode::InvalidArgument,
+                    "image",
+                    "RGB8 payload must match frame dimensions",
+                ));
+            }
+            let request_bytes = payload_bytes::<GaussianSplat>(self.parameters.len())?;
+            let frame_host = payload_sum(&[base_host, request_bytes])?;
+            let forward_budget = host_remainder(host_budget, frame_host)?;
             let request = gpu_request(&self.parameters, self.thresholds, dataset, frame)?;
+            let mut forward_options = TrainingForwardOptions::default();
+            forward_options.composite.max_host_bytes =
+                forward_options.composite.max_host_bytes.min(forward_budget);
+            forward_options.max_state_host_bytes =
+                forward_options.max_state_host_bytes.min(forward_budget);
+            forward_options.composite.max_gpu_bytes = forward_options
+                .composite
+                .max_gpu_bytes
+                .min(device_remainder(&self.context, plan.budget.device_bytes)?);
             let (forward, _) = spirula_render::GpuTrainingForward::run_cancellable(
                 &mut self.context,
                 &request,
-                TrainingForwardOptions::default(),
+                forward_options,
                 cancel,
             )?;
+            let frame_host = payload_sum(&[frame_host, forward.retained_host_bytes])?;
+            let pixel_count = usize::try_from(pixels).map_err(|_| {
+                err(
+                    ErrorCode::ValueOutOfRange,
+                    "image",
+                    "pixel count exceeds host range",
+                )
+            })?;
+            let loss_peak = payload_sum(&[
+                frame_host,
+                payload_bytes::<[f64; 3]>(pixel_count)?,
+                payload_bytes::<PixelGradient>(pixel_count)?,
+            ])?;
+            host_remainder(host_budget, loss_peak)?;
             let target = frame
                 .rgb
                 .as_chunks::<3>()
@@ -611,13 +710,30 @@ impl TrainingStep for GpuTrainingStep {
                 })
                 .collect::<Vec<_>>();
             let image_loss = rgb_loss(&forward.image, &target, self.loss)?;
+            drop(target);
             total_loss += image_loss.value;
+            let backward_host = host_remainder(
+                host_budget,
+                payload_sum(&[
+                    frame_host,
+                    payload_bytes::<PixelGradient>(image_loss.gradients.capacity())?,
+                ])?,
+            )?;
+            let backward_options = GpuRasterVjpOptions {
+                max_host_bytes: GpuRasterVjpOptions::default()
+                    .max_host_bytes
+                    .min(backward_host),
+                max_gpu_bytes: GpuRasterVjpOptions::default()
+                    .max_gpu_bytes
+                    .min(device_remainder(&self.context, plan.budget.device_bytes)?),
+                ..GpuRasterVjpOptions::default()
+            };
             let backward = GpuBackward::run(
                 &mut self.context,
                 &request,
                 &forward,
                 &image_loss.gradients,
-                GpuRasterVjpOptions::default(),
+                backward_options,
                 cancel,
             )?;
             for (sum, gradient) in summed.iter_mut().zip(backward.parameters.gradients) {
@@ -640,29 +756,42 @@ impl TrainingStep for GpuTrainingStep {
                     .for_each(|(a, b)| *a += b);
             }
         }
-        if batch.is_empty() {
-            return Err(err(
-                ErrorCode::InvalidArgument,
-                "batch",
-                "training batch is empty",
-            ));
-        }
         let inv = 1.0 / batch.len() as f64;
-        for g in &mut summed {
+        for (index, g) in summed.iter_mut().enumerate() {
+            g.source_index = index as u32;
             g.mean.iter_mut().for_each(|v| *v *= inv);
             g.rotation_wxyz.iter_mut().for_each(|v| *v *= inv);
             g.scale_log.iter_mut().for_each(|v| *v *= inv);
             g.opacity_logit *= inv;
             g.dc.iter_mut().for_each(|v| *v *= inv);
         }
+        if !(total_loss * inv).is_finite() {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "loss",
+                "batch loss is non-finite",
+            ));
+        }
+        // Adam stages candidate parameters and two candidate moment arrays;
+        // all per-frame forward/loss/backward allocations have been dropped.
+        host_remainder(
+            host_budget,
+            payload_sum(&[
+                base_host,
+                payload_bytes::<TrainableSplat>(self.parameters.len())?,
+                payload_bytes::<[f64; 14]>(self.parameters.len())?,
+                payload_bytes::<[f64; 14]>(self.parameters.len())?,
+            ])?,
+        )?;
+        let retained_host_bytes =
+            payload_sum(&[payload_bytes::<ParameterGradient>(summed.capacity())?, 256])?;
         let gradients = ParameterVjpOutput {
             contract_version: spirula_render::PARAMETER_VJP_CONTRACT_VERSION,
             gradients: summed,
-            retained_host_bytes: (self.parameters.capacity()
-                * std::mem::size_of::<ParameterGradient>()) as u64
-                + 256,
-            host_peak_bound_bytes: u64::MAX,
+            retained_host_bytes,
+            host_peak_bound_bytes: retained_host_bytes,
         };
+        gradients.validate(self.parameters.len())?;
         self.adam
             .update(&mut self.parameters, &gradients, self.adam_options, cancel)?;
         Ok(TrainingStepResult {
