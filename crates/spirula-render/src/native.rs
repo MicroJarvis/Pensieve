@@ -325,8 +325,27 @@ pub struct NativeForwardState {
     forward: TrainingForwardState,
     bounds: NativeRenderBounds,
     forward_options: TrainingForwardOptions,
+    capacity: usize,
 }
 impl NativeForwardState {
+    /// Full-capacity, full-source-order native view radii. No allocation; caller
+    /// owns accumulation across cameras and must preflight any collected buffer.
+    /// Culled and inactive rows are zero. Values come from the projection stage,
+    /// not from converting the pixel-space footprint.
+    pub fn normalized_radii(&self) -> impl ExactSizeIterator<Item = f32> + '_ {
+        let projected = &self
+            .forward
+            .bins
+            .as_ref()
+            .expect("native Save bins")
+            .projected;
+        (0..self.capacity).map(move |i| {
+            projected
+                .get(i)
+                .and_then(|p| *p)
+                .map_or(0.0, |p| p.normalized_radius as f32)
+        })
+    }
     pub fn image(&self) -> &CompositeImage {
         &self.forward.image
     }
@@ -418,6 +437,7 @@ impl NativeRenderer {
             forward,
             bounds,
             forward_options: options.forward,
+            capacity: source.capacity(),
         })
     }
     pub fn forward_gpu(
@@ -480,6 +500,7 @@ impl NativeRenderer {
             forward,
             bounds,
             forward_options: options.forward,
+            capacity: source.capacity(),
         })
     }
     pub fn backward_cpu(
@@ -662,3 +683,7 @@ fn finish_gradients(
 #[cfg(test)]
 #[path = "native_projection_tests.rs"]
 mod projection_tests;
+
+#[cfg(test)]
+#[path = "native_radius_tests.rs"]
+mod radius_tests;

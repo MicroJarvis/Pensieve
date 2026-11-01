@@ -5,8 +5,8 @@ use spirula_core::{
     vec3_array,
 };
 
-pub const TILE_CONTRACT_VERSION: u32 = 2;
-pub(crate) const RECORD_WORDS: usize = 16;
+pub const TILE_CONTRACT_VERSION: u32 = 3;
+pub(crate) const RECORD_WORDS: usize = 17;
 
 pub(crate) fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -98,6 +98,10 @@ pub struct ProjectedTileSplat {
     pub depth: f64,
     pub ray_depth: f64,
     pub radius_px: [f64; 2],
+    /// Reference dimensionless view radius (world support sphere / distance).
+    /// Zero if the reference clipped-AABB gate rejects this projection.
+    /// This is independent of the pixel-space footprint above.
+    pub normalized_radius: f64,
     /// Symmetric blurred 2D covariance [xx, xy, yy].
     pub covariance: [f64; 3],
     pub opacity: f64,
@@ -189,6 +193,8 @@ impl TileBins {
                         .chain(p.covariance.iter())
                         .all(|v| v.is_finite())
                     || p.radius_px.iter().any(|v| *v < 0.0)
+                    || !p.normalized_radius.is_finite()
+                    || !(0.0..=1.0).contains(&p.normalized_radius)
                     || !p.depth.is_finite()
                     || p.depth <= 0.0
                     || !p.ray_depth.is_finite()
@@ -398,11 +404,34 @@ fn project(
         depth,
         ray_depth: (gl.x * gl.x + gl.y * gl.y + gl.z * gl.z).sqrt(),
         radius_px: radius,
+        normalized_radius: view_radius(request, i, bounds)?,
         covariance: cov,
         opacity,
         tile_bounds: b,
     }))
 }
+/// Pinned view_radius_3dgs, gated by the original projection launch epilogue.
+/// The fixed 255 is the reference support cutoff, not a screen pixel scale.
+fn view_radius(request: &RenderRequest, index: usize, aabb: [f64; 4]) -> Result<f64, DomainError> {
+    let w = f64::from(request.camera.width()) - 1.0;
+    let h = f64::from(request.camera.height()) - 1.0;
+    if aabb[2].clamp(0.0, w) - aabb[0].clamp(0.0, w) <= 1e-3
+        || aabb[3].clamp(0.0, h) - aabb[1].clamp(0.0, h) <= 1e-3
+    {
+        return Ok(0.0);
+    }
+    let splat = &request.scene.splats()[index];
+    let extend = (2.0 * (255.0 * splat.opacity()).max(1.0).ln()).sqrt();
+    let radius = splat.scale_log().max().exp() * extend;
+    let distance = (splat.mean() - request.camera.pose().translation()).norm();
+    let result =
+        radius / (distance.max(radius) + (distance * distance - radius * radius).max(0.0).sqrt());
+    if !result.is_finite() || !(0.0..=1.0).contains(&result) {
+        return Err(range("normalized_radius"));
+    }
+    Ok(result)
+}
+
 pub(crate) fn finish(
     width: u32,
     height: u32,

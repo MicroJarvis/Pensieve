@@ -24,6 +24,19 @@ python3 tools/native-projection-golden/build.py \
   --root "$TMPDIR/native-projection-observation" --out recaptured.json
 ```
 
+Add `--radius-cases` for fourteen sources and two cameras, including near-cutoff
+opacity, tiny/anisotropic support, behind-camera/offscreen sources, an interior
+camera and a degenerate clipped AABB. This mode calls only the original forward
+API: one two-camera launch with prior radii, plus independent one-camera launches
+with zeroed radii. It records per-camera radii and the accumulated maximum; it
+does not implement the radius formula or execute backward. The serialized
+`world_gradient` remains its zero initialization and is not gradient evidence.
+`screen_defined` comes from the original packed AABB cull markers. Undefined
+screen rows are canonicalized to zero only by offline serialization; those zeros
+are not asserted to be original kernel writes. Default mode still measures the
+original five-source forward/backward and now includes this mask/initial-state
+metadata. This observer extension requires recapturing both provenance hashes.
+
 `--reuse` explicitly permits an existing verified optimizer/projection archive
 root. It reconfigures/rebuilds before compiling the observer; it is not an
 independent clean build claim. The JSON binds original source/archive,

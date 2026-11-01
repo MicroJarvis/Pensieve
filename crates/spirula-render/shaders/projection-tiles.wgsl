@@ -1,5 +1,6 @@
-// spirula-shader: projection-tiles version: 1
-// Three-buffer ABI v1. Every projected source occupies 16 u32 words.
+// spirula-shader: projection-tiles version: 2
+// Three-buffer ABI v2. Every projected source occupies 17 u32 words.
+// Source input records remain the historical 16-word packed splats.
 struct Params { count:u32, stride:u32, tiles_x:u32, unused:u32 }
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var<storage,read> src:array<u32>;
@@ -12,7 +13,7 @@ fn view(v:vec3<f32>)->vec3<f32>{return vec3<f32>(dot(row(0u),v),dot(row(3u),v),d
 @compute @workgroup_size(64)
 fn project(@builtin(global_invocation_id) gid:vec3<u32>){
  let i=gid.x;if i>=p.count{return;}
- let o=i*16u;for(var k=0u;k<16u;k++){dst[o+k]=0u;}
+ let o=i*17u;for(var k=0u;k<17u;k++){dst[o+k]=0u;}
  let s=32u+i*16u;
  let c=view(vec3<f32>(f(s),f(s+1u),f(s+2u))-row(9u));
  let depth=-c.z;if !finite(depth){dst[o+15u]=2u;return;}if depth<=0.0{return;}
@@ -47,6 +48,17 @@ fn project(@builtin(global_invocation_id) gid:vec3<u32>){
  let bmax=min(vec2<u32>(ceil((min(hi,vec2<f32>(w,h))+0.5)/tile)),extent);
  if any(bmin>=bmax){return;}
  put(o,pixel.x);put(o+1u,pixel.y);put(o+2u,depth);put(o+3u,ray);
+ var normalized_radius=0.0;
+ let clipped_lo=clamp(lo,vec2<f32>(0.0),vec2<f32>(w-1.0,h-1.0));
+ let clipped_hi=clamp(hi,vec2<f32>(0.0),vec2<f32>(w-1.0,h-1.0));
+ if all(clipped_hi-clipped_lo>vec2<f32>(1e-3)) {
+  let world_extend=sqrt(2.0*log(max(255.0*opacity,1.0)));
+  let world_radius=exp(max(max(f(s+8u),f(s+9u)),f(s+10u)))*world_extend;
+  let distance=length(vec3<f32>(f(s),f(s+1u),f(s+2u))-row(9u));
+  normalized_radius=world_radius/(max(distance,world_radius)+sqrt(max(distance*distance-world_radius*world_radius,0.0)));
+  if !finite(normalized_radius)||normalized_radius<0.0||normalized_radius>1.0 {dst[o+15u]=2u;return;}
+ }
+ put(o+16u,normalized_radius);
  put(o+4u,radius.x);put(o+5u,radius.y);put(o+6u,cov.x);put(o+7u,cov.y);put(o+8u,cov.z);put(o+9u,opacity);
  dst[o+10u]=bmin.x;dst[o+11u]=bmin.y;dst[o+12u]=bmax.x;dst[o+13u]=bmax.y;
  dst[o+14u]=min((bmax.x-bmin.x)*(bmax.y-bmin.y),0x80000000u);dst[o+15u]=1u;
@@ -54,9 +66,9 @@ fn project(@builtin(global_invocation_id) gid:vec3<u32>){
 @compute @workgroup_size(64)
 fn scan(@builtin(global_invocation_id) gid:vec3<u32>){
  let i=gid.x;if i>=p.count{return;}
- let o=i*16u;for(var k=0u;k<16u;k++){dst[o+k]=src[o+k];}
+ let o=i*17u;for(var k=0u;k<17u;k++){dst[o+k]=src[o+k];}
  var a=src[o+14u];if i>=p.stride {
-  let b=src[(i-p.stride)*16u+14u];
+  let b=src[(i-p.stride)*17u+14u];
   // Saturation is an explicit rejected overflow marker, never a wrapped count.
   if a>=0x80000000u || b>=0x80000000u || a>0x80000000u-b {a=0x80000000u;}else{a+=b;}
  }
@@ -65,8 +77,8 @@ fn scan(@builtin(global_invocation_id) gid:vec3<u32>){
 @compute @workgroup_size(64)
 fn emit(@builtin(global_invocation_id) gid:vec3<u32>){
  let i=gid.x;if i>=p.count{return;}
- let o=i*16u;if src[o+15u]!=1u{return;}
- var at=0u;if i>0u{at=src[(i-1u)*16u+14u];}
+ let o=i*17u;if src[o+15u]!=1u{return;}
+ var at=0u;if i>0u{at=src[(i-1u)*17u+14u];}
  for(var y=src[o+11u];y<src[o+13u];y++){
   for(var x=src[o+10u];x<src[o+12u];x++){
    dst[at*2u]=y*p.tiles_x+x;dst[at*2u+1u]=i;at++;

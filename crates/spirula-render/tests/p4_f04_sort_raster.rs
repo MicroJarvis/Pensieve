@@ -52,6 +52,7 @@ fn full_tile_fixture(width: u32, height: u32, depths: &[f64]) -> TileBins {
                 depth,
                 ray_depth: depth,
                 radius_px: [64.0, 64.0],
+                normalized_radius: 0.0,
                 covariance: [2.0, 0.5, 1.0],
                 opacity: 0.8,
                 tile_bounds: [0, 0, tiles_x, tiles_y],

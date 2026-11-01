@@ -89,3 +89,8 @@ manifest SHA-256：
 归档含两次原生 tensor capture、完整 pin source archive、实际 backend 库、
 编译/链接/工具身份、runtime Metal/SPIR-V、修正前失败及修正后/压力/完整门禁
 日志、候选源码与 patch。源码快照早于本 manifest 指针追加，无递归自引用。
+
+[view-radius 切片](native-view-radius.md)扩展同一 offline observer，增加 per-camera
+与 cull-mask/prior 元数据并重新采集当前 fixture 的工具身份。五源原始 input、
+screen、radii、screen-gradient 和 world-gradient 与本修正历史 payload 逐 bit
+一致；上面的不可覆盖归档仍指向当时的原始 observer，不被新采集替换。

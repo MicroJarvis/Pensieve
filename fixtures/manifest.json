@@ -265,8 +265,13 @@
     },
     {
       "path": "render/native-projection-normalization.json",
-      "bytes": 12713,
-      "sha256": "7e14736dca66a6288278411e616f06f8da1f609206addf3ff72492a3645cd383"
+      "bytes": 12831,
+      "sha256": "c719c3b9840e509f1352b9c8c9b5d36e7319e8e00e8fb53705dfc04e6e33d964"
+    },
+    {
+      "path": "render/native-view-radius.json",
+      "bytes": 17739,
+      "sha256": "f7b95010bba3c9fa1437bf21fef6c6081622df6c0af245e2baac43fefcaf86c7"
     },
     {
       "path": "render/tiny_render.json",

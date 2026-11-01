@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--reuse', action='store_true')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--radius-cases', action='store_true')
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('this profile requires macOS')
@@ -61,7 +62,7 @@ def main():
     env['MVK_CONFIG_SHADER_DUMP_DIR'] = str(dump)
     env['SS_VK_VERBOSE'] = '1'
     with (root / 'projection-capture.log').open('w') as log:
-        raw = subprocess.check_output([str(binary)], stderr=log, env=env)
+        raw = subprocess.check_output([str(binary)] + (['--radius-cases'] if args.radius_cases else []), stderr=log, env=env)
     (root / 'projection-raw.json').write_bytes(raw)
     if archive_source(repo, root, True)[1:] != (archive_hash, count):
         raise RuntimeError('reference source archive changed during observation')
@@ -91,8 +92,9 @@ def main():
                   'slang_version': subprocess.check_output([str(slang), '-version'], stderr=subprocess.STDOUT, text=True).strip(),
                   'normalized_compile_commands_sha256': hashlib.sha256((build / 'compile_commands.json').read_text().replace(str(source), '<source>').replace(str(build), '<build>').encode()).hexdigest(),
                   'cmake_options': options, 'runtime_log': (root / 'projection-capture.log').read_text().splitlines(),
-                  'profile': 'original Vulkan projection_3dgs_forward/backward; pinhole no distortion SH0 fp32; five scaled WXYZ inputs; not full training'}
-    args.out.write_text(json.dumps({'schema': 'spirula.native_projection_normalization.v1',
+                  'profile': ('original Vulkan projection_3dgs_forward; multicamera and independent per-camera radii; backward not executed' if args.radius_cases else 'original Vulkan projection_3dgs_forward/backward; scaled stored WXYZ') + '; pinhole no distortion SH0 fp32; not full training',
+                  'mode': 'radius-multicamera' if args.radius_cases else 'scaled-quaternion'}
+    args.out.write_text(json.dumps({'schema': 'spirula.native_view_radius.v1' if args.radius_cases else 'spirula.native_projection_normalization.v1',
                                     'provenance': provenance, 'capture': json.loads(raw)}, separators=(',', ':')) + '\n')
     print(json.dumps({'out': str(args.out), 'sha256': sha(args.out), 'shader_dump': str(dump)}))
 

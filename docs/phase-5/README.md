@@ -65,6 +65,11 @@ S00/S08 的[原生 fp32 优化器 oracle](native-optimizer-oracle.md)已采集 1
 读取时序。样本、原始 shader 身份和独立回归用于下一步 native owner 更新，
 尚未实现 Rust 新优化器，不关闭生产更新、GPU 常驻或量化门禁。
 
+S05/S08 的[normalized view radius](native-view-radius.md)从实际 CPU/GPU 投影
+输出无量纲统计，按 full-capacity/source 顺序借用；原生 API 样本覆盖逐相机、
+累积 max、clipped-AABB cull 和旧值保留。该输入用于后续 SAM/screen 消费，
+不以像素半径替代，也不提升完整更新或 P5-F02 状态。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |
