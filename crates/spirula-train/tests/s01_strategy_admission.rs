@@ -150,6 +150,47 @@ fn insufficient_device_limit_and_budget_fail_stably() {
 }
 
 #[test]
+fn simultaneous_memory_peak_accepts_exact_boundary_and_rejects_one_byte_less() {
+    let baseline = resolve_train_plan(&TrainPlanRequest::new(
+        TrainConfig::default(),
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    ))
+    .unwrap();
+    let memory = baseline.memory_breakdown().unwrap();
+    assert!(memory.host_peak_bytes > memory.model_parameter_bytes);
+    assert!(memory.device_peak_bytes > memory.model_parameter_bytes);
+
+    let mut exact = TrainPlanRequest::new(
+        TrainConfig::default(),
+        tiny_dataset(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    exact.budget = PlanBudget {
+        host_bytes: memory.host_peak_bytes,
+        device_bytes: memory.device_peak_bytes,
+    };
+    let accepted = resolve_train_plan(&exact).unwrap();
+    assert_eq!(accepted.memory_breakdown().unwrap(), memory);
+
+    let mut host_too_small = exact.clone();
+    host_too_small.budget.host_bytes -= 1;
+    let err = resolve_train_plan(&host_too_small).unwrap_err();
+    assert_eq!(
+        err.context_value(spirula_core::ContextKey::Field),
+        Some("host_bytes")
+    );
+
+    let mut device_too_small = exact;
+    device_too_small.budget.device_bytes -= 1;
+    let err = resolve_train_plan(&device_too_small).unwrap_err();
+    assert_eq!(
+        err.context_value(spirula_core::ContextKey::Field),
+        Some("device_bytes")
+    );
+}
+
+#[test]
 fn unsupported_preset_and_primitive_are_rejected() {
     let err =
         expand_train_config(TrainConfig::default(), "not-a-preset", &BTreeSet::new()).unwrap_err();

@@ -165,6 +165,39 @@ pub struct PlanBudget {
     pub device_bytes: u64,
 }
 
+/// Checked simultaneous-lifetime memory estimate used before training
+/// allocations. The estimate is deliberately split by owner/lifetime so a
+/// caller can diagnose the first bottleneck instead of treating the machine's
+/// total memory as an executable GPU budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanMemoryBreakdown {
+    pub model_parameter_bytes: u64,
+    pub sh_bytes: u64,
+    pub adam_bytes: u64,
+    pub image_bytes: u64,
+    pub supervision_bytes: u64,
+    pub sort_pair_bytes: u64,
+    pub forward_state_bytes: u64,
+    pub growth_migration_bytes: u64,
+    pub snapshot_bytes: u64,
+    pub host_peak_bytes: u64,
+    pub device_peak_bytes: u64,
+}
+
+impl PlanMemoryBreakdown {
+    fn add(values: &[u64], field: &'static str) -> Result<u64, DomainError> {
+        values.iter().try_fold(0_u64, |total, value| {
+            total.checked_add(*value).ok_or_else(|| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    field,
+                    "memory estimate overflow",
+                )
+            })
+        })
+    }
+}
+
 impl Default for PlanBudget {
     fn default() -> Self {
         Self {
@@ -353,25 +386,24 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     validate_unknown_fields(&request.unknown_fields)?;
     let resolved = resolve_options(&config)?;
     let field_consumers = build_field_consumers(&config, &resolved, &request.preset);
-    let required_host = required_host_bytes(&request.dataset)?;
-    let required_device = required_device_bytes(&request.dataset, &resolved)?;
-    if required_host > request.budget.host_bytes {
+    let memory = estimate_memory(&request.dataset, &resolved)?;
+    if memory.host_peak_bytes > request.budget.host_bytes {
         return Err(error(
             ErrorCode::ValueOutOfRange,
             "host_bytes",
             format!(
-                "estimated host requirement {required_host} exceeds budget {}",
-                request.budget.host_bytes
+                "estimated host peak {} exceeds budget {}",
+                memory.host_peak_bytes, request.budget.host_bytes
             ),
         ));
     }
-    if required_device > request.budget.device_bytes {
+    if memory.device_peak_bytes > request.budget.device_bytes {
         return Err(error(
             ErrorCode::ValueOutOfRange,
             "device_bytes",
             format!(
-                "estimated device requirement {required_device} exceeds budget {}",
-                request.budget.device_bytes
+                "estimated device peak {} exceeds budget {}",
+                memory.device_peak_bytes, request.budget.device_bytes
             ),
         ));
     }
@@ -390,7 +422,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
         ));
     }
     let required = LimitFloor {
-        max_buffer_size: Some(required_device),
+        max_buffer_size: Some(memory.device_peak_bytes),
         max_storage_buffers_per_shader_stage: Some(4),
         max_compute_workgroup_storage_size: None,
     };
@@ -442,7 +474,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
         field_consumers,
         gpu: resolved_gpu,
         budget: request.budget.clone(),
-        required_device_bytes: required_device,
+        required_device_bytes: memory.device_peak_bytes,
         digest: String::new(),
     };
     plan.digest = plan.compute_digest()?;
@@ -484,6 +516,12 @@ impl TrainPlan {
             ));
         }
         Ok(())
+    }
+
+    /// Recompute the checked simultaneous-lifetime estimate for diagnostics
+    /// without allocating any model, image, or GPU buffers.
+    pub fn memory_breakdown(&self) -> Result<PlanMemoryBreakdown, DomainError> {
+        estimate_memory(&self.dataset, &self.resolved)
     }
 
     pub fn to_json(&self) -> Result<String, DomainError> {
@@ -833,18 +871,17 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
         return Err(no_gpu("resolved GPU limits are insufficient"));
     }
     validate_resolved_options(&plan.resolved)?;
-    let required_host = required_host_bytes(&plan.dataset)?;
-    if required_host > plan.budget.host_bytes {
+    let memory = estimate_memory(&plan.dataset, &plan.resolved)?;
+    if memory.host_peak_bytes > plan.budget.host_bytes {
         return Err(error(
             ErrorCode::IntegrityMismatch,
             "host_bytes",
             "resolved host budget does not match the plan",
         ));
     }
-    let required_device = required_device_bytes(&plan.dataset, &plan.resolved)?;
-    if required_device != plan.required_device_bytes
-        || required_device > plan.budget.device_bytes
-        || required_device > plan.gpu.max_buffer_size
+    if memory.device_peak_bytes != plan.required_device_bytes
+        || memory.device_peak_bytes > plan.budget.device_bytes
+        || memory.device_peak_bytes > plan.gpu.max_buffer_size
     {
         return Err(error(
             ErrorCode::IntegrityMismatch,
@@ -1065,7 +1102,10 @@ fn build_field_consumers(
         .collect()
 }
 
-fn required_host_bytes(dataset: &DatasetSummary) -> Result<u64, DomainError> {
+fn estimate_memory(
+    dataset: &DatasetSummary,
+    resolved: &ResolvedTrainOptions,
+) -> Result<PlanMemoryBreakdown, DomainError> {
     let pixels = u64::from(dataset.max_width)
         .checked_mul(u64::from(dataset.max_height))
         .ok_or_else(|| {
@@ -1075,48 +1115,163 @@ fn required_host_bytes(dataset: &DatasetSummary) -> Result<u64, DomainError> {
                 "pixel count overflow",
             )
         })?;
-    dataset
-        .train_images
-        .checked_mul(pixels)
-        .and_then(|n| n.checked_mul(3))
-        .and_then(|n| n.checked_add(dataset.point_count.checked_mul(32)?))
+    let batch_pixels = pixels
+        .checked_mul(dataset.train_images.min(resolved.max_train_batch_size))
         .ok_or_else(|| {
             error(
                 ErrorCode::ValueOutOfRange,
-                "host_bytes",
-                "host byte estimate overflow",
+                "image_size",
+                "pixel estimate overflow",
             )
-        })
-}
-
-fn required_device_bytes(
-    dataset: &DatasetSummary,
-    resolved: &ResolvedTrainOptions,
-) -> Result<u64, DomainError> {
-    let splat = resolved.max_splats.checked_mul(64).ok_or_else(|| {
+        })?;
+    let sh_coefficients = u64::from(resolved.sh_degree + 1)
+        .checked_mul(u64::from(resolved.sh_degree + 1))
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "sh_degree",
+                "SH estimate overflow",
+            )
+        })?;
+    let live_splats = dataset.point_count.max(1).min(resolved.max_splats);
+    let growth_splats = live_splats
+        .checked_mul(2)
+        .unwrap_or(resolved.max_splats)
+        .min(resolved.max_splats);
+    let sh_bytes = live_splats
+        .checked_mul(sh_coefficients)
+        .and_then(|n| n.checked_mul(3 * 4))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "max_splats",
+                "SH estimate overflow",
+            )
+        })?;
+    let base_parameter_bytes = live_splats.checked_mul(56).ok_or_else(|| {
         error(
             ErrorCode::ValueOutOfRange,
             "max_splats",
-            "device byte estimate overflow",
+            "parameter estimate overflow",
         )
     })?;
-    let pixels = u64::from(dataset.max_width)
-        .checked_mul(u64::from(dataset.max_height))
-        .and_then(|p| dataset.train_images.checked_mul(p))
-        .and_then(|p| p.checked_mul(16))
+    let model_parameter_bytes =
+        PlanMemoryBreakdown::add(&[base_parameter_bytes, sh_bytes], "max_splats")?;
+    let adam_bytes = model_parameter_bytes.checked_mul(2).ok_or_else(|| {
+        error(
+            ErrorCode::ValueOutOfRange,
+            "max_splats",
+            "Adam estimate overflow",
+        )
+    })?;
+    let image_bytes = batch_pixels.checked_mul(3 * 4).ok_or_else(|| {
+        error(
+            ErrorCode::ValueOutOfRange,
+            "image_size",
+            "image estimate overflow",
+        )
+    })?;
+    let supervision_bytes = batch_pixels.checked_mul(4 * 4).ok_or_else(|| {
+        error(
+            ErrorCode::ValueOutOfRange,
+            "image_size",
+            "supervision estimate overflow",
+        )
+    })?;
+    // Current render planning admits a bounded 64-candidate fanout per pixel;
+    // the actual tile pair count is checked again by the render owner.
+    let sort_pair_bytes = batch_pixels
+        .checked_mul(64)
+        .and_then(|n| n.checked_mul(16))
         .ok_or_else(|| {
             error(
                 ErrorCode::ValueOutOfRange,
                 "device_bytes",
-                "device byte estimate overflow",
+                "sort estimate overflow",
             )
         })?;
-    splat.checked_add(pixels).ok_or_else(|| {
+    let forward_state_bytes = batch_pixels.checked_mul(24).ok_or_else(|| {
         error(
             ErrorCode::ValueOutOfRange,
-            "device_bytes",
-            "device byte estimate overflow",
+            "image_size",
+            "forward estimate overflow",
         )
+    })?;
+    let growth_model_bytes = growth_splats
+        .checked_mul(56)
+        .and_then(|base| {
+            growth_splats
+                .checked_mul(sh_coefficients)
+                .and_then(|count| count.checked_mul(3 * 4))
+                .and_then(|sh| base.checked_add(sh))
+        })
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "max_splats",
+                "growth estimate overflow",
+            )
+        })?;
+    let growth_migration_bytes = growth_model_bytes
+        .checked_add(growth_model_bytes.checked_mul(2).ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "max_splats",
+                "growth estimate overflow",
+            )
+        })?)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "max_splats",
+                "growth estimate overflow",
+            )
+        })?;
+    let snapshot_bytes = model_parameter_bytes
+        .checked_add(adam_bytes)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "max_splats",
+                "snapshot estimate overflow",
+            )
+        })?;
+    let host_peak_bytes = PlanMemoryBreakdown::add(
+        &[
+            model_parameter_bytes,
+            adam_bytes,
+            image_bytes,
+            supervision_bytes,
+            sort_pair_bytes,
+            forward_state_bytes,
+            growth_migration_bytes,
+            snapshot_bytes,
+        ],
+        "host_bytes",
+    )?;
+    let device_peak_bytes = PlanMemoryBreakdown::add(
+        &[
+            model_parameter_bytes,
+            image_bytes,
+            supervision_bytes,
+            sort_pair_bytes,
+            forward_state_bytes,
+        ],
+        "device_bytes",
+    )?;
+    Ok(PlanMemoryBreakdown {
+        model_parameter_bytes,
+        sh_bytes,
+        adam_bytes,
+        image_bytes,
+        supervision_bytes,
+        sort_pair_bytes,
+        forward_state_bytes,
+        growth_migration_bytes,
+        snapshot_bytes,
+        host_peak_bytes,
+        device_peak_bytes,
     })
 }
 

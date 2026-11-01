@@ -32,6 +32,12 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
   `GpuCapabilitySnapshot::from_device_report` 准入，并拒绝 `host_test`；
   `host_test()` 仅供单测。application 经 `train_capability_from_context` /
   `admit_train_plan` 取得同一窄快照，UI 不直接碰 GPU/IO。
+- `TrainPlan::memory_breakdown()` 在分配前按同时存活的模型参数、SH、Adam、图像/
+  监督、排序对、前向状态、下一次增长迁移和快照分别计数，使用 checked arithmetic
+  产生 `host_peak_bytes` / `device_peak_bytes`。候选计划在这两个峰值分别超过用户
+  `PlanBudget` 或设备 limit 时拒绝；64 候选/像素只是当前 render owner 的计划上界，
+  实际 tile pair 仍由 render 阶段再次核算。该切片不把 `cap_max` 当作已经分配的数组，
+  只按当前点数和一次增长迁移计入峰值。
 
 **执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
 不是实际训练消费者的能力证明。当前训练仍强制 SH0、默认 L2/Adam，GPU step
