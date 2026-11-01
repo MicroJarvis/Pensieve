@@ -3,8 +3,8 @@
 `spirula-render::TrainingRenderBounds::for_shape(width, height, sources, options)`
 provides allocation-free bounds for the existing SH0 / pinhole / Save training
 forward and combined GPU backward. It creates neither a scene nor a device.
-This is the source of byte-layout facts for the next plan-admission repair;
-it does not replace the still-incorrect plan estimator in this commit.
+This supplies byte-layout facts to [schema-3 step admission](owner-memory-admission.md).
+It does not cover all training owners or reference strategy variants.
 
 ## Counts and ownership
 
@@ -54,8 +54,8 @@ the maximum individual buffer from stage totals and check pair caps and invalid
 shapes. Existing render numerical, failure, timeout, cancellation and pressure
 regressions remain part of full required-GPU verification.
 
-S01.3 remains open: `TrainPlan::memory_breakdown()` still has its historical
-64-candidate/56-byte formula until the next versioned admission change.
+S01.3 remains open. New schema-3 step admission uses this query; the old
+64-candidate/56-byte formula remains only to preserve historical signed plans.
 The query does not implement reference initialization/preallocation, growth,
 snapshot or all-training host ownership, and it is not PSNR/time evidence.
 

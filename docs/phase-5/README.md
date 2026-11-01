@@ -27,12 +27,14 @@ host 预算及实际存活 GPU 资源扣减，复用 forward/backward owner 的 
 覆盖拒绝、状态不变与恢复预算后重试。计划层估计式、初始化和增长预算仍开放。
 
 S01 的[历史计划兼容修复](train-plan-compatibility.md)保留三个 schema-1 writer
-的 payload、摘要、迭代语义和匹配检查点；新计划使用 schema 2，真实 GPU
+和 schema 2 的 payload、摘要、迭代语义和匹配检查点；新计划使用 schema 3，真实 GPU
 重新准入显式生成新摘要。完整 CLI 历史恢复和计划内存估算仍未验收。
 
-S01.3 的[render owner 查询](render-resource-bounds.md)复用实际前后向执行的
-字节界限，并有 CPU pair/GPU 资源计数对照；下一步以新计划版本接入，保留
-已冻结的旧 schema 语义。该查询不等于完整训练内存准入已完成。
+S01.3 的[render owner 查询](render-resource-bounds.md)已接入
+[schema-3 step memory admission](owner-memory-admission.md)：实际 f64 参数/Adam，
+source×tile/pair-cap 界限、阶段同时存活 payload 和单 buffer/总 GPU 峰值分离。
+历史 schema 1/2 保留原摘要。初始化、loader/解析数据、增长和快照等全生命周期
+预算仍未验收；不把现有 SH0 step 范围冒充完整训练内存准入。
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|

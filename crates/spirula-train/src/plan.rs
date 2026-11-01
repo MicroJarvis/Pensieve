@@ -20,8 +20,9 @@ use spirula_gpu::{
 
 use crate::strategy::expand_train_config;
 
-pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 2;
+pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 3;
 pub const TRAIN_PLAN_DIGEST_VERSION: &str = "sha256-canonical-json-v1";
+pub const TRAIN_PLAN_MEMORY_CONTRACT: &str = "existing-sh0-step-payload-v1";
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -165,10 +166,10 @@ pub struct PlanBudget {
     pub device_bytes: u64,
 }
 
-/// Checked simultaneous-lifetime memory estimate used before training
-/// allocations. The estimate is deliberately split by owner/lifetime so a
-/// caller can diagnose the first bottleneck instead of treating the machine's
-/// total memory as an executable GPU budget.
+/// Checked payload bounds for the existing SH0 step, split by owner/lifetime.
+/// Loader cache/decode, parsed inputs, growth, higher SH and snapshot owners
+/// are outside this scope; runtime steps also charge actual Vec capacities.
+/// Historical plans expose their frozen estimator for compatibility only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanMemoryBreakdown {
     pub model_parameter_bytes: u64,
@@ -182,6 +183,13 @@ pub struct PlanMemoryBreakdown {
     pub snapshot_bytes: u64,
     pub host_peak_bytes: u64,
     pub device_peak_bytes: u64,
+    /// Per-buffer requirement, separate from simultaneous GPU buffers/staging.
+    pub max_buffer_bytes: u64,
+    pub gradient_bytes: u64,
+    pub request_bytes: u64,
+    pub optimizer_update_bytes: u64,
+    pub render_forward_host_peak_bytes: u64,
+    pub render_backward_host_peak_bytes: u64,
 }
 
 impl PlanMemoryBreakdown {
@@ -370,18 +378,30 @@ enum PlanFormat {
     LegacyV1,
     StrategyInitialV1,
     StrategyV1,
-    CurrentV2,
+    BudgetV2,
+    CurrentV3,
 }
 
 impl PlanFormat {
     fn schema_version(self) -> u64 {
         match self {
             Self::LegacyV1 | Self::StrategyInitialV1 | Self::StrategyV1 => 1,
-            Self::CurrentV2 => TRAIN_PLAN_SCHEMA_VERSION,
+            Self::BudgetV2 => 2,
+            Self::CurrentV3 => TRAIN_PLAN_SCHEMA_VERSION,
         }
     }
 
     fn read(schema: u64, object: &Map<String, Value>) -> Result<Self, DomainError> {
+        if schema == TRAIN_PLAN_SCHEMA_VERSION
+            && object.get("memory_contract").and_then(Value::as_str)
+                != Some(TRAIN_PLAN_MEMORY_CONTRACT)
+        {
+            return Err(error(
+                ErrorCode::UnsupportedVersion,
+                "memory_contract",
+                "unsupported or missing training memory contract",
+            ));
+        }
         let ledger = object.contains_key("field_consumers");
         let max_steps = object
             .get("resolved")
@@ -390,8 +410,9 @@ impl PlanFormat {
         match (schema, ledger, max_steps) {
             (1, false, false) => Ok(Self::LegacyV1),
             (1, true, true) => Ok(Self::StrategyV1),
-            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV2),
-            (1 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
+            (2, true, true) => Ok(Self::BudgetV2),
+            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV3),
+            (1 | 2 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
                 ErrorCode::MalformedRecord,
                 "plan_layout",
                 "plan contains incomplete strategy fields",
@@ -465,7 +486,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
         ));
     }
     let required = LimitFloor {
-        max_buffer_size: Some(memory.device_peak_bytes),
+        max_buffer_size: Some(memory.max_buffer_bytes),
         max_storage_buffers_per_shader_stage: Some(4),
         max_compute_workgroup_storage_size: None,
     };
@@ -508,7 +529,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     };
     let config_json = config.to_current_json()?;
     let mut plan = TrainPlan {
-        format: PlanFormat::CurrentV2,
+        format: PlanFormat::CurrentV3,
         schema_version: TRAIN_PLAN_SCHEMA_VERSION,
         digest_version: TRAIN_PLAN_DIGEST_VERSION.to_owned(),
         config: config_json,
@@ -576,13 +597,21 @@ impl TrainPlan {
                 "legacy plans have historical aggregate estimates; re-admit explicitly for a current breakdown",
             ));
         }
-        estimate_memory(&self.dataset, &self.resolved)
+        if self.format == PlanFormat::CurrentV3 {
+            estimate_memory(&self.dataset, &self.resolved)
+        } else {
+            historical_strategy_memory(&self.dataset, &self.resolved)
+        }
     }
 
     /// Old plans keep their signed payload, historical estimates, and stop
     /// horizon. Re-admission is explicit and changes checkpoint identity.
     pub fn is_legacy(&self) -> bool {
-        self.format != PlanFormat::CurrentV2
+        self.format != PlanFormat::CurrentV3
+    }
+
+    pub fn memory_contract(&self) -> Option<&'static str> {
+        (self.format == PlanFormat::CurrentV3).then_some(TRAIN_PLAN_MEMORY_CONTRACT)
     }
 
     /// Resolve the stored effective config against a new live GPU snapshot.
@@ -773,6 +802,12 @@ impl TrainPlan {
                 .as_object_mut()
                 .expect("resolved object")
                 .remove("max_steps");
+        }
+        if self.format == PlanFormat::CurrentV3 {
+            payload.as_object_mut().expect("plan object").insert(
+                "memory_contract".into(),
+                Value::String(TRAIN_PLAN_MEMORY_CONTRACT.into()),
+            );
         }
         payload
     }
@@ -988,14 +1023,19 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
         return Err(no_gpu("resolved GPU limits are insufficient"));
     }
     validate_resolved_options(&plan.resolved)?;
-    let (required_host, required_device) = if matches!(
+    let (required_host, required_device, required_buffer) = if matches!(
         plan.format,
         PlanFormat::LegacyV1 | PlanFormat::StrategyInitialV1
     ) {
-        legacy_memory_requirements(&plan.dataset, &plan.resolved)?
+        let (host, device) = legacy_memory_requirements(&plan.dataset, &plan.resolved)?;
+        (host, device, device)
     } else {
-        let memory = estimate_memory(&plan.dataset, &plan.resolved)?;
-        (memory.host_peak_bytes, memory.device_peak_bytes)
+        let memory = plan.memory_breakdown()?;
+        (
+            memory.host_peak_bytes,
+            memory.device_peak_bytes,
+            memory.max_buffer_bytes,
+        )
     };
     if required_host > plan.budget.host_bytes {
         return Err(error(
@@ -1006,7 +1046,7 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
     }
     if required_device != plan.required_device_bytes
         || required_device > plan.budget.device_bytes
-        || required_device > plan.gpu.max_buffer_size
+        || required_buffer > plan.gpu.max_buffer_size
     {
         return Err(error(
             ErrorCode::IntegrityMismatch,
@@ -1267,7 +1307,7 @@ fn build_field_consumers(
         .collect()
 }
 
-fn estimate_memory(
+fn historical_strategy_memory(
     dataset: &DatasetSummary,
     resolved: &ResolvedTrainOptions,
 ) -> Result<PlanMemoryBreakdown, DomainError> {
@@ -1344,8 +1384,8 @@ fn estimate_memory(
             "supervision estimate overflow",
         )
     })?;
-    // Current render planning admits a bounded 64-candidate fanout per pixel;
-    // the actual tile pair count is checked again by the render owner.
+    // Frozen schema-1/schema-2 formula. This was an incorrect geometry
+    // assumption, retained ONLY to validate historical signed payloads.
     let sort_pair_bytes = batch_pixels
         .checked_mul(64)
         .and_then(|n| n.checked_mul(16))
@@ -1437,6 +1477,99 @@ fn estimate_memory(
         snapshot_bytes,
         host_peak_bytes,
         device_peak_bytes,
+        max_buffer_bytes: device_peak_bytes,
+        gradient_bytes: 0,
+        request_bytes: 0,
+        optimizer_update_bytes: 0,
+        render_forward_host_peak_bytes: 0,
+        render_backward_host_peak_bytes: 0,
+    })
+}
+
+fn estimate_memory(
+    dataset: &DatasetSummary,
+    resolved: &ResolvedTrainOptions,
+) -> Result<PlanMemoryBreakdown, DomainError> {
+    use spirula_core::GaussianSplat;
+    use spirula_render::{
+        ParameterGradient, PixelGradient, TilePair, TrainingForwardOptions, TrainingRenderBounds,
+    };
+    use std::mem::size_of;
+
+    let sources = dataset.point_count.max(1);
+    let render = TrainingRenderBounds::for_shape(
+        dataset.max_width,
+        dataset.max_height,
+        sources,
+        TrainingForwardOptions::default(),
+    )?;
+    let mul = |count: u64, stride: u64| {
+        count.checked_mul(stride).ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "training payload estimate overflow",
+            )
+        })
+    };
+    let add = |parts: &[u64]| PlanMemoryBreakdown::add(parts, "host_bytes");
+    // Actual current step layout: SH0 parameters and Adam moments are f64.
+    // Higher SH/growth/resume owners are not implemented by this payload scope.
+    let model_parameter_bytes = mul(sources, size_of::<crate::TrainableSplat>() as u64)?;
+    let moment_bytes = mul(sources, size_of::<[f64; 14]>() as u64)?;
+    let adam_bytes = add(&[moment_bytes, moment_bytes, 64])?;
+    let gradient_bytes = add(&[mul(sources, size_of::<ParameterGradient>() as u64)?, 256])?;
+    let request_bytes = mul(sources, size_of::<GaussianSplat>() as u64)?;
+    let image_bytes = mul(
+        mul(render.pixels, 3)?,
+        dataset.train_images.min(resolved.max_train_batch_size),
+    )?;
+    let supervision_bytes = mul(render.pixels, size_of::<[f64; 3]>() as u64)?;
+    let pixel_gradient_bytes = mul(render.pixels, size_of::<PixelGradient>() as u64)?;
+    let base = add(&[model_parameter_bytes, adam_bytes, gradient_bytes])?;
+    let during_forward = add(&[base, request_bytes, render.forward_host_peak_bytes])?;
+    let during_loss = add(&[
+        base,
+        request_bytes,
+        render.forward_retained_host_bytes,
+        supervision_bytes,
+        pixel_gradient_bytes,
+    ])?;
+    let during_backward = add(&[
+        base,
+        request_bytes,
+        render.forward_retained_host_bytes,
+        pixel_gradient_bytes,
+        render.backward_host_peak_bytes,
+    ])?;
+    let optimizer_update_bytes = add(&[model_parameter_bytes, moment_bytes, moment_bytes])?;
+    let during_update = add(&[base, optimizer_update_bytes])?;
+    Ok(PlanMemoryBreakdown {
+        model_parameter_bytes,
+        sh_bytes: 0,
+        adam_bytes,
+        image_bytes,
+        supervision_bytes,
+        sort_pair_bytes: mul(render.pair_bound, size_of::<TilePair>() as u64)?,
+        forward_state_bytes: render.forward_retained_host_bytes,
+        growth_migration_bytes: 0,
+        snapshot_bytes: 0,
+        host_peak_bytes: add(&[
+            image_bytes,
+            during_forward
+                .max(during_loss)
+                .max(during_backward)
+                .max(during_update),
+        ])?,
+        device_peak_bytes: render
+            .forward_gpu_peak_bytes
+            .max(render.backward_gpu_peak_bytes),
+        max_buffer_bytes: render.max_buffer_bytes,
+        gradient_bytes,
+        request_bytes,
+        optimizer_update_bytes,
+        render_forward_host_peak_bytes: render.forward_host_peak_bytes,
+        render_backward_host_peak_bytes: render.backward_host_peak_bytes,
     })
 }
 
