@@ -41,6 +41,11 @@ The first gate covers strict provenance, safe capture, typed production goldens
 and RNG control: the reference's fixed initialization seed does not control its
 default clock-seeded image sampler. Unmerged oracle work and native test PASS
 messages do not establish healthy production training or paired-seed parity.
+The [production sampling evidence](docs/phase-5/sampling-order-evidence.md)
+also shows that the reference's default disk cache consumes completed decode
+jobs in completion order: a controlled sampler seed alone does not fix consumed
+frames. CPU-cache diagnostics and default disk semantics have separate gates;
+Rust's ordered prefetch must be recorded as a difference until parity is proven.
 
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion

@@ -307,10 +307,16 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
 
 - 对齐 uniform/deficit、尺寸 group 抽样、batch/split_batch、max_batch_per_epoch、
   epoch/渐进分辨率 setpoint/渐进 cap；保存 CPU/GPU RNG、group/游标/deficit 状态，
-  不只保存 seed。记录每步 frame/slot/divisor；预取完成顺序不得改变提交顺序。
+  不只保存 seed。记录每步 frame/slot/divisor，并区分发号/完成/消费/提交顺序。
+  固定参考 DISK 路径按解码完成队列消费，seed 相同仍可能改变帧序；CPU 路径
+  的受控结果不能外推。Rust 既有有序预取若作为增强须显式记差异，不能静默
+  宣称参考 DISK 等价。源码与跨 epoch/增长实测见
+  [采样顺序证据](sampling-order-evidence.md)。
 - 初始化 mt19937(42) 与 DataManager mt19937_64 分流核验；后者配置 seed=0
   时使用 steady_clock，TrainerSession setup 没有赋非零 seed。依赖 S00 的实际
   生产控制接缝，不虚构 CLI seed 参数；受控训练、固定 draw 重放和未控重复分报。
+  仅固定该 seed 也不足以关闭全会话重放：CPU 同帧序的千步参考重复仍出现不同
+  relocation 事件；保留首个分歧并逐阶段定位，不把长程差异直接变成算子容差。
 - 明确零起始 step、显示步数、Adam counter、SH/warmup/save/eval/refine 边界；
   max_steps 的 LR 时域不能混作训练终止步数。不能以同 seed 的 Rust StdRng
   替代参考 RNG/分布。batch reduction 与 loss 分母按参考，不默认平均即相同。
@@ -753,3 +759,17 @@ binary 身份已核对；从第 5.2 节 A–D 完成严格 provenance 校验和�
 - 收尾后重新运行 docs 与 `git diff --check`：文档检查通过，75 features、
   67 files、354 links、26 error codes；本次只完成计划文档交付，后续实现
   从 S00.1–S00.7 开始验收。
+
+### 9.3 生产采样证据修订（2026-11-01）
+
+在 `666c7fc` 上以独立 worktree 修订七份 Markdown，新增
+[生产采样与参考重复证据](sampling-order-evidence.md)，纠正默认 DISK 消费顺序
+假设，补充初始化源点数/有效数/容量的独立校验与合法 repeat/cap 正例。
+28 个切片、52 个子任务、75 个全局编号和唯一当前 P5-F02 均保持不变。
+
+- 两组外部证据的 61/61、45/45 文件长度/hash 独立校验通过；固定源码的 HEAD、
+  tracked cleanliness 和相关生产调用链重新核对。证据只代表小场景参考诊断。
+- Apple M5 Max / Metal 上设置 `SPIRULA_REQUIRE_RENDER_GPU=1` 运行第 8 节命令：
+  **完整 verify 8/8，115.7 s**；命令、日志和环境见证据文档第 6 节。
+- 主线 baseline 脚本识别 `.git` 文件的既有警告仍保留；严格 provenance 和全策略
+  对齐尚未验收。没有修改参考算法、放宽最终质量/耗时目标或提升功能完成状态。

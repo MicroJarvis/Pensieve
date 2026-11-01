@@ -36,7 +36,7 @@ rotation 初态和默认 LossOptions/AdamOptions；GPU execute 不消费 StepSch
 |---|---|---|
 | S00.1 源码→构建→程序身份 | 支持普通 checkout 和 `.git` 为文件的 worktree；规范化根、固定 HEAD/origin、tracked cleanliness。记录 CMake 源根/配置、编译器/依赖/flags、实际对象/生成 shader/observer/执行 binary 的 hash 与版本关联 | 错根/commit/origin、脏源码、旧 binary、残留对象或缓存源根、缺构建来源均拒绝；自报 hash 相等不能替代来源核对 |
 | S00.2 安全采集与发布 | observer 链接固定生产 API；不复制算法。构建参数保留带空格路径；独占临时文件；输出在同父目录 staging，完整校验后以既有 no-replace 原语一次发布；按预算流式 hash | 已存在目标/并发创建目标/中途失败均不覆盖、不把 staging 嵌进目标；路径空格、符号链接逃逸、截断、写失败、超限均测试；保留原始输出 |
-| S00.3 严格 typed manifest | schema/version、完整必需文件清单、输入引用、dtype/endian/shape/stride/有效数量/容量/SH 布局/hash；checked arithmetic 后再分配。区分正常 JSON、参考允许的 Infinity 和普通同名字符串 | 空清单、漏质量预设/输入/step 文件、重复 ID、错长度/hash、越界路径、超预算、NaN、错误 Infinity 位置/符号必须失败；不得全局替换文本 |
+| S00.3 严格 typed manifest | schema/version、完整必需文件清单、输入引用、dtype/endian/shape/stride/有效数量/容量/SH 布局/hash；预算和 checked arithmetic 在读取/分配前校验。源点数、初始化有效数、预分配容量分别绑定生效 cap/min_init/pick，不能假设三者相等。区分正常 JSON、参考允许的 Infinity 和普通同名字符串 | 空清单、漏质量预设/输入/step 文件、重复 ID、错长度/hash、越界路径、超预算、NaN、错误 Infinity 位置/符号必须失败；合法 repeat/cap/preallocate 正例必须通过；不得全局替换文本 |
 | S00.4 字段与执行分支账本 | 从固定宏核对 251 字段集合；每条映射声明→展开/覆盖→准入→实际调用条件/consumer→Rust owner/切片/fixture。一个字段可对应多条分支 | 无遗漏、无泛化 consumer 占位；默认关闭项有合法启用正例，拒绝谓词有逐条件反例；字段数不当作分支覆盖率 |
 | S00.5 健康生产张量 | 通过 TrainerSession/Engine 生产接口采集输入、前向、loss/maps、gradients、moments、更新和 refinement；尽量在实际阶段边界只读观察，避免重写执行顺序 | 保存有类型的小型张量及可重放输入，而非仅外部目录指针；重复采集提供误差底；正常张量全部 finite，预期异常按 case/segment 指定 |
 | S00.6 随机源控制 | 列出初始化、DataManager、背景、GPU noise/refinement 的 RNG 算法/状态/分布/抽取顺序。用生产 DataManagerConfig 的非零 seed 接缝或可证明等价的受控启动方式，不改采样政策 | 记录实际 seed、batch/frame/slot trace 与状态后态；证明接缝只控制随机源，不替换预处理/分组/deficit/执行路径；禁止假设现有 CLI 已有 sampler seed 参数 |
@@ -63,6 +63,9 @@ S00 的出口是完整身份链、真实账本、健康 typed 张量、随机 tr
 账本分别记录参考的实际 consumer、Rust 已存在的 consumer 和拟实现落点；
 后两者不能混称。S00 关闭证明比较依据和缺口清单完整，不要求提前完成 S01–S27，
 也不能把仍待实现的 Rust 消费路径标成已有代码。
+新增实际会话证据见[采样顺序与重复差异](sampling-order-evidence.md)：非零 seed
+并不固定默认 DISK 的实际帧序；CPU 同帧序的长程状态也非天然相同。S00.6
+必须区分这些来源，不能从独立 sampler 构造器测试继承全会话结论。
 
 ## 3. 第二批：S01–S04，计划、数据、初始化和调度
 
@@ -75,12 +78,12 @@ S00 的出口是完整身份链、真实账本、健康 typed 张量、随机 tr
 | S01.3 同时存活预算 | 模型/最大 SH/Adam/量化/图像及监督/sort pairs/前后向保存态/增长迁移/快照按生命周期列账；候选 plan 不先分配大数组 | 精确边界和超限拒绝，原尺寸 Truck 的瓶颈可定位；不无条件抬用户预算或把机器总内存当显存 |
 | S02.1 prepared dataset | io 复用解析/变换/loader，绑定 image/camera/split/transform/warp-slot/辅助输入内容 hash，train 消费只读准备结果 | 同一内容换目录仍能核对身份；修改相机/图像/split 必须改变 digest；相机和点/监督处在同一坐标系 |
 | S02.2 像素语义 | 对齐 EXIF/缩放取整、alpha/mask、色域/transfer、F16/F32/HDR、depth/normal 单位及畸变/warp，不将输入统一压成 RGB8 | 方向/饱和/边界/混尺寸/缺监督的逐像素与射线 golden；resize 后 GT 与内参一致 |
-| S02.3 有界流式输入 | cache、解码、预取、上传共享预算；输出尺寸/导出能力在开始前预检；失败不提交 sampler | 乱序预取不变训练顺序；损坏/超预算/取消/慢上传释放；保留预览上限的明确边界 |
-| S03.1 精确 seed CPU | 按需要从 `optimization.rs` 提取 initialization；复用 io 点/PLY；实现参考 cap/pick、KNN、repeat/jitter、quaternion、opacity、DC/SH 及 RNG 后态 | 所有参数/有效数/容量/填充/SH stride 对照 S00；替换生产统一 -1 scale/logit 和 identity rotation |
+| S02.3 有界流式输入 | cache、解码、预取、上传共享预算；输出尺寸/导出能力在开始前预检；失败不误报已提交 sampler | 区分参考 CPU/磁盘完成顺序与 Rust 有序增强；记录发号和实际消费 trace；损坏/超预算/取消/慢上传释放；保留预览上限的明确边界 |
+| S03.1 精确 seed CPU | 按需要从 `optimization.rs` 提取 initialization；复用 io 点/PLY；实现参考 cap/pick、KNN、repeat/jitter、quaternion、opacity、DC/SH 及 RNG 后态 | 所有参数/有效数/容量/填充/SH stride 对照 S00；覆盖单点扩成多高斯、超 cap 抽取和预分配开关；替换生产统一 -1 scale/logit 和 identity rotation |
 | S03.2 扩展初始来源 | random never/auto/always、seed cloud、init-ply/add-points、relative scale、resume 优先级各有参考分支 | 空/单点/重复/超 cap、同色/不同色、PLY SH 不匹配测试；读取点云与初始化高斯 PLY 不混用 |
 | S03.3 可扩展 KNN | 小数据穷举作独立 oracle，再以精确空间索引实现大点云；使用 nalgebra 的通用数学结构 | 与小样本结果一致；远离群点/退化重复点压力报告内存和时间；不用无证明的近似搜索 |
 | S04.1 调度纯函数 | 扩展 worker StepSchedule，plan + committed step/epoch→分组 LR、active SH、divisor/cap、loss warmup、eval/save/refine/noise 触发；执行者消费这一份值 | 0/1、所有触发点前后一步及 max_steps 边界 golden；禁止 GPU execute 丢弃 schedule |
-| S04.2 生产 sampler | io sampler 实现 uniform/deficit、尺寸 group/batch/split、epoch/budget；抽样候选与成功提交分离；保留完整 RNG/游标/deficit | 与受控参考的 frame/slot/divisor trace 精确一致；乱序/取消/失败重试不额外抽取；仅保存 seed 不算恢复 |
+| S04.2 生产 sampler | io sampler 实现 uniform/deficit、尺寸 group/batch/split、epoch/budget；发号/完成/实际消费与成功提交分报；保留完整 RNG/游标/deficit/在途边界 | 固定受控输入的 frame/slot/divisor trace 精确一致；默认磁盘完成语义单独对照；乱序/取消/重试不误报状态，差异显式登记；仅保存 seed 不算恢复 |
 | S04.3 reduction 次序 | 根据实际 engine 分支实现 split batch 梯度分母、正则注入、beta 的子批次转换和统计 sum/max/avg 规则 | 单 batch、split、短尾 batch 各自参考 golden；合法/互斥组合测试，不假设简单平均等价 |
 
 初始化还必须固定这些已核对细节：KNN 排除自身行、保留不同源行的重复坐标，

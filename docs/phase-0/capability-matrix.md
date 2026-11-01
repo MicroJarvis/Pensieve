@@ -256,3 +256,10 @@ C-TRN-12 must migrate the existing unconditional no-mutation-on-error worker
 contract before using in-place GPU updates. These remain requirements, not
 new completion evidence; native parity PASS without raw finite-state auditing
 does not close the production oracle gate.
+
+C-TRN-11 now has [production sampling evidence](../phase-5/sampling-order-evidence.md):
+an offline seed-forwarding adapter over the pinned CLI confirms DISK completion
+order can change consumed frames despite identical sampler seed. Explicit CPU
+cache diagnostics reproduce frame order but still show cross-refinement state
+differences. This corrects an earlier ordered-prefetch assumption; it does not
+complete sampler parity, S00 or the formal quality/time gate.
