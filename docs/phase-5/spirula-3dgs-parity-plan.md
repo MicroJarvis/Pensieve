@@ -332,7 +332,9 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
   packed/unpacked、bin/tile 自适应搜索的可达行为和状态；BVH 保留参考入口
   拒绝证据，不增加 BVH 算法任务。不外推已有 SH0/pinhole 的完成范围。
 - 验收：中间 buffer/VJP/逐参数 FD、硬阈值两侧、空可见/高重叠/大 footprint，
-  每个新通道都有独立参考输出。
+  每个新通道都有独立参考输出。补各向同性/近各向同性的 CPU 理想不变性、
+  原生/Rust 重复误差和 VJP→更新组合验收，依据[敏感性证据](isotropic-update-evidence.md)
+  区分固定 pixel、固定 raster 与完整 backward 的误差来源。
 
 **S06 — RGB/YUV/SSIM 基础 loss（P5-F02）**
 
@@ -362,7 +364,9 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
   对齐 opacity/scale decay、shape/erank/quat/DC/SH/screen/world size 正则、
   reg_rendered_only、时间衰减及颜色 trust-region。
 - 验收：逐参数 data/reg gradient、m1/m2/counter/delta/new-value golden；零/
-  微小梯度、不可见/新生/非有限参数；触发边界和 100 步轨迹。
+  微小梯度、不可见/新生/非有限参数；触发边界和 100 步轨迹。记录 raw/tangent
+  梯度表示和实际切向投影阶段，单算子 VJP 容差不能代替零/近零方向的组合
+  delta/new-value 门禁；不按 Rust 当前噪声增大 epsilon 或新增经验截断。
 
 **S09 — 设备常驻闭环（P5-F02）**
 
@@ -475,7 +479,9 @@ S00 采集和读取还必须明确以下细节，以免 golden 自身改变参�
   状态不能伪造。区分模型重启/容差恢复/可重放恢复；严格恢复缺关键状态即拒绝。
   保留 Rust schema1 reader，但不能自动提升为完整参考训练策略恢复。
 - 验收：reference→Rust 状态、Rust 兼容导出→reference 可表达部分；明确格式
-  无法容纳的状态，不以静默缺省值代替。
+  无法容纳的状态，不以静默缺省值代替。先对参数/moments/counter/RNG 做所需
+  位保留的 writer/reader 对照，区分现有 JSON 近似读回与 lossless 状态；
+  保留旧摘要/reader，不通过无迁移证明的全局浮点解析变化重签历史计划。
 
 **S19 — 原子发布与新进程恢复（P5-F05）**
 

@@ -112,7 +112,10 @@ unlocalized; GPU reduction order, numeric conditioning and checkpoint
 round-trip remain hypotheses. No production math, tolerance or final goal was
 changed. The passing anisotropic case isolates input/resume plumbing and does
 not close default-seed trajectory equivalence. S18/P5-F05 and the complete
-training gate must retain this default-case failure until investigated.
+training gate must retain this default-case failure. The subsequent
+[controlled update audit](isotropic-update-evidence.md) reproduced it without
+serialization and localized the f32 near-zero VJP → host Adam amplification;
+full reference-equivalent handling remains open.
 
 Final required-GPU workspace gate:
 

@@ -101,11 +101,11 @@ P5-F02 只有 S00–S11 的全部适用条款通过才可关闭。
 | 子任务 | 实现方案 | 验收与状态影响 |
 |---|---|---|
 | S05.1 颜色基/相机 | render 扩展 SH1–3、viewdir→mean VJP、active/max stride、clamp；实现可达 sb_lobes 和实际畸变/warp 路径 | 每基/参数 CPU/参考/GPU 前后向；无效组合保留参考拒绝；不能从现有 SH0/pinhole 外推 |
-| S05.2 辅助通道/光栅 | covariance/filter、tile 拒绝/排序 ties、cutoff/early-out、expected/median depth、normal/distortion、mask tile skip；每通道保存态/VJP 同步 | 非光滑分支两侧、全遮挡/全裁剪/高重叠/大 footprint；保存态 identity、版本、峰值及取消 |
+| S05.2 辅助通道/光栅 | covariance/filter、tile 拒绝/排序 ties、cutoff/early-out、expected/median depth、normal/distortion、mask tile skip；每通道保存态/VJP 同步 | 非光滑分支两侧、全遮挡/全裁剪/高重叠/大 footprint；保存态 identity、版本、峰值及取消；各向同性/近各向同性的 VJP→optimizer 组合门禁见[实测](isotropic-update-evidence.md) |
 | S06.1 基础 loss | train loss 模块及 shaders：RGB/YUV L1/L2、权重/reduction、SSIM 与 blur-tolerant/多尺度；不要用现有 depth 平方项替代 | scalar、逐像素 gradient、FD，黑图/常量/小尺寸/全 mask；实际 config 切换路径 |
 | S07.1 辅助监督 | s_cielab/FLIP、alpha/depth/normal/mean-median/distortion 与 warmup，依赖 S05 的真实通道 | scalar/VJP/map golden；缺输入/关闭项与参考一致，无占位零梯度 |
 | S07.2 评分图 | 区分训练梯度和 refine score；loss_full、SSIM full/cs/structure、edge/robust-edge、NMS/clip/power/归一化，输出所需 sum/max/avg | 对照完整图和统计；后续 S12 消费真实输出，不以屏幕绝对梯度替代 |
-| S08.1 参数更新 | optimizer 模块：分组 LR/bias correction/per-splat birth step/grad_scale、Riemannian quaternion、mean 尺度修正 | 逐参数 data gradient/m1/m2/counter/delta/new-value；零/微小/不可见/新生点、100 步轨迹 |
+| S08.1 参数更新 | optimizer 模块：分组 LR/bias correction/per-splat birth step/grad_scale、Riemannian quaternion、mean 尺度修正 | 逐参数 data gradient/m1/m2/counter/delta/new-value；零/微小/不可见/新生点、100 步轨迹；raw/tangent 表示与投影阶段、VJP 残差→delta 放大须组合对照，不能仅验单算子绝对误差 |
 | S08.2 正则/trust-region | 在参考规定阶段加入 opacity/scale/shape/erank/quat/DC/SH/screen/world-size 正则、时间衰减及 reg_rendered_only | 单项与组合 gradient/一步状态；不以 Adam 后 normalize 替代参考切空间更新 |
 | S09.1 常驻设备状态 | train 拥有模型/梯度/moments/counter，render 提供不透明设备前后向句柄，gpu 限定 family/version/layout/context；loss→VJP→optim 共享 buffer | 无每阶段全量 host 往返；每步上传/读回/同步及峰值报告；f64 host update 只保留诊断用途 |
 | S09.2 提交/失败契约 | 更新 TrainingStep 的可继续性约定：提交前失败可重试，原地更新后失败标记 run 不可继续并要求完整恢复；application 保持唯一终态 owner | 在每个 GPU submit/wait/readback/update 边界注入故障；sampler 与模型不会错一帧；禁止只回滚游标继续 |

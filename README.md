@@ -54,7 +54,9 @@ Complete training memory admission remains open; these configuration checks
 do not establish executable strategy parity. [Prepared RGB8 input](docs/phase-5/prepared-dataset.md)
 now binds production training/resume to content and verifies the exact bytes
 decoded on cache misses. Auxiliary/preprocessing identity and the observed
-default-isotropic GPU continuation difference remain open.
+[default-isotropic GPU continuation difference](docs/phase-5/isotropic-update-evidence.md)
+remain open; controlled tests localize near-zero VJP amplification without
+closing reference optimizer or resume parity.
 
 [Plan compatibility](docs/phase-5/train-plan-compatibility.md) preserves the
 three historical schema-1 writer contracts, schema 2 and matching checkpoint digests.

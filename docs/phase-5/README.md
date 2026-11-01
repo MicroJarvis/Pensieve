@@ -23,6 +23,8 @@ S01.1 修复 preset 覆盖显式字段的问题，并纳入 CLI 实际可达的�
 [prepared RGB8 身份链路](prepared-dataset.md)已接入生产训练/恢复，加载时验证并
 解码同一份字节；辅助输入和完整预处理身份仍未验收。默认各向同性种子的 GPU
 连续/恢复差异已记录，不能以本切片的非退化测试完成恢复轨迹验收。
+[受控更新审计](isotropic-update-evidence.md)进一步复现无序列化时的差异，
+定位近零 f32 VJP 残差被现有 Adam 放大的机制；S05/S08/S18 的门禁已细化。
 
 S01.3 的[GPU step 预算修复](training-step-budgets.md)接通 worker 的剩余
 host 预算及实际存活 GPU 资源扣减，复用 forward/backward owner 的 preflight，
