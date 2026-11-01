@@ -44,6 +44,29 @@ offset. The production `ColorBasis.h` supplies stored SH/SB cell counts.
 This oracle does not establish S00 provenance/production tensor acceptance,
 full image/color preprocessing, full seeding-source selection, GPU training,
 reference update trajectories, final PSNR/time or CLI/UI adoption. This slice's
-CPU initializer rejects mismatched resolved point/splat color spaces rather
-than silently bypassing their reference conversion. The production trainer
-still needs model-count/capacity/SH ownership and memory-plan integration.
+The original CPU initializer rejected mismatched resolved point/splat color
+spaces rather than silently bypassing their reference conversion.
+The subsequent color slice implements the actual conversion, described below.
+The production trainer still needs model-count/capacity/SH ownership and
+memory-plan integration.
+
+## Point-to-splat colors
+
+```sh
+SPIRULA_REFERENCE_REPO=/path/to/reference \
+  python3 tools/seed-golden/build.py colors > /path/to/colors.json
+cmp /path/to/colors.json fixtures/train-init/seed-colors.json
+```
+
+`colors.cpp` directly calls the archived production `resolve_color` and
+`seed_splats`. The build also extracts the exact `PointToSplat` class to
+observe arbitrary f32 RGB inputs; its body is not reimplemented. Both original
+source and class seam are hashed. The macOS/libc++ capture guard also applies
+to the random-gray cases. Ordinary `seed` output remains byte-identical.
+
+The capture covers all 60 gamut/linear/transfer profiles, 3,600 pairs × eight
+RGB probes, full seed DC/geometry/RNG observations, 20 random-gray repeat /
+preallocation / SH2+SB2 tensors, 64 config resolutions and four overflow pairs.
+Overflow results use raw u32 float bits; ordinary JSON never contains numeric
+NaN. See [implementation and limits](../../docs/phase-5/seed-color-conversion.md)
+for predeclared tolerances, failure semantics and the unimplemented GPU path.

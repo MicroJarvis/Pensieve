@@ -52,11 +52,13 @@ shuffle/低位 rejection sampling。STL 的 distribution/shuffle 不是 C++
 sampler/增长 RNG，不能据此关闭 S00/S04 的随机控制门禁。
 
 API 消费已经展开的 effective TrainConfig，不复制 preset/macro 引擎。
-颜色声明沿用原生 image fallback 与 unset/Rec.709 归一规则；仅当 resolved
-point 和 splat 的 gamut/linear/transfer 相同时执行 identity 颜色路径。
-不相同返回 `UnimplementedOption`。未知色彩声明、非有限/不可表达坐标、
-非法配置、空点云或超限布局返回类型化错误。完整颜色转换、random/seed cloud、
-init-ply/add-points、resume 来源优先级仍未实现于此 API。
+颜色声明沿用原生 image fallback 与 unset/Rec.709 归一规则；原始切片只接受
+相同空间，当前已接入[共享 point→splat 颜色转换](seed-color-conversion.md)，
+支持六个 gamut、五个 transfer 和两种存储编码。相同 resolved 空间仍保留
+identity bits，相同 tone curve 跳过不可逆的 round-trip。未知色彩声明、
+非有限/不可表达坐标、非法配置、空点云或超限布局返回类型化错误。
+完整 image/GT/GPU 颜色管线、random/seed cloud、init-ply/add-points、resume
+来源优先级仍未实现于此 API。
 
 ## 预算、取消和失败
 
@@ -132,8 +134,8 @@ fmt/check/workspace test/clippy/diff。文档检查 75 features、75 files、414
 2. 共享模型必须保存更高 SH/SB 和预分配状态；初始化到 GPU、参数 stride、
    active degree、optimizer、checkpoint/result/viewport 都消费同一布局。
    禁止转换成当前 TrainableSplat 后丢弃高阶/容量来“完成”初始化。
-3. 复用 S02 的完整颜色/预处理 owner 实现 point→splat 转换及其它 seed 来源；
-   先记录对应原生张量再实现，不以 RGB8 identity 冒充 HDR/color parity。
+3. point→splat 已由共享 CPU owner 接入；继续实现 S02 的 image/GT/GPU
+   颜色/预处理和其它 seed 来源，不以该 CPU 转换冒充完整 HDR/color parity。
 4. 生产入口替换旧统一初始化后，重跑一步/短程/恢复/资源失败与原生轨迹，
    包括[各向同性组合更新门禁](isotropic-update-evidence.md)。最终三场景
    PSNR/完整 wall time 和 UI 目标保持不变。

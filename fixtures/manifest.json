@@ -289,6 +289,11 @@
       "sha256": "a25f1c0698ffa9e4e8372f858149a968905b144c3e27fcf7eb484a92ee8c239c"
     },
     {
+      "path": "train-init/seed-colors.json",
+      "bytes": 2502191,
+      "sha256": "87f5639f20f54f6e1905c364ff89d619637062a0caa5e07dc410308c12811198"
+    },
+    {
       "path": "train-init/seed-splats.json",
       "bytes": 175282,
       "sha256": "3c3f98f9b4d92982ffa9fe101b6535dee76b111629e6ab403b2df3a710f8db6e"

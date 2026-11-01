@@ -2,12 +2,14 @@
 //! from the historical SH0/f64 `TrainableSplat` step and checkpoint. No implicit
 //! conversion between those contracts is provided.
 use nalgebra::Vector3;
-use spirula_core::{CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, TrainConfig};
+use spirula_core::{
+    CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, TrainConfig, WorkingColorSpace,
+};
 use spirula_io::colmap::ColmapPoints3D;
 
 use crate::{SeedInitialization, SeedLayout, initialize_seed_points};
 
-pub const REFERENCE_MODEL_CONTRACT: &str = "reference-f32-soa-v1";
+pub const REFERENCE_MODEL_CONTRACT: &str = "reference-f32-soa-v2";
 
 fn error(field: &str, message: &str) -> DomainError {
     DomainError::try_new(ErrorCode::IntegrityMismatch, message)
@@ -50,6 +52,12 @@ impl ReferenceModelLayout {
 
     pub fn basis(self) -> ColorBasis {
         self.seed.color_basis
+    }
+
+    /// Meaning of the stored color values after point→splat conversion.
+    /// This cannot be relabelled by mutating a caller's configuration.
+    pub fn color_space(self) -> WorkingColorSpace {
+        self.seed.splat_color_space
     }
 
     pub fn storage_payload_bytes(self) -> u64 {

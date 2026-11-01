@@ -26,7 +26,10 @@ DC float3、higher-color float3 cells。完整存储行先放高阶 SH，再放�
 
 ## 模型 owner 与移交
 
-模型内存契约标签为 `reference-f32-soa-v1`。这是新原生参数 owner 的标签，
+当前模型内存契约标签为 `reference-f32-soa-v2`；
+[颜色转换切片](seed-color-conversion.md)为布局新增明确的目标颜色空间，防止
+同形状 DC 数据被重标注。最初 v1 的张量存储保持不变，尚无持久化文件需要
+静默迁移。这是新原生参数 owner 的标签，
 **不是 TrainPlan 或 checkpoint 的版本**。
 
 - `ReferenceModelLayout::for_points` 无分配查询 source_count、distinct_count、
@@ -41,6 +44,8 @@ DC float3、higher-color float3 cells。完整存储行先放高阶 SH，再放�
 - 移交边界重新推导 expected layout，核对六个长度、每个值的有限性、活动行
   非零 quaternion、inactive 行的正零 bits；SH/SB basis 必须与配置一致。
   初始化结果的公开字段不被当作可信布局。
+- `color_space()` 返回目标 gamut/linear/transfer，移交时必须与 seed 的注释
+  一致。源 point 声明可以转换到目标空间，不再被要求与目标相同。
 - `initialization_rng_draws()` 保留现有初始化 draw 数。它不是完整 MT 状态，
   不能替代随机流、session sampler 或 checkpoint 的恢复状态。
 
@@ -87,7 +92,8 @@ fixture 记录原文件和提取 seam 的 SHA-256。新混合 SH4+8 SB、预分�
 非零/负零、实际多余 capacity 的预算拒绝、失败后重试和已取消入口。
 source→repeat、超 cap、preallocate 开关通过既有原生样本验证。
 
-2026-11-02 / Apple M5 Max / Metal / aarch64-apple-darwin 验证：
+最初 v1 切片的 2026-11-02 / Apple M5 Max / Metal / aarch64-apple-darwin 验证
+如下；v2 与颜色转换的当前验证记录见[后续切片](seed-color-conversion.md)：
 
 - required-GPU focused：初始化/模型 **11/11**、兼容 **8/8** 通过；3,578 个
   原生 f32 实测最大绝对误差 **0**，140 个活动布局描述一致。原先数值门禁
@@ -106,5 +112,5 @@ source→repeat、超 cap、preallocate 开关通过既有原生样本验证。
 
 P5-F02 状态保持当前，默认各向同性更新
 的[组合数值问题](isotropic-update-evidence.md)、完整 SH/SB renderer/optimizer、
-新计划准入、其它初始化来源、颜色转换和新模型持久化均未关闭。最终同数据集
+新计划准入、其它初始化来源、完整 image/GT/GPU 颜色和新模型持久化均未关闭。最终同数据集
 PSNR/完整 wall time 以及 UI 模型可视化目标不因这组契约测试而降低。
