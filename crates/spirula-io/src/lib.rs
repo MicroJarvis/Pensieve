@@ -34,6 +34,7 @@ pub mod prepared;
 pub mod preview;
 pub mod region_io;
 pub mod sample_workload;
+pub mod sampler_trace;
 pub mod scene_apply;
 pub mod scene_transform;
 pub mod temp_harness;
@@ -68,6 +69,10 @@ pub use preview::{
 pub use region_io::{
     parse_region_bytes, read_region_json, region_from_value, region_to_json, region_to_value,
     write_region_json,
+};
+pub use sampler_trace::{
+    BoundedSamplerTraceSink, CompletionPolicy, SamplerScheduleAdmit, SamplerTraceBoundary,
+    SamplerTraceEvent, replay_sampler_trace, validate_sampler_trace,
 };
 pub use scene_apply::apply_scene_transform_to_dataset;
 pub use scene_apply::{

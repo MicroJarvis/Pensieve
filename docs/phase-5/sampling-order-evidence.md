@@ -78,6 +78,8 @@ operator 决策仍须精确匹配；不能因长程参考自己有差异而忽�
 
 - 修订 S00.6/S04：记录发号/完成/消费顺序及缓存/worker/预取配置，测试 CPU
   与 DISK 两条实际路径；单独 CPU DataManager fixture 不证明全会话控制。
+  仓库内有界对照见 [native-sampler-trace.md](native-sampler-trace.md)
+  （`fixtures/train-optim/native-sampler-trace.json`）；仍非全会话 Engine 观测。
 - 保留 Rust 现有有序预取，不把它静默改称参考 DISK 等价。若作为确定性增强，
   明确差异及开关；完整覆盖仍须处理实际参考分支，不能默认豁免。
 - 受控同轨迹诊断可以显式选参考支持的 CPU 缓存，但须列出覆写、等工作量与

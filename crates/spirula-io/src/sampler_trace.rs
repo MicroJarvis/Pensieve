@@ -1,0 +1,972 @@
+//! Source-backed sampler issue / complete / consume / commit trace.
+//!
+//! Distinguishes the four orders documented for pinned DataManager DISK vs CPU
+//! paths (`docs/phase-5/sampling-order-evidence.md`). Does not switch the
+//! default worker; callers opt in. Progressive / deficit / auxiliary schedules
+//! that lack fixture coverage are rejected at admission.
+use crate::bounded_loader::SamplerState;
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
+    DomainError::try_new(code, message)
+        .expect("sampler trace error message")
+        .with_context(ContextKey::Field, field)
+        .expect("sampler trace field")
+}
+
+/// How completion relates to issue order. Reference DISK can complete out of
+/// issue order; Rust ordered prefetch is an explicit enhancement, not claimed
+/// DISK equivalence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionPolicy {
+    /// Completions arrive in issue order (CPU sync materialize).
+    IssueOrdered,
+    /// Completions may arrive in any order of in-flight issued frames (DISK
+    /// ready queue). Consume still follows completion order, not issue order.
+    DiskReadyQueue,
+}
+
+/// One observed boundary event. Frame IDs are dataset indices.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SamplerTraceEvent {
+    Issued {
+        logical_step: u64,
+        epoch: u64,
+        cursor_before: usize,
+        frame_ids: Vec<usize>,
+        slot: u32,
+        divisor: i32,
+    },
+    Completed {
+        logical_step: u64,
+        frame_id: usize,
+        completion_seq: u64,
+    },
+    Consumed {
+        logical_step: u64,
+        frame_id: usize,
+        consume_seq: u64,
+    },
+    CommittedSuccess {
+        logical_step: u64,
+        epoch: u64,
+        cursor_after: usize,
+        frame_ids: Vec<usize>,
+    },
+    /// Failed or cancelled before commit; committed cursor/step must not move.
+    Aborted { logical_step: u64, reason: String },
+}
+
+impl SamplerTraceEvent {
+    pub fn retained_host_bytes(&self) -> u64 {
+        const BASE: u64 = 64;
+        match self {
+            Self::Issued { frame_ids, .. } | Self::CommittedSuccess { frame_ids, .. } => {
+                BASE + (frame_ids.len() as u64).saturating_mul(16)
+            }
+            Self::Completed { .. } | Self::Consumed { .. } => BASE + 24,
+            Self::Aborted { reason, .. } => BASE + reason.len() as u64,
+        }
+    }
+}
+
+/// Caller-supplied or owned bounded ring. Capacity is event slots, not bytes.
+#[derive(Debug)]
+pub struct BoundedSamplerTraceSink {
+    capacity: usize,
+    events: VecDeque<SamplerTraceEvent>,
+    dropped: u64,
+    retained_bytes: u64,
+    max_retained_bytes: u64,
+}
+
+impl BoundedSamplerTraceSink {
+    pub fn try_new(capacity: usize, max_retained_bytes: u64) -> Result<Self, DomainError> {
+        if capacity == 0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "capacity",
+                "sampler trace sink capacity must be positive",
+            ));
+        }
+        if max_retained_bytes < 128 {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "max_retained_bytes",
+                "sampler trace sink host budget too small",
+            ));
+        }
+        Ok(Self {
+            capacity,
+            events: VecDeque::with_capacity(capacity),
+            dropped: 0,
+            retained_bytes: 128,
+            max_retained_bytes,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+    pub fn retained_host_bytes(&self) -> u64 {
+        self.retained_bytes
+    }
+    pub fn events(&self) -> impl Iterator<Item = &SamplerTraceEvent> {
+        self.events.iter()
+    }
+    pub fn to_vec(&self) -> Vec<SamplerTraceEvent> {
+        self.events.iter().cloned().collect()
+    }
+
+    pub fn push(&mut self, event: SamplerTraceEvent) -> Result<(), DomainError> {
+        let need = event.retained_host_bytes();
+        while self.events.len() >= self.capacity
+            || self
+                .retained_bytes
+                .checked_add(need)
+                .is_none_or(|v| v > self.max_retained_bytes)
+        {
+            let Some(old) = self.events.pop_front() else {
+                return Err(err(
+                    ErrorCode::AllocationFailed,
+                    "sink",
+                    "sampler trace event exceeds sink host budget",
+                ));
+            };
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(old.retained_host_bytes());
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.retained_bytes = self
+            .retained_bytes
+            .checked_add(need)
+            .ok_or_else(|| err(ErrorCode::AllocationFailed, "sink", "retained overflow"))?;
+        self.events.push_back(event);
+        Ok(())
+    }
+}
+
+/// Admission for schedules covered by source fixtures. Progressive stages and
+/// deficit sampling stay rejected until they have their own oracle coverage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplerScheduleAdmit {
+    pub completion: CompletionPolicy,
+    pub train_batch_size: usize,
+    pub divisor: i32,
+    pub deficit_sampling: bool,
+    pub has_resolution_stages: bool,
+}
+
+impl SamplerScheduleAdmit {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.train_batch_size == 0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "train_batch_size",
+                "must be positive",
+            ));
+        }
+        if self.divisor <= 0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "divisor",
+                "divisor must be a positive integer",
+            ));
+        }
+        if self.deficit_sampling {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "deficit_sampling",
+                "deficit sampling awaits source-backed fixture coverage",
+            ));
+        }
+        if self.has_resolution_stages {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "resolution_stages",
+                "progressive resolution awaits source-backed fixture coverage",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InFlight {
+    logical_step: u64,
+    epoch: u64,
+    cursor_before: usize,
+    frame_ids: Vec<usize>,
+}
+
+/// Worker-boundary recorder: issue → complete → consume → commit_success.
+/// Failed/cancelled steps leave [`SamplerState`] and committed_step unchanged.
+#[derive(Debug)]
+pub struct SamplerTraceBoundary {
+    admit: SamplerScheduleAdmit,
+    committed_step: u64,
+    next_completion_seq: u64,
+    next_consume_seq: u64,
+    in_flight: Option<InFlight>,
+    completed_waiting: BTreeMap<usize, u64>,
+    consumed: BTreeSet<usize>,
+}
+
+impl SamplerTraceBoundary {
+    pub fn new(admit: SamplerScheduleAdmit) -> Result<Self, DomainError> {
+        admit.validate()?;
+        Ok(Self {
+            admit,
+            committed_step: 0,
+            next_completion_seq: 0,
+            next_consume_seq: 0,
+            in_flight: None,
+            completed_waiting: BTreeMap::new(),
+            consumed: BTreeSet::new(),
+        })
+    }
+
+    pub fn committed_step(&self) -> u64 {
+        self.committed_step
+    }
+    pub fn admit(&self) -> &SamplerScheduleAdmit {
+        &self.admit
+    }
+
+    /// Peek the next batch without advancing the live sampler. Records Issued.
+    pub fn issue(
+        &mut self,
+        sampler: &SamplerState,
+        sink: &mut BoundedSamplerTraceSink,
+        cancel: &CancelToken,
+    ) -> Result<Vec<usize>, DomainError> {
+        cancel.check()?;
+        if self.in_flight.is_some() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "in_flight",
+                "previous step still open; commit or abort first",
+            ));
+        }
+        let mut frame_ids = Vec::new();
+        for &id in sampler
+            .frame_indices
+            .iter()
+            .skip(sampler.cursor)
+            .take(self.admit.train_batch_size)
+        {
+            if frame_ids.contains(&id) {
+                return Err(err(
+                    ErrorCode::MalformedRecord,
+                    "frame_id",
+                    "duplicate frame in issued batch",
+                ));
+            }
+            frame_ids.push(id);
+        }
+        if frame_ids.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "cursor",
+                "sampler epoch is exhausted",
+            ));
+        }
+        let logical_step = self.committed_step;
+        sink.push(SamplerTraceEvent::Issued {
+            logical_step,
+            epoch: sampler.epoch,
+            cursor_before: sampler.cursor,
+            frame_ids: frame_ids.clone(),
+            slot: 0,
+            divisor: self.admit.divisor,
+        })?;
+        self.in_flight = Some(InFlight {
+            logical_step,
+            epoch: sampler.epoch,
+            cursor_before: sampler.cursor,
+            frame_ids: frame_ids.clone(),
+        });
+        self.completed_waiting.clear();
+        self.consumed.clear();
+        Ok(frame_ids)
+    }
+
+    pub fn complete(
+        &mut self,
+        frame_id: usize,
+        sink: &mut BoundedSamplerTraceSink,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        let flight = self.in_flight.as_ref().ok_or_else(|| {
+            err(
+                ErrorCode::InvalidState,
+                "complete",
+                "no issued step to complete",
+            )
+        })?;
+        if !flight.frame_ids.contains(&frame_id) {
+            return Err(err(
+                ErrorCode::MalformedRecord,
+                "frame_id",
+                "completed frame was not issued",
+            ));
+        }
+        if self.completed_waiting.contains_key(&frame_id) {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "frame_id",
+                "duplicate completion",
+            ));
+        }
+        if self.admit.completion == CompletionPolicy::IssueOrdered {
+            let expected = flight
+                .frame_ids
+                .iter()
+                .copied()
+                .find(|id| !self.completed_waiting.contains_key(id));
+            if expected != Some(frame_id) {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "completion",
+                    "issue-ordered policy rejected out-of-order completion",
+                ));
+            }
+        }
+        let seq = self.next_completion_seq;
+        let next_seq = self.next_completion_seq.checked_add(1).ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "completion_seq",
+                "completion sequence overflow",
+            )
+        })?;
+        let logical_step = flight.logical_step;
+        // Admit the event before mutating completion sets / sequence.
+        sink.push(SamplerTraceEvent::Completed {
+            logical_step,
+            frame_id,
+            completion_seq: seq,
+        })?;
+        self.next_completion_seq = next_seq;
+        self.completed_waiting.insert(frame_id, seq);
+        Ok(())
+    }
+
+    pub fn consume(
+        &mut self,
+        frame_id: usize,
+        sink: &mut BoundedSamplerTraceSink,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        let flight = self.in_flight.as_ref().ok_or_else(|| {
+            err(
+                ErrorCode::InvalidState,
+                "consume",
+                "no issued step to consume",
+            )
+        })?;
+        if !self.completed_waiting.contains_key(&frame_id) {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "frame_id",
+                "consume before complete",
+            ));
+        }
+        if self.consumed.contains(&frame_id) {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "frame_id",
+                "duplicate consume",
+            ));
+        }
+        if self.admit.completion == CompletionPolicy::DiskReadyQueue {
+            let next = self
+                .completed_waiting
+                .iter()
+                .filter(|(id, _)| !self.consumed.contains(id))
+                .min_by_key(|(_, seq)| *seq)
+                .map(|(id, _)| *id);
+            if next != Some(frame_id) {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "consume",
+                    "disk ready-queue consume must follow completion order",
+                ));
+            }
+        } else if self.admit.completion == CompletionPolicy::IssueOrdered {
+            let expected = flight
+                .frame_ids
+                .iter()
+                .copied()
+                .find(|id| !self.consumed.contains(id));
+            if expected != Some(frame_id) {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "consume",
+                    "issue-ordered consume must follow issue order",
+                ));
+            }
+        }
+        let seq = self.next_consume_seq;
+        let next_seq = self.next_consume_seq.checked_add(1).ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "consume_seq",
+                "consume sequence overflow",
+            )
+        })?;
+        let logical_step = flight.logical_step;
+        // Admit the event before mutating consume set / sequence.
+        sink.push(SamplerTraceEvent::Consumed {
+            logical_step,
+            frame_id,
+            consume_seq: seq,
+        })?;
+        self.next_consume_seq = next_seq;
+        self.consumed.insert(frame_id);
+        Ok(())
+    }
+
+    /// Successful step: advance sampler cursor exactly once per frame and bump
+    /// committed logical step. Rejects skipped/partial/duplicate commit.
+    pub fn commit_success(
+        &mut self,
+        sampler: &mut SamplerState,
+        sink: &mut BoundedSamplerTraceSink,
+        cancel: &CancelToken,
+    ) -> Result<u64, DomainError> {
+        cancel.check()?;
+        let flight = self.in_flight.as_ref().ok_or_else(|| {
+            err(
+                ErrorCode::InvalidState,
+                "commit",
+                "no issued step to commit",
+            )
+        })?;
+        if sampler.epoch != flight.epoch || sampler.cursor != flight.cursor_before {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "sampler",
+                "epoch/cursor mismatch at commit",
+            ));
+        }
+        if self.consumed.len() != flight.frame_ids.len()
+            || flight
+                .frame_ids
+                .iter()
+                .any(|id| !self.consumed.contains(id))
+        {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "commit",
+                "commit requires every issued frame to be consumed",
+            ));
+        }
+        if sampler.peek() != flight.frame_ids.first().copied() {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "cursor",
+                "sampler peek diverged from issued frames",
+            ));
+        }
+        let next = self.committed_step.checked_add(1).ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "logical_step",
+                "committed logical step overflow",
+            )
+        })?;
+        // Preflight the full advance against live indices before any publish.
+        for (offset, &id) in flight.frame_ids.iter().enumerate() {
+            if sampler.frame_indices.get(sampler.cursor + offset).copied() != Some(id) {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "cursor",
+                    "sampler advance diverged from issued frames",
+                ));
+            }
+        }
+        let cursor_after = sampler.cursor + flight.frame_ids.len();
+        let event = SamplerTraceEvent::CommittedSuccess {
+            logical_step: flight.logical_step,
+            epoch: flight.epoch,
+            cursor_after,
+            frame_ids: flight.frame_ids.clone(),
+        };
+        // Sink admission first: on Err, sampler / committed_step / in_flight /
+        // completion sets stay exactly as they were.
+        sink.push(event)?;
+        let flight = self.in_flight.take().expect("checked");
+        for &id in &flight.frame_ids {
+            // Unreachable mismatch after preflight unless sampler was mutated
+            // concurrently; still treat as integrity failure without claiming Ok.
+            if sampler.advance() != Some(id) {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "cursor",
+                    "sampler advance diverged after committed sink publish",
+                ));
+            }
+        }
+        self.committed_step = next;
+        self.completed_waiting.clear();
+        self.consumed.clear();
+        Ok(self.committed_step)
+    }
+
+    /// Record an abort. Sink push is admitted before clearing `in_flight` /
+    /// completion sets; on sink failure the open step remains open so the
+    /// caller may retry abort or continue the step.
+    pub fn abort(
+        &mut self,
+        reason: impl Into<String>,
+        sink: &mut BoundedSamplerTraceSink,
+    ) -> Result<(), DomainError> {
+        let logical_step = self
+            .in_flight
+            .as_ref()
+            .map(|f| f.logical_step)
+            .unwrap_or(self.committed_step);
+        sink.push(SamplerTraceEvent::Aborted {
+            logical_step,
+            reason: reason.into(),
+        })?;
+        self.in_flight = None;
+        self.completed_waiting.clear();
+        self.consumed.clear();
+        Ok(())
+    }
+}
+
+/// Validate a recorded trace. Out-of-order completion under
+/// [`CompletionPolicy::IssueOrdered`] is rejected; under DiskReadyQueue it is
+/// accepted and must not be treated as issue-order equivalence.
+pub fn validate_sampler_trace(
+    events: &[SamplerTraceEvent],
+    policy: CompletionPolicy,
+) -> Result<(), DomainError> {
+    let mut committed = 0_u64;
+    let mut open: Option<(u64, Vec<usize>)> = None;
+    let mut completed: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut consumed: BTreeSet<usize> = BTreeSet::new();
+    let mut completion_order: Vec<usize> = Vec::new();
+    let mut saw_ooo_complete = false;
+
+    for event in events {
+        match event {
+            SamplerTraceEvent::Issued {
+                logical_step,
+                frame_ids,
+                divisor,
+                ..
+            } => {
+                if open.is_some() {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "issued",
+                        "overlapping issued steps",
+                    ));
+                }
+                if *logical_step != committed {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "logical_step",
+                        "issued step skips committed cursor",
+                    ));
+                }
+                if *divisor <= 0 {
+                    return Err(err(
+                        ErrorCode::ValueOutOfRange,
+                        "divisor",
+                        "non-positive divisor in trace",
+                    ));
+                }
+                if frame_ids.is_empty() {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "frame_ids",
+                        "empty issued batch",
+                    ));
+                }
+                let mut seen = BTreeSet::new();
+                for &id in frame_ids {
+                    if !seen.insert(id) {
+                        return Err(err(
+                            ErrorCode::MalformedRecord,
+                            "frame_id",
+                            "duplicate issued frame",
+                        ));
+                    }
+                }
+                completion_order.clear();
+                completed.clear();
+                consumed.clear();
+                open = Some((*logical_step, frame_ids.clone()));
+            }
+            SamplerTraceEvent::Completed {
+                logical_step,
+                frame_id,
+                completion_seq,
+            } => {
+                let (step, ids) = open.as_ref().ok_or_else(|| {
+                    err(
+                        ErrorCode::MalformedRecord,
+                        "completed",
+                        "complete without issue",
+                    )
+                })?;
+                if *logical_step != *step || !ids.contains(frame_id) {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "completed",
+                        "complete for wrong step/frame",
+                    ));
+                }
+                if completed.insert(*frame_id, *completion_seq).is_some() {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "completed",
+                        "duplicate complete",
+                    ));
+                }
+                let issued_pos = ids.iter().position(|id| id == frame_id).expect("contains");
+                if issued_pos != completion_order.len() {
+                    saw_ooo_complete = true;
+                }
+                completion_order.push(*frame_id);
+            }
+            SamplerTraceEvent::Consumed {
+                logical_step,
+                frame_id,
+                ..
+            } => {
+                let (step, ids) = open.as_ref().ok_or_else(|| {
+                    err(
+                        ErrorCode::MalformedRecord,
+                        "consumed",
+                        "consume without issue",
+                    )
+                })?;
+                if *logical_step != *step || !ids.contains(frame_id) {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "consumed",
+                        "consume for wrong step/frame",
+                    ));
+                }
+                if !completed.contains_key(frame_id) {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "consumed",
+                        "consume before complete",
+                    ));
+                }
+                if !consumed.insert(*frame_id) {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "consumed",
+                        "duplicate consume",
+                    ));
+                }
+            }
+            SamplerTraceEvent::CommittedSuccess {
+                logical_step,
+                frame_ids,
+                ..
+            } => {
+                let (step, ids) = open.take().ok_or_else(|| {
+                    err(ErrorCode::MalformedRecord, "commit", "commit without issue")
+                })?;
+                if *logical_step != step || frame_ids != &ids {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "commit",
+                        "commit payload mismatch",
+                    ));
+                }
+                if consumed.len() != ids.len() {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "commit",
+                        "commit with incomplete consume set",
+                    ));
+                }
+                committed = committed.checked_add(1).ok_or_else(|| {
+                    err(
+                        ErrorCode::ValueOutOfRange,
+                        "logical_step",
+                        "committed overflow in trace",
+                    )
+                })?;
+            }
+            SamplerTraceEvent::Aborted { logical_step, .. } => {
+                if let Some((step, _)) = open.take()
+                    && *logical_step != step
+                {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "abort",
+                        "abort step mismatch",
+                    ));
+                }
+                completed.clear();
+                consumed.clear();
+            }
+        }
+    }
+    if open.is_some() {
+        return Err(err(
+            ErrorCode::MalformedRecord,
+            "trace",
+            "trace ends with open issued step",
+        ));
+    }
+    if saw_ooo_complete && policy == CompletionPolicy::IssueOrdered {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "completion",
+            "out-of-order completion recorded under issue-ordered policy",
+        ));
+    }
+    // DiskReadyQueue may complete in or out of issue order; OOO must not be
+    // silently relabeled as issue-order reference equivalence (callers choose
+    // CompletionPolicy explicitly).
+    Ok(())
+}
+
+/// Replay golden events through a fresh boundary.
+pub fn replay_sampler_trace(
+    initial: &SamplerState,
+    events: &[SamplerTraceEvent],
+    policy: CompletionPolicy,
+    sink_capacity: usize,
+    max_retained_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<(SamplerState, u64), DomainError> {
+    validate_sampler_trace(events, policy)?;
+    let (batch_size, divisor) = events
+        .iter()
+        .find_map(|e| match e {
+            SamplerTraceEvent::Issued {
+                frame_ids, divisor, ..
+            } => Some((frame_ids.len().max(1), *divisor)),
+            _ => None,
+        })
+        .unwrap_or((1, 1));
+    let admit = SamplerScheduleAdmit {
+        completion: policy,
+        train_batch_size: batch_size,
+        divisor,
+        deficit_sampling: false,
+        has_resolution_stages: false,
+    };
+    let mut boundary = SamplerTraceBoundary::new(admit)?;
+    let mut sampler = initial.clone();
+    let mut sink = BoundedSamplerTraceSink::try_new(sink_capacity, max_retained_bytes)?;
+    for event in events {
+        cancel.check()?;
+        match event {
+            SamplerTraceEvent::Issued { frame_ids, .. } => {
+                let issued = boundary.issue(&sampler, &mut sink, cancel)?;
+                if &issued != frame_ids {
+                    return Err(err(
+                        ErrorCode::IntegrityMismatch,
+                        "replay",
+                        "issued frames diverge from golden",
+                    ));
+                }
+            }
+            SamplerTraceEvent::Completed { frame_id, .. } => {
+                boundary.complete(*frame_id, &mut sink, cancel)?;
+            }
+            SamplerTraceEvent::Consumed { frame_id, .. } => {
+                boundary.consume(*frame_id, &mut sink, cancel)?;
+            }
+            SamplerTraceEvent::CommittedSuccess { .. } => {
+                boundary.commit_success(&mut sampler, &mut sink, cancel)?;
+            }
+            SamplerTraceEvent::Aborted { reason, .. } => {
+                boundary.abort(reason.clone(), &mut sink)?;
+            }
+        }
+    }
+    Ok((sampler, boundary.committed_step()))
+}
+
+#[cfg(test)]
+mod atomicity_tests {
+    use super::*;
+    use spirula_core::CancelToken;
+
+    fn admit(policy: CompletionPolicy, batch: usize) -> SamplerScheduleAdmit {
+        SamplerScheduleAdmit {
+            completion: policy,
+            train_batch_size: batch,
+            divisor: 1,
+            deficit_sampling: false,
+            has_resolution_stages: false,
+        }
+    }
+
+    fn roomy_sink() -> BoundedSamplerTraceSink {
+        BoundedSamplerTraceSink::try_new(64, 1 << 20).unwrap()
+    }
+
+    /// max_retained_bytes == base retained ⇒ any event is oversized.
+    fn rejecting_sink() -> BoundedSamplerTraceSink {
+        BoundedSamplerTraceSink::try_new(64, 128).unwrap()
+    }
+
+    #[test]
+    fn commit_sink_oom_leaves_sampler_and_inflight_unchanged() {
+        let cancel = CancelToken::new();
+        let mut sampler = SamplerState::new(1, &[10, 20]).unwrap();
+        let mut boundary =
+            SamplerTraceBoundary::new(admit(CompletionPolicy::IssueOrdered, 1)).unwrap();
+        let mut good = roomy_sink();
+        let issued = boundary.issue(&sampler, &mut good, &cancel).unwrap();
+        boundary.complete(issued[0], &mut good, &cancel).unwrap();
+        boundary.consume(issued[0], &mut good, &cancel).unwrap();
+        let cursor = sampler.cursor;
+        let step = boundary.committed_step();
+        let mut bad = rejecting_sink();
+        assert!(
+            boundary
+                .commit_success(&mut sampler, &mut bad, &cancel)
+                .is_err()
+        );
+        assert_eq!(sampler.cursor, cursor);
+        assert_eq!(boundary.committed_step(), step);
+        assert!(boundary.in_flight.is_some());
+        assert_eq!(boundary.consumed.len(), 1);
+        // Retry with an admitting sink publishes exactly once.
+        assert_eq!(
+            boundary
+                .commit_success(&mut sampler, &mut good, &cancel)
+                .unwrap(),
+            1
+        );
+        assert_eq!(sampler.cursor, cursor + 1);
+        assert!(boundary.in_flight.is_none());
+    }
+
+    #[test]
+    fn complete_sink_oom_leaves_sets_and_sequence_unchanged() {
+        let cancel = CancelToken::new();
+        let sampler = SamplerState::new(1, &[3, 4]).unwrap();
+        let mut boundary =
+            SamplerTraceBoundary::new(admit(CompletionPolicy::IssueOrdered, 1)).unwrap();
+        let mut good = roomy_sink();
+        let issued = boundary.issue(&sampler, &mut good, &cancel).unwrap();
+        let seq_before = boundary.next_completion_seq;
+        let mut bad = rejecting_sink();
+        assert!(boundary.complete(issued[0], &mut bad, &cancel).is_err());
+        assert!(boundary.completed_waiting.is_empty());
+        assert_eq!(boundary.next_completion_seq, seq_before);
+        assert!(boundary.in_flight.is_some());
+        boundary.complete(issued[0], &mut good, &cancel).unwrap();
+        assert_eq!(
+            boundary.completed_waiting.get(&issued[0]),
+            Some(&seq_before)
+        );
+        assert_eq!(boundary.next_completion_seq, seq_before + 1);
+    }
+
+    #[test]
+    fn consume_sink_oom_leaves_sets_and_sequence_unchanged() {
+        let cancel = CancelToken::new();
+        let sampler = SamplerState::new(1, &[5, 6]).unwrap();
+        let mut boundary =
+            SamplerTraceBoundary::new(admit(CompletionPolicy::IssueOrdered, 1)).unwrap();
+        let mut good = roomy_sink();
+        let issued = boundary.issue(&sampler, &mut good, &cancel).unwrap();
+        boundary.complete(issued[0], &mut good, &cancel).unwrap();
+        let seq_before = boundary.next_consume_seq;
+        let mut bad = rejecting_sink();
+        assert!(boundary.consume(issued[0], &mut bad, &cancel).is_err());
+        assert!(boundary.consumed.is_empty());
+        assert_eq!(boundary.next_consume_seq, seq_before);
+        assert!(boundary.completed_waiting.contains_key(&issued[0]));
+        boundary.consume(issued[0], &mut good, &cancel).unwrap();
+        assert!(boundary.consumed.contains(&issued[0]));
+        assert_eq!(boundary.next_consume_seq, seq_before + 1);
+    }
+
+    #[test]
+    fn abort_sink_oom_keeps_inflight_open() {
+        let cancel = CancelToken::new();
+        let sampler = SamplerState::new(1, &[7, 8]).unwrap();
+        let mut boundary =
+            SamplerTraceBoundary::new(admit(CompletionPolicy::IssueOrdered, 1)).unwrap();
+        let mut good = roomy_sink();
+        let issued = boundary.issue(&sampler, &mut good, &cancel).unwrap();
+        boundary.complete(issued[0], &mut good, &cancel).unwrap();
+        let mut bad = rejecting_sink();
+        assert!(boundary.abort("oom", &mut bad).is_err());
+        assert!(boundary.in_flight.is_some());
+        assert_eq!(boundary.completed_waiting.len(), 1);
+        // Retry abort with admitting sink clears the open step.
+        boundary.abort("oom", &mut good).unwrap();
+        assert!(boundary.in_flight.is_none());
+        assert!(boundary.completed_waiting.is_empty());
+        assert_eq!(boundary.committed_step(), 0);
+    }
+
+    #[test]
+    fn oversized_event_alone_rejected_by_sink() {
+        let mut sink = rejecting_sink();
+        let err = sink
+            .push(SamplerTraceEvent::Aborted {
+                logical_step: 0,
+                reason: "x".into(),
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert_eq!(sink.len(), 0);
+        assert_eq!(sink.dropped(), 0);
+    }
+
+    #[test]
+    fn completion_seq_overflow_rejects_without_mutating() {
+        let cancel = CancelToken::new();
+        let sampler = SamplerState::new(1, &[1, 2]).unwrap();
+        let mut boundary =
+            SamplerTraceBoundary::new(admit(CompletionPolicy::IssueOrdered, 1)).unwrap();
+        let mut sink = roomy_sink();
+        let issued = boundary.issue(&sampler, &mut sink, &cancel).unwrap();
+        boundary.next_completion_seq = u64::MAX;
+        assert!(boundary.complete(issued[0], &mut sink, &cancel).is_err());
+        assert!(boundary.completed_waiting.is_empty());
+        assert_eq!(boundary.next_completion_seq, u64::MAX);
+        assert!(boundary.in_flight.is_some());
+    }
+
+    #[test]
+    fn consume_seq_overflow_rejects_without_mutating() {
+        let cancel = CancelToken::new();
+        let sampler = SamplerState::new(1, &[1, 2]).unwrap();
+        let mut boundary =
+            SamplerTraceBoundary::new(admit(CompletionPolicy::IssueOrdered, 1)).unwrap();
+        let mut sink = roomy_sink();
+        let issued = boundary.issue(&sampler, &mut sink, &cancel).unwrap();
+        boundary.complete(issued[0], &mut sink, &cancel).unwrap();
+        boundary.next_consume_seq = u64::MAX;
+        assert!(boundary.consume(issued[0], &mut sink, &cancel).is_err());
+        assert!(boundary.consumed.is_empty());
+        assert_eq!(boundary.next_consume_seq, u64::MAX);
+        assert!(boundary.completed_waiting.contains_key(&issued[0]));
+    }
+}
