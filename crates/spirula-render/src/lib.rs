@@ -74,6 +74,6 @@ pub use gpu_view_color::{GpuViewColor, ViewColorMetrics, ViewColorOptions, view_
 
 mod native;
 pub use native::{
-    NativeForwardState, NativeModelGradients, NativeRenderBounds, NativeRenderOptions,
-    NativeRenderRequest, NativeRenderer,
+    NativeForwardState, NativeModelGradients, NativeModelIdentity, NativeRenderBounds,
+    NativeRenderOptions, NativeRenderRequest, NativeRenderer,
 };

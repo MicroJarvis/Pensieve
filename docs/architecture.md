@@ -364,3 +364,10 @@ SH/SB 颜色 WGSL family 和原始 WXYZ 存储适配；[投影归一化修正](p
 使 CPU/GPU 投影与 VJP 均包含原生入口的 normalize。UI/application 不直接访问这些
 张量。它不是第二个训练状态机，亦不替代尚未接入的 native optimizer/生命周期
 预算及完整结果/checkpoint/viewport owner。
+
+
+P5-F02 的[原生 FP32 更新](phase-5/native-fp32-update.md)由 train 拥有完整容量
+moments/counters 与 WGSL；render 的模型内容 digest 绑定反向结果，train 在相同
+模型上验证 staging 后原子发布。GPU 只增加受 family/version/entry/layout 守卫
+的 128 B uniform 三 buffer dispatch，不外泄 wgpu。此阶段仍上传/读回，并非
+常驻训练 owner；旧 production step 和 schema-3 payload 保持原消费契约。

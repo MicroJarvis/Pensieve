@@ -277,8 +277,11 @@ CPU/GPU SH0–4/SB0–8 图像→完整容量梯度，保留 raw WXYZ 和 stored
 修正四元数前向/存储参数 VJP；保留 raw 张量不表示投影跳过 normalize。
 它不关闭 S05/P5-F02；生产 native 更新、版本化生命周期准入与最终质量/耗时未验收。
 [原生 fp32 优化器 oracle](phase-5/native-optimizer-oracle.md)固定 17 组真实
-kernel 张量输出，并定位 Apple/MoltenVK 的 SAM/score 更新后尺度读取；Rust
-更新实现与完整策略仍待验收，不提升 P5-F02 状态。
+kernel 张量输出，并定位 Apple/MoltenVK 的 SAM/score 更新后尺度读取。
+[原生 FP32 更新](phase-5/native-fp32-update.md)已实现同一完整模型 owner 的
+GPU 更新与显式设备系数的 CPU 数值参考，保留纯 host 第29步差异；短/29/100步
+及逐步prefix、失败完整性和联合再渲染通过受限检查。生产新模型生命周期
+准入、原生统计/调度、默认量化和完整策略仍开放，不提升 P5-F02 状态。
 [原生 view radius](phase-5/native-view-radius.md)已提供真实 CPU/GPU 投影统计和
 无分配 full-capacity 借用入口，原生逐相机/累积 max/cull/prior 对照覆盖其语义；
 SAM/screen 的生产消费与完整更新仍待验收，不关闭 S05/S08 或 P5-F02。

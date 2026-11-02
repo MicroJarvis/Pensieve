@@ -266,12 +266,12 @@
     {
       "path": "render/native-projection-normalization.json",
       "bytes": 12831,
-      "sha256": "c719c3b9840e509f1352b9c8c9b5d36e7319e8e00e8fb53705dfc04e6e33d964"
+      "sha256": "284abeafb4b59805985423c0164d047e37901a8c5baf5be4abfbb069167d3e06"
     },
     {
       "path": "render/native-view-radius.json",
       "bytes": 17739,
-      "sha256": "f7b95010bba3c9fa1437bf21fef6c6081622df6c0af245e2baac43fefcaf86c7"
+      "sha256": "1dd529a93070c5a2914f8794f6677794e5c18c5fc95a469d30eb193837a8e8e3"
     },
     {
       "path": "render/tiny_render.json",
@@ -314,14 +314,24 @@
       "sha256": "3c3f98f9b4d92982ffa9fe101b6535dee76b111629e6ab403b2df3a710f8db6e"
     },
     {
+      "path": "train-optim/native-fp32-100.json",
+      "bytes": 1046015,
+      "sha256": "45c547a53e14f46ffd7cd0bd9f3de5520755a5536a23204b3ba7daa50926ecac"
+    },
+    {
+      "path": "train-optim/native-fp32-29.json",
+      "bytes": 1045871,
+      "sha256": "9ee1ea1eec1ec5402e322aa7ac052bc5d174cc746fb849922b02c52e70f18125"
+    },
+    {
       "path": "train-optim/native-fp32.json",
-      "bytes": 1041972,
-      "sha256": "329327e41c7277208b82aed6f174320bc63be584a2ffa776f513d8d612300217"
+      "bytes": 1042019,
+      "sha256": "ffd7b5805b0d06b623735158e0870c23289b0532a9ad028b9eceea577c9b63d1"
     },
     {
       "path": "train-optim/native-rgb-loss.json",
       "bytes": 144136,
-      "sha256": "de287c407dd2d642dbd132604c43d36f8895d955399e1e26e78f836134eedcea"
+      "sha256": "ebc8676a9a33bd4d8df21a5900d8768d1255f35562c79280cd77d26b946f56f9"
     },
     {
       "path": "train-plan/README.md",

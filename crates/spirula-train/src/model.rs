@@ -212,4 +212,26 @@ impl ReferenceSplatModel {
             features_sh: &self.tensors.features_sh,
         }
     }
+
+    /// Infallible publication after native update validated the complete staged
+    /// payload. Retains the six allocations and the original layout/seed facts.
+    pub(crate) fn commit_native_rows(&mut self, packed: &[u8], d: usize) {
+        use crate::native_update::get_f32;
+        let stride = d - 14;
+        for i in 0..self.layout.capacity() {
+            let at = 4 * i * (4 * d + 4);
+            for j in 0..3 {
+                self.tensors.means[i][j] = get_f32(packed, at + 4 * j);
+                self.tensors.scales_log[i][j] = get_f32(packed, at + 4 * (7 + j));
+                self.tensors.features_dc[i][j] = get_f32(packed, at + 4 * (11 + j));
+            }
+            for j in 0..4 {
+                self.tensors.quats_wxyz[i][j] = get_f32(packed, at + 4 * (3 + j));
+            }
+            self.tensors.opacities_logit[i] = get_f32(packed, at + 40);
+            for j in 0..stride {
+                self.tensors.features_sh[i * stride + j] = get_f32(packed, at + 4 * (14 + j));
+            }
+        }
+    }
 }

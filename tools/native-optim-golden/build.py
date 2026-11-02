@@ -70,9 +70,16 @@ def main():
                         help='verify all archived source bytes, reconfigure and rebuild existing root')
     parser.add_argument('--jobs', type=int, default=6)
     parser.add_argument('--out', type=Path, required=True)
+    trajectory = parser.add_mutually_exclusive_group()
+    trajectory.add_argument('--trajectory-100', action='store_true',
+                            help='100 updates per case; controlled scale-LR diagnostic pair stays one step')
+    trajectory.add_argument('--trajectory-steps', type=int,
+                            help='1..1000 updates per case; controlled scale-LR pair stays one step')
     args = parser.parse_args()
     if sys.platform != 'darwin' or args.jobs < 1:
         parser.error('this capture profile requires macOS and positive build parallelism')
+    if args.trajectory_steps is not None and not 1 <= args.trajectory_steps <= 1000:
+        parser.error('--trajectory-steps must be 1..1000')
     root = args.root.resolve()
     repo = Path(os.environ['SPIRULA_REFERENCE_REPO']).resolve()
     if root.is_relative_to(repo) or root.is_relative_to(HERE.parents[1]):
@@ -116,7 +123,9 @@ def main():
     env['MVK_CONFIG_SHADER_DUMP_DIR'] = str(dump)
     env['SS_VK_VERBOSE'] = '1'
     with (root / 'capture.log').open('w') as log:
-        raw = subprocess.check_output([str(binary)], stderr=log, env=env)
+        trajectory_args = (['--trajectory-100'] if args.trajectory_100 else
+                           ['--trajectory-steps', str(args.trajectory_steps)] if args.trajectory_steps else [])
+        raw = subprocess.check_output([str(binary)] + trajectory_args, stderr=log, env=env)
     # Recheck after CMake/build/execution as well: evidence must not conceal a
     # configure-time or observer-time mutation of the archived algorithm.
     if archive_source(repo, root, True)[1:] != (archive_hash, file_count):
@@ -162,6 +171,8 @@ def main():
         'runtime_log': (root / 'capture.log').read_text().splitlines(),
         'host': {'system': platform.system(), 'release': platform.release(), 'machine': platform.machine()},
         'profile': 'original native Vulkan fp32 geometry then separate DC then SH/SB; no quantization; actual MoltenVK runtime observations',
+        'trajectory_100': args.trajectory_100,
+        'trajectory_steps': 100 if args.trajectory_100 else args.trajectory_steps,
         'scope': 'controlled kernel inputs; not EngineOptim session, loss/backward, full training or timing acceptance',
     }
     result = {'schema': 'spirula.native_optimizer_fp32.v1', 'provenance': provenance,
