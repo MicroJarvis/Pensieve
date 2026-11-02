@@ -334,6 +334,11 @@
       "sha256": "ebc8676a9a33bd4d8df21a5900d8768d1255f35562c79280cd77d26b946f56f9"
     },
     {
+      "path": "train-optim/native-ssim.json",
+      "bytes": 250724,
+      "sha256": "a55467ea73967a7525e38520691bea9ffa27d3ea9f369434d89cac0b83452669"
+    },
+    {
       "path": "train-plan/README.md",
       "bytes": 862,
       "sha256": "f4fda48fc4ab3f3098b699d016b6c68f9ea733858e3fe0e4807518a45ceb5932"
