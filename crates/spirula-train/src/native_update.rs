@@ -195,6 +195,32 @@ impl NativeFp32Optimizer {
         cancel.check()?;
         Ok(result)
     }
+    /// Pre-step lifecycle seed: full-capacity ages are 0 and the committed
+    /// logical step is owned outside this struct. Distinct from [`Self::new`],
+    /// which is kernel-ready with active ages already at 1.
+    pub fn new_lifecycle_counters(
+        model: &ReferenceSplatModel,
+        max_host_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        cancel.check()?;
+        let b = NativeUpdateBounds::for_model(model)?;
+        if b.retained_state_bytes > max_host_bytes {
+            return Err(error("native state exceeds host budget"));
+        }
+        let cap = model.layout().capacity();
+        let d = 14 + model.layout().basis().row_floats();
+        let result = Self {
+            identity: identity(model, cancel)?,
+            first: zeroed(cap * d, 0.0)?,
+            second: zeroed(cap * d, 0.0)?,
+            steps: zeroed(cap, 0)?,
+            visits: zeroed(cap, 0)?,
+            scores: zeroed(cap, 0.0)?,
+        };
+        result.validate_lifecycle_seed(model, cancel)?;
+        Ok(result)
+    }
     /// Explicit imported-state boundary, used for native numerical replay and
     /// future checkpoint decoding. Shape/padding/nonfinite validation is shared
     /// with every update. Ownership moves here; no hidden tensor copies occur.
@@ -296,6 +322,126 @@ impl NativeFp32Optimizer {
             }
         }
         cancel.check()
+    }
+    /// Fresh lifecycle seed may keep ages at 0 before the first pre-step age.
+    fn validate_lifecycle_seed(
+        &self,
+        model: &ReferenceSplatModel,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        self.validate_lifecycle_ages(model, cancel)?;
+        if self.steps.iter().any(|s| *s != 0)
+            || self.visits.iter().any(|v| *v != 0)
+            || self.scores.iter().any(|s| s.to_bits() != 0)
+            || self
+                .first
+                .iter()
+                .chain(&self.second)
+                .any(|v| v.to_bits() != 0)
+        {
+            return Err(error("lifecycle seed must be all-zero ages/moments"));
+        }
+        Ok(())
+    }
+    /// Production-like ages: nonnegative over capacity, including active zeros
+    /// (fresh init / densify births). Distinct from diagnostic [`Self::validate`]
+    /// which requires already-positive active kernel-ready steps.
+    fn validate_lifecycle_ages(
+        &self,
+        model: &ReferenceSplatModel,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if self.identity != identity(model, cancel)? {
+            return Err(error("native optimizer model identity mismatch"));
+        }
+        let cap = model.layout().capacity();
+        let n = model.layout().count();
+        let d = 14 + model.layout().basis().row_floats();
+        if self.first.len() != cap * d
+            || self.second.len() != cap * d
+            || self.steps.len() != cap
+            || self.visits.len() != cap
+            || self.scores.len() != cap
+        {
+            return Err(error("native optimizer state shape mismatch"));
+        }
+        for i in 0..cap {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            for (j, (&a, &b)) in self.first[i * d..(i + 1) * d]
+                .iter()
+                .zip(&self.second[i * d..(i + 1) * d])
+                .enumerate()
+            {
+                if (j < 11 && (!a.is_finite() || !b.is_finite()))
+                    || (b.is_finite() && b < 0.0)
+                    || (i >= n && (a.to_bits() != 0 || b.to_bits() != 0))
+                {
+                    return Err(error("invalid native moments or padding"));
+                }
+            }
+            if self.steps[i] < 0
+                || !self.scores[i].is_finite()
+                || self.scores[i] < 0.0
+                || (i >= n && (self.visits[i] != 0 || self.scores[i].to_bits() != 0))
+            {
+                return Err(error("invalid lifecycle counters/score/padding"));
+            }
+        }
+        cancel.check()
+    }
+    /// Import full-capacity ages for lifecycle replay. Active ages may be 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_lifecycle_parts(
+        model: &ReferenceSplatModel,
+        first: Vec<f32>,
+        second: Vec<f32>,
+        steps: Vec<i32>,
+        visits: Vec<u32>,
+        scores: Vec<f32>,
+        max_host_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        let value = Self {
+            identity: identity(model, cancel)?,
+            first,
+            second,
+            steps,
+            visits,
+            scores,
+        };
+        if value.retained_host_bytes() > max_host_bytes {
+            return Err(error("imported lifecycle state exceeds budget"));
+        }
+        value.validate_lifecycle_ages(model, cancel)?;
+        Ok(value)
+    }
+    /// Host bytes for a full-capacity candidate-age staging vector.
+    pub fn candidate_ages_staging_bytes(capacity: usize) -> Result<u64, DomainError> {
+        (capacity as u64)
+            .checked_mul(std::mem::size_of::<i32>() as u64)
+            .ok_or_else(|| error("pre-step age staging byte count overflow"))
+    }
+    /// Full-capacity `age + 1` candidates. Overflow refuses before dispatch.
+    pub fn candidate_pre_step_ages(&self, cancel: &CancelToken) -> Result<Vec<i32>, DomainError> {
+        cancel.check()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.steps.len())
+            .map_err(|_| error("pre-step age staging allocation failed"))?;
+        for (i, &age) in self.steps.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            if age < 0 {
+                return Err(error("native ages must be nonnegative"));
+            }
+            let next = age
+                .checked_add(1)
+                .ok_or_else(|| error("native per-splat age overflow"))?;
+            out.push(next);
+        }
+        Ok(out)
     }
     /// Portable host-libm diagnostic. Metal SFU trajectory parity requires the
     /// explicit device-input method; this function retains the CPU29 difference.
@@ -465,7 +611,20 @@ impl NativeFp32Optimizer {
         radii: &[f32],
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, DomainError> {
+        self.pack_with_steps(model, grad, radii, &self.steps, cancel)
+    }
+    pub(crate) fn pack_with_steps(
+        &self,
+        model: &ReferenceSplatModel,
+        grad: &NativeModelGradients,
+        radii: &[f32],
+        steps: &[i32],
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, DomainError> {
         let cap = model.layout().capacity();
+        if steps.len() != cap {
+            return Err(error("native pack steps length mismatch"));
+        }
         let d = 14 + model.layout().basis().row_floats();
         let words = 4 * d + 4;
         let mut out = zeroed(cap * words * 4, 0_u8)?;
@@ -502,7 +661,7 @@ impl NativeFp32Optimizer {
             }
             put_f32(&mut out, 4 * (base + 4 * d), radius);
             out[4 * (base + 4 * d + 1)..4 * (base + 4 * d + 2)]
-                .copy_from_slice(&self.steps[i].to_le_bytes());
+                .copy_from_slice(&steps[i].to_le_bytes());
             out[4 * (base + 4 * d + 2)..4 * (base + 4 * d + 3)]
                 .copy_from_slice(&self.visits[i].to_le_bytes());
             put_f32(&mut out, 4 * (base + 4 * d + 3), self.scores[i]);
@@ -518,11 +677,27 @@ impl NativeFp32Optimizer {
         config: NativeFp32UpdateConfig,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
+        // Diagnostic path keeps ages fixed; copy so commit can borrow `self` mutably.
+        let steps = self.steps.clone();
+        self.commit_with_steps(model, grad, packed, radii, config, &steps, false, cancel)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_with_steps(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        packed: &[u8],
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        expected_steps: &[i32],
+        publish_steps: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
         let cap = model.layout().capacity();
         let n = model.layout().count();
         let d = 14 + model.layout().basis().row_floats();
         let words = 4 * d + 4;
-        if packed.len() != cap * words * 4 || radii.len() != cap {
+        if packed.len() != cap * words * 4 || radii.len() != cap || expected_steps.len() != cap {
             return Err(error("native update readback length mismatch"));
         }
         for (i, radius) in radii.iter().enumerate() {
@@ -559,7 +734,7 @@ impl NativeFp32Optimizer {
             } else {
                 0
             };
-            if step != self.steps[i]
+            if step != expected_steps[i]
                 || visits != expected
                 || get_f32(packed, at).to_bits() != radius.to_bits()
                 || (i >= n && score.to_bits() != 0)
@@ -618,12 +793,205 @@ impl NativeFp32Optimizer {
             for j in 0..d - 14 {
                 grad.features_sh[i * (d - 14) + j] = get_f32(packed, base + 4 * (14 + j));
             }
+            if publish_steps {
+                self.steps[i] = expected_steps[i];
+            }
         }
         // Validation cannot fail after checked output, and cancellation must not
         // turn a completed transaction into a reported rollback. Use a fresh
         // uncanceled token for the allocation-free new content digest.
         self.identity = identity(model, &commit_token).expect("validated model output");
         Ok(())
+    }
+    /// Transactional per-splat pre-step: stage ages `old+1`, run the update with
+    /// those ages, and publish ages with the same final model/moment boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cpu_pre_step(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        mut config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        bias: Option<&crate::NativeDeviceBias>,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        let ages = self.candidate_pre_step_ages(cancel)?;
+        config.per_splat_steps = true;
+        self.update_cpu_with_pre_step_ages(
+            model,
+            grad,
+            radii,
+            config,
+            budget,
+            cancel,
+            bias,
+            &ages,
+            ages.capacity(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_cpu_with_pre_step_ages(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        bias: Option<&crate::NativeDeviceBias>,
+        ages: &[i32],
+        ages_capacity: usize,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        cancel.check()?;
+        let mut bounds = self.preflight_pre_step(
+            model,
+            grad,
+            radii,
+            config,
+            budget,
+            ages,
+            ages_capacity,
+            cancel,
+        )?;
+        let bias_bytes = bias.map_or(0, crate::NativeDeviceBias::retained_host_bytes);
+        if let Some(bias) = bias {
+            bias.validate_steps(
+                &ages[..model.layout().count()],
+                config.scalar_step,
+                true,
+                cancel,
+            )?;
+        }
+        bounds.host_peak_bytes = bounds
+            .host_peak_bytes
+            .checked_add(bias_bytes)
+            .filter(|v| *v <= budget.max_host_bytes)
+            .ok_or_else(|| error("device bias owner exceeds update host budget"))?;
+        let mut packed = self.pack_with_steps(model, grad, radii, ages, cancel)?;
+        let d = 14 + model.layout().basis().row_floats();
+        let row_words = 4 * d + 4;
+        for i in 0..model.layout().count() {
+            if i.is_multiple_of(64) {
+                cancel.check()?;
+            }
+            let mut row = [0.0_f32; 540];
+            for (j, value) in row[..row_words].iter_mut().enumerate() {
+                *value = get_f32(&packed, (i * row_words + j) * 4);
+            }
+            cpu_row(
+                &mut row,
+                d,
+                model.layout().basis().sh_cells() * 3,
+                model.layout().count(),
+                config,
+                bias.map(|v| v.for_row(i)),
+            );
+            for (j, value) in row[..row_words].iter().enumerate() {
+                put_f32(&mut packed, (i * row_words + j) * 4, *value);
+            }
+        }
+        self.commit_with_steps(model, grad, &packed, radii, config, ages, true, cancel)?;
+        Ok(bounds)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preflight_pre_step(
+        &self,
+        model: &ReferenceSplatModel,
+        grad: &NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        ages: &[i32],
+        ages_capacity: usize,
+        cancel: &CancelToken,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        cancel.check()?;
+        config.validate()?;
+        if !config.per_splat_steps {
+            return Err(error("pre-step update requires per_splat_steps"));
+        }
+        if ages.len() != model.layout().capacity() {
+            return Err(error("pre-step ages capacity mismatch"));
+        }
+        if ages_capacity < ages.len() {
+            return Err(error("pre-step ages capacity undersized"));
+        }
+        for (i, &age) in ages.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            if age <= 0 {
+                return Err(error("pre-step candidate ages must be positive"));
+            }
+        }
+        self.validate_lifecycle_ages(model, cancel)?;
+        if config.linear != model.layout().color_space().linear {
+            return Err(error(
+                "native update linear profile differs from model storage identity",
+            ));
+        }
+        let b = NativeUpdateBounds::for_model(model)?;
+        let actual_grad = 4
+            * (grad.means.capacity() * 3
+                + grad.quats_wxyz.capacity() * 4
+                + grad.scales_log.capacity() * 3
+                + grad.opacities_logit.capacity()
+                + grad.features_dc.capacity() * 3
+                + grad.features_sh.capacity()) as u64;
+        let payload =
+            (model.layout().capacity() * (14 + model.layout().basis().row_floats()) * 4) as u64;
+        let ages_staging = Self::candidate_ages_staging_bytes(ages_capacity)?;
+        let mut b = NativeUpdateBounds {
+            host_peak_bytes: b
+                .host_peak_bytes
+                .checked_add(
+                    self.retained_host_bytes()
+                        .saturating_sub(b.retained_state_bytes),
+                )
+                .and_then(|v| v.checked_add(actual_grad.saturating_sub(payload)))
+                .and_then(|v| v.checked_add(ages_staging))
+                .ok_or_else(|| error("native actual host peak overflow"))?,
+            ..b
+        };
+        b.retained_state_bytes = self.retained_host_bytes();
+        if b.host_peak_bytes > budget.max_host_bytes {
+            return Err(error("native update host peak exceeds budget"));
+        }
+        if grad.model_identity() != self.identity {
+            return Err(error("native gradient belongs to another model snapshot"));
+        }
+        let t = ReferenceModelTensors {
+            means: &grad.means,
+            quats_wxyz: &grad.quats_wxyz,
+            scales_log: &grad.scales_log,
+            opacities_logit: &grad.opacities_logit,
+            features_dc: &grad.features_dc,
+            features_sh: &grad.features_sh,
+        };
+        validate_adjoints(model, t, cancel)?;
+        for q in model
+            .tensors()
+            .quats_wxyz
+            .iter()
+            .take(model.layout().count())
+        {
+            let norm = Vector4::from_row_slice(q).norm_squared();
+            if !norm.is_finite() || norm <= 0.0 {
+                return Err(error("native update quaternion cannot normalize in fp32"));
+            }
+        }
+        if radii.len() != model.layout().capacity()
+            || radii
+                .iter()
+                .any(|r| !r.is_finite() || !(0.0..=1.0).contains(r))
+            || radii[model.layout().count()..]
+                .iter()
+                .any(|r| r.to_bits() != 0)
+        {
+            return Err(error("native radii shape/value/padding mismatch"));
+        }
+        Ok(b)
     }
 }
 fn identity(

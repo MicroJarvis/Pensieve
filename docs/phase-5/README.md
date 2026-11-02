@@ -82,8 +82,9 @@ mask/saturation 规则，并记录原生零 MSE 的 NaN。[Plain one-scale SSIM]
 
 S04/S08 的[原生步调度](native-step-schedule.md)把有效优化器字段 + frame_scale
 + logical step 解析为 `NativeFp32UpdateConfig`/active SH，并在真实 GPU
-forward→RGB→backward→update 上消费；默认量化/fused/per-splat 被稳定拒绝，
-生产 worker 仍历史路径，P5-F02 不提升。
+forward→RGB→backward→update 上消费；默认量化/fused 被稳定拒绝。无 lifecycle
+时仍拒绝 per-splat；[pre-step 计数事务](native-step-counters.md)提供真实
+full-capacity 年龄 owner 与调度准入，生产 worker 仍历史路径，P5-F02 不提升。
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|

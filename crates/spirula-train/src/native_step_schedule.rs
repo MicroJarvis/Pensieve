@@ -200,10 +200,18 @@ pub fn resolve_native_step_schedule(
 }
 
 /// Admit the resolved schedule into the restricted scalar FP32 kernel path.
-/// Rejects quantized / fused / per-splat birth / split-batch modes; those need
-/// their own transactional slices. Does not start the production worker.
+/// Rejects quantized / fused / split-batch. Per-splat birth requires the
+/// transactional [`crate::NativeFp32StepLifecycle`] owner (see
+/// [`resolve_admitted_native_fp32_update_with_lifecycle`]).
 fn admit_native_fp32_update(
     schedule: NativeStepSchedule,
+) -> Result<NativeFp32UpdateConfig, DomainError> {
+    admit_common(schedule, false)
+}
+
+fn admit_common(
+    schedule: NativeStepSchedule,
+    allow_per_splat: bool,
 ) -> Result<NativeFp32UpdateConfig, DomainError> {
     if schedule.quantization_level != 0 {
         return Err(error(
@@ -215,24 +223,30 @@ fn admit_native_fp32_update(
             "native step schedule rejects fused proj-bwd-optim in this slice",
         ));
     }
-    if schedule.use_per_splat_bias_correction || schedule.update.per_splat_steps {
-        return Err(error(
-            "native step schedule rejects per-splat birth counters; next work",
-        ));
-    }
     if schedule.split_batch {
         return Err(error(
             "native step schedule rejects split_batch grad_scale in this slice",
         ));
     }
+    let want_per_splat = schedule.use_per_splat_bias_correction || schedule.update.per_splat_steps;
+    if want_per_splat && !allow_per_splat {
+        return Err(error(
+            "native step schedule rejects per-splat without lifecycle owner",
+        ));
+    }
+    if !want_per_splat && allow_per_splat {
+        return Err(error(
+            "lifecycle owner requires TrainConfig use_per_splat_bias_correction",
+        ));
+    }
     schedule.update.validate()?;
     Ok(NativeFp32UpdateConfig {
-        per_splat_steps: false,
+        per_splat_steps: allow_per_splat,
         ..schedule.update
     })
 }
 
-/// Resolve then admit for the restricted GPU/CPU update consumer.
+/// Resolve then admit for the restricted scalar GPU/CPU update consumer.
 pub fn resolve_admitted_native_fp32_update(
     config: &TrainConfig,
     model: &ReferenceSplatModel,
@@ -256,6 +270,41 @@ pub fn resolve_admitted_native_fp32_update(
         cancel,
     )?;
     let update = admit_native_fp32_update(schedule)?;
+    cancel.check()?;
+    Ok((schedule, update))
+}
+
+/// Admit per-splat schedule against a real [`crate::NativeFp32StepLifecycle`].
+/// Kernel-ready diagnostic ages alone cannot prove production birth lifecycle.
+pub fn resolve_admitted_native_fp32_update_with_lifecycle(
+    config: &TrainConfig,
+    model: &ReferenceSplatModel,
+    train_frame_scale: f32,
+    lifecycle: &crate::NativeFp32StepLifecycle,
+    cancel: &CancelToken,
+) -> Result<(NativeStepSchedule, NativeFp32UpdateConfig), DomainError> {
+    cancel.check()?;
+    if config.primitive != "3dgs" {
+        return Err(error("native FP32 schedule admits only primitive=3dgs"));
+    }
+    if lifecycle.optimizer().steps().len() != model.layout().capacity() {
+        return Err(error("lifecycle capacity differs from model"));
+    }
+    let layout = model.layout();
+    let schedule = resolve_native_step_schedule(
+        NativeStepScheduleInput {
+            config,
+            train_frame_scale,
+            splat_linear: layout.color_space().linear,
+            logical_step: lifecycle.logical_step(),
+            stored_sh_degree: layout.basis().sh_degree() as i32,
+        },
+        cancel,
+    )?;
+    if schedule.logical_step != lifecycle.logical_step() {
+        return Err(error("schedule logical step differs from lifecycle owner"));
+    }
+    let update = admit_common(schedule, true)?;
     cancel.check()?;
     Ok((schedule, update))
 }

@@ -345,6 +345,146 @@ impl NativeFp32Optimizer {
         }
         result
     }
+
+    /// GPU update using staged full-capacity `age+1` candidates. Live ages are
+    /// unchanged until the same final commit that publishes model/moments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_gpu_pre_step(
+        &mut self,
+        ctx: &mut GpuContext,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        mut config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        let ages = self.candidate_pre_step_ages(cancel)?;
+        config.per_splat_steps = true;
+        let bounds = self.preflight_pre_step(
+            model,
+            grad,
+            radii,
+            config,
+            budget,
+            &ages,
+            ages.capacity(),
+            cancel,
+        )?;
+        ctx.poll_host_lost();
+        ctx.device_handle()?;
+        if !ctx.backend_is_host() {
+            return Err(DomainError::try_new(
+                ErrorCode::UnimplementedOption,
+                "native optimizer requires real GPU execution",
+            )
+            .expect("message"));
+        }
+        let pending = ctx.pending_resource_counts();
+        if pending.commands != 0
+            || pending.buffers != 0
+            || pending.textures != 0
+            || pending.stagings != 0
+        {
+            return Err(error("native optimizer requires empty unsubmitted queue"));
+        }
+        let account = ctx.resource_accounting();
+        if account
+            .current_bytes
+            .checked_add(bounds.gpu_peak_bytes)
+            .is_none_or(|v| {
+                v > budget.max_gpu_bytes || account.budget_limit.is_some_and(|limit| v > limit)
+            })
+        {
+            return Err(DomainError::try_new(
+                ErrorCode::AllocationFailed,
+                "native optimizer GPU peak exceeds budget",
+            )
+            .expect("message"));
+        }
+        let cap = u32::try_from(model.layout().capacity())
+            .map_err(|_| error("native capacity exceeds u32"))?;
+        let limits = ctx.report().expect("live report").device_limits;
+        if bounds.packed_bytes > limits.max_storage_buffer_binding_size
+            || bounds.packed_bytes > limits.max_buffer_size
+            || cap.div_ceil(64) > limits.max_compute_workgroups_per_dimension
+        {
+            return Err(error("native optimizer launch exceeds device limits"));
+        }
+        let packed = self.pack_with_steps(model, grad, radii, &ages, cancel)?;
+        let result = (|| {
+            let pipeline = ctx.obtain_compute_pipeline(ComputePipelineDesc {
+                source: WGSL.to_owned(),
+                entry_point: "native_update".to_owned(),
+                spec: SpecConstants::empty(),
+                bind_layout_version: 1,
+                label: label("pipeline", "native-update"),
+            })?;
+            let params = ctx.create_buffer(BufferDesc {
+                label: label("buffer", "native-update-params"),
+                size: 128,
+                usage: BufferUsage::UNIFORM_UPLOAD,
+            })?;
+            let mut bytes = [0_u8; 128];
+            let flags = u32::from(config.scale_agnostic)
+                | u32::from(config.color_trust) << 1
+                | u32::from(config.linear) << 2
+                | u32::from(config.per_splat_steps) << 3
+                | u32::from(config.zero_grad) << 4
+                | u32::from(config.reg_rendered_only) << 5;
+            for (i, v) in [
+                model.layout().count() as u32,
+                cap,
+                14 + model.layout().basis().row_floats() as u32,
+                3 * model.layout().basis().sh_cells() as u32,
+                flags,
+                config.scalar_step as u32,
+                0,
+                0,
+            ]
+            .iter()
+            .enumerate()
+            {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for (i, v) in config.values().iter().enumerate() {
+                bytes[32 + 4 * i..36 + 4 * i].copy_from_slice(&v.to_le_bytes());
+            }
+            ctx.upload_buffer(&params, 0, &bytes)?;
+            let input = ctx.create_buffer(BufferDesc {
+                label: label("buffer", "native-update-input"),
+                size: bounds.packed_bytes,
+                usage: BufferUsage::STORAGE_COPY,
+            })?;
+            ctx.upload_buffer(&input, 0, &packed)?;
+            let output = ctx.create_buffer(BufferDesc {
+                label: label("buffer", "native-update-output"),
+                size: bounds.packed_bytes,
+                usage: BufferUsage::STORAGE_COPY,
+            })?;
+            cancel.check()?;
+            ctx.dispatch_native_update(
+                &pipeline,
+                &params,
+                &input,
+                &output,
+                bounds.packed_bytes,
+                bounds.packed_bytes,
+                cap,
+            )?;
+            let ticket = ctx.readback_buffer(&output, 0, bounds.packed_bytes)?;
+            cancel.check()?;
+            let submission = ctx.submit()?;
+            ctx.wait(submission, Some(Duration::from_secs(30)))?;
+            let bytes = ctx.map_readback(&ticket)?;
+            self.commit_with_steps(model, grad, &bytes, radii, config, &ages, true, cancel)?;
+            Ok(bounds)
+        })();
+        if result.is_err() {
+            ctx.abandon_unsubmitted_pending();
+        }
+        result
+    }
 }
 fn label(kind: &str, name: &str) -> ResourceLabel {
     ResourceLabel::parse(&format!("spirula:train:{kind}:{name}")).expect("label")
