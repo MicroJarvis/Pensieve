@@ -468,7 +468,13 @@ impl GpuContext {
                                     ty: wgpu::BindingType::Buffer {
                                         ty: wgpu::BufferBindingType::Uniform,
                                         has_dynamic_offset: false,
-                                        min_binding_size: std::num::NonZeroU64::new(16),
+                                        min_binding_size: std::num::NonZeroU64::new(
+                                            if header.name == "native-update" {
+                                                128
+                                            } else {
+                                                16
+                                            },
+                                        ),
                                     },
                                     count: None,
                                 },
@@ -1022,6 +1028,40 @@ impl GpuContext {
         )
     }
 
+    /// Native fp32 optimizer, exactly the 128-byte uniform/three-buffer ABI v1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_native_update(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        input: &BufferHandle,
+        output: &BufferHandle,
+        input_bytes: u64,
+        output_bytes: u64,
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        if pipeline.key().shader_name != "native-update"
+            || pipeline.key().shader_version != 1
+            || pipeline.key().bind_layout_version != 1
+            || !matches!(
+                pipeline.key().entry_point.as_str(),
+                "native_update" | "native_bias"
+            )
+        {
+            return Err(inp("not a native-update v1 pipeline", "pipeline"));
+        }
+        self.dispatch_render_three_buffer(
+            pipeline,
+            params,
+            input,
+            output,
+            input_bytes,
+            output_bytes,
+            invocations,
+        )
+    }
+
     /// P4-F10 pixel backward with portable u32 CAS accumulation.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_raster_vjp(
@@ -1144,11 +1184,19 @@ impl GpuContext {
             .wgpu_buffer(&output.id())
             .ok_or_else(|| gpu_lost("output gpu missing"))?;
 
-        let params_size = std::num::NonZeroU64::new(AFFINE_U32_PARAMS_BYTES).expect("16");
+        let params_bytes = if pipeline.key().shader_name == "native-update" {
+            128
+        } else {
+            AFFINE_U32_PARAMS_BYTES
+        };
+        if led.buffers[&params_buf.id()].size < params_bytes {
+            return Err(range_err("compute params buffer smaller than family ABI"));
+        }
+        let params_size = std::num::NonZeroU64::new(params_bytes).expect("params ABI");
         let input_size = std::num::NonZeroU64::new(input_bytes).expect("validated input bytes");
         let output_size = std::num::NonZeroU64::new(output_bytes).expect("validated output bytes");
 
-        // Narrow ranges: bind Params as 16B and storage as count*4 so a larger
+        // Narrow ranges: bind Params at its family ABI size and storage at the
         // buffer allocation cannot exceed enabled max_*_buffer_binding_size.
         // Error-scope bind/encode/finish so validation cannot panic exit 101.
         let finished = match wgpu_scoped(
@@ -1389,7 +1437,9 @@ fn enrich_shader_error(err: DomainError, name: &str) -> DomainError {
     shader_err(format!("shader '{name}' compile/pipeline failed: {msg}"))
         .with_context(
             ContextKey::Path,
-            if matches!(
+            if name == "native-update" {
+                "crates/spirula-train/shaders/native-update.wgsl".to_owned()
+            } else if matches!(
                 name,
                 "projection-tiles"
                     | "sort-raster"

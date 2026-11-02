@@ -31,3 +31,10 @@ pub use native_rgb_loss::{
 };
 mod gpu_rgb_loss;
 pub use gpu_rgb_loss::native_rgb_loss_gpu;
+mod gpu_native_update;
+pub use gpu_native_update::{NativeDeviceBias, capture_native_device_bias};
+mod native_update;
+pub use native_update::{
+    NATIVE_FP32_UPDATE_PROFILE, NativeFp32Optimizer, NativeFp32UpdateConfig, NativeUpdateBounds,
+    NativeUpdateBudget,
+};

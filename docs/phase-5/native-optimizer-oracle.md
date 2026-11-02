@@ -1,7 +1,8 @@
 # S00/S08：原生 fp32 优化器与实际 shader 读写时序
 
 状态：P5-F02 仍为当前。这里固定原生优化器数值输入/输出及 Apple 平台执行证据，
-尚未实现 Rust 原生模型更新，也不提升 S08/S09/S11 或训练质量/耗时的验收状态。
+本页记录更新实现前的 oracle；其后的 [Rust FP32 更新](native-fp32-update.md)
+已有受限数值验收，但不提升 S08/S09/S11 或完整训练质量/耗时的验收状态。
 基线为 `bc1a569`；[原生模型渲染](native-color-rendering.md)已能消费初始化 owner，
 生产训练仍使用旧 SH0/f64 host Adam。
 
@@ -117,3 +118,13 @@ diff 全部通过。此门禁验证现有 Rust workspace，没有把离线 nativ
 object/binary、两次完整 case payload、实际 MoltenVK Metal/SPIR-V、独立复算、
 Rust 回归与完整门禁日志。两次实际 shader dump 哈希也完全相同。Git 中仅保留
 小型工具、1,041,972 字节张量 fixture、manifest 和测试；大构建产物留在归档。
+
+## 后续 capture 刷新
+
+FP32 更新实现补充 100 次 kernel 轨迹后，observer/build script 增加显式
+`--trajectory-100`，短样本也按新工具重新采集，以保持 provenance hash 可复核。
+当前 fixture 大小和 SHA-256 见 manifest；短/100 步样本及新增 29 步样本
+均由同一版工具采集，独立记录 `trajectory_100` 与 `trajectory_steps`。
+上文 1,041,972 B 及不可变归档仍指原始采集，不回写历史证据。
+当前 fixture/hash 以 manifest 为准；失败轨迹与修复结果见
+[原生 FP32 更新契约](native-fp32-update.md)。

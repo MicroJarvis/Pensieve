@@ -81,15 +81,20 @@ gradients, preserving raw WXYZ storage and stored/active color layouts. The
 at the production projection boundary and includes normalization in its VJP,
 verified against original Vulkan forward/backward launches. It remains a
 bounded stage path with upload/readback; the production training loop and
-native optimizer/lifecycle admission are still open.
+production native optimizer/lifecycle admission are still open.
 Production model-count/capacity/full-color/SH and
 plan admission integration remain open; the training entry still uses its
 older uniform initialization.
 
 The [native fp32 optimizer oracle](docs/phase-5/native-optimizer-oracle.md)
 now pins 17 real Vulkan/MoltenVK update cases and the observed post-scale
-buffer-read timing of SAM/score on Apple GPU. Rust native model updates,
-persistent training and full strategy quality/time acceptance remain pending.
+buffer-read timing of SAM/score on Apple GPU. The [native FP32 update](docs/phase-5/native-fp32-update.md)
+now updates the same initialized owner on CPU/GPU, with 17 short and 17 long
+trajectory cases, full-color moments and transactional failure handling.
+CPU Metal trajectory checks take explicit runtime device pow inputs; the known
+host-only step-29 divergence remains recorded. Production lifecycle admission,
+persistent training, default quantization and
+full strategy quality/time acceptance remain pending.
 
 The [native view-radius statistics](docs/phase-5/native-view-radius.md) now come
 from real CPU/GPU projection with a full-capacity borrowed iterator. Original

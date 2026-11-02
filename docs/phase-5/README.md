@@ -63,7 +63,10 @@ image/GT/HDR 颜色链仍开放；不提升 P5-F02 或最终质量/耗时/UI 出
 S00/S08 的[原生 fp32 优化器 oracle](native-optimizer-oracle.md)已采集 17 组
 真实 Vulkan/MoltenVK 更新，并以实际生成的 Metal 代码定位 SAM/score 的新尺度
 读取时序。样本、原始 shader 身份和独立回归用于下一步 native owner 更新，
-尚未实现 Rust 新优化器，不关闭生产更新、GPU 常驻或量化门禁。
+其后[原生 FP32 更新](native-fp32-update.md)已实现同一 f32 owner 的 CPU/GPU
+参数/moment/visit/score 更新与联合渲染→反向→更新→新图像。Metal 轨迹的 CPU
+参考显式接收实时设备 pow 系数，原始纯 host 第29步偏差保留为反例；短/29/100步
+与200个prefix保持原误差门限。它不关闭生产准入、调度、GPU常驻或默认量化门禁。
 
 S05/S08 的[normalized view radius](native-view-radius.md)从实际 CPU/GPU 投影
 输出无量纲统计，按 full-capacity/source 顺序借用；原生 API 样本覆盖逐相机、

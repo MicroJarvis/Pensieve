@@ -65,3 +65,19 @@ This is not Rust update acceptance. It does not cover nonfinite native inputs,
 all threshold/tie cases, quantized/fused color/state variants, full loss/backward,
 Engine scheduling, residency, cancellation, refinement, checkpoints, formal
 PSNR or training wall time. None of the 17-case matches closes those gates.
+
+For long numerical replay, pass `--trajectory-100`. Fifteen cases perform 100
+updates; the controlled scale-LR pair remains at one update to isolate that
+comparison. Per-splat steps stay caller-provided and fixed, while scalar step
+advances; these are repeated kernel inputs, not Engine session scheduling.
+The checked-in `native-fp32-100.json` is captured in this mode. The short fixture
+was recaptured with the same observer/script identity and `trajectory_100=false`.
+Rust implementation evidence and long-trajectory float-order failures/fixes are
+recorded in [the update contract](../../docs/phase-5/native-fp32-update.md).
+
+`--trajectory-steps N` (1..1000) captures intermediate endpoints with the same
+original kernels and keeps the controlled scale-LR pair at one update. It is
+mutually exclusive with `--trajectory-100`. The 29-update fixture reproduces a
+host powf versus Metal powr bias-correction discrepancy: the active CPU
+regression currently fails its unchanged gate. See the update contract; neither
+100-update endpoints nor an earlier workspace pass establish this trajectory.

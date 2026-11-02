@@ -76,7 +76,15 @@ void emit(const Config& c){
     std::cout<<",\"output\":";emit_tensors(params);std::cout<<",\"output_grad\":";emit_tensors(grads);std::cout<<",\"output_m1\":";emit_tensors(m1);std::cout<<",\"output_m2\":";emit_tensors(m2);std::cout<<",\"output_score\":";bits(read(score,cap));std::cout<<",\"output_visits\":";integers(read(vis,cap));std::cout<<'}';
     for(int j=0;j<6;j++){backend::device_free(p[j]);backend::device_free(g[j]);backend::device_free(a[j]);backend::device_free(b[j]);}backend::device_free(r);backend::device_free(score);backend::device_free(st);backend::device_free(vis);
 }
-int main(){
+int main(int argc,char** argv){
+    const bool trajectory100=argc==2&&std::string(argv[1])=="--trajectory-100";
+    int trajectorySteps=trajectory100?100:0;
+    if(argc==3&&std::string(argv[1])=="--trajectory-steps"){
+        std::string value=argv[2];
+        if(value.empty()||value.size()>4||value.find_first_not_of("0123456789")!=std::string::npos){std::cerr<<"trajectory steps must be 1..1000\n";return 2;}
+        trajectorySteps=std::stoi(value);
+        if(trajectorySteps<1||trajectorySteps>1000){std::cerr<<"trajectory steps must be 1..1000\n";return 2;}
+    }else if(argc!=1&&!trajectory100){std::cerr<<"expected no arguments, --trajectory-100 or --trajectory-steps N\n";return 2;}
     std::cout<<std::setprecision(9)<<"{\"cases\":[";
     std::vector<Config> cases;
     for(int kind=0;kind<8;kind++){Config c{};c.name="config_matrix";c.sam=kind&1;c.trust=kind&2;c.linear=kind&4;c.per_steps=kind&1;c.zero=kind&4;c.warm=kind&2;c.gate=kind&4;cases.push_back(c);}
@@ -84,6 +92,6 @@ int main(){
     for(int sh=0;sh<=4;sh++){Config c{};c.name="layout_and_trajectory";c.sh=sh;c.sb=sh==0?0:8;c.repeats=3;c.trust=sh%2;c.linear=sh>1;c.warm=true;c.gate=true;cases.push_back(c);}
     Config iso{};iso.name="isotropic";iso.isotropic=true;cases.push_back(iso);
     Config tail{};tail.name="nonmultiple256";tail.n=257;tail.sh=1;tail.sb=1;tail.warm=true;tail.sam=true;tail.trust=true;tail.linear=true;cases.push_back(tail);
-    for(size_t i=0;i<cases.size();i++){if(i)std::cout<<',';emit(cases[i]);}
+    for(size_t i=0;i<cases.size();i++){if(i)std::cout<<',';if(trajectorySteps&&i!=8&&i!=9)cases[i].repeats=trajectorySteps;emit(cases[i]);}
     std::cout<<"]}\n";
 }

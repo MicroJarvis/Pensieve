@@ -14,7 +14,7 @@ use crate::{
 use nalgebra::Vector3;
 use sha2::{Digest, Sha256};
 use spirula_core::{
-    ActiveColorBasis, CancelToken, DomainError, GaussianSplat, PinholeCamera, Quat,
+    ActiveColorBasis, CancelToken, ColorBasis, DomainError, GaussianSplat, PinholeCamera, Quat,
     ReferenceModelTensors, SplatSet, WorkingColorSpace,
 };
 use spirula_gpu::GpuContext;
@@ -396,6 +396,146 @@ pub struct NativeModelGradients {
     pub features_dc: Vec<Vector3<f32>>,
     pub features_sh: Vec<f32>,
     pub host_peak_bound_bytes: u64,
+    model_identity: NativeModelIdentity,
+}
+
+/// Model-only identity, distinct from saved forward's camera/threshold digest.
+/// Comparing identities is allocation-free; constructing one checks all shapes,
+/// finite values, WXYZ validity and positive-zero capacity padding first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeModelIdentity([u8; 32]);
+impl NativeModelIdentity {
+    pub fn for_model(
+        tensors: ReferenceModelTensors<'_>,
+        count: usize,
+        basis: ColorBasis,
+        color_space: WorkingColorSpace,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        cancel.check()?;
+        let cap = tensors.means.len();
+        let stride = basis.row_floats();
+        if count == 0
+            || count > cap
+            || count > i32::MAX as usize
+            || tensors.quats_wxyz.len() != cap
+            || tensors.scales_log.len() != cap
+            || tensors.opacities_logit.len() != cap
+            || tensors.features_dc.len() != cap
+            || cap.checked_mul(stride) != Some(tensors.features_sh.len())
+        {
+            return Err(color_error("native model identity shape mismatch"));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"native-model-only-f32-v1");
+        for v in [
+            count as u64,
+            cap as u64,
+            basis.sh_degree() as u64,
+            basis.sb_lobes() as u64,
+        ] {
+            hash.update(v.to_le_bytes());
+        }
+        hash.update(color_space.gamut.name());
+        hash.update([u8::from(color_space.linear)]);
+        hash.update(color_space.transfer.name());
+        for i in 0..cap {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            if i < count && tensors.quats_wxyz[i].iter().all(|x| *x == 0.0) {
+                return Err(color_error(
+                    "native model identity has zero active quaternion",
+                ));
+            }
+            for v in tensors.means[i]
+                .iter()
+                .chain(&tensors.quats_wxyz[i])
+                .chain(tensors.scales_log[i].iter())
+                .chain(std::iter::once(&tensors.opacities_logit[i]))
+                .chain(tensors.features_dc[i].iter())
+                .chain(&tensors.features_sh[i * stride..(i + 1) * stride])
+            {
+                if !v.is_finite() || (i >= count && v.to_bits() != 0) {
+                    return Err(color_error(
+                        "native model identity requires finite values and zero padding",
+                    ));
+                }
+                hash.update(v.to_bits().to_le_bytes());
+            }
+        }
+        cancel.check()?;
+        Ok(Self(hash.finalize().into()))
+    }
+}
+impl NativeModelGradients {
+    pub fn model_identity(&self) -> NativeModelIdentity {
+        self.model_identity
+    }
+
+    /// Explicit raw-adjoint boundary for external differentiation/oracle input.
+    /// Values are validated against the supplied current model. This is not an
+    /// attestation that a renderer computed caller-supplied adjoints.
+    pub fn bind_raw(
+        tensors: ReferenceModelTensors<'_>,
+        count: usize,
+        basis: ColorBasis,
+        color_space: WorkingColorSpace,
+        adjoints: ReferenceModelTensors<'_>,
+        max_host_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        let identity = NativeModelIdentity::for_model(tensors, count, basis, color_space, cancel)?;
+        let cap = tensors.means.len();
+        let stride = basis.row_floats();
+        let bytes = (cap as u64)
+            .checked_mul((14 + stride) as u64 * 4)
+            .and_then(|v| v.checked_add(512))
+            .ok_or_else(|| color_error("native adjoint bytes overflow"))?;
+        if bytes > max_host_bytes {
+            return Err(color_error("native adjoint copy exceeds host budget"));
+        }
+        if adjoints.means.len() != cap
+            || adjoints.quats_wxyz.len() != cap
+            || adjoints.scales_log.len() != cap
+            || adjoints.opacities_logit.len() != cap
+            || adjoints.features_dc.len() != cap
+            || adjoints.features_sh.len() != cap * stride
+        {
+            return Err(color_error("native adjoint shape mismatch"));
+        }
+        for i in 0..cap {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            for v in adjoints.means[i]
+                .iter()
+                .chain(&adjoints.quats_wxyz[i])
+                .chain(adjoints.scales_log[i].iter())
+                .chain(std::iter::once(&adjoints.opacities_logit[i]))
+                .chain(adjoints.features_dc[i].iter())
+                .chain(&adjoints.features_sh[i * stride..(i + 1) * stride])
+            {
+                if !v.is_finite() || (i >= count && v.to_bits() != 0) {
+                    return Err(color_error(
+                        "native adjoints must be finite with zero padding",
+                    ));
+                }
+            }
+        }
+        let result = Self {
+            means: adjoints.means.to_vec(),
+            quats_wxyz: adjoints.quats_wxyz.to_vec(),
+            scales_log: adjoints.scales_log.to_vec(),
+            opacities_logit: adjoints.opacities_logit.to_vec(),
+            features_dc: adjoints.features_dc.to_vec(),
+            features_sh: adjoints.features_sh.to_vec(),
+            host_peak_bound_bytes: bytes,
+            model_identity: identity,
+        };
+        cancel.check()?;
+        Ok(result)
+    }
 }
 
 pub struct NativeRenderer;
@@ -653,6 +793,13 @@ fn finish_gradients(
         features_dc: vec![Vector3::zeros(); cap],
         features_sh: vec![0.0; cap * stride],
         host_peak_bound_bytes: bounds.backward_host_peak_bytes,
+        model_identity: NativeModelIdentity::for_model(
+            source.tensors,
+            source.count,
+            source.basis.stored(),
+            source.color_space,
+            cancel,
+        )?,
     };
     for (i, color) in colors.iter().enumerate().take(source.count) {
         if i.is_multiple_of(256) {
