@@ -319,6 +319,11 @@
       "sha256": "329327e41c7277208b82aed6f174320bc63be584a2ffa776f513d8d612300217"
     },
     {
+      "path": "train-optim/native-rgb-loss.json",
+      "bytes": 144136,
+      "sha256": "de287c407dd2d642dbd132604c43d36f8895d955399e1e26e78f836134eedcea"
+    },
+    {
       "path": "train-plan/README.md",
       "bytes": 862,
       "sha256": "f4fda48fc4ab3f3098b699d016b6c68f9ea733858e3fe0e4807518a45ceb5932"

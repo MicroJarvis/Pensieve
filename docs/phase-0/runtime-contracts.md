@@ -460,6 +460,10 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
   Each requires the same versioned header/layout, narrow family admission,
   CPU/reference golden, resource preflight and failure tests before use;
   this directory convention does not imply these kernels already exist;
+- S06 [basic RGB/YUV loss](../phase-5/native-rgb-loss.md) now implements train-owned
+  `native-rgb-loss` v1/layout1 `pixels` on uniform16 + input/output storage. Its
+  parallel pixel objective/VJP currently reads back for host f64 reduction; it
+  does not implement resident loss or other planned loss/optimizer families;
 - each file starts with `// spirula-shader: <name> version: <n>`;
 - entry points and bind group layout are declared in a companion contract (the
   render or training interface), not discovered by string convention at runtime;

@@ -97,6 +97,12 @@ Vulkan samples cover per-camera radii, max accumulation, culls and preserved
 prior values. This is dimensionless support-sphere radius, separate from pixel
 footprint; native optimizer SAM/screen integration remains open.
 
+The [basic native RGB/YUV loss](docs/phase-5/native-rgb-loss.md) now has original
+Vulkan scalar/map/adjoint samples and CPU/GPU execution connected to native
+render backward. It uses channel means and explicit mask/saturation semantics.
+SSIM/multi-scale, production admission and resident reduction remain open;
+zero-MSE native NaN adjoints are recorded and rejected explicitly.
+
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion
 functions preserve the repository's finite-value and serialization contracts.
