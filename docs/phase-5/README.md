@@ -75,8 +75,10 @@ S05/S08 的[normalized view radius](native-view-radius.md)从实际 CPU/GPU 投�
 
 S06 的[基础 RGB/YUV loss](native-rgb-loss.md)提供原生 scalar/map/全部 pixel
 adjoint 对照，真实 CPU/GPU 执行并接到 native backward。它使用通道均值、
-mask/saturation 规则，并记录原生零 MSE 的 NaN；SSIM/多尺度/生产准入和常驻
-归约未完成，P5-F02 不提升。
+mask/saturation 规则，并记录原生零 MSE 的 NaN。[Plain one-scale SSIM](native-ssim.md)
+以 isolated `fused_ssim_inplace_vk` 为主契约（exact/black/all-mask/near-match
+有限），moments→gather CPU/GPU 与 render→backward 接线；组合路径 NaN 仅作 RGB
+旁证。blur-tolerant、多尺度、生产准入和常驻归约未完成，P5-F02 不提升。
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|

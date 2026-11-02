@@ -38,3 +38,10 @@ pub use native_update::{
     NATIVE_FP32_UPDATE_PROFILE, NativeFp32Optimizer, NativeFp32UpdateConfig, NativeUpdateBounds,
     NativeUpdateBudget,
 };
+
+mod native_ssim;
+pub use native_ssim::{
+    NativeSsimBounds, NativeSsimBudget, NativeSsimInput, NativeSsimOutput, native_ssim_cpu,
+};
+mod gpu_ssim_loss;
+pub use gpu_ssim_loss::native_ssim_gpu;
