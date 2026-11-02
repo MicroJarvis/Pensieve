@@ -31,7 +31,7 @@ active-SH 的 uncapped 除法是参考 launch 规则的源公式旁证，非 bui
   scale×decay/`frame_scale`。
 - `eps_tr = 1e-6 * 0.01^(step/max(horizon,1))`（不截到 1）。
 - color trust/linear 来自模型工作色线性，不臆造。
-- 引擎 scalar Adam 使用 `logical_step+1`；本切片稳定拒绝 per-splat birth。
+- 引擎 scalar Adam 使用 `logical_step+1`；无 lifecycle 时稳定拒绝 per-splat birth。
 - `active_sh = min(stored, step/max(warmup_every,1))`；不改存储色容量。
 
 ## 运行时边界
@@ -41,14 +41,17 @@ active-SH 的 uncapped 除法是参考 launch 规则的源公式旁证，非 bui
   从实际模型读取颜色线性标记/SH，不接受调用方另传身份；仅接纳 `primitive=3dgs`、
   `quantization_level==0`、非 fused、非 per-splat、非 split_batch，并复用 kernel
   数值准入。纯数学结果不能单独绕过模型边界申请执行。
+- `resolve_admitted_native_fp32_update_with_lifecycle`：在真实
+  [`NativeFp32StepLifecycle`](native-step-counters.md) owner 上准入 per-splat；
+  不能用诊断 kernel-ready ages 冒充。
 - i32 域：`logical_step∈[0,MAX)`，`num_iterations`/`max_steps` 正且非 MAX；
   `train_frame_scale` 有限且 >0；存储 SH 限制 0–4。
-- 生产默认 worker 仍走历史路径，直到单独预算的 lifecycle 门禁。
+- 生产默认 worker 仍走历史路径，直到单独预算的完整 lifecycle 门禁。
 
 ## 仍开放
 
-per-splat 事务计数、sampler、progressive 分辨率、densify 调度、常驻设备、
-完整 TrainPlan/worker、最终 PSNR/耗时。
+sampler、progressive 分辨率、densify 调度、常驻设备、完整 TrainPlan/worker、
+最终 PSNR/耗时。per-splat 事务计数见 [native-step-counters.md](native-step-counters.md)。
 
 ## 验证（focused）
 

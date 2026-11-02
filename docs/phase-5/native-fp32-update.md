@@ -32,7 +32,9 @@ quantized/FPBO/fused 和时间调度没有在此静默替换为 FP32 固定参�
   根据原始 opacity data gradient 非零；`reg_rendered_only` gate 正则和 hinge。
 - scalar/per-splat step、grad_scale、zero_grad 明确输入。`new` 设活动 step=1、
   inactive=0；kernel 不递增 counter，`from_parts` 可接收 Engine 已递增的整容量
-  counters。固定 counter 的重复调用是 kernel 诊断，不是生产 scheduler。
+  counters。固定 counter 的重复调用是 kernel 诊断，不是生产 scheduler。生产式
+  pre-step 年龄事务见 [native-step-counters.md](native-step-counters.md)，与本
+  诊断构造分离。
 - CPU old-moment 侧 FMA、tangent FMA 和 inverse-sqrt 舍入有原生轨迹证据；
   WGSL beta 常量显式为 f32，避免 abstract 常量折叠改变 `1-beta`。
 - plain color 保留原生非有限 data gradient/moment 自愈；非有限几何、溢出和
