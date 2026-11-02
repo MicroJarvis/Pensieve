@@ -45,3 +45,8 @@ pub use native_ssim::{
 };
 mod gpu_ssim_loss;
 pub use gpu_ssim_loss::native_ssim_gpu;
+mod native_step_schedule;
+pub use native_step_schedule::{
+    NativeStepSchedule, NativeStepScheduleInput, resolve_admitted_native_fp32_update,
+    resolve_native_step_schedule, scheduled_lr,
+};

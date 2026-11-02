@@ -282,6 +282,9 @@ kernel 张量输出，并定位 Apple/MoltenVK 的 SAM/score 更新后尺度读�
 GPU 更新与显式设备系数的 CPU 数值参考，保留纯 host 第29步差异；短/29/100步
 及逐步prefix、失败完整性和联合再渲染通过受限检查。生产新模型生命周期
 准入、原生统计/调度、默认量化和完整策略仍开放，不提升 P5-F02 状态。
+[受限原生步调度](phase-5/native-step-schedule.md)从有效优化器字段与实际模型
+颜色/SH 解析 scalar LR、正则衰减、eps 和 active-SH，已有真实更新消费；完整
+sampler/progressive/worker 生命周期、per-splat birth 和默认执行变体仍开放。
 [原生 view radius](phase-5/native-view-radius.md)已提供真实 CPU/GPU 投影统计和
 无分配 full-capacity 借用入口，原生逐相机/累积 max/cull/prior 对照覆盖其语义；
 SAM/screen 的生产消费与完整更新仍待验收，不关闭 S05/S08 或 P5-F02。

@@ -92,9 +92,12 @@ buffer-read timing of SAM/score on Apple GPU. The [native FP32 update](docs/phas
 now updates the same initialized owner on CPU/GPU, with 17 short and 17 long
 trajectory cases, full-color moments and transactional failure handling.
 CPU Metal trajectory checks take explicit runtime device pow inputs; the known
-host-only step-29 divergence remains recorded. Production lifecycle admission,
-persistent training, default quantization and
-full strategy quality/time acceptance remain pending.
+host-only step-29 divergence remains recorded. The
+[native step schedule](docs/phase-5/native-step-schedule.md) resolves scalar
+LR/reg/eps/active SH from effective TrainConfig and drives real GPU updates,
+while rejecting default quantized/fused/per-splat modes. Production lifecycle
+admission, persistent training, default quantization and full strategy
+quality/time acceptance remain pending.
 
 The [native view-radius statistics](docs/phase-5/native-view-radius.md) now come
 from real CPU/GPU projection with a full-capacity borrowed iterator. Original

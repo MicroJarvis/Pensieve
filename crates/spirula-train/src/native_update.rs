@@ -81,7 +81,7 @@ impl NativeFp32UpdateConfig {
             0.0,
         ]
     }
-    fn validate(self) -> Result<(), DomainError> {
+    pub(crate) fn validate(self) -> Result<(), DomainError> {
         if self.scalar_step <= 0
             || self.values().iter().any(|x| !x.is_finite() || *x < 0.0)
             || (self.screen_penalty > 0.0 && self.max_screen_size <= 0.0)
