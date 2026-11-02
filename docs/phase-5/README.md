@@ -80,6 +80,11 @@ mask/saturation 规则，并记录原生零 MSE 的 NaN。[Plain one-scale SSIM]
 有限），moments→gather CPU/GPU 与 render→backward 接线；组合路径 NaN 仅作 RGB
 旁证。blur-tolerant、多尺度、生产准入和常驻归约未完成，P5-F02 不提升。
 
+S04/S08 的[原生步调度](native-step-schedule.md)把有效优化器字段 + frame_scale
++ logical step 解析为 `NativeFp32UpdateConfig`/active SH，并在真实 GPU
+forward→RGB→backward→update 上消费；默认量化/fused/per-splat 被稳定拒绝，
+生产 worker 仍历史路径，P5-F02 不提升。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |
