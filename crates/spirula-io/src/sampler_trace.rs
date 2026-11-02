@@ -155,6 +155,32 @@ impl BoundedSamplerTraceSink {
         self.events.push_back(event);
         Ok(())
     }
+
+    /// Retract the newest event when it matches `pred`. Used to roll back a
+    /// pre-update commit admission if the step fails before publication.
+    pub fn retract_back_if(
+        &mut self,
+        pred: impl FnOnce(&SamplerTraceEvent) -> bool,
+    ) -> Result<Option<SamplerTraceEvent>, DomainError> {
+        let Some(back) = self.events.back() else {
+            return Ok(None);
+        };
+        if !pred(back) {
+            return Ok(None);
+        }
+        let event = self.events.pop_back().expect("back checked");
+        self.retained_bytes = self
+            .retained_bytes
+            .checked_sub(event.retained_host_bytes())
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::Internal,
+                    "sink",
+                    "retained bytes underflow on retract",
+                )
+            })?;
+        Ok(Some(event))
+    }
 }
 
 /// Admission for schedules covered by source fixtures. Progressive stages and
@@ -210,6 +236,14 @@ struct InFlight {
     frame_ids: Vec<usize>,
 }
 
+/// Commit event admitted to the sink but not yet published to sampler/step.
+#[derive(Debug)]
+struct PendingCommit {
+    next_committed_step: u64,
+    logical_step: u64,
+    cursor_after: usize,
+}
+
 /// Worker-boundary recorder: issue → complete → consume → commit_success.
 /// Failed/cancelled steps leave [`SamplerState`] and committed_step unchanged.
 #[derive(Debug)]
@@ -221,6 +255,8 @@ pub struct SamplerTraceBoundary {
     in_flight: Option<InFlight>,
     completed_waiting: BTreeMap<usize, u64>,
     consumed: BTreeSet<usize>,
+    /// Sink-admitted CommittedSuccess waiting for infallible publish.
+    pending_commit: Option<PendingCommit>,
 }
 
 impl SamplerTraceBoundary {
@@ -234,6 +270,7 @@ impl SamplerTraceBoundary {
             in_flight: None,
             completed_waiting: BTreeMap::new(),
             consumed: BTreeSet::new(),
+            pending_commit: None,
         })
     }
 
@@ -252,6 +289,13 @@ impl SamplerTraceBoundary {
         cancel: &CancelToken,
     ) -> Result<Vec<usize>, DomainError> {
         cancel.check()?;
+        if self.pending_commit.is_some() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "commit",
+                "pending commit admission must publish or retract before issue",
+            ));
+        }
         if self.in_flight.is_some() {
             return Err(err(
                 ErrorCode::InvalidState,
@@ -440,15 +484,24 @@ impl SamplerTraceBoundary {
         Ok(())
     }
 
-    /// Successful step: advance sampler cursor exactly once per frame and bump
-    /// committed logical step. Rejects skipped/partial/duplicate commit.
-    pub fn commit_success(
+    /// Fallible sink admission for a successful commit **before** model/lifecycle
+    /// publication. Does not advance the sampler. Callers that run a fallible
+    /// update after this must [`Self::retract_commit_admit`] on failure, or
+    /// [`Self::publish_commit_success`] (infallible) after update success.
+    pub fn admit_commit_success(
         &mut self,
-        sampler: &mut SamplerState,
+        sampler: &SamplerState,
         sink: &mut BoundedSamplerTraceSink,
         cancel: &CancelToken,
-    ) -> Result<u64, DomainError> {
+    ) -> Result<(), DomainError> {
         cancel.check()?;
+        if self.pending_commit.is_some() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "commit",
+                "commit already admitted; publish or retract first",
+            ));
+        }
         let flight = self.in_flight.as_ref().ok_or_else(|| {
             err(
                 ErrorCode::InvalidState,
@@ -489,7 +542,6 @@ impl SamplerTraceBoundary {
                 "committed logical step overflow",
             )
         })?;
-        // Preflight the full advance against live indices before any publish.
         for (offset, &id) in flight.frame_ids.iter().enumerate() {
             if sampler.frame_indices.get(sampler.cursor + offset).copied() != Some(id) {
                 return Err(err(
@@ -506,35 +558,88 @@ impl SamplerTraceBoundary {
             cursor_after,
             frame_ids: flight.frame_ids.clone(),
         };
-        // Sink admission first: on Err, sampler / committed_step / in_flight /
-        // completion sets stay exactly as they were.
         sink.push(event)?;
-        let flight = self.in_flight.take().expect("checked");
+        self.pending_commit = Some(PendingCommit {
+            next_committed_step: next,
+            logical_step: flight.logical_step,
+            cursor_after,
+        });
+        Ok(())
+    }
+
+    /// Infallible sampler/step publication after a successful update. Requires a
+    /// prior [`Self::admit_commit_success`]. No sink I/O and no cancel check.
+    pub fn publish_commit_success(&mut self, sampler: &mut SamplerState) -> u64 {
+        let pending = self
+            .pending_commit
+            .take()
+            .expect("publish_commit_success requires prior admit_commit_success");
+        let flight = self
+            .in_flight
+            .take()
+            .expect("admit leaves in_flight until publish");
+        debug_assert_eq!(flight.logical_step, pending.logical_step);
         for &id in &flight.frame_ids {
-            // Unreachable mismatch after preflight unless sampler was mutated
-            // concurrently; still treat as integrity failure without claiming Ok.
-            if sampler.advance() != Some(id) {
-                return Err(err(
-                    ErrorCode::IntegrityMismatch,
-                    "cursor",
-                    "sampler advance diverged after committed sink publish",
-                ));
-            }
+            let got = sampler.advance();
+            debug_assert_eq!(got, Some(id));
+            let _ = got;
         }
-        self.committed_step = next;
+        debug_assert_eq!(sampler.cursor, pending.cursor_after);
+        self.committed_step = pending.next_committed_step;
         self.completed_waiting.clear();
         self.consumed.clear();
-        Ok(self.committed_step)
+        self.committed_step
+    }
+
+    /// Roll back a pre-update commit admission when the step fails before
+    /// model/lifecycle publication. Retracts the sink event when still present.
+    pub fn retract_commit_admit(
+        &mut self,
+        sink: &mut BoundedSamplerTraceSink,
+    ) -> Result<(), DomainError> {
+        let Some(pending) = self.pending_commit.take() else {
+            return Ok(());
+        };
+        let logical = pending.logical_step;
+        let _ = sink.retract_back_if(|event| {
+            matches!(
+                event,
+                SamplerTraceEvent::CommittedSuccess { logical_step, .. }
+                    if *logical_step == logical
+            )
+        })?;
+        // in_flight / consumed sets remain so the caller may abort or retry.
+        Ok(())
+    }
+
+    /// Admit then publish in one call. Prefer the split API when a fallible
+    /// update sits between sink admission and sampler publication.
+    pub fn commit_success(
+        &mut self,
+        sampler: &mut SamplerState,
+        sink: &mut BoundedSamplerTraceSink,
+        cancel: &CancelToken,
+    ) -> Result<u64, DomainError> {
+        self.admit_commit_success(sampler, sink, cancel)?;
+        Ok(self.publish_commit_success(sampler))
     }
 
     /// Record an abort. Sink push is admitted before clearing `in_flight` /
     /// completion sets; on sink failure the open step remains open so the
-    /// caller may retry abort or continue the step.
+    /// caller may retry abort or continue the step. Pending commit admissions
+    /// must be retracted first.
     pub fn abort(
         &mut self,
         reason: impl Into<String>,
         sink: &mut BoundedSamplerTraceSink,
     ) -> Result<(), DomainError> {
+        if self.pending_commit.is_some() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "commit",
+                "retract pending commit admission before abort",
+            ));
+        }
         let logical_step = self
             .in_flight
             .as_ref()
@@ -968,5 +1073,39 @@ mod atomicity_tests {
         assert!(boundary.consumed.is_empty());
         assert_eq!(boundary.next_consume_seq, u64::MAX);
         assert!(boundary.completed_waiting.contains_key(&issued[0]));
+    }
+
+    #[test]
+    fn admit_then_retract_leaves_sampler_unadvanced() {
+        let cancel = CancelToken::new();
+        let mut sampler = SamplerState::new(1, &[10, 20]).unwrap();
+        let mut boundary =
+            SamplerTraceBoundary::new(admit(CompletionPolicy::IssueOrdered, 1)).unwrap();
+        let mut sink = roomy_sink();
+        let issued = boundary.issue(&sampler, &mut sink, &cancel).unwrap();
+        boundary.complete(issued[0], &mut sink, &cancel).unwrap();
+        boundary.consume(issued[0], &mut sink, &cancel).unwrap();
+        boundary
+            .admit_commit_success(&sampler, &mut sink, &cancel)
+            .unwrap();
+        assert!(matches!(
+            sink.to_vec().last(),
+            Some(SamplerTraceEvent::CommittedSuccess { .. })
+        ));
+        boundary.retract_commit_admit(&mut sink).unwrap();
+        assert!(!matches!(
+            sink.to_vec().last(),
+            Some(SamplerTraceEvent::CommittedSuccess { .. })
+        ));
+        assert_eq!(sampler.cursor, 0);
+        assert_eq!(boundary.committed_step(), 0);
+        assert!(boundary.in_flight.is_some());
+        // Re-admit and publish advances exactly once.
+        boundary
+            .admit_commit_success(&sampler, &mut sink, &cancel)
+            .unwrap();
+        assert_eq!(boundary.publish_commit_success(&mut sampler), 1);
+        assert_eq!(sampler.cursor, 1);
+        assert!(boundary.in_flight.is_none());
     }
 }

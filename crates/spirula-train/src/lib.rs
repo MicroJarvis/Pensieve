@@ -59,3 +59,9 @@ pub use native_step_schedule::{
 };
 mod native_step_counters;
 pub use native_step_counters::{NativeFp32LifecycleFingerprint, NativeFp32StepLifecycle};
+
+mod native_model_owner_step;
+pub use native_model_owner_step::{
+    NATIVE_MODEL_OWNER_STEP_CONTRACT, NativeModelOwnerBudgets, NativeModelOwnerStep,
+    NativeModelOwnerStepResult,
+};
