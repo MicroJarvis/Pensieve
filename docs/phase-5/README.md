@@ -128,5 +128,9 @@ S02.1 的只读 prepared dataset 身份契约见
 [prepared-dataset.md](prepared-dataset.md)；它只绑定解析后的相机、点、split、变换和
 引用图像内容，并接入既有 RGB8 loader/worker；不提前完成像素语义或参考流式 sampler。
 
+S04.2 的受限发号/完成/消费/提交 trace 见
+[native-sampler-trace.md](native-sampler-trace.md)；对照 pinned DataManager CPU 与
+DISK ready-queue，不切换默认 worker，不关闭完整采样/progressive 门禁。
+
 本次文档修改的验证记录统一见
 [详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。

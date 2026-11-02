@@ -12,6 +12,13 @@ pub use checkpoint::*;
 mod worker;
 pub use worker::*;
 
+/// Opt-in sampler issue/complete/consume/commit trace at the worker boundary.
+/// Does not switch the default [`TrainingWorker`] path.
+pub use spirula_io::{
+    BoundedSamplerTraceSink, CompletionPolicy, SamplerScheduleAdmit, SamplerTraceBoundary,
+    SamplerTraceEvent, replay_sampler_trace, validate_sampler_trace,
+};
+
 mod seed_knn;
 mod seed_rng;
 pub use seed_knn::{seed_knn_distances, seed_knn_host_bytes};

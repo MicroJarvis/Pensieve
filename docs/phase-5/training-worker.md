@@ -27,7 +27,10 @@ owner 可在每次 `advance` 之间暂停，取消 token 直接进入加载/执�
   较短，不跨 epoch；继续复用 P3-F08 的 seed、shuffle 和可序列化 sampler。
 - 在 sampler 副本上加载全部 batch；解码、取消或执行 `Err` 不提交游标。
   解码失败可修复文件、`retry_failed_frame` 后重试同一 batch。cache 的命中
-  和预取状态可变化，但训练采样边界不变化。
+  和预取状态可变化，但训练采样边界不变化。可选的
+  [`SamplerTraceBoundary`](native-sampler-trace.md) 在同一 `SamplerState` 上分报
+  issue/complete/consume/commit；默认 worker 路径不自动接入，DISK OOO 不得标成
+  issue-order 等价。
 - `TrainingStep::execute` 的 `Err` 要求模型/优化器未改变；`Ok` 仅在完整更新
   已提交后返回。晚到 cancel 不得把已提交更新变成 `Err`。scheduler 收到
   成功先提交 sampler/step，下一边界再观察 cancel；最后一步成功优先于晚到
