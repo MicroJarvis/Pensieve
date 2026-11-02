@@ -70,6 +70,11 @@ S05/S08 的[normalized view radius](native-view-radius.md)从实际 CPU/GPU 投�
 累积 max、clipped-AABB cull 和旧值保留。该输入用于后续 SAM/screen 消费，
 不以像素半径替代，也不提升完整更新或 P5-F02 状态。
 
+S06 的[基础 RGB/YUV loss](native-rgb-loss.md)提供原生 scalar/map/全部 pixel
+adjoint 对照，真实 CPU/GPU 执行并接到 native backward。它使用通道均值、
+mask/saturation 规则，并记录原生零 MSE 的 NaN；SSIM/多尺度/生产准入和常驻
+归约未完成，P5-F02 不提升。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |

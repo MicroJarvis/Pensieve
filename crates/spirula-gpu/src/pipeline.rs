@@ -860,6 +860,41 @@ impl GpuContext {
         )
     }
 
+    /// S06 basic RGB/YUV loss. Train owns WGSL and normalization; this
+    /// boundary admits only the versioned pixels entry on the three-buffer ABI.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_native_rgb_loss(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params_buf: &BufferHandle,
+        input: &BufferHandle,
+        output: &BufferHandle,
+        input_bytes: u64,
+        output_bytes: u64,
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        if pipeline.key().shader_name != "native-rgb-loss"
+            || pipeline.key().shader_version != 1
+            || pipeline.key().bind_layout_version != 1
+            || pipeline.key().entry_point != "pixels"
+        {
+            return Err(inp(
+                "not a native-rgb-loss v1/layout1 pixels pipeline",
+                "pipeline",
+            ));
+        }
+        self.dispatch_render_three_buffer(
+            pipeline,
+            params_buf,
+            input,
+            output,
+            input_bytes,
+            output_bytes,
+            invocations,
+        )
+    }
+
     /// Encode the P4-F04 stable-radix/raster family through the proven v1 ABI.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_sort_raster(

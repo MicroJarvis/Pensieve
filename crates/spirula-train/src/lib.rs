@@ -23,3 +23,11 @@ mod model;
 pub use model::{
     REFERENCE_MODEL_CONTRACT, ReferenceModelLayout, ReferenceModelTensors, ReferenceSplatModel,
 };
+
+mod native_rgb_loss;
+pub use native_rgb_loss::{
+    NativeRgbLossBounds, NativeRgbLossBudget, NativeRgbLossInput, NativeRgbLossOutput,
+    NativeRgbLossWeights, native_rgb_loss_cpu,
+};
+mod gpu_rgb_loss;
+pub use gpu_rgb_loss::native_rgb_loss_gpu;

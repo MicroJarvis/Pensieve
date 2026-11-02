@@ -33,6 +33,11 @@ the presentation edge) and uses `spirula-io` for the versioned preview request
 plus opaque RGB8 PNG encode/publish.
 P1-F09 supplies the early CLI; P6-F01 integrates full business services.
 `spirula-train` owns step scheduling, not a second application state machine.
+The [basic native RGB/YUV loss](phase-5/native-rgb-loss.md) belongs to train,
+including its WGSL and host reduction. GPU only admits the narrow
+`native-rgb-loss/1/layout1/pixels` dispatch; no new wgpu types or application
+edges are exposed. Its raw pixel adjoints enter the existing native renderer
+backward, while full strategy admission and resident loss remain future work.
 
 ## Responsibilities
 

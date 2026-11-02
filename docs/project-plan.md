@@ -282,6 +282,9 @@ kernel 张量输出，并定位 Apple/MoltenVK 的 SAM/score 更新后尺度读�
 [原生 view radius](phase-5/native-view-radius.md)已提供真实 CPU/GPU 投影统计和
 无分配 full-capacity 借用入口，原生逐相机/累积 max/cull/prior 对照覆盖其语义；
 SAM/screen 的生产消费与完整更新仍待验收，不关闭 S05/S08 或 P5-F02。
+[基础 RGB/YUV loss](phase-5/native-rgb-loss.md)已提供原生 scalar/map/adjoint
+样本和 CPU/GPU→native backward 接线，修正新路径的通道均值假设；原生零 MSE
+非有限值被保留为错误证据。SSIM/多尺度/生产配置/常驻归约仍开放，不关闭 S06。
 [prepared RGB8 内容绑定](phase-5/prepared-dataset.md)已进入生产训练/恢复并验证
 同一字节缓冲；完整预处理/辅助输入和默认各向同性 GPU 恢复轨迹仍未验收。
 
