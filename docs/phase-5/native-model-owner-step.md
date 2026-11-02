@@ -1,0 +1,48 @@
+# S08/S09：受限原生模型 owner 训练步适配器
+
+P5-F02 保持当前。本切片提供可被测试/窄 CLI 边界调用的
+`NativeModelOwnerStep`：绑定 `PreparedDataset` 身份、`TrainPlan` digest、
+`ReferenceSplatModel`、`NativeFp32StepLifecycle` 与 opt-in
+`SamplerTraceBoundary`，对已加载的 prepared RGB 帧执行一步
+forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新。
+**不**切换默认 `TrainingWorker` / 历史 `GpuTrainingStep`。
+
+## 边界
+
+- Owner：`spirula-train::NativeModelOwnerStep`（契约标签
+  `native-model-owner-step-v1`）。
+- 初始化复用参考 seed/`ReferenceSplatModel::initialize`；拒绝
+  `primitive!=3dgs`、量化/fused/split、progressive、非 per-splat、身份失配、
+  非 pinhole/缺 pose·intrinsics/退化未位姿序列。
+- **提交顺序**：`admit_commit_success`（可失败 sink 准入 + cancel）在 GPU/CPU
+  update **之前**；update 成功后 `publish_commit_success` 仅推进 sampler/
+  committed_step，无 sink I/O、无 cancel。sink OOM/oversized/cancel 不会启动
+  update；update 失败则 `retract_commit_admit` 再 abort。生产路径不克隆
+  full-capacity ages 快照。
+- 成功发布后才推进 sampler cursor（及必要的 epoch 回绕）与 lifecycle
+  ages/logical_step；cancel/OOM/submit/timeout/预算/非有限 loss 在提交前使
+  model/ages/sampler/trace commit 不变。accepted timeout settle 后重试不加双龄、
+  不双消费帧。
+- 全容量 radii；host/device 预检计入 model/lifecycle/trace/forward/loss/
+  target/grad/staging；成功或失败后 GPU accounted `current_bytes==0`。
+- CPU 路径接受显式 device-bias；不声称纯 host Metal bit 身份。比较门限沿用
+  FP32 更新门禁 `2e-5+3e-5*|ref|`。
+
+## 仍开放
+
+SSIM 组合切换、densify、checkpoint/resume、量化/fused、S09 常驻设备、UI/
+默认 worker 切换、正式 PSNR/耗时门禁。不推进 P5-F02。
+
+## 验证（focused）
+
+私有 `CARGO_TARGET_DIR=/private/tmp/spirula-native-worker-owner-target`：
+
+- `cargo fmt -p spirula-train -- --check`
+- `cargo clippy -p spirula-train --all-targets -- -D warnings`
+- `SPIRULA_REQUIRE_RENDER_GPU=1 cargo test -p spirula-train --test native_model_owner_step`
+
+覆盖：prepared tiny-COLMAP 构造与拒绝；真实 GPU 一步 + CPU(device-bias)
+对照；两步年龄/trace；cancel；OOM/submit/timeout→settle→retry；host/device
+预算拒绝；injected commit-admit sink OOM 不启动 update。无适配器时 GPU 测试
+跳过；`SPIRULA_REQUIRE_RENDER_GPU=1` 下必须失败。独立审查前不跑完整
+`spirula-xtask verify`。

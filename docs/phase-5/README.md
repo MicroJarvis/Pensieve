@@ -132,5 +132,9 @@ S04.2 的受限发号/完成/消费/提交 trace 见
 [native-sampler-trace.md](native-sampler-trace.md)；对照 pinned DataManager CPU 与
 DISK ready-queue，不切换默认 worker，不关闭完整采样/progressive 门禁。
 
+受限原生模型 owner 训练步适配器见
+[native-model-owner-step.md](native-model-owner-step.md)；prepared 帧一步原生
+forward/RGB/backward/lifecycle，默认 `TrainingWorker`/`GpuTrainingStep` 不变。
+
 本次文档修改的验证记录统一见
 [详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。
