@@ -126,6 +126,24 @@ pub enum Event {
         step: u64,
         label: String,
     },
+    /// Opt-in native owner run admitted (`native-owner-session-cmd-v1`).
+    NativeOwnerStarted {
+        contract: String,
+        session_tag: String,
+        max_steps: u64,
+    },
+    /// Replaceable native owner progress (after owner commit only).
+    NativeOwnerStep {
+        step: u64,
+        max_steps: u64,
+        frame_index: u64,
+        epoch: u64,
+        cursor: u64,
+        loss: f64,
+        splats: u64,
+        active_sh: i32,
+        elapsed_ms: u64,
+    },
     ShutdownComplete,
 }
 
@@ -229,6 +247,36 @@ impl Clone for Event {
                 step: *step,
                 label: label.clone(),
             },
+            Self::NativeOwnerStarted {
+                contract,
+                session_tag,
+                max_steps,
+            } => Self::NativeOwnerStarted {
+                contract: contract.clone(),
+                session_tag: session_tag.clone(),
+                max_steps: *max_steps,
+            },
+            Self::NativeOwnerStep {
+                step,
+                max_steps,
+                frame_index,
+                epoch,
+                cursor,
+                loss,
+                splats,
+                active_sh,
+                elapsed_ms,
+            } => Self::NativeOwnerStep {
+                step: *step,
+                max_steps: *max_steps,
+                frame_index: *frame_index,
+                epoch: *epoch,
+                cursor: *cursor,
+                loss: *loss,
+                splats: *splats,
+                active_sh: *active_sh,
+                elapsed_ms: *elapsed_ms,
+            },
             Self::ShutdownComplete => Self::ShutdownComplete,
         }
     }
@@ -236,7 +284,10 @@ impl Clone for Event {
 
 impl Event {
     pub(crate) fn is_control(&self) -> bool {
-        !matches!(self, Self::Progress(_) | Self::Log { .. })
+        !matches!(
+            self,
+            Self::Progress(_) | Self::Log { .. } | Self::NativeOwnerStep { .. }
+        )
     }
 
     pub(crate) fn is_terminal_for_command(&self) -> bool {
@@ -268,6 +319,12 @@ impl Event {
             // 4×u128 stage walls (64) + splat/rgb8/png counters + dims ≈ 128 + path.
             Self::PreviewPublished { path, .. } => 128 + path.len(),
             Self::CheckpointSaved { label, .. } => 48 + label.len(),
+            Self::NativeOwnerStarted {
+                contract,
+                session_tag,
+                ..
+            } => 48 + contract.len() + session_tag.len(),
+            Self::NativeOwnerStep { .. } => 96,
             Self::ShutdownComplete => 24,
         }
     }

@@ -63,6 +63,17 @@ pub enum CommandPayload {
         request_path: String,
         output_path: String,
     },
+    /// Opt-in native owner run via [`crate::NativeOwnerPresentation`]
+    /// (`native-owner-session-cmd-v1`). Idle|Ready only. Paths stay application-
+    /// owned strings — Slint never receives `PathBuf` / GPU / prepared types.
+    NativeOwnerStart {
+        dataset_path: String,
+        max_steps: u64,
+        seed: u64,
+        session_tag: String,
+    },
+    /// Cooperative stop of an in-flight [`Self::NativeOwnerStart`].
+    NativeOwnerStop,
     Pause,
     Resume,
     Stop {
@@ -82,6 +93,8 @@ impl CommandPayload {
             Self::PrepareOrientedImage { .. } => "prepare_oriented_image",
             Self::PrepareNormalizedMask { .. } => "prepare_normalized_mask",
             Self::Preview { .. } => "preview",
+            Self::NativeOwnerStart { .. } => "native_owner_start",
+            Self::NativeOwnerStop => "native_owner_stop",
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::Stop { .. } => "stop",
@@ -98,6 +111,10 @@ impl CommandPayload {
         matches!(self, Self::Shutdown)
     }
 
+    pub(crate) fn is_native_owner_stop(&self) -> bool {
+        matches!(self, Self::NativeOwnerStop)
+    }
+
     pub(crate) fn is_mutating_probe(&self) -> bool {
         matches!(
             self,
@@ -107,6 +124,7 @@ impl CommandPayload {
                 | Self::PrepareOrientedImage { .. }
                 | Self::PrepareNormalizedMask { .. }
                 | Self::Preview { .. }
+                | Self::NativeOwnerStart { .. }
         )
     }
 
@@ -195,6 +213,30 @@ impl CommandPayload {
                 crate::bound::check_image_path(output_path)?;
                 Ok(())
             }
+            Self::NativeOwnerStart {
+                dataset_path,
+                max_steps,
+                session_tag,
+                ..
+            } => {
+                crate::bound::check_image_path(dataset_path)?;
+                check_label(session_tag, limits)?;
+                if *max_steps == 0 {
+                    return Err(DomainError::try_new(
+                        ErrorCode::ValueOutOfRange,
+                        "native owner max_steps must be > 0",
+                    )
+                    .expect("message")
+                    .with_context(ContextKey::Field, "max_steps")
+                    .expect("field")
+                    .with_context(ContextKey::Expected, "> 0")
+                    .expect("expected")
+                    .with_context(ContextKey::Actual, "0")
+                    .expect("actual"));
+                }
+                Ok(())
+            }
+            Self::NativeOwnerStop => Ok(()),
             _ => Ok(()),
         }
     }
@@ -216,6 +258,12 @@ impl CommandPayload {
                 request_path,
                 output_path,
             } => 32 + request_path.len() + output_path.len(),
+            Self::NativeOwnerStart {
+                dataset_path,
+                session_tag,
+                ..
+            } => 40 + dataset_path.len() + session_tag.len(),
+            Self::NativeOwnerStop => 12,
             Self::Stop { .. } => 12,
             Self::Pause | Self::Resume | Self::Shutdown | Self::Reset => 8,
         }

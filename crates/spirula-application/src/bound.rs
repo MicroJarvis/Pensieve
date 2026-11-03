@@ -325,6 +325,29 @@ pub(crate) fn bound_command_payload(
                 output_path,
             }
         }
+        CommandPayload::NativeOwnerStart {
+            dataset_path,
+            max_steps,
+            seed,
+            session_tag,
+        } => {
+            let dataset_path = if dataset_path.len() > limits.label_max_bytes {
+                omit_label(dataset_path.len())
+            } else {
+                dataset_path
+            };
+            let session_tag = if session_tag.len() > limits.label_max_bytes {
+                omit_label(session_tag.len())
+            } else {
+                session_tag
+            };
+            CommandPayload::NativeOwnerStart {
+                dataset_path,
+                max_steps,
+                seed,
+                session_tag,
+            }
+        }
         other => other,
     }
 }
@@ -477,6 +500,49 @@ pub(crate) fn sanitize_worker_event(
                 summary,
                 error: error.map(|e| bound_error(&e, limits)),
                 published,
+            })
+        }
+        WorkerEvent::NativeOwnerStarted {
+            run_id,
+            command_id,
+            contract,
+            session_tag,
+            max_steps,
+        } => Some(WorkerEvent::NativeOwnerStarted {
+            run_id,
+            command_id,
+            contract: bound_retained_label(contract, limits),
+            session_tag: bound_retained_label(session_tag, limits),
+            max_steps,
+        }),
+        WorkerEvent::NativeOwnerStep {
+            run_id,
+            command_id,
+            step,
+            max_steps,
+            frame_index,
+            epoch,
+            cursor,
+            loss,
+            splats,
+            active_sh,
+            elapsed_ms,
+        } => {
+            if !loss.is_finite() {
+                return None;
+            }
+            Some(WorkerEvent::NativeOwnerStep {
+                run_id,
+                command_id,
+                step,
+                max_steps,
+                frame_index,
+                epoch,
+                cursor,
+                loss,
+                splats,
+                active_sh,
+                elapsed_ms,
             })
         }
         WorkerEvent::RunTerminal {

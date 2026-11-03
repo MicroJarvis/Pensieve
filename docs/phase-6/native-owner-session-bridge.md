@@ -28,9 +28,11 @@ PSNR/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。CLI 窄入口见
 
 ## 仍开放
 
-正式 session CommandPayload 接线、完整 Slint 设计屏、checkpoint/resume、
-eval/PSNR、默认 worker 切换、S09 常驻设备。Presentation/UI probe 见
-[native-owner-ui-bridge.md](native-owner-ui-bridge.md)。不推进 P5-F02 / P6-F01。
+完整 Slint 设计屏、checkpoint/resume、eval/PSNR、默认 worker 切换、S09 常驻
+设备。正式 `CommandPayload`/`submit` 窄接线见
+[native-owner-session-cmd.md](native-owner-session-cmd.md)；Presentation/UI
+probe 见 [native-owner-ui-bridge.md](native-owner-ui-bridge.md)。不推进
+P5-F02 / P6-F01。
 
 ## 验证（focused）
 
