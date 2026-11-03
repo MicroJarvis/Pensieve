@@ -30,8 +30,9 @@ P5-F02 保持当前。本切片把已验证的
 ## 仍开放
 
 完整 P6-F01 业务集成、默认 worker 切换、checkpoint/resume、eval/PSNR、
-S09 常驻、完整 Slint 导航/设计屏。CLI 窄入口仍见
-[native-owner-cli-adapter.md](native-owner-cli-adapter.md)。
+S09 常驻、完整 Slint 导航/设计屏。基于 submit 的 UI session view-model 见
+[native-owner-ui-session-model.md](native-owner-ui-session-model.md)。CLI
+窄入口仍见 [native-owner-cli-adapter.md](native-owner-cli-adapter.md)。
 
 ## 验证（focused）
 

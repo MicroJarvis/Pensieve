@@ -163,8 +163,12 @@ create GPU pipelines, or implement training rules. P6-F07 adds host-frame →
 Slint `Image` upload (software renderer allowed) without depending on
 `spirula-gpu` / `wgpu*`. Opt-in
 [`NativeOwnerViewModel`](phase-6/native-owner-ui-bridge.md) polls
-`NativeOwnerPresentation` start/stop/snapshot without paths or GPU types;
-existing training-preview / presentation-probe binaries stay unchanged.
+`NativeOwnerPresentation` start/stop/snapshot without paths or GPU types
+(compatibility probe). Prefer
+[`NativeOwnerSessionViewModel`](phase-6/native-owner-ui-session-model.md) for
+the formal `submit` mailbox path (host configures paths; Slint only sees
+scalars/strings). Existing training-preview / presentation-probe binaries
+stay unchanged.
 
 ### `spirula-cli`
 
