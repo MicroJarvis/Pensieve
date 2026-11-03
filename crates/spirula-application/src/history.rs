@@ -74,6 +74,11 @@ impl ControlHistory {
         self.max_dropped_control_seq
     }
 
+    /// Controls still held in the ring (may exclude older dropped seqs).
+    pub(crate) fn retained_entries(&self) -> Vec<EventEnvelope> {
+        self.entries.iter().cloned().collect()
+    }
+
     /// Retain a terminal for `command_result` without publishing (post-shutdown).
     pub(crate) fn store_result(&mut self, id: CommandId, envelope: EventEnvelope) {
         self.note_accepted(id);

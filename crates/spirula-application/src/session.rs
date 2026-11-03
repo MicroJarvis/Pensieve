@@ -31,7 +31,7 @@ use crate::ids::{CommandId, IdGen, RunId, SessionId};
 use crate::limits::SessionLimits;
 use crate::native_owner_bridge::NativeOwnerBridgeRequest;
 use crate::native_owner_presentation::{
-    NativeOwnerPresentation, NativeOwnerRunConfig, NativeOwnerRunPhase,
+    NativeOwnerPresentation, NativeOwnerRunConfig, NativeOwnerRunPhase, NativeOwnerRunSnapshot,
 };
 use crate::notify::SubscribeError;
 use crate::notify::{Notifier, Subscription};
@@ -97,6 +97,8 @@ struct State {
     latest_progress: Option<spirula_core::ProgressSnapshot>,
     /// Live save-on-cancel flag shared with the running fake worker.
     active_save_on_cancel: Option<Arc<AtomicBool>>,
+    /// Sticky NativeOwnerStop admitted before `start_work` prepared presentation.
+    pending_native_owner_stop: bool,
     /// Optional disk diagnostics handle (clone of [`Shared::disk_log`]).
     disk_log: Option<DiskLogHandle>,
 }
@@ -146,6 +148,8 @@ struct Shared {
     native_owner: NativeOwnerPresentation,
     /// Test-only CPU request consumed by the next NativeOwnerStart.
     native_owner_cpu: Mutex<Option<NativeOwnerBridgeRequest>>,
+    /// Join handle for the session forwarder (one at a time).
+    native_owner_forwarder: Mutex<Option<JoinHandle<()>>>,
     progress_tx: SyncSender<WorkerEvent>,
     result_tx: SyncSender<WorkerEvent>,
 }
@@ -208,6 +212,7 @@ impl ApplicationService {
             run_ids: IdGen::new(1),
             latest_progress: None,
             active_save_on_cancel: None,
+            pending_native_owner_stop: false,
             disk_log: None,
         };
 
@@ -231,6 +236,7 @@ impl ApplicationService {
             disk_log: disk_handle,
             native_owner: NativeOwnerPresentation::new(),
             native_owner_cpu: Mutex::new(None),
+            native_owner_forwarder: Mutex::new(None),
             progress_tx: progress_tx.clone(),
             result_tx: result_tx.clone(),
         });
@@ -250,9 +256,10 @@ impl ApplicationService {
         })
     }
 
-    /// Presentation handle for UI probes (same owner as session commands).
-    pub fn native_owner_presentation(&self) -> NativeOwnerPresentation {
-        self.shared.native_owner.clone()
+    /// Read-only native-owner presentation snapshot (same owner as session
+    /// commands). Does not clone a mutable [`NativeOwnerPresentation`] handle.
+    pub fn native_owner_snapshot(&self) -> NativeOwnerRunSnapshot {
+        self.shared.native_owner.snapshot()
     }
 
     /// Next [`CommandPayload::NativeOwnerStart`] uses CPU bridge (tests).
@@ -394,6 +401,30 @@ impl ApplicationService {
             let error = sess_error(
                 ErrorCode::CommandInFlight,
                 "a mutating command is already in flight",
+                command.payload.name(),
+            );
+            publish_rejected(
+                &mut st,
+                &self.shared.notifier,
+                command.payload,
+                error.without_source(),
+            );
+            return SubmitOutcome::Rejected { error };
+        }
+
+        // Native owner has no cooperative pause yet — reject before state-gate
+        // so Preparing/Running both return a stable UnimplementedOption (never
+        // report SessionState::Paused while the owner keeps training).
+        if matches!(
+            command.payload,
+            CommandPayload::Pause | CommandPayload::Resume
+        ) && matches!(
+            st.active_payload,
+            Some(CommandPayload::NativeOwnerStart { .. })
+        ) {
+            let error = sess_error(
+                ErrorCode::UnimplementedOption,
+                "pause/resume is not supported for native owner runs",
                 command.payload.name(),
             );
             publish_rejected(
@@ -586,6 +617,13 @@ impl ApplicationService {
         Ok(st.history.replay_control_after(cursor.seq, st.snapshot()))
     }
 
+    /// Controls still retained in the history ring (after any drop watermark).
+    /// Used when a recover cursor itself is behind expired prior-run controls
+    /// but the current run's Started may still be present.
+    pub(crate) fn retained_control_events(&self) -> Vec<EventEnvelope> {
+        lock(&self.shared.state).history.retained_entries()
+    }
+
     pub fn command_result(&self, id: CommandId) -> CommandResult {
         let st = lock(&self.shared.state);
         if st.active_command == Some(id)
@@ -691,6 +729,7 @@ impl Drop for ApplicationService {
             *lock(&st.pause) = false;
             let _ = st.cancel.request(CancelReason::Shutdown);
         }
+        let _ = self.shared.native_owner.stop();
         let _ = self.submit(Command::new(CommandPayload::Shutdown));
         let budget = lock(&self.shared.state).limits.teardown_deadline;
         let end = Instant::now() + budget;
@@ -713,6 +752,8 @@ impl Drop for ApplicationService {
                 force_teardown_terminals(&mut st, &self.shared.notifier);
             }
         }
+        join_native_owner_forwarder(&self.shared);
+        self.shared.native_owner.close();
         // Join the fake worker before Drop returns (no survivors).
         if let Ok(mut w) = self.shared.worker.lock() {
             w.shutdown_join();
@@ -796,6 +837,9 @@ fn admit_native_owner_stop(
         );
         return SubmitOutcome::Rejected { error };
     }
+    // Sticky through admission→start_work: presentation may still be Idle.
+    st.pending_native_owner_stop = true;
+    let _ = st.cancel.request(CancelReason::User);
     let _ = presentation.stop();
     st.history.note_accepted(id);
     publish_control(
@@ -1052,11 +1096,12 @@ fn start_work(shared: &Shared, id: CommandId, payload: CommandPayload) {
         return;
     }
     // Fresh cancel token: do **not** inherit a prior run's reason. Only apply
-    // cancel if Stop/Shutdown is still pending for this admission.
+    // cancel if Stop/Shutdown/native-owner-stop is still pending for this admission.
+    let sticky_native_stop = st.pending_native_owner_stop;
     st.cancel = CancelToken::new();
     if st.pending_shutdown.is_some() {
         let _ = st.cancel.request(CancelReason::Shutdown);
-    } else if st.pending_stop.is_some() {
+    } else if st.pending_stop.is_some() || sticky_native_stop {
         let _ = st.cancel.request(CancelReason::User);
     }
     *lock(&st.pause) = false;
@@ -1233,18 +1278,52 @@ fn start_work(shared: &Shared, id: CommandId, payload: CommandPayload) {
             seed,
             session_tag,
         } => {
+            // Prior forwarder must drain before another start owns the presentation.
+            join_native_owner_forwarder(shared);
             transition(
                 &mut st,
                 &shared.notifier,
                 SessionState::Preparing,
                 "native_owner_start",
             );
+            let sticky_stop = st.pending_native_owner_stop || cancel.is_cancelled();
             let cpu = lock(&shared.native_owner_cpu).take();
             let presentation = shared.native_owner.clone();
             let progress_tx = shared.progress_tx.clone();
             let result_tx = shared.result_tx.clone();
             let limits = st.limits.clone();
             drop(st);
+
+            if sticky_stop {
+                let mut st = lock(&shared.state);
+                st.pending_native_owner_stop = false;
+                // Preserve the first cancel reason (Stop→User, Shutdown→Shutdown).
+                let reason = cancel.reason().unwrap_or(CancelReason::User);
+                finish_active(
+                    &mut st,
+                    &shared.notifier,
+                    id,
+                    RunOutcome::Canceled {
+                        step: 0,
+                        reason,
+                        saved_checkpoint: None,
+                    },
+                    Some(run_id),
+                );
+                complete_pending_stop(&mut st, &shared.notifier);
+                // Preparing was entered before the sticky check; leave it so
+                // the next start can admit (generic Stop during Preparing
+                // never entered Stopping).
+                if !st.shutdown_done && st.phase != SessionState::Closed {
+                    transition(
+                        &mut st,
+                        &shared.notifier,
+                        SessionState::Ready,
+                        "native_owner_sticky_stop",
+                    );
+                }
+                return;
+            }
 
             let start_result = if let Some(request) = cpu {
                 presentation.start_cpu(request)
@@ -1262,6 +1341,7 @@ fn start_work(shared: &Shared, id: CommandId, payload: CommandPayload) {
 
             if let Err(error) = start_result {
                 let mut st = lock(&shared.state);
+                st.pending_native_owner_stop = false;
                 let outcome = if error.code() == ErrorCode::Canceled {
                     RunOutcome::Canceled {
                         step: 0,
@@ -1271,13 +1351,27 @@ fn start_work(shared: &Shared, id: CommandId, payload: CommandPayload) {
                 } else {
                     RunOutcome::Failed { error }
                 };
+                let next = if matches!(outcome, RunOutcome::Failed { .. }) {
+                    SessionState::Failed
+                } else {
+                    SessionState::Ready
+                };
                 finish_active(&mut st, &shared.notifier, id, outcome, Some(run_id));
                 complete_pending_stop(&mut st, &shared.notifier);
+                if !st.shutdown_done && st.phase != SessionState::Closed {
+                    transition(&mut st, &shared.notifier, next, "native_owner_start_failed");
+                }
                 return;
+            }
+
+            // Stop may have arrived while configure/start ran.
+            if cancel.is_cancelled() {
+                let _ = presentation.stop();
             }
 
             {
                 let mut st = lock(&shared.state);
+                st.pending_native_owner_stop = false;
                 // Emit Started on the control path before the forwarder can
                 // race a RunTerminal through the result-first mailbox.
                 publish_control(
@@ -1300,7 +1394,7 @@ fn start_work(shared: &Shared, id: CommandId, payload: CommandPayload) {
             }
 
             let session_cancel = cancel;
-            thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name("spirula-native-owner-forward".into())
                 .spawn(move || {
                     forward_native_owner_run(
@@ -1315,6 +1409,7 @@ fn start_work(shared: &Shared, id: CommandId, payload: CommandPayload) {
                     );
                 })
                 .expect("spawn native owner forwarder");
+            *lock(&shared.native_owner_forwarder) = Some(handle);
         }
         other => {
             finish_active(
@@ -1350,8 +1445,8 @@ fn forward_native_owner_run(
 
     // NativeOwnerStarted is published synchronously from start_work so the
     // result-first mailbox cannot drop it behind RunTerminal.
+    // No fabricated wall-clock terminal: wait for presentation terminal or cancel.
     let mut last_step = 0_u64;
-    let deadline = Instant::now() + Duration::from_secs(600);
     loop {
         if session_cancel.is_cancelled() {
             let _ = presentation.stop();
@@ -1414,30 +1509,48 @@ fn forward_native_owner_run(
             }
         }
 
-        let terminal = match snap.phase {
-            NativeOwnerRunPhase::Finished => Some(TerminalOutcome::Completed { step: snap.step }),
-            NativeOwnerRunPhase::Cancelled => Some(TerminalOutcome::Canceled {
-                step: snap.step,
-                reason: CancelReason::User,
-                saved_checkpoint: None,
-            }),
-            NativeOwnerRunPhase::Failed => {
-                let code = snap
-                    .error_code
-                    .as_deref()
-                    .and_then(|text| ErrorCode::parse(text).ok())
-                    .unwrap_or(ErrorCode::Internal);
-                let message = snap
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| "native owner failed".into());
-                let error = DomainError::try_new(code, message).expect("message");
-                Some(TerminalOutcome::Failed { error })
-            }
-            _ => None,
-        };
-
-        if let Some(outcome) = terminal {
+        let terminal_phase = matches!(
+            snap.phase,
+            NativeOwnerRunPhase::Finished
+                | NativeOwnerRunPhase::Cancelled
+                | NativeOwnerRunPhase::Failed
+        );
+        if terminal_phase {
+            // Snapshot may show terminal before `active=false`. Drain/join the
+            // presentation worker before the session terminal so restart cannot
+            // overlap a still-running owner step.
+            presentation.await_worker_drained();
+            let snap = presentation.snapshot();
+            let outcome = match snap.phase {
+                NativeOwnerRunPhase::Finished => TerminalOutcome::Completed { step: snap.step },
+                NativeOwnerRunPhase::Cancelled => TerminalOutcome::Canceled {
+                    step: snap.step,
+                    // First request on the session token wins (User vs Shutdown).
+                    reason: session_cancel.reason().unwrap_or(CancelReason::User),
+                    saved_checkpoint: None,
+                },
+                NativeOwnerRunPhase::Failed => {
+                    let code = snap
+                        .error_code
+                        .as_deref()
+                        .and_then(|text| ErrorCode::parse(text).ok())
+                        .unwrap_or(ErrorCode::Internal);
+                    let message = snap
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "native owner failed".into());
+                    TerminalOutcome::Failed {
+                        error: DomainError::try_new(code, message).expect("message"),
+                    }
+                }
+                other => TerminalOutcome::Failed {
+                    error: DomainError::try_new(
+                        ErrorCode::Internal,
+                        format!("native owner drained in unexpected phase {other:?}"),
+                    )
+                    .expect("message"),
+                },
+            };
             let final_progress = ProgressSnapshot::try_new(
                 snap.step,
                 Some(snap.max_steps.max(max_steps).max(snap.step)),
@@ -1460,29 +1573,13 @@ fn forward_native_owner_run(
             }
             return;
         }
-
-        if Instant::now() >= deadline {
-            let event = WorkerEvent::RunTerminal {
-                run_id,
-                command_id,
-                outcome: TerminalOutcome::Failed {
-                    error: DomainError::try_new(
-                        ErrorCode::Internal,
-                        "native owner forwarder timed out",
-                    )
-                    .expect("message"),
-                },
-                checkpoint_label: None,
-                save_failed: false,
-                final_progress: None,
-            };
-            if let Some(event) = sanitize_worker_event(event, &limits) {
-                let _ = result_tx.send(event);
-            }
-            let _ = presentation.stop();
-            return;
-        }
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn join_native_owner_forwarder(shared: &Shared) {
+    if let Some(handle) = lock(&shared.native_owner_forwarder).take() {
+        let _ = handle.join();
     }
 }
 
@@ -1997,6 +2094,8 @@ fn apply_worker_event(shared: &Shared, event: WorkerEvent) {
                 }
                 finish_active(&mut st, &shared.notifier, command_id, outcome, Some(run_id));
                 complete_pending_stop(&mut st, &shared.notifier);
+                drop(st);
+                join_native_owner_forwarder(shared);
                 return;
             }
             let _ = checkpoint_label; // canonical label lives on outcome after sanitize
@@ -2120,6 +2219,9 @@ fn apply_worker_event(shared: &Shared, event: WorkerEvent) {
             }
             finish_active(&mut st, &shared.notifier, command_id, outcome, Some(run_id));
             complete_pending_stop(&mut st, &shared.notifier);
+            // Forwarder has already posted this terminal; join so restart is clean.
+            drop(st);
+            join_native_owner_forwarder(shared);
         }
     }
 }
@@ -2167,6 +2269,7 @@ fn finish_active(
     st.active_payload = None;
     st.latest_progress = None;
     st.active_save_on_cancel = None;
+    st.pending_native_owner_stop = false;
     *lock(&st.pause) = false;
 }
 

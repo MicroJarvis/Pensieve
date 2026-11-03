@@ -9,7 +9,7 @@ use spirula_application::{
     NATIVE_OWNER_SESSION_CMD_CONTRACT, NativeOwnerBridgeMode, NativeOwnerBridgeRequest,
     SessionLimits, SessionState, SubmitOutcome,
 };
-use spirula_core::{ErrorCode, OutcomeView, TrainConfig};
+use spirula_core::{CancelReason, ErrorCode, OutcomeView, TrainConfig};
 use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, TrainPlanRequest,
@@ -252,7 +252,7 @@ fn mailbox_cpu_run_emits_started_progress_and_one_terminal() {
     // Observe presentation progress while Running.
     assert!(
         app.wait_until(Duration::from_secs(5), |_| {
-            app.native_owner_presentation().snapshot().step >= 1
+            app.native_owner_snapshot().step >= 1
         }),
         "expected presentation step progress"
     );
@@ -351,11 +351,36 @@ fn generic_stop_also_cancels_native_owner() {
     let terminal = wait_terminal(&app, id);
     match terminal.event {
         Event::Completed {
-            outcome: OutcomeView::Canceled { .. },
-        } => {}
+            outcome: OutcomeView::Canceled { reason, .. },
+        } => assert_eq!(reason, CancelReason::User),
         other => panic!("expected canceled via Stop, got {other:?}"),
     }
     wait_ready(&app);
+}
+
+#[test]
+fn shutdown_preserves_cancel_reason_on_native_owner() {
+    // Independent shutdown harness: first cancel reason on the session token
+    // must survive sticky/forwarder terminal mapping (not hard-coded User).
+    let app = service();
+    app.set_native_owner_cpu_request_for_test(cpu_request(10_000));
+    let id = accept(&app, start_payload(10_000));
+    assert!(app.wait_until(Duration::from_secs(5), |s| s.active_command == Some(id)));
+    match app.submit(Command::new(CommandPayload::Shutdown)) {
+        SubmitOutcome::Accepted { .. } => {}
+        SubmitOutcome::Rejected { error } => panic!("shutdown rejected: {error}"),
+    }
+    let terminal = wait_terminal(&app, id);
+    match terminal.event {
+        Event::Completed {
+            outcome: OutcomeView::Canceled { reason, .. },
+        } => assert_eq!(
+            reason,
+            CancelReason::Shutdown,
+            "native owner terminal must keep Shutdown reason"
+        ),
+        other => panic!("expected Shutdown cancel, got {other:?}"),
+    }
 }
 
 #[test]

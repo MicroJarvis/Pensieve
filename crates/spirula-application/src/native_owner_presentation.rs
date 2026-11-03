@@ -102,12 +102,23 @@ struct Shared {
     next_run: AtomicU64,
     shutting_down: AtomicBool,
     active: AtomicBool,
+    /// Count of live [`NativeOwnerPresentation`] handles (not the worker's
+    /// `Arc<Shared>`). Only the last external release cancels/joins.
+    external_handles: AtomicU64,
 }
 
 /// Shared presentation bridge: configure → start/stop → poll [`Self::snapshot`].
-#[derive(Clone)]
 pub struct NativeOwnerPresentation {
     shared: Arc<Shared>,
+}
+
+impl Clone for NativeOwnerPresentation {
+    fn clone(&self) -> Self {
+        self.shared.external_handles.fetch_add(1, Ordering::AcqRel);
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
 }
 
 impl NativeOwnerPresentation {
@@ -121,6 +132,7 @@ impl NativeOwnerPresentation {
                 next_run: AtomicU64::new(1),
                 shutting_down: AtomicBool::new(false),
                 active: AtomicBool::new(false),
+                external_handles: AtomicU64::new(1),
             }),
         }
     }
@@ -266,23 +278,37 @@ impl NativeOwnerPresentation {
             };
         }
 
-        let handle = self.clone();
+        // Worker holds `Arc<Shared>` only — not `NativeOwnerPresentation` — so the
+        // last external handle can Drop→close()/join without being pinned by the
+        // worker's strong Presentation clone.
+        let shared = Arc::clone(&self.shared);
         let cancel = self.shared.cancel.lock().expect("cancel").clone();
         let worker = thread::Builder::new()
             .name("spirula-native-owner-presentation".into())
             .spawn(move || {
+                let apply = |event: &NativeOwnerBridgeEvent| {
+                    let mut snap = shared.snapshot.lock().expect("snapshot");
+                    if snap.run_id != run_id {
+                        return;
+                    }
+                    apply_event_to_snapshot(&mut snap, event);
+                };
                 let mut on_event = |event: &NativeOwnerBridgeEvent| {
-                    handle.apply_event(run_id, event);
+                    apply(event);
                 };
                 match work(&cancel, &mut on_event) {
                     Ok(report) => {
-                        if handle.snapshot().terminal_count == 0 {
-                            handle.apply_event(run_id, &terminal_as_event(report.terminal));
+                        let terminal_count =
+                            shared.snapshot.lock().expect("snapshot").terminal_count;
+                        if terminal_count == 0 {
+                            apply(&terminal_as_event(report.terminal));
                         }
                     }
                     Err(error) => {
-                        if handle.snapshot().terminal_count == 0 {
-                            let after = handle.snapshot().step;
+                        let after = shared.snapshot.lock().expect("snapshot").step;
+                        let terminal_count =
+                            shared.snapshot.lock().expect("snapshot").terminal_count;
+                        if terminal_count == 0 {
                             let terminal = if error.code() == ErrorCode::Canceled {
                                 NativeOwnerBridgeEvent::Cancelled { after_steps: after }
                             } else {
@@ -291,11 +317,11 @@ impl NativeOwnerPresentation {
                                     error: error.without_source(),
                                 }
                             };
-                            handle.apply_event(run_id, &terminal);
+                            apply(&terminal);
                         }
                     }
                 }
-                handle.shared.active.store(false, Ordering::Release);
+                shared.active.store(false, Ordering::Release);
             })
             .map_err(|e| {
                 self.shared.active.store(false, Ordering::Release);
@@ -347,6 +373,18 @@ impl NativeOwnerPresentation {
         }
         self.shared.active.store(false, Ordering::Release);
     }
+
+    /// Block until the presentation worker has cleared `active` and the join
+    /// handle is reaped. Session forwarders call this **before** posting a
+    /// session `RunTerminal` so restart cannot race a still-running worker.
+    pub fn await_worker_drained(&self) {
+        while self.shared.active.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(handle) = self.shared.worker.lock().expect("worker").take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Default for NativeOwnerPresentation {
@@ -357,7 +395,11 @@ impl Default for NativeOwnerPresentation {
 
 impl Drop for NativeOwnerPresentation {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.shared) == 1 {
+        // Only the last *external* Presentation handle cancels/joins. The
+        // worker holds `Arc<Shared>` only and never runs this Drop. Temporary
+        // clones (e.g. session forwarder) must not cancel an owned run.
+        let prev = self.shared.external_handles.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
             self.close();
         }
     }
@@ -450,6 +492,10 @@ fn apply_event_to_snapshot(snap: &mut NativeOwnerRunSnapshot, event: &NativeOwne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_owner_bridge::{
+        NativeOwnerBridgeEvent, NativeOwnerBridgeMode, NativeOwnerBridgeReport,
+        NativeOwnerBridgeTerminal,
+    };
 
     #[test]
     fn cancellation_error_before_bridge_start_maps_to_cancelled() {
@@ -465,5 +511,121 @@ mod tests {
         assert_eq!(snapshot.phase, NativeOwnerRunPhase::Cancelled);
         assert_eq!(snapshot.terminal_count, 1);
         assert!(!snapshot.progress_after_terminal);
+    }
+
+    #[test]
+    fn temporary_clone_drop_does_not_cancel_active_run() {
+        let presentation = NativeOwnerPresentation::new();
+        let cancel_seen = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancel_seen);
+        presentation
+            .spawn_run(1, "clone-drop".into(), move |cancel, on_event| {
+                on_event(&NativeOwnerBridgeEvent::Started {
+                    contract: "native-owner-session-bridge-v1",
+                    plan_digest: "p".into(),
+                    prepared_digest: "d".into(),
+                    max_steps: 1,
+                    mode: NativeOwnerBridgeMode::Cpu,
+                });
+                // Ignoring cancel would let a mistaken Drop still report
+                // Finished — poll the token so a false cancel fails the run.
+                for _ in 0..20 {
+                    if cancel.is_cancelled() {
+                        cancel_flag.store(true, Ordering::Release);
+                        cancel.check()?;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    !cancel.is_cancelled(),
+                    "temporary Presentation clone Drop must not cancel the worker token"
+                );
+                on_event(&NativeOwnerBridgeEvent::Finished {
+                    steps_committed: 1,
+                    elapsed_ms: 100,
+                });
+                Ok(NativeOwnerBridgeReport {
+                    contract: "native-owner-session-bridge-v1",
+                    terminal: NativeOwnerBridgeTerminal::Finished { steps_committed: 1 },
+                    events: Vec::new(),
+                })
+            })
+            .expect("spawn");
+
+        let probe = presentation.clone();
+        assert_eq!(probe.snapshot().phase, presentation.snapshot().phase);
+        drop(probe);
+
+        let snap = presentation.wait_until_terminal(Duration::from_secs(2));
+        assert!(
+            !cancel_seen.load(Ordering::Acquire),
+            "worker observed cancel after temporary clone drop"
+        );
+        assert_eq!(
+            snap.phase,
+            NativeOwnerRunPhase::Finished,
+            "dropping a temporary clone must not cancel the owned run"
+        );
+        assert_eq!(snap.terminal_count, 1);
+    }
+
+    #[test]
+    fn await_worker_drained_blocks_until_active_clears_after_terminal() {
+        let presentation = NativeOwnerPresentation::new();
+        presentation
+            .spawn_run(1, "drain-after-terminal".into(), |_cancel, on_event| {
+                on_event(&NativeOwnerBridgeEvent::Started {
+                    contract: "native-owner-session-bridge-v1",
+                    plan_digest: "p".into(),
+                    prepared_digest: "d".into(),
+                    max_steps: 1,
+                    mode: NativeOwnerBridgeMode::Cpu,
+                });
+                on_event(&NativeOwnerBridgeEvent::Finished {
+                    steps_committed: 1,
+                    elapsed_ms: 0,
+                });
+                // Terminal snapshot is visible while the worker is still alive.
+                thread::sleep(Duration::from_millis(100));
+                Ok(NativeOwnerBridgeReport {
+                    contract: "native-owner-session-bridge-v1",
+                    terminal: NativeOwnerBridgeTerminal::Finished { steps_committed: 1 },
+                    events: Vec::new(),
+                })
+            })
+            .expect("spawn");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while presentation.snapshot().phase != NativeOwnerRunPhase::Finished {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout waiting for terminal snapshot"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Counterexample window: Finished is already visible, worker still
+        // sleeping. Drain must block through that window before restart.
+        let blocked = std::time::Instant::now();
+        presentation.await_worker_drained();
+        assert!(
+            blocked.elapsed() >= Duration::from_millis(40),
+            "await_worker_drained must wait past terminal-before-active-clear"
+        );
+        // Restart is permitted only after drain.
+        presentation
+            .spawn_run(1, "after-drain".into(), |_cancel, on_event| {
+                on_event(&NativeOwnerBridgeEvent::Finished {
+                    steps_committed: 0,
+                    elapsed_ms: 0,
+                });
+                Ok(NativeOwnerBridgeReport {
+                    contract: "native-owner-session-bridge-v1",
+                    terminal: NativeOwnerBridgeTerminal::Finished { steps_committed: 0 },
+                    events: Vec::new(),
+                })
+            })
+            .expect("restart after drain");
+        let snap = presentation.wait_until_terminal(Duration::from_secs(2));
+        assert_eq!(snap.phase, NativeOwnerRunPhase::Finished);
     }
 }

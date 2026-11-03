@@ -15,8 +15,11 @@ P6-F01/P6-F03。既有 presentation probe
   cache；host `configure(NativeOwnerHostConfig)` 拥有 dataset path；
   `start`/`stop` 只经 `ApplicationService::submit`；**不**调用
   `NativeOwnerPresentation::start`。
-- `poll`/`refresh`：drain live events；seq gap → `replay` / resync；Started
-  与终态各一次；terminal 后忽略 progress。
+- `poll`/`refresh`：drain live events；seq gap 时用 **pre-gap cursor**
+  `replay`（见 [native-owner-session-integrity.md](native-owner-session-integrity.md)）；
+  事件按 session+command 归属；Started 与终态各一次；terminal 后忽略
+  progress；不从 Step 伪造 Started。
+- 通知 fanout：**满队列丢弃新事件**（非 drop-oldest）。
 - UI：`NativeOwnerSessionViewModel` 暴露 phase/status/progress 与
   can_start/can_stop 等标量/`SharedString`；Slint 回调无 path；
   `configure_host` 仅 host/bin/test。
