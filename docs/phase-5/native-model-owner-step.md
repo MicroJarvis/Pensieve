@@ -33,6 +33,10 @@ forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新�
 SSIM 组合切换、densify、checkpoint/resume、量化/fused、S09 常驻设备、UI/
 默认 worker 切换、正式 PSNR/耗时门禁。不推进 P5-F02。
 
+应用侧有界多步桥接见
+[native-owner-session-bridge.md](../phase-6/native-owner-session-bridge.md)
+（opt-in；不替换本适配器或默认 worker）。
+
 ## 验证（focused）
 
 私有 `CARGO_TARGET_DIR=/private/tmp/spirula-native-worker-owner-target`：

@@ -1,0 +1,42 @@
+# S21 先行：opt-in native owner session bridge
+
+P5-F02 保持当前。本切片在 `spirula-application` 增加窄的 opt-in 服务
+`run_native_owner_bridge`（契约 `native-owner-session-bridge-v1`）：接受已准入
+的 `TrainPlan` + `PreparedDataset` 身份 + 生效 `TrainConfig`，经 AD-P6-F07-01
+打开 GPU，构造 `NativeModelOwnerStep`，合作地跑有界 `max_steps`，并排放类型化
+Started / StepCommitted / Failed / Cancelled / Finished。
+
+**不**新建第二套 session 状态机，**不**替换默认 `TrainingWorker`，**不**实现
+CLI/UI，**不**声称 PSNR/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。
+
+## 边界
+
+- Owner 服务：`spirula-application::native_owner_bridge`；训练语义仍在
+  `spirula-train::NativeModelOwnerStep`（见
+  [native-model-owner-step.md](../phase-5/native-model-owner-step.md)）。
+- UI/CLI 不得直接碰 GPU/IO；后续只经本服务或既有 session mailbox。
+- Progress（`StepCommitted`）仅在 owner 提交成功后排放；取消/失败后不再排放
+  progress；终态事件恰好一次，由 application 拥有。
+- Preflight：`max_steps > 0` 且 ≤ plan iterations；plan digest；prepared
+  `dataset_id`；config.primitive 与 resolved 对齐；host/device budgets 下限。
+- Cancel：启动前 cancel → 无 Started；Started 后 / 步边界 cancel →
+  `Cancelled`；GPU 步内 cancel 遵循 owner 语义（未提交则 `steps_committed`
+  不增加）。
+- 每步后与结束时 GPU accounted `current_bytes==0`（Gpu 模式）。
+
+## 仍开放
+
+正式 session CommandPayload 接线、CLI adapter、Slint view model、checkpoint/
+resume、eval/PSNR、默认 worker 切换、S09 常驻设备。不推进 P5-F02 / P6-F01。
+
+## 验证（focused）
+
+私有 `CARGO_TARGET_DIR=/private/tmp/spirula-native-session-bridge-target`：
+
+- `cargo fmt -p spirula-application -- --check`
+- `cargo clippy -p spirula-application --all-targets -- -D warnings`
+- `SPIRULA_REQUIRE_RENDER_GPU=1 cargo test -p spirula-application --test native_owner_bridge`
+
+覆盖：CPU 生命周期事件序；真实 GPU 两步；启动前/步边界 cancel；身份/预算/
+max_steps/unsupported 拒绝；终态唯一且无失败后 progress。独立审查前不跑完整
+`spirula-xtask verify`。
