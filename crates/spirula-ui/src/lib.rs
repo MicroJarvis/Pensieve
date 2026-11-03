@@ -5,8 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+mod native_owner_view;
 mod probe_driver;
 
+pub use native_owner_view::{NativeOwnerViewModel, NativeOwnerViewState};
 pub use probe_driver::{ProbeDriver, ProbeStep, drive_owner};
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer, SharedString};
