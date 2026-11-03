@@ -83,6 +83,8 @@ owner 消费，绑定实际 plan/config 及自动尺度阈值，135 组原版尺
 有效多尺度明确拒绝。多尺度、SCIELAB/FLIP、常驻归约仍开放，P5-F02 不提升。
 2026-11-03，该损失切片整合会话修复后 required-GPU verify 8/8（262.7 s）；
 完整 workspace tests 通过，数值、取消/故障、两步更新和证据归档详见损失契约。
+下一步多尺度实现须遵循[原版实际反向观察](native-multiscale-evidence.md)：
+部分 mask 与单行/列的原版 VJP 和标量 FD 存在明确差异，不能自行替换池化伴随。
 
 S04/S08 的[原生步调度](native-step-schedule.md)把有效优化器字段 + frame_scale
 + logical step 解析为 `NativeFp32UpdateConfig`/active SH，并在真实 GPU
