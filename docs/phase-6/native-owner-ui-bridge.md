@@ -7,7 +7,9 @@ application presentation 快照，并提供 headless-testable
 不接触 `wgpu` / `GpuContext` / `PreparedDataset` / 文件系统路径。
 
 **不**新建第二套 session 状态机，**不**替换默认 `TrainingWorker` 或既有
-Slint 屏，**不**声称视觉抛光或 PSNR。正式 session `CommandPayload` 接线仍开放。
+Slint 屏，**不**声称视觉抛光或 PSNR。正式 session `CommandPayload`/`submit`
+窄接线见 [native-owner-session-cmd.md](native-owner-session-cmd.md)（不关闭
+P6-F01）。
 
 ## 边界
 

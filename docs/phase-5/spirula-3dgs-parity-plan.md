@@ -521,8 +521,9 @@ S03 的[参考种子数值切片](seed-initialization.md)已具备可复算实�
   `NativeModelOwnerStep` 并排放类型化进度/终态；窄 CLI
   [`train-native-owner`](../phase-6/native-owner-cli-adapter.md) 经该服务输出
   JSON lines；[presentation/UI probe](../phase-6/native-owner-ui-bridge.md)
-  暴露 start/stop/snapshot（无 GPU/IO 类型进 Slint）。默认 worker 与正式
-  CommandPayload/完整 help/设计屏仍待。
+  暴露 start/stop/snapshot（无 GPU/IO 类型进 Slint）；窄
+  [`NativeOwnerStart`/`Stop` CommandPayload](../phase-6/native-owner-session-cmd.md)
+  经既有 `submit` 邮箱接线。默认 worker 与完整 help/设计屏仍待。
 
 **S22 — Slint 真实训练可视化（P6-F03–P6-F06）**
 

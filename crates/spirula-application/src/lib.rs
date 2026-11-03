@@ -51,7 +51,7 @@ pub use presentation::{
     produce_presentation_frame_once,
 };
 pub use preview_ops::PreviewSummary;
-pub use session::{ApplicationService, SubscribeHandoffError};
+pub use session::{ApplicationService, NATIVE_OWNER_SESSION_CMD_CONTRACT, SubscribeHandoffError};
 pub use state::SessionState;
 pub use training_presentation::{
     TrainingPngSummary, admit_train_plan, produce_training_frame_from_checkpoint,

@@ -337,6 +337,26 @@ fn format_event_line(envelope: &EventEnvelope) -> String {
         Event::CheckpointSaved { step, label } => {
             format!("checkpoint step={step} label={label}\n")
         }
+        Event::NativeOwnerStarted {
+            contract,
+            session_tag,
+            max_steps,
+        } => format!(
+            "native-owner-started contract={contract} tag={session_tag} max_steps={max_steps}\n"
+        ),
+        Event::NativeOwnerStep {
+            step,
+            max_steps,
+            frame_index,
+            epoch,
+            cursor,
+            loss,
+            splats,
+            active_sh,
+            elapsed_ms,
+        } => format!(
+            "native-owner-step {step}/{max_steps} frame={frame_index} epoch={epoch} cursor={cursor} loss={loss} splats={splats} sh={active_sh} elapsed_ms={elapsed_ms}\n"
+        ),
         Event::ShutdownComplete => "shutdown-complete\n".into(),
     }
 }

@@ -137,19 +137,23 @@ publishes host `PresentedFrame` values through a capacity-1 latest-frame slot,
 (P4-F06) one `Preview` command that loads via `spirula-io` and renders via
 the render-owned headless facade, and an opt-in
 [`run_native_owner_bridge`](phase-6/native-owner-session-bridge.md) that runs
-bounded `NativeModelOwnerStep` iterations with typed progress/terminal events
-(does not create a second session SM or replace the historical training
-worker). State mutations are serialized through one owner mutex (callers and
-the mailbox loop); UI/CLI must not duplicate the business state machine.
-Public deps: `spirula-core`, narrow `spirula-gpu` for presentation and this
-bridge (AD-P6-F07-01), `spirula-io`, `spirula-render` for preview and
-`spirula-train` for early training/snapshot/resume bridges. Complete shared
-training/eval lifecycle integration remains pending under P6-F01. Bindings:
+bounded `NativeModelOwnerStep` iterations with typed progress/terminal events,
+admitted through formal
+[`NativeOwnerStart`/`NativeOwnerStop`](phase-6/native-owner-session-cmd.md)
+on the existing `submit` mailbox (does not create a second session SM or
+replace the historical training worker). State mutations are serialized
+through one owner mutex (callers and the mailbox loop); UI/CLI must not
+duplicate the business state machine. Public deps: `spirula-core`, narrow
+`spirula-gpu` for presentation and this bridge (AD-P6-F07-01), `spirula-io`,
+`spirula-render` for preview and `spirula-train` for early
+training/snapshot/resume bridges. Complete shared training/eval lifecycle
+integration remains pending under P6-F01. Bindings:
 [phase-1/application.md](phase-1/application.md),
 [phase-1/cli.md](phase-1/cli.md),
 [phase-4/preview-output.md](phase-4/preview-output.md),
 [phase-6/presentation-path.md](phase-6/presentation-path.md),
-[phase-6/native-owner-session-bridge.md](phase-6/native-owner-session-bridge.md).
+[phase-6/native-owner-session-bridge.md](phase-6/native-owner-session-bridge.md),
+[phase-6/native-owner-session-cmd.md](phase-6/native-owner-session-cmd.md).
 
 ### `spirula-ui`
 
