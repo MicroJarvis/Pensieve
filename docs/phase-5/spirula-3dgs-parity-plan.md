@@ -516,11 +516,13 @@ S03 的[参考种子数值切片](seed-initialization.md)已具备可复算实�
   无源码训练包能跑加载/训练/eval/保存/新进程恢复。
 - 验收：子进程冲突/非法组合/中断/恢复，CLI/application 的状态/错误/结果一致；
   P6 完整完成仍需其余集成门禁，不因早期命令存在而提前标记。
-- **先行证据（不关闭 S21/P6-F01/P6-F02）**：[opt-in native owner session
+- **先行证据（不关闭 S21/S22/P6-F01/P6-F02）**：[opt-in native owner session
   bridge](../phase-6/native-owner-session-bridge.md) 可在 application 内跑有界
   `NativeModelOwnerStep` 并排放类型化进度/终态；窄 CLI
   [`train-native-owner`](../phase-6/native-owner-cli-adapter.md) 经该服务输出
-  JSON lines。默认 worker 与正式 CommandPayload/完整 help/UI 接线仍待。
+  JSON lines；[presentation/UI probe](../phase-6/native-owner-ui-bridge.md)
+  暴露 start/stop/snapshot（无 GPU/IO 类型进 Slint）。默认 worker 与正式
+  CommandPayload/完整 help/设计屏仍待。
 
 **S22 — Slint 真实训练可视化（P6-F03–P6-F06）**
 
