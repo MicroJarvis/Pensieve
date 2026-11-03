@@ -13,6 +13,7 @@ Checked-in fixtures (Rust tests use `include_str!` only):
 - `fixtures/train-optim/native-multiscale-allmask.json` — 32 all-masked boundary
 - `fixtures/train-optim/native-multiscale-underflow.json` — 16 dense FP32 FTZ tiny-residual
 - `fixtures/train-optim/native-multiscale-sparse-underflow.json` — 16 sparse whole-reduce `/N` FTZ
+- `fixtures/train-optim/native-score-map.json` — 304 plain/BT raw map cases, including interior low-variance mask/saturation witnesses
 
 Production VJP is **not** the exact adjoint of masked mean pooling; see
 `docs/phase-5/native-multiscale-evidence.md`. Gate remains `2e-5`. Current RGB

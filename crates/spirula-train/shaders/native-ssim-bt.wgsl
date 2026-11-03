@@ -1,11 +1,13 @@
 // spirula-shader: native-ssim-bt version: 1
 // Blur-tolerant one-scale SSIM multipass (ssim_bt_blur / ssim_bt_bwd /
 // ssim_bt_blur_adj). Three-buffer ABI; O(N·window). Extended uniform carries
-// radius + Gaussian taps. Workspace pixel (12 u32): r,t,kept,pad,b,norm.
+// radius + Gaussian taps. Packed input: 12 u32/pixel; scratch: 32 u32/pixel.
+// Scratch slot31 is the blur norm, live through gather_blur; full map derives
+// from saved SSIM slot0. Contractions reproduce the pinned Metal arithmetic.
 struct Params {
   count:u32, width:u32, height:u32, radius:u32,
   tap0:f32, tap1:f32, tap2:f32, tap3:f32,
-  tap4:f32, tap5:f32, tap6:f32, _pad0:f32,
+  tap4:f32, tap5:f32, tap6:f32, map_mode:u32,
   loss_w:f32, map_w:f32, sat:f32, has_mask:u32,
 }
 @group(0) @binding(0) var<uniform> p:Params;
@@ -53,18 +55,29 @@ fn blur_at(x:i32,y:i32,c:u32)->f32{
  if(!in_img(x,y)){return 0.0;}
  return sf(PW*idx(x,y)+8u+c);
 }
+fn coverage_horiz(cx:i32,yy:i32)->f32{
+ var acc=0.0;
+ var first=0.0;
+ for(var d=1;d<=HALO;d++){
+  let w=gauss(HALO-d);
+  let ml=select(0.0,1.0,kept_at(cx-d,yy));
+  let mr=select(0.0,1.0,kept_at(cx+d,yy));
+  acc=fma(w,ml+mr,acc);
+ }
+ acc=fma(gauss(HALO),select(0.0,1.0,kept_at(cx,yy)),acc);
+ return acc;
+}
 fn coverage(cx:i32,cy:i32)->f32{
  var acc=0.0;
- for(var dy=-HALO;dy<=HALO;dy++){
-  var row=0.0;let yy=cy+dy;
-  if(yy<0 || yy>=i32(p.height)){row=GAUSS_SUM;}
-  else{
-   for(var dx=-HALO;dx<=HALO;dx++){
-    row+=gauss(HALO-abs(dx))*select(0.0,1.0,kept_at(cx+dx,yy));
-   }
-  }
-  acc+=gauss(HALO-abs(dy))*row;
+ var first=0.0;
+ for(var d=1;d<=HALO;d++){
+  let w=gauss(HALO-d);
+  let lo=cy-d;let hi=cy+d;
+  let a=select(coverage_horiz(cx,lo),GAUSS_SUM,lo<0 || lo>=i32(p.height));
+  let c=select(coverage_horiz(cx,hi),GAUSS_SUM,hi<0 || hi>=i32(p.height));
+  if(d==1){first=a+c;}else if(d==2){acc=fma(gauss(4),first,w*(a+c));}else{acc=fma(w,a+c,acc);}
  }
+ acc=fma(gauss(HALO),coverage_horiz(cx,cy),acc);
  return acc;
 }
 
@@ -77,7 +90,7 @@ fn blur_h(@builtin(global_invocation_id) id:vec3<u32>){
   let xx=cx+d;if(xx<0 || xx>=i32(p.width)){continue;}
   if(!kept_at(xx,cy)){continue;}
   let s=PW*idx(xx,cy);let wt=tap(u32(abs(d)));
-  acc+=wt*vec4<f32>(sf(s),sf(s+1u),sf(s+2u),1.0);
+  acc=fma(vec4<f32>(wt),vec4<f32>(sf(s),sf(s+1u),sf(s+2u),1.0),acc);
  }
  let o=i*4u;
  dst[o]=bitcast<u32>(acc.x);dst[o+1u]=bitcast<u32>(acc.y);
@@ -92,9 +105,11 @@ fn blur_v(@builtin(global_invocation_id) id:vec3<u32>){
  for(var d=-r;d<=r;d++){
   let yy=cy+d;if(yy<0 || yy>=i32(p.height)){continue;}
   let s=idx(cx,yy)*4u;let wt=tap(u32(abs(d)));
-  acc+=wt*vec4<f32>(sf(s),sf(s+1u),sf(s+2u),sf(s+3u));
+  acc=fma(vec4<f32>(wt),vec4<f32>(sf(s),sf(s+1u),sf(s+2u),sf(s+3u)),acc);
  }
- let nrm=acc.w;let inv=select(0.0,1.0/nrm,nrm>0.0);
+ // One Newton residual restores the correctly-rounded native reciprocal.
+ // WGSL division alone can differ by 1 ULP and amplify structure-map error.
+ let nrm=acc.w;let recip=1.0/nrm;let inv=select(0.0,fma(recip,fma(-nrm,recip,1.0),recip),nrm>0.0);
  let o=i*4u;
  dst[o]=bitcast<u32>(acc.x*inv);dst[o+1u]=bitcast<u32>(acc.y*inv);
  dst[o+2u]=bitcast<u32>(acc.z*inv);dst[o+3u]=bitcast<u32>(nrm);
@@ -131,6 +146,7 @@ fn moments(@builtin(global_invocation_id) id:vec3<u32>){
  let inv_cov=select(1.0,1.0/max(coverage(cx,cy),1e-6),need_cov);
  let gw=select(0.0,(-p.loss_w)/(3.0*f32(p.width)*f32(p.height))*inv_cov,centre_keep);
  var ssim_acc=0.0;
+ var map_acc=0.0;
  var dmu0=vec3<f32>(0.0);var ds10=vec3<f32>(0.0);var ds120=vec3<f32>(0.0);
  var dmu1=vec3<f32>(0.0);var ds11=vec3<f32>(0.0);var ds121=vec3<f32>(0.0);
  let s0=PW*i;
@@ -141,30 +157,55 @@ fn moments(@builtin(global_invocation_id) id:vec3<u32>){
  for(var c=0u;c<3u;c++){
   var sx=0.0;var sx2=0.0;var sy=0.0;var sy2=0.0;var sxy=0.0;
   var sb=0.0;var sb2=0.0;var sby=0.0;
+  var sums=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
+  var first_y=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
   for(var dy=-HALO;dy<=HALO;dy++){
+   var row=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
+   var first_x=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
    for(var dx=-HALO;dx<=HALO;dx++){
-    let ww=gauss(HALO-abs(dx))*gauss(HALO-abs(dy));
-    let xx=cx+dx;let yy=cy+dy;let keep=kept_at(xx,yy);
-    let x=select(0.0,pix_at(0u,xx,yy,c),keep);
-    let y=select(0.0,pix_at(1u,xx,yy,c),keep);
-    let b=select(0.0,blur_at(xx,yy,c),keep);
-    sx+=ww*x;sx2+=ww*x*x;sy+=ww*y;sy2+=ww*y*y;sxy+=ww*x*y;
-    sb+=ww*b;sb2+=ww*b*b;sby+=ww*b*y;
+    let wx=gauss(HALO-abs(dx));let xx=cx+dx;let yy=cy+dy;let keep=kept_at(xx,yy);
+    let x=select(0.0,pix_at(0u,xx,yy,c),keep);let y=select(0.0,pix_at(1u,xx,yy,c),keep);let b=select(0.0,blur_at(xx,yy,c),keep);
+    let terms=array<f32,8>(x,x*x,y,y*y,x*y,b,b*b,b*y);
+    for(var j=0u;j<8u;j++){
+     if(dx == -HALO){first_x[j]=terms[j];}
+     else if(dx == -HALO+1){row[j]=fma(terms[j],wx,first_x[j]*gauss(0));}
+     else{row[j]=fma(terms[j],wx,row[j]);}
+    }
+   }
+   let wy=gauss(HALO-abs(dy));
+   for(var j=0u;j<8u;j++){
+    if(dy == -HALO){first_y[j]=row[j];}
+    else if(dy == -HALO+1){sums[j]=fma(row[j],wy,first_y[j]*gauss(0));}
+    else{sums[j]=fma(row[j],wy,sums[j]);}
    }
   }
+  sx=sums[0];sx2=sums[1];sy=sums[2];sy2=sums[3];sxy=sums[4];sb=sums[5];sb2=sums[6];sby=sums[7];
   let mx=sx*inv_cov;let my=sy*inv_cov;
-  let sxx=sx2*inv_cov-mx*mx;let syy=sy2*inv_cov-my*my;let sxyv=sxy*inv_cov-mx*my;
-  let mb=sb*inv_cov;let sbb=sb2*inv_cov-mb*mb;let sbyv=sby*inv_cov-mb*my;
+  let sxx=fma(sx2,inv_cov,-(mx*mx));let syy=fma(sy2,inv_cov,-(my*my));let sxyv=fma(sxy,inv_cov,-(mx*my));
+  let mb=sb*inv_cov;let sbb=fma(sb2,inv_cov,-(mb*mb));let sbyv=fma(sby,inv_cov,-(mb*my));
   let d0=ssim_deriv(mx,my,sxx,syy,sxyv);
   let d1=ssim_deriv(mb,my,sbb,syy,sbyv);
   let sm=soft_max(d0.x,d1.x);
+  let cs0=(2.0*sxyv+C2)/(sxx+syy+C2);
+  let cs1=(2.0*sbyv+C2)/(sbb+syy+C2);
+  let cs=sm.y*cs0+sm.z*cs1;
+  let vy=max(syy,0.0);
+  let str0=(2.0*sxyv+C2)/(2.0*sqrt(max(sxx,0.0)*vy)+C2);
+  let str1=(2.0*sbyv+C2)/(2.0*sqrt(max(sbb,0.0)*vy)+C2);
+  let structure=sm.y*str0+sm.z*str1;
+  var lm=sm.x;
+  if(p.map_mode==0u){lm=1.0;}
+  else if(p.map_mode==2u){lm=cs;}
+  else if(p.map_mode==3u){lm=structure;}
   ssim_acc+=select(1.0,sm.x,centre_keep);
+  map_acc+=select(1.0,lm,centre_keep);
   dmu0[c]=d0.y*sm.y*gw;ds10[c]=d0.z*sm.y*gw;ds120[c]=d0.w*sm.y*gw;
   dmu1[c]=d1.y*sm.z*gw;ds11[c]=d1.z*sm.z*gw;ds121[c]=d1.w*sm.z*gw;
  }
  let ssim=ssim_acc/3.0;
+ let map_lm=map_acc/3.0;
  dst[base]=bitcast<u32>(ssim);
- dst[base+1u]=bitcast<u32>(p.map_w*(1.0-ssim));
+ dst[base+1u]=bitcast<u32>(p.map_w*(1.0-map_lm));
  dst[base+2u]=select(0u,1u,centre_keep);
  dst[base+3u]=select(0u,1u,centre_keep);
  dst[base+4u]=bitcast<u32>(dmu0.x);dst[base+5u]=bitcast<u32>(dmu0.y);dst[base+6u]=bitcast<u32>(dmu0.z);
@@ -176,6 +217,7 @@ fn moments(@builtin(global_invocation_id) id:vec3<u32>){
  dst[base+22u]=bitcast<u32>(p1.x);dst[base+23u]=bitcast<u32>(p1.y);dst[base+24u]=bitcast<u32>(p1.z);
  dst[base+25u]=bitcast<u32>(p2.x);dst[base+26u]=bitcast<u32>(p2.y);dst[base+27u]=bitcast<u32>(p2.z);
  dst[base+28u]=bitcast<u32>(bv.x);dst[base+29u]=bitcast<u32>(bv.y);dst[base+30u]=bitcast<u32>(bv.z);
+ // Slot 31 remains live until gather_blur has divided by blur normalization.
  dst[base+31u]=bitcast<u32>(nrm);
 }
 
@@ -188,7 +230,7 @@ fn scratch_deriv(x:i32,y:i32,off:u32)->f32{
 @compute @workgroup_size(64)
 fn gather(@builtin(global_invocation_id) id:vec3<u32>){
  let i=id.x;if i>=p.count{return;}
- let o=i*6u;let px=i32(i%p.width);let py=i32(i/p.width);
+ let o=i*7u;let px=i32(i%p.width);let py=i32(i/p.width);
  dst[o]=src[i*SW];dst[o+1u]=src[i*SW+1u];dst[o+2u]=src[i*SW+2u];
  var g=vec3<f32>(0.0);
  let pixel_kept=src[i*SW+3u]!=0u;
@@ -209,6 +251,8 @@ fn gather(@builtin(global_invocation_id) id:vec3<u32>){
   }
  }
  dst[o+3u]=bitcast<u32>(g.x);dst[o+4u]=bitcast<u32>(g.y);dst[o+5u]=bitcast<u32>(g.z);
+ // Reuse the saved full SSIM scalar; do not overwrite the blur normalizer.
+ dst[o+6u]=bitcast<u32>(p.map_w*(1.0-scratch_f(i,0u)));
 }
 
 @compute @workgroup_size(64)
@@ -269,7 +313,7 @@ fn blur_adj_v(@builtin(global_invocation_id) id:vec3<u32>){
   let s=idx(cx,yy)*4u;let wt=tap(u32(abs(d)));
   acc+=wt*vec3<f32>(sf(s),sf(s+1u),sf(s+2u));
  }
- let o=i*6u;
+ let o=i*7u;
  if(keep==0u){return;}
  dst[o+3u]=bitcast<u32>(bitcast<f32>(dst[o+3u])+acc.x);
  dst[o+4u]=bitcast<u32>(bitcast<f32>(dst[o+4u])+acc.y);

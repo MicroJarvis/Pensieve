@@ -658,3 +658,61 @@ fn two_gpu_steps_multiscale_differs_from_single_scale() {
         "owner single vs multiscale(2): loss_s={last_single:.6} loss_m={last_multi:.6} mean_diff={mean_diff:.3e} mom_diff={mom_diff:.3e}"
     );
 }
+
+#[test]
+fn raw_score_map_publishes_on_commit_and_rolls_back_on_gpu_oom() {
+    let Some(mut ctx) = open_gpu() else { return };
+    let cancel = CancelToken::new();
+    let report = ctx.report().unwrap();
+    let gpu = GpuCapabilitySnapshot::from_device_report(report);
+
+    let mut cfg = owner_config();
+    cfg.densify_loss_map_mode = "ssim_cs".into();
+    cfg.perceptual_loss = "ssim_blur_tolerant".into();
+    cfg.ssim_lambda = 0.2;
+    let mut owner = make_owner_with_config(&gpu, cfg);
+    assert!(owner.published_raw_score_map().is_none());
+    assert!(owner.loss_weights().raw_score.enabled);
+
+    let s1 = owner.execute_gpu(&mut ctx, &cancel).unwrap();
+    assert!(s1.raw_score_published);
+    assert_eq!(
+        s1.raw_score_mode,
+        spirula_train::NativeDensifyLossMapMode::SsimContrastStruct
+    );
+    let map1 = owner
+        .published_raw_score_map()
+        .expect("raw score after commit")
+        .to_vec();
+    assert!(!map1.is_empty());
+    assert!(map1.iter().all(|v| v.is_finite()));
+
+    let s2 = owner.execute_gpu(&mut ctx, &cancel).unwrap();
+    assert!(s2.raw_score_published);
+    let map2 = owner.published_raw_score_map().unwrap().to_vec();
+    assert_eq!(map2.len(), map1.len());
+
+    // OOM on next step must not clear the previously published map.
+    let before = map2.clone();
+    let life = owner.lifecycle().owner_fingerprint();
+    let cursor = owner.sampler().cursor;
+    ctx.inject_next_scope_error(spirula_gpu::ScopeErrorInject::OutOfMemory {
+        requested_bytes: Some(4096),
+        current_bytes: Some(0),
+        budget_bytes: Some(4095),
+    });
+    let err = owner.execute_gpu(&mut ctx, &cancel).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::AllocationFailed);
+    assert_eq!(owner.lifecycle().owner_fingerprint(), life);
+    assert_eq!(owner.sampler().cursor, cursor);
+    assert_eq!(owner.published_raw_score_map().unwrap(), before.as_slice());
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+
+    // densify none clears publication on a successful commit.
+    let mut none_cfg = owner_config();
+    none_cfg.densify_loss_map_mode = "none".into();
+    let mut none_owner = make_owner_with_config(&gpu, none_cfg);
+    let r = none_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+    assert!(!r.raw_score_published);
+    assert!(none_owner.published_raw_score_map().is_none());
+}

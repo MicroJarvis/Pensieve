@@ -47,6 +47,11 @@ struct Input {
   int w, h, levels;
   std::vector<float> render, target;
   std::vector<uint8_t> mask;
+  float w_ssim = 0.f;
+  int perceptual = (int)PerceptualLoss::Ssim;
+  int densify_map = (int)DensifyLossMapMode::LossFull;
+  bool pass_map_buffer = true;
+  float saturation = -1.f;
 };
 struct Output {
   float rgb_loss;
@@ -54,7 +59,14 @@ struct Output {
   std::vector<float> grad, map;
 };
 
-enum class Mode { Rgbl2, Default, Allmask, Underflow, SparseUnderflow };
+enum class Mode {
+  Rgbl2,
+  Default,
+  Allmask,
+  Underflow,
+  SparseUnderflow,
+  ScoreMap
+};
 
 Output evaluate(const Input& c, Mode mode, bool with_fd) {
   int n = c.w * c.h;
@@ -71,15 +83,24 @@ Output evaluate(const Input& c, Mode mode, bool with_fd) {
   std::vector<bool> needs(13, false);
   needs[0] = true;
   std::array<float, (int)LossWeightIndex::length> weights{};
-  float w_ssim = 0.f;
-  int perceptual = (int)PerceptualLoss::Ssim;
+  float w_ssim = c.w_ssim;
+  int perceptual = c.perceptual;
+  int densify_map = c.densify_map;
   if (mode == Mode::Rgbl2) {
     weights[(int)LossWeightIndex::RgbSupL2] = 1.f;
-  } else {
+    w_ssim = 0.f;
+    perceptual = (int)PerceptualLoss::Ssim;
+    densify_map = (int)DensifyLossMapMode::LossFull;
+  } else if (mode != Mode::ScoreMap) {
     weights[(int)LossWeightIndex::RgbSupL1] = .8f;
     w_ssim = .2f;
     perceptual = (int)PerceptualLoss::SsimBlurTolerant;
+    densify_map = (int)DensifyLossMapMode::LossFull;
+  } else {
+    weights[(int)LossWeightIndex::RgbSupL1] = .8f;
   }
+  TorchTensorView map_view =
+      c.pass_map_buffer ? tv(map, {1, c.h, c.w, 1}) : nil();
   compute_multi_scale_per_pixel_losses(
       c.levels, tv(r, {1, c.h, c.w, 3}), tv(g, {1, c.h, c.w, 3}), nil(), nil(),
       nil(), nil(), nil(), tv(ts, {1, c.h, c.w, 1}), nil(), nil(), nil(), nil(),
@@ -87,10 +108,9 @@ Output evaluate(const Input& c, Mode mode, bool with_fd) {
       c.mask.empty()
           ? nil()
           : TorchTensorView{(uint64_t)m, 1u, {1, c.h, c.w, 1}},
-      !c.mask.empty(), weights, w_ssim, perceptual, -1.f,
-      tv(u, {(int)LossIndex::length}), needs, 1, nil(),
-      tv(map, {1, c.h, c.w, 1}), (int)DensifyLossMapMode::LossFull, .75f, 0.f,
-      out);
+      !c.mask.empty(), weights, w_ssim, perceptual, c.saturation,
+      tv(u, {(int)LossIndex::length}), needs, 1, nil(), map_view, densify_map,
+      .75f, 0.f, out);
   backend::device_synchronize();
   void* total = nullptr;
   size_t bytes = 0;
@@ -109,7 +129,7 @@ Output evaluate(const Input& c, Mode mode, bool with_fd) {
     raw_l2 = raw_values[(int)RawLossIndex::RgbL2];
   }
   Output o{values[(int)LossIndex::RgbLoss], raw_l2, readf(grad, n * 3),
-           readf(map, n)};
+           c.pass_map_buffer ? readf(map, n) : std::vector<float>{}};
   (void)with_fd;
   for (void* p : {(void*)r, (void*)g, (void*)m, (void*)ts, (void*)grad,
                   (void*)map, (void*)u})
@@ -189,6 +209,65 @@ std::vector<Input> make_cases(Mode mode) {
       }
     return cases;
   }
+  if (mode == Mode::ScoreMap) {
+    // Plain+BT × admitted map modes × small shapes/levels; includes λ=0.
+    struct MapSpec {
+      const char* tag;
+      int mode;
+      bool pass_buf;
+    };
+    const MapSpec maps[] = {
+        {"none", (int)DensifyLossMapMode::None, false},
+        {"loss_full", (int)DensifyLossMapMode::LossFull, true},
+        {"ssim_full", (int)DensifyLossMapMode::SsimFull, true},
+        {"ssim_cs", (int)DensifyLossMapMode::SsimContrastStruct, true},
+        {"ssim_structure", (int)DensifyLossMapMode::SsimStructure, true},
+    };
+    struct PercSpec {
+      const char* tag;
+      int id;
+    };
+    const PercSpec percs[] = {
+        {"ssim", (int)PerceptualLoss::Ssim},
+        {"ssim_blur_tolerant", (int)PerceptualLoss::SsimBlurTolerant},
+    };
+    for (auto perc : percs)
+      for (auto map : maps)
+        for (float lambda : {0.2f, 0.0f})
+          for (auto shape : {std::pair<int, int>{3, 3}, {8, 1}, {2, 2}})
+            for (int levels : {1, 2})
+              for (int valid : {-1, 2}) {
+                auto c = make("", shape.first, shape.second, levels, valid);
+                c.w_ssim = lambda;
+                c.perceptual = perc.id;
+                c.densify_map = map.mode;
+                c.pass_map_buffer = map.pass_buf;
+                c.name = std::string(perc.tag) + "_" + map.tag + "_l" +
+                         std::to_string(lambda) + "_" +
+                         std::to_string(shape.first) + "x" +
+                         std::to_string(shape.second) + "_s" +
+                         std::to_string(levels) + "_mask" +
+                         std::to_string(valid);
+                cases.push_back(c);
+              }
+    // Interior low-variance windows expose contraction/normalizer regressions.
+    for (auto perc : percs)
+      for (int map : {3, 4})
+        for (float lambda : {0.f, .2f})
+          for (int valid : {-1, 1, 2, 3})
+            for (int saturated : {0, 1}) {
+              auto c = make("", 17, 13, 1, valid);
+              c.w_ssim = lambda; c.perceptual = perc.id; c.densify_map = map;
+              if (saturated) {
+                c.saturation = .9f;
+                c.render[0]=c.render[1]=c.render[2]=.99f;
+                c.target[0]=c.target[1]=c.target[2]=.98f;
+              }
+              c.name=std::string(perc.tag)+"_interior_map"+std::to_string(map)+"_lambda"+std::to_string(lambda)+"_mask"+std::to_string(valid)+"_sat"+std::to_string(saturated);
+              cases.push_back(c);
+            }
+    return cases;
+  }
   std::vector<int> valids =
       (mode == Mode::Allmask) ? std::vector<int>{0}
                               : std::vector<int>{-1, 1, 2, 3};
@@ -228,6 +307,8 @@ int main(int argc, char** argv) {
         mode = Mode::Underflow;
       else if (m == "sparse-underflow")
         mode = Mode::SparseUnderflow;
+      else if (m == "score-map")
+        mode = Mode::ScoreMap;
       else {
         std::cerr << "unknown mode " << m << "\n";
         return 2;
@@ -236,13 +317,16 @@ int main(int argc, char** argv) {
       with_fd = true;
     } else {
       std::cerr << "usage: observe --mode "
-                   "rgbl2|default|allmask|underflow|sparse-underflow [--fd]\n";
+                   "rgbl2|default|allmask|underflow|sparse-underflow|"
+                   "score-map [--fd]\n";
       return 2;
     }
   }
   auto cases = make_cases(mode);
   const char* scope = mode == Mode::Rgbl2
                           ? "original_multiscale_RGBL2_current_total_vs_original_backward"
+                      : mode == Mode::ScoreMap
+                          ? "original_score_map_plain_bt_raw_modes"
                           : "original_full_default_L1_0.8_BTSSIM_0.2_multiscale";
   std::cout << "{\"scope\":\"" << scope << "\",\"cases\":[";
   bool first = true;
@@ -264,6 +348,15 @@ int main(int argc, char** argv) {
     if (mode == Mode::Underflow || mode == Mode::SparseUnderflow) {
       std::cout << ",\"current_raw_rgb_l2\":";
       bits({base.raw_rgb_l2});
+    }
+    if (mode == Mode::ScoreMap) {
+      std::cout << ",\"saturation\":";
+      bits({c.saturation});
+      std::cout << ",\"w_ssim\":";
+      bits({c.w_ssim});
+      std::cout << ",\"perceptual_loss\":" << c.perceptual
+                << ",\"densify_loss_map_mode\":" << c.densify_map
+                << ",\"pass_map_buffer\":" << (c.pass_map_buffer ? "true" : "false");
     }
     std::cout << ",\"gradient\":";
     bits(base.grad);

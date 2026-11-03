@@ -56,6 +56,7 @@ fn run_case<'a>(
         map_weight: vals(&c["w_ssim"])[0],
         saturation_threshold: vals(&c["saturation"])[0],
         blur_tolerance: 0.,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     }
 }
 fn check_against(c: &Value, cpu_gpu: bool) {
@@ -201,6 +202,7 @@ fn cpu_finite_differences_match_analytic_grads() {
         map_weight: 1.,
         saturation_threshold: -1.,
         blur_tolerance: 0.,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     };
     let analytic = native_ssim_cpu(base, Default::default(), &cancel).unwrap();
     let mut max_err = 0.0f64;
@@ -262,6 +264,7 @@ fn long_narrow_cpu_scratch_fits_pixel_budget_and_cancel_checks() {
         map_weight: 1.,
         saturation_threshold: -1.,
         blur_tolerance: 0.,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     };
     let budget = NativeSsimBudget {
         max_host_bytes: bounds.host_peak_bytes,
@@ -313,6 +316,7 @@ fn pressure_161x119_masked_cpu_gpu_peak_and_release() {
         map_weight: 1.,
         saturation_threshold: -1.,
         blur_tolerance: 0.,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     };
     let bounds = NativeSsimBounds::for_shape(width, height).unwrap();
     let t0 = std::time::Instant::now();
@@ -363,6 +367,7 @@ fn recovery_input<'a>(
         map_weight,
         saturation_threshold: -1.,
         blur_tolerance: 0.,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     }
 }
 
@@ -650,6 +655,7 @@ fn initialized_model_forward_ssim_and_native_backward_are_connected() {
         map_weight: 1.,
         saturation_threshold: -1.,
         blur_tolerance: 0.,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     };
     let caller_live =
         forward.retained_host_bytes() + ((rgb.capacity() + target.capacity()) * 12) as u64;

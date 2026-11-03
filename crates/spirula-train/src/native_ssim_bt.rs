@@ -1,8 +1,9 @@
 //! Blur-tolerant one-scale SSIM (original `ssim_bt_*` / `kSsimBlurTolerance`).
 //! Called only when [`crate::NativeSsimInput::blur_tolerance`] > 0.
+use crate::native_score_map::select_ssim_map_lm;
 use crate::native_ssim::{
-    C1, C2, GAUSS, HALO, NativeSsimBudget, NativeSsimInput, NativeSsimOutput, allocate, error,
-    finish, validate,
+    C1, C2, GAUSS, HALO, NativeSsimBudget, NativeSsimInput, NativeSsimOutput, allocate,
+    coverage_at, error, finish, validate,
 };
 use spirula_core::{CancelToken, DomainError};
 use spirula_render::PixelGradient;
@@ -75,25 +76,6 @@ fn pix(img: &[[f32; 3]], w: u32, h: u32, x: i32, y: i32, c: usize) -> f32 {
     img[(y as u32 * w + x as u32) as usize][c]
 }
 
-fn coverage_at(input: NativeSsimInput<'_>, cx: i32, cy: i32) -> f32 {
-    let mut acc = 0.0f32;
-    for dy in -HALO..=HALO {
-        let mut row = 0.0f32;
-        let yy = cy + dy;
-        if yy < 0 || yy >= input.height as i32 {
-            row = crate::native_ssim::GAUSS_SUM;
-        } else {
-            for dx in -HALO..=HALO {
-                let xx = cx + dx;
-                let m = if kept(input, xx, yy) { 1.0 } else { 0.0 };
-                row += GAUSS[(HALO - dx.abs()) as usize] * m;
-            }
-        }
-        acc += GAUSS[(HALO - dy.abs()) as usize] * row;
-    }
-    acc
-}
-
 /// Masked normalized blur of render only (target stays sharp).
 fn blur_render(
     input: NativeSsimInput<'_>,
@@ -140,9 +122,9 @@ fn blur_render(
                 }
                 let i = (y as u32 * input.width + xx as u32) as usize;
                 let p = input.render[i];
-                acc[0] += wt * p[0];
-                acc[1] += wt * p[1];
-                acc[2] += wt * p[2];
+                acc[0] = wt.mul_add(p[0], acc[0]);
+                acc[1] = wt.mul_add(p[1], acc[1]);
+                acc[2] = wt.mul_add(p[2], acc[2]);
                 acc[3] += wt;
             }
             hor[(y * w + x) as usize] = acc;
@@ -159,10 +141,10 @@ fn blur_render(
                     continue;
                 }
                 let row = hor[(yy * w + x) as usize];
-                acc[0] += wt * row[0];
-                acc[1] += wt * row[1];
-                acc[2] += wt * row[2];
-                acc[3] += wt * row[3];
+                acc[0] = wt.mul_add(row[0], acc[0]);
+                acc[1] = wt.mul_add(row[1], acc[1]);
+                acc[2] = wt.mul_add(row[2], acc[2]);
+                acc[3] = wt.mul_add(row[3], acc[3]);
             }
             let idx = (y * w + x) as usize;
             let nrm = acc[3];
@@ -278,9 +260,10 @@ pub fn native_ssim_bt_cpu(
     let w = input.width as i32;
     let h = input.height as i32;
     let need_cov = input.mask.is_some() || input.saturation_threshold > 0.0;
-    let (mut grads, mut map) = allocate(n)?;
+    let (mut grads, mut map, mut full_map) = allocate(n)?;
     grads.resize(n, PixelGradient::ZERO);
     map.resize(n, 0.0);
+    full_map.resize(n, 0.0);
     let mut d_mu0 = reserve_f32(n, cancel)?;
     let mut d_s10 = reserve_f32(n, cancel)?;
     let mut d_s120 = reserve_f32(n, cancel)?;
@@ -322,10 +305,13 @@ pub fn native_ssim_bt_cpu(
                 let mut sb = 0.0f32;
                 let mut sb2 = 0.0f32;
                 let mut sby = 0.0f32;
+                // Original BT uses sequential separable sums, unlike plain paired sums.
+                let mut first_y = [0.0f32; 8];
                 for dy in -HALO..=HALO {
+                    let mut row = [0.0f32; 8];
+                    let mut first_x = [0.0f32; 8];
                     for dx in -HALO..=HALO {
-                        let ww =
-                            GAUSS[(HALO - dx.abs()) as usize] * GAUSS[(HALO - dy.abs()) as usize];
+                        let wx = GAUSS[(HALO - dx.abs()) as usize];
                         let xx = cx + dx;
                         let yy = cy + dy;
                         let keep = kept(input, xx, yy);
@@ -344,36 +330,70 @@ pub fn native_ssim_bt_cpu(
                         } else {
                             0.0
                         };
-                        sx += ww * x;
-                        sx2 += ww * x * x;
-                        sy += ww * y;
-                        sy2 += ww * y * y;
-                        sxy += ww * x * y;
-                        sb += ww * b;
-                        sb2 += ww * b * b;
-                        sby += ww * b * y;
+                        let terms = [x, x * x, y, y * y, x * y, b, b * b, b * y];
+                        for j in 0..8 {
+                            if dx == -HALO {
+                                first_x[j] = terms[j];
+                            } else if dx == -HALO + 1 {
+                                row[j] = terms[j].mul_add(wx, first_x[j] * GAUSS[0]);
+                            } else {
+                                row[j] = terms[j].mul_add(wx, row[j]);
+                            }
+                        }
                     }
+                    let wy = GAUSS[(HALO - dy.abs()) as usize];
+                    let mut values = [sx, sx2, sy, sy2, sxy, sb, sb2, sby];
+                    for j in 0..8 {
+                        if dy == -HALO {
+                            first_y[j] = row[j];
+                        } else if dy == -HALO + 1 {
+                            values[j] = row[j].mul_add(wy, first_y[j] * GAUSS[0]);
+                        } else {
+                            values[j] = row[j].mul_add(wy, values[j]);
+                        }
+                    }
+                    [sx, sx2, sy, sy2, sxy, sb, sb2, sby] = values;
                 }
                 let mx = sx * inv_cov;
                 let my = sy * inv_cov;
-                let sxx = sx2 * inv_cov - mx * mx;
-                let syy = sy2 * inv_cov - my * my;
-                let sxyv = sxy * inv_cov - mx * my;
+                let sxx = sx2.mul_add(inv_cov, -(mx * mx));
+                let syy = sy2.mul_add(inv_cov, -(my * my));
+                let sxyv = sxy.mul_add(inv_cov, -(mx * my));
                 let mb = sb * inv_cov;
-                let sbb = sb2 * inv_cov - mb * mb;
-                let sbyv = sby * inv_cov - mb * my;
+                let sbb = sb2.mul_add(inv_cov, -(mb * mb));
+                let sbyv = sby.mul_add(inv_cov, -(mb * my));
                 let (s0, a0, a1, a2) = ssim_and_derivs(mx, my, sxx, syy, sxyv);
                 let (s1, b0, b1, b2) = ssim_and_derivs(mb, my, sbb, syy, sbyv);
                 let (s, w0, w1) = soft_max(s0, s1);
+                // Map CS/Str use BT soft-max branches (`fused_ssim.slang:1418-1423`).
+                let cs0 = {
+                    let b = sxx + syy + C2;
+                    let d = 2.0 * sxyv + C2;
+                    d / b
+                };
+                let cs1 = {
+                    let b = sbb + syy + C2;
+                    let d = 2.0 * sbyv + C2;
+                    d / b
+                };
+                let cs = w0 * cs0 + w1 * cs1;
+                let vy = syy.max(0.0);
+                let str0 = (2.0 * sxyv + C2) / (2.0 * (sxx.max(0.0) * vy).sqrt() + C2);
+                let str1 = (2.0 * sbyv + C2) / (2.0 * (sbb.max(0.0) * vy).sqrt() + C2);
+                let structure = w0 * str0 + w1 * str1;
                 let centre_keep = kept(input, cx, cy);
+                let lm = select_ssim_map_lm(input.map_mode, s, cs, structure, centre_keep);
+                let full_lm = if centre_keep { s } else { 1.0 };
                 let idx = (cy * w + cx) as usize;
                 if c == 0 {
-                    map[idx] = if centre_keep { s } else { 1.0 };
+                    map[idx] = lm;
+                    full_map[idx] = full_lm;
                     if centre_keep {
                         active += 1;
                     }
                 } else {
-                    map[idx] += if centre_keep { s } else { 1.0 };
+                    map[idx] += lm;
+                    full_map[idx] += full_lm;
                 }
                 ssim_sum += if centre_keep { f64::from(s) } else { 1.0 };
                 let grad_scale =
@@ -486,9 +506,9 @@ pub fn native_ssim_bt_cpu(
                         continue;
                     }
                     let row = hor[(yy * w + x) as usize];
-                    acc[0] += wt * row[0];
-                    acc[1] += wt * row[1];
-                    acc[2] += wt * row[2];
+                    acc[0] = wt.mul_add(row[0], acc[0]);
+                    acc[1] = wt.mul_add(row[1], acc[1]);
+                    acc[2] = wt.mul_add(row[2], acc[2]);
                 }
                 if kept(input, x, y) {
                     let idx = (y * w + x) as usize;
@@ -502,16 +522,19 @@ pub fn native_ssim_bt_cpu(
 
     let pixels = (input.width * input.height) as f64;
     let mean_ssim = ssim_sum / (3.0 * pixels);
-    for (i, m) in map.iter_mut().enumerate() {
+    for (i, (m, f)) in map.iter_mut().zip(full_map.iter_mut()).enumerate() {
         if i.is_multiple_of(256) {
             cancel.check()?;
         }
         *m /= 3.0;
         *m = input.map_weight * (1.0 - *m);
+        *f /= 3.0;
+        *f = input.map_weight * (1.0 - *f);
     }
     finish(
         grads,
         map,
+        full_map,
         mean_ssim,
         active,
         input.loss_weight,
@@ -556,6 +579,7 @@ mod tests {
                 map_weight: 1.0,
                 saturation_threshold: -1.0,
                 blur_tolerance: 0.0,
+                map_mode: crate::native_score_map::SsimLossMapMode::Full,
             },
             Default::default(),
             &cancel,
@@ -572,6 +596,7 @@ mod tests {
                 map_weight: 1.0,
                 saturation_threshold: -1.0,
                 blur_tolerance: K_SSIM_BLUR_TOLERANCE,
+                map_mode: crate::native_score_map::SsimLossMapMode::Full,
             },
             Default::default(),
             &cancel,
@@ -611,6 +636,7 @@ mod tests {
                 map_weight: 1.0,
                 saturation_threshold: -1.0,
                 blur_tolerance: K_SSIM_BLUR_TOLERANCE,
+                map_mode: crate::native_score_map::SsimLossMapMode::Full,
             },
             Default::default(),
             &cancel,

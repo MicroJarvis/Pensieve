@@ -118,7 +118,7 @@ P5-F02 只有 S00–S11 的全部适用条款通过才可关闭。
 
 S06 多尺度的[独立原版观察](native-multiscale-evidence.md)已确认部分 masked /
 单行列样例的实际反向与标量 FD 不同；实现需分别对照原版 VJP 与可严格求导样例，
-不改写参考策略，不扩大误差门限。该观察尚未实现 Rust 多尺度 consumer。
+不改写参考策略，不扩大误差门限。该观察已由受限 CPU/WGSL 多尺度 consumer 消费，完整感知分支与常驻训练仍开放。
 
 ## 5. 第四批：S12–S15，完整 refinement
 
@@ -207,3 +207,5 @@ SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify
 历史 verify、环境 skip、未合并工作树和仅编译成功均不能继承为本次验收。
 本任务书新增的分解并不表示这些 proposed API、fixture 或 runner 已存在；
 文档变更本身的验证结果记录在[主计划验证章节](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。
+
+S07.2 的[受限 raw score-map](native-score-map.md)实现 plain/BT raw 模式、逐层折叠和提交发布；conditioning/edge/NMS/正式 refine 消费仍开放。独立 CPU/Metal 各 4,000 组数值门槛通过，不代表完整 S07.2 完成。
