@@ -209,3 +209,5 @@ SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify
 文档变更本身的验证结果记录在[主计划验证章节](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。
 
 S07.2 的[受限 raw score-map](native-score-map.md)实现 plain/BT raw 模式、逐层折叠和提交发布；conditioning/edge/NMS/正式 refine 消费仍开放。独立 CPU/Metal 各 4,000 组数值门槛通过，不代表完整 S07.2 完成。
+未合并 conditioning 的整数/算术独立结果和后续契约审查步骤见
+[评分图算术审计](score-conditioning-arithmetic-audit.md)；已知绝对门失败不计入通过项。
