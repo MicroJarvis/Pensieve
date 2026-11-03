@@ -99,3 +99,9 @@ fixtures 89 files / 8 formats；docs 75 features / 95 files / 595 links /
 包含原版构建/源码归档、链接对象/库/观察器、实际 SPIR-V/Metal、候选源码、
 独立原版尺度探针、数值/取消/配置反例与修复前后日志及完整门禁日志。
 原版完整构建压缩在 `original-native-build.tar.gz`；manifest 可逐项复核。
+
+后续[多尺度行为文档门禁](native-multiscale-evidence.md)在相同 Rust 算法代码上
+完整通过 required-GPU verify 8/8（281.2 s），并显式绑定当前 worktree 的
+fixtures 目录，90 项 manifest 校验全部成功。先前 89 项记录不单独作为新增
+fixture 的验证证据；共享编译缓存中的 `CARGO_MANIFEST_DIR` 路径可能指向旧
+worktree，后续验证需显式绑定 fixtures 并确认实际检查目录。

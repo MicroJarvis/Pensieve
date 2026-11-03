@@ -295,6 +295,8 @@ blur-tolerant 对照、CPU/GPU/VJP和renderer接线；[默认 L1+.2](phase-5/nat
 已接入 owner，校验计划身份和实际帧自动尺度策略（135 组原版边界）；
 有效多尺度明确拒绝。exact/black/allmask SSIM 有限，组合 loss 零 MSE 非有限单独记录。
 多尺度/SCIELAB/FLIP/常驻归约仍开放，不关闭S06。
+[多尺度原版反向观察](phase-5/native-multiscale-evidence.md)记录了部分 masked /
+单行列样例的原版 VJP 与当前标量 FD 差异，约束后续实现，尚无 Rust 多尺度验收。
 [prepared RGB8 内容绑定](phase-5/prepared-dataset.md)已进入生产训练/恢复并验证
 同一字节缓冲；完整预处理/辅助输入和默认各向同性 GPU 恢复轨迹仍未验收。
 
