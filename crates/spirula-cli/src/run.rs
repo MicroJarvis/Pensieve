@@ -12,14 +12,17 @@ use crate::signals;
 use crate::usage_error;
 use spirula_application::{
     ApplicationService, Command, CommandId, CommandPayload, CommandResult, DiskLogConfig,
-    DiskLogLimits, Event, EventCursor, EventEnvelope, FakeWorkerBehavior, ReplayOutcome,
-    RunOutcome, SessionLimits, SubmitOutcome,
+    DiskLogLimits, Event, EventCursor, EventEnvelope, FakeWorkerBehavior,
+    NativeOwnerBridgeTerminal, ReplayOutcome, RunOutcome, SessionLimits, SubmitOutcome,
+    run_native_owner_bridge_from_dataset,
 };
 use spirula_application::{
     produce_training_png_from_checkpoint, produce_training_png_with_checkpoint,
 };
 use spirula_core::CancelToken;
-use spirula_core::{DomainError, EXIT_CANCELED, EXIT_SUCCESS, ErrorCode, ProcessStage};
+use spirula_core::{
+    CancelReason, DomainError, EXIT_CANCELED, EXIT_SUCCESS, ErrorCode, ProcessStage,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::RecvTimeoutError;
@@ -190,6 +193,61 @@ pub fn run_action(action: CliAction) -> CliExit {
             checkpoint,
             resume,
         } => run_train(dataset, steps, batch_size, output, checkpoint, resume),
+        CliAction::TrainNativeOwner {
+            dataset,
+            steps,
+            seed,
+        } => run_train_native_owner(dataset, steps, seed),
+    }
+}
+
+fn run_train_native_owner(dataset: PathBuf, steps: u64, seed: u64) -> CliExit {
+    signals::install();
+    let cancel = CancelToken::new();
+    let watch = cancel.clone();
+    let watcher = std::thread::Builder::new()
+        .name("spirula-cli-native-owner-cancel".into())
+        .spawn(move || {
+            while !watch.is_cancelled() {
+                if signals::stop_requested() {
+                    let _ = watch.request(CancelReason::User);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .ok();
+
+    let out = OutputSink::start(OUTPUT_QUEUE_CAPACITY);
+    let result = run_native_owner_bridge_from_dataset(&dataset, steps, seed, &cancel, |event| {
+        let _ = out.try_write_line(event.json_line());
+    });
+    if let Some(handle) = watcher {
+        let _ = cancel.request(CancelReason::User);
+        let _ = handle.join();
+    }
+    let _ = out.flush(Duration::from_millis(200));
+    let _ = out.shutdown(Duration::from_millis(200));
+
+    match result {
+        Ok(report) => match report.terminal {
+            NativeOwnerBridgeTerminal::Finished { .. } => {
+                if signals::stop_requested() {
+                    CliExit::Code(EXIT_CANCELED)
+                } else {
+                    CliExit::Code(EXIT_SUCCESS)
+                }
+            }
+            NativeOwnerBridgeTerminal::Cancelled { .. } => CliExit::Code(EXIT_CANCELED),
+            NativeOwnerBridgeTerminal::Failed { error, .. } => CliExit::Error {
+                error,
+                stage: ProcessStage::InSession,
+            },
+        },
+        Err(error) => CliExit::Error {
+            error,
+            stage: ProcessStage::InSession,
+        },
     }
 }
 

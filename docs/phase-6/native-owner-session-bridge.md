@@ -6,8 +6,10 @@ P5-F02 保持当前。本切片在 `spirula-application` 增加窄的 opt-in 服
 打开 GPU，构造 `NativeModelOwnerStep`，合作地跑有界 `max_steps`，并排放类型化
 Started / StepCommitted / Failed / Cancelled / Finished。
 
-**不**新建第二套 session 状态机，**不**替换默认 `TrainingWorker`，**不**实现
-CLI/UI，**不**声称 PSNR/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。
+**不**新建第二套 session 状态机，**不**替换默认 `TrainingWorker`，**不**声称
+PSNR/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。CLI 窄入口见
+[native-owner-cli-adapter.md](native-owner-cli-adapter.md)
+（`train-native-owner`；历史 `train` 仍标 unavailable）。
 
 ## 边界
 
@@ -26,8 +28,8 @@ CLI/UI，**不**声称 PSNR/checkpoint/densify/SSIM 组合/量化/fused/常驻�
 
 ## 仍开放
 
-正式 session CommandPayload 接线、CLI adapter、Slint view model、checkpoint/
-resume、eval/PSNR、默认 worker 切换、S09 常驻设备。不推进 P5-F02 / P6-F01。
+正式 session CommandPayload 接线、Slint view model、checkpoint/resume、
+eval/PSNR、默认 worker 切换、S09 常驻设备。不推进 P5-F02 / P6-F01。
 
 ## 验证（focused）
 

@@ -39,7 +39,7 @@ pub use limits::SessionLimits;
 pub use native_owner_bridge::{
     NATIVE_OWNER_BRIDGE_CONTRACT, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
     NativeOwnerBridgeReport, NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal,
-    preflight_native_owner_bridge, run_native_owner_bridge,
+    preflight_native_owner_bridge, run_native_owner_bridge, run_native_owner_bridge_from_dataset,
 };
 pub use notify::{SubscribeError, Subscription};
 pub use presentation::{

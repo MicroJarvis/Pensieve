@@ -41,7 +41,9 @@ they do not dictate Rust channel layouts.
 | `probe-load --label <s> [--log-dir]` | Session + ProbeLoad; shutdown |
 | `probe-run --steps <n> [--load-label] [--log-dir] [--step-delay-ms] [--save\|--no-save]` | Optional load then ProbeRun |
 | `probe --label [--steps] …` | Convenience load[+run] |
-| `train` / `preview` | `UnimplementedOption`, exit 2 |
+| `preview` | Headless GPU preview via application (P4-F06) |
+| `train` | Historical PNG probe path exists in argv; capabilities still list `unavailable: train` until full P5-F07/P6-F02 |
+| `train-native-owner --dataset --steps [--seed]` | Opt-in native owner bridge JSON lines ([phase-6](../phase-6/native-owner-cli-adapter.md)); does not replace default train |
 
 Pre-session usage (`exit 2`, one stderr line): empty `--label` / `--load-label`,
 `--steps 0`, unknown flags on any command including `help`/`capabilities`.
@@ -169,8 +171,9 @@ These are test-only; they are not advertised as product capabilities.
 
 ## Explicit non-claims
 
-- Real dataset load, training, preview, GPU, and Slint remain later features
-  (P3/P4/P5/P6).
+- Full default `train` / eval / help-all parity remains P6-F02 / P5-F07;
+  `train-native-owner` is an opt-in S21 slice only.
 - Flat C++ flag parity / presets are P6-F02, not this slice.
 - Disk diagnostics are best-effort bounded logs, not a crash reporter or
   structured telemetry bus.
+- No PSNR/checkpoint claim from `train-native-owner` JSON lines.
