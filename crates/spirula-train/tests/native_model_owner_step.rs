@@ -145,10 +145,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
     assert!((matched.loss_weights().blur_tolerance - 1.5).abs() < 1e-6);
 
     // The engine's positive pixel threshold overrides the explicit scale count.
-    // This fixture is 64x48: threshold 1 resolves FOUR scales, not one.
+    // This fixture is 64x48: threshold 1 resolves FOUR scales, now admitted.
     let mut auto_multi = owner_config();
     auto_multi.loss_scale_min_pixels = 1;
-    let error = NativeModelOwnerStep::try_new(
+    let multi_owner = NativeModelOwnerStep::try_new(
         plan_for(&prepared, auto_multi.clone(), gpu.clone()),
         auto_multi,
         prepared.clone(),
@@ -156,9 +156,16 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
         Default::default(),
         &cancel,
     )
-    .err()
-    .expect("automatic multi-scale must reject before model initialization");
-    assert_eq!(error.code(), ErrorCode::UnimplementedOption);
+    .expect("automatic multi-scale must construct once S06 admits 1..=4");
+    assert_eq!(
+        spirula_train::effective_loss_scales(
+            multi_owner.loss_weights().num_loss_scales,
+            multi_owner.loss_weights().loss_scale_min_pixels,
+            64,
+            48
+        ),
+        4
+    );
 
     // Even when both policies resolve to one scale here, the admitted policy
     // cannot be replaced by a different supplied configuration.
@@ -583,4 +590,71 @@ fn injected_commit_admit_sink_failure_does_not_start_update() {
     assert_eq!(ok.lifecycle_logical_step, 1);
     assert_eq!(owner.lifecycle().owner_fingerprint().logical_step, 1);
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
+fn two_gpu_steps_multiscale_differs_from_single_scale() {
+    let Some(mut ctx) = open_gpu() else { return };
+    let cancel = CancelToken::new();
+    let report = ctx.report().unwrap();
+    let gpu = GpuCapabilitySnapshot::from_device_report(report);
+
+    let mut single_cfg = owner_config();
+    single_cfg.loss_scale_min_pixels = 0;
+    single_cfg.num_loss_scales = 0;
+    let mut multi_cfg = owner_config();
+    multi_cfg.loss_scale_min_pixels = 0;
+    multi_cfg.num_loss_scales = 1; // API levels = 2
+
+    let mut single = make_owner_with_config(&gpu, single_cfg);
+    let mut multi = make_owner_with_config(&gpu, multi_cfg);
+    assert_eq!(single.loss_weights().num_loss_scales, 1);
+    assert_eq!(multi.loss_weights().num_loss_scales, 2);
+
+    let s0 = flatten_means(&single);
+    let m0 = flatten_means(&multi);
+    assert_eq!(s0, m0, "same seed init");
+
+    let mut last_single = 0.0;
+    let mut last_multi = 0.0;
+    for step in 1..=2 {
+        let a = single.execute_gpu(&mut ctx, &cancel).unwrap();
+        let b = multi.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert_eq!(a.committed_trace_steps, step);
+        assert_eq!(b.committed_trace_steps, step);
+        assert!(a.loss_value.is_finite() && b.loss_value.is_finite());
+        last_single = a.loss_value;
+        last_multi = b.loss_value;
+    }
+    let s1 = flatten_means(&single);
+    let m1 = flatten_means(&multi);
+    let (sm1, sm2) = flatten_moments(&single);
+    let (mm1, mm2) = flatten_moments(&multi);
+    let mean_diff = s1
+        .iter()
+        .zip(&m1)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let mom_diff = sm1
+        .iter()
+        .zip(&mm1)
+        .chain(sm2.iter().zip(&mm2))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        mean_diff > 0.0,
+        "multiscale owner must move means vs single-scale (got {mean_diff})"
+    );
+    assert!(
+        mom_diff > 0.0,
+        "multiscale owner must move moments vs single-scale (got {mom_diff})"
+    );
+    assert!(
+        (last_single - last_multi).abs() > 1e-8,
+        "multiscale owner loss must differ from single-scale"
+    );
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    eprintln!(
+        "owner single vs multiscale(2): loss_s={last_single:.6} loss_m={last_multi:.6} mean_diff={mean_diff:.3e} mom_diff={mom_diff:.3e}"
+    );
 }

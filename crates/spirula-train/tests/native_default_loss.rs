@@ -170,13 +170,14 @@ fn ablations_old_l2_ssim_off_and_blur0_differ() {
 }
 
 #[test]
-fn rejects_nonzero_num_loss_scales() {
+fn admits_explicit_multiscale_num_loss_scales() {
     let c = TrainConfig {
         num_loss_scales: 1,
+        loss_scale_min_pixels: 0,
         ..Default::default()
     };
-    let err = resolve_native_default_loss_weights(&c).unwrap_err();
-    assert_eq!(err.code(), spirula_core::ErrorCode::UnimplementedOption);
+    let w = resolve_native_default_loss_weights(&c).unwrap();
+    assert_eq!(w.num_loss_scales, 2);
 }
 
 #[test]
@@ -189,7 +190,7 @@ fn invalid_composition_coefficients_reject_before_gpu_work() {
         match case {
             0 => w.ssim_lambda = f32::NAN,
             1 => w.ssim_lambda = -1.0,
-            2 => w.num_loss_scales = 4,
+            2 => w.num_loss_scales = 5,
             _ => {
                 w.ssim_lambda = 0.0;
                 w.blur_tolerance = f32::NAN;

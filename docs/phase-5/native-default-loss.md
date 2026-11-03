@@ -4,8 +4,9 @@ P5-F02 保持当前。本切片把 `NativeModelOwnerStep` 从硬编码 `rgb_l2=1
 `saturation=-1` / 无 SSIM，改为消费与 pinned
 `TrainerCore.cpp::build_loss_weights` 一致的默认系数：RGB L1→0.8、
 `ssim_lambda=0.2`、`perceptual_loss=ssim_blur_tolerant`、
-`kSsimBlurTolerance=1.5`（单尺度 `num_loss_scales=0`）。多尺度、SCIELAB/FLIP、
-量化/fused owner、常驻 device-loss 仍明确拒绝。历史 SH0 worker 路径不变。
+`kSsimBlurTolerance=1.5`。有效层数 >1 时走
+[原生多尺度](native-multiscale.md)；SCIELAB/FLIP、量化/fused owner、常驻
+device-loss 仍明确拒绝。历史 SH0 worker 路径不变。
 
 ## 权重解析
 
@@ -13,14 +14,14 @@ P5-F02 保持当前。本切片把 `NativeModelOwnerStep` 从硬编码 `rgb_l2=1
 
 - 六项 RGB/YUV：`max(0, ·)`，按总和归一化后乘 `(1 - ssim_lambda)`；总和为 0 则基座为 0。
 - `w_ssim = ssim_lambda`；`blur_tolerance = 1.5` 当 blur-tolerant 且 λ>0，否则 0。
-- `num_loss_scales != 0` 与非 `ssim_blur_tolerant`/空感知模式 → `UnimplementedOption`。
+- 配置 `num_loss_scales` 允许 `0..=3`（API `1..=4`）；非 `ssim_blur_tolerant`/空
+  感知模式 → `UnimplementedOption`。
 - fingerprint 交叉校验 admitted config（含 `loss_scale_min_pixels`）；变更则拒绝执行。
 - `EngineLoss.cpp::engine_resolve_num_loss_scales` 会按实际帧尺寸覆盖显式尺度数。
   正阈值下，最短边低于阈值是 1 层，达到阈值时实际源码是
   `min(floor(log2(min_dim / threshold)) + 2, 4)`；头文件的 `+1` 注释与实现不符。
-  默认阈值 1920，因此 `num_loss_scales=0` 不能保证大图单尺度。
-  本 owner 在初始化前及实际加载帧入口拒绝有效尺度数大于 1；不修改用户配置。
-  阈值不为正时采用显式尺度数。本切片仍只接收显式单尺度配置。
+  默认阈值 1920，因此小 fixture 仍为单尺度；大图/显式多尺度进入
+  [native-multiscale](native-multiscale.md)。
 - 公开 CPU/GPU 组合入口在分配前检查有限、非负系数、lambda 范围及有效尺度；
   不会因为 `lambda > 0` 为假而跳过 NaN、负数或不支持的尺度。
 

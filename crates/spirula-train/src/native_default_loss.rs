@@ -2,7 +2,8 @@
 //!
 //! Does not multiply the normalized combined map twice. Pixel gradients stay
 //! f32 → existing native backward/update.
-use crate::native_loss_weights::NativeDefaultLossWeights;
+use crate::native_loss_weights::{NativeDefaultLossWeights, effective_loss_scales};
+use crate::native_multiscale::{native_multiscale_loss_cpu, native_multiscale_loss_gpu};
 use crate::native_rgb_loss::{
     NativeRgbLossBudget, NativeRgbLossInput, NativeRgbLossOutput, native_rgb_loss_cpu,
 };
@@ -143,6 +144,25 @@ pub fn native_default_loss_cpu(
 ) -> Result<NativeDefaultLossOutput, DomainError> {
     cancel.check()?;
     weights.validate_for_shape(width, height)?;
+    let levels = effective_loss_scales(
+        weights.num_loss_scales,
+        weights.loss_scale_min_pixels,
+        width,
+        height,
+    );
+    if levels > 1 {
+        return native_multiscale_loss_cpu(
+            width,
+            height,
+            render,
+            target,
+            mask,
+            weights,
+            budget_host,
+            budget_gpu,
+            cancel,
+        );
+    }
     let rgb = native_rgb_loss_cpu(
         NativeRgbLossInput {
             width,
@@ -211,6 +231,26 @@ pub fn native_default_loss_gpu(
 ) -> Result<NativeDefaultLossOutput, DomainError> {
     cancel.check()?;
     weights.validate_for_shape(width, height)?;
+    let levels = effective_loss_scales(
+        weights.num_loss_scales,
+        weights.loss_scale_min_pixels,
+        width,
+        height,
+    );
+    if levels > 1 {
+        return native_multiscale_loss_gpu(
+            ctx,
+            width,
+            height,
+            render,
+            target,
+            mask,
+            weights,
+            budget_host,
+            budget_gpu,
+            cancel,
+        );
+    }
     let rgb = native_rgb_loss_gpu(
         ctx,
         NativeRgbLossInput {

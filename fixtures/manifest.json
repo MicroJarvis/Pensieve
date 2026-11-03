@@ -329,19 +329,44 @@
       "sha256": "ffd7b5805b0d06b623735158e0870c23289b0532a9ad028b9eceea577c9b63d1"
     },
     {
+      "path": "train-optim/native-multiscale-allmask.json",
+      "bytes": 1807336,
+      "sha256": "6e129a319779bd1a5305f57e1b5ceda91c7852d8b1cb7b2e4ca4242a1759871f"
+    },
+    {
+      "path": "train-optim/native-multiscale-default.json",
+      "bytes": 7448802,
+      "sha256": "8d4b1eb03b959f33b8112dbb8f2c346fd3fba364bbc12b901370e92be6ae588d"
+    },
+    {
+      "path": "train-optim/native-multiscale-rgbl2.json",
+      "bytes": 146207,
+      "sha256": "fe84991f8383a6af57380ac8ed40b4827ff464236f926628a31477fd932fb100"
+    },
+    {
+      "path": "train-optim/native-multiscale-sparse-underflow.json",
+      "bytes": 140195,
+      "sha256": "981275073a8a5a28992a302464a436777202363d081f5e868bfcd3bd961028a7"
+    },
+    {
+      "path": "train-optim/native-multiscale-underflow.json",
+      "bytes": 141781,
+      "sha256": "6c50ca3236dd31b947fd6e1dd55a873dfa292299950d25eb280403b7ac619057"
+    },
+    {
       "path": "train-optim/native-rgb-loss.json",
       "bytes": 144136,
       "sha256": "ebc8676a9a33bd4d8df21a5900d8768d1255f35562c79280cd77d26b946f56f9"
     },
     {
-      "path": "train-optim/native-ssim.json",
-      "bytes": 250724,
-      "sha256": "a55467ea73967a7525e38520691bea9ffa27d3ea9f369434d89cac0b83452669"
-    },
-    {
       "path": "train-optim/native-ssim-bt.json",
       "bytes": 1264757,
       "sha256": "743f9180f4ab3b4b15f68134b090608ca360ec6a36fe2d8514704c2ab0736f54"
+    },
+    {
+      "path": "train-optim/native-ssim.json",
+      "bytes": 250724,
+      "sha256": "a55467ea73967a7525e38520691bea9ffa27d3ea9f369434d89cac0b83452669"
     },
     {
       "path": "train-optim/native-step-schedule.json",
