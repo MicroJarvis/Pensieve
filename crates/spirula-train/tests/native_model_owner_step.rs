@@ -130,6 +130,75 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
     .expect("primitive rejection");
     assert_eq!(err.code(), ErrorCode::UnimplementedOption);
 
+    // Matching plan.config + TrainConfig identity must construct.
+    let matched = NativeModelOwnerStep::try_new(
+        plan_for(&prepared, owner_config(), gpu.clone()),
+        owner_config(),
+        prepared.clone(),
+        Default::default(),
+        Default::default(),
+        &cancel,
+    )
+    .expect("matching plan/config identity");
+    assert!((matched.loss_weights().rgb.rgb_l1 - 0.8).abs() < 1e-6);
+    assert!((matched.loss_weights().ssim_lambda - 0.2).abs() < 1e-6);
+    assert!((matched.loss_weights().blur_tolerance - 1.5).abs() < 1e-6);
+
+    // The engine's positive pixel threshold overrides the explicit scale count.
+    // This fixture is 64x48: threshold 1 resolves FOUR scales, not one.
+    let mut auto_multi = owner_config();
+    auto_multi.loss_scale_min_pixels = 1;
+    let error = NativeModelOwnerStep::try_new(
+        plan_for(&prepared, auto_multi.clone(), gpu.clone()),
+        auto_multi,
+        prepared.clone(),
+        Default::default(),
+        Default::default(),
+        &cancel,
+    )
+    .err()
+    .expect("automatic multi-scale must reject before model initialization");
+    assert_eq!(error.code(), ErrorCode::UnimplementedOption);
+
+    // Even when both policies resolve to one scale here, the admitted policy
+    // cannot be replaced by a different supplied configuration.
+    let mut disabled_auto = owner_config();
+    disabled_auto.loss_scale_min_pixels = 0;
+    let error = NativeModelOwnerStep::try_new(
+        plan_for(&prepared, owner_config(), gpu.clone()),
+        disabled_auto,
+        prepared.clone(),
+        Default::default(),
+        Default::default(),
+        &cancel,
+    )
+    .err()
+    .expect("scale policy is part of admitted loss identity");
+    assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+
+    // External identity counterexample: valid plan admits default L1+.2 blur, but
+    // a separate L2-only/no-SSIM TrainConfig must reject before initialization.
+    let plan = plan_for(&prepared, owner_config(), gpu.clone());
+    let mut l2_only = owner_config();
+    l2_only.l1_weight = 0.0;
+    l2_only.l2_weight = 1.0;
+    l2_only.ssim_lambda = 0.0;
+    let err = NativeModelOwnerStep::try_new(
+        plan,
+        l2_only,
+        prepared.clone(),
+        Default::default(),
+        Default::default(),
+        &cancel,
+    )
+    .err()
+    .expect("loss plan/config mismatch");
+    assert_eq!(err.code(), ErrorCode::IntegrityMismatch);
+    assert!(
+        format!("{err:?}").contains("loss") || format!("{err}").contains("loss"),
+        "mismatch must cite loss identity: {err}"
+    );
+
     let mut fused = owner_config();
     fused.use_fused_proj_bwd_optim = true;
     let plan = plan_for(&prepared, owner_config(), gpu.clone());
@@ -216,6 +285,11 @@ fn one_real_gpu_step_and_cpu_bias_reference() {
     assert_eq!(gpu_owner.contract(), NATIVE_MODEL_OWNER_STEP_CONTRACT);
     assert_eq!(gpu_owner.lifecycle().logical_step(), 0);
     assert_eq!(gpu_owner.sampler().cursor, 0);
+    let lw = gpu_owner.loss_weights();
+    assert!((lw.rgb.rgb_l1 - 0.8).abs() < 1e-6);
+    assert_eq!(lw.rgb.rgb_l2, 0.0);
+    assert!((lw.ssim_lambda - 0.2).abs() < 1e-6);
+    assert!((lw.blur_tolerance - 1.5).abs() < 1e-6);
 
     let bias = cpu_owner
         .capture_next_device_bias(&mut ctx, &cancel)
@@ -295,6 +369,109 @@ fn two_gpu_steps_progress_ages_and_sampler_once_each() {
         second.sampler_cursor
     );
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+fn flatten_means(owner: &NativeModelOwnerStep) -> Vec<f32> {
+    let layout = owner.model().layout();
+    owner.model().tensors().means[..layout.count()]
+        .iter()
+        .flat_map(|v| [v.x, v.y, v.z])
+        .collect()
+}
+
+fn flatten_moments(owner: &NativeModelOwnerStep) -> (Vec<f32>, Vec<f32>) {
+    let layout = owner.model().layout();
+    let n = layout.count() * (14 + layout.basis().row_floats());
+    (
+        owner.lifecycle().optimizer().first()[..n].to_vec(),
+        owner.lifecycle().optimizer().second()[..n].to_vec(),
+    )
+}
+
+fn make_owner_with_config(
+    gpu: &GpuCapabilitySnapshot,
+    config: TrainConfig,
+) -> NativeModelOwnerStep {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let plan = plan_for(&prepared, config.clone(), gpu.clone());
+    NativeModelOwnerStep::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        NativeModelOwnerBudgets::default(),
+        &cancel,
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_gpu_steps_default_vs_ablations_update_parameters() {
+    // Same initial seed/model; 2 committed GPU steps under default vs L2-only
+    // and SSIM-off, each with matching plan.config identity. Plain blur0 is
+    // covered only by the crate-internal cfg(test) unit (no public bypass).
+    let Some(mut ctx) = open_gpu() else { return };
+    let cancel = CancelToken::new();
+    let report = ctx.report().unwrap();
+    let gpu = GpuCapabilitySnapshot::from_device_report(report);
+
+    let mut default_owner = make_owner(&gpu, NativeModelOwnerBudgets::default());
+    let start_means = flatten_means(&default_owner);
+    let (start_m1, start_m2) = flatten_moments(&default_owner);
+
+    let mut l2_cfg = owner_config();
+    l2_cfg.l1_weight = 0.0;
+    l2_cfg.l2_weight = 1.0;
+    l2_cfg.ssim_lambda = 0.0;
+    let mut l2_owner = make_owner_with_config(&gpu, l2_cfg);
+    assert_eq!(flatten_means(&l2_owner), start_means);
+
+    let mut off_cfg = owner_config();
+    off_cfg.ssim_lambda = 0.0;
+    let mut off_owner = make_owner_with_config(&gpu, off_cfg);
+    assert_eq!(flatten_means(&off_owner), start_means);
+
+    for owner in [&mut default_owner, &mut l2_owner, &mut off_owner] {
+        let s1 = owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        let s2 = owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert_eq!(s1.committed_trace_steps, 1);
+        assert_eq!(s2.committed_trace_steps, 2);
+        assert_eq!(owner.lifecycle().logical_step(), 2);
+    }
+
+    let def_means = flatten_means(&default_owner);
+    let l2_means = flatten_means(&l2_owner);
+    let off_means = flatten_means(&off_owner);
+    assert!(def_means != start_means, "default must update parameters");
+    assert!(l2_means != start_means, "L2-only must update parameters");
+    assert!(off_means != start_means, "SSIM-off must update parameters");
+    assert!(
+        def_means != l2_means,
+        "default vs L2-only parameter updates must differ"
+    );
+    assert!(
+        def_means != off_means,
+        "default vs SSIM-off parameter updates must differ"
+    );
+
+    let (def_m1, def_m2) = flatten_moments(&default_owner);
+    let (l2_m1, _) = flatten_moments(&l2_owner);
+    let (off_m1, _) = flatten_moments(&off_owner);
+    assert!(
+        def_m1 != start_m1 && def_m2 != start_m2,
+        "default moments move"
+    );
+    assert!(def_m1 != l2_m1, "default vs L2 moments differ");
+    assert!(def_m1 != off_m1, "default vs SSIM-off moments differ");
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    eprintln!(
+        "ablation 2-step GPU: default≠L2≠SSIMoff on means/moments; blur0=cfg(test) unit only; start_means_shared={}",
+        start_means.len()
+    );
 }
 
 #[test]

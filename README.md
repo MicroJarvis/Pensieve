@@ -113,11 +113,15 @@ footprint; native optimizer SAM/screen integration remains open.
 The [basic native RGB/YUV loss](docs/phase-5/native-rgb-loss.md) now has original
 Vulkan scalar/map/adjoint samples and CPU/GPU execution connected to native
 render backward. It uses channel means and explicit mask/saturation semantics.
-[Plain one-scale SSIM](docs/phase-5/native-ssim.md) has a separate restricted
-CPU/GPU/oracle path (isolated `fused_ssim_inplace_vk`) with the same
+[One-scale SSIM](docs/phase-5/native-ssim.md) covers plain and blur-tolerant
+isolated `fused_ssim_inplace_vk` (CPU/GPU/oracle) with the same
 render→backward wiring; exact/black/all-mask and near-match SSIM≈1 stay finite.
-Full RGB+SSIM composition NaNs remain RGB zero-MSE evidence only. Blur-tolerant,
-multi-scale, production admission and resident reduction remain open.
+[Default L1+.2 blur SSIM](docs/phase-5/native-default-loss.md) is consumed by
+the native model-owner step, bound to the admitted loss config and the actual
+frame's automatic scale policy. Effective multi-scale inputs reject explicitly.
+Full RGB+SSIM composition NaNs remain RGB
+zero-MSE evidence only. Multi-scale, SCIELAB/FLIP and resident reduction remain
+open.
 
 CPU linear algebra uses `nalgebra` directly for vectors, matrices, quaternions,
 and linear-system solves. Standalone validation and row-major/WXYZ conversion

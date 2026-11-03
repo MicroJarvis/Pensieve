@@ -469,10 +469,10 @@ impl GpuContext {
                                         ty: wgpu::BufferBindingType::Uniform,
                                         has_dynamic_offset: false,
                                         min_binding_size: std::num::NonZeroU64::new(
-                                            if header.name == "native-update" {
-                                                128
-                                            } else {
-                                                16
+                                            match header.name.as_str() {
+                                                "native-update" => 128,
+                                                "native-ssim-bt" => 64,
+                                                _ => 16,
                                             },
                                         ),
                                     },
@@ -936,6 +936,51 @@ impl GpuContext {
         )
     }
 
+    /// S06 blur-tolerant SSIM multipass. Train owns WGSL; admits versioned
+    /// blur/moments/gather/adjoint entries with a 64-byte Params ABI.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_native_ssim_bt(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params_buf: &BufferHandle,
+        input: &BufferHandle,
+        output: &BufferHandle,
+        input_bytes: u64,
+        output_bytes: u64,
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        if pipeline.key().shader_name != "native-ssim-bt"
+            || pipeline.key().shader_version != 1
+            || pipeline.key().bind_layout_version != 1
+            || !matches!(
+                pipeline.key().entry_point.as_str(),
+                "blur_h"
+                    | "blur_v"
+                    | "embed"
+                    | "moments"
+                    | "gather"
+                    | "gather_blur"
+                    | "blur_adj_h"
+                    | "blur_adj_v"
+            )
+        {
+            return Err(inp(
+                "not a native-ssim-bt v1/layout1 multipass pipeline",
+                "pipeline",
+            ));
+        }
+        self.dispatch_render_three_buffer(
+            pipeline,
+            params_buf,
+            input,
+            output,
+            input_bytes,
+            output_bytes,
+            invocations,
+        )
+    }
+
     /// Encode the P4-F04 stable-radix/raster family through the proven v1 ABI.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_sort_raster(
@@ -1219,10 +1264,10 @@ impl GpuContext {
             .wgpu_buffer(&output.id())
             .ok_or_else(|| gpu_lost("output gpu missing"))?;
 
-        let params_bytes = if pipeline.key().shader_name == "native-update" {
-            128
-        } else {
-            AFFINE_U32_PARAMS_BYTES
+        let params_bytes = match pipeline.key().shader_name.as_str() {
+            "native-update" => 128,
+            "native-ssim-bt" => 64,
+            _ => AFFINE_U32_PARAMS_BYTES,
         };
         if led.buffers[&params_buf.id()].size < params_bytes {
             return Err(range_err("compute params buffer smaller than family ABI"));

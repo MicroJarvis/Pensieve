@@ -50,8 +50,18 @@ mod native_ssim;
 pub use native_ssim::{
     NativeSsimBounds, NativeSsimBudget, NativeSsimInput, NativeSsimOutput, native_ssim_cpu,
 };
+mod native_ssim_bt;
+pub use native_ssim_bt::{BT_TEMP, K_SSIM_BLUR_TOLERANCE};
 mod gpu_ssim_loss;
 pub use gpu_ssim_loss::native_ssim_gpu;
+mod native_loss_weights;
+pub use native_loss_weights::{
+    NativeDefaultLossFingerprint, NativeDefaultLossWeights, resolve_native_default_loss_weights,
+};
+mod native_default_loss;
+pub use native_default_loss::{
+    NativeDefaultLossOutput, native_default_loss_cpu, native_default_loss_gpu,
+};
 mod native_step_schedule;
 pub use native_step_schedule::{
     NativeStepSchedule, NativeStepScheduleInput, resolve_admitted_native_fp32_update,
