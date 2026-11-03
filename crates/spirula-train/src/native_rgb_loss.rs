@@ -157,7 +157,7 @@ pub(crate) fn allocate(n: usize) -> Result<(Vec<PixelGradient>, Vec<f32>), Domai
     Ok((grads, map))
 }
 pub(crate) fn finish(
-    mut grads: Vec<PixelGradient>,
+    grads: Vec<PixelGradient>,
     map: Vec<f32>,
     loss: f64,
     mse: f64,
@@ -169,11 +169,69 @@ pub(crate) fn finish(
     // MSE=0 it evaluates 0/0 and contaminates the RGB adjoints. Report the
     // observed invalid state instead of publishing NaNs or claiming a finite
     // zero-gradient replacement is reference-equivalent.
-    if count == 0 || mse <= 0.0 {
+    if count == 0 || fp32_reduced_rgb_mse(mse, count) <= 0.0 {
         return Err(error(
             "pinned native RGB loss has nonfinite adjoints at zero MSE/all-masked input",
         ));
     }
+    finish_normalized(grads, map, loss, mse, count, bounds, cancel, false)
+}
+
+/// Production FP32 raw channel-mean squared error for zero-MSE / PSNR
+/// classification. Uses device float semantics including denormal
+/// flush-to-zero (MoltenVK/Metal), separate from the f64 analytic gradient
+/// reference. Do not replace with an epsilon gate.
+pub(crate) fn fp32_raw_rgb_mse_contrib(render: &[f32; 3], target: &[f32; 3]) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..3 {
+        let d = render[i] - target[i];
+        let mut sq = d * d;
+        // Subnormals flush to zero on the production GPU float path.
+        if sq.is_subnormal() {
+            sq = 0.0;
+        }
+        sum += sq;
+    }
+    let mut mean = sum / 3.0;
+    if mean.is_subnormal() {
+        mean = 0.0;
+    }
+    mean.clamp(0.0, 1.0)
+}
+
+fn fp32_reduced_rgb_mse(raw_mse: f64, count: u64) -> f32 {
+    // The original PSNR reduce divides in device f32 as well. A positive
+    // normal raw sum can become subnormal only after mask normalization.
+    let mean = (raw_mse as f32) / count.max(1) as f32;
+    if mean.is_subnormal() { 0.0 } else { mean }
+}
+
+/// Multiscale per-level RGB: keep the original 0/0 PSNR contamination as NaN
+/// adjoints and defer finite publication to fold + final `zero_masked`.
+/// Public single-scale [`finish`] stays strict.
+pub(crate) fn finish_multiscale_level(
+    grads: Vec<PixelGradient>,
+    map: Vec<f32>,
+    loss: f64,
+    mse: f64,
+    count: u64,
+    bounds: NativeRgbLossBounds,
+    cancel: &CancelToken,
+) -> Result<NativeRgbLossOutput, DomainError> {
+    finish_normalized(grads, map, loss, mse, count, bounds, cancel, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_normalized(
+    mut grads: Vec<PixelGradient>,
+    map: Vec<f32>,
+    loss: f64,
+    mse: f64,
+    count: u64,
+    bounds: NativeRgbLossBounds,
+    cancel: &CancelToken,
+    allow_zero_mse_nan: bool,
+) -> Result<NativeRgbLossOutput, DomainError> {
     let denom = count.max(1) as f64;
     for (i, g) in grads.iter_mut().enumerate() {
         if i % 256 == 0 {
@@ -183,25 +241,56 @@ pub(crate) fn finish(
             *v /= denom;
         }
     }
-    let mse = mse / denom;
+    let mse_mean = f64::from(fp32_reduced_rgb_mse(mse, count));
     let value = loss / denom;
+    if allow_zero_mse_nan && (count == 0 || mse_mean <= 0.0) {
+        // Pinned reduce_bwd PSNR path evaluates 0/0 and contaminates every
+        // pixel RGB adjoint. Maps stay finite in the original capture.
+        for (i, g) in grads.iter_mut().enumerate() {
+            if i % 256 == 0 {
+                cancel.check()?;
+            }
+            g.rgb = [f64::NAN; 3];
+        }
+    }
     let retained =
         (grads.capacity() * size_of::<PixelGradient>() + map.capacity() * 4) as u64 + 512;
+    let mut elements_ok = true;
+    for (i, (g, m)) in grads.iter().zip(&map).enumerate() {
+        if i.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        elements_ok &= m.is_finite()
+            && *m >= 0.0
+            && (allow_zero_mse_nan || g.rgb.iter().all(|v| v.is_finite()));
+    }
+    let mse_ok = if allow_zero_mse_nan && (count == 0 || mse_mean <= 0.0) {
+        true
+    } else {
+        mse_mean.is_finite() && (0.0..=1.0).contains(&mse_mean)
+    };
     if !value.is_finite()
         || value < 0.
-        || !mse.is_finite()
-        || !(0.0..=1.0).contains(&mse)
-        || map.iter().any(|v| !v.is_finite() || *v < 0.)
-        || grads.iter().any(|g| g.rgb.iter().any(|v| !v.is_finite()))
+        || !mse_ok
+        || !elements_ok
         || retained > bounds.retained_host_bytes
     {
         return Err(error("native RGB loss produced invalid output"));
     }
     cancel.check()?;
+    let training_psnr = if mse_mean > 0.0 && mse_mean.is_finite() {
+        -10. * mse_mean.log10()
+    } else {
+        0.0
+    };
     Ok(NativeRgbLossOutput {
         value,
-        clamped_rgb_mse: mse,
-        training_psnr: -10. * mse.log10(),
+        clamped_rgb_mse: if mse_mean.is_finite() {
+            mse_mean.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        training_psnr,
         active_pixels: count,
         gradients: grads,
         loss_map: map,
@@ -267,11 +356,104 @@ pub fn native_rgb_loss_cpu(
                         2. * w[5] * uv.z,
                     );
             g.rgb.copy_from_slice(grad.as_slice());
-            mse += (d.norm_squared() / 3.).clamp(0., 1.);
+            // Classify with FP32/FTZ raw MSE; keep f64 only for analytic grads.
+            mse += f64::from(fp32_raw_rgb_mse_contrib(a, b));
             loss += pixel;
         }
         grads.push(g);
         map.push(pixel as f32);
     }
     finish(grads, map, loss, mse, count, bounds, cancel)
+}
+
+/// Same pixel kernel as [`native_rgb_loss_cpu`], but keeps zero-MSE/all-masked
+/// NaN adjoints for the multiscale fold / final mask lifecycle.
+pub(crate) fn native_rgb_loss_cpu_multiscale_level(
+    input: NativeRgbLossInput<'_>,
+    budget: NativeRgbLossBudget,
+    cancel: &CancelToken,
+) -> Result<NativeRgbLossOutput, DomainError> {
+    let bounds = validate(input, budget, cancel)?;
+    let (mut grads, mut map) = allocate(input.render.len())?;
+    let yuv = Matrix3::from_row_slice(&[
+        0.299_f32, 0.587, 0.114, -0.14713, -0.28886, 0.436, 0.615, -0.51499, -0.10001,
+    ])
+    .cast::<f64>();
+    let w = input.weights.values().map(f64::from);
+    let mut loss = 0.;
+    let mut mse = 0.;
+    let mut count = 0;
+    for (i, (a, b)) in input.render.iter().zip(input.target).enumerate() {
+        if i % 256 == 0 {
+            cancel.check()?;
+        }
+        let saturation = input.saturation_threshold;
+        let kept = input.mask.is_none_or(|m| m[i])
+            && !(saturation > 0.
+                && a.iter().all(|v| *v > saturation)
+                && b.iter().all(|v| *v > saturation));
+        let mut g = PixelGradient::ZERO;
+        let mut pixel = 0.;
+        if kept {
+            count += 1;
+            let d =
+                Vector3::from_row_slice(a).cast::<f64>() - Vector3::from_row_slice(b).cast::<f64>();
+            let uv = yuv * Vector3::from_row_slice(a).cast::<f64>()
+                - yuv * Vector3::from_row_slice(b).cast::<f64>();
+            pixel = w[0] * d.abs().sum() / 3.
+                + w[1] * d.norm_squared() / 3.
+                + w[2] * uv.x.abs()
+                + w[3] * uv.x * uv.x
+                + w[4] * uv.y * uv.y
+                + w[5] * uv.z * uv.z;
+            let sign = |x: f64| {
+                if x > 0. {
+                    1.
+                } else if x < 0. {
+                    -1.
+                } else {
+                    0.
+                }
+            };
+            let grad = d.map(|x| w[0] * sign(x) / 3. + 2. * w[1] * x / 3.)
+                + yuv.transpose()
+                    * Vector3::new(
+                        w[2] * sign(uv.x) + 2. * w[3] * uv.x,
+                        2. * w[4] * uv.y,
+                        2. * w[5] * uv.z,
+                    );
+            g.rgb.copy_from_slice(grad.as_slice());
+            mse += f64::from(fp32_raw_rgb_mse_contrib(a, b));
+            loss += pixel;
+        }
+        grads.push(g);
+        map.push(pixel as f32);
+    }
+    finish_multiscale_level(grads, map, loss, mse, count, bounds, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fp32_raw_rgb_mse_contrib, fp32_reduced_rgb_mse};
+
+    #[test]
+    fn ftz_classification_preserves_overflow_clamp_and_nonfinite_values() {
+        let zero = [0.0; 3];
+        assert!(fp32_raw_rgb_mse_contrib(&[1e-15; 3], &zero) > 0.0);
+        assert_eq!(fp32_raw_rgb_mse_contrib(&[1e-25; 3], &zero), 0.0);
+        // Infinity is an overflow result, not a denormal: the source's
+        // clamp(l2_loss, 0, 1) must produce one, rather than zero-MSE.
+        assert_eq!(fp32_raw_rgb_mse_contrib(&[1e20; 3], &zero), 1.0);
+        assert!(fp32_raw_rgb_mse_contrib(&[f32::NAN; 3], &zero).is_nan());
+    }
+
+    #[test]
+    fn normal_raw_mse_can_underflow_only_in_the_psnr_reduce() {
+        // Original full-API witness: a 2x2 image with just target[0].r=2e-19
+        // has this normal positive raw sum but nonfinite PSNR adjoints.
+        let raw = f64::from(fp32_raw_rgb_mse_contrib(&[2e-19, 0.0, 0.0], &[0.0; 3]));
+        assert!((raw as f32).is_normal());
+        assert_eq!(fp32_reduced_rgb_mse(raw, 4), 0.0);
+        assert!(fp32_reduced_rgb_mse(raw, 1) > 0.0);
+    }
 }

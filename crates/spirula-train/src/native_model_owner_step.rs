@@ -26,9 +26,14 @@ use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, R
 pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v1";
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug)]
 enum TestLossFault {
     InvalidWeight,
     Cancel,
+    /// Injected on the GPU context immediately before loss (after forward).
+    GpuSubmit,
+    GpuOom,
+    GpuTimeout,
 }
 
 #[cfg(test)]
@@ -37,14 +42,43 @@ fn loss_weights_with_test_fault(
     mut weights: NativeDefaultLossWeights,
     cancel: &CancelToken,
 ) -> NativeDefaultLossWeights {
-    match fault.take() {
-        Some(TestLossFault::InvalidWeight) => weights.ssim_lambda = f32::NAN,
+    match *fault {
+        Some(TestLossFault::InvalidWeight) => {
+            *fault = None;
+            weights.ssim_lambda = f32::NAN;
+        }
         Some(TestLossFault::Cancel) => {
+            *fault = None;
             cancel.request(spirula_core::CancelReason::User);
         }
-        None => {}
+        // GPU injects stay until apply_loss_gpu_fault sees the live context.
+        Some(TestLossFault::GpuSubmit | TestLossFault::GpuOom | TestLossFault::GpuTimeout)
+        | None => {}
     }
     weights
+}
+
+#[cfg(test)]
+fn apply_loss_gpu_fault(fault: &mut Option<TestLossFault>, ctx: &mut GpuContext) {
+    match *fault {
+        Some(TestLossFault::GpuSubmit) => {
+            *fault = None;
+            ctx.inject_next_submit_error();
+        }
+        Some(TestLossFault::GpuOom) => {
+            *fault = None;
+            ctx.inject_next_scope_error(spirula_gpu::ScopeErrorInject::OutOfMemory {
+                requested_bytes: Some(4096),
+                current_bytes: Some(0),
+                budget_bytes: Some(4095),
+            });
+        }
+        Some(TestLossFault::GpuTimeout) => {
+            *fault = None;
+            ctx.inject_next_wait_timeout();
+        }
+        Some(TestLossFault::InvalidWeight | TestLossFault::Cancel) | None => {}
+    }
 }
 
 fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
@@ -577,6 +611,8 @@ impl NativeModelOwnerStep {
                 #[cfg(test)]
                 let weights =
                     loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
+                #[cfg(test)]
+                apply_loss_gpu_fault(&mut self.next_loss_fault, ctx);
                 let loss = native_default_loss_gpu(
                     ctx,
                     frame.width,
@@ -1094,8 +1130,18 @@ mod ablation_tests {
         };
         let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
         let prepared = PreparedDataset::prepare(dataset(), &CancelToken::new()).unwrap();
-        for fault in [TestLossFault::InvalidWeight, TestLossFault::Cancel] {
-            let config = owner_config();
+        // Multiscale config (API levels=2) so the loss stage is the new pyramid path.
+        let faults = [
+            TestLossFault::InvalidWeight,
+            TestLossFault::Cancel,
+            TestLossFault::GpuSubmit,
+            TestLossFault::GpuOom,
+            TestLossFault::GpuTimeout,
+        ];
+        for fault in faults {
+            let mut config = owner_config();
+            config.loss_scale_min_pixels = 0;
+            config.num_loss_scales = 1; // API 2 levels
             let mut owner = NativeModelOwnerStep::try_new(
                 plan_for(&prepared, config.clone(), gpu.clone()),
                 config,
@@ -1108,30 +1154,40 @@ mod ablation_tests {
                 &CancelToken::new(),
             )
             .unwrap();
+            assert_eq!(owner.loss_weights().num_loss_scales, 2);
             owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
             let model = format!("{:?}", owner.model());
             let lifecycle = owner.lifecycle().owner_fingerprint();
             let sampler = owner.sampler().clone();
             let weights = owner.loss_weights();
             let committed = owner.committed_trace_steps();
+            let ages: Vec<_> = owner.lifecycle().steps().to_vec();
             let expected = match fault {
                 TestLossFault::InvalidWeight => ErrorCode::ValueOutOfRange,
                 TestLossFault::Cancel => ErrorCode::Canceled,
+                TestLossFault::GpuSubmit => ErrorCode::SubmitFailed,
+                TestLossFault::GpuOom => ErrorCode::AllocationFailed,
+                TestLossFault::GpuTimeout => ErrorCode::SubmitFailed,
             };
             owner.next_loss_fault = Some(fault);
             let error = owner
                 .execute_gpu(&mut ctx, &CancelToken::new())
                 .unwrap_err();
-            assert_eq!(error.code(), expected);
+            assert_eq!(error.code(), expected, "fault={fault:?}");
             assert!(
                 owner.next_loss_fault.is_none(),
-                "must reach actual post-forward loss boundary"
+                "must reach actual post-forward multiscale loss boundary"
             );
             assert_eq!(format!("{:?}", owner.model()), model);
             assert_eq!(owner.lifecycle().owner_fingerprint(), lifecycle);
             assert_eq!(owner.sampler(), &sampler);
             assert_eq!(owner.loss_weights(), weights);
             assert_eq!(owner.committed_trace_steps(), committed);
+            assert_eq!(owner.lifecycle().steps(), ages.as_slice());
+            if matches!(fault, TestLossFault::GpuTimeout) {
+                ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                    .unwrap();
+            }
             assert_eq!(ctx.resource_accounting().current_bytes, 0);
             let retry = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
             assert_eq!(retry.committed_trace_steps, committed + 1);

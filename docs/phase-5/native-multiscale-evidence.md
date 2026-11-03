@@ -1,8 +1,8 @@
 # 原版多尺度 RGB 损失：标量与实际反向的独立观察
 
-P5-F02 保持当前。本文是实现 S06 多尺度前的原版行为证据，不是 Rust 多尺度
-实现或训练质量/性能验收。当前 Rust owner 仍按[默认损失契约](native-default-loss.md)
-明确拒绝有效多尺度输入。
+P5-F02 保持当前。本文是 S06 多尺度实现前的原版行为证据，约束生产 VJP 不得
+替换为 masked-pool 严格伴随；不是训练质量/性能验收。Rust 实现与验收见
+[native-multiscale.md](native-multiscale.md)。
 
 ## 方法与范围
 
