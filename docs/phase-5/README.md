@@ -75,10 +75,14 @@ S05/S08 的[normalized view radius](native-view-radius.md)从实际 CPU/GPU 投�
 
 S06 的[基础 RGB/YUV loss](native-rgb-loss.md)提供原生 scalar/map/全部 pixel
 adjoint 对照，真实 CPU/GPU 执行并接到 native backward。它使用通道均值、
-mask/saturation 规则，并记录原生零 MSE 的 NaN。[Plain one-scale SSIM](native-ssim.md)
-以 isolated `fused_ssim_inplace_vk` 为主契约（exact/black/all-mask/near-match
-有限），moments→gather CPU/GPU 与 render→backward 接线；组合路径 NaN 仅作 RGB
-旁证。blur-tolerant、多尺度、生产准入和常驻归约未完成，P5-F02 不提升。
+mask/saturation 规则，并记录原生零 MSE 的 NaN。[One-scale SSIM](native-ssim.md)
+以 isolated `fused_ssim_inplace_vk` 为主契约（plain + blur-tolerant；
+exact/black/all-mask/near-match 有限），CPU/GPU 与 render→backward 接线；组合
+路径 NaN 仅作 RGB 旁证。[默认 L1+.2 blur SSIM](native-default-loss.md) 已由
+owner 消费，绑定实际 plan/config 及自动尺度阈值，135 组原版尺度边界可核对；
+有效多尺度明确拒绝。多尺度、SCIELAB/FLIP、常驻归约仍开放，P5-F02 不提升。
+2026-11-03，该损失切片整合会话修复后 required-GPU verify 8/8（262.7 s）；
+完整 workspace tests 通过，数值、取消/故障、两步更新和证据归档详见损失契约。
 
 S04/S08 的[原生步调度](native-step-schedule.md)把有效优化器字段 + frame_scale
 + logical step 解析为 `NativeFp32UpdateConfig`/active SH，并在真实 GPU

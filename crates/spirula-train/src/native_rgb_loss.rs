@@ -14,7 +14,7 @@ pub(crate) fn error(message: &str) -> DomainError {
 /// Only the six basic supervision terms. No TrainConfig is admitted here:
 /// SSIM, multi-scale, appearance/GT conversion and auxiliary supervision need
 /// their actual owners before production strategy admission switches.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeRgbLossWeights {
     pub rgb_l1: f32,
     pub rgb_l2: f32,

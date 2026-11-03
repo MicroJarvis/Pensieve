@@ -1,9 +1,11 @@
-//! Restricted plain one-scale f32 SSIM. Not blur-tolerant, multiscale, or a
-//! TrainConfig admission path. Matches pinned fused_ssim / Vulkan SSIM.
+//! One-scale f32 SSIM. Plain path when `blur_tolerance==0`; blur-tolerant path
+//! (original `ssim_bt_*`, `kSsimBlurTolerance`) when `blur_tolerance>0`.
+//! Not multiscale / CS-structure / TrainConfig admission by itself.
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use spirula_render::PixelGradient;
 
 pub(crate) const SHADER: &str = include_str!("../shaders/native-ssim.wgsl");
+pub(crate) const BT_SHADER: &str = include_str!("../shaders/native-ssim-bt.wgsl");
 pub(crate) const HALO: i32 = 5;
 /// Exact native `kGauss` bit patterns from fused_ssim.slang / FusedSSIM.cu.
 pub(crate) const GAUSS: [f32; 6] = [
@@ -21,6 +23,8 @@ pub(crate) const GAUSS_SUM: f32 = 0.9999999;
 pub(crate) const SCRATCH_F32_PER_PIXEL: u64 = 3;
 /// GPU moments→gather scratch words/pixel (ssim/map/valid/kept, 9 derivs, p1/p2).
 pub(crate) const GPU_SCRATCH_F32_PER_PIXEL: u64 = 20;
+/// BT moments scratch: plain 20 + 9 blur-branch derivs + pad → 32 words/pixel.
+pub(crate) const GPU_BT_SCRATCH_F32_PER_PIXEL: u64 = 32;
 
 pub(crate) fn error(message: &str) -> DomainError {
     DomainError::try_new(ErrorCode::ValueOutOfRange, message)
@@ -29,8 +33,9 @@ pub(crate) fn error(message: &str) -> DomainError {
         .expect("field")
 }
 
-/// Plain full-LCS SSIM only. CS/structure map modes, blur tolerance and
-/// perceptual substitutes stay unsupported here.
+/// Full-LCS SSIM. `blur_tolerance==0` is the plain path; `>0` is blur-tolerant
+/// (soft-max of unblurred and masked-blurred render vs sharp target). CS /
+/// structure map modes and other perceptual substitutes stay unsupported.
 #[derive(Clone, Copy)]
 pub struct NativeSsimInput<'a> {
     pub width: u32,
@@ -45,6 +50,8 @@ pub struct NativeSsimInput<'a> {
     pub map_weight: f32,
     /// Positive enables strict all-channel highlight rejection on BOTH images.
     pub saturation_threshold: f32,
+    /// `0` = plain SSIM. `>0` = blur-tolerant (radius `min(6, ceil(3*tol))`).
+    pub blur_tolerance: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,15 +85,33 @@ pub struct NativeSsimBounds {
 impl NativeSsimBounds {
     /// Allocation-free bounds for owned payloads, scratch and tracked buffers.
     pub fn for_shape(width: u32, height: u32) -> Result<Self, DomainError> {
+        Self::for_shape_with_blur(width, height, false)
+    }
+
+    /// When `blur_tolerant`, include masked blur / norm / adjoint / dual-deriv
+    /// scratch on top of the plain moments→gather peaks.
+    pub fn for_shape_with_blur(
+        width: u32,
+        height: u32,
+        blur_tolerant: bool,
+    ) -> Result<Self, DomainError> {
         let n = u64::from(width) * u64::from(height);
-        // The moments/gather scratch has 20 u32 words per pixel; it is the
-        // largest shader address range, larger than the eight-word input row.
-        if width == 0 || height == 0 || n > u64::from((u32::MAX - 16) / 20) {
+        // Moments/gather scratch words/pixel; BT GPU workspace uses 32.
+        let gpu_words = if blur_tolerant {
+            GPU_BT_SCRATCH_F32_PER_PIXEL
+        } else {
+            GPU_SCRATCH_F32_PER_PIXEL
+        };
+        if width == 0 || height == 0 || n > u64::from((u32::MAX - 16) / (gpu_words as u32)) {
             return Err(error("invalid native SSIM dimensions/addressing"));
         }
-        let input_bytes = 64u64
+        let pixel_words = if blur_tolerant { 12u64 } else { 8u64 };
+        // Plain packs a 64-byte header into storage; BT carries coefficients in
+        // the 64-byte uniform and storage is pure per-pixel workspace.
+        let header = if blur_tolerant { 0u64 } else { 64u64 };
+        let input_bytes = header
             .checked_add(
-                32u64
+                (pixel_words * 4)
                     .checked_mul(n)
                     .ok_or_else(|| error("ssim input overflow"))?,
             )
@@ -94,31 +119,52 @@ impl NativeSsimBounds {
         let output_bytes = 24u64
             .checked_mul(n)
             .ok_or_else(|| error("ssim output overflow"))?;
-        let cpu_scratch_bytes = SCRATCH_F32_PER_PIXEL
+        // Plain: 3 deriv maps. BT peak: blurred(3)+norm(1)+hor(4)+6 derivs+g_blur(3)+adj(3).
+        let cpu_scratch_f32 = if blur_tolerant {
+            3u64 + 1 + 4 + 6 + 3 + 3
+        } else {
+            SCRATCH_F32_PER_PIXEL
+        };
+        let cpu_scratch_bytes = cpu_scratch_f32
             .checked_mul(n)
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| error("native SSIM CPU scratch overflow"))?;
-        let gpu_scratch_bytes = GPU_SCRATCH_F32_PER_PIXEL
+        let gpu_scratch_bytes = gpu_words
             .checked_mul(n)
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| error("native SSIM GPU scratch overflow"))?;
+        // BT also keeps a separable hor buffer and blur/g_blur ping-pong on GPU.
+        let gpu_aux_bytes = if blur_tolerant {
+            (16u64 + 16 + 16)
+                .checked_mul(n)
+                .ok_or_else(|| error("ssim bt aux overflow"))?
+        } else {
+            0
+        };
         let retained_host_bytes = n
             .checked_mul(size_of::<PixelGradient>() as u64 + 4)
             .and_then(|v| v.checked_add(512))
             .ok_or_else(|| error("native SSIM retained overflow"))?;
+        let shader_bytes = if blur_tolerant {
+            SHADER.len() as u64 + BT_SHADER.len() as u64
+        } else {
+            SHADER.len() as u64
+        };
         let host_peak_bytes = input_bytes
             .checked_mul(2)
             .and_then(|v| v.checked_add(output_bytes.checked_mul(2)?))
             .and_then(|v| v.checked_add(retained_host_bytes))
             .and_then(|v| v.checked_add(cpu_scratch_bytes))
             .and_then(|v| v.checked_add(gpu_scratch_bytes))
+            .and_then(|v| v.checked_add(gpu_aux_bytes))
             .and_then(|v| v.checked_add(16384))
-            .and_then(|v| v.checked_add(2 * SHADER.len() as u64))
+            .and_then(|v| v.checked_add(2 * shader_bytes))
             .ok_or_else(|| error("native SSIM host peak overflow"))?;
         let gpu_peak_bytes = input_bytes
             .checked_mul(2)
             .and_then(|v| v.checked_add(output_bytes.checked_mul(2)?))
             .and_then(|v| v.checked_add(gpu_scratch_bytes.checked_mul(2)?))
+            .and_then(|v| v.checked_add(gpu_aux_bytes.checked_mul(2)?))
             .and_then(|v| v.checked_add(4096))
             .ok_or_else(|| error("native SSIM GPU peak overflow"))?;
         Ok(Self {
@@ -153,7 +199,11 @@ pub(crate) fn validate(
     cancel: &CancelToken,
 ) -> Result<NativeSsimBounds, DomainError> {
     cancel.check()?;
-    let bounds = NativeSsimBounds::for_shape(input.width, input.height)?;
+    let bounds = NativeSsimBounds::for_shape_with_blur(
+        input.width,
+        input.height,
+        input.blur_tolerance > 0.0,
+    )?;
     let n = u64::from(input.width) * u64::from(input.height);
     if n > budget.max_pixels || bounds.host_peak_bytes > budget.max_host_bytes {
         return Err(error("native SSIM exceeds pixel/host budget"));
@@ -166,6 +216,8 @@ pub(crate) fn validate(
         || !input.map_weight.is_finite()
         || input.map_weight < 0.
         || !input.saturation_threshold.is_finite()
+        || !input.blur_tolerance.is_finite()
+        || input.blur_tolerance < 0.0
     {
         return Err(error("native SSIM shape/options invalid"));
     }
@@ -310,11 +362,15 @@ fn deriv_at(field: &[f32], w: i32, h: i32, x: i32, y: i32) -> f32 {
 }
 
 /// f32 reference: moments once per centre, then reverse gather — not O(N·121²).
+/// When `blur_tolerance>0`, dispatches to the blur-tolerant path.
 pub fn native_ssim_cpu(
     input: NativeSsimInput<'_>,
     budget: NativeSsimBudget,
     cancel: &CancelToken,
 ) -> Result<NativeSsimOutput, DomainError> {
+    if input.blur_tolerance > 0.0 {
+        return crate::native_ssim_bt::native_ssim_bt_cpu(input, budget, cancel);
+    }
     let bounds = validate(input, budget, cancel)?;
     let w = input.width as i32;
     let h = input.height as i32;

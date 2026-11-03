@@ -1,10 +1,12 @@
-# S06：原生 plain one-scale SSIM（受限切片）
+# S06：原生 one-scale SSIM（plain + blur-tolerant）
 
-P5-F02 保持当前。本切片为新 f32 模型提供**原始 plain 单尺度** SSIM 的 CPU
+P5-F02 保持当前。本切片为新 f32 模型提供**原始单尺度** SSIM 的 CPU
 数值参考、真实 GPU objective/VJP、raw map，以及 initialized model → GPU
-render → SSIM → native backward 接线。它**不**关闭完整 S06：blur-tolerant、
-多尺度、CS/structure-only map 变体、SCIELAB/FLIP、生产 TrainConfig 切换和常驻
-device-loss 闭环仍开放。历史 worker / SH0 路径保持不变。
+render → SSIM → native backward 接线。`blur_tolerance==0` 为 plain 路径；
+`>0` 为 blur-tolerant（软最大 unblurred/blurred render vs sharp target）。
+多尺度、CS/structure-only map、SCIELAB/FLIP、常驻 device-loss 仍开放。
+默认 L1+.2 消费见 [native-default-loss.md](native-default-loss.md)。
+历史 worker / SH0 路径保持不变。
 
 ## 固定参考与数值
 
@@ -20,8 +22,13 @@ device-loss 闭环仍开放。历史 worker / SH0 路径保持不变。
 - 训练目标 `value = loss_weight * (1 - mean_ssim)`；梯度对应原生
   `dL_dmap = -loss_weight`。
 - raw map：`map_weight * (1 - per-pixel mean-channel SSIM)`；遮罩中心按 SSIM=1。
-- **不支持**：blur_tolerance>0、多尺度、CS/structure map mode、感知替代项。
-- 实现为 moments→gather 两遍（每遍 O(121) taps/pixel），不是 O(N·121²)。
+- `blur_tolerance>0`：半径 `min(6, ceil(3·tol))`，仅 blur render；归一化 mask
+  质量；soft-max `kBtTemp=50`；Bᵀ 伴随。fixture
+  `native-ssim-bt.json` 覆盖 tol∈{0,0.5,0.75,1.5,3.0}（含 1×97/97×1/
+  49×25）。
+- **不支持**：多尺度、CS/structure map mode、SCIELAB/FLIP。
+- plain：moments→gather；BT：blur_h/v→embed→moments→gather(+blur)→blur_adj；
+  均为 O(N·window)，不是 O(N·window²)。
 
 ### 契约边界（isolated vs composition）
 
@@ -40,9 +47,11 @@ device-loss 闭环仍开放。历史 worker / SH0 路径保持不变。
 - 独立 `NativeSsimInput` / `native_ssim_cpu` / `native_ssim_gpu`；**不**扩展
   `NativeRgbLossInput` 去宣称未实现的监督项。
 - 不是新的 `TrainConfig` 准入；不能静默把 `ssim_lambda` 接到此 API。
-- train 拥有 `native-ssim.wgsl`；gpu 仅允许 family/version/layout
-  `native-ssim/1/1` 的 `moments|gather`，uniform 16 B，三 buffer ABI。
-- 输入 header 64 B + 每像素 32 B；GPU scratch 每像素 20×f32；输出每像素 24 B。
+- train 拥有 `native-ssim.wgsl` 与 `native-ssim-bt.wgsl`；gpu 允许
+  `native-ssim/1/1` 的 `moments|gather`（uniform 16 B）以及
+  `native-ssim-bt/1/1` 的 multipass（uniform 64 B），三 buffer ABI。
+- plain：输入 header 64 B + 每像素 32 B，scratch 20×f32；BT：每像素 12 u32
+  workspace，scratch 32×f32；输出每像素 24 B。
 - CPU 导数 scratch 为 **N** 个元素的三张图（非 padded `(w+10)(h+10)`）。
 - GPU 阶段上传/读回后 host 归约；**不是 S09 常驻闭环**。
 

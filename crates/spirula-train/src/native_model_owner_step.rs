@@ -5,14 +5,15 @@
 //! pre-step update. Opt-in [`SamplerTraceBoundary`] records issue/complete/
 //! consume/commit; the default [`crate::TrainingWorker`] path is unchanged.
 use crate::{
-    BoundedSamplerTraceSink, CompletionPolicy, NativeDeviceBias, NativeFp32StepLifecycle,
-    NativeRgbLossBudget, NativeRgbLossInput, NativeRgbLossWeights, NativeUpdateBudget,
+    BoundedSamplerTraceSink, CompletionPolicy, NativeDefaultLossFingerprint,
+    NativeDefaultLossWeights, NativeDeviceBias, NativeFp32StepLifecycle, NativeUpdateBudget,
     ReferenceSplatModel, SamplerScheduleAdmit, SamplerTraceBoundary, TrainPlan,
-    native_rgb_loss_cpu, native_rgb_loss_gpu, resolve_admitted_native_fp32_update_with_lifecycle,
+    native_default_loss_cpu, native_default_loss_gpu,
+    resolve_admitted_native_fp32_update_with_lifecycle, resolve_native_default_loss_weights,
 };
 use spirula_core::{
-    CameraModel, CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, Mat3,
-    OpenCvDistortion, PinholeCamera, TrainConfig,
+    CameraModel, CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, LoadedTrainConfig,
+    Mat3, OpenCvDistortion, PinholeCamera, TrainConfig,
 };
 use spirula_gpu::GpuContext;
 use spirula_io::{
@@ -23,6 +24,28 @@ use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, R
 
 /// Versioned contract label for this adapter (not a TrainPlan schema).
 pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v1";
+
+#[cfg(test)]
+enum TestLossFault {
+    InvalidWeight,
+    Cancel,
+}
+
+#[cfg(test)]
+fn loss_weights_with_test_fault(
+    fault: &mut Option<TestLossFault>,
+    mut weights: NativeDefaultLossWeights,
+    cancel: &CancelToken,
+) -> NativeDefaultLossWeights {
+    match fault.take() {
+        Some(TestLossFault::InvalidWeight) => weights.ssim_lambda = f32::NAN,
+        Some(TestLossFault::Cancel) => {
+            cancel.request(spirula_core::CancelReason::User);
+        }
+        None => {}
+    }
+    weights
+}
 
 fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -74,8 +97,14 @@ pub struct NativeModelOwnerStep {
     sink: BoundedSamplerTraceSink,
     budgets: NativeModelOwnerBudgets,
     thresholds: RenderThresholds,
-    loss_weights: NativeRgbLossWeights,
-    saturation_threshold: f32,
+    loss_weights: NativeDefaultLossWeights,
+    loss_fingerprint: NativeDefaultLossFingerprint,
+    /// cfg(test)-only: plain blur0 ablation that intentionally diverges from
+    /// plan.config. Never compiled into production builds.
+    #[cfg(test)]
+    loss_ablation_active: bool,
+    #[cfg(test)]
+    next_loss_fault: Option<TestLossFault>,
     train_frame_scale: f32,
     /// Optional one-shot sink used only for the next commit admission (tests).
     next_commit_admit_sink: Option<BoundedSamplerTraceSink>,
@@ -96,6 +125,27 @@ impl NativeModelOwnerStep {
         admit_config(&config)?;
         plan.verify_digest()?;
         crate::plan::validate_loaded_plan(&plan)?;
+        // Cross-check supplied config against the admitted plan.config payload
+        // before any model/lifecycle initialization. A valid plan that admits
+        // default L1+.2 blur must not silently run under a mismatched L2-only
+        // owner TrainConfig (or the reverse).
+        let plan_loaded = LoadedTrainConfig::parse(&plan.config).map_err(|e| {
+            err(
+                e.code(),
+                "plan.config",
+                format!("admitted plan config parse failed: {e}"),
+            )
+        })?;
+        let plan_loss = resolve_native_default_loss_weights(&plan_loaded.config)?;
+        let loss_weights = resolve_native_default_loss_weights(&config)?;
+        if plan_loss.fingerprint() != loss_weights.fingerprint() {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "loss_fingerprint",
+                "supplied TrainConfig loss coefficients differ from admitted plan.config",
+            ));
+        }
+        let loss_fingerprint = loss_weights.fingerprint();
         if plan.dataset.dataset_id != prepared.identity().digest {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
@@ -111,6 +161,10 @@ impl NativeModelOwnerStep {
             ));
         }
         validate_posed_dataset(prepared.dataset())?;
+        for &index in &prepared.dataset().split.train {
+            let frame = &prepared.dataset().frames[index];
+            loss_weights.validate_for_shape(frame.width, frame.height)?;
+        }
         let model_budget = budgets.max_host_bytes.saturating_sub(1 << 20).max(1 << 20);
         let model = ReferenceSplatModel::initialize(
             &prepared.dataset().points,
@@ -166,15 +220,12 @@ impl NativeModelOwnerStep {
                 alpha_cutoff: 1.0 / 255.0,
                 ..Default::default()
             },
-            loss_weights: NativeRgbLossWeights {
-                rgb_l1: 0.0,
-                rgb_l2: 1.0,
-                y_l1: 0.0,
-                y_l2: 0.0,
-                u_l2: 0.0,
-                v_l2: 0.0,
-            },
-            saturation_threshold: -1.0,
+            loss_weights,
+            loss_fingerprint,
+            #[cfg(test)]
+            loss_ablation_active: false,
+            #[cfg(test)]
+            next_loss_fault: None,
             train_frame_scale: 1.0,
             next_commit_admit_sink: None,
         })
@@ -203,6 +254,48 @@ impl NativeModelOwnerStep {
     }
     pub fn dataset(&self) -> &ParsedDataset {
         self.loader.dataset()
+    }
+
+    pub fn loss_weights(&self) -> NativeDefaultLossWeights {
+        self.loss_weights
+    }
+
+    fn ensure_loss_fingerprint(&self) -> Result<(), DomainError> {
+        #[cfg(test)]
+        if self.loss_ablation_active {
+            if self.loss_weights.fingerprint() != self.loss_fingerprint {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "loss_fingerprint",
+                    "injected ablation loss weights diverged from their fingerprint",
+                ));
+            }
+            return Ok(());
+        }
+        let live = resolve_native_default_loss_weights(&self.config)?;
+        if live.fingerprint() != self.loss_fingerprint {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "loss_fingerprint",
+                "effective loss coefficients differ from the admitted owner fingerprint",
+            ));
+        }
+        let plan_loaded = LoadedTrainConfig::parse(&self.plan.config).map_err(|e| {
+            err(
+                e.code(),
+                "plan.config",
+                format!("admitted plan config parse failed: {e}"),
+            )
+        })?;
+        let plan_loss = resolve_native_default_loss_weights(&plan_loaded.config)?;
+        if plan_loss.fingerprint() != self.loss_fingerprint {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "loss_fingerprint",
+                "owner loss fingerprint diverged from admitted plan.config",
+            ));
+        }
+        Ok(())
     }
 
     /// One GPU step. Sampler cursor / lifecycle ages advance only after update
@@ -391,6 +484,8 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<StepOutputs, DomainError> {
         cancel.check()?;
+        self.loss_weights
+            .validate_for_shape(frame.width, frame.height)?;
         let camera = camera_from_frame(self.loader.dataset(), frame)?;
         let (schedule, mut update) = resolve_admitted_native_fp32_update_with_lifecycle(
             &self.config,
@@ -477,22 +572,21 @@ impl NativeModelOwnerStep {
                         "forward/target leave no RGB loss host budget",
                     )
                 })?;
-                let loss = native_rgb_loss_gpu(
+                self.ensure_loss_fingerprint()?;
+                let weights = self.loss_weights;
+                #[cfg(test)]
+                let weights =
+                    loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
+                let loss = native_default_loss_gpu(
                     ctx,
-                    NativeRgbLossInput {
-                        width: frame.width,
-                        height: frame.height,
-                        render: &rgb,
-                        target: &target,
-                        mask: None,
-                        weights: self.loss_weights,
-                        saturation_threshold: self.saturation_threshold,
-                    },
-                    NativeRgbLossBudget {
-                        max_host_bytes: loss_host,
-                        max_gpu_bytes: self.budgets.max_gpu_bytes,
-                        ..Default::default()
-                    },
+                    frame.width,
+                    frame.height,
+                    &rgb,
+                    &target,
+                    None,
+                    weights,
+                    loss_host,
+                    self.budgets.max_gpu_bytes,
                     cancel,
                 )?;
                 require_finite_loss(loss.value)?;
@@ -558,21 +652,20 @@ impl NativeModelOwnerStep {
                         "forward/target leave no RGB loss host budget",
                     )
                 })?;
-                let loss = native_rgb_loss_cpu(
-                    NativeRgbLossInput {
-                        width: frame.width,
-                        height: frame.height,
-                        render: &rgb,
-                        target: &target,
-                        mask: None,
-                        weights: self.loss_weights,
-                        saturation_threshold: self.saturation_threshold,
-                    },
-                    NativeRgbLossBudget {
-                        max_host_bytes: loss_host,
-                        max_gpu_bytes: self.budgets.max_gpu_bytes,
-                        ..Default::default()
-                    },
+                self.ensure_loss_fingerprint()?;
+                let weights = self.loss_weights;
+                #[cfg(test)]
+                let weights =
+                    loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
+                let loss = native_default_loss_cpu(
+                    frame.width,
+                    frame.height,
+                    &rgb,
+                    &target,
+                    None,
+                    weights,
+                    loss_host,
+                    self.budgets.max_gpu_bytes,
                     cancel,
                 )?;
                 require_finite_loss(loss.value)?;
@@ -631,6 +724,9 @@ fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
             "native model owner admits only primitive=3dgs",
         ));
     }
+    // Reject unsupported loss modes before any work; resolver is the source of
+    // coefficients once admission succeeds.
+    resolve_native_default_loss_weights(config)?;
     if config.quantization_level != 0 {
         return Err(err(
             ErrorCode::UnimplementedOption,
@@ -826,5 +922,220 @@ fn require_full_capacity_radii(len: usize, capacity: usize) -> Result<(), Domain
             "radii",
             "forward radii must cover full model capacity",
         ))
+    }
+}
+
+#[cfg(test)]
+mod ablation_tests {
+    use super::*;
+    use crate::{
+        DatasetSummary, GpuCapabilitySnapshot, TrainPlanRequest,
+        resolve_native_default_loss_weights, resolve_train_plan,
+    };
+    use spirula_core::CancelToken;
+    use spirula_gpu::{CapabilityRequest, GpuContext};
+    use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
+    use std::path::PathBuf;
+
+    impl NativeModelOwnerStep {
+        /// Internal unit-test helper only (cfg(test)). Never exported.
+        fn inject_ablation_loss_weights_for_test(&mut self, weights: NativeDefaultLossWeights) {
+            self.loss_weights = weights;
+            self.loss_fingerprint = weights.fingerprint();
+            self.loss_ablation_active = true;
+        }
+    }
+
+    fn owner_config() -> TrainConfig {
+        TrainConfig {
+            num_iterations: 4,
+            max_steps: Some(4),
+            sh_degree: 1,
+            sb_lobes: 0,
+            cap_max: 32,
+            min_init_fraction: 0.0,
+            preallocate_splat_tensors: true,
+            quantization_level: 0,
+            use_fused_proj_bwd_optim: false,
+            use_per_splat_bias_correction: true,
+            split_batch: false,
+            progressive_resolution: false,
+            progressive_splat_budget: false,
+            scale_init: Some(0.3),
+            ..Default::default()
+        }
+    }
+
+    fn dataset() -> spirula_io::ParsedDataset {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap()
+    }
+
+    fn plan_for(
+        prepared: &PreparedDataset,
+        config: TrainConfig,
+        gpu: GpuCapabilitySnapshot,
+    ) -> crate::TrainPlan {
+        let dataset = prepared.dataset();
+        let mut request = TrainPlanRequest::new(
+            config,
+            DatasetSummary {
+                dataset_id: prepared.identity().digest.clone(),
+                train_images: dataset.split.train.len() as u64,
+                eval_images: dataset.split.eval.len() as u64,
+                validation_images: dataset.split.validation.len() as u64,
+                point_count: dataset.points.num() as u64,
+                max_width: dataset.frames.iter().map(|f| f.width).max().unwrap(),
+                max_height: dataset.frames.iter().map(|f| f.height).max().unwrap(),
+            },
+            Some(gpu.clone()),
+        );
+        if !gpu.is_synthetic_host_test() {
+            request = request.with_production_gpu_guard();
+        }
+        resolve_train_plan(&request).unwrap()
+    }
+
+    #[test]
+    fn blur0_ablation_two_gpu_steps_differ_from_default_internally() {
+        // Plain SSIM (blur_tolerance=0, λ>0) is not an admitted plan identity;
+        // exercise it only through the cfg(test) helper, never a public bypass.
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "required GPU unavailable: {error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let report = ctx.report().unwrap();
+        let gpu = GpuCapabilitySnapshot::from_device_report(report);
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        let mk = || {
+            NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config.clone(),
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                NativeModelOwnerBudgets::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut default_owner = mk();
+        let mut blur0_owner = mk();
+        let layout_n = default_owner.model().layout().count();
+        let start: Vec<f32> = default_owner.model().tensors().means[..layout_n]
+            .iter()
+            .flat_map(|v| [v.x, v.y, v.z])
+            .collect();
+        let mut blur0 = resolve_native_default_loss_weights(&config).unwrap();
+        blur0.blur_tolerance = 0.0;
+        blur0_owner.inject_ablation_loss_weights_for_test(blur0);
+        assert_eq!(blur0_owner.loss_weights().blur_tolerance, 0.0);
+        assert!((blur0_owner.loss_weights().ssim_lambda - 0.2).abs() < 1e-6);
+        let d1 = default_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        let b1 = blur0_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert!(
+            (d1.loss_value - b1.loss_value).abs() > 1e-8,
+            "blur0 vs BT default first-step losses must differ: {} vs {}",
+            d1.loss_value,
+            b1.loss_value
+        );
+        let d2 = default_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        let b2 = blur0_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert_eq!(d2.committed_trace_steps, 2);
+        assert_eq!(b2.committed_trace_steps, 2);
+        let def: Vec<f32> = default_owner.model().tensors().means[..layout_n]
+            .iter()
+            .flat_map(|v| [v.x, v.y, v.z])
+            .collect();
+        let plain: Vec<f32> = blur0_owner.model().tensors().means[..layout_n]
+            .iter()
+            .flat_map(|v| [v.x, v.y, v.z])
+            .collect();
+        let n_mom = layout_n * (14 + default_owner.model().layout().basis().row_floats());
+        let def_m1 = default_owner.lifecycle().optimizer().first()[..n_mom].to_vec();
+        let plain_m1 = blur0_owner.lifecycle().optimizer().first()[..n_mom].to_vec();
+        assert!(def != start && plain != start);
+        assert!(
+            def != plain || def_m1 != plain_m1,
+            "blur0 must differ from BT default on means or Adam m1 after 2 GPU steps"
+        );
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        eprintln!(
+            "cfg(test) blur0 ablation: loss_d1={:.6} loss_b1={:.6} means_differ={} m1_differ={}",
+            d1.loss_value,
+            b1.loss_value,
+            def != plain,
+            def_m1 != plain_m1
+        );
+    }
+
+    #[test]
+    fn post_forward_loss_failure_and_cancel_preserve_full_owner_then_retry() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "required GPU: {e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let prepared = PreparedDataset::prepare(dataset(), &CancelToken::new()).unwrap();
+        for fault in [TestLossFault::InvalidWeight, TestLossFault::Cancel] {
+            let config = owner_config();
+            let mut owner = NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config,
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                Default::default(),
+                &CancelToken::new(),
+            )
+            .unwrap();
+            owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+            let model = format!("{:?}", owner.model());
+            let lifecycle = owner.lifecycle().owner_fingerprint();
+            let sampler = owner.sampler().clone();
+            let weights = owner.loss_weights();
+            let committed = owner.committed_trace_steps();
+            let expected = match fault {
+                TestLossFault::InvalidWeight => ErrorCode::ValueOutOfRange,
+                TestLossFault::Cancel => ErrorCode::Canceled,
+            };
+            owner.next_loss_fault = Some(fault);
+            let error = owner
+                .execute_gpu(&mut ctx, &CancelToken::new())
+                .unwrap_err();
+            assert_eq!(error.code(), expected);
+            assert!(
+                owner.next_loss_fault.is_none(),
+                "must reach actual post-forward loss boundary"
+            );
+            assert_eq!(format!("{:?}", owner.model()), model);
+            assert_eq!(owner.lifecycle().owner_fingerprint(), lifecycle);
+            assert_eq!(owner.sampler(), &sampler);
+            assert_eq!(owner.loss_weights(), weights);
+            assert_eq!(owner.committed_trace_steps(), committed);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            let retry = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+            assert_eq!(retry.committed_trace_steps, committed + 1);
+            assert_eq!(retry.lifecycle_logical_step, 2);
+        }
     }
 }

@@ -339,6 +339,11 @@
       "sha256": "a55467ea73967a7525e38520691bea9ffa27d3ea9f369434d89cac0b83452669"
     },
     {
+      "path": "train-optim/native-ssim-bt.json",
+      "bytes": 1264757,
+      "sha256": "743f9180f4ab3b4b15f68134b090608ca360ec6a36fe2d8514704c2ab0736f54"
+    },
+    {
       "path": "train-optim/native-step-schedule.json",
       "bytes": 47642,
       "sha256": "f00e17b093b93f3641e64648e78483fb3b7a7e8998900616beca7ab22046fb75"

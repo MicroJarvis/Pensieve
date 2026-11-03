@@ -290,10 +290,11 @@ sampler/progressive/worker 生命周期、per-splat birth 和默认执行变体�
 SAM/screen 的生产消费与完整更新仍待验收，不关闭 S05/S08 或 P5-F02。
 [基础 RGB/YUV loss](phase-5/native-rgb-loss.md)已提供原生 scalar/map/adjoint
 样本和 CPU/GPU→native backward 接线，修正新路径的通道均值假设；原生零 MSE
-非有限值被保留为错误证据。[单尺度plain SSIM](phase-5/native-ssim.md)补充原生
-isolated与组合loss对照、CPU/两遍GPU/VJP和renderer接线；其exact/black/allmask
-有限，组合loss零MSE非有限单独记录。blur-tolerant/多尺度/生产配置/常驻归约仍
-开放，不关闭S06。
+非有限值被保留为错误证据。[单尺度 SSIM](phase-5/native-ssim.md)补充 plain 与
+blur-tolerant 对照、CPU/GPU/VJP和renderer接线；[默认 L1+.2](phase-5/native-default-loss.md)
+已接入 owner，校验计划身份和实际帧自动尺度策略（135 组原版边界）；
+有效多尺度明确拒绝。exact/black/allmask SSIM 有限，组合 loss 零 MSE 非有限单独记录。
+多尺度/SCIELAB/FLIP/常驻归约仍开放，不关闭S06。
 [prepared RGB8 内容绑定](phase-5/prepared-dataset.md)已进入生产训练/恢复并验证
 同一字节缓冲；完整预处理/辅助输入和默认各向同性 GPU 恢复轨迹仍未验收。
 
