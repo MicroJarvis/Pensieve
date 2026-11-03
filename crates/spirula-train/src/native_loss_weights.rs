@@ -4,6 +4,9 @@
 //! for the terms this owner actually consumes. Does not claim full TrainConfig
 //! strategy admission.
 use crate::NativeRgbLossWeights;
+use crate::native_score_map::{
+    NativeDensifyLossMapMode, NativePerceptualLoss, ResolvedRawScoreMap, resolve_raw_score_map,
+};
 use crate::native_ssim_bt::K_SSIM_BLUR_TOLERANCE;
 use spirula_core::{ContextKey, DomainError, ErrorCode, TrainConfig};
 
@@ -28,16 +31,19 @@ pub struct NativeDefaultLossWeights {
     /// Positive values override explicit scales per actual frame resolution.
     pub loss_scale_min_pixels: i32,
     pub perceptual_blur_tolerant: bool,
+    /// Restricted raw densify/score-map identity (power/normalize not applied).
+    pub raw_score: ResolvedRawScoreMap,
 }
 
 /// Fingerprint of the resolved coefficients (for plan/config cross-checks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeDefaultLossFingerprint {
-    pub bits: [u32; 11],
+    pub bits: [u32; 17],
 }
 
 impl NativeDefaultLossWeights {
     pub fn fingerprint(self) -> NativeDefaultLossFingerprint {
+        let score = self.raw_score.fingerprint_bits();
         NativeDefaultLossFingerprint {
             bits: [
                 self.rgb.rgb_l1.to_bits(),
@@ -51,6 +57,12 @@ impl NativeDefaultLossWeights {
                 self.blur_tolerance.to_bits(),
                 self.num_loss_scales as u32,
                 self.loss_scale_min_pixels as u32,
+                score[0],
+                score[1],
+                score[2],
+                score[3],
+                score[4],
+                u32::from(self.perceptual_blur_tolerant),
             ],
         }
     }
@@ -85,6 +97,8 @@ impl NativeDefaultLossWeights {
                 "native loss admits API scale counts 1..=4 (config 0..=3)",
             ));
         }
+        self.raw_score
+            .validate(self.ssim_lambda, self.perceptual_blur_tolerant)?;
         let effective = effective_loss_scales(
             self.num_loss_scales,
             self.loss_scale_min_pixels,
@@ -116,18 +130,12 @@ pub fn effective_loss_scales(explicit: i32, min_pixels: i32, width: u32, height:
     (((f64::from(min_dim) / f64::from(min_pixels)).log2().floor() as i32) + 2).min(4)
 }
 
-/// Resolve L1+.2 blur-tolerant coefficients; admits config scales 0..=3.
+/// Resolve L1+.2 SSIM/BT coefficients; admits config scales 0..=3 and plain `ssim`.
 pub fn resolve_native_default_loss_weights(
     config: &TrainConfig,
 ) -> Result<NativeDefaultLossWeights, DomainError> {
-    let perceptual = config.perceptual_loss.as_str();
-    if !perceptual.is_empty() && perceptual != "ssim_blur_tolerant" {
-        return Err(err(
-            ErrorCode::UnimplementedOption,
-            "perceptual_loss",
-            format!("native default loss rejects perceptual_loss={perceptual}"),
-        ));
-    }
+    let raw_score = resolve_raw_score_map(config)?;
+    let perceptual = raw_score.perceptual;
     if !(0..=3).contains(&config.num_loss_scales) {
         return Err(err(
             ErrorCode::ValueOutOfRange,
@@ -185,12 +193,17 @@ pub fn resolve_native_default_loss_weights(
     } else {
         0.0
     };
-    let blur_tolerant = perceptual.is_empty() || perceptual == "ssim_blur_tolerant";
-    let blur_tolerance = if blur_tolerant && config.ssim_lambda > 0.0 {
+    let blur_tolerant = matches!(perceptual, NativePerceptualLoss::SsimBlurTolerant);
+    // `PerPixelLoss.cpp:1250`: blur = `_ssim_bt ? 1.5/2^scale : 0` — depends on
+    // trained perceptual only, **not** on w_ssim. λ=0 BT maps stay on the BT
+    // kernel (witness max |Δ|≈0.39 vs plain). Plain map-only is for non-SSIM
+    // train (SCIELAB/FLIP), outside this slice.
+    let blur_tolerance = if blur_tolerant {
         K_SSIM_BLUR_TOLERANCE
     } else {
         0.0
     };
+    let _ = NativeDensifyLossMapMode::None;
     Ok(NativeDefaultLossWeights {
         rgb: NativeRgbLossWeights {
             rgb_l1: w_rgb_l1 * scale,
@@ -206,6 +219,7 @@ pub fn resolve_native_default_loss_weights(
         num_loss_scales: config.num_loss_scales + 1,
         loss_scale_min_pixels: config.loss_scale_min_pixels,
         perceptual_blur_tolerant: blur_tolerant,
+        raw_score,
     })
 }
 

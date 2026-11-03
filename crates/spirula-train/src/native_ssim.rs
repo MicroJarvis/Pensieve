@@ -1,6 +1,8 @@
 //! One-scale f32 SSIM. Plain path when `blur_tolerance==0`; blur-tolerant path
 //! (original `ssim_bt_*`, `kSsimBlurTolerance`) when `blur_tolerance>0`.
-//! Not multiscale / CS-structure / TrainConfig admission by itself.
+//! Map mode selects raw score write only; training VJP stays full LCS.
+//! Not SCIELAB/FLIP / TrainConfig admission by itself.
+use crate::native_score_map::{SsimLossMapMode, select_ssim_map_lm};
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use spirula_render::PixelGradient;
 
@@ -34,8 +36,9 @@ pub(crate) fn error(message: &str) -> DomainError {
 }
 
 /// Full-LCS SSIM. `blur_tolerance==0` is the plain path; `>0` is blur-tolerant
-/// (soft-max of unblurred and masked-blurred render vs sharp target). CS /
-/// structure map modes and other perceptual substitutes stay unsupported.
+/// (soft-max of unblurred and masked-blurred render vs sharp target).
+/// `map_mode` selects the raw score write (`fused_ssim.slang`); training VJP
+/// always uses full LCS. SCIELAB/FLIP stay unsupported.
 #[derive(Clone, Copy)]
 pub struct NativeSsimInput<'a> {
     pub width: u32,
@@ -46,12 +49,14 @@ pub struct NativeSsimInput<'a> {
     /// Non-negative weight on the training objective `(1 - mean_ssim)`.
     /// Gradients use the native `dL_dmap = -loss_weight` convention.
     pub loss_weight: f32,
-    /// Weight on the raw map `map_weight * (1 - per-pixel SSIM)`.
+    /// Weight on the raw map `map_weight * (1 - per-pixel map_lm)`.
     pub map_weight: f32,
     /// Positive enables strict all-channel highlight rejection on BOTH images.
     pub saturation_threshold: f32,
     /// `0` = plain SSIM. `>0` = blur-tolerant (radius `min(6, ceil(3*tol))`).
     pub blur_tolerance: f32,
+    /// Kernel map selection (`SsimLossMapMode`). `Full` preserves prior fixtures.
+    pub map_mode: SsimLossMapMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +121,8 @@ impl NativeSsimBounds {
                     .ok_or_else(|| error("ssim input overflow"))?,
             )
             .ok_or_else(|| error("ssim input overflow"))?;
-        let output_bytes = 24u64
+        // 7×f32/pixel: mean_ssim, mode_map, valid, grad[3], full_lcs_map
+        let output_bytes = 28u64
             .checked_mul(n)
             .ok_or_else(|| error("ssim output overflow"))?;
         // Plain: 3 deriv maps. BT peak: blurred(3)+norm(1)+hor(4)+6 derivs+g_blur(3)+adj(3).
@@ -141,8 +147,9 @@ impl NativeSsimBounds {
         } else {
             0
         };
+        // grads + mode map + full LCS map
         let retained_host_bytes = n
-            .checked_mul(size_of::<PixelGradient>() as u64 + 4)
+            .checked_mul(size_of::<PixelGradient>() as u64 + 8)
             .and_then(|v| v.checked_add(512))
             .ok_or_else(|| error("native SSIM retained overflow"))?;
         let shader_bytes = if blur_tolerant {
@@ -187,8 +194,10 @@ pub struct NativeSsimOutput {
     pub mean_ssim: f64,
     pub active_pixels: u64,
     pub gradients: Vec<PixelGradient>,
-    /// `map_weight * (1 - per-pixel mean-channel SSIM)`; masked centres use SSIM=1.
+    /// Mode-selected raw map: `map_weight * (1 - map_lm)`; masked centres use lm=1.
     pub loss_map: Vec<f32>,
+    /// Always full-LCS map at the same `map_weight` (diagnostic LossFull SSIM term).
+    pub full_lcs_map: Vec<f32>,
     pub retained_host_bytes: u64,
     pub bounds: NativeSsimBounds,
 }
@@ -232,15 +241,20 @@ pub(crate) fn validate(
     Ok(bounds)
 }
 
-pub(crate) fn allocate(n: usize) -> Result<(Vec<PixelGradient>, Vec<f32>), DomainError> {
+type SsimArrays = (Vec<PixelGradient>, Vec<f32>, Vec<f32>);
+
+pub(crate) fn allocate(n: usize) -> Result<SsimArrays, DomainError> {
     let mut grads = Vec::new();
     let mut map = Vec::new();
+    let mut full = Vec::new();
     grads
         .try_reserve_exact(n)
         .map_err(|_| error("ssim gradient allocation failed"))?;
     map.try_reserve_exact(n)
         .map_err(|_| error("ssim map allocation failed"))?;
-    Ok((grads, map))
+    full.try_reserve_exact(n)
+        .map_err(|_| error("ssim full map allocation failed"))?;
+    Ok((grads, map, full))
 }
 
 fn alloc_scratch(n: usize, bytes: u64) -> Result<[Vec<f32>; 3], DomainError> {
@@ -256,9 +270,11 @@ fn alloc_scratch(n: usize, bytes: u64) -> Result<[Vec<f32>; 3], DomainError> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     grads: Vec<PixelGradient>,
     map: Vec<f32>,
+    full_lcs_map: Vec<f32>,
     mean_ssim: f64,
     active: u64,
     loss_weight: f32,
@@ -275,19 +291,24 @@ pub(crate) fn finish(
             "native SSIM produced nonfinite outputs; refusing publication",
         ));
     }
-    for (i, (g, m)) in grads.iter().zip(&map).enumerate() {
+    if full_lcs_map.len() != map.len() {
+        return Err(error("ssim mode/full map length mismatch"));
+    }
+    for (i, ((g, m), f)) in grads.iter().zip(&map).zip(&full_lcs_map).enumerate() {
         if i.is_multiple_of(256) {
             cancel.check()?;
         }
-        if g.rgb.iter().any(|v| !v.is_finite()) || !m.is_finite() {
+        if g.rgb.iter().any(|v| !v.is_finite()) || !m.is_finite() || !f.is_finite() {
             return Err(error(
                 "native SSIM produced nonfinite outputs; refusing publication",
             ));
         }
     }
     let value = f64::from(loss_weight) * (1.0 - mean_ssim);
-    let retained =
-        (grads.capacity() * size_of::<PixelGradient>() + map.capacity() * 4) as u64 + 512;
+    let retained = (grads.capacity() * size_of::<PixelGradient>()
+        + map.capacity() * 4
+        + full_lcs_map.capacity() * 4) as u64
+        + 512;
     if !value.is_finite() || retained > bounds.retained_host_bytes {
         return Err(error("native SSIM produced invalid output"));
     }
@@ -298,6 +319,7 @@ pub(crate) fn finish(
         active_pixels: active,
         gradients: grads,
         loss_map: map,
+        full_lcs_map,
         retained_host_bytes: retained,
         bounds,
     })
@@ -333,23 +355,141 @@ fn pix(img: &[[f32; 3]], w: u32, h: u32, x: i32, y: i32, c: usize) -> f32 {
     img[(y as u32 * w + x as u32) as usize][c]
 }
 
-fn coverage_at(input: NativeSsimInput<'_>, cx: i32, cy: i32) -> f32 {
+/// Horizontal pair coverage (`ssim_mask_cov` 162-165): d=1..5 then center.
+fn coverage_horiz_row(input: NativeSsimInput<'_>, cx: i32, yy: i32) -> f32 {
     let mut acc = 0.0f32;
-    for dy in -HALO..=HALO {
-        let mut row = 0.0f32;
-        let yy = cy + dy;
-        if yy < 0 || yy >= input.height as i32 {
-            row = GAUSS_SUM;
+    for d in 1..=HALO {
+        let w = GAUSS[(HALO - d) as usize];
+        let ml = if kept(input, cx - d, yy) { 1.0 } else { 0.0 };
+        let mr = if kept(input, cx + d, yy) { 1.0 } else { 0.0 };
+        acc = w.mul_add(ml + mr, acc);
+    }
+    let mc = if kept(input, cx, yy) { 1.0 } else { 0.0 };
+    acc = GAUSS[HALO as usize].mul_add(mc, acc);
+    acc
+}
+
+/// Pair-separable coverage (`fused_ssim.slang` `ssim_mask_cov:162-184`).
+pub(crate) fn coverage_at(input: NativeSsimInput<'_>, cx: i32, cy: i32) -> f32 {
+    let h = input.height as i32;
+    let mut acc = 0.0f32;
+    let mut first = 0.0f32;
+    for d in 1..=HALO {
+        let w = GAUSS[(HALO - d) as usize];
+        let lo = cy - d;
+        let hi = cy + d;
+        let a = if lo < 0 || lo >= h {
+            GAUSS_SUM
         } else {
-            for dx in -HALO..=HALO {
-                let xx = cx + dx;
-                let m = if kept(input, xx, yy) { 1.0 } else { 0.0 };
-                row += GAUSS[(HALO - dx.abs()) as usize] * m;
+            coverage_horiz_row(input, cx, lo)
+        };
+        let c = if hi < 0 || hi >= h {
+            GAUSS_SUM
+        } else {
+            coverage_horiz_row(input, cx, hi)
+        };
+        if d == 1 {
+            first = a + c;
+        } else if d == 2 {
+            acc = GAUSS[4].mul_add(first, w * (a + c));
+        } else {
+            acc = w.mul_add(a + c, acc);
+        }
+    }
+    acc = GAUSS[HALO as usize].mul_add(coverage_horiz_row(input, cx, cy), acc);
+    acc
+}
+
+/// One horizontal moment row: pair taps d=1..HALO then center
+/// (`fused_ssim.slang:242-263`). Explicit contractions follow the pinned
+/// Slang→SPIR-V→Metal execution, including its first two unrolled products;
+/// ordinary host additions drift in low-variance structure maps.
+fn moment_horiz_row(input: NativeSsimInput<'_>, cx: i32, yy: i32, c: usize) -> [f32; 5] {
+    let mut out = [0.0f32; 5];
+    let mut first = [0.0f32; 5];
+    for d in 1..=HALO {
+        let w = GAUSS[(HALO - d) as usize];
+        let xl = if kept(input, cx - d, yy) {
+            pix(input.render, input.width, input.height, cx - d, yy, c)
+        } else {
+            0.
+        };
+        let xr = if kept(input, cx + d, yy) {
+            pix(input.render, input.width, input.height, cx + d, yy, c)
+        } else {
+            0.
+        };
+        let yl = if kept(input, cx - d, yy) {
+            pix(input.target, input.width, input.height, cx - d, yy, c)
+        } else {
+            0.
+        };
+        let yr = if kept(input, cx + d, yy) {
+            pix(input.target, input.width, input.height, cx + d, yy, c)
+        } else {
+            0.
+        };
+        let terms = [
+            xl + xr,
+            xl.mul_add(xl, xr * xr),
+            yl + yr,
+            yl.mul_add(yl, yr * yr),
+            xl.mul_add(yl, xr * yr),
+        ];
+        for j in 0..5 {
+            if d == 1 {
+                first[j] = terms[j];
+            } else if d == 2 {
+                out[j] = GAUSS[4].mul_add(first[j], terms[j] * w);
+            } else {
+                out[j] = terms[j].mul_add(w, out[j]);
             }
         }
-        acc += GAUSS[(HALO - dy.abs()) as usize] * row;
     }
-    acc
+    let xx = if kept(input, cx, yy) {
+        pix(input.render, input.width, input.height, cx, yy, c)
+    } else {
+        0.
+    };
+    let yyv = if kept(input, cx, yy) {
+        pix(input.target, input.width, input.height, cx, yy, c)
+    } else {
+        0.
+    };
+    let wc = GAUSS[HALO as usize];
+    out[0] = (xx).mul_add(wc, out[0]);
+    out[1] = (xx * xx).mul_add(wc, out[1]);
+    out[2] = (yyv).mul_add(wc, out[2]);
+    out[3] = (yyv * yyv).mul_add(wc, out[3]);
+    out[4] = (xx * yyv).mul_add(wc, out[4]);
+    out
+}
+
+/// Separable moments: horiz pair rows, then vertical pair (`:279-294`).
+fn separable_moments(input: NativeSsimInput<'_>, cx: i32, cy: i32, c: usize) -> [f32; 5] {
+    let mut out = [0.0f32; 5];
+    let mut first = [0.0f32; 5];
+    for d in 1..=HALO {
+        let w = GAUSS[(HALO - d) as usize];
+        let lo = moment_horiz_row(input, cx, cy - d, c);
+        let hi = moment_horiz_row(input, cx, cy + d, c);
+        for j in 0..5 {
+            let term = lo[j] + hi[j];
+            if d == 1 {
+                first[j] = term;
+            } else if d == 2 {
+                out[j] = GAUSS[4].mul_add(first[j], term * w);
+            } else {
+                out[j] = term.mul_add(w, out[j]);
+            }
+        }
+    }
+    let center = moment_horiz_row(input, cx, cy, c);
+    let wc = GAUSS[HALO as usize];
+    for j in 0..5 {
+        out[j] = center[j].mul_add(wc, out[j]);
+    }
+    out
 }
 
 #[inline]
@@ -376,9 +516,10 @@ pub fn native_ssim_cpu(
     let h = input.height as i32;
     let n = (input.width * input.height) as usize;
     let need_cov = input.mask.is_some() || input.saturation_threshold > 0.;
-    let (mut grads, mut map) = allocate(n)?;
+    let (mut grads, mut map, mut full_map) = allocate(n)?;
     grads.resize(n, PixelGradient::ZERO);
     map.resize(n, 0.);
+    full_map.resize(n, 0.);
     let [mut d_mu, mut d_s1, mut d_s12] = alloc_scratch(n, bounds.cpu_scratch_bytes)?;
     let mut ssim_sum = 0.0f64;
     let mut active = 0u64;
@@ -398,35 +539,9 @@ pub fn native_ssim_cpu(
                 } else {
                     1.0
                 };
-                let mut sum_x = 0.0f32;
-                let mut sum_x2 = 0.0f32;
-                let mut sum_y = 0.0f32;
-                let mut sum_y2 = 0.0f32;
-                let mut sum_xy = 0.0f32;
-                for dy in -HALO..=HALO {
-                    for dx in -HALO..=HALO {
-                        let ww =
-                            GAUSS[(HALO - dx.abs()) as usize] * GAUSS[(HALO - dy.abs()) as usize];
-                        let xx = cx + dx;
-                        let yy = cy + dy;
-                        let keep = kept(input, xx, yy);
-                        let x = if keep {
-                            pix(input.render, input.width, input.height, xx, yy, c)
-                        } else {
-                            0.
-                        };
-                        let y = if keep {
-                            pix(input.target, input.width, input.height, xx, yy, c)
-                        } else {
-                            0.
-                        };
-                        sum_x += ww * x;
-                        sum_x2 += ww * x * x;
-                        sum_y += ww * y;
-                        sum_y2 += ww * y * y;
-                        sum_xy += ww * x * y;
-                    }
-                }
+                // Forward moments: original separable pair order (not flat 121).
+                // Gather/VJP below stays the existing reverse Gaussian for fixtures.
+                let [sum_x, sum_x2, sum_y, sum_y2, sum_xy] = separable_moments(input, cx, cy, c);
                 let mu1 = sum_x * inv_cov;
                 let mu2 = sum_y * inv_cov;
                 let sigma1_sq = sum_x2 * inv_cov - mu1 * mu1;
@@ -438,14 +553,21 @@ pub fn native_ssim_cpu(
                 let d = 2.0 * sigma12 + C2;
                 let centre_keep = kept(input, cx, cy);
                 let ssim_v = (cc * d) / (a * b);
+                let cs = d / b;
+                let s1s2 = (sigma1_sq.max(0.0) * sigma2_sq.max(0.0)).sqrt();
+                let structure = d / (2.0 * s1s2 + C2);
+                let lm = select_ssim_map_lm(input.map_mode, ssim_v, cs, structure, centre_keep);
+                let full_lm = if centre_keep { ssim_v } else { 1.0 };
                 let idx = (cy * w + cx) as usize;
                 if c == 0 {
-                    map[idx] = if centre_keep { ssim_v } else { 1.0 };
+                    map[idx] = lm;
+                    full_map[idx] = full_lm;
                     if centre_keep {
                         active += 1;
                     }
                 } else {
-                    map[idx] += if centre_keep { ssim_v } else { 1.0 };
+                    map[idx] += lm;
+                    full_map[idx] += full_lm;
                 }
                 ssim_sum += if centre_keep { f64::from(ssim_v) } else { 1.0 };
                 let grad_scale =
@@ -494,16 +616,19 @@ pub fn native_ssim_cpu(
     }
     let pixels = (input.width * input.height) as f64;
     let mean_ssim = ssim_sum / (3.0 * pixels);
-    for (i, m) in map.iter_mut().enumerate() {
+    for (i, (m, f)) in map.iter_mut().zip(full_map.iter_mut()).enumerate() {
         if i.is_multiple_of(256) {
             cancel.check()?;
         }
         *m /= 3.0;
         *m = input.map_weight * (1.0 - *m);
+        *f /= 3.0;
+        *f = input.map_weight * (1.0 - *f);
     }
     finish(
         grads,
         map,
+        full_map,
         mean_ssim,
         active,
         input.loss_weight,

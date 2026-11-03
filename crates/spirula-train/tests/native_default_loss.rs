@@ -109,6 +109,13 @@ fn ablations_old_l2_ssim_off_and_blur0_differ() {
         num_loss_scales: 1,
         loss_scale_min_pixels: 0,
         perceptual_blur_tolerant: false,
+        raw_score: spirula_train::resolve_raw_score_map(&spirula_core::TrainConfig {
+            densify_loss_map_mode: "loss_full".into(),
+            perceptual_loss: "ssim".into(),
+            ssim_lambda: 0.0,
+            ..Default::default()
+        })
+        .unwrap(),
     };
     let old = native_default_loss_cpu(
         3,
@@ -127,6 +134,11 @@ fn ablations_old_l2_ssim_off_and_blur0_differ() {
     let ssim_off = NativeDefaultLossWeights {
         ssim_lambda: 0.0,
         blur_tolerance: 0.0,
+        raw_score: spirula_train::resolve_raw_score_map(&TrainConfig {
+            ssim_lambda: 0.0,
+            ..Default::default()
+        })
+        .unwrap(),
         ..default_w
     };
     let off = native_default_loss_cpu(

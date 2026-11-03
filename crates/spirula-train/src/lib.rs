@@ -46,6 +46,12 @@ pub use native_update::{
     NativeUpdateBudget,
 };
 
+mod native_score_map;
+pub use native_score_map::{
+    NativeDensifyLossMapMode, NativePerceptualLoss, ResolvedRawScoreMap, SsimLossMapMode,
+    densify_to_ssim_map_mode, effective_ssim_map_weight, resolve_native_densify_loss_map_mode,
+    resolve_native_perceptual_loss, resolve_raw_score_map, select_ssim_map_lm,
+};
 mod native_ssim;
 pub use native_ssim::{
     NativeSsimBounds, NativeSsimBudget, NativeSsimInput, NativeSsimOutput, native_ssim_cpu,

@@ -13,7 +13,9 @@ device-loss 仍明确拒绝。历史 SH0 worker 路径不变。
 `resolve_native_default_loss_weights`：
 
 - 六项 RGB/YUV：`max(0, ·)`，按总和归一化后乘 `(1 - ssim_lambda)`；总和为 0 则基座为 0。
-- `w_ssim = ssim_lambda`；`blur_tolerance = 1.5` 当 blur-tolerant 且 λ>0，否则 0。
+- `w_ssim = ssim_lambda`；`blur_tolerance = 1.5` 当 perceptual 为 blur-tolerant
+  （**与 λ 无关**，`PerPixelLoss.cpp:1250`），plain 为 0。λ=0 时训练 SSIM 梯度为 0，
+  但 BT raw map 仍用 BT blur。
 - 配置 `num_loss_scales` 允许 `0..=3`（API `1..=4`）；非 `ssim_blur_tolerant`/空
   感知模式 → `UnimplementedOption`。
 - fingerprint 交叉校验 admitted config（含 `loss_scale_min_pixels`）；变更则拒绝执行。

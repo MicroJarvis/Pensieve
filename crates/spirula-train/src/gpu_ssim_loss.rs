@@ -114,6 +114,7 @@ pub fn native_ssim_gpu(
         params[..4].copy_from_slice(&n.to_le_bytes());
         params[4..8].copy_from_slice(&input.width.to_le_bytes());
         params[8..12].copy_from_slice(&input.height.to_le_bytes());
+        params[12..16].copy_from_slice(&(input.map_mode as u32).to_le_bytes());
         ctx.upload_buffer(&uniform, 0, &params)?;
         let source = ctx.create_buffer(BufferDesc {
             label: label("buffer", "ssim-input"),
@@ -277,7 +278,8 @@ fn native_ssim_bt_gpu(
     for (i, t) in taps.iter().enumerate() {
         params[16 + i * 4..20 + i * 4].copy_from_slice(&t.to_le_bytes());
     }
-    // tap6 already written; bytes 44..48 pad
+    // tap0..tap6 at 16..44; map_mode at 44..48 (was pad)
+    params[44..48].copy_from_slice(&(input.map_mode as u32).to_le_bytes());
     params[48..52].copy_from_slice(&input.loss_weight.to_le_bytes());
     params[52..56].copy_from_slice(&input.map_weight.to_le_bytes());
     params[56..60].copy_from_slice(&input.saturation_threshold.to_le_bytes());
@@ -439,17 +441,17 @@ fn decode(
     cancel: &CancelToken,
 ) -> Result<NativeSsimOutput, DomainError> {
     cancel.check()?;
-    if bytes.len() != n * 24 {
+    if bytes.len() != n * 28 {
         return Err(error("SSIM readback length mismatch"));
     }
-    let (mut grads, mut map) = allocate(n)?;
+    let (mut grads, mut map, mut full) = allocate(n)?;
     let mut ssim_sum = 0.0f64;
     let mut active = 0u64;
-    for (i, row) in bytes.as_chunks::<24>().0.iter().enumerate() {
+    for (i, row) in bytes.as_chunks::<28>().0.iter().enumerate() {
         if i % 256 == 0 {
             cancel.check()?;
         }
-        let words: [u32; 6] = std::array::from_fn(|j| {
+        let words: [u32; 7] = std::array::from_fn(|j| {
             u32::from_le_bytes(row[j * 4..j * 4 + 4].try_into().expect("word"))
         });
         let f = |j: usize| f32::from_bits(words[j]);
@@ -461,10 +463,11 @@ fn decode(
         ssim_sum += f64::from(f(0));
         active += u64::from(words[2]);
         map.push(f(1));
+        full.push(f(6));
         grads.push(g);
     }
     let mean = ssim_sum / n as f64;
-    finish(grads, map, mean, active, loss_weight, bounds, cancel)
+    finish(grads, map, full, mean, active, loss_weight, bounds, cancel)
 }
 
 #[cfg(test)]
@@ -474,7 +477,7 @@ mod tests {
     fn decoded_ssim_cancel_and_schema_contract() {
         let b = crate::NativeSsimBounds::for_shape(1, 1).unwrap();
         let token = CancelToken::new();
-        assert!(decode(&[0; 23], 1, 1., b, &token).is_err());
+        assert!(decode(&[0; 27], 1, 1., b, &token).is_err());
         let mut bytes = [0u8; 24];
         bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
         assert!(decode(&bytes, 1, 1., b, &token).is_err());

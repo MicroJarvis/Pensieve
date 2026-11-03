@@ -376,6 +376,8 @@ present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成�
 满队列恢复、重复启动/停止与 worker drain 证据；required-GPU verify 8/8。
 该切片不关闭完整训练或 UI 功能。
 
+受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；完整 conditioning 与 densify 消费仍开放，不提升 P5-F02。
+
 **当前功能为 P5-F02**。计划编号总数 **75**（**P2-F08** 未开始）。
 后续按依赖推进，每个编号独立 worktree、实现和验收；下列分组只是执行顺序，
 不会把组内多个编号合并成一个已完成功能：

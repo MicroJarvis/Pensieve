@@ -901,11 +901,49 @@ fn validate_numeric_and_combinations(config: &TrainConfig) -> Result<(), DomainE
             "must be positive when supplied",
         ));
     }
-    if !config.perceptual_loss.is_empty() && config.perceptual_loss != "ssim_blur_tolerant" {
+    // Restricted raw score-map admission: plain ssim + BT; densify subset.
+    // Default densify_loss_map_power=2 is stored post-process only — not applied.
+    match config.perceptual_loss.as_str() {
+        "" | "ssim_blur_tolerant" | "ssim" => {}
+        "s_cielab" | "flip" => {
+            return Err(error(
+                ErrorCode::UnimplementedOption,
+                "perceptual_loss",
+                "loss is retained for compatibility but not executable",
+            ));
+        }
+        other => {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "perceptual_loss",
+                format!("unknown perceptual_loss: {other}"),
+            ));
+        }
+    }
+    match config.densify_loss_map_mode.as_str() {
+        "auto" | "none" | "loss_full" | "ssim_full" | "ssim_cs" | "ssim_structure" => {}
+        "edge_aware" | "robust_edge_aware" | "loss_full_nms" | "ssim_full_nms" | "ssim_cs_nms"
+        | "ssim_structure_nms" | "s_cielab" | "s_cielab_nms" | "flip" | "flip_nms"
+        | "flip_feature" | "flip_feature_nms" => {
+            return Err(error(
+                ErrorCode::UnimplementedOption,
+                "densify_loss_map_mode",
+                "restricted raw score-map admission rejects this densify_loss_map_mode",
+            ));
+        }
+        other => {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "densify_loss_map_mode",
+                format!("unknown densify_loss_map_mode: {other}"),
+            ));
+        }
+    }
+    if !config.densify_score_blend_world_grad.is_finite() {
         return Err(error(
-            ErrorCode::UnimplementedOption,
-            "perceptual_loss",
-            "loss is retained for compatibility but not executable",
+            ErrorCode::ValueOutOfRange,
+            "densify_score_blend_world_grad",
+            "densify_score_blend_world_grad must be finite",
         ));
     }
     if !config.optimizer_offload.is_empty() && config.optimizer_offload != "cpu" {
@@ -1152,7 +1190,7 @@ fn validate_resolved_options(options: &ResolvedTrainOptions) -> Result<(), Domai
             "resolved split or resource option is out of range",
         ));
     }
-    if options.loss != "none" && options.loss != "ssim_blur_tolerant" {
+    if options.loss != "none" && options.loss != "ssim_blur_tolerant" && options.loss != "ssim" {
         return Err(error(
             ErrorCode::UnimplementedOption,
             "loss",

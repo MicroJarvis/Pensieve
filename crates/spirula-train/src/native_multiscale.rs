@@ -373,7 +373,7 @@ fn run_level_cpu(
         },
         cancel,
     )?;
-    let ssim = if weights.ssim_lambda > 0.0 {
+    let ssim = if crate::native_default_loss::needs_ssim_pass(weights) {
         let ssim_bounds =
             NativeSsimBounds::for_shape_with_blur(level.width, level.height, blur > 0.0)?;
         let host_left = budget_host.saturating_sub(rgb.retained_host_bytes);
@@ -391,9 +391,10 @@ fn run_level_cpu(
                 target: &level.target,
                 mask: level.mask.as_deref(),
                 loss_weight: weights.ssim_lambda,
-                map_weight: weights.ssim_lambda,
+                map_weight: crate::native_default_loss::ssim_pass_map_weight(weights),
                 saturation_threshold: weights.saturation_threshold,
                 blur_tolerance: blur,
+                map_mode: crate::native_default_loss::ssim_pass_map_mode(weights),
             },
             NativeSsimBudget {
                 max_host_bytes: host_left,
@@ -436,7 +437,7 @@ fn run_level_gpu(
         },
         cancel,
     )?;
-    let ssim = if weights.ssim_lambda > 0.0 {
+    let ssim = if crate::native_default_loss::needs_ssim_pass(weights) {
         let ssim_bounds =
             NativeSsimBounds::for_shape_with_blur(level.width, level.height, blur > 0.0)?;
         let host_left = budget_host.saturating_sub(rgb.retained_host_bytes);
@@ -455,9 +456,10 @@ fn run_level_gpu(
                 target: &level.target,
                 mask: level.mask.as_deref(),
                 loss_weight: weights.ssim_lambda,
-                map_weight: weights.ssim_lambda,
+                map_weight: crate::native_default_loss::ssim_pass_map_weight(weights),
                 saturation_threshold: weights.saturation_threshold,
                 blur_tolerance: blur,
+                map_mode: crate::native_default_loss::ssim_pass_map_mode(weights),
             },
             NativeSsimBudget {
                 max_host_bytes: host_left,
@@ -484,6 +486,7 @@ pub(crate) fn fold_multiscale(
     levels: i32,
     per_scale: &[(NativeRgbLossOutput, Option<NativeSsimOutput>)],
     full_mask: Option<&[bool]>,
+    weights: NativeDefaultLossWeights,
     cancel: &CancelToken,
 ) -> Result<crate::NativeDefaultLossOutput, DomainError> {
     fold_multiscale_with(
@@ -492,17 +495,20 @@ pub(crate) fn fold_multiscale(
         levels,
         per_scale,
         full_mask,
+        weights,
         UpsampleBackend::Cpu,
         cancel,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fold_multiscale_with(
     width: u32,
     height: u32,
     levels: i32,
     per_scale: &[(NativeRgbLossOutput, Option<NativeSsimOutput>)],
     full_mask: Option<&[bool]>,
+    weights: NativeDefaultLossWeights,
     mut backend: UpsampleBackend<'_>,
     cancel: &CancelToken,
 ) -> Result<crate::NativeDefaultLossOutput, DomainError> {
@@ -513,7 +519,15 @@ fn fold_multiscale_with(
     let n = (width * height) as usize;
     let mut grads = copy_slice(&per_scale[0].0.gradients, cancel)?;
     let mut map = copy_slice(&per_scale[0].0.loss_map, cancel)?;
-    if let Some(s0) = &per_scale[0].1 {
+    // Raw score starts from scale-0 mode map when present (folded 1/N like diagnostic).
+    let mut raw_map: Option<Vec<f32>> = per_scale[0]
+        .1
+        .as_ref()
+        .map(|s| copy_slice(&s.loss_map, cancel))
+        .transpose()?;
+    if let Some(s0) = &per_scale[0].1
+        && weights.ssim_lambda > 0.0
+    {
         for (i, (g, sg)) in grads.iter_mut().zip(&s0.gradients).enumerate() {
             if i.is_multiple_of(256) {
                 cancel.check()?;
@@ -521,12 +535,20 @@ fn fold_multiscale_with(
             g.rgb[0] += sg.rgb[0];
             g.rgb[1] += sg.rgb[1];
             g.rgb[2] += sg.rgb[2];
-            map[i] += s0.loss_map[i];
+            map[i] += s0.full_lcs_map[i];
         }
     }
     let mut rgb_sum = per_scale[0].0.value;
-    let mean_ssim = per_scale[0].1.as_ref().map(|s| s.mean_ssim).unwrap_or(1.0);
-    let ssim_value = per_scale[0].1.as_ref().map(|s| s.value).unwrap_or(0.0);
+    let mean_ssim = if weights.ssim_lambda > 0.0 {
+        per_scale[0].1.as_ref().map(|s| s.mean_ssim).unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    let ssim_value = if weights.ssim_lambda > 0.0 {
+        per_scale[0].1.as_ref().map(|s| s.value).unwrap_or(0.0)
+    } else {
+        0.0
+    };
 
     let mut dims = [(width, height); 4];
     for scale in 1..levels as usize {
@@ -549,7 +571,10 @@ fn fold_multiscale_with(
             }
             coarse_g.extend(g.rgb.map(|v| v as f32));
         }
-        if let Some(s) = ssim_s {
+        let coarse_raw = ssim_s.as_ref().map(|s| s.loss_map.as_slice());
+        if let Some(s) = ssim_s
+            && weights.ssim_lambda > 0.0
+        {
             for (i, sg) in s.gradients.iter().enumerate() {
                 if i.is_multiple_of(256) {
                     cancel.check()?;
@@ -557,7 +582,7 @@ fn fold_multiscale_with(
                 coarse_g[i * 3] += sg.rgb[0] as f32;
                 coarse_g[i * 3 + 1] += sg.rgb[1] as f32;
                 coarse_g[i * 3 + 2] += sg.rgb[2] as f32;
-                coarse_m[i] += s.loss_map[i];
+                coarse_m[i] += s.full_lcs_map[i];
             }
         }
 
@@ -647,6 +672,41 @@ fn fold_multiscale_with(
                 )?;
             }
         }
+        if let (Some(raw), Some(coarse_r)) = (raw_map.as_mut(), coarse_raw.as_ref()) {
+            match &mut backend {
+                UpsampleBackend::Cpu => {
+                    upsample_accumulate(
+                        raw,
+                        width,
+                        height,
+                        1,
+                        coarse_r,
+                        cw,
+                        ch,
+                        1 << scale,
+                        a_m,
+                        b_m,
+                        cancel,
+                    )?;
+                }
+                UpsampleBackend::Gpu(ctx) => {
+                    gpu_upsample_accumulate(
+                        ctx,
+                        raw,
+                        width,
+                        height,
+                        1,
+                        coarse_r,
+                        cw,
+                        ch,
+                        1 << scale,
+                        a_m,
+                        b_m,
+                        cancel,
+                    )?;
+                }
+            }
+        }
     }
 
     if levels > 1
@@ -693,6 +753,7 @@ fn fold_multiscale_with(
     let retained =
         (grads.capacity() * size_of::<PixelGradient>() + map.capacity() * 4) as u64 + 512;
     cancel.check()?;
+    let raw_bytes = raw_map.as_ref().map(|v| v.capacity() * 4).unwrap_or(0) as u64;
     Ok(crate::NativeDefaultLossOutput {
         value,
         rgb_value,
@@ -700,8 +761,63 @@ fn fold_multiscale_with(
         mean_ssim,
         gradients: grads,
         loss_map: map,
-        retained_host_bytes: retained,
+        raw_score_map: raw_map,
+        raw_score: crate::ResolvedRawScoreMap {
+            densify_mode: crate::NativeDensifyLossMapMode::LossFull,
+            ssim_mode: crate::SsimLossMapMode::Full,
+            perceptual: crate::NativePerceptualLoss::SsimBlurTolerant,
+            map_weight: 0.0,
+            enabled: false,
+        },
+        retained_host_bytes: retained.saturating_add(raw_bytes),
     })
+}
+
+fn finalize_multiscale_score(
+    mut out: crate::NativeDefaultLossOutput,
+    weights: NativeDefaultLossWeights,
+    cancel: &CancelToken,
+) -> Result<crate::NativeDefaultLossOutput, DomainError> {
+    out.raw_score = weights.raw_score;
+    match weights.raw_score.densify_mode {
+        _ if !weights.raw_score.enabled => {
+            out.raw_score_map = None;
+        }
+        crate::NativeDensifyLossMapMode::None => {
+            out.raw_score_map = None;
+        }
+        crate::NativeDensifyLossMapMode::LossFull => {
+            let mut clone = Vec::new();
+            clone
+                .try_reserve_exact(out.loss_map.len())
+                .map_err(|_| err(ErrorCode::AllocationFailed, "raw score clone"))?;
+            for (i, m) in out.loss_map.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                clone.push(*m);
+            }
+            out.raw_score_map = Some(clone);
+        }
+        crate::NativeDensifyLossMapMode::SsimFull
+        | crate::NativeDensifyLossMapMode::SsimContrastStruct
+        | crate::NativeDensifyLossMapMode::SsimStructure => {
+            // Fold already filled mode-selected raw_score_map from SSIM passes.
+            if out.raw_score_map.is_none() {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "multiscale SSIM raw score map missing after fold",
+                ));
+            }
+        }
+    }
+    out.retained_host_bytes = (out.gradients.capacity() * size_of::<PixelGradient>()
+        + out.loss_map.capacity() * 4
+        + out.raw_score_map.as_ref().map_or(0, |m| m.capacity() * 4))
+        as u64
+        + 512;
+    cancel.check()?;
+    Ok(out)
 }
 
 /// Simultaneous host peak: every live pyramid level (render/GT/mask) plus
@@ -935,7 +1051,8 @@ pub fn native_multiscale_loss_cpu(
             .saturating_sub(out.1.as_ref().map_or(0, |s| s.retained_host_bytes));
         per.push(out);
     }
-    fold_multiscale(width, height, levels, &per, mask, cancel)
+    let folded = fold_multiscale(width, height, levels, &per, mask, weights, cancel)?;
+    finalize_multiscale_score(folded, weights, cancel)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1037,15 +1154,17 @@ pub fn native_multiscale_loss_gpu(
             .saturating_sub(out.1.as_ref().map_or(0, |s| s.retained_host_bytes));
         per.push(out);
     }
-    fold_multiscale_with(
+    let folded = fold_multiscale_with(
         width,
         height,
         levels,
         &per,
         mask,
+        weights,
         UpsampleBackend::Gpu(ctx),
         cancel,
-    )
+    )?;
+    finalize_multiscale_score(folded, weights, cancel)
 }
 
 #[cfg(test)]
@@ -1071,6 +1190,13 @@ mod tests {
             num_loss_scales: levels,
             loss_scale_min_pixels: 0,
             perceptual_blur_tolerant: false,
+            raw_score: crate::resolve_raw_score_map(&TrainConfig {
+                densify_loss_map_mode: "loss_full".into(),
+                perceptual_loss: "ssim".into(),
+                ssim_lambda: 0.0,
+                ..Default::default()
+            })
+            .unwrap(),
         }
     }
 

@@ -115,6 +115,10 @@ pub struct NativeModelOwnerStepResult {
     pub lifecycle_logical_step: i32,
     pub committed_trace_steps: u64,
     pub active_sh: i32,
+    /// Resolved densify/score identity for this commit (`auto` already expanded).
+    pub raw_score_mode: crate::NativeDensifyLossMapMode,
+    /// Whether a raw (unprocessed) score map was published this commit.
+    pub raw_score_published: bool,
 }
 
 /// Application-facing owner: prepared identity + plan + model + lifecycle +
@@ -133,6 +137,9 @@ pub struct NativeModelOwnerStep {
     thresholds: RenderThresholds,
     loss_weights: NativeDefaultLossWeights,
     loss_fingerprint: NativeDefaultLossFingerprint,
+    /// Last committed raw densify/score map (unprocessed; power/normalize not applied).
+    published_raw_score_map: Option<Vec<f32>>,
+    published_raw_score: crate::ResolvedRawScoreMap,
     /// cfg(test)-only: plain blur0 ablation that intentionally diverges from
     /// plan.config. Never compiled into production builds.
     #[cfg(test)]
@@ -256,6 +263,8 @@ impl NativeModelOwnerStep {
             },
             loss_weights,
             loss_fingerprint,
+            published_raw_score_map: None,
+            published_raw_score: loss_weights.raw_score,
             #[cfg(test)]
             loss_ablation_active: false,
             #[cfg(test)]
@@ -263,6 +272,17 @@ impl NativeModelOwnerStep {
             train_frame_scale: 1.0,
             next_commit_admit_sink: None,
         })
+    }
+
+    /// Readonly view of the last committed raw densify/score map.
+    /// Unprocessed (EngineLoss power/normalize/clip not applied). `None` when
+    /// mode is none or no successful commit has published a map yet.
+    pub fn published_raw_score_map(&self) -> Option<&[f32]> {
+        self.published_raw_score_map.as_deref()
+    }
+
+    pub fn published_raw_score(&self) -> crate::ResolvedRawScoreMap {
+        self.published_raw_score
     }
 
     pub fn contract(&self) -> &'static str {
@@ -370,6 +390,28 @@ impl NativeModelOwnerStep {
         )
     }
 
+    // The last committed map remains live through staging of the next step.
+    fn retained_step_owner_bytes(&self) -> Result<u64, DomainError> {
+        self.model
+            .retained_host_bytes()
+            .checked_add(self.lifecycle.retained_host_bytes()?)
+            .and_then(|v| v.checked_add(self.sink.retained_host_bytes()))
+            .and_then(|v| {
+                let score = self
+                    .published_raw_score_map
+                    .as_ref()
+                    .map_or(0, |m| m.capacity() as u64);
+                v.checked_add(score.checked_mul(4)?)
+            })
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "live owner bytes overflow",
+                )
+            })
+    }
+
     fn execute_inner(
         &mut self,
         mut ctx: Option<&mut GpuContext>,
@@ -459,6 +501,13 @@ impl NativeModelOwnerStep {
         };
 
         let _committed = self.trace.publish_commit_success(&mut self.sampler);
+        // Publish raw score only after successful commit; failures leave prior map.
+        self.published_raw_score = run.raw_score;
+        if run.raw_score.enabled {
+            self.published_raw_score_map = run.raw_score_map;
+        } else {
+            self.published_raw_score_map = None;
+        }
         debug_assert!(
             ctx.as_ref()
                 .is_none_or(|c| c.resource_accounting().current_bytes == 0)
@@ -472,6 +521,8 @@ impl NativeModelOwnerStep {
             lifecycle_logical_step: self.lifecycle.logical_step(),
             committed_trace_steps: self.trace.committed_step(),
             active_sh: run.active_sh,
+            raw_score_mode: run.raw_score.densify_mode,
+            raw_score_published: self.published_raw_score_map.is_some(),
         })
     }
 
@@ -536,18 +587,7 @@ impl NativeModelOwnerStep {
         let count = layout.count();
         let capacity = layout.capacity();
 
-        let owner_live = self
-            .model
-            .retained_host_bytes()
-            .checked_add(self.lifecycle.retained_host_bytes()?)
-            .and_then(|v| v.checked_add(self.sink.retained_host_bytes()))
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::AllocationFailed,
-                    "host_bytes",
-                    "live owner bytes overflow",
-                )
-            })?;
+        let owner_live = self.retained_step_owner_bytes()?;
         let host_left = self
             .budgets
             .max_host_bytes
@@ -571,7 +611,7 @@ impl NativeModelOwnerStep {
             .min(self.budgets.max_gpu_bytes);
 
         let target = rgb8_to_f32(&frame.rgb)?;
-        let loss_value = if let Some(ctx) = ctx {
+        let (loss_value, raw_map, raw_score) = if let Some(ctx) = ctx {
             if ctx.resource_accounting().current_bytes != 0 {
                 return Err(err(
                     ErrorCode::InvalidState,
@@ -580,7 +620,7 @@ impl NativeModelOwnerStep {
                 ));
             }
             device_remainder(ctx, self.budgets.max_gpu_bytes)?;
-            let (loss_value, mut grad, radii, update_host) = {
+            let (loss_value, mut grad, radii, update_host, raw_map, raw_score) = {
                 let request = NativeRenderRequest::try_new(
                     camera,
                     self.model.tensors(),
@@ -646,7 +686,14 @@ impl NativeModelOwnerStep {
                         "live forward/loss leave no update host budget",
                     )
                 })?;
-                (loss.value, grad, radii, update_host)
+                (
+                    loss.value,
+                    grad,
+                    radii,
+                    update_host,
+                    loss.raw_score_map,
+                    loss.raw_score,
+                )
             };
             self.lifecycle.update_gpu(
                 ctx,
@@ -660,9 +707,9 @@ impl NativeModelOwnerStep {
                 },
                 cancel,
             )?;
-            loss_value
+            (loss_value, raw_map, raw_score)
         } else {
-            let (loss_value, mut grad, radii, update_host) = {
+            let (loss_value, mut grad, radii, update_host, raw_map, raw_score) = {
                 let request = NativeRenderRequest::try_new(
                     camera,
                     self.model.tensors(),
@@ -724,7 +771,14 @@ impl NativeModelOwnerStep {
                         "live forward/loss leave no update host budget",
                     )
                 })?;
-                (loss.value, grad, radii, update_host)
+                (
+                    loss.value,
+                    grad,
+                    radii,
+                    update_host,
+                    loss.raw_score_map,
+                    loss.raw_score,
+                )
             };
             self.lifecycle.update_cpu(
                 &mut self.model,
@@ -738,11 +792,13 @@ impl NativeModelOwnerStep {
                 cancel,
                 bias,
             )?;
-            loss_value
+            (loss_value, raw_map, raw_score)
         };
         Ok(StepOutputs {
             loss: loss_value,
             active_sh: schedule.active_sh,
+            raw_score_map: raw_map,
+            raw_score,
         })
     }
 }
@@ -750,6 +806,8 @@ impl NativeModelOwnerStep {
 struct StepOutputs {
     loss: f64,
     active_sh: i32,
+    raw_score_map: Option<Vec<f32>>,
+    raw_score: crate::ResolvedRawScoreMap,
 }
 
 fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
@@ -1192,6 +1250,65 @@ mod ablation_tests {
             let retry = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
             assert_eq!(retry.committed_trace_steps, committed + 1);
             assert_eq!(retry.lifecycle_logical_step, 2);
+        }
+    }
+    #[test]
+    fn committed_score_is_budgeted_before_later_steps_and_survives_rejection() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let mut config = owner_config();
+        config.densify_loss_map_mode = "ssim_cs".into();
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(&prepared, config.clone(), gpu),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+        .unwrap();
+        let original_budget = owner.budgets.max_host_bytes;
+        owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        for _ in 0..2 {
+            let map = owner.published_raw_score_map().unwrap().to_vec();
+            let map_bytes = owner.published_raw_score_map.as_ref().unwrap().capacity() as u64 * 4;
+            let base = owner.model.retained_host_bytes()
+                + owner.lifecycle.retained_host_bytes().unwrap()
+                + owner.sink.retained_host_bytes();
+            assert_eq!(owner.retained_step_owner_bytes().unwrap(), base + map_bytes);
+            let life = owner.lifecycle.owner_fingerprint();
+            let cursor = owner.sampler.cursor;
+            owner.budgets.max_host_bytes = base + map_bytes - 1;
+            let before = ctx.resource_accounting();
+            let e = owner.execute_gpu(&mut ctx, &cancel).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::AllocationFailed);
+            assert_eq!(
+                ctx.resource_accounting().allocated_bytes,
+                before.allocated_bytes
+            );
+            assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+            assert_eq!(owner.sampler.cursor, cursor);
+            assert_eq!(owner.published_raw_score_map().unwrap(), map);
+            owner.budgets.max_host_bytes = original_budget;
+            let token = CancelToken::new();
+            token.request(spirula_core::CancelReason::User);
+            assert!(owner.execute_gpu(&mut ctx, &token).is_err());
+            assert_eq!(owner.published_raw_score_map().unwrap(), map);
+            owner.execute_gpu(&mut ctx, &cancel).unwrap();
         }
     }
 }

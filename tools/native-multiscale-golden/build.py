@@ -203,6 +203,9 @@ def wrap_fixture(mode, capture_data, provenance):
     elif mode == 'sparse-underflow':
         expected = 16
         schema = 'spirula-native-multiscale-sparse-underflow-v1'
+    elif mode == 'score-map':
+        expected = 304
+        schema = 'spirula-native-score-map-v1'
     else:
         expected = 32
         schema = 'spirula-native-multiscale-allmask-v1'
@@ -259,6 +262,22 @@ def wrap_fixture(mode, capture_data, provenance):
             'rgb_l1': 0.8,
             'ssim_blur_tolerant': 0.2,
             'perceptual': 'SsimBlurTolerant',
+        }
+    if mode == 'score-map':
+        payload['notes'].append(
+            'Raw densify/score maps from original API: plain+BT × '
+            '{none,loss_full,ssim_full,ssim_cs,ssim_structure} × λ∈{0.2,0}. '
+            'Maps are kernel raw (EngineLoss power/normalize NOT applied). '
+            'Training VJP independent of map mode. Existing 5 multiscale '
+            'fixtures unchanged.'
+        )
+        payload['composition'] = {
+            'rgb_l1': 0.8,
+            'map_modes': [
+                'none', 'loss_full', 'ssim_full', 'ssim_cs', 'ssim_structure'
+            ],
+            'perceptual': ['ssim', 'ssim_blur_tolerant'],
+            'raw_unprocessed': True,
         }
     return payload
 
@@ -407,7 +426,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True,
                         help='fixtures/.../native-multiscale-<mode>.json')
     parser.add_argument('--mode', choices=('rgbl2', 'default', 'allmask',
-                                           'underflow', 'sparse-underflow'),
+                                           'underflow', 'sparse-underflow',
+                                           'score-map'),
                         required=True)
     parser.add_argument('--reuse', action='store_true')
     parser.add_argument('--link-backend', type=Path, default=None,

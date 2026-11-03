@@ -61,6 +61,7 @@ fn input_from<'a>(
         map_weight: vals(&c["w_ssim"])[0],
         saturation_threshold: vals(&c["saturation"])[0],
         blur_tolerance: blur,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     }
 }
 
@@ -81,6 +82,7 @@ fn bt_input<'a>(
         map_weight: 1.,
         saturation_threshold: -1.,
         blur_tolerance: K_SSIM_BLUR_TOLERANCE,
+        map_mode: spirula_train::SsimLossMapMode::Full,
     }
 }
 
