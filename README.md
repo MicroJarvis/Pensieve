@@ -35,6 +35,11 @@ gate. Section 5.2 of the plan gives the initial A–H implementation tasks, and
 section 7.1 fixes formal metrics to pre-quantization float images and mean
 per-image PSNR. Earlier PNG benchmarks remain diagnostic results.
 
+The opt-in native-owner session now has [integrity regressions](docs/phase-6/native-owner-session-integrity.md)
+for run ownership, dropped notifications, repeated start/stop and worker teardown.
+The session exposes a read-only owner snapshot; training admission stays on its
+command mailbox. This does not replace the default worker or complete the UI.
+
 The [commit-level task book](docs/phase-5/spirula-3dgs-execution-tasks.md)
 defines 52 subtasks with code seams, state migrations and acceptance tests.
 The first gate covers strict provenance, safe capture, typed production goldens

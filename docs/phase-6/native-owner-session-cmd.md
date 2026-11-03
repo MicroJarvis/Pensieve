@@ -24,8 +24,11 @@ P5-F02 保持当前。本切片把已验证的
   `native-owner-session-cmd-v1`）与 replaceable `Event::NativeOwnerStep`；
   终态恰好一次（Completed / Canceled / Failed）；terminal 后无 progress。
 - Stop：`NativeOwnerStop` 在无活动 start 时 `InvalidState`；在途时合作
-  `presentation.stop()`，控制命令自终态，run 终态仍属 Start。通用
-  `Stop`/`Shutdown` 也会调用 presentation stop。
+  `presentation.stop()` + sticky cancel（admission 早于 `start_work` 仍生效）；
+  控制命令自终态，run 终态仍属 Start。通用 `Stop`/`Shutdown` 也会调用
+  presentation stop。Pause/Resume 在 native owner 运行中拒绝
+  （`UnimplementedOption`）。完整性细节见
+  [native-owner-session-integrity.md](native-owner-session-integrity.md)。
 
 ## 仍开放
 

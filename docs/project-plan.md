@@ -367,7 +367,11 @@ Phase 9 退出条件：P9-F01 至 P9-F05 的发布清单可复现，性能结果
 已完成 P0-F01–P0-F06、P1-F01–P1-F09、P2-F01–P2-F07、提前执行的 P6-F07、
 P3-F01、P3-F02、P3-F03、P3-F04、P3-F05、P3-F06、P3-F07、P3-F08；Phase 1 退出条件已满足，Phase 2 退出条件尚未满足（surface
 present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成而推断 Phase 2
-出口通过）。**当前功能为 P5-F02**。计划编号总数 **75**（**P2-F08** 未开始）。
+出口通过）。[Native owner 会话修复](phase-6/native-owner-session-integrity.md)补充事件归属、
+满队列恢复、重复启动/停止与 worker drain 证据；required-GPU verify 8/8。
+该切片不关闭完整训练或 UI 功能。
+
+**当前功能为 P5-F02**。计划编号总数 **75**（**P2-F08** 未开始）。
 后续按依赖推进，每个编号独立 worktree、实现和验收；下列分组只是执行顺序，
 不会把组内多个编号合并成一个已完成功能：
 

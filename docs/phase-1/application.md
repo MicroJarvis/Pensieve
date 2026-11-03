@@ -233,7 +233,9 @@ reserved for a future **explicit Save** command failure after entering
   `Stop { save }` updates a live `AtomicBool` on the running worker so
   `save=false` suppresses checkpoints immediately.
 - Notification fanout: bounded **subscriber count** (`max_subscribers`) and
-  bounded per-subscriber queues; `try_send` only; full queues drop and count.
+  bounded per-subscriber queues; `try_send` only; full queues **drop the new
+  envelope** (keep already-queued items — not drop-oldest) and count
+  `drops.notification`.
   Workers never wait on them.
 - After `ShutdownComplete`, notification channels close. Snapshot/history
   remain queryable until the service is dropped.
