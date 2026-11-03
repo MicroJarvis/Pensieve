@@ -3,15 +3,18 @@
 //! Owns run lifecycle and typed progress/terminal events. `spirula-train`
 //! owns model/loss/update. Does not replace the historical
 //! [`spirula_train::TrainingWorker`] path or create a second session state
-//! machine — callers (future CLI/UI) feed terminal outcomes into the existing
-//! application owner.
+//! machine — callers (CLI/UI) feed terminal outcomes into the existing
+//! application owner. Path-based entry
+//! [`run_native_owner_bridge_from_dataset`] keeps IO/GPU behind this crate.
+use std::path::Path;
 use std::time::Instant;
 
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{CapabilityRequest, GpuContext};
-use spirula_io::{BoundedLoaderConfig, PreparedDataset};
+use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
 use spirula_train::{
-    NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult, TrainPlan,
+    DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, NativeModelOwnerStep,
+    NativeModelOwnerStepResult, TrainPlan, TrainPlanRequest, resolve_train_plan,
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
@@ -84,6 +87,56 @@ impl NativeOwnerBridgeEvent {
             self,
             Self::Failed { .. } | Self::Cancelled { .. } | Self::Finished { .. }
         )
+    }
+
+    /// Stable machine-readable JSON line for CLI/UI adapters (no PSNR/checkpoint).
+    pub fn json_line(&self) -> String {
+        match self {
+            Self::Started {
+                contract,
+                plan_digest,
+                prepared_digest,
+                max_steps,
+                mode,
+            } => format!(
+                "{{\"event\":\"Started\",\"contract\":\"{}\",\"plan_digest\":\"{}\",\"prepared_digest\":\"{}\",\"max_steps\":{},\"mode\":\"{}\"}}\n",
+                json_escape(contract),
+                json_escape(plan_digest),
+                json_escape(prepared_digest),
+                max_steps,
+                match mode {
+                    NativeOwnerBridgeMode::Gpu => "Gpu",
+                    NativeOwnerBridgeMode::Cpu => "Cpu",
+                }
+            ),
+            Self::StepCommitted {
+                step_index,
+                frame_index,
+                epoch,
+                cursor,
+                loss,
+                splats,
+                active_sh,
+                elapsed_ms,
+            } => format!(
+                "{{\"event\":\"StepCommitted\",\"step_index\":{step_index},\"frame_index\":{frame_index},\"epoch\":{epoch},\"cursor\":{cursor},\"loss\":{},\"splats\":{splats},\"active_sh\":{active_sh},\"elapsed_ms\":{elapsed_ms}}}\n",
+                json_number(*loss)
+            ),
+            Self::Failed { after_steps, error } => format!(
+                "{{\"event\":\"Failed\",\"after_steps\":{after_steps},\"code\":\"{}\",\"message\":\"{}\"}}\n",
+                json_escape(error.code().as_str()),
+                json_escape(error.message())
+            ),
+            Self::Cancelled { after_steps } => {
+                format!("{{\"event\":\"Cancelled\",\"after_steps\":{after_steps}}}\n")
+            }
+            Self::Finished {
+                steps_committed,
+                elapsed_ms,
+            } => format!(
+                "{{\"event\":\"Finished\",\"steps_committed\":{steps_committed},\"elapsed_ms\":{elapsed_ms}}}\n"
+            ),
+        }
     }
 }
 
@@ -375,4 +428,130 @@ fn step_committed_event(
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn json_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_number(value: f64) -> String {
+    // Keep a compact stable form; avoid NaN/Inf JSON tokens.
+    if value.is_finite() {
+        format!("{value}")
+    } else {
+        "null".into()
+    }
+}
+
+/// Opt-in path-based entry for CLI/UI: load COLMAP → prepare → admit plan →
+/// run the GPU bridge. Does not replace the historical training worker.
+pub fn run_native_owner_bridge_from_dataset(
+    dataset_path: &Path,
+    max_steps: u64,
+    seed: u64,
+    cancel: &CancelToken,
+    on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<NativeOwnerBridgeReport, DomainError> {
+    cancel.check()?;
+    if max_steps == 0 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "max_steps",
+            "max_steps must be positive",
+        ));
+    }
+    let loaded = load_colmap_dataset(dataset_path, &ColmapLoadConfig::default(), Some(cancel))?;
+    cancel.check()?;
+    let prepared = PreparedDataset::prepare(loaded, cancel)?;
+    cancel.check()?;
+
+    let config = native_owner_cli_config(max_steps);
+    let summary = dataset_summary_from_prepared(&prepared);
+    let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
+        err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            format!("GPU open failed during native owner plan admission: {e:?}"),
+        )
+    })?;
+    cancel.check()?;
+    let report = context.report().ok_or_else(|| {
+        err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            "GPU context has no device capability report",
+        )
+    })?;
+    let gpu = GpuCapabilitySnapshot::from_device_report(report);
+    if gpu.is_synthetic_host_test() {
+        return Err(err(
+            ErrorCode::NoAdapter,
+            "gpu",
+            "synthetic host_test capability is not admitted for native owner CLI",
+        ));
+    }
+    let mut plan_request = TrainPlanRequest::new(config.clone(), summary, Some(gpu));
+    plan_request = plan_request.with_production_gpu_guard();
+    let plan = resolve_train_plan(&plan_request)?;
+    drop(context);
+
+    let request = NativeOwnerBridgeRequest {
+        plan,
+        prepared,
+        config,
+        max_steps,
+        budgets: NativeModelOwnerBudgets::default(),
+        loader: BoundedLoaderConfig {
+            seed,
+            ..Default::default()
+        },
+    };
+    run_native_owner_bridge(request, NativeOwnerBridgeMode::Gpu, cancel, on_event)
+}
+
+/// Bounded TrainConfig admitted by the native owner for CLI short runs.
+fn native_owner_cli_config(max_steps: u64) -> TrainConfig {
+    let iterations = i32::try_from(max_steps.max(1)).unwrap_or(i32::MAX);
+    TrainConfig {
+        num_iterations: iterations,
+        max_steps: Some(iterations),
+        sh_degree: 1,
+        sb_lobes: 0,
+        cap_max: 32,
+        min_init_fraction: 0.0,
+        preallocate_splat_tensors: true,
+        quantization_level: 0,
+        use_fused_proj_bwd_optim: false,
+        use_per_splat_bias_correction: true,
+        split_batch: false,
+        progressive_resolution: false,
+        progressive_splat_budget: false,
+        scale_init: Some(0.3),
+        ..Default::default()
+    }
+}
+
+fn dataset_summary_from_prepared(prepared: &PreparedDataset) -> DatasetSummary {
+    let dataset = prepared.dataset();
+    DatasetSummary {
+        dataset_id: prepared.identity().digest.clone(),
+        train_images: dataset.split.train.len() as u64,
+        eval_images: dataset.split.eval.len() as u64,
+        validation_images: dataset.split.validation.len() as u64,
+        point_count: dataset.points.num() as u64,
+        max_width: dataset.frames.iter().map(|f| f.width).max().unwrap_or(0),
+        max_height: dataset.frames.iter().map(|f| f.height).max().unwrap_or(0),
+    }
 }

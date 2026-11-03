@@ -4,6 +4,7 @@
 |---|---|---|
 | P6-F07 Slint / wgpu display-path validation | [presentation-path.md](presentation-path.md) | 已完成 |
 | S21 先行：opt-in native owner session bridge | [native-owner-session-bridge.md](native-owner-session-bridge.md) | 进行中（不关闭 P6-F01） |
+| S21 先行：opt-in `train-native-owner` CLI | [native-owner-cli-adapter.md](native-owner-cli-adapter.md) | 进行中（不关闭 P6-F02） |
 | P6-F01..F06 | (not started) | 未开始 |
 
 P6-F07 tip `82adae0eebbb1f1a0f20ddfec1d7dd824ae7006c` closed the early

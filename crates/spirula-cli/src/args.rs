@@ -52,6 +52,12 @@ pub enum CliAction {
         checkpoint: Option<PathBuf>,
         resume: bool,
     },
+    /// Opt-in native owner session bridge (does not replace historical train).
+    TrainNativeOwner {
+        dataset: PathBuf,
+        steps: u64,
+        seed: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -81,6 +87,7 @@ pub fn parse_args(args: &[&str]) -> Result<CliAction, ParseError> {
         "load-dataset" => parse_load_dataset(&mut iter),
         "preview" => parse_preview(&mut iter),
         "train" => parse_train(&mut iter),
+        "train-native-owner" => parse_train_native_owner(&mut iter),
         other if other.starts_with('-') => Err(ParseError::Usage(usage_error(
             ErrorCode::UnknownCommand,
             &format!("unknown flag '{other}'"),
@@ -151,6 +158,48 @@ where
         })?,
         checkpoint,
         resume,
+    })
+}
+
+fn parse_train_native_owner<'a, I>(
+    iter: &mut std::iter::Peekable<I>,
+) -> Result<CliAction, ParseError>
+where
+    I: Iterator<Item = &'a str>,
+{
+    let mut dataset = None;
+    let mut steps: Option<u64> = None;
+    let mut seed = 42_u64;
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--dataset" => dataset = Some(PathBuf::from(require_value(iter, "--dataset")?)),
+            "--steps" => steps = Some(parse_u64(require_value(iter, "--steps")?, "steps")?),
+            "--seed" => seed = parse_u64(require_value(iter, "--seed")?, "seed")?,
+            "--help" | "-h" => return Err(ParseError::Help),
+            other => {
+                return Err(ParseError::Usage(usage_error(
+                    ErrorCode::UnknownCommand,
+                    &format!("unknown train-native-owner flag '{other}'"),
+                )));
+            }
+        }
+    }
+    let steps = steps.ok_or_else(|| {
+        ParseError::Usage(usage_error(
+            ErrorCode::InvalidArgument,
+            "train-native-owner requires --steps",
+        ))
+    })?;
+    require_positive_steps(steps, "train-native-owner")?;
+    Ok(CliAction::TrainNativeOwner {
+        dataset: dataset.ok_or_else(|| {
+            ParseError::Usage(usage_error(
+                ErrorCode::InvalidArgument,
+                "train-native-owner requires --dataset",
+            ))
+        })?,
+        steps,
+        seed,
     })
 }
 
@@ -486,6 +535,27 @@ mod tests {
         assert!(matches!(
             parse_args(&["train", "--dataset", "x", "--out", "y"]),
             Ok(CliAction::Train { .. })
+        ));
+    }
+
+    #[test]
+    fn train_native_owner_requires_dataset_and_positive_steps() {
+        assert!(matches!(
+            parse_args(&["train-native-owner"]),
+            Err(ParseError::Usage(_))
+        ));
+        match parse_args(&["train-native-owner", "--dataset", "x", "--steps", "0"]).unwrap_err() {
+            ParseError::Usage(e) => assert_eq!(e.code(), ErrorCode::ValueOutOfRange),
+            ParseError::Help => panic!("expected usage"),
+        }
+        let action = parse_args(&["train-native-owner", "--dataset", "x", "--steps", "2"]).unwrap();
+        assert!(matches!(
+            action,
+            CliAction::TrainNativeOwner {
+                steps: 2,
+                seed: 42,
+                ..
+            }
         ));
     }
 

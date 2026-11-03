@@ -164,8 +164,12 @@ Slint `Image` upload (software renderer allowed) without depending on
 Argument parsing, presentation, and SIGINT. CLI commands call the same
 application/session services as the desktop UI (P1-F09). Allowed workspace
 deps are `spirula-core` and `spirula-application` only (no direct
-IO/train/render/GPU). Bindings: [phase-1/cli.md](phase-1/cli.md),
-[phase-1/workspace-checks.md](phase-1/workspace-checks.md).
+IO/train/render/GPU). Opt-in `train-native-owner` streams
+[`run_native_owner_bridge_from_dataset`](phase-6/native-owner-cli-adapter.md)
+JSON lines without replacing historical `train` availability claims.
+Bindings: [phase-1/cli.md](phase-1/cli.md),
+[phase-1/workspace-checks.md](phase-1/workspace-checks.md),
+[phase-6/native-owner-cli-adapter.md](phase-6/native-owner-cli-adapter.md).
 
 ## GPU strategy
 

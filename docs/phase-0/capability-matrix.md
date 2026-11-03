@@ -110,7 +110,7 @@ refer to [fixtures.md](fixtures.md).
 |---|---|---|---|---|---|---|---|---|
 | C-CLI-01 | flat flag parsing | `cli/main.cpp:82-135,499-527` | argv | `TrainConfig` | flag names, `-`/`_` equal, bools take values | P6-F02 golden parse | `spirula-cli` | 未开始 |
 | C-CLI-02 | presets | `config/TrainConfig.h:440-600` | preset name | config | 7 named presets + GUI preset files | P6-F02/P6-F03 | `spirula-core`/`spirula-cli` | 未开始 |
-| C-CLI-03 | train command flow | `cli/main.cpp:468-642` | args | run + logs | load -> setup -> train -> eval; `--help`/`--help-all` | Early train/resume exists; full effective config/eval/help alignment in P6-F02 / parity S21 | `spirula-cli` | 进行中 |
+| C-CLI-03 | train command flow | `cli/main.cpp:468-642` | args | run + logs | load -> setup -> train -> eval; `--help`/`--help-all` | Early train/resume PNG path exists; [opt-in `train-native-owner`](../phase-6/native-owner-cli-adapter.md) streams bridge JSON lines via application (historical `train` remains `unavailable` in capabilities); full effective config/eval/help alignment still P6-F02 / parity S21 | `spirula-cli` | 进行中 |
 | C-CLI-04 | exit codes and error text | `cli/main.cpp:626-642`, `Main.cpp:266-273` | outcome | 0/1/2/130 | `error: <msg>` on stderr; usage 2; SIGINT 130 | P6-F02 | `spirula-cli` | 未开始 |
 | C-CLI-05 | device selection flag | `cli/main.cpp:287-349` | index/name/uuid/auto | device | prints a table, warns on known-bad devices | P6-F02/P2-F01 | `spirula-cli`/`spirula-gpu` | 未开始 |
 | C-CLI-06 | resume command | `cli/main.cpp:539-542`, `checkpoint/Resume.h` | run dir/checkpoint | resumed session | explicit flags override checkpoint config | P6-F02/P5-F05 | `spirula-cli` | 未开始 |

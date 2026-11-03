@@ -49,9 +49,12 @@ pub fn help_text() -> String {
     out.push_str(
         "  spirula load-dataset --path <dir> [--recon-dir <rel>] [--eval-mode all|fraction|interval|filename] [--split train|eval|all] [--log-dir <path>]\n",
     );
-    out.push_str("  spirula preview --request <json> --out <png> [--log-dir <path>]\n\n");
+    out.push_str("  spirula preview --request <json> --out <png> [--log-dir <path>]\n");
+    out.push_str(
+        "  spirula train-native-owner --dataset <colmap-dir> --steps <n> [--seed <n>]\n\n",
+    );
     out.push_str("Unavailable in this build:\n");
-    out.push_str("  train     (P5-F07)\n\n");
+    out.push_str("  train     (historical default worker / P5-F07 full flow)\n\n");
     out.push_str(
         "Exit codes: 0 success, 1 failure, 2 usage (before session), 130 cancel/SIGINT.\n",
     );
@@ -64,11 +67,16 @@ pub fn capabilities_text() -> String {
     let mut out = String::new();
     out.push_str("capabilities:\n");
     out.push_str(
-        "  available: help, capabilities, probe-load, probe-run, probe, load-dataset, preview\n",
+        "  available: help, capabilities, probe-load, probe-run, probe, load-dataset, preview, train-native-owner\n",
     );
     out.push_str("  unavailable: train\n");
-    out.push_str("  session: shared spirula-application (probes + COLMAP load + preview)\n");
+    out.push_str(
+        "  session: shared spirula-application (probes + COLMAP load + preview + opt-in native owner bridge)\n",
+    );
     out.push_str("  disk_log: optional --log-dir (application-owned rotated sink)\n");
+    out.push_str(
+        "  train-native-owner: JSON-lines Started/StepCommitted/terminal via application bridge; no PSNR/checkpoint claim\n",
+    );
     out.push_str("  errors: DomainError codes; SPIRULA_ERROR_CODES=1 appends (code: …)\n");
     out
 }
