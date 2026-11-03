@@ -16,6 +16,7 @@ mod history;
 mod ids;
 mod image_ops;
 mod limits;
+mod native_owner_bridge;
 mod notify;
 mod presentation;
 mod preview_ops;
@@ -35,6 +36,11 @@ pub use event::{
 pub use ids::{CommandId, RunId, SessionId};
 pub use image_ops::{NormalizedMask, OrientedRgb, PrepareMaskArgs};
 pub use limits::SessionLimits;
+pub use native_owner_bridge::{
+    NATIVE_OWNER_BRIDGE_CONTRACT, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
+    NativeOwnerBridgeReport, NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal,
+    preflight_native_owner_bridge, run_native_owner_bridge,
+};
 pub use notify::{SubscribeError, Subscription};
 pub use presentation::{
     DeliveredFrame, PresentationOwner, PresentationStats, PresentationStatus,

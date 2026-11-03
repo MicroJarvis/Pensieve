@@ -135,6 +135,9 @@ DISK ready-queue，不切换默认 worker，不关闭完整采样/progressive �
 受限原生模型 owner 训练步适配器见
 [native-model-owner-step.md](native-model-owner-step.md)；prepared 帧一步原生
 forward/RGB/backward/lifecycle，默认 `TrainingWorker`/`GpuTrainingStep` 不变。
+应用侧有界多步 opt-in 桥接见
+[../phase-6/native-owner-session-bridge.md](../phase-6/native-owner-session-bridge.md)
+（S21 先行；不新建 session SM、不切换默认 worker）。
 
 本次文档修改的验证记录统一见
 [详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。

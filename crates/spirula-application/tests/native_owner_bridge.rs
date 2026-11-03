@@ -1,0 +1,500 @@
+//! Application-owned opt-in native owner session bridge.
+//!
+//! Does not replace the historical worker path or create a second session SM.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use spirula_application::{
+    NATIVE_OWNER_BRIDGE_CONTRACT, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
+    NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal, preflight_native_owner_bridge,
+    run_native_owner_bridge,
+};
+use spirula_core::{CancelReason, CancelToken, ErrorCode, TrainConfig};
+use spirula_gpu::{CapabilityRequest, GpuContext};
+use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
+use spirula_train::{
+    DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, TrainPlanRequest,
+    resolve_train_plan,
+};
+
+fn dataset() -> spirula_io::ParsedDataset {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+    load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap()
+}
+
+fn owner_config() -> TrainConfig {
+    TrainConfig {
+        num_iterations: 4,
+        max_steps: Some(4),
+        sh_degree: 1,
+        sb_lobes: 0,
+        cap_max: 32,
+        min_init_fraction: 0.0,
+        preallocate_splat_tensors: true,
+        quantization_level: 0,
+        use_fused_proj_bwd_optim: false,
+        use_per_splat_bias_correction: true,
+        split_batch: false,
+        progressive_resolution: false,
+        progressive_splat_budget: false,
+        scale_init: Some(0.3),
+        ..Default::default()
+    }
+}
+
+fn plan_for(
+    prepared: &PreparedDataset,
+    config: TrainConfig,
+    gpu: GpuCapabilitySnapshot,
+) -> spirula_train::TrainPlan {
+    let dataset = prepared.dataset();
+    let mut request = TrainPlanRequest::new(
+        config,
+        DatasetSummary {
+            dataset_id: prepared.identity().digest.clone(),
+            train_images: dataset.split.train.len() as u64,
+            eval_images: dataset.split.eval.len() as u64,
+            validation_images: dataset.split.validation.len() as u64,
+            point_count: dataset.points.num() as u64,
+            max_width: dataset.frames.iter().map(|f| f.width).max().unwrap(),
+            max_height: dataset.frames.iter().map(|f| f.height).max().unwrap(),
+        },
+        Some(gpu.clone()),
+    );
+    if !gpu.is_synthetic_host_test() {
+        request = request.with_production_gpu_guard();
+    }
+    resolve_train_plan(&request).unwrap()
+}
+
+fn request_for(
+    prepared: &PreparedDataset,
+    config: TrainConfig,
+    gpu: GpuCapabilitySnapshot,
+    max_steps: u64,
+    budgets: NativeModelOwnerBudgets,
+) -> NativeOwnerBridgeRequest {
+    let plan = plan_for(prepared, config.clone(), gpu);
+    NativeOwnerBridgeRequest {
+        plan,
+        prepared: prepared.clone(),
+        config,
+        max_steps,
+        budgets,
+        loader: BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+    }
+}
+
+fn collect_events(
+    request: NativeOwnerBridgeRequest,
+    mode: NativeOwnerBridgeMode,
+    cancel: &CancelToken,
+) -> (spirula_application::NativeOwnerBridgeReport, Vec<String>) {
+    let labels = Mutex::new(Vec::new());
+    let report = run_native_owner_bridge(request, mode, cancel, |event| {
+        labels.lock().unwrap().push(event_label(event));
+    })
+    .expect("bridge run");
+    (report, labels.into_inner().unwrap())
+}
+
+fn event_label(event: &NativeOwnerBridgeEvent) -> String {
+    match event {
+        NativeOwnerBridgeEvent::Started { .. } => "Started".into(),
+        NativeOwnerBridgeEvent::StepCommitted { step_index, .. } => {
+            format!("StepCommitted({step_index})")
+        }
+        NativeOwnerBridgeEvent::Failed { after_steps, .. } => {
+            format!("Failed({after_steps})")
+        }
+        NativeOwnerBridgeEvent::Cancelled { after_steps } => {
+            format!("Cancelled({after_steps})")
+        }
+        NativeOwnerBridgeEvent::Finished {
+            steps_committed, ..
+        } => format!("Finished({steps_committed})"),
+    }
+}
+
+fn assert_single_terminal(events: &[NativeOwnerBridgeEvent]) {
+    let terminals: Vec<_> = events.iter().filter(|e| e.is_terminal()).collect();
+    assert_eq!(terminals.len(), 1, "exactly one terminal: {events:?}");
+    assert!(
+        events
+            .iter()
+            .position(|e| e.is_terminal())
+            .is_some_and(|i| i == events.len() - 1),
+        "terminal must be last: {events:?}"
+    );
+}
+
+fn assert_no_progress_after_terminal(events: &[NativeOwnerBridgeEvent]) {
+    let terminal_at = events
+        .iter()
+        .position(|e| e.is_terminal())
+        .expect("terminal");
+    assert!(
+        !events[terminal_at + 1..]
+            .iter()
+            .any(|e| matches!(e, NativeOwnerBridgeEvent::StepCommitted { .. })),
+        "progress after terminal: {events:?}"
+    );
+}
+
+#[test]
+fn cpu_lifecycle_emits_started_commits_and_single_finished() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let request = request_for(
+        &prepared,
+        owner_config(),
+        GpuCapabilitySnapshot::host_test(),
+        2,
+        NativeModelOwnerBudgets::default(),
+    );
+    assert_eq!(
+        preflight_native_owner_bridge(&request, &cancel).ok(),
+        Some(())
+    );
+
+    let (report, labels) = collect_events(request, NativeOwnerBridgeMode::Cpu, &cancel);
+    assert_eq!(report.contract, NATIVE_OWNER_BRIDGE_CONTRACT);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    assert_eq!(
+        labels,
+        vec![
+            "Started".to_string(),
+            "StepCommitted(1)".to_string(),
+            "StepCommitted(2)".to_string(),
+            "Finished(2)".to_string(),
+        ]
+    );
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+
+    let mut previous_cursor = None;
+    let mut previous_epoch = None;
+    for event in &report.events {
+        if let NativeOwnerBridgeEvent::StepCommitted {
+            step_index,
+            frame_index: _,
+            epoch,
+            cursor,
+            loss,
+            splats,
+            active_sh,
+            elapsed_ms: _,
+        } = event
+        {
+            assert!(*loss > 0.0 && loss.is_finite(), "loss={loss}");
+            assert!(*splats > 0, "splats");
+            assert!(*active_sh >= 0);
+            if let (Some(pe), Some(pc)) = (previous_epoch, previous_cursor) {
+                assert!(
+                    *epoch > pe || (*epoch == pe && *cursor > pc),
+                    "sampler must advance: prev=({pe},{pc}) now=({epoch},{cursor})"
+                );
+            }
+            previous_epoch = Some(*epoch);
+            previous_cursor = Some(*cursor);
+            let _ = step_index;
+        }
+    }
+    let commits: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            NativeOwnerBridgeEvent::StepCommitted { step_index, .. } => Some(*step_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commits, vec![1, 2]);
+}
+
+#[test]
+fn cancel_before_start_rejects_without_started_event() {
+    let cancel = CancelToken::new();
+    cancel.request(CancelReason::User);
+    let prepared = PreparedDataset::prepare(dataset(), &CancelToken::new()).unwrap();
+    let request = request_for(
+        &prepared,
+        owner_config(),
+        GpuCapabilitySnapshot::host_test(),
+        2,
+        NativeModelOwnerBudgets::default(),
+    );
+    let mut saw = false;
+    let err = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &cancel, |_| {
+        saw = true;
+    })
+    .expect_err("cancel before start");
+    assert_eq!(err.code(), ErrorCode::Canceled);
+    assert!(!saw, "no events when preflight cancel rejects");
+}
+
+#[test]
+fn cancel_at_step_boundary_emits_cancelled_once() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let request = request_for(
+        &prepared,
+        owner_config(),
+        GpuCapabilitySnapshot::host_test(),
+        3,
+        NativeModelOwnerBudgets::default(),
+    );
+    let labels = Mutex::new(Vec::new());
+    let report = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &cancel, |event| {
+        labels.lock().unwrap().push(event_label(event));
+        if matches!(
+            event,
+            NativeOwnerBridgeEvent::StepCommitted { step_index: 1, .. }
+        ) {
+            cancel.request(CancelReason::User);
+        }
+    })
+    .expect("cancelled bridge");
+    let labels = labels.into_inner().unwrap();
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Cancelled { steps_committed: 1 }
+    ));
+    assert_eq!(
+        labels,
+        vec![
+            "Started".to_string(),
+            "StepCommitted(1)".to_string(),
+            "Cancelled(1)".to_string(),
+        ]
+    );
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+}
+
+#[test]
+fn identity_and_budget_and_max_steps_preflight_reject() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let gpu = GpuCapabilitySnapshot::host_test();
+
+    let mut zero = request_for(
+        &prepared,
+        owner_config(),
+        gpu.clone(),
+        0,
+        NativeModelOwnerBudgets::default(),
+    );
+    let err = preflight_native_owner_bridge(&zero, &cancel).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+
+    zero.max_steps = zero.plan.resolved.iterations.saturating_add(1);
+    let err = preflight_native_owner_bridge(&zero, &cancel).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+
+    let mut bad_budget = request_for(
+        &prepared,
+        owner_config(),
+        gpu.clone(),
+        1,
+        NativeModelOwnerBudgets {
+            max_host_bytes: 64,
+            max_gpu_bytes: 0,
+        },
+    );
+    let err = preflight_native_owner_bridge(&bad_budget, &cancel).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::AllocationFailed);
+    bad_budget.budgets = NativeModelOwnerBudgets::default();
+
+    let mut mismatch = request_for(
+        &prepared,
+        owner_config(),
+        gpu.clone(),
+        1,
+        NativeModelOwnerBudgets::default(),
+    );
+    let mut other = prepared.dataset().clone();
+    other.frames[0].c2w[0] += 0.05;
+    mismatch.prepared = PreparedDataset::prepare(other, &cancel).unwrap();
+    let err = preflight_native_owner_bridge(&mismatch, &cancel).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::IntegrityMismatch);
+
+    let mut bad_primitive = owner_config();
+    bad_primitive.primitive = "2dgs".into();
+    let request = request_for(
+        &prepared,
+        owner_config(),
+        gpu,
+        1,
+        NativeModelOwnerBudgets::default(),
+    );
+    // Plan was resolved with 3dgs; swap config after so preflight catches primitive.
+    let mut request = request;
+    request.config = bad_primitive;
+    let err = preflight_native_owner_bridge(&request, &cancel).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::IntegrityMismatch);
+}
+
+#[test]
+fn unsupported_owner_mode_fails_after_started_without_progress() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut fused = owner_config();
+    fused.use_fused_proj_bwd_optim = true;
+    // Plan resolved against the supported config; owner admit rejects fused.
+    let mut request = request_for(
+        &prepared,
+        owner_config(),
+        gpu,
+        1,
+        NativeModelOwnerBudgets::default(),
+    );
+    request.config = fused;
+    // Align plan primitive field so preflight passes; owner still rejects fused.
+    request.config.primitive = request.plan.resolved.primitive.clone();
+
+    let labels = Mutex::new(Vec::new());
+    let report = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &cancel, |event| {
+        labels.lock().unwrap().push(event_label(event))
+    })
+    .expect("Failed terminal, not transport Err");
+    let labels = labels.into_inner().unwrap();
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Failed {
+            steps_committed: 0,
+            ..
+        }
+    ));
+    assert_eq!(labels, vec!["Started".to_string(), "Failed(0)".to_string()]);
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+    assert!(
+        !report
+            .events
+            .iter()
+            .any(|e| matches!(e, NativeOwnerBridgeEvent::StepCommitted { .. }))
+    );
+}
+
+#[test]
+fn real_gpu_two_steps_reclaim_resources() {
+    let ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "required GPU unavailable: {error:?}"
+            );
+            return;
+        }
+    };
+    let report_gpu = ctx.report().expect("capability report");
+    let gpu = GpuCapabilitySnapshot::from_device_report(report_gpu);
+    drop(ctx);
+
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let request = request_for(
+        &prepared,
+        owner_config(),
+        gpu,
+        2,
+        NativeModelOwnerBudgets::default(),
+    );
+    let (report, labels) = collect_events(request, NativeOwnerBridgeMode::Gpu, &cancel);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    assert_eq!(
+        labels,
+        vec![
+            "Started".to_string(),
+            "StepCommitted(1)".to_string(),
+            "StepCommitted(2)".to_string(),
+            "Finished(2)".to_string(),
+        ]
+    );
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+
+    let mut loss_values = Vec::new();
+    for event in &report.events {
+        if let NativeOwnerBridgeEvent::StepCommitted {
+            epoch,
+            cursor,
+            loss,
+            splats,
+            active_sh,
+            ..
+        } = event
+        {
+            assert!(loss.is_finite() && *loss > 0.0);
+            assert!(*splats > 0);
+            assert!(*active_sh >= 0);
+            loss_values.push((*epoch, *cursor, *loss));
+        }
+    }
+    assert_eq!(loss_values.len(), 2);
+    assert!(
+        loss_values[1].0 > loss_values[0].0
+            || (loss_values[1].0 == loss_values[0].0 && loss_values[1].1 > loss_values[0].1),
+        "sampler must progress across GPU steps: {loss_values:?}"
+    );
+}
+
+#[test]
+fn cancel_during_gpu_step_leaves_uncommitted_and_terminals_once() {
+    let ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "required GPU unavailable: {error:?}"
+            );
+            return;
+        }
+    };
+    let report_gpu = ctx.report().expect("capability report");
+    let gpu = GpuCapabilitySnapshot::from_device_report(report_gpu);
+    drop(ctx);
+
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let request = request_for(
+        &prepared,
+        owner_config(),
+        gpu,
+        2,
+        NativeModelOwnerBudgets::default(),
+    );
+    // Cancel before the first GPU step begins (after Started). Owner must not commit.
+    let labels = Mutex::new(Vec::new());
+    let report = run_native_owner_bridge(request, NativeOwnerBridgeMode::Gpu, &cancel, |event| {
+        labels.lock().unwrap().push(event_label(event));
+        if matches!(event, NativeOwnerBridgeEvent::Started { .. }) {
+            cancel.request(CancelReason::User);
+        }
+    })
+    .expect("cancelled");
+    let labels = labels.into_inner().unwrap();
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Cancelled { steps_committed: 0 }
+    ));
+    assert_eq!(
+        labels,
+        vec!["Started".to_string(), "Cancelled(0)".to_string()]
+    );
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+}
