@@ -260,6 +260,69 @@ impl ApplicationService {
         *lock(&self.shared.native_owner_cpu) = Some(request);
     }
 
+    /// Build+install a tiny-colmap CPU bridge request (UI/application tests).
+    pub fn set_native_owner_cpu_fixture_for_test(&self, steps: u64) {
+        use spirula_io::{
+            BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset,
+        };
+        use spirula_train::{
+            DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, TrainPlanRequest,
+            resolve_train_plan,
+        };
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/datasets/tiny-colmap");
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(
+            load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).expect("fixture load"),
+            &cancel,
+        )
+        .expect("prepare");
+        let iterations = i32::try_from(steps.max(1)).unwrap_or(i32::MAX);
+        let config = spirula_core::TrainConfig {
+            num_iterations: iterations,
+            max_steps: Some(iterations),
+            sh_degree: 1,
+            sb_lobes: 0,
+            cap_max: 32,
+            min_init_fraction: 0.0,
+            preallocate_splat_tensors: true,
+            quantization_level: 0,
+            use_fused_proj_bwd_optim: false,
+            use_per_splat_bias_correction: true,
+            split_batch: false,
+            progressive_resolution: false,
+            progressive_splat_budget: false,
+            scale_init: Some(0.3),
+            ..Default::default()
+        };
+        let ds = prepared.dataset();
+        let plan = resolve_train_plan(&TrainPlanRequest::new(
+            config.clone(),
+            DatasetSummary {
+                dataset_id: prepared.identity().digest.clone(),
+                train_images: ds.split.train.len() as u64,
+                eval_images: ds.split.eval.len() as u64,
+                validation_images: ds.split.validation.len() as u64,
+                point_count: ds.points.num() as u64,
+                max_width: ds.frames.iter().map(|f| f.width).max().unwrap(),
+                max_height: ds.frames.iter().map(|f| f.height).max().unwrap(),
+            },
+            Some(GpuCapabilitySnapshot::host_test()),
+        ))
+        .expect("plan");
+        self.set_native_owner_cpu_request_for_test(NativeOwnerBridgeRequest {
+            plan,
+            prepared,
+            config,
+            max_steps: steps,
+            budgets: NativeModelOwnerBudgets::default(),
+            loader: BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+        });
+    }
+
     pub fn session_id(&self) -> SessionId {
         lock(&self.shared.state).session_id
     }

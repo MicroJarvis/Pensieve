@@ -18,6 +18,7 @@ mod image_ops;
 mod limits;
 mod native_owner_bridge;
 mod native_owner_presentation;
+mod native_owner_session_model;
 mod notify;
 mod presentation;
 mod preview_ops;
@@ -44,6 +45,10 @@ pub use native_owner_bridge::{
 };
 pub use native_owner_presentation::{
     NativeOwnerPresentation, NativeOwnerRunConfig, NativeOwnerRunPhase, NativeOwnerRunSnapshot,
+};
+pub use native_owner_session_model::{
+    NATIVE_OWNER_UI_SESSION_MODEL_CONTRACT, NativeOwnerHostConfig, NativeOwnerSessionModel,
+    NativeOwnerSessionView,
 };
 pub use notify::{SubscribeError, Subscription};
 pub use presentation::{

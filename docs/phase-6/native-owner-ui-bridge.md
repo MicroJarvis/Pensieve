@@ -8,8 +8,10 @@ application presentation 快照，并提供 headless-testable
 
 **不**新建第二套 session 状态机，**不**替换默认 `TrainingWorker` 或既有
 Slint 屏，**不**声称视觉抛光或 PSNR。正式 session `CommandPayload`/`submit`
-窄接线见 [native-owner-session-cmd.md](native-owner-session-cmd.md)（不关闭
-P6-F01）。
+窄接线见 [native-owner-session-cmd.md](native-owner-session-cmd.md)；基于
+submit 的 UI session view-model 见
+[native-owner-ui-session-model.md](native-owner-ui-session-model.md)（本 probe
+仍可直接调 presentation；不关闭 P6-F01）。
 
 ## 边界
 
