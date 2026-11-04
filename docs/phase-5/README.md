@@ -90,6 +90,9 @@ raw score-map 于 2026-11-03 required-GPU verify **8/8（261.3 s）**，fixtures
 
 [评分图算术独立审计](score-conditioning-arithmetic-audit.md)记录未合并候选的
 整数统计与后端算术差异、已知绝对门失败和下一步验证方案，不表示验收完成。
+离线原语误差契约候选见
+[score-conditioning-primitive-accuracy.md](score-conditioning-primitive-accuracy.md)
+（`primitive-contract-v1`）；不表示 conditioning / P5-F02 验收完成。
 
 S04/S08 的[原生步调度](native-step-schedule.md)把有效优化器字段 + frame_scale
 + logical step 解析为 `NativeFp32UpdateConfig`/active SH，并在真实 GPU

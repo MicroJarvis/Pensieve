@@ -126,3 +126,10 @@ owner raw / processed OOM 回滚 1/1。显式运行严格数值测试时 **2/2 �
 26 error codes。reference baseline、policy、fmt、check、test、clippy、diff
 均通过。该门禁覆盖主线代码和本审计文档，**不包含未合并 conditioning 的
 实现验收**，也不会关闭其绝对数值差异。
+
+## 离线原语契约候选（后续）
+
+独立 worktree 中的离线检查器与 holdout 见
+[score-conditioning-primitive-accuracy.md](score-conditioning-primitive-accuracy.md)
+与 `tools/score-conditioning-accuracy/`。它报告原语包络分类，同时保留绝对门
+证据；在独立审查冻结前不改生产测试。
