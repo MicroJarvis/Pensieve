@@ -10,7 +10,7 @@
   "oracle_schema": "spirula-native-raster-score-oracle-v1",
   "oracle_tool": "tools/native-raster-score-golden",
   "visit_bound": "tile_area = pairs * tile_size^2 (conservative inner-loop upper bound)",
-  "parity_note": "Fixture bits are original rasterize_to_pixels_3dgs_bwd capture. CPU ReferenceF64 is diagnostic only. DeviceF32/GPU hard-compare uses measured absolute envelopes below; do not claim 2e-5 vs original.",
+  "parity_note": "Fixture bits are original rasterize_to_pixels_3dgs_bwd capture. CPU ReferenceF64 is diagnostic only. DeviceF32\u2194GPU \u22642e-5; DeviceF32\u2194oracle uses measured abs envelopes (Sum ones 0.036302), not a loosened 2e-5 claim.",
   "acceptance": {
     "oracle_hard_compare": "bit_identical_to_checked_in_oracle",
     "cpu_gpu_device_f32": {
@@ -26,7 +26,7 @@
       "avg_const07": 1.1e-05,
       "avg_rect": 0.001031
     },
-    "note": "device_f32_vs_oracle_abs = measured 2026-11-04 maxima + 1ULP slack; not a loosened 2e-5 claim. CPU\u2194GPU DeviceF32 remains 2e-5."
+    "note": "DeviceF32 CPU vs original oracle uses measured abs envelopes. GPU hard-gates only to DeviceF32 (2e-5); atomic reduction order is nondeterministic vs original capture."
   },
   "provenance": {
     "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",

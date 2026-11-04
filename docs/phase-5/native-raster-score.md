@@ -21,7 +21,7 @@ P5-F02 保持当前。本切片在既有 `NativeRenderer` / `NativeModelOwnerSte
 | 路径 | 用途 |
 |---|---|
 | 原版 API capture | fixture / `native-raster-score-oracle.json` **逐 bit** 硬对照；含 archive/observer SHA |
-| `ScoreArithmetic::DeviceF32` | CPU↔GPU 同算术验收（≤2e-5）；相对原版用 **实测绝对包络**（Sum ones ≤0.0363016 等），不是放宽的 2e-5 |
+| `ScoreArithmetic::DeviceF32` | CPU↔GPU 同算术验收（≤2e-5）；CPU 相对原版用 **实测绝对包络**（Sum ones ≤0.036302 等）。GPU 不对原版直接硬比（原子归约次序不确定） |
 | `ScoreArithmetic::ReferenceF64` | 仅诊断（Avg ones→1、常数线性）；**不**对原版宣称 parity |
 
 Max WGSL 使用值域 `max(f32)` + CAS（非无符号 bit 序）；清零初值 0 与 C++

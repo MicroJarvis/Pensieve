@@ -220,7 +220,10 @@ fn reference_f64_discrete_properties_are_diagnostic_only() {
 }
 
 #[test]
-fn device_f32_and_gpu_respect_oracle_measured_envelopes() {
+fn device_f32_respects_oracle_measured_envelopes() {
+    // Sequential DeviceF32 vs original atomic capture. GPU is only gated to
+    // DeviceF32 (≤2e-5 in cpu_gpu_parity_uses_device_f32_arithmetic) because
+    // atomic reduction order vs the original capture is nondeterministic.
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../fixtures/train-optim/native-raster-score.json"
     ))
@@ -231,7 +234,6 @@ fn device_f32_and_gpu_respect_oracle_measured_envelopes() {
         arithmetic: ScoreArithmetic::DeviceF32,
         ..RasterScoreOptions::default()
     };
-    let mut ctx = open_gpu();
     for case in fixture["cases"].as_array().unwrap() {
         let mode = DensifyAccumMode::parse(case["mode"].as_str().unwrap()).unwrap();
         let map_name = case["map"].as_str().unwrap();
@@ -259,36 +261,6 @@ fn device_f32_and_gpu_respect_oracle_measured_envelopes() {
                 mode.as_str(),
                 map_name
             );
-        }
-        if let Some(ctx) = ctx.as_mut() {
-            if !ctx.backend_is_host() {
-                continue;
-            }
-            let (gpu, _) = GpuRasterScore::run_cancellable(
-                ctx,
-                &req,
-                &state,
-                &map,
-                mode,
-                ScoreMapIdentity::PublishedRaw,
-                GpuRasterScoreOptions {
-                    cpu: f32_opts,
-                    ..GpuRasterScoreOptions::default()
-                },
-                &CancelToken::new(),
-            )
-            .unwrap();
-            for (i, (got, want_bits)) in gpu.scores.iter().zip(expected).enumerate() {
-                let want = f32::from_bits(want_bits.as_u64().unwrap() as u32);
-                let g = got.accum_weight as f32;
-                let abs = (g - want).abs();
-                assert!(
-                    abs <= envelope,
-                    "GPU vs oracle {}/{}[{i}]: got {g} want {want} abs={abs} envelope={envelope}",
-                    mode.as_str(),
-                    map_name
-                );
-            }
         }
     }
 }
