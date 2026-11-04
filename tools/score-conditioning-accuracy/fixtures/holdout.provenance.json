@@ -1,0 +1,22 @@
+{
+  "schema": "spirula.primitive-holdout.provenance.v1",
+  "holdout_path": "fixtures/holdout-2560.json",
+  "holdout_sha256": "dd0213a90623ee79fbd8438ec2a6b2b5d2a9bc0c8149fd40260cd6efbef730f0",
+  "holdout_bytes": 551586,
+  "seed": 1374607890,
+  "seed_hex": "0x51eeda12",
+  "raw_capture_reported_seed": 1374603794,
+  "seed_metadata_correction": "Original external capture.json labeled seed 1374603794 while initializer was 0x51eeda12u=1374607890. Immutable original label preserved; arrays unchanged; LCG replay verifies protocol.",
+  "points": 2560,
+  "observer_source_sha256": "f62c9fe8a279a1dc26561e2a1435229c4079c826adf38de86ed92a7c16370bfc",
+  "parent_provenance_sha256": "b0e3728c986a0c2167e516c1f20d28fef82064d72f7caf1f2e743535446f7d46",
+  "clean_proof_archive_id": "2026-11-03/score-conditioning-clean-proof-20261103T163412",
+  "clean_proof_manifest_sha256": "3cb3a4479a90ff99b6617b2c71741083128b6bb2597017d66bd0546cec6111ef",
+  "arithmetic_audit_archive_id": "2026-11-03/score-conditioning-arithmetic-audit-20261103T161758",
+  "arithmetic_audit_manifest_sha256": "79ee9a68f82ae5905176d9d6cf86755ccb9b39ae5e249fc9f2022d2adacfb34b",
+  "notes": [
+    "Output/input bit arrays not rewritten to hide abs misses or seed mislabel.",
+    "power_bits are authoritative; optional power float must match f32 pack.",
+    "Per-backend *_in_bits recorded for hard preprimitive identity checks."
+  ]
+}
