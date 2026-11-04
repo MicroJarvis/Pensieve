@@ -484,8 +484,11 @@ fn multi_frame_sum_and_avg_finalize() {
     let mut den = vec![0.0; dest.len()];
     let mut mw = vec![0.0; dest.len()];
     CpuRasterScore::accumulate_frame(&mut dest, &mut den, &mut mw, &b).unwrap();
-    for i in 0..dest.len() {
-        assert!((dest[i] - (a.scores[i].accum_weight + b.scores[i].accum_weight)).abs() < 1e-12);
+    for (got, (left, right)) in dest
+        .iter()
+        .zip(a.scores.iter().zip(b.scores.iter()))
+    {
+        assert!((got - (left.accum_weight + right.accum_weight)).abs() < 1e-12);
     }
 
     let avg_a = CpuRasterScore::run(
@@ -511,14 +514,18 @@ fn multi_frame_sum_and_avg_finalize() {
     let mut mw = vec![0.0; num.len()];
     CpuRasterScore::accumulate_frame(&mut num, &mut den, &mut mw, &avg_b).unwrap();
     CpuRasterScore::finalize_avg(&mut num, &den).unwrap();
-    for i in 0..num.len() {
-        let total_num = avg_a.avg_num[i] + avg_b.avg_num[i];
-        let total_den = avg_a.avg_den[i] + avg_b.avg_den[i];
+    for (((got, &na), &nb), (&da, &db)) in num
+        .iter()
+        .zip(&avg_a.avg_num)
+        .zip(&avg_b.avg_num)
+        .zip(avg_a.avg_den.iter().zip(&avg_b.avg_den))
+    {
+        let total_den = da + db;
         let want = if total_den > 0.0 {
-            total_num / total_den
+            (na + nb) / total_den
         } else {
             0.0
         };
-        assert!((num[i] - want).abs() < 1e-12);
+        assert!((got - want).abs() < 1e-12);
     }
 }
