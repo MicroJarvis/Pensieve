@@ -26,6 +26,8 @@ fn add_float(at:u32,value:f32) {
     }
     atomicMax(&dst[counters()+4u],retries);
 }
+// Signed f32 max via value-domain max(), then CAS on bits. Cleared lane is 0
+// (matches C++ zero-init atomicMax/fmaxf): an all-negative map stays 0.
 fn max_float(at:u32,value:f32) {
     if !finite(value) {invalid();return;}
     var old=atomicLoad(&dst[at]);var retries=0u;

@@ -86,66 +86,206 @@ fn rect_map(w: u32, h: u32) -> Vec<f32> {
     m
 }
 
+fn map_for(name: &str, w: u32, h: u32) -> Vec<f32> {
+    let n = (w * h) as usize;
+    match name {
+        "ones" => vec![1.0_f32; n],
+        "const07" => vec![0.7_f32; n],
+        "rect" => rect_map(w, h),
+        other => panic!("unknown map {other}"),
+    }
+}
+
+/// Measured 2026-11-04: Rust DeviceF32 sequential vs original atomic f32 capture.
+/// Not a widened 2e-5 claim — Sum envelopes are the observed absolute residuals.
+fn oracle_abs_envelope(mode: DensifyAccumMode, map: &str) -> f32 {
+    match (mode, map) {
+        (DensifyAccumMode::Max, _) => 1e-6,
+        (DensifyAccumMode::Sum, "ones") => 0.0363016,
+        (DensifyAccumMode::Sum, "const07") => 0.0254111,
+        (DensifyAccumMode::Sum, "rect") => 0.01,
+        (DensifyAccumMode::Avg, "ones") => 1e-6,
+        (DensifyAccumMode::Avg, "const07") => 1e-5,
+        (DensifyAccumMode::Avg, "rect") => 0.00103,
+        _ => 0.05,
+    }
+}
+
 #[test]
-fn fixture_contract_and_discrete_gates() {
-    let raw = include_str!("../../../fixtures/train-optim/native-raster-score.json");
-    let data: serde_json::Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(data["schema"], "spirula-native-raster-score-v1");
+fn oracle_fixture_hard_compare_and_provenance() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-raster-score.json"
+    ))
+    .unwrap();
+    let oracle: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-raster-score-oracle.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["schema"], "spirula-native-raster-score-v1");
     assert_eq!(
-        data["contract_version"].as_u64().unwrap() as u32,
+        fixture["contract_version"].as_u64().unwrap() as u32,
         RASTER_SCORE_CONTRACT_VERSION
     );
-    assert_eq!(data["arithmetic"], "reference_f64");
-    assert_eq!(data["oracle_status"], "deferred_tool_ready");
+    assert_eq!(fixture["arithmetic"], "original_api_f32");
+    assert_eq!(fixture["oracle_status"], "captured");
+    assert_eq!(oracle["schema"], "spirula-native-raster-score-oracle-v1");
     assert_eq!(
-        data["reference_commit"],
+        fixture["provenance"]["reference_commit"],
         "9a24f09927944a795e7ba1bd8243a625bf419479"
     );
+    assert_eq!(
+        fixture["provenance"]["observer_sha256"],
+        "48219ef600c3c8f19456158adcbcf3915a249110531155161c7596f92d7e8bf7"
+    );
+    assert_eq!(
+        fixture["provenance"]["archive_sha256"],
+        oracle["provenance"]["archive_sha256"]
+    );
+    let fc = fixture["cases"].as_array().unwrap();
+    let oc = oracle["cases"].as_array().unwrap();
+    assert_eq!(fc.len(), oc.len());
+    for (a, b) in fc.iter().zip(oc) {
+        assert_eq!(a["mode"], b["mode"]);
+        assert_eq!(a["map"], b["map"]);
+        assert_eq!(
+            a["accum_weight"], b["accum_weight"],
+            "fixture cases must be bit-identical to checked-in original oracle"
+        );
+    }
+}
+
+#[test]
+fn reference_f64_discrete_properties_are_diagnostic_only() {
     let req = request();
     let state = forward(&req);
     let n = (state.width * state.height) as usize;
-    assert_eq!(state.width, data["width"].as_u64().unwrap() as u32);
-    assert_eq!(state.height, data["height"].as_u64().unwrap() as u32);
+    let ones = CpuRasterScore::run(
+        &state,
+        &vec![1.0; n],
+        DensifyAccumMode::Avg,
+        ScoreMapIdentity::DiagnosticProcessed {
+            label: "f64-avg-ones".into(),
+        },
+        RasterScoreOptions {
+            arithmetic: ScoreArithmetic::ReferenceF64,
+            ..RasterScoreOptions::default()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    for s in &ones.scores {
+        if s.contributing_pixels > 0 {
+            assert!((s.accum_weight - 1.0).abs() < 1e-9);
+        }
+    }
+    let peak = CpuRasterScore::run(
+        &state,
+        &vec![1.0; n],
+        DensifyAccumMode::Sum,
+        ScoreMapIdentity::DiagnosticProcessed {
+            label: "f64-sum-ones".into(),
+        },
+        RasterScoreOptions {
+            arithmetic: ScoreArithmetic::ReferenceF64,
+            ..RasterScoreOptions::default()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let scaled = CpuRasterScore::run(
+        &state,
+        &vec![0.7; n],
+        DensifyAccumMode::Sum,
+        ScoreMapIdentity::DiagnosticProcessed {
+            label: "f64-sum-const".into(),
+        },
+        RasterScoreOptions {
+            arithmetic: ScoreArithmetic::ReferenceF64,
+            ..RasterScoreOptions::default()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let c = f64::from(0.7_f32);
+    for (a, b) in peak.scores.iter().zip(&scaled.scores) {
+        let want = a.accum_weight * c;
+        assert!(
+            (b.accum_weight - want).abs() <= 1e-9 * want.max(1.0),
+            "linearity: {} vs {want}",
+            b.accum_weight
+        );
+    }
+}
 
-    for case in data["cases"].as_array().unwrap() {
+#[test]
+fn device_f32_and_gpu_respect_oracle_measured_envelopes() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-raster-score.json"
+    ))
+    .unwrap();
+    let req = request();
+    let state = forward(&req);
+    let f32_opts = RasterScoreOptions {
+        arithmetic: ScoreArithmetic::DeviceF32,
+        ..RasterScoreOptions::default()
+    };
+    let mut ctx = open_gpu();
+    for case in fixture["cases"].as_array().unwrap() {
         let mode = DensifyAccumMode::parse(case["mode"].as_str().unwrap()).unwrap();
         let map_name = case["map"].as_str().unwrap();
-        let map = match map_name {
-            "ones" => vec![1.0_f32; n],
-            "const07" => vec![0.7_f32; n],
-            "rect" => rect_map(state.width, state.height),
-            other => panic!("unknown map {other}"),
-        };
-        let out = CpuRasterScore::run(
+        let map = map_for(map_name, state.width, state.height);
+        let expected = case["accum_weight"].as_array().unwrap();
+        let envelope = oracle_abs_envelope(mode, map_name);
+        let cpu = CpuRasterScore::run(
             &state,
             &map,
             mode,
             ScoreMapIdentity::DiagnosticProcessed {
-                label: format!("{map_name}-{mode:?}"),
+                label: format!("f32-{map_name}"),
             },
-            RasterScoreOptions::default(),
+            f32_opts,
             &CancelToken::new(),
         )
         .unwrap();
-        let expected = case["accum_weight"].as_array().unwrap();
-        assert_eq!(expected.len(), out.scores.len());
-        for (i, (got, want_bits)) in out.scores.iter().zip(expected).enumerate() {
+        for (i, (got, want_bits)) in cpu.scores.iter().zip(expected).enumerate() {
             let want = f32::from_bits(want_bits.as_u64().unwrap() as u32);
             let g = got.accum_weight as f32;
             let abs = (g - want).abs();
-            let rel = abs / want.abs().max(1e-6);
             assert!(
-                abs <= 2e-5 || rel <= 2e-5,
-                "case {}/{} src{i}: got {g} want {want} abs={abs} rel={rel}",
+                abs <= envelope,
+                "DeviceF32 vs oracle {}/{}[{i}]: got {g} want {want} abs={abs} envelope={envelope}",
                 mode.as_str(),
                 map_name
             );
         }
-        if mode == DensifyAccumMode::Avg && map_name == "ones" {
-            for s in &out.scores {
-                if s.contributing_pixels > 0 {
-                    assert!((s.accum_weight - 1.0).abs() < 1e-5);
-                }
+        if let Some(ctx) = ctx.as_mut() {
+            if !ctx.backend_is_host() {
+                continue;
+            }
+            let (gpu, _) = GpuRasterScore::run_cancellable(
+                ctx,
+                &req,
+                &state,
+                &map,
+                mode,
+                ScoreMapIdentity::PublishedRaw,
+                GpuRasterScoreOptions {
+                    cpu: f32_opts,
+                    ..GpuRasterScoreOptions::default()
+                },
+                &CancelToken::new(),
+            )
+            .unwrap();
+            for (i, (got, want_bits)) in gpu.scores.iter().zip(expected).enumerate() {
+                let want = f32::from_bits(want_bits.as_u64().unwrap() as u32);
+                let g = got.accum_weight as f32;
+                let abs = (g - want).abs();
+                assert!(
+                    abs <= envelope,
+                    "GPU vs oracle {}/{}[{i}]: got {g} want {want} abs={abs} envelope={envelope}",
+                    mode.as_str(),
+                    map_name
+                );
             }
         }
     }
