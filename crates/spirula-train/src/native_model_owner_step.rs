@@ -140,6 +140,9 @@ pub struct NativeModelOwnerStep {
     /// Last committed raw densify/score map (unprocessed; power/normalize not applied).
     published_raw_score_map: Option<Vec<f32>>,
     published_raw_score: crate::ResolvedRawScoreMap,
+    /// Last consumed per-source densify accum_weight (from raster score seam).
+    published_raster_score: Option<Vec<f32>>,
+    published_raster_score_mode: Option<spirula_render::DensifyAccumMode>,
     /// cfg(test)-only: plain blur0 ablation that intentionally diverges from
     /// plan.config. Never compiled into production builds.
     #[cfg(test)]
@@ -265,6 +268,8 @@ impl NativeModelOwnerStep {
             loss_fingerprint,
             published_raw_score_map: None,
             published_raw_score: loss_weights.raw_score,
+            published_raster_score: None,
+            published_raster_score_mode: None,
             #[cfg(test)]
             loss_ablation_active: false,
             #[cfg(test)]
@@ -283,6 +288,112 @@ impl NativeModelOwnerStep {
 
     pub fn published_raw_score(&self) -> crate::ResolvedRawScoreMap {
         self.published_raw_score
+    }
+
+    /// Readonly view of the last consumed per-source raster densify scores.
+    pub fn published_raster_score(&self) -> Option<&[f32]> {
+        self.published_raster_score.as_deref()
+    }
+
+    pub fn published_raster_score_mode(&self) -> Option<spirula_render::DensifyAccumMode> {
+        self.published_raster_score_mode
+    }
+
+    /// Consume the owner-published raw score map through a saved forward state
+    /// into per-source densify accum_weight. Does not alter model gradients.
+    /// On failure the prior raster-score publication is retained.
+    pub fn consume_published_raw_raster_score_cpu(
+        &mut self,
+        state: &spirula_render::TrainingForwardState,
+        mode: spirula_render::DensifyAccumMode,
+        options: spirula_render::RasterScoreOptions,
+        cancel: &CancelToken,
+    ) -> Result<&[f32], DomainError> {
+        cancel.check()?;
+        let map = self.published_raw_score_map.as_deref().ok_or_else(|| {
+            err(
+                ErrorCode::InvalidState,
+                "published_raw_score_map",
+                "no published raw score map to consume",
+            )
+        })?;
+        let out = spirula_render::CpuRasterScore::run(
+            state,
+            map,
+            mode,
+            spirula_render::ScoreMapIdentity::PublishedRaw,
+            options,
+            cancel,
+        )?;
+        self.publish_raster_score(mode, &out)
+    }
+
+    /// Diagnostic path: consume an explicitly labelled processed map.
+    pub fn consume_diagnostic_raster_score_cpu(
+        &mut self,
+        state: &spirula_render::TrainingForwardState,
+        score_map: &[f32],
+        mode: spirula_render::DensifyAccumMode,
+        label: impl Into<String>,
+        options: spirula_render::RasterScoreOptions,
+        cancel: &CancelToken,
+    ) -> Result<&[f32], DomainError> {
+        cancel.check()?;
+        let out = spirula_render::CpuRasterScore::run(
+            state,
+            score_map,
+            mode,
+            spirula_render::ScoreMapIdentity::DiagnosticProcessed {
+                label: label.into(),
+            },
+            options,
+            cancel,
+        )?;
+        self.publish_raster_score(mode, &out)
+    }
+
+    /// GPU path for published raw map → per-source densify scores.
+    /// On failure the prior raster-score publication is retained.
+    pub fn consume_published_raw_raster_score_gpu(
+        &mut self,
+        ctx: &mut GpuContext,
+        request: &spirula_render::RenderRequest,
+        state: &spirula_render::TrainingForwardState,
+        mode: spirula_render::DensifyAccumMode,
+        options: spirula_render::GpuRasterScoreOptions,
+        cancel: &CancelToken,
+    ) -> Result<&[f32], DomainError> {
+        cancel.check()?;
+        let map = self.published_raw_score_map.as_deref().ok_or_else(|| {
+            err(
+                ErrorCode::InvalidState,
+                "published_raw_score_map",
+                "no published raw score map to consume",
+            )
+        })?;
+        let (out, _) = spirula_render::GpuRasterScore::run_cancellable(
+            ctx,
+            request,
+            state,
+            map,
+            mode,
+            spirula_render::ScoreMapIdentity::PublishedRaw,
+            options,
+            cancel,
+        )?;
+        self.publish_raster_score(mode, &out)
+    }
+
+    fn publish_raster_score(
+        &mut self,
+        mode: spirula_render::DensifyAccumMode,
+        out: &spirula_render::RasterScoreOutput,
+    ) -> Result<&[f32], DomainError> {
+        out.validate(out.scores.len())?;
+        let scores: Vec<f32> = out.scores.iter().map(|s| s.accum_weight as f32).collect();
+        self.published_raster_score = Some(scores);
+        self.published_raster_score_mode = Some(mode);
+        Ok(self.published_raster_score.as_deref().expect("just set"))
     }
 
     pub fn contract(&self) -> &'static str {
@@ -507,6 +618,9 @@ impl NativeModelOwnerStep {
             self.published_raw_score_map = run.raw_score_map;
         } else {
             self.published_raw_score_map = None;
+            // Raw publication cleared → invalidate derived raster scores.
+            self.published_raster_score = None;
+            self.published_raster_score_mode = None;
         }
         debug_assert!(
             ctx.as_ref()

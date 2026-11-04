@@ -31,9 +31,11 @@ mod compositing;
 mod forward;
 mod gpu_compositing;
 mod gpu_projection_vjp;
+mod gpu_raster_score;
 mod gpu_raster_vjp;
 mod preview;
 mod projection_vjp;
+mod raster_score;
 mod training_bounds;
 mod vjp;
 pub use compositing::{
@@ -46,6 +48,7 @@ pub use forward::{
 };
 pub use gpu_compositing::{CompositeMetrics, GpuCompositor};
 pub use gpu_projection_vjp::{GpuProjectionVjp, GpuProjectionVjpOptions, ProjectionVjpMetrics};
+pub use gpu_raster_score::{GpuRasterScore, GpuRasterScoreOptions, RasterScoreMetrics};
 pub use gpu_raster_vjp::{
     GPU_GRADIENT_STRATEGY, GpuBackward, GpuBackwardOutput, GpuRasterVjp, GpuRasterVjpOptions,
     GpuRasterVjpOutput, RasterVjpMetrics, RefinementStat,
@@ -59,6 +62,10 @@ pub use preview::{
 pub use projection_vjp::{
     CpuProjectionVjp, PARAMETER_VJP_CONTRACT_VERSION, ParameterGradient, ParameterVjpOutput,
     ProjectionVjpOptions,
+};
+pub use raster_score::{
+    CpuRasterScore, DensifyAccumMode, RASTER_SCORE_CONTRACT_VERSION, RasterScoreOptions,
+    RasterScoreOutput, ScoreArithmetic, ScoreMapIdentity, SourceRasterScore, tile_area_visit_bound,
 };
 pub use training_bounds::TrainingRenderBounds;
 pub use vjp::{

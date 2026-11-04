@@ -4,12 +4,14 @@
 use crate::scene::NativeSnapshot;
 use crate::view_color::color_error;
 use crate::{
-    ColorSpace, CompositeImage, CpuProjectionVjp, CpuRasterVjp, CpuSortRaster, CpuTileBuilder,
-    ForwardStatePolicy, GpuProjectionVjp, GpuProjectionVjpOptions, GpuRasterVjp,
+    ColorSpace, CompositeImage, CpuProjectionVjp, CpuRasterScore, CpuRasterVjp, CpuSortRaster,
+    CpuTileBuilder, DensifyAccumMode, ForwardStatePolicy, GpuProjectionVjp,
+    GpuProjectionVjpOptions, GpuRasterScore, GpuRasterScoreOptions, GpuRasterVjp,
     GpuRasterVjpOptions, GpuSortRaster, GpuTileBuilder, GpuViewColor, PixelGradient,
-    ProjectionVjpOptions, RasterVjpOptions, RenderPrimitive, RenderRequest, RenderThresholds,
-    TrainingForwardOptions, TrainingForwardState, TrainingRenderBounds, ViewColorInput,
-    ViewColorOptions, ViewColorOutput, evaluate_view_color,
+    ProjectionVjpOptions, RasterScoreOptions, RasterScoreOutput, RasterVjpOptions, RenderPrimitive,
+    RenderRequest, RenderThresholds, ScoreMapIdentity, TrainingForwardOptions,
+    TrainingForwardState, TrainingRenderBounds, ViewColorInput, ViewColorOptions, ViewColorOutput,
+    evaluate_view_color,
 };
 use nalgebra::Vector3;
 use sha2::{Digest, Sha256};
@@ -686,6 +688,80 @@ impl NativeRenderer {
         drop(inputs);
         finish_gradients(source, &geometry, &colors, bounds, cancel)
     }
+    /// Consume a pixel score map into per-source densify raster statistics.
+    /// Does not touch parameter gradients. Map identity must be declared.
+    pub fn raster_score_cpu(
+        source: &NativeRenderRequest<'_>,
+        state: &NativeForwardState,
+        score_map: &[f32],
+        mode: DensifyAccumMode,
+        identity: ScoreMapIdentity,
+        options: NativeRenderOptions,
+        cancel: &CancelToken,
+    ) -> Result<RasterScoreOutput, DomainError> {
+        source.validate(cancel)?;
+        let bounds = NativeRenderBounds::for_request(
+            source,
+            NativeRenderOptions {
+                forward: state.forward_options,
+                ..options
+            },
+        )?;
+        bounds.admit(options, false)?;
+        state.validate(source, cancel)?;
+        CpuRasterScore::run(
+            &state.forward,
+            score_map,
+            mode,
+            identity,
+            RasterScoreOptions {
+                max_host_bytes: options.max_host_bytes,
+                ..RasterScoreOptions::default()
+            },
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn raster_score_gpu(
+        ctx: &mut GpuContext,
+        source: &NativeRenderRequest<'_>,
+        state: &NativeForwardState,
+        score_map: &[f32],
+        mode: DensifyAccumMode,
+        identity: ScoreMapIdentity,
+        options: NativeRenderOptions,
+        cancel: &CancelToken,
+    ) -> Result<RasterScoreOutput, DomainError> {
+        source.validate(cancel)?;
+        let bounds = NativeRenderBounds::for_request(
+            source,
+            NativeRenderOptions {
+                forward: state.forward_options,
+                ..options
+            },
+        )?;
+        bounds.admit(options, false)?;
+        state.validate(source, cancel)?;
+        let (out, _) = GpuRasterScore::run_cancellable(
+            ctx,
+            &state.request,
+            &state.forward,
+            score_map,
+            mode,
+            identity,
+            GpuRasterScoreOptions {
+                cpu: RasterScoreOptions {
+                    max_host_bytes: options.max_host_bytes,
+                    ..RasterScoreOptions::default()
+                },
+                max_gpu_bytes: options.max_gpu_bytes,
+            },
+            cancel,
+        )?;
+        Ok(out)
+    }
+
     pub fn backward_gpu(
         ctx: &mut GpuContext,
         source: &NativeRenderRequest<'_>,

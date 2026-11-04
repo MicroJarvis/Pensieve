@@ -1215,6 +1215,40 @@ impl GpuContext {
         )
     }
 
+    /// S07.2 pixel score → per-source densify accum_weight (Max/Sum/Avg).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_raster_score(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params_buf: &BufferHandle,
+        input: &BufferHandle,
+        output: &BufferHandle,
+        input_bytes: u64,
+        output_bytes: u64,
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        if pipeline.key().shader_name != "raster-score"
+            || pipeline.key().shader_version != 1
+            || pipeline.key().bind_layout_version != 1
+            || !matches!(
+                pipeline.key().entry_point.as_str(),
+                "raster_score" | "clear"
+            )
+        {
+            return Err(inp("not a raster-score v1 pipeline", "pipeline"));
+        }
+        self.dispatch_render_three_buffer(
+            pipeline,
+            params_buf,
+            input,
+            output,
+            input_bytes,
+            output_bytes,
+            invocations,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_render_three_buffer(
         &mut self,
@@ -1568,6 +1602,7 @@ fn enrich_shader_error(err: DomainError, name: &str) -> DomainError {
                     | "compositing"
                     | "projection-vjp"
                     | "raster-vjp"
+                    | "raster-score"
                     | "view-color"
             ) {
                 format!("crates/spirula-render/shaders/{name}.wgsl")

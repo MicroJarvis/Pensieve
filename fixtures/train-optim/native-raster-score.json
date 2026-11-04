@@ -1,0 +1,97 @@
+{
+  "schema": "spirula-native-raster-score-v1",
+  "contract_version": 1,
+  "width": 16,
+  "height": 12,
+  "sources": 3,
+  "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+  "note": "CPU f64\u2192f32 bits from native forward+score; oracle cross-check via tools/native-raster-score-golden",
+  "cases": [
+    {
+      "mode": "max",
+      "map": "ones",
+      "accum_weight": [
+        1051713881,
+        1044259819,
+        1062140509
+      ]
+    },
+    {
+      "mode": "max",
+      "map": "const07",
+      "accum_weight": [
+        1047935869,
+        1040521508,
+        1058071156
+      ]
+    },
+    {
+      "mode": "max",
+      "map": "rect",
+      "accum_weight": [
+        1051713881,
+        1042730235,
+        1062140509
+      ]
+    },
+    {
+      "mode": "sum",
+      "map": "ones",
+      "accum_weight": [
+        1104449726,
+        1092778203,
+        1112781911
+      ]
+    },
+    {
+      "mode": "sum",
+      "map": "const07",
+      "accum_weight": [
+        1100270520,
+        1088648703,
+        1108619632
+      ]
+    },
+    {
+      "mode": "sum",
+      "map": "rect",
+      "accum_weight": [
+        1093754221,
+        1077549866,
+        1104705900
+      ]
+    },
+    {
+      "mode": "avg",
+      "map": "ones",
+      "accum_weight": [
+        1065353216,
+        1065353216,
+        1065353216
+      ]
+    },
+    {
+      "mode": "avg",
+      "map": "const07",
+      "accum_weight": [
+        1060320051,
+        1060320051,
+        1060320051
+      ]
+    },
+    {
+      "mode": "avg",
+      "map": "rect",
+      "accum_weight": [
+        1054186331,
+        1049796250,
+        1057153609
+      ]
+    }
+  ],
+  "arithmetic": "reference_f64",
+  "oracle_status": "deferred_tool_ready",
+  "oracle_tool": "tools/native-raster-score-golden",
+  "visit_bound": "tile_area = pairs * tile_size^2 (conservative inner-loop upper bound)",
+  "parity_note": "CPU\u2194GPU gates use ScoreArithmetic::DeviceF32; fixture discrete gates use ReferenceF64"
+}
