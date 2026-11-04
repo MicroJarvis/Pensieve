@@ -484,10 +484,7 @@ fn multi_frame_sum_and_avg_finalize() {
     let mut den = vec![0.0; dest.len()];
     let mut mw = vec![0.0; dest.len()];
     CpuRasterScore::accumulate_frame(&mut dest, &mut den, &mut mw, &b).unwrap();
-    for (got, (left, right)) in dest
-        .iter()
-        .zip(a.scores.iter().zip(b.scores.iter()))
-    {
+    for (got, (left, right)) in dest.iter().zip(a.scores.iter().zip(b.scores.iter())) {
         assert!((got - (left.accum_weight + right.accum_weight)).abs() < 1e-12);
     }
 
