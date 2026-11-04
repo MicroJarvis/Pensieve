@@ -1,0 +1,120 @@
+{
+  "schema": "spirula-native-raster-score-v1",
+  "contract_version": 1,
+  "width": 16,
+  "height": 12,
+  "sources": 3,
+  "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+  "arithmetic": "original_api_f32",
+  "oracle_status": "captured",
+  "oracle_schema": "spirula-native-raster-score-oracle-v1",
+  "oracle_tool": "tools/native-raster-score-golden",
+  "visit_bound": "tile_area = pairs * tile_size^2 (conservative inner-loop upper bound)",
+  "parity_note": "Fixture bits are original rasterize_to_pixels_3dgs_bwd capture. CPU ReferenceF64 is diagnostic only. DeviceF32\u2194GPU \u22642e-5; DeviceF32\u2194oracle uses measured abs envelopes (Sum ones 0.036302), not a loosened 2e-5 claim.",
+  "acceptance": {
+    "oracle_hard_compare": "bit_identical_to_checked_in_oracle",
+    "cpu_gpu_device_f32": {
+      "abs": 2e-05,
+      "rel": 2e-05
+    },
+    "device_f32_vs_oracle_abs": {
+      "max": 2e-06,
+      "sum_ones": 0.036302,
+      "sum_const07": 0.025412,
+      "sum_rect": 0.01,
+      "avg_ones": 2e-06,
+      "avg_const07": 1.1e-05,
+      "avg_rect": 0.001031
+    },
+    "note": "DeviceF32 CPU vs original oracle uses measured abs envelopes. GPU hard-gates only to DeviceF32 (2e-5); atomic reduction order is nondeterministic vs original capture."
+  },
+  "provenance": {
+    "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+    "archive_sha256": "f00773be24140258cccc0ff970090c04a5a95642e97e935328e9aaec26aad259",
+    "verified_archived_source_files": 1837,
+    "observer_sha256": "48219ef600c3c8f19456158adcbcf3915a249110531155161c7596f92d7e8bf7"
+  },
+  "cases": [
+    {
+      "mode": "max",
+      "map": "ones",
+      "accum_weight": [
+        1051713882,
+        1044259818,
+        1062140508
+      ]
+    },
+    {
+      "mode": "max",
+      "map": "const07",
+      "accum_weight": [
+        1047935870,
+        1040521508,
+        1058071155
+      ]
+    },
+    {
+      "mode": "max",
+      "map": "rect",
+      "accum_weight": [
+        1051713882,
+        1042730233,
+        1062140508
+      ]
+    },
+    {
+      "mode": "sum",
+      "map": "ones",
+      "accum_weight": [
+        1104446058,
+        1092740138,
+        1112781913
+      ]
+    },
+    {
+      "mode": "sum",
+      "map": "const07",
+      "accum_weight": [
+        1100267952,
+        1088595412,
+        1108619631
+      ]
+    },
+    {
+      "mode": "sum",
+      "map": "rect",
+      "accum_weight": [
+        1093754222,
+        1077549865,
+        1104705900
+      ]
+    },
+    {
+      "mode": "avg",
+      "map": "ones",
+      "accum_weight": [
+        1065353216,
+        1065353216,
+        1065353216
+      ]
+    },
+    {
+      "mode": "avg",
+      "map": "const07",
+      "accum_weight": [
+        1060320050,
+        1060320051,
+        1060320048
+      ]
+    },
+    {
+      "mode": "avg",
+      "map": "rect",
+      "accum_weight": [
+        1054190019,
+        1049830723,
+        1057153608
+      ]
+    }
+  ]
+}

@@ -83,7 +83,12 @@ owner 消费，绑定实际 plan/config 及自动尺度阈值，135 组原版尺
 [原生多尺度](native-multiscale.md)已接入 CPU/WGSL 金字塔与 native VJP fold
 （独立 128 例 119 finite+9 reject；all-masked `N>1` 24 例最终有限清零）；
 [受限 raw score-map](native-score-map.md) 已接通 plain+BT dual-map、BT λ0 blur、
-owner 只读发布；304 组 fixture 与独立 CPU/Metal 各 4,000 组固定门槛通过，旧评分驻留及首分配前预算有回归。SCIELAB/FLIP、常驻归约与 default-worker 切换仍开放，P5-F02 不提升。
+owner 只读发布；304 组 fixture 与独立 CPU/Metal 各 4,000 组固定门槛通过，旧评分驻留及首分配前预算有回归。
+[pixel score→per-splat raster 统计](native-raster-score.md) 在 NativeRenderer/owner
+边界接通 Max/Sum/Avg 消费（CPU+WGSL）；fixture 已换成原版 API capture 并逐 bit
+硬对照，DeviceF32/GPU 对原版用实测绝对包络（非放宽 2e-5）。不关闭 S07/S12，
+不用 screen-gradient 冒充 densify score。SCIELAB/FLIP、常驻归约与 default-worker
+切换仍开放，P5-F02 不提升。
 raw score-map 于 2026-11-03 required-GPU verify **8/8（261.3 s）**，fixtures 97；原生多尺度切片 required-GPU verify **8/8（319.8 s）**，fixtures 95 / docs 75 features；
 完整验收、阶段传输成本与证据归档见多尺度契约。实现遵循[原版实际反向观察](native-multiscale-evidence.md)：部分 mask 与
 单行/列的原版 VJP 和标量 FD 存在明确差异，不能自行替换池化伴随。

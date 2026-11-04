@@ -1,0 +1,492 @@
+//! GPU WGSL pixel-score → per-source densify accum_weight.
+use crate::compositing::{collect_scene_sh0_colors, pack_f32};
+use crate::raster_score::{
+    DensifyAccumMode, RASTER_SCORE_CONTRACT_VERSION, RasterScoreOptions, RasterScoreOutput,
+    ScoreMapIdentity, SourceRasterScore, tile_area_visit_bound,
+};
+use crate::{RenderRequest, TrainingForwardState};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
+use spirula_gpu::{
+    BufferDesc, BufferHandle, BufferUsage, ComputePipelineDesc, GpuContext, ResourceLabel,
+    SpecConstants,
+};
+use std::mem::size_of;
+use std::time::{Duration, Instant};
+
+const WGSL: &str = include_str!("../shaders/raster-score.wgsl");
+
+fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
+    DomainError::try_new(code, message)
+        .expect("GPU raster score error")
+        .with_context(ContextKey::Field, field)
+        .expect("GPU raster score field")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuRasterScoreOptions {
+    pub cpu: RasterScoreOptions,
+    pub max_gpu_bytes: u64,
+}
+
+impl Default for GpuRasterScoreOptions {
+    fn default() -> Self {
+        Self {
+            cpu: RasterScoreOptions::default(),
+            max_gpu_bytes: 256 << 20,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RasterScoreMetrics {
+    pub adapter: String,
+    pub host_peak_bound_bytes: u64,
+    pub accounted_peak_bound_bytes: u64,
+    pub dispatch_count: u32,
+    pub encode_ns: u128,
+    pub sync_ns: u128,
+}
+
+pub struct GpuRasterScore;
+
+impl GpuRasterScore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cancellable(
+        ctx: &mut GpuContext,
+        request: &RenderRequest,
+        state: &TrainingForwardState,
+        score_map: &[f32],
+        mode: DensifyAccumMode,
+        identity: ScoreMapIdentity,
+        options: GpuRasterScoreOptions,
+        cancel: &CancelToken,
+    ) -> Result<(RasterScoreOutput, RasterScoreMetrics), DomainError> {
+        cancel.check()?;
+        identity.validate()?;
+        request.validate()?;
+        if mode == DensifyAccumMode::None {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "densify_accum_mode",
+                "GPU raster score requires Max/Sum/Avg",
+            ));
+        }
+        let (Some(bins), Some(sorted)) = (&state.bins, &state.sorted) else {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "state",
+                "GPU raster score requires saved intermediates",
+            ));
+        };
+        state.validate_for_request(request)?;
+        let n = request.scene.len() as u64;
+        let m = u64::from(request.camera.width()) * u64::from(request.camera.height());
+        if score_map.len() as u64 != m {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "score_map",
+                "score map length must equal width*height",
+            ));
+        }
+        if score_map.iter().any(|v| !v.is_finite()) {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "score_map",
+                "score map must be finite",
+            ));
+        }
+        let pairs = sorted.pairs.len() as u64;
+        let tiles = sorted.tile_ranges.len() as u64;
+        let visits = tile_area_visit_bound(sorted)?;
+        if visits > options.cpu.max_tile_area_visits || m > u64::from(u32::MAX) {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "tile_area_visits",
+                "GPU raster score tile-area visit/dimension budget exceeded",
+            ));
+        }
+        let colors = collect_scene_sh0_colors(request)?;
+        let mut words = crate::gpu_compositing::pack_input(
+            bins,
+            sorted,
+            &colors,
+            state.image.alpha_cutoff,
+            state.image.early_out_transmittance,
+            state.image.background.rgb(),
+        )?;
+        let map_offset = u32::try_from(words.len()).map_err(|_| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "input",
+                "raster score map offset exceeds u32",
+            )
+        })?;
+        words.reserve_exact(score_map.len());
+        words[12] = map_offset;
+        for &v in score_map {
+            cancel.check()?;
+            words.push(pack_f32(f64::from(v))?);
+        }
+        let input_bytes = (words.len() * 4) as u64;
+        let output_bytes = (n + 1) * 32;
+        // Retained includes score Vec + Avg planar lanes + decode scratch copy.
+        let avg_lanes = if mode == DensifyAccumMode::Avg {
+            2u64
+        } else {
+            0
+        };
+        let retained = n
+            .checked_mul(size_of::<SourceRasterScore>() as u64)
+            .and_then(|v| v.checked_add(n.checked_mul(avg_lanes.checked_mul(8)?)?))
+            .and_then(|v| v.checked_add(output_bytes)) // decode scratch
+            .and_then(|v| v.checked_add(512))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "host_bytes",
+                    "raster score retained overflow",
+                )
+            })?;
+        let host_peak = input_bytes
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(output_bytes))
+            .and_then(|v| v.checked_add(retained))
+            .and_then(|v| v.checked_add(2 * WGSL.len() as u64 + 4096))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "host_bytes",
+                    "raster score host peak overflow",
+                )
+            })?;
+        let gpu_peak = input_bytes
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(2 * output_bytes + 4096))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "gpu_bytes",
+                    "raster score GPU peak overflow",
+                )
+            })?;
+        if host_peak > options.cpu.max_host_bytes {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "raster score host budget exceeded",
+            ));
+        }
+        drop(colors);
+        ctx.poll_host_lost();
+        ctx.device_handle()?;
+        if !ctx.backend_is_host() {
+            return Err(error(
+                ErrorCode::UnimplementedOption,
+                "gpu_context",
+                "raster score requires real GPU",
+            ));
+        }
+        let pending = ctx.pending_resource_counts();
+        if pending.commands != 0
+            || pending.buffers != 0
+            || pending.stagings != 0
+            || pending.textures != 0
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "pending_queue",
+                "raster score requires empty unsubmitted queue",
+            ));
+        }
+        let current = ctx.resource_accounting();
+        if gpu_peak > options.max_gpu_bytes
+            || current
+                .current_bytes
+                .checked_add(gpu_peak)
+                .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
+        {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "gpu_bytes",
+                "raster score operation/context budget exceeded",
+            ));
+        }
+        let report = ctx.report().expect("live context");
+        let limits = report.device_limits;
+        if input_bytes > limits.max_storage_buffer_binding_size
+            || output_bytes > limits.max_storage_buffer_binding_size
+            || m.div_ceil(64) > u64::from(limits.max_compute_workgroups_per_dimension)
+            || (n + 1).div_ceil(64) > u64::from(limits.max_compute_workgroups_per_dimension)
+        {
+            return Err(error(
+                ErrorCode::NoAdapter,
+                "gpu_limits",
+                "raster score storage/dispatch exceeds device limits",
+            ));
+        }
+        let adapter = format!("{:?}/{}", report.backend, report.adapter.identity.name);
+        let mut data = Vec::with_capacity(input_bytes as usize);
+        for word in words {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        debug_assert_eq!(data.len() as u64, input_bytes);
+        let metrics = RasterScoreMetrics {
+            adapter,
+            host_peak_bound_bytes: host_peak,
+            accounted_peak_bound_bytes: gpu_peak,
+            dispatch_count: 2,
+            encode_ns: 0,
+            sync_ns: 0,
+        };
+        let result = execute(
+            ctx,
+            request.scene.len() as u32,
+            m as u32,
+            pairs as u32,
+            mode as u32,
+            &data,
+            output_bytes,
+            mode,
+            identity,
+            request.camera.width(),
+            request.camera.height(),
+            host_peak,
+            retained,
+            metrics,
+            cancel,
+        );
+        if result.is_err() {
+            ctx.abandon_unsubmitted_pending();
+        }
+        let (output, metrics) = result?;
+        output.validate(request.scene.len())?;
+        let _ = tiles;
+        cancel.check()?;
+        Ok((output, metrics))
+    }
+}
+
+fn buffer(
+    ctx: &mut GpuContext,
+    name: &str,
+    bytes: u64,
+    usage: BufferUsage,
+) -> Result<BufferHandle, DomainError> {
+    ctx.create_buffer(BufferDesc {
+        label: ResourceLabel::parse(&format!("spirula:render:buffer:{name}"))
+            .expect("raster score label"),
+        size: bytes,
+        usage,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    ctx: &mut GpuContext,
+    n: u32,
+    m: u32,
+    pairs: u32,
+    mode: u32,
+    data: &[u8],
+    output_bytes: u64,
+    accum_mode: DensifyAccumMode,
+    identity: ScoreMapIdentity,
+    width: u32,
+    height: u32,
+    peak: u64,
+    retained: u64,
+    mut metrics: RasterScoreMetrics,
+    cancel: &CancelToken,
+) -> Result<(RasterScoreOutput, RasterScoreMetrics), DomainError> {
+    let start = Instant::now();
+    cancel.check()?;
+    let mut pipelines = Vec::with_capacity(2);
+    for entry in ["clear", "raster_score"] {
+        pipelines.push(
+            ctx.obtain_compute_pipeline(ComputePipelineDesc {
+                source: WGSL.to_owned(),
+                entry_point: entry.to_owned(),
+                spec: SpecConstants::empty(),
+                bind_layout_version: 1,
+                label: ResourceLabel::parse(&format!(
+                    "spirula:render:pipeline:raster-score-{}",
+                    entry.replace('_', "-")
+                ))
+                .expect("raster score label"),
+            })?,
+        );
+    }
+    let params = buffer(ctx, "raster-score-params", 16, BufferUsage::UNIFORM_UPLOAD)?;
+    let mut params_data = [0u8; 16];
+    for (slot, value) in [m, n, pairs, mode].into_iter().enumerate() {
+        params_data[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    ctx.upload_buffer(&params, 0, &params_data)?;
+    let input = buffer(
+        ctx,
+        "raster-score-input",
+        data.len() as u64,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    ctx.upload_buffer(&input, 0, data)?;
+    let output = buffer(
+        ctx,
+        "raster-score-output",
+        output_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    ctx.dispatch_raster_score(
+        &pipelines[0],
+        &params,
+        &input,
+        &output,
+        data.len() as u64,
+        output_bytes,
+        n + 1,
+    )?;
+    cancel.check()?;
+    ctx.dispatch_raster_score(
+        &pipelines[1],
+        &params,
+        &input,
+        &output,
+        data.len() as u64,
+        output_bytes,
+        m,
+    )?;
+    let ticket = ctx.readback_buffer(&output, 0, output_bytes)?;
+    metrics.encode_ns = start.elapsed().as_nanos();
+    let sync = Instant::now();
+    let submission = ctx.submit()?;
+    ctx.wait(submission, Some(Duration::from_secs(30)))?;
+    let bytes = ctx.map_readback(&ticket)?;
+    metrics.sync_ns = sync.elapsed().as_nanos();
+    cancel.check()?;
+    let decoded = decode(
+        &bytes, n, accum_mode, identity, width, height, peak, retained, cancel,
+    )?;
+    Ok((decoded, metrics))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode(
+    bytes: &[u8],
+    n: u32,
+    mode: DensifyAccumMode,
+    identity: ScoreMapIdentity,
+    width: u32,
+    height: u32,
+    peak: u64,
+    retained: u64,
+    cancel: &CancelToken,
+) -> Result<RasterScoreOutput, DomainError> {
+    cancel.check()?;
+    if bytes.len() != (n as usize + 1) * 32 {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "readback",
+            "raster score readback length mismatch",
+        ));
+    }
+    let records = bytes.as_chunks::<32>().0;
+    let decode_words = |record: &[u8; 32]| {
+        let mut words = [0u32; 8];
+        for (index, bytes) in record.as_chunks::<4>().0.iter().enumerate() {
+            words[index] = u32::from_le_bytes(*bytes);
+        }
+        words
+    };
+    let global = decode_words(&records[n as usize]);
+    if global[7] != 0 {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "gpu_raster_score",
+            "shader reported non-finite score accumulation",
+        ));
+    }
+    let n_usize = n as usize;
+    let mut scores = Vec::new();
+    scores.try_reserve_exact(n_usize).map_err(|_| {
+        error(
+            ErrorCode::AllocationFailed,
+            "scores",
+            "GPU score decode reserve failed",
+        )
+    })?;
+    let mut avg_num = Vec::new();
+    let mut avg_den = Vec::new();
+    if mode == DensifyAccumMode::Avg {
+        avg_num.try_reserve_exact(n_usize).map_err(|_| {
+            error(
+                ErrorCode::AllocationFailed,
+                "avg_num",
+                "GPU avg_num decode reserve failed",
+            )
+        })?;
+        avg_den.try_reserve_exact(n_usize).map_err(|_| {
+            error(
+                ErrorCode::AllocationFailed,
+                "avg_den",
+                "GPU avg_den decode reserve failed",
+            )
+        })?;
+    }
+    for (source, record) in records[..n_usize].iter().enumerate() {
+        if source % 256 == 0 {
+            cancel.check()?;
+        }
+        let words = decode_words(record);
+        let num = f64::from(f32::from_bits(words[0]));
+        let den = f64::from(f32::from_bits(words[1]));
+        let max_w = f64::from(f32::from_bits(words[2]));
+        let contrib = words[3];
+        if !num.is_finite()
+            || !den.is_finite()
+            || !max_w.is_finite()
+            || max_w < 0.0
+            || max_w > 1.0001
+        {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "refinement",
+                "invalid GPU raster score record",
+            ));
+        }
+        let accum = match mode {
+            DensifyAccumMode::Avg => {
+                avg_num.push(num);
+                avg_den.push(den);
+                if den > 0.0 { num / den } else { 0.0 }
+            }
+            _ => num,
+        };
+        scores.push(SourceRasterScore {
+            source_index: source as u32,
+            accum_weight: accum,
+            max_weight: max_w,
+            contributing_pixels: contrib,
+        });
+    }
+    cancel.check()?;
+    let capacity_retained = (scores.capacity() * size_of::<SourceRasterScore>()
+        + (avg_num.capacity() + avg_den.capacity()) * size_of::<f64>()
+        + 512) as u64;
+    let out = RasterScoreOutput {
+        contract_version: RASTER_SCORE_CONTRACT_VERSION,
+        mode,
+        identity,
+        width,
+        height,
+        scores,
+        avg_num,
+        avg_den,
+        processed_pixels: u64::from(global[3]),
+        processed_layers: u64::from(global[0]),
+        cutoff_skipped_layers: u64::from(global[1]),
+        early_out_pixels: u64::from(global[2]),
+        retained_host_bytes: retained.max(capacity_retained),
+        host_peak_bound_bytes: peak.max(retained.max(capacity_retained)),
+    };
+    out.validate(n_usize)?;
+    Ok(out)
+}

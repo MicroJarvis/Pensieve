@@ -369,6 +369,16 @@
       "sha256": "9c8240240606f02b41c01647331af2ac8803f3b6d229d752352c663318b66f52"
     },
     {
+      "path": "train-optim/native-raster-score-oracle.json",
+      "bytes": 1758,
+      "sha256": "5927b77fdae4272b3a05ef8a25e287be8b08bc52a9ae1f9cafa2aa63968f7462"
+    },
+    {
+      "path": "train-optim/native-raster-score.json",
+      "bytes": 2931,
+      "sha256": "6444e8d1d87de7084d579b7113f6be90ac6ad1703c4b4d23edbad0e24c6014a4"
+    },
+    {
       "path": "train-optim/native-ssim-bt.json",
       "bytes": 1264757,
       "sha256": "743f9180f4ab3b4b15f68134b090608ca360ec6a36fe2d8514704c2ab0736f54"
