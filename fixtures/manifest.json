@@ -375,8 +375,8 @@
     },
     {
       "path": "train-optim/native-raster-score.json",
-      "bytes": 2901,
-      "sha256": "b1a8b569e165715a74aca2d0b0d38285ff7c0667dc667c3528cddb442be2493b"
+      "bytes": 2865,
+      "sha256": "874ee70697c08a93c46da655450e3c7b73d5c05f2c855131a0ab93503b1a5b9e"
     },
     {
       "path": "train-optim/native-ssim-bt.json",

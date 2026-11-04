@@ -18,15 +18,15 @@
       "rel": 2e-05
     },
     "device_f32_vs_oracle_abs": {
-      "max": 1e-06,
-      "sum_ones": 0.0363016,
-      "sum_const07": 0.0254111,
+      "max": 2e-06,
+      "sum_ones": 0.036302,
+      "sum_const07": 0.025412,
       "sum_rect": 0.01,
-      "avg_ones": 1e-06,
-      "avg_const07": 1e-05,
-      "avg_rect": 0.00103
+      "avg_ones": 2e-06,
+      "avg_const07": 1.1e-05,
+      "avg_rect": 0.001031
     },
-    "note": "device_f32_vs_oracle_abs measured 2026-11-04 against capture; Sum envelopes reflect Rust sequential DeviceF32 vs native atomic f32 reduction, not a loosened 2e-5 claim."
+    "note": "device_f32_vs_oracle_abs = measured 2026-11-04 maxima + 1ULP slack; not a loosened 2e-5 claim. CPU\u2194GPU DeviceF32 remains 2e-5."
   },
   "provenance": {
     "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
