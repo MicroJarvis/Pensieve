@@ -2,7 +2,7 @@
 use crate::compositing::{collect_scene_sh0_colors, pack_f32};
 use crate::raster_score::{
     DensifyAccumMode, RASTER_SCORE_CONTRACT_VERSION, RasterScoreOptions, RasterScoreOutput,
-    ScoreMapIdentity, SourceRasterScore, tile_area_visit_bound,
+    ScoreArithmetic, ScoreMapIdentity, SourceRasterScore, tile_area_visit_bound,
 };
 use crate::{RenderRequest, TrainingForwardState};
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
@@ -475,6 +475,7 @@ fn decode(
         contract_version: RASTER_SCORE_CONTRACT_VERSION,
         mode,
         identity,
+        arithmetic: ScoreArithmetic::DeviceF32,
         width,
         height,
         scores,
