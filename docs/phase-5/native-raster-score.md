@@ -41,3 +41,10 @@ Max WGSL 使用值域 `max(f32)` + CAS（非无符号 bit 序）；清零初值 
   `consume_diagnostic_raster_score_cpu`。
 - `tools/native-raster-score-golden`；fixture
   `oracle_status=captured`，`arithmetic=original_api_f32`。
+
+## 证据
+
+- Focused Metal：`cargo test -p spirula-render --test native_raster_score`
+  → 12/12（Apple M5 Max / Metal 4）。
+- Full verify：`cargo run -p spirula-xtask -- verify` → **8/8（275.6 s）**，
+  tip `be192c6`。
