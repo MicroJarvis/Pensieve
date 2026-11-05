@@ -57,6 +57,7 @@ pub enum CliAction {
         dataset: PathBuf,
         steps: u64,
         seed: u64,
+        eval_index: Option<usize>,
     },
 }
 
@@ -170,11 +171,27 @@ where
     let mut dataset = None;
     let mut steps: Option<u64> = None;
     let mut seed = 42_u64;
+    let mut eval_index = None;
     while let Some(arg) = iter.next() {
         match arg {
             "--dataset" => dataset = Some(PathBuf::from(require_value(iter, "--dataset")?)),
             "--steps" => steps = Some(parse_u64(require_value(iter, "--steps")?, "steps")?),
             "--seed" => seed = parse_u64(require_value(iter, "--seed")?, "seed")?,
+            "--eval-index" => {
+                if eval_index.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --eval-index",
+                    )));
+                }
+                let value = parse_u64(require_value(iter, "--eval-index")?, "eval-index")?;
+                eval_index = Some(usize::try_from(value).map_err(|_| {
+                    ParseError::Usage(usage_error(
+                        ErrorCode::ValueOutOfRange,
+                        "eval-index exceeds platform range",
+                    ))
+                })?);
+            }
             "--help" | "-h" => return Err(ParseError::Help),
             other => {
                 return Err(ParseError::Usage(usage_error(
@@ -200,6 +217,7 @@ where
         })?,
         steps,
         seed,
+        eval_index,
     })
 }
 

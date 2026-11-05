@@ -181,3 +181,135 @@ fn tiny_colmap_two_gpu_steps_emit_started_commits_and_finished() {
         "success must not print stderr error: {stderr}"
     );
 }
+
+struct TwoViewDataset(std::path::PathBuf);
+impl TwoViewDataset {
+    fn new() -> Self {
+        let unique = format!(
+            "spirula-cli-heldout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("images")).unwrap();
+        for file in ["cameras.txt", "points3D.txt"] {
+            std::fs::copy(tiny_colmap().join(file), root.join(file)).unwrap();
+        }
+        // The loader emits lexicographically sorted filenames, not COLMAP ID order.
+        for file in ["a-train.png", "z-held.png"] {
+            std::fs::copy(
+                tiny_colmap().join("images/tiny.png"),
+                root.join("images").join(file),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("images.txt"),
+            "1 1 0 0 0 0 0 0 1 a-train.png\n\n2 1 0 0 0 0.02 0 0 1 z-held.png\n\n",
+        )
+        .unwrap();
+        Self(root)
+    }
+}
+impl Drop for TwoViewDataset {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn requested_heldout_endpoint_emits_metric_before_single_finished() {
+    let ds = TwoViewDataset::new();
+    let out = run(
+        &[
+            "train-native-owner",
+            "--dataset",
+            ds.0.to_str().unwrap(),
+            "--steps",
+            "2",
+            "--eval-index",
+            "1",
+        ],
+        Duration::from_secs(180),
+    );
+    if out.status.code() != Some(0) {
+        assert!(
+            std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every event must be valid JSON"))
+        .collect();
+    assert_eq!(lines.len(), 5, "{stdout}");
+    assert_eq!(lines[0]["event"], "Started");
+    assert_eq!(lines[3]["event"], "Evaluated");
+    assert_eq!(lines[4]["event"], "Finished");
+    for line in &lines[1..3] {
+        assert_eq!(line["event"], "StepCommitted");
+        assert_eq!(line["frame_index"], 0, "held-out frame must not be trained");
+    }
+    let metric = &lines[3];
+    assert_eq!(metric["logical_step"], 2);
+    assert_eq!(metric["steps_committed"], 2);
+    assert_eq!(metric["frame_index"], 1);
+    assert_eq!(metric["image_id"], 2);
+    assert_eq!(metric["frame_id"], "z-held.png");
+    assert!(metric["psnr"].as_f64().is_some_and(f64::is_finite));
+    for field in ["prepared_digest", "plan_digest", "model_digest"] {
+        let digest = metric[field].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    assert_eq!(metric["prepared_digest"], lines[0]["prepared_digest"]);
+    assert_eq!(metric["plan_digest"], lines[0]["plan_digest"]);
+    assert!(metric["training_elapsed_ms"].as_u64().is_some());
+    assert!(metric["eval_elapsed_ms"].as_u64().is_some());
+    assert_eq!(metric["intrinsics"].as_array().unwrap().len(), 4);
+    assert_eq!(metric["rotation_column_major"].as_array().unwrap().len(), 9);
+    assert_eq!(metric["translation"].as_array().unwrap().len(), 3);
+    assert!(!stdout.contains("\"event\":\"Failed\""));
+}
+
+#[test]
+fn eval_flag_usage_and_single_frame_refusal_do_not_silently_skip_requested_eval() {
+    for tail in [
+        vec!["--eval-index"],
+        vec!["--eval-index", "abc"],
+        vec!["--eval-index", "1", "--eval-index", "2"],
+    ] {
+        let mut args = vec!["train-native-owner", "--dataset", "unused", "--steps", "2"];
+        args.extend(tail);
+        let out = run(&args, Duration::from_secs(5));
+        assert_eq!(out.status.code(), Some(2));
+    }
+    let out = run(
+        &[
+            "train-native-owner",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--steps",
+            "2",
+            "--eval-index",
+            "0",
+        ],
+        Duration::from_secs(10),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("StepCommitted"));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error:"))
+            .count(),
+        1
+    );
+}

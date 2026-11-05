@@ -14,7 +14,7 @@ use spirula_application::{
     ApplicationService, Command, CommandId, CommandPayload, CommandResult, DiskLogConfig,
     DiskLogLimits, Event, EventCursor, EventEnvelope, FakeWorkerBehavior,
     NativeOwnerBridgeTerminal, ReplayOutcome, RunOutcome, SessionLimits, SubmitOutcome,
-    run_native_owner_bridge_from_dataset,
+    run_native_owner_bridge_from_dataset, run_native_owner_bridge_from_dataset_with_eval,
 };
 use spirula_application::{
     produce_training_png_from_checkpoint, produce_training_png_with_checkpoint,
@@ -197,11 +197,17 @@ pub fn run_action(action: CliAction) -> CliExit {
             dataset,
             steps,
             seed,
-        } => run_train_native_owner(dataset, steps, seed),
+            eval_index,
+        } => run_train_native_owner(dataset, steps, seed, eval_index),
     }
 }
 
-fn run_train_native_owner(dataset: PathBuf, steps: u64, seed: u64) -> CliExit {
+fn run_train_native_owner(
+    dataset: PathBuf,
+    steps: u64,
+    seed: u64,
+    eval_index: Option<usize>,
+) -> CliExit {
     signals::install();
     let cancel = CancelToken::new();
     let watch = cancel.clone();
@@ -219,15 +225,43 @@ fn run_train_native_owner(dataset: PathBuf, steps: u64, seed: u64) -> CliExit {
         .ok();
 
     let out = OutputSink::start(OUTPUT_QUEUE_CAPACITY);
-    let result = run_native_owner_bridge_from_dataset(&dataset, steps, seed, &cancel, |event| {
-        let _ = out.try_write_line(event.json_line());
-    });
+    let mut output_failed = false;
+    let mut on_event = |event: &spirula_application::NativeOwnerBridgeEvent| {
+        if !out.try_write_line(event.json_line()) {
+            output_failed = true;
+            let _ = cancel.request(CancelReason::User);
+        }
+    };
+    let result = match eval_index {
+        Some(index) => run_native_owner_bridge_from_dataset_with_eval(
+            &dataset,
+            steps,
+            seed,
+            index,
+            &cancel,
+            &mut on_event,
+        ),
+        None => run_native_owner_bridge_from_dataset(&dataset, steps, seed, &cancel, &mut on_event),
+    };
     if let Some(handle) = watcher {
         let _ = cancel.request(CancelReason::User);
         let _ = handle.join();
     }
-    let _ = out.flush(Duration::from_millis(200));
-    let _ = out.shutdown(Duration::from_millis(200));
+    let flushed = out.flush(Duration::from_millis(200));
+    let stopped = out.shutdown(Duration::from_millis(200));
+    if signals::stop_requested() {
+        return CliExit::Code(EXIT_CANCELED);
+    }
+    if output_failed || !flushed || !stopped || out.drops() != 0 {
+        return CliExit::Error {
+            error: DomainError::try_new(
+                ErrorCode::WriteFailed,
+                "native owner output delivery failed or timed out",
+            )
+            .expect("message"),
+            stage: ProcessStage::InSession,
+        };
+    }
 
     match result {
         Ok(report) => match report.terminal {

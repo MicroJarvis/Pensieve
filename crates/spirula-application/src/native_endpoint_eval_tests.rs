@@ -1,0 +1,299 @@
+use super::*;
+use spirula_core::CancelReason;
+use spirula_io::temp_harness::TempHarness;
+use spirula_train::NativeModelOwnerStep;
+
+fn request(gpu: GpuCapabilitySnapshot) -> (TempHarness, NativeOwnerBridgeRequest) {
+    let temp = TempHarness::new().unwrap();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/datasets/tiny-colmap");
+    let mut ds = load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap();
+    let mut other = ds.frames[0].clone();
+    other.name = "held-out.png".into();
+    other.image_id = 2;
+    other.path = temp.child("held-out.png").unwrap();
+    let rgb = vec![95; (other.width * other.height * 3) as usize];
+    let png =
+        spirula_io::preview::encode_preview_png_rgb8(other.width, other.height, &rgb, 1 << 20)
+            .unwrap();
+    std::fs::write(&other.path, png).unwrap();
+    other.c2w[3] += 0.02;
+    ds.frames.push(other);
+    ds.split.train = vec![0];
+    ds.split.eval = vec![1];
+    let prepared = PreparedDataset::prepare(ds, &CancelToken::new()).unwrap();
+    let mut config = native_owner_cli_config(2);
+    config.use_ppisp = false;
+    config.use_bilateral_grid = false;
+    config.use_bilateral_grid_for_geometry = false;
+    config.load_masks = false;
+    config.load_depths = false;
+    config.load_normals = false;
+    config.warp_spherical_to_pinhole = false;
+    config.exif_orientation = "none".into();
+    config.image_color_gamut = "Rec.709".into();
+    config.image_color_is_linear = Some(false);
+    let mut req = TrainPlanRequest::new(
+        config.clone(),
+        dataset_summary_from_prepared(&prepared),
+        Some(gpu.clone()),
+    );
+    if !gpu.is_synthetic_host_test() {
+        req = req.with_production_gpu_guard();
+    }
+    let plan = resolve_train_plan(&req).unwrap();
+    (
+        temp,
+        NativeOwnerBridgeRequest {
+            plan,
+            prepared,
+            config,
+            max_steps: 2,
+            budgets: Default::default(),
+            loader: BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+        },
+    )
+}
+
+fn gpu() -> Option<GpuCapabilitySnapshot> {
+    match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => Some(GpuCapabilitySnapshot::from_device_report(
+            ctx.report().unwrap(),
+        )),
+        Err(e) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "{e:?}"
+            );
+            None
+        }
+    }
+}
+
+fn assert_terminal(report: &NativeOwnerBridgeReport) {
+    assert_eq!(report.events.iter().filter(|e| e.is_terminal()).count(), 1);
+    assert!(report.events.last().unwrap().is_terminal());
+}
+
+#[test]
+fn host_endpoint_metric_matches_independent_lower_api_at_exact_committed_state() {
+    let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
+    let cancel = CancelToken::new();
+    let mut control = NativeModelOwnerStep::try_new(
+        req.plan.clone(),
+        req.config.clone(),
+        req.prepared.clone(),
+        req.loader.clone(),
+        req.budgets,
+        &cancel,
+    )
+    .unwrap();
+    control.execute_cpu(None, &cancel).unwrap();
+    control.execute_cpu(None, &cancel).unwrap();
+    let independent = control
+        .evaluate_fixed_view_cpu(1, req.budgets, &cancel)
+        .unwrap();
+    let mut labels = Vec::new();
+    let report =
+        run_native_owner_bridge_with_eval(req, NativeOwnerBridgeMode::Cpu, 1, &cancel, |e| {
+            labels.push(e.json_line())
+        })
+        .unwrap();
+    assert_terminal(&report);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    assert_eq!(labels.len(), 5);
+    assert!(labels[3].contains("\"event\":\"Evaluated\""));
+    assert!(labels[4].contains("\"event\":\"Finished\""));
+    let NativeOwnerBridgeEvent::Evaluated { result, .. } = &report.events[3] else {
+        panic!("missing metric")
+    };
+    assert_eq!(result.logical_step, 2);
+    assert_eq!(result.committed_trace_steps, 2);
+    assert_eq!(result.frame_index, 1);
+    assert_eq!(result.metrics.per_image[0].frame_id, "held-out.png");
+    assert_eq!(result.model_identity, independent.model_identity);
+    assert_eq!(result.metrics, independent.metrics);
+    assert_eq!(result.prepared_digest, independent.prepared_digest);
+}
+
+#[test]
+fn bad_eval_admission_and_cancellation_never_train_or_publish_success() {
+    for index in [0, 2, usize::MAX] {
+        let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
+        let report = run_native_owner_bridge_with_eval(
+            req,
+            NativeOwnerBridgeMode::Cpu,
+            index,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_terminal(&report);
+        assert!(matches!(
+            report.terminal,
+            NativeOwnerBridgeTerminal::Failed {
+                steps_committed: 0,
+                ..
+            }
+        ));
+        assert!(!report.events.iter().any(|e| matches!(
+            e,
+            NativeOwnerBridgeEvent::StepCommitted { .. } | NativeOwnerBridgeEvent::Evaluated { .. }
+        )));
+    }
+    let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
+    let cancel = CancelToken::new();
+    cancel.request(CancelReason::User);
+    let mut emitted = 0;
+    assert_eq!(
+        run_native_owner_bridge_with_eval(req, NativeOwnerBridgeMode::Cpu, 1, &cancel, |_| {
+            emitted += 1
+        })
+        .unwrap_err()
+        .code(),
+        ErrorCode::Canceled
+    );
+    assert_eq!(emitted, 0);
+    let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
+    let cancel = CancelToken::new();
+    let report =
+        run_native_owner_bridge_with_eval(req, NativeOwnerBridgeMode::Cpu, 1, &cancel, |event| {
+            if matches!(
+                event,
+                NativeOwnerBridgeEvent::StepCommitted { step_index: 2, .. }
+            ) {
+                cancel.request(CancelReason::User);
+            }
+        })
+        .unwrap();
+    assert_terminal(&report);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Cancelled { steps_committed: 2 }
+    ));
+    assert!(!report.events.iter().any(|e| matches!(
+        e,
+        NativeOwnerBridgeEvent::Evaluated { .. } | NativeOwnerBridgeEvent::Finished { .. }
+    )));
+}
+
+#[test]
+fn requested_eval_failures_do_not_become_finished_and_pending_gpu_is_settled() {
+    let Some(gpu) = gpu() else { return };
+    for fault in 1..=3 {
+        let (_temp, req) = request(gpu.clone());
+        EVAL_FAULT.with(|cell| cell.set(fault));
+        let report = run_native_owner_bridge_with_eval(
+            req,
+            NativeOwnerBridgeMode::Gpu,
+            1,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_terminal(&report);
+        let NativeOwnerBridgeTerminal::Failed {
+            steps_committed,
+            error,
+        } = &report.terminal
+        else {
+            panic!("{report:?}")
+        };
+        assert_eq!(*steps_committed, 2);
+        assert_eq!(
+            error.code(),
+            if fault == 2 {
+                ErrorCode::AllocationFailed
+            } else {
+                ErrorCode::SubmitFailed
+            }
+        );
+        assert!(!report.events.iter().any(|e| matches!(
+            e,
+            NativeOwnerBridgeEvent::Evaluated { .. } | NativeOwnerBridgeEvent::Finished { .. }
+        )));
+        if fault == 3 {
+            assert!(EVAL_PENDING_BEFORE_SETTLE.with(|cell| cell.get()) > 0);
+        }
+        assert_eq!(EVAL_PENDING_AFTER_SETTLE.with(|cell| cell.get()), 0);
+    }
+}
+
+#[test]
+fn actual_gpu_endpoint_event_and_changed_image_failure_are_source_bound() {
+    let Some(gpu) = gpu() else { return };
+    let (_temp, req) = request(gpu.clone());
+    let expected_digest = req.prepared.identity().digest.clone();
+    let report = run_native_owner_bridge_with_eval(
+        req,
+        NativeOwnerBridgeMode::Gpu,
+        1,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_terminal(&report);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    let NativeOwnerBridgeEvent::Evaluated { result, .. } = &report.events[3] else {
+        panic!("missing metric")
+    };
+    assert_eq!(result.logical_step, 2);
+    assert_eq!(result.prepared_digest, expected_digest);
+    assert_eq!(result.metrics.per_image[0].frame_index, 1);
+    eprintln!(
+        "application endpoint step={} frame={} PSNR={}",
+        result.logical_step,
+        result.frame_index,
+        result.metrics.scene_psnr.as_f64()
+    );
+    let (_temp, req) = request(gpu);
+    let path = req.prepared.dataset().frames[1].path.clone();
+    let report = run_native_owner_bridge_with_eval(
+        req,
+        NativeOwnerBridgeMode::Gpu,
+        1,
+        &CancelToken::new(),
+        |e| {
+            if matches!(
+                e,
+                NativeOwnerBridgeEvent::StepCommitted { step_index: 2, .. }
+            ) {
+                std::fs::write(&path, b"changed").unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert_terminal(&report);
+    assert!(
+        matches!(report.terminal,NativeOwnerBridgeTerminal::Failed {steps_committed:2,ref error} if error.code()==ErrorCode::IntegrityMismatch)
+    );
+}
+
+#[test]
+fn transcript_budget_rejects_before_any_run_events() {
+    let (_temp, mut req) = request(GpuCapabilitySnapshot::host_test());
+    req.budgets.max_host_bytes = 128;
+    let mut emitted = 0;
+    assert_eq!(
+        run_native_owner_bridge_with_eval(
+            req,
+            NativeOwnerBridgeMode::Cpu,
+            1,
+            &CancelToken::new(),
+            |_| emitted += 1
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::AllocationFailed
+    );
+    assert_eq!(emitted, 0);
+}

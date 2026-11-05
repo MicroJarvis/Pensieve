@@ -13,12 +13,20 @@ use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig}
 use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
 use spirula_train::{
-    DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, NativeModelOwnerStep,
-    NativeModelOwnerStepResult, TrainPlan, TrainPlanRequest, resolve_train_plan,
+    DatasetSummary, GpuCapabilitySnapshot, NativeFixedViewEval, NativeModelOwnerBudgets,
+    NativeModelOwnerStep, NativeModelOwnerStepResult, TrainPlan, TrainPlanRequest,
+    resolve_train_plan,
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
 pub const NATIVE_OWNER_BRIDGE_CONTRACT: &str = "native-owner-session-bridge-v1";
+
+#[cfg(test)]
+thread_local! {
+    static EVAL_FAULT: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
+    static EVAL_PENDING_BEFORE_SETTLE: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+    static EVAL_PENDING_AFTER_SETTLE: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+}
 
 fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -50,6 +58,10 @@ pub struct NativeOwnerBridgeRequest {
 
 /// Typed bridge events. Progress is emitted only after owner commit.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Inline metrics keep transcript slots fallibly preallocated without a separate Box allocation"
+)]
 pub enum NativeOwnerBridgeEvent {
     Started {
         contract: &'static str,
@@ -67,6 +79,13 @@ pub enum NativeOwnerBridgeEvent {
         splats: u64,
         active_sh: i32,
         elapsed_ms: u64,
+    },
+    /// One requested held-out view at the actual final committed endpoint.
+    /// No image payload is retained. This remains a restricted diagnostic.
+    Evaluated {
+        result: NativeFixedViewEval,
+        training_elapsed_ms: u64,
+        eval_elapsed_ms: u64,
     },
     Failed {
         after_steps: u64,
@@ -89,7 +108,8 @@ impl NativeOwnerBridgeEvent {
         )
     }
 
-    /// Stable machine-readable JSON line for CLI/UI adapters (no PSNR/checkpoint).
+    /// Stable JSON line. Serialization allocations are outside the run payload
+    /// budget; no prediction/GT pixels enter these events.
     pub fn json_line(&self) -> String {
         match self {
             Self::Started {
@@ -127,6 +147,48 @@ impl NativeOwnerBridgeEvent {
                 json_escape(error.code().as_str()),
                 json_escape(error.message())
             ),
+            Self::Evaluated {
+                result,
+                training_elapsed_ms,
+                eval_elapsed_ms,
+            } => {
+                let model: String = result
+                    .model_identity
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let frame_name = result
+                    .metrics
+                    .per_image
+                    .first()
+                    .map_or("", |m| m.frame_id.as_str());
+                let psnr = if result.metrics.scene_psnr.is_positive_infinity() {
+                    "\"+Infinity\"".into()
+                } else {
+                    json_number(result.metrics.scene_psnr.as_f64())
+                };
+                let [fx, fy, cx, cy] = result.camera.intrinsics();
+                let rotation = result.camera.pose().rotation();
+                let translation = result.camera.pose().translation();
+                format!(
+                    "{{\"event\":\"Evaluated\",\"diagnostic\":\"native-fixed-view-v1\",\"prepared_digest\":\"{}\",\"plan_digest\":\"{}\",\"model_digest\":\"{model}\",\"logical_step\":{},\"steps_committed\":{},\"frame_index\":{},\"image_id\":{},\"frame_id\":\"{}\",\"sh_degree\":{},\"width\":{},\"height\":{},\"intrinsics\":[{fx},{fy},{cx},{cy}],\"rotation_column_major\":{:?},\"translation\":{:?},\"psnr\":{psnr},\"training_elapsed_ms\":{training_elapsed_ms},\"eval_elapsed_ms\":{eval_elapsed_ms},\"host_peak_bound_bytes\":{},\"gpu_peak_bound_bytes\":{}}}\n",
+                    json_escape(&result.prepared_digest),
+                    json_escape(&result.plan_digest),
+                    result.logical_step,
+                    result.committed_trace_steps,
+                    result.frame_index,
+                    result.image_id,
+                    json_escape(frame_name),
+                    result.sh_degree,
+                    result.camera.width(),
+                    result.camera.height(),
+                    rotation.as_slice(),
+                    translation.as_slice(),
+                    result.host_peak_bound_bytes,
+                    result.gpu_peak_bound_bytes
+                )
+            }
             Self::Cancelled { after_steps } => {
                 format!("{{\"event\":\"Cancelled\",\"after_steps\":{after_steps}}}\n")
             }
@@ -213,20 +275,110 @@ pub fn run_native_owner_bridge(
     request: NativeOwnerBridgeRequest,
     mode: NativeOwnerBridgeMode,
     cancel: &CancelToken,
+    on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<NativeOwnerBridgeReport, DomainError> {
+    run_bridge_inner(request, mode, None, cancel, on_event)
+}
+
+/// Same owner loop, with one explicit held-out diagnostic before Finished.
+/// Unsupported eval config/split/budget rejects before the first training step.
+pub fn run_native_owner_bridge_with_eval(
+    request: NativeOwnerBridgeRequest,
+    mode: NativeOwnerBridgeMode,
+    eval_index: usize,
+    cancel: &CancelToken,
+    on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<NativeOwnerBridgeReport, DomainError> {
+    run_bridge_inner(request, mode, Some(eval_index), cancel, on_event)
+}
+
+fn run_bridge_inner(
+    mut request: NativeOwnerBridgeRequest,
+    mode: NativeOwnerBridgeMode,
+    eval_index: Option<usize>,
+    cancel: &CancelToken,
     mut on_event: impl FnMut(&NativeOwnerBridgeEvent),
 ) -> Result<NativeOwnerBridgeReport, DomainError> {
     preflight_native_owner_bridge(&request, cancel)?;
     let started = Instant::now();
+    // Bound transcript retention before starting, rather than growing a Vec
+    // throughout an arbitrarily long run. Borrowed dataset and callbacks/JSON
+    // have their existing separate ownership boundaries.
+    let count = usize::try_from(request.max_steps)
+        .ok()
+        .and_then(|n| n.checked_add(3))
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "events",
+                "event count overflow",
+            )
+        })?;
+    let event_bytes = count
+        .checked_mul(std::mem::size_of::<NativeOwnerBridgeEvent>())
+        .and_then(|n| n.checked_add(request.plan.digest.len()))
+        .and_then(|n| n.checked_add(request.prepared.identity().digest.len()))
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "events",
+                "event payload overflow",
+            )
+        })? as u64;
+    request.budgets.max_host_bytes = request
+        .budgets
+        .max_host_bytes
+        .checked_sub(event_bytes)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "events",
+                "transcript exceeds run host budget",
+            )
+        })?;
     let mut events = Vec::new();
+    events.try_reserve_exact(count).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "events",
+            "event transcript reserve failed",
+        )
+    })?;
+    if events.capacity() != count {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "events",
+            "actual event capacity exceeds admitted bound",
+        ));
+    }
     let mut emit = |event: NativeOwnerBridgeEvent| {
         on_event(&event);
         events.push(event);
     };
 
+    let copy_identity = |value: &str| -> Result<String, DomainError> {
+        let mut out = String::new();
+        out.try_reserve_exact(value.len()).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "events",
+                "started identity reserve failed",
+            )
+        })?;
+        if out.capacity() != value.len() {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "events",
+                "started identity exceeds bound",
+            ));
+        }
+        out.push_str(value);
+        Ok(out)
+    };
     emit(NativeOwnerBridgeEvent::Started {
         contract: NATIVE_OWNER_BRIDGE_CONTRACT,
-        plan_digest: request.plan.digest.clone(),
-        prepared_digest: request.prepared.identity().digest.clone(),
+        plan_digest: copy_identity(&request.plan.digest)?,
+        prepared_digest: copy_identity(&request.prepared.identity().digest)?,
         max_steps: request.max_steps,
         mode,
     });
@@ -263,6 +415,43 @@ pub fn run_native_owner_bridge(
             });
         }
     };
+
+    if let Some(index) = eval_index {
+        let admission = owner.fixed_view_bounds(index, cancel).and_then(|bounds| {
+            if bounds.host_peak_bytes > request.budgets.max_host_bytes
+                || (mode == NativeOwnerBridgeMode::Gpu
+                    && bounds.gpu_peak_bytes > request.budgets.max_gpu_bytes)
+            {
+                Err(err(
+                    ErrorCode::AllocationFailed,
+                    "eval_bytes",
+                    "initial owner eval bound exceeds run budget",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = admission {
+            let terminal = if error.code() == ErrorCode::Canceled {
+                emit(NativeOwnerBridgeEvent::Cancelled { after_steps: 0 });
+                NativeOwnerBridgeTerminal::Cancelled { steps_committed: 0 }
+            } else {
+                emit(NativeOwnerBridgeEvent::Failed {
+                    after_steps: 0,
+                    error: error.without_source(),
+                });
+                NativeOwnerBridgeTerminal::Failed {
+                    steps_committed: 0,
+                    error,
+                }
+            };
+            return Ok(NativeOwnerBridgeReport {
+                contract: NATIVE_OWNER_BRIDGE_CONTRACT,
+                terminal,
+                events,
+            });
+        }
+    }
 
     let mut ctx = match mode {
         NativeOwnerBridgeMode::Gpu => {
@@ -316,6 +505,61 @@ pub fn run_native_owner_bridge(
     let mut steps_committed = 0_u64;
     let terminal = loop {
         if steps_committed == request.max_steps {
+            if let Some(index) = eval_index {
+                let training_elapsed_ms = elapsed_ms(started);
+                let eval_started = Instant::now();
+                #[cfg(test)]
+                if let Some(ctx) = ctx.as_mut() {
+                    match EVAL_FAULT.with(|f| f.replace(0)) {
+                        1 => ctx.inject_next_submit_error(),
+                        2 => ctx.inject_next_scope_error(
+                            spirula_gpu::ScopeErrorInject::OutOfMemory {
+                                requested_bytes: Some(4),
+                                current_bytes: Some(0),
+                                budget_bytes: Some(3),
+                            },
+                        ),
+                        3 => ctx.inject_next_wait_timeout(),
+                        _ => {}
+                    }
+                }
+                let result = match ctx.as_mut() {
+                    Some(ctx) => owner.evaluate_fixed_view_gpu(ctx, index, request.budgets, cancel),
+                    None => owner.evaluate_fixed_view_cpu(index, request.budgets, cancel),
+                };
+                match result {
+                    Ok(result) => {
+                        emit(NativeOwnerBridgeEvent::Evaluated {
+                            result,
+                            training_elapsed_ms,
+                            eval_elapsed_ms: elapsed_ms(eval_started),
+                        });
+                        // A consumer can request stop while processing metrics.
+                        if cancel.is_cancelled() {
+                            emit(NativeOwnerBridgeEvent::Cancelled {
+                                after_steps: steps_committed,
+                            });
+                            break NativeOwnerBridgeTerminal::Cancelled { steps_committed };
+                        }
+                    }
+                    Err(error) if error.code() == ErrorCode::Canceled => {
+                        emit(NativeOwnerBridgeEvent::Cancelled {
+                            after_steps: steps_committed,
+                        });
+                        break NativeOwnerBridgeTerminal::Cancelled { steps_committed };
+                    }
+                    Err(error) => {
+                        emit(NativeOwnerBridgeEvent::Failed {
+                            after_steps: steps_committed,
+                            error: error.without_source(),
+                        });
+                        break NativeOwnerBridgeTerminal::Failed {
+                            steps_committed,
+                            error,
+                        };
+                    }
+                }
+            }
             let finished = NativeOwnerBridgeEvent::Finished {
                 steps_committed,
                 elapsed_ms: elapsed_ms(started),
@@ -389,8 +633,17 @@ pub fn run_native_owner_bridge(
         }
     };
 
-    if let Some(ctx) = ctx.as_ref() {
-        debug_assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    if let Some(ctx) = ctx.as_mut() {
+        // Accepted timeout/cancel may retain submitted resources. They must be
+        // settled before dropping this owned context; preserve the original
+        // terminal error instead of panicking on an expected failure path.
+        #[cfg(test)]
+        EVAL_PENDING_BEFORE_SETTLE.with(|cell| cell.set(ctx.resource_accounting().current_bytes));
+        if ctx.resource_accounting().current_bytes != 0 {
+            let _ = ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)));
+        }
+        #[cfg(test)]
+        EVAL_PENDING_AFTER_SETTLE.with(|cell| cell.set(ctx.resource_accounting().current_bytes));
     }
     drop(ctx);
     drop(owner);
@@ -464,6 +717,44 @@ pub fn run_native_owner_bridge_from_dataset(
     cancel: &CancelToken,
     on_event: impl FnMut(&NativeOwnerBridgeEvent),
 ) -> Result<NativeOwnerBridgeReport, DomainError> {
+    run_native_owner_bridge_from_dataset_options(
+        dataset_path,
+        max_steps,
+        seed,
+        None,
+        cancel,
+        on_event,
+    )
+}
+
+/// Explicit hold-out: selected frame is removed from train BEFORE preparation
+/// and plan admission. Diagnostic pipeline choices are explicit in its config.
+pub fn run_native_owner_bridge_from_dataset_with_eval(
+    dataset_path: &Path,
+    max_steps: u64,
+    seed: u64,
+    eval_index: usize,
+    cancel: &CancelToken,
+    on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<NativeOwnerBridgeReport, DomainError> {
+    run_native_owner_bridge_from_dataset_options(
+        dataset_path,
+        max_steps,
+        seed,
+        Some(eval_index),
+        cancel,
+        on_event,
+    )
+}
+
+fn run_native_owner_bridge_from_dataset_options(
+    dataset_path: &Path,
+    max_steps: u64,
+    seed: u64,
+    eval_index: Option<usize>,
+    cancel: &CancelToken,
+    on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<NativeOwnerBridgeReport, DomainError> {
     cancel.check()?;
     if max_steps == 0 {
         return Err(err(
@@ -472,12 +763,44 @@ pub fn run_native_owner_bridge_from_dataset(
             "max_steps must be positive",
         ));
     }
-    let loaded = load_colmap_dataset(dataset_path, &ColmapLoadConfig::default(), Some(cancel))?;
+    let mut loaded = load_colmap_dataset(dataset_path, &ColmapLoadConfig::default(), Some(cancel))?;
+    if let Some(index) = eval_index {
+        if index >= loaded.frames.len() || loaded.frames.len() < 2 {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "eval_index",
+                "endpoint eval requires an existing index and at least two posed frames",
+            ));
+        }
+        loaded.split.train.retain(|i| *i != index);
+        loaded.split.validation.retain(|i| *i != index);
+        loaded.split.eval.clear();
+        loaded.split.eval.push(index);
+        if loaded.split.train.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "eval_index",
+                "holding out this frame leaves no training frames",
+            ));
+        }
+    }
     cancel.check()?;
     let prepared = PreparedDataset::prepare(loaded, cancel)?;
     cancel.check()?;
 
-    let config = native_owner_cli_config(max_steps);
+    let mut config = native_owner_cli_config(max_steps);
+    if eval_index.is_some() {
+        config.use_ppisp = false;
+        config.use_bilateral_grid = false;
+        config.use_bilateral_grid_for_geometry = false;
+        config.load_masks = false;
+        config.load_depths = false;
+        config.load_normals = false;
+        config.warp_spherical_to_pinhole = false;
+        config.exif_orientation = "none".into();
+        config.image_color_gamut = "Rec.709".into();
+        config.image_color_is_linear = Some(false);
+    }
     let summary = dataset_summary_from_prepared(&prepared);
     let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
         err(
@@ -518,7 +841,13 @@ pub fn run_native_owner_bridge_from_dataset(
             ..Default::default()
         },
     };
-    run_native_owner_bridge(request, NativeOwnerBridgeMode::Gpu, cancel, on_event)
+    run_bridge_inner(
+        request,
+        NativeOwnerBridgeMode::Gpu,
+        eval_index,
+        cancel,
+        on_event,
+    )
 }
 
 /// Bounded TrainConfig admitted by the native owner for CLI short runs.
@@ -555,3 +884,7 @@ fn dataset_summary_from_prepared(prepared: &PreparedDataset) -> DatasetSummary {
         max_height: dataset.frames.iter().map(|f| f.height).max().unwrap_or(0),
     }
 }
+
+#[cfg(test)]
+#[path = "native_endpoint_eval_tests.rs"]
+mod endpoint_eval_tests;

@@ -51,7 +51,7 @@ pub fn help_text() -> String {
     );
     out.push_str("  spirula preview --request <json> --out <png> [--log-dir <path>]\n");
     out.push_str(
-        "  spirula train-native-owner --dataset <colmap-dir> --steps <n> [--seed <n>]\n\n",
+        "  spirula train-native-owner --dataset <colmap-dir> --steps <n> [--seed <n>] [--eval-index <dataset-index>]\n\n",
     );
     out.push_str("Unavailable in this build:\n");
     out.push_str("  train     (historical default worker / P5-F07 full flow)\n\n");
@@ -75,7 +75,7 @@ pub fn capabilities_text() -> String {
     );
     out.push_str("  disk_log: optional --log-dir (application-owned rotated sink)\n");
     out.push_str(
-        "  train-native-owner: JSON-lines Started/StepCommitted/terminal via application bridge; no PSNR/checkpoint claim\n",
+        "  train-native-owner: JSON-lines Started/StepCommitted/terminal; optional held-out Evaluated diagnostic; no full strategy/checkpoint claim\n",
     );
     out.push_str("  errors: DomainError codes; SPIRULA_ERROR_CODES=1 appends (code: …)\n");
     out
