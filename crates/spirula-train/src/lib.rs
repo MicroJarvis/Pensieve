@@ -31,7 +31,12 @@ pub use model::{
     REFERENCE_MODEL_CONTRACT, ReferenceModelLayout, ReferenceModelTensors, ReferenceSplatModel,
 };
 
+mod native_eval_metrics;
 mod native_rgb_loss;
+pub use native_eval_metrics::{
+    MetricFloat, NativeEvalBudget, NativeEvalImage, NativeEvalImageMetric, NativeEvalMetrics,
+    evaluate_native_psnr,
+};
 pub use native_rgb_loss::{
     NativeRgbLossBounds, NativeRgbLossBudget, NativeRgbLossInput, NativeRgbLossOutput,
     NativeRgbLossWeights, native_rgb_loss_cpu,

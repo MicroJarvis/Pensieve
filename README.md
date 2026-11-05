@@ -42,6 +42,9 @@ command mailbox. This does not replace the default worker or complete the UI.
 
 The [commit-level task book](docs/phase-5/spirula-3dgs-execution-tasks.md)
 defines 52 subtasks with code seams, state migrations and acceptance tests.
+The shared [formal float evaluator](docs/phase-5/native-eval-metrics.md) uses
+per-image PSNR followed by a scene arithmetic mean, matching the pinned metric
+definition; it does not claim complete training quality or timing parity.
 The current training work also includes a [raster score consumption seam](docs/phase-5/native-raster-score.md)
 that reduces the reference pixel score map into per-splat Max/Sum/Avg statistics;
 its original GPU reduction envelope remains an open parity gate and it does not
