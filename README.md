@@ -42,6 +42,10 @@ command mailbox. This does not replace the default worker or complete the UI.
 
 The [commit-level task book](docs/phase-5/spirula-3dgs-execution-tasks.md)
 defines 52 subtasks with code seams, state migrations and acceptance tests.
+The current training work also includes a [raster score consumption seam](docs/phase-5/native-raster-score.md)
+that reduces the reference pixel score map into per-splat Max/Sum/Avg statistics;
+its original GPU reduction envelope remains an open parity gate and it does not
+enable the default densify worker.
 The first gate covers strict provenance, safe capture, typed production goldens
 and RNG control: the reference's fixed initialization seed does not control its
 default clock-seeded image sampler. Unmerged oracle work and native test PASS
