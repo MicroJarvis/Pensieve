@@ -206,12 +206,13 @@ pub fn resolve_native_step_schedule(
 fn admit_native_fp32_update(
     schedule: NativeStepSchedule,
 ) -> Result<NativeFp32UpdateConfig, DomainError> {
-    admit_common(schedule, false)
+    admit_common(schedule, false, false)
 }
 
 fn admit_common(
     schedule: NativeStepSchedule,
     allow_per_splat: bool,
+    allow_split: bool,
 ) -> Result<NativeFp32UpdateConfig, DomainError> {
     if schedule.quantization_level != 0 {
         return Err(error(
@@ -223,7 +224,7 @@ fn admit_common(
             "native step schedule rejects fused proj-bwd-optim in this slice",
         ));
     }
-    if schedule.split_batch {
+    if schedule.split_batch && !allow_split {
         return Err(error(
             "native step schedule rejects split_batch grad_scale in this slice",
         ));
@@ -283,6 +284,42 @@ pub fn resolve_admitted_native_fp32_update_with_lifecycle(
     lifecycle: &crate::NativeFp32StepLifecycle,
     cancel: &CancelToken,
 ) -> Result<(NativeStepSchedule, NativeFp32UpdateConfig), DomainError> {
+    resolve_lifecycle(config, model, train_frame_scale, lifecycle, None, cancel)
+}
+
+/// Admit one final split-batch update with actual consumed view count (including
+/// shuffled short tails). Scaling applies to data gradients before regularizers.
+pub fn resolve_admitted_native_split_batch_update(
+    config: &TrainConfig,
+    model: &ReferenceSplatModel,
+    train_frame_scale: f32,
+    lifecycle: &crate::NativeFp32StepLifecycle,
+    batch_count: usize,
+    cancel: &CancelToken,
+) -> Result<(NativeStepSchedule, NativeFp32UpdateConfig), DomainError> {
+    if !config.split_batch || batch_count == 0 || batch_count > i32::MAX as usize {
+        return Err(error(
+            "split-batch schedule needs split_batch=true and positive native count",
+        ));
+    }
+    resolve_lifecycle(
+        config,
+        model,
+        train_frame_scale,
+        lifecycle,
+        Some(batch_count),
+        cancel,
+    )
+}
+
+fn resolve_lifecycle(
+    config: &TrainConfig,
+    model: &ReferenceSplatModel,
+    train_frame_scale: f32,
+    lifecycle: &crate::NativeFp32StepLifecycle,
+    batch_count: Option<usize>,
+    cancel: &CancelToken,
+) -> Result<(NativeStepSchedule, NativeFp32UpdateConfig), DomainError> {
     cancel.check()?;
     if config.primitive != "3dgs" {
         return Err(error("native FP32 schedule admits only primitive=3dgs"));
@@ -304,7 +341,10 @@ pub fn resolve_admitted_native_fp32_update_with_lifecycle(
     if schedule.logical_step != lifecycle.logical_step() {
         return Err(error("schedule logical step differs from lifecycle owner"));
     }
-    let update = admit_common(schedule, true)?;
+    let mut update = admit_common(schedule, true, batch_count.is_some())?;
+    if let Some(count) = batch_count {
+        update.grad_scale = 1.0 / count as f32;
+    }
     cancel.check()?;
     Ok((schedule, update))
 }

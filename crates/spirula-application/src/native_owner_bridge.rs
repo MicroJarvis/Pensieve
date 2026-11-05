@@ -19,7 +19,7 @@ use spirula_train::{
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
-pub const NATIVE_OWNER_BRIDGE_CONTRACT: &str = "native-owner-session-bridge-v2";
+pub const NATIVE_OWNER_BRIDGE_CONTRACT: &str = "native-owner-session-bridge-v3";
 
 #[cfg(test)]
 thread_local! {
@@ -73,6 +73,7 @@ pub enum NativeOwnerBridgeEvent {
     StepCommitted {
         step_index: u64,
         frame_index: usize,
+        frame_indices: Vec<usize>,
         epoch: u64,
         cursor: usize,
         loss: f64,
@@ -132,6 +133,7 @@ impl NativeOwnerBridgeEvent {
             Self::StepCommitted {
                 step_index,
                 frame_index,
+                frame_indices,
                 epoch,
                 cursor,
                 loss,
@@ -139,7 +141,7 @@ impl NativeOwnerBridgeEvent {
                 active_sh,
                 elapsed_ms,
             } => format!(
-                "{{\"event\":\"StepCommitted\",\"step_index\":{step_index},\"frame_index\":{frame_index},\"epoch\":{epoch},\"cursor\":{cursor},\"loss\":{},\"splats\":{splats},\"active_sh\":{active_sh},\"elapsed_ms\":{elapsed_ms}}}\n",
+                "{{\"event\":\"StepCommitted\",\"step_index\":{step_index},\"frame_index\":{frame_index},\"frame_indices\":{frame_indices:?},\"epoch\":{epoch},\"cursor\":{cursor},\"loss\":{},\"splats\":{splats},\"active_sh\":{active_sh},\"elapsed_ms\":{elapsed_ms}}}\n",
                 json_number(*loss)
             ),
             Self::Failed { after_steps, error } => format!(
@@ -314,8 +316,24 @@ fn run_bridge_inner(
                 "event count overflow",
             )
         })?;
+    let batch = ((request.prepared.dataset().split.train.len() as f64
+        / f64::from(request.config.max_batch_per_epoch.max(1)))
+    .max(1.0)
+        + 0.5) as usize;
+    let source_bytes = usize::try_from(request.max_steps)
+        .ok()
+        .and_then(|n| n.checked_mul(batch))
+        .and_then(|n| n.checked_mul(std::mem::size_of::<usize>()))
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "events",
+                "batch source transcript overflow",
+            )
+        })?;
     let event_bytes = count
         .checked_mul(std::mem::size_of::<NativeOwnerBridgeEvent>())
+        .and_then(|n| n.checked_add(source_bytes))
         .and_then(|n| n.checked_add(request.plan.digest.len()))
         .and_then(|n| n.checked_add(request.prepared.identity().digest.len()))
         .ok_or_else(|| {
@@ -609,7 +627,7 @@ fn run_bridge_inner(
                 let splats = owner.model().layout().count() as u64;
                 emit(step_committed_event(
                     steps_committed,
-                    &step,
+                    step,
                     splats,
                     step_started,
                 ));
@@ -663,13 +681,14 @@ fn run_bridge_inner(
 
 fn step_committed_event(
     step_index: u64,
-    step: &NativeModelOwnerStepResult,
+    step: NativeModelOwnerStepResult,
     splats: u64,
     step_started: Instant,
 ) -> NativeOwnerBridgeEvent {
     NativeOwnerBridgeEvent::StepCommitted {
         step_index,
         frame_index: step.frame_index,
+        frame_indices: step.frame_indices,
         epoch: step.sampler_epoch,
         cursor: step.sampler_cursor,
         loss: step.loss_value,

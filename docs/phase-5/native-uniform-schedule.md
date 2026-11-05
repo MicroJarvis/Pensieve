@@ -1,5 +1,6 @@
 # S04.2：原生 uniform/B1 发号顺序接入
 
+后续 [同尺寸 split-batch](native-split-batch.md)扩展 B>1 chunk/短尾消费；本页记录原 B1 切片及 v2 历史验收，当前 owner/bridge 已升级 v3。
 P5-F02 保持当前。本切片替换 opt-in NativeModelOwnerStep 的旧 SplitMix epoch
 shuffle，使用固定参考 Apple libc++ 的 MT19937-64 与 DataManager uniform/B1
 schedule。默认 TrainingWorker、既有 BoundedDatasetLoader::new_sampler、

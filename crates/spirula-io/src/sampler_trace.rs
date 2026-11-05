@@ -15,6 +15,31 @@ fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError 
         .expect("sampler trace field")
 }
 
+fn copy_issue_ids(ids: &[usize], cancel: &CancelToken) -> Result<Vec<usize>, DomainError> {
+    cancel.check()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(ids.len()).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "frame_ids",
+            "issued frame IDs reserve failed",
+        )
+    })?;
+    if out.capacity() != ids.len() {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "frame_ids",
+            "issued ID capacity exceeds bound",
+        ));
+    }
+    for chunk in ids.chunks(256) {
+        cancel.check()?;
+        out.extend_from_slice(chunk);
+    }
+    cancel.check()?;
+    Ok(out)
+}
+
 /// How completion relates to issue order. Reference DISK can complete out of
 /// issue order; Rust ordered prefetch is an explicit enhancement, not claimed
 /// DISK equivalence.
@@ -289,6 +314,38 @@ impl SamplerTraceBoundary {
         cancel: &CancelToken,
     ) -> Result<Vec<usize>, DomainError> {
         cancel.check()?;
+        if sampler.remaining() == 0 {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "cursor",
+                "sampler epoch is exhausted",
+            ));
+        }
+        self.issue_count(
+            sampler,
+            self.admit.train_batch_size.min(sampler.remaining()),
+            sink,
+            cancel,
+        )
+    }
+    /// Exact scheduled tail length; does not merge a shuffled short step with
+    /// the next step. Legacy issue keeps its configured-size behavior.
+    pub fn issue_count(
+        &mut self,
+        sampler: &SamplerState,
+        count: usize,
+        sink: &mut BoundedSamplerTraceSink,
+        cancel: &CancelToken,
+    ) -> Result<Vec<usize>, DomainError> {
+        cancel.check()?;
+        if count == 0 || count > self.admit.train_batch_size || count > sampler.remaining() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "batch_count",
+                "scheduled batch count outside admitted remaining range",
+            ));
+        }
+        cancel.check()?;
         if self.pending_commit.is_some() {
             return Err(err(
                 ErrorCode::InvalidState,
@@ -303,22 +360,21 @@ impl SamplerTraceBoundary {
                 "previous step still open; commit or abort first",
             ));
         }
-        let mut frame_ids = Vec::new();
-        for &id in sampler
-            .frame_indices
-            .iter()
-            .skip(sampler.cursor)
-            .take(self.admit.train_batch_size)
-        {
-            if frame_ids.contains(&id) {
-                return Err(err(
-                    ErrorCode::MalformedRecord,
-                    "frame_id",
-                    "duplicate frame in issued batch",
-                ));
-            }
-            frame_ids.push(id);
+        let frame_ids = copy_issue_ids(
+            &sampler.frame_indices[sampler.cursor..sampler.cursor + count],
+            cancel,
+        )?;
+        let mut sorted = copy_issue_ids(&frame_ids, cancel)?;
+        sorted.sort_unstable();
+        cancel.check()?;
+        if sorted.windows(2).any(|v| v[0] == v[1]) {
+            return Err(err(
+                ErrorCode::MalformedRecord,
+                "frame_id",
+                "duplicate frame in issued batch",
+            ));
         }
+        drop(sorted);
         if frame_ids.is_empty() {
             return Err(err(
                 ErrorCode::InvalidState,
@@ -327,11 +383,13 @@ impl SamplerTraceBoundary {
             ));
         }
         let logical_step = self.committed_step;
+        let event_ids = copy_issue_ids(&frame_ids, cancel)?;
+        let flight_ids = copy_issue_ids(&frame_ids, cancel)?;
         sink.push(SamplerTraceEvent::Issued {
             logical_step,
             epoch: sampler.epoch,
             cursor_before: sampler.cursor,
-            frame_ids: frame_ids.clone(),
+            frame_ids: event_ids,
             slot: 0,
             divisor: self.admit.divisor,
         })?;
@@ -339,7 +397,7 @@ impl SamplerTraceBoundary {
             logical_step,
             epoch: sampler.epoch,
             cursor_before: sampler.cursor,
-            frame_ids: frame_ids.clone(),
+            frame_ids: flight_ids,
         });
         self.completed_waiting.clear();
         self.consumed.clear();

@@ -1,15 +1,14 @@
 //! Narrow application-facing native model-owner training-step adapter.
 //!
 //! Owns [`ReferenceSplatModel`] + [`NativeFp32StepLifecycle`] and runs one
-//! prepared RGB frame through forward → RGB loss → backward → lifecycle
+//! prepared RGB views through forward → RGB loss → backward → lifecycle
 //! pre-step update. Opt-in [`SamplerTraceBoundary`] records issue/complete/
 //! consume/commit; the default [`crate::TrainingWorker`] path is unchanged.
 use crate::{
     BoundedSamplerTraceSink, CompletionPolicy, NativeDefaultLossFingerprint,
     NativeDefaultLossWeights, NativeDeviceBias, NativeFp32StepLifecycle, NativeUpdateBudget,
     ReferenceSplatModel, SamplerScheduleAdmit, SamplerTraceBoundary, TrainPlan,
-    native_default_loss_cpu, native_default_loss_gpu,
-    resolve_admitted_native_fp32_update_with_lifecycle, resolve_native_default_loss_weights,
+    native_default_loss_cpu, native_default_loss_gpu, resolve_native_default_loss_weights,
 };
 use spirula_core::{
     CameraModel, CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, LoadedTrainConfig,
@@ -23,7 +22,7 @@ use spirula_io::{
 use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, RenderThresholds};
 
 /// Versioned contract label for this adapter (not a TrainPlan schema).
-pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v2";
+pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v3";
 
 /// Read-only single held-out view from a committed owner. No training work or
 /// sampler consumption. This is a diagnostic endpoint, not full strategy eval.
@@ -186,7 +185,9 @@ impl Default for NativeModelOwnerBudgets {
 pub struct NativeModelOwnerStepResult {
     pub contract: &'static str,
     pub loss_value: f64,
+    /// First view, retained for compatibility. All sources are in `frame_indices`.
     pub frame_index: usize,
+    pub frame_indices: Vec<usize>,
     pub sampler_cursor: usize,
     pub sampler_epoch: u64,
     pub lifecycle_logical_step: i32,
@@ -228,6 +229,8 @@ pub struct NativeModelOwnerStep {
     next_loss_fault: Option<TestLossFault>,
     #[cfg(test)]
     next_score_fault: Option<TestLossFault>,
+    #[cfg(test)]
+    batch_loss_fault: Option<(usize, TestLossFault)>,
     train_frame_scale: f32,
     /// Optional one-shot sink used only for the next commit admission (tests).
     next_commit_admit_sink: Option<BoundedSamplerTraceSink>,
@@ -568,7 +571,8 @@ impl NativeModelOwnerStep {
             ));
         }
         validate_posed_dataset(prepared.dataset())?;
-        if config.view_sampling != plan_loaded.config.view_sampling
+        if config.split_batch != plan_loaded.config.split_batch
+            || config.view_sampling != plan_loaded.config.view_sampling
             || config.max_batch_per_epoch != plan_loaded.config.max_batch_per_epoch
             || config.min_renders_per_refine.to_bits()
                 != plan_loaded.config.min_renders_per_refine.to_bits()
@@ -579,19 +583,26 @@ impl NativeModelOwnerStep {
                 "sampler config differs from admitted plan",
             ));
         }
-        // Exact TrainerCore B1 policy only; render-quantile derived batches and
-        // deficit sampling need their own production consumers.
+        // TrainerCore rounding policy; render-quantile expansion and deficit
+        // scheduling still need separate consumers.
         let count = prepared.dataset().split.train.len();
         let batch =
-            ((count as f64 / f64::from(config.max_batch_per_epoch.max(1))).max(1.0) + 0.5) as u64;
-        if config.view_sampling != "uniform" || config.min_renders_per_refine != 0.0 || batch != 1 {
+            ((count as f64 / f64::from(config.max_batch_per_epoch.max(1))).max(1.0) + 0.5) as usize;
+        if config.view_sampling != "uniform" || config.min_renders_per_refine != 0.0 {
             return Err(err(
                 ErrorCode::UnimplementedOption,
                 "sampler_config",
-                "native owner currently admits uniform batch1 without render-quantile batch expansion",
+                "native owner admits uniform scheduling without render-quantile batch expansion",
             ));
         }
-        let sampler_bound = NativeUniformSchedule::host_peak_bound(count)?;
+        if batch > 1 && (!config.split_batch || loss_weights.raw_score.enabled) {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "split_batch",
+                "multi-view owner requires split_batch=true and densify_loss_map=none; batch score folding remains unsupported",
+            ));
+        }
+        let sampler_bound = NativeUniformSchedule::host_peak_bound_for_batch(count, batch)?;
         if sampler_bound >= budgets.max_host_bytes || loader.seed == 0 {
             return Err(err(
                 if loader.seed == 0 {
@@ -603,8 +614,16 @@ impl NativeModelOwnerStep {
                 "native issue profile needs an explicit nonzero seed and bounded train count",
             ));
         }
+        let first = &prepared.dataset().frames[prepared.dataset().split.train[0]];
         for &index in &prepared.dataset().split.train {
             let frame = &prepared.dataset().frames[index];
+            if batch > 1 && (frame.width, frame.height) != (first.width, first.height) {
+                return Err(err(
+                    ErrorCode::UnimplementedOption,
+                    "split_batch_shape",
+                    "native split-batch owner currently requires homogeneous frame dimensions",
+                ));
+            }
             loss_weights.validate_for_shape(frame.width, frame.height)?;
         }
         let model_budget = budgets.max_host_bytes.saturating_sub(1 << 20).max(1 << 20);
@@ -637,12 +656,17 @@ impl NativeModelOwnerStep {
                 "no sampler budget remains",
             )
         })?;
-        let (native_sampler, sampler) =
-            NativeUniformSchedule::from_dataset(prepared.dataset(), seed, sampler_budget, cancel)?;
+        let (native_sampler, sampler) = NativeUniformSchedule::from_dataset_with_batch(
+            prepared.dataset(),
+            seed,
+            batch,
+            sampler_budget,
+            cancel,
+        )?;
         let loader = BoundedDatasetLoader::new_prepared(prepared.clone(), loader)?;
         let trace = SamplerTraceBoundary::new(SamplerScheduleAdmit {
             completion: CompletionPolicy::IssueOrdered,
-            train_batch_size: 1,
+            train_batch_size: batch,
             divisor: 1,
             deficit_sampling: false,
             has_resolution_stages: false,
@@ -694,6 +718,8 @@ impl NativeModelOwnerStep {
             next_loss_fault: None,
             #[cfg(test)]
             next_score_fault: None,
+            #[cfg(test)]
+            batch_loss_fault: None,
             train_frame_scale: 1.0,
             next_commit_admit_sink: None,
             fixed_view_guard: std::sync::Mutex::new(()),
@@ -888,12 +914,7 @@ impl NativeModelOwnerStep {
             .retained_host_bytes()
             .checked_add(self.lifecycle.retained_host_bytes()?)
             .and_then(|v| v.checked_add(self.sink.retained_host_bytes()))
-            .and_then(|v| {
-                v.checked_add(
-                    NativeUniformSchedule::host_peak_bound(self.sampler.frame_indices.len())
-                        .ok()?,
-                )
-            })
+            .and_then(|v| v.checked_add(self.native_sampler.workspace_bound().ok()?))
             .and_then(|v| {
                 let score = self
                     .published_raw_score_map
@@ -937,6 +958,9 @@ impl NativeModelOwnerStep {
                 "host_bytes",
                 "live owner and sampler workspace exhaust run budget before epoch staging",
             ));
+        }
+        if self.native_sampler.batch_size() > 1 {
+            return self.execute_split_batch(ctx, bias, cancel);
         }
         let sampler_snapshot = NativeUniformSchedule::clone_epoch_view(&self.sampler, cancel)?;
         let mut next_native_sampler = None;
@@ -1039,6 +1063,7 @@ impl NativeModelOwnerStep {
             contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
             loss_value: run.loss,
             frame_index: frame_id,
+            frame_indices: issued,
             sampler_cursor: self.sampler.cursor,
             sampler_epoch: self.sampler.epoch,
             lifecycle_logical_step: self.lifecycle.logical_step(),
@@ -1046,6 +1071,172 @@ impl NativeModelOwnerStep {
             active_sh: run.active_sh,
             raw_score_mode: run.raw_score.densify_mode,
             raw_score_published: self.published_raw_score_map.is_some(),
+        })
+    }
+
+    fn execute_split_batch(
+        &mut self,
+        mut ctx: Option<&mut GpuContext>,
+        bias: Option<&NativeDeviceBias>,
+        cancel: &CancelToken,
+    ) -> Result<NativeModelOwnerStepResult, DomainError> {
+        // Stream one decoded image at a time. Reserve loader/cache overlap and
+        // batch/trace metadata before epoch staging or image/adjoint allocation.
+        let host_left = self
+            .budgets
+            .max_host_bytes
+            .checked_sub(self.retained_step_owner_bytes()?)
+            .and_then(|v| v.checked_sub(self.loader.indexed_payload_bound_bytes().ok()?))
+            .and_then(|v| {
+                v.checked_sub((self.native_sampler.batch_size() as u64).checked_mul(512)?)
+            })
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "batch_host_bytes",
+                    "no bounded split-batch workspace remains",
+                )
+            })?;
+        let snapshot = NativeUniformSchedule::clone_epoch_view(&self.sampler, cancel)?;
+        let next = if self.sampler.remaining() == 0 {
+            let (next, view) = self
+                .native_sampler
+                .prepare_next_epoch(self.budgets.max_host_bytes, cancel)?;
+            self.sampler = view;
+            Some(next)
+        } else {
+            None
+        };
+        let run = (|| {
+            let schedule = next.as_ref().unwrap_or(&self.native_sampler);
+            let count = schedule.next_batch_count(self.sampler.cursor)?;
+            let issued = self
+                .trace
+                .issue_count(&self.sampler, count, &mut self.sink, cancel)?;
+            let mut batch: Option<crate::NativeSplitBatchGradients> = None;
+            let mut active_sh = 0;
+            for (view_index, &id) in issued.iter().enumerate() {
+                #[cfg(not(test))]
+                let _ = view_index;
+                let live = batch.as_ref().map_or(0, |b| b.retained_host_bytes());
+                let remaining = host_left.checked_sub(live).ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "batch_host_bytes",
+                        "accumulated adjoints exhaust batch workspace",
+                    )
+                })?;
+                let frame = self.load_issued_frame(id, cancel)?;
+                self.trace.complete(id, &mut self.sink, cancel)?;
+                self.trace.consume(id, &mut self.sink, cancel)?;
+                #[cfg(test)]
+                if self
+                    .batch_loss_fault
+                    .is_some_and(|(index, _)| index == view_index)
+                {
+                    self.next_loss_fault = self.batch_loss_fault.take().map(|(_, fault)| fault);
+                }
+                let stage =
+                    self.differentiate_native_frame(ctx.as_deref_mut(), &frame, remaining, cancel)?;
+                debug_assert!(stage.raw_score_map.is_none() && stage.raster_score.is_none());
+                active_sh = stage.active_sh;
+                if let Some(batch) = &mut batch {
+                    batch.accumulate(stage.grad, stage.radii, stage.loss, cancel)?;
+                } else {
+                    batch = Some(crate::NativeSplitBatchGradients::from_frame(
+                        stage.grad,
+                        stage.radii,
+                        stage.loss,
+                        cancel,
+                    )?);
+                }
+            }
+            let batch =
+                batch.ok_or_else(|| err(ErrorCode::InvalidState, "batch", "empty split batch"))?;
+            let loss = batch.mean_loss();
+            let scale = batch.grad_scale();
+            let (mut grad, radii) = batch.into_parts();
+            let (_, mut update) = self.resolve_update(issued.len(), cancel)?;
+            update.zero_grad = true;
+            update.grad_scale = scale;
+            let budget = NativeUpdateBudget {
+                // Update preflight accounts its gradient packs. The caller's
+                // input gradient and radius vectors remain live as well.
+                max_host_bytes: host_left
+                    .checked_sub(
+                        crate::native_gradient_bytes(&grad) + (radii.capacity() * 4) as u64,
+                    )
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "batch_host_bytes",
+                            "no final update workspace",
+                        )
+                    })?,
+                max_gpu_bytes: self.budgets.max_gpu_bytes,
+            };
+            let sink = self
+                .next_commit_admit_sink
+                .as_mut()
+                .unwrap_or(&mut self.sink);
+            let admit = self.trace.admit_commit_success(&self.sampler, sink, cancel);
+            self.next_commit_admit_sink = None;
+            admit?;
+            if let Some(ctx) = ctx.as_deref_mut() {
+                self.lifecycle.update_gpu(
+                    ctx,
+                    &mut self.model,
+                    &mut grad,
+                    &radii,
+                    update,
+                    budget,
+                    cancel,
+                )?;
+            } else {
+                self.lifecycle.update_cpu(
+                    &mut self.model,
+                    &mut grad,
+                    &radii,
+                    update,
+                    budget,
+                    cancel,
+                    bias,
+                )?;
+            }
+            // No fallible work or cancellation after model publication.
+            self.trace.publish_commit_success(&mut self.sampler);
+            Ok((issued, loss, active_sh))
+        })();
+        let (issued, loss, active_sh) = match run {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.trace.retract_commit_admit(&mut self.sink);
+                let _ = self
+                    .trace
+                    .abort(format!("split batch: {e}"), &mut self.sink);
+                self.sampler = snapshot;
+                return Err(e);
+            }
+        };
+        if let Some(next) = next {
+            self.native_sampler = next;
+        }
+        self.published_raw_score_map = None;
+        self.published_raster_score = None;
+        self.published_raw_score = self.loss_weights.raw_score;
+        Ok(NativeModelOwnerStepResult {
+            contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
+            loss_value: loss,
+            frame_index: issued[0],
+            frame_indices: issued,
+            sampler_cursor: self.sampler.cursor,
+            sampler_epoch: self.sampler.epoch,
+            lifecycle_logical_step: self.lifecycle.logical_step(),
+            committed_trace_steps: self.trace.committed_step(),
+            active_sh,
+            raw_score_mode: self.loss_weights.raw_score.densify_mode,
+            raw_score_published: false,
         })
     }
 
@@ -1062,10 +1253,18 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<LoadedRgbFrame, DomainError> {
         let mut probe = NativeUniformSchedule::clone_epoch_view(&self.sampler, cancel)?;
-        // Align probe cursor with live sampler so next_batch yields the issued frame.
-        while probe.cursor < self.sampler.cursor {
-            let _ = probe.advance();
-        }
+        // Probe only the current issued range; the live cursor commits once.
+        probe.cursor = self.sampler.frame_indices[self.sampler.cursor..]
+            .iter()
+            .position(|&id| id == frame_id)
+            .map(|offset| self.sampler.cursor + offset)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::IntegrityMismatch,
+                    "frame_index",
+                    "issued frame outside remaining epoch",
+                )
+            })?;
         let batch = self.loader.next_batch(&mut probe, 1, Some(cancel))?;
         let frame = batch.into_iter().next().ok_or_else(|| {
             err(
@@ -1084,27 +1283,100 @@ impl NativeModelOwnerStep {
         Ok(frame)
     }
 
+    fn resolve_update(
+        &self,
+        count: usize,
+        cancel: &CancelToken,
+    ) -> Result<(crate::NativeStepSchedule, crate::NativeFp32UpdateConfig), DomainError> {
+        if self.config.split_batch {
+            crate::resolve_admitted_native_split_batch_update(
+                &self.config,
+                &self.model,
+                self.train_frame_scale,
+                &self.lifecycle,
+                count,
+                cancel,
+            )
+        } else {
+            crate::resolve_admitted_native_fp32_update_with_lifecycle(
+                &self.config,
+                &self.model,
+                self.train_frame_scale,
+                &self.lifecycle,
+                cancel,
+            )
+        }
+    }
+
     fn run_native_step(
         &mut self,
-        ctx: Option<&mut GpuContext>,
+        mut ctx: Option<&mut GpuContext>,
         bias: Option<&NativeDeviceBias>,
         frame: &LoadedRgbFrame,
         cancel: &CancelToken,
     ) -> Result<StepOutputs, DomainError> {
+        let host_left = self
+            .budgets
+            .max_host_bytes
+            .checked_sub(self.retained_step_owner_bytes()?)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "owner payload exhausts budget",
+                )
+            })?;
+        let mut stage =
+            self.differentiate_native_frame(ctx.as_deref_mut(), frame, host_left, cancel)?;
+        let (_, mut update) = self.resolve_update(1, cancel)?;
+        update.zero_grad = true;
+        let budget = NativeUpdateBudget {
+            max_host_bytes: stage.update_host,
+            max_gpu_bytes: self.budgets.max_gpu_bytes,
+        };
+        if let Some(ctx) = ctx {
+            self.lifecycle.update_gpu(
+                ctx,
+                &mut self.model,
+                &mut stage.grad,
+                &stage.radii,
+                update,
+                budget,
+                cancel,
+            )?;
+        } else {
+            self.lifecycle.update_cpu(
+                &mut self.model,
+                &mut stage.grad,
+                &stage.radii,
+                update,
+                budget,
+                cancel,
+                bias,
+            )?;
+        }
+        Ok(StepOutputs {
+            loss: stage.loss,
+            active_sh: stage.active_sh,
+            raw_score_map: stage.raw_score_map,
+            raw_score: stage.raw_score,
+            raster_score: stage.raster_score,
+        })
+    }
+    fn differentiate_native_frame(
+        &mut self,
+        ctx: Option<&mut GpuContext>,
+        frame: &LoadedRgbFrame,
+        host_left: u64,
+        cancel: &CancelToken,
+    ) -> Result<FrameAdjoints, DomainError> {
         cancel.check()?;
         #[cfg(test)]
         let mut score_fault = self.next_score_fault.take();
         self.loss_weights
             .validate_for_shape(frame.width, frame.height)?;
         let camera = camera_from_frame(self.loader.dataset(), frame)?;
-        let (schedule, mut update) = resolve_admitted_native_fp32_update_with_lifecycle(
-            &self.config,
-            &self.model,
-            self.train_frame_scale,
-            &self.lifecycle,
-            cancel,
-        )?;
-        update.zero_grad = true;
+        let (schedule, _update) = self.resolve_update(1, cancel)?;
 
         let layout = self.model.layout();
         let active_basis = layout.basis().activate_sh(schedule.active_sh);
@@ -1112,296 +1384,356 @@ impl NativeModelOwnerStep {
         let count = layout.count();
         let capacity = layout.capacity();
 
-        let owner_live = self.retained_step_owner_bytes()?;
-        let host_left = self
-            .budgets
-            .max_host_bytes
-            .checked_sub(owner_live)
+        let radii_bytes = (capacity as u64).checked_mul(4).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "radii size overflow",
+            )
+        })?;
+        let copies = (frame.rgb.len() as u64)
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(radii_bytes))
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
                     "host_bytes",
-                    "owner retained exceeds host budget before step",
+                    "target/render copy size overflow",
                 )
             })?;
+        let render_host = host_left.checked_sub(copies).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "target/render/radii copies exceed frame workspace",
+            )
+        })?;
         let mut options = NativeRenderOptions::default();
-        options.max_host_bytes = options.max_host_bytes.min(host_left);
+        options.max_host_bytes = options.max_host_bytes.min(render_host);
         options.max_gpu_bytes = options.max_gpu_bytes.min(self.budgets.max_gpu_bytes);
         options.forward.composite.max_host_bytes =
-            options.forward.composite.max_host_bytes.min(host_left);
+            options.forward.composite.max_host_bytes.min(render_host);
         options.forward.composite.max_gpu_bytes = options
             .forward
             .composite
             .max_gpu_bytes
             .min(self.budgets.max_gpu_bytes);
 
-        let target = rgb8_to_f32(&frame.rgb)?;
-        let (loss_value, raw_map, raw_score, raster_score) = if let Some(ctx) = ctx {
-            if ctx.resource_accounting().current_bytes != 0 {
-                return Err(err(
-                    ErrorCode::InvalidState,
-                    "device_bytes",
-                    "GPU context must start the owner step at zero accounted bytes",
-                ));
-            }
-            device_remainder(ctx, self.budgets.max_gpu_bytes)?;
-            let (loss_value, mut grad, radii, update_host, raw_map, raw_score, raster_score) = {
-                let request = NativeRenderRequest::try_new(
-                    camera,
-                    self.model.tensors(),
-                    count,
-                    active_basis,
-                    color_space,
-                    self.thresholds,
-                    cancel,
-                )?;
-                let forward = NativeRenderer::forward_gpu(ctx, &request, options, cancel)?;
-                let rgb: Vec<[f32; 3]> = forward
-                    .image()
-                    .pixels
-                    .iter()
-                    .map(|p| p.rgb.map(|v| v as f32))
-                    .collect();
-                let loss_live =
-                    forward.retained_host_bytes() + ((rgb.capacity() + target.len()) * 12) as u64;
-                let loss_host = host_left.checked_sub(loss_live).ok_or_else(|| {
-                    err(
-                        ErrorCode::AllocationFailed,
-                        "host_bytes",
-                        "forward/target leave no RGB loss host budget",
-                    )
-                })?;
-                self.ensure_loss_fingerprint()?;
-                let weights = self.loss_weights;
-                #[cfg(test)]
-                let weights =
-                    loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
-                #[cfg(test)]
-                apply_loss_gpu_fault(&mut self.next_loss_fault, ctx);
-                let loss = native_default_loss_gpu(
-                    ctx,
-                    frame.width,
-                    frame.height,
-                    &rgb,
-                    &target,
-                    None,
-                    weights,
-                    loss_host,
-                    self.budgets.max_gpu_bytes,
-                    cancel,
-                )?;
-                require_finite_loss(loss.value)?;
-                #[cfg(test)]
-                {
-                    if matches!(score_fault, Some(TestLossFault::Cancel)) {
-                        cancel.request(spirula_core::CancelReason::User);
-                        score_fault = None;
-                    }
-                    apply_loss_gpu_fault(&mut score_fault, ctx);
+        // Admit the graph before allocating either full-resolution float copy.
+        let request = NativeRenderRequest::try_new(
+            camera,
+            self.model.tensors(),
+            count,
+            active_basis,
+            color_space,
+            self.thresholds,
+            cancel,
+        )?;
+        let bounds = spirula_render::NativeRenderBounds::for_request(&request, options)?;
+        if bounds.forward_host_peak_bytes > options.max_host_bytes
+            || (ctx.is_some() && bounds.gpu_peak_bytes > options.max_gpu_bytes)
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "frame_bytes",
+                "native frame graph exceeds remaining host/device budget before float copies",
+            ));
+        }
+        let target = rgb8_to_f32(&frame.rgb, cancel)?;
+        let (loss_value, grad, radii, update_host, raw_map, raw_score, raster_score) =
+            if let Some(ctx) = ctx {
+                if ctx.resource_accounting().current_bytes != 0 {
+                    return Err(err(
+                        ErrorCode::InvalidState,
+                        "device_bytes",
+                        "GPU context must start the owner step at zero accounted bytes",
+                    ));
                 }
-                let raster_score = self.reduce_step_raw_score(
-                    Some(ctx),
-                    &request,
-                    &forward,
-                    &loss,
-                    frame,
-                    schedule.active_sh,
-                    host_left
-                        .checked_sub(loss_live + loss.retained_host_bytes)
+                device_remainder(ctx, self.budgets.max_gpu_bytes)?;
+                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster_score) = {
+                    let request = NativeRenderRequest::try_new(
+                        camera,
+                        self.model.tensors(),
+                        count,
+                        active_basis,
+                        color_space,
+                        self.thresholds,
+                        cancel,
+                    )?;
+                    let forward = NativeRenderer::forward_gpu(ctx, &request, options, cancel)?;
+                    let rgb = frame_render_rgb(&forward, cancel)?;
+                    let loss_live = forward.retained_host_bytes()
+                        + ((rgb.capacity() + target.len()) * 12) as u64;
+                    let loss_host = host_left.checked_sub(loss_live).ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "forward/target leave no RGB loss host budget",
+                        )
+                    })?;
+                    self.ensure_loss_fingerprint()?;
+                    let weights = self.loss_weights;
+                    #[cfg(test)]
+                    let weights =
+                        loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
+                    #[cfg(test)]
+                    apply_loss_gpu_fault(&mut self.next_loss_fault, ctx);
+                    let loss = native_default_loss_gpu(
+                        ctx,
+                        frame.width,
+                        frame.height,
+                        &rgb,
+                        &target,
+                        None,
+                        weights,
+                        loss_host,
+                        self.budgets.max_gpu_bytes,
+                        cancel,
+                    )?;
+                    require_finite_loss(loss.value)?;
+                    #[cfg(test)]
+                    {
+                        if matches!(score_fault, Some(TestLossFault::Cancel)) {
+                            cancel.request(spirula_core::CancelReason::User);
+                            score_fault = None;
+                        }
+                        apply_loss_gpu_fault(&mut score_fault, ctx);
+                    }
+                    let raster_score = self.reduce_step_raw_score(
+                        Some(ctx),
+                        &request,
+                        &forward,
+                        &loss,
+                        frame,
+                        schedule.active_sh,
+                        host_left
+                            .checked_sub(loss_live + loss.retained_host_bytes)
+                            .ok_or_else(|| {
+                                err(
+                                    ErrorCode::AllocationFailed,
+                                    "host_bytes",
+                                    "no raw raster score staging budget",
+                                )
+                            })?,
+                        cancel,
+                    )?;
+                    let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
+                    let backward_host = host_left
+                        .checked_sub(
+                            loss.retained_host_bytes
+                                + ((rgb.capacity() + target.len()) * 12) as u64
+                                + score_bytes
+                                + radii_bytes,
+                        )
                         .ok_or_else(|| {
                             err(
                                 ErrorCode::AllocationFailed,
                                 "host_bytes",
-                                "no raw raster score staging budget",
+                                "no backward staging budget",
                             )
-                        })?,
-                    cancel,
-                )?;
-                let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
-                let backward_host = host_left
-                    .checked_sub(
-                        loss.retained_host_bytes
-                            + ((rgb.capacity() + target.len()) * 12) as u64
-                            + score_bytes,
-                    )
-                    .ok_or_else(|| {
+                        })?;
+                    let grad = NativeRenderer::backward_gpu(
+                        ctx,
+                        &request,
+                        &forward,
+                        &loss.gradients,
+                        NativeRenderOptions {
+                            max_host_bytes: backward_host,
+                            ..options
+                        },
+                        cancel,
+                    )?;
+                    let mut radii = Vec::new();
+                    radii.try_reserve_exact(capacity).map_err(|_| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "radii",
+                            "native radii reserve failed",
+                        )
+                    })?;
+                    if radii.capacity() != capacity {
+                        return Err(err(
+                            ErrorCode::AllocationFailed,
+                            "radii",
+                            "actual radii capacity exceeds admitted bound",
+                        ));
+                    }
+                    for (i, radius) in forward.normalized_radii().enumerate() {
+                        if i.is_multiple_of(256) {
+                            cancel.check()?;
+                        }
+                        radii.push(radius);
+                    }
+                    require_full_capacity_radii(radii.len(), capacity)?;
+                    let live = forward.retained_host_bytes()
+                        + loss.retained_host_bytes
+                        + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
+                        + score_bytes;
+                    let update_host = host_left.checked_sub(live).ok_or_else(|| {
                         err(
                             ErrorCode::AllocationFailed,
                             "host_bytes",
-                            "no backward staging budget",
+                            "live forward/loss leave no update host budget",
                         )
                     })?;
-                let grad = NativeRenderer::backward_gpu(
-                    ctx,
-                    &request,
-                    &forward,
-                    &loss.gradients,
-                    NativeRenderOptions {
-                        max_host_bytes: backward_host,
-                        ..options
-                    },
-                    cancel,
-                )?;
-                let radii: Vec<f32> = forward.normalized_radii().collect();
-                require_full_capacity_radii(radii.len(), capacity)?;
-                let live = forward.retained_host_bytes()
-                    + loss.retained_host_bytes
-                    + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
-                    + score_bytes;
-                let update_host = host_left.checked_sub(live).ok_or_else(|| {
-                    err(
-                        ErrorCode::AllocationFailed,
-                        "host_bytes",
-                        "live forward/loss leave no update host budget",
+                    (
+                        loss.value,
+                        grad,
+                        radii,
+                        update_host,
+                        loss.raw_score_map,
+                        loss.raw_score,
+                        raster_score,
                     )
-                })?;
+                };
                 (
-                    loss.value,
+                    loss_value,
                     grad,
                     radii,
                     update_host,
-                    loss.raw_score_map,
-                    loss.raw_score,
+                    raw_map,
+                    raw_score,
                     raster_score,
                 )
-            };
-            self.lifecycle.update_gpu(
-                ctx,
-                &mut self.model,
-                &mut grad,
-                &radii,
-                update,
-                NativeUpdateBudget {
-                    max_host_bytes: update_host,
-                    max_gpu_bytes: self.budgets.max_gpu_bytes,
-                },
-                cancel,
-            )?;
-            (loss_value, raw_map, raw_score, raster_score)
-        } else {
-            let (loss_value, mut grad, radii, update_host, raw_map, raw_score, raster_score) = {
-                let request = NativeRenderRequest::try_new(
-                    camera,
-                    self.model.tensors(),
-                    count,
-                    active_basis,
-                    color_space,
-                    self.thresholds,
-                    cancel,
-                )?;
-                let forward = NativeRenderer::forward_cpu(&request, options, cancel)?;
-                let rgb: Vec<[f32; 3]> = forward
-                    .image()
-                    .pixels
-                    .iter()
-                    .map(|p| p.rgb.map(|v| v as f32))
-                    .collect();
-                let loss_live =
-                    forward.retained_host_bytes() + ((rgb.capacity() + target.len()) * 12) as u64;
-                let loss_host = host_left.checked_sub(loss_live).ok_or_else(|| {
-                    err(
-                        ErrorCode::AllocationFailed,
-                        "host_bytes",
-                        "forward/target leave no RGB loss host budget",
-                    )
-                })?;
-                self.ensure_loss_fingerprint()?;
-                let weights = self.loss_weights;
-                #[cfg(test)]
-                let weights =
-                    loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
-                let loss = native_default_loss_cpu(
-                    frame.width,
-                    frame.height,
-                    &rgb,
-                    &target,
-                    None,
-                    weights,
-                    loss_host,
-                    self.budgets.max_gpu_bytes,
-                    cancel,
-                )?;
-                require_finite_loss(loss.value)?;
-                let raster_score = self.reduce_step_raw_score(
-                    None,
-                    &request,
-                    &forward,
-                    &loss,
-                    frame,
-                    schedule.active_sh,
-                    host_left
-                        .checked_sub(loss_live + loss.retained_host_bytes)
+            } else {
+                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster_score) = {
+                    let request = NativeRenderRequest::try_new(
+                        camera,
+                        self.model.tensors(),
+                        count,
+                        active_basis,
+                        color_space,
+                        self.thresholds,
+                        cancel,
+                    )?;
+                    let forward = NativeRenderer::forward_cpu(&request, options, cancel)?;
+                    let rgb = frame_render_rgb(&forward, cancel)?;
+                    let loss_live = forward.retained_host_bytes()
+                        + ((rgb.capacity() + target.len()) * 12) as u64;
+                    let loss_host = host_left.checked_sub(loss_live).ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "forward/target leave no RGB loss host budget",
+                        )
+                    })?;
+                    self.ensure_loss_fingerprint()?;
+                    let weights = self.loss_weights;
+                    #[cfg(test)]
+                    let weights =
+                        loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
+                    let loss = native_default_loss_cpu(
+                        frame.width,
+                        frame.height,
+                        &rgb,
+                        &target,
+                        None,
+                        weights,
+                        loss_host,
+                        self.budgets.max_gpu_bytes,
+                        cancel,
+                    )?;
+                    require_finite_loss(loss.value)?;
+                    let raster_score = self.reduce_step_raw_score(
+                        None,
+                        &request,
+                        &forward,
+                        &loss,
+                        frame,
+                        schedule.active_sh,
+                        host_left
+                            .checked_sub(loss_live + loss.retained_host_bytes)
+                            .ok_or_else(|| {
+                                err(
+                                    ErrorCode::AllocationFailed,
+                                    "host_bytes",
+                                    "no raw raster score staging budget",
+                                )
+                            })?,
+                        cancel,
+                    )?;
+                    let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
+                    let backward_host = host_left
+                        .checked_sub(
+                            loss.retained_host_bytes
+                                + ((rgb.capacity() + target.len()) * 12) as u64
+                                + score_bytes
+                                + radii_bytes,
+                        )
                         .ok_or_else(|| {
                             err(
                                 ErrorCode::AllocationFailed,
                                 "host_bytes",
-                                "no raw raster score staging budget",
+                                "no backward staging budget",
                             )
-                        })?,
-                    cancel,
-                )?;
-                let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
-                let backward_host = host_left
-                    .checked_sub(
-                        loss.retained_host_bytes
-                            + ((rgb.capacity() + target.len()) * 12) as u64
-                            + score_bytes,
-                    )
-                    .ok_or_else(|| {
+                        })?;
+                    let grad = NativeRenderer::backward_cpu(
+                        &request,
+                        &forward,
+                        &loss.gradients,
+                        NativeRenderOptions {
+                            max_host_bytes: backward_host,
+                            ..options
+                        },
+                        cancel,
+                    )?;
+                    let mut radii = Vec::new();
+                    radii.try_reserve_exact(capacity).map_err(|_| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "radii",
+                            "native radii reserve failed",
+                        )
+                    })?;
+                    if radii.capacity() != capacity {
+                        return Err(err(
+                            ErrorCode::AllocationFailed,
+                            "radii",
+                            "actual radii capacity exceeds admitted bound",
+                        ));
+                    }
+                    for (i, radius) in forward.normalized_radii().enumerate() {
+                        if i.is_multiple_of(256) {
+                            cancel.check()?;
+                        }
+                        radii.push(radius);
+                    }
+                    require_full_capacity_radii(radii.len(), capacity)?;
+                    let live = forward.retained_host_bytes()
+                        + loss.retained_host_bytes
+                        + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
+                        + score_bytes;
+                    let update_host = host_left.checked_sub(live).ok_or_else(|| {
                         err(
                             ErrorCode::AllocationFailed,
                             "host_bytes",
-                            "no backward staging budget",
+                            "live forward/loss leave no update host budget",
                         )
                     })?;
-                let grad = NativeRenderer::backward_cpu(
-                    &request,
-                    &forward,
-                    &loss.gradients,
-                    NativeRenderOptions {
-                        max_host_bytes: backward_host,
-                        ..options
-                    },
-                    cancel,
-                )?;
-                let radii: Vec<f32> = forward.normalized_radii().collect();
-                require_full_capacity_radii(radii.len(), capacity)?;
-                let live = forward.retained_host_bytes()
-                    + loss.retained_host_bytes
-                    + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
-                    + score_bytes;
-                let update_host = host_left.checked_sub(live).ok_or_else(|| {
-                    err(
-                        ErrorCode::AllocationFailed,
-                        "host_bytes",
-                        "live forward/loss leave no update host budget",
+                    (
+                        loss.value,
+                        grad,
+                        radii,
+                        update_host,
+                        loss.raw_score_map,
+                        loss.raw_score,
+                        raster_score,
                     )
-                })?;
+                };
                 (
-                    loss.value,
+                    loss_value,
                     grad,
                     radii,
                     update_host,
-                    loss.raw_score_map,
-                    loss.raw_score,
+                    raw_map,
+                    raw_score,
                     raster_score,
                 )
             };
-            self.lifecycle.update_cpu(
-                &mut self.model,
-                &mut grad,
-                &radii,
-                update,
-                NativeUpdateBudget {
-                    max_host_bytes: update_host,
-                    max_gpu_bytes: self.budgets.max_gpu_bytes,
-                },
-                cancel,
-                bias,
-            )?;
-            (loss_value, raw_map, raw_score, raster_score)
-        };
-        Ok(StepOutputs {
+        Ok(FrameAdjoints {
+            grad,
+            radii,
+            update_host,
             loss: loss_value,
             active_sh: schedule.active_sh,
             raw_score_map: raw_map,
@@ -1483,6 +1815,17 @@ impl NativeModelOwnerStep {
             active_sh,
         }))
     }
+}
+
+struct FrameAdjoints {
+    grad: spirula_render::NativeModelGradients,
+    radii: Vec<f32>,
+    update_host: u64,
+    loss: f64,
+    active_sh: i32,
+    raw_score_map: Option<Vec<f32>>,
+    raw_score: crate::ResolvedRawScoreMap,
+    raster_score: Option<NativeRawRasterScore>,
 }
 
 struct StepOutputs {
@@ -1728,13 +2071,6 @@ fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
             "native model owner rejects fused proj-bwd-optim in this slice",
         ));
     }
-    if config.split_batch {
-        return Err(err(
-            ErrorCode::UnimplementedOption,
-            "split_batch",
-            "native model owner rejects split_batch in this slice",
-        ));
-    }
     if config.progressive_resolution || config.progressive_splat_budget {
         return Err(err(
             ErrorCode::UnimplementedOption,
@@ -1858,7 +2194,8 @@ fn camera_from_meta(meta: &spirula_io::colmap::LoadedFrame) -> Result<PinholeCam
     )
 }
 
-fn rgb8_to_f32(rgb: &[u8]) -> Result<Vec<[f32; 3]>, DomainError> {
+fn rgb8_to_f32(rgb: &[u8], cancel: &CancelToken) -> Result<Vec<[f32; 3]>, DomainError> {
+    cancel.check()?;
     if !rgb.len().is_multiple_of(3) {
         return Err(err(
             ErrorCode::InvalidArgument,
@@ -1866,18 +2203,43 @@ fn rgb8_to_f32(rgb: &[u8]) -> Result<Vec<[f32; 3]>, DomainError> {
             "RGB8 payload length must be a multiple of 3",
         ));
     }
-    Ok(rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                f32::from(p[0]) / 255.0,
-                f32::from(p[1]) / 255.0,
-                f32::from(p[2]) / 255.0,
-            ]
-        })
-        .collect())
+    let mut out = fallible_rgb_vec(rgb.len() / 3)?;
+    for (i, p) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        out.push([
+            f32::from(p[0]) / 255.,
+            f32::from(p[1]) / 255.,
+            f32::from(p[2]) / 255.,
+        ]);
+    }
+    cancel.check()?;
+    Ok(out)
+}
+
+fn frame_render_rgb(
+    forward: &spirula_render::NativeForwardState,
+    cancel: &CancelToken,
+) -> Result<Vec<[f32; 3]>, DomainError> {
+    cancel.check()?;
+    let mut rgb = fallible_rgb_vec(forward.image().pixels.len())?;
+    for (i, pixel) in forward.image().pixels.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        let value = pixel.rgb.map(|v| v as f32);
+        if value.iter().any(|v| !v.is_finite()) {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "render_rgb",
+                "nonfinite f32 rendered RGB",
+            ));
+        }
+        rgb.push(value);
+    }
+    cancel.check()?;
+    Ok(rgb)
 }
 
 fn device_remainder(context: &GpuContext, budget: u64) -> Result<u64, DomainError> {
@@ -2540,6 +2902,127 @@ mod ablation_tests {
                     .source_logical_step(),
                 1
             );
+        }
+    }
+    #[test]
+    fn split_batch_second_view_failures_and_preflight_never_publish_partial_updates() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        for fault in [
+            TestLossFault::GpuSubmit,
+            TestLossFault::GpuOom,
+            TestLossFault::GpuTimeout,
+            TestLossFault::Cancel,
+        ] {
+            let token = CancelToken::new();
+            let mut ds = dataset();
+            let source = ds.frames[0].clone();
+            ds.frames = (0..5)
+                .map(|i| {
+                    let mut f = source.clone();
+                    f.name = format!("batch{i}.png");
+                    f.image_id = i;
+                    f
+                })
+                .collect();
+            ds.split.train = (0..5).rev().collect();
+            ds.split.eval.clear();
+            ds.split.validation.clear();
+            let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+            let mut config = owner_config();
+            config.split_batch = true;
+            config.max_batch_per_epoch = 3;
+            config.densify_loss_map_mode = "none".into();
+            let mut owner = NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config,
+                prepared,
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                Default::default(),
+                &token,
+            )
+            .unwrap();
+            let before = owner.lifecycle.owner_fingerprint();
+            let sampler = owner.sampler.clone();
+            let digest = spirula_render::NativeModelIdentity::for_model(
+                owner.model.tensors(),
+                owner.model.layout().count(),
+                owner.model.layout().basis(),
+                owner.model.layout().color_space(),
+                &token,
+            )
+            .unwrap();
+            let original_budget = owner.budgets.max_host_bytes;
+            owner.budgets.max_host_bytes = owner.retained_step_owner_bytes().unwrap()
+                + owner.loader.indexed_payload_bound_bytes().unwrap()
+                + 512 * 2
+                - 1;
+            assert_eq!(
+                owner.execute_gpu(&mut ctx, &token).unwrap_err().code(),
+                ErrorCode::AllocationFailed
+            );
+            assert_eq!(owner.sampler, sampler);
+            assert_eq!(owner.lifecycle.owner_fingerprint(), before);
+            owner.budgets.max_host_bytes = original_budget;
+            let frame = owner
+                .load_issued_frame(owner.sampler.frame_indices[0], &token)
+                .unwrap();
+            let allocated = ctx.resource_accounting().allocated_bytes;
+            assert_eq!(
+                owner
+                    .differentiate_native_frame(Some(&mut ctx), &frame, 1, &token)
+                    .err()
+                    .expect("float-copy preflight")
+                    .code(),
+                ErrorCode::AllocationFailed
+            );
+            assert_eq!(ctx.resource_accounting().allocated_bytes, allocated);
+            assert_eq!(owner.lifecycle.owner_fingerprint(), before);
+            drop(frame);
+            // First native batch for N5/B2 contains two views in the fixed oracle.
+            owner.batch_loss_fault = Some((1, fault));
+            let error = owner.execute_gpu(&mut ctx, &token).unwrap_err();
+            let expected = match fault {
+                TestLossFault::GpuSubmit => ErrorCode::SubmitFailed,
+                TestLossFault::GpuOom => ErrorCode::AllocationFailed,
+                TestLossFault::GpuTimeout => ErrorCode::SubmitFailed,
+                TestLossFault::Cancel => ErrorCode::Canceled,
+                _ => unreachable!(),
+            };
+            assert_eq!(error.code(), expected);
+            assert_eq!(owner.lifecycle.owner_fingerprint(), before);
+            assert_eq!(owner.sampler, sampler);
+            assert_eq!(owner.trace.committed_step(), 0);
+            assert_eq!(
+                spirula_render::NativeModelIdentity::for_model(
+                    owner.model.tensors(),
+                    owner.model.layout().count(),
+                    owner.model.layout().basis(),
+                    owner.model.layout().color_space(),
+                    &CancelToken::new()
+                )
+                .unwrap(),
+                digest
+            );
+            ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            let result = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+            assert_eq!(result.frame_indices.len(), 2);
+            assert_eq!(result.committed_trace_steps, 1);
+            assert!(owner.lifecycle.steps().iter().all(|&age| age == 1));
         }
     }
 }

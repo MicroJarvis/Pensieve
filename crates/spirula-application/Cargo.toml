@@ -20,6 +20,7 @@ spirula-render = { path = "../spirula-render" }
 spirula-train = { path = "../spirula-train" }
 
 [dev-dependencies]
+serde_json.workspace = true
 libc = "0.2"
 
 [lints]

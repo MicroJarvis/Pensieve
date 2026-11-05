@@ -128,6 +128,7 @@ fn apply_event_transitions_and_blocks_progress_after_terminal() {
         &NativeOwnerBridgeEvent::StepCommitted {
             step_index: 1,
             frame_index: 0,
+            frame_indices: vec![0],
             epoch: 0,
             cursor: 1,
             loss: 2.5,
@@ -154,6 +155,7 @@ fn apply_event_transitions_and_blocks_progress_after_terminal() {
         &NativeOwnerBridgeEvent::StepCommitted {
             step_index: 3,
             frame_index: 0,
+            frame_indices: vec![0],
             epoch: 1,
             cursor: 0,
             loss: 0.1,

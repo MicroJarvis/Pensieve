@@ -55,7 +55,10 @@ fn project(@builtin(global_invocation_id) gid:vec3<u32>){
   let world_extend=sqrt(2.0*log(max(255.0*opacity,1.0)));
   let world_radius=exp(max(max(f(s+8u),f(s+9u)),f(s+10u)))*world_extend;
   let distance=length(vec3<f32>(f(s),f(s+1u),f(s+2u))-row(9u));
-  normalized_radius=world_radius/(max(distance,world_radius)+sqrt(max(distance*distance-world_radius*world_radius,0.0)));
+  // Inside the support sphere the reference expression is radius/radius.
+  // Spell the exact result to avoid reciprocal lowering returning 1+1 ULP.
+  if finite(world_radius)&&world_radius>0.0&&distance<=world_radius {normalized_radius=1.0;}
+  else {normalized_radius=world_radius/(max(distance,world_radius)+sqrt(max(distance*distance-world_radius*world_radius,0.0)));}
   if !finite(normalized_radius)||normalized_radius<0.0||normalized_radius>1.0 {dst[o+15u]=2u;return;}
  }
  put(o+16u,normalized_radius);
