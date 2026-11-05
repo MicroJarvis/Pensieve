@@ -50,7 +50,10 @@ does not claim complete training quality or timing parity.
 The current training work also includes a [raster score consumption seam](docs/phase-5/native-raster-score.md)
 that reduces the reference pixel score map into per-splat Max/Sum/Avg statistics;
 it uses the original alpha cutoff and 8×8 local f32 partials, with direct
-CPU/GPU-to-original checks at abs 2e-5. Default densify worker integration remains pending.
+CPU/GPU-to-original checks at abs 2e-5. The opt-in owner now publishes
+[step-bound raw raster diagnostics](docs/phase-5/native-owner-score-binding.md)
+from its actual forward/loss transaction, with source model/frame/step identity
+and rollback. Conditioning and default densify worker integration remain pending.
 The first gate covers strict provenance, safe capture, typed production goldens
 and RNG control: the reference's fixed initialization seed does not control its
 default clock-seeded image sampler. Unmerged oracle work and native test PASS

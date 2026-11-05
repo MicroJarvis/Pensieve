@@ -50,3 +50,9 @@ SSIM 组合切换、densify、checkpoint/resume、量化/fused、S09 常驻设�
 预算拒绝；injected commit-admit sink OOM 不启动 update。无适配器时 GPU 测试
 跳过；`SPIRULA_REQUIRE_RENDER_GPU=1` 下必须失败。独立审查前不跑完整
 `spirula-xtask verify`。
+
+## Raw raster 诊断事务
+
+[步内绑定](native-owner-score-binding.md)复用真实 forward/loss 产生 Max/Sum/Avg raw 统计，
+与模型更新一起提交；来源为更新前 model/frame/logical step。旧任意状态发布接口
+保留但明确拒绝。未应用 conditioning，不能代替生产 refinement score。

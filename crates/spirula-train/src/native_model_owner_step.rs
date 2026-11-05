@@ -25,6 +25,54 @@ use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, R
 /// Versioned contract label for this adapter (not a TrainPlan schema).
 pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v1";
 
+/// Generation-bound, **unconditioned** raster diagnostic. Only a successful
+/// owner step constructs this value. Scores cover full capacity; padding is zero.
+/// It is not the processed score consumed by production refinement.
+#[derive(Debug)]
+pub struct NativeRawRasterScore {
+    scores: Vec<f32>,
+    mode: spirula_render::DensifyAccumMode,
+    source_model: spirula_render::NativeModelIdentity,
+    source_logical_step: i32,
+    frame_index: usize,
+    active_sh: i32,
+}
+
+impl NativeRawRasterScore {
+    pub fn scores(&self) -> &[f32] {
+        &self.scores
+    }
+    pub fn mode(&self) -> spirula_render::DensifyAccumMode {
+        self.mode
+    }
+    /// Identity of the model before this step's update, not the updated model.
+    pub fn source_model(&self) -> spirula_render::NativeModelIdentity {
+        self.source_model
+    }
+    /// Zero-based step whose forward/loss produced these scores.
+    pub fn source_logical_step(&self) -> i32 {
+        self.source_logical_step
+    }
+    pub fn frame_index(&self) -> usize {
+        self.frame_index
+    }
+    pub fn active_sh(&self) -> i32 {
+        self.active_sh
+    }
+    /// Owned heap payload; inline metadata lives in the owner, outside this ledger.
+    pub fn retained_host_bytes(&self) -> u64 {
+        (self.scores.capacity() * std::mem::size_of::<f32>()) as u64
+    }
+}
+
+fn unbound_score_error() -> DomainError {
+    err(
+        ErrorCode::UnimplementedOption,
+        "raster_score_identity",
+        "unbound score publication is disabled; execute a native owner step to publish its exact forward/loss diagnostic",
+    )
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 enum TestLossFault {
@@ -141,14 +189,15 @@ pub struct NativeModelOwnerStep {
     published_raw_score_map: Option<Vec<f32>>,
     published_raw_score: crate::ResolvedRawScoreMap,
     /// Last consumed per-source densify accum_weight (from raster score seam).
-    published_raster_score: Option<Vec<f32>>,
-    published_raster_score_mode: Option<spirula_render::DensifyAccumMode>,
+    published_raster_score: Option<NativeRawRasterScore>,
     /// cfg(test)-only: plain blur0 ablation that intentionally diverges from
     /// plan.config. Never compiled into production builds.
     #[cfg(test)]
     loss_ablation_active: bool,
     #[cfg(test)]
     next_loss_fault: Option<TestLossFault>,
+    #[cfg(test)]
+    next_score_fault: Option<TestLossFault>,
     train_frame_scale: f32,
     /// Optional one-shot sink used only for the next commit admission (tests).
     next_commit_admit_sink: Option<BoundedSamplerTraceSink>,
@@ -269,11 +318,12 @@ impl NativeModelOwnerStep {
             published_raw_score_map: None,
             published_raw_score: loss_weights.raw_score,
             published_raster_score: None,
-            published_raster_score_mode: None,
             #[cfg(test)]
             loss_ablation_active: false,
             #[cfg(test)]
             next_loss_fault: None,
+            #[cfg(test)]
+            next_score_fault: None,
             train_frame_scale: 1.0,
             next_commit_admit_sink: None,
         })
@@ -292,108 +342,66 @@ impl NativeModelOwnerStep {
 
     /// Readonly view of the last consumed per-source raster densify scores.
     pub fn published_raster_score(&self) -> Option<&[f32]> {
-        self.published_raster_score.as_deref()
+        self.published_raster_score
+            .as_ref()
+            .map(|score| score.scores())
     }
 
     pub fn published_raster_score_mode(&self) -> Option<spirula_render::DensifyAccumMode> {
-        self.published_raster_score_mode
+        self.published_raster_score
+            .as_ref()
+            .map(|score| score.mode())
     }
 
-    /// Consume the owner-published raw score map through a saved forward state
-    /// into per-source densify accum_weight. Does not alter model gradients.
-    /// On failure the prior raster-score publication is retained.
+    /// Historical unbound interface. A saved state alone cannot prove which
+    /// model/frame/step produced the owner map. Use automatic step publication.
+    #[deprecated(note = "unbound states reject; execute_cpu publishes bound raw raster scores")]
     pub fn consume_published_raw_raster_score_cpu(
         &mut self,
-        state: &spirula_render::TrainingForwardState,
-        mode: spirula_render::DensifyAccumMode,
-        options: spirula_render::RasterScoreOptions,
+        _state: &spirula_render::TrainingForwardState,
+        _mode: spirula_render::DensifyAccumMode,
+        _options: spirula_render::RasterScoreOptions,
         cancel: &CancelToken,
     ) -> Result<&[f32], DomainError> {
         cancel.check()?;
-        let map = self.published_raw_score_map.as_deref().ok_or_else(|| {
-            err(
-                ErrorCode::InvalidState,
-                "published_raw_score_map",
-                "no published raw score map to consume",
-            )
-        })?;
-        let out = spirula_render::CpuRasterScore::run(
-            state,
-            map,
-            mode,
-            spirula_render::ScoreMapIdentity::PublishedRaw,
-            options,
-            cancel,
-        )?;
-        self.publish_raster_score(mode, &out)
+        Err(unbound_score_error())
     }
 
-    /// Diagnostic path: consume an explicitly labelled processed map.
+    /// Historical diagnostics may use CpuRasterScore directly, but cannot
+    /// replace the owner's generation-bound score publication.
+    #[deprecated(note = "use CpuRasterScore directly for arbitrary diagnostic maps")]
     pub fn consume_diagnostic_raster_score_cpu(
         &mut self,
-        state: &spirula_render::TrainingForwardState,
-        score_map: &[f32],
-        mode: spirula_render::DensifyAccumMode,
-        label: impl Into<String>,
-        options: spirula_render::RasterScoreOptions,
+        _state: &spirula_render::TrainingForwardState,
+        _score_map: &[f32],
+        _mode: spirula_render::DensifyAccumMode,
+        _label: impl Into<String>,
+        _options: spirula_render::RasterScoreOptions,
         cancel: &CancelToken,
     ) -> Result<&[f32], DomainError> {
         cancel.check()?;
-        let out = spirula_render::CpuRasterScore::run(
-            state,
-            score_map,
-            mode,
-            spirula_render::ScoreMapIdentity::DiagnosticProcessed {
-                label: label.into(),
-            },
-            options,
-            cancel,
-        )?;
-        self.publish_raster_score(mode, &out)
+        Err(unbound_score_error())
     }
 
-    /// GPU path for published raw map → per-source densify scores.
-    /// On failure the prior raster-score publication is retained.
+    /// Historical unbound GPU interface. No dispatch or publication occurs.
+    #[deprecated(note = "unbound states reject; execute_gpu publishes bound raw raster scores")]
     pub fn consume_published_raw_raster_score_gpu(
         &mut self,
-        ctx: &mut GpuContext,
-        request: &spirula_render::RenderRequest,
-        state: &spirula_render::TrainingForwardState,
-        mode: spirula_render::DensifyAccumMode,
-        options: spirula_render::GpuRasterScoreOptions,
+        _ctx: &mut GpuContext,
+        _request: &spirula_render::RenderRequest,
+        _state: &spirula_render::TrainingForwardState,
+        _mode: spirula_render::DensifyAccumMode,
+        _options: spirula_render::GpuRasterScoreOptions,
         cancel: &CancelToken,
     ) -> Result<&[f32], DomainError> {
         cancel.check()?;
-        let map = self.published_raw_score_map.as_deref().ok_or_else(|| {
-            err(
-                ErrorCode::InvalidState,
-                "published_raw_score_map",
-                "no published raw score map to consume",
-            )
-        })?;
-        let (out, _) = spirula_render::GpuRasterScore::run_cancellable(
-            ctx,
-            request,
-            state,
-            map,
-            mode,
-            spirula_render::ScoreMapIdentity::PublishedRaw,
-            options,
-            cancel,
-        )?;
-        self.publish_raster_score(mode, &out)
+        Err(unbound_score_error())
     }
 
-    fn publish_raster_score(
-        &mut self,
-        mode: spirula_render::DensifyAccumMode,
-        out: &spirula_render::RasterScoreOutput,
-    ) -> Result<&[f32], DomainError> {
-        out.validate(out.scores.len())?;
-        let scores: Vec<f32> = out.scores.iter().map(|s| s.accum_weight as f32).collect();
-        self.published_raster_score = Some(scores);
-        self.published_raster_score_mode = Some(mode);
-        Ok(self.published_raster_score.as_deref().expect("just set"))
+    /// Raw diagnostic from this commit's actual pre-update forward/loss.
+    /// Conditioning and refinement consumption remain separate, unimplemented gates.
+    pub fn published_raw_raster_score(&self) -> Option<&NativeRawRasterScore> {
+        self.published_raster_score.as_ref()
     }
 
     pub fn contract(&self) -> &'static str {
@@ -514,6 +522,13 @@ impl NativeModelOwnerStep {
                     .map_or(0, |m| m.capacity() as u64);
                 v.checked_add(score.checked_mul(4)?)
             })
+            .and_then(|v| {
+                v.checked_add(
+                    self.published_raster_score
+                        .as_ref()
+                        .map_or(0, |s| s.retained_host_bytes()),
+                )
+            })
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
@@ -618,10 +633,10 @@ impl NativeModelOwnerStep {
             self.published_raw_score_map = run.raw_score_map;
         } else {
             self.published_raw_score_map = None;
-            // Raw publication cleared → invalidate derived raster scores.
-            self.published_raster_score = None;
-            self.published_raster_score_mode = None;
         }
+        // Every successful commit replaces the old derived publication, including
+        // enabled->enabled and enabled->none. Failed steps never reach this point.
+        self.published_raster_score = run.raster_score;
         debug_assert!(
             ctx.as_ref()
                 .is_none_or(|c| c.resource_accounting().current_bytes == 0)
@@ -683,6 +698,8 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<StepOutputs, DomainError> {
         cancel.check()?;
+        #[cfg(test)]
+        let mut score_fault = self.next_score_fault.take();
         self.loss_weights
             .validate_for_shape(frame.width, frame.height)?;
         let camera = camera_from_frame(self.loader.dataset(), frame)?;
@@ -725,7 +742,7 @@ impl NativeModelOwnerStep {
             .min(self.budgets.max_gpu_bytes);
 
         let target = rgb8_to_f32(&frame.rgb)?;
-        let (loss_value, raw_map, raw_score) = if let Some(ctx) = ctx {
+        let (loss_value, raw_map, raw_score, raster_score) = if let Some(ctx) = ctx {
             if ctx.resource_accounting().current_bytes != 0 {
                 return Err(err(
                     ErrorCode::InvalidState,
@@ -734,7 +751,7 @@ impl NativeModelOwnerStep {
                 ));
             }
             device_remainder(ctx, self.budgets.max_gpu_bytes)?;
-            let (loss_value, mut grad, radii, update_host, raw_map, raw_score) = {
+            let (loss_value, mut grad, radii, update_host, raw_map, raw_score, raster_score) = {
                 let request = NativeRenderRequest::try_new(
                     camera,
                     self.model.tensors(),
@@ -780,19 +797,63 @@ impl NativeModelOwnerStep {
                     cancel,
                 )?;
                 require_finite_loss(loss.value)?;
+                #[cfg(test)]
+                {
+                    if matches!(score_fault, Some(TestLossFault::Cancel)) {
+                        cancel.request(spirula_core::CancelReason::User);
+                        score_fault = None;
+                    }
+                    apply_loss_gpu_fault(&mut score_fault, ctx);
+                }
+                let raster_score = self.reduce_step_raw_score(
+                    Some(ctx),
+                    &request,
+                    &forward,
+                    &loss,
+                    frame,
+                    schedule.active_sh,
+                    host_left
+                        .checked_sub(loss_live + loss.retained_host_bytes)
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "host_bytes",
+                                "no raw raster score staging budget",
+                            )
+                        })?,
+                    cancel,
+                )?;
+                let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
+                let backward_host = host_left
+                    .checked_sub(
+                        loss.retained_host_bytes
+                            + ((rgb.capacity() + target.len()) * 12) as u64
+                            + score_bytes,
+                    )
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "no backward staging budget",
+                        )
+                    })?;
                 let grad = NativeRenderer::backward_gpu(
                     ctx,
                     &request,
                     &forward,
                     &loss.gradients,
-                    options,
+                    NativeRenderOptions {
+                        max_host_bytes: backward_host,
+                        ..options
+                    },
                     cancel,
                 )?;
                 let radii: Vec<f32> = forward.normalized_radii().collect();
                 require_full_capacity_radii(radii.len(), capacity)?;
                 let live = forward.retained_host_bytes()
                     + loss.retained_host_bytes
-                    + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64;
+                    + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
+                    + score_bytes;
                 let update_host = host_left.checked_sub(live).ok_or_else(|| {
                     err(
                         ErrorCode::AllocationFailed,
@@ -807,6 +868,7 @@ impl NativeModelOwnerStep {
                     update_host,
                     loss.raw_score_map,
                     loss.raw_score,
+                    raster_score,
                 )
             };
             self.lifecycle.update_gpu(
@@ -821,9 +883,9 @@ impl NativeModelOwnerStep {
                 },
                 cancel,
             )?;
-            (loss_value, raw_map, raw_score)
+            (loss_value, raw_map, raw_score, raster_score)
         } else {
-            let (loss_value, mut grad, radii, update_host, raw_map, raw_score) = {
+            let (loss_value, mut grad, radii, update_host, raw_map, raw_score, raster_score) = {
                 let request = NativeRenderRequest::try_new(
                     camera,
                     self.model.tensors(),
@@ -866,18 +928,54 @@ impl NativeModelOwnerStep {
                     cancel,
                 )?;
                 require_finite_loss(loss.value)?;
+                let raster_score = self.reduce_step_raw_score(
+                    None,
+                    &request,
+                    &forward,
+                    &loss,
+                    frame,
+                    schedule.active_sh,
+                    host_left
+                        .checked_sub(loss_live + loss.retained_host_bytes)
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "host_bytes",
+                                "no raw raster score staging budget",
+                            )
+                        })?,
+                    cancel,
+                )?;
+                let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
+                let backward_host = host_left
+                    .checked_sub(
+                        loss.retained_host_bytes
+                            + ((rgb.capacity() + target.len()) * 12) as u64
+                            + score_bytes,
+                    )
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "no backward staging budget",
+                        )
+                    })?;
                 let grad = NativeRenderer::backward_cpu(
                     &request,
                     &forward,
                     &loss.gradients,
-                    options,
+                    NativeRenderOptions {
+                        max_host_bytes: backward_host,
+                        ..options
+                    },
                     cancel,
                 )?;
                 let radii: Vec<f32> = forward.normalized_radii().collect();
                 require_full_capacity_radii(radii.len(), capacity)?;
                 let live = forward.retained_host_bytes()
                     + loss.retained_host_bytes
-                    + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64;
+                    + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
+                    + score_bytes;
                 let update_host = host_left.checked_sub(live).ok_or_else(|| {
                     err(
                         ErrorCode::AllocationFailed,
@@ -892,6 +990,7 @@ impl NativeModelOwnerStep {
                     update_host,
                     loss.raw_score_map,
                     loss.raw_score,
+                    raster_score,
                 )
             };
             self.lifecycle.update_cpu(
@@ -906,14 +1005,89 @@ impl NativeModelOwnerStep {
                 cancel,
                 bias,
             )?;
-            (loss_value, raw_map, raw_score)
+            (loss_value, raw_map, raw_score, raster_score)
         };
         Ok(StepOutputs {
             loss: loss_value,
             active_sh: schedule.active_sh,
             raw_score_map: raw_map,
             raw_score,
+            raster_score,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_step_raw_score(
+        &self,
+        ctx: Option<&mut GpuContext>,
+        request: &NativeRenderRequest<'_>,
+        forward: &spirula_render::NativeForwardState,
+        loss: &crate::NativeDefaultLossOutput,
+        frame: &LoadedRgbFrame,
+        active_sh: i32,
+        max_host_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Option<NativeRawRasterScore>, DomainError> {
+        cancel.check()?;
+        let Some(map) = &loss.raw_score_map else {
+            return Ok(None);
+        };
+        let mode = native_raw_accum_mode(&self.config)?;
+        let capacity = self.model.layout().capacity();
+        let publication_bytes = capacity.checked_mul(4).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "raw raster publication overflow",
+            )
+        })? as u64;
+        let scratch_host = max_host_bytes
+            .checked_sub(publication_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "raw raster publication exceeds remaining budget",
+                )
+            })?;
+        let options = NativeRenderOptions {
+            max_host_bytes: scratch_host,
+            max_gpu_bytes: self.budgets.max_gpu_bytes,
+            ..Default::default()
+        };
+        let identity = spirula_render::ScoreMapIdentity::PublishedRaw;
+        let out = match ctx {
+            Some(ctx) => NativeRenderer::raster_score_gpu(
+                ctx, request, forward, map, mode, identity, options, cancel,
+            )?,
+            None => NativeRenderer::raster_score_cpu(
+                request, forward, map, mode, identity, options, cancel,
+            )?,
+        };
+        let scores = checked_raw_scores(
+            &out,
+            self.model.layout().count(),
+            capacity,
+            publication_bytes,
+            cancel,
+        )?;
+        let layout = self.model.layout();
+        let source_model = spirula_render::NativeModelIdentity::for_model(
+            self.model.tensors(),
+            layout.count(),
+            layout.basis(),
+            layout.color_space(),
+            cancel,
+        )?;
+        cancel.check()?;
+        Ok(Some(NativeRawRasterScore {
+            scores,
+            mode,
+            source_model,
+            source_logical_step: self.lifecycle.logical_step(),
+            frame_index: frame.frame_index,
+            active_sh,
+        }))
     }
 }
 
@@ -922,9 +1096,88 @@ struct StepOutputs {
     active_sh: i32,
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,
+    raster_score: Option<NativeRawRasterScore>,
+}
+
+fn native_raw_accum_mode(
+    config: &TrainConfig,
+) -> Result<spirula_render::DensifyAccumMode, DomainError> {
+    // TrainerCore.cpp forces weighted-mean accumulation for learned scores.
+    // This diagnostic uses the same selector but does not implement its ratio map.
+    if config.densify_learned_score {
+        return Ok(spirula_render::DensifyAccumMode::Avg);
+    }
+    match config.densify_accum_mode.as_str() {
+        "max" => Ok(spirula_render::DensifyAccumMode::Max),
+        "sum" => Ok(spirula_render::DensifyAccumMode::Sum),
+        "avg" => Ok(spirula_render::DensifyAccumMode::Avg),
+        _ => Err(err(
+            ErrorCode::UnimplementedOption,
+            "densify_accum_mode",
+            "raw raster diagnostic requires max, sum or avg",
+        )),
+    }
+}
+
+fn checked_raw_scores(
+    out: &spirula_render::RasterScoreOutput,
+    count: usize,
+    capacity: usize,
+    max_host_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<Vec<f32>, DomainError> {
+    cancel.check()?;
+    out.validate(count)?;
+    if count > capacity
+        || capacity
+            .checked_mul(4)
+            .is_none_or(|v| v as u64 > max_host_bytes)
+    {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "host_bytes",
+            "raw raster vector exceeds publication budget",
+        ));
+    }
+    let mut scores = Vec::new();
+    scores.try_reserve_exact(capacity).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "raster_score",
+            "raw raster vector reserve failed",
+        )
+    })?;
+    if scores.capacity() as u64 * 4 > max_host_bytes {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "host_bytes",
+            "actual raw raster capacity exceeds publication budget",
+        ));
+    }
+    for i in 0..capacity {
+        if i.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        let score = if i < count {
+            out.scores[i].accum_weight as f32
+        } else {
+            0.0
+        };
+        if !score.is_finite() {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "raster_score",
+                "raw raster score cannot be represented as finite f32",
+            ));
+        }
+        scores.push(score);
+    }
+    cancel.check()?;
+    Ok(scores)
 }
 
 fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
+    native_raw_accum_mode(config)?;
     if config.primitive != "3dgs" {
         return Err(err(
             ErrorCode::UnimplementedOption,
@@ -1403,10 +1656,17 @@ mod ablation_tests {
             let base = owner.model.retained_host_bytes()
                 + owner.lifecycle.retained_host_bytes().unwrap()
                 + owner.sink.retained_host_bytes();
-            assert_eq!(owner.retained_step_owner_bytes().unwrap(), base + map_bytes);
+            let raster = owner.published_raw_raster_score().unwrap();
+            let raster_bytes = raster.retained_host_bytes();
+            let raster_values = raster.scores().to_vec();
+            let source_model = raster.source_model();
+            assert_eq!(
+                owner.retained_step_owner_bytes().unwrap(),
+                base + map_bytes + raster_bytes
+            );
             let life = owner.lifecycle.owner_fingerprint();
             let cursor = owner.sampler.cursor;
-            owner.budgets.max_host_bytes = base + map_bytes - 1;
+            owner.budgets.max_host_bytes = base + map_bytes + raster_bytes - 1;
             let before = ctx.resource_accounting();
             let e = owner.execute_gpu(&mut ctx, &cancel).unwrap_err();
             assert_eq!(e.code(), ErrorCode::AllocationFailed);
@@ -1417,12 +1677,331 @@ mod ablation_tests {
             assert_eq!(owner.lifecycle.owner_fingerprint(), life);
             assert_eq!(owner.sampler.cursor, cursor);
             assert_eq!(owner.published_raw_score_map().unwrap(), map);
+            assert_eq!(owner.published_raster_score().unwrap(), raster_values);
+            assert_eq!(
+                owner.published_raw_raster_score().unwrap().source_model(),
+                source_model
+            );
             owner.budgets.max_host_bytes = original_budget;
             let token = CancelToken::new();
             token.request(spirula_core::CancelReason::User);
             assert!(owner.execute_gpu(&mut ctx, &token).is_err());
             assert_eq!(owner.published_raw_score_map().unwrap(), map);
+            assert_eq!(owner.published_raster_score().unwrap(), raster_values);
             owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        }
+    }
+
+    #[test]
+    fn real_step_scores_bind_pre_update_model_frame_step_and_replace_on_next_commit() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        for mode in ["max", "sum", "avg"] {
+            let mut config = owner_config();
+            config.densify_accum_mode = mode.into();
+            config.densify_loss_map_mode = "ssim_cs".into();
+            let make = || {
+                let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+                NativeModelOwnerStep::try_new(
+                    plan_for(&prepared, config.clone(), gpu.clone()),
+                    config.clone(),
+                    prepared,
+                    BoundedLoaderConfig {
+                        seed: 42,
+                        ..Default::default()
+                    },
+                    NativeModelOwnerBudgets::default(),
+                    &cancel,
+                )
+                .unwrap()
+            };
+            let mut device_owner = make();
+            let mut cpu_owner = make();
+            let identity = |owner: &NativeModelOwnerStep| {
+                let layout = owner.model.layout();
+                spirula_render::NativeModelIdentity::for_model(
+                    owner.model.tensors(),
+                    layout.count(),
+                    layout.basis(),
+                    layout.color_space(),
+                    &cancel,
+                )
+                .unwrap()
+            };
+            let before = identity(&device_owner);
+            assert_eq!(identity(&cpu_owner), before);
+            let bias = cpu_owner
+                .capture_next_device_bias(&mut ctx, &cancel)
+                .unwrap();
+            cpu_owner.execute_cpu(Some(&bias), &cancel).unwrap();
+            let first = device_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+            let first_scores = device_owner.published_raw_raster_score().unwrap();
+            assert_eq!(first_scores.source_model(), before);
+            assert_ne!(identity(&device_owner), before);
+            assert_eq!(first_scores.source_logical_step(), 0);
+            assert_eq!(first_scores.frame_index(), first.frame_index);
+            assert_eq!(first_scores.active_sh(), first.active_sh);
+            assert_eq!(first_scores.mode().as_str(), mode);
+            let count = device_owner.model.layout().count();
+            assert_eq!(
+                first_scores.scores().len(),
+                device_owner.model.layout().capacity()
+            );
+            assert!(first_scores.scores()[..count].iter().any(|x| *x > 0.0));
+            assert!(
+                first_scores.scores()[count..]
+                    .iter()
+                    .all(|x| x.to_bits() == 0)
+            );
+            let mut max_error = 0.0_f32;
+            for (a, b) in first_scores
+                .scores()
+                .iter()
+                .zip(cpu_owner.published_raster_score().unwrap())
+            {
+                max_error = max_error.max((a - b).abs());
+                assert!((a - b).abs() <= 2e-5, "{mode}: {a} vs {b}");
+            }
+            eprintln!("bound raw raster {mode}: CPU/GPU maxabs={max_error}");
+            let second_source = identity(&device_owner);
+            let second = device_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+            let second_scores = device_owner.published_raw_raster_score().unwrap();
+            assert_eq!(second_scores.source_model(), second_source);
+            assert_ne!(second_scores.source_model(), before);
+            assert_eq!(second_scores.source_logical_step(), 1);
+            assert_eq!(second_scores.frame_index(), second.frame_index);
+            // Exercise invalidation without adding a production hot-config path.
+            let mut none_config = config.clone();
+            none_config.densify_loss_map_mode = "none".into();
+            device_owner.inject_ablation_loss_weights_for_test(
+                resolve_native_default_loss_weights(&none_config).unwrap(),
+            );
+            device_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+            assert!(device_owner.published_raw_score_map().is_none());
+            assert!(device_owner.published_raw_raster_score().is_none());
+            assert!(device_owner.published_raster_score_mode().is_none());
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn unbound_legacy_inputs_cannot_replace_real_step_publication() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            Default::default(),
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let frame = owner
+            .load_issued_frame(owner.sampler.peek().unwrap(), &cancel)
+            .unwrap();
+        let camera = camera_from_frame(owner.dataset(), &frame).unwrap();
+        let layout = owner.model.layout();
+        let request = NativeRenderRequest::try_new(
+            camera,
+            owner.model.tensors(),
+            layout.count(),
+            layout.basis().activate_sh(0),
+            layout.color_space(),
+            owner.thresholds,
+            &cancel,
+        )
+        .unwrap();
+        let forward = NativeRenderer::forward_cpu(&request, Default::default(), &cancel).unwrap();
+        owner.execute_cpu(None, &cancel).unwrap();
+        let publication = owner.published_raster_score().unwrap().to_vec();
+        let model = owner.published_raw_raster_score().unwrap().source_model();
+        let options = spirula_render::RasterScoreOptions::default();
+        assert_eq!(
+            owner
+                .consume_published_raw_raster_score_cpu(
+                    forward.forward(),
+                    spirula_render::DensifyAccumMode::Sum,
+                    options,
+                    &cancel
+                )
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnimplementedOption
+        );
+        let map = vec![1.0; (frame.width * frame.height) as usize];
+        assert_eq!(
+            owner
+                .consume_diagnostic_raster_score_cpu(
+                    forward.forward(),
+                    &map,
+                    spirula_render::DensifyAccumMode::Max,
+                    "arbitrary-same-shape",
+                    options,
+                    &cancel
+                )
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnimplementedOption
+        );
+        assert_eq!(owner.published_raster_score().unwrap(), publication);
+        assert_eq!(
+            owner.published_raw_raster_score().unwrap().source_model(),
+            model
+        );
+    }
+
+    #[test]
+    fn raw_publication_conversion_rejects_f32_overflow_budget_and_cancel() {
+        use spirula_render::{
+            DensifyAccumMode, RASTER_SCORE_CONTRACT_VERSION, RasterScoreOutput, ScoreArithmetic,
+            ScoreMapIdentity, SourceRasterScore,
+        };
+        let mut out = RasterScoreOutput {
+            contract_version: RASTER_SCORE_CONTRACT_VERSION,
+            mode: DensifyAccumMode::Sum,
+            identity: ScoreMapIdentity::PublishedRaw,
+            arithmetic: ScoreArithmetic::DeviceF32,
+            width: 1,
+            height: 1,
+            scores: vec![SourceRasterScore {
+                source_index: 0,
+                accum_weight: f64::MAX,
+                max_weight: 0.5,
+                contributing_pixels: 1,
+            }],
+            avg_num: vec![],
+            avg_den: vec![],
+            processed_pixels: 1,
+            processed_layers: 1,
+            cutoff_skipped_layers: 0,
+            early_out_pixels: 0,
+            retained_host_bytes: 1024,
+            host_peak_bound_bytes: 2048,
+        };
+        out.validate(1).unwrap(); // Finite f64 is legal at this diagnostic boundary.
+        assert_eq!(
+            checked_raw_scores(&out, 1, 8, 32, &CancelToken::new())
+                .unwrap_err()
+                .code(),
+            ErrorCode::ValueOutOfRange
+        );
+        out.scores[0].accum_weight = 1.25;
+        assert_eq!(
+            checked_raw_scores(&out, 1, 8, 31, &CancelToken::new())
+                .unwrap_err()
+                .code(),
+            ErrorCode::AllocationFailed
+        );
+        let cancel = CancelToken::new();
+        cancel.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            checked_raw_scores(&out, 1, 8, 32, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Canceled
+        );
+        let scores = checked_raw_scores(&out, 1, 8, 32, &CancelToken::new()).unwrap();
+        assert_eq!(scores, [1.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut config = owner_config();
+        config.densify_accum_mode = "none".into();
+        assert_eq!(
+            native_raw_accum_mode(&config).unwrap_err().code(),
+            ErrorCode::UnimplementedOption
+        );
+        config.densify_learned_score = true;
+        assert_eq!(
+            native_raw_accum_mode(&config).unwrap(),
+            DensifyAccumMode::Avg
+        );
+    }
+
+    #[test]
+    fn score_stage_gpu_failure_cancel_and_timeout_keep_both_publications_then_retry() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        for fault in [
+            TestLossFault::GpuSubmit,
+            TestLossFault::GpuOom,
+            TestLossFault::GpuTimeout,
+            TestLossFault::Cancel,
+        ] {
+            let cancel = CancelToken::new();
+            let config = owner_config();
+            let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+            let mut owner = NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config,
+                prepared,
+                Default::default(),
+                Default::default(),
+                &cancel,
+            )
+            .unwrap();
+            owner.execute_gpu(&mut ctx, &cancel).unwrap();
+            let raw = owner.published_raw_score_map().unwrap().to_vec();
+            let raster = owner.published_raster_score().unwrap().to_vec();
+            let source = owner.published_raw_raster_score().unwrap().source_model();
+            let model = format!("{:?}", owner.model());
+            let life = owner.lifecycle.owner_fingerprint();
+            let sampler = owner.sampler.clone();
+            let commit = owner.trace.committed_step();
+            owner.next_score_fault = Some(fault);
+            let error = owner.execute_gpu(&mut ctx, &cancel).unwrap_err();
+            let expected = match fault {
+                TestLossFault::GpuSubmit | TestLossFault::GpuTimeout => ErrorCode::SubmitFailed,
+                TestLossFault::GpuOom => ErrorCode::AllocationFailed,
+                TestLossFault::Cancel => ErrorCode::Canceled,
+                TestLossFault::InvalidWeight => unreachable!(),
+            };
+            assert_eq!(error.code(), expected, "{fault:?}");
+            assert_eq!(owner.published_raw_score_map().unwrap(), raw);
+            assert_eq!(owner.published_raster_score().unwrap(), raster);
+            assert_eq!(
+                owner.published_raw_raster_score().unwrap().source_model(),
+                source
+            );
+            assert_eq!(format!("{:?}", owner.model()), model);
+            assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+            assert_eq!(owner.sampler, sampler);
+            assert_eq!(owner.trace.committed_step(), commit);
+            ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            let result = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+            assert_eq!(result.committed_trace_steps, commit + 1);
+            assert_eq!(
+                owner
+                    .published_raw_raster_score()
+                    .unwrap()
+                    .source_logical_step(),
+                1
+            );
         }
     }
 }

@@ -36,9 +36,9 @@ Max WGSL 使用值域 `max(f32)` + CAS（非无符号 bit 序）；清零初值 
 
 ## 落点
 
-- `NativeRenderer::{raster_score_cpu,raster_score_gpu}`；owner
-  `consume_published_raw_raster_score_{cpu,gpu}` /
-  `consume_diagnostic_raster_score_cpu`。
+- `NativeRenderer::{raster_score_cpu,raster_score_gpu}`；owner 现通过
+  [步内绑定事务](native-owner-score-binding.md)自动消费同一 forward/loss 的 raw map。
+  原手动 `consume_*` 签名保留但 deprecated/明确拒绝，不能把未绑定状态覆盖为 owner 发布。
 - `tools/native-raster-score-golden`；fixture
   `oracle_status=captured`，`arithmetic=original_api_f32`。
 
@@ -104,5 +104,6 @@ host pack、GPU dispatch、同步和 decode。每模式 11 次，首调用冷编
 该回退已通过保留 Max 并行路径修正。失败样本和冷/热原始计时保留于验收归档。
 这些是单个归约 API 的局部测量，不能外推为完整训练耗时达标。
 
-本修正不关闭 S07/S12；真实 step→refinement 消费、模型/帧绑定、全训练质量/时间
-仍需独立验收。单个归约 kernel 的测量不能证明完整训练更快。
+本修正不关闭 S07/S12；[真实步的 raw 诊断绑定](native-owner-score-binding.md)另行
+验收，经过 conditioning 的 step→refinement 消费和全训练质量/时间仍开放。
+单个归约 kernel 的测量不能证明完整训练更快。

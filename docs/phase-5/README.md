@@ -88,7 +88,9 @@ owner 只读发布；304 组 fixture 与独立 CPU/Metal 各 4,000 组固定门�
 边界接通 Max/Sum/Avg 消费（CPU+WGSL）；fixture 已换成原版 API capture 并逐 bit
 硬对照；已修正旧测试的 alpha cutoff 错配（1e-4→原版 1/255），
 DeviceF32/WGSL 按原版 8×8 局部 f32 归约；CPU/GPU 直接对原版统一 abs≤2e-5，
-不再使用实测包络。不关闭 S07/S12，
+不再使用实测包络。[步内 raw raster 绑定](native-owner-score-binding.md)把真实
+forward/loss 的评分连到 owner 事务，发布来源 model/frame/step、全 capacity 分数；
+拒绝外部未绑定状态覆盖并计入旧/新评分存活预算。不关闭 S07/S12，
 不用 screen-gradient 冒充 densify score。SCIELAB/FLIP、常驻归约与 default-worker
 切换仍开放，P5-F02 不提升。
 [正式 float 评估指标](native-eval-metrics.md) 已提供 held-out/GT 帧

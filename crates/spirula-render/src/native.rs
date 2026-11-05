@@ -716,6 +716,7 @@ impl NativeRenderer {
             identity,
             RasterScoreOptions {
                 max_host_bytes: options.max_host_bytes,
+                arithmetic: crate::ScoreArithmetic::DeviceF32,
                 ..RasterScoreOptions::default()
             },
             cancel,
