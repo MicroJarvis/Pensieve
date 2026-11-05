@@ -360,13 +360,13 @@
     },
     {
       "path": "train-optim/native-raster-score-oracle.json",
-      "bytes": 1758,
-      "sha256": "5927b77fdae4272b3a05ef8a25e287be8b08bc52a9ae1f9cafa2aa63968f7462"
+      "bytes": 17866,
+      "sha256": "d9a971ff39266895ccaf40980b54434ca30da052ec1ca7e26e667f9d1a97f33b"
     },
     {
       "path": "train-optim/native-raster-score.json",
-      "bytes": 2931,
-      "sha256": "6444e8d1d87de7084d579b7113f6be90ac6ad1703c4b4d23edbad0e24c6014a4"
+      "bytes": 2621,
+      "sha256": "f9deb60c13b263fc1067a6cc7d98abbc0a920bae7e84bb95bb5a7d194696bb5f"
     },
     {
       "path": "train-optim/native-rgb-loss.json",

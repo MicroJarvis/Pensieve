@@ -17,6 +17,11 @@ fn open_gpu() -> Option<GpuContext> {
     match GpuContext::open(&CapabilityRequest::diagnose_default()) {
         Ok(ctx) => Some(ctx),
         Err(report) => {
+            assert_ne!(
+                std::env::var("SPIRULA_REQUIRE_RENDER_GPU").as_deref(),
+                Ok("1"),
+                "required GPU unavailable: {report:?}"
+            );
             eprintln!("gpu unavailable: {report:?}");
             None
         }
@@ -57,7 +62,7 @@ fn request() -> RenderRequest {
         ColorSpace::LinearRgb,
         0,
         RenderThresholds {
-            alpha_cutoff: 1e-4,
+            alpha_cutoff: f64::from(1.0_f32 / 255.0),
             early_out_transmittance: 1e-4,
         },
     )
@@ -96,24 +101,6 @@ fn map_for(name: &str, w: u32, h: u32) -> Vec<f32> {
     }
 }
 
-/// Measured DeviceF32 sequential vs original atomic f32 capture.
-/// True f32 num/den/max lanes (2026-11-05) shrink Sum slightly vs mixed
-/// f32-coverage/f64-lane; residual is ordering vs the original atomic capture,
-/// not a widened 2e-5 claim.
-fn oracle_abs_envelope(mode: DensifyAccumMode, map: &str) -> f32 {
-    // Measured maxabs + tiny ULP slack so equality at the reported peak does not flake.
-    match (mode, map) {
-        (DensifyAccumMode::Max, _) => 2e-6,
-        (DensifyAccumMode::Sum, "ones") => 0.036301,
-        (DensifyAccumMode::Sum, "const07") => 0.025408,
-        (DensifyAccumMode::Sum, "rect") => 5e-6,
-        (DensifyAccumMode::Avg, "ones") => 2e-6,
-        (DensifyAccumMode::Avg, "const07") => 1e-6,
-        (DensifyAccumMode::Avg, "rect") => 0.001028,
-        _ => 0.05,
-    }
-}
-
 #[test]
 fn oracle_fixture_hard_compare_and_provenance() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -138,7 +125,7 @@ fn oracle_fixture_hard_compare_and_provenance() {
     );
     assert_eq!(
         fixture["provenance"]["observer_sha256"],
-        "48219ef600c3c8f19456158adcbcf3915a249110531155161c7596f92d7e8bf7"
+        "d4391a173fc79d559b8f162317ea3877a0198b223565e4fad0cf87f11bcfee59"
     );
     assert_eq!(
         fixture["provenance"]["archive_sha256"],
@@ -221,10 +208,8 @@ fn reference_f64_discrete_properties_are_diagnostic_only() {
 }
 
 #[test]
-fn device_f32_respects_oracle_measured_envelopes() {
-    // Sequential DeviceF32 vs original atomic capture. GPU is only gated to
-    // DeviceF32 (≤2e-5 in cpu_gpu_parity_uses_device_f32_arithmetic) because
-    // atomic reduction order vs the original capture is nondeterministic.
+fn device_f32_matches_original_with_same_cutoff_and_microtile_partials() {
+    // Same alpha cutoff and original 8x8 partial reduction; no per-case envelopes.
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../fixtures/train-optim/native-raster-score.json"
     ))
@@ -240,7 +225,7 @@ fn device_f32_respects_oracle_measured_envelopes() {
         let map_name = case["map"].as_str().unwrap();
         let map = map_for(map_name, state.width, state.height);
         let expected = case["accum_weight"].as_array().unwrap();
-        let envelope = oracle_abs_envelope(mode, map_name);
+        let envelope = 2e-5;
         let cpu = CpuRasterScore::run(
             &state,
             &map,
@@ -741,5 +726,345 @@ fn multi_frame_sum_and_avg_finalize() {
             0.0
         };
         assert!((got - want).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn one_hot_original_calls_prove_identical_contributing_layers() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-raster-score-oracle.json"
+    ))
+    .unwrap();
+    let mut gpu_context = open_gpu();
+    let req = request();
+    let state = forward(&req);
+    let opts = RasterScoreOptions {
+        arithmetic: ScoreArithmetic::DeviceF32,
+        ..RasterScoreOptions::default()
+    };
+    for (pixel, weights) in fixture["pixel_weights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let mut map = vec![0.0; 192];
+        map[pixel] = 1.0;
+        let cpu = CpuRasterScore::run(
+            &state,
+            &map,
+            DensifyAccumMode::Sum,
+            ScoreMapIdentity::PublishedRaw,
+            opts,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let gpu = gpu_context.as_mut().map(|ctx| {
+            GpuRasterScore::run_cancellable(
+                ctx,
+                &req,
+                &state,
+                &map,
+                DensifyAccumMode::Sum,
+                ScoreMapIdentity::PublishedRaw,
+                GpuRasterScoreOptions::default(),
+                &CancelToken::new(),
+            )
+            .unwrap()
+            .0
+        });
+        for (source, weight) in weights.as_array().unwrap().iter().enumerate() {
+            let native = f32::from_bits(weight.as_u64().unwrap() as u32);
+            let actual = cpu.scores[source].accum_weight as f32;
+            if let Some(gpu) = &gpu {
+                let got = gpu.scores[source].accum_weight as f32;
+                assert_eq!(
+                    got == 0.0,
+                    native == 0.0,
+                    "GPU pixel {pixel} source {source} acceptance"
+                );
+                assert!(
+                    (got - native).abs() <= 2e-5,
+                    "GPU pixel {pixel} source {source}: {got} vs {native}"
+                );
+            }
+            assert_eq!(
+                actual == 0.0,
+                native == 0.0,
+                "pixel {pixel} source {source} acceptance"
+            );
+            assert!(
+                (actual - native).abs() <= 2e-5,
+                "pixel {pixel} source {source}: {actual} vs {native}"
+            );
+        }
+    }
+    // Previous test recipe counted twenty layers not accepted by the original.
+    let mut wrong = request();
+    wrong.thresholds.alpha_cutoff = 1e-4;
+    let wrong_state = forward(&wrong);
+    let mut mismatches = 0;
+    for (pixel, weights) in fixture["pixel_weights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let mut map = vec![0.0; 192];
+        map[pixel] = 1.0;
+        let out = CpuRasterScore::run(
+            &wrong_state,
+            &map,
+            DensifyAccumMode::Sum,
+            ScoreMapIdentity::PublishedRaw,
+            opts,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        mismatches += out
+            .scores
+            .iter()
+            .zip(weights.as_array().unwrap())
+            .filter(|(s, b)| (s.accum_weight == 0.0) != (b.as_u64().unwrap() == 0))
+            .count();
+    }
+    assert_eq!(mismatches, 20);
+}
+
+#[test]
+fn gpu_direct_original_gate_uses_fixed_abs_2e5_for_all_modes_and_maps() {
+    let Some(mut ctx) = open_gpu() else {
+        return;
+    };
+    let req = request();
+    let state = forward(&req);
+    let oracle: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-raster-score-oracle.json"
+    ))
+    .unwrap();
+    let mut maximum = 0.0_f64;
+    for _ in 0..5 {
+        for case in oracle["cases"].as_array().unwrap() {
+            let mode = DensifyAccumMode::parse(case["mode"].as_str().unwrap()).unwrap();
+            let map = map_for(case["map"].as_str().unwrap(), state.width, state.height);
+            let (out, _) = GpuRasterScore::run_cancellable(
+                &mut ctx,
+                &req,
+                &state,
+                &map,
+                mode,
+                ScoreMapIdentity::PublishedRaw,
+                GpuRasterScoreOptions::default(),
+                &CancelToken::new(),
+            )
+            .unwrap();
+            for (score, expected) in out
+                .scores
+                .iter()
+                .zip(case["accum_weight"].as_array().unwrap())
+            {
+                let expected = f64::from(f32::from_bits(expected.as_u64().unwrap() as u32));
+                let abs = (score.accum_weight - expected).abs();
+                maximum = maximum.max(abs);
+                assert!(
+                    abs <= 2e-5,
+                    "direct GPU original mode={mode:?} map={} source={} actual={} expected={expected} abs={abs}",
+                    case["map"],
+                    score.source_index,
+                    score.accum_weight
+                );
+            }
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+    eprintln!("direct original 45 GPU calls maxabs={maximum}");
+}
+
+#[test]
+fn small_bins_edge_pixels_and_optional_max_weight_agree() {
+    let Some(mut ctx) = open_gpu() else {
+        return;
+    };
+    for tile_size in [1, 2, 4, 8, 16, 32] {
+        let req = request();
+        let mut options = TrainingForwardOptions {
+            state_policy: ForwardStatePolicy::Save,
+            ..TrainingForwardOptions::default()
+        };
+        options.composite.tile.tile_size = tile_size;
+        let state = CpuTrainingForward::run(&req, options).unwrap();
+        let opts = RasterScoreOptions {
+            arithmetic: ScoreArithmetic::DeviceF32,
+            track_max_weight: false,
+            ..RasterScoreOptions::default()
+        };
+        let map = rect_map(state.width, state.height);
+        let cpu = CpuRasterScore::run(
+            &state,
+            &map,
+            DensifyAccumMode::Avg,
+            ScoreMapIdentity::PublishedRaw,
+            opts,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let (gpu, _) = GpuRasterScore::run_cancellable(
+            &mut ctx,
+            &req,
+            &state,
+            &map,
+            DensifyAccumMode::Avg,
+            ScoreMapIdentity::PublishedRaw,
+            GpuRasterScoreOptions {
+                cpu: opts,
+                ..GpuRasterScoreOptions::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(cpu.processed_pixels, 192);
+        assert_eq!(gpu.processed_pixels, 192);
+        for (a, b) in cpu.scores.iter().zip(&gpu.scores) {
+            assert_eq!(a.contributing_pixels, b.contributing_pixels);
+            assert!((a.accum_weight - b.accum_weight).abs() <= 2e-5);
+            assert_eq!(a.max_weight, 0.0);
+            assert_eq!(b.max_weight, 0.0);
+        }
+    }
+}
+
+#[test]
+fn grouped_gpu_faults_settle_then_retry_without_leaking() {
+    let Some(mut ctx) = open_gpu() else {
+        return;
+    };
+    let req = request();
+    let state = forward(&req);
+    let map = vec![1.0; 192];
+    let run = |ctx: &mut GpuContext| {
+        GpuRasterScore::run_cancellable(
+            ctx,
+            &req,
+            &state,
+            &map,
+            DensifyAccumMode::Sum,
+            ScoreMapIdentity::PublishedRaw,
+            GpuRasterScoreOptions::default(),
+            &CancelToken::new(),
+        )
+    };
+    ctx.inject_next_scope_error(spirula_gpu::ScopeErrorInject::OutOfMemory {
+        requested_bytes: Some(16),
+        current_bytes: Some(0),
+        budget_bytes: Some(1),
+    });
+    assert_eq!(
+        run(&mut ctx).unwrap_err().code(),
+        ErrorCode::AllocationFailed
+    );
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    ctx.inject_next_submit_error();
+    assert_eq!(run(&mut ctx).unwrap_err().code(), ErrorCode::SubmitFailed);
+    assert_eq!(ctx.pending_resource_counts().commands, 0);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    ctx.inject_next_wait_timeout();
+    assert_eq!(run(&mut ctx).unwrap_err().code(), ErrorCode::SubmitFailed);
+    assert!(ctx.retained_submission_count() > 0);
+    ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    run(&mut ctx).unwrap();
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
+fn grouped_pressure_accounts_and_reclaims_partial_edge_tiles() {
+    let Some(mut ctx) = open_gpu() else {
+        return;
+    };
+    let mut req = request();
+    req.camera = PinholeCamera::try_new(
+        161,
+        119,
+        120.0,
+        120.0,
+        80.0,
+        59.0,
+        OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0).unwrap(),
+        CameraPose::identity(),
+    )
+    .unwrap();
+    let splats = (0..65)
+        .map(|i| {
+            GaussianSplat::try_new(
+                try_vec3(
+                    (f64::from(i % 8) - 3.5) * 0.015,
+                    (f64::from(i / 8) - 4.0) * 0.015,
+                    -1.0 - f64::from(i) * 0.001,
+                )
+                .unwrap(),
+                Quat::identity(),
+                try_vec3(-2.3, -2.4, -2.2).unwrap(),
+                -1.5,
+                try_vec3(0.2, 0.1, 0.0).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    req.scene = SplatSet::try_from_splats(splats).unwrap();
+    let state = forward(&req);
+    let map = (0..161 * 119)
+        .map(|i| (i % 31) as f32 / 31.0)
+        .collect::<Vec<_>>();
+    for mode in [
+        DensifyAccumMode::Max,
+        DensifyAccumMode::Sum,
+        DensifyAccumMode::Avg,
+    ] {
+        let cpu = CpuRasterScore::run(
+            &state,
+            &map,
+            mode,
+            ScoreMapIdentity::PublishedRaw,
+            RasterScoreOptions {
+                arithmetic: ScoreArithmetic::DeviceF32,
+                ..RasterScoreOptions::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let (gpu, metrics) = GpuRasterScore::run_cancellable(
+            &mut ctx,
+            &req,
+            &state,
+            &map,
+            mode,
+            ScoreMapIdentity::PublishedRaw,
+            GpuRasterScoreOptions::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(cpu.processed_layers, gpu.processed_layers);
+        for (a, b) in cpu.scores.iter().zip(&gpu.scores) {
+            let abs = (a.accum_weight - b.accum_weight).abs();
+            assert!(
+                abs <= 2e-5 || abs / a.accum_weight.abs().max(1e-6) <= 2e-5,
+                "{mode:?} source {}: {} vs {}",
+                a.source_index,
+                a.accum_weight,
+                b.accum_weight
+            );
+        }
+        assert!(ctx.resource_accounting().peak_bytes <= metrics.accounted_peak_bound_bytes);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        eprintln!(
+            "pressure {mode:?}: layers={} host={} GPU-bound={} accounted-peak={} encode-ns={} sync-ns={}",
+            gpu.processed_layers,
+            metrics.host_peak_bound_bytes,
+            metrics.accounted_peak_bound_bytes,
+            ctx.resource_accounting().peak_bytes,
+            metrics.encode_ns,
+            metrics.sync_ns
+        );
     }
 }

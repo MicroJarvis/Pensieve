@@ -105,29 +105,47 @@ impl GpuRasterScore {
                 "GPU raster score tile-area visit/dimension budget exceeded",
             ));
         }
-        let colors = collect_scene_sh0_colors(request)?;
-        let mut words = crate::gpu_compositing::pack_input(
-            bins,
-            sorted,
-            &colors,
-            state.image.alpha_cutoff,
-            state.image.early_out_transmittance,
-            state.image.background.rgb(),
-        )?;
-        let map_offset = u32::try_from(words.len()).map_err(|_| {
+        let edge = u64::from(sorted.tile_size.min(8));
+        let groups = if mode == DensifyAccumMode::Max {
+            m.div_ceil(64)
+        } else {
+            u64::from(state.width)
+                .div_ceil(edge)
+                .checked_mul(u64::from(state.height).div_ceil(edge))
+                .ok_or_else(|| {
+                    error(
+                        ErrorCode::ValueOutOfRange,
+                        "dispatch",
+                        "score group overflow",
+                    )
+                })?
+        };
+        let invocations = if mode == DensifyAccumMode::Max {
+            Some(m)
+        } else {
+            groups.checked_mul(64)
+        }
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
             error(
                 ErrorCode::ValueOutOfRange,
-                "input",
-                "raster score map offset exceeds u32",
+                "dispatch",
+                "score dispatch exceeds u32",
             )
         })?;
-        words.reserve_exact(score_map.len());
-        words[12] = map_offset;
-        for &v in score_map {
-            cancel.check()?;
-            words.push(pack_f32(f64::from(v))?);
+        let input_bytes = 64_u64
+            .checked_add(64 * n)
+            .and_then(|v| v.checked_add(16 * pairs))
+            .and_then(|v| v.checked_add(8 * tiles))
+            .and_then(|v| v.checked_add(4 * m))
+            .ok_or_else(|| error(ErrorCode::ValueOutOfRange, "input", "score pack overflow"))?;
+        if input_bytes / 4 > u64::from(u32::MAX) {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "input",
+                "score addressing exceeds u32",
+            ));
         }
-        let input_bytes = (words.len() * 4) as u64;
         let output_bytes = (n + 1) * 32;
         // Retained includes score Vec + Avg planar lanes + decode scratch copy.
         let avg_lanes = if mode == DensifyAccumMode::Avg {
@@ -150,6 +168,7 @@ impl GpuRasterScore {
         let host_peak = input_bytes
             .checked_mul(2)
             .and_then(|v| v.checked_add(output_bytes))
+            .and_then(|v| v.checked_add(24 * n)) // borrowed scene -> temporary packed colors
             .and_then(|v| v.checked_add(retained))
             .and_then(|v| v.checked_add(2 * WGSL.len() as u64 + 4096))
             .ok_or_else(|| {
@@ -176,7 +195,6 @@ impl GpuRasterScore {
                 "raster score host budget exceeded",
             ));
         }
-        drop(colors);
         ctx.poll_host_lost();
         ctx.device_handle()?;
         if !ctx.backend_is_host() {
@@ -213,9 +231,10 @@ impl GpuRasterScore {
         }
         let report = ctx.report().expect("live context");
         let limits = report.device_limits;
-        if input_bytes > limits.max_storage_buffer_binding_size
+        if limits.max_compute_workgroup_storage_size < 768
+            || input_bytes > limits.max_storage_buffer_binding_size
             || output_bytes > limits.max_storage_buffer_binding_size
-            || m.div_ceil(64) > u64::from(limits.max_compute_workgroups_per_dimension)
+            || groups > u64::from(limits.max_compute_workgroups_per_dimension)
             || (n + 1).div_ceil(64) > u64::from(limits.max_compute_workgroups_per_dimension)
         {
             return Err(error(
@@ -225,7 +244,45 @@ impl GpuRasterScore {
             ));
         }
         let adapter = format!("{:?}/{}", report.backend, report.adapter.identity.name);
-        let mut data = Vec::with_capacity(input_bytes as usize);
+        let colors = collect_scene_sh0_colors(request)?;
+        let mut words = crate::gpu_compositing::pack_input(
+            bins,
+            sorted,
+            &colors,
+            state.image.alpha_cutoff,
+            state.image.early_out_transmittance,
+            state.image.background.rgb(),
+        )?;
+        let map_offset = u32::try_from(words.len()).map_err(|_| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "input",
+                "raster score map offset exceeds u32",
+            )
+        })?;
+        words.try_reserve_exact(score_map.len()).map_err(|_| {
+            error(
+                ErrorCode::AllocationFailed,
+                "input",
+                "score map packing reserve failed",
+            )
+        })?;
+        words[12] = map_offset;
+        words[13] = u32::from(options.cpu.track_max_weight);
+        for &v in score_map {
+            cancel.check()?;
+            words.push(pack_f32(f64::from(v))?);
+        }
+        debug_assert_eq!((words.len() * 4) as u64, input_bytes);
+        drop(colors);
+        let mut data = Vec::new();
+        data.try_reserve_exact(input_bytes as usize).map_err(|_| {
+            error(
+                ErrorCode::AllocationFailed,
+                "input",
+                "score byte packing reserve failed",
+            )
+        })?;
         for word in words {
             data.extend_from_slice(&word.to_le_bytes());
         }
@@ -243,6 +300,7 @@ impl GpuRasterScore {
             request.scene.len() as u32,
             m as u32,
             pairs as u32,
+            invocations,
             mode as u32,
             &data,
             output_bytes,
@@ -286,6 +344,7 @@ fn execute(
     n: u32,
     m: u32,
     pairs: u32,
+    invocations: u32,
     mode: u32,
     data: &[u8],
     output_bytes: u64,
@@ -352,7 +411,7 @@ fn execute(
         &output,
         data.len() as u64,
         output_bytes,
-        m,
+        invocations,
     )?;
     let ticket = ctx.readback_buffer(&output, 0, output_bytes)?;
     metrics.encode_ns = start.elapsed().as_nanos();
@@ -456,7 +515,11 @@ fn decode(
             DensifyAccumMode::Avg => {
                 avg_num.push(num);
                 avg_den.push(den);
-                if den > 0.0 { num / den } else { 0.0 }
+                if den > 0.0 {
+                    f64::from(num as f32 / den as f32)
+                } else {
+                    0.0
+                }
             }
             _ => num,
         };
