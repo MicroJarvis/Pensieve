@@ -43,8 +43,9 @@ command mailbox. This does not replace the default worker or complete the UI.
 The [commit-level task book](docs/phase-5/spirula-3dgs-execution-tasks.md)
 defines 52 subtasks with code seams, state migrations and acceptance tests.
 The shared [formal float evaluator](docs/phase-5/native-eval-metrics.md)
-(`NativeEvalMetrics`) owns held-out/GT frame float PSNR aggregation
-(per-image then scene mean); it does not own sampler, model, RNG, or loss, and
+(`NativeEvalMetrics`) computes caller-supplied float pairs with native f32 PSNR
+returns and double scene aggregation; it does not own sampler, model, RNG, loss,
+or held-out rendering, and
 does not claim complete training quality or timing parity.
 The current training work also includes a [raster score consumption seam](docs/phase-5/native-raster-score.md)
 that reduces the reference pixel score map into per-splat Max/Sum/Avg statistics;

@@ -92,8 +92,10 @@ DeviceF32/WGSL 按原版 8×8 局部 f32 归约；CPU/GPU 直接对原版统一 
 不用 screen-gradient 冒充 densify score。SCIELAB/FLIP、常驻归约与 default-worker
 切换仍开放，P5-F02 不提升。
 [正式 float 评估指标](native-eval-metrics.md) 已提供 held-out/GT 帧
-`NativeEvalMetrics` 共同 CPU 口径（按图 PSNR 再场景平均）；不占有
-sampler/model/RNG/loss。完整 held-out 配对和训练耗时门仍开放。
+`NativeEvalMetrics` 共同 CPU 口径：每图 double SSE→f32 PSNR，double 均值→f32；
+原版数值 fixture、稀疏帧 ID、fallible 身份校验和逐 1024 像素取消已覆盖。
+只消费调用方 float 对，不占有 sampler/model/RNG/loss/held-out renderer。
+完整 held-out 配对和训练耗时门仍开放。
 raw score-map 于 2026-11-03 required-GPU verify **8/8（261.3 s）**，fixtures 97；原生多尺度切片 required-GPU verify **8/8（319.8 s）**，fixtures 95 / docs 75 features；
 完整验收、阶段传输成本与证据归档见多尺度契约。实现遵循[原版实际反向观察](native-multiscale-evidence.md)：部分 mask 与
 单行/列的原版 VJP 和标量 FD 存在明确差异，不能自行替换池化伴随。
