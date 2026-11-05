@@ -183,6 +183,19 @@ fn host_byte_bounds(
     Ok((retained, peak))
 }
 
+fn zeroed_f32(count: usize) -> Result<Vec<f32>, DomainError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count).map_err(|_| {
+        error(
+            ErrorCode::AllocationFailed,
+            "score_scratch",
+            "raster score scratch reserve failed",
+        )
+    })?;
+    values.resize(count, 0.0);
+    Ok(values)
+}
+
 fn coverage_alpha_f32(
     projected: crate::ProjectedTileSplat,
     pixel: [f32; 2],
@@ -589,58 +602,95 @@ impl CpuRasterScore {
             }
             ScoreArithmetic::DeviceF32 => {
                 // True f32 reduction lanes (WGSL / original API precision).
-                let mut num = vec![0.0_f32; n];
+                let mut num = zeroed_f32(n)?;
                 let mut den = if mode == DensifyAccumMode::Avg {
-                    vec![0.0_f32; n]
+                    zeroed_f32(n)?
                 } else {
                     Vec::new()
                 };
-                let mut max_w = vec![0.0_f32; n];
-                for (pixel_index, &map_v) in score_map.iter().enumerate() {
-                    cancel.check()?;
-                    let x = (pixel_index as u32) % state.width;
-                    let y = (pixel_index as u32) / state.width;
-                    let tile = (y / sorted.tile_size) * bins.tiles_x + (x / sorted.tile_size);
-                    let tile_range = sorted.tile_ranges[tile as usize];
-                    let end = (tile_range.start + tile_range.count) as usize;
-                    let px = [x as f32 + 0.5, y as f32 + 0.5];
-                    let mut t = 1.0_f32;
-                    for (layer_index, pair) in sorted.pairs[tile_range.start as usize..end]
-                        .iter()
-                        .enumerate()
-                    {
-                        if layer_index % 256 == 0 {
-                            cancel.check()?;
+                let mut max_w = zeroed_f32(n)?;
+                // Original raster backward reduces each source over an 8x8
+                // micro-tile before its global atomic. Keep those f32 partials;
+                // a scene-wide row-major sum is a different rounding sequence.
+                // Smaller diagnostic bin sizes retain their own tile boundary.
+                let edge = sorted.tile_size.min(8);
+                let mut local_num = zeroed_f32(n)?;
+                let mut local_den = if mode == DensifyAccumMode::Avg {
+                    zeroed_f32(n)?
+                } else {
+                    Vec::new()
+                };
+                for by in (0..state.height).step_by(edge as usize) {
+                    for bx in (0..state.width).step_by(edge as usize) {
+                        cancel.check()?;
+                        let tile = (by / sorted.tile_size) * bins.tiles_x + bx / sorted.tile_size;
+                        let tile_range = sorted.tile_ranges[tile as usize];
+                        let end = (tile_range.start + tile_range.count) as usize;
+                        for y in by..(by + edge).min(state.height) {
+                            for x in bx..(bx + edge).min(state.width) {
+                                let map_v = score_map[(y * state.width + x) as usize];
+                                let px = [x as f32 + 0.5, y as f32 + 0.5];
+                                let mut t = 1.0_f32;
+                                for (layer_index, pair) in sorted.pairs
+                                    [tile_range.start as usize..end]
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    if layer_index % 256 == 0 {
+                                        cancel.check()?;
+                                    }
+                                    let projected = bins.projected[pair.source_index as usize]
+                                        .as_ref()
+                                        .ok_or_else(|| range("pair_source"))?;
+                                    let alpha = coverage_alpha_f32(*projected, px)?;
+                                    if alpha <= cutoff_f32 {
+                                        cutoff_skipped += 1;
+                                        continue;
+                                    }
+                                    let next_t = t * (1.0 - alpha);
+                                    if !next_t.is_finite() {
+                                        return Err(range("transmittance"));
+                                    }
+                                    if next_t <= early_f32 {
+                                        early_out_pixels += 1;
+                                        break;
+                                    }
+                                    accumulate_layer_f32(
+                                        mode,
+                                        options.track_max_weight,
+                                        pair.source_index as usize,
+                                        map_v,
+                                        t * alpha,
+                                        &mut local_num,
+                                        &mut local_den,
+                                        &mut max_w,
+                                        &mut contrib,
+                                        &mut processed_layers,
+                                    )?;
+                                    t = next_t;
+                                }
+                            }
                         }
-                        let projected = bins.projected[pair.source_index as usize]
-                            .as_ref()
-                            .ok_or_else(|| range("pair_source"))?;
-                        let alpha = coverage_alpha_f32(*projected, px)?;
-                        if alpha <= cutoff_f32 {
-                            cutoff_skipped += 1;
-                            continue;
+                        for (index, pair) in sorted.pairs[tile_range.start as usize..end]
+                            .iter()
+                            .enumerate()
+                        {
+                            if index.is_multiple_of(256) {
+                                cancel.check()?;
+                            }
+                            let i = pair.source_index as usize;
+                            match mode {
+                                DensifyAccumMode::Max => num[i] = num[i].max(local_num[i]),
+                                DensifyAccumMode::Sum => num[i] += local_num[i],
+                                DensifyAccumMode::Avg => {
+                                    num[i] += local_num[i];
+                                    den[i] += local_den[i];
+                                    local_den[i] = 0.0;
+                                }
+                                DensifyAccumMode::None => unreachable!(),
+                            }
+                            local_num[i] = 0.0;
                         }
-                        let next_t = t * (1.0 - alpha);
-                        if !next_t.is_finite() {
-                            return Err(range("transmittance"));
-                        }
-                        if next_t <= early_f32 {
-                            early_out_pixels += 1;
-                            break;
-                        }
-                        accumulate_layer_f32(
-                            mode,
-                            options.track_max_weight,
-                            pair.source_index as usize,
-                            map_v,
-                            t * alpha,
-                            &mut num,
-                            &mut den,
-                            &mut max_w,
-                            &mut contrib,
-                            &mut processed_layers,
-                        )?;
-                        t = next_t;
                     }
                 }
                 match mode {

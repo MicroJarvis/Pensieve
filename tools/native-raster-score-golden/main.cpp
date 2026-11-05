@@ -151,6 +151,20 @@ int main() {
             std::printf("}");
         }
     }
+    std::printf("],\"screen\":");
+    std::vector<float> screen(splats_s[0].numel());
+    backend::memcpy_sync(screen.data(), splats_s[0].data_ptr(), screen.size()*4, MemcpyKind::DeviceToHost);
+    bits(screen);
+    std::printf(",\"transmittance\":");
+    std::vector<float> trans(n_pix);
+    backend::memcpy_sync(trans.data(), render_Ts.data_ptr(), trans.size()*4, MemcpyKind::DeviceToHost);
+    bits(trans);
+    std::printf(",\"pixel_weights\":[");
+    for (int64_t p=0;p<n_pix;++p) {
+        std::vector<float> basis(n_pix,0.f); basis[p]=1.f;
+        if(p) std::printf(",");
+        bits(run(DensifyAccumMode::Sum,basis));
+    }
     std::printf("]}\n");
     return 0;
 }

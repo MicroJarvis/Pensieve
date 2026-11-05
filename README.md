@@ -48,8 +48,8 @@ The shared [formal float evaluator](docs/phase-5/native-eval-metrics.md)
 does not claim complete training quality or timing parity.
 The current training work also includes a [raster score consumption seam](docs/phase-5/native-raster-score.md)
 that reduces the reference pixel score map into per-splat Max/Sum/Avg statistics;
-its original GPU reduction envelope remains an open parity gate and it does not
-enable the default densify worker.
+it uses the original alpha cutoff and 8×8 local f32 partials, with direct
+CPU/GPU-to-original checks at abs 2e-5. Default densify worker integration remains pending.
 The first gate covers strict provenance, safe capture, typed production goldens
 and RNG control: the reference's fixed initialization seed does not control its
 default clock-seeded image sampler. Unmerged oracle work and native test PASS
