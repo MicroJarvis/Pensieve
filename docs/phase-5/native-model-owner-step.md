@@ -10,7 +10,7 @@ forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新�
 ## 边界
 
 - Owner：`spirula-train::NativeModelOwnerStep`（契约标签
-  `native-model-owner-step-v1`）。
+  `native-model-owner-step-v2`）。
 - 初始化复用参考 seed/`ReferenceSplatModel::initialize`；拒绝
   `primitive!=3dgs`、量化/fused/split、progressive、非 per-splat、身份失配、
   非 pinhole/缺 pose·intrinsics/退化未位姿序列。
@@ -27,6 +27,9 @@ forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新�
   target/grad/staging；成功或失败后 GPU accounted `current_bytes==0`。
 - CPU 路径接受显式 device-bias；不声称纯 host Metal bit 身份。比较门限沿用
   FP32 更新门禁 `2e-5+3e-5*|ref|`。
+
+[原生 uniform/B1](native-uniform-schedule.md)已替换此 opt-in owner 的旧 SplitMix
+发号，要求非零 seed、CPU/no-validation issue profile；默认 DISK 等价仍未验收。
 
 ## 仍开放
 

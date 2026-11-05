@@ -17,13 +17,13 @@ use spirula_core::{
 };
 use spirula_gpu::GpuContext;
 use spirula_io::{
-    BoundedDatasetLoader, BoundedLoaderConfig, LoadedRgbFrame, ParsedDataset, PreparedDataset,
-    SamplerState,
+    BoundedDatasetLoader, BoundedLoaderConfig, LoadedRgbFrame, NativeUniformSchedule,
+    ParsedDataset, PreparedDataset, SamplerState,
 };
 use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, RenderThresholds};
 
 /// Versioned contract label for this adapter (not a TrainPlan schema).
-pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v1";
+pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v2";
 
 /// Read-only single held-out view from a committed owner. No training work or
 /// sampler consumption. This is a diagnostic endpoint, not full strategy eval.
@@ -208,6 +208,7 @@ pub struct NativeModelOwnerStep {
     model: ReferenceSplatModel,
     lifecycle: NativeFp32StepLifecycle,
     sampler: SamplerState,
+    native_sampler: NativeUniformSchedule,
     trace: SamplerTraceBoundary,
     sink: BoundedSamplerTraceSink,
     budgets: NativeModelOwnerBudgets,
@@ -567,6 +568,41 @@ impl NativeModelOwnerStep {
             ));
         }
         validate_posed_dataset(prepared.dataset())?;
+        if config.view_sampling != plan_loaded.config.view_sampling
+            || config.max_batch_per_epoch != plan_loaded.config.max_batch_per_epoch
+            || config.min_renders_per_refine.to_bits()
+                != plan_loaded.config.min_renders_per_refine.to_bits()
+        {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "sampler_config",
+                "sampler config differs from admitted plan",
+            ));
+        }
+        // Exact TrainerCore B1 policy only; render-quantile derived batches and
+        // deficit sampling need their own production consumers.
+        let count = prepared.dataset().split.train.len();
+        let batch =
+            ((count as f64 / f64::from(config.max_batch_per_epoch.max(1))).max(1.0) + 0.5) as u64;
+        if config.view_sampling != "uniform" || config.min_renders_per_refine != 0.0 || batch != 1 {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "sampler_config",
+                "native owner currently admits uniform batch1 without render-quantile batch expansion",
+            ));
+        }
+        let sampler_bound = NativeUniformSchedule::host_peak_bound(count)?;
+        if sampler_bound >= budgets.max_host_bytes || loader.seed == 0 {
+            return Err(err(
+                if loader.seed == 0 {
+                    ErrorCode::UnimplementedOption
+                } else {
+                    ErrorCode::AllocationFailed
+                },
+                "sampler_seed",
+                "native issue profile needs an explicit nonzero seed and bounded train count",
+            ));
+        }
         for &index in &prepared.dataset().split.train {
             let frame = &prepared.dataset().frames[index];
             loss_weights.validate_for_shape(frame.width, frame.height)?;
@@ -583,8 +619,27 @@ impl NativeModelOwnerStep {
             .saturating_sub(model.retained_host_bytes())
             .max(64 << 10);
         let lifecycle = NativeFp32StepLifecycle::fresh(&model, life_budget, cancel)?;
+        let seed = loader.seed;
+        let base = model
+            .retained_host_bytes()
+            .checked_add(lifecycle.retained_host_bytes()?)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "sampler_bytes",
+                    "owner payload overflow",
+                )
+            })?;
+        let sampler_budget = budgets.max_host_bytes.checked_sub(base).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "sampler_bytes",
+                "no sampler budget remains",
+            )
+        })?;
+        let (native_sampler, sampler) =
+            NativeUniformSchedule::from_dataset(prepared.dataset(), seed, sampler_budget, cancel)?;
         let loader = BoundedDatasetLoader::new_prepared(prepared.clone(), loader)?;
-        let sampler = loader.new_sampler()?;
         let trace = SamplerTraceBoundary::new(SamplerScheduleAdmit {
             completion: CompletionPolicy::IssueOrdered,
             train_batch_size: 1,
@@ -597,6 +652,7 @@ impl NativeModelOwnerStep {
             .retained_host_bytes()
             .checked_add(lifecycle.retained_host_bytes()?)
             .and_then(|v| v.checked_add(sink.retained_host_bytes()))
+            .and_then(|v| v.checked_add(sampler_bound))
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
@@ -619,6 +675,7 @@ impl NativeModelOwnerStep {
             model,
             lifecycle,
             sampler,
+            native_sampler,
             trace,
             sink,
             budgets,
@@ -733,6 +790,8 @@ impl NativeModelOwnerStep {
     pub fn lifecycle(&self) -> &NativeFp32StepLifecycle {
         &self.lifecycle
     }
+    /// Read-only epoch view for loader/trace. Its legacy JSON alone cannot
+    /// restore the native MT19937-64/group state; native checkpoint is pending.
     pub fn sampler(&self) -> &SamplerState {
         &self.sampler
     }
@@ -830,6 +889,12 @@ impl NativeModelOwnerStep {
             .checked_add(self.lifecycle.retained_host_bytes()?)
             .and_then(|v| v.checked_add(self.sink.retained_host_bytes()))
             .and_then(|v| {
+                v.checked_add(
+                    NativeUniformSchedule::host_peak_bound(self.sampler.frame_indices.len())
+                        .ok()?,
+                )
+            })
+            .and_then(|v| {
                 let score = self
                     .published_raw_score_map
                     .as_ref()
@@ -866,7 +931,15 @@ impl NativeModelOwnerStep {
                 "prepared identity drifted from plan",
             ));
         }
-        let sampler_snapshot = self.sampler.clone();
+        if self.retained_step_owner_bytes()? >= self.budgets.max_host_bytes {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "live owner and sampler workspace exhaust run budget before epoch staging",
+            ));
+        }
+        let sampler_snapshot = NativeUniformSchedule::clone_epoch_view(&self.sampler, cancel)?;
+        let mut next_native_sampler = None;
 
         if self.sampler.remaining() == 0 {
             if self.sampler.epoch == u64::MAX {
@@ -878,7 +951,11 @@ impl NativeModelOwnerStep {
             }
             // Speculative epoch roll for issue/load; restored on any pre-publish
             // failure so cursor/indices stay unchanged until publication.
-            self.sampler.next_epoch();
+            let (next, view) = self
+                .native_sampler
+                .prepare_next_epoch(self.budgets.max_host_bytes, cancel)?;
+            next_native_sampler = Some(next);
+            self.sampler = view;
         }
 
         let issued = match self.trace.issue(&self.sampler, &mut self.sink, cancel) {
@@ -941,6 +1018,9 @@ impl NativeModelOwnerStep {
         };
 
         let _committed = self.trace.publish_commit_success(&mut self.sampler);
+        if let Some(next) = next_native_sampler {
+            self.native_sampler = next;
+        }
         // Publish raw score only after successful commit; failures leave prior map.
         self.published_raw_score = run.raw_score;
         if run.raw_score.enabled {
@@ -981,7 +1061,7 @@ impl NativeModelOwnerStep {
         frame_id: usize,
         cancel: &CancelToken,
     ) -> Result<LoadedRgbFrame, DomainError> {
-        let mut probe = self.sampler.clone();
+        let mut probe = NativeUniformSchedule::clone_epoch_view(&self.sampler, cancel)?;
         // Align probe cursor with live sampler so next_batch yields the issued frame.
         while probe.cursor < self.sampler.cursor {
             let _ = probe.advance();
@@ -2105,7 +2185,9 @@ mod ablation_tests {
             let map_bytes = owner.published_raw_score_map.as_ref().unwrap().capacity() as u64 * 4;
             let base = owner.model.retained_host_bytes()
                 + owner.lifecycle.retained_host_bytes().unwrap()
-                + owner.sink.retained_host_bytes();
+                + owner.sink.retained_host_bytes()
+                + NativeUniformSchedule::host_peak_bound(owner.sampler.frame_indices.len())
+                    .unwrap();
             let raster = owner.published_raw_raster_score().unwrap();
             let raster_bytes = raster.retained_host_bytes();
             let raster_values = raster.scores().to_vec();
@@ -2258,7 +2340,10 @@ mod ablation_tests {
             ),
             config,
             prepared,
-            Default::default(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
             Default::default(),
             &cancel,
         )
@@ -2408,7 +2493,10 @@ mod ablation_tests {
                 plan_for(&prepared, config.clone(), gpu.clone()),
                 config,
                 prepared,
-                Default::default(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
                 Default::default(),
                 &cancel,
             )

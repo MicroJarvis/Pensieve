@@ -82,6 +82,9 @@ exact/black/all-mask/near-match 有限），CPU/GPU 与 render→backward 接线
 owner 消费，绑定实际 plan/config 及自动尺度阈值，135 组原版尺度边界可核对。
 [原生多尺度](native-multiscale.md)已接入 CPU/WGSL 金字塔与 native VJP fold
 （独立 128 例 119 finite+9 reject；all-masked `N>1` 24 例最终有限清零）；
+[原生 uniform/B1 发号](native-uniform-schedule.md)接入 opt-in owner 的持久 MT64/shape
+group/epoch 事务；原版 CPU/no-validation 序列可逐项核对，DISK/deficit/完整 sampler
+仍开放；required-GPU verify **8/8（202.1 s）**。
 [受限 raw score-map](native-score-map.md) 已接通 plain+BT dual-map、BT λ0 blur、
 owner 只读发布；304 组 fixture 与独立 CPU/Metal 各 4,000 组固定门槛通过，旧评分驻留及首分配前预算有回归。
 [pixel score→per-splat raster 统计](native-raster-score.md) 在 NativeRenderer/owner

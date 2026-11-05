@@ -122,7 +122,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
         plan,
         bad,
         prepared.clone(),
-        Default::default(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
         Default::default(),
         &cancel,
     )
@@ -135,7 +138,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
         plan_for(&prepared, owner_config(), gpu.clone()),
         owner_config(),
         prepared.clone(),
-        Default::default(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
         Default::default(),
         &cancel,
     )
@@ -152,7 +158,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
         plan_for(&prepared, auto_multi.clone(), gpu.clone()),
         auto_multi,
         prepared.clone(),
-        Default::default(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
         Default::default(),
         &cancel,
     )
@@ -175,7 +184,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
         plan_for(&prepared, owner_config(), gpu.clone()),
         disabled_auto,
         prepared.clone(),
-        Default::default(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
         Default::default(),
         &cancel,
     )
@@ -194,7 +206,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
         plan,
         l2_only,
         prepared.clone(),
-        Default::default(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
         Default::default(),
         &cancel,
     )
@@ -214,7 +229,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
             plan,
             fused,
             prepared.clone(),
-            Default::default(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
             Default::default(),
             &cancel
         )
@@ -229,7 +247,10 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
             plan,
             progressive,
             prepared.clone(),
-            Default::default(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
             Default::default(),
             &cancel
         )
@@ -266,7 +287,10 @@ fn host_budget_rejection_at_construction() {
         plan,
         owner_config(),
         prepared,
-        Default::default(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
         NativeModelOwnerBudgets {
             max_host_bytes: 1024,
             max_gpu_bytes: 1 << 20,
@@ -715,4 +739,78 @@ fn raw_score_map_publishes_on_commit_and_rolls_back_on_gpu_oom() {
     let r = none_owner.execute_gpu(&mut ctx, &cancel).unwrap();
     assert!(!r.raw_score_published);
     assert!(none_owner.published_raw_score_map().is_none());
+}
+
+#[test]
+fn real_gpu_reference_uniform_schedule_crosses_epochs_and_retries_failed_first_step() {
+    let Some(mut ctx) = open_gpu() else { return };
+    let token = CancelToken::new();
+    let mut ds = dataset();
+    let source = ds.frames[0].clone();
+    ds.frames = (0..7)
+        .map(|i| {
+            let mut f = source.clone();
+            f.image_id = i;
+            f.name = format!("frame{i}.png");
+            f
+        })
+        .collect();
+    ds.split.train = (0..7).rev().collect();
+    ds.split.eval.clear();
+    ds.split.validation.clear();
+    let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+    let mut config = owner_config();
+    config.num_iterations = 21;
+    config.max_steps = Some(21);
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let plan = plan_for(&prepared, config.clone(), gpu);
+    let mut owner = NativeModelOwnerStep::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        Default::default(),
+        &token,
+    )
+    .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-uniform-schedule.json"
+    ))
+    .unwrap();
+    let expected = fixture["capture"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "seven_seed42")
+        .unwrap()["consumed"]
+        .as_array()
+        .unwrap();
+    for (step, next) in expected.iter().take(21).enumerate() {
+        if step == 7 || step == 14 {
+            let before = owner.sampler().clone();
+            ctx.inject_next_submit_error();
+            assert_eq!(
+                owner.execute_gpu(&mut ctx, &token).unwrap_err().code(),
+                ErrorCode::SubmitFailed
+            );
+            assert_eq!(
+                owner.sampler(),
+                &before,
+                "epoch/RNG staging must not publish on failure"
+            );
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+        let result = owner.execute_gpu(&mut ctx, &token).unwrap();
+        assert_eq!(
+            result.frame_index,
+            next.as_u64().unwrap() as usize,
+            "step {step}"
+        );
+        assert_eq!(result.sampler_epoch, step as u64 / 7);
+        assert_eq!(result.committed_trace_steps, step as u64 + 1);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
 }

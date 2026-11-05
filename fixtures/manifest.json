@@ -399,6 +399,11 @@
       "sha256": "f00e17b093b93f3641e64648e78483fb3b7a7e8998900616beca7ab22046fb75"
     },
     {
+      "path": "train-optim/native-uniform-schedule.json",
+      "bytes": 30771,
+      "sha256": "ff948f64d105fc5e2aee5d4d7f8572101c7201b626356ad932aa1d13ae7fd8eb"
+    },
+    {
       "path": "train-plan/README.md",
       "bytes": 862,
       "sha256": "f4fda48fc4ab3f3098b699d016b6c68f9ea733858e3fe0e4807518a45ceb5932"

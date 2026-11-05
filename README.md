@@ -66,7 +66,9 @@ messages do not establish healthy production training or paired-seed parity.
 The [production sampling evidence](docs/phase-5/sampling-order-evidence.md)
 also shows that the reference's default disk cache consumes completed decode
 jobs in completion order: a controlled sampler seed alone does not fix consumed
-frames. CPU-cache diagnostics and default disk semantics have separate gates;
+frames. The opt-in owner now uses the [native uniform/B1 issue schedule](docs/phase-5/native-uniform-schedule.md)
+with persistent MT19937-64 and shape-group state. CPU/no-validation diagnostics
+and default disk semantics have separate gates;
 Rust's ordered prefetch must be recorded as a difference until parity is proven.
 
 The [configuration oracle](tools/strategy-golden/README.md) now checks all 251
