@@ -120,6 +120,10 @@ S06 多尺度的[独立原版观察](native-multiscale-evidence.md)已确认部�
 单行列样例的实际反向与标量 FD 不同；实现需分别对照原版 VJP 与可严格求导样例，
 不改写参考策略，不扩大误差门限。该观察已由受限 CPU/WGSL 多尺度 consumer 消费，完整感知分支与常驻训练仍开放。
 
+S07 的[步内 raw raster consumer](native-owner-score-binding.md)已将当前 forward/loss
+与 pre-update model/frame/logical step 绑定并事务发布；conditioning、refinement 消费
+及默认 worker 路径仍开放，不以诊断 raw score 完成 S07。
+
 ## 5. 第四批：S12–S15，完整 refinement
 
 归属 P5-F03，依赖 S07 实际评分图、S08/S11 实际状态布局及 S09 提交边界。
