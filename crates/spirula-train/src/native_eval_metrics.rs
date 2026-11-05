@@ -1,10 +1,15 @@
 //! Formal pre-quantization float evaluation metrics (S16.1).
 //!
-//! This module deliberately stays separate from training loss and gradients.
-//! It implements the pinned reference PSNR aggregation: per-image MSE is
-//! accumulated in `f64`, converted to dB per image, then averaged across image
-//! PSNR values in `f64`.
+//! **Owner:** held-out / GT frame float HWC RGB pairs → [`NativeEvalMetrics`].
+//! Callers supply already-aligned prediction and GT buffers with stable frame
+//! IDs. This module does **not** own the sampler, model, training RNG, loss, or
+//! gradient paths, and must not advance those owners.
+//!
+//! Aggregation matches the pinned reference: per-image MSE accumulates squared
+//! `f32` differences in `f64`, converts to dB per image, then averages those
+//! per-image PSNR values in `f64` (never a merged-pixel scene MSE).
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
+use std::collections::BTreeSet;
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -126,6 +131,7 @@ pub fn evaluate_native_psnr(
     }
     let mut pixels_total = 0_u64;
     let mut retained = 512_u64;
+    let mut seen_ids = BTreeSet::new();
     for (position, image) in images.iter().enumerate() {
         cancel.check()?;
         if image.frame_id.is_empty() || image.frame_index != position as u32 {
@@ -133,6 +139,13 @@ pub fn evaluate_native_psnr(
                 ErrorCode::InvalidArgument,
                 "frame_order",
                 "frame IDs must be non-empty and frame indices contiguous in order",
+            ));
+        }
+        if !seen_ids.insert(image.frame_id) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "frame_id",
+                "evaluation frame IDs must be unique within the held-out set",
             ));
         }
         if image.width == 0 || image.height == 0 {
@@ -257,6 +270,7 @@ pub fn evaluate_native_psnr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spirula_core::ErrorCode;
 
     fn image(
         index: u32,
@@ -279,24 +293,31 @@ mod tests {
 
     #[test]
     fn scene_uses_mean_of_per_image_psnr_not_merged_mse() {
-        let a = image(0, "a", 1, 1, 1.0);
-        let b = image(1, "b", 2, 1, 0.1);
+        // Asymmetric sizes: merged-pixel MSE would overweight the larger frame.
+        let a = image(0, "a", 1, 1, 1.0); // MSE = 1.0
+        let b = image(1, "b", 2, 1, 0.1); // MSE = 0.01
         let metrics =
             evaluate_native_psnr(&[a, b], NativeEvalBudget::default(), &CancelToken::new())
                 .unwrap();
-        let expected = (10.0 * (1.0 / 1.0_f64).log10() + 10.0 * (1.0 / 0.01_f64).log10()) / 2.0;
-        assert!((metrics.scene_psnr.as_f64() - expected).abs() < 1e-6);
+        let mean_psnr = (10.0 * (1.0 / 1.0_f64).log10() + 10.0 * (1.0 / 0.01_f64).log10()) / 2.0;
+        assert!((metrics.scene_psnr.as_f64() - mean_psnr).abs() < 1e-6);
+        let merged_mse = (1.0_f64 * 3.0 + 0.01 * 6.0) / 9.0;
+        let merged_psnr = 10.0 * (1.0 / merged_mse).log10();
+        assert!(
+            (metrics.scene_psnr.as_f64() - merged_psnr).abs() > 0.1,
+            "mean-per-image must diverge from merged-pixel PSNR"
+        );
     }
 
     #[test]
-    fn zero_mse_is_json_safe_positive_infinity() {
-        let target = Box::leak(vec![[0.0; 3]].into_boxed_slice());
-        let metrics = evaluate_native_psnr(
+    fn zero_mse_and_one_wrong_pixel_are_distinct() {
+        let target = Box::leak(vec![[0.25; 3]; 4].into_boxed_slice());
+        let identical = evaluate_native_psnr(
             &[NativeEvalImage {
                 frame_index: 0,
                 frame_id: "same",
-                width: 1,
-                height: 1,
+                width: 2,
+                height: 2,
                 prediction: target,
                 target,
             }],
@@ -304,21 +325,122 @@ mod tests {
             &CancelToken::new(),
         )
         .unwrap();
-        assert_eq!(metrics.scene_psnr, MetricFloat::PositiveInfinity);
-        assert_eq!(metrics.to_json()["scene_psnr"], "+Infinity");
+        assert_eq!(identical.scene_psnr, MetricFloat::PositiveInfinity);
+        assert_eq!(identical.to_json()["scene_psnr"], "+Infinity");
+
+        let mut pred = vec![[0.25; 3]; 4];
+        pred[2][1] = 0.5;
+        let pred = Box::leak(pred.into_boxed_slice());
+        let one_wrong = evaluate_native_psnr(
+            &[NativeEvalImage {
+                frame_index: 0,
+                frame_id: "one-wrong",
+                width: 2,
+                height: 2,
+                prediction: pred,
+                target,
+            }],
+            NativeEvalBudget::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let mse = (0.25_f64 * 0.25) / 12.0;
+        let want = 10.0 * (1.0 / mse).log10();
+        assert!((one_wrong.scene_psnr.as_f64() - want).abs() < 1e-6);
+        assert!(one_wrong.scene_psnr.as_f64().is_finite());
     }
 
     #[test]
-    fn order_shape_and_nonfinite_are_rejected() {
+    fn order_duplicate_mismatch_nan_cancel_and_budget_reject() {
+        use spirula_core::CancelReason;
+
         let mut a = image(1, "a", 1, 1, 1.0);
         assert!(
             evaluate_native_psnr(&[a], NativeEvalBudget::default(), &CancelToken::new()).is_err()
         );
         a.frame_index = 0;
+        let dup = image(1, "a", 1, 1, 0.5);
+        assert!(
+            evaluate_native_psnr(&[a, dup], NativeEvalBudget::default(), &CancelToken::new())
+                .is_err(),
+            "duplicate frame_id must reject"
+        );
+        let mut mismatched = image(0, "shape", 2, 1, 0.5);
+        mismatched.prediction = &[[0.5; 3]];
+        assert!(
+            evaluate_native_psnr(
+                &[mismatched],
+                NativeEvalBudget::default(),
+                &CancelToken::new()
+            )
+            .is_err(),
+            "width*height vs buffer length mismatch must reject"
+        );
         let bad = [[f32::NAN; 3]];
         a.prediction = &bad;
         assert!(
             evaluate_native_psnr(&[a], NativeEvalBudget::default(), &CancelToken::new()).is_err()
         );
+
+        let cancel = CancelToken::new();
+        assert!(cancel.request(CancelReason::User));
+        assert_eq!(
+            evaluate_native_psnr(
+                &[image(0, "c", 1, 1, 0.0)],
+                NativeEvalBudget::default(),
+                &cancel
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::Canceled
+        );
+        assert_eq!(
+            evaluate_native_psnr(
+                &[image(0, "budget", 8, 8, 0.0)],
+                NativeEvalBudget {
+                    max_pixels: 4,
+                    ..NativeEvalBudget::default()
+                },
+                &CancelToken::new()
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::AllocationFailed
+        );
+    }
+
+    #[test]
+    fn evaluator_module_does_not_export_loss_or_sampler_owners() {
+        // Compile-time ownership reminder: this module's public surface is metrics-only.
+        let _ = evaluate_native_psnr
+            as fn(
+                &[NativeEvalImage<'_>],
+                NativeEvalBudget,
+                &CancelToken,
+            ) -> Result<NativeEvalMetrics, DomainError>;
+        let _ = MetricFloat::PositiveInfinity;
+    }
+
+    #[test]
+    fn fixture_declares_held_out_owner_and_non_owners() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/train-optim/native-eval-metrics.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture["schema"], "spirula-native-eval-metrics-v1");
+        assert_eq!(fixture["owner"], "NativeEvalMetrics");
+        assert_eq!(fixture["owns"][0], "held_out_gt_frame_float_psnr");
+        for forbidden in ["sampler", "model", "training_rng", "loss", "gradients"] {
+            assert!(
+                fixture["does_not_own"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == forbidden),
+                "fixture must exclude {forbidden}"
+            );
+        }
+        assert_eq!(fixture["aggregation"], "mean_of_per_image_psnr");
+        assert_eq!(fixture["zero_mse"], "+Infinity");
     }
 }

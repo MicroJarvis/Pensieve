@@ -314,6 +314,11 @@
       "sha256": "3c3f98f9b4d92982ffa9fe101b6535dee76b111629e6ab403b2df3a710f8db6e"
     },
     {
+      "path": "train-optim/native-eval-metrics.json",
+      "bytes": 1588,
+      "sha256": "701af16bcbf89090cdb089f5f6bae4645827e0870bf16330de4ba74f18cd5648"
+    },
+    {
       "path": "train-optim/native-fp32-100.json",
       "bytes": 1046015,
       "sha256": "45c547a53e14f46ffd7cd0bd9f3de5520755a5536a23204b3ba7daa50926ecac"
@@ -354,6 +359,16 @@
       "sha256": "6c50ca3236dd31b947fd6e1dd55a873dfa292299950d25eb280403b7ac619057"
     },
     {
+      "path": "train-optim/native-raster-score-oracle.json",
+      "bytes": 1758,
+      "sha256": "5927b77fdae4272b3a05ef8a25e287be8b08bc52a9ae1f9cafa2aa63968f7462"
+    },
+    {
+      "path": "train-optim/native-raster-score.json",
+      "bytes": 2931,
+      "sha256": "6444e8d1d87de7084d579b7113f6be90ac6ad1703c4b4d23edbad0e24c6014a4"
+    },
+    {
       "path": "train-optim/native-rgb-loss.json",
       "bytes": 144136,
       "sha256": "ebc8676a9a33bd4d8df21a5900d8768d1255f35562c79280cd77d26b946f56f9"
@@ -367,16 +382,6 @@
       "path": "train-optim/native-score-map.json",
       "bytes": 1809338,
       "sha256": "9c8240240606f02b41c01647331af2ac8803f3b6d229d752352c663318b66f52"
-    },
-    {
-      "path": "train-optim/native-raster-score-oracle.json",
-      "bytes": 1758,
-      "sha256": "5927b77fdae4272b3a05ef8a25e287be8b08bc52a9ae1f9cafa2aa63968f7462"
-    },
-    {
-      "path": "train-optim/native-raster-score.json",
-      "bytes": 2931,
-      "sha256": "6444e8d1d87de7084d579b7113f6be90ac6ad1703c4b4d23edbad0e24c6014a4"
     },
     {
       "path": "train-optim/native-ssim-bt.json",

@@ -1,0 +1,48 @@
+{
+  "schema": "spirula-native-eval-metrics-v1",
+  "contract": "S16.1",
+  "owner": "NativeEvalMetrics",
+  "owns": ["held_out_gt_frame_float_psnr"],
+  "does_not_own": ["sampler", "model", "training_rng", "loss", "gradients"],
+  "aggregation": "mean_of_per_image_psnr",
+  "zero_mse": "+Infinity",
+  "cases": [
+    {
+      "id": "asymmetric_mean_vs_merged",
+      "frames": [
+        {"frame_index": 0, "frame_id": "a", "width": 1, "height": 1, "pred": 1.0, "gt": 0.0},
+        {"frame_index": 1, "frame_id": "b", "width": 2, "height": 1, "pred": 0.1, "gt": 0.0}
+      ],
+      "expect_scene_psnr_mean": 10.0,
+      "note": "mean of {0 dB, 20 dB}=10; merged-pixel PSNR differs"
+    },
+    {
+      "id": "identical_zero_mse",
+      "frames": [
+        {"frame_index": 0, "frame_id": "same", "width": 2, "height": 2, "pred": 0.25, "gt": 0.25}
+      ],
+      "expect_scene_psnr": "+Infinity"
+    },
+    {
+      "id": "one_wrong_pixel",
+      "frames": [
+        {
+          "frame_index": 0,
+          "frame_id": "one-wrong",
+          "width": 2,
+          "height": 2,
+          "gt": 0.25,
+          "wrong_pixel": {"index": 2, "channel": 1, "value": 0.5}
+        }
+      ],
+      "expect_mse": 0.005208333333333333,
+      "note": "(0.25^2)/12"
+    },
+    {"id": "reject_wrong_order", "error": "frame_order"},
+    {"id": "reject_duplicate_id", "error": "frame_id"},
+    {"id": "reject_shape_mismatch", "error": "image_shape"},
+    {"id": "reject_nan", "error": "pixels"},
+    {"id": "reject_cancel", "error": "Canceled"},
+    {"id": "reject_pixel_budget", "error": "AllocationFailed"}
+  ]
+}
