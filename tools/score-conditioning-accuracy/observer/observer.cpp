@@ -47,8 +47,8 @@ void bits(const std::vector<float>& v) {
 
 
 
-// Actual LCG initializer. Emit this variable's value (1374607890), never a
-// duplicate decimal literal that can drift from the initializer bits.
+// Single LCG initializer. Emit `seed` itself (before next()), never a second
+// hard-coded decimal that can drift from these bits (=1374607890).
 uint32_t seed = 0x51eeda12u;
 uint32_t next() {
   seed = 1664525u * seed + 1013904223u;
@@ -60,10 +60,8 @@ float fb(uint32_t u) {
   return f;
 }
 int main() {
-  const uint32_t seed_init = 0x51eeda12u;
-  seed = seed_init;
   std::cout << "{\"scope\":\"new_independent_primitive_holdout\",\"seed\":"
-            << seed_init << ",\"cases\":[";
+            << seed << ",\"cases\":[";
   bool first = true;
 for(float power:{-3.f,-2.f,-.5f,0.f,.1f,.25f,.5f,.75f,1.f,1.5f,2.f,2.5f,3.f,4.f,8.f,16.f}){
  std::vector<float> input;for(int i=0;i<128;i++){uint32_t a=next(),b=next();input.push_back(fb(((121u+a%13u)<<23u)|(b&0x7fffffu)));}

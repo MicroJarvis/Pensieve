@@ -1,10 +1,12 @@
 """Counterexamples that must not be classified away as PASS."""
 from __future__ import annotations
 
+import io
 import json
 import struct
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 
@@ -17,6 +19,7 @@ from score_cond_accuracy.classify import (  # noqa: E402
     classify_point,
     classify_power,
 )
+from score_cond_accuracy.cli import main as cli_main  # noqa: E402
 from score_cond_accuracy.report import full_report  # noqa: E402
 from score_cond_accuracy.schema import SchemaError, validate_holdout_document  # noqa: E402
 
@@ -63,6 +66,35 @@ class MutantTests(unittest.TestCase):
         v = classify_point(point, "cpu")
         self.assertEqual(v.status, Status.FAIL)
         self.assertIn("preprimitive", v.reason)
+
+    def test_gpu_input_identity_drift_fails_before_envelope(self):
+        x = bits(2.0)
+        point = _base_point(gpu_in_bits=x + 1)
+        for which in ("native", "cpu", "gpu"):
+            v = classify_point(point, which)
+            self.assertEqual(v.status, Status.FAIL)
+            self.assertIn("preprimitive", v.reason)
+
+    def test_rank_branch_field_rejected(self):
+        point = _base_point(rank=3)
+        self.assertEqual(classify_point(point, "native").status, Status.REJECT)
+
+    def test_quantile_mode_branch_rejected(self):
+        point = _base_point()
+        point["mode"] = "quantile"
+        # Schema path
+        doc = {
+            "schema": "spirula.primitive-holdout.v1",
+            "contract": "primitive-contract-v1",
+            "seed": 0x51EEDA12,
+            "raw_capture_reported_seed": 1374603794,
+            "protocol": "mutant",
+            "points": [point],
+        }
+        with self.assertRaises(SchemaError):
+            validate_holdout_document(doc)
+        # Direct classifier also rejects unknown strategy labels.
+        self.assertEqual(classify_point(point, "native").status, Status.REJECT)
 
     def test_power1_input_mutation_fails(self):
         x = bits(3.0)
@@ -124,6 +156,41 @@ class MutantTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             validate_holdout_document({"schema": "spirula.primitive-holdout.v1"})
 
+    def test_seed_mutation_rejected(self):
+        doc = {
+            "schema": "spirula.primitive-holdout.v1",
+            "contract": "primitive-contract-v1",
+            "seed": 1374603794,  # mislabel must not authenticate as generator
+            "raw_capture_reported_seed": 1374603794,
+            "protocol": "mutant",
+            "points": [_base_point()],
+        }
+        with self.assertRaises(SchemaError):
+            validate_holdout_document(doc)
+
+    def test_raw_capture_seed_mutation_rejected(self):
+        doc = {
+            "schema": "spirula.primitive-holdout.v1",
+            "contract": "primitive-contract-v1",
+            "seed": 0x51EEDA12,
+            "raw_capture_reported_seed": 0x51EEDA12,  # must stay the mislabel
+            "protocol": "mutant",
+            "points": [_base_point()],
+        }
+        with self.assertRaises(SchemaError):
+            validate_holdout_document(doc)
+
+    def test_missing_raw_capture_seed_rejected(self):
+        doc = {
+            "schema": "spirula.primitive-holdout.v1",
+            "contract": "primitive-contract-v1",
+            "seed": 0x51EEDA12,
+            "protocol": "mutant",
+            "points": [_base_point()],
+        }
+        with self.assertRaises(SchemaError):
+            validate_holdout_document(doc)
+
     def test_nonfinite_bits_rejected(self):
         doc = {
             "schema": "spirula.primitive-holdout.v1",
@@ -151,7 +218,40 @@ class MutantTests(unittest.TestCase):
             path.write_text(json.dumps(src))
             report = full_report(path)
             self.assertTrue(report["schema_ok"])
+            self.assertFalse(report["ok"])
             self.assertGreater(report["primitive"]["classifications_total"].get("FAIL", 0), 0)
+
+    def test_incomplete_holdout_cli_nonzero(self):
+        """All-UNCLASSIFIED must not look like validated pass (CLI exit 3, ok=false)."""
+        x = 1  # subnormal
+        point = _base_point(
+            native_in_bits=x,
+            cpu_in_bits=x,
+            gpu_in_bits=x,
+            native_bits=bits(1.0),
+            cpu_bits=bits(1.0),
+            gpu_bits=bits(1.0),
+        )
+        doc = {
+            "schema": "spirula.primitive-holdout.v1",
+            "contract": "primitive-contract-v1",
+            "seed": 0x51EEDA12,
+            "raw_capture_reported_seed": 1374603794,
+            "protocol": "mutant-incomplete",
+            "points": [point],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "incomplete.json"
+            path.write_text(json.dumps(doc))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = cli_main(["check-holdout", "--fixture", str(path)])
+            report = json.loads(buf.getvalue())
+            self.assertEqual(code, 3)
+            self.assertTrue(report["schema_ok"])
+            self.assertTrue(report["incomplete"])
+            self.assertFalse(report["ok"])
+            self.assertFalse(report["all_classified_pass"])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,9 @@
 
 `observer.cpp` is the frozen capture source for the 2560-point holdout. It calls
 the **original** `normalize_clip_map_inplace_tensor` (no hand-written C++
-pow/fit). Seed `0x51eeda12` (`1374603794`).
+pow/fit). Actual LCG seed variable `0x51eeda12` (=**1374607890**). The original
+external capture JSON mislabeled seed as `1374603794`; that label is preserved
+only as `raw_capture_reported_seed` metadata — do not treat it as the generator.
 
 ## Rebuild notes (offline, archived pin)
 
