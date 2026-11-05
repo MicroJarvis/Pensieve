@@ -20,5 +20,6 @@ dataset IDs, split, preprocessing, model endpoint, and paired reference runs
 
 ## Evidence
 
-- Focused: `cargo test -p spirula-train native_eval_metrics -- --nocapture`
+- Focused: `cargo test -p spirula-train --lib native_eval_metrics` → 5/5
 - Fixture: `fixtures/train-optim/native-eval-metrics.json`
+- Full verify: `cargo run -p spirula-xtask -- verify` → **8/8（192.2 s）**, tip `21f2053`
