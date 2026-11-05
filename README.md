@@ -196,9 +196,9 @@ training-forward saved state and P4-F08 supplies the CPU raster/compositing
 VJP reference. A bounded GPU training path with host L2/Adam and early CLI/UI
 probes exists; complete reference training strategy parity remains pending.
 Plan current work is **P5-F02** in
-[docs/project-plan.md](docs/project-plan.md) (S06 restricted raw densify/score-map
-on plain+BT dual-map + multiscale fold; see
-[docs/phase-5/native-score-map.md](docs/phase-5/native-score-map.md)). GPU diagnose (enumerate,
+[docs/project-plan.md](docs/project-plan.md) (S06–S07 score-map and
+[pixel→per-splat raster score](docs/phase-5/native-raster-score.md) with
+DeviceF32 f32 reduction lanes). GPU diagnose (enumerate,
 `--device`, `--resources`, or `--compute`) and smoke (`spirula-gpu-smoke`;
 not application/train/UI readiness; surface remains honest unsupported / not a
 present-pass claim). Minimal portable package (owner `spirula-xtask`; no signed

@@ -96,19 +96,20 @@ fn map_for(name: &str, w: u32, h: u32) -> Vec<f32> {
     }
 }
 
-/// Measured 2026-11-04: Rust DeviceF32 sequential vs original atomic f32 capture.
-/// Not a widened 2e-5 claim — Sum envelopes are the observed absolute residuals.
+/// Measured DeviceF32 sequential vs original atomic f32 capture.
+/// True f32 num/den/max lanes (2026-11-05) shrink Sum slightly vs mixed
+/// f32-coverage/f64-lane; residual is ordering vs the original atomic capture,
+/// not a widened 2e-5 claim.
 fn oracle_abs_envelope(mode: DensifyAccumMode, map: &str) -> f32 {
-    // Measured 2026-11-04 maxima plus one float ULP of slack so equality at the
-    // reported maxabs does not flake (e.g. 0.036301613 vs 0.0363016).
+    // Measured maxabs + tiny ULP slack so equality at the reported peak does not flake.
     match (mode, map) {
         (DensifyAccumMode::Max, _) => 2e-6,
-        (DensifyAccumMode::Sum, "ones") => 0.036302,
-        (DensifyAccumMode::Sum, "const07") => 0.025412,
-        (DensifyAccumMode::Sum, "rect") => 0.01,
+        (DensifyAccumMode::Sum, "ones") => 0.036301,
+        (DensifyAccumMode::Sum, "const07") => 0.025408,
+        (DensifyAccumMode::Sum, "rect") => 5e-6,
         (DensifyAccumMode::Avg, "ones") => 2e-6,
-        (DensifyAccumMode::Avg, "const07") => 1.1e-5,
-        (DensifyAccumMode::Avg, "rect") => 0.001031,
+        (DensifyAccumMode::Avg, "const07") => 1e-6,
+        (DensifyAccumMode::Avg, "rect") => 0.001028,
         _ => 0.05,
     }
 }
@@ -260,6 +261,108 @@ fn device_f32_respects_oracle_measured_envelopes() {
                 "DeviceF32 vs oracle {}/{}[{i}]: got {g} want {want} abs={abs} envelope={envelope}",
                 mode.as_str(),
                 map_name
+            );
+        }
+    }
+}
+
+#[test]
+fn max_mode_negative_map_uses_signed_value_domain() {
+    // Zero-init Max + value-domain max(f32): all-negative map stays 0 (C++ fmaxf).
+    // Unsigned bit atomicMax would prefer large-magnitude negatives — must not.
+    let req = request();
+    let state = forward(&req);
+    let n = (state.width * state.height) as usize;
+    let f32_opts = RasterScoreOptions {
+        arithmetic: ScoreArithmetic::DeviceF32,
+        ..RasterScoreOptions::default()
+    };
+    let all_neg = CpuRasterScore::run(
+        &state,
+        &vec![-1.0_f32; n],
+        DensifyAccumMode::Max,
+        ScoreMapIdentity::DiagnosticProcessed {
+            label: "max-all-neg".into(),
+        },
+        f32_opts,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(
+        all_neg
+            .scores
+            .iter()
+            .all(|s| s.accum_weight == 0.0 && s.max_weight >= 0.0),
+        "all-negative Max must remain at zero-init"
+    );
+
+    let mut mixed = vec![-10.0_f32; n];
+    // Plant a positive lobe where coverage exists (center of the small image).
+    for y in 4..8 {
+        for x in 6..10 {
+            mixed[(y * state.width + x) as usize] = 0.5;
+        }
+    }
+    let mixed_out = CpuRasterScore::run(
+        &state,
+        &mixed,
+        DensifyAccumMode::Max,
+        ScoreMapIdentity::DiagnosticProcessed {
+            label: "max-mixed-signed".into(),
+        },
+        f32_opts,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(
+        mixed_out
+            .scores
+            .iter()
+            .all(|s| s.accum_weight >= 0.0 && s.accum_weight.is_finite()),
+        "signed Max must never prefer negative map*w over zero-init"
+    );
+    assert!(
+        mixed_out.scores.iter().any(|s| s.accum_weight > 0.0),
+        "positive lobe must produce a positive Max score"
+    );
+
+    let Some(mut ctx) = open_gpu() else {
+        eprintln!("skipping GPU negative-Max check (no adapter)");
+        return;
+    };
+    if !ctx.backend_is_host() {
+        return;
+    }
+    for map in [vec![-1.0_f32; n], mixed] {
+        let cpu = CpuRasterScore::run(
+            &state,
+            &map,
+            DensifyAccumMode::Max,
+            ScoreMapIdentity::PublishedRaw,
+            f32_opts,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let (gpu, _) = GpuRasterScore::run_cancellable(
+            &mut ctx,
+            &req,
+            &state,
+            &map,
+            DensifyAccumMode::Max,
+            ScoreMapIdentity::PublishedRaw,
+            GpuRasterScoreOptions {
+                cpu: f32_opts,
+                ..GpuRasterScoreOptions::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+        for (c, g) in cpu.scores.iter().zip(&gpu.scores) {
+            assert!(
+                (c.accum_weight - g.accum_weight).abs() <= 2e-5,
+                "GPU Max signed CAS vs DeviceF32: {} vs {}",
+                c.accum_weight,
+                g.accum_weight
             );
         }
     }
