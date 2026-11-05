@@ -258,6 +258,16 @@ pub struct RasterScoreOutput {
 
 impl RasterScoreOutput {
     pub fn validate(&self, source_count: usize) -> Result<(), DomainError> {
+        self.validate_cancellable(source_count, &CancelToken::new())
+    }
+
+    /// Validate large source arrays with the caller's cooperative cancellation.
+    pub fn validate_cancellable(
+        &self,
+        source_count: usize,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
         if self.contract_version != RASTER_SCORE_CONTRACT_VERSION {
             return Err(error(
                 ErrorCode::UnsupportedVersion,
@@ -288,7 +298,10 @@ impl RasterScoreOutput {
                     "avg mode requires planar num/den lanes",
                 ));
             }
-            for (&num, &den) in self.avg_num.iter().zip(&self.avg_den) {
+            for (i, (&num, &den)) in self.avg_num.iter().zip(&self.avg_den).enumerate() {
+                if i.is_multiple_of(256) {
+                    cancel.check()?;
+                }
                 if !num.is_finite() || !den.is_finite() || den < 0.0 {
                     return Err(error(
                         ErrorCode::ValueOutOfRange,
@@ -306,6 +319,9 @@ impl RasterScoreOutput {
         }
         let mut contrib_sum = 0u64;
         for (i, s) in self.scores.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
             if s.source_index as usize != i
                 || !s.accum_weight.is_finite()
                 || !s.max_weight.is_finite()
@@ -342,7 +358,7 @@ impl RasterScoreOutput {
                 "raster score counters or byte bounds are inconsistent",
             ));
         }
-        Ok(())
+        cancel.check()
     }
 
     fn retained_from_capacities(&self) -> u64 {
@@ -823,6 +839,282 @@ impl CpuRasterScore {
         }
         Ok(())
     }
+
+    /// Staged/nonresident DeviceF32 lane fold (`EngineTrainStep::_fold_accum_weight`).
+    ///
+    /// Max → f32 max; Sum/Avg → sequential f32 add. Avg folds **planar** num/den
+    /// and must call [`Self::finalize_avg_f32`] once after the batch. This is **not** a
+    /// source-bound aggregator: model/step/ordered frame IDs belong on the owner
+    /// publication contract. Requires a validated [`ScoreArithmetic::DeviceF32`]
+    /// frame and finite destinations; on `Err` leaves `dest_num`/`dest_den`
+    /// unchanged. Scratch allocation is bounded by `max_host_bytes`.
+    pub fn accumulate_device_f32_frame(
+        dest_num: &mut [f32],
+        dest_den: &mut [f32],
+        frame: &RasterScoreOutput,
+        cancel: &CancelToken,
+        max_host_bytes: u64,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        if frame.arithmetic != ScoreArithmetic::DeviceF32 {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "arithmetic",
+                "production fold requires DeviceF32 frames; ReferenceF64 is diagnostic only",
+            ));
+        }
+        frame.validate_cancellable(dest_num.len(), cancel)?;
+        require_finite_dest(dest_num, "accum_dest_num", cancel)?;
+        match frame.mode {
+            DensifyAccumMode::None => {
+                return Err(error(
+                    ErrorCode::InvalidArgument,
+                    "mode",
+                    "cannot fold None mode",
+                ));
+            }
+            DensifyAccumMode::Avg => {
+                if dest_den.len() != dest_num.len() {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "avg_lanes",
+                        "avg DeviceF32 fold requires planar num/den destinations",
+                    ));
+                }
+                require_finite_nonneg_dest(dest_den, "accum_dest_den", cancel)?;
+            }
+            DensifyAccumMode::Max | DensifyAccumMode::Sum => {}
+        }
+        let scratch_bytes =
+            device_f32_fold_scratch_bytes(dest_num.len(), frame.mode == DensifyAccumMode::Avg)?;
+        if scratch_bytes > max_host_bytes {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "DeviceF32 fold scratch exceeds admitted host budget",
+            ));
+        }
+        let mut next_num = Vec::new();
+        next_num.try_reserve_exact(dest_num.len()).map_err(|_| {
+            error(
+                ErrorCode::AllocationFailed,
+                "accum_buffer",
+                "DeviceF32 fold scratch reserve failed",
+            )
+        })?;
+        if next_num.capacity() != dest_num.len() {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "accum_buffer",
+                "DeviceF32 fold scratch capacity exceeds admitted bound",
+            ));
+        }
+        for chunk in dest_num.chunks(256) {
+            cancel.check()?;
+            next_num.extend_from_slice(chunk);
+        }
+        let mut next_den = Vec::new();
+        if frame.mode == DensifyAccumMode::Avg {
+            next_den.try_reserve_exact(dest_den.len()).map_err(|_| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "accum_buffer",
+                    "DeviceF32 fold den scratch reserve failed",
+                )
+            })?;
+            if next_den.capacity() != dest_den.len() {
+                return Err(error(
+                    ErrorCode::AllocationFailed,
+                    "accum_buffer",
+                    "DeviceF32 fold den scratch capacity exceeds admitted bound",
+                ));
+            }
+            for chunk in dest_den.chunks(256) {
+                cancel.check()?;
+                next_den.extend_from_slice(chunk);
+            }
+        }
+        match frame.mode {
+            DensifyAccumMode::Max => {
+                for (i, (d, s)) in next_num.iter_mut().zip(&frame.scores).enumerate() {
+                    if i.is_multiple_of(256) {
+                        cancel.check()?;
+                    }
+                    let v = exact_device_f32(s.accum_weight)?;
+                    *d = d.max(v);
+                }
+            }
+            DensifyAccumMode::Sum => {
+                for (i, (d, s)) in next_num.iter_mut().zip(&frame.scores).enumerate() {
+                    if i.is_multiple_of(256) {
+                        cancel.check()?;
+                    }
+                    let v = exact_device_f32(s.accum_weight)?;
+                    *d += v;
+                    if !d.is_finite() {
+                        return Err(range("accum_term"));
+                    }
+                }
+            }
+            DensifyAccumMode::Avg => {
+                for i in 0..next_num.len() {
+                    if i.is_multiple_of(256) {
+                        cancel.check()?;
+                    }
+                    let num = exact_device_f32(frame.avg_num[i])?;
+                    let den = exact_device_f32(frame.avg_den[i])?;
+                    next_num[i] += num;
+                    next_den[i] += den;
+                    if !next_num[i].is_finite() || !next_den[i].is_finite() {
+                        return Err(range("accum_term"));
+                    }
+                }
+            }
+            DensifyAccumMode::None => unreachable!("rejected above"),
+        }
+        cancel.check()?;
+        // Exclusive, infallible commit: cancellation is observed before copying
+        // either lane so callers never receive a partially committed pair.
+        dest_num.copy_from_slice(&next_num);
+        if frame.mode == DensifyAccumMode::Avg {
+            dest_den.copy_from_slice(&next_den);
+        }
+        Ok(())
+    }
+
+    /// Finalize planar Avg lanes in f32 (`den > 0 ? num/den : 0`).
+    /// Rejects negative denominators. On `Err`, leaves `num` unchanged.
+    /// Scratch allocation is bounded by `max_host_bytes`.
+    pub fn finalize_avg_f32(
+        num: &mut [f32],
+        den: &[f32],
+        cancel: &CancelToken,
+        max_host_bytes: u64,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        if num.len() != den.len() {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "avg_finalize",
+                "num/den length mismatch",
+            ));
+        }
+        let scratch_bytes = (num.len() as u64)
+            .checked_mul(size_of::<f32>() as u64)
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "avg_finalize",
+                    "DeviceF32 finalize scratch size overflow",
+                )
+            })?;
+        if scratch_bytes > max_host_bytes {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "DeviceF32 finalize scratch exceeds admitted host budget",
+            ));
+        }
+        let mut next = Vec::new();
+        next.try_reserve_exact(num.len()).map_err(|_| {
+            error(
+                ErrorCode::AllocationFailed,
+                "avg_finalize",
+                "DeviceF32 finalize scratch reserve failed",
+            )
+        })?;
+        if next.capacity() != num.len() {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "avg_finalize",
+                "DeviceF32 finalize scratch capacity exceeds admitted bound",
+            ));
+        }
+        for (i, (&n, &d)) in num.iter().zip(den).enumerate() {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            if !n.is_finite() || !d.is_finite() {
+                return Err(range("avg_finalize"));
+            }
+            if d < 0.0 {
+                return Err(error(
+                    ErrorCode::ValueOutOfRange,
+                    "avg_finalize",
+                    "avg denominator must be nonnegative",
+                ));
+            }
+            let q = if d > 0.0 { n / d } else { 0.0 };
+            if !q.is_finite() {
+                return Err(range("avg_finalize"));
+            }
+            next.push(q);
+        }
+        cancel.check()?;
+        // Infallible commit after the last cancellation boundary.
+        num.copy_from_slice(&next);
+        Ok(())
+    }
+}
+
+fn require_finite_dest(dest: &[f32], field: &str, cancel: &CancelToken) -> Result<(), DomainError> {
+    for chunk in dest.chunks(256) {
+        cancel.check()?;
+        if chunk.iter().any(|v| !v.is_finite()) {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                field,
+                "DeviceF32 fold destination must be finite",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_finite_nonneg_dest(
+    dest: &[f32],
+    field: &str,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    require_finite_dest(dest, field, cancel)?;
+    for chunk in dest.chunks(256) {
+        cancel.check()?;
+        if chunk.iter().any(|v| *v < 0.0) {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                field,
+                "DeviceF32 Avg destination denominator must be nonnegative",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn device_f32_fold_scratch_bytes(len: usize, with_den: bool) -> Result<u64, DomainError> {
+    let lanes = if with_den { 2u64 } else { 1u64 };
+    (len as u64)
+        .checked_mul(lanes)
+        .and_then(|v| v.checked_mul(size_of::<f32>() as u64))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "accum_buffer",
+                "DeviceF32 fold scratch size overflow",
+            )
+        })
+}
+
+/// DeviceF32 lanes are f32 values promoted to f64. Reject forged non-f32 payloads.
+fn exact_device_f32(v: f64) -> Result<f32, DomainError> {
+    let f = v as f32;
+    if !f.is_finite() || f64::from(f) != v {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "device_f32",
+            "DeviceF32 fold requires exact f32-representable lane values",
+        ));
+    }
+    Ok(f)
 }
 
 #[cfg(test)]
@@ -975,6 +1267,251 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    }
+
+    fn forged_device_frame(
+        version: u32,
+        mode: DensifyAccumMode,
+        accum: f64,
+        avg_num: Vec<f64>,
+        avg_den: Vec<f64>,
+    ) -> RasterScoreOutput {
+        RasterScoreOutput {
+            contract_version: version,
+            mode,
+            identity: ScoreMapIdentity::PublishedRaw,
+            arithmetic: ScoreArithmetic::DeviceF32,
+            width: 1,
+            height: 1,
+            scores: vec![SourceRasterScore {
+                source_index: 0,
+                accum_weight: accum,
+                max_weight: 0.5,
+                contributing_pixels: 1,
+            }],
+            avg_num,
+            avg_den,
+            processed_pixels: 1,
+            processed_layers: 1,
+            cutoff_skipped_layers: 0,
+            early_out_pixels: 0,
+            retained_host_bytes: 64,
+            host_peak_bound_bytes: 128,
+        }
+    }
+
+    #[test]
+    fn device_f32_fold_rejects_forged_frames_without_mutating() {
+        let cancel = CancelToken::new();
+        let mut num = [2.0_f32];
+        let mut den = [1.0_f32];
+        // Negative Avg denominator (validate rejects; dest unchanged).
+        let neg = forged_device_frame(
+            RASTER_SCORE_CONTRACT_VERSION,
+            DensifyAccumMode::Avg,
+            0.0,
+            vec![2.0],
+            vec![-1.0],
+        );
+        let budget = 64;
+        assert_eq!(
+            CpuRasterScore::accumulate_device_f32_frame(&mut num, &mut den, &neg, &cancel, budget)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ValueOutOfRange
+        );
+        assert_eq!(num, [2.0]);
+        assert_eq!(den, [1.0]);
+        // Wrong contract version.
+        let bad_ver = forged_device_frame(0, DensifyAccumMode::Sum, 1.0, vec![], vec![]);
+        assert_eq!(
+            CpuRasterScore::accumulate_device_f32_frame(
+                &mut num, &mut den, &bad_ver, &cancel, budget
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::UnsupportedVersion
+        );
+        assert_eq!(num, [2.0]);
+        // Non-f32-representable payload under DeviceF32 tag.
+        let non_f32 = forged_device_frame(
+            RASTER_SCORE_CONTRACT_VERSION,
+            DensifyAccumMode::Sum,
+            f64::from_bits(0x3ff0_0000_0000_0001),
+            vec![],
+            vec![],
+        );
+        assert_ne!(
+            f64::from(non_f32.scores[0].accum_weight as f32),
+            non_f32.scores[0].accum_weight
+        );
+        assert_eq!(
+            CpuRasterScore::accumulate_device_f32_frame(
+                &mut num, &mut den, &non_f32, &cancel, budget
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::ValueOutOfRange
+        );
+        assert_eq!(num, [2.0]);
+        // Nonfinite destinations must not be hidden by Max.
+        let ok_frame = forged_device_frame(
+            RASTER_SCORE_CONTRACT_VERSION,
+            DensifyAccumMode::Max,
+            2.0,
+            vec![],
+            vec![],
+        );
+        for bits in [
+            f32::NAN.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+        ] {
+            let mut bad = [f32::from_bits(bits)];
+            let mut unused = [];
+            assert_eq!(
+                CpuRasterScore::accumulate_device_f32_frame(
+                    &mut bad,
+                    &mut unused,
+                    &ok_frame,
+                    &cancel,
+                    budget
+                )
+                .unwrap_err()
+                .code(),
+                ErrorCode::ValueOutOfRange
+            );
+            assert_eq!(bad[0].to_bits(), bits);
+        }
+        assert_eq!(
+            CpuRasterScore::accumulate_device_f32_frame(&mut num, &mut den, &ok_frame, &cancel, 0)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AllocationFailed
+        );
+        assert_eq!(num, [2.0]);
+        // Finalize: negative den rejected; overflow leaves caller unchanged.
+        let before = [2.0_f32, f32::MAX];
+        let mut overflow = before;
+        assert_eq!(
+            CpuRasterScore::finalize_avg_f32(&mut overflow, &[-1.0, 1.0], &cancel, budget)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ValueOutOfRange
+        );
+        assert_eq!(overflow, before);
+        assert_eq!(
+            CpuRasterScore::finalize_avg_f32(&mut overflow, &[1.0, 0.5], &cancel, budget)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ValueOutOfRange
+        );
+        assert_eq!(overflow, before);
+        let cancel_now = CancelToken::new();
+        cancel_now.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            CpuRasterScore::finalize_avg_f32(&mut overflow, &[1.0, 1.0], &cancel_now, budget)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Canceled
+        );
+        assert_eq!(overflow, before);
+    }
+
+    #[test]
+    fn device_f32_avg_planar_fold_not_average_of_averages() {
+        let cancel = CancelToken::new();
+        // Zero-denominator / unequal coverage: planar num/den ≠ mean of finals.
+        let covered = forged_device_frame(
+            RASTER_SCORE_CONTRACT_VERSION,
+            DensifyAccumMode::Avg,
+            1.0,
+            vec![1.0],
+            vec![1.0],
+        );
+        let culled = forged_device_frame(
+            RASTER_SCORE_CONTRACT_VERSION,
+            DensifyAccumMode::Avg,
+            0.0,
+            vec![0.0],
+            vec![0.0],
+        );
+        let mut num = [0.0_f32];
+        let mut den = [0.0_f32];
+        let budget = 64;
+        CpuRasterScore::accumulate_device_f32_frame(&mut num, &mut den, &covered, &cancel, budget)
+            .unwrap();
+        CpuRasterScore::accumulate_device_f32_frame(&mut num, &mut den, &culled, &cancel, budget)
+            .unwrap();
+        let mut planar = num;
+        CpuRasterScore::finalize_avg_f32(&mut planar, &den, &cancel, budget).unwrap();
+        let avg_of_avgs = 0.5; // (1/1 + 0/0→0) / 2
+        assert!((planar[0] - 1.0).abs() <= 2e-5);
+        assert!((planar[0] - avg_of_avgs).abs() > 1e-3);
+    }
+
+    #[test]
+    fn device_f32_validation_observes_cancellation_for_large_source_arrays() {
+        let source_count = 1024;
+        let scores = (0..source_count)
+            .map(|i| SourceRasterScore {
+                source_index: i as u32,
+                accum_weight: 1.0,
+                max_weight: 0.5,
+                contributing_pixels: 1,
+            })
+            .collect();
+        let frame = RasterScoreOutput {
+            contract_version: RASTER_SCORE_CONTRACT_VERSION,
+            mode: DensifyAccumMode::Sum,
+            identity: ScoreMapIdentity::PublishedRaw,
+            arithmetic: ScoreArithmetic::DeviceF32,
+            width: 1,
+            height: 1,
+            scores,
+            avg_num: vec![],
+            avg_den: vec![],
+            processed_pixels: 1,
+            processed_layers: source_count as u64,
+            cutoff_skipped_layers: 0,
+            early_out_pixels: 0,
+            retained_host_bytes: 64,
+            host_peak_bound_bytes: 128,
+        };
+        let cancel = CancelToken::new();
+        let mut dest = vec![0.0; source_count];
+        CpuRasterScore::accumulate_device_f32_frame(
+            &mut dest,
+            &mut [],
+            &frame,
+            &cancel,
+            (source_count * 4) as u64,
+        )
+        .unwrap();
+        assert!(dest.iter().all(|v| *v == 1.0));
+
+        cancel.request(spirula_core::CancelReason::User);
+        let before = dest.clone();
+        assert_eq!(
+            frame
+                .validate_cancellable(source_count, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Canceled
+        );
+        assert_eq!(
+            CpuRasterScore::accumulate_device_f32_frame(
+                &mut dest,
+                &mut [],
+                &frame,
+                &cancel,
+                (source_count * 4) as u64,
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::Canceled
+        );
+        assert_eq!(dest, before);
     }
 
     #[test]

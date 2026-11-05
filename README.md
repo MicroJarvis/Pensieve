@@ -70,8 +70,10 @@ frames. The opt-in owner now uses the [native uniform/B1 issue schedule](docs/ph
 with persistent MT19937-64 and shape-group state. CPU/no-validation diagnostics
 and default disk semantics have separate gates. The restricted
 [homogeneous split-batch owner](docs/phase-5/native-split-batch.md) now consumes
-B2/B3 steps and shuffled short tails with one FP32 update and complete source IDs;
-batch scoring, heterogeneous admission and GPU-resident accumulation remain open;
+B2/B3 steps and shuffled short tails with one FP32 update and complete source IDs,
+plus homogeneous LossFull Max/Sum/Avg DeviceF32 score fold and transactional
+publication; conditioned/learned maps, heterogeneous admission and GPU-resident
+accumulation remain open;
 Rust's ordered prefetch must be recorded as a difference until parity is proven.
 
 The [configuration oracle](tools/strategy-golden/README.md) now checks all 251
