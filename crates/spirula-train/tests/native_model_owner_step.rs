@@ -423,8 +423,16 @@ fn make_owner_with_config(
     gpu: &GpuCapabilitySnapshot,
     config: TrainConfig,
 ) -> NativeModelOwnerStep {
+    make_owner_from_dataset(gpu, dataset(), config)
+}
+
+fn make_owner_from_dataset(
+    gpu: &GpuCapabilitySnapshot,
+    data: spirula_io::ParsedDataset,
+    config: TrainConfig,
+) -> NativeModelOwnerStep {
     let cancel = CancelToken::new();
-    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let prepared = PreparedDataset::prepare(data, &cancel).unwrap();
     let plan = plan_for(&prepared, config.clone(), gpu.clone());
     NativeModelOwnerStep::try_new(
         plan,
@@ -503,6 +511,90 @@ fn two_gpu_steps_default_vs_ablations_update_parameters() {
         "ablation 2-step GPU: default≠L2≠SSIMoff on means/moments; blur0=cfg(test) unit only; start_means_shared={}",
         start_means.len()
     );
+}
+
+#[test]
+fn same_owner_consumes_regularizer_and_view_radius_config() {
+    let Some(mut ctx) = open_gpu() else { return };
+    let cancel = CancelToken::new();
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let mut baseline = make_owner_with_config(&gpu, owner_config());
+    let mut config = owner_config();
+    config.opacity_reg = 0.5;
+    config.opacity_reg_decay_power = 0.0;
+    config.scale_regularization_weight = 0.25;
+    config.quat_norm_reg = 0.2;
+    config.max_screen_size = 0.01;
+    config.max_screen_size_penalty = 1.0;
+    config.reg_rendered_only = false;
+    config.use_scale_agnostic_mean = false;
+    let mut regularized = make_owner_with_config(&gpu, config);
+    let baseline_start = flatten_means(&baseline);
+    let regularized_start = flatten_means(&regularized);
+    assert_eq!(baseline_start, regularized_start);
+    let baseline_step = baseline.execute_gpu(&mut ctx, &cancel).unwrap();
+    let regularized_step = regularized.execute_gpu(&mut ctx, &cancel).unwrap();
+    assert_eq!(baseline_step.frame_index, regularized_step.frame_index);
+    assert_eq!(
+        baseline.lifecycle().steps(),
+        regularized.lifecycle().steps()
+    );
+    assert_ne!(flatten_means(&baseline), flatten_means(&regularized));
+    assert_ne!(
+        baseline.lifecycle().optimizer().first(),
+        regularized.lifecycle().optimizer().first()
+    );
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
+fn split_batch_regularizer_uses_max_radius_across_views() {
+    let Some(mut ctx) = open_gpu() else { return };
+    let cancel = CancelToken::new();
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let mut data = dataset();
+    let source = data.frames[0].clone();
+    data.frames = (0..4)
+        .map(|i| {
+            let mut frame = source.clone();
+            frame.image_id = i;
+            frame.name = format!("regularizer{i}.png");
+            frame
+        })
+        .collect();
+    data.split.train = (0..4).rev().collect();
+    data.split.eval.clear();
+    data.split.validation.clear();
+    let mut baseline_config = owner_config();
+    baseline_config.split_batch = true;
+    baseline_config.max_batch_per_epoch = 2;
+    baseline_config.densify_loss_map_mode = "none".into();
+    let mut regularized_config = baseline_config.clone();
+    regularized_config.opacity_reg = 0.5;
+    regularized_config.opacity_reg_decay_power = 0.0;
+    regularized_config.scale_regularization_weight = 0.25;
+    regularized_config.quat_norm_reg = 0.2;
+    regularized_config.max_screen_size = 0.01;
+    regularized_config.max_screen_size_penalty = 1.0;
+    regularized_config.reg_rendered_only = false;
+    let mut baseline = make_owner_from_dataset(&gpu, data.clone(), baseline_config);
+    let mut regularized = make_owner_from_dataset(&gpu, data, regularized_config);
+    let baseline_start = flatten_means(&baseline);
+    assert_eq!(baseline_start, flatten_means(&regularized));
+    let b = baseline.execute_gpu(&mut ctx, &cancel).unwrap();
+    let r = regularized.execute_gpu(&mut ctx, &cancel).unwrap();
+    assert_eq!(b.frame_indices, r.frame_indices);
+    assert_eq!(b.frame_indices.len(), 2);
+    assert_eq!(
+        baseline.lifecycle().steps(),
+        regularized.lifecycle().steps()
+    );
+    assert_eq!(flatten_means(&baseline), flatten_means(&regularized));
+    assert_ne!(
+        baseline.lifecycle().optimizer().first(),
+        regularized.lifecycle().optimizer().first()
+    );
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
 }
 
 #[test]

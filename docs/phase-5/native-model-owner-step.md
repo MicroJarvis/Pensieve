@@ -55,6 +55,12 @@ SSIM 组合切换、densify、checkpoint/resume、量化/fused、S09 常驻设�
 跳过；`SPIRULA_REQUIRE_RENDER_GPU=1` 下必须失败。独立审查前不跑完整
 `spirula-xtask verify`。
 
+追加的 regularizer owner 回归覆盖同一初态的 B1 与同尺寸 B2：有效的
+opacity/scale/quaternion/screen 配置会改变 optimizer moments，均保持相同的
+frame IDs、full-capacity ages 和资源归零；B2 使用各视图 full-capacity
+normalized radii 的 max 结果。当前仍是 opt-in owner 证据，默认 worker、量化/fused
+路径和完整多阶段训练未切换。
+
 ## Raw raster 诊断事务
 
 [步内绑定](native-owner-score-binding.md)复用真实 forward/loss 产生 Max/Sum/Avg raw 统计，
