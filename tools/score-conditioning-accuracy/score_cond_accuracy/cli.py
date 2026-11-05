@@ -36,11 +36,16 @@ def main(argv: list[str] | None = None) -> int:
             args.json_out.write_text(text + "\n")
         if not report.get("schema_ok"):
             return 2
-        prim = report["primitive"]["classifications_total"]
+        prim = report.get("primitive", {}).get("classifications_total", {})
         if prim.get("FAIL", 0) or prim.get("REJECT", 0):
             return 1
         # All-UNCLASSIFIED / incomplete must not look like a validated pass.
-        if report.get("incomplete") or not report.get("all_classified_pass"):
+        # `ok` is false whenever classification is incomplete — exit nonzero.
+        if (
+            report.get("incomplete")
+            or not report.get("all_classified_pass")
+            or not report.get("ok")
+        ):
             return 3
         return 0
     return 2

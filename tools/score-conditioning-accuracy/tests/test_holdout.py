@@ -76,15 +76,20 @@ class HoldoutTests(unittest.TestCase):
         self.assertTrue(report["schema_ok"])
         self.assertTrue(report["all_classified_pass"])
         self.assertFalse(report["incomplete"])
+        self.assertTrue(report["ok"])  # primitive classifications all PASS
+        self.assertEqual(report["seed"], 0x51EEDA12)
+        self.assertEqual(report["raw_capture_reported_seed"], 1374603794)
         totals = report["primitive"]["classifications_total"]
         self.assertEqual(totals.get("FAIL", 0), 0)
         self.assertEqual(totals.get("REJECT", 0), 0)
         self.assertEqual(totals.get("UNCLASSIFIED", 0), 0)
         self.assertEqual(sum(totals.values()), 2560 * 3)
         self.assertEqual(report["strict_abs_2e5"]["threshold"], 2e-5)
-        # Fixed abs evidence retained (not waived).
+        # Fixed abs evidence retained (not waived). Contract incomplete while
+        # these remain — ok/PASS does not clear them.
         self.assertEqual(report["strict_abs_2e5"]["cpu_vs_native_misses"], 135)
         self.assertEqual(report["strict_abs_2e5"]["gpu_vs_native_misses"], 466)
+        self.assertIn("not product parity", report["historical_absolute_gate_note"])
 
 
 if __name__ == "__main__":

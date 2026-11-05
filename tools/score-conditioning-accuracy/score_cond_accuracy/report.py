@@ -114,13 +114,21 @@ def full_report(path: Path) -> dict[str, Any]:
         return {
             "ok": False,
             "schema_ok": False,
+            "all_classified_pass": False,
+            "incomplete": True,
             "error": str(exc),
             "contract": CONTRACT_ID,
         }
     primitive = classify_holdout(doc)
     strict = scan_holdout_abs(doc["points"])
+    # `ok` means schema valid AND every classification PASS — not merely
+    # "document parsed". Incomplete / UNCLASSIFIED must never look like ok.
+    # Absolute 2e-5 misses stay visible separately and do not set ok by themselves.
+    primitive_ok = bool(primitive["all_classified_pass"]) and not bool(
+        primitive["incomplete"]
+    )
     return {
-        "ok": True,
+        "ok": primitive_ok,
         "schema_ok": True,
         "all_classified_pass": primitive["all_classified_pass"],
         "incomplete": primitive["incomplete"],
@@ -135,6 +143,7 @@ def full_report(path: Path) -> dict[str, Any]:
             "classic/options/boundary misses. This offline holdout is a separate "
             "primitive sample; holdout abs misses (if any) and production gate "
             "misses are both retained as evidence, not waived by envelopes. "
-            "Scalar PASS is not product parity."
+            "Scalar PASS / ok=true is not product parity and does not complete "
+            "the accuracy contract while abs misses remain."
         ),
     }

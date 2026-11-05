@@ -43,10 +43,19 @@ class EdgeTests(unittest.TestCase):
     def test_optional_power_float_must_match_bits(self):
         x = bits(2.0)
         pb = bits(2.0)
-        bad = classify_power(x, pb, bits(4.0), power=2.0000001)
-        # 2.0000001 may or may not pack differently; force mismatch via 3.0
+        # Human display must match canonical f32 power_bits.
         bad = classify_power(x, pb, bits(4.0), power=3.0)
         self.assertEqual(bad.status, Status.REJECT)
+        # bool / nonfinite human power rejected.
+        self.assertEqual(
+            classify_power(x, pb, bits(4.0), power=True).status, Status.REJECT
+        )
+        self.assertEqual(
+            classify_power(x, pb, bits(4.0), power=float("nan")).status, Status.REJECT
+        )
+        self.assertEqual(
+            classify_power(x, pb, bits(4.0), power=1e300).status, Status.REJECT
+        )
 
     def test_nan_power_bits_rejected(self):
         self.assertEqual(
@@ -55,6 +64,9 @@ class EdgeTests(unittest.TestCase):
 
     def test_bool_bits_rejected(self):
         self.assertEqual(classify_power(True, bits(2.0), bits(4.0)).status, Status.REJECT)
+        self.assertEqual(
+            classify_power(bits(2.0), True, bits(4.0)).status, Status.REJECT
+        )
 
     def test_min_normal_squared_is_unclassified(self):
         mn = 0x00800000

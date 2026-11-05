@@ -212,13 +212,20 @@ def classify_point(point: dict[str, Any], which: str = "native") -> Verdict:
     if identity is not None:
         return identity
 
+    # Bind the envelope to this backend's exact input bits (post-identity).
+    # Do not substitute another backend's bits or a float proximity proxy.
     x_bits = point[in_key]
     mode = point["mode"]
     if mode == "power":
+        # power_bits is canonical; optional human `power` is display-only and
+        # must already match (checked inside classify_power / schema).
         return classify_power(
             x_bits,
             point["power_bits"],
             point[out_key],
             power=point.get("power"),
         )
-    return classify_fit(x_bits, point["fit_bits"], point[out_key])
+    if mode == "fit":
+        return classify_fit(x_bits, point["fit_bits"], point[out_key])
+    # Unknown strategy / rank / branch labels cannot be rebranded as power/fit.
+    return _reject(f"unknown primitive mode {mode!r}; branch/rank drift rejected")

@@ -45,7 +45,14 @@ ALLOWED_POINT_KEYS = frozenset(
         "fit_bits",
     }
 )
-REQUIRED_ROOT = ("schema", "contract", "seed", "protocol", "points")
+REQUIRED_ROOT = (
+    "schema",
+    "contract",
+    "seed",
+    "raw_capture_reported_seed",
+    "protocol",
+    "points",
+)
 REQUIRED_POINT_COMMON = (
     "mode",
     "native_in_bits",
@@ -141,12 +148,13 @@ def validate_holdout_document(doc: dict[str, Any], raw_bytes: int | None = None)
             )
     if "seed_metadata_note" in doc and not isinstance(doc["seed_metadata_note"], str):
         raise SchemaError("seed_metadata_note must be string")
-    if "raw_capture_reported_seed" in doc:
-        raw_seed = doc["raw_capture_reported_seed"]
-        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
-            raise SchemaError("raw_capture_reported_seed must be int")
-        if raw_seed != RAW_CAPTURE_REPORTED_SEED:
-            raise SchemaError("raw_capture_reported_seed must preserve 1374603794")
+    raw_seed = doc["raw_capture_reported_seed"]
+    if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+        raise SchemaError("raw_capture_reported_seed must be int")
+    if raw_seed != RAW_CAPTURE_REPORTED_SEED:
+        raise SchemaError(
+            "raw_capture_reported_seed must preserve immutable mislabel 1374603794"
+        )
     # Optional provenance claims must match the frozen WGSL snapshot exactly.
     if "wgsl_accuracy_url" in doc:
         url = doc["wgsl_accuracy_url"]
