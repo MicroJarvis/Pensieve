@@ -7,7 +7,8 @@
 //! - Avg finalize: `num/den` in place (`DensifyScoring.cu:349-361`)
 //!
 //! Contributing layers match compositing / raster VJP acceptance
-//! (`alpha > cutoff` and `next_T > early_out`). This path does **not** use
+//! (`alpha > cutoff` and `next_T > early_out`). `DeviceF32` keeps num/den/max
+//! in f32; `ReferenceF64` is diagnostic only. This path does **not** use
 //! screen-gradient norms.
 use crate::TrainingForwardState;
 use crate::sort_raster::coverage_alpha;
@@ -90,11 +91,11 @@ impl ScoreMapIdentity {
     }
 }
 
-/// Arithmetic used for alpha / cutoff / early-out / visibility.
+/// Arithmetic used for coverage and densify reduction lanes.
 ///
-/// - [`ReferenceF64`]: matches CPU compositing / raster VJP (oracle discrete gates).
-/// - [`DeviceF32`]: packs thresholds and evaluates coverage in f32 like WGSL;
-///   use this for CPU↔GPU acceptance. Do not mix the two in one parity claim.
+/// - [`ReferenceF64`]: f64 coverage + f64 num/den/max (diagnostic; compositing/VJP).
+/// - [`DeviceF32`]: f32 coverage **and** f32 num/den/max (matches WGSL / original
+///   API reduction precision). Do not mix the two in one parity claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScoreArithmetic {
     #[default]
@@ -225,10 +226,13 @@ pub struct RasterScoreOutput {
     pub contract_version: u32,
     pub mode: DensifyAccumMode,
     pub identity: ScoreMapIdentity,
+    /// Which arithmetic produced these scores (f64 diagnostic vs f32 device).
+    pub arithmetic: ScoreArithmetic,
     pub width: u32,
     pub height: u32,
     pub scores: Vec<SourceRasterScore>,
     /// Avg numerator/denominator prior to finalize (empty for other modes).
+    /// For [`ScoreArithmetic::DeviceF32`], values are f32 results promoted to f64.
     pub avg_num: Vec<f64>,
     pub avg_den: Vec<f64>,
     pub processed_pixels: u64,
@@ -336,7 +340,7 @@ impl RasterScoreOutput {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accumulate_layer(
+fn accumulate_layer_f64(
     mode: DensifyAccumMode,
     track_max_weight: bool,
     src: usize,
@@ -345,6 +349,45 @@ fn accumulate_layer(
     num: &mut [f64],
     den: &mut [f64],
     max_w: &mut [f64],
+    contrib: &mut [u32],
+    processed_layers: &mut u64,
+) -> Result<(), DomainError> {
+    let term = map_v * w;
+    if !term.is_finite() || !w.is_finite() {
+        return Err(range("accum_term"));
+    }
+    match mode {
+        DensifyAccumMode::Max => {
+            num[src] = num[src].max(term);
+        }
+        DensifyAccumMode::Sum => {
+            num[src] += term;
+        }
+        DensifyAccumMode::Avg => {
+            num[src] += term;
+            den[src] += w;
+        }
+        DensifyAccumMode::None => unreachable!(),
+    }
+    if track_max_weight {
+        max_w[src] = max_w[src].max(w);
+    }
+    contrib[src] = contrib[src].saturating_add(1);
+    *processed_layers += 1;
+    Ok(())
+}
+
+/// Original / WGSL reduction: all products and lane updates stay in f32.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_layer_f32(
+    mode: DensifyAccumMode,
+    track_max_weight: bool,
+    src: usize,
+    map_v: f32,
+    w: f32,
+    num: &mut [f32],
+    den: &mut [f32],
+    max_w: &mut [f32],
     contrib: &mut [u32],
     processed_layers: &mut u64,
 ) -> Result<(), DomainError> {
