@@ -173,3 +173,127 @@ fn loader_cancel_drains_pending_accounting() {
     assert_eq!(metrics.queue_count, 0);
     assert_eq!(metrics.in_flight_bytes, 0);
 }
+
+#[test]
+fn indexed_prepared_read_shares_pixels_without_sampler_and_rejects_before_schedule() {
+    let cancel = CancelToken::new();
+    let mut ds = dataset();
+    ds.frames.push(ds.frames[0].clone());
+    ds.split.train = vec![0];
+    ds.split.eval = vec![1];
+    let prepared = spirula_io::PreparedDataset::prepare(ds, &cancel).unwrap();
+    let loader = BoundedDatasetLoader::new_prepared(
+        prepared,
+        BoundedLoaderConfig {
+            cache_byte_cap: 1 << 20,
+            in_flight_decode_byte_cap: 2 << 20,
+            worker_count: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sampler = loader.new_sampler().unwrap();
+    let before = sampler.to_json();
+    let meta = &loader.dataset().frames[1];
+    let bytes = u64::from(meta.width) * u64::from(meta.height) * 3;
+    assert_eq!(
+        loader
+            .read_indexed(1, bytes - 1, Some(&cancel))
+            .unwrap_err()
+            .code(),
+        ErrorCode::AllocationFailed
+    );
+    assert_eq!(loader.metrics().cache_entries, 0);
+    assert_eq!(loader.metrics().in_flight_bytes, 0);
+    assert_eq!(
+        loader
+            .read_indexed(usize::MAX, bytes, Some(&cancel))
+            .unwrap_err()
+            .code(),
+        ErrorCode::ValueOutOfRange
+    );
+    let first = loader.read_indexed(1, bytes, Some(&cancel)).unwrap();
+    let second = loader.read_indexed(1, bytes, Some(&cancel)).unwrap();
+    assert_eq!(first.frame_index(), 1);
+    assert!(first.is_native_rgb8());
+    assert_eq!(first.rgb().as_ptr(), second.rgb().as_ptr());
+    assert_eq!(sampler.to_json(), before);
+    assert_eq!(loader.indexed_payload_bound_bytes().unwrap(), 4 << 20);
+    assert!(first.retained_rgb_bytes() <= bytes);
+    let canceled = CancelToken::new();
+    canceled.request(CancelReason::User);
+    assert_eq!(
+        loader
+            .read_indexed(1, bytes, Some(&canceled))
+            .unwrap_err()
+            .code(),
+        ErrorCode::Canceled
+    );
+}
+
+#[test]
+fn indexed_source_dtype_is_not_silent_alpha_or_float_conversion() {
+    let temp = spirula_io::temp_harness::TempHarness::new().unwrap();
+    for (name, image) in [
+        (
+            "alpha.png",
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([25, 50, 75, 0]),
+            )),
+        ),
+        (
+            "gray.png",
+            image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(4, 4, image::Luma([50]))),
+        ),
+        (
+            "sixteen.png",
+            image::DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
+                4,
+                4,
+                image::Rgb([1000u16, 2000, 3000]),
+            )),
+        ),
+    ] {
+        let mut ds = dataset();
+        let mut f = ds.frames[0].clone();
+        f.path = temp.child(name).unwrap();
+        image.save(&f.path).unwrap();
+        f.name = name.into();
+        f.width = 4;
+        f.height = 4;
+        ds.frames.push(f);
+        ds.split.eval = vec![1];
+        let prepared = spirula_io::PreparedDataset::prepare(ds, &CancelToken::new()).unwrap();
+        let loader = BoundedDatasetLoader::new_prepared(prepared, Default::default()).unwrap();
+        let frame = loader.read_indexed(1, 48, None).unwrap();
+        assert!(!frame.is_native_rgb8(), "{name}");
+        assert_eq!(frame.rgb().len(), 48);
+    }
+}
+
+#[test]
+fn oversized_heldout_decode_is_error_instead_of_endless_backpressure() {
+    let mut ds = dataset();
+    let mut f = ds.frames[0].clone();
+    f.width = 400;
+    f.height = 400;
+    ds.frames.push(f);
+    ds.split.eval = vec![1];
+    let loader = BoundedDatasetLoader::new(
+        ds,
+        BoundedLoaderConfig {
+            cache_byte_cap: 1 << 20,
+            in_flight_decode_byte_cap: 64 << 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        loader.read_indexed(1, 1 << 20, None).unwrap_err().code(),
+        ErrorCode::AllocationFailed
+    );
+    assert_eq!(loader.metrics().cache_entries, 0);
+    assert_eq!(loader.metrics().queue_count, 0);
+}

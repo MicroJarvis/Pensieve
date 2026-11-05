@@ -92,6 +92,10 @@ JSON serialization is a separate allocating surface and is not covered by
   and complete verification log. This is arithmetic acceptance, not model/held-out
   rendering or full training acceptance.
 
-Remaining: actual held-out rendering with independent frame/endpoint identity,
+A [restricted committed-model fixed-view consumer](native-fixed-view-eval.md) now
+binds prepared held-out index/frame/camera and model/source-step without changing
+training state. It is not the full default evaluation pipeline.
+
+Remaining: complete held-out rendering with independent endpoint selection,
 color-corrected metrics, SSIM/LPIPS, production worker/CLI integration, and the
 paired Truck/bicycle/room final quality and full-training-time gates.

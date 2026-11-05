@@ -145,7 +145,7 @@ refinement 完成后才宣称完整默认训练策略候选。参考的 relocati
 | 子任务 | 详细实现与 owner | 验收 |
 |---|---|---|
 | S16.1 共同指标 | train eval 消费同 ID float HWC GT/pred，按主计划 §7.1 的 double 累加、逐图 PSNR 算术平均及 reflect/full-map SSIM；cc_* 独列 | 相同/错序/混尺寸/空集/饱和/Infinity case；不回读 PNG 充当正式指标；LPIPS 模型与不可用语义单列 |
-| S16.2 eval 快照 | 对 committed generation 正式 held-out 渲染，固定 eval 色彩链及 checkpoint 选择；不消费训练 RNG | eval 前后训练逻辑/随机状态一致；暂停/并发读快照的预算和来源 step 明确 |
+| S16.2 eval 快照 | [受限同步 fixed-view consumer](native-fixed-view-eval.md)已有真实 prepared 帧/模型身份与只读状态证据，尚不完成正式 eval。 对 committed generation 正式 held-out 渲染，固定 eval 色彩链及 checkpoint 选择；不消费训练 RNG | eval 前后训练逻辑/随机状态一致；暂停/并发读快照的预算和来源 step 明确 |
 | S17.1 事件/测量 | train 发布实际 SH/divisor/count/loss 分项及 CPU/GPU/IO/复制/同步指标，application 汇入既有有界事件和 latest model | 慢 UI/队列满/迟到事件；指标与模型 step 可关联，训练不被阻塞，不无限留快照 |
 | S18.1 全状态 schema | train 定义语义，io 原子存储；参数/appearance/量化/optimizer/采样和 RNG/调度/评分/延迟 prior/数据与计划 identity 同 generation | 保留 schema1 reader，明确模型导入、容差恢复、可重放恢复等级；缺关键状态严格恢复拒绝 |
 | S18.2 参考兼容 | 逐项审计参考 checkpoint 实际保存字段；只映射确实存在的状态。原生 checkpoint 不含 sampler RNG/epoch 等隐藏状态时登记限制并验证 | reference→Rust/可表达导出→reference；不凭初始 seed 补造当前 RNG，不把参数加载称完整续训 |

@@ -25,6 +25,35 @@ use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, R
 /// Versioned contract label for this adapter (not a TrainPlan schema).
 pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v1";
 
+/// Read-only single held-out view from a committed owner. No training work or
+/// sampler consumption. This is a diagnostic endpoint, not full strategy eval.
+#[derive(Debug)]
+pub struct NativeFixedViewEval {
+    pub metrics: crate::NativeEvalMetrics,
+    pub model_identity: spirula_render::NativeModelIdentity,
+    pub logical_step: i32,
+    pub committed_trace_steps: u64,
+    pub frame_index: usize,
+    pub image_id: i32,
+    pub camera: PinholeCamera,
+    pub sh_degree: i32,
+    pub prepared_digest: String,
+    pub plan_digest: String,
+    pub host_peak_bound_bytes: u64,
+    pub gpu_peak_bound_bytes: u64,
+    /// Payload retained by the returned metrics and copied identity strings.
+    pub retained_host_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NativeFixedViewBounds {
+    pub host_peak_bytes: u64,
+    pub gpu_peak_bytes: u64,
+    pub loader_payload_bytes: u64,
+    pub max_pixels: u64,
+    operation_host_bytes: u64,
+}
+
 /// Generation-bound, **unconditioned** raster diagnostic. Only a successful
 /// owner step constructs this value. Scores cover full capacity; padding is zero.
 /// It is not the processed score consumed by production refinement.
@@ -201,9 +230,293 @@ pub struct NativeModelOwnerStep {
     train_frame_scale: f32,
     /// Optional one-shot sink used only for the next commit admission (tests).
     next_commit_admit_sink: Option<BoundedSamplerTraceSink>,
+    // A single synchronous eval reader per owner keeps the one-pinned-image
+    // budget honest. This is an operation guard, not an application state machine.
+    fixed_view_guard: std::sync::Mutex<()>,
 }
 
 impl NativeModelOwnerStep {
+    /// Allocation-free shape/model bound, including existing owner payload and
+    /// loader cache/decode/pinned bytes. No model snapshot or image allocation.
+    pub fn fixed_view_bounds(
+        &self,
+        frame_index: usize,
+        cancel: &CancelToken,
+    ) -> Result<NativeFixedViewBounds, DomainError> {
+        cancel.check()?;
+        admit_fixed_view_config(&self.config)?;
+        if self.plan.dataset.dataset_id != self.prepared_digest {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "dataset_id",
+                "prepared identity differs from plan",
+            ));
+        }
+        let dataset = self.dataset();
+        let mut held_out = false;
+        let mut in_train = false;
+        for (i, &index) in dataset
+            .split
+            .eval
+            .iter()
+            .chain(&dataset.split.train)
+            .enumerate()
+        {
+            if i.is_multiple_of(1024) {
+                cancel.check()?;
+            }
+            if index == frame_index {
+                if i < dataset.split.eval.len() {
+                    held_out = true;
+                } else {
+                    in_train = true;
+                }
+            }
+        }
+        if !held_out || in_train {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "eval_index",
+                "fixed-view index must belong exclusively to held-out eval split",
+            ));
+        }
+        let frame = dataset.frames.get(frame_index).ok_or_else(|| {
+            err(
+                ErrorCode::InvalidArgument,
+                "eval_index",
+                "held-out index out of range",
+            )
+        })?;
+        if frame.name.is_empty() || frame_index > u32::MAX as usize {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "frame_id",
+                "invalid held-out frame identity",
+            ));
+        }
+        let camera = camera_from_meta(frame)?;
+        if frame.dist_coeffs.iter().any(|v| *v != 0.0) || frame.redistort.source_model != -1 {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "eval_camera",
+                "fixed-view diagnostic requires undistorted pinhole metadata",
+            ));
+        }
+        let layout = self.model.layout();
+        let request = NativeRenderRequest::try_new(
+            camera,
+            self.model.tensors(),
+            layout.count(),
+            layout.basis().activate_sh(self.config.sh_degree),
+            layout.color_space(),
+            self.thresholds,
+            cancel,
+        )?;
+        let bounds = spirula_render::NativeRenderBounds::for_request(
+            &request,
+            NativeRenderOptions::default(),
+        )?;
+        let overflow = || {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "fixed-view byte bound overflow",
+            )
+        };
+        let pixels = u64::from(frame.width)
+            .checked_mul(u64::from(frame.height))
+            .ok_or_else(overflow)?;
+        let floats = pixels.checked_mul(24).ok_or_else(overflow)?; // pred + GT
+        let metrics = crate::native_eval_metrics::preflight_host_peak(1, frame.name.len() as u64)?;
+        let identity = self
+            .prepared_digest
+            .len()
+            .checked_add(self.plan.digest.len())
+            .ok_or_else(overflow)? as u64;
+        let retained = bounds
+            .retained_host_bound_bytes
+            .checked_add(floats)
+            .and_then(|n| n.checked_add(metrics))
+            .and_then(|n| n.checked_add(identity))
+            .ok_or_else(overflow)?;
+        let operation_host_bytes = bounds.forward_host_peak_bytes.max(retained);
+        let loader_payload_bytes = self.loader.indexed_payload_bound_bytes()?;
+        let host_peak_bytes = self
+            .retained_step_owner_bytes()?
+            .checked_add(loader_payload_bytes)
+            .and_then(|n| n.checked_add(operation_host_bytes))
+            .ok_or_else(overflow)?;
+        cancel.check()?;
+        Ok(NativeFixedViewBounds {
+            host_peak_bytes,
+            gpu_peak_bytes: bounds.gpu_peak_bytes,
+            loader_payload_bytes,
+            max_pixels: pixels,
+            operation_host_bytes,
+        })
+    }
+
+    pub fn evaluate_fixed_view_cpu(
+        &self,
+        frame_index: usize,
+        budget: NativeModelOwnerBudgets,
+        cancel: &CancelToken,
+    ) -> Result<NativeFixedViewEval, DomainError> {
+        self.evaluate_fixed_view(None, frame_index, budget, cancel)
+    }
+
+    pub fn evaluate_fixed_view_gpu(
+        &self,
+        ctx: &mut GpuContext,
+        frame_index: usize,
+        budget: NativeModelOwnerBudgets,
+        cancel: &CancelToken,
+    ) -> Result<NativeFixedViewEval, DomainError> {
+        self.evaluate_fixed_view(Some(ctx), frame_index, budget, cancel)
+    }
+
+    fn evaluate_fixed_view(
+        &self,
+        ctx: Option<&mut GpuContext>,
+        frame_index: usize,
+        budget: NativeModelOwnerBudgets,
+        cancel: &CancelToken,
+    ) -> Result<NativeFixedViewEval, DomainError> {
+        let _reader = self.fixed_view_guard.try_lock().map_err(|_| {
+            err(
+                ErrorCode::InvalidState,
+                "eval_reader",
+                "another fixed-view reader is active or the operation guard is poisoned",
+            )
+        })?;
+        let budget = NativeModelOwnerBudgets {
+            max_host_bytes: budget.max_host_bytes.min(self.budgets.max_host_bytes),
+            max_gpu_bytes: budget.max_gpu_bytes.min(self.budgets.max_gpu_bytes),
+        };
+        let bounds = self.fixed_view_bounds(frame_index, cancel)?;
+        if bounds.host_peak_bytes > budget.max_host_bytes
+            || (ctx.is_some() && bounds.gpu_peak_bytes > budget.max_gpu_bytes)
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "eval_bytes",
+                "fixed-view host/GPU budget rejected before decode/dispatch",
+            ));
+        }
+        if ctx
+            .as_ref()
+            .is_some_and(|c| c.resource_accounting().current_bytes != 0)
+        {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "device_bytes",
+                "eval context must have zero live accounted payload",
+            ));
+        }
+        let meta = &self.dataset().frames[frame_index];
+        let frame = self
+            .loader
+            .read_indexed(frame_index, bounds.max_pixels * 3, Some(cancel))?;
+        if !frame.is_native_rgb8() {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "image_type",
+                "fixed-view metric admits verified native RGB8 only; alpha/gray/HDR conversion is unsupported",
+            ));
+        }
+        let camera = camera_from_meta(meta)?;
+        let layout = self.model.layout();
+        let request = NativeRenderRequest::try_new(
+            camera,
+            self.model.tensors(),
+            layout.count(),
+            layout.basis().activate_sh(self.config.sh_degree),
+            layout.color_space(),
+            self.thresholds,
+            cancel,
+        )?;
+        let options = NativeRenderOptions {
+            max_host_bytes: bounds.operation_host_bytes,
+            // CPU reference has no device allocation; its existing renderer
+            // contract still checks a hypothetical GPU shape bound.
+            max_gpu_bytes: if ctx.is_some() {
+                budget.max_gpu_bytes
+            } else {
+                bounds.gpu_peak_bytes
+            },
+            ..Default::default()
+        };
+        let forward = match ctx {
+            Some(ctx) => NativeRenderer::forward_gpu(ctx, &request, options, cancel)?,
+            None => NativeRenderer::forward_cpu(&request, options, cancel)?,
+        };
+        let FixedViewPixels { prediction, target } = fixed_view_pixels(
+            &forward.image().pixels,
+            frame.rgb(),
+            bounds.max_pixels as usize,
+            &mut || cancel.check(),
+        )?;
+        let pixels_bytes = ((prediction.capacity() + target.capacity()) * 12) as u64;
+        let metric_budget = bounds
+            .operation_host_bytes
+            .checked_sub(forward.retained_host_bytes())
+            .and_then(|n| n.checked_sub(pixels_bytes))
+            .and_then(|n| {
+                n.checked_sub((self.prepared_digest.len() + self.plan.digest.len()) as u64)
+            })
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "actual evaluation storage exceeds admitted bound",
+                )
+            })?;
+        let metrics = crate::evaluate_native_psnr(
+            &[crate::NativeEvalImage {
+                frame_index: frame_index as u32,
+                frame_id: &meta.name,
+                width: meta.width,
+                height: meta.height,
+                prediction: &prediction,
+                target: &target,
+            }],
+            crate::NativeEvalBudget {
+                max_images: 1,
+                max_pixels: bounds.max_pixels,
+                max_host_bytes: metric_budget,
+            },
+            cancel,
+        )?;
+        let model_identity = spirula_render::NativeModelIdentity::for_model(
+            self.model.tensors(),
+            layout.count(),
+            layout.basis(),
+            layout.color_space(),
+            cancel,
+        )?;
+        let prepared_digest = fallible_identity(&self.prepared_digest)?;
+        let plan_digest = fallible_identity(&self.plan.digest)?;
+        let retained_host_bytes = metrics.retained_host_bytes
+            + prepared_digest.capacity() as u64
+            + plan_digest.capacity() as u64;
+        cancel.check()?;
+        Ok(NativeFixedViewEval {
+            metrics,
+            model_identity,
+            logical_step: self.lifecycle.logical_step(),
+            committed_trace_steps: self.trace.committed_step(),
+            frame_index,
+            image_id: meta.image_id,
+            camera,
+            sh_degree: self.config.sh_degree,
+            prepared_digest,
+            plan_digest,
+            host_peak_bound_bytes: bounds.host_peak_bytes,
+            gpu_peak_bound_bytes: bounds.gpu_peak_bytes,
+            retained_host_bytes,
+        })
+    }
+
     /// Bind prepared content, effective config/plan digest, seed-initialized
     /// model and a fresh lifecycle owner. Rejects unsupported modes up front.
     pub fn try_new(
@@ -326,6 +639,7 @@ impl NativeModelOwnerStep {
             next_score_fault: None,
             train_frame_scale: 1.0,
             next_commit_admit_sink: None,
+            fixed_view_guard: std::sync::Mutex::new(()),
         })
     }
 
@@ -1176,6 +1490,138 @@ fn checked_raw_scores(
     Ok(scores)
 }
 
+fn admit_fixed_view_config(config: &TrainConfig) -> Result<(), DomainError> {
+    let spaces = spirula_core::TrainingColorSpaces::resolve(config)?;
+    let rgb = spirula_core::WorkingColorSpace {
+        gamut: spirula_core::ColorGamut::Rec709,
+        linear: false,
+        transfer: spirula_core::ColorTransfer::Srgb,
+    };
+    if spaces.image != rgb
+        || spaces.splat != rgb
+        || config.image_color_gamut != "Rec.709"
+        || config.image_color_is_linear != Some(false)
+    {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "eval_color",
+            "fixed-view evaluation requires explicit image Rec.709/nonlinear declarations and equal sRGB splat colors; file-metadata inference is unsupported",
+        ));
+    }
+    if config.use_ppisp
+        || config.use_bilateral_grid
+        || config.use_bilateral_grid_for_geometry
+        || config.background_mode != "color"
+        || config.background_color != [0.0; 3]
+        || config.background_match_luminance
+        || config.load_masks
+        || config.load_depths
+        || config.load_normals
+        || config.warp_to_pinhole
+        || config.warp_spherical_to_pinhole
+        || config.deblur_training_images
+        || config.exif_orientation != "none"
+        || !matches!(config.train_resolution_divisor, 0.0 | 1.0)
+    {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "eval_pipeline",
+            "fixed-view diagnostic requires explicit no appearance/auxiliary/warp/rescale and black constant background",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FixedViewPixels {
+    prediction: Vec<[f32; 3]>,
+    target: Vec<[f32; 3]>,
+}
+
+fn fixed_view_pixels(
+    pixels: &[spirula_render::CompositePixel],
+    rgb: &[u8],
+    count: usize,
+    check: &mut impl FnMut() -> Result<(), DomainError>,
+) -> Result<FixedViewPixels, DomainError> {
+    check()?;
+    if pixels.len() != count || count.checked_mul(3) != Some(rgb.len()) {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "eval_shape",
+            "render/GT do not match verified frame shape",
+        ));
+    }
+    let mut prediction = fallible_rgb_vec(count)?;
+    let mut target = fallible_rgb_vec(count)?;
+    for (i, (pixel, rgb)) in pixels.iter().zip(rgb.as_chunks::<3>().0.iter()).enumerate() {
+        if i.is_multiple_of(1024) {
+            check()?;
+        }
+        prediction.push(clamp_eval_prediction(pixel.rgb)?);
+        target.push([
+            f32::from(rgb[0]) / 255.0,
+            f32::from(rgb[1]) / 255.0,
+            f32::from(rgb[2]) / 255.0,
+        ]);
+    }
+    check()?;
+    Ok(FixedViewPixels { prediction, target })
+}
+
+fn fallible_rgb_vec(pixels: usize) -> Result<Vec<[f32; 3]>, DomainError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(pixels).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "eval_rgb",
+            "eval float reserve failed",
+        )
+    })?;
+    if out.capacity() != pixels {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "eval_rgb",
+            "actual float capacity exceeds admitted bound",
+        ));
+    }
+    Ok(out)
+}
+
+fn fallible_identity(value: &str) -> Result<String, DomainError> {
+    let mut out = String::new();
+    out.try_reserve_exact(value.len()).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "eval_identity",
+            "identity reserve failed",
+        )
+    })?;
+    if out.capacity() != value.len() {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "eval_identity",
+            "actual identity capacity exceeds admitted bound",
+        ));
+    }
+    out.push_str(value);
+    Ok(out)
+}
+
+fn clamp_eval_prediction(rgb: [f64; 3]) -> Result<[f32; 3], DomainError> {
+    if rgb
+        .iter()
+        .any(|v| !v.is_finite() || !(*v as f32).is_finite())
+    {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "eval_prediction",
+            "nonfinite prediction rejected before clamp",
+        ));
+    }
+    Ok(rgb.map(|v| (v as f32).clamp(0.0, 1.0)))
+}
+
 fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
     native_raw_accum_mode(config)?;
     if config.primitive != "3dgs" {
@@ -1305,6 +1751,10 @@ fn camera_from_frame(
             "native owner admits pinhole only",
         ));
     }
+    camera_from_meta(meta)
+}
+
+fn camera_from_meta(meta: &spirula_io::colmap::LoadedFrame) -> Result<PinholeCamera, DomainError> {
     let c = meta.c2w;
     if c.iter().any(|v| !v.is_finite()) || meta.intrins.iter().any(|v| !v.is_finite() || *v <= 0.0)
     {
@@ -1317,8 +1767,8 @@ fn camera_from_frame(
     let rotation = Mat3::from_row_slice(&[c[0], c[1], c[2], c[4], c[5], c[6], c[8], c[9], c[10]]);
     let translation = spirula_core::Vec3::new(c[3], c[7], c[11]);
     PinholeCamera::try_new(
-        frame.width,
-        frame.height,
+        meta.width,
+        meta.height,
         f64::from(meta.intrins[0]),
         f64::from(meta.intrins[1]),
         f64::from(meta.intrins[2]),
@@ -2005,3 +2455,7 @@ mod ablation_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "native_fixed_view_tests.rs"]
+mod fixed_view_tests;

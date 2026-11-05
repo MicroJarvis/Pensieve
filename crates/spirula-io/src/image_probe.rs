@@ -390,8 +390,17 @@ pub fn decode_rgb8_bytes_hinted(
     bytes: &[u8],
     ext_hint: Option<&str>,
 ) -> Result<(u32, u32, Vec<u8>), DomainError> {
+    let (w, h, rgb, _) = decode_rgb8_bytes_hinted_source(bytes, ext_hint)?;
+    Ok((w, h, rgb))
+}
+
+pub(crate) fn decode_rgb8_bytes_hinted_source(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+) -> Result<(u32, u32, Vec<u8>, bool), DomainError> {
     let (w, h) = probe_image_size_bytes_hinted(bytes, ext_hint)?;
     let img = load_dynamic(bytes, ext_hint)?;
+    let source_rgb8 = matches!(img, image::DynamicImage::ImageRgb8(_));
     let rgb = img.to_rgb8();
     if rgb.width() != w || rgb.height() != h {
         return Err(err(
@@ -406,7 +415,7 @@ pub fn decode_rgb8_bytes_hinted(
             ),
         ));
     }
-    Ok((w, h, rgb.into_raw()))
+    Ok((w, h, rgb.into_raw(), source_rgb8))
 }
 
 pub(crate) fn load_dynamic(
