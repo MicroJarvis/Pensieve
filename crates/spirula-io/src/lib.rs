@@ -27,6 +27,7 @@ pub mod image_normal;
 pub mod image_orient;
 pub mod image_probe;
 pub mod metashape;
+pub mod native_uniform_schedule;
 pub mod nerfstudio;
 pub mod perf;
 pub mod ply;
@@ -127,3 +128,5 @@ pub use sample_workload::{
     parse_sample_config, run_measured_workload,
 };
 pub use temp_harness::TempHarness;
+
+pub use native_uniform_schedule::NativeUniformSchedule;
