@@ -21,6 +21,7 @@ libc = "0.2"
 
 [dev-dependencies]
 libc = "0.2"
+serde_json.workspace = true
 
 [lints]
 workspace = true

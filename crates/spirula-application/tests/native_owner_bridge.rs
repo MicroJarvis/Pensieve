@@ -106,6 +106,7 @@ fn collect_events(
 fn event_label(event: &NativeOwnerBridgeEvent) -> String {
     match event {
         NativeOwnerBridgeEvent::Started { .. } => "Started".into(),
+        NativeOwnerBridgeEvent::Evaluated { .. } => "Evaluated".into(),
         NativeOwnerBridgeEvent::StepCommitted { step_index, .. } => {
             format!("StepCommitted({step_index})")
         }

@@ -407,6 +407,11 @@ pub struct NativeModelGradients {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeModelIdentity([u8; 32]);
 impl NativeModelIdentity {
+    /// Stable digest bytes for source-bound metric/checkpoint provenance.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     pub fn for_model(
         tensors: ReferenceModelTensors<'_>,
         count: usize,

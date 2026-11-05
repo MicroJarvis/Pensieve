@@ -42,6 +42,7 @@ pub use native_owner_bridge::{
     NATIVE_OWNER_BRIDGE_CONTRACT, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
     NativeOwnerBridgeReport, NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal,
     preflight_native_owner_bridge, run_native_owner_bridge, run_native_owner_bridge_from_dataset,
+    run_native_owner_bridge_from_dataset_with_eval, run_native_owner_bridge_with_eval,
 };
 pub use native_owner_presentation::{
     NativeOwnerPresentation, NativeOwnerRunConfig, NativeOwnerRunPhase, NativeOwnerRunSnapshot,

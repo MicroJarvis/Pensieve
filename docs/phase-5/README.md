@@ -96,6 +96,9 @@ forward/loss 的评分连到 owner 事务，发布来源 model/frame/step、全 
 [已提交模型单留出帧评估](native-fixed-view-eval.md)已接通 prepared index→native
 CPU/GPU forward→upstream clamp→PSNR，携带模型/帧/逻辑步身份且不改训练状态；
 仅支持已声明的 RGB8/无 appearance 分支，不提前完成 S16/P5-F04。
+[终点评估 application/CLI 入口](native-endpoint-eval.md)进一步接通同一 owner 的
+最终提交→Evaluated→Finished，显式 `--eval-index` 先隔离训练帧；不关闭正式多帧
+eval 或 UI 指标；required-GPU verify **8/8（235.5 s）**。
 [正式 float 评估指标](native-eval-metrics.md) 已提供 held-out/GT 帧
 `NativeEvalMetrics` 共同 CPU 口径：每图 double SSE→f32 PSNR，double 均值→f32；
 原版数值 fixture、稀疏帧 ID、fallible 身份校验和逐 1024 像素取消已覆盖。

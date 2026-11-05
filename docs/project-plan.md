@@ -378,6 +378,10 @@ present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成�
 
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 
+[终点留出诊断](phase-5/native-endpoint-eval.md)接入 opt-in application/CLI，
+显式隔离 eval index 并评估同一 committed owner；不提前完成正式 eval、UI 指标
+或完整质量/耗时门禁。
+
 **当前功能为 P5-F02**。计划编号总数 **75**（**P2-F08** 未开始）。
 后续按依赖推进，每个编号独立 worktree、实现和验收；下列分组只是执行顺序，
 不会把组内多个编号合并成一个已完成功能：

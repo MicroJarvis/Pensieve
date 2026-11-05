@@ -7,7 +7,7 @@ P5-F02 保持当前。本切片在 `spirula-application` 增加窄的 opt-in 服
 Started / StepCommitted / Failed / Cancelled / Finished。
 
 **不**新建第二套 session 状态机，**不**替换默认 `TrainingWorker`，**不**声称
-PSNR/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。CLI 窄入口见
+完整 eval/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。CLI 窄入口见
 [native-owner-cli-adapter.md](native-owner-cli-adapter.md)
 （`train-native-owner`；历史 `train` 仍标 unavailable）。
 
@@ -24,11 +24,14 @@ PSNR/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。CLI 窄入口见
 - Cancel：启动前 cancel → 无 Started；Started 后 / 步边界 cancel →
   `Cancelled`；GPU 步内 cancel 遵循 owner 语义（未提交则 `steps_committed`
   不增加）。
-- 每步后与结束时 GPU accounted `current_bytes==0`（Gpu 模式）。
+- 成功步/eval 释放 GPU accounted payload；失败 accepted timeout 结束时尝试有界 settle
+  后 teardown。注入测试回收为0，不承诺持续驱动失败时可同步归零。
+- [终点留出诊断](../phase-5/native-endpoint-eval.md)增加可选 Evaluated，同一 owner
+  最终提交后只读 eval；事件 retention 在初始化前预检，失败不发 Finished。
 
 ## 仍开放
 
-完整 Slint 设计屏、checkpoint/resume、eval/PSNR、默认 worker 切换、S09 常驻
+完整 Slint 设计屏、checkpoint/resume、正式多帧 eval/PSNR、默认 worker 切换、S09 常驻
 设备。正式 `CommandPayload`/`submit` 窄接线见
 [native-owner-session-cmd.md](native-owner-session-cmd.md)；Presentation/UI
 probe 见 [native-owner-ui-bridge.md](native-owner-ui-bridge.md)。不推进
