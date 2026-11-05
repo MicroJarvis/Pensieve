@@ -79,14 +79,17 @@ pub use native_default_loss::{
 mod native_step_schedule;
 pub use native_step_schedule::{
     NativeStepSchedule, NativeStepScheduleInput, resolve_admitted_native_fp32_update,
-    resolve_admitted_native_fp32_update_with_lifecycle, resolve_native_step_schedule, scheduled_lr,
+    resolve_admitted_native_fp32_update_with_lifecycle, resolve_admitted_native_split_batch_update,
+    resolve_native_step_schedule, scheduled_lr,
 };
 mod native_step_counters;
 pub use native_step_counters::{NativeFp32LifecycleFingerprint, NativeFp32StepLifecycle};
 
 mod native_model_owner_step;
+mod native_split_batch;
 pub use native_model_owner_step::{
     NATIVE_MODEL_OWNER_STEP_CONTRACT, NativeFixedViewBounds, NativeFixedViewEval,
     NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
     NativeRawRasterScore,
 };
+pub use native_split_batch::{NativeSplitBatchGradients, native_gradient_bytes};

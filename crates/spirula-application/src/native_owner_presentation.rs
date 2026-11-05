@@ -448,6 +448,7 @@ fn apply_event_to_snapshot(snap: &mut NativeOwnerRunSnapshot, event: &NativeOwne
         NativeOwnerBridgeEvent::StepCommitted {
             step_index,
             frame_index,
+            frame_indices: _,
             epoch,
             cursor,
             loss,

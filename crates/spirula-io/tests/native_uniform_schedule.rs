@@ -115,3 +115,56 @@ fn speculative_epoch_cancel_budget_and_rejected_shape_leave_rng_and_order_unchan
     );
     assert!(NativeUniformSchedule::from_dataset(&ds, 0, bound, &token).is_err());
 }
+
+#[test]
+fn exact_original_batch_boundaries_include_shuffled_short_tail() {
+    let f: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-batch-schedule.json"
+    ))
+    .unwrap();
+    let mut tails_before_end = 0;
+    for c in f["capture"]["cases"].as_array().unwrap() {
+        let n = c["n"].as_u64().unwrap() as usize;
+        let b = c["batch"].as_u64().unwrap() as usize;
+        let case = serde_json::json!({"widths":vec![8;n],"train":(0..n).rev().collect::<Vec<_>>()});
+        let ds = dataset(&case);
+        let token = CancelToken::new();
+        let bound = NativeUniformSchedule::host_peak_bound_for_batch(n, b).unwrap();
+        assert!(
+            NativeUniformSchedule::from_dataset_with_batch(&ds, 42, b, bound - 1, &token).is_err()
+        );
+        let (mut schedule, mut view) =
+            NativeUniformSchedule::from_dataset_with_batch(&ds, 42, b, bound, &token).unwrap();
+        for expected in c["steps"].as_array().unwrap() {
+            if view.remaining() == 0 {
+                (schedule, view) = schedule.prepare_next_epoch(bound, &token).unwrap();
+            }
+            let count = schedule.next_batch_count(view.cursor).unwrap();
+            let expected: Vec<usize> = expected
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(
+                count,
+                expected.len(),
+                "N{n}/B{b},epoch{},cursor{}",
+                view.epoch,
+                view.cursor
+            );
+            if count < b && count < view.remaining() {
+                tails_before_end += 1;
+            }
+            if count > 1 {
+                assert!(schedule.next_batch_count(view.cursor + 1).is_err());
+            }
+            let actual: Vec<_> = (0..count).map(|_| view.advance().unwrap()).collect();
+            assert_eq!(actual, expected, "N{n}/B{b}");
+        }
+    }
+    assert!(
+        tails_before_end > 0,
+        "short tails must exercise nonterminal positions"
+    );
+}

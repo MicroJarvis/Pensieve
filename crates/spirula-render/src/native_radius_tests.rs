@@ -195,3 +195,133 @@ fn original_multicamera_view_radius_full_capacity_and_prior_max() {
         );
     }
 }
+
+#[test]
+fn gpu_camera_inside_support_sphere_has_exact_unit_radius() {
+    let token = CancelToken::new();
+    let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "GPU required {e:?}"
+            );
+            return;
+        }
+    };
+    let n = 256;
+    let means = vec![Vector3::new(-0.5, -0.5, -0.5); n];
+    let quats = vec![[0.8, 0.3, -0.2, 0.5]; n];
+    let scales: Vec<_> = (0..n)
+        .map(|i| Vector3::new(-1.05 + i as f32 * 0.0001, -1.1, -1.2))
+        .collect();
+    let opacity = vec![-2.097; n];
+    let dc = vec![Vector3::zeros(); n];
+    let camera = PinholeCamera::try_new(
+        64,
+        48,
+        40.,
+        40.,
+        32.,
+        24.,
+        OpenCvDistortion::try_new(0., 0., 0., 0.).unwrap(),
+        CameraPose::identity(),
+    )
+    .unwrap();
+    let basis = ColorBasis::try_new(0, 0).unwrap();
+    let request = NativeRenderRequest::try_new(
+        camera,
+        ReferenceModelTensors {
+            means: &means,
+            quats_wxyz: &quats,
+            scales_log: &scales,
+            opacities_logit: &opacity,
+            features_dc: &dc,
+            features_sh: &[],
+        },
+        n,
+        basis.activate_sh(0),
+        spirula_core::WorkingColorSpace {
+            gamut: ColorGamut::Rec709,
+            linear: false,
+            transfer: ColorTransfer::Srgb,
+        },
+        RenderThresholds {
+            alpha_cutoff: 1. / 255.,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    // Pinned view_radius_3dgs is exactly radius/radius=1 inside the sphere;
+    // the existing native fixture independently covers this branch (source9).
+    let cpu = NativeRenderer::forward_cpu(&request, Default::default(), &token).unwrap();
+    assert!(cpu.normalized_radii().all(|v| v == 1.));
+    let gpu = NativeRenderer::forward_gpu(&mut ctx, &request, Default::default(), &token).unwrap();
+    assert!(gpu.normalized_radii().all(|v| v == 1.));
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
+fn gpu_unit_radius_branch_keeps_overflow_rejection() {
+    let token = CancelToken::new();
+    let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "{e:?}"
+            );
+            return;
+        }
+    };
+    let means = [Vector3::new(0., 0., -1.)];
+    let quats = [[1., 0., 0., 0.]];
+    let scales = [Vector3::repeat(87.6)];
+    let opacity = [1.5];
+    let dc = [Vector3::zeros()];
+    // Projected covariance remains finite with these small focal lengths;
+    // world support radius alone overflows f32. The legacy formula rejects it.
+    let camera = PinholeCamera::try_new(
+        64,
+        48,
+        1e-30,
+        1e-30,
+        32.,
+        24.,
+        OpenCvDistortion::try_new(0., 0., 0., 0.).unwrap(),
+        CameraPose::identity(),
+    )
+    .unwrap();
+    let basis = ColorBasis::try_new(0, 0).unwrap();
+    let request = NativeRenderRequest::try_new(
+        camera,
+        ReferenceModelTensors {
+            means: &means,
+            quats_wxyz: &quats,
+            scales_log: &scales,
+            opacities_logit: &opacity,
+            features_dc: &dc,
+            features_sh: &[],
+        },
+        1,
+        basis.activate_sh(0),
+        spirula_core::WorkingColorSpace {
+            gamut: ColorGamut::Rec709,
+            linear: false,
+            transfer: ColorTransfer::Srgb,
+        },
+        RenderThresholds {
+            alpha_cutoff: 1. / 255.,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    let Err(error) = NativeRenderer::forward_gpu(&mut ctx, &request, Default::default(), &token)
+    else {
+        panic!("overflow must remain rejected");
+    };
+    assert_eq!(error.code(), spirula_core::ErrorCode::ValueOutOfRange);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}

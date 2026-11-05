@@ -1,5 +1,6 @@
 # S08/S09：受限原生模型 owner 训练步适配器
 
+后续 [同尺寸 split-batch](native-split-batch.md)扩展多图事务与完整来源事件；本页单图契约的未支持项以该扩展的明确准入为补充。
 P5-F02 保持当前。本切片提供可被测试/窄 CLI 边界调用的
 `NativeModelOwnerStep`：绑定 `PreparedDataset` 身份、`TrainPlan` digest、
 `ReferenceSplatModel`、`NativeFp32StepLifecycle` 与 opt-in
@@ -10,7 +11,7 @@ forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新�
 ## 边界
 
 - Owner：`spirula-train::NativeModelOwnerStep`（契约标签
-  `native-model-owner-step-v2`）。
+  `native-model-owner-step-v3`）。
 - 初始化复用参考 seed/`ReferenceSplatModel::initialize`；拒绝
   `primitive!=3dgs`、量化/fused/split、progressive、非 per-splat、身份失配、
   非 pinhole/缺 pose·intrinsics/退化未位姿序列。

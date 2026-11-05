@@ -1,5 +1,6 @@
 # S04/S08：受限原生步调度 → FP32 更新
 
+[同尺寸 split-batch](native-split-batch.md)新增带实际图数的独立 lifecycle resolver；本页旧 scalar/lifecycle API 的 split 拒绝行为保留。
 P5-F02 保持当前（75 IDs）。本切片把**有效 TrainConfig 优化器字段**、实际模型的
 工作颜色和存储 SH 容量、有限正 `train_frame_scale` 与从 0 起的 logical step，解析为
 `NativeFp32UpdateConfig` 与 active SH，并在真实 GPU

@@ -1,7 +1,8 @@
 # S21 先行：opt-in native owner session bridge
 
+[Split-batch 扩展](../phase-5/native-split-batch.md)为 StepCommitted 增加有序 `frame_indices`，`frame_index` 保留为首张；既有 presentation 只显示首张，完整列表由 typed event/JSON-lines 携带。
 P5-F02 保持当前。本切片在 `spirula-application` 增加窄的 opt-in 服务
-`run_native_owner_bridge`（契约 `native-owner-session-bridge-v2`）：接受已准入
+`run_native_owner_bridge`（契约 `native-owner-session-bridge-v3`）：接受已准入
 的 `TrainPlan` + `PreparedDataset` 身份 + 生效 `TrainConfig`，经 AD-P6-F07-01
 打开 GPU，构造 `NativeModelOwnerStep`，合作地跑有界 `max_steps`，并排放类型化
 Started / StepCommitted / Failed / Cancelled / Finished。

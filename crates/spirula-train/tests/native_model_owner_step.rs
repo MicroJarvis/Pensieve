@@ -814,3 +814,130 @@ fn real_gpu_reference_uniform_schedule_crosses_epochs_and_retries_failed_first_s
         assert_eq!(ctx.resource_accounting().current_bytes, 0);
     }
 }
+
+fn batch_owner(
+    gpu: &GpuCapabilitySnapshot,
+    n: usize,
+    max_batches: i32,
+    steps: i32,
+) -> NativeModelOwnerStep {
+    let token = CancelToken::new();
+    let mut ds = dataset();
+    let source = ds.frames[0].clone();
+    ds.frames = (0..n)
+        .map(|i| {
+            let mut f = source.clone();
+            f.image_id = i as i32;
+            f.name = format!("frame{i}.png");
+            f
+        })
+        .collect();
+    ds.split.train = (0..n).rev().collect();
+    ds.split.eval.clear();
+    ds.split.validation.clear();
+    let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+    let mut config = owner_config();
+    config.num_iterations = steps;
+    config.max_steps = Some(steps);
+    config.max_batch_per_epoch = max_batches;
+    config.split_batch = true;
+    config.densify_loss_map_mode = "none".into();
+    let plan = plan_for(&prepared, config.clone(), gpu.clone());
+    NativeModelOwnerStep::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        Default::default(),
+        &token,
+    )
+    .unwrap()
+}
+
+#[test]
+fn real_split_batch_owner_consumes_original_steps_and_ages_once_with_tail_retries() {
+    let Some(mut ctx) = open_gpu() else { return };
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let token = CancelToken::new();
+    let f: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-batch-schedule.json"
+    ))
+    .unwrap();
+    for (n, b, divisor) in [(5, 2, 3), (7, 2, 4), (5, 3, 2)] {
+        let mut owner = batch_owner(&gpu, n, divisor, 12);
+        let c = f["capture"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["n"] == n && c["batch"] == b)
+            .unwrap();
+        for (step, ids) in c["steps"].as_array().unwrap().iter().enumerate() {
+            let before = owner.lifecycle().owner_fingerprint();
+            let sampler = owner.sampler().clone();
+            if step == 1 || sampler.remaining() == 0 {
+                ctx.inject_next_submit_error();
+                assert_eq!(
+                    owner.execute_gpu(&mut ctx, &token).unwrap_err().code(),
+                    ErrorCode::SubmitFailed
+                );
+                assert_eq!(owner.lifecycle().owner_fingerprint(), before);
+                assert_eq!(owner.sampler(), &sampler);
+            }
+            let result = owner.execute_gpu(&mut ctx, &token).unwrap_or_else(|e| {
+                panic!(
+                    "N{n}/B{b}/step{step}: {e:?}; model={:?}",
+                    owner.model().tensors()
+                )
+            });
+            let expected: Vec<usize> = ids
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(result.frame_indices, expected);
+            assert_eq!(result.frame_index, expected[0]);
+            assert_eq!(result.committed_trace_steps, step as u64 + 1);
+            assert_eq!(owner.lifecycle().logical_step(), step as i32 + 1);
+            assert!(
+                owner
+                    .lifecycle()
+                    .steps()
+                    .iter()
+                    .all(|&age| age == step as i32 + 1)
+            );
+            assert!(!result.raw_score_published);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+}
+
+#[test]
+fn split_batch_streams_33_views_without_multiplying_gpu_payload_peak() {
+    let mut peaks = Vec::new();
+    for (n, divisor, expected_views) in [(1, 1, 1), (66, 2, 33)] {
+        let Some(mut ctx) = open_gpu() else { return };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let mut owner = batch_owner(&gpu, n, divisor, 1);
+        let start = std::time::Instant::now();
+        let result = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+        assert_eq!(result.frame_indices.len(), expected_views);
+        assert!(owner.lifecycle().steps().iter().all(|&age| age == 1));
+        let accounting = ctx.resource_accounting();
+        assert_eq!(accounting.current_bytes, 0);
+        peaks.push(accounting.peak_bytes);
+        eprintln!(
+            "split pressure B={expected_views},64x48,cap32: elapsed_ms={:.3}, accounted_gpu_peak={}, reclaimed={}",
+            start.elapsed().as_secs_f64() * 1000.,
+            accounting.peak_bytes,
+            accounting.current_bytes
+        );
+    }
+    assert_eq!(
+        peaks[0], peaks[1],
+        "streamed batch keeps identical per-view GPU payload peak"
+    );
+}

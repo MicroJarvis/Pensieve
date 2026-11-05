@@ -187,6 +187,7 @@ fn cpu_lifecycle_emits_started_commits_and_single_finished() {
         if let NativeOwnerBridgeEvent::StepCommitted {
             step_index,
             frame_index: _,
+            frame_indices: _,
             epoch,
             cursor,
             loss,
@@ -496,6 +497,70 @@ fn cancel_during_gpu_step_leaves_uncommitted_and_terminals_once() {
         labels,
         vec!["Started".to_string(), "Cancelled(0)".to_string()]
     );
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+}
+
+#[test]
+fn gpu_split_batch_bridge_emits_every_source_and_one_commit_per_update() {
+    let gpu = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap()),
+        Err(e) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "{e:?}"
+            );
+            return;
+        }
+    };
+    let token = CancelToken::new();
+    let mut ds = dataset();
+    let source = ds.frames[0].clone();
+    ds.frames = (0..5)
+        .map(|i| {
+            let mut f = source.clone();
+            f.image_id = i;
+            f.name = format!("batch{i}.png");
+            f
+        })
+        .collect();
+    ds.split.train = (0..5).rev().collect();
+    ds.split.eval.clear();
+    ds.split.validation.clear();
+    let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+    let mut config = owner_config();
+    config.num_iterations = 6;
+    config.max_steps = Some(6);
+    config.split_batch = true;
+    config.max_batch_per_epoch = 3;
+    config.densify_loss_map_mode = "none".into();
+    let request = request_for(&prepared, config, gpu, 6, Default::default());
+    let (report, _) = collect_events(request, NativeOwnerBridgeMode::Gpu, &token);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 6 }
+    ));
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-batch-schedule.json"
+    ))
+    .unwrap();
+    let case = fixture["capture"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["n"] == 5 && c["batch"] == 2)
+        .unwrap();
+    for (step, event) in report
+        .events
+        .iter()
+        .filter(|e| matches!(e, NativeOwnerBridgeEvent::StepCommitted { .. }))
+        .enumerate()
+    {
+        let line: serde_json::Value = serde_json::from_str(&event.json_line()).unwrap();
+        assert_eq!(line["frame_indices"], case["steps"][step]);
+        assert_eq!(line["frame_index"], case["steps"][step][0]);
+        assert_eq!(line["step_index"], step + 1);
+    }
     assert_single_terminal(&report.events);
     assert_no_progress_after_terminal(&report.events);
 }

@@ -1,4 +1,5 @@
-//! Pinned Apple libc++ DataManager CPU/uniform/B1 issue schedule.
+//! Pinned Apple libc++ DataManager CPU/uniform issue schedule; homogeneous
+//! B>1 preserves shuffled step boundaries, including nonterminal short tails.
 //!
 //! Legacy `SamplerState` keeps its old shuffle/resume semantics. The returned
 //! state is only an epoch view for the existing loader/trace; it cannot resume
@@ -90,6 +91,8 @@ pub struct NativeUniformSchedule {
     offsets: Vec<usize>,
     seed: u64,
     epoch: u64,
+    batch_size: usize,
+    step_ends: Vec<usize>,
 }
 
 fn copy<T: Copy>(values: &[T], cancel: &CancelToken) -> Result<Vec<T>, DomainError> {
@@ -138,9 +141,38 @@ impl NativeUniformSchedule {
         max_host_bytes: u64,
         cancel: &CancelToken,
     ) -> Result<(Self, SamplerState), DomainError> {
+        Self::from_dataset_with_batch(dataset, seed, 1, max_host_bytes, cancel)
+    }
+    pub fn host_peak_bound_for_batch(
+        frame_count: usize,
+        batch_size: usize,
+    ) -> Result<u64, DomainError> {
+        let old = Self::host_peak_bound(frame_count)?;
+        if batch_size == 0 || batch_size > i32::MAX as usize {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "invalid native batch size",
+            ));
+        }
+        if batch_size == 1 {
+            Ok(old)
+        } else {
+            old.checked_add((frame_count as u64) * 64 + 64)
+                .ok_or_else(|| error(ErrorCode::AllocationFailed, "batch schedule bytes overflow"))
+        }
+    }
+    /// Homogeneous uniform batches use the exact full-chunk/tail step shuffle.
+    /// Cross-group B>1 remainder packing remains explicitly unsupported here.
+    pub fn from_dataset_with_batch(
+        dataset: &ParsedDataset,
+        seed: u64,
+        batch_size: usize,
+        max_host_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<(Self, SamplerState), DomainError> {
         cancel.check()?;
         let n = dataset.split.train.len();
-        if Self::host_peak_bound(n)? > max_host_bytes {
+        if Self::host_peak_bound_for_batch(n, batch_size)? > max_host_bytes {
             return Err(error(
                 ErrorCode::AllocationFailed,
                 "sampler host budget rejected before allocation",
@@ -194,6 +226,12 @@ impl NativeUniformSchedule {
             grouped.push(index);
         }
         offsets.push(n);
+        if batch_size > 1 && offsets.len() != 2 {
+            return Err(error(
+                ErrorCode::UnimplementedOption,
+                "multi-resolution B>1 packing requires heterogeneous batch consumer",
+            ));
+        }
         drop(records);
         // Reject duplicate train membership without a hash-map allocation.
         let mut sorted = copy(&grouped, cancel)?;
@@ -208,6 +246,8 @@ impl NativeUniformSchedule {
             offsets,
             seed,
             epoch: 0,
+            batch_size,
+            step_ends: Vec::new(),
         };
         result.shuffle_groups(cancel)?; // constructor IndexGroup::rewind
         let view = result.build_epoch(cancel)?; // schedule builder shuffles again
@@ -222,8 +262,28 @@ impl NativeUniformSchedule {
     }
     fn build_epoch(&mut self, cancel: &CancelToken) -> Result<SamplerState, DomainError> {
         self.shuffle_groups(cancel)?;
-        let mut order = copy(&self.grouped, cancel)?;
-        self.rng.shuffle(&mut order, cancel)?; // one StepSpec per image at B1
+        let mut order;
+        if self.batch_size == 1 {
+            order = copy(&self.grouped, cancel)?;
+            self.rng.shuffle(&mut order, cancel)?;
+        } else {
+            let steps = self.grouped.len().div_ceil(self.batch_size);
+            let mut permutation = reserve(steps)?;
+            permutation.extend(0..steps);
+            self.rng.shuffle(&mut permutation, cancel)?;
+            order = reserve(self.grouped.len())?;
+            let mut ends = reserve(steps)?;
+            for (i, &chunk) in permutation.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                let begin = chunk * self.batch_size;
+                let end = (begin + self.batch_size).min(self.grouped.len());
+                order.extend_from_slice(&self.grouped[begin..end]);
+                ends.push(order.len());
+            }
+            self.step_ends = ends;
+        }
         Ok(SamplerState {
             version: 1,
             seed: self.seed,
@@ -240,7 +300,7 @@ impl NativeUniformSchedule {
         cancel: &CancelToken,
     ) -> Result<(Self, SamplerState), DomainError> {
         cancel.check()?;
-        if Self::host_peak_bound(self.grouped.len())? > max_host_bytes {
+        if self.workspace_bound()? > max_host_bytes {
             return Err(error(
                 ErrorCode::AllocationFailed,
                 "next epoch exceeds sampler budget",
@@ -256,6 +316,8 @@ impl NativeUniformSchedule {
             offsets: copy(&self.offsets, cancel)?,
             seed: self.seed,
             epoch,
+            batch_size: self.batch_size,
+            step_ends: Vec::new(),
         };
         let view = next.build_epoch(cancel)?;
         Ok((next, view))
@@ -272,8 +334,37 @@ impl NativeUniformSchedule {
             frame_indices: copy(&view.frame_indices, cancel)?,
         })
     }
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+    pub fn workspace_bound(&self) -> Result<u64, DomainError> {
+        Self::host_peak_bound_for_batch(self.grouped.len(), self.batch_size)
+    }
+    pub fn next_batch_count(&self, cursor: usize) -> Result<usize, DomainError> {
+        if cursor >= self.grouped.len() {
+            return Err(error(ErrorCode::InvalidState, "schedule exhausted"));
+        }
+        if self.batch_size == 1 {
+            return Ok(1);
+        }
+        let next = if cursor == 0 {
+            0
+        } else {
+            self.step_ends.binary_search(&cursor).map_err(|_| {
+                error(
+                    ErrorCode::InvalidState,
+                    "sampler cursor is not a batch boundary",
+                )
+            })? + 1
+        };
+        self.step_ends
+            .get(next)
+            .map(|end| end - cursor)
+            .ok_or_else(|| error(ErrorCode::InvalidState, "missing batch endpoint"))
+    }
     pub fn retained_host_bytes(&self) -> u64 {
-        ((self.grouped.capacity() + self.offsets.capacity()) * std::mem::size_of::<usize>()) as u64
+        ((self.grouped.capacity() + self.offsets.capacity() + self.step_ends.capacity())
+            * std::mem::size_of::<usize>()) as u64
     }
     pub fn rng_draws(&self) -> u64 {
         self.rng.draws

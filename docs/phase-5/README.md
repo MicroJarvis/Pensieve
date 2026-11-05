@@ -85,6 +85,10 @@ owner 消费，绑定实际 plan/config 及自动尺度阈值，135 组原版尺
 [原生 uniform/B1 发号](native-uniform-schedule.md)接入 opt-in owner 的持久 MT64/shape
 group/epoch 事务；原版 CPU/no-validation 序列可逐项核对，DISK/deficit/完整 sampler
 仍开放；required-GPU verify **8/8（202.1 s）**。
+[同尺寸 split-batch owner](native-split-batch.md)新增真实逐图前后向、host f32 梯度
+累积、最大 radii 和一次 optimizer/年龄提交；原版 B1/B2/B3 和异尺寸算子 goldens
+可核对，production owner 仅准入同尺寸且关闭评分图。多图评分、异尺寸调度、GPU
+常驻和完整策略仍开放；冻结代码 required-GPU verify **8/8（175.5 s）**，证据见该契约。
 [受限 raw score-map](native-score-map.md) 已接通 plain+BT dual-map、BT λ0 blur、
 owner 只读发布；304 组 fixture 与独立 CPU/Metal 各 4,000 组固定门槛通过，旧评分驻留及首分配前预算有回归。
 [pixel score→per-splat raster 统计](native-raster-score.md) 在 NativeRenderer/owner
