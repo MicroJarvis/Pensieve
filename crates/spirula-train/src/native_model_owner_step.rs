@@ -56,13 +56,22 @@ pub struct NativeFixedViewBounds {
 /// Generation-bound, **unconditioned** raster diagnostic. Only a successful
 /// owner step constructs this value. Scores cover full capacity; padding is zero.
 /// It is not the processed score consumed by production refinement.
+///
+/// Split-batch folds DeviceF32 Max/Sum/Avg across **all** consumed frames on the
+/// pre-update model. A per-view pixel map is never a batch aggregate: at most the
+/// final view's map is retained, addressed by [`NativeRawRasterScore::map_source_frame`].
 #[derive(Debug)]
 pub struct NativeRawRasterScore {
     scores: Vec<f32>,
     mode: spirula_render::DensifyAccumMode,
     source_model: spirula_render::NativeModelIdentity,
     source_logical_step: i32,
+    /// First consumed dataset frame ID (B1-compatible / progress accessors).
     frame_index: usize,
+    /// Ordered ALL consumed dataset frame IDs for this publication.
+    frame_indices: Vec<usize>,
+    /// Dataset frame that produced the retained raw pixel map, if any.
+    map_source_frame: Option<usize>,
     active_sh: i32,
 }
 
@@ -84,12 +93,21 @@ impl NativeRawRasterScore {
     pub fn frame_index(&self) -> usize {
         self.frame_index
     }
+    pub fn frame_indices(&self) -> &[usize] {
+        &self.frame_indices
+    }
+    /// Which consumed frame's raw pixel map was retained (not a batch aggregate).
+    pub fn map_source_frame(&self) -> Option<usize> {
+        self.map_source_frame
+    }
     pub fn active_sh(&self) -> i32 {
         self.active_sh
     }
     /// Owned heap payload; inline metadata lives in the owner, outside this ledger.
     pub fn retained_host_bytes(&self) -> u64 {
-        (self.scores.capacity() * std::mem::size_of::<f32>()) as u64
+        let scores = self.scores.capacity() * std::mem::size_of::<f32>();
+        let ids = self.frame_indices.capacity() * std::mem::size_of::<usize>();
+        (scores + ids) as u64
     }
 }
 
@@ -595,12 +613,26 @@ impl NativeModelOwnerStep {
                 "native owner admits uniform scheduling without render-quantile batch expansion",
             ));
         }
-        if batch > 1 && (!config.split_batch || loss_weights.raw_score.enabled) {
+        if batch > 1 && !config.split_batch {
             return Err(err(
                 ErrorCode::UnimplementedOption,
                 "split_batch",
-                "multi-view owner requires split_batch=true and densify_loss_map=none; batch score folding remains unsupported",
+                "multi-view owner requires split_batch=true",
             ));
+        }
+        if batch > 1 && loss_weights.raw_score.enabled {
+            // Raw LossFull + Max/Sum/Avg DeviceF32 fold only. Other RAW densify
+            // maps (e.g. SSIM_CS), learned ratio, and refinement remain unsupported.
+            if loss_weights.raw_score.densify_mode != crate::NativeDensifyLossMapMode::LossFull
+                || config.densify_learned_score
+            {
+                return Err(err(
+                    ErrorCode::UnimplementedOption,
+                    "densify_loss_map",
+                    "split-batch score fold admits only LossFull raw maps (not SSIM/learned)",
+                ));
+            }
+            let _ = native_raw_accum_mode(&config)?;
         }
         let sampler_bound = NativeUniformSchedule::host_peak_bound_for_batch(count, batch)?;
         if sampler_bound >= budgets.max_host_bytes || loader.seed == 0 {
@@ -1098,6 +1130,99 @@ impl NativeModelOwnerStep {
                     "no bounded split-batch workspace remains",
                 )
             })?;
+        // Admit score mode/bounds BEFORE any speculative epoch roll so exhausted
+        // epochs cannot leave sampler mutated when fold preflight fails.
+        let score_fold = self.loss_weights.raw_score.enabled;
+        let score_mode = if score_fold {
+            Some(native_raw_accum_mode(&self.config)?)
+        } else {
+            None
+        };
+        let source_count = self.model.layout().count();
+        let capacity = self.model.layout().capacity();
+        // Staged/nonresident DeviceF32 fold: live lanes + helper scratch overlap +
+        // capacity publication pad + ID list + one map. Old publication bytes are
+        // already inside retained_step_owner_bytes().
+        let fold_bytes = if score_fold {
+            let lanes = if matches!(score_mode, Some(spirula_render::DensifyAccumMode::Avg)) {
+                2usize
+            } else {
+                1
+            };
+            let train = &self.dataset().split.train;
+            let first = &self.dataset().frames[train[0]];
+            let map_bytes = (first.width as u64)
+                .checked_mul(first.height as u64)
+                .and_then(|p| p.checked_mul(4))
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "batch_score_bytes",
+                        "raw map bound overflow",
+                    )
+                })?;
+            let live = (source_count.checked_mul(4 * lanes).ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "batch_score_bytes",
+                    "score lane bound overflow",
+                )
+            })?) as u64;
+            // accumulate_device_f32_frame / finalize_avg_f32 allocate matching scratch.
+            let scratch = live
+                .checked_add(
+                    if matches!(score_mode, Some(spirula_render::DensifyAccumMode::Avg)) {
+                        (source_count as u64).checked_mul(4).ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "batch_score_bytes",
+                                "finalize scratch bound overflow",
+                            )
+                        })?
+                    } else {
+                        0
+                    },
+                )
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "batch_score_bytes",
+                        "score scratch bound overflow",
+                    )
+                })?;
+            let publication = (capacity.checked_mul(4).ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "batch_score_bytes",
+                    "publication pad bound overflow",
+                )
+            })?) as u64;
+            live.checked_add(scratch)
+                .and_then(|v| v.checked_add(publication))
+                .and_then(|v| v.checked_add(map_bytes))
+                .and_then(|v| {
+                    v.checked_add(
+                        (self.native_sampler.batch_size() as u64)
+                            .checked_mul(std::mem::size_of::<usize>() as u64)?,
+                    )
+                })
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "batch_score_bytes",
+                        "score staging bound overflow",
+                    )
+                })?
+        } else {
+            0
+        };
+        let host_left = host_left.checked_sub(fold_bytes).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "batch_host_bytes",
+                "no score-fold workspace remains before allocation",
+            )
+        })?;
         let snapshot = NativeUniformSchedule::clone_epoch_view(&self.sampler, cancel)?;
         let next = if self.sampler.remaining() == 0 {
             let (next, view) = self
@@ -1116,10 +1241,43 @@ impl NativeModelOwnerStep {
                 .issue_count(&self.sampler, count, &mut self.sink, cancel)?;
             let mut batch: Option<crate::NativeSplitBatchGradients> = None;
             let mut active_sh = 0;
+            let mut fold_num = if score_fold {
+                let mut v = Vec::new();
+                v.try_reserve_exact(source_count).map_err(|_| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "score_fold",
+                        "DeviceF32 num lane reserve failed",
+                    )
+                })?;
+                v.resize(source_count, 0.0_f32);
+                Some(v)
+            } else {
+                None
+            };
+            let mut fold_den = if matches!(score_mode, Some(spirula_render::DensifyAccumMode::Avg))
+            {
+                let mut v = Vec::new();
+                v.try_reserve_exact(source_count).map_err(|_| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "score_fold",
+                        "DeviceF32 den lane reserve failed",
+                    )
+                })?;
+                v.resize(source_count, 0.0_f32);
+                Some(v)
+            } else {
+                None
+            };
+            let mut last_map: Option<Vec<f32>> = None;
+            let mut map_source_frame: Option<usize> = None;
+            let mut fold_mode = None;
             for (view_index, &id) in issued.iter().enumerate() {
                 #[cfg(not(test))]
                 let _ = view_index;
-                let live = batch.as_ref().map_or(0, |b| b.retained_host_bytes());
+                let live = batch.as_ref().map_or(0, |b| b.retained_host_bytes())
+                    + last_map.as_ref().map_or(0, |m| (m.capacity() * 4) as u64);
                 let remaining = host_left.checked_sub(live).ok_or_else(|| {
                     err(
                         ErrorCode::AllocationFailed,
@@ -1139,8 +1297,33 @@ impl NativeModelOwnerStep {
                 }
                 let stage =
                     self.differentiate_native_frame(ctx.as_deref_mut(), &frame, remaining, cancel)?;
-                debug_assert!(stage.raw_score_map.is_none() && stage.raster_score.is_none());
                 active_sh = stage.active_sh;
+                // Keep at most the final raw pixel map; never B full-resolution maps.
+                if let Some(map) = stage.raw_score_map {
+                    last_map = Some(map);
+                    map_source_frame = Some(id);
+                }
+                if let (Some(num), Some(frame_out)) =
+                    (fold_num.as_mut(), stage.raster_score_frame.as_ref())
+                {
+                    cancel.check()?;
+                    let mut empty_den = [];
+                    let den = fold_den.as_deref_mut().unwrap_or(&mut empty_den);
+                    // Staged/nonresident DeviceF32 fold (not ReferenceF64).
+                    let scratch = (num.len() as u64)
+                        .checked_mul(if den.is_empty() { 4 } else { 8 })
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "score_fold",
+                                "DeviceF32 fold scratch overflow",
+                            )
+                        })?;
+                    spirula_render::CpuRasterScore::accumulate_device_f32_frame(
+                        num, den, frame_out, cancel, scratch,
+                    )?;
+                    fold_mode = Some(frame_out.mode);
+                }
                 if let Some(batch) = &mut batch {
                     batch.accumulate(stage.grad, stage.radii, stage.loss, cancel)?;
                 } else {
@@ -1160,12 +1343,17 @@ impl NativeModelOwnerStep {
             let (_, mut update) = self.resolve_update(issued.len(), cancel)?;
             update.zero_grad = true;
             update.grad_scale = scale;
+            let score_live = fold_num.as_ref().map_or(0, |v| (v.capacity() * 4) as u64)
+                + fold_den.as_ref().map_or(0, |v| (v.capacity() * 4) as u64)
+                + last_map.as_ref().map_or(0, |m| (m.capacity() * 4) as u64);
             let budget = NativeUpdateBudget {
                 // Update preflight accounts its gradient packs. The caller's
                 // input gradient and radius vectors remain live as well.
                 max_host_bytes: host_left
                     .checked_sub(
-                        crate::native_gradient_bytes(&grad) + (radii.capacity() * 4) as u64,
+                        crate::native_gradient_bytes(&grad)
+                            + (radii.capacity() * 4) as u64
+                            + score_live,
                     )
                     .ok_or_else(|| {
                         err(
@@ -1175,6 +1363,76 @@ impl NativeModelOwnerStep {
                         )
                     })?,
                 max_gpu_bytes: self.budgets.max_gpu_bytes,
+            };
+            // All fallible score staging (finalize/pad/IDs/digest/cancel) completes
+            // before commit admit, lifecycle update, and trace publish.
+            let source_logical_step = self.lifecycle.logical_step();
+            let source_model = if score_fold {
+                let layout = self.model.layout();
+                Some(spirula_render::NativeModelIdentity::for_model(
+                    self.model.tensors(),
+                    layout.count(),
+                    layout.basis(),
+                    layout.color_space(),
+                    cancel,
+                )?)
+            } else {
+                None
+            };
+            let published_score = if let (Some(mut num), Some(mode), Some(source_model)) =
+                (fold_num, fold_mode, source_model)
+            {
+                if mode == spirula_render::DensifyAccumMode::Avg {
+                    let den = fold_den.as_ref().ok_or_else(|| {
+                        err(
+                            ErrorCode::InvalidState,
+                            "avg_lanes",
+                            "Avg fold missing denominator lanes",
+                        )
+                    })?;
+                    let scratch = (num.len() as u64).checked_mul(4).ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "avg_finalize",
+                            "finalize scratch overflow",
+                        )
+                    })?;
+                    spirula_render::CpuRasterScore::finalize_avg_f32(
+                        &mut num, den, cancel, scratch,
+                    )?;
+                }
+                let scores = pad_capacity_scores(&num, capacity, cancel)?;
+                let mut frame_indices = Vec::new();
+                frame_indices.try_reserve_exact(issued.len()).map_err(|_| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "frame_indices",
+                        "batch score frame ID reserve failed",
+                    )
+                })?;
+                if frame_indices.capacity() != issued.len() {
+                    return Err(err(
+                        ErrorCode::AllocationFailed,
+                        "frame_indices",
+                        "actual frame ID capacity exceeds preflight bound",
+                    ));
+                }
+                for chunk in issued.chunks(256) {
+                    cancel.check()?;
+                    frame_indices.extend_from_slice(chunk);
+                }
+                Some(NativeRawRasterScore {
+                    scores,
+                    mode,
+                    source_model,
+                    source_logical_step,
+                    frame_index: issued[0],
+                    frame_indices,
+                    map_source_frame,
+                    active_sh,
+                })
+            } else {
+                None
             };
             let sink = self
                 .next_commit_admit_sink
@@ -1206,9 +1464,9 @@ impl NativeModelOwnerStep {
             }
             // No fallible work or cancellation after model publication.
             self.trace.publish_commit_success(&mut self.sampler);
-            Ok((issued, loss, active_sh))
+            Ok((issued, loss, active_sh, last_map, published_score))
         })();
-        let (issued, loss, active_sh) = match run {
+        let (issued, loss, active_sh, last_map, published_score) = match run {
             Ok(v) => v,
             Err(e) => {
                 let _ = self.trace.retract_commit_admit(&mut self.sink);
@@ -1222,9 +1480,15 @@ impl NativeModelOwnerStep {
         if let Some(next) = next {
             self.native_sampler = next;
         }
-        self.published_raw_score_map = None;
-        self.published_raster_score = None;
+        // Publish only after successful model/lifecycle/sampler transaction.
         self.published_raw_score = self.loss_weights.raw_score;
+        if self.loss_weights.raw_score.enabled {
+            self.published_raw_score_map = last_map;
+            self.published_raster_score = published_score;
+        } else {
+            self.published_raw_score_map = None;
+            self.published_raster_score = None;
+        }
         Ok(NativeModelOwnerStepResult {
             contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
             loss_value: loss,
@@ -1236,7 +1500,7 @@ impl NativeModelOwnerStep {
             committed_trace_steps: self.trace.committed_step(),
             active_sh,
             raw_score_mode: self.loss_weights.raw_score.densify_mode,
-            raw_score_published: false,
+            raw_score_published: self.published_raw_score_map.is_some(),
         })
     }
 
@@ -1440,7 +1704,7 @@ impl NativeModelOwnerStep {
             ));
         }
         let target = rgb8_to_f32(&frame.rgb, cancel)?;
-        let (loss_value, grad, radii, update_host, raw_map, raw_score, raster_score) =
+        let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) =
             if let Some(ctx) = ctx {
                 if ctx.resource_accounting().current_bytes != 0 {
                     return Err(err(
@@ -1450,7 +1714,7 @@ impl NativeModelOwnerStep {
                     ));
                 }
                 device_remainder(ctx, self.budgets.max_gpu_bytes)?;
-                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster_score) = {
+                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
                     let request = NativeRenderRequest::try_new(
                         camera,
                         self.model.tensors(),
@@ -1499,7 +1763,7 @@ impl NativeModelOwnerStep {
                         }
                         apply_loss_gpu_fault(&mut score_fault, ctx);
                     }
-                    let raster_score = self.reduce_step_raw_score(
+                    let raster = self.reduce_step_raw_score(
                         Some(ctx),
                         &request,
                         &forward,
@@ -1517,7 +1781,9 @@ impl NativeModelOwnerStep {
                             })?,
                         cancel,
                     )?;
-                    let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
+                    let score_bytes = raster.as_ref().map_or(0, |(s, out)| {
+                        s.retained_host_bytes() + out.retained_host_bytes
+                    });
                     let backward_host = host_left
                         .checked_sub(
                             loss.retained_host_bytes
@@ -1583,7 +1849,7 @@ impl NativeModelOwnerStep {
                         update_host,
                         loss.raw_score_map,
                         loss.raw_score,
-                        raster_score,
+                        raster,
                     )
                 };
                 (
@@ -1593,10 +1859,10 @@ impl NativeModelOwnerStep {
                     update_host,
                     raw_map,
                     raw_score,
-                    raster_score,
+                    raster,
                 )
             } else {
-                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster_score) = {
+                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
                     let request = NativeRenderRequest::try_new(
                         camera,
                         self.model.tensors(),
@@ -1634,7 +1900,7 @@ impl NativeModelOwnerStep {
                         cancel,
                     )?;
                     require_finite_loss(loss.value)?;
-                    let raster_score = self.reduce_step_raw_score(
+                    let raster = self.reduce_step_raw_score(
                         None,
                         &request,
                         &forward,
@@ -1652,7 +1918,9 @@ impl NativeModelOwnerStep {
                             })?,
                         cancel,
                     )?;
-                    let score_bytes = raster_score.as_ref().map_or(0, |s| s.retained_host_bytes());
+                    let score_bytes = raster.as_ref().map_or(0, |(s, out)| {
+                        s.retained_host_bytes() + out.retained_host_bytes
+                    });
                     let backward_host = host_left
                         .checked_sub(
                             loss.retained_host_bytes
@@ -1717,7 +1985,7 @@ impl NativeModelOwnerStep {
                         update_host,
                         loss.raw_score_map,
                         loss.raw_score,
-                        raster_score,
+                        raster,
                     )
                 };
                 (
@@ -1727,9 +1995,13 @@ impl NativeModelOwnerStep {
                     update_host,
                     raw_map,
                     raw_score,
-                    raster_score,
+                    raster,
                 )
             };
+        let (raster_score, raster_score_frame) = match raster {
+            Some((score, frame_out)) => (Some(score), Some(frame_out)),
+            None => (None, None),
+        };
         Ok(FrameAdjoints {
             grad,
             radii,
@@ -1739,6 +2011,7 @@ impl NativeModelOwnerStep {
             raw_score_map: raw_map,
             raw_score,
             raster_score,
+            raster_score_frame,
         })
     }
 
@@ -1753,7 +2026,8 @@ impl NativeModelOwnerStep {
         active_sh: i32,
         max_host_bytes: u64,
         cancel: &CancelToken,
-    ) -> Result<Option<NativeRawRasterScore>, DomainError> {
+    ) -> Result<Option<(NativeRawRasterScore, spirula_render::RasterScoreOutput)>, DomainError>
+    {
         cancel.check()?;
         let Some(map) = &loss.raw_score_map else {
             return Ok(None);
@@ -1806,14 +2080,28 @@ impl NativeModelOwnerStep {
             cancel,
         )?;
         cancel.check()?;
-        Ok(Some(NativeRawRasterScore {
-            scores,
-            mode,
-            source_model,
-            source_logical_step: self.lifecycle.logical_step(),
-            frame_index: frame.frame_index,
-            active_sh,
-        }))
+        let mut frame_indices = Vec::new();
+        frame_indices.try_reserve_exact(1).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "frame_indices",
+                "raw raster frame ID reserve failed",
+            )
+        })?;
+        frame_indices.push(frame.frame_index);
+        Ok(Some((
+            NativeRawRasterScore {
+                scores,
+                mode,
+                source_model,
+                source_logical_step: self.lifecycle.logical_step(),
+                frame_index: frame.frame_index,
+                frame_indices,
+                map_source_frame: Some(frame.frame_index),
+                active_sh,
+            },
+            out,
+        )))
     }
 }
 
@@ -1826,6 +2114,8 @@ struct FrameAdjoints {
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,
     raster_score: Option<NativeRawRasterScore>,
+    /// DeviceF32 frame retained for split-batch planar Max/Sum/Avg fold only.
+    raster_score_frame: Option<spirula_render::RasterScoreOutput>,
 }
 
 struct StepOutputs {
@@ -1854,6 +2144,48 @@ fn native_raw_accum_mode(
             "raw raster diagnostic requires max, sum or avg",
         )),
     }
+}
+
+/// Pad folded DeviceF32 scores from live source count to model capacity (inactive = 0).
+fn pad_capacity_scores(
+    folded: &[f32],
+    capacity: usize,
+    cancel: &CancelToken,
+) -> Result<Vec<f32>, DomainError> {
+    cancel.check()?;
+    if folded.len() > capacity {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "raster_score",
+            "folded score count exceeds model capacity",
+        ));
+    }
+    let mut scores = Vec::new();
+    scores.try_reserve_exact(capacity).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "raster_score",
+            "capacity score pad reserve failed",
+        )
+    })?;
+    if scores.capacity() != capacity {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "raster_score",
+            "actual score capacity exceeds admitted bound",
+        ));
+    }
+    for chunk in folded.chunks(256) {
+        cancel.check()?;
+        scores.extend_from_slice(chunk);
+    }
+    while scores.len() < capacity {
+        cancel.check()?;
+        let end = scores.len().saturating_add(256).min(capacity);
+        scores.resize(end, 0.0);
+    }
+    cancel.check()?;
+    Ok(scores)
 }
 
 fn checked_raw_scores(
@@ -3023,6 +3355,407 @@ mod ablation_tests {
             assert_eq!(result.frame_indices.len(), 2);
             assert_eq!(result.committed_trace_steps, 1);
             assert!(owner.lifecycle.steps().iter().all(|&age| age == 1));
+        }
+    }
+
+    fn split_score_dataset(n: usize) -> spirula_io::ParsedDataset {
+        let mut ds = dataset();
+        let source = ds.frames[0].clone();
+        ds.frames = (0..n)
+            .map(|i| {
+                let mut f = source.clone();
+                f.name = format!("score{i}.png");
+                f.image_id = i as i32;
+                f
+            })
+            .collect();
+        ds.split.train = (0..n).rev().collect();
+        ds.split.eval.clear();
+        ds.split.validation.clear();
+        ds
+    }
+
+    #[test]
+    fn split_batch_raw_score_collection_does_not_change_cpu_update() {
+        let gpu = GpuCapabilitySnapshot::host_test();
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(split_score_dataset(4), &cancel).unwrap();
+
+        let make = |score_mode: &str| {
+            let mut config = owner_config();
+            config.split_batch = true;
+            config.max_batch_per_epoch = 2;
+            config.densify_loss_map_mode = score_mode.to_owned();
+            config.densify_accum_mode = "max".into();
+            NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config,
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                NativeModelOwnerBudgets::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut score_none = make("none");
+        let mut score_enabled = make("loss_full");
+
+        let model_rows = |owner: &NativeModelOwnerStep| {
+            let tensors = owner.model().tensors();
+            let sh_per_splat = tensors.features_sh.len() / tensors.means.len();
+            (0..tensors.means.len())
+                .flat_map(|i| {
+                    tensors.means[i]
+                        .iter()
+                        .chain(&tensors.quats_wxyz[i])
+                        .chain(tensors.scales_log[i].iter())
+                        .chain(std::iter::once(&tensors.opacities_logit[i]))
+                        .chain(tensors.features_dc[i].iter())
+                        .chain(&tensors.features_sh[i * sh_per_splat..(i + 1) * sh_per_splat])
+                        .copied()
+                })
+                .collect::<Vec<_>>()
+        };
+        let same = |left: &[f32], right: &[f32], what: &str| {
+            assert_eq!(left.len(), right.len(), "{what} length");
+            for (i, (&a, &b)) in left.iter().zip(right).enumerate() {
+                let tolerance = 2e-5 + 3e-5 * b.abs();
+                assert!(
+                    a.is_finite() && b.is_finite() && (a - b).abs() <= tolerance,
+                    "{what}[{i}] differs with score collection enabled: {a} vs {b}, tolerance {tolerance}"
+                );
+            }
+        };
+
+        assert_eq!(model_rows(&score_none), model_rows(&score_enabled));
+        let none_step = score_none.execute_cpu(None, &cancel).unwrap();
+        let scored_step = score_enabled.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(none_step.frame_indices, scored_step.frame_indices);
+        assert_eq!(none_step.lifecycle_logical_step, 1);
+        assert_eq!(scored_step.lifecycle_logical_step, 1);
+        assert!(!none_step.raw_score_published);
+        assert!(scored_step.raw_score_published);
+        assert_eq!(
+            none_step.loss_value.to_bits(),
+            scored_step.loss_value.to_bits()
+        );
+
+        same(
+            &model_rows(&score_none),
+            &model_rows(&score_enabled),
+            "model parameters",
+        );
+        same(
+            score_none.lifecycle().optimizer().first(),
+            score_enabled.lifecycle().optimizer().first(),
+            "first moments",
+        );
+        same(
+            score_none.lifecycle().optimizer().second(),
+            score_enabled.lifecycle().optimizer().second(),
+            "second moments",
+        );
+        assert_eq!(
+            score_none.lifecycle().steps(),
+            score_enabled.lifecycle().steps(),
+            "per-splat ages"
+        );
+        assert_eq!(score_none.sampler(), score_enabled.sampler());
+    }
+
+    #[test]
+    fn split_batch_rejects_unadmitted_raw_ssim_score_maps() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(split_score_dataset(5), &cancel).unwrap();
+        let mut config = owner_config();
+        config.split_batch = true;
+        config.max_batch_per_epoch = 3;
+        // SSIM_CS is an unadmitted RAW densify map in this slice, not conditioning.
+        config.densify_loss_map_mode = "ssim_cs".into();
+        config.densify_accum_mode = "avg".into();
+        let err = match NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        ) {
+            Ok(_) => panic!("unadmitted raw SSIM split-batch score must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+    }
+
+    #[test]
+    fn exhausted_epoch_score_preflight_keeps_sampler_and_prior_publication() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let cancel = CancelToken::new();
+        // N2/B2: one batch exhausts the epoch; next call must epoch-roll.
+        let prepared = PreparedDataset::prepare(split_score_dataset(2), &cancel).unwrap();
+        let mut config = owner_config();
+        config.split_batch = true;
+        config.max_batch_per_epoch = 1;
+        config.densify_loss_map_mode = "loss_full".into();
+        config.densify_accum_mode = "avg".into();
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(&prepared, config.clone(), gpu),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let first = owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert_eq!(first.frame_indices.len(), 2);
+        assert_eq!(owner.sampler.remaining(), 0);
+        let prior_map = owner.published_raw_score_map().unwrap().to_vec();
+        let prior_score = owner.published_raster_score().unwrap().to_vec();
+        let prior_id = owner.published_raw_raster_score().unwrap().source_model();
+        let prior_step = owner
+            .published_raw_raster_score()
+            .unwrap()
+            .source_logical_step();
+        let life = owner.lifecycle.owner_fingerprint();
+        let sampler = owner.sampler.clone();
+        let digest = spirula_render::NativeModelIdentity::for_model(
+            owner.model.tensors(),
+            owner.model.layout().count(),
+            owner.model.layout().basis(),
+            owner.model.layout().color_space(),
+            &cancel,
+        )
+        .unwrap();
+        let commit = owner.trace.committed_step();
+        // Starve score-fold workspace while prior publication remains live.
+        let fold_need = {
+            let capacity = owner.model.layout().capacity() as u64;
+            let map = (prior_map.capacity() as u64) * 4;
+            capacity * 8 + map + 2 * std::mem::size_of::<usize>() as u64
+        };
+        owner.budgets.max_host_bytes = owner.retained_step_owner_bytes().unwrap()
+            + owner.loader.indexed_payload_bound_bytes().unwrap()
+            + 512 * 2
+            + fold_need
+            - 1;
+        let err = owner.execute_gpu(&mut ctx, &cancel).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert_eq!(owner.sampler, sampler);
+        assert_eq!(owner.sampler.remaining(), 0);
+        assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+        assert_eq!(owner.trace.committed_step(), commit);
+        assert_eq!(owner.published_raw_score_map().unwrap(), prior_map);
+        assert_eq!(owner.published_raster_score().unwrap(), prior_score);
+        assert_eq!(
+            owner.published_raw_raster_score().unwrap().source_model(),
+            prior_id
+        );
+        assert_eq!(
+            owner
+                .published_raw_raster_score()
+                .unwrap()
+                .source_logical_step(),
+            prior_step
+        );
+        assert_eq!(
+            spirula_render::NativeModelIdentity::for_model(
+                owner.model.tensors(),
+                owner.model.layout().count(),
+                owner.model.layout().basis(),
+                owner.model.layout().color_space(),
+                &CancelToken::new()
+            )
+            .unwrap(),
+            digest
+        );
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+
+    #[test]
+    fn split_batch_raw_score_fold_cpu_gpu_bind_sources_and_survive_second_view_cancel() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        for mode in ["max", "sum", "avg"] {
+            let cancel = CancelToken::new();
+            // N4 / max_batch_per_epoch=2 → B2 with no single-view tail, so the
+            // second-view cancel inject always hits a multi-view batch.
+            let prepared = PreparedDataset::prepare(split_score_dataset(4), &cancel).unwrap();
+            let mut config = owner_config();
+            config.split_batch = true;
+            config.max_batch_per_epoch = 2;
+            config.densify_loss_map_mode = "loss_full".into();
+            config.densify_accum_mode = mode.into();
+            let make = || {
+                NativeModelOwnerStep::try_new(
+                    plan_for(&prepared, config.clone(), gpu.clone()),
+                    config.clone(),
+                    prepared.clone(),
+                    BoundedLoaderConfig {
+                        seed: 42,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    &cancel,
+                )
+                .unwrap()
+            };
+            let mut gpu_owner = make();
+            let mut cpu_owner = make();
+            let before = spirula_render::NativeModelIdentity::for_model(
+                gpu_owner.model.tensors(),
+                gpu_owner.model.layout().count(),
+                gpu_owner.model.layout().basis(),
+                gpu_owner.model.layout().color_space(),
+                &cancel,
+            )
+            .unwrap();
+            let bias = cpu_owner
+                .capture_next_device_bias(&mut ctx, &cancel)
+                .unwrap();
+            let cpu = cpu_owner.execute_cpu(Some(&bias), &cancel).unwrap();
+            let gpu_step = gpu_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+            assert_eq!(gpu_step.frame_indices, cpu.frame_indices);
+            assert!(gpu_step.frame_indices.len() >= 2);
+            let published = gpu_owner.published_raw_raster_score().unwrap();
+            assert_eq!(published.source_model(), before);
+            assert_eq!(published.source_logical_step(), 0);
+            assert_eq!(published.frame_index(), gpu_step.frame_indices[0]);
+            assert_eq!(published.frame_indices(), gpu_step.frame_indices.as_slice());
+            assert_eq!(
+                published.map_source_frame(),
+                Some(*gpu_step.frame_indices.last().unwrap())
+            );
+            assert_eq!(published.mode().as_str(), mode);
+            let count = gpu_owner.model.layout().count();
+            assert!(published.scores()[..count].iter().any(|v| *v > 0.0));
+            assert!(published.scores()[count..].iter().all(|v| v.to_bits() == 0));
+            let mut max_err = 0.0_f32;
+            for (a, b) in published
+                .scores()
+                .iter()
+                .zip(cpu_owner.published_raster_score().unwrap())
+            {
+                let err = (a - b).abs();
+                max_err = max_err.max(err);
+                // Same continuous gate as native-split-batch golden.
+                let tol = 2e-5 + 3e-5 * b.abs();
+                assert!(err <= tol, "{mode}: cpu/gpu score {a} vs {b} tol={tol}");
+            }
+            eprintln!("split-batch raw fold {mode}: CPU/GPU maxabs={max_err}");
+            assert!(gpu_owner.lifecycle.steps().iter().all(|&age| age == 1));
+            // Scored publication survives second-view faults and commit-admit OOM.
+            let prior = published.scores().to_vec();
+            let prior_map = gpu_owner.published_raw_score_map().unwrap().to_vec();
+            let prior_model = published.source_model();
+            let prior_ids = published.frame_indices().to_vec();
+            let prior_map_src = published.map_source_frame();
+            let life = gpu_owner.lifecycle.owner_fingerprint();
+            let sampler = gpu_owner.sampler.clone();
+            let commit = gpu_owner.trace.committed_step();
+            let digest = spirula_render::NativeModelIdentity::for_model(
+                gpu_owner.model.tensors(),
+                gpu_owner.model.layout().count(),
+                gpu_owner.model.layout().basis(),
+                gpu_owner.model.layout().color_space(),
+                &CancelToken::new(),
+            )
+            .unwrap();
+            let assert_prior = |owner: &NativeModelOwnerStep| {
+                assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+                assert_eq!(owner.sampler, sampler);
+                assert_eq!(owner.trace.committed_step(), commit);
+                assert_eq!(owner.published_raster_score().unwrap(), prior);
+                assert_eq!(owner.published_raw_score_map().unwrap(), prior_map);
+                let score = owner.published_raw_raster_score().unwrap();
+                assert_eq!(score.source_model(), prior_model);
+                assert_eq!(score.frame_indices(), prior_ids.as_slice());
+                assert_eq!(score.map_source_frame(), prior_map_src);
+                assert_eq!(
+                    spirula_render::NativeModelIdentity::for_model(
+                        owner.model.tensors(),
+                        owner.model.layout().count(),
+                        owner.model.layout().basis(),
+                        owner.model.layout().color_space(),
+                        &CancelToken::new()
+                    )
+                    .unwrap(),
+                    digest
+                );
+            };
+            for fault in [
+                TestLossFault::GpuSubmit,
+                TestLossFault::GpuOom,
+                TestLossFault::GpuTimeout,
+                TestLossFault::Cancel,
+            ] {
+                let token = CancelToken::new();
+                gpu_owner.batch_loss_fault = Some((1, fault));
+                let err = gpu_owner.execute_gpu(&mut ctx, &token).unwrap_err();
+                let expected = match fault {
+                    TestLossFault::GpuSubmit | TestLossFault::GpuTimeout => ErrorCode::SubmitFailed,
+                    TestLossFault::GpuOom => ErrorCode::AllocationFailed,
+                    TestLossFault::Cancel => ErrorCode::Canceled,
+                    TestLossFault::InvalidWeight => unreachable!(),
+                };
+                assert_eq!(err.code(), expected, "{mode}/{fault:?}");
+                assert_prior(&gpu_owner);
+                ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                    .unwrap();
+                assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            }
+            let rejecting = BoundedSamplerTraceSink::try_new(64, 128).unwrap();
+            gpu_owner.inject_next_commit_admit_sink(rejecting);
+            let err = gpu_owner
+                .execute_gpu(&mut ctx, &CancelToken::new())
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::AllocationFailed);
+            assert_prior(&gpu_owner);
+            let again = gpu_owner
+                .execute_gpu(&mut ctx, &CancelToken::new())
+                .unwrap();
+            assert_eq!(again.committed_trace_steps, commit + 1);
+            assert_eq!(
+                gpu_owner
+                    .published_raw_raster_score()
+                    .unwrap()
+                    .source_logical_step(),
+                1
+            );
+            assert_eq!(again.frame_indices.len(), 2);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
         }
     }
 }

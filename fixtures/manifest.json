@@ -319,6 +319,11 @@
       "sha256": "e825c35a223af56661860a115f66593ed4c8ca4bbfbc9f31981a2769e96baa80"
     },
     {
+      "path": "train-optim/native-batch-score.json",
+      "bytes": 330082,
+      "sha256": "4dcfcde8911fb1f7c3caa6941b67191bfdb70c00157a58109acebea716135b4e"
+    },
+    {
       "path": "train-optim/native-eval-metrics.json",
       "bytes": 8518,
       "sha256": "6635dc976106be45e7f24d2444df268f79a0caa978677653aec6466aa120bf4e"

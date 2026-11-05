@@ -12,9 +12,12 @@ P5-F02 保持当前。本切片把已验收的 raw map 与 raster 归约接入 o
   强制 Avg。Rust 采用同一 selector；不因 selector 已实现而声称 learned ratio 已实现。
 - `EngineLoss.cpp:907–921`：当前 forward/loss 的 map 进入当前 raster backward。
   不能把另一步或同尺寸另一相机的 map/state 拼在一起。
-- `EngineTrainStep.cpp:361–376`：没有 map 时不累计；Max/Sum/Avg 分别按相应
-  车道折叠。当前 Rust 是单相机、独立 score dispatch，不声称 fused、多相机或
-  resident 等价。
+- `EngineTrainStep.cpp:361–376`：没有 map 时不累计；Max → f32 max；Sum/Avg →
+  f32 add；Avg 折叠 **planar** num/den，整批后再除。同尺寸 split-batch owner
+  现对 LossFull 走同一 DeviceF32 折叠并事务发布；仍不声称 fused/异尺寸/
+  resident 或 conditioned 等价。`CpuRasterScore::accumulate_device_f32_frame` /
+  `finalize_avg_f32` 是带校验/取消/失败不改写输出的 **staged/nonresident**
+  车道 helper，不是带 model/step/ID 的聚合器。
 - 归约本身沿用[原版 API golden](native-raster-score.md)：alpha cutoff 1/255、
   原版 8×8 f32 partials，CPU/GPU 对原版 abs≤2e-5。NativeRenderer 的 CPU
   score wrapper 现在显式选择 DeviceF32；底层 ReferenceF64 诊断接口保留。
@@ -32,9 +35,16 @@ P5-F02 保持当前。本切片把已验收的 raw map 与 raster 归约接入 o
 只读 `published_raw_raster_score()` 返回不可由外部构造的 `NativeRawRasterScore`：
 
 - 全 capacity 的 f32 scores；inactive 行为正零。
-- Max/Sum/Avg、source model digest、零起始 source logical step、dataset frame index、active SH。
+- Max/Sum/Avg、source model digest、零起始 source logical step、ordered
+  `frame_indices`（首张兼容 `frame_index`）、可选 `map_source_frame`、active SH。
 - source model 明确是**更新前**模型；成功返回时 owner.model 已是更新后模型。
   dataset/plan identity 继续由唯一 owner 绑定，不创建第二个 session 状态机。
+  split-batch 在 update 前暂存折叠结果与 digest；epoch 耗尽时的 score 预算失败
+  不得推进 sampler。
+- 多图发布的 per-splat `scores()` 是全消费帧的 Max/Sum/Avg 折叠；单张二维 raw
+  pixel map 不代表整批，只保留最后一张 map 且用 `map_source_frame()` 指明来源。
+  评分 host fold 是 staged/nonresident；GPU 每帧 raster 统计仍真实执行并计入各自
+  renderer 预算，但没有声称整批 lanes 留在 GPU。
 
 评分先暂存。只有 lifecycle update 成功、sampler/trace commit 发布时才替换旧值。
 每次成功都替换，包括 enabled→enabled；没有 raw map 时清除旧评分和 mode。

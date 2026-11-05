@@ -87,8 +87,10 @@ group/epoch 事务；原版 CPU/no-validation 序列可逐项核对，DISK/defic
 仍开放；required-GPU verify **8/8（202.1 s）**。
 [同尺寸 split-batch owner](native-split-batch.md)新增真实逐图前后向、host f32 梯度
 累积、最大 radii 和一次 optimizer/年龄提交；原版 B1/B2/B3 和异尺寸算子 goldens
-可核对，production owner 仅准入同尺寸且关闭评分图。多图评分、异尺寸调度、GPU
-常驻和完整策略仍开放；冻结代码 required-GPU verify **8/8（175.5 s）**，证据见该契约。
+可核对；同尺寸 B>1 另准入 raw LossFull Max/Sum/Avg DeviceF32 折叠与有序来源身份。
+条件化/learned 评分、异尺寸调度、GPU 常驻和完整策略仍开放；batch-score slice
+最终候选完整 required-GPU verify **8/8（161.2 s）**通过；不代表最终质量/训练
+耗时门禁或 P5-F02 完成。
 [受限 raw score-map](native-score-map.md) 已接通 plain+BT dual-map、BT λ0 blur、
 owner 只读发布；304 组 fixture 与独立 CPU/Metal 各 4,000 组固定门槛通过，旧评分驻留及首分配前预算有回归。
 [pixel score→per-splat raster 统计](native-raster-score.md) 在 NativeRenderer/owner

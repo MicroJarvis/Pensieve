@@ -18,11 +18,20 @@ sampler、refinement、默认训练策略、UI 或最终 PSNR/完整训练耗时
 - `EngineOptim.cpp:562`：整个 capacity 的年龄只在该次更新前增加一次。
   `zero_grad` 在最终更新消费梯度，不把每张图当成一个训练 step。
 
-真实 owner 只新准入 **uniform、同尺寸、split_batch=true、FP32、非 fused、
-`densify_loss_map_mode=none`** 的多图 batch。B1 行为兼容，split=true/B1 也可执行。
+真实 owner 准入 **uniform、同尺寸、split_batch=true、FP32、非 fused** 的多图
+batch；raw score 可为 `densify_loss_map_mode=none`，或未 conditioning 的
+`loss_full` + Max/Sum/Avg DeviceF32 折叠。B1 行为兼容，split=true/B1 也可执行。
 不同尺寸 B>1、unsplit B>1、deficit、render-quantile batch 扩展、渐进调度及
-多图 raw/conditioned raster score 折叠明确拒绝。原来的单图 raw map 入口保留。
-不能用均值分数的均值代替 Avg 的 numerator/denominator 累积。
+conditioned/learned raster score 折叠明确拒绝。原来的单图 raw map 入口保留。
+Avg 必须对 planar num/den 顺序 f32 累加后再一次 finalize；不能用均值分数的
+均值代替。
+
+原版分数观察使用[offline oracle](../../tools/native-batch-score-golden/README.md)
+和固定 fixture `train-optim/native-batch-score.json`。24 个 LossFull Max/Sum/Avg
+用例在原始 EngineTrainStep 优化器调用之前读取 lane；wrapper 随后转发原优化器。
+覆盖 B1 相机偏移、B2/B3、异质算子边界和被完全剔除的第二视图。CPU 与真实 GPU
+owner 重放 live forward/loss/raster-score/backward/update；raw lane 对原版绝对误差
+不超过 `2e-5`，并沿用既有参数/梯度/moment 门槛。
 
 ## 入口、事务与身份
 
@@ -34,8 +43,12 @@ sampler、refinement、默认训练策略、UI 或最终 PSNR/完整训练耗时
 - `resolve_admitted_native_split_batch_update` 必须提供实际消费图数（包括短尾），
   与生命周期一起准入。旧 scalar/lifecycle resolver 仍拒绝没有图数的 split 配置。
 - 图像或第二张图的 loss/backward 失败，整批丢弃；sampler/RNG/模型/moments/
-  年龄/commit cursor 不发布。超时后先 settle retained submission，再同序重试。
-  commit event admission 先于唯一的 model/lifecycle publication；发布后无可失败工作。
+  年龄/commit cursor 与既有 raw map/score 发布不更新。超时后先 settle retained
+  submission，再同序重试。score 模式/折叠预算准入必须在任何投机性 epoch roll
+  **之前**完成；耗尽 epoch 时低预算失败不得改写 sampler。DeviceF32 折叠、
+  capacity pad、pre-update model digest 与全部来源 ID 的 fallible 工作在
+  lifecycle update / trace publish **之前**完成；发布后仅做不可失败的赋值。
+  保留至多一张最终 raw pixel map，并用 `map_source_frame` 标明来源图。
 - 训练 owner 契约 `native-model-owner-step-v3`，application bridge 契约
   `native-owner-session-bridge-v3`。`frame_indices` 按实际消费次序列出全部来源，
   旧 `frame_index` 明确为第一张。JSON-lines 输出也包含全部来源；事件把已分配
@@ -98,6 +111,27 @@ archive 内的真实 DataManager.cpp / EngineTrainStep.cpp；只重定向后者�
 
 验证环境：Apple M5 Max / Metal、wgpu 30.0.1、aarch64-apple-darwin。
 
+- LossFull DeviceF32 Max/Sum/Avg 折叠：CPU/真实 GPU owner 单测覆盖 pre-update
+  identity、`frame_indices` / `map_source_frame`、第二视角
+  submit/OOM/timeout/cancel 与 commit-admit 失败保留旧发布后同批重试、耗尽
+  epoch 的 score 预算预检不推进 sampler；helper 校验目的地有限、带 host budget
+  的 scratch、分段检查取消并拒绝负 den / 错版本 / 非 f32 payload，失败不改写输出。
+  新增 CPU owner 同初态、同 split batch 的 score-none / score-enabled 一步对照：模型参数、
+  两组 Adam moments 与 loss 精确相同，per-splat ages 和 sampler 精确相同；真实 GPU
+  forward/loss/raster-score/backward/update 另由 24-case 原版重放覆盖。
+  `tests/native_batch_score.rs` 复用生产 oracle harness：对 fixture
+  `train-optim/native-batch-score.json`（24 cases + tool hash）跑 **live**
+  forward/loss/raster_score/backward/update（CPU+实际 GPU），用
+  `accumulate_device_f32_frame`/`finalize_avg_f32` 折叠，raw 车道 abs≤2e-5，
+  并保留原版梯度/radii/参数/m1/m2/年龄/visits/清零梯度混合门槛与 Avg-of-averages
+  反例（含 culled/asymmetric）。
+- score-none / score-enabled owner 更新差异的独立核对在 CPU 上比较同初态同 batch，
+  loss/模型/moments 精确相同，年龄/采样状态相同。一次探索性 GPU 跨执行比较中，
+  两模式 loss 相同，但单个模型参数差约 `3.09e-4`、超出混合门槛；后续三次 GPU
+  执行探针则观测到 score-none/score-none 最大参数差 `1.64e-3`，而该轮 none/scored
+  参数差为零。当前证据无法把前一次差异归因于评分分支，故不以不同 GPU 执行间的
+  直接差分作验收；GPU score-enabled 的逐 case 前后向/更新仍由固定原版 oracle 覆盖。
+  未来性能/质量配对验收需要跨重复运行报告这种执行间波动，不能把单轮配对当成确定性证明。
 - 原版数值对照与错误输入 **3/3**；固定混合门槛不变。
 - IO **3/3**：原生 B1 旧序列和 B>1 **870 steps / 2,052 IDs** 精确匹配。
 - 实际 GPU owner **14/14**，application bridge **8/8**；第二张图的
@@ -107,17 +141,26 @@ archive 内的真实 DataManager.cpp / EngineTrainStep.cpp；只重定向后者�
   **不是完整训练性能比较**。后续完整门禁再次通过相同峰值断言。
 - 球内 256 source 回归和 world-radius overflow 反例在真实 GPU 上通过；
   overflow 反例在无 finite-positive guard 的候选实现中实际失败，保留日志。
-- 完整 required-GPU `verify` **8/8，175.5 s**，workspace tests **173.2 s**；
+- 前一 homogeneous split-batch score-none 基线 required-GPU `verify` **8/8，175.5 s**，workspace tests **173.2 s**；
   fixtures **103 files / 8 formats**，docs **75 features / 107 files / 670 links /
-  26 error codes**，policy/fmt/check/test/clippy/diff 全通过。
-  早期轮次 254.8 s / 207.7 s 与后续 clippy 失败日志也保留；验收以最终冻结版本为准。
+  26 error codes**。加入 LossFull Max/Sum/Avg 后，候选 required-GPU `verify`
+  **8/8，157.6 s**，workspace tests **155.7 s**，fixtures **104 files / 8 format
+  checks**，docs **75 features / 107 files / 671 links / 26 error codes**；policy/fmt/
+  check/test/clippy/diff 全通过。最终使用 CPU score-toggle 确定性对照、保留 GPU
+  原版 live oracle 并记录跨执行 GPU 差异后，最新 required-GPU `verify` **8/8，161.2 s**，
+  workspace tests **159.3 s**；fixtures/docs/policy 数量相同，fmt/check/clippy/diff 全
+  通过。日志位于 worktree 外
+  `/private/tmp/spirula-native-batch-scorefold-verify-final-r11.log`。中间 GPU 配对探针
+  门禁为 **157.4 s**，日志 `/private/tmp/spirula-native-batch-scorefold-verify-final-r8.log`；
+  早期 clippy 告警与修复另见同目录 `*-verify-final.log`、`*-clippy-r2.log`、`*-clippy-r3.log`。
 
 ```sh
-SPIRULA_FIXTURES=<worktree>/fixtures \
-SPIRULA_REFERENCE_REPO=<pinned-reference-checkout> \
+SPIRULA_FIXTURES=/private/tmp/spirula-native-batch-scorefold/fixtures \
+SPIRULA_REFERENCE_REPO=/Users/tfjiang/Projects/spirula-studio \
 SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify
 ```
 
 本地不可变证据目录 `2026-11-05/native-split-batch-20261105T053833`（benchmark-results，仓库外）
 保存原版源 archive/对象/flags/runtime SPV/MSL、重用库、fixture、候选源码、成功和失败
 日志及逐文件 SHA-256 manifest。该门禁未替代最终三场景配对训练验收。
+最终门禁结果对应最终候选 tip；如提交后代码或文档发生变化，须在合并 tip 再跑。
