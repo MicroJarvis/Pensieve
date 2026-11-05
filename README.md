@@ -47,6 +47,9 @@ The shared [formal float evaluator](docs/phase-5/native-eval-metrics.md)
 returns and double scene aggregation; it does not own sampler, model, RNG, loss,
 or held-out rendering, and
 does not claim complete training quality or timing parity.
+A [read-only committed-model held-out diagnostic](docs/phase-5/native-fixed-view-eval.md)
+now renders a prepared eval index through the native CPU/GPU forward and this
+metric seam without consuming training state; default appearance/full eval remains pending.
 The current training work also includes a [raster score consumption seam](docs/phase-5/native-raster-score.md)
 that reduces the reference pixel score map into per-splat Max/Sum/Avg statistics;
 it uses the original alpha cutoff and 8×8 local f32 partials, with direct

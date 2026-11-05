@@ -267,7 +267,7 @@ fn validate_unique<T: Copy + Ord>(
 
 /// Borrowed pixels have no per-pixel scratch. ID and index heaps do not overlap
 /// one another or result storage. Counts use checked arithmetic before reserve.
-fn preflight_host_peak(image_count: usize, id_bytes: u64) -> Result<u64, DomainError> {
+pub(crate) fn preflight_host_peak(image_count: usize, id_bytes: u64) -> Result<u64, DomainError> {
     let overflow = || {
         error(
             ErrorCode::AllocationFailed,

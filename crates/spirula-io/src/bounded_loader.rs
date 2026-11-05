@@ -21,7 +21,7 @@ use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 
 use crate::colmap::{LoadedFrame, ParsedDataset};
 use crate::prepared::{FrameContent, verified_image_bytes};
-use crate::{PreparedDataset, decode_rgb8, decode_rgb8_bytes_hinted};
+use crate::{PreparedDataset, decode_rgb8};
 
 const STATE_WAIT: Duration = Duration::from_millis(10);
 const SAMPLER_VERSION: u32 = 1;
@@ -314,6 +314,32 @@ pub struct LoadedRgbFrame {
     pub rgb: Vec<u8>,
 }
 
+/// Immutable indexed decode. Sharing a cached payload does not allocate/copy its
+/// pixels or advance a sampler. Pinned payload remains caller-owned if evicted.
+#[derive(Clone, Debug)]
+pub struct IndexedRgbFrame {
+    frame_index: usize,
+    bytes: Arc<Vec<u8>>,
+    source_rgb8: bool,
+}
+
+impl IndexedRgbFrame {
+    pub fn frame_index(&self) -> usize {
+        self.frame_index
+    }
+    pub fn rgb(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn retained_rgb_bytes(&self) -> u64 {
+        self.bytes.capacity() as u64
+    }
+    /// Verified prepared source decoded natively as RGB8 (not RGB8 obtained by
+    /// discarding alpha or converting grayscale/16-bit/float input).
+    pub fn is_native_rgb8(&self) -> bool {
+        self.source_rgb8
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoaderMetrics {
     pub cache_bytes: u64,
@@ -327,6 +353,7 @@ pub struct LoaderMetrics {
 
 struct CacheItem {
     bytes: Arc<Vec<u8>>,
+    source_rgb8: bool,
 }
 
 struct LoaderState {
@@ -508,6 +535,70 @@ impl BoundedDatasetLoader {
         }
     }
 
+    /// Conservative simultaneously live cache + decoding + one pinned indexed
+    /// payload. Metadata/worker stacks/decoder internals are outside this ledger.
+    pub fn indexed_payload_bound_bytes(&self) -> Result<u64, DomainError> {
+        self.inner
+            .config
+            .cache_byte_cap
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(self.inner.config.in_flight_decode_byte_cap))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "indexed loader payload bound overflow",
+                )
+            })
+    }
+
+    /// Read by dataset index without touching a training sampler. The supplied
+    /// limit covers the returned/pinned RGB allocation only; concurrent cache and
+    /// decode storage is bounded separately by indexed_payload_bound_bytes().
+    pub fn read_indexed(
+        &self,
+        index: usize,
+        max_rgb_bytes: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<IndexedRgbFrame, DomainError> {
+        canceled(cancel)?;
+        let meta = self.inner.dataset.frames.get(index).ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "frame_index",
+                "indexed frame is out of range",
+            )
+        })?;
+        if meta.width == 0 || meta.height == 0 || expected_bytes(meta)? > max_rgb_bytes {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "rgb_bytes",
+                "indexed RGB frame exceeds return budget",
+            ));
+        }
+        let reservation = decode_reservation(
+            expected_bytes(meta)?,
+            self.inner.images.as_ref().map(|images| &images[index]),
+        )?;
+        if reservation > self.inner.config.in_flight_decode_byte_cap {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "decode_bytes",
+                "single indexed decode exceeds in-flight limit",
+            ));
+        }
+        let out = self.get_shared(index, cancel)?;
+        if out.retained_rgb_bytes() > max_rgb_bytes {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "rgb_bytes",
+                "actual indexed RGB capacity exceeds return budget",
+            ));
+        }
+        canceled(cancel)?;
+        Ok(out)
+    }
+
     /// Queue up to `count` upcoming sampler indices. Cursor is unchanged;
     /// successful delivery through [`Self::next`] advances it.
     pub fn prefetch(
@@ -647,8 +738,16 @@ impl BoundedDatasetLoader {
                 format!("frame index {index} is out of range"),
             )
         })?;
+        let rgb_bytes = expected_bytes(frame)?;
+        if rgb_bytes > self.inner.config.cache_byte_cap {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "cache_byte_cap",
+                "indexed frame exceeds cache capacity",
+            ));
+        }
         let bytes = decode_reservation(
-            expected_bytes(frame)?,
+            rgb_bytes,
             self.inner.images.as_ref().map(|images| &images[index]),
         )?;
         let mut state = lock_state(&self.inner.state);
@@ -716,6 +815,28 @@ impl BoundedDatasetLoader {
         index: usize,
         cancel: Option<&CancelToken>,
     ) -> Result<LoadedRgbFrame, DomainError> {
+        let shared = self.get_shared(index, cancel)?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(shared.rgb().len()).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "rgb_bytes",
+                "owned RGB copy reserve failed",
+            )
+        })?;
+        for chunk in shared.rgb().chunks(64 * 1024) {
+            canceled(cancel)?;
+            rgb.extend_from_slice(chunk);
+        }
+        canceled(cancel)?;
+        make_frame(&self.inner.dataset.frames[index], index, rgb)
+    }
+
+    fn get_shared(
+        &self,
+        index: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<IndexedRgbFrame, DomainError> {
         if self.inner.dataset.frames.get(index).is_none() {
             return Err(err(
                 ErrorCode::ValueOutOfRange,
@@ -728,12 +849,16 @@ impl BoundedDatasetLoader {
             self.inner.cancel.check()?;
             {
                 let mut state = lock_state(&self.inner.state);
-                if let Some(item) = state.cache.remove(&index) {
-                    let rgb = (*item.bytes).clone();
-                    state.cache.insert(index, item);
+                if let Some(item) = state.cache.get(&index) {
+                    let bytes = Arc::clone(&item.bytes);
+                    let source_rgb8 = item.source_rgb8;
                     state.touch(index);
                     state.cache_hits += 1;
-                    return make_frame(&self.inner.dataset.frames[index], index, rgb);
+                    return Ok(IndexedRgbFrame {
+                        frame_index: index,
+                        bytes,
+                        source_rgb8,
+                    });
                 }
                 if let Some(position) = state
                     .failures
@@ -848,11 +973,12 @@ fn worker_loop(inner: Arc<Inner>) {
                     ));
                 }
                 inner.cancel.check()?;
-                let decoded = decode_rgb8_bytes_hinted(&bytes, hint.as_deref())?;
+                let decoded =
+                    crate::image_probe::decode_rgb8_bytes_hinted_source(&bytes, hint.as_deref())?;
                 inner.cancel.check()?;
                 Ok(decoded)
             } else {
-                decode_rgb8(&frame.path)
+                decode_rgb8(&frame.path).map(|(w, h, rgb)| (w, h, rgb, false))
             }
         }));
         let result = match result {
@@ -874,7 +1000,7 @@ fn worker_loop(inner: Arc<Inner>) {
             continue;
         }
         match result {
-            Ok((width, height, rgb)) => {
+            Ok((width, height, rgb, source_rgb8)) => {
                 let expected = expected_bytes(frame).unwrap_or(0);
                 if width != frame.width || height != frame.height || rgb.len() as u64 != expected {
                     finish_task(
@@ -887,7 +1013,7 @@ fn worker_loop(inner: Arc<Inner>) {
                         )),
                     );
                 } else {
-                    finish_task(&inner, task, Some(Decoded { rgb }));
+                    finish_task(&inner, task, Some(Decoded { rgb, source_rgb8 }));
                 }
             }
             Err(error) => finish_task(&inner, task, Some(error)),
@@ -913,6 +1039,7 @@ fn worker_loop(inner: Arc<Inner>) {
 #[derive(Debug)]
 struct Decoded {
     rgb: Vec<u8>,
+    source_rgb8: bool,
 }
 
 fn finish_task(inner: &Arc<Inner>, task: Task, result: Option<impl IntoTaskResult>) {
@@ -922,20 +1049,27 @@ fn finish_task(inner: &Arc<Inner>, task: Task, result: Option<impl IntoTaskResul
     state.pending.remove(&task.index);
     match result {
         Some(Ok(decoded)) => {
-            let bytes = decoded.rgb.len() as u64;
+            let bytes = decoded.rgb.capacity() as u64;
             if bytes <= inner.config.cache_byte_cap {
                 while state.cache_bytes.saturating_add(bytes) > inner.config.cache_byte_cap {
                     let Some(oldest) = state.lru.pop_front() else {
                         break;
                     };
                     if let Some(old) = state.cache.remove(&oldest) {
-                        state.cache_bytes =
-                            state.cache_bytes.saturating_sub(old.bytes.len() as u64);
+                        state.cache_bytes = state
+                            .cache_bytes
+                            .saturating_sub(old.bytes.capacity() as u64);
                     }
                 }
                 let bytes = Arc::new(decoded.rgb);
-                state.cache_bytes += bytes.len() as u64;
-                state.cache.insert(task.index, CacheItem { bytes });
+                state.cache_bytes += bytes.capacity() as u64;
+                state.cache.insert(
+                    task.index,
+                    CacheItem {
+                        bytes,
+                        source_rgb8: decoded.source_rgb8,
+                    },
+                );
                 state.touch(task.index);
             } else {
                 state.failures.push_back((

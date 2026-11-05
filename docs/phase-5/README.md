@@ -93,6 +93,9 @@ forward/loss 的评分连到 owner 事务，发布来源 model/frame/step、全 
 拒绝外部未绑定状态覆盖并计入旧/新评分存活预算。不关闭 S07/S12，
 不用 screen-gradient 冒充 densify score。SCIELAB/FLIP、常驻归约与 default-worker
 切换仍开放，P5-F02 不提升。
+[已提交模型单留出帧评估](native-fixed-view-eval.md)已接通 prepared index→native
+CPU/GPU forward→upstream clamp→PSNR，携带模型/帧/逻辑步身份且不改训练状态；
+仅支持已声明的 RGB8/无 appearance 分支，不提前完成 S16/P5-F04。
 [正式 float 评估指标](native-eval-metrics.md) 已提供 held-out/GT 帧
 `NativeEvalMetrics` 共同 CPU 口径：每图 double SSE→f32 PSNR，double 均值→f32；
 原版数值 fixture、稀疏帧 ID、fallible 身份校验和逐 1024 像素取消已覆盖。

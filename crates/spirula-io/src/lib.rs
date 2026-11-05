@@ -40,7 +40,8 @@ pub mod scene_transform;
 pub mod temp_harness;
 
 pub use bounded_loader::{
-    BoundedDatasetLoader, BoundedLoaderConfig, LoadedRgbFrame, LoaderMetrics, SamplerState,
+    BoundedDatasetLoader, BoundedLoaderConfig, IndexedRgbFrame, LoadedRgbFrame, LoaderMetrics,
+    SamplerState,
 };
 pub use camera_catalog::{CameraCatalogEntry, parse_catalog_bytes, roundtrip_entry};
 pub use cancel_checkpoint::{CANCEL_CHECK_INTERVAL, CANCEL_WORK_CHUNK, CancelCheckpoint};
