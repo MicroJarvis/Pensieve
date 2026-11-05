@@ -488,21 +488,6 @@ impl CpuRasterScore {
             ));
         }
 
-        let mut num = Vec::new();
-        num.try_reserve_exact(n)
-            .map_err(|_| error(ErrorCode::AllocationFailed, "num", "score num reserve"))?;
-        num.resize(n, 0.0_f64);
-        let mut den = Vec::new();
-        if mode == DensifyAccumMode::Avg {
-            den.try_reserve_exact(n)
-                .map_err(|_| error(ErrorCode::AllocationFailed, "den", "score den reserve"))?;
-            den.resize(n, 0.0_f64);
-        }
-        let mut max_w = vec![0.0_f64; n];
-        let mut contrib = vec![0u32; n];
-        let mut processed_layers = 0u64;
-        let mut cutoff_skipped = 0u64;
-        let mut early_out_pixels = 0u64;
         let cutoff_f64 = state.image.alpha_cutoff;
         let early_f64 = state.image.early_out_transmittance;
         let cutoff_f32 = cutoff_f64 as f32;
@@ -513,15 +498,30 @@ impl CpuRasterScore {
             return Err(range("f32_threshold"));
         }
 
-        for (pixel_index, &map_v) in score_map.iter().enumerate() {
-            cancel.check()?;
-            let x = (pixel_index as u32) % state.width;
-            let y = (pixel_index as u32) / state.width;
-            let tile = (y / sorted.tile_size) * bins.tiles_x + (x / sorted.tile_size);
-            let tile_range = sorted.tile_ranges[tile as usize];
-            let end = (tile_range.start + tile_range.count) as usize;
-            match options.arithmetic {
-                ScoreArithmetic::ReferenceF64 => {
+        let mut contrib = vec![0u32; n];
+        let mut processed_layers = 0u64;
+        let mut cutoff_skipped = 0u64;
+        let mut early_out_pixels = 0u64;
+        let mut scores = Vec::new();
+        scores
+            .try_reserve_exact(n)
+            .map_err(|_| error(ErrorCode::AllocationFailed, "scores", "score reserve"))?;
+        let (avg_num, avg_den) = match options.arithmetic {
+            ScoreArithmetic::ReferenceF64 => {
+                let mut num = vec![0.0_f64; n];
+                let mut den = if mode == DensifyAccumMode::Avg {
+                    vec![0.0_f64; n]
+                } else {
+                    Vec::new()
+                };
+                let mut max_w = vec![0.0_f64; n];
+                for (pixel_index, &map_v) in score_map.iter().enumerate() {
+                    cancel.check()?;
+                    let x = (pixel_index as u32) % state.width;
+                    let y = (pixel_index as u32) / state.width;
+                    let tile = (y / sorted.tile_size) * bins.tiles_x + (x / sorted.tile_size);
+                    let tile_range = sorted.tile_ranges[tile as usize];
+                    let end = (tile_range.start + tile_range.count) as usize;
                     let px = [f64::from(x) + 0.5, f64::from(y) + 0.5];
                     let mut t = 1.0_f64;
                     for (layer_index, pair) in sorted.pairs[tile_range.start as usize..end]
@@ -547,7 +547,7 @@ impl CpuRasterScore {
                             early_out_pixels += 1;
                             break;
                         }
-                        accumulate_layer(
+                        accumulate_layer_f64(
                             mode,
                             options.track_max_weight,
                             pair.source_index as usize,
@@ -562,7 +562,47 @@ impl CpuRasterScore {
                         t = next_t;
                     }
                 }
-                ScoreArithmetic::DeviceF32 => {
+                match mode {
+                    DensifyAccumMode::Avg => {
+                        for i in 0..n {
+                            scores.push(SourceRasterScore {
+                                source_index: i as u32,
+                                accum_weight: if den[i] > 0.0 { num[i] / den[i] } else { 0.0 },
+                                max_weight: max_w[i],
+                                contributing_pixels: contrib[i],
+                            });
+                        }
+                        (num, den)
+                    }
+                    _ => {
+                        for i in 0..n {
+                            scores.push(SourceRasterScore {
+                                source_index: i as u32,
+                                accum_weight: num[i],
+                                max_weight: max_w[i],
+                                contributing_pixels: contrib[i],
+                            });
+                        }
+                        (Vec::new(), Vec::new())
+                    }
+                }
+            }
+            ScoreArithmetic::DeviceF32 => {
+                // True f32 reduction lanes (WGSL / original API precision).
+                let mut num = vec![0.0_f32; n];
+                let mut den = if mode == DensifyAccumMode::Avg {
+                    vec![0.0_f32; n]
+                } else {
+                    Vec::new()
+                };
+                let mut max_w = vec![0.0_f32; n];
+                for (pixel_index, &map_v) in score_map.iter().enumerate() {
+                    cancel.check()?;
+                    let x = (pixel_index as u32) % state.width;
+                    let y = (pixel_index as u32) / state.width;
+                    let tile = (y / sorted.tile_size) * bins.tiles_x + (x / sorted.tile_size);
+                    let tile_range = sorted.tile_ranges[tile as usize];
+                    let end = (tile_range.start + tile_range.count) as usize;
                     let px = [x as f32 + 0.5, y as f32 + 0.5];
                     let mut t = 1.0_f32;
                     for (layer_index, pair) in sorted.pairs[tile_range.start as usize..end]
@@ -588,12 +628,12 @@ impl CpuRasterScore {
                             early_out_pixels += 1;
                             break;
                         }
-                        accumulate_layer(
+                        accumulate_layer_f32(
                             mode,
                             options.track_max_weight,
                             pair.source_index as usize,
-                            f64::from(map_v),
-                            f64::from(t * alpha),
+                            map_v,
+                            t * alpha,
                             &mut num,
                             &mut den,
                             &mut max_w,
@@ -603,35 +643,35 @@ impl CpuRasterScore {
                         t = next_t;
                     }
                 }
-            }
-        }
-
-        let mut scores = Vec::new();
-        scores
-            .try_reserve_exact(n)
-            .map_err(|_| error(ErrorCode::AllocationFailed, "scores", "score reserve"))?;
-        let (avg_num, avg_den) = match mode {
-            DensifyAccumMode::Avg => {
-                for i in 0..n {
-                    scores.push(SourceRasterScore {
-                        source_index: i as u32,
-                        accum_weight: if den[i] > 0.0 { num[i] / den[i] } else { 0.0 },
-                        max_weight: max_w[i],
-                        contributing_pixels: contrib[i],
-                    });
+                match mode {
+                    DensifyAccumMode::Avg => {
+                        let mut avg_num = Vec::with_capacity(n);
+                        let mut avg_den = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let quot = if den[i] > 0.0 { num[i] / den[i] } else { 0.0 };
+                            scores.push(SourceRasterScore {
+                                source_index: i as u32,
+                                accum_weight: f64::from(quot),
+                                max_weight: f64::from(max_w[i]),
+                                contributing_pixels: contrib[i],
+                            });
+                            avg_num.push(f64::from(num[i]));
+                            avg_den.push(f64::from(den[i]));
+                        }
+                        (avg_num, avg_den)
+                    }
+                    _ => {
+                        for i in 0..n {
+                            scores.push(SourceRasterScore {
+                                source_index: i as u32,
+                                accum_weight: f64::from(num[i]),
+                                max_weight: f64::from(max_w[i]),
+                                contributing_pixels: contrib[i],
+                            });
+                        }
+                        (Vec::new(), Vec::new())
+                    }
                 }
-                (num, den)
-            }
-            _ => {
-                for i in 0..n {
-                    scores.push(SourceRasterScore {
-                        source_index: i as u32,
-                        accum_weight: num[i],
-                        max_weight: max_w[i],
-                        contributing_pixels: contrib[i],
-                    });
-                }
-                (Vec::new(), Vec::new())
             }
         };
 
@@ -639,6 +679,7 @@ impl CpuRasterScore {
             contract_version: RASTER_SCORE_CONTRACT_VERSION,
             mode,
             identity,
+            arithmetic: options.arithmetic,
             width: state.width,
             height: state.height,
             scores,
