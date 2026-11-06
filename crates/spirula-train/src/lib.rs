@@ -50,6 +50,11 @@ pub use native_update::{
     NATIVE_FP32_UPDATE_PROFILE, NativeFp32Optimizer, NativeFp32UpdateConfig, NativeUpdateBounds,
     NativeUpdateBudget,
 };
+mod native_resident_loop;
+pub use native_resident_loop::{
+    NATIVE_RESIDENT_LOOP_CONTRACT, NativeResidentLoop, NativeResidentSnapshot,
+    NativeResidentStepReport, NativeResidentTransferStats, resident_update_publish,
+};
 
 mod native_score_map;
 pub use native_score_map::{
