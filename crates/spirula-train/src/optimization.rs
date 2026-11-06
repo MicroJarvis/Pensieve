@@ -1289,6 +1289,53 @@ mod tests {
     }
 
     #[test]
+    fn production_default_options_consume_plan_rates() {
+        let plan = crate::resolve_train_plan_from_config(
+            spirula_core::TrainConfig {
+                num_iterations: 4,
+                max_steps: Some(4),
+                means_lr: 0.5,
+                means_lr_final: Some(0.0625),
+                scales_lr: 0.25,
+                scales_lr_final: Some(0.125),
+                quats_lr: 0.125,
+                opacities_lr: 0.75,
+                features_dc_lr: 0.375,
+                ..spirula_core::TrainConfig::default()
+            },
+            DatasetSummary {
+                dataset_id: "schedule-consumer".into(),
+                train_images: 1,
+                eval_images: 0,
+                validation_images: 0,
+                point_count: 1,
+                max_width: 1,
+                max_height: 1,
+            },
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        let options = scheduled_adam_options(
+            &plan,
+            StepSchedule {
+                step: 1,
+                total_steps: 4,
+                lr_max_steps: 4,
+                epoch: 0,
+                evaluate_after: false,
+                kernel_host_byte_budget: u64::MAX,
+            },
+            AdamOptions::default(),
+        )
+        .unwrap();
+        assert!((options.means_lr - 0.29730177875).abs() < 1e-8);
+        assert!((options.scales_lr - 0.2102241038).abs() < 1e-8);
+        assert_eq!(options.rotation_lr, 0.125);
+        assert_eq!(options.opacity_lr, 0.75);
+        assert_eq!(options.dc_lr, 0.375);
+    }
+
+    #[test]
     fn rgb_l2_returns_mean_loss_and_pixel_vjp() {
         let loss = rgb_loss(
             &image(CompositePixel {
