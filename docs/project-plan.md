@@ -407,6 +407,11 @@ required-GPU verify 9/9。[共同参考准入 guards](phase-5/reference-config-a
 appearance差异约0.08；完整随机后态/顺序、默认变体和Rust重放/冻结阈值仍开放。
 不据此关闭S00或推进P5-F02。
 
+[S00.6生产采样后态](phase-5/production-rng-state.md)继续保存真实MT19937-64的
+312字、持续group/epoch schedule/issued/cursor；36边界与现有Rust uniform sampler
+共22,464个continuation输出及实际帧逐项相同。其他随机源动态后态、DISK/validation/
+deficit/progressive和完整Rust轨迹仍开放，不关闭S00.6或P5-F02。
+
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 
 [原生 uniform/B1 发号](phase-5/native-uniform-schedule.md)接入 opt-in owner，

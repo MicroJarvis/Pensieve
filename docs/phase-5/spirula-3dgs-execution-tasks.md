@@ -43,7 +43,7 @@ buffer 仍未接入默认 worker。
 | S00.3 严格 typed manifest | schema/version、完整必需文件清单、输入引用、dtype/endian/shape/stride/有效数量/容量/SH 布局/hash；预算和 checked arithmetic 在读取/分配前校验。源点数、初始化有效数、预分配容量分别绑定生效 cap/min_init/pick，不能假设三者相等。区分正常 JSON、参考允许的 Infinity 和普通同名字符串 | 空清单、漏质量预设/输入/step 文件、重复 ID、错长度/hash、越界路径、超预算、NaN、错误 Infinity 位置/符号必须失败；合法 repeat/cap/preallocate 正例必须通过；不得全局替换文本 |
 | S00.4 字段与执行分支账本 | 从固定宏核对 251 字段集合；每条映射声明→展开/覆盖→准入→实际调用条件/consumer→Rust owner/切片/fixture。一个字段可对应多条分支 | 无遗漏、无泛化 consumer 占位；默认关闭项有合法启用正例，拒绝谓词有逐条件反例；字段数不当作分支覆盖率 |
 | S00.5 健康生产张量 | 通过 TrainerSession/Engine 生产接口采集输入、前向、loss/maps、gradients、moments、更新和 refinement；尽量在实际阶段边界只读观察，避免重写执行顺序 | 保存有类型的小型张量及可重放输入，而非仅外部目录指针；重复采集提供误差底；正常张量全部 finite，预期异常按 case/segment 指定 |
-| S00.6 随机源控制 | 列出初始化、DataManager、背景、GPU noise/refinement 的 RNG 算法/状态/分布/抽取顺序。用生产 DataManagerConfig 的非零 seed 接缝或可证明等价的受控启动方式，不改采样政策 | 记录实际 seed、batch/frame/slot trace 与状态后态；证明接缝只控制随机源，不替换预处理/分组/deficit/执行路径；禁止假设现有 CLI 已有 sampler seed 参数 |
+| S00.6 随机源控制 | 列出初始化、DataManager、背景、GPU noise/refinement 的 RNG 算法/状态/分布/抽取顺序。用生产 DataManagerConfig 的非零 seed 接缝或可证明等价的受控启动方式，不改采样政策 | 记录实际 seed、batch/frame/slot trace 与状态后态；证明接缝只控制随机源，不替换预处理/分组/deficit/执行路径；禁止假设现有 CLI 已有 sampler seed 参数；[受限生产后态](production-rng-state.md)已核对36个CPU/uniform/B1会话边界的完整MT continuation/group/schedule，其他源和分支仍开放 |
 | S00.7 重放与门禁冻结 | 独立 Rust harness 先验证 manifest 再逐阶段比较；同参考重复至少两次建立各通道噪声底，冻结阈值和硬分支规则；正式指标使用主计划 §7.1 | 必须有篡改/缺段/交换次序导致失败的测试；不能只验证产物 hash；记录原始误差和首个分歧；Rust 失败后不得直接放宽阈值 |
 
 ### 2.1 已核对、必须落实的参考陷阱

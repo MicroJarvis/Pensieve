@@ -100,9 +100,12 @@ checkpoint bilateral grid 的5865元素不同，最大绝对差 **0.079999998211
 到某一随机源/原子顺序，也不将0.08或其他观测差值直接接受为Rust容差。
 
 仍待：默认量化/fused与更广生产分支；中间投影/appearance/donor等完整观测；
-DataManager隐藏RNG后态、其余随机源算法/状态/抽取顺序；DISK issue/complete/
+DataManager其他模式的RNG后态、其余随机源算法/状态/抽取顺序；DISK issue/complete/
 consume trace；真实Rust逐算子/轨迹重放和冻结阈值；正式质量/时间门禁。
 此 observer 额外同步/读回会影响执行时序，不提供训练性能结论。
+后续[生产采样后态](production-rng-state.md)已在同一受限CPU/uniform/B1配方中
+捕获真实312字MT状态、group/schedule/cursor，并对照Rust完整continuation；
+该新增证据不关闭上述其他模式/随机源，也不修改本页张量重复差异结论。
 
 ## 重现与验证记录
 

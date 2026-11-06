@@ -46,6 +46,7 @@ fn fixtures_pass_all_checks() {
             "preview: request schema/version, relative splat path, 3x2 camera",
             "oracle: 174 payloads; 20 seeds; 27 steps; 5 named qualities",
             "production oracle: 3 runs; 96 stages; 1242 typed segments",
+            "production RNG: 3 runs; 36 boundaries; 22464 continuation outputs",
         ]
     );
 }

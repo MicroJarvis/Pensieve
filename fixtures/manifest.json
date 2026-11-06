@@ -1542,6 +1542,11 @@
       "path": "oracle/production-stage-v1/tensors.bin",
       "bytes": 2396232,
       "sha256": "f654b782e8b8481a92ac4ebfd49db9d9a9e00c92b6d65d4aecf65611beb09096"
+    },
+    {
+      "path": "oracle/production-rng-v1.json",
+      "bytes": 263807,
+      "sha256": "b26f77bb7b5564162216362d64e94ae8bea88d0bb0003cf8a8b1d2df69b4381d"
     }
   ]
 }

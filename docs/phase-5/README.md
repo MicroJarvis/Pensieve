@@ -322,3 +322,18 @@ checks；docs75 features / 119 files / 786 links / 26 error codes。首次门禁
 历史恢复10/10均通过，再执行以上完整门禁。最终仅补文档验收记录与清单归档，
 再次docs/fixtures/diff检查；COLMAP输入必需的末尾空observation行使用单路径
 whitespace例外，原始字节保留。没有提升P5-F02或S00状态。
+
+S00.6的[真实生产采样后态](production-rng-state.md)复用原版会话与seed接缝，
+只读导出MT19937-64标准stream全312字及持续group/schedule/issued/cursor。
+36边界与现有Rust uniform sampler逐一对照，22,464个continuation输出、group/
+epoch计划和实际帧一致；原版单元开关访问检查flag的control object逐字节相同。
+保持production-stage-v1及所有旧checkpoint字节；不推进默认worker、完整随机源/
+DISK动态覆盖或S00.7轨迹门禁。代码tip/FF合并对应本切片提交，P5-F02保持当前。
+
+2026-11-07 最终 required-GPU `cargo run -p spirula-xtask -- verify` **9/9，
+260.1秒**（workspace tests256.3秒）；309 fixtures / 12 format checks；docs
+75 features / 120 files / 799 links / 26 error codes。首轮仅历史打包测试因
+worktree临时target链接位置错误而找不到binary；修正本任务链接后专项2/2与
+完整复跑均通过，未改打包代码。提交前移除该临时链接；本次最后只补验收记录，
+再次检查docs/fixtures/diff。原始构建、两轮最终状态、拒绝与finite审计、门禁日志
+以artifact ID `production-rng`及其hash清单归档；功能状态不提升。

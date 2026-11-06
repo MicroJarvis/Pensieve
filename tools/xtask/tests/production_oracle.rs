@@ -63,3 +63,53 @@ fn linked_source_is_refused() {
             .contains("linked production")
     );
 }
+
+fn rng_copy() -> (TempHarness, TempHarness) {
+    let ws = TempHarness::new().unwrap();
+    for relative in spirula_io::oracle_manifest::production_rng::SOURCES {
+        fs::copy(
+            workspace_root().join(relative),
+            ws.prepare_file(relative).unwrap(),
+        )
+        .unwrap();
+    }
+    let fixtures = TempHarness::new().unwrap();
+    let relative = "oracle/production-rng-v1.json";
+    fs::copy(
+        spirula_io::fixtures::default_fixture_root().join(relative),
+        fixtures.prepare_file(relative).unwrap(),
+    )
+    .unwrap();
+    (ws, fixtures)
+}
+#[test]
+fn rng_source_binding_supports_external_fixture_root_and_checks_all_six_tools() {
+    use spirula_xtask::production_oracle::check_rng_sources;
+    let (ws, fixtures) = rng_copy();
+    check_rng_sources(ws.path(), fixtures.path()).unwrap();
+    assert!(check_rng_sources(ws.path(), ws.path()).is_err());
+    for relative in spirula_io::oracle_manifest::production_rng::SOURCES {
+        let bytes = fs::read(ws.path().join(relative)).unwrap();
+        fs::write(ws.path().join(relative), b"stale source").unwrap();
+        let error = check_rng_sources(ws.path(), fixtures.path()).unwrap_err();
+        assert!(
+            error.contains("production RNG source identity mismatch") && error.contains(relative),
+            "{error}"
+        );
+        fs::write(ws.path().join(relative), bytes).unwrap();
+    }
+}
+#[cfg(unix)]
+#[test]
+fn rng_linked_source_is_refused_before_hash_admission() {
+    use spirula_xtask::production_oracle::check_rng_sources;
+    let (ws, fixtures) = rng_copy();
+    let relative = "tools/native-production-rng-golden/data_manager.cpp";
+    fs::remove_file(ws.path().join(relative)).unwrap();
+    std::os::unix::fs::symlink(workspace_root().join(relative), ws.path().join(relative)).unwrap();
+    assert!(
+        check_rng_sources(ws.path(), fixtures.path())
+            .unwrap_err()
+            .contains("linked production")
+    );
+}

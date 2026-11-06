@@ -80,6 +80,11 @@ recomputes same-seed noise. Identical sampler frames still produce 84 differing
 channels in the final capture, including appearance checkpoint differences up
 to 0.08. Full RNG state/order, wider production coverage, Rust trajectory replay
 and frozen acceptance tolerances remain required; P5-F02 stays current.
+[Production sampler state](docs/phase-5/production-rng-state.md) now adds the actual
+312-word MT19937-64 state, groups, epoch schedule and cursor at 36 session
+boundaries. The existing Rust uniform sampler matches 22,464 continuation outputs
+and actual frame consumption in this CPU/B1/no-validation profile; other RNG
+sources, DISK queues and full trajectory replay remain open.
 The [production sampling evidence](docs/phase-5/sampling-order-evidence.md)
 also shows that the reference's default disk cache consumes completed decode
 jobs in completion order: a controlled sampler seed alone does not fix consumed

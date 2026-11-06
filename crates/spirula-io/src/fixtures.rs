@@ -94,6 +94,7 @@ const REQUIRED_FILES: &[&str] = &[
     "oracle/session-resolution-v1.json",
     "oracle/production-stage-v1/manifest.json",
     "oracle/production-stage-v1/tensors.bin",
+    "oracle/production-rng-v1.json",
 ];
 
 /// Verify the manifest, every checksum, and every format/golden pairing.
@@ -154,6 +155,14 @@ pub fn check_fixtures(root: &Path) -> Result<FixtureReport> {
         check_preview(root)?,
         check_oracle(root, &checked)?,
         check_production_oracle(root, &checked)?,
+        {
+            let rng = crate::oracle_manifest::production_rng::check_production_rng(root, 512 << 10)
+                .map_err(|e| FixtureError::new(format!("production RNG: {e}")))?;
+            format!(
+                "production RNG: {} runs; {} boundaries; {} continuation outputs",
+                rng.runs, rng.snapshots, rng.continuation_outputs
+            )
+        },
     ];
 
     Ok(FixtureReport {

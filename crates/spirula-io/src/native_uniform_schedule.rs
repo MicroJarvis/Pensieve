@@ -482,6 +482,41 @@ impl NativeUniformSchedule {
         ((self.grouped.capacity() + self.offsets.capacity() + self.step_ends.capacity())
             * std::mem::size_of::<usize>()) as u64
     }
+    /// Offline evidence check against the live production DataManager, not a
+    /// checkpoint/resume format. libc++ streams its 312 words rotated to the
+    /// next lazy-twist position; a complete twist of that state gives the same
+    /// continuation as our eagerly twisted representation.
+    pub(crate) fn verify_production_rng(
+        &self,
+        grouped: &[usize],
+        words: &[u64; 312],
+        peek: &[u64; 8],
+    ) -> Result<(), DomainError> {
+        if self.grouped != grouped {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "production group order differs",
+            ));
+        }
+        let mut reference = Mt64 {
+            words: *words,
+            cursor: 312,
+            draws: 0,
+        };
+        let mut actual = self.rng.clone();
+        // Two complete MT state blocks of outputs: compare the entire state
+        // continuation, including twist boundaries, without touching live RNG.
+        for i in 0..624 {
+            let expected = reference.next()?;
+            if actual.next()? != expected || peek.get(i).is_some_and(|value| *value != expected) {
+                return Err(error(
+                    ErrorCode::IntegrityMismatch,
+                    "production RNG continuation differs",
+                ));
+            }
+        }
+        Ok(())
+    }
     pub fn rng_draws(&self) -> u64 {
         self.rng.draws
     }

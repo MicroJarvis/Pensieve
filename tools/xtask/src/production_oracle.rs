@@ -17,17 +17,7 @@ pub fn check_sources(workspace: &Path, fixture_root: &Path) -> Result<(), String
         ("repackage.py", "repackager_sha256"),
     ] {
         let relative = format!("tools/native-production-stage-golden/{file}");
-        let mut path = workspace.to_path_buf();
-        for part in relative.split('/') {
-            path.push(part);
-            if fs::symlink_metadata(&path)
-                .map_err(|e| e.to_string())?
-                .is_symlink()
-            {
-                return Err(format!("linked production observer source: {relative}"));
-            }
-        }
-        let bytes = bounded_read(&path, 4 << 20)?;
+        let bytes = source_bytes(workspace, &relative)?;
         if manifest["origins"][key].as_str() != Some(sha256_hex(&bytes).as_str()) {
             return Err(format!(
                 "production observer source identity mismatch: {relative}"
@@ -35,6 +25,38 @@ pub fn check_sources(workspace: &Path, fixture_root: &Path) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// Bind every reused and new RNG observer source independently of fixture root.
+pub fn check_rng_sources(workspace: &Path, fixture_root: &Path) -> Result<(), String> {
+    let path = fixture_root.join("oracle/production-rng-v1.json");
+    let value: Value =
+        serde_json::from_slice(&bounded_read(&path, 512 << 10)?).map_err(|e| e.to_string())?;
+    for relative in spirula_io::oracle_manifest::production_rng::SOURCES {
+        let bytes = source_bytes(workspace, relative)?;
+        let expected = &value["sources"][relative];
+        if expected["bytes"].as_u64() != Some(bytes.len() as u64)
+            || expected["sha256"].as_str() != Some(sha256_hex(&bytes).as_str())
+        {
+            return Err(format!(
+                "production RNG source identity mismatch: {relative}"
+            ));
+        }
+    }
+    Ok(())
+}
+fn source_bytes(workspace: &Path, relative: &str) -> Result<Vec<u8>, String> {
+    let mut path = workspace.to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+        if fs::symlink_metadata(&path)
+            .map_err(|e| e.to_string())?
+            .is_symlink()
+        {
+            return Err(format!("linked production observer source: {relative}"));
+        }
+    }
+    bounded_read(&path, 4 << 20)
 }
 
 fn bounded_read(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
