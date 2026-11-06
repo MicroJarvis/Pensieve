@@ -44,6 +44,11 @@ owner 可在每次 `advance` 之间暂停，取消 token 直接进入加载/执�
 - 进度满队列或接收端断开只增加 dropped counter。最终进度由返回值保留，
   错误时可读 `latest` / `completed_steps`；没有强行发送 terminal 的阻塞路径。
 
+P5-F02 的 `CpuTrainingStep` 与 `GpuTrainingStep` 在执行入口校验
+`StepSchedule.step == AdamState.step`；迟到或重复的 schedule 返回 `InvalidState`
+并在任何前向/更新前终止，避免 sampler 已提交到错误逻辑步。完整的 LR/SH warmup、
+eval/save/refine 触发仍待 S04.1 的后续接入。
+
 ## 校验和资源
 
 入口校验 plan digest 和 typed resolved/config 一致性、数据集维度/点数/划分

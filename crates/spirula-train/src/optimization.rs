@@ -586,6 +586,17 @@ fn device_remainder(context: &GpuContext, budget: u64) -> Result<u64, DomainErro
         })
 }
 
+fn validate_schedule_step(expected: u64, schedule: StepSchedule) -> Result<(), DomainError> {
+    if schedule.step != expected {
+        return Err(err(
+            ErrorCode::InvalidState,
+            "step",
+            "training step schedule does not match the committed optimizer step",
+        ));
+    }
+    Ok(())
+}
+
 impl TrainingStep for GpuTrainingStep {
     fn execute(
         &mut self,
@@ -596,6 +607,7 @@ impl TrainingStep for GpuTrainingStep {
         cancel: &CancelToken,
     ) -> Result<TrainingStepResult, DomainError> {
         cancel.check()?;
+        validate_schedule_step(self.adam.step, schedule)?;
         if batch.is_empty() {
             return Err(err(
                 ErrorCode::InvalidArgument,
@@ -850,6 +862,7 @@ impl TrainingStep for CpuTrainingStep {
         schedule: StepSchedule,
         cancel: &CancelToken,
     ) -> Result<TrainingStepResult, DomainError> {
+        validate_schedule_step(self.adam.step, schedule)?;
         let mut total_loss = 0.0;
         let mut summed = vec![
             ParameterGradient {
@@ -940,7 +953,6 @@ impl TrainingStep for CpuTrainingStep {
         };
         self.adam
             .update(&mut self.parameters, &gradients, self.adam_options, cancel)?;
-        let _ = schedule;
         Ok(TrainingStepResult {
             loss: total_loss * inv,
             splats: self.parameters.len() as u64,
@@ -1194,6 +1206,24 @@ mod tests {
             Vec3::new(0.0, 0.0, 0.0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn stale_schedule_step_is_rejected_before_execution() {
+        let schedule = StepSchedule {
+            step: 3,
+            total_steps: 4,
+            lr_max_steps: 4,
+            epoch: 0,
+            evaluate_after: false,
+            kernel_host_byte_budget: 1,
+        };
+        let error = validate_schedule_step(2, schedule).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidState);
+        assert_eq!(
+            error.context_value(spirula_core::ContextKey::Field),
+            Some("step")
+        );
     }
 
     #[test]
