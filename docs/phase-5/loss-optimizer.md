@@ -22,8 +22,12 @@ VJP → CPU projection VJP → Adam，并复用 P5-F01 的 `TrainingStep` 边界
 `GpuTrainingStep` 已串联真实 GPU forward → GPU raster/parameter VJP → host
 Adam；模型在步骤间通过现有资源边界重新上传，尚未做持久 device model buffer。
 早期 CLI train/resume 已接入该路径；它不证明正式 eval、完整配置执行和
-Spirula 策略对齐。GPU step 当前忽略 StepSchedule，并使用默认 LossOptions/
-AdamOptions；参考 Riemannian quaternion update、LR schedule 和默认量化待补齐。
+Spirula 策略对齐。CPU/GPU step 会在前向前拒绝与 Adam committed step 不一致的
+`StepSchedule`；生产构造器使用默认 `AdamOptions` 时，会从已签名
+`TrainPlan.config` 消费 means/scales/quaternion/opacity/DC 学习率，并按
+`step/lr_max_steps` 与 final-LR 做几何调度。显式注入的 `AdamOptions` 仍保留为
+诊断/测试覆盖。参考 Riemannian quaternion update、完整 SH warmup、正则、默认
+量化和持久 device model buffer 待补齐。
 
 `run_gpu_dataset` 已提供从 `ParsedDataset` 建立 TrainPlan、点云初始化、执行
 GPU batch 训练并返回 portable 参数的入口；`render_gpu_parameters` 可用同一

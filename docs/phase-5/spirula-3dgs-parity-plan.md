@@ -46,8 +46,9 @@ ROI 权重和恢复。先默认后可选，
 Rust 已有真实 GPU 前向/VJP、有界 worker、host RGB L2/Adam、单文件参数/Adam/
 sampler 快照，以及早期 CLI train/resume 和 Slint 训练帧探针。训练仍固定初始
 log-scale=-1、opacity-logit=-1、identity quaternion 和 SH0；`run_gpu_dataset`
-使用默认 LossOptions/AdamOptions 与 host_test GPU capability，GPU step 忽略
-StepSchedule。没有完整参考 loss/schedule、refinement 或正式 eval。
+仍使用默认 LossOptions 与 host_test GPU capability，但 CPU/GPU step 已校验
+`StepSchedule.step` 并在生产默认 AdamOptions 下消费 plan 中的基础分组学习率与
+final-LR。没有完整参考 loss/schedule、refinement 或正式 eval。
 P5-F01/P5-F08 已完成只表示原契约，不代表新的策略覆盖已经通过。
 
 2026-11-01 Truck 诊断：14 train / 2 eval、320×180、初始 500 高斯，1,000 步

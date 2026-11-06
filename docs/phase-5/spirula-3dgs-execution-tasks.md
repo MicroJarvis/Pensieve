@@ -22,7 +22,10 @@ worktree，复用现有服务；只有所属全局功能的全部门禁通过才
 
 工作从当前代码的实际缺口开始：`optimization.rs::run_gpu_dataset` 在打开真实
 context 前使用 `host_test` capability，覆盖 `max_steps`，采用统一 scale/logit/
-rotation 初态和默认 LossOptions/AdamOptions；GPU execute 不消费 StepSchedule。
+rotation 初态和默认 LossOptions/AdamOptions；CPU/GPU execute 已消费
+`StepSchedule` 的 committed-step 校验，生产默认 AdamOptions 也读取已签名
+`TrainPlan.config` 的基础分组学习率与 final-LR。完整 SH warmup、loss schedule、
+正则、量化和持久 device model buffer 仍未接入。
 `worker.rs::TrainingStep` 目前要求任何 Err 都不改变参数。后续原地 GPU 更新
 不能沿用这个无条件保证，必须在 S09 明确失败后的可继续性。
 
