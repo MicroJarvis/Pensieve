@@ -33,8 +33,14 @@ tracked modification makes the checkout invalid as evidence; verify with:
 bash tools/reference-baseline.sh check
 ```
 
-`check` fails when the checkout is missing, the commit differs, or tracked
-files are dirty, and prints the local tool versions. It does not build anything.
+`check` now delegates to the shared Rust [source identity gate](../phase-5/reference-source-identity.md),
+accepting ordinary checkouts and linked worktrees (including paths with spaces).
+It requires the exact local origin, pinned commit/index and raw tracked file
+bytes; status-hidden changes also fail. It may compile `spirula-xtask`, prints
+local tool versions and never builds the C++ reference. An invalid supplied or
+existing reference fails `verify`; an absent default without an explicit path
+is an announced development skip, with parity unverified. Source identity does
+not certify an existing CMake build, generated shader, object or executable.
 
 ## 2. Toolchain and dependency versions
 

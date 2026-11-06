@@ -14,6 +14,18 @@ sha = BASE['sha']
 PIN = BASE['PIN']
 
 
+def source_identity(repo):
+    # Shared source gate used by verify and the baseline shell entry. The
+    # archive/build receipt below remains a separate identity layer.
+    command = [os.environ.get('CARGO', 'cargo'), 'run', '--quiet', '--manifest-path',
+               str(HERE.parents[1] / 'Cargo.toml'), '-p', 'spirula-xtask', '--',
+               'baseline', '--repo', str(repo), '--json']
+    identity = json.loads(subprocess.check_output(command, text=True))
+    if identity.get('scope') != 'source_only' or identity.get('commit') != PIN:
+        raise RuntimeError('shared source gate did not certify the pin')
+    return identity
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--root', type=Path, required=True)
@@ -25,6 +37,7 @@ def main():
         ap.error('fresh external root required')
     assert subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip() == PIN
     assert not subprocess.check_output(['git', '-C', str(repo), 'diff', 'HEAD', '--'])
+    identity = source_identity(repo)
     root.mkdir(parents=True, exist_ok=False)
     source, archive_hash, count = BASE['archive_source'](repo, root, False)
     text = (source / 'src/app/TrainerCore.cpp').read_text()
@@ -46,7 +59,10 @@ def main():
     raw = subprocess.check_output([str(binary)])
     (root / 'capture.json').write_bytes(raw)
     BASE['archive_source'](repo, root, True)
-    prov = {'reference_commit': PIN, 'archive_sha256': archive_hash, 'verified_source_files': count,
+    if source_identity(repo) != identity:
+        raise RuntimeError('reference source identity changed during capture')
+    (root / 'source-identity.json').write_text(json.dumps(identity, indent=2) + '\n')
+    prov = {'reference_commit': PIN, 'source_identity': {key: value for key, value in identity.items() if key not in ('root', 'git_dir')}, 'archive_sha256': archive_hash, 'verified_source_files': count,
             'trainer_source_sha256': sha(source/'src/app/TrainerCore.cpp'),
             'policy_body_sha256': sha(root/'policy-body.h'), 'observer_sha256': sha(observer),
             'build_script_sha256': sha(Path(__file__)), 'binary_sha256': sha(binary),

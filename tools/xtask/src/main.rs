@@ -4,11 +4,11 @@
 //!   fixtures  verify the compatibility fixture set
 //!   docs      verify project-plan status, links, artifacts and error codes
 //!   policy    verify lint inheritance, architecture edges, features, CLI shape
-//!   baseline  verify the pinned C++ reference checkout (skipped when absent)
+//!   baseline  verify pinned source bytes/root/origin (absent default may skip)
 //!   package   build the P2-F07 minimal CLI package (clean HEAD or --from-ref)
 //!   package-check  verify package hashes / layout
 //!   package-run    isolated help/capabilities/probe + GPU smoke
-//!   verify    run fixtures + docs + policy + baseline note + the workspace gate
+//!   verify    run fixtures + docs + policy + source identity + the workspace gate
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ fn print_usage() {
   fixtures       verify fixtures/manifest.json and every fixture format
   docs           verify project-plan status, links, artifacts and error codes
   policy         verify lint inheritance, architecture edges, features and CLI shape
-  baseline       verify the pinned C++ reference checkout, if present
+  baseline       verify pinned source bytes/root/origin ([--repo DIR] [--json])
   package        build minimal CLI package (--out DIR [--from-ref SHA] [--profile release|dev])
   package-check  verify package MANIFEST hashes and forbidden entries (--package DIR)
   package-run    isolated help/capabilities/probe + compute smoke (--package DIR)
@@ -278,32 +278,51 @@ fn run_policy() -> ExitCode {
 }
 
 fn run_baseline() -> ExitCode {
-    let root = workspace_root();
-    let repo = reference_repo(&root);
-    if !repo.join(".git").exists() {
-        println!(
-            "baseline: skipped (no reference checkout at {})",
-            repo.display()
-        );
-        return ExitCode::SUCCESS;
+    let args: Vec<_> = env::args_os().skip(2).collect();
+    let mut repo = env::var_os("SPIRULA_REFERENCE_REPO").map(std::path::PathBuf::from);
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--json" {
+            json = true;
+        } else if args[i] == "--repo" && i + 1 < args.len() {
+            i += 1;
+            repo = Some((&args[i]).into());
+        } else {
+            eprintln!("baseline: usage: baseline [--repo CHECKOUT] [--json]");
+            return ExitCode::from(2);
+        }
+        i += 1;
     }
-    let script = root.join("tools/reference-baseline.sh");
-    match Command::new("bash")
-        .arg(&script)
-        .arg("check")
-        .env("SPIRULA_REFERENCE_REPO", &repo)
-        .status()
-    {
-        Ok(status) if status.success() => {
-            println!("baseline: ok");
+    match spirula_xtask::check_available_reference(&workspace_root(), repo.as_deref()) {
+        Ok(Some(identity)) => {
+            if json {
+                println!("{}", identity.to_json());
+            } else {
+                println!(
+                    "baseline: source identity ok ({} files / {} bytes; {}; {})",
+                    identity.tracked_files,
+                    identity.tracked_bytes,
+                    identity.commit,
+                    identity.root.display()
+                );
+            }
             ExitCode::SUCCESS
         }
-        Ok(status) => {
-            eprintln!("baseline: failed with {status}; see docs/phase-0/reference-baseline.md");
-            ExitCode::FAILURE
+        Ok(None) => {
+            if json {
+                println!(
+                    "{{\"schema\":\"spirula.reference_source.v1\",\"status\":\"skipped\",\"reason\":\"no default checkout\"}}"
+                );
+            } else {
+                println!(
+                    "baseline: skipped (no default reference checkout; source/build parity unverified)"
+                );
+            }
+            ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("baseline: could not run bash: {error}");
+            eprintln!("baseline: failed: {error}");
             ExitCode::FAILURE
         }
     }
@@ -323,7 +342,29 @@ fn run_verify() -> ExitCode {
     if run_policy() != ExitCode::SUCCESS {
         failures += 1;
     }
-    baseline_note(&root);
+    let supplied_reference = env::var_os("SPIRULA_REFERENCE_REPO").map(std::path::PathBuf::from);
+    let baseline_checked = match spirula_xtask::check_available_reference(
+        &root,
+        supplied_reference.as_deref(),
+    ) {
+        Ok(Some(identity)) => {
+            println!(
+                "reference baseline: source identity ok ({} files; {}; build/binary not certified)",
+                identity.tracked_files, identity.commit
+            );
+            true
+        }
+        Ok(None) => {
+            println!("reference baseline: skipped (no default checkout; parity unverified)");
+            false
+        }
+        Err(error) => {
+            eprintln!(
+                "reference baseline: failed: {error}\nverify: reference identity failed; workspace commands were not run"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let rustc_host = match rustc_host_triple() {
@@ -353,8 +394,8 @@ fn run_verify() -> ExitCode {
         }
     }
 
-    // fixtures + docs + policy + gate steps + diff
-    let reported = gate.len() + 4;
+    // fixtures + docs + policy + gate steps + diff + present reference
+    let reported = gate.len() + 4 + usize::from(baseline_checked);
     if failures == 0 {
         println!(
             "verify: ok ({reported} checks passed in {:.1}s)",
@@ -365,46 +406,6 @@ fn run_verify() -> ExitCode {
         eprintln!("verify: {failures} check(s) failed");
         ExitCode::FAILURE
     }
-}
-
-fn baseline_note(root: &Path) {
-    let repo = reference_repo(root);
-    if !repo.join(".git").exists() {
-        println!(
-            "reference baseline: skipped (no checkout at {})",
-            repo.display()
-        );
-        return;
-    }
-    let script = root.join("tools/reference-baseline.sh");
-    match Command::new("bash")
-        .arg(&script)
-        .arg("check")
-        .env("SPIRULA_REFERENCE_REPO", &repo)
-        .output()
-    {
-        Ok(output) if output.status.success() => println!("reference baseline: ok"),
-        Ok(output) => println!(
-            "reference baseline: warning (not a verify failure)\n{}",
-            String::from_utf8_lossy(&output.stderr).trim_end()
-        ),
-        Err(error) => println!("reference baseline: skipped ({error})"),
-    }
-}
-
-fn reference_repo(root: &Path) -> std::path::PathBuf {
-    if let Some(path) = env::var_os("SPIRULA_REFERENCE_REPO") {
-        return path.into();
-    }
-    // A git worktree lives below the repository root, so a single `..` is not
-    // enough; look for a sibling `spirula-studio` checkout up the tree.
-    for base in root.ancestors().take(5) {
-        let candidate = base.join("spirula-studio");
-        if candidate.join(".git").exists() {
-            return candidate;
-        }
-    }
-    root.join("../spirula-studio")
 }
 
 fn run_tool(name: &str, program: &str, args: &[&str], cwd: &Path) -> bool {

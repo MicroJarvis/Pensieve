@@ -376,6 +376,10 @@ present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成�
 满队列恢复、重复启动/停止与 worker drain 证据；required-GPU verify 8/8。
 该切片不关闭完整训练或 UI 功能。
 
+[S00 源码身份硬门](phase-5/reference-source-identity.md)已复用到 baseline、verify
+和实际 observer，支持 linked worktree 并拒绝隐藏 tracked 修改；完整 build/binary
+来源链与 S00 其余出口仍开放，不提升 P5-F02 状态。
+
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 
 [原生 uniform/B1 发号](phase-5/native-uniform-schedule.md)接入 opt-in owner，

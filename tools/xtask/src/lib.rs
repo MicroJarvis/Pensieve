@@ -3,11 +3,12 @@
 //! This crate is tooling, not a runtime library: `cargo run -p spirula-xtask --
 //! verify` checks the compatibility fixtures, the document/status consistency,
 //! the workspace policy (lints, architecture edges, features, CLI shape), the
-//! optional C++ reference baseline, and the fixed workspace gate.
+//! reference source identity (an absent default may skip), and the fixed workspace gate.
 
 pub mod gate;
 pub mod package;
 pub mod policy;
+pub mod reference;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,6 +22,7 @@ pub use package::{
     run_package_isolated,
 };
 pub use policy::{PolicyReport, check_workspace_policy, rustc_host_triple};
+pub use reference::{ReferenceSourceIdentity, check_available_reference, check_reference_source};
 
 /// Summary of the document/status check.
 #[derive(Debug, Clone)]

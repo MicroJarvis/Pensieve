@@ -13,6 +13,13 @@ python3 tools/native-render-batch-golden/build.py \
   --root <fresh-external-root> --out <candidate-json>
 ```
 
+The source checkout is also admitted by `spirula-xtask baseline --repo ... --json`
+before and after capture. Ordinary checkouts and linked worktrees both work;
+the shared source-only gate binds canonical root, local origin, pin/index and
+raw tracked bytes, including status-hidden changes. The complete source record
+stays external; portable fixture metadata excludes checkout/gitdir paths.
+This may build the Rust development tool; it does not change the C++ runtime.
+
 The root must be fresh and outside both repositories. All archived files are
 compared to the pin before and after capture; source, slice, observer, compiler,
 commands and binary identities are retained. Historical build failures remain

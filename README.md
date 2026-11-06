@@ -59,7 +59,9 @@ CPU/GPU-to-original checks at abs 2e-5. The opt-in owner now publishes
 [step-bound raw raster diagnostics](docs/phase-5/native-owner-score-binding.md)
 from its actual forward/loss transaction, with source model/frame/step identity
 and rollback. Conditioning and default densify worker integration remain pending.
-The first gate covers strict provenance, safe capture, typed production goldens
+The [reference source gate](docs/phase-5/reference-source-identity.md) now validates
+linked worktrees and raw tracked bytes; invalid supplied references fail `verify`.
+The first gate still requires complete build provenance, safe capture, typed production goldens
 and RNG control: the reference's fixed initialization seed does not control its
 default clock-seeded image sampler. Unmerged oracle work and native test PASS
 messages do not establish healthy production training or paired-seed parity.

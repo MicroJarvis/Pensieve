@@ -385,8 +385,8 @@
     },
     {
       "path": "train-optim/native-render-batch.json",
-      "bytes": 28517,
-      "sha256": "c831b5a11b0afe76de03166751f2de2ae51b77fa93cdb33ffb03ca89dbcac3ec"
+      "bytes": 28950,
+      "sha256": "fb60ce7e95d4202dc0f96a654c6cb4ca08d4fa78c6c119e80df869b9e1b35c29"
     },
     {
       "path": "train-optim/native-rgb-loss.json",

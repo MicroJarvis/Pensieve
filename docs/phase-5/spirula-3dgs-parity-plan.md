@@ -76,9 +76,10 @@ fallback 才是 0.5。不能拿旧二进制的帮助、默认值和输出替代�
 `9fcd759833cca549af689b8cc2696103028d91f242d499e23ea99380d400f275`。
 这只是一个已核验的本机构建样本，不要求其它工具链产出相同 binary hash，也不
 等于 oracle 张量或 S00 已验收。构建命令、工具链和依赖 hash 必须随采集 manifest
-归档。主线 `tools/reference-baseline.sh` 仍以 `.git` 是目录判断 checkout，会拒绝
-合法的 Git worktree；`verify` 的 baseline note 失败只警告。S00 必须补严格校验，
-不能从 workspace verify 8/8 推断参考身份已通过。
+归档。原计划记录的 `.git` 目录误判及 baseline 只警告问题，现由
+[源码身份硬门](reference-source-identity.md)修复；有参考时 verify 增加真实源码硬门，
+但完整 build/shader/object/binary 来源链仍待验收，不能从 workspace verify
+推断完整 S00 已通过。
 
 ## 3. 参考入口和差异账本
 

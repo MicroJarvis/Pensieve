@@ -235,3 +235,11 @@ P5-F02 仍为当前；完整策略/默认 worker、常驻、正式质量与耗�
 75 features / 111 files / 720 links / 26 error codes。最初共享构建目录导致旧打包
 测试找不到 binary，补任务临时 target 链接后 focused **2/2** 与完整复跑均通过；
 提交前移除链接，不改变打包/产品算法。代码 tip 与合并对应本切片的 FF 提交。
+
+S00.1 的[源码身份硬门](reference-source-identity.md)支持普通/linked worktree、
+canonical root、固定 local origin 与全部 tracked blob/mode；baseline/shell/verify
+及 render-floor observer 使用同一实现。坏参考不再仅警告；完整构建/二进制来源链
+及 S00 其余条件保持开放，P5-F02 仍为当前。代码 tip/FF 合并对应本切片提交。
+2026-11-07，最终代码 required-GPU 完整 verify **9/9（231.1 秒）**，112 fixtures；
+docs 75 features / 112 files / 729 links / 26 error codes。两次 fresh observer 的
+数值数组与原 fixture 精确相同；坏 pin/隐藏修改/Git 环境重定向的拒绝证据见契约。

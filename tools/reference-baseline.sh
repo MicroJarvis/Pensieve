@@ -11,8 +11,9 @@
 #   SPIRULA_BASELINE_LOG_DIR capture root (default: artifacts/reference-baseline)
 #
 # `check` exits 0 only when the checkout is at the pinned commit with no
-# tracked modifications. It never builds the reference project; see
-# docs/phase-0/reference-baseline.md for the build and test commands.
+# tracked modifications, including status-hidden byte changes. This builds the
+# Rust tooling if needed, but never builds the reference project. See
+# docs/phase-0/reference-baseline.md for reference build and test commands.
 
 set -euo pipefail
 
@@ -20,7 +21,7 @@ PINNED_REPO_URL="https://github.com/harry7557558/spirula-studio.git"
 PINNED_COMMIT="9a24f09927944a795e7ba1bd8243a625bf419479"
 PINNED_VERSION="2026.10.16"
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 REFERENCE_REPO="${SPIRULA_REFERENCE_REPO:-${REPO_ROOT}/../spirula-studio}"
 LOG_ROOT="${SPIRULA_BASELINE_LOG_DIR:-${REPO_ROOT}/artifacts/reference-baseline}"
 
@@ -55,42 +56,13 @@ print_environment() {
 }
 
 check_reference() {
-    if [ ! -d "$REFERENCE_REPO/.git" ]; then
-        printf 'error: no reference checkout at %s\n' "$REFERENCE_REPO" >&2
-        printf 'set SPIRULA_REFERENCE_REPO to the spirula-studio checkout\n' >&2
-        return 2
-    fi
-
-    local head url dirty
-    head="$(git -C "$REFERENCE_REPO" rev-parse HEAD)"
-    url="$(git -C "$REFERENCE_REPO" config --get remote.origin.url || true)"
-    dirty="$(git -C "$REFERENCE_REPO" status --porcelain --untracked-files=no)"
-
-    printf 'reference: %s\n' "$REFERENCE_REPO"
-    printf 'remote:    %s\n' "${url:-<none>}"
-    printf 'HEAD:      %s\n' "$head"
-
-    local failed=0
-    if [ "$head" != "$PINNED_COMMIT" ]; then
-        printf 'error: HEAD is not the pinned commit %s\n' "$PINNED_COMMIT" >&2
-        failed=1
-    fi
-    if [ -n "$url" ] && [ "$url" != "$PINNED_REPO_URL" ]; then
-        printf 'error: remote is not %s\n' "$PINNED_REPO_URL" >&2
-        failed=1
-    fi
-    if [ -n "$dirty" ]; then
-        printf 'error: tracked modifications make this checkout invalid as evidence:\n%s\n' "$dirty" >&2
-        failed=1
-    fi
-
+    # One implementation owns root, pin/origin, index and raw tracked-byte
+    # validation. Git worktrees (.git files) are accepted by the same gate.
+    "${CARGO:-cargo}" run --quiet --manifest-path "${REPO_ROOT}/Cargo.toml" \
+        -p spirula-xtask -- baseline --repo "$REFERENCE_REPO" || return $?
     printf '\ntoolchain:\n'
     print_environment
-
-    if [ "$failed" -ne 0 ]; then
-        return 1
-    fi
-    printf '\nbaseline OK (application version %s)\n' "$PINNED_VERSION"
+    printf '\nsource baseline OK (application version %s; build/binary not certified)\n' "$PINNED_VERSION"
 }
 
 capture_reference() {
@@ -105,7 +77,7 @@ capture_reference() {
         printf 'expected commit: %s\n' "$PINNED_COMMIT"
         printf 'expected version: %s\n' "$PINNED_VERSION"
         printf 'checkout: %s\n\n' "$REFERENCE_REPO"
-        if [ -d "$REFERENCE_REPO/.git" ]; then
+        if [ -e "$REFERENCE_REPO/.git" ]; then
             git -C "$REFERENCE_REPO" show -s \
                 --format='commit %H%nparents %P%nauthor %an <%ae>%ndate %cI%nsubject %s' HEAD
             printf '\nstatus (tracked):\n'
