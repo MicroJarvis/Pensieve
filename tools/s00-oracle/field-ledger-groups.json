@@ -1,0 +1,488 @@
+{
+  "schema": "spirula.field-ledger-target-groups.v1",
+  "groups": [
+    {
+      "id": "input-root",
+      "slice": "S02",
+      "target": "crates/spirula-io/src/colmap/load.rs",
+      "contract": "dataset format/root, input paths, masks/depth/normal units and external seed sources",
+      "fields": [
+        "data",
+        "data_format",
+        "image_dir",
+        "mask_dir",
+        "load_masks",
+        "apply_loss_for_mask",
+        "flip_mask",
+        "mask_boundary_offset",
+        "depth_dir",
+        "normal_dir",
+        "load_depths",
+        "load_normals",
+        "depth_unit_scale_factor",
+        "colmap_recon_dir",
+        "metashape_xml",
+        "metashape_ply",
+        "metashape_psx",
+        "seed_pointcloud"
+      ]
+    },
+    {
+      "id": "resume",
+      "slice": "S18",
+      "target": "crates/spirula-train/src/checkpoint.rs",
+      "contract": "resume priority and versioned full-state checkpoint identity",
+      "fields": [
+        "resume",
+        "save_full_checkpoint"
+      ]
+    },
+    {
+      "id": "save-policy",
+      "slice": "S19",
+      "target": "crates/spirula-train/src/worker.rs",
+      "contract": "save timing/retention and eval image persistence",
+      "fields": [
+        "steps_per_save",
+        "save_only_latest_checkpoint",
+        "save_eval_images"
+      ]
+    },
+    {
+      "id": "output-command",
+      "slice": "S21",
+      "target": "crates/spirula-application/src/session.rs",
+      "contract": "output directory construction and performance reporting",
+      "fields": [
+        "output_dir_prefix",
+        "output_dir_name",
+        "log_performance"
+      ]
+    },
+    {
+      "id": "run-horizon",
+      "slice": "S04",
+      "target": "crates/spirula-train/src/worker.rs",
+      "contract": "independent stop horizon and post-commit event schedule",
+      "fields": [
+        "num_iterations"
+      ]
+    },
+    {
+      "id": "evaluation",
+      "slice": "S16",
+      "target": "crates/spirula-train/src/native_eval_metrics.rs",
+      "contract": "held-out split/eval schedule, optional LPIPS model resolution",
+      "fields": [
+        "eval_lpips",
+        "lpips_checkpoints",
+        "eval_mode",
+        "eval_interval",
+        "train_split_fraction",
+        "validation_fraction"
+      ]
+    },
+    {
+      "id": "interactive-viewer",
+      "slice": "S22",
+      "target": "crates/spirula-application/src/training_presentation.rs",
+      "contract": "viewer port/enable/keep-alive routed through the shared session",
+      "fields": [
+        "viewer_port",
+        "disable_viewer",
+        "keep_viewer_alive"
+      ]
+    },
+    {
+      "id": "spatial-partition",
+      "slice": "S15",
+      "target": "crates/spirula-io/src/region_io.rs",
+      "contract": "partition/ROI dataset transform, coverage and outside opacity policy",
+      "fields": [
+        "partition",
+        "partition_part",
+        "roi_region",
+        "roi_outside_weight",
+        "roi_outside_opacity_decay",
+        "roi_splat_samples",
+        "roi_mask_pixels"
+      ]
+    },
+    {
+      "id": "image-resolution",
+      "slice": "S02",
+      "target": "crates/spirula-io/src/image_probe.rs",
+      "contract": "resize rounding, distortion/warp and pinhole face preprocessing",
+      "fields": [
+        "train_resolution_divisor",
+        "downscale_rounding_mode",
+        "warp_to_pinhole",
+        "warp_spherical_to_pinhole",
+        "warp_face_fit",
+        "warp_back_face",
+        "deblur_training_images"
+      ]
+    },
+    {
+      "id": "progressive-schedule",
+      "slice": "S17",
+      "target": "crates/spirula-train/src/worker.rs",
+      "contract": "progressive resolution and splat budget setpoints remain resumable",
+      "fields": [
+        "progressive_resolution",
+        "progressive_resolution_start",
+        "progressive_resolution_full_at",
+        "progressive_resolution_schedule",
+        "progressive_splat_budget",
+        "progressive_splat_budget_schedule"
+      ]
+    },
+    {
+      "id": "scene-transform",
+      "slice": "S02",
+      "target": "crates/spirula-io/src/scene_apply.rs",
+      "contract": "EXIF and world/train-frame transform of cameras, points and relative scale",
+      "fields": [
+        "exif_orientation",
+        "orientation_method",
+        "center_method",
+        "auto_scale_poses",
+        "outlier_threshold",
+        "scene_center",
+        "scene_center_threshold",
+        "relative_scale",
+        "train_frame"
+      ]
+    },
+    {
+      "id": "stored-color-basis",
+      "slice": "S05",
+      "target": "crates/spirula-train/src/model.rs",
+      "contract": "primitive, stored SH/SB basis and activation schedule",
+      "fields": [
+        "primitive",
+        "sh_degree",
+        "sb_lobes",
+        "sh_degree_warmup_every"
+      ]
+    },
+    {
+      "id": "background",
+      "slice": "S10",
+      "target": "crates/spirula-train/src/native_model_owner_step.rs",
+      "contract": "background state, stochastic draws, SH and luminance matching",
+      "fields": [
+        "background_mode",
+        "background_color",
+        "background_sh_degree",
+        "background_noise_warmup",
+        "background_noise_pre_warmup",
+        "background_match_luminance",
+        "background_dc_lr",
+        "background_sh_lr"
+      ]
+    },
+    {
+      "id": "seed-initialization",
+      "slice": "S03",
+      "target": "crates/spirula-train/src/initialization.rs",
+      "contract": "source selection, KNN, repeat/jitter and all six parameter tensors",
+      "fields": [
+        "init_ply",
+        "init_ply_add_points",
+        "scale_init",
+        "opacity_init",
+        "suppress_initial_scales",
+        "random_init",
+        "random_init_fraction",
+        "random_init_distribution",
+        "random_init_center",
+        "random_init_spread",
+        "random_init_std",
+        "min_init_fraction",
+        "cap_max",
+        "preallocate_splat_tensors"
+      ]
+    },
+    {
+      "id": "reference-unported",
+      "slice": "S01",
+      "target": "crates/spirula-train/src/reference_admission.rs",
+      "contract": "reference pure guards reject unsupported train options; do not implement inactive algorithms",
+      "fields": [
+        "use_camera_optimizer",
+        "use_bvh",
+        "optimizer_offload"
+      ]
+    },
+    {
+      "id": "strategy-macros",
+      "slice": "S01",
+      "target": "crates/spirula-train/src/strategy.rs",
+      "contract": "named quality/preset and robustness expansion before explicit-field admission",
+      "fields": [
+        "quality",
+        "distraction_robustness",
+        "floater_suppression"
+      ]
+    },
+    {
+      "id": "refinement-schedule",
+      "slice": "S12",
+      "target": "crates/spirula-train/src/native_model_owner_step.rs",
+      "contract": "real densify predicates, target count and noise/relocation schedule",
+      "fields": [
+        "growth_factor",
+        "min_opacity",
+        "dead_criterion",
+        "refine_every",
+        "refine_start_iter",
+        "refine_stop_num_iter",
+        "refine_stop_iter",
+        "noise_lr",
+        "noise_lr_final",
+        "use_revised_densification",
+        "dead_after_epochs"
+      ]
+    },
+    {
+      "id": "refinement-actions",
+      "slice": "S13",
+      "target": "crates/spirula-train/src/native_model_owner_step.rs",
+      "contract": "oversize/long-axis split and weighted selection of all migrated state",
+      "fields": [
+        "densify_oversize_split_fraction",
+        "densify_oversize_score_blend",
+        "use_long_axis_split",
+        "long_axis_split_opacity_k",
+        "max_split_fraction",
+        "split_weight_by_renders"
+      ]
+    },
+    {
+      "id": "score-map",
+      "slice": "S07",
+      "target": "crates/spirula-train/src/native_score_map.rs",
+      "contract": "conditioning, learned/world gradient score map and accumulation before refinement",
+      "fields": [
+        "densify_score_mode",
+        "densify_score_blend_world_grad",
+        "densify_loss_map_mode",
+        "densify_robust_edge_aware_quantile",
+        "densify_nms_falloff",
+        "densify_loss_map_normalize",
+        "densify_loss_map_clip_quantile",
+        "densify_loss_map_power",
+        "densify_accum_mode",
+        "densify_score_power",
+        "densify_score_clip_quantile",
+        "densify_final_score_power",
+        "densify_learned_score"
+      ]
+    },
+    {
+      "id": "size-clipping",
+      "slice": "S08",
+      "target": "crates/spirula-train/src/native_update.rs",
+      "contract": "screen/world size constraints and penalty consume original projected statistics",
+      "fields": [
+        "max_screen_size",
+        "max_screen_size_clip_hardness",
+        "max_screen_size_penalty",
+        "max_world_size"
+      ]
+    },
+    {
+      "id": "rgb-loss",
+      "slice": "S06",
+      "target": "crates/spirula-train/src/native_loss_weights.rs",
+      "contract": "scheduled RGB/YUV/perceptual multiscale loss and actual pixel VJP",
+      "fields": [
+        "ssim_lambda",
+        "perceptual_loss",
+        "l1_weight",
+        "l2_weight",
+        "l1_weight_y",
+        "l2_weight_y",
+        "l2_weight_u",
+        "l2_weight_v",
+        "loss_scale_min_pixels",
+        "num_loss_scales",
+        "loss_saturation_threshold",
+        "loss_luminance_normalization"
+      ]
+    },
+    {
+      "id": "auxiliary-supervision",
+      "slice": "S07",
+      "target": "crates/spirula-train/src/native_model_owner_step.rs",
+      "contract": "alpha/geometry/depth/normal supervision, actual channel units and warmup",
+      "fields": [
+        "alpha_loss_weight",
+        "alpha_loss_weight_under",
+        "depth_distortion_reg",
+        "normal_distortion_reg",
+        "rgb_distortion_reg",
+        "distortion_reg_warmup",
+        "normal_reg_weight",
+        "normal_reg_warmup",
+        "alpha_reg_weight",
+        "alpha_reg_warmup",
+        "reg_warmup_length",
+        "depth_supervision_weight",
+        "normal_supervision_weight",
+        "input_depth_is_ray_depth",
+        "supervision_warmup",
+        "mean_median_depth_weight",
+        "median_depth_normal_reg_weight",
+        "median_normal_supervision_weight",
+        "median_render_normal_reg_weight",
+        "median_warmup"
+      ]
+    },
+    {
+      "id": "sampling",
+      "slice": "S04",
+      "target": "crates/spirula-io/src/native_uniform_schedule.rs",
+      "contract": "issued/completed/consumed/committed uniform or deficit scheduling and batch policy",
+      "fields": [
+        "view_sampling",
+        "view_deficit_power",
+        "view_deficit_max_ratio",
+        "cache_images",
+        "max_batch_per_epoch",
+        "min_renders_per_refine",
+        "render_quantile",
+        "max_train_batch_size",
+        "split_batch"
+      ]
+    },
+    {
+      "id": "optimizer-regularization",
+      "slice": "S08",
+      "target": "crates/spirula-train/src/native_update.rs",
+      "contract": "per-parameter regularizers, decay, trust region and native quaternion update",
+      "fields": [
+        "opacity_reg",
+        "reg_rendered_only",
+        "scale_reg",
+        "opacity_reg_decay_power",
+        "scale_reg_decay_power",
+        "opacity_decay",
+        "scale_decay",
+        "erank_reg",
+        "erank_reg_s3",
+        "scale_regularization_weight",
+        "max_gauss_ratio",
+        "dc_reg",
+        "sh_reg",
+        "overexposure_reg",
+        "quat_norm_reg"
+      ]
+    },
+    {
+      "id": "bilateral-grid",
+      "slice": "S10",
+      "target": "crates/spirula-train/src/native_model_owner_step.rs",
+      "contract": "persistent appearance/geometry bilateral grids, regularizers and own optimizer state",
+      "fields": [
+        "use_bilateral_grid",
+        "bilagrid_type",
+        "bilagrid_shape",
+        "bilagrid_tv_loss_weight",
+        "color_shift_reg_weight",
+        "color_shift_reg_ema_period",
+        "use_bilateral_grid_for_geometry",
+        "bilagrid_shape_geometry",
+        "bilagrid_tv_loss_weight_geometry",
+        "use_adagrad_bilagrid_optim",
+        "bilagrid_adagrad_lr",
+        "bilagrid_adagrad_depth_lr",
+        "bilagrid_adagrad_normal_lr",
+        "bilagrid_lr",
+        "bilagrid_lr_final",
+        "bilagrid_lr_warmup",
+        "bilagrid_depth_lr",
+        "bilagrid_depth_lr_final",
+        "bilagrid_depth_lr_warmup",
+        "bilagrid_normal_lr",
+        "bilagrid_normal_lr_final",
+        "bilagrid_normal_lr_warmup"
+      ]
+    },
+    {
+      "id": "ppisp",
+      "slice": "S10",
+      "target": "crates/spirula-train/src/native_model_owner_step.rs",
+      "contract": "PPISP parameterization, EXIF exposure, application order and optimizer state",
+      "fields": [
+        "use_ppisp",
+        "ppisp_param_type",
+        "ppisp_exposure_from_exif",
+        "ppisp_exposure_arithmetic_mean",
+        "apply_ppisp_before_bilagrid",
+        "apply_ppisp_before_color_space",
+        "use_adagrad_ppisp_optim",
+        "ppisp_reg_exposure_mean",
+        "ppisp_reg_color_mean",
+        "ppisp_reg_vig_center",
+        "ppisp_reg_vig_non_pos",
+        "ppisp_reg_vig_channel_var",
+        "ppisp_reg_crf_channel_var",
+        "ppisp_adagrad_lr",
+        "ppisp_lr",
+        "ppisp_lr_final",
+        "ppisp_lr_warmup"
+      ]
+    },
+    {
+      "id": "color-transfer",
+      "slice": "S10",
+      "target": "crates/spirula-core/src/color_space.rs",
+      "contract": "point/image/splat gamut and transfer resolution feeding real conversions",
+      "fields": [
+        "image_color_is_linear",
+        "image_color_transfer",
+        "image_color_gamut",
+        "splat_color_is_linear",
+        "splat_color_transfer",
+        "splat_color_gamut",
+        "point_color_is_linear",
+        "point_color_transfer",
+        "point_color_gamut"
+      ]
+    },
+    {
+      "id": "packed-execution",
+      "slice": "S11",
+      "target": "crates/spirula-train/src/native_model_owner_step.rs",
+      "contract": "actual fused/packed/quantized variants and tile layout admission",
+      "fields": [
+        "use_fused_proj_bwd_optim",
+        "packed",
+        "quantization_level",
+        "bin_tile_size"
+      ]
+    },
+    {
+      "id": "optimizer-schedule",
+      "slice": "S04",
+      "target": "crates/spirula-train/src/native_step_schedule.rs",
+      "contract": "effective scalar LR horizon, scale-agnostic policy and per-splat step schedule",
+      "fields": [
+        "means_lr",
+        "means_lr_final",
+        "scales_lr",
+        "scales_lr_final",
+        "quats_lr",
+        "opacities_lr",
+        "features_dc_lr",
+        "features_sh_lr",
+        "features_sb_lr",
+        "max_steps",
+        "use_scale_agnostic_mean",
+        "use_per_splat_bias_correction"
+      ]
+    }
+  ]
+}

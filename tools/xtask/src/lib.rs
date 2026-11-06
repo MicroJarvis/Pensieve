@@ -5,6 +5,7 @@
 //! the workspace policy (lints, architecture edges, features, CLI shape), the
 //! reference source identity (an absent default may skip), and the fixed workspace gate.
 
+pub mod field_ledger;
 pub mod gate;
 pub mod oracle;
 pub mod package;
@@ -52,10 +53,11 @@ pub fn workspace_root() -> PathBuf {
 pub fn fixture_check() -> Result<String, String> {
     let root = spirula_io::fixtures::default_fixture_root();
     let report = spirula_io::fixtures::check_fixtures(&root).map_err(|e| e.to_string())?;
+    field_ledger::check_field_ledger(&workspace_root(), &root)?;
     Ok(format!(
         "{} files verified; {} format checks",
         report.checked_files,
-        report.checks.len()
+        report.checks.len() + 1
     ))
 }
 

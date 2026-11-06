@@ -282,3 +282,15 @@ native owner 的执行前检查。旧计划读取和摘要保留；academic 默�
 最终 required-GPU 完整 verify **9/9（452.4 秒）**，288 fixtures、9 format
 checks；docs 75 features / 116 files / 755 links / 26 error codes。
 代码 tip / FF 合并对应本切片提交；P5-F02 与完整 S00.4 出口保持开放。
+
+S00.4 的[参考源码字段账本](reference-field-ledger.md)使用固定生产构建的真实参数
+经 libclang 解析四个 host 单元：251 字段、2,337 个类型匹配引用、155 个外层
+control；九个已审阅 Rust seam 文件另登记 294 个源码读取点，计划落点单列。
+普通 fixtures/verify 核对源码范围/hash、全量归属与过时 consumer；有参考时再
+核对六份实际源码。它是 source inventory，不提升动态分支覆盖或 S00.4 完成度；
+GUI/LPIPS/下游 Engine 与全部激活正反例仍开放，P5-F02 保持当前。
+2026-11-07：两次 libclang capture 逐字节一致，最终三文件 repackaging 逐字节
+一致；existing destination/workspace 输出拒绝保留既有证据。focused 9/9，最终
+required-GPU 完整 verify **9/9（252.1 秒）**，291 fixtures / 10 format checks；
+docs 75 features / 117 files / 765 links / 26 error codes。代码 tip 与 FF 合并对应
+本切片提交。完整 S00.4 和 P5-F02 仍开放。

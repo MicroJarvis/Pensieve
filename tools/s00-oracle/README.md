@@ -79,3 +79,12 @@ and complete receipt, verifies an exclusive sibling staging directory, then uses
 the package tool's NOREPLACE primitive. Existing/racing destinations survive;
 failures name the retained private staging. This host file manifest is separate
 from S00.3 typed tensors. See [capture contract](../../docs/phase-5/safe-oracle-capture.md).
+
+`field_ledger.py` uses the system libclang C API and the admitted production
+compile/link inventory to index typed `TrainConfig` member expressions, including
+functions and enclosing controls. `repackage_field_ledger.py` joins that capture
+with the config observations, reviewed Rust source seams and explicit planned
+owner groups. The normal Rust fixture gate verifies the checked-in source spans
+and source/consumer inventory without libclang/Python/C++ execution. This is a
+[scoped source inventory](../../docs/phase-5/reference-field-ledger.md), not runtime
+branch coverage or completion of S00.4.

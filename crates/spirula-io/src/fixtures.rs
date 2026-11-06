@@ -89,6 +89,8 @@ const REQUIRED_FILES: &[&str] = &[
     "golden/checkpoint.json",
     "golden/render.json",
     "oracle/seed-config-step-v1/manifest.json",
+    "oracle/field-ledger-v1/reference-ast.json",
+    "oracle/field-ledger-v1/ledger.json",
 ];
 
 /// Verify the manifest, every checksum, and every format/golden pairing.

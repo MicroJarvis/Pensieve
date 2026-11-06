@@ -406,6 +406,13 @@ fn run_verify() -> ExitCode {
         supplied_reference.as_deref(),
     ) {
         Ok(Some(identity)) => {
+            if let Err(error) = spirula_xtask::field_ledger::check_reference_snapshots(
+                &spirula_io::fixtures::default_fixture_root(),
+                &identity.root,
+            ) {
+                eprintln!("reference field ledger: failed: {error}");
+                return ExitCode::FAILURE;
+            }
             println!(
                 "reference baseline: source identity ok ({} files; {}; build/binary not certified)",
                 identity.tracked_files, identity.commit

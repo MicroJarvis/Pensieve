@@ -67,6 +67,9 @@ bounds raw streams and atomically publishes the admitted host observer output. T
 [common reference guards](docs/phase-5/reference-config-admission.md) now reject
 unsupported configuration branches before new plans or training execution;
 archived plans retain their decoding and digest semantics.
+The [reference field ledger](docs/phase-5/reference-field-ledger.md) now indexes
+all 251 declarations against typed host AST references and reviewed Rust source
+reads; runtime branch activation and downstream engine coverage remain open.
 The first gate still requires typed production goldens and RNG control: the
 reference's fixed initialization seed does not control its default clock-seeded
 image sampler. Unmerged oracle work and native test PASS
