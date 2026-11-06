@@ -101,7 +101,7 @@ impl TrainingCheckpoint {
             ));
         }
         let payload = self.payload_value();
-        if self.manifest_digest != self.payload_digest_from(&payload)? {
+        if self.manifest_digest != self.payload_digest()? {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
                 "manifest_digest",
@@ -297,18 +297,30 @@ impl TrainingCheckpoint {
     }
 
     fn payload_digest(&self) -> Result<String, DomainError> {
-        self.payload_digest_from(&self.payload_value())
-    }
-
-    fn payload_digest_from(&self, payload: &serde_json::Value) -> Result<String, DomainError> {
-        let bytes = serde_json::to_vec(payload).map_err(|_| {
+        let encoded = serde_json::to_vec(&self.payload_value()).map_err(|_| {
             err(
                 ErrorCode::Internal,
                 "manifest_digest",
                 "checkpoint manifest serialization failed",
             )
         })?;
-        Ok(sha256_hex(&bytes))
+        // Normalize once through serde_json so the digest is stable across a
+        // load/save cycle even when a float's original lexical spelling differs.
+        let normalized: serde_json::Value = serde_json::from_slice(&encoded).map_err(|_| {
+            err(
+                ErrorCode::Internal,
+                "manifest_digest",
+                "checkpoint manifest normalization failed",
+            )
+        })?;
+        let canonical = serde_json::to_vec(&normalized).map_err(|_| {
+            err(
+                ErrorCode::Internal,
+                "manifest_digest",
+                "checkpoint manifest serialization failed",
+            )
+        })?;
+        Ok(sha256_hex(&canonical))
     }
 }
 
