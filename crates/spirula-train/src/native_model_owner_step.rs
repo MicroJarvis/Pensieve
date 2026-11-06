@@ -614,16 +614,20 @@ impl NativeModelOwnerStep {
                 "supplied effective TrainConfig differs from admitted plan.config",
             ));
         }
-        // TrainerCore rounding policy; render-quantile expansion and deficit
-        // scheduling still need separate consumers.
+        // Native setup policy uses prepared seed points and original input
+        // cameras; expansion precedes initialization and sampler allocation.
         let count = prepared.dataset().split.train.len();
-        let batch =
-            ((count as f64 / f64::from(config.max_batch_per_epoch.max(1))).max(1.0) + 0.5) as usize;
-        if config.view_sampling != "uniform" || config.min_renders_per_refine != 0.0 {
+        let batch = crate::resolve_native_train_batch_size(
+            prepared.dataset(),
+            &config,
+            budgets.max_host_bytes,
+            cancel,
+        )?;
+        if config.view_sampling != "uniform" {
             return Err(err(
                 ErrorCode::UnimplementedOption,
                 "sampler_config",
-                "native owner admits uniform scheduling without render-quantile batch expansion",
+                "native owner admits uniform scheduling only",
             ));
         }
         if batch > 1 && !config.split_batch {
@@ -3762,6 +3766,179 @@ mod ablation_tests {
         ds.split.eval.clear();
         ds.split.validation.clear();
         ds
+    }
+
+    #[test]
+    fn render_floor_batch_is_consumed_and_unsupported_unsplit_fails_before_seed() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(split_score_dataset(7), &cancel).unwrap();
+        let make = |cap, split| {
+            let mut config = owner_config();
+            config.max_batch_per_epoch = 1000;
+            config.min_renders_per_refine = 20.0;
+            config.refine_every = 1;
+            config.max_train_batch_size = cap;
+            config.split_batch = split;
+            config.densify_loss_map_mode = "none".into();
+            NativeModelOwnerStep::try_new(
+                plan_for(
+                    &prepared,
+                    config.clone(),
+                    GpuCapabilitySnapshot::host_test(),
+                ),
+                config,
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                Default::default(),
+                &cancel,
+            )
+        };
+        assert!(matches!(make(3, false), Err(e) if e.code()==ErrorCode::UnimplementedOption));
+        // An unlimited cap does not enable the reference's expansion branch.
+        let mut unexpanded = make(-1, false).unwrap();
+        assert_eq!(unexpanded.native_sampler.batch_size(), 1);
+        assert_eq!(
+            unexpanded
+                .execute_cpu(None, &cancel)
+                .unwrap()
+                .frame_indices
+                .len(),
+            1
+        );
+        let mut expanded = make(3, true).unwrap();
+        assert_eq!(expanded.native_sampler.batch_size(), 3);
+        let golden: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/train-optim/native-batch-schedule.json"
+        ))
+        .unwrap();
+        let case = golden["capture"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["n"] == 7 && c["batch"] == 3)
+            .unwrap();
+        for (i, ids) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let result = expanded.execute_cpu(None, &cancel).unwrap();
+            let expected: Vec<_> = ids
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(result.frame_indices, expected);
+            assert_eq!(result.lifecycle_logical_step, i as i32 + 1);
+            assert_eq!(result.committed_trace_steps, i as u64 + 1);
+        }
+        let mut above_n = make(20, true).unwrap();
+        assert!(above_n.native_sampler.batch_size() > 7);
+        assert_eq!(
+            above_n
+                .execute_cpu(None, &cancel)
+                .unwrap()
+                .frame_indices
+                .len(),
+            7
+        );
+    }
+
+    #[test]
+    fn render_floor_cpu_matches_explicit_batch_and_gpu_retries_without_extra_age() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(c) => c,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let cancel = CancelToken::new();
+        let mut ds = split_score_dataset(7);
+        for (i, frame) in ds.frames.iter_mut().enumerate() {
+            frame.c2w[3] += i as f64 * 0.07;
+        }
+        let prepared = PreparedDataset::prepare(ds, &cancel).unwrap();
+        let make = |floor| {
+            let mut config = owner_config();
+            config.split_batch = true;
+            config.max_batch_per_epoch = if floor { 1000 } else { 2 }; // 7/2 rounds to B4.
+            config.min_renders_per_refine = if floor { 20.0 } else { 0.0 };
+            config.refine_every = 1;
+            config.max_train_batch_size = 4;
+            config.densify_loss_map_mode = "none".into();
+            NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config,
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                Default::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut cpu_floor = make(true);
+        let mut cpu_explicit = make(false);
+        let mut expected_ids = Vec::new();
+        for _ in 0..6 {
+            let actual = cpu_floor.execute_cpu(None, &cancel).unwrap();
+            let expected = cpu_explicit.execute_cpu(None, &cancel).unwrap();
+            assert_eq!(actual.frame_indices, expected.frame_indices);
+            expected_ids.push(actual.frame_indices);
+            assert_eq!(actual.loss_value, expected.loss_value);
+            assert_eq!(
+                format!("{:?}", cpu_floor.model),
+                format!("{:?}", cpu_explicit.model)
+            );
+            assert_eq!(
+                cpu_floor.lifecycle.owner_fingerprint(),
+                cpu_explicit.lifecycle.owner_fingerprint()
+            );
+        }
+        let mut floor = make(true);
+        let reference_sampler = make(false);
+        assert_eq!(floor.native_sampler, reference_sampler.native_sampler);
+        assert_eq!(floor.native_sampler.batch_size(), 4);
+        let initial = floor.lifecycle.owner_fingerprint();
+        for i in 0..6 {
+            for fault in [
+                TestLossFault::GpuSubmit,
+                TestLossFault::GpuOom,
+                TestLossFault::GpuTimeout,
+                TestLossFault::Cancel,
+            ] {
+                let old = floor.lifecycle.owner_fingerprint();
+                let model = format!("{:?}", floor.model);
+                let sampler = floor.sampler.clone();
+                floor.batch_loss_fault = Some((1, fault));
+                assert!(floor.execute_gpu(&mut ctx, &CancelToken::new()).is_err());
+                assert_eq!(floor.lifecycle.owner_fingerprint(), old);
+                assert_eq!(floor.sampler, sampler);
+                assert_eq!(format!("{:?}", floor.model), model);
+                ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                    .unwrap();
+                assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            }
+            let got = floor.execute_gpu(&mut ctx, &cancel).unwrap();
+            assert_eq!(got.frame_indices, expected_ids[i as usize]);
+            assert_eq!(got.sampler_epoch, (i / 2) as u64);
+            assert!(got.loss_value.is_finite());
+            assert_eq!(got.committed_trace_steps, i as u64 + 1);
+            assert_eq!(got.lifecycle_logical_step, i + 1);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+        assert_ne!(floor.lifecycle.owner_fingerprint().first, initial.first);
+        eprintln!(
+            "render-floor GPU: 6 commits/3 epochs, 24 faults/retries, peak={} B",
+            ctx.resource_accounting().peak_bytes
+        );
     }
 
     #[test]

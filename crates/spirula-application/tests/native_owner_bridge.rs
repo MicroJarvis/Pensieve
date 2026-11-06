@@ -681,3 +681,131 @@ fn heterogeneous_gpu_bridge_publishes_all_original_sources_and_one_terminal() {
         }
     ));
 }
+
+#[test]
+fn render_floor_gpu_bridge_keeps_expanded_sources_and_bounded_transcript() {
+    let ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "{error:?}"
+            );
+            return;
+        }
+    };
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    drop(ctx);
+    let token = CancelToken::new();
+    let mut ds = dataset();
+    let f = ds.frames[0].clone();
+    ds.frames = (0..7)
+        .map(|i| {
+            let mut f = f.clone();
+            f.image_id = i;
+            f.name = format!("batch-{i}.png");
+            f
+        })
+        .collect();
+    ds.split.train = (0..7).rev().collect();
+    ds.split.eval.clear();
+    ds.split.validation.clear();
+    let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+    let mut config = owner_config();
+    config.num_iterations = 9;
+    config.max_steps = Some(9);
+    config.max_batch_per_epoch = 1000;
+    config.split_batch = true;
+    config.min_renders_per_refine = 20.0;
+    config.refine_every = 1;
+    config.max_train_batch_size = 3;
+    config.densify_loss_map_mode = "none".into();
+    let request = request_for(&prepared, config, gpu, 9, Default::default());
+    let (report, _) = collect_events(request, NativeOwnerBridgeMode::Gpu, &token);
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-batch-schedule.json"
+    ))
+    .unwrap();
+    let steps = &fixture["capture"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["n"] == 7 && c["batch"] == 3)
+        .unwrap()["steps"];
+    let ids: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            NativeOwnerBridgeEvent::StepCommitted { frame_indices, .. } => Some(frame_indices),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 9);
+    for (actual, expected) in ids.iter().zip(steps.as_array().unwrap()) {
+        assert_eq!(
+            **actual,
+            expected
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_u64().unwrap() as usize)
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 9 }
+    ));
+}
+
+#[test]
+fn render_floor_transcript_rejects_one_byte_short_for_expanded_source_ids() {
+    let token = CancelToken::new();
+    let mut ds = dataset();
+    let f = ds.frames[0].clone();
+    ds.frames = (0..7)
+        .map(|i| {
+            let mut f = f.clone();
+            f.image_id = i;
+            f.name = format!("bound-{i}.png");
+            f
+        })
+        .collect();
+    ds.split.train = (0..7).rev().collect();
+    ds.split.eval.clear();
+    ds.split.validation.clear();
+    let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+    let mut config = owner_config();
+    config.num_iterations = 9;
+    config.max_steps = Some(9);
+    config.max_batch_per_epoch = 1000;
+    config.split_batch = true;
+    config.min_renders_per_refine = 20.0;
+    config.refine_every = 1;
+    config.max_train_batch_size = 3;
+    let mut request = request_for(
+        &prepared,
+        config,
+        GpuCapabilitySnapshot::host_test(),
+        9,
+        Default::default(),
+    );
+    let event_bytes = 12 * std::mem::size_of::<NativeOwnerBridgeEvent>()
+        + 9 * 3 * std::mem::size_of::<usize>()
+        + request.plan.digest.len()
+        + prepared.identity().digest.len();
+    request.budgets.max_host_bytes = event_bytes as u64 - 1;
+    let mut emitted = 0;
+    let error = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &token, |_| {
+        emitted += 1
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AllocationFailed);
+    assert_eq!(
+        error.context_value(spirula_core::ContextKey::Field),
+        Some("events")
+    );
+    assert_eq!(emitted, 0);
+}

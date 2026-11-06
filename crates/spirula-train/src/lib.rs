@@ -93,6 +93,8 @@ pub use native_step_schedule::{
 mod native_step_counters;
 pub use native_step_counters::{NativeFp32LifecycleFingerprint, NativeFp32StepLifecycle};
 
+mod native_batch_policy;
+pub use native_batch_policy::resolve_native_train_batch_size;
 mod native_model_owner_step;
 mod native_split_batch;
 pub use native_model_owner_step::{

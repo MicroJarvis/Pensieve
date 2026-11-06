@@ -384,6 +384,11 @@
       "sha256": "f9deb60c13b263fc1067a6cc7d98abbc0a920bae7e84bb95bb5a7d194696bb5f"
     },
     {
+      "path": "train-optim/native-render-batch.json",
+      "bytes": 28517,
+      "sha256": "c831b5a11b0afe76de03166751f2de2ae51b77fa93cdb33ffb03ca89dbcac3ec"
+    },
+    {
       "path": "train-optim/native-rgb-loss.json",
       "bytes": 144136,
       "sha256": "ebc8676a9a33bd4d8df21a5900d8768d1255f35562c79280cd77d26b946f56f9"

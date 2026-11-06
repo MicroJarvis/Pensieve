@@ -385,7 +385,9 @@ present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成�
 [同尺寸 split-batch](phase-5/native-split-batch.md)补充真实多图前后向和一次更新、
 原版 step/梯度/radii/moments/年龄对照与失败整批回滚；raw LossFull 多图评分已接通。
 [异尺寸 uniform 扩展](phase-5/native-heterogeneous-batch.md)已接 group/tail packing 与
-CPU/GPU owner 消费，保留完整来源和跨 epoch 整批重试；DISK/deficit/常驻与
+CPU/GPU owner 消费，保留完整来源和跨 epoch 整批重试；
+[render-floor batch 推导](phase-5/native-render-batch-policy.md)已接原生视锥分位数、
+实际批次与事件来源预算；DISK/deficit/常驻与
 完整策略仍开放，不提升 P5-F02 状态。
 
 [终点留出诊断](phase-5/native-endpoint-eval.md)接入 opt-in application/CLI，

@@ -15,6 +15,9 @@ Started / StepCommitted / Failed / Cancelled / Finished。
 [异尺寸 uniform 扩展](../phase-5/native-heterogeneous-batch.md)由同一 owner 消费；
 v4 保持既有事件布局及一个终态，`frame_indices` 包括所有尺寸片段。
 
+[Render-floor batch](../phase-5/native-render-batch-policy.md)与 owner 共享 train 的
+setup 查询，transcript 在分配前按实际 B 的完整来源界限预检。
+
 ## 边界
 
 - Owner 服务：`spirula-application::native_owner_bridge`；训练语义仍在

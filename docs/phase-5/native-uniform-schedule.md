@@ -7,6 +7,9 @@ shuffle，使用固定参考 Apple libc++ 的 MT19937-64 与 DataManager uniform
 schedule。默认 TrainingWorker、既有 BoundedDatasetLoader::new_sampler、
 SamplerState v1 reader/shuffle/JSON 都保留，不据此关闭完整 sampler 或默认策略。
 
+[Render-floor batch 推导](native-render-batch-policy.md)后续接通相机/seed 分位数与
+实际 B；下文 min-renders 拒绝描述保留为原 B1 切片历史边界。
+
 ## 原版行为
 
 Pin `9a24f09927944a795e7ba1bd8243a625bf419479`：

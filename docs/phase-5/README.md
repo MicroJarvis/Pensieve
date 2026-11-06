@@ -227,3 +227,11 @@ libc++ 等长 fragment 排序及 heap fallback 为独立对照。旧 B1/同尺�
 最大图 map 预留和 sampler 工作区预检已补齐；P5-F02 仍为当前。
 最终 required-GPU verify **8/8（306.7 秒）**，111 fixtures；独立补记 docs 检查
 75 features / 110 files / 710 links / 26 error codes。
+
+S04.2 的[render-floor batch 推导](native-render-batch-policy.md)复用原版 seed/frustum
+分位数与 cap 分支，native owner 实际消费，application transcript 同源预检。
+P5-F02 仍为当前；完整策略/默认 worker、常驻、正式质量与耗时门禁仍开放。
+最终 required-GPU 完整 verify **8/8（216.4 秒）**、112 fixtures；docs
+75 features / 111 files / 720 links / 26 error codes。最初共享构建目录导致旧打包
+测试找不到 binary，补任务临时 target 链接后 focused **2/2** 与完整复跑均通过；
+提交前移除链接，不改变打包/产品算法。代码 tip 与合并对应本切片的 FF 提交。

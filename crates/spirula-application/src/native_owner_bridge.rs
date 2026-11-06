@@ -316,10 +316,13 @@ fn run_bridge_inner(
                 "event count overflow",
             )
         })?;
-    let batch = ((request.prepared.dataset().split.train.len() as f64
-        / f64::from(request.config.max_batch_per_epoch.max(1)))
-    .max(1.0)
-        + 0.5) as usize;
+    let batch = spirula_train::resolve_native_train_batch_size(
+        request.prepared.dataset(),
+        &request.config,
+        request.budgets.max_host_bytes,
+        cancel,
+    )?
+    .min(request.prepared.dataset().split.train.len());
     let source_bytes = usize::try_from(request.max_steps)
         .ok()
         .and_then(|n| n.checked_mul(batch))

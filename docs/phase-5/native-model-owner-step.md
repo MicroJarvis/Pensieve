@@ -41,6 +41,9 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
 [原生 uniform/B1](native-uniform-schedule.md)已替换此 opt-in owner 的旧 SplitMix
 发号，要求非零 seed、CPU/no-validation issue profile；默认 DISK 等价仍未验收。
 
+[Render-floor batch 推导](native-render-batch-policy.md)扩展 uniform profile 的
+可见性分位数/cap 消费；只读预检在初始化前完成。
+
 ## 仍开放
 
 densify、checkpoint/resume、量化/fused、S09 常驻设备、UI/
