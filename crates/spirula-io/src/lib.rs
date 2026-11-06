@@ -27,6 +27,7 @@ pub mod image_normal;
 pub mod image_orient;
 pub mod image_probe;
 pub mod metashape;
+mod native_remainder_sort;
 pub mod native_uniform_schedule;
 pub mod nerfstudio;
 pub mod perf;

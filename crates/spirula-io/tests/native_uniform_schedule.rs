@@ -168,3 +168,154 @@ fn exact_original_batch_boundaries_include_shuffled_short_tail() {
         "short tails must exercise nonterminal positions"
     );
 }
+
+#[test]
+fn actual_heterogeneous_data_manager_subbatch_order_matches_all_epochs() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-heterogeneous-schedule.json"
+    ))
+    .unwrap();
+    let mut mixed = 0;
+    for (case, c) in fixture["capture"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let ds = dataset(c);
+        let b = c["batch"].as_u64().unwrap() as usize;
+        let seed = c["seed"].as_str().unwrap().parse().unwrap();
+        let token = CancelToken::new();
+        let bound =
+            NativeUniformSchedule::host_peak_bound_for_batch(ds.split.train.len(), b).unwrap();
+        assert_eq!(
+            NativeUniformSchedule::from_dataset_with_batch(&ds, seed, b, bound - 1, &token)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AllocationFailed
+        );
+        let (mut schedule, mut view) =
+            NativeUniformSchedule::from_dataset_with_batch(&ds, seed, b, bound, &token).unwrap();
+        for (epoch, steps) in c["epochs"].as_array().unwrap().iter().enumerate() {
+            if epoch > 0 {
+                let draws = schedule.rng_draws();
+                let before = view.clone();
+                let a = schedule.prepare_next_epoch(bound, &token).unwrap();
+                let b = schedule.prepare_next_epoch(bound, &token).unwrap();
+                assert_eq!(a, b);
+                assert_eq!(schedule.rng_draws(), draws);
+                assert_eq!(view, before);
+                (schedule, view) = a;
+            }
+            for step in steps.as_array().unwrap() {
+                let subs = step.as_array().unwrap();
+                if subs.len() > 1 {
+                    mixed += 1;
+                }
+                let expected: Vec<_> = subs
+                    .iter()
+                    .flat_map(|s| {
+                        s.as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_u64().unwrap() as usize)
+                    })
+                    .collect();
+                assert_eq!(
+                    schedule.next_batch_count(view.cursor).unwrap(),
+                    expected.len(),
+                    "case{case},epoch{epoch}"
+                );
+                let actual: Vec<_> = (0..expected.len())
+                    .map(|_| view.advance().unwrap())
+                    .collect();
+                assert_eq!(actual, expected, "case{case},epoch{epoch}");
+            }
+            assert_eq!(view.remaining(), 0);
+            assert!(
+                schedule.retained_host_bytes() + (view.frame_indices.capacity() * 8) as u64
+                    <= bound
+            );
+        }
+    }
+    assert!(mixed > 100, "must consume mixed-group steps: {mixed}");
+}
+
+#[test]
+fn heterogeneous_capture_binds_observer_and_build_sources() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-heterogeneous-schedule.json"
+    ))
+    .unwrap();
+    for (field, bytes) in [
+        (
+            "observer_sha256",
+            include_bytes!("../../../tools/native-heterogeneous-schedule-golden/schedule.cpp")
+                .as_slice(),
+        ),
+        (
+            "build_script_sha256",
+            include_bytes!("../../../tools/native-heterogeneous-schedule-golden/build.py")
+                .as_slice(),
+        ),
+        (
+            "included_observer_sha256",
+            include_bytes!("../../../tools/native-batch-golden/schedule.cpp").as_slice(),
+        ),
+    ] {
+        assert_eq!(
+            fixture["provenance"][field].as_str().unwrap(),
+            spirula_io::sha256_hex(bytes)
+        );
+    }
+    assert_eq!(
+        fixture["provenance"]["reference_commit"],
+        "9a24f09927944a795e7ba1bd8243a625bf419479"
+    );
+}
+
+#[test]
+fn heterogeneous_metadata_pressure_preserves_membership_and_speculative_cancel() {
+    let n = 20000;
+    let case = serde_json::json!({"widths":(0..n).map(|i|8+i%129).collect::<Vec<_>>(),"train":(0..n).rev().collect::<Vec<_>>()});
+    let ds = dataset(&case);
+    let cancel = CancelToken::new();
+    let bound = NativeUniformSchedule::host_peak_bound_for_batch(n, 64).unwrap();
+    let start = std::time::Instant::now();
+    let (schedule, view) =
+        NativeUniformSchedule::from_dataset_with_batch(&ds, 42, 64, bound, &cancel).unwrap();
+    let cold = start.elapsed();
+    let before = schedule.rng_draws();
+    let cancelled = CancelToken::new();
+    cancelled.request(CancelReason::User);
+    assert_eq!(
+        schedule
+            .prepare_next_epoch(bound, &cancelled)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Canceled
+    );
+    assert_eq!(
+        schedule
+            .prepare_next_epoch(bound - 1, &cancel)
+            .unwrap_err()
+            .code(),
+        ErrorCode::AllocationFailed
+    );
+    assert_eq!(schedule.rng_draws(), before);
+    let start = std::time::Instant::now();
+    let (next, next_view) = schedule.prepare_next_epoch(bound, &cancel).unwrap();
+    let warm = start.elapsed();
+    for v in [&view, &next_view] {
+        let mut ids = v.frame_indices.clone();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..n).collect::<Vec<_>>());
+    }
+    let retained = schedule.retained_host_bytes()
+        + next.retained_host_bytes()
+        + ((view.frame_indices.capacity() + next_view.frame_indices.capacity()) * 8) as u64;
+    assert!(retained <= bound);
+    eprintln!(
+        "heterogeneous N={n}/129groups/B64: bound={bound}, retained={retained}, cold={cold:?}, next={warm:?}"
+    );
+}

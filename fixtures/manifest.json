@@ -344,6 +344,11 @@
       "sha256": "ffd7b5805b0d06b623735158e0870c23289b0532a9ad028b9eceea577c9b63d1"
     },
     {
+      "path": "train-optim/native-heterogeneous-schedule.json",
+      "bytes": 200219,
+      "sha256": "7c20b40a349d937b9f11ebb1758e61f25a2d39429e378a2a238aa7e9cbb2a8b6"
+    },
+    {
       "path": "train-optim/native-multiscale-allmask.json",
       "bytes": 1807336,
       "sha256": "6e129a319779bd1a5305f57e1b5ceda91c7852d8b1cb7b2e4ca4242a1759871f"

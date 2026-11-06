@@ -22,7 +22,7 @@ use spirula_io::{
 use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, RenderThresholds};
 
 /// Versioned contract label for this adapter (not a TrainPlan schema).
-pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v3";
+pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v4";
 
 /// Read-only single held-out view from a committed owner. No training work or
 /// sampler consumption. This is a diagnostic endpoint, not full strategy eval.
@@ -249,6 +249,8 @@ pub struct NativeModelOwnerStep {
     next_score_fault: Option<TestLossFault>,
     #[cfg(test)]
     batch_loss_fault: Option<(usize, TestLossFault)>,
+    #[cfg(test)]
+    next_update_fault: Option<TestLossFault>,
     train_frame_scale: f32,
     /// Optional one-shot sink used only for the next commit admission (tests).
     next_commit_admit_sink: Option<BoundedSamplerTraceSink>,
@@ -657,16 +659,8 @@ impl NativeModelOwnerStep {
                 "native issue profile needs an explicit nonzero seed and bounded train count",
             ));
         }
-        let first = &prepared.dataset().frames[prepared.dataset().split.train[0]];
         for &index in &prepared.dataset().split.train {
             let frame = &prepared.dataset().frames[index];
-            if batch > 1 && (frame.width, frame.height) != (first.width, first.height) {
-                return Err(err(
-                    ErrorCode::UnimplementedOption,
-                    "split_batch_shape",
-                    "native split-batch owner currently requires homogeneous frame dimensions",
-                ));
-            }
             loss_weights.validate_for_shape(frame.width, frame.height)?;
         }
         let model_budget = budgets.max_host_bytes.saturating_sub(1 << 20).max(1 << 20);
@@ -763,6 +757,8 @@ impl NativeModelOwnerStep {
             next_score_fault: None,
             #[cfg(test)]
             batch_loss_fault: None,
+            #[cfg(test)]
+            next_update_fault: None,
             train_frame_scale: 1.0,
             next_commit_admit_sink: None,
             fixed_view_guard: std::sync::Mutex::new(()),
@@ -1161,17 +1157,25 @@ impl NativeModelOwnerStep {
                 1
             };
             let train = &self.dataset().split.train;
-            let first = &self.dataset().frames[train[0]];
-            let map_bytes = (first.width as u64)
-                .checked_mul(first.height as u64)
-                .and_then(|p| p.checked_mul(4))
-                .ok_or_else(|| {
-                    err(
-                        ErrorCode::AllocationFailed,
-                        "batch_score_bytes",
-                        "raw map bound overflow",
+            let max_pixels = train
+                .iter()
+                .enumerate()
+                .try_fold(0_u64, |largest, (j, &i)| {
+                    if j.is_multiple_of(256) {
+                        cancel.check()?;
+                    }
+                    let frame = &self.dataset().frames[i];
+                    Ok::<_, DomainError>(
+                        largest.max(u64::from(frame.width) * u64::from(frame.height)),
                     )
                 })?;
+            let map_bytes = max_pixels.checked_mul(4).ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "batch_score_bytes",
+                    "raw map bound overflow",
+                )
+            })?;
             let live = (source_count.checked_mul(4 * lanes).ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
@@ -1453,6 +1457,15 @@ impl NativeModelOwnerStep {
             self.next_commit_admit_sink = None;
             admit?;
             if let Some(ctx) = ctx.as_deref_mut() {
+                #[cfg(test)]
+                {
+                    let _ = loss_weights_with_test_fault(
+                        &mut self.next_update_fault,
+                        self.loss_weights,
+                        cancel,
+                    );
+                    apply_loss_gpu_fault(&mut self.next_update_fault, ctx);
+                }
                 self.lifecycle.update_gpu(
                     ctx,
                     &mut self.model,
@@ -3366,6 +3379,371 @@ mod ablation_tests {
             assert_eq!(result.frame_indices.len(), 2);
             assert_eq!(result.committed_trace_steps, 1);
             assert!(owner.lifecycle.steps().iter().all(|&age| age == 1));
+        }
+    }
+
+    fn heterogeneous_owner(
+        gpu: GpuCapabilitySnapshot,
+        score: &str,
+    ) -> (
+        spirula_io::TempHarness,
+        NativeModelOwnerStep,
+        serde_json::Value,
+    ) {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/train-optim/native-heterogeneous-schedule.json"
+        ))
+        .unwrap();
+        let case = fixture["capture"]["cases"][4].clone(); // N11/B4, four shape groups
+        let files = spirula_io::TempHarness::new().unwrap();
+        let mut ds = dataset();
+        let original = ds.frames[0].clone();
+        ds.frames = case["widths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut frame = original.clone();
+                frame.image_id = i as i32;
+                frame.width = v.as_u64().unwrap() as u32;
+                // One height per distinct width preserves the oracle's group
+                // order/cardinalities while exercising both size axes.
+                frame.height = match frame.width {
+                    8 => 6,
+                    9 => 8,
+                    10 => 12,
+                    _ => 16,
+                };
+                frame.name = format!("heterogeneous-{i}.png");
+                frame.path = files.child(&frame.name).unwrap();
+                frame.intrins = [
+                    12.0,
+                    12.0,
+                    frame.width as f32 / 2.0,
+                    frame.height as f32 / 2.0,
+                ];
+                frame.c2w = [
+                    1.0,
+                    0.0,
+                    0.0,
+                    i as f64 * 0.01,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ];
+                let rgb: Vec<_> = (0..frame.width as usize * frame.height as usize * 3)
+                    .map(|j| ((j * 13 + i * 41 + 77) % 251) as u8)
+                    .collect();
+                std::fs::write(
+                    &frame.path,
+                    spirula_io::encode_preview_png_rgb8(frame.width, frame.height, &rgb, 1 << 20)
+                        .unwrap(),
+                )
+                .unwrap();
+                frame
+            })
+            .collect();
+        ds.split.train = (0..ds.frames.len()).rev().collect();
+        ds.split.eval.clear();
+        ds.split.validation.clear();
+        ds.points.points.truncate(3);
+        for (i, p) in ds.points.points.iter_mut().enumerate() {
+            p.xyz = [
+                (i as f64 - 1.0) * 0.15,
+                0.02 * i as f64,
+                -2.0 - i as f64 * 0.1,
+            ];
+        }
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(ds, &cancel).unwrap();
+        let mut config = owner_config();
+        config.split_batch = true;
+        config.max_batch_per_epoch = 3;
+        config.num_iterations = 30;
+        config.max_steps = Some(30);
+        config.densify_loss_map_mode = if score == "none" { "none" } else { "loss_full" }.into();
+        config.densify_accum_mode = if score == "none" { "max" } else { score }.into();
+        config.densify_learned_score = false;
+        config.ssim_lambda = 0.0;
+        config.l1_weight = 0.0;
+        config.l2_weight = 1.0;
+        let owner = NativeModelOwnerStep::try_new(
+            plan_for(&prepared, config.clone(), gpu),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: case["seed"].as_str().unwrap().parse().unwrap(),
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        (files, owner, case)
+    }
+
+    #[test]
+    fn heterogeneous_loader_failure_preserves_prior_publication_then_retries() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let (_files, mut owner, _) = heterogeneous_owner(gpu, "avg");
+        owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+        let model = format!("{:?}", owner.model);
+        let life = owner.lifecycle.owner_fingerprint();
+        let sampler = owner.sampler.clone();
+        let map = owner.published_raw_score_map.clone();
+        let score = format!("{:?}", owner.published_raster_score);
+        // Original second step [1,2,0] + [3]; fail loading the second shape.
+        let path = owner.dataset().frames[3].path.clone();
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, [0u8; 12]).unwrap();
+        assert_eq!(
+            owner
+                .execute_gpu(&mut ctx, &CancelToken::new())
+                .unwrap_err()
+                .code(),
+            ErrorCode::IntegrityMismatch
+        );
+        assert_eq!(format!("{:?}", owner.model), model);
+        assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+        assert_eq!(owner.sampler, sampler);
+        assert_eq!(owner.published_raw_score_map, map);
+        assert_eq!(format!("{:?}", owner.published_raster_score), score);
+        assert_eq!(owner.trace.committed_step(), 1);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        std::fs::write(&path, original).unwrap();
+        for fault in [
+            TestLossFault::GpuSubmit,
+            TestLossFault::GpuOom,
+            TestLossFault::GpuTimeout,
+            TestLossFault::Cancel,
+        ] {
+            owner.next_update_fault = Some(fault);
+            let error = owner
+                .execute_gpu(&mut ctx, &CancelToken::new())
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                match fault {
+                    TestLossFault::GpuOom => ErrorCode::AllocationFailed,
+                    TestLossFault::Cancel => ErrorCode::Canceled,
+                    _ => ErrorCode::SubmitFailed,
+                }
+            );
+            assert_eq!(format!("{:?}", owner.model), model);
+            assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+            assert_eq!(owner.sampler, sampler);
+            assert_eq!(owner.published_raw_score_map, map);
+            assert_eq!(format!("{:?}", owner.published_raster_score), score);
+            assert_eq!(owner.trace.committed_step(), 1);
+            ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+        let result = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+        assert_eq!(result.frame_indices, [1, 2, 0, 3]);
+        assert_eq!(result.committed_trace_steps, 2);
+    }
+
+    #[test]
+    fn heterogeneous_gpu_loss_uses_each_actual_shape_for_automatic_scales() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let cancel = CancelToken::new();
+        let (_files, base, case) = heterogeneous_owner(gpu.clone(), "none");
+        let prepared = PreparedDataset::prepare(base.dataset().clone(), &cancel).unwrap();
+        let mut config = base.config.clone();
+        drop(base);
+        config.l1_weight = 1.0;
+        config.l2_weight = 0.0;
+        config.ssim_lambda = 0.2;
+        config.num_loss_scales = 0;
+        config.loss_scale_min_pixels = 8;
+        let mk = || {
+            NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config.clone(),
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: case["seed"].as_str().unwrap().parse().unwrap(),
+                    ..Default::default()
+                },
+                Default::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut cpu = mk();
+        let mut owner = mk();
+        let levels: std::collections::BTreeSet<_> = owner
+            .dataset()
+            .frames
+            .iter()
+            .map(|f| crate::effective_loss_scales(1, 8, f.width, f.height))
+            .collect();
+        assert_eq!(levels, std::collections::BTreeSet::from([1, 2]));
+        let expected = cpu.execute_cpu(None, &cancel).unwrap();
+        let actual = owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert_eq!(actual.frame_indices, expected.frame_indices);
+        assert!((actual.loss_value - expected.loss_value).abs() <= 2e-5);
+        let next = owner.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert_eq!(next.frame_indices, [1, 2, 0, 3]);
+        assert!(next.loss_value.is_finite());
+        assert_eq!(owner.lifecycle.logical_step(), 2);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+
+    #[test]
+    fn heterogeneous_cpu_score_modes_do_not_change_batch_updates() {
+        let (_files, mut baseline, case) =
+            heterogeneous_owner(GpuCapabilitySnapshot::host_test(), "none");
+        let mut scored: Vec<_> = ["max", "sum", "avg"]
+            .into_iter()
+            .map(|mode| heterogeneous_owner(GpuCapabilitySnapshot::host_test(), mode))
+            .collect();
+        for steps in case["epochs"].as_array().unwrap() {
+            for _ in steps.as_array().unwrap() {
+                let expected = baseline.execute_cpu(None, &CancelToken::new()).unwrap();
+                for (_, owner, _) in &mut scored {
+                    let actual = owner.execute_cpu(None, &CancelToken::new()).unwrap();
+                    assert_eq!(actual.frame_indices, expected.frame_indices);
+                    assert_eq!(actual.loss_value, expected.loss_value);
+                    assert_eq!(
+                        format!("{:?}", owner.model),
+                        format!("{:?}", baseline.model)
+                    );
+                    assert_eq!(
+                        owner.lifecycle.owner_fingerprint(),
+                        baseline.lifecycle.owner_fingerprint()
+                    );
+                    assert_eq!(owner.sampler, baseline.sampler);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heterogeneous_gpu_owner_matches_original_schedule_and_retries_second_shape() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        for mode in ["none", "max", "sum", "avg"] {
+            let (_files, mut owner, case) = heterogeneous_owner(gpu.clone(), mode);
+            let initial = owner.lifecycle.owner_fingerprint();
+            let mut commits = 0;
+            let mut mixed = 0;
+            let mut peak = 0;
+            for (epoch, steps) in case["epochs"].as_array().unwrap().iter().enumerate() {
+                for step in steps.as_array().unwrap() {
+                    let subs = step.as_array().unwrap();
+                    let ids: Vec<_> = subs
+                        .iter()
+                        .flat_map(|s| {
+                            s.as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.as_u64().unwrap() as usize)
+                        })
+                        .collect();
+                    if subs.len() > 1 {
+                        mixed += 1;
+                        // Fail on the first view of the SECOND shape fragment;
+                        // previous shape's forward/loss/VJP has completed.
+                        let boundary = subs[0].as_array().unwrap().len();
+                        for fault in [
+                            TestLossFault::GpuSubmit,
+                            TestLossFault::GpuOom,
+                            TestLossFault::GpuTimeout,
+                            TestLossFault::Cancel,
+                        ] {
+                            let sampler = owner.sampler.clone();
+                            let life = owner.lifecycle.owner_fingerprint();
+                            let model = format!("{:?}", owner.model);
+                            let published = format!("{:?}", owner.published_raster_score);
+                            let map = owner.published_raw_score_map.clone();
+                            let trace = owner.trace.committed_step();
+                            owner.batch_loss_fault = Some((boundary, fault));
+                            let error = owner
+                                .execute_gpu(&mut ctx, &CancelToken::new())
+                                .unwrap_err();
+                            assert_eq!(
+                                error.code(),
+                                match fault {
+                                    TestLossFault::GpuOom => ErrorCode::AllocationFailed,
+                                    TestLossFault::Cancel => ErrorCode::Canceled,
+                                    _ => ErrorCode::SubmitFailed,
+                                }
+                            );
+                            assert_eq!(owner.sampler, sampler);
+                            assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+                            assert_eq!(format!("{:?}", owner.model), model);
+                            assert_eq!(format!("{:?}", owner.published_raster_score), published);
+                            assert_eq!(owner.published_raw_score_map, map);
+                            assert_eq!(owner.trace.committed_step(), trace);
+                            ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                                .unwrap();
+                            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+                        }
+                    }
+                    let result = owner.execute_gpu(&mut ctx, &CancelToken::new()).unwrap();
+                    commits += 1;
+                    assert_eq!(result.frame_indices, ids);
+                    assert_eq!(result.sampler_epoch, epoch as u64);
+                    assert_eq!(result.committed_trace_steps, commits);
+                    assert_eq!(owner.lifecycle.logical_step(), commits as i32);
+                    assert!(owner.lifecycle.steps().iter().all(|s| *s == commits as i32));
+                    if mode != "none" {
+                        let score = owner.published_raw_raster_score().unwrap();
+                        assert_eq!(score.frame_indices(), ids);
+                        let last = *ids.last().unwrap();
+                        assert_eq!(score.map_source_frame(), Some(last));
+                        assert_eq!(
+                            owner.published_raw_score_map().unwrap().len(),
+                            owner.dataset().frames[last].width as usize
+                                * owner.dataset().frames[last].height as usize
+                        );
+                    }
+                    peak = peak.max(ctx.resource_accounting().peak_bytes);
+                    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+                }
+            }
+            assert!(mixed >= 3);
+            assert_ne!(owner.lifecycle.owner_fingerprint().first, initial.first);
+            eprintln!(
+                "heterogeneous mode={mode}, commits={commits}, mixed={mixed}, GPU peak={peak}"
+            );
         }
     }
 

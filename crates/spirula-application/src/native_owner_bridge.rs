@@ -19,7 +19,7 @@ use spirula_train::{
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
-pub const NATIVE_OWNER_BRIDGE_CONTRACT: &str = "native-owner-session-bridge-v3";
+pub const NATIVE_OWNER_BRIDGE_CONTRACT: &str = "native-owner-session-bridge-v4";
 
 #[cfg(test)]
 thread_local! {

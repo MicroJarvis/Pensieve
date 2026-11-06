@@ -1,5 +1,8 @@
 # Native homogeneous split-batch owner
 
+后续 [异尺寸 uniform 扩展](native-heterogeneous-batch.md)已接通多尺寸 group/tail packing
+和实际 owner 消费；本文记录 v3 同尺寸切片及原始门禁。当前 owner/bridge 为 v4。
+
 P5-F02 / S04.2–S04.3 的受限切片；P5-F02 保持 `当前`。此处未完成全部
 sampler、refinement、默认训练策略、UI 或最终 PSNR/完整训练耗时门禁。
 

@@ -596,3 +596,88 @@ fn gpu_split_batch_bridge_emits_every_source_and_one_commit_per_update() {
     assert_single_terminal(&report.events);
     assert_no_progress_after_terminal(&report.events);
 }
+
+#[test]
+fn heterogeneous_gpu_bridge_publishes_all_original_sources_and_one_terminal() {
+    let ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "{error:?}"
+            );
+            return;
+        }
+    };
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    drop(ctx);
+    let token = CancelToken::new();
+    let files = spirula_io::TempHarness::new().unwrap();
+    let mut ds = dataset();
+    let source = ds.frames[0].clone();
+    ds.frames = (0..2)
+        .map(|i| {
+            let mut f = source.clone();
+            f.image_id = i;
+            f.width = 8 + i as u32;
+            f.height = 8;
+            f.name = format!("heterogeneous-{i}.png");
+            f.path = files.child(&f.name).unwrap();
+            f.intrins = [12.0, 12.0, f.width as f32 / 2.0, 4.0];
+            let rgb = vec![80 + i as u8 * 30; f.width as usize * 8 * 3];
+            std::fs::write(
+                &f.path,
+                spirula_io::encode_preview_png_rgb8(f.width, 8, &rgb, 1 << 20).unwrap(),
+            )
+            .unwrap();
+            f
+        })
+        .collect();
+    ds.split.train = vec![1, 0];
+    ds.split.eval.clear();
+    ds.split.validation.clear();
+    let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+    let mut config = owner_config();
+    config.split_batch = true;
+    config.max_batch_per_epoch = 1;
+    config.densify_loss_map_mode = "none".into();
+    let request = request_for(&prepared, config, gpu, 3, Default::default());
+    let (report, _) = collect_events(request, NativeOwnerBridgeMode::Gpu, &token);
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/train-optim/native-heterogeneous-schedule.json"
+    ))
+    .unwrap();
+    let expected = &fixture["capture"]["cases"][0]["epochs"];
+    let committed: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            NativeOwnerBridgeEvent::StepCommitted { frame_indices, .. } => Some(frame_indices),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(committed.len(), 3);
+    for (epoch, ids) in committed.iter().enumerate() {
+        let original: Vec<_> = expected[epoch][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| {
+                s.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as usize)
+            })
+            .collect();
+        assert_eq!(**ids, original);
+    }
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished {
+            steps_committed: 3,
+            ..
+        }
+    ));
+}

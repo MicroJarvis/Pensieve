@@ -5,15 +5,18 @@ P5-F02 保持当前。本切片提供可被测试/窄 CLI 边界调用的
 `NativeModelOwnerStep`：绑定 `PreparedDataset` 身份、`TrainPlan` digest、
 `ReferenceSplatModel`、`NativeFp32StepLifecycle` 与 opt-in
 `SamplerTraceBoundary`，对已加载的 prepared RGB 帧执行一步
-forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新。
+forward → configured RGB/YUV/SSIM/多尺度 loss → backward → lifecycle pre-step GPU/CPU 更新。
 **不**切换默认 `TrainingWorker` / 历史 `GpuTrainingStep`。
+
+[异尺寸 uniform split-batch](native-heterogeneous-batch.md)扩展多尺寸 group/tail packing；
+v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 checkpoint 格式。
 
 ## 边界
 
 - Owner：`spirula-train::NativeModelOwnerStep`（契约标签
-  `native-model-owner-step-v3`）。
+  `native-model-owner-step-v4`）。
 - 初始化复用参考 seed/`ReferenceSplatModel::initialize`；拒绝
-  `primitive!=3dgs`、量化/fused/split、progressive、非 per-splat、身份失配、
+  `primitive!=3dgs`、量化/fused、progressive、非 per-splat、身份失配、
   非 pinhole/缺 pose·intrinsics/退化未位姿序列。
 - 在初始化模型、生命周期或 sampler 前，完整 251 字段有效配置必须与
   `plan.config` 同值；复用 `TrainConfig::same_values`，包括 optional 和浮点
@@ -40,7 +43,7 @@ forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新�
 
 ## 仍开放
 
-SSIM 组合切换、densify、checkpoint/resume、量化/fused、S09 常驻设备、UI/
+densify、checkpoint/resume、量化/fused、S09 常驻设备、UI/
 默认 worker 切换、正式 PSNR/耗时门禁。不推进 P5-F02。
 
 应用侧有界多步桥接见

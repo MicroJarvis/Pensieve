@@ -88,7 +88,9 @@ group/epoch 事务；原版 CPU/no-validation 序列可逐项核对，DISK/defic
 [同尺寸 split-batch owner](native-split-batch.md)新增真实逐图前后向、host f32 梯度
 累积、最大 radii 和一次 optimizer/年龄提交；原版 B1/B2/B3 和异尺寸算子 goldens
 可核对；同尺寸 B>1 另准入 raw LossFull Max/Sum/Avg DeviceF32 折叠与有序来源身份。
-条件化/learned 评分、异尺寸调度、GPU 常驻和完整策略仍开放；batch-score slice
+后续[异尺寸 uniform 调度与 owner](native-heterogeneous-batch.md)已接通 full chunks/
+first-fit tail packing、CPU/GPU 更新与跨 epoch 失败重试；条件化/learned 评分、
+GPU 常驻和完整策略仍开放；batch-score slice
 最终候选完整 required-GPU verify **8/8（161.2 s）**通过；不代表最终质量/训练
 耗时门禁或 P5-F02 完成。
 [受限 raw score-map](native-score-map.md) 已接通 plain+BT dual-map、BT λ0 blur、
@@ -218,3 +220,10 @@ S01 的[原生 owner 有效配置绑定](native-model-owner-step.md#s01完整有
 配置失配在初始化前拒绝，application 只产生 Failed(0)，不启动训练更新。
 未更改 plan/checkpoint 格式或 P5-F02 状态；required-GPU 完整 verify
 **8/8 通过（213.4 秒）**，owner **18/18**、application bridge **9/9**。
+
+S04.2/S04.3 的[异尺寸 uniform split-batch](native-heterogeneous-batch.md)复用同一
+native owner/bridge（v4）与每步一次 FP32 lifecycle 更新；原版 21 组多尺寸、80 组
+libc++ 等长 fragment 排序及 heap fallback 为独立对照。旧 B1/同尺寸序列保留，
+最大图 map 预留和 sampler 工作区预检已补齐；P5-F02 仍为当前。
+最终 required-GPU verify **8/8（306.7 秒）**，111 fixtures；独立补记 docs 检查
+75 features / 110 files / 710 links / 26 error codes。

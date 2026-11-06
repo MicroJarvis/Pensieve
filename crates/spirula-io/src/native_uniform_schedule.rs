@@ -1,9 +1,10 @@
-//! Pinned Apple libc++ DataManager CPU/uniform issue schedule; homogeneous
-//! B>1 preserves shuffled step boundaries, including nonterminal short tails.
+//! Pinned Apple libc++ DataManager CPU/uniform issue schedule. B>1 preserves
+//! full chunks and first-fit-decreasing heterogeneous remainder step boundaries.
 //!
 //! Legacy `SamplerState` keeps its old shuffle/resume semantics. The returned
 //! state is only an epoch view for the existing loader/trace; it cannot resume
 //! this schedule without the separate persistent MT/group state.
+use crate::native_remainder_sort::{Remainder, sort_remainders};
 use crate::{ParsedDataset, SamplerState};
 use spirula_core::{CameraModel, CancelToken, ContextKey, DomainError, ErrorCode};
 
@@ -157,12 +158,12 @@ impl NativeUniformSchedule {
         if batch_size == 1 {
             Ok(old)
         } else {
-            old.checked_add((frame_count as u64) * 64 + 64)
+            old.checked_add((frame_count as u64) * 144 + 192)
                 .ok_or_else(|| error(ErrorCode::AllocationFailed, "batch schedule bytes overflow"))
         }
     }
-    /// Homogeneous uniform batches use the exact full-chunk/tail step shuffle.
-    /// Cross-group B>1 remainder packing remains explicitly unsupported here.
+    /// Uniform non-warp batches use the pinned full-chunk / cross-group tail
+    /// packing and step shuffle, preserving fragment and image consumption order.
     pub fn from_dataset_with_batch(
         dataset: &ParsedDataset,
         seed: u64,
@@ -226,12 +227,6 @@ impl NativeUniformSchedule {
             grouped.push(index);
         }
         offsets.push(n);
-        if batch_size > 1 && offsets.len() != 2 {
-            return Err(error(
-                ErrorCode::UnimplementedOption,
-                "multi-resolution B>1 packing requires heterogeneous batch consumer",
-            ));
-        }
         drop(records);
         // Reject duplicate train membership without a hash-map allocation.
         let mut sorted = copy(&grouped, cancel)?;
@@ -266,10 +261,19 @@ impl NativeUniformSchedule {
         if self.batch_size == 1 {
             order = copy(&self.grouped, cancel)?;
             self.rng.shuffle(&mut order, cancel)?;
+        } else if self.offsets.len() > 2 {
+            let (packed, ends) = self.build_heterogeneous_epoch(cancel)?;
+            order = packed;
+            self.step_ends = ends;
         } else {
             let steps = self.grouped.len().div_ceil(self.batch_size);
             let mut permutation = reserve(steps)?;
-            permutation.extend(0..steps);
+            for i in 0..steps {
+                if i.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                permutation.push(i);
+            }
             self.rng.shuffle(&mut permutation, cancel)?;
             order = reserve(self.grouped.len())?;
             let mut ends = reserve(steps)?;
@@ -292,6 +296,118 @@ impl NativeUniformSchedule {
             frame_indices: order,
         })
     }
+    fn build_heterogeneous_epoch(
+        &mut self,
+        cancel: &CancelToken,
+    ) -> Result<(Vec<usize>, Vec<usize>), DomainError> {
+        // Flat linked fragments avoid one Vec allocation per sub-batch. A piece
+        // has >=1 image; every vector has at most N entries and exact capacity.
+        #[derive(Clone, Copy)]
+        struct Piece {
+            begin: usize,
+            end: usize,
+            next: Option<usize>,
+        }
+        #[derive(Clone, Copy)]
+        struct Step {
+            first: usize,
+            last: usize,
+            fill: usize,
+        }
+        let n = self.grouped.len();
+        let mut pieces: Vec<Piece> = reserve(n)?;
+        let mut steps: Vec<Step> = reserve(n)?;
+        let mut remainders = reserve(self.offsets.len() - 1)?;
+        for span in self.offsets.windows(2) {
+            cancel.check()?;
+            let mut begin = span[0];
+            while span[1] - begin >= self.batch_size {
+                cancel.check()?;
+                let i = pieces.len();
+                pieces.push(Piece {
+                    begin,
+                    end: begin + self.batch_size,
+                    next: None,
+                });
+                steps.push(Step {
+                    first: i,
+                    last: i,
+                    fill: self.batch_size,
+                });
+                begin += self.batch_size;
+            }
+            if begin < span[1] {
+                remainders.push(Remainder {
+                    begin,
+                    end: span[1],
+                });
+            }
+        }
+        sort_remainders(&mut remainders, cancel)?;
+        let mut bins: Vec<Step> = reserve(remainders.len())?;
+        for frag in remainders {
+            cancel.check()?;
+            let size = frag.len();
+            let mut placed = None;
+            for (i, bin) in bins.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                if bin.fill + size <= self.batch_size {
+                    placed = Some(i);
+                    break;
+                }
+            }
+            let i = pieces.len();
+            pieces.push(Piece {
+                begin: frag.begin,
+                end: frag.end,
+                next: None,
+            });
+            if let Some(bi) = placed {
+                let bin = &mut bins[bi];
+                pieces[bin.last].next = Some(i);
+                bin.last = i;
+                bin.fill += size;
+            } else {
+                bins.push(Step {
+                    first: i,
+                    last: i,
+                    fill: size,
+                });
+            }
+        }
+        for chunk in bins.chunks(256) {
+            cancel.check()?;
+            steps.extend_from_slice(chunk);
+        }
+        drop(bins);
+        let mut permutation = reserve(steps.len())?;
+        for i in 0..steps.len() {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            permutation.push(i);
+        }
+        self.rng.shuffle(&mut permutation, cancel)?;
+        let mut order = reserve(n)?;
+        let mut ends = reserve(steps.len())?;
+        for &i in &permutation {
+            cancel.check()?;
+            let mut next = Some(steps[i].first);
+            while let Some(i) = next {
+                let piece = pieces[i];
+                for chunk in self.grouped[piece.begin..piece.end].chunks(256) {
+                    cancel.check()?;
+                    order.extend_from_slice(chunk);
+                }
+                next = piece.next;
+            }
+            ends.push(order.len());
+        }
+        Ok((order, ends))
+    }
+
     /// Speculative next epoch; leaves the live RNG/group state untouched on
     /// cancel, allocation failure or a later failed training transaction.
     pub fn prepare_next_epoch(

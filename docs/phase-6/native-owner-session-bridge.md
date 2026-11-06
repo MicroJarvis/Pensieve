@@ -2,7 +2,7 @@
 
 [Split-batch 扩展](../phase-5/native-split-batch.md)为 StepCommitted 增加有序 `frame_indices`，`frame_index` 保留为首张；既有 presentation 只显示首张，完整列表由 typed event/JSON-lines 携带。
 P5-F02 保持当前。本切片在 `spirula-application` 增加窄的 opt-in 服务
-`run_native_owner_bridge`（契约 `native-owner-session-bridge-v3`）：接受已准入
+`run_native_owner_bridge`（契约 `native-owner-session-bridge-v4`）：接受已准入
 的 `TrainPlan` + `PreparedDataset` 身份 + 生效 `TrainConfig`，经 AD-P6-F07-01
 打开 GPU，构造 `NativeModelOwnerStep`，合作地跑有界 `max_steps`，并排放类型化
 Started / StepCommitted / Failed / Cancelled / Finished。
@@ -11,6 +11,9 @@ Started / StepCommitted / Failed / Cancelled / Finished。
 完整 eval/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。CLI 窄入口见
 [native-owner-cli-adapter.md](native-owner-cli-adapter.md)
 （`train-native-owner`；历史 `train` 仍标 unavailable）。
+
+[异尺寸 uniform 扩展](../phase-5/native-heterogeneous-batch.md)由同一 owner 消费；
+v4 保持既有事件布局及一个终态，`frame_indices` 包括所有尺寸片段。
 
 ## 边界
 
