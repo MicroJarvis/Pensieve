@@ -44,3 +44,12 @@ python3 -B tools/s00-oracle/repackage_seed_bundle.py \
 ```
 
 The Rust gate never executes Python or the C++ reference.
+
+Validation at code/FF tip `255a18a`: required-GPU verify **9/9 (444.0 s)**,
+287 fixture files and 9 format checks. A later explicit deterministic repackaging
+matched all 175 bundle files byte for byte; manifest SHA-256 is
+`5f35d607173153d287071ebefc4e5ac411dd3eef5bce31dab7a99e2f77cc8a9f`.
+Hard caps are 512 KiB manifest, 256 KiB per payload, 2 MiB total payload,
+256 files, 65,536 tensor elements, rank 4 and JSON nesting 32. Lower caller
+budgets are honored. Reading assumes a private directory without hostile
+concurrent mutation; it is not a filesystem lock or authenticated signature.

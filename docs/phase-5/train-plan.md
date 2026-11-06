@@ -99,3 +99,12 @@ PSNR/耗时门禁；S01.3 与 S02–S04 仍开放。
 **8/8 通过，106.8 秒**（fixture、文档、策略、参考基线、fmt、check、workspace
 tests、clippy、diff 均通过；train admission 集成测试 14/14）。
 本修复不推进 P5-F02 状态，也未验收 PSNR 或完整训练耗时。
+
+### S00.4 参考入口拒绝规则（2026-11-07）
+
+[共同参考 guards](reference-config-admission.md)现已接入新计划准入。历史 plan
+的解码/摘要仍保留原语义，实际 worker/native owner 启动前独立检查。
+`academic-baseline` 的 preset 名可解析且展开保留 Infinity，但原版默认的
+`dead_criterion=either` 与 revised 关闭组合被生产 guard 拒绝；旧文中的“接受”
+仅适用于 preset 解析，不能推出执行准入。显式 `dead_criterion=opacity` 后，
+plan 和原版共同 guard 均通过；该显式修复不改变原始 preset 默认值。

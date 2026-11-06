@@ -455,6 +455,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     } else {
         request.config.clone()
     };
+    crate::reference_admission::validate_reference_training_options(&config)?;
     // Resolve plan-owned unsupported combinations before the compatibility
     // writer reports a generic closed-choice error for the same field.
     validate_numeric_and_combinations(&config)?;

@@ -267,3 +267,18 @@ S00.3 的[严格 typed oracle manifest](typed-oracle-manifest.md)已接入普通
 shape/stride/hash、source/valid/capacity 和五组 quality；读取前完成预算与路径
 检查，读取时再次校验 hash。生产训练张量、会话随机流和 replay 仍开放，P5-F02
 保持当前。
+
+S00.3 严格 typed manifest 的代码 tip / FF 合并为 `255a18a`。
+2026-11-07 required-GPU 完整 verify **9/9（444.0 秒）**：287 fixtures、9 format
+checks；docs 75 features / 115 files / 747 links / 26 error codes。小型 fixture
+已由 seed/step/五 quality 配置测试实际消费，S00 的生产张量/RNG/replay 仍开放。
+
+S00.4/S01 的[共同训练入口 guards](reference-config-admission.md)通过固定生产对象
+采集 63 个条件/控制/首错与 academic preset case，接入新 plan、默认 worker 和
+native owner 的执行前检查。旧计划读取和摘要保留；academic 默认的非 opacity /
+非 revised 组合遵循参考拒绝，显式 opacity 可通过本函数。该切片不是完整字段账本。
+2026-11-07：63 个原版 case 两次 raw 逐字节一致（32 接受 / 31 拒绝）；guard
+逐例回归、两项执行入口/兼容回归、strategy 15/15 与历史 plan 10/10 通过。
+最终 required-GPU 完整 verify **9/9（452.4 秒）**，288 fixtures、9 format
+checks；docs 75 features / 116 files / 755 links / 26 error codes。
+代码 tip / FF 合并对应本切片提交；P5-F02 与完整 S00.4 出口保持开放。

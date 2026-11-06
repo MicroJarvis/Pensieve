@@ -63,7 +63,10 @@ The [reference source gate](docs/phase-5/reference-source-identity.md) now valid
 linked worktrees and raw tracked bytes; invalid supplied references fail `verify`.
 [Fresh CMake receipts](docs/phase-5/reference-build-identity.md) bind the initial
 production CLI and host observer profile. [Strict typed oracle manifest](docs/phase-5/typed-oracle-manifest.md) now binds bounded typed seed/config/step observations. [Safe offline capture](docs/phase-5/safe-oracle-capture.md)
-bounds raw streams and atomically publishes the admitted host observer output.
+bounds raw streams and atomically publishes the admitted host observer output. The
+[common reference guards](docs/phase-5/reference-config-admission.md) now reject
+unsupported configuration branches before new plans or training execution;
+archived plans retain their decoding and digest semantics.
 The first gate still requires typed production goldens and RNG control: the
 reference's fixed initialization seed does not control its default clock-seeded
 image sampler. Unmerged oracle work and native test PASS

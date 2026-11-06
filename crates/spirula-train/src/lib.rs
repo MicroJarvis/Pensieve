@@ -2,6 +2,7 @@
 
 mod plan;
 pub use plan::*;
+mod reference_admission;
 mod strategy;
 pub use strategy::{apply_preset, expand_train_config, resolve_macros};
 mod optimization;

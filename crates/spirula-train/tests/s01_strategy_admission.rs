@@ -329,7 +329,7 @@ fn expansion_matches_pinned_native_config_oracle() {
 }
 
 #[test]
-fn hidden_academic_preset_retains_reference_infinity_sentinel() {
+fn hidden_academic_preset_retains_infinity_but_requires_reference_guard_repair() {
     let loaded = LoadedTrainConfig::parse(r#"{"preset":"academic-baseline"}"#).unwrap();
     let mut request = TrainPlanRequest::from_loaded_config(
         &loaded,
@@ -337,6 +337,21 @@ fn hidden_academic_preset_retains_reference_infinity_sentinel() {
         Some(GpuCapabilitySnapshot::host_test()),
     );
     request.allow_synthetic_gpu = true;
+    let expanded = expand_train_config(
+        request.config.clone(),
+        &request.preset,
+        &request.explicit_fields,
+    )
+    .unwrap();
+    assert_eq!(expanded.max_screen_size, f32::INFINITY);
+    let error = resolve_train_plan(&request).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::UnimplementedOption);
+    assert_eq!(
+        error.context_value(spirula_core::ContextKey::Field),
+        Some("dead_criterion")
+    );
+    request.config.dead_criterion = "opacity".into();
+    request.explicit_fields.insert("dead_criterion".into());
     let plan = resolve_train_plan(&request).unwrap();
     let effective = LoadedTrainConfig::parse(&plan.config).unwrap().config;
     assert_eq!(effective.max_screen_size, f32::INFINITY);

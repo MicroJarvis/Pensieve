@@ -244,6 +244,11 @@
       "sha256": "9ce9330e6053cb4dd60f87f76ce513ae34a53fc12bc0c9d9eff4840e72371867"
     },
     {
+      "path": "oracle/config-admission-v1.json",
+      "bytes": 19152,
+      "sha256": "3c878d69a818b23ef70925e99500b1186c5f79d0b6beb3cf56911fa429b1390b"
+    },
+    {
       "path": "oracle/seed-config-step-v1/manifest.json",
       "bytes": 83665,
       "sha256": "5f35d607173153d287071ebefc4e5ac411dd3eef5bce31dab7a99e2f77cc8a9f"

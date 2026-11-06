@@ -2406,6 +2406,7 @@ fn clamp_eval_prediction(rgb: [f64; 3]) -> Result<[f32; 3], DomainError> {
 }
 
 fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
+    crate::reference_admission::validate_reference_training_options(config)?;
     native_raw_accum_mode(config)?;
     if config.primitive != "3dgs" {
         return Err(err(

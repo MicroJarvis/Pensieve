@@ -163,6 +163,10 @@ impl TrainingWorker {
     ) -> Result<Self, DomainError> {
         plan.verify_digest()?;
         crate::plan::validate_loaded_plan(&plan)?;
+        // A historical plan remains readable, but execution must pass today's
+        // pinned production guards before loader/sampler allocation.
+        let loaded = spirula_core::LoadedTrainConfig::parse(&plan.config)?;
+        crate::reference_admission::validate_reference_training_options(&loaded.config)?;
         if run_tag == 0
             || options.batch_size == 0
             || options.batch_size as u64 > plan.resolved.max_train_batch_size
