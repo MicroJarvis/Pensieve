@@ -278,3 +278,8 @@ C-TRN-04的[S00真实增长抽样观测](../phase-5/refinement-sampling.md)新�
 weights/key/stable-rank/donor及CPU独立重放：2,385个key的冻结算子门限、完整
 离散序/eligible均通过，涵盖两次真实LAS-growth和五个operator probe。仅为
 P5-F02比较依据；完整设备refinement与状态迁移尚未接入，C-TRN-04保持未开始。
+
+C-TRN-04的后续[WGSL donor算子](../phase-5/gpu-weighted-sampling.md)已完成
+设备hash/key及完整稳定排序，直接消费同一原版golden的21个draw，完整离散序
+精确一致，65,537源资源/故障恢复通过。它尚未接完整refinement owner的score/
+模型迁移与增长发布，因此保持C-TRN-04及P5-F03原状态，不从算子推断全功能。

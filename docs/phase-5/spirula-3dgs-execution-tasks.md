@@ -148,6 +148,10 @@ S07 的[步内 raw raster consumer](native-owner-score-binding.md)已将当前 f
 refinement 完成后才宣称完整默认训练策略候选。参考的 relocation 不擅自改成
 论文式 clone/split/prune；每类状态的迁移公式由 oracle 决定。
 
+S13.1的[staged WGSL donor抽样](gpu-weighted-sampling.md)已实现真实GPU
+hash/key与完整稳定排序，对原版21 draw的离散序/eligible/selected精确一致，
+预算与故障恢复另有证据；未接score生命周期、split/迁移或默认worker，不关闭S13。
+
 ## 6. 第五批：S16–S22，评估、恢复和真实产品入口
 
 | 子任务 | 详细实现与 owner | 验收 |

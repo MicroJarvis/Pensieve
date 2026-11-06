@@ -90,6 +90,10 @@ actual weight/key/sort/donor buffers for two revised growths per session and
 five original operator probes. Independent Rust CPU replay matches all 2,385
 keys within the frozen operator gate and the complete discrete order exactly;
 device refinement, relocation/MCMC and the full trajectory remain open.
+[WGSL weighted sampling](docs/phase-5/gpu-weighted-sampling.md) now generates
+keys and performs the complete stable radix sort on GPU, matching the original
+21 draws and 2,385 keys with exact discrete order. Staged readback, resource
+bounds and failure/retry are verified; model growth and migration remain open.
 The [production sampling evidence](docs/phase-5/sampling-order-evidence.md)
 also shows that the reference's default disk cache consumes completed decode
 jobs in completion order: a controlled sampler seed alone does not fix consumed

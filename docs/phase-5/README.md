@@ -352,3 +352,18 @@ checks；门禁时docs75 features / 121 files / 810 links / 26 error codes。
 与diff；提交前移除本任务临时target链接。外部artifact ID `refinement-sampling`
 保留原始构建、两轮最终采集、拒绝/finite/repeat记录、门禁日志和hash清单，
 不推进P5-F02或S00出口。
+
+S00/S13的[WGSL加权donor抽样](gpu-weighted-sampling.md)复用真实GPU context/
+资源账本/窄ABI，实现hash/key及八轮完整稳定radix排序，无host排序回退。
+原版21个draw的2,385个key满足原冻结门限，完整rank/eligible/donor精确一致；
+65,537源压力的GPU账本峰值4,850,152B与预检相等、返回归零。staged draw的
+预算、取消、OOM/submit/map/wait失败及settle/retry覆盖；完整模型迁移与默认
+worker仍开放。代码tip/FF合并对应本切片提交，P5-F02不提升状态。
+
+2026-11-07 最终 required-GPU `cargo run -p spirula-xtask -- verify` **9/9，
+566.9秒**（workspace tests516.2秒，clippy39.6秒）；310 fixtures / 13 format
+checks；docs75 features / 122 files / 824 links / 26 error codes。新增GPU专项6/6、
+原CPU重放5/5与decode完整性单测均包含在门禁。最后只补本验收记录，再检查
+docs/fixtures/diff；提交前移除本任务临时target链接。外部artifact ID
+`gpu-weighted-sampling`保存源码/既有原版fixture身份、专项与完整日志、提交patch
+和合入时用户改动保留证据；本次无新增native采集，P5-F02保持当前。

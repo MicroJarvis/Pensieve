@@ -38,6 +38,10 @@ including its WGSL and host reduction. GPU only admits the narrow
 `native-rgb-loss/1/layout1/pixels` dispatch; no new wgpu types or application
 edges are exposed. Its raw pixel adjoints enter the existing native renderer
 backward, while full strategy admission and resident loss remain future work.
+The [weighted donor sampler](phase-5/gpu-weighted-sampling.md) also belongs to
+train: WGSL key generation and stable radix sorting use the narrow
+`native-weighted-sample/1/layout1` family in GPU. Its staged draw readback does
+not yet migrate model state or switch the default refinement/worker path.
 
 ## Responsibilities
 

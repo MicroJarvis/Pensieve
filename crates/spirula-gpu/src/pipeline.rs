@@ -901,6 +901,44 @@ impl GpuContext {
         )
     }
 
+    /// Revised weighted donor selection. Train owns hash/key and stable radix
+    /// WGSL; this admits only its v1/layout1 entries on the proven Params16 ABI.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_native_weighted_sample(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params_buf: &BufferHandle,
+        input: &BufferHandle,
+        output: &BufferHandle,
+        input_bytes: u64,
+        output_bytes: u64,
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        if pipeline.key().shader_name != "native-weighted-sample"
+            || pipeline.key().shader_version != 1
+            || pipeline.key().bind_layout_version != 1
+            || !matches!(
+                pipeline.key().entry_point.as_str(),
+                "keys" | "histogram" | "prefix" | "scatter"
+            )
+        {
+            return Err(inp(
+                "not a native-weighted-sample v1/layout1 pipeline",
+                "pipeline",
+            ));
+        }
+        self.dispatch_render_three_buffer(
+            pipeline,
+            params_buf,
+            input,
+            output,
+            input_bytes,
+            output_bytes,
+            invocations,
+        )
+    }
+
     /// S06 plain one-scale SSIM. Train owns WGSL; this admits only the
     /// versioned moments/gather entries on the three-buffer ABI.
     #[allow(clippy::too_many_arguments)]

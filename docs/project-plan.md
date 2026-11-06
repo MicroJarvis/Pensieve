@@ -417,6 +417,11 @@ deficit/progressive和完整Rust轨迹仍开放，不关闭S00.6或P5-F02。
 冻结数值门限通过，完整离散序与资格计数精确一致。仅补本配方S00证据，完整
 relocate/MCMC/noise、设备refinement与生产连续轨迹仍开放，状态不提升。
 
+[WGSL加权抽样](phase-5/gpu-weighted-sampling.md)已实现GPU hash/key与完整稳定
+radix排序：25次dispatch、原版21 draw / 2,385 key的冻结门限及完整离散序通过。
+65,537源的资源上界/释放及故障重试有实测；这是staged draw，完整growth迁移、
+refinement/worker接入与生产轨迹仍开放，P5-F02保持当前。
+
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 
 [原生 uniform/B1 发号](phase-5/native-uniform-schedule.md)接入 opt-in owner，

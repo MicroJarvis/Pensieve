@@ -465,6 +465,14 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
   parallel pixel objective/VJP currently reads back for host f64 reduction; it
   does not implement resident loss or other planned loss/optimizer families;
 - each file starts with `// spirula-shader: <name> version: <n>`;
+- P5-F02 [weighted donor sampling](../phase-5/gpu-weighted-sampling.md) implements
+  train-owned `native-weighted-sample` v1/layout1 `keys|histogram|prefix|scatter`
+  on the uniform16 + readonly/readwrite storage ABI. Only this family/version/
+  layout/entry set is admitted; context/generation, alias/usage/range validation
+  stays in GPU. Key generation and eight stable radix rounds execute on device;
+  staged readback returns a draw without mutating the model. Budgets include all
+  upload/readback staging and overlapping states; default refinement and full
+  device-state migration remain future work;
 - entry points and bind group layout are declared in a companion contract (the
   render or training interface), not discovered by string convention at runtime;
 - uniform/storage structs use explicit alignment; layout version is a

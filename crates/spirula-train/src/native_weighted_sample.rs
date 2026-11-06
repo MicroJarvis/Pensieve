@@ -21,8 +21,41 @@ pub struct NativeWeightedSample {
     pub host_peak_bytes: u64,
 }
 
-fn error(code: ErrorCode, message: &str) -> DomainError {
+pub(crate) fn error(code: ErrorCode, message: &str) -> DomainError {
     DomainError::try_new(code, message).expect("sampling error")
+}
+
+/// Shared input admission. No key generation, sort or state mutation.
+pub(crate) fn validate_shape(
+    weights: &[[f32; 2]],
+    mask: Option<&[i32]>,
+    count: u32,
+    cancel: &CancelToken,
+) -> Result<u32, DomainError> {
+    cancel.check()?;
+    let n = u32::try_from(weights.len()).map_err(|_| {
+        error(
+            ErrorCode::ValueOutOfRange,
+            "weighted sampling source count overflow",
+        )
+    })?;
+    if n == 0 || count == 0 || count > n || mask.is_some_and(|m| m.len() != weights.len()) {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "weighted sampling shape/count",
+        ));
+    }
+    Ok(n)
+}
+
+pub(crate) fn validate_weight(weight: &[f32; 2]) -> Result<(), DomainError> {
+    if !weight.iter().all(|v| v.is_finite()) || weight[0] < 0.0 {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "invalid weighted sampling weights",
+        ));
+    }
+    Ok(())
 }
 
 /// Exact integer source of the reference shader: seed, 256-wide block, lane.
@@ -50,19 +83,7 @@ pub fn native_weighted_sample_cpu(
     budget: NativeWeightedSampleBudget,
     cancel: &CancelToken,
 ) -> Result<NativeWeightedSample, DomainError> {
-    cancel.check()?;
-    let n = u32::try_from(weights.len()).map_err(|_| {
-        error(
-            ErrorCode::ValueOutOfRange,
-            "weighted sampling source count overflow",
-        )
-    })?;
-    if n == 0 || count == 0 || count > n || mask.is_some_and(|m| m.len() != weights.len()) {
-        return Err(error(
-            ErrorCode::InvalidArgument,
-            "weighted sampling shape/count",
-        ));
-    }
+    let n = validate_shape(weights, mask, count, cancel)?;
     // Unstable sort with (key,source-index) gives exactly stable native order,
     // using no auxiliary allocation. Source indices also preserve signed zero.
     let peak = 8 * u64::from(n) + 4 * u64::from(count);
@@ -90,12 +111,7 @@ pub fn native_weighted_sample_cpu(
         if i.is_multiple_of(256) {
             cancel.check()?;
         }
-        if !weight.iter().all(|v| v.is_finite()) || weight[0] < 0.0 {
-            return Err(error(
-                ErrorCode::ValueOutOfRange,
-                "invalid weighted sampling weights",
-            ));
-        }
+        validate_weight(weight)?;
         let hash = native_refinement_hash(seed, i as u32 / 256, i as u32 % 256);
         let u = hash as f32 * (1.0 / 4_294_967_296.0);
         let key = if mask.is_some_and(|m| m[i] == 0) {

@@ -92,3 +92,8 @@ clippy38.3秒，310 fixtures / 13 format checks；门禁时docs 75 features /
 分布缓存后态、DISK/validation/deficit/progressive全会话；WGSL设备态消费与
 完整refinement状态迁移；Rust连续生产轨迹、冻结分支门禁及正式质量/时间。
 额外同步会改变时序，本切片不测训练性能，也不撤销此前84通道张量差异。
+
+后续[WGSL加权抽样](gpu-weighted-sampling.md)已消费本页原始21个draw，GPU key
+生成和完整稳定radix排序通过同一冻结门限及离散序硬对照。新增staged GPU draw
+的预算/释放/失败重试已验收；完整refinement的score/模型状态消费仍保持开放，
+本页native工具及所有fixture字节不变。
