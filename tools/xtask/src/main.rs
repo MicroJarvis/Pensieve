@@ -5,6 +5,8 @@
 //!   docs      verify project-plan status, links, artifacts and error codes
 //!   policy    verify lint inheritance, architecture edges, features, CLI shape
 //!   baseline  verify pinned source bytes/root/origin (absent default may skip)
+//!   oracle-capture  safely capture an admitted offline observer
+//!   oracle-check    verify a published offline capture
 //!   package   build the P2-F07 minimal CLI package (clean HEAD or --from-ref)
 //!   package-check  verify package hashes / layout
 //!   package-run    isolated help/capabilities/probe + GPU smoke
@@ -28,6 +30,8 @@ fn main() -> ExitCode {
         "docs" => run_docs(),
         "policy" => run_policy(),
         "baseline" => run_baseline(),
+        "oracle-capture" => run_oracle(false),
+        "oracle-check" => run_oracle(true),
         "package" => run_package(),
         "package-check" => run_package_check(),
         "package-run" => run_package_run(),
@@ -52,6 +56,8 @@ fn print_usage() {
   docs           verify project-plan status, links, artifacts and error codes
   policy         verify lint inheritance, architecture edges, features and CLI shape
   baseline       verify pinned source bytes/root/origin ([--repo DIR] [--json])
+  oracle-capture offline admitted observer (--build DIR --out DIR)
+  oracle-check   verify complete offline capture (--capture DIR)
   package        build minimal CLI package (--out DIR [--from-ref SHA] [--profile release|dev])
   package-check  verify package MANIFEST hashes and forbidden entries (--package DIR)
   package-run    isolated help/capabilities/probe + compute smoke (--package DIR)
@@ -60,6 +66,58 @@ Environment:
   SPIRULA_REFERENCE_REPO  C++ reference checkout (default: ../spirula-studio)
   SPIRULA_FIXTURES        fixture root (default: <workspace>/fixtures)"
     );
+}
+
+fn run_oracle(check: bool) -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(2).collect();
+    let mut build = None;
+    let mut out = None;
+    let mut capture = None;
+    for pair in args.chunks(2) {
+        if pair.len() != 2 {
+            eprintln!("oracle: expected flag and path");
+            return ExitCode::from(2);
+        }
+        let slot = match pair[0].to_str() {
+            Some("--build") if !check => &mut build,
+            Some("--out") if !check => &mut out,
+            Some("--capture") if check => &mut capture,
+            _ => {
+                eprintln!("oracle: unknown flag");
+                return ExitCode::from(2);
+            }
+        };
+        if slot.is_some() {
+            eprintln!("oracle: duplicate flag");
+            return ExitCode::from(2);
+        }
+        *slot = Some(PathBuf::from(&pair[1]));
+    }
+    let result = if check {
+        match capture {
+            Some(path) => spirula_xtask::oracle::check_capture(&path).map(|_| path),
+            None => Err("oracle-check requires --capture DIR".into()),
+        }
+    } else {
+        match (build, out) {
+            (Some(build), Some(out)) => spirula_xtask::oracle::capture_reference(
+                &build,
+                &out,
+                &std::sync::atomic::AtomicBool::new(false),
+            ),
+            _ => Err("oracle-capture requires --build DIR --out DIR".into()),
+        }
+    };
+    match result {
+        Ok(path) => {
+            println!("oracle: ok {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("oracle: failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_package() -> ExitCode {

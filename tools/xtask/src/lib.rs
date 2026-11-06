@@ -6,8 +6,10 @@
 //! reference source identity (an absent default may skip), and the fixed workspace gate.
 
 pub mod gate;
+pub mod oracle;
 pub mod package;
 pub mod policy;
+mod publication;
 pub mod reference;
 
 use std::collections::{BTreeMap, BTreeSet};

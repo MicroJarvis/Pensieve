@@ -39,7 +39,7 @@ buffer 仍未接入默认 worker。
 | 子任务 | 详细实现 | 验收与依赖 |
 |---|---|---|
 | S00.1 源码→构建→程序身份 | 支持普通 checkout 和 `.git` 为文件的 worktree；规范化根、固定 HEAD/origin、tracked cleanliness。记录 CMake 源根/配置、编译器/依赖/flags、实际对象/生成 shader/observer/执行 binary 的 hash 与版本关联 | 错根/commit/origin、脏源码、旧 binary、残留对象或缓存源根、缺构建来源均拒绝；自报 hash 相等不能替代来源核对；[源码硬门](reference-source-identity.md)已接入 verify/实际 observer；[fresh CMake 凭据](reference-build-identity.md)绑定初始 CLI/host observer profile 的对象/shader/link/binary，完整 oracle consumer 的生产张量仍待后续子任务 |
-| S00.2 安全采集与发布 | observer 链接固定生产 API；不复制算法。构建参数保留带空格路径；独占临时文件；输出在同父目录 staging，完整校验后以既有 no-replace 原语一次发布；按预算流式 hash | 已存在目标/并发创建目标/中途失败均不覆盖、不把 staging 嵌进目标；路径空格、符号链接逃逸、截断、写失败、超限均测试；保留原始输出 |
+| S00.2 安全采集与发布 | observer 链接固定生产 API；不复制算法。构建参数保留带空格路径；独占临时文件；输出在同父目录 staging，完整校验后以既有 no-replace 原语一次发布；按预算流式 hash | 已存在目标/并发创建目标/中途失败均不覆盖、不把 staging 嵌进目标；路径空格、符号链接逃逸、截断、写失败、超限均测试；保留原始输出；[host observer 安全采集](safe-oracle-capture.md)接入前后完整 receipt 准入、有界 raw/stdout/stderr 和同父 NOREPLACE 发布；typed 生产张量仍待后续子任务 |
 | S00.3 严格 typed manifest | schema/version、完整必需文件清单、输入引用、dtype/endian/shape/stride/有效数量/容量/SH 布局/hash；预算和 checked arithmetic 在读取/分配前校验。源点数、初始化有效数、预分配容量分别绑定生效 cap/min_init/pick，不能假设三者相等。区分正常 JSON、参考允许的 Infinity 和普通同名字符串 | 空清单、漏质量预设/输入/step 文件、重复 ID、错长度/hash、越界路径、超预算、NaN、错误 Infinity 位置/符号必须失败；合法 repeat/cap/preallocate 正例必须通过；不得全局替换文本 |
 | S00.4 字段与执行分支账本 | 从固定宏核对 251 字段集合；每条映射声明→展开/覆盖→准入→实际调用条件/consumer→Rust owner/切片/fixture。一个字段可对应多条分支 | 无遗漏、无泛化 consumer 占位；默认关闭项有合法启用正例，拒绝谓词有逐条件反例；字段数不当作分支覆盖率 |
 | S00.5 健康生产张量 | 通过 TrainerSession/Engine 生产接口采集输入、前向、loss/maps、gradients、moments、更新和 refinement；尽量在实际阶段边界只读观察，避免重写执行顺序 | 保存有类型的小型张量及可重放输入，而非仅外部目录指针；重复采集提供误差底；正常张量全部 finite，预期异常按 case/segment 指定 |

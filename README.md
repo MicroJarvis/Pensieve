@@ -62,9 +62,11 @@ and rollback. Conditioning and default densify worker integration remain pending
 The [reference source gate](docs/phase-5/reference-source-identity.md) now validates
 linked worktrees and raw tracked bytes; invalid supplied references fail `verify`.
 [Fresh CMake receipts](docs/phase-5/reference-build-identity.md) bind the initial
-production CLI and host observer profile. The first gate still requires safe
-capture, typed production goldens and RNG control: the reference's fixed
-initialization seed does not control its default clock-seeded image sampler. Unmerged oracle work and native test PASS
+production CLI and host observer profile. [Safe offline capture](docs/phase-5/safe-oracle-capture.md)
+bounds raw streams and atomically publishes the admitted host observer output.
+The first gate still requires typed production goldens and RNG control: the
+reference's fixed initialization seed does not control its default clock-seeded
+image sampler. Unmerged oracle work and native test PASS
 messages do not establish healthy production training or paired-seed parity.
 The [production sampling evidence](docs/phase-5/sampling-order-evidence.md)
 also shows that the reference's default disk cache consumes completed decode

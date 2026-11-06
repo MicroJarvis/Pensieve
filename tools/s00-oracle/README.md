@@ -60,6 +60,22 @@ cargo run -p spirula-xtask -- verify
 The receipt regression is an explicit tooling check; the normal Rust gate does
 not require Python or build/run C++. Native builds and shader execution are separate:
 this observer exercises production host step-config functions, not GPU training.
-Safe atomic tensor publication (S00.2), typed manifests/coverage, RNG control,
+The host capture/publication path below covers S00.2 for this observer; typed
+production tensor manifests/coverage, RNG control,
 healthy production tensors and replay remain open. See the
 [source contract](../../docs/phase-5/reference-source-identity.md).
+
+The admitted production host observer now has a separate bounded capture and
+no-replace publication entry:
+
+```sh
+cargo run -p spirula-xtask -- oracle-capture --build '<admitted-bundle>' \
+  --out '<existing-external-parent>/capture with spaces'
+cargo run -p spirula-xtask -- oracle-check --capture '<external-parent>/capture with spaces'
+```
+
+It checks this receipt before/after execution, retains bounded raw stdout/stderr
+and complete receipt, verifies an exclusive sibling staging directory, then uses
+the package tool's NOREPLACE primitive. Existing/racing destinations survive;
+failures name the retained private staging. This host file manifest is separate
+from S00.3 typed tensors. See [capture contract](../../docs/phase-5/safe-oracle-capture.md).

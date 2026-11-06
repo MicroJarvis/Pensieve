@@ -252,3 +252,12 @@ receipt 核对。S00 的 typed 生产张量、随机控制和 replay 等出口�
 27 cases 与旧 fixture 精确相同；receipt 小回归 11/11、真实七类反例均通过。
 required-GPU 完整 verify **9/9（428.8 秒）**，112 fixtures；最终 docs
 75 features / 113 files / 738 links / 26 error codes。代码 tip/合并对应本切片 FF 提交。
+
+S00.2 的[有界安全采集](safe-oracle-capture.md)通过构建 receipt 准入真实 host
+observer，保存 raw/stdout/stderr，在同父目录独占 staging 校验后用既有 NOREPLACE
+原语一次发布。失败保留原始证据，已有/并发目标不覆盖；S00.3–S00.7 和 P5-F02
+完整训练出口仍开放。
+2026-11-07：focused 10/10、CLI 3/3；两次真实采集与原始 build raw 逐字节相同，
+真实并发发布单成功者及失败方保留完整同级 staging 均通过。required-GPU 完整
+verify **9/9（435.8 秒）**，112 fixtures；docs 75 features / 114 files / 744 links /
+26 error codes，代码 tip/合并对应本切片 FF 提交。

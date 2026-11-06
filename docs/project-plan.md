@@ -384,6 +384,10 @@ present 仍未验证，不得因 P2 功能点全部完成或 P6-F07 tip 完成�
 CLI/host observer 的对象、生成 shader、实际 link 和依赖核对；其 profile 之外的
 生产张量、随机控制与 typed replay 尚未验收，P5-F02 保持当前。
 
+[S00.2 安全采集](phase-5/safe-oracle-capture.md)接入已准入 production host
+observer 的有界 raw 采集、独占 staging 与 NOREPLACE 发布；typed 张量、覆盖账本、
+随机流及 replay 仍未关闭，不提升 P5-F02 状态。
+
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 
 [原生 uniform/B1 发号](phase-5/native-uniform-schedule.md)接入 opt-in owner，

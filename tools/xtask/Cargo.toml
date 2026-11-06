@@ -17,7 +17,7 @@ path = "src/main.rs"
 serde_json.workspace = true
 sha2.workspace = true
 # Safe NOREPLACE directory rename (macOS RENAME_EXCL / Linux RENAME_NOREPLACE).
-rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "std", "process"] }
 spirula-io = { path = "../../crates/spirula-io" }
 
 [dev-dependencies]

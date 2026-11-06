@@ -408,7 +408,7 @@ fn destination_entry_present(out: &Path) -> Result<bool, String> {
 fn publish_staging_no_clobber(staging: &Path, out: &Path) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
+        use rustix::fs::{Mode, OFlags, open};
         use rustix::io::Errno;
 
         let staging_parent = staging
@@ -447,13 +447,7 @@ fn publish_staging_no_clobber(staging: &Path, out: &Path) -> Result<(), String> 
             }
         };
 
-        match renameat_with(
-            &dirfd,
-            staging_name,
-            &dirfd,
-            out_name,
-            RenameFlags::NOREPLACE,
-        ) {
+        match crate::publication::rename_no_replace(&dirfd, staging_name, out_name) {
             Ok(()) => Ok(()),
             Err(error) if error == Errno::EXIST => {
                 // Destination appeared (or already existed). Preserve it.
