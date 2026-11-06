@@ -125,7 +125,15 @@ fn original_build_step_config_and_scheduled_lr_match_cpu() {
         assert_eq!(f["provenance"][key], format!("{:x}", Sha256::digest(bytes)));
     }
     let cancel = CancelToken::new();
-    for c in f["capture"]["cases"].as_array().unwrap() {
+    let bundle = spirula_io::oracle_manifest::OracleBundle::open(
+        &spirula_io::fixtures::default_fixture_root().join("oracle/seed-config-step-v1"),
+        spirula_io::oracle_manifest::OracleBudget::default(),
+    )
+    .unwrap();
+    for step in bundle.steps() {
+        let record = bundle.step_record(step).unwrap();
+        assert_eq!(record, f["capture"]["cases"][step.ordinal]);
+        let c = &record;
         if c["kind"] == "scheduled_lr" {
             let got = scheduled_lr(
                 c["step"].as_i64().unwrap() as i32,

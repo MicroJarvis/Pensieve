@@ -88,6 +88,7 @@ const REQUIRED_FILES: &[&str] = &[
     "golden/splats.json",
     "golden/checkpoint.json",
     "golden/render.json",
+    "oracle/seed-config-step-v1/manifest.json",
 ];
 
 /// Verify the manifest, every checksum, and every format/golden pairing.
@@ -146,6 +147,7 @@ pub fn check_fixtures(root: &Path) -> Result<FixtureReport> {
         check_checkpoint(root)?,
         check_render(root)?,
         check_preview(root)?,
+        check_oracle(root, &checked)?,
     ];
 
     Ok(FixtureReport {
@@ -153,6 +155,29 @@ pub fn check_fixtures(root: &Path) -> Result<FixtureReport> {
         checked_files: checked.len(),
         checks,
     })
+}
+
+fn check_oracle(root: &Path, listed: &BTreeSet<String>) -> Result<String> {
+    let relative = "oracle/seed-config-step-v1";
+    let oracle_root = root.join(relative);
+    let bundle = crate::oracle_manifest::OracleBundle::open(
+        &oracle_root,
+        crate::oracle_manifest::OracleBudget::default(),
+    )
+    .map_err(|e| FixtureError::new(format!("typed oracle: {e}")))?;
+    let manifest = read_json(&oracle_root.join("manifest.json"))?;
+    for entry in as_array(get(&manifest, "files", "oracle")?, "oracle.files")? {
+        let path = as_str(get(entry, "path", "oracle")?, "oracle.path")?;
+        if !listed.contains(&format!("{relative}/{path}")) {
+            return fail(format!("root fixture manifest omits oracle payload {path}"));
+        }
+    }
+    Ok(format!(
+        "oracle: {} payloads; {} seeds; {} steps; 5 named qualities",
+        bundle.file_count(),
+        bundle.seeds().len(),
+        bundle.steps().len()
+    ))
 }
 
 // ---------------------------------------------------------------------------

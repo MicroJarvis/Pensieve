@@ -42,10 +42,15 @@ fn inputs(case: &serde_json::Value) -> (ColmapPoints3D, TrainConfig) {
 
 #[test]
 fn native_seed_layout_and_every_active_and_padding_tensor_match() {
-    let fixtures = cases();
+    let bundle = spirula_io::oracle_manifest::OracleBundle::open(
+        &spirula_io::fixtures::default_fixture_root().join("oracle/seed-config-step-v1"),
+        spirula_io::oracle_manifest::OracleBudget::default(),
+    )
+    .unwrap();
     let mut max_error = 0.0_f32;
-    for case in fixtures["cases"].as_array().unwrap() {
-        let (points, config) = inputs(case);
+    for seed in bundle.seeds() {
+        let case = bundle.seed_input(seed).unwrap();
+        let (points, config) = inputs(&case);
         let basis =
             spirula_core::ColorBasis::try_new(config.sh_degree as u32, config.sb_lobes as u32)
                 .unwrap();
@@ -109,11 +114,10 @@ fn native_seed_layout_and_every_active_and_padding_tensor_match() {
             ("features_dc", flatten(&result.features_dc)),
             ("features_sh", result.features_sh.clone()),
         ] {
-            let expected = case["tensors_f32_bits"][field].as_array().unwrap();
+            let expected = bundle.read_tensor_f32(seed, field).unwrap();
             assert_eq!(actual.len(), expected.len(), "{} {field}", case["name"]);
             let mut group_error = 0.0_f32;
             for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-                let expected = f32::from_bits(expected.as_u64().unwrap() as u32);
                 let error = (actual - expected).abs();
                 group_error = group_error.max(error);
                 max_error = max_error.max(error);

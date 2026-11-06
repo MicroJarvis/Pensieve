@@ -22,6 +22,31 @@ fn tiny_dataset() -> DatasetSummary {
 }
 
 #[test]
+fn all_named_qualities_match_complete_typed_reference_defaults() {
+    use spirula_io::oracle_manifest::{OracleBudget, OracleBundle, reference_config_bytes};
+    let bundle = OracleBundle::open(
+        &spirula_io::fixtures::default_fixture_root().join("oracle/seed-config-step-v1"),
+        OracleBudget::default(),
+    )
+    .unwrap();
+    for name in ["default", "low", "medium", "high", "ultra"] {
+        let mut input = TrainConfig::default();
+        let mut explicit = BTreeSet::new();
+        if name != "default" {
+            input.quality = name.into();
+            explicit.insert("quality".into());
+        }
+        let actual = expand_train_config(input, "3dgs", &explicit).unwrap();
+        let reference = reference_config_bytes(bundle.quality(name).unwrap()).unwrap();
+        let expected = LoadedTrainConfig::parse(std::str::from_utf8(&reference).unwrap()).unwrap();
+        assert!(
+            actual.same_values(&expected.config),
+            "all 251 fields: {name}"
+        );
+    }
+}
+
+#[test]
 fn quality_expansion_matches_s00_table_and_changes_digest() {
     let mut digests = BTreeSet::new();
     for (quality, cap, iters) in [

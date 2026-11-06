@@ -1,0 +1,3469 @@
+{
+  "schema": "spirula.oracle.seed-config-step",
+  "version": 1,
+  "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+  "profile": "repackaged-host-observations-v1",
+  "origins": {
+    "seed": "seed-origin",
+    "step": "step-origin",
+    "quality": "quality-origin"
+  },
+  "qualities": [
+    {
+      "id": "default",
+      "raw": "quality-default-raw",
+      "normalized": "quality-default"
+    },
+    {
+      "id": "low",
+      "raw": "quality-low-raw",
+      "normalized": "quality-low"
+    },
+    {
+      "id": "medium",
+      "raw": "quality-medium-raw",
+      "normalized": "quality-medium"
+    },
+    {
+      "id": "high",
+      "raw": "quality-high-raw",
+      "normalized": "quality-high"
+    },
+    {
+      "id": "ultra",
+      "raw": "quality-ultra-raw",
+      "normalized": "quality-ultra"
+    }
+  ],
+  "seeds": [
+    {
+      "id": "distinct-four",
+      "input": "distinct-four-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "distinct-four-means",
+        "quats_wxyz": "distinct-four-quats_wxyz",
+        "scales_log": "distinct-four-scales_log",
+        "opacities_logit": "distinct-four-opacities_logit",
+        "features_dc": "distinct-four-features_dc",
+        "features_sh": "distinct-four-features_sh"
+      }
+    },
+    {
+      "id": "single",
+      "input": "single-input",
+      "source_count": 1,
+      "outcome": "finite",
+      "valid_count": 1,
+      "capacity": 1,
+      "distinct_count": 1,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "single-means",
+        "quats_wxyz": "single-quats_wxyz",
+        "scales_log": "single-scales_log",
+        "opacities_logit": "single-opacities_logit",
+        "features_dc": "single-features_dc",
+        "features_sh": "single-features_sh"
+      }
+    },
+    {
+      "id": "repeat-one-to-four",
+      "input": "repeat-one-to-four-input",
+      "source_count": 1,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 1,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "repeat-one-to-four-means",
+        "quats_wxyz": "repeat-one-to-four-quats_wxyz",
+        "scales_log": "repeat-one-to-four-scales_log",
+        "opacities_logit": "repeat-one-to-four-opacities_logit",
+        "features_dc": "repeat-one-to-four-features_dc",
+        "features_sh": "repeat-one-to-four-features_sh"
+      }
+    },
+    {
+      "id": "over-cap-shuffle",
+      "input": "over-cap-shuffle-input",
+      "source_count": 7,
+      "outcome": "finite",
+      "valid_count": 3,
+      "capacity": 3,
+      "distinct_count": 3,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "over-cap-shuffle-means",
+        "quats_wxyz": "over-cap-shuffle-quats_wxyz",
+        "scales_log": "over-cap-shuffle-scales_log",
+        "opacities_logit": "over-cap-shuffle-opacities_logit",
+        "features_dc": "over-cap-shuffle-features_dc",
+        "features_sh": "over-cap-shuffle-features_sh"
+      }
+    },
+    {
+      "id": "duplicates",
+      "input": "duplicates-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "duplicates-means",
+        "quats_wxyz": "duplicates-quats_wxyz",
+        "scales_log": "duplicates-scales_log",
+        "opacities_logit": "duplicates-opacities_logit",
+        "features_dc": "duplicates-features_dc",
+        "features_sh": "duplicates-features_sh"
+      }
+    },
+    {
+      "id": "far-outlier",
+      "input": "far-outlier-input",
+      "source_count": 6,
+      "outcome": "finite",
+      "valid_count": 6,
+      "capacity": 6,
+      "distinct_count": 6,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "far-outlier-means",
+        "quats_wxyz": "far-outlier-quats_wxyz",
+        "scales_log": "far-outlier-scales_log",
+        "opacities_logit": "far-outlier-opacities_logit",
+        "features_dc": "far-outlier-features_dc",
+        "features_sh": "far-outlier-features_sh"
+      }
+    },
+    {
+      "id": "uniform-gray",
+      "input": "uniform-gray-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "uniform-gray-means",
+        "quats_wxyz": "uniform-gray-quats_wxyz",
+        "scales_log": "uniform-gray-scales_log",
+        "opacities_logit": "uniform-gray-opacities_logit",
+        "features_dc": "uniform-gray-features_dc",
+        "features_sh": "uniform-gray-features_sh"
+      }
+    },
+    {
+      "id": "uniform-red",
+      "input": "uniform-red-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "uniform-red-means",
+        "quats_wxyz": "uniform-red-quats_wxyz",
+        "scales_log": "uniform-red-scales_log",
+        "opacities_logit": "uniform-red-opacities_logit",
+        "features_dc": "uniform-red-features_dc",
+        "features_sh": "uniform-red-features_sh"
+      }
+    },
+    {
+      "id": "preallocated",
+      "input": "preallocated-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 16,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "preallocated-means",
+        "quats_wxyz": "preallocated-quats_wxyz",
+        "scales_log": "preallocated-scales_log",
+        "opacities_logit": "preallocated-opacities_logit",
+        "features_dc": "preallocated-features_dc",
+        "features_sh": "preallocated-features_sh"
+      }
+    },
+    {
+      "id": "higher-sh",
+      "input": "higher-sh-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 3,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "higher-sh-means",
+        "quats_wxyz": "higher-sh-quats_wxyz",
+        "scales_log": "higher-sh-scales_log",
+        "opacities_logit": "higher-sh-opacities_logit",
+        "features_dc": "higher-sh-features_dc",
+        "features_sh": "higher-sh-features_sh"
+      }
+    },
+    {
+      "id": "spherical-beta",
+      "input": "spherical-beta-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 2,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "spherical-beta-means",
+        "quats_wxyz": "spherical-beta-quats_wxyz",
+        "scales_log": "spherical-beta-scales_log",
+        "opacities_logit": "spherical-beta-opacities_logit",
+        "features_dc": "spherical-beta-features_dc",
+        "features_sh": "spherical-beta-features_sh"
+      }
+    },
+    {
+      "id": "empty",
+      "input": "empty-input",
+      "source_count": 0,
+      "outcome": "rejected-empty"
+    },
+    {
+      "id": "precision-cloud",
+      "input": "precision-cloud-input",
+      "source_count": 37,
+      "outcome": "finite",
+      "valid_count": 37,
+      "capacity": 37,
+      "distinct_count": 37,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "precision-cloud-means",
+        "quats_wxyz": "precision-cloud-quats_wxyz",
+        "scales_log": "precision-cloud-scales_log",
+        "opacities_logit": "precision-cloud-opacities_logit",
+        "features_dc": "precision-cloud-features_dc",
+        "features_sh": "precision-cloud-features_sh"
+      }
+    },
+    {
+      "id": "mixed-repeat",
+      "input": "mixed-repeat-input",
+      "source_count": 2,
+      "outcome": "finite",
+      "valid_count": 8,
+      "capacity": 8,
+      "distinct_count": 2,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "mixed-repeat-means",
+        "quats_wxyz": "mixed-repeat-quats_wxyz",
+        "scales_log": "mixed-repeat-scales_log",
+        "opacities_logit": "mixed-repeat-opacities_logit",
+        "features_dc": "mixed-repeat-features_dc",
+        "features_sh": "mixed-repeat-features_sh"
+      }
+    },
+    {
+      "id": "degree-four",
+      "input": "degree-four-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 4,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "degree-four-means",
+        "quats_wxyz": "degree-four-quats_wxyz",
+        "scales_log": "degree-four-scales_log",
+        "opacities_logit": "degree-four-opacities_logit",
+        "features_dc": "degree-four-features_dc",
+        "features_sh": "degree-four-features_sh"
+      }
+    },
+    {
+      "id": "fallback-scale-opacity",
+      "input": "fallback-scale-opacity-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "fallback-scale-opacity-means",
+        "quats_wxyz": "fallback-scale-opacity-quats_wxyz",
+        "scales_log": "fallback-scale-opacity-scales_log",
+        "opacities_logit": "fallback-scale-opacity-opacities_logit",
+        "features_dc": "fallback-scale-opacity-features_dc",
+        "features_sh": "fallback-scale-opacity-features_sh"
+      }
+    },
+    {
+      "id": "degree-one",
+      "input": "degree-one-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 1,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "degree-one-means",
+        "quats_wxyz": "degree-one-quats_wxyz",
+        "scales_log": "degree-one-scales_log",
+        "opacities_logit": "degree-one-opacities_logit",
+        "features_dc": "degree-one-features_dc",
+        "features_sh": "degree-one-features_sh"
+      }
+    },
+    {
+      "id": "degree-two",
+      "input": "degree-two-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 2,
+      "sb_lobes": 0,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "degree-two-means",
+        "quats_wxyz": "degree-two-quats_wxyz",
+        "scales_log": "degree-two-scales_log",
+        "opacities_logit": "degree-two-opacities_logit",
+        "features_dc": "degree-two-features_dc",
+        "features_sh": "degree-two-features_sh"
+      }
+    },
+    {
+      "id": "eight-lobes",
+      "input": "eight-lobes-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 4,
+      "distinct_count": 4,
+      "sh_degree": 0,
+      "sb_lobes": 8,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "eight-lobes-means",
+        "quats_wxyz": "eight-lobes-quats_wxyz",
+        "scales_log": "eight-lobes-scales_log",
+        "opacities_logit": "eight-lobes-opacities_logit",
+        "features_dc": "eight-lobes-features_dc",
+        "features_sh": "eight-lobes-features_sh"
+      }
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated",
+      "input": "mixed-sh4-eight-lobes-preallocated-input",
+      "source_count": 4,
+      "outcome": "finite",
+      "valid_count": 4,
+      "capacity": 8,
+      "distinct_count": 4,
+      "sh_degree": 4,
+      "sb_lobes": 8,
+      "quaternion_order": "WXYZ",
+      "tensors": {
+        "means": "mixed-sh4-eight-lobes-preallocated-means",
+        "quats_wxyz": "mixed-sh4-eight-lobes-preallocated-quats_wxyz",
+        "scales_log": "mixed-sh4-eight-lobes-preallocated-scales_log",
+        "opacities_logit": "mixed-sh4-eight-lobes-preallocated-opacities_logit",
+        "features_dc": "mixed-sh4-eight-lobes-preallocated-features_dc",
+        "features_sh": "mixed-sh4-eight-lobes-preallocated-features_sh"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "step-00",
+      "ordinal": 0,
+      "label": "default_step0",
+      "record": "step-00"
+    },
+    {
+      "id": "step-01",
+      "ordinal": 1,
+      "label": "default_step1",
+      "record": "step-01"
+    },
+    {
+      "id": "step-02",
+      "ordinal": 2,
+      "label": "default_step1000",
+      "record": "step-02"
+    },
+    {
+      "id": "step-03",
+      "ordinal": 3,
+      "label": "max_steps_ne_iters",
+      "record": "step-03"
+    },
+    {
+      "id": "step-04",
+      "ordinal": 4,
+      "label": "beyond_lr_horizon",
+      "record": "step-04"
+    },
+    {
+      "id": "step-05",
+      "ordinal": 5,
+      "label": "means_final_zero",
+      "record": "step-05"
+    },
+    {
+      "id": "step-06",
+      "ordinal": 6,
+      "label": "means_final_none",
+      "record": "step-06"
+    },
+    {
+      "id": "step-07",
+      "ordinal": 7,
+      "label": "sam_off_alpha2",
+      "record": "step-07"
+    },
+    {
+      "id": "step-08",
+      "ordinal": 8,
+      "label": "linear_trust",
+      "record": "step-08"
+    },
+    {
+      "id": "step-09",
+      "ordinal": 9,
+      "label": "reg_power_neg",
+      "record": "step-09"
+    },
+    {
+      "id": "step-10",
+      "ordinal": 10,
+      "label": "reg_power_zero",
+      "record": "step-10"
+    },
+    {
+      "id": "step-11",
+      "ordinal": 11,
+      "label": "reg_power_pos",
+      "record": "step-11"
+    },
+    {
+      "id": "step-12",
+      "ordinal": 12,
+      "label": "scales_final_none",
+      "record": "step-12"
+    },
+    {
+      "id": "step-13",
+      "ordinal": 13,
+      "label": "fp32_scalar_effective",
+      "record": "step-13"
+    },
+    {
+      "id": "step-14",
+      "ordinal": 14,
+      "label": "eps_past_horizon",
+      "record": "step-14"
+    },
+    {
+      "id": "step-15",
+      "ordinal": 15,
+      "label": "sam_on_alpha3",
+      "record": "step-15"
+    },
+    {
+      "id": "step-16",
+      "ordinal": 16,
+      "label": "slr_warmup_boundary",
+      "record": "step-16"
+    },
+    {
+      "id": "step-17",
+      "ordinal": 17,
+      "label": "slr_warmup_done",
+      "record": "step-17"
+    },
+    {
+      "id": "step-18",
+      "ordinal": 18,
+      "label": "slr_linear_only",
+      "record": "step-18"
+    },
+    {
+      "id": "step-19",
+      "ordinal": 19,
+      "label": "slr_exp_only",
+      "record": "step-19"
+    },
+    {
+      "id": "step-20",
+      "ordinal": 20,
+      "label": "sh_warmup_every_100_step250",
+      "record": "step-20"
+    },
+    {
+      "id": "step-21",
+      "ordinal": 21,
+      "label": "slr_exact_boundaries",
+      "record": "step-21"
+    },
+    {
+      "id": "step-22",
+      "ordinal": 22,
+      "label": "slr_exact_boundaries",
+      "record": "step-22"
+    },
+    {
+      "id": "step-23",
+      "ordinal": 23,
+      "label": "slr_exact_boundaries",
+      "record": "step-23"
+    },
+    {
+      "id": "step-24",
+      "ordinal": 24,
+      "label": "slr_exact_boundaries",
+      "record": "step-24"
+    },
+    {
+      "id": "step-25",
+      "ordinal": 25,
+      "label": "zero_initial_lr",
+      "record": "step-25"
+    },
+    {
+      "id": "step-26",
+      "ordinal": 26,
+      "label": "effective_overrides",
+      "record": "step-26"
+    }
+  ],
+  "quaternion_sample": {
+    "wxyz": [
+      1,
+      0,
+      0,
+      0
+    ],
+    "rotation_rows": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ]
+  },
+  "files": [
+    {
+      "id": "seed-origin",
+      "path": "raw/seed.json",
+      "bytes": 175282,
+      "sha256": "3c3f98f9b4d92982ffa9fe101b6535dee76b111629e6ab403b2df3a710f8db6e",
+      "kind": "json"
+    },
+    {
+      "id": "step-origin",
+      "path": "raw/step.json",
+      "bytes": 47642,
+      "sha256": "f00e17b093b93f3641e64648e78483fb3b7a7e8998900616beca7ab22046fb75",
+      "kind": "json"
+    },
+    {
+      "id": "quality-origin",
+      "path": "raw/quality.json",
+      "bytes": 35692,
+      "sha256": "22e642f87a2f5f042c263ddd4fb17c0a69b5d0bd29050c3bb582aed72e2cea5b",
+      "kind": "json"
+    },
+    {
+      "id": "quality-default-raw",
+      "path": "quality/default.reference-json",
+      "bytes": 6512,
+      "sha256": "5b5e1f3ccd1937419a8e6c9a9e398fa99b9b1892c175596d979477c6d2cdc2e4",
+      "kind": "reference-config"
+    },
+    {
+      "id": "quality-default",
+      "path": "quality/default.json",
+      "bytes": 7644,
+      "sha256": "ef74610b284558b5c1f5a06f7f67edcb9671afb929c1c14722e3d7bc41304147",
+      "kind": "json"
+    },
+    {
+      "id": "quality-low-raw",
+      "path": "quality/low.reference-json",
+      "bytes": 6508,
+      "sha256": "570a96f2210b2587935a9caa209c1c2583c91f9598900f3fa914d014729139fd",
+      "kind": "reference-config"
+    },
+    {
+      "id": "quality-low",
+      "path": "quality/low.json",
+      "bytes": 7640,
+      "sha256": "7b15a63c9a798d165106260e7aa3426eaf46547b4ca755ea6c486182ca327c5a",
+      "kind": "json"
+    },
+    {
+      "id": "quality-medium-raw",
+      "path": "quality/medium.reference-json",
+      "bytes": 6512,
+      "sha256": "5b5e1f3ccd1937419a8e6c9a9e398fa99b9b1892c175596d979477c6d2cdc2e4",
+      "kind": "reference-config"
+    },
+    {
+      "id": "quality-medium",
+      "path": "quality/medium.json",
+      "bytes": 7644,
+      "sha256": "ef74610b284558b5c1f5a06f7f67edcb9671afb929c1c14722e3d7bc41304147",
+      "kind": "json"
+    },
+    {
+      "id": "quality-high-raw",
+      "path": "quality/high.reference-json",
+      "bytes": 6510,
+      "sha256": "a820f0e374fdfaca1c2e4591492b2aa8efa23e175ea8f766e5a80b433dc517bb",
+      "kind": "reference-config"
+    },
+    {
+      "id": "quality-high",
+      "path": "quality/high.json",
+      "bytes": 7642,
+      "sha256": "f73576286d2dcb539e1a0607d0df2fca46328ef76ee29da0f7b5a60777daa43f",
+      "kind": "json"
+    },
+    {
+      "id": "quality-ultra-raw",
+      "path": "quality/ultra.reference-json",
+      "bytes": 6512,
+      "sha256": "041423462a5b2b226a3b0e97de2b73bb18f9fa1f75c81632335e1e45eb060869",
+      "kind": "reference-config"
+    },
+    {
+      "id": "quality-ultra",
+      "path": "quality/ultra.json",
+      "bytes": 7644,
+      "sha256": "16985413bba3c05c38f5c0b94d9bdf091d87226eb8b918d6e2bdd6919ae8b78b",
+      "kind": "json"
+    },
+    {
+      "id": "distinct-four-input",
+      "path": "seed/distinct-four/input.json",
+      "bytes": 1557,
+      "sha256": "0a7da32f20e43b78fb05e9aed3b3a02f25b2f076ed897a7093e217dbda9f9c09",
+      "kind": "json"
+    },
+    {
+      "id": "distinct-four-means",
+      "path": "seed/distinct-four/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "distinct-four-quats_wxyz",
+      "path": "seed/distinct-four/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "distinct-four-scales_log",
+      "path": "seed/distinct-four/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "distinct-four-opacities_logit",
+      "path": "seed/distinct-four/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "distinct-four-features_dc",
+      "path": "seed/distinct-four/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "distinct-four-features_sh",
+      "path": "seed/distinct-four/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "single-input",
+      "path": "seed/single/input.json",
+      "bytes": 1372,
+      "sha256": "a0402be746880c3af1557746fd16afd03acb9bb23b10b0f02d45a09c6c825c57",
+      "kind": "json"
+    },
+    {
+      "id": "single-means",
+      "path": "seed/single/means.bin",
+      "bytes": 12,
+      "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          1,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "single-quats_wxyz",
+      "path": "seed/single/quats_wxyz.bin",
+      "bytes": 16,
+      "sha256": "515f17d58c2b3f93fcf3e0504fa97bbdfb9b4ae5beceeac0583f4e998f146151",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          1,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "single-scales_log",
+      "path": "seed/single/scales_log.bin",
+      "bytes": 12,
+      "sha256": "e8e5ef8bff49c2128f6668024adcdb4fd927a3dd7a531956b6d79625247bd911",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          1,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "single-opacities_logit",
+      "path": "seed/single/opacities_logit.bin",
+      "bytes": 4,
+      "sha256": "794d45b5d78a071900c8f1724e25f3c9780b99c519f4d5f15ee63914de936c1d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          1,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "single-features_dc",
+      "path": "seed/single/features_dc.bin",
+      "bytes": 12,
+      "sha256": "995cc635af6144c27444ad57529bdd1a58616a63b3c253d522b60d14626fc597",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          1,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "single-features_sh",
+      "path": "seed/single/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          1,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "repeat-one-to-four-input",
+      "path": "seed/repeat-one-to-four/input.json",
+      "bytes": 1370,
+      "sha256": "5b9582040fd54af515af815ca6363a95ff49d4a79aa3e6fdfb6f4e138dbdeb21",
+      "kind": "json"
+    },
+    {
+      "id": "repeat-one-to-four-means",
+      "path": "seed/repeat-one-to-four/means.bin",
+      "bytes": 48,
+      "sha256": "2abf9d9d45e65b382d0baef3beb1d6a597952201de4380517baa2f9df25a0bcf",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "repeat-one-to-four-quats_wxyz",
+      "path": "seed/repeat-one-to-four/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "981be1a1714405e6d0be2a6356f7a96e5a5edf7683ac7f401df0618ec59f1ba7",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "repeat-one-to-four-scales_log",
+      "path": "seed/repeat-one-to-four/scales_log.bin",
+      "bytes": 48,
+      "sha256": "3bf047b749abdaf9f7c8f3238eb89d1f6a34dcb0cf0bcc72bd1ec0da6a0daf2e",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "repeat-one-to-four-opacities_logit",
+      "path": "seed/repeat-one-to-four/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "repeat-one-to-four-features_dc",
+      "path": "seed/repeat-one-to-four/features_dc.bin",
+      "bytes": 48,
+      "sha256": "d722a47493167e770e68b404ccf7968ec5a07149c1ecb34408cad62ffed3e82c",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "repeat-one-to-four-features_sh",
+      "path": "seed/repeat-one-to-four/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "over-cap-shuffle-input",
+      "path": "seed/over-cap-shuffle/input.json",
+      "bytes": 1686,
+      "sha256": "3a9c6fefd43abf30c039ad1ed1b7f3ed6e01fc786372eff12e74035465e8af12",
+      "kind": "json"
+    },
+    {
+      "id": "over-cap-shuffle-means",
+      "path": "seed/over-cap-shuffle/means.bin",
+      "bytes": 36,
+      "sha256": "f5bf22b743e7b3e8d7536e2f9fb8c4b827bc443110e0a4539b26c70094698bb3",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          3,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "over-cap-shuffle-quats_wxyz",
+      "path": "seed/over-cap-shuffle/quats_wxyz.bin",
+      "bytes": 48,
+      "sha256": "bdae5a7396a7c6105ce9647479d89ae308f39a38b81a1703604e2c0f9267d066",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          3,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "over-cap-shuffle-scales_log",
+      "path": "seed/over-cap-shuffle/scales_log.bin",
+      "bytes": 36,
+      "sha256": "7026f857f304b53962914db6aeb3d99a0dd1ef3cb78924294e0043703d48c08d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          3,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "over-cap-shuffle-opacities_logit",
+      "path": "seed/over-cap-shuffle/opacities_logit.bin",
+      "bytes": 12,
+      "sha256": "d77a07a09090bfc894428bf22cd22a36812ba22e46fb399194ee0b32e9e5a865",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          3,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "over-cap-shuffle-features_dc",
+      "path": "seed/over-cap-shuffle/features_dc.bin",
+      "bytes": 36,
+      "sha256": "7e5edfa5bd3c0aca581590ed7ea59f1774e5a53ad35b76f896ef31930b042ade",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          3,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "over-cap-shuffle-features_sh",
+      "path": "seed/over-cap-shuffle/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          3,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "duplicates-input",
+      "path": "seed/duplicates/input.json",
+      "bytes": 1542,
+      "sha256": "7cec3247787e8b39950810036f3db0da893c62f6c30cb4a4a89bcf975f22cb50",
+      "kind": "json"
+    },
+    {
+      "id": "duplicates-means",
+      "path": "seed/duplicates/means.bin",
+      "bytes": 48,
+      "sha256": "bf3d5dde144e2950819b19c152c01417da8c4f9fb4e21ce54cb0994646088c99",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "duplicates-quats_wxyz",
+      "path": "seed/duplicates/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "duplicates-scales_log",
+      "path": "seed/duplicates/scales_log.bin",
+      "bytes": 48,
+      "sha256": "ba7fb8d9399d3a4ddb71a0c681fde48f2d8ac699bb503f0f8493b7f6153d9ef0",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "duplicates-opacities_logit",
+      "path": "seed/duplicates/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "duplicates-features_dc",
+      "path": "seed/duplicates/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "duplicates-features_sh",
+      "path": "seed/duplicates/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "far-outlier-input",
+      "path": "seed/far-outlier/input.json",
+      "bytes": 1692,
+      "sha256": "e0d38ffb8fce256b8255babddf140a3fecce02317f6a5b65521c93f3c338fd4f",
+      "kind": "json"
+    },
+    {
+      "id": "far-outlier-means",
+      "path": "seed/far-outlier/means.bin",
+      "bytes": 72,
+      "sha256": "df0bdfb249246bf05f184b099d741aedcfa278af4f4286ddd75489a7aa929e6e",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          6,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "far-outlier-quats_wxyz",
+      "path": "seed/far-outlier/quats_wxyz.bin",
+      "bytes": 96,
+      "sha256": "b9d68ffe5f49214e5dff1a45f3ad151303660847dbebdfd0fe409b0da94a4821",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          6,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "far-outlier-scales_log",
+      "path": "seed/far-outlier/scales_log.bin",
+      "bytes": 72,
+      "sha256": "a86ba108c91d2746b25aa3a547a932ae88ba8f2ac145b3f37e90b64954cf0295",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          6,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "far-outlier-opacities_logit",
+      "path": "seed/far-outlier/opacities_logit.bin",
+      "bytes": 24,
+      "sha256": "6fa9ea18cf2a399ef5bbb0dd98bcde3988f8c328d1b401c769f1d86b2a72e20c",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          6,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "far-outlier-features_dc",
+      "path": "seed/far-outlier/features_dc.bin",
+      "bytes": 72,
+      "sha256": "af1bf0fb8aca0bf16cea6d6c2a22b8410a5a85211fe4355c314d2c8dde2461e0",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          6,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "far-outlier-features_sh",
+      "path": "seed/far-outlier/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          6,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "uniform-gray-input",
+      "path": "seed/uniform-gray/input.json",
+      "bytes": 1570,
+      "sha256": "7c17d211bf5f2cb8d42d9f6e8d49cb6724a2fa575228c7990588f470d760bfae",
+      "kind": "json"
+    },
+    {
+      "id": "uniform-gray-means",
+      "path": "seed/uniform-gray/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "uniform-gray-quats_wxyz",
+      "path": "seed/uniform-gray/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "uniform-gray-scales_log",
+      "path": "seed/uniform-gray/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "uniform-gray-opacities_logit",
+      "path": "seed/uniform-gray/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "uniform-gray-features_dc",
+      "path": "seed/uniform-gray/features_dc.bin",
+      "bytes": 48,
+      "sha256": "92c534d10b221d41eaad76dc817dd8e3bfae79306ddac99ad4da7670d1cabb4d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "uniform-gray-features_sh",
+      "path": "seed/uniform-gray/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "uniform-red-input",
+      "path": "seed/uniform-red/input.json",
+      "bytes": 1553,
+      "sha256": "cbbaee349e60376937ecc761623616195f6ca75623ff5975108ec3028712fb79",
+      "kind": "json"
+    },
+    {
+      "id": "uniform-red-means",
+      "path": "seed/uniform-red/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "uniform-red-quats_wxyz",
+      "path": "seed/uniform-red/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "uniform-red-scales_log",
+      "path": "seed/uniform-red/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "uniform-red-opacities_logit",
+      "path": "seed/uniform-red/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "uniform-red-features_dc",
+      "path": "seed/uniform-red/features_dc.bin",
+      "bytes": 48,
+      "sha256": "3345f85a378dbff6b0da7acc1eff549e4879494938125872f9eabcc31e56564c",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "uniform-red-features_sh",
+      "path": "seed/uniform-red/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "preallocated-input",
+      "path": "seed/preallocated/input.json",
+      "bytes": 1556,
+      "sha256": "6417482e5052f9b3071f9c0d750ff7167c86b1857914e2e8cdf9d2198f38e609",
+      "kind": "json"
+    },
+    {
+      "id": "preallocated-means",
+      "path": "seed/preallocated/means.bin",
+      "bytes": 192,
+      "sha256": "54dfd5903f4177bc612b44ec7f0764d005a9e703a1fad222610dddadb6b04528",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          16,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "preallocated-quats_wxyz",
+      "path": "seed/preallocated/quats_wxyz.bin",
+      "bytes": 256,
+      "sha256": "71d589ee1b1e7e304a470a0996db7648943ecb5ff9e6425910505a17d44225a9",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          16,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "preallocated-scales_log",
+      "path": "seed/preallocated/scales_log.bin",
+      "bytes": 192,
+      "sha256": "9f868c26c2c13d948207723c884c747072930b3e98ed4952f7b3d121dce99039",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          16,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "preallocated-opacities_logit",
+      "path": "seed/preallocated/opacities_logit.bin",
+      "bytes": 64,
+      "sha256": "b83e107904f62c1b37cbe8eeee81a949102cbc0a88a4be9c4b29b3e96f8690f2",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          16,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "preallocated-features_dc",
+      "path": "seed/preallocated/features_dc.bin",
+      "bytes": 192,
+      "sha256": "c04c33bd6d556abe6d9259ef4d373dc2c2acddbefc4ea650dd92c0e08d3f1b41",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          16,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "preallocated-features_sh",
+      "path": "seed/preallocated/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          16,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "higher-sh-input",
+      "path": "seed/higher-sh/input.json",
+      "bytes": 1562,
+      "sha256": "4a039e7cad67366c0669abed20f9d89a240b3b3f774d45318d453a865c3ef8ba",
+      "kind": "json"
+    },
+    {
+      "id": "higher-sh-means",
+      "path": "seed/higher-sh/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "higher-sh-quats_wxyz",
+      "path": "seed/higher-sh/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "higher-sh-scales_log",
+      "path": "seed/higher-sh/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "higher-sh-opacities_logit",
+      "path": "seed/higher-sh/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "higher-sh-features_dc",
+      "path": "seed/higher-sh/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "higher-sh-features_sh",
+      "path": "seed/higher-sh/features_sh.bin",
+      "bytes": 720,
+      "sha256": "fe2f74a1e0b16a66452888eb4d734bc455cf1304481bb495d59afa8cf9cae93b",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          15,
+          3
+        ],
+        "stride_bytes": [
+          180,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "spherical-beta-input",
+      "path": "seed/spherical-beta/input.json",
+      "bytes": 1558,
+      "sha256": "513f238b4c7907ea5515a809189d51f102e568296be85bab10200c9d26718e4b",
+      "kind": "json"
+    },
+    {
+      "id": "spherical-beta-means",
+      "path": "seed/spherical-beta/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "spherical-beta-quats_wxyz",
+      "path": "seed/spherical-beta/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "spherical-beta-scales_log",
+      "path": "seed/spherical-beta/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "spherical-beta-opacities_logit",
+      "path": "seed/spherical-beta/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "spherical-beta-features_dc",
+      "path": "seed/spherical-beta/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "spherical-beta-features_sh",
+      "path": "seed/spherical-beta/features_sh.bin",
+      "bytes": 192,
+      "sha256": "f24b1f4149d9a313a3372e3708b3ccf3f1ddaa4256934efa9253d62d48340fac",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4,
+          3
+        ],
+        "stride_bytes": [
+          48,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "empty-input",
+      "path": "seed/empty/input.json",
+      "bytes": 1269,
+      "sha256": "b907d57a6f68b8b0a72d48f14098b8b1315214c850ab24ae69728ea15f6f8b1a",
+      "kind": "json"
+    },
+    {
+      "id": "precision-cloud-input",
+      "path": "seed/precision-cloud/input.json",
+      "bytes": 4905,
+      "sha256": "06800dab7f272cb2f53aa208b20cadcfb8f44fe65d1b160435285b7031e9ef76",
+      "kind": "json"
+    },
+    {
+      "id": "precision-cloud-means",
+      "path": "seed/precision-cloud/means.bin",
+      "bytes": 444,
+      "sha256": "554f23865b117ce5324d0b5431ae88ffa842a3fc8e1527b833e8c4edfd2926cb",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          37,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "precision-cloud-quats_wxyz",
+      "path": "seed/precision-cloud/quats_wxyz.bin",
+      "bytes": 592,
+      "sha256": "393fc1417905ed59362746a25e41238216706da762acbe00ce2ab7b54b936ccc",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          37,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "precision-cloud-scales_log",
+      "path": "seed/precision-cloud/scales_log.bin",
+      "bytes": 444,
+      "sha256": "86b6d44040dd8320e89ff7b6a39e717cc3b455a73e26b43c704c420d521e61e8",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          37,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "precision-cloud-opacities_logit",
+      "path": "seed/precision-cloud/opacities_logit.bin",
+      "bytes": 148,
+      "sha256": "3c56a96527de3db381492af907c51877f9cd66cd0412b2667e161d60d9070ac6",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          37,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "precision-cloud-features_dc",
+      "path": "seed/precision-cloud/features_dc.bin",
+      "bytes": 444,
+      "sha256": "f9bdea852eb2906d0277cb39d4f599eb1d501eff6a208913e3397d4cc72b28be",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          37,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "precision-cloud-features_sh",
+      "path": "seed/precision-cloud/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          37,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "mixed-repeat-input",
+      "path": "seed/mixed-repeat/input.json",
+      "bytes": 1454,
+      "sha256": "85f107962d60fc70aaa69ee789a17c252f2a51f3a32bf689ea80f6bd9ae11764",
+      "kind": "json"
+    },
+    {
+      "id": "mixed-repeat-means",
+      "path": "seed/mixed-repeat/means.bin",
+      "bytes": 96,
+      "sha256": "db33225f6da323a8953ae38797564ce11973845edde69460cdea8cefdd7f0f7e",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "mixed-repeat-quats_wxyz",
+      "path": "seed/mixed-repeat/quats_wxyz.bin",
+      "bytes": 128,
+      "sha256": "f5684981063260e2bc7eafc342fe2b206872a98ca3bb9d42c86a42609464f3f7",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "mixed-repeat-scales_log",
+      "path": "seed/mixed-repeat/scales_log.bin",
+      "bytes": 96,
+      "sha256": "bf992f3c39a5a67d7e053db56b33d8e583139de24e70afaec4a3598848fd1c75",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "mixed-repeat-opacities_logit",
+      "path": "seed/mixed-repeat/opacities_logit.bin",
+      "bytes": 32,
+      "sha256": "ed43b9a7c63eabf2c8e771937247d833f1825608eb4aeadbd7e85eec0d7a9839",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "mixed-repeat-features_dc",
+      "path": "seed/mixed-repeat/features_dc.bin",
+      "bytes": 96,
+      "sha256": "79cdb7827b91da318ddd98f04afd3b2d1ea20dd8378fee6f661d9d982390d57f",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "mixed-repeat-features_sh",
+      "path": "seed/mixed-repeat/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "degree-four-input",
+      "path": "seed/degree-four/input.json",
+      "bytes": 1564,
+      "sha256": "33232155aca43c59ce87537cd992916837b6518c3b741c3bfcfd34109706b7c1",
+      "kind": "json"
+    },
+    {
+      "id": "degree-four-means",
+      "path": "seed/degree-four/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "degree-four-quats_wxyz",
+      "path": "seed/degree-four/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "degree-four-scales_log",
+      "path": "seed/degree-four/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "degree-four-opacities_logit",
+      "path": "seed/degree-four/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "degree-four-features_dc",
+      "path": "seed/degree-four/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "degree-four-features_sh",
+      "path": "seed/degree-four/features_sh.bin",
+      "bytes": 1152,
+      "sha256": "4cf9816ed1062189ff0c8d427fba5e912cc68fc9af76cf7f08fd255977de3b33",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          24,
+          3
+        ],
+        "stride_bytes": [
+          288,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "fallback-scale-opacity-input",
+      "path": "seed/fallback-scale-opacity/input.json",
+      "bytes": 1537,
+      "sha256": "d6bdbf35eac667227a897d6ef78d6e7b5e4d77c20a8342082527a0b76b176a43",
+      "kind": "json"
+    },
+    {
+      "id": "fallback-scale-opacity-means",
+      "path": "seed/fallback-scale-opacity/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "fallback-scale-opacity-quats_wxyz",
+      "path": "seed/fallback-scale-opacity/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "fallback-scale-opacity-scales_log",
+      "path": "seed/fallback-scale-opacity/scales_log.bin",
+      "bytes": 48,
+      "sha256": "6a11c5847c573276433ceb29e9d8e78a1fe83254d17e5169e1cee5bd7c0daeb3",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "fallback-scale-opacity-opacities_logit",
+      "path": "seed/fallback-scale-opacity/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "fallback-scale-opacity-features_dc",
+      "path": "seed/fallback-scale-opacity/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "fallback-scale-opacity-features_sh",
+      "path": "seed/fallback-scale-opacity/features_sh.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          0,
+          3
+        ],
+        "stride_bytes": [
+          0,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "degree-one-input",
+      "path": "seed/degree-one/input.json",
+      "bytes": 1554,
+      "sha256": "1471b7cd4a77482fadb8462da1f50b05447bd3443a4cb645d341a4251b0704e2",
+      "kind": "json"
+    },
+    {
+      "id": "degree-one-means",
+      "path": "seed/degree-one/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "degree-one-quats_wxyz",
+      "path": "seed/degree-one/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "degree-one-scales_log",
+      "path": "seed/degree-one/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "degree-one-opacities_logit",
+      "path": "seed/degree-one/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "degree-one-features_dc",
+      "path": "seed/degree-one/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "degree-one-features_sh",
+      "path": "seed/degree-one/features_sh.bin",
+      "bytes": 144,
+      "sha256": "81c611f35bff79491538b2f7cf201c7597a661a5c549633541c62bdc8af1613f",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3,
+          3
+        ],
+        "stride_bytes": [
+          36,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "degree-two-input",
+      "path": "seed/degree-two/input.json",
+      "bytes": 1554,
+      "sha256": "9fc5bba709d52482b776c9815d88f8615773eb175d7411c5c484968c72b636d7",
+      "kind": "json"
+    },
+    {
+      "id": "degree-two-means",
+      "path": "seed/degree-two/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "degree-two-quats_wxyz",
+      "path": "seed/degree-two/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "degree-two-scales_log",
+      "path": "seed/degree-two/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "degree-two-opacities_logit",
+      "path": "seed/degree-two/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "degree-two-features_dc",
+      "path": "seed/degree-two/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "degree-two-features_sh",
+      "path": "seed/degree-two/features_sh.bin",
+      "bytes": 384,
+      "sha256": "a1a4f5721c1c4610af7f71078f3a68c330536d679803b0e0507ee8dc10c5dfca",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          8,
+          3
+        ],
+        "stride_bytes": [
+          96,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "eight-lobes-input",
+      "path": "seed/eight-lobes/input.json",
+      "bytes": 1557,
+      "sha256": "2daa69d4ae7e627977403c0767173091dcf3c85a0e2a6fbf51a89fe013ddabc5",
+      "kind": "json"
+    },
+    {
+      "id": "eight-lobes-means",
+      "path": "seed/eight-lobes/means.bin",
+      "bytes": 48,
+      "sha256": "f69bc5f4148798581a9d88ad87229a2e159ad8b12d365437c9b871f926b955ae",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "eight-lobes-quats_wxyz",
+      "path": "seed/eight-lobes/quats_wxyz.bin",
+      "bytes": 64,
+      "sha256": "dac8fc0181a807c2e4c7f07b8717db8a9cc600f207c1524535f01dae53c17a0d",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "eight-lobes-scales_log",
+      "path": "seed/eight-lobes/scales_log.bin",
+      "bytes": 48,
+      "sha256": "7d7da590a950c80b8adcca51f4f6d101a1ab68233d05bfb453c48052bf57e087",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "eight-lobes-opacities_logit",
+      "path": "seed/eight-lobes/opacities_logit.bin",
+      "bytes": 16,
+      "sha256": "8d9eb754d0f97190fe9794f85110fd57520b749947c4d1c82bb1d422e8622937",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "eight-lobes-features_dc",
+      "path": "seed/eight-lobes/features_dc.bin",
+      "bytes": 48,
+      "sha256": "990c71c26b7e606e2bd8fc715a69ac5bd9b19bd9a0dadfbdd7e55568b47733c5",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "eight-lobes-features_sh",
+      "path": "seed/eight-lobes/features_sh.bin",
+      "bytes": 768,
+      "sha256": "68ab1dc14dddb4fbebc7171fe81f0c018ccca8d188ed004225127be72b353122",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          4,
+          16,
+          3
+        ],
+        "stride_bytes": [
+          192,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated-input",
+      "path": "seed/mixed-sh4-eight-lobes-preallocated/input.json",
+      "bytes": 1586,
+      "sha256": "6858ec594679e7b4ca288c265bf8e3e590744c82c0f3cdaeb1c5173bad7bd160",
+      "kind": "json"
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated-means",
+      "path": "seed/mixed-sh4-eight-lobes-preallocated/means.bin",
+      "bytes": 96,
+      "sha256": "788cd3d859fd0108057c6434a04a964092210054d719a62117ac6b7d803bd7f2",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "scene"
+      }
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated-quats_wxyz",
+      "path": "seed/mixed-sh4-eight-lobes-preallocated/quats_wxyz.bin",
+      "bytes": 128,
+      "sha256": "115d211732a3cb29bedecc7a3dc0525cda0695fb613d7c5f034ddc53b5d520e8",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          4
+        ],
+        "stride_bytes": [
+          16,
+          4
+        ],
+        "order": "C",
+        "units": "unit-quaternion"
+      }
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated-scales_log",
+      "path": "seed/mixed-sh4-eight-lobes-preallocated/scales_log.bin",
+      "bytes": 96,
+      "sha256": "c647d6069a7bb856d378590b35d5952646b821467cae4a85874d4bbea956f3df",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "log-scene"
+      }
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated-opacities_logit",
+      "path": "seed/mixed-sh4-eight-lobes-preallocated/opacities_logit.bin",
+      "bytes": 32,
+      "sha256": "3f2a0378ae19ac72f1a97d4e91f72d7fc3f80fa48935225c454603fb3bf4a14c",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          1
+        ],
+        "stride_bytes": [
+          4,
+          4
+        ],
+        "order": "C",
+        "units": "logit"
+      }
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated-features_dc",
+      "path": "seed/mixed-sh4-eight-lobes-preallocated/features_dc.bin",
+      "bytes": 96,
+      "sha256": "50f4f66bdba4c946ee706862caeb7e1c7fd02cc3d2ed4d6d38df746fc26d7052",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          3
+        ],
+        "stride_bytes": [
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-dc"
+      }
+    },
+    {
+      "id": "mixed-sh4-eight-lobes-preallocated-features_sh",
+      "path": "seed/mixed-sh4-eight-lobes-preallocated/features_sh.bin",
+      "bytes": 3840,
+      "sha256": "44575d0c79a93a95003d22fe11cb9bf5157e82807c510cbdcf02aacb5bba873b",
+      "kind": "tensor",
+      "tensor": {
+        "dtype": "f32",
+        "endian": "little",
+        "shape": [
+          8,
+          40,
+          3
+        ],
+        "stride_bytes": [
+          480,
+          12,
+          4
+        ],
+        "order": "C",
+        "units": "sh-sb"
+      }
+    },
+    {
+      "id": "step-00",
+      "path": "step/step-00.json",
+      "bytes": 1841,
+      "sha256": "3bfaebe4699b59baafec4a13d7757c1f1fc7612dd65ec20ad11d1dbd7d8ca55e",
+      "kind": "json"
+    },
+    {
+      "id": "step-01",
+      "path": "step/step-01.json",
+      "bytes": 1841,
+      "sha256": "5e14e202c153de4253435ebad9b0e18725dd95e9900f1d15e31dc8bea4935bf0",
+      "kind": "json"
+    },
+    {
+      "id": "step-02",
+      "path": "step/step-02.json",
+      "bytes": 1850,
+      "sha256": "088a249d5f79e739f1c0fd444ab229bf9b937dfbbf37f46c455a0ea61e865c55",
+      "kind": "json"
+    },
+    {
+      "id": "step-03",
+      "path": "step/step-03.json",
+      "bytes": 1847,
+      "sha256": "6959782330318e2b2bce5be2c1c71d2c9afc966739904d867046841017b229bb",
+      "kind": "json"
+    },
+    {
+      "id": "step-04",
+      "path": "step/step-04.json",
+      "bytes": 1844,
+      "sha256": "2746408ee1ceaaf11a409376a871701124eb62742c31c26df39ebabd670fe398",
+      "kind": "json"
+    },
+    {
+      "id": "step-05",
+      "path": "step/step-05.json",
+      "bytes": 1840,
+      "sha256": "30b709e6da34a1c94841490220a58730d0afecb717bc2a9d6710098ae85fcb61",
+      "kind": "json"
+    },
+    {
+      "id": "step-06",
+      "path": "step/step-06.json",
+      "bytes": 1843,
+      "sha256": "7d9f46f8319e3c30abff60229294fc72963da26178366739b58968befb977789",
+      "kind": "json"
+    },
+    {
+      "id": "step-07",
+      "path": "step/step-07.json",
+      "bytes": 1844,
+      "sha256": "87a3ab5a04bc5ef18101f4ffad67225b39402fae121384ca5a741e7c7e44eea9",
+      "kind": "json"
+    },
+    {
+      "id": "step-08",
+      "path": "step/step-08.json",
+      "bytes": 1837,
+      "sha256": "d8d3f70cbf1a25c7862c421d0421f69e2bbb73bb1cc74b6f0eeb84672edbd4a7",
+      "kind": "json"
+    },
+    {
+      "id": "step-09",
+      "path": "step/step-09.json",
+      "bytes": 1849,
+      "sha256": "61165357ec6d3c60e1985e9adcfae2f592e2d9363baed034495e49c24aa58a76",
+      "kind": "json"
+    },
+    {
+      "id": "step-10",
+      "path": "step/step-10.json",
+      "bytes": 1832,
+      "sha256": "316f224c8c051bb37ba8c5eab0090dac2df709eafb8bff4f893910b3b642ec84",
+      "kind": "json"
+    },
+    {
+      "id": "step-11",
+      "path": "step/step-11.json",
+      "bytes": 1847,
+      "sha256": "850fff5385b0d6331c90c622bd69329ad09385aca313186cc1f6bef469b916b2",
+      "kind": "json"
+    },
+    {
+      "id": "step-12",
+      "path": "step/step-12.json",
+      "bytes": 1843,
+      "sha256": "2244d06541c35ad5323a2b9e982a7ab82bef9471deed88bda15aa5ee4e9b2ead",
+      "kind": "json"
+    },
+    {
+      "id": "step-13",
+      "path": "step/step-13.json",
+      "bytes": 1854,
+      "sha256": "a701a6016293a1cf8dd39b9ed155f4f9e1d45c11b3cc4e1607bf3044d798a518",
+      "kind": "json"
+    },
+    {
+      "id": "step-14",
+      "path": "step/step-14.json",
+      "bytes": 1838,
+      "sha256": "2b6ba0303a3dd9385537b9228bdd5576044531f5ed4d74c741fda14ea5eb82bf",
+      "kind": "json"
+    },
+    {
+      "id": "step-15",
+      "path": "step/step-15.json",
+      "bytes": 1842,
+      "sha256": "aae1570190d75f0b17ff86c24c4ee70893f4dc97ede20263172bcd1a0bb5cbe5",
+      "kind": "json"
+    },
+    {
+      "id": "step-16",
+      "path": "step/step-16.json",
+      "bytes": 1134,
+      "sha256": "2e76fc5cc9a91f042f8b8a4e5baec0835519ce223d42658488c686682d68b8c0",
+      "kind": "json"
+    },
+    {
+      "id": "step-17",
+      "path": "step/step-17.json",
+      "bytes": 1131,
+      "sha256": "3d0b76713486ab2ab48dc28acaa50e4abf063e0245708e2764242fec3e8640d3",
+      "kind": "json"
+    },
+    {
+      "id": "step-18",
+      "path": "step/step-18.json",
+      "bytes": 1125,
+      "sha256": "bd19f675dacee6108c000c0e6ed7f1523e915c0e1ee0a4c24af84777a4d63a14",
+      "kind": "json"
+    },
+    {
+      "id": "step-19",
+      "path": "step/step-19.json",
+      "bytes": 1129,
+      "sha256": "704609bd7c236da4c8384f3991113ccbf8438f652aea674b53f415a2bb2ec8df",
+      "kind": "json"
+    },
+    {
+      "id": "step-20",
+      "path": "step/step-20.json",
+      "bytes": 1859,
+      "sha256": "aa1c6942093e94d72287cbccc17091dae3dac559faa75ea99b65b4c989b61c30",
+      "kind": "json"
+    },
+    {
+      "id": "step-21",
+      "path": "step/step-21.json",
+      "bytes": 1126,
+      "sha256": "9aabbc0ab31abd263271709686c7dd834a475bf118065fb5e7492de9ed983567",
+      "kind": "json"
+    },
+    {
+      "id": "step-22",
+      "path": "step/step-22.json",
+      "bytes": 1136,
+      "sha256": "9f1a356d7ddcfdb08db89e1ad92b6b92b73226c37f1d3eec4029f2c9c4c7ab69",
+      "kind": "json"
+    },
+    {
+      "id": "step-23",
+      "path": "step/step-23.json",
+      "bytes": 1137,
+      "sha256": "cc6e0944251ffad207b2f7876cc68c8a2744c17ca56fdf12d37939430b7df7a6",
+      "kind": "json"
+    },
+    {
+      "id": "step-24",
+      "path": "step/step-24.json",
+      "bytes": 1137,
+      "sha256": "809e402af495739b30fd227a194f61f9a0bcd1d70a4f937d94e40d04b2ed4074",
+      "kind": "json"
+    },
+    {
+      "id": "step-25",
+      "path": "step/step-25.json",
+      "bytes": 1827,
+      "sha256": "113912f9433e28d276b501a557583524d07912650d640142de8328f8082f05b9",
+      "kind": "json"
+    },
+    {
+      "id": "step-26",
+      "path": "step/step-26.json",
+      "bytes": 1887,
+      "sha256": "ca26ba51eb126fa210c2138b67418b594c5468d2a172c9ea5fb5353b89c85c48",
+      "kind": "json"
+    }
+  ]
+}

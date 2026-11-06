@@ -30,6 +30,7 @@ pub mod metashape;
 mod native_remainder_sort;
 pub mod native_uniform_schedule;
 pub mod nerfstudio;
+pub mod oracle_manifest;
 pub mod perf;
 pub mod ply;
 pub mod prepared;

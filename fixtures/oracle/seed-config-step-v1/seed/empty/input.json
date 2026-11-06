@@ -1,0 +1,68 @@
+{
+  "name": "empty",
+  "xyz": [],
+  "rgb": [],
+  "config": {
+    "cap_max": 16,
+    "min_init_fraction": 0.25,
+    "preallocate_splat_tensors": false,
+    "sh_degree": 0,
+    "sb_lobes": 0,
+    "scale_init": 0.3499999940395355,
+    "opacity_init": 0.10000000149011612
+  },
+  "stored_basis": {
+    "sh_cells": 0,
+    "sb_cells": 0,
+    "launches": [
+      {
+        "requested": -1,
+        "sh_degree": 0,
+        "sb_lobes": 0,
+        "sb_base": 0
+      },
+      {
+        "requested": 0,
+        "sh_degree": 0,
+        "sb_lobes": 0,
+        "sb_base": 0
+      },
+      {
+        "requested": 1,
+        "sh_degree": 0,
+        "sb_lobes": 0,
+        "sb_base": 0
+      },
+      {
+        "requested": 2,
+        "sh_degree": 0,
+        "sb_lobes": 0,
+        "sb_base": 0
+      },
+      {
+        "requested": 3,
+        "sh_degree": 0,
+        "sb_lobes": 0,
+        "sb_base": 0
+      },
+      {
+        "requested": 4,
+        "sh_degree": 0,
+        "sb_lobes": 0,
+        "sb_base": 0
+      },
+      {
+        "requested": 99,
+        "sh_degree": 0,
+        "sb_lobes": 0,
+        "sb_base": 0
+      }
+    ]
+  },
+  "color": {
+    "point_is_splat": true,
+    "point_linear": false,
+    "splat_linear": false
+  },
+  "error": "seed_splats: empty point cloud"
+}

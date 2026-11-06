@@ -261,3 +261,9 @@ observer，保存 raw/stdout/stderr，在同父目录独占 staging 校验后用
 真实并发发布单成功者及失败方保留完整同级 staging 均通过。required-GPU 完整
 verify **9/9（435.8 秒）**，112 fixtures；docs 75 features / 114 files / 744 links /
 26 error codes，代码 tip/合并对应本切片 FF 提交。
+
+S00.3 的[严格 typed oracle manifest](typed-oracle-manifest.md)已接入普通 fixture
+门禁和 seed/strategy/step consumers。bundle 保留原始配置与 host 观测，显式绑定
+shape/stride/hash、source/valid/capacity 和五组 quality；读取前完成预算与路径
+检查，读取时再次校验 hash。生产训练张量、会话随机流和 replay 仍开放，P5-F02
+保持当前。

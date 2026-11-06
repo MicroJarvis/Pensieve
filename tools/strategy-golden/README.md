@@ -18,3 +18,9 @@ JSON strings preserve the reference codec's positive-infinity tokens.
 The Rust test parses both codecs and compares canonical typed configurations.
 This proves these sixteen expansion cases, not training execution or every
 macro/resume/GUI-edit combination. The generator uses no GPU.
+
+
+`build.sh --qualities` additionally captures the five named `3dgs` quality defaults
+(default/low/medium/high/ultra) through the same pinned production API. It preserves
+the original JSON bytes, including the reference codec's positive `Infinity` tokens;
+the typed bundle repackager performs no global text substitution.
