@@ -3,7 +3,7 @@
 状态：**进行中**。`TrainingCheckpoint` 是单文件恢复基础，包含 schema/version、
 resolved TrainPlan digest、完整 sampler JSON、full-source 参数和 Adam step/
 一阶/二阶 moments。新写入快照还带 committed `generation` 和 payload
-`manifest_digest`；保存通过 `spirula-io::atomic::publish_bytes`，取消或写入
+`manifest_digest`，以及覆盖 plan/generation/manifest 的 `completion_marker`；保存通过 `spirula-io::atomic::publish_bytes`，取消或写入
 失败不会替换旧快照；加载先验证 schema、digest、数组长度、有限参数和可构造
 的 Gaussian，再发布恢复对象。
 
@@ -15,7 +15,7 @@ checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB�
 无界内存增长或错配帧序。保存也执行相同的参数上限和最终序列化大小检查。
 `TrainingWorker::resume_from_state` 已验证 sampler cursor
 和 committed step 恢复，并拒绝与数据集 train split 不匹配的快照；旧 schema-1
-读取时会从 payload 计算内存中的 manifest，generation marker 已接入单文件发布，
+读取时会从 payload 计算内存中的 manifest，generation/completion marker 已接入单文件发布（旧 schema-1 缺失 marker 时保持兼容读取），
 多文件 durability、完整共享会话恢复验收和旧格式前向写入映射仍待补齐。
 保存入口会在构造序列化 payload 和重新计算 manifest 前检查取消，已取消的快照不会
 进入原子发布路径。

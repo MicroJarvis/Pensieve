@@ -33,6 +33,9 @@ pub struct TrainingCheckpoint {
     /// Digest of the canonical payload excluding the generation and marker
     /// fields themselves.
     pub manifest_digest: String,
+    /// Commit marker covering the plan identity, generation, and payload
+    /// manifest. Older schema-1 files may omit this field and remain readable.
+    pub completion_marker: String,
     pub sampler: SamplerState,
     pub parameters: Vec<TrainableSplat>,
     pub adam: AdamState,
@@ -70,11 +73,13 @@ impl TrainingCheckpoint {
             plan_digest: plan.digest.clone(),
             generation: adam.step,
             manifest_digest: String::new(),
+            completion_marker: String::new(),
             sampler,
             parameters,
             adam,
         };
         checkpoint.manifest_digest = checkpoint.payload_digest()?;
+        checkpoint.completion_marker = checkpoint.expected_completion_marker();
         Ok(checkpoint)
     }
 
@@ -112,6 +117,13 @@ impl TrainingCheckpoint {
                 "checkpoint manifest does not match its payload",
             ));
         }
+        if self.completion_marker != self.expected_completion_marker() {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "completion_marker",
+                "checkpoint completion marker does not match its committed payload",
+            ));
+        }
         cancel.check()?;
         let mut object = payload.as_object().cloned().ok_or_else(|| {
             err(
@@ -124,6 +136,10 @@ impl TrainingCheckpoint {
         object.insert(
             "manifest_digest".into(),
             serde_json::json!(self.manifest_digest),
+        );
+        object.insert(
+            "completion_marker".into(),
+            serde_json::json!(self.completion_marker),
         );
         let value = serde_json::Value::Object(object);
         let bytes = serde_json::to_vec(&value).map_err(|_| {
@@ -272,6 +288,16 @@ impl TrainingCheckpoint {
                 )
             })?),
         };
+        let completion_marker = match object.get("completion_marker") {
+            None => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                err(
+                    ErrorCode::MalformedRecord,
+                    "completion_marker",
+                    "checkpoint completion marker is not a string",
+                )
+            })?),
+        };
         let checkpoint = Self::new(plan, sampler, parameters, adam)?;
         if generation.is_some_and(|value| value != checkpoint.generation) {
             return Err(err(
@@ -285,6 +311,13 @@ impl TrainingCheckpoint {
                 ErrorCode::IntegrityMismatch,
                 "manifest_digest",
                 "checkpoint manifest does not match its payload",
+            ));
+        }
+        if completion_marker.is_some_and(|value| value != checkpoint.completion_marker) {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "completion_marker",
+                "checkpoint completion marker does not match its committed payload",
             ));
         }
         Ok(checkpoint)
@@ -325,6 +358,22 @@ impl TrainingCheckpoint {
             )
         })?;
         Ok(sha256_hex(&canonical))
+    }
+
+    fn expected_completion_marker(&self) -> String {
+        let mut bytes = Vec::with_capacity(
+            b"spirula-checkpoint-commit-v1".len()
+                + self.plan_digest.len()
+                + self.manifest_digest.len()
+                + 16,
+        );
+        bytes.extend_from_slice(b"spirula-checkpoint-commit-v1");
+        bytes.extend_from_slice(&(self.plan_digest.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(self.plan_digest.as_bytes());
+        bytes.extend_from_slice(&self.generation.to_le_bytes());
+        bytes.extend_from_slice(&(self.manifest_digest.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(self.manifest_digest.as_bytes());
+        sha256_hex(&bytes)
     }
 }
 
@@ -571,6 +620,7 @@ mod tests {
         .unwrap();
         assert_eq!(checkpoint.generation, 0);
         assert!(!checkpoint.manifest_digest.is_empty());
+        assert!(!checkpoint.completion_marker.is_empty());
         let harness = spirula_io::TempHarness::new().unwrap();
         let path = harness.path().join("marked.json");
         checkpoint.save(&path, &plan, &CancelToken::new()).unwrap();
@@ -581,11 +631,31 @@ mod tests {
             value["manifest_digest"].as_str(),
             Some(checkpoint.manifest_digest.as_str())
         );
+        assert_eq!(
+            value["completion_marker"].as_str(),
+            Some(checkpoint.completion_marker.as_str())
+        );
         let restored = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap();
         assert_eq!(restored, checkpoint);
 
-        let mut tampered = value;
+        let mut legacy = value.clone();
+        legacy.as_object_mut().unwrap().remove("completion_marker");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let restored_legacy = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap();
+        assert_eq!(restored_legacy, checkpoint);
+
+        let mut tampered = value.clone();
         tampered["manifest_digest"] = serde_json::Value::String("wrong".into());
+        std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert_eq!(
+            TrainingCheckpoint::load(&path, &plan, &CancelToken::new())
+                .unwrap_err()
+                .code(),
+            ErrorCode::IntegrityMismatch
+        );
+
+        let mut tampered = value;
+        tampered["completion_marker"] = serde_json::Value::String("wrong".into());
         std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
         assert_eq!(
             TrainingCheckpoint::load(&path, &plan, &CancelToken::new())
