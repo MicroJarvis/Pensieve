@@ -6,9 +6,13 @@ use spirula_io::{
     SamplerState,
     atomic::{PublishOptions, publish_bytes},
 };
-use std::path::Path;
+use std::{io::Read, path::Path};
 
 const VERSION: u64 = 1;
+/// Hard upper bound for a serialized training snapshot.
+pub const MAX_CHECKPOINT_BYTES: usize = 512 * 1024 * 1024;
+/// Independent bound; the effective limit is also constrained by `max_splats`.
+pub const MAX_CHECKPOINT_PARAMETERS: usize = 1_000_000;
 
 fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -34,11 +38,22 @@ impl TrainingCheckpoint {
         adam: AdamState,
     ) -> Result<Self, DomainError> {
         plan.verify_digest()?;
-        if parameters.is_empty() || adam.first_len() != parameters.len() {
+        validate_parameter_count(plan, parameters.len())?;
+        if adam.first_len() != parameters.len() {
             return Err(err(
                 ErrorCode::InvalidArgument,
                 "parameters",
                 "checkpoint parameter and Adam counts differ",
+            ));
+        }
+        if parameters
+            .iter()
+            .any(|parameter| !parameter.finite() || parameter.to_splat().is_err())
+        {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "parameters",
+                "checkpoint parameters must be finite and valid Gaussians",
             ));
         }
         Ok(Self {
@@ -64,6 +79,7 @@ impl TrainingCheckpoint {
                 "checkpoint belongs to another plan",
             ));
         }
+        validate_parameter_count(plan, self.parameters.len())?;
         cancel.check()?;
         let value = serde_json::json!({
             "schema_version": self.schema_version,
@@ -79,19 +95,59 @@ impl TrainingCheckpoint {
                 "checkpoint serialization failed",
             )
         })?;
+        if bytes.len() > MAX_CHECKPOINT_BYTES {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "checkpoint_bytes",
+                "serialized checkpoint exceeds the admitted size limit",
+            ));
+        }
         publish_bytes(path, &bytes, PublishOptions::default().with_cancel(cancel)).map(|_| ())
     }
 
     pub fn load(path: &Path, plan: &TrainPlan, cancel: &CancelToken) -> Result<Self, DomainError> {
         plan.verify_digest()?;
         cancel.check()?;
-        let bytes = std::fs::read(path).map_err(|_| {
+        let file = std::fs::File::open(path).map_err(|_| {
             err(
                 ErrorCode::ReadFailed,
                 "checkpoint",
                 "checkpoint read failed",
             )
         })?;
+        if let Ok(metadata) = file.metadata()
+            && metadata.len() > MAX_CHECKPOINT_BYTES as u64
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "checkpoint_bytes",
+                "checkpoint exceeds the admitted size limit",
+            ));
+        }
+        // Read at most one byte beyond the limit. This also covers a file that
+        // is replaced after the metadata check.
+        let mut bytes = Vec::with_capacity(
+            file.metadata()
+                .ok()
+                .map(|metadata| metadata.len().min((MAX_CHECKPOINT_BYTES + 1) as u64) as usize)
+                .unwrap_or(0),
+        );
+        file.take((MAX_CHECKPOINT_BYTES as u64) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| {
+                err(
+                    ErrorCode::ReadFailed,
+                    "checkpoint",
+                    "checkpoint read failed",
+                )
+            })?;
+        if bytes.len() > MAX_CHECKPOINT_BYTES {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "checkpoint_bytes",
+                "checkpoint exceeds the admitted size limit",
+            ));
+        }
         cancel.check()?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
             err(
@@ -136,7 +192,7 @@ impl TrainingCheckpoint {
                 "sampler state missing",
             )
         })?)?;
-        let parameters = object
+        let parameter_values = object
             .get("parameters")
             .and_then(serde_json::Value::as_array)
             .ok_or_else(|| {
@@ -145,7 +201,9 @@ impl TrainingCheckpoint {
                     "parameters",
                     "checkpoint parameters missing",
                 )
-            })?
+            })?;
+        validate_parameter_count(plan, parameter_values.len())?;
+        let parameters = parameter_values
             .iter()
             .map(parse_parameter)
             .collect::<Result<Vec<_>, _>>()?;
@@ -157,6 +215,19 @@ impl TrainingCheckpoint {
         )?;
         Self::new(plan, sampler, parameters, adam)
     }
+}
+
+fn validate_parameter_count(plan: &TrainPlan, count: usize) -> Result<(), DomainError> {
+    let plan_limit = usize::try_from(plan.resolved.max_splats).unwrap_or(usize::MAX);
+    let limit = plan_limit.min(MAX_CHECKPOINT_PARAMETERS);
+    if count == 0 || count > limit {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "parameters",
+            format!("checkpoint parameter count {count} exceeds limit {limit}"),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_parameter(value: &serde_json::Value) -> Result<TrainableSplat, DomainError> {
@@ -274,5 +345,55 @@ mod tests {
                 .code(),
             ErrorCode::IntegrityMismatch
         );
+    }
+
+    #[test]
+    fn oversized_checkpoint_is_rejected_before_read_allocation() {
+        let harness = spirula_io::TempHarness::new().unwrap();
+        let path = harness.path().join("oversized.json");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((MAX_CHECKPOINT_BYTES as u64) + 1).unwrap();
+        let error = TrainingCheckpoint::load(&path, &plan(), &CancelToken::new()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::AllocationFailed);
+        assert_eq!(
+            error.context_value(ContextKey::Field),
+            Some("checkpoint_bytes")
+        );
+    }
+
+    #[test]
+    fn parameter_count_is_bound_by_resolved_plan_before_adam_use() {
+        let plan = resolve_train_plan_from_config(
+            TrainConfig {
+                cap_max: 1,
+                ..TrainConfig::default()
+            },
+            DatasetSummary {
+                dataset_id: "checkpoint-cap-test".into(),
+                train_images: 1,
+                eval_images: 0,
+                validation_images: 0,
+                point_count: 1,
+                max_width: 4,
+                max_height: 4,
+            },
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        let parameter = TrainableSplat {
+            mean: [0.0, 0.0, 1.0],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            scale_log: [-1.0; 3],
+            opacity_logit: -1.0,
+            dc: [0.0; 3],
+        };
+        let error = TrainingCheckpoint::new(
+            &plan,
+            SamplerState::new(7, &[0]).unwrap(),
+            vec![parameter; 2],
+            AdamState::new(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::AllocationFailed);
     }
 }

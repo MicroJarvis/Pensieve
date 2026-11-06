@@ -174,7 +174,7 @@ impl TrainableSplat {
             Vec3::from(self.dc),
         )
     }
-    fn finite(&self) -> bool {
+    pub(crate) fn finite(&self) -> bool {
         self.mean
             .iter()
             .chain(&self.rotation_wxyz)
