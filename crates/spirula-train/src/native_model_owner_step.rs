@@ -601,6 +601,17 @@ impl NativeModelOwnerStep {
                 "sampler config differs from admitted plan",
             ));
         }
+        // Initialization, schedule and update all consume this effective config.
+        // Loss/sampler fingerprints alone cannot bind those consumers to the
+        // signed plan. Reuse the complete, bit-aware config catalog comparison;
+        // callers must supply the already materialized plan.config values.
+        if !config.same_values(&plan_loaded.config) {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "plan.config",
+                "supplied effective TrainConfig differs from admitted plan.config",
+            ));
+        }
         // TrainerCore rounding policy; render-quantile expansion and deficit
         // scheduling still need separate consumers.
         let count = prepared.dataset().split.train.len();

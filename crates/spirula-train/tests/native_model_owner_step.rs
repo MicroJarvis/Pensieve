@@ -275,6 +275,113 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
 }
 
 #[test]
+fn native_owner_rejects_initialization_schedule_and_update_outside_plan_identity() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let config = owner_config();
+    let plan = plan_for(
+        &prepared,
+        config.clone(),
+        GpuCapabilitySnapshot::host_test(),
+    );
+    type ConfigChange = (&'static str, fn(&mut TrainConfig));
+    let changes: [ConfigChange; 15] = [
+        ("scale_init", |c| c.scale_init = Some(0.6)),
+        ("scale_init_unset", |c| c.scale_init = None),
+        ("opacity_init", |c| c.opacity_init = Some(0.4)),
+        ("cap_max", |c| c.cap_max = 64),
+        ("sh_degree", |c| c.sh_degree = 2),
+        ("means_lr", |c| c.means_lr *= 2.0),
+        ("features_sh_lr", |c| c.features_sh_lr *= 2.0),
+        ("max_steps", |c| c.max_steps = Some(8)),
+        ("num_iterations", |c| c.num_iterations = 8),
+        ("opacity_reg", |c| c.opacity_reg = 0.4),
+        ("reg_rendered_only", |c| {
+            c.reg_rendered_only = !c.reg_rendered_only
+        }),
+        ("splat_color_is_linear", |c| {
+            c.splat_color_is_linear = Some(true)
+        }),
+        ("background_color", |c| c.background_color = [0.1; 3]),
+        ("background_signed_zero", |c| c.background_color[0] = -0.0),
+        ("save_eval_images", |c| {
+            c.save_eval_images = !c.save_eval_images
+        }),
+    ];
+    for (field, change) in changes {
+        let mut other = config.clone();
+        change(&mut other);
+        let error = NativeModelOwnerStep::try_new(
+            plan.clone(),
+            other,
+            prepared.clone(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+        .err()
+        .unwrap_or_else(|| {
+            panic!("{field} outside the signed plan must reject before initialization")
+        });
+        assert_eq!(
+            error.code(),
+            ErrorCode::IntegrityMismatch,
+            "{field}: {error}"
+        );
+        assert_eq!(
+            error.context_value(spirula_core::ContextKey::Field),
+            Some("plan.config"),
+            "{field}: {error}"
+        );
+    }
+}
+
+#[test]
+fn native_owner_binds_materialized_config_instead_of_reexpanding_input() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let input = owner_config();
+    let unexpanded = plan_for(&prepared, input.clone(), GpuCapabilitySnapshot::host_test());
+    let mut request = TrainPlanRequest::new(
+        input.clone(),
+        unexpanded.dataset,
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    request.preset = "synthetic".into();
+    request.materialize_strategy = true;
+    let plan = resolve_train_plan(&request).unwrap();
+    let effective = spirula_core::LoadedTrainConfig::parse(&plan.config)
+        .unwrap()
+        .config;
+    assert!(input.use_ppisp);
+    assert!(!effective.use_ppisp);
+    let construct = |config| {
+        NativeModelOwnerStep::try_new(
+            plan.clone(),
+            config,
+            prepared.clone(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+    };
+    let error = construct(input)
+        .err()
+        .expect("raw preset input differs from resolved config");
+    assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+    let owner = construct(effective).expect("materialized config is the executable identity");
+    assert_eq!(owner.plan().digest, plan.digest);
+    assert_eq!(owner.lifecycle().logical_step(), 0);
+    assert_eq!(owner.sampler().cursor, 0);
+}
+
+#[test]
 fn host_budget_rejection_at_construction() {
     let cancel = CancelToken::new();
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();

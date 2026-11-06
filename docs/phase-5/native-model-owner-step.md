@@ -15,6 +15,12 @@ forward → native RGB loss → backward → lifecycle pre-step GPU/CPU 更新�
 - 初始化复用参考 seed/`ReferenceSplatModel::initialize`；拒绝
   `primitive!=3dgs`、量化/fused/split、progressive、非 per-splat、身份失配、
   非 pinhole/缺 pose·intrinsics/退化未位姿序列。
+- 在初始化模型、生命周期或 sampler 前，完整 251 字段有效配置必须与
+  `plan.config` 同值；复用 `TrainConfig::same_values`，包括 optional 和浮点
+  bits（区分正负零）。调用者传入 preset/macro 展开后的配置；owner 不重新
+  展开，不允许用同一 plan digest 更换初始化、LR horizon、正则或颜色配置。
+  既有 loss/sampler 专用错误保留，其余失配返回
+  `IntegrityMismatch / plan.config`。这不是已支持所有字段的声明。
 - **提交顺序**：`admit_commit_success`（可失败 sink 准入 + cancel）在 GPU/CPU
   update **之前**；update 成功后 `publish_commit_success` 仅推进 sampler/
   committed_step，无 sink I/O、无 cancel。sink OOM/oversized/cancel 不会启动
@@ -66,3 +72,31 @@ normalized radii 的 max 结果。当前仍是 opt-in owner 证据，默认 work
 [步内绑定](native-owner-score-binding.md)复用真实 forward/loss 产生 Max/Sum/Avg raw 统计，
 与模型更新一起提交；来源为更新前 model/frame/logical step。旧任意状态发布接口
 保留但明确拒绝。未应用 conditioning，不能代替生产 refinement score。
+
+## S01：完整有效配置绑定修复
+
+参考 pin `9a24f099` 的 `TrainerCore.cpp::seed_splats`（230 起）和
+`build_step_config`（555 起）使用同一有效 `TrainConfig`；既有
+[seed oracle](../../tools/seed-golden/README.md)及
+[schedule oracle](../../tools/native-step-schedule-golden/README.md)分别固定
+初始化和调度字段的实际数值 consumer。Rust 的独立配置参数和签名 plan
+是 Rust 的准入边界，不能由两个不同有效配置分别驱动。
+
+旧代码只核对 primitive、loss 和采样字段；新回归在修改 `scale_init` 后
+仍能用原计划成功构造，先实际复现失败。修复不增加序列化字段、估算公式、
+GPU buffer 或运行时依赖，也不修改历史计划/检查点；相同有效配置的成功
+路径和既有 typed error 保留。完整比较借用两个配置，不新增模型副本或
+全量 JSON 编码。
+
+回归覆盖 15 项初始化、容量/SH、LR/horizon/iterations、正则、颜色、optional、
+signed-zero 与暂未消费字段的失配；覆盖 synthetic preset 原始输入拒绝而
+materialized 配置接受。application 既有服务同样拒绝 LR 失配，只排放
+Started→Failed(0)，没有 StepCommitted、没有第二终态。真实 GPU 原有正常更新、
+失败后 settle/retry、跨 epoch 和 split-batch 测试继续运行。
+
+2026-11-07 / macOS / Apple M5 Max / Metal：owner focused **18/18**、application
+bridge **9/9**；固定参考 checkout、`SPIRULA_REQUIRE_RENDER_GPU=1` 下运行
+`cargo run -p spirula-xtask -- verify`，最终 **8/8 通过（213.4 秒）**，workspace
+tests 204.9 秒；110 fixtures / 8 formats、75 features / 109 docs / 696 links / 26
+error codes。首轮 workspace tests 通过，但新增测试的复杂类型被 clippy 拒绝；
+提取局部类型别名后，focused clippy 及上述完整复跑均通过。未放宽数值或失败门槛。

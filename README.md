@@ -79,6 +79,8 @@ Rust's ordered prefetch must be recorded as a difference until parity is proven.
 The [configuration oracle](tools/strategy-golden/README.md) now checks all 251
 effective fields across sixteen preset/override cases, including the reachable
 hidden `academic-baseline` preset. Explicit user fields survive preset expansion.
+The [native owner](docs/phase-5/native-model-owner-step.md) now binds all 251
+effective config fields to the admitted plan before initialization and update.
 Complete training memory admission remains open; these configuration checks
 do not establish executable strategy parity. [Prepared RGB8 input](docs/phase-5/prepared-dataset.md)
 now binds production training/resume to content and verifies the exact bytes

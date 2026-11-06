@@ -212,3 +212,9 @@ RGB/YUV、SSIM/BT 与多尺度 kernel；schema 5 准入 loss device scratch 和
 cancel/OOM/submit/timeout 保留 model/Adam/sampler/进度，清理后可重试。
 required-GPU 完整 verify **8/8 通过（281.6 秒）**，110 fixtures、75 features；
 S09 常驻、完整策略仍开放。
+
+S01 的[原生 owner 有效配置绑定](native-model-owner-step.md#s01完整有效配置绑定修复)
+补齐全部 251 字段与 `plan.config` 的同值校验：初始化、LR、正则或颜色等独立
+配置失配在初始化前拒绝，application 只产生 Failed(0)，不启动训练更新。
+未更改 plan/checkpoint 格式或 P5-F02 状态；required-GPU 完整 verify
+**8/8 通过（213.4 秒）**，owner **18/18**、application bridge **9/9**。

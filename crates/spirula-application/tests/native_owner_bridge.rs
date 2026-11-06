@@ -148,6 +148,38 @@ fn assert_no_progress_after_terminal(events: &[NativeOwnerBridgeEvent]) {
 }
 
 #[test]
+fn effective_config_mismatch_emits_only_started_and_failed_before_training() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let mut request = request_for(
+        &prepared,
+        owner_config(),
+        GpuCapabilitySnapshot::host_test(),
+        2,
+        NativeModelOwnerBudgets::default(),
+    );
+    request.config.means_lr *= 2.0;
+    let (report, labels) = collect_events(request, NativeOwnerBridgeMode::Cpu, &cancel);
+    assert_eq!(labels, ["Started", "Failed(0)"]);
+    assert_single_terminal(&report.events);
+    assert_no_progress_after_terminal(&report.events);
+    match report.terminal {
+        NativeOwnerBridgeTerminal::Failed {
+            steps_committed,
+            error,
+        } => {
+            assert_eq!(steps_committed, 0);
+            assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+            assert_eq!(
+                error.context_value(spirula_core::ContextKey::Field),
+                Some("plan.config")
+            );
+        }
+        other => panic!("config mismatch must fail before training: {other:?}"),
+    }
+}
+
+#[test]
 fn cpu_lifecycle_emits_started_commits_and_single_finished() {
     let cancel = CancelToken::new();
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
