@@ -260,9 +260,11 @@ P4-F10 passed all six real-GPU focused tests and the complete required-GPU
 workspace verification (8/8, 96.7 s) on Apple M5 Max / Metal. Portable u32 CAS
 accumulation has measured floating-point variation and explicit resource bounds.
 P5-F01 owns bounded training worker scheduling; P5-F02 owns the CPU loss/VJP/Adam
-reference chain and GPU forward/backward with host updates. Full GPU-resident
-optimization, complete-state checkpoint semantics and interactive training UI
-remain pending; early snapshot/resume and display probes do not close them.
+reference chain and GPU forward/backward with host updates. An opt-in
+[resident FP32 optimizer loop](docs/phase-5/native-resident-loop.md) now keeps
+packed parameters/moments/counters on GPU across warm steps and restores after
+post-write faults; full resident forward/loss/VJP integration, checkpoint
+semantics and interactive training UI remain pending.
 
 An early integration probe now connects the real GPU training slice to a Slint
 host-frame window; see [docs/phase-6/training-preview.md](docs/phase-6/training-preview.md).

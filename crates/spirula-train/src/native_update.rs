@@ -681,6 +681,23 @@ impl NativeFp32Optimizer {
         let steps = self.steps.clone();
         self.commit_with_steps(model, grad, packed, radii, config, &steps, false, cancel)
     }
+    /// Publish after one or more GPU-resident updates. Visits are taken from the
+    /// device pack (authoritative across repeated steps); host-relative single-step
+    /// visit deltas are not re-derived.
+    pub(crate) fn commit_resident(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        packed: &[u8],
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        let steps = self.steps.clone();
+        self.commit_with_steps_mode(
+            model, grad, packed, radii, config, &steps, false, true, cancel,
+        )
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_with_steps(
         &mut self,
@@ -691,6 +708,31 @@ impl NativeFp32Optimizer {
         config: NativeFp32UpdateConfig,
         expected_steps: &[i32],
         publish_steps: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        self.commit_with_steps_mode(
+            model,
+            grad,
+            packed,
+            radii,
+            config,
+            expected_steps,
+            publish_steps,
+            false,
+            cancel,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn commit_with_steps_mode(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        packed: &[u8],
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        expected_steps: &[i32],
+        publish_steps: bool,
+        device_visits: bool,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
         let cap = model.layout().capacity();
@@ -726,16 +768,21 @@ impl NativeFp32Optimizer {
             let at = 4 * (i * words + 4 * d);
             let step = i32::from_le_bytes(packed[at + 4..at + 8].try_into().expect("shape"));
             let visits = u32::from_le_bytes(packed[at + 8..at + 12].try_into().expect("shape"));
-            let old = self.visits[i];
-            let rendered = grad.opacities_logit[i] != 0.0;
-            let expected = if i < n {
-                ((old & 65535) + u32::from(rendered)).min(65535)
-                    | (if rendered { 0 } else { (old >> 16) + 1 }.min(65535) << 16)
+            let visits_ok = if device_visits {
+                (i >= n && visits == 0) || i < n
             } else {
-                0
+                let old = self.visits[i];
+                let rendered = grad.opacities_logit[i] != 0.0;
+                let expected = if i < n {
+                    ((old & 65535) + u32::from(rendered)).min(65535)
+                        | (if rendered { 0 } else { (old >> 16) + 1 }.min(65535) << 16)
+                } else {
+                    0
+                };
+                visits == expected
             };
             if step != expected_steps[i]
-                || visits != expected
+                || !visits_ok
                 || get_f32(packed, at).to_bits() != radius.to_bits()
                 || (i >= n && score.to_bits() != 0)
             {
@@ -743,19 +790,21 @@ impl NativeFp32Optimizer {
                     "native readback counter/radius/padding integrity mismatch",
                 ));
             }
-            let expected_grad = grad.means[i]
-                .iter()
-                .chain(&grad.quats_wxyz[i])
-                .chain(grad.scales_log[i].iter())
-                .chain(std::iter::once(&grad.opacities_logit[i]))
-                .chain(grad.features_dc[i].iter())
-                .chain(&grad.features_sh[i * (d - 14)..(i + 1) * (d - 14)]);
-            for (j, v) in expected_grad.enumerate() {
-                let expected = if config.zero_grad { 0 } else { v.to_bits() };
-                if get_f32(packed, 4 * (i * words + d + j)).to_bits() != expected {
-                    return Err(error(
-                        "native readback gradient consumption integrity mismatch",
-                    ));
+            if !device_visits {
+                let expected_grad = grad.means[i]
+                    .iter()
+                    .chain(&grad.quats_wxyz[i])
+                    .chain(grad.scales_log[i].iter())
+                    .chain(std::iter::once(&grad.opacities_logit[i]))
+                    .chain(grad.features_dc[i].iter())
+                    .chain(&grad.features_sh[i * (d - 14)..(i + 1) * (d - 14)]);
+                for (j, v) in expected_grad.enumerate() {
+                    let expected = if config.zero_grad { 0 } else { v.to_bits() };
+                    if get_f32(packed, 4 * (i * words + d + j)).to_bits() != expected {
+                        return Err(error(
+                            "native readback gradient consumption integrity mismatch",
+                        ));
+                    }
                 }
             }
         }

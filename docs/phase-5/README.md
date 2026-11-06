@@ -180,6 +180,9 @@ DISK ready-queue，不切换默认 worker，不关闭完整采样/progressive �
 forward/RGB/backward/lifecycle，默认 `TrainingWorker`/`GpuTrainingStep` 不变。
 同一 owner 的 B1/B2 Metal 回归已确认 effective regularizer 配置和 full-capacity
 max-radius 统计进入 optimizer；这仍是 opt-in 证据，不切换默认 worker。
+[native-resident-loop.md](native-resident-loop.md)进一步提供 opt-in 的 GPU-owned
+FP32 参数/moments/counter ping-pong、warm 多步更新、显式 snapshot/restore 和
+post-write failure 语义；forward/loss/VJP 常驻与默认 worker 仍开放。
 应用侧有界多步 opt-in 桥接见
 [../phase-6/native-owner-session-bridge.md](../phase-6/native-owner-session-bridge.md)
 （S21 先行；不新建 session SM、不切换默认 worker）。
