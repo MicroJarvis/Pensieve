@@ -27,6 +27,7 @@ name = "spirula-plan-compat-writer"
 version = "0.0.0"
 edition = "2024"
 [dependencies]
+serde_json = "1.0.154"
 spirula-core = { path = "$compat_source/crates/spirula-core" }
 spirula-io = { path = "$compat_source/crates/spirula-io" }
 spirula-render = { path = "$compat_source/crates/spirula-render" }
@@ -37,4 +38,9 @@ EOF
   # The writer has exited. Its empty advisory-lock sidecars are not fixtures.
   rm "$compat_output/$compat_family/default.checkpoint.json.spirula-lock" \
      "$compat_output/$compat_family/separate-horizons.checkpoint.json.spirula-lock"
+  if [ "$compat_family" = step-v3 ]; then
+    cp "$compat_tool/step-v3-exact.rs" "$compat_driver/src/main.rs"
+    cargo run --offline --manifest-path "$compat_driver/Cargo.toml" -- \
+      "$compat_output/$compat_family"
+  fi
 done

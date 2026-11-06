@@ -12,4 +12,8 @@ goldens or final PSNR/time benchmark data.
 
 Five writer families cover schema 1/2/3. `step-v3` was captured from the actual
 `0cfb101` writer before changing initialized model/count/capacity admission;
-the current schema-3 writer and its memory formula remain unchanged.
+schema 3 now reads with that frozen formula, while new plans use schema 4.
+`step-v3/exact-host.plan.json` reproduces the actual old writer at its exact
+600,998-byte host boundary. `memory-bounds.json` contains seven full breakdowns
+from the same writer across zero/many sources, odd/wide images, batches and cap.
+Neither observation edits the historical payloads or rebinds checkpoints.

@@ -20,12 +20,13 @@ worktree，复用现有服务；只有所属全局功能的全部门禁通过才
 下文模块、函数和状态名为**建议方案**；现有 API 能承载时直接扩展，不建第二套
 配置、调度器或应用状态机。普通 Rust 测试读取提交的小 golden，不依赖 C++ 运行时。
 
-工作从当前代码的实际缺口开始：`optimization.rs::run_gpu_dataset` 在打开真实
-context 前使用 `host_test` capability，覆盖 `max_steps`，采用统一 scale/logit/
-rotation 初态和默认 LossOptions/AdamOptions；CPU/GPU execute 已消费
-`StepSchedule` 的 committed-step 校验，生产默认 AdamOptions 也读取已签名
-`TrainPlan.config` 的基础分组学习率与 final-LR。完整 SH warmup、loss schedule、
-正则、量化和持久 device model buffer 仍未接入。
+工作从当前代码的实际缺口开始：`optimization.rs::run_gpu_dataset` 已在打开真实
+context 后读取能力快照，并保留显式 `max_steps`；它仍采用统一 scale/logit/
+rotation 初态。CPU/GPU execute 已消费 `StepSchedule` 的 committed-step 校验，
+生产默认 LossOptions/AdamOptions 读取已签名 `TrainPlan.config` 的组合损失、
+基础分组学习率与 final-LR；schema 4 计入配置损失与 typed snapshot 预算。
+完整参考初始化、SH warmup、loss schedule、正则、量化和持久 device model
+buffer 仍未接入默认 worker。
 `worker.rs::TrainingStep` 目前要求任何 Err 都不改变参数。后续原地 GPU 更新
 不能沿用这个无条件保证，必须在 S09 明确失败后的可继续性。
 

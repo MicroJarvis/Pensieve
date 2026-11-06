@@ -40,17 +40,17 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
 - `TrainPlan::memory_breakdown()` 的新计划实现已接入
   [owner-based admission](owner-memory-admission.md)：按当前 f64 host 类型计数，
   复用 render source×tile/pair-cap 界限，并分开总 device 峰值与单 buffer limit。
-  schema 3 的 `existing-sh0-step-payload-v1` 明确只涵盖现有 step payload；
+  schema 4 的 `existing-sh0-configured-loss-snapshot-v2` 明确只涵盖现有 step payload；
   **尚未满足完整 S01.3 的同时存活预算验收**。[GPU step 运行时修复](training-step-budgets.md)
   已接通 worker 剩余 host 预算及扣除存活资源后的 device 预算，复用 render
   preflight，计入实际 f64 参数/Adam、保存态及 update 临时数组。仍须扩展到
-  初始化/loader/增长/快照生命周期；不只用估计式边界单测，另有实际 GPU 峰值
+  初始化/loader/增长/编码快照生命周期；不只用估计式边界单测，另有实际 GPU 峰值
   和一步更新对照。
   旧 schema 的错误估计只保留在兼容读取中，不作为新计划准入依据。
 
 **执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
-不是实际训练消费者的能力证明。当前训练仍强制 SH0、默认 L2/Adam，GPU step
-未消费完整 schedule；因此 plan 承认 SH 1–3 或 perceptual loss 不代表它们已执行。
+不是实际训练消费者的能力证明。当前默认训练仍为 SH0/host Adam；已消费配置 RGB/YUV/L1/L2/SSIM
+与 LR horizon，GPU-native loss 和完整 schedule 仍开放；因此 plan 承认 SH 1–3 或 perceptual loss 不代表它们已执行。
 [完整复刻计划 S00–S04](spirula-3dgs-parity-plan.md) 要求逐字段 consumer/覆盖
 账本、真实 GPU 能力和内容 digest，后续不允许静默 ignore。P5-F08 已完成只
 保留原计划序列化/校验契约，新补强在当前 P5-F02 实施。

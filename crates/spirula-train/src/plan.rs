@@ -20,9 +20,10 @@ use spirula_gpu::{
 
 use crate::strategy::expand_train_config;
 
-pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 3;
+pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 4;
 pub const TRAIN_PLAN_DIGEST_VERSION: &str = "sha256-canonical-json-v1";
-pub const TRAIN_PLAN_MEMORY_CONTRACT: &str = "existing-sh0-step-payload-v1";
+pub const TRAIN_PLAN_MEMORY_CONTRACT: &str = "existing-sh0-configured-loss-snapshot-v2";
+const HISTORICAL_STEP_MEMORY_CONTRACT: &str = "existing-sh0-step-payload-v1";
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -167,8 +168,9 @@ pub struct PlanBudget {
 }
 
 /// Checked payload bounds for the existing SH0 step, split by owner/lifetime.
-/// Loader cache/decode, parsed inputs, growth, higher SH and snapshot owners
-/// are outside this scope; runtime steps also charge actual Vec capacities.
+/// Loader cache/decode, parsed inputs, growth, higher SH and snapshot encoding
+/// are outside this scope; typed snapshots are included in current plans.
+/// Runtime steps also charge actual Vec capacities.
 /// Historical plans expose their frozen estimator for compatibility only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanMemoryBreakdown {
@@ -379,7 +381,8 @@ enum PlanFormat {
     StrategyInitialV1,
     StrategyV1,
     BudgetV2,
-    CurrentV3,
+    StepV3,
+    CurrentV4,
 }
 
 impl PlanFormat {
@@ -387,14 +390,19 @@ impl PlanFormat {
         match self {
             Self::LegacyV1 | Self::StrategyInitialV1 | Self::StrategyV1 => 1,
             Self::BudgetV2 => 2,
-            Self::CurrentV3 => TRAIN_PLAN_SCHEMA_VERSION,
+            Self::StepV3 => 3,
+            Self::CurrentV4 => TRAIN_PLAN_SCHEMA_VERSION,
         }
     }
 
     fn read(schema: u64, object: &Map<String, Value>) -> Result<Self, DomainError> {
-        if schema == TRAIN_PLAN_SCHEMA_VERSION
-            && object.get("memory_contract").and_then(Value::as_str)
-                != Some(TRAIN_PLAN_MEMORY_CONTRACT)
+        let expected_contract = match schema {
+            3 => Some(HISTORICAL_STEP_MEMORY_CONTRACT),
+            TRAIN_PLAN_SCHEMA_VERSION => Some(TRAIN_PLAN_MEMORY_CONTRACT),
+            _ => None,
+        };
+        if expected_contract.is_some()
+            && object.get("memory_contract").and_then(Value::as_str) != expected_contract
         {
             return Err(error(
                 ErrorCode::UnsupportedVersion,
@@ -411,8 +419,9 @@ impl PlanFormat {
             (1, false, false) => Ok(Self::LegacyV1),
             (1, true, true) => Ok(Self::StrategyV1),
             (2, true, true) => Ok(Self::BudgetV2),
-            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV3),
-            (1 | 2 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
+            (3, true, true) => Ok(Self::StepV3),
+            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV4),
+            (1 | 2 | 3 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
                 ErrorCode::MalformedRecord,
                 "plan_layout",
                 "plan contains incomplete strategy fields",
@@ -529,7 +538,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     };
     let config_json = config.to_current_json()?;
     let mut plan = TrainPlan {
-        format: PlanFormat::CurrentV3,
+        format: PlanFormat::CurrentV4,
         schema_version: TRAIN_PLAN_SCHEMA_VERSION,
         digest_version: TRAIN_PLAN_DIGEST_VERSION.to_owned(),
         config: config_json,
@@ -597,9 +606,11 @@ impl TrainPlan {
                 "legacy plans have historical aggregate estimates; re-admit explicitly for a current breakdown",
             ));
         }
-        if self.format == PlanFormat::CurrentV3 {
+        if self.format == PlanFormat::CurrentV4 {
             let config = LoadedTrainConfig::parse(&self.config)?.config;
             estimate_memory(&self.dataset, &self.resolved, &config)
+        } else if self.format == PlanFormat::StepV3 {
+            historical_step_memory(&self.dataset, &self.resolved)
         } else {
             historical_strategy_memory(&self.dataset, &self.resolved)
         }
@@ -608,11 +619,15 @@ impl TrainPlan {
     /// Old plans keep their signed payload, historical estimates, and stop
     /// horizon. Re-admission is explicit and changes checkpoint identity.
     pub fn is_legacy(&self) -> bool {
-        self.format != PlanFormat::CurrentV3
+        self.format != PlanFormat::CurrentV4
     }
 
     pub fn memory_contract(&self) -> Option<&'static str> {
-        (self.format == PlanFormat::CurrentV3).then_some(TRAIN_PLAN_MEMORY_CONTRACT)
+        match self.format {
+            PlanFormat::CurrentV4 => Some(TRAIN_PLAN_MEMORY_CONTRACT),
+            PlanFormat::StepV3 => Some(HISTORICAL_STEP_MEMORY_CONTRACT),
+            _ => None,
+        }
     }
 
     /// Resolve the stored effective config against a new live GPU snapshot.
@@ -804,11 +819,11 @@ impl TrainPlan {
                 .expect("resolved object")
                 .remove("max_steps");
         }
-        if self.format == PlanFormat::CurrentV3 {
-            payload.as_object_mut().expect("plan object").insert(
-                "memory_contract".into(),
-                Value::String(TRAIN_PLAN_MEMORY_CONTRACT.into()),
-            );
+        if let Some(contract) = self.memory_contract() {
+            payload
+                .as_object_mut()
+                .expect("plan object")
+                .insert("memory_contract".into(), Value::String(contract.into()));
         }
         payload
     }
@@ -1525,6 +1540,155 @@ fn historical_strategy_memory(
     })
 }
 
+// Frozen 0cfb101 schema-3 contract. Later snapshot/default-loss owners need
+// their own schema; loading old signed bytes must not re-admit them implicitly.
+fn historical_step_memory(
+    dataset: &DatasetSummary,
+    resolved: &ResolvedTrainOptions,
+) -> Result<PlanMemoryBreakdown, DomainError> {
+    // 0cfb101 used 64-bit host layouts and these literal shader byte lengths.
+    // Later render fields/shader edits must not change historical validation.
+    let sources = dataset.point_count.max(1);
+    let width = u64::from(dataset.max_width);
+    let height = u64::from(dataset.max_height);
+    let pixels = width * height;
+    let tiles = width.div_ceil(8) * height.div_ceil(8);
+    if sources > i32::MAX as u64
+        || width == 0
+        || height == 0
+        || width > 65_535
+        || height > 65_535
+        || pixels > 4_000_000
+        || tiles > 1_000_000
+    {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "image_size",
+            "historical step shape exceeds schema-3 limits",
+        ));
+    }
+    // All stage arithmetic below is bounded by the checked shape limits;
+    // image batch multiplication is separately checked below.
+    let pairs = (sources * tiles).min(1_000_000);
+    let bins = 2 * (140 * sources + 16 * pairs + 256);
+    let sorted = 16 * pairs + 8 * tiles + 16 * pixels + 256;
+    let sort_host = 80 * pairs + 128 * sources + 24 * tiles + 48 * pixels + 8192;
+    let pack = 64 * sources + 16 * pairs + 8 * tiles + 64;
+    let composite_host = 24 * sources + 2 * pack + 88 * pixels + 8192;
+    let forward_host = (256 * sources + 32 * pairs + 4096)
+        .max(bins + sort_host)
+        .max(bins + sorted + composite_host)
+        + 8 * sources
+        + 256;
+    let forward_retained = 288 * sources + 48 * pairs + 8 * tiles + 72 * pixels + 1024;
+    let sort_state = 32 + 16 * pairs + 64 * pairs.div_ceil(64) + 8 * tiles + 64 * sources;
+    let sort_input = 32 + 64 * sources + 8 * pairs;
+    let sort_readback = 16 * pairs + 8 * tiles;
+    let scan_steps = if sources <= 1 {
+        0
+    } else {
+        64 - (sources - 1).leading_zeros() as u64
+    };
+    let forward_gpu = (64 * sources * 5 + 256 + 32 * (scan_steps + 1))
+        .max(16 * pairs + 64 * sources + 32)
+        .max(2 * sort_input + 2 * sort_state + sort_readback + 4096)
+        .max(sort_state + 32 * pixels + 256)
+        .max(2 * pack + 64 * pixels + 4096);
+    let raster_input = pack + 32 * pixels;
+    let raster_output = 64 * (sources + 1);
+    let raster_retained = 120 * sources + 512;
+    let raster_host =
+        2 * raster_input + raster_output + raster_retained + pairs + 24 * sources + 4096 + 2 * 4539;
+    let parameter_input = 128 * sources + 128;
+    let parameter_output = 64 * sources;
+    let parameter_host =
+        2 * parameter_input + parameter_output + 120 * sources + 256 + 4096 + 2 * 4644;
+    let backward_host = raster_host.max(raster_retained + parameter_host);
+    let backward_gpu = (2 * raster_input + 2 * raster_output + 4096)
+        .max(2 * parameter_input + 2 * parameter_output + 4096);
+    let max_buffer = [
+        64 * sources + 128,
+        8 * pairs,
+        sort_state,
+        sort_input,
+        sort_readback,
+        pack,
+        32 * pixels,
+        raster_input,
+        raster_output,
+        parameter_input,
+        parameter_output,
+    ]
+    .into_iter()
+    .max()
+    .expect("nonempty historical bounds");
+    let mul = |count: u64, stride: u64| {
+        count.checked_mul(stride).ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "training payload estimate overflow",
+            )
+        })
+    };
+    let add = |parts: &[u64]| PlanMemoryBreakdown::add(parts, "host_bytes");
+    // Historical SH0 parameters and moment arrays each contain fourteen f64s.
+    let model_parameter_bytes = mul(sources, 112)?;
+    let moment_bytes = mul(sources, 112)?;
+    let adam_bytes = add(&[moment_bytes, moment_bytes, 64])?;
+    let gradient_bytes = add(&[mul(sources, 120)?, 256])?;
+    let request_bytes = mul(sources, 112)?;
+    let image_bytes = mul(
+        mul(pixels, 3)?,
+        dataset.train_images.min(resolved.max_train_batch_size),
+    )?;
+    let supervision_bytes = mul(pixels, 24)?;
+    let pixel_gradient_bytes = mul(pixels, 48)?;
+    let base = add(&[model_parameter_bytes, adam_bytes, gradient_bytes])?;
+    let during_forward = add(&[base, request_bytes, forward_host])?;
+    let during_loss = add(&[
+        base,
+        request_bytes,
+        forward_retained,
+        supervision_bytes,
+        pixel_gradient_bytes,
+    ])?;
+    let during_backward = add(&[
+        base,
+        request_bytes,
+        forward_retained,
+        pixel_gradient_bytes,
+        backward_host,
+    ])?;
+    let optimizer_update_bytes = add(&[model_parameter_bytes, moment_bytes, moment_bytes])?;
+    let during_update = add(&[base, optimizer_update_bytes])?;
+    Ok(PlanMemoryBreakdown {
+        model_parameter_bytes,
+        sh_bytes: 0,
+        adam_bytes,
+        image_bytes,
+        supervision_bytes,
+        sort_pair_bytes: mul(pairs, 16)?,
+        forward_state_bytes: forward_retained,
+        growth_migration_bytes: 0,
+        snapshot_bytes: 0,
+        host_peak_bytes: add(&[
+            image_bytes,
+            during_forward
+                .max(during_loss)
+                .max(during_backward)
+                .max(during_update),
+        ])?,
+        device_peak_bytes: forward_gpu.max(backward_gpu),
+        max_buffer_bytes: max_buffer,
+        gradient_bytes,
+        request_bytes,
+        optimizer_update_bytes,
+        render_forward_host_peak_bytes: forward_host,
+        render_backward_host_peak_bytes: backward_host,
+    })
+}
+
 fn estimate_memory(
     dataset: &DatasetSummary,
     resolved: &ResolvedTrainOptions,
@@ -1850,6 +2014,51 @@ mod tests {
             max_height: 48,
         }
     }
+    #[test]
+    fn frozen_schema3_memory_matches_archived_writer_across_shapes() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/train-plan/step-v3/memory-bounds.json"
+        ))
+        .unwrap();
+        for case in cases.as_array().unwrap() {
+            let config = TrainConfig {
+                sh_degree: 0,
+                cap_max: 64,
+                max_train_batch_size: case["batch"].as_i64().unwrap() as i32,
+                ..Default::default()
+            };
+            let dataset = DatasetSummary {
+                point_count: case["points"].as_u64().unwrap(),
+                max_width: case["width"].as_u64().unwrap() as u32,
+                max_height: case["height"].as_u64().unwrap() as u32,
+                train_images: case["train_images"].as_u64().unwrap(),
+                ..dataset()
+            };
+            let memory =
+                historical_step_memory(&dataset, &resolve_options(&config).unwrap()).unwrap();
+            let actual = json!({
+                "model_parameter_bytes": memory.model_parameter_bytes,
+                "sh_bytes": memory.sh_bytes,
+                "adam_bytes": memory.adam_bytes,
+                "image_bytes": memory.image_bytes,
+                "supervision_bytes": memory.supervision_bytes,
+                "sort_pair_bytes": memory.sort_pair_bytes,
+                "forward_state_bytes": memory.forward_state_bytes,
+                "growth_migration_bytes": memory.growth_migration_bytes,
+                "snapshot_bytes": memory.snapshot_bytes,
+                "host_peak_bytes": memory.host_peak_bytes,
+                "device_peak_bytes": memory.device_peak_bytes,
+                "max_buffer_bytes": memory.max_buffer_bytes,
+                "gradient_bytes": memory.gradient_bytes,
+                "request_bytes": memory.request_bytes,
+                "optimizer_update_bytes": memory.optimizer_update_bytes,
+                "render_forward_host_peak_bytes": memory.render_forward_host_peak_bytes,
+                "render_backward_host_peak_bytes": memory.render_backward_host_peak_bytes,
+            });
+            assert_eq!(actual, case["memory"], "shape {case}");
+        }
+    }
+
     #[test]
     fn default_resolves_and_roundtrips_digest() {
         let plan = resolve_train_plan_from_config(

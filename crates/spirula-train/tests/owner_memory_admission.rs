@@ -128,7 +128,7 @@ fn source_points_are_not_silently_truncated_to_cap_max_in_resource_math() {
 #[test]
 fn payload_scope_is_versioned_and_cannot_be_omitted_or_relabelled() {
     let plan = resolve_train_plan(&request()).unwrap();
-    assert_eq!(plan.schema_version, 3);
+    assert_eq!(plan.schema_version, 4);
     assert_eq!(
         plan.memory_contract(),
         Some(spirula_train::TRAIN_PLAN_MEMORY_CONTRACT)
@@ -137,6 +137,7 @@ fn payload_scope_is_versioned_and_cannot_be_omitted_or_relabelled() {
         None,
         Some("full-training-memory"),
         Some("existing-sh0-step-payload-v0"),
+        Some("existing-sh0-step-payload-v1"),
     ] {
         let mut payload: serde_json::Value =
             serde_json::from_str(&plan.to_json().unwrap()).unwrap();

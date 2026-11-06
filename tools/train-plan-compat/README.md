@@ -13,6 +13,11 @@ recreates an expected plan digest by hand.
 | `strategy-v2` | `8244a0cac7b1ae0cbbb2950b836f3216ad4ded57` | Schema 2 introduced for compatibility preservation, with the same estimator |
 | `step-v3` | `0cfb1016e2c2eafac85b4b55ba1f45df87c00adf` | Schema 3 with `existing-sh0-step-payload-v1`, render owner bounds and separate per-buffer limits |
 
+The schema-3 observer additionally writes `exact-host.plan.json` at its real
+600,998-byte host admission boundary and seven allocation-free shape breakdowns
+in `memory-bounds.json`. `step-v3-exact.rs` calls the archived writer; it contains
+no replacement estimator. New runtime writers use schema 4; schema 3 is frozen.
+
 Each family has default and `num_iterations=100,max_steps=3` cases. The script
 exports committed Rust sources with `git archive`, creates a disposable external
 driver, and runs offline using the existing Cargo registry cache. No historical

@@ -167,7 +167,7 @@ fn live_readmission_is_explicit_and_keeps_old_checkpoint_identity() {
         (STRATEGY_INITIAL_HORIZONS, true),
         (STRATEGY_HORIZONS, true),
         (STRATEGY_V2_HORIZONS, true),
-        (STEP_V3_HORIZONS, false),
+        (STEP_V3_HORIZONS, true),
     ] {
         let old = TrainPlan::from_json(text).unwrap();
         assert_eq!(old.is_legacy(), historical);
@@ -264,4 +264,48 @@ fn historical_worker_resume_preserves_stop_horizon_and_restored_adam() {
         assert_eq!(step.adam.step, 2);
         assert_eq!(worker.sampler().cursor, 1);
     }
+}
+
+#[test]
+fn archived_schema3_exact_host_budget_preserves_original_admission() {
+    assert_eq!(
+        TrainPlan::from_json(STEP_V3)
+            .unwrap()
+            .memory_breakdown()
+            .unwrap()
+            .host_peak_bytes,
+        600_998
+    );
+    let text = include_str!("../../../fixtures/train-plan/step-v3/exact-host.plan.json");
+    let plan = TrainPlan::from_json(text).unwrap();
+    assert_eq!(plan.schema_version, 3);
+    assert_eq!(plan.budget.host_bytes, 600_998);
+    assert_eq!(plan.memory_breakdown().unwrap().host_peak_bytes, 600_998);
+    assert_eq!(plan.memory_breakdown().unwrap().snapshot_bytes, 0);
+    assert_eq!(plan.to_json().unwrap(), text);
+    assert!(plan.is_legacy());
+    let request = spirula_train::TrainPlanRequest::new(
+        spirula_core::LoadedTrainConfig::parse(&plan.config)
+            .unwrap()
+            .config,
+        plan.dataset.clone(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    let current = spirula_train::resolve_train_plan(&request).unwrap();
+    assert_eq!(
+        current.schema_version,
+        spirula_train::TRAIN_PLAN_SCHEMA_VERSION
+    );
+    assert!(current.memory_breakdown().unwrap().host_peak_bytes > plan.budget.host_bytes);
+    assert!(current.memory_breakdown().unwrap().snapshot_bytes > 0);
+    assert_ne!(current.digest, plan.digest);
+    assert_ne!(current.memory_contract(), plan.memory_contract());
+    let mut request = request;
+    request.budget.host_bytes = plan.budget.host_bytes;
+    assert_eq!(
+        spirula_train::resolve_train_plan(&request)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ValueOutOfRange
+    );
 }
