@@ -5,6 +5,7 @@ use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use spirula_io::{
     SamplerState,
     atomic::{PublishOptions, publish_bytes},
+    sha256_hex,
 };
 use std::{io::Read, path::Path};
 
@@ -25,6 +26,13 @@ fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError 
 pub struct TrainingCheckpoint {
     pub schema_version: u64,
     pub plan_digest: String,
+    /// Monotonic committed generation. The current worker uses Adam's
+    /// committed step as its generation until refinement adds a separate
+    /// model-generation counter.
+    pub generation: u64,
+    /// Digest of the canonical payload excluding the generation and marker
+    /// fields themselves.
+    pub manifest_digest: String,
     pub sampler: SamplerState,
     pub parameters: Vec<TrainableSplat>,
     pub adam: AdamState,
@@ -57,13 +65,17 @@ impl TrainingCheckpoint {
                 "checkpoint parameters must be finite and valid Gaussians",
             ));
         }
-        Ok(Self {
+        let mut checkpoint = Self {
             schema_version: VERSION,
             plan_digest: plan.digest.clone(),
+            generation: adam.step,
+            manifest_digest: String::new(),
             sampler,
             parameters,
             adam,
-        })
+        };
+        checkpoint.manifest_digest = checkpoint.payload_digest()?;
+        Ok(checkpoint)
     }
 
     pub fn save(
@@ -81,14 +93,35 @@ impl TrainingCheckpoint {
             ));
         }
         validate_parameter_count(plan, self.parameters.len())?;
+        if self.generation != self.adam.step {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "generation",
+                "checkpoint generation differs from committed Adam step",
+            ));
+        }
+        let payload = self.payload_value();
+        if self.manifest_digest != self.payload_digest_from(&payload)? {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "manifest_digest",
+                "checkpoint manifest does not match its payload",
+            ));
+        }
         cancel.check()?;
-        let value = serde_json::json!({
-            "schema_version": self.schema_version,
-            "plan_digest": self.plan_digest,
-            "sampler": self.sampler.to_json(),
-            "parameters": self.parameters.iter().map(|p| serde_json::json!({"mean":p.mean,"rotation_wxyz":p.rotation_wxyz,"scale_log":p.scale_log,"opacity_logit":p.opacity_logit,"dc":p.dc})).collect::<Vec<_>>(),
-            "adam": self.adam.checkpoint_value(),
-        });
+        let mut object = payload.as_object().cloned().ok_or_else(|| {
+            err(
+                ErrorCode::Internal,
+                "checkpoint",
+                "checkpoint payload is not an object",
+            )
+        })?;
+        object.insert("generation".into(), serde_json::json!(self.generation));
+        object.insert(
+            "manifest_digest".into(),
+            serde_json::json!(self.manifest_digest),
+        );
+        let value = serde_json::Value::Object(object);
         let bytes = serde_json::to_vec(&value).map_err(|_| {
             err(
                 ErrorCode::Internal,
@@ -215,7 +248,67 @@ impl TrainingCheckpoint {
                 .ok_or_else(|| err(ErrorCode::MalformedRecord, "adam", "Adam state missing"))?,
             parameters.len(),
         )?;
-        Self::new(plan, sampler, parameters, adam)
+        let generation = match object.get("generation") {
+            None => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                err(
+                    ErrorCode::MalformedRecord,
+                    "generation",
+                    "checkpoint generation is not an unsigned integer",
+                )
+            })?),
+        };
+        let manifest_digest = match object.get("manifest_digest") {
+            None => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                err(
+                    ErrorCode::MalformedRecord,
+                    "manifest_digest",
+                    "checkpoint manifest digest is not a string",
+                )
+            })?),
+        };
+        let checkpoint = Self::new(plan, sampler, parameters, adam)?;
+        if generation.is_some_and(|value| value != checkpoint.generation) {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "generation",
+                "checkpoint generation does not match committed Adam step",
+            ));
+        }
+        if manifest_digest.is_some_and(|value| value != checkpoint.manifest_digest) {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "manifest_digest",
+                "checkpoint manifest does not match its payload",
+            ));
+        }
+        Ok(checkpoint)
+    }
+
+    fn payload_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": self.schema_version,
+            "plan_digest": self.plan_digest,
+            "sampler": self.sampler.to_json(),
+            "parameters": self.parameters.iter().map(|p| serde_json::json!({"mean":p.mean,"rotation_wxyz":p.rotation_wxyz,"scale_log":p.scale_log,"opacity_logit":p.opacity_logit,"dc":p.dc})).collect::<Vec<_>>(),
+            "adam": self.adam.checkpoint_value(),
+        })
+    }
+
+    fn payload_digest(&self) -> Result<String, DomainError> {
+        self.payload_digest_from(&self.payload_value())
+    }
+
+    fn payload_digest_from(&self, payload: &serde_json::Value) -> Result<String, DomainError> {
+        let bytes = serde_json::to_vec(payload).map_err(|_| {
+            err(
+                ErrorCode::Internal,
+                "manifest_digest",
+                "checkpoint manifest serialization failed",
+            )
+        })?;
+        Ok(sha256_hex(&bytes))
     }
 }
 
@@ -441,6 +534,48 @@ mod tests {
         assert_eq!(
             error.context_value(ContextKey::Field),
             Some("sampler.frame_indices")
+        );
+    }
+
+    #[test]
+    fn generation_and_manifest_round_trip_and_tamper_rejection() {
+        let plan = plan();
+        let checkpoint = TrainingCheckpoint::new(
+            &plan,
+            SamplerState::new(7, &[0]).unwrap(),
+            vec![TrainableSplat {
+                mean: [0.0, 0.0, 1.0],
+                rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+                scale_log: [-1.0; 3],
+                opacity_logit: -1.0,
+                dc: [0.0; 3],
+            }],
+            AdamState::new(1),
+        )
+        .unwrap();
+        assert_eq!(checkpoint.generation, 0);
+        assert!(!checkpoint.manifest_digest.is_empty());
+        let harness = spirula_io::TempHarness::new().unwrap();
+        let path = harness.path().join("marked.json");
+        checkpoint.save(&path, &plan, &CancelToken::new()).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["generation"], 0);
+        assert_eq!(
+            value["manifest_digest"].as_str(),
+            Some(checkpoint.manifest_digest.as_str())
+        );
+        let restored = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap();
+        assert_eq!(restored, checkpoint);
+
+        let mut tampered = value;
+        tampered["manifest_digest"] = serde_json::Value::String("wrong".into());
+        std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert_eq!(
+            TrainingCheckpoint::load(&path, &plan, &CancelToken::new())
+                .unwrap_err()
+                .code(),
+            ErrorCode::IntegrityMismatch
         );
     }
 }

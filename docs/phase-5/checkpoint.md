@@ -2,7 +2,8 @@
 
 状态：**进行中**。`TrainingCheckpoint` 是单文件恢复基础，包含 schema/version、
 resolved TrainPlan digest、完整 sampler JSON、full-source 参数和 Adam step/
-一阶/二阶 moments。保存通过 `spirula-io::atomic::publish_bytes`，取消或写入
+一阶/二阶 moments。新写入快照还带 committed `generation` 和 payload
+`manifest_digest`；保存通过 `spirula-io::atomic::publish_bytes`，取消或写入
 失败不会替换旧快照；加载先验证 schema、digest、数组长度、有限参数和可构造
 的 Gaussian，再发布恢复对象。
 
@@ -13,8 +14,9 @@ checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB�
 规模一致；超限或身份不一致在恢复状态发布前返回稳定错误，避免由不可信快照驱动
 无界内存增长或错配帧序。保存也执行相同的参数上限和最终序列化大小检查。
 `TrainingWorker::resume_from_state` 已验证 sampler cursor
-和 committed step 恢复，并拒绝与数据集 train split 不匹配的快照；generation
-marker、多文件 durability、完整共享会话恢复验收和旧格式兼容仍待补齐。
+和 committed step 恢复，并拒绝与数据集 train split 不匹配的快照；旧 schema-1
+读取时会从 payload 计算内存中的 manifest，generation marker 已接入单文件发布，
+多文件 durability、完整共享会话恢复验收和旧格式前向写入映射仍待补齐。
 
 早期 application/CLI/UI resume 入口已经存在，尚未完成完整参考策略状态恢复、
 跨格式映射、新进程全策略对照和 generation 发布。
@@ -22,6 +24,7 @@ marker、多文件 durability、完整共享会话恢复验收和旧格式兼容
 counter、refinement、CPU/GPU RNG、渐进/采样和内容身份等缺项。保留 schema1
 读取，但不能把其加载成功提升为完整策略恢复；严格恢复缺关键状态须拒绝。
 
-测试覆盖 atomic round-trip、plan digest 绑定、sampler 训练集规模绑定、参数/moment
-长度校验、参数数量/文件大小上限和 semantic tampering rejection。完整训练恢复和
+测试覆盖 atomic round-trip、generation/manifest round-trip 与篡改、plan digest 绑定、
+sampler 训练集规模绑定、参数/moment 长度校验、参数数量/文件大小上限和 semantic
+tampering rejection。完整训练恢复和
 新进程 `N+M` 对照属于 P5-F07。
