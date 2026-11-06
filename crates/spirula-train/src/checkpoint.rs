@@ -298,6 +298,14 @@ impl TrainingCheckpoint {
                 )
             })?),
         };
+        let mut raw_payload = object.clone();
+        raw_payload.remove("generation");
+        raw_payload.remove("manifest_digest");
+        raw_payload.remove("completion_marker");
+        let raw_payload = serde_json::Value::Object(raw_payload);
+        let raw_manifest_digest = serialized_payload_digest(&raw_payload)?;
+        let stable_manifest_digest = stable_payload_digest(&raw_payload)?;
+        let legacy_manifest_digest = legacy_payload_digest(&raw_payload)?;
         let checkpoint = Self::new(plan, sampler, parameters, adam)?;
         if generation.is_some_and(|value| value != checkpoint.generation) {
             return Err(err(
@@ -306,14 +314,25 @@ impl TrainingCheckpoint {
                 "checkpoint generation does not match committed Adam step",
             ));
         }
-        if manifest_digest.is_some_and(|value| value != checkpoint.manifest_digest) {
+        if manifest_digest.is_some_and(|value| {
+            value != checkpoint.manifest_digest
+                && value != raw_manifest_digest
+                && value != stable_manifest_digest
+                && value != legacy_manifest_digest
+        }) {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
                 "manifest_digest",
                 "checkpoint manifest does not match its payload",
             ));
         }
-        if completion_marker.is_some_and(|value| value != checkpoint.completion_marker) {
+        let legacy_completion_marker = manifest_digest.map(|manifest| {
+            completion_marker_for_parts(&plan.digest, checkpoint.generation, manifest)
+        });
+        if completion_marker.is_some_and(|value| {
+            value != checkpoint.completion_marker
+                && Some(value) != legacy_completion_marker.as_deref()
+        }) {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
                 "completion_marker",
@@ -334,15 +353,61 @@ impl TrainingCheckpoint {
     }
 
     fn payload_digest(&self) -> Result<String, DomainError> {
-        let encoded = serde_json::to_vec(&self.payload_value()).map_err(|_| {
+        stable_payload_digest(&self.payload_value())
+    }
+
+    fn expected_completion_marker(&self) -> String {
+        completion_marker_for_parts(&self.plan_digest, self.generation, &self.manifest_digest)
+    }
+}
+
+fn legacy_payload_digest(value: &serde_json::Value) -> Result<String, DomainError> {
+    let encoded = serde_json::to_vec(value).map_err(|_| {
+        err(
+            ErrorCode::Internal,
+            "manifest_digest",
+            "checkpoint manifest serialization failed",
+        )
+    })?;
+    let normalized: serde_json::Value = serde_json::from_slice(&encoded).map_err(|_| {
+        err(
+            ErrorCode::Internal,
+            "manifest_digest",
+            "checkpoint manifest normalization failed",
+        )
+    })?;
+    let canonical = serde_json::to_vec(&normalized).map_err(|_| {
+        err(
+            ErrorCode::Internal,
+            "manifest_digest",
+            "checkpoint manifest serialization failed",
+        )
+    })?;
+    Ok(sha256_hex(&canonical))
+}
+
+fn serialized_payload_digest(value: &serde_json::Value) -> Result<String, DomainError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| {
+        err(
+            ErrorCode::Internal,
+            "manifest_digest",
+            "checkpoint manifest serialization failed",
+        )
+    })?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn stable_payload_digest(value: &serde_json::Value) -> Result<String, DomainError> {
+    let mut current = value.clone();
+    let mut previous = None;
+    for _ in 0..8 {
+        let encoded = serde_json::to_vec(&current).map_err(|_| {
             err(
                 ErrorCode::Internal,
                 "manifest_digest",
                 "checkpoint manifest serialization failed",
             )
         })?;
-        // Normalize once through serde_json so the digest is stable across a
-        // load/save cycle even when a float's original lexical spelling differs.
         let normalized: serde_json::Value = serde_json::from_slice(&encoded).map_err(|_| {
             err(
                 ErrorCode::Internal,
@@ -357,24 +422,36 @@ impl TrainingCheckpoint {
                 "checkpoint manifest serialization failed",
             )
         })?;
-        Ok(sha256_hex(&canonical))
+        if previous.as_deref() == Some(canonical.as_slice()) {
+            return Ok(sha256_hex(&canonical));
+        }
+        previous = Some(canonical);
+        current = normalized;
     }
+    Ok(sha256_hex(&previous.ok_or_else(|| {
+        err(
+            ErrorCode::Internal,
+            "manifest_digest",
+            "checkpoint manifest normalization produced no value",
+        )
+    })?))
+}
 
-    fn expected_completion_marker(&self) -> String {
-        let mut bytes = Vec::with_capacity(
-            b"spirula-checkpoint-commit-v1".len()
-                + self.plan_digest.len()
-                + self.manifest_digest.len()
-                + 16,
-        );
-        bytes.extend_from_slice(b"spirula-checkpoint-commit-v1");
-        bytes.extend_from_slice(&(self.plan_digest.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(self.plan_digest.as_bytes());
-        bytes.extend_from_slice(&self.generation.to_le_bytes());
-        bytes.extend_from_slice(&(self.manifest_digest.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(self.manifest_digest.as_bytes());
-        sha256_hex(&bytes)
-    }
+fn completion_marker_for_parts(
+    plan_digest: &str,
+    generation: u64,
+    manifest_digest: &str,
+) -> String {
+    let mut bytes = Vec::with_capacity(
+        b"spirula-checkpoint-commit-v1".len() + plan_digest.len() + manifest_digest.len() + 16,
+    );
+    bytes.extend_from_slice(b"spirula-checkpoint-commit-v1");
+    bytes.extend_from_slice(&(plan_digest.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(plan_digest.as_bytes());
+    bytes.extend_from_slice(&generation.to_le_bytes());
+    bytes.extend_from_slice(&(manifest_digest.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(manifest_digest.as_bytes());
+    sha256_hex(&bytes)
 }
 
 fn validate_parameter_count(plan: &TrainPlan, count: usize) -> Result<(), DomainError> {

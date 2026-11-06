@@ -6,6 +6,8 @@ resolved TrainPlan digest、完整 sampler JSON、full-source 参数和 Adam ste
 `manifest_digest`，以及覆盖 plan/generation/manifest 的 `completion_marker`；保存通过 `spirula-io::atomic::publish_bytes`，取消或写入
 失败不会替换旧快照；加载先验证 schema、digest、数组长度、有限参数和可构造
 的 Gaussian，再发布恢复对象。
+manifest 的 JSON 数值规范化会迭代到稳定表示，避免浮点序列化往返改变恢复摘要；
+读取仍接受旧 schema-1 的既有摘要形式。
 
 当前 API 由 `spirula-train` 持有，不改变 application session 状态，也不把
 checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB）限制文件
