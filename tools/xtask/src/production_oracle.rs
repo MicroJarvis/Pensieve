@@ -59,6 +59,25 @@ fn source_bytes(workspace: &Path, relative: &str) -> Result<Vec<u8>, String> {
     bounded_read(&path, 4 << 20)
 }
 
+/// Bind the original sampling interposer and every reused stage tool.
+pub fn check_sampling_sources(workspace: &Path, fixture_root: &Path) -> Result<(), String> {
+    let path = fixture_root.join("oracle/refinement-sampling-v1.json");
+    let value: Value =
+        serde_json::from_slice(&bounded_read(&path, 256 << 10)?).map_err(|e| e.to_string())?;
+    for relative in spirula_io::oracle_manifest::refinement_sampling::SOURCES {
+        let bytes = source_bytes(workspace, relative)?;
+        let expected = &value["sources"][relative];
+        if expected["bytes"].as_u64() != Some(bytes.len() as u64)
+            || expected["sha256"].as_str() != Some(sha256_hex(&bytes).as_str())
+        {
+            return Err(format!(
+                "refinement sampling source identity mismatch: {relative}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn bounded_read(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;

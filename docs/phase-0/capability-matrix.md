@@ -273,3 +273,8 @@ C-TRN-10/11/12/13 的[S00生产观测证据](../phase-5/production-stage-oracle.
 C-TRN-11的[真实生产采样后态](../phase-5/production-rng-state.md)将seed/frame证据
 补充为完整MT continuation和持续group/epoch状态，正常fixture门禁消费；该受限
 CPU/uniform/no-validation观察不提升其他随机源、DISK或全会话恢复状态。
+
+C-TRN-04的[S00真实增长抽样观测](../phase-5/refinement-sampling.md)新增原始
+weights/key/stable-rank/donor及CPU独立重放：2,385个key的冻结算子门限、完整
+离散序/eligible均通过，涵盖两次真实LAS-growth和五个operator probe。仅为
+P5-F02比较依据；完整设备refinement与状态迁移尚未接入，C-TRN-04保持未开始。

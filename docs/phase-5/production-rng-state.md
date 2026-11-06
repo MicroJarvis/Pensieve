@@ -83,7 +83,7 @@ seed42-a/b的12组对应状态相同，seed7状态不同；三个run共36条记�
 | DataManager构造/epoch | `DataManager.cpp:1198–1215,1875–2013` | seed0取clock，否则明确seed；group rewind先shuffle；build再shuffle groups；uniform复制，deficit按u01随机取整并shuffle multiset；最后shuffle schedule | CPU/uniform/B1实际全MT后态和group/schedule已对照；deficit/progressive/多组/validation动态分支仍待完整会话证据 |
 | validation取组/rewind | `DataManager.cpp:1850–1863,2272–2294` | GroupSampler discrete_distribution与train共享_rng；train fallback rewind也消耗它 | val为空且未fetch；不能继承为启用validation的后态证明 |
 | randomized background | `TrainerCore.cpp:719–729`；`EngineBackground.cpp:112–122`；`background_noise.slang` | step低31bit seed；host临时mt19937的一次输出按levels取余；shader按seed/cell/batch hash生成颜色，无持续engine流 | 仅源码盘点；背景启用/组合、pixel结果与所有参数仍待动态验证 |
-| revised/MCMC donor与growth | `EngineDensify.cpp:525–595`；Vulkan `densify.slang:258–274,417–431,885–960` | revised growth seed=2step+1，oversize额外偏移；MCMC relocate/add用2step及2step+1；整数hash keyed by seed/block/tid；CDF与float key还依赖实际score/归约 | 生产两次growth已发生；donor/dst/key/CDF等中间离散trace未在此捕获 |
+| revised/MCMC donor与growth | `EngineDensify.cpp:525–595`；Vulkan `densify.slang:258–274,417–431,885–960` | revised growth seed=2step+1，oversize额外偏移；MCMC relocate/add用2step及2step+1；整数hash keyed by seed/block/tid；CDF与float key还依赖实际score/归约 | 后续[真实growth重放](refinement-sampling.md)已捕获本配方两次实际weight/key/rank/donor并独立CPU对照；relocate的dst配对、MCMC/CDF及更广分支仍开放 |
 | score random walk / per-step noise | Vulkan `densify.slang:33–109,201–250`；`shaders/densify.slang:24–80` | float hash14 / randn3由实际mean/quat等输入计算；无另存host RNG流；浮点hash敏感于输入与执行 | 源码盘点；噪声/输入/分支及误差机制仍待逐通道golden |
 
 因此仍开放：其他随机源的完整动态抽取与缓存后态；DISK发号/完成/消费及在途边界；

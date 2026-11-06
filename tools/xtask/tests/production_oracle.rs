@@ -113,3 +113,48 @@ fn rng_linked_source_is_refused_before_hash_admission() {
             .contains("linked production")
     );
 }
+
+#[test]
+fn sampling_sources_are_independently_bound_for_external_fixtures() {
+    use spirula_xtask::production_oracle::check_sampling_sources;
+    let ws = TempHarness::new().unwrap();
+    let fixtures = TempHarness::new().unwrap();
+    for relative in spirula_io::oracle_manifest::refinement_sampling::SOURCES {
+        fs::copy(
+            workspace_root().join(relative),
+            ws.prepare_file(relative).unwrap(),
+        )
+        .unwrap();
+    }
+    let relative = "oracle/refinement-sampling-v1.json";
+    fs::copy(
+        spirula_io::fixtures::default_fixture_root().join(relative),
+        fixtures.prepare_file(relative).unwrap(),
+    )
+    .unwrap();
+    check_sampling_sources(ws.path(), fixtures.path()).unwrap();
+    assert!(check_sampling_sources(ws.path(), ws.path()).is_err());
+    for relative in spirula_io::oracle_manifest::refinement_sampling::SOURCES {
+        let path = ws.path().join(relative);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, b"stale sampler observer").unwrap();
+        let e = check_sampling_sources(ws.path(), fixtures.path()).unwrap_err();
+        assert!(
+            e.contains("refinement sampling source identity mismatch") && e.contains(relative),
+            "{e}"
+        );
+        fs::write(&path, &original).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(workspace_root().join(relative), &path).unwrap();
+            assert!(
+                check_sampling_sources(ws.path(), fixtures.path())
+                    .unwrap_err()
+                    .contains("linked production")
+            );
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, &original).unwrap();
+        }
+    }
+}

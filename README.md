@@ -85,6 +85,11 @@ and frozen acceptance tolerances remain required; P5-F02 stays current.
 boundaries. The existing Rust uniform sampler matches 22,464 continuation outputs
 and actual frame consumption in this CPU/B1/no-validation profile; other RNG
 sources, DISK queues and full trajectory replay remain open.
+[Production growth sampling](docs/phase-5/refinement-sampling.md) now records the
+actual weight/key/sort/donor buffers for two revised growths per session and
+five original operator probes. Independent Rust CPU replay matches all 2,385
+keys within the frozen operator gate and the complete discrete order exactly;
+device refinement, relocation/MCMC and the full trajectory remain open.
 The [production sampling evidence](docs/phase-5/sampling-order-evidence.md)
 also shows that the reference's default disk cache consumes completed decode
 jobs in completion order: a controlled sampler seed alone does not fix consumed

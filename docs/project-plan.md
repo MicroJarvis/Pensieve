@@ -412,6 +412,11 @@ appearance差异约0.08；完整随机后态/顺序、默认变体和Rust重放/
 共22,464个continuation输出及实际帧逐项相同。其他随机源动态后态、DISK/validation/
 deficit/progressive和完整Rust轨迹仍开放，不关闭S00.6或P5-F02。
 
+[真实增长抽样重放](phase-5/refinement-sampling.md)保存每会话两次growth的实际
+权重/key/全排序/donor及五个原版operator probe；Rust CPU独立重算2,385个key，
+冻结数值门限通过，完整离散序与资格计数精确一致。仅补本配方S00证据，完整
+relocate/MCMC/noise、设备refinement与生产连续轨迹仍开放，状态不提升。
+
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 
 [原生 uniform/B1 发号](phase-5/native-uniform-schedule.md)接入 opt-in owner，

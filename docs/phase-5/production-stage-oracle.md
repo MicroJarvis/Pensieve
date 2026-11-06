@@ -106,6 +106,9 @@ consume trace；真实Rust逐算子/轨迹重放和冻结阈值；正式质量/�
 后续[生产采样后态](production-rng-state.md)已在同一受限CPU/uniform/B1配方中
 捕获真实312字MT状态、group/schedule/cursor，并对照Rust完整continuation；
 该新增证据不关闭上述其他模式/随机源，也不修改本页张量重复差异结论。
+后续[真实growth抽样](refinement-sampling.md)另存本配方两次LAS-add的实际
+weight/key/stable-rank/donor，并由Rust CPU独立重算；完整relocation/appearance/
+noise及连续生产轨迹仍开放，本页96个stage与checkpoint原始字节不变。
 
 ## 重现与验证记录
 

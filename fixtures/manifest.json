@@ -1547,6 +1547,11 @@
       "path": "oracle/production-rng-v1.json",
       "bytes": 263807,
       "sha256": "b26f77bb7b5564162216362d64e94ae8bea88d0bb0003cf8a8b1d2df69b4381d"
+    },
+    {
+      "path": "oracle/refinement-sampling-v1.json",
+      "bytes": 135081,
+      "sha256": "19ab1a013bd3a649c48fcdf654f700d53df2c50fef3f9634c1ee06e2bb0da593"
     }
   ]
 }

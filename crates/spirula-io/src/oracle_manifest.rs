@@ -5,6 +5,7 @@
 //! The separate [`production`] module admits bounded production-stage captures.
 pub mod production;
 pub mod production_rng;
+pub mod refinement_sampling;
 
 use crate::hash::sha256_hex;
 use serde_json::{Map, Value, json};

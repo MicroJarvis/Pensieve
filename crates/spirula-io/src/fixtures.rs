@@ -95,6 +95,7 @@ const REQUIRED_FILES: &[&str] = &[
     "oracle/production-stage-v1/manifest.json",
     "oracle/production-stage-v1/tensors.bin",
     "oracle/production-rng-v1.json",
+    "oracle/refinement-sampling-v1.json",
 ];
 
 /// Verify the manifest, every checksum, and every format/golden pairing.
@@ -161,6 +162,18 @@ pub fn check_fixtures(root: &Path) -> Result<FixtureReport> {
             format!(
                 "production RNG: {} runs; {} boundaries; {} continuation outputs",
                 rng.runs, rng.snapshots, rng.continuation_outputs
+            )
+        },
+        {
+            let runs = crate::oracle_manifest::refinement_sampling::read_refinement_sampling(
+                root,
+                256 << 10,
+            )
+            .map_err(|e| FixtureError::new(format!("refinement sampling: {e}")))?;
+            format!(
+                "refinement sampling: {} runs; {} growth/probe draws",
+                runs.len(),
+                runs.iter().map(|r| r.observations.len()).sum::<usize>()
             )
         },
     ];

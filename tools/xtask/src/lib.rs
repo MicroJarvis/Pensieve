@@ -57,6 +57,7 @@ pub fn fixture_check() -> Result<String, String> {
     field_ledger::check_field_ledger(&workspace_root(), &root)?;
     production_oracle::check_sources(&workspace_root(), &root)?;
     production_oracle::check_rng_sources(&workspace_root(), &root)?;
+    production_oracle::check_sampling_sources(&workspace_root(), &root)?;
     Ok(format!(
         "{} files verified; {} format checks",
         report.checked_files,

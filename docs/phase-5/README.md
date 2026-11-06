@@ -337,3 +337,18 @@ worktree临时target链接位置错误而找不到binary；修正本任务链接
 完整复跑均通过，未改打包代码。提交前移除该临时链接；本次最后只补验收记录，
 再次检查docs/fixtures/diff。原始构建、两轮最终状态、拒绝与finite审计、门禁日志
 以artifact ID `production-rng`及其hash清单归档；功能状态不提升。
+
+S00.6/S00.7的[真实增长抽样重放](refinement-sampling.md)直接观察原版LAS-add与
+内部原始sampler/sort，三进程各两次生产draw及五个operator probe。完整key/rank/
+donor及资格计数保留在严格raw-text fixture；CPU独立重算2,385个key并通过冻结
+operator门限，完整离散选择精确一致。两轮独立build/capture的21条对应记录
+逐字节相同；rehashed且保持排序/donor的假key仍被数值重放检出。GPU/完整
+refinement和其他随机源仍开放；代码tip/FF合并对应本切片提交，P5-F02保持当前。
+
+2026-11-07 最终 required-GPU `cargo run -p spirula-xtask -- verify` **9/9，
+552.3秒**（workspace tests502.7秒，clippy38.3秒）；310 fixtures / 13 format
+checks；门禁时docs75 features / 121 files / 810 links / 26 error codes。
+最后仅补验收记录及旧stage/RNG文档的交叉引用，再查docs **812 links**、fixtures
+与diff；提交前移除本任务临时target链接。外部artifact ID `refinement-sampling`
+保留原始构建、两轮最终采集、拒绝/finite/repeat记录、门禁日志和hash清单，
+不推进P5-F02或S00出口。

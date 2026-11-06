@@ -46,6 +46,10 @@ buffer 仍未接入默认 worker。
 | S00.6 随机源控制 | 列出初始化、DataManager、背景、GPU noise/refinement 的 RNG 算法/状态/分布/抽取顺序。用生产 DataManagerConfig 的非零 seed 接缝或可证明等价的受控启动方式，不改采样政策 | 记录实际 seed、batch/frame/slot trace 与状态后态；证明接缝只控制随机源，不替换预处理/分组/deficit/执行路径；禁止假设现有 CLI 已有 sampler seed 参数；[受限生产后态](production-rng-state.md)已核对36个CPU/uniform/B1会话边界的完整MT continuation/group/schedule，其他源和分支仍开放 |
 | S00.7 重放与门禁冻结 | 独立 Rust harness 先验证 manifest 再逐阶段比较；同参考重复至少两次建立各通道噪声底，冻结阈值和硬分支规则；正式指标使用主计划 §7.1 | 必须有篡改/缺段/交换次序导致失败的测试；不能只验证产物 hash；记录原始误差和首个分歧；Rust 失败后不得直接放宽阈值 |
 
+受限[真实growth抽样](refinement-sampling.md)已把S00.6的权重/hash-key/排序/donor
+接到S00.7独立CPU算子重放，21个draw中2,385个key满足预先固定门限，完整rank/
+eligible/selected精确一致；这不关闭其他随机源、relocation配对或完整轨迹门禁。
+
 ### 2.1 已核对、必须落实的参考陷阱
 
 - `TrainerCore.cpp::seed_splats` 使用 mt19937(42)，但 `DataManagerConfig.seed`
