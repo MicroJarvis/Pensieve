@@ -8,8 +8,8 @@ canonical digest and cannot repair an existing checkpoint association.
 
 ## Reader and writer contract
 
-New plans use **schema 4** ([owner-based step memory](owner-memory-admission.md)), retaining `sha256-canonical-json-v1`. The codec
-recognizes three historical schema-1 writer families, schema 2 and schema 3, covered by
+New plans use **schema 5** ([owner-based step memory](owner-memory-admission.md)), retaining `sha256-canonical-json-v1`. The codec
+recognizes three historical schema-1 writer families and schema 2/3/4, covered by
 [actual writer fixtures](../../tools/train-plan-compat/README.md):
 
 | Family | Layout and validation |
@@ -19,7 +19,8 @@ recognizes three historical schema-1 writer families, schema 2 and schema 3, cov
 | Later S01 | Both strategy fields; later memory estimator; independent horizons |
 | Schema 2 | Versioned writer introduced by the compatibility repair; same historical memory estimator |
 | Schema 3 | Frozen `0cfb101` SH0 estimator, including historical 64-bit layouts and shader lengths; `existing-sh0-step-payload-v1` |
-| Schema 4 (current) | `existing-sh0-configured-loss-snapshot-v2`; live render-owner bounds, configured loss graph/staging and typed snapshot peak |
+| Schema 4 | `existing-sh0-configured-loss-snapshot-v2`; original configured host-loss/snapshot estimator and ledger, CPU-loss execution |
+| Schema 5 (current) | `existing-sh0-gpu-loss-snapshot-v3`; additionally admits GPU loss graph peak/largest buffer and records the default step's actual loss/LR consumers |
 
 The private decoded format controls serialization and validation. An old plan
 keeps its original schema, field presence, config, horizons, memory formula and
@@ -32,7 +33,7 @@ The historical estimates are compatibility rules, not corrected memory bounds.
 `memory_breakdown()` reports `UnsupportedVersion` for families that only had
 the original aggregate estimator. Existing step-level runtime preflights still
 apply. The schema-1/schema-2/schema-3 estimators remain frozen for old payloads only; new
-schema-4 planning uses the explicit existing-step scope. Format preservation
+schema-5 planning uses the explicit existing-step scope. Format preservation
 does not make a historical estimate correct. Future
 semantic payload/budget changes need a new version rather than changing these
 historical contracts in place.
@@ -61,7 +62,7 @@ plan/worker/checkpoint APIs accept the original plan. Full reference resume is
 still pending under S18/P5-F05.
 
 Rollback is additive: no existing file is rewritten and old schema-1 bytes
-remain intact. Older binaries cannot read newly written schema 4; do not
+remain intact. Older binaries cannot read newly written schema 5; do not
 downgrade its version tag or relabel its checkpoint. Keep the old plan and its
 matching checkpoint when rollback is required.
 
@@ -69,8 +70,8 @@ matching checkpoint when rollback is required.
 
 The historical writer tool exports exact commits, invokes their real resolver,
 performs one Adam update, then writes checkpoints with sampler cursor one.
-There are ten plan/checkpoint pairs plus an exact-host plan and seven memory
-breakdowns across five writer revisions. Tests cover
+There are twelve plan/checkpoint pairs plus an exact-host plan and seven memory
+breakdowns across six writer revisions. Tests cover
 exact canonical bytes/digests, stop/LR horizons, moments and sampler round-trip,
 malformed layout/version/max_steps, public-format mutations, unsupported legacy
 breakdown and explicit real-GPU re-admission without checkpoint relabeling.
@@ -96,7 +97,7 @@ wall-time, initialization, memory-plan correctness or full checkpoint resume.
 
 The subsequent [initialized model contract](initialized-model.md) adds actual
 schema-3 writer/checkpoint fixtures from `0cfb101`, including CPU worker
-continuation and live GPU re-admission. The current writer is schema 4; schema 3 remains a historical reader. It does
+continuation and live GPU re-admission. The current writer is schema 5; schema 3/4 remain historical readers. It does
 not make either version use the new native model.
 
 2026-11-06: archived schema-3 exact-host output reproduced a reader regression:
@@ -110,3 +111,10 @@ so later renderer struct/shader changes cannot alter its estimates. A readable
 old plan can still fail current runtime preflights; preserved reading is not
 current admission. New schema-4 planning rejects the same insufficient budget.
 Explicit re-admission requires a sufficient budget and creates a new digest.
+
+The subsequent [default worker GPU-loss integration](worker-gpu-loss.md) archives
+the real schema-4 writer at `bf929b1`, including nonzero moments and sampler
+cursor. Schema 4 retains its original host-loss budget and CPU-loss execution;
+schema 5 adds GPU loss scratch, largest-buffer admission and the actual
+configured loss/LR consumers in its ledger. Host budget fields are unchanged.
+Old schema-4 plans/checkpoints preserve their original bytes and identity.

@@ -97,6 +97,47 @@ pub(crate) fn native_default_loss_host_peak(
     Ok(host)
 }
 
+/// GPU bytes for the configured staged graph, excluding caller-live buffers.
+/// Full-resolution RGB/SSIM buffers dominate every coarser level and the
+/// pyramid/fold buffers (at most 16N bytes per individual allocation).
+pub(crate) fn native_default_loss_gpu_bounds(
+    width: u32,
+    height: u32,
+    weights: NativeDefaultLossWeights,
+) -> Result<(u64, u64), DomainError> {
+    weights.validate_for_shape(width, height)?;
+    let levels = effective_loss_scales(
+        weights.num_loss_scales,
+        weights.loss_scale_min_pixels,
+        width,
+        height,
+    );
+    let rgb = NativeRgbLossBounds::for_shape(width, height)?;
+    let mut peak = rgb.gpu_peak_bytes;
+    let mut buffer = rgb.input_bytes.max(rgb.output_bytes).max(64);
+    // The multiscale owner conservatively admits SSIM scratch even if the
+    // configured weights skip that pass. Match its whole-graph preflight.
+    if levels > 1 || needs_ssim_pass(weights) {
+        let ssim =
+            NativeSsimBounds::for_shape_with_blur(width, height, weights.blur_tolerance > 0.0)?;
+        peak = peak.max(ssim.gpu_peak_bytes);
+        buffer = buffer
+            .max(ssim.input_bytes)
+            .max(ssim.output_bytes)
+            .max(ssim.gpu_scratch_bytes);
+    }
+    if levels > 1 {
+        peak = crate::native_multiscale::multiscale_gpu_peak_bytes(
+            width,
+            height,
+            levels,
+            false,
+            weights.blur_tolerance > 0.0,
+        )?;
+    }
+    Ok((peak, buffer))
+}
+
 pub(crate) fn ssim_pass_map_mode(weights: NativeDefaultLossWeights) -> SsimLossMapMode {
     if weights.raw_score.enabled
         && !matches!(

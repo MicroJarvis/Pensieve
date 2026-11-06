@@ -9,9 +9,10 @@
 显式注入非默认 `LossOptions` 时，`rgb_loss` 对每个输出像素计算 mean RGB L2，
 并可选加入 alpha、expected-depth 平方项，返回与 P4-F08 兼容的 `PixelGradient`。
 生产 CPU/GPU step 使用默认 `LossOptions` 时，会从已签名 `TrainPlan.config` 解析
-原生 RGB/YUV 与 L1/L2/SSIM 权重，并通过有界 CPU loss composition 生成同一
-`PixelGradient`；这条接线不宣称 GPU-native loss kernel 或完整 alpha/geometry
-监督已完成。损失调用预算先扣除模型、Adam、汇总梯度、request、saved forward
+原生 RGB/YUV 与 L1/L2/SSIM 权重。新 schema-5 的 GPU step 经
+[GPU loss 接线](worker-gpu-loss.md)生成 `PixelGradient`；CPU reference 与历史
+schema 的 GPU step 保留有界 CPU composition。设备常驻及完整 alpha/geometry
+监督仍未完成。损失调用预算先扣除模型、Adam、汇总梯度、request、saved forward
 和 f64 target 的实际保留容量；默认损失在转换前联合预检两个 f32 staging buffer
 与完整计算图，采用可失败的预留并每 4096 像素检查取消。显式诊断损失也检查
 输出梯度预算。CPU forward 使用同一剩余预算，但 CPU backward/update 的完整
@@ -24,7 +25,7 @@ correction、分组学习率和四元数归一化。更新先复制候选参数�
 
 `CpuTrainingStep` 串联 RGB8 batch → CPU training forward → loss → CPU raster
 VJP → CPU projection VJP → Adam，并复用 P5-F01 的 `TrainingStep` 边界。
-`GpuTrainingStep` 已串联真实 GPU forward → GPU raster/parameter VJP → host
+`GpuTrainingStep` 已串联真实 GPU forward → GPU loss → GPU raster/parameter VJP → host
 Adam；模型在步骤间通过现有资源边界重新上传，尚未做持久 device model buffer。
 早期 CLI train/resume 已接入该路径；它不证明正式 eval、完整配置执行和
 Spirula 策略对齐。CPU/GPU step 会在前向前拒绝与 Adam committed step 不一致的

@@ -44,11 +44,15 @@ fn model_and_pair_memory_use_actual_host_layout_and_render_owner_counts() {
         memory.sort_pair_bytes
             >= render.pair_bound * std::mem::size_of::<spirula_render::TilePair>() as u64
     );
+    let rgb = spirula_train::NativeRgbLossBounds::for_shape(1, 1).unwrap();
+    let ssim = spirula_train::NativeSsimBounds::for_shape_with_blur(1, 1, true).unwrap();
     assert_eq!(
         memory.device_peak_bytes,
         render
             .forward_gpu_peak_bytes
             .max(render.backward_gpu_peak_bytes)
+            .max(rgb.gpu_peak_bytes)
+            .max(ssim.gpu_peak_bytes)
     );
 }
 
@@ -58,9 +62,7 @@ fn total_device_budget_is_not_used_as_a_single_buffer_limit() {
     let render =
         TrainingRenderBounds::for_shape(1, 1, 65, TrainingForwardOptions::default()).unwrap();
     request.gpu.as_mut().unwrap().limits.max_buffer_size = render.max_buffer_bytes;
-    request.budget.device_bytes = render
-        .forward_gpu_peak_bytes
-        .max(render.backward_gpu_peak_bytes);
+    request.budget.device_bytes = resolve_train_plan(&request).unwrap().required_device_bytes;
     assert!(request.budget.device_bytes > render.max_buffer_bytes);
     let plan = resolve_train_plan(&request).unwrap();
     assert_eq!(plan.gpu.max_buffer_size, render.max_buffer_bytes);
@@ -79,12 +81,14 @@ fn all_buffers_fit_while_stage_total_exceeds_adapter_single_buffer_limit() {
     request.dataset.max_height = 9;
     let render =
         TrainingRenderBounds::for_shape(17, 9, 65, TrainingForwardOptions::default()).unwrap();
-    request.gpu.as_mut().unwrap().limits.max_buffer_size = render.max_buffer_bytes;
+    let ssim = spirula_train::NativeSsimBounds::for_shape_with_blur(17, 9, true).unwrap();
+    let max_buffer = render.max_buffer_bytes.max(ssim.gpu_scratch_bytes);
+    request.gpu.as_mut().unwrap().limits.max_buffer_size = max_buffer;
     let plan = resolve_train_plan(&request).unwrap();
     assert!(plan.required_device_bytes > plan.gpu.max_buffer_size);
     assert_eq!(
         plan.memory_breakdown().unwrap().max_buffer_bytes,
-        render.max_buffer_bytes
+        max_buffer
     );
     assert_eq!(
         TrainPlan::from_json(&plan.to_json().unwrap()).unwrap(),
@@ -128,7 +132,7 @@ fn source_points_are_not_silently_truncated_to_cap_max_in_resource_math() {
 #[test]
 fn payload_scope_is_versioned_and_cannot_be_omitted_or_relabelled() {
     let plan = resolve_train_plan(&request()).unwrap();
-    assert_eq!(plan.schema_version, 4);
+    assert_eq!(plan.schema_version, 5);
     assert_eq!(
         plan.memory_contract(),
         Some(spirula_train::TRAIN_PLAN_MEMORY_CONTRACT)
@@ -138,6 +142,7 @@ fn payload_scope_is_versioned_and_cannot_be_omitted_or_relabelled() {
         Some("full-training-memory"),
         Some("existing-sh0-step-payload-v0"),
         Some("existing-sh0-step-payload-v1"),
+        Some("existing-sh0-configured-loss-snapshot-v2"),
     ] {
         let mut payload: serde_json::Value =
             serde_json::from_str(&plan.to_json().unwrap()).unwrap();

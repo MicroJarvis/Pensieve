@@ -86,7 +86,7 @@ fn num_iterations_and_max_steps_are_independent() {
         .find(|b| b.field == "max_steps")
         .unwrap();
     assert_eq!(stop.consumer, "worker.stop_iterations");
-    assert_eq!(lr.consumer, "schedule.lr_max_steps");
+    assert_eq!(lr.consumer, "step.scheduled_adam_options");
     assert_ne!(stop.resolved, lr.resolved);
 }
 

@@ -78,9 +78,11 @@ pub use native_loss_weights::{
 mod gpu_multiscale_loss;
 mod native_default_loss;
 mod native_multiscale;
-pub(crate) use native_default_loss::native_default_loss_host_peak;
 pub use native_default_loss::{
     NativeDefaultLossOutput, native_default_loss_cpu, native_default_loss_gpu,
+};
+pub(crate) use native_default_loss::{
+    native_default_loss_gpu_bounds, native_default_loss_host_peak,
 };
 mod native_step_schedule;
 pub use native_step_schedule::{

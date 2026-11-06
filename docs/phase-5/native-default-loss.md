@@ -6,7 +6,8 @@ P5-F02 保持当前。本切片把 `NativeModelOwnerStep` 从硬编码 `rgb_l2=1
 `ssim_lambda=0.2`、`perceptual_loss=ssim_blur_tolerant`、
 `kSsimBlurTolerance=1.5`。有效层数 >1 时走
 [原生多尺度](native-multiscale.md)；SCIELAB/FLIP、量化/fused owner、常驻
-device-loss 仍明确拒绝。历史 SH0 worker 路径不变。
+device-loss 仍明确拒绝。历史 schema 继续保留 CPU-loss 执行；新 schema-5 的 SH0 worker 已接入
+[staged GPU loss](worker-gpu-loss.md)。
 
 ## 权重解析
 
@@ -16,8 +17,8 @@ device-loss 仍明确拒绝。历史 SH0 worker 路径不变。
 - `w_ssim = ssim_lambda`；`blur_tolerance = 1.5` 当 perceptual 为 blur-tolerant
   （**与 λ 无关**，`PerPixelLoss.cpp:1250`），plain 为 0。λ=0 时训练 SSIM 梯度为 0，
   但 BT raw map 仍用 BT blur。
-- 配置 `num_loss_scales` 允许 `0..=3`（API `1..=4`）；非 `ssim_blur_tolerant`/空
-  感知模式 → `UnimplementedOption`。
+- 配置 `num_loss_scales` 允许 `0..=3`（API `1..=4`）；支持 `ssim` 与 `ssim_blur_tolerant`；其余
+  感知模式按当前组合入口契约拒绝。
 - fingerprint 交叉校验 admitted config（含 `loss_scale_min_pixels`）；变更则拒绝执行。
 - `EngineLoss.cpp::engine_resolve_num_loss_scales` 会按实际帧尺寸覆盖显式尺度数。
   正阈值下，最短边低于阈值是 1 层，达到阈值时实际源码是

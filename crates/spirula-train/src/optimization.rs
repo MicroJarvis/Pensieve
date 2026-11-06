@@ -126,6 +126,7 @@ fn configured_image_loss(
     target_rgb: &[[f64; 3]],
     options: LossOptions,
     host_budget: u64,
+    gpu: Option<(&mut GpuContext, u64)>,
     cancel: &CancelToken,
 ) -> Result<ImageLoss, DomainError> {
     cancel.check()?;
@@ -158,6 +159,23 @@ fn configured_image_loss(
     // Caller has already deducted its live model/request/forward/target
     // owners. Admit both staging buffers and the whole graph before conversion.
     let graph_peak = crate::native_default_loss_host_peak(image.width, image.height, weights)?;
+    if let Some((context, device_budget)) = gpu.as_ref() {
+        let (gpu_peak, _) =
+            crate::native_default_loss_gpu_bounds(image.width, image.height, weights)?;
+        let total = payload_sum(&[context.resource_accounting().current_bytes, gpu_peak])?;
+        if total > *device_budget
+            || context
+                .resource_accounting()
+                .budget_limit
+                .is_some_and(|limit| total > limit)
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "device_bytes",
+                "GPU loss graph plus live resources exceeds budget",
+            ));
+        }
+    }
     let staging_bytes = payload_bytes::<[f32; 3]>(image.pixels.len())?;
     host_remainder(
         host_budget,
@@ -190,17 +208,31 @@ fn configured_image_loss(
         target.push(target_pixel.map(|value| value as f32));
     }
     cancel.check()?;
-    let output = crate::native_default_loss_cpu(
-        image.width,
-        image.height,
-        &render,
-        &target,
-        None,
-        weights,
-        graph_budget,
-        u64::MAX,
-        cancel,
-    )?;
+    let output = match gpu {
+        Some((context, device_budget)) => crate::native_default_loss_gpu(
+            context,
+            image.width,
+            image.height,
+            &render,
+            &target,
+            None,
+            weights,
+            graph_budget,
+            device_budget,
+            cancel,
+        )?,
+        None => crate::native_default_loss_cpu(
+            image.width,
+            image.height,
+            &render,
+            &target,
+            None,
+            weights,
+            graph_budget,
+            u64::MAX,
+            cancel,
+        )?,
+    };
     Ok(ImageLoss {
         value: output.value,
         gradients: output.gradients,
@@ -306,6 +338,17 @@ pub struct GpuTrainingStep {
     pub loss: LossOptions,
     pub adam_options: AdamOptions,
     pub thresholds: RenderThresholds,
+    #[cfg(test)]
+    next_loss_fault: Option<(usize, TestLossFault)>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+enum TestLossFault {
+    Cancel,
+    Submit,
+    OutOfMemory,
+    Timeout,
 }
 
 #[derive(Clone, Debug)]
@@ -566,6 +609,8 @@ impl GpuTrainingStep {
             loss,
             adam_options,
             thresholds: RenderThresholds::default(),
+            #[cfg(test)]
+            next_loss_fault: None,
         })
     }
 
@@ -588,6 +633,8 @@ impl GpuTrainingStep {
             loss: LossOptions::default(),
             adam_options: AdamOptions::default(),
             thresholds: RenderThresholds::default(),
+            #[cfg(test)]
+            next_loss_fault: None,
         })
     }
 }
@@ -837,6 +884,36 @@ impl TrainingStep for GpuTrainingStep {
                     ]
                 })
                 .collect::<Vec<_>>();
+            #[cfg(test)]
+            {
+                let fault = if plan.uses_gpu_loss() {
+                    match self.next_loss_fault.as_mut() {
+                        Some((0, _)) => self.next_loss_fault.take().map(|(_, fault)| fault),
+                        Some((remaining, _)) => {
+                            *remaining -= 1;
+                            None
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                match fault {
+                    Some(TestLossFault::Cancel) => {
+                        cancel.request(spirula_core::CancelReason::User);
+                    }
+                    Some(TestLossFault::Submit) => self.context.inject_next_submit_error(),
+                    Some(TestLossFault::OutOfMemory) => self.context.inject_next_scope_error(
+                        spirula_gpu::ScopeErrorInject::OutOfMemory {
+                            requested_bytes: None,
+                            current_bytes: None,
+                            budget_bytes: None,
+                        },
+                    ),
+                    Some(TestLossFault::Timeout) => self.context.inject_next_wait_timeout(),
+                    None => {}
+                }
+            }
             let image_loss = configured_image_loss(
                 plan,
                 &forward.image,
@@ -846,6 +923,8 @@ impl TrainingStep for GpuTrainingStep {
                     host_budget,
                     payload_sum(&[frame_host, payload_bytes::<[f64; 3]>(target.capacity())?])?,
                 )?,
+                plan.uses_gpu_loss()
+                    .then_some((&mut self.context, plan.budget.device_bytes)),
                 cancel,
             )?;
             drop(target);
@@ -1108,6 +1187,7 @@ impl TrainingStep for CpuTrainingStep {
                     host_budget,
                     payload_sum(&[frame_host, payload_bytes::<[f64; 3]>(target.capacity())?])?,
                 )?,
+                None,
                 cancel,
             )?;
             drop(target);
@@ -1539,6 +1619,7 @@ mod tests {
             &target,
             LossOptions::default(),
             peak - 1,
+            None,
             &CancelToken::new(),
         )
         .unwrap_err();
@@ -1553,6 +1634,7 @@ mod tests {
             &target,
             LossOptions::default(),
             peak,
+            None,
             &CancelToken::new(),
         )
         .unwrap();
@@ -1571,8 +1653,8 @@ mod tests {
         ] {
             let cancel = CancelToken::new();
             cancel.request(spirula_core::CancelReason::User);
-            let error =
-                configured_image_loss(&plan, &rendered, &[], options, 0, &cancel).unwrap_err();
+            let error = configured_image_loss(&plan, &rendered, &[], options, 0, None, &cancel)
+                .unwrap_err();
             assert_eq!(error.code(), ErrorCode::Canceled);
             let error = configured_image_loss(
                 &plan,
@@ -1580,6 +1662,7 @@ mod tests {
                 &[],
                 options,
                 u64::MAX,
+                None,
                 &CancelToken::new(),
             )
             .unwrap_err();
@@ -1601,6 +1684,7 @@ mod tests {
             &target,
             LossOptions::default(),
             u64::MAX,
+            None,
             &CancelToken::new(),
         )
         .unwrap();
@@ -1614,6 +1698,350 @@ mod tests {
                 .flat_map(|gradient| gradient.rgb)
                 .all(|value| value.is_finite())
         );
+    }
+
+    fn gpu_test_worker(
+        config: spirula_core::TrainConfig,
+    ) -> Option<(GpuTrainingStep, TrainingWorker)> {
+        gpu_test_worker_with_batch(config, 1)
+    }
+
+    fn gpu_test_worker_with_batch(
+        config: spirula_core::TrainConfig,
+        batch_size: usize,
+    ) -> Option<(GpuTrainingStep, TrainingWorker)> {
+        let context = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(context) => context,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return None;
+            }
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/datasets/tiny-colmap");
+        let mut dataset =
+            spirula_io::load_colmap_dataset(&root, &spirula_io::ColmapLoadConfig::default(), None)
+                .unwrap();
+        dataset.points.points.truncate(2);
+        dataset.frames[0].c2w = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        if batch_size == 2 {
+            let mut second = dataset.frames[0].clone();
+            second.image_id += 1;
+            dataset.frames.push(second);
+            dataset.split.train.push(1);
+        }
+        let plan = resolve_train_plan(
+            &TrainPlanRequest::new(
+                spirula_core::TrainConfig {
+                    num_iterations: 2,
+                    max_steps: Some(2),
+                    max_train_batch_size: batch_size as i32,
+                    sh_degree: 0,
+                    ..config
+                },
+                DatasetSummary {
+                    dataset_id: "gpu-loss-worker".into(),
+                    train_images: dataset.split.train.len() as u64,
+                    eval_images: dataset.split.eval.len() as u64,
+                    validation_images: dataset.split.validation.len() as u64,
+                    point_count: 2,
+                    max_width: dataset.frames[0].width,
+                    max_height: dataset.frames[0].height,
+                },
+                Some(GpuCapabilitySnapshot::from_device_report(
+                    context.report().unwrap(),
+                )),
+            )
+            .with_production_gpu_guard(),
+        )
+        .unwrap();
+        let initial = GaussianSplat::try_new(
+            Vec3::new(0.0, 0.0, -2.0),
+            try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+            Vec3::repeat(-1.0),
+            -1.0,
+            Vec3::repeat(0.3),
+        )
+        .unwrap();
+        let step = GpuTrainingStep::new(
+            context,
+            vec![initial; 2],
+            LossOptions::default(),
+            AdamOptions::default(),
+        )
+        .unwrap();
+        let worker = TrainingWorker::new(
+            1,
+            plan,
+            dataset,
+            TrainingWorkerOptions {
+                batch_size,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Some((step, worker))
+    }
+
+    #[test]
+    fn configured_gpu_loss_matches_cpu_and_enforces_graph_budget_with_live_buffers() {
+        for (perceptual, lambda, scales) in [
+            ("ssim", 0.0, 0),
+            ("ssim", 0.2, 0),
+            ("ssim_blur_tolerant", 0.2, 0),
+            ("ssim_blur_tolerant", 0.2, 2),
+        ] {
+            let Some((mut step, worker)) = gpu_test_worker(spirula_core::TrainConfig {
+                perceptual_loss: perceptual.into(),
+                ssim_lambda: lambda,
+                num_loss_scales: scales,
+                loss_scale_min_pixels: 0,
+                densify_loss_map_mode: "loss_full".into(),
+                ..Default::default()
+            }) else {
+                return;
+            };
+            let plan = worker.plan();
+            let mut rendered = image(CompositePixel::default());
+            rendered.width = 17;
+            rendered.height = 9;
+            rendered.pixels = (0..153)
+                .map(|i| CompositePixel {
+                    rgb: [0.1 + (i % 7) as f64 * 0.1, 0.3, 0.8],
+                    ..Default::default()
+                })
+                .collect();
+            let target = vec![[0.2, 0.6, 0.4]; 153];
+            let cancel = CancelToken::new();
+            let cpu = configured_image_loss(
+                plan,
+                &rendered,
+                &target,
+                LossOptions::default(),
+                u64::MAX,
+                None,
+                &cancel,
+            )
+            .unwrap();
+            let weights = crate::resolve_native_default_loss_weights(
+                &LoadedTrainConfig::parse(&plan.config).unwrap().config,
+            )
+            .unwrap();
+            let (graph_peak, _) = crate::native_default_loss_gpu_bounds(17, 9, weights).unwrap();
+            let live = step
+                .context
+                .create_buffer(spirula_gpu::BufferDesc {
+                    label: spirula_gpu::ResourceLabel::parse("spirula:train:buffer:loss-live-test")
+                        .unwrap(),
+                    size: 64,
+                    usage: spirula_gpu::BufferUsage::STORAGE_COPY,
+                })
+                .unwrap();
+            let before = step.context.resource_accounting();
+            let error = configured_image_loss(
+                plan,
+                &rendered,
+                &target,
+                LossOptions::default(),
+                u64::MAX,
+                Some((&mut step.context, graph_peak + 63)),
+                &cancel,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::AllocationFailed);
+            assert_eq!(
+                step.context.resource_accounting().peak_bytes,
+                before.peak_bytes
+            );
+            step.context.set_resource_budget(Some(graph_peak + 64));
+            let gpu = configured_image_loss(
+                plan,
+                &rendered,
+                &target,
+                LossOptions::default(),
+                u64::MAX,
+                Some((&mut step.context, graph_peak + 64)),
+                &cancel,
+            )
+            .unwrap();
+            assert!(
+                (gpu.value - cpu.value).abs() <= 2e-5,
+                "{perceptual}/{scales}"
+            );
+            for (a, b) in gpu.gradients.iter().zip(&cpu.gradients) {
+                for (ga, gb) in a.rgb.iter().zip(b.rgb) {
+                    assert!(
+                        (ga - gb).abs() <= 2e-5,
+                        "{perceptual}/{scales}: {ga} vs {gb}"
+                    );
+                }
+            }
+            assert!(
+                step.context.pipeline_cache_stats().entries > 0,
+                "must dispatch real loss kernels"
+            );
+            assert!(step.context.resource_accounting().peak_bytes <= graph_peak + 64);
+            assert_eq!(step.context.resource_accounting().current_bytes, 64);
+            drop(live);
+            assert_eq!(step.context.resource_accounting().current_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn gpu_worker_loss_failures_preserve_committed_model_moments_sampler_and_retry() {
+        for (batch_size, fail_frame) in [(1, 0), (2, 1)] {
+            for scales in [0, 2] {
+                for fault in [
+                    TestLossFault::Cancel,
+                    TestLossFault::Submit,
+                    TestLossFault::OutOfMemory,
+                    TestLossFault::Timeout,
+                ] {
+                    let Some((mut step, mut worker)) = gpu_test_worker_with_batch(
+                        spirula_core::TrainConfig {
+                            num_loss_scales: scales,
+                            loss_scale_min_pixels: 0,
+                            ..Default::default()
+                        },
+                        batch_size,
+                    ) else {
+                        return;
+                    };
+                    worker
+                        .advance(&mut step, &CancelToken::new())
+                        .unwrap()
+                        .unwrap();
+                    let parameters = step.parameters.clone();
+                    let adam = step.adam.clone();
+                    let sampler = worker.sampler().clone();
+                    let latest = worker.latest().clone();
+                    step.next_loss_fault = Some((fail_frame, fault));
+                    let error = worker.advance(&mut step, &CancelToken::new()).unwrap_err();
+                    let expected = match fault {
+                        TestLossFault::Cancel => ErrorCode::Canceled,
+                        TestLossFault::OutOfMemory => ErrorCode::AllocationFailed,
+                        TestLossFault::Submit | TestLossFault::Timeout => ErrorCode::SubmitFailed,
+                    };
+                    assert_eq!(error.code(), expected, "{fault:?}/{scales}");
+                    assert!(
+                        step.next_loss_fault.is_none(),
+                        "must reach post-forward loss boundary"
+                    );
+                    assert_eq!(step.parameters, parameters);
+                    assert_eq!(step.adam, adam);
+                    assert_eq!(worker.sampler(), &sampler);
+                    assert_eq!(worker.latest(), &latest);
+                    assert_eq!(worker.completed_steps(), 1);
+                    if matches!(fault, TestLossFault::Timeout) {
+                        step.context
+                            .wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                            .unwrap();
+                    }
+                    assert_eq!(step.context.resource_accounting().current_bytes, 0);
+                    let pending = step.context.pending_resource_counts();
+                    assert_eq!(
+                        pending.commands + pending.buffers + pending.textures + pending.stagings,
+                        0
+                    );
+                    worker
+                        .advance(&mut step, &CancelToken::new())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(step.adam.step, 2);
+                    assert_eq!(worker.completed_steps(), 2);
+                    assert_ne!(step.parameters, parameters);
+                    assert_eq!(step.context.resource_accounting().current_bytes, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn configured_gpu_worker_ssim_and_multiscale_change_two_step_state() {
+        let mut states = Vec::new();
+        for (lambda, scales) in [(0.2, 0), (0.0, 0), (0.2, 2)] {
+            let Some((mut step, mut worker)) = gpu_test_worker(spirula_core::TrainConfig {
+                ssim_lambda: lambda,
+                num_loss_scales: scales,
+                loss_scale_min_pixels: 0,
+                densify_loss_map_mode: "loss_full".into(),
+                ..Default::default()
+            }) else {
+                return;
+            };
+            let initial = step.parameters.clone();
+            let mut losses = Vec::new();
+            for _ in 0..2 {
+                let result = worker
+                    .advance(&mut step, &CancelToken::new())
+                    .unwrap()
+                    .unwrap();
+                losses.push(result.snapshot.metrics[0].value);
+            }
+            assert_eq!(step.adam.step, 2);
+            assert_ne!(step.parameters, initial);
+            assert_eq!(step.context.resource_accounting().current_bytes, 0);
+            states.push((step.parameters, step.adam, losses));
+        }
+        for alternative in &states[1..] {
+            assert_ne!(states[0].0, alternative.0);
+            assert_ne!(states[0].1, alternative.1);
+            assert_ne!(states[0].2, alternative.2);
+        }
+    }
+
+    #[test]
+    fn historical_schema4_gpu_worker_retains_cpu_loss_execution() {
+        let Some((mut legacy_step, mut worker)) = gpu_test_worker(Default::default()) else {
+            return;
+        };
+        let old = TrainPlan::from_json(include_str!(
+            "../../../fixtures/train-plan/configured-v4/default.plan.json"
+        ))
+        .unwrap();
+        assert!(!old.uses_gpu_loss());
+        assert!(worker.plan().uses_gpu_loss());
+        let initial = legacy_step.parameters.clone();
+        let dataset = worker.dataset();
+        let frame = LoadedRgbFrame {
+            frame_index: 0,
+            image_id: dataset.frames[0].image_id,
+            width: dataset.frames[0].width,
+            height: dataset.frames[0].height,
+            path: dataset.frames[0].path.clone(),
+            rgb: vec![128; 64 * 48 * 3],
+        };
+        let schedule = StepSchedule {
+            step: 0,
+            total_steps: 2,
+            lr_max_steps: 2,
+            epoch: 0,
+            evaluate_after: false,
+            kernel_host_byte_budget: old.budget.host_bytes,
+        };
+        legacy_step
+            .execute(&old, dataset, &[frame], schedule, &CancelToken::new())
+            .unwrap();
+        let legacy_pipelines = legacy_step.context.pipeline_cache_stats().entries;
+        let (mut current_step, _) = gpu_test_worker(Default::default()).unwrap();
+        assert_eq!(current_step.parameters, initial);
+        worker
+            .advance(&mut current_step, &CancelToken::new())
+            .unwrap()
+            .unwrap();
+        assert!(
+            current_step.context.pipeline_cache_stats().entries > legacy_pipelines,
+            "new worker must create loss pipelines in addition to identical forward/backward pipelines"
+        );
+        assert!(
+            current_step.context.resource_accounting().peak_bytes
+                > legacy_step.context.resource_accounting().peak_bytes
+        );
+        assert_eq!(current_step.context.resource_accounting().current_bytes, 0);
+        assert_eq!(legacy_step.context.resource_accounting().current_bytes, 0);
     }
 
     #[test]

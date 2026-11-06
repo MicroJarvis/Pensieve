@@ -10,10 +10,14 @@ The family and writer commit are recorded in the generator README. These are
 small synthetic Rust compatibility examples, not reference-Spirula training
 goldens or final PSNR/time benchmark data.
 
-Five writer families cover schema 1/2/3. `step-v3` was captured from the actual
+Six writer families cover schema 1/2/3/4. `step-v3` was captured from the actual
 `0cfb101` writer before changing initialized model/count/capacity admission;
-schema 3 now reads with that frozen formula, while new plans use schema 4.
+schema 3 now reads with that frozen formula, while new plans use schema 5.
 `step-v3/exact-host.plan.json` reproduces the actual old writer at its exact
 600,998-byte host boundary. `memory-bounds.json` contains seven full breakdowns
 from the same writer across zero/many sources, odd/wide images, batches and cap.
 Neither observation edits the historical payloads or rebinds checkpoints.
+
+`configured-v4` comes from the actual `bf929b1` writer. Its plans/checkpoints
+preserve the configured host-loss/snapshot budget, original ledger and CPU-loss
+execution before schema 5 introduced GPU loss scratch admission.

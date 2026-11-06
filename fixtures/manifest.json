@@ -420,8 +420,28 @@
     },
     {
       "path": "train-plan/README.md",
-      "bytes": 1180,
-      "sha256": "459dcd5dca6f5091e5d907b363995813c3de34a4a74990f69d18c6e519bc373c"
+      "bytes": 1405,
+      "sha256": "d1ebde27da565cb9ec14db6beb4b15957b9aa6f86926a365a3f35e6c31d516eb"
+    },
+    {
+      "path": "train-plan/configured-v4/default.checkpoint.json",
+      "bytes": 2320,
+      "sha256": "8ce399b80498c21be7d6be72fa639d47a87152581ac5be4ea383b6ef0e01cfb8"
+    },
+    {
+      "path": "train-plan/configured-v4/default.plan.json",
+      "bytes": 35459,
+      "sha256": "1fd64abe4e946c5f3c837fb16b2dd18120b108b04b2fb3eddb13310756725253"
+    },
+    {
+      "path": "train-plan/configured-v4/separate-horizons.checkpoint.json",
+      "bytes": 2320,
+      "sha256": "77b6408482af2f260b58966dc8a55631da509c62eb8586caa9f39dba0508762b"
+    },
+    {
+      "path": "train-plan/configured-v4/separate-horizons.plan.json",
+      "bytes": 35452,
+      "sha256": "1a054dc07692edb7e2974e49d41e1398f3e349a8673b74b8578e8574443f5f4c"
     },
     {
       "path": "train-plan/legacy-v1/default.checkpoint.json",

@@ -13,7 +13,8 @@ for compat_case in \
   strategy-initial-v1:51b1798ce00f0f8a1fc31ec6706f6ce60ec4b31c \
   strategy-v1:4297462ea49384befe83d2bf1d315139bc185617 \
   strategy-v2:8244a0cac7b1ae0cbbb2950b836f3216ad4ded57 \
-  step-v3:0cfb1016e2c2eafac85b4b55ba1f45df87c00adf; do
+  step-v3:0cfb1016e2c2eafac85b4b55ba1f45df87c00adf \
+  configured-v4:bf929b1ef51a28e0213dec6ef4548096886e0753; do
   compat_family="${compat_case%%:*}"
   compat_revision="${compat_case#*:}"
   compat_source="$compat_tmp/$compat_family/source"

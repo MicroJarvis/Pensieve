@@ -3,7 +3,8 @@
 P5-F02 保持当前。本切片在已验收的单尺度默认损失之上接入 pinned
 `compute_multi_scale_per_pixel_losses` / `multi_scale_loss.slang` 的多尺度
 金字塔与 native VJP fold。不声称 SCIELAB/FLIP、CS/structure/edge、量化/fused
-owner、常驻 device-loss（S09）或正式 PSNR/wall-time 准入。历史 SH0 worker 不变。
+owner、常驻 device-loss（S09）或正式 PSNR/wall-time 准入。旧 schema 保留原执行，新 schema-5 默认 worker 的
+[GPU 接线](worker-gpu-loss.md)已消费该图。
 
 ## 配置与尺度解析
 

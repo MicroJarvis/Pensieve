@@ -31,13 +31,13 @@ host 预算及实际存活 GPU 资源扣减，复用 forward/backward owner 的 
 覆盖拒绝、状态不变与恢复预算后重试。计划层估计式、初始化和增长预算仍开放。
 
 S01 的[历史计划兼容修复](train-plan-compatibility.md)保留三个 schema-1 writer
-和 schema 2 的 payload、摘要、迭代语义和匹配检查点；新计划使用 schema 4，真实 GPU
+和 schema 2 的 payload、摘要、迭代语义和匹配检查点；新计划使用 schema 5，真实 GPU
 重新准入显式生成新摘要。完整 CLI 历史恢复和计划内存估算仍未验收。
 
 S01.3 的[render owner 查询](render-resource-bounds.md)已接入
-[schema-4 step memory admission](owner-memory-admission.md)：实际 f64 参数/Adam，
+[schema-5 step memory admission](owner-memory-admission.md)：实际 f64 参数/Adam，
 source×tile/pair-cap 界限、阶段同时存活 payload 和单 buffer/总 GPU 峰值分离。
-历史 schema 1/2/3 保留原摘要。初始化、loader/解析数据、增长和快照等全生命周期
+历史 schema 1/2/3/4 保留原摘要。初始化、loader/解析数据、增长和快照等全生命周期
 预算仍未验收；不把现有 SH0 step 范围冒充完整训练内存准入。
 
 S03 的[参考种子数值实现](seed-initialization.md)已有 20 组固定源码对照，
@@ -205,3 +205,10 @@ caller 保留状态扣减、staging+graph 联合预检和转换取消检查。�
 600,998 字节回归与七组逐字段资源 golden 已加入。在 macOS / Metal、固定参考 checkout、`SPIRULA_REQUIRE_RENDER_GPU=1` 下，
 `cargo run -p spirula-xtask -- verify` **8/8 通过（281.2 秒）**；归档 writer
 重新生成的 **22/22** 个文件逐字节一致。
+
+P5-F02 的[默认 worker GPU 损失](worker-gpu-loss.md)复用已有 WGSL
+RGB/YUV、SSIM/BT 与多尺度 kernel；schema 5 准入 loss device scratch 和
+单 buffer 上界，旧 schema 4 保留 CPU loss 与原摘要。成功前向后的 loss
+cancel/OOM/submit/timeout 保留 model/Adam/sampler/进度，清理后可重试。
+required-GPU 完整 verify **8/8 通过（281.6 秒）**，110 fixtures、75 features；
+S09 常驻、完整策略仍开放。

@@ -21,6 +21,11 @@ const STEP_V3: &str = include_str!("../../../fixtures/train-plan/step-v3/default
 const STEP_V3_HORIZONS: &str =
     include_str!("../../../fixtures/train-plan/step-v3/separate-horizons.plan.json");
 
+const CONFIGURED_V4: &str =
+    include_str!("../../../fixtures/train-plan/configured-v4/default.plan.json");
+const CONFIGURED_V4_HORIZONS: &str =
+    include_str!("../../../fixtures/train-plan/configured-v4/separate-horizons.plan.json");
+
 #[test]
 fn actual_archived_writers_remain_readable_without_digest_or_payload_changes() {
     for (text, iterations) in [
@@ -34,6 +39,8 @@ fn actual_archived_writers_remain_readable_without_digest_or_payload_changes() {
         (STRATEGY_V2_HORIZONS, 100),
         (STEP_V3, 100),
         (STEP_V3_HORIZONS, 100),
+        (CONFIGURED_V4, 100),
+        (CONFIGURED_V4_HORIZONS, 100),
     ] {
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
         let plan = TrainPlan::from_json(text).unwrap();
@@ -56,6 +63,7 @@ fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
         "strategy-v1",
         "strategy-v2",
         "step-v3",
+        "configured-v4",
     ] {
         for name in ["default", "separate-horizons"] {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -86,7 +94,7 @@ fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
 
 #[test]
 fn malformed_strategy_layout_cannot_fall_back_to_legacy_defaults() {
-    for text in [LEGACY, STRATEGY, STRATEGY_V2, STEP_V3] {
+    for text in [LEGACY, STRATEGY, STRATEGY_V2, STEP_V3, CONFIGURED_V4] {
         for mutation in ["schema", "ledger", "max_steps", "required_bytes", "stop"] {
             let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
             match mutation {
@@ -168,6 +176,7 @@ fn live_readmission_is_explicit_and_keeps_old_checkpoint_identity() {
         (STRATEGY_HORIZONS, true),
         (STRATEGY_V2_HORIZONS, true),
         (STEP_V3_HORIZONS, true),
+        (CONFIGURED_V4_HORIZONS, true),
     ] {
         let old = TrainPlan::from_json(text).unwrap();
         assert_eq!(old.is_legacy(), historical);
@@ -220,6 +229,7 @@ fn historical_worker_resume_preserves_stop_horizon_and_restored_adam() {
         ("strategy-v1", 100),
         ("strategy-v2", 100),
         ("step-v3", 100),
+        ("configured-v4", 100),
     ] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         let dir = root.join("train-plan").join(family);
@@ -307,5 +317,63 @@ fn archived_schema3_exact_host_budget_preserves_original_admission() {
             .unwrap_err()
             .code(),
         ErrorCode::ValueOutOfRange
+    );
+}
+
+#[test]
+fn schema4_keeps_host_loss_budget_and_new_gpu_plans_require_loss_scratch() {
+    let old = TrainPlan::from_json(CONFIGURED_V4).unwrap();
+    assert_eq!(old.schema_version, 4);
+    assert!(old.is_legacy());
+    assert_eq!(old.to_json().unwrap(), CONFIGURED_V4);
+    let mut request = spirula_train::TrainPlanRequest::new(
+        spirula_core::LoadedTrainConfig::parse(&old.config)
+            .unwrap()
+            .config,
+        old.dataset.clone(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    );
+    let current = spirula_train::resolve_train_plan(&request).unwrap();
+    assert_eq!(
+        current.memory_breakdown().unwrap().host_peak_bytes,
+        old.memory_breakdown().unwrap().host_peak_bytes
+    );
+    assert!(current.required_device_bytes > old.required_device_bytes);
+    assert!(
+        current.memory_breakdown().unwrap().max_buffer_bytes
+            > old.memory_breakdown().unwrap().max_buffer_bytes
+    );
+    assert_ne!(current.digest, old.digest);
+    for (field, previous_role, consumer) in [
+        ("max_steps", "planned", "step.scheduled_adam_options"),
+        ("means_lr", "retained_compat", "step.scheduled_adam_options"),
+        ("l1_weight", "retained_compat", "step.configured_image_loss"),
+        (
+            "num_loss_scales",
+            "retained_compat",
+            "step.configured_image_loss",
+        ),
+    ] {
+        assert_eq!(
+            old.field_consumers
+                .iter()
+                .find(|entry| entry.field == field)
+                .unwrap()
+                .role,
+            previous_role
+        );
+        let binding = current
+            .field_consumers
+            .iter()
+            .find(|entry| entry.field == field)
+            .unwrap();
+        assert_eq!(binding.role, "executable");
+        assert_eq!(binding.consumer, consumer);
+    }
+    request.budget.device_bytes = old.required_device_bytes;
+    let error = spirula_train::resolve_train_plan(&request).unwrap_err();
+    assert_eq!(
+        error.context_value(spirula_core::ContextKey::Field),
+        Some("device_bytes")
     );
 }

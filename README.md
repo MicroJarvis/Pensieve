@@ -88,12 +88,14 @@ remain open; controlled tests localize near-zero VJP amplification without
 closing reference optimizer or resume parity.
 
 [Plan compatibility](docs/phase-5/train-plan-compatibility.md) preserves the
-three historical schema-1 writer contracts, schema 2, archived schema 3 and matching checkpoint digests.
-New plans use schema 4 (configured loss and typed snapshot budgets); re-admission is explicit and does not rewrite checkpoints.
+three historical schema-1 writer contracts, schemas 2–4 and matching checkpoint digests.
+New plans use schema 5 (GPU loss and typed snapshot budgets); re-admission is explicit and does not rewrite checkpoints.
 The [render resource query](docs/phase-5/render-resource-bounds.md) shares byte
 bounds with actual execution and separates total peaks from per-buffer limits;
 [step memory admission](docs/phase-5/owner-memory-admission.md) now uses those
-bounds and actual f64 payloads. Complete initialization/loader/growth/snapshot
+bounds and actual f64 payloads. The [default GPU worker](docs/phase-5/worker-gpu-loss.md)
+now dispatches configured RGB/YUV, SSIM and multiscale loss kernels; host transfers
+and host Adam remain until resident training is integrated. Complete initialization/loader/growth/snapshot
 memory coverage remains open.
 
 [Reference seed math](docs/phase-5/seed-initialization.md) now implements

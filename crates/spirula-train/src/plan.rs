@@ -20,9 +20,10 @@ use spirula_gpu::{
 
 use crate::strategy::expand_train_config;
 
-pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 4;
+pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 5;
 pub const TRAIN_PLAN_DIGEST_VERSION: &str = "sha256-canonical-json-v1";
-pub const TRAIN_PLAN_MEMORY_CONTRACT: &str = "existing-sh0-configured-loss-snapshot-v2";
+pub const TRAIN_PLAN_MEMORY_CONTRACT: &str = "existing-sh0-gpu-loss-snapshot-v3";
+const HISTORICAL_CONFIGURED_MEMORY_CONTRACT: &str = "existing-sh0-configured-loss-snapshot-v2";
 const HISTORICAL_STEP_MEMORY_CONTRACT: &str = "existing-sh0-step-payload-v1";
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
@@ -382,7 +383,8 @@ enum PlanFormat {
     StrategyV1,
     BudgetV2,
     StepV3,
-    CurrentV4,
+    ConfiguredV4,
+    CurrentV5,
 }
 
 impl PlanFormat {
@@ -391,13 +393,15 @@ impl PlanFormat {
             Self::LegacyV1 | Self::StrategyInitialV1 | Self::StrategyV1 => 1,
             Self::BudgetV2 => 2,
             Self::StepV3 => 3,
-            Self::CurrentV4 => TRAIN_PLAN_SCHEMA_VERSION,
+            Self::ConfiguredV4 => 4,
+            Self::CurrentV5 => TRAIN_PLAN_SCHEMA_VERSION,
         }
     }
 
     fn read(schema: u64, object: &Map<String, Value>) -> Result<Self, DomainError> {
         let expected_contract = match schema {
             3 => Some(HISTORICAL_STEP_MEMORY_CONTRACT),
+            4 => Some(HISTORICAL_CONFIGURED_MEMORY_CONTRACT),
             TRAIN_PLAN_SCHEMA_VERSION => Some(TRAIN_PLAN_MEMORY_CONTRACT),
             _ => None,
         };
@@ -420,8 +424,9 @@ impl PlanFormat {
             (1, true, true) => Ok(Self::StrategyV1),
             (2, true, true) => Ok(Self::BudgetV2),
             (3, true, true) => Ok(Self::StepV3),
-            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV4),
-            (1 | 2 | 3 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
+            (4, true, true) => Ok(Self::ConfiguredV4),
+            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV5),
+            (1 | 2 | 3 | 4 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
                 ErrorCode::MalformedRecord,
                 "plan_layout",
                 "plan contains incomplete strategy fields",
@@ -458,7 +463,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     request.budget.validate()?;
     validate_unknown_fields(&request.unknown_fields)?;
     let resolved = resolve_options(&config)?;
-    let field_consumers = build_field_consumers(&config, &resolved, &request.preset);
+    let field_consumers = build_current_field_consumers(&config, &resolved, &request.preset);
     let memory = estimate_memory(&request.dataset, &resolved, &config)?;
     if memory.host_peak_bytes > request.budget.host_bytes {
         return Err(error(
@@ -538,7 +543,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     };
     let config_json = config.to_current_json()?;
     let mut plan = TrainPlan {
-        format: PlanFormat::CurrentV4,
+        format: PlanFormat::CurrentV5,
         schema_version: TRAIN_PLAN_SCHEMA_VERSION,
         digest_version: TRAIN_PLAN_DIGEST_VERSION.to_owned(),
         config: config_json,
@@ -606,9 +611,12 @@ impl TrainPlan {
                 "legacy plans have historical aggregate estimates; re-admit explicitly for a current breakdown",
             ));
         }
-        if self.format == PlanFormat::CurrentV4 {
+        if self.format == PlanFormat::CurrentV5 {
             let config = LoadedTrainConfig::parse(&self.config)?.config;
             estimate_memory(&self.dataset, &self.resolved, &config)
+        } else if self.format == PlanFormat::ConfiguredV4 {
+            let config = LoadedTrainConfig::parse(&self.config)?.config;
+            configured_host_loss_memory(&self.dataset, &self.resolved, &config)
         } else if self.format == PlanFormat::StepV3 {
             historical_step_memory(&self.dataset, &self.resolved)
         } else {
@@ -619,12 +627,17 @@ impl TrainPlan {
     /// Old plans keep their signed payload, historical estimates, and stop
     /// horizon. Re-admission is explicit and changes checkpoint identity.
     pub fn is_legacy(&self) -> bool {
-        self.format != PlanFormat::CurrentV4
+        self.format != PlanFormat::CurrentV5
+    }
+
+    pub(crate) fn uses_gpu_loss(&self) -> bool {
+        self.format == PlanFormat::CurrentV5
     }
 
     pub fn memory_contract(&self) -> Option<&'static str> {
         match self.format {
-            PlanFormat::CurrentV4 => Some(TRAIN_PLAN_MEMORY_CONTRACT),
+            PlanFormat::CurrentV5 => Some(TRAIN_PLAN_MEMORY_CONTRACT),
+            PlanFormat::ConfiguredV4 => Some(HISTORICAL_CONFIGURED_MEMORY_CONTRACT),
             PlanFormat::StepV3 => Some(HISTORICAL_STEP_MEMORY_CONTRACT),
             _ => None,
         }
@@ -1134,7 +1147,11 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
         .find(|binding| binding.field == "preset")
         .and_then(|binding| binding.resolved.clone())
         .unwrap_or_else(|| "3dgs".into());
-    let expected_consumers = build_field_consumers(&loaded.config, &expected_resolved, &preset);
+    let expected_consumers = if plan.format == PlanFormat::CurrentV5 {
+        build_current_field_consumers(&loaded.config, &expected_resolved, &preset)
+    } else {
+        build_field_consumers(&loaded.config, &expected_resolved, &preset)
+    };
     if expected_consumers != plan.field_consumers {
         return Err(error(
             ErrorCode::IntegrityMismatch,
@@ -1268,6 +1285,37 @@ fn binding(
         consumer: consumer.to_owned(),
         resolved: Some(resolved.into()),
     }
+}
+
+// Schema 5 records the default step's actual consumers. Historical plans
+// retain their original ledger bytes, even where those entries were stale.
+fn build_current_field_consumers(
+    config: &TrainConfig,
+    resolved: &ResolvedTrainOptions,
+    preset: &str,
+) -> Vec<FieldConsumerBinding> {
+    let mut bindings = build_field_consumers(config, resolved, preset);
+    for binding in &mut bindings {
+        let consumer = match binding.field.as_str() {
+            "max_steps" | "means_lr" | "means_lr_final" | "scales_lr" | "scales_lr_final"
+            | "quats_lr" | "opacities_lr" | "features_dc_lr" => "step.scheduled_adam_options",
+            "l1_weight"
+            | "l2_weight"
+            | "l1_weight_y"
+            | "l2_weight_y"
+            | "l2_weight_u"
+            | "l2_weight_v"
+            | "ssim_lambda"
+            | "perceptual_loss"
+            | "loss_saturation_threshold"
+            | "num_loss_scales"
+            | "loss_scale_min_pixels" => "step.configured_image_loss",
+            _ => continue,
+        };
+        binding.role = "executable".into();
+        binding.consumer = consumer.into();
+    }
+    bindings
 }
 
 fn build_field_consumers(
@@ -1690,6 +1738,25 @@ fn historical_step_memory(
 }
 
 fn estimate_memory(
+    dataset: &DatasetSummary,
+    resolved: &ResolvedTrainOptions,
+    config: &TrainConfig,
+) -> Result<PlanMemoryBreakdown, DomainError> {
+    let mut memory = configured_host_loss_memory(dataset, resolved, config)?;
+    let weights = crate::resolve_native_default_loss_weights(config)?;
+    let (loss_peak, loss_buffer) =
+        crate::native_default_loss_gpu_bounds(dataset.max_width, dataset.max_height, weights)?;
+    // Existing render stages finish their submissions and retain host state,
+    // so loss and renderer device scratch do not overlap. Caller-live buffers
+    // are charged separately at runtime before each graph dispatch.
+    memory.device_peak_bytes = memory.device_peak_bytes.max(loss_peak);
+    memory.max_buffer_bytes = memory.max_buffer_bytes.max(loss_buffer);
+    Ok(memory)
+}
+
+// Schema-4 host-loss/snapshot estimator. Its fields, config interpretation and
+// render/loss bounds are unchanged by the schema-5 GPU execution transition.
+fn configured_host_loss_memory(
     dataset: &DatasetSummary,
     resolved: &ResolvedTrainOptions,
     config: &TrainConfig,
@@ -2294,7 +2361,7 @@ mod tests {
             .unwrap();
         assert_eq!(num.consumer, "worker.stop_iterations");
         assert_eq!(num.resolved.as_deref(), Some("8"));
-        assert_eq!(max.consumer, "schedule.lr_max_steps");
+        assert_eq!(max.consumer, "step.scheduled_adam_options");
         assert_eq!(max.resolved.as_deref(), Some("30000"));
         // 251 catalog fields + synthetic preset binding.
         assert_eq!(plan.field_consumers.len(), TRAIN_CONFIG_FIELDS.len() + 1);
