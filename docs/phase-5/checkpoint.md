@@ -17,6 +17,8 @@ checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB�
 和 committed step 恢复，并拒绝与数据集 train split 不匹配的快照；旧 schema-1
 读取时会从 payload 计算内存中的 manifest，generation marker 已接入单文件发布，
 多文件 durability、完整共享会话恢复验收和旧格式前向写入映射仍待补齐。
+保存入口会在构造序列化 payload 和重新计算 manifest 前检查取消，已取消的快照不会
+进入原子发布路径。
 
 早期 application/CLI/UI resume 入口已经存在，尚未完成完整参考策略状态恢复、
 跨格式映射、新进程全策略对照和 generation 发布。

@@ -100,7 +100,11 @@ impl TrainingCheckpoint {
                 "checkpoint generation differs from committed Adam step",
             ));
         }
+        // A snapshot can be large; observe cancellation before constructing
+        // the JSON payload or recomputing its manifest.
+        cancel.check()?;
         let payload = self.payload_value();
+        cancel.check()?;
         if self.manifest_digest != self.payload_digest()? {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
@@ -589,5 +593,32 @@ mod tests {
                 .code(),
             ErrorCode::IntegrityMismatch
         );
+    }
+
+    #[test]
+    fn canceled_save_checks_before_payload_construction_and_publication() {
+        let plan = plan();
+        let checkpoint = TrainingCheckpoint::new(
+            &plan,
+            SamplerState::new(7, &[0]).unwrap(),
+            vec![TrainableSplat {
+                mean: [0.0, 0.0, 1.0],
+                rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+                scale_log: [-1.0; 3],
+                opacity_logit: -1.0,
+                dc: [0.0; 3],
+            }],
+            AdamState::new(1),
+        )
+        .unwrap();
+        let harness = spirula_io::TempHarness::new().unwrap();
+        let path = harness.path().join("canceled.json");
+        let cancel = CancelToken::new();
+        cancel.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            checkpoint.save(&path, &plan, &cancel).unwrap_err().code(),
+            ErrorCode::Canceled
+        );
+        assert!(!path.exists());
     }
 }
