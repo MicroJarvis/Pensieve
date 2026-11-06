@@ -117,6 +117,57 @@ pub fn rgb_loss(
     })
 }
 
+/// Resolve the production loss from the signed plan when callers keep the
+/// default `LossOptions`. Explicitly injected options remain the narrow L2
+/// diagnostic contract used by unit tests and legacy integrations.
+fn configured_image_loss(
+    plan: &TrainPlan,
+    image: &CompositeImage,
+    target_rgb: &[[f64; 3]],
+    options: LossOptions,
+    host_budget: u64,
+    cancel: &CancelToken,
+) -> Result<ImageLoss, DomainError> {
+    if options != LossOptions::default() {
+        return rgb_loss(image, target_rgb, options);
+    }
+    let config = LoadedTrainConfig::parse(&plan.config)
+        .map_err(|_| {
+            err(
+                ErrorCode::MalformedRecord,
+                "config",
+                "plan config is malformed",
+            )
+        })?
+        .config;
+    let weights = crate::resolve_native_default_loss_weights(&config)?;
+    let render = image
+        .pixels
+        .iter()
+        .map(|pixel| pixel.rgb.map(|value| value as f32))
+        .collect::<Vec<_>>();
+    let target = target_rgb
+        .iter()
+        .map(|pixel| pixel.map(|value| value as f32))
+        .collect::<Vec<_>>();
+    let output = crate::native_default_loss_cpu(
+        image.width,
+        image.height,
+        &render,
+        &target,
+        None,
+        weights,
+        host_budget,
+        u64::MAX,
+        cancel,
+    )?;
+    Ok(ImageLoss {
+        value: output.value,
+        gradients: output.gradients,
+        pixels: image.pixels.len() as u64,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdamOptions {
     pub means_lr: f64,
@@ -746,7 +797,14 @@ impl TrainingStep for GpuTrainingStep {
                     ]
                 })
                 .collect::<Vec<_>>();
-            let image_loss = rgb_loss(&forward.image, &target, self.loss)?;
+            let image_loss = configured_image_loss(
+                plan,
+                &forward.image,
+                &target,
+                self.loss,
+                host_budget,
+                cancel,
+            )?;
             drop(target);
             total_loss += image_loss.value;
             let backward_host = host_remainder(
@@ -951,7 +1009,14 @@ impl TrainingStep for CpuTrainingStep {
                     ]
                 })
                 .collect::<Vec<_>>();
-            let image_loss = rgb_loss(&forward.image, &target, self.loss)?;
+            let image_loss = configured_image_loss(
+                plan,
+                &forward.image,
+                &target,
+                self.loss,
+                schedule.kernel_host_byte_budget,
+                cancel,
+            )?;
             total_loss += image_loss.value;
             let raster = CpuRasterVjp::run(
                 &request,
@@ -1333,6 +1398,59 @@ mod tests {
         assert_eq!(options.rotation_lr, 0.125);
         assert_eq!(options.opacity_lr, 0.75);
         assert_eq!(options.dc_lr, 0.375);
+    }
+
+    #[test]
+    fn production_default_loss_consumes_plan_weights() {
+        let plan = crate::resolve_train_plan_from_config(
+            spirula_core::TrainConfig {
+                num_iterations: 1,
+                max_steps: Some(1),
+                l1_weight: 1.0,
+                l2_weight: 0.0,
+                l1_weight_y: 0.0,
+                l2_weight_y: 0.0,
+                l2_weight_u: 0.0,
+                l2_weight_v: 0.0,
+                ssim_lambda: 0.0,
+                ..spirula_core::TrainConfig::default()
+            },
+            DatasetSummary {
+                dataset_id: "loss-consumer".into(),
+                train_images: 1,
+                eval_images: 0,
+                validation_images: 0,
+                point_count: 1,
+                max_width: 1,
+                max_height: 1,
+            },
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        let rendered = image(CompositePixel {
+            rgb: [0.8, 0.2, 0.4],
+            ..Default::default()
+        });
+        let target = [[0.2, 0.4, 0.1]];
+        let configured = configured_image_loss(
+            &plan,
+            &rendered,
+            &target,
+            LossOptions::default(),
+            u64::MAX,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let legacy = rgb_loss(&rendered, &target, LossOptions::default()).unwrap();
+        assert!(configured.value.is_finite());
+        assert_ne!(configured.value, legacy.value);
+        assert!(
+            configured
+                .gradients
+                .iter()
+                .flat_map(|gradient| gradient.rgb)
+                .all(|value| value.is_finite())
+        );
     }
 
     #[test]

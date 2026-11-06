@@ -450,7 +450,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     validate_unknown_fields(&request.unknown_fields)?;
     let resolved = resolve_options(&config)?;
     let field_consumers = build_field_consumers(&config, &resolved, &request.preset);
-    let memory = estimate_memory(&request.dataset, &resolved)?;
+    let memory = estimate_memory(&request.dataset, &resolved, &config)?;
     if memory.host_peak_bytes > request.budget.host_bytes {
         return Err(error(
             ErrorCode::ValueOutOfRange,
@@ -598,7 +598,8 @@ impl TrainPlan {
             ));
         }
         if self.format == PlanFormat::CurrentV3 {
-            estimate_memory(&self.dataset, &self.resolved)
+            let config = LoadedTrainConfig::parse(&self.config)?.config;
+            estimate_memory(&self.dataset, &self.resolved, &config)
         } else {
             historical_strategy_memory(&self.dataset, &self.resolved)
         }
@@ -1527,6 +1528,7 @@ fn historical_strategy_memory(
 fn estimate_memory(
     dataset: &DatasetSummary,
     resolved: &ResolvedTrainOptions,
+    config: &TrainConfig,
 ) -> Result<PlanMemoryBreakdown, DomainError> {
     use spirula_core::GaussianSplat;
     use spirula_render::{
@@ -1564,6 +1566,11 @@ fn estimate_memory(
     )?;
     let supervision_bytes = mul(render.pixels, size_of::<[f64; 3]>() as u64)?;
     let pixel_gradient_bytes = mul(render.pixels, size_of::<PixelGradient>() as u64)?;
+    let loss_weights = crate::resolve_native_default_loss_weights(config)?;
+    let native_loss_peak =
+        crate::native_default_loss_host_peak(dataset.max_width, dataset.max_height, loss_weights)?;
+    let native_loss_staging = mul(render.pixels, 2 * 3 * 4)?;
+    let configured_loss_bytes = add(&[native_loss_peak, native_loss_staging])?;
     let base = add(&[model_parameter_bytes, adam_bytes, gradient_bytes])?;
     let during_forward = add(&[base, request_bytes, render.forward_host_peak_bytes])?;
     let during_loss = add(&[
@@ -1572,6 +1579,7 @@ fn estimate_memory(
         render.forward_retained_host_bytes,
         supervision_bytes,
         pixel_gradient_bytes,
+        configured_loss_bytes,
     ])?;
     let during_backward = add(&[
         base,

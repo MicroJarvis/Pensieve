@@ -28,12 +28,13 @@ prepared model fact in S03 before full strategy admission can close.
 | Summed gradients | source count × `size_of::<ParameterGradient>()` plus 256 bytes |
 | Render request | source count × `size_of::<GaussianSplat>()` |
 | Batch RGB8 | maximum batch frames × maximum pixels × 3 |
-| Loss | One sequential frame's f64 RGB target and `PixelGradient` array |
+| Loss | One sequential frame's configured native loss graph (RGB/YUV/L1/L2/SSIM) plus f32 render/target staging; explicit non-default `LossOptions` retains the diagnostic f64 target/`PixelGradient` path |
 | Forward/backward | [Render owner's bounds](render-resource-bounds.md), including pair caps, saved state, packed inputs, staging and outputs |
 | Adam candidate | Candidate parameters and both candidate moment arrays, after per-frame scratch is released |
 | Snapshot | A second typed model + Adam payload retained while the live state remains resident |
 
-Host peak is batch RGB8 plus the maximum simultaneous forward, loss, backward,
+Host peak is batch RGB8 plus the maximum simultaneous forward, configured loss,
+backward,
 update or snapshot payload, with persistent model/Adam/summed gradients included
 in each stage. Categories are diagnostic components rather than a sum of all
 fields: saved forward state is already part of the appropriate render-stage
@@ -91,7 +92,7 @@ claimed from these resource tests.
   (model/count/limit errors); the exact-formula boundary case alone passed.
 - New owner-admission suite **7/7**, historical compatibility **8/8**, runtime
   GPU budgets **4/4**, worker integration **14/14** passed with required GPU.
-- The 65-source / 17×9 actual update admitted host 153,047 bytes, total device
+- The 65-source / 17×9 actual update admitted host 258,019 bytes, total device
   46,864 bytes and largest buffer 15,408 bytes. Independent GPU accounting
   peaked at **44,368 bytes** and returned to zero. Parameters changed and Adam
   advanced to step one under the admitted device cap.

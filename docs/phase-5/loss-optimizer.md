@@ -6,11 +6,12 @@
 [复刻计划 S00–S11](spirula-3dgs-parity-plan.md) 定义。当前功能状态为主计划
 唯一的 P5-F02。基础 loss/Adam 测试不能关闭新增的配置/初始化/策略覆盖门禁。
 
-`rgb_loss` 对每个输出像素计算 mean RGB L2，并可选加入 alpha、expected-depth
-平方项，返回与 P4-F08 兼容的 `PixelGradient`。当前执行范围是 RGB L2 与可选
-alpha/depth 平方项，尚不等价于参考 alpha/geometry 监督；SSIM、YUV、参考感知
-损失、正则及 densify 评分图需单独接入执行计划。LPIPS 属于评估项，不因本页
-的 RGB loss 支持而被声明可用。
+显式注入非默认 `LossOptions` 时，`rgb_loss` 对每个输出像素计算 mean RGB L2，
+并可选加入 alpha、expected-depth 平方项，返回与 P4-F08 兼容的 `PixelGradient`。
+生产 CPU/GPU step 使用默认 `LossOptions` 时，会从已签名 `TrainPlan.config` 解析
+原生 RGB/YUV 与 L1/L2/SSIM 权重，并通过有界 CPU loss composition 生成同一
+`PixelGradient`；这条接线不宣称 GPU-native loss kernel 或完整 alpha/geometry
+监督已完成。LPIPS 属于评估项，不因本页的 RGB loss 支持而被声明可用。
 
 `AdamState` 为每个 full-source 参数保存 14 个一阶和二阶矩，执行 bias
 correction、分组学习率和四元数归一化。更新先复制候选参数；梯度、选项、

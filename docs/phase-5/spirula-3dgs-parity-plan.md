@@ -347,6 +347,9 @@ S03 的[参考种子数值切片](seed-initialization.md)已具备可复算实�
   对齐通道/像素/mask/batch reduction、L1 零点、饱和和亮度归一化。
 - 实现 SSIM 与默认 ssim_blur_tolerant：窗口、padding、尺度、常数、score→loss、
   解析导数、多尺度下采样和最小像素规则；先 CPU oracle 后 WGSL。
+- 默认 `TrainingStep` 已通过有界 CPU loss composition 消费已签名 plan 的原生
+  权重和 SSIM 配置；显式 `LossOptions` 仍保留旧 RGB L2 诊断路径。GPU-native
+  loss kernel、完整 alpha/geometry 监督和感知替代仍属于未关闭范围。
 - 验收：scalar/pixel gradient 对照及 FD；黑图/常量/边缘/单像素/全 mask；
   配置选择器真正切换执行实现，不将现有 alpha/depth 平方项冒充参考监督。
 

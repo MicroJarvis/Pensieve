@@ -53,6 +53,50 @@ pub(crate) fn needs_ssim_pass(weights: NativeDefaultLossWeights) -> bool {
         )
 }
 
+/// Allocation-free host peak for the default loss graph. The train plan uses
+/// this to admit the same composition that `TrainingStep` will execute.
+pub(crate) fn native_default_loss_host_peak(
+    width: u32,
+    height: u32,
+    weights: NativeDefaultLossWeights,
+) -> Result<u64, DomainError> {
+    weights.validate_for_shape(width, height)?;
+    let levels = effective_loss_scales(
+        weights.num_loss_scales,
+        weights.loss_scale_min_pixels,
+        width,
+        height,
+    );
+    if levels > 1 {
+        return crate::native_multiscale::multiscale_host_peak_bytes(
+            width,
+            height,
+            levels,
+            false,
+            weights.blur_tolerance > 0.0,
+        );
+    }
+    let rgb = NativeRgbLossBounds::for_shape(width, height)?;
+    let raw_bytes = if weights.raw_score.enabled {
+        u64::from(width) * u64::from(height) * 4
+    } else {
+        0
+    };
+    let mut host = rgb
+        .host_peak_bytes
+        .max(rgb.retained_host_bytes.saturating_add(raw_bytes));
+    if needs_ssim_pass(weights) {
+        let ssim =
+            NativeSsimBounds::for_shape_with_blur(width, height, weights.blur_tolerance > 0.0)?;
+        host = host.max(
+            rgb.retained_host_bytes
+                .saturating_add(ssim.host_peak_bytes)
+                .saturating_add(ssim.retained_host_bytes.saturating_mul(2)),
+        );
+    }
+    Ok(host)
+}
+
 pub(crate) fn ssim_pass_map_mode(weights: NativeDefaultLossWeights) -> SsimLossMapMode {
     if weights.raw_score.enabled
         && !matches!(
