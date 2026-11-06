@@ -397,6 +397,9 @@ required-GPU verify 9/9。[共同参考准入 guards](phase-5/reference-config-a
 [S00.4 参考源码字段账本](phase-5/reference-field-ledger.md)继续把完整 251 字段
 映射到类型匹配的 host 引用、外层 control、现有 Rust 读取和明确计划落点，接入
 普通 fixture/verify；源码盘点不等同动态执行覆盖，完整 S00.4 仍开放。
+[会话分辨率准入](phase-5/reference-session-resolution.md)另以 91 个原版会话探针
+补充自动/手工 schedule 的条件与拒绝；三个入口共享检查且历史读取保留，
+实际 progressive 执行和独立 splat-budget 分支仍开放。
 
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 

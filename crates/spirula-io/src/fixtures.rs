@@ -91,6 +91,7 @@ const REQUIRED_FILES: &[&str] = &[
     "oracle/seed-config-step-v1/manifest.json",
     "oracle/field-ledger-v1/reference-ast.json",
     "oracle/field-ledger-v1/ledger.json",
+    "oracle/session-resolution-v1.json",
 ];
 
 /// Verify the manifest, every checksum, and every format/golden pairing.

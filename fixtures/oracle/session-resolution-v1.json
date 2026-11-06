@@ -1,0 +1,668 @@
+{
+  "schema": "spirula.native-session-resolution.v1",
+  "provenance": {
+    "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+    "profile": "production Vulkan host TrainerSession::check_config resolution guards; Main.cpp.o substitution",
+    "base_receipt": {
+      "bytes": 2734076,
+      "sha256": "c067cf9e3ee01b78c35a5831478fc17b11971be4c585a7f4c1ee5b63bf56d161"
+    },
+    "reference_source_sha256": "3661dda1b042acf4081cbab3b7b12ba13768e7da419d3f17fcea0beaecb9eaa1",
+    "observer_sha256": "42dac077d2dba648a4284f1316e2e41024b64d85db491111e4e7c4aef37726cf",
+    "generator_sha256": "66b849c5b9ee17d903552fdf3747719677d2797ca0c333c2a80d18d12b1af6ac",
+    "trainer_object": {
+      "bytes": 637968,
+      "sha256": "584fbac7af80fa366fb09d1c170f7c5335e306460c889eda292ccba2b5b370dc"
+    },
+    "binary": {
+      "bytes": 126138792,
+      "sha256": "c13616a7f9906524ae82ad44afbb29b07a72f5c4e7d105d6b7d605c29483cee0"
+    },
+    "raw": {
+      "bytes": 19448,
+      "sha256": "2b555bdbcf96707b51ec12e9482994fe80f28f18f956b042f40b833d8e270cc0"
+    }
+  },
+  "capture": {
+    "schema": "spirula.reference-session-resolution.v1",
+    "cases": [
+      {
+        "id": "off-start--2",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":-2}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-0",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":0}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-1",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":1}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-2",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":2}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-3",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":3}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-4",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":4}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-64",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":64}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-128",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":128}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-start-1073741824",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_start\":1073741824}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full--1",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":-1}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full-0",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":0}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full-1e-40",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":1e-40}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full-0.3",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":0.3}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full-1",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":1}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full-1.001",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":1.001}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full-Infinity",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":Infinity}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-full-NaN",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_full_at\":NaN}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-0",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-1",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:4, 30:2 90:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-2",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"90:1, 0:4, 30:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-3",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"30:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-4",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:4,30:4\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-5",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"+0:+4 +30:+2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-6",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"-0:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-7",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:64 9223372036854775807:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-8",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"  ,\\t\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-9",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"\\n\\r\\u000b\\u000c\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-10",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:2,0:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-11",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:2,0:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-12",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:2,10:4\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-13",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"x\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-14",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"-1:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-15",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:0\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-16",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:65\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-17",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:2.0\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-18",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:2:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-19",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-20",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\":2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-21",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0: 2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-22",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"9223372036854775808:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-23",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:9223372036854775808\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-24",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:0x2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-25",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"0:2x\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "off-schedule-26",
+        "overrides_json": "{\"progressive_resolution\":false,\"progressive_resolution_schedule\":\"1e2:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-start--2",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":-2}",
+        "rust_field": "progressive_resolution_start",
+        "accepted": false,
+        "reference_message": "progressive_resolution_start must be a power of two of at least 2"
+      },
+      {
+        "id": "on-start-0",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":0}",
+        "rust_field": "progressive_resolution_start",
+        "accepted": false,
+        "reference_message": "progressive_resolution_start must be a power of two of at least 2"
+      },
+      {
+        "id": "on-start-1",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":1}",
+        "rust_field": "progressive_resolution_start",
+        "accepted": false,
+        "reference_message": "progressive_resolution_start must be a power of two of at least 2"
+      },
+      {
+        "id": "on-start-2",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":2}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-start-3",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":3}",
+        "rust_field": "progressive_resolution_start",
+        "accepted": false,
+        "reference_message": "progressive_resolution_start must be a power of two of at least 2"
+      },
+      {
+        "id": "on-start-4",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":4}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-start-64",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":64}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-start-128",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":128}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-start-1073741824",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":1073741824}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-full--1",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":-1}",
+        "rust_field": "progressive_resolution_full_at",
+        "accepted": false,
+        "reference_message": "progressive_resolution_full_at must be in (0, 1]"
+      },
+      {
+        "id": "on-full-0",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":0}",
+        "rust_field": "progressive_resolution_full_at",
+        "accepted": false,
+        "reference_message": "progressive_resolution_full_at must be in (0, 1]"
+      },
+      {
+        "id": "on-full-1e-40",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":1e-40}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-full-0.3",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":0.3}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-full-1",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":1}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-full-1.001",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":1.001}",
+        "rust_field": "progressive_resolution_full_at",
+        "accepted": false,
+        "reference_message": "progressive_resolution_full_at must be in (0, 1]"
+      },
+      {
+        "id": "on-full-Infinity",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":Infinity}",
+        "rust_field": "progressive_resolution_full_at",
+        "accepted": false,
+        "reference_message": "progressive_resolution_full_at must be in (0, 1]"
+      },
+      {
+        "id": "on-full-NaN",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_full_at\":NaN}",
+        "rust_field": "progressive_resolution_full_at",
+        "accepted": false,
+        "reference_message": "progressive_resolution_full_at must be in (0, 1]"
+      },
+      {
+        "id": "on-schedule-0",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-1",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:4, 30:2 90:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-2",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"90:1, 0:4, 30:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-3",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"30:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-4",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:4,30:4\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-5",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"+0:+4 +30:+2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-6",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"-0:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-7",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:64 9223372036854775807:1\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "on-schedule-8",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"  ,\\t\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule is empty"
+      },
+      {
+        "id": "on-schedule-9",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"\\n\\r\\u000b\\u000c\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule is empty"
+      },
+      {
+        "id": "on-schedule-10",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:2,0:1\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule names step 0 twice"
+      },
+      {
+        "id": "on-schedule-11",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:2,0:2\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule names step 0 twice"
+      },
+      {
+        "id": "on-schedule-12",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:2,10:4\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule must only get finer: a divisor may not grow"
+      },
+      {
+        "id": "on-schedule-13",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"x\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: 'x' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-14",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"-1:2\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '-1:2' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-15",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:0\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:0' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-16",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:65\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:65' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-17",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:2.0\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:2.0' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-18",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:2:1\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:2:1' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-19",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-20",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\":2\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: ':2' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-21",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0: 2\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-22",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"9223372036854775808:1\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '9223372036854775808:1' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-23",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:9223372036854775808\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:9223372036854775808' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-24",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:0x2\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:0x2' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-25",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"0:2x\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '0:2x' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "on-schedule-26",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"1e2:1\"}",
+        "rust_field": "progressive_resolution_schedule",
+        "accepted": false,
+        "reference_message": "progressive_resolution_schedule: '1e2:1' is not step:divisor (a step >= 0 and a whole divisor 1..64)"
+      },
+      {
+        "id": "manual-bypasses-automatic",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":3,\"progressive_resolution_full_at\":0,\"progressive_resolution_schedule\":\"0:2\"}",
+        "rust_field": "",
+        "accepted": true,
+        "reference_message": ""
+      },
+      {
+        "id": "start-before-fraction",
+        "overrides_json": "{\"progressive_resolution\":true,\"progressive_resolution_start\":3,\"progressive_resolution_full_at\":0}",
+        "rust_field": "progressive_resolution_start",
+        "accepted": false,
+        "reference_message": "progressive_resolution_start must be a power of two of at least 2"
+      },
+      {
+        "id": "common-before-schedule",
+        "overrides_json": "{\"use_bvh\":true,\"progressive_resolution\":true,\"progressive_resolution_schedule\":\"bad\"}",
+        "rust_field": "use_bvh",
+        "accepted": false,
+        "reference_message": "--use-bvh is not supported yet"
+      }
+    ]
+  }
+}

@@ -47,6 +47,79 @@ pub(crate) fn validate_reference_training_options(c: &TrainConfig) -> Result<(),
         .with_context(ContextKey::Field, field)
         .expect("field"));
     }
+    validate_reference_resolution_options(c)
+}
+
+// TrainerSession::check_config calls resolution_setpoints only when enabled.
+// This validates that call's input; it does not execute a progressive schedule
+// or validate the separate progressive splat-budget parser.
+fn validate_reference_resolution_options(c: &TrainConfig) -> Result<(), DomainError> {
+    fn invalid(field: &str, message: &str) -> DomainError {
+        DomainError::try_new(ErrorCode::ValueOutOfRange, message)
+            .expect("message")
+            .with_context(ContextKey::Field, field)
+            .expect("field")
+    }
+    if !c.progressive_resolution {
+        return Ok(());
+    }
+    if c.progressive_resolution_schedule.is_empty() {
+        if c.progressive_resolution_start < 2 || c.progressive_resolution_start.count_ones() != 1 {
+            return Err(invalid(
+                "progressive_resolution_start",
+                "progressive resolution start must be a power of two of at least 2",
+            ));
+        }
+        if !(c.progressive_resolution_full_at > 0.0 && c.progressive_resolution_full_at <= 1.0) {
+            return Err(invalid(
+                "progressive_resolution_full_at",
+                "progressive resolution full_at must be in (0,1]",
+            ));
+        }
+        return Ok(());
+    }
+    let field = "progressive_resolution_schedule";
+    let mut points = Vec::new();
+    // C++ uses the classic stream whitespace set, including vertical tab.
+    // parse::<i64> consumes the entire decimal token and checks signed overflow,
+    // matching the reference's stoll/stol + used-character check on this profile.
+    for token in c
+        .progressive_resolution_schedule
+        .split([',', ' ', '\t', '\n', '\r', '\u{b}', '\u{c}'])
+    {
+        if token.is_empty() {
+            continue;
+        }
+        let pair = token.split_once(':').and_then(|(step, divisor)| {
+            Some((step.parse::<i64>().ok()?, divisor.parse::<i64>().ok()?))
+        });
+        let Some((step, divisor)) = pair.filter(|(step, d)| *step >= 0 && (1..=64).contains(d))
+        else {
+            return Err(invalid(
+                field,
+                "progressive schedule requires step:divisor with step >= 0 and divisor 1..64",
+            ));
+        };
+        points.push((step, divisor));
+    }
+    if points.is_empty() {
+        return Err(invalid(field, "progressive resolution schedule is empty"));
+    }
+    points.sort_unstable();
+    for pair in points.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(invalid(
+                field,
+                "progressive resolution schedule repeats a step",
+            ));
+        }
+        if pair[1].1 > pair[0].1 {
+            return Err(invalid(
+                field,
+                "progressive resolution schedule may only get finer",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -162,6 +235,74 @@ mod tests {
                     error.context_value(ContextKey::Field),
                     case["rust_field"].as_str(),
                     "{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_resolution_guards_match_all_production_observations() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/oracle/session-resolution-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture["schema"], "spirula.native-session-resolution.v1");
+        assert_eq!(
+            fixture["capture"]["schema"],
+            "spirula.reference-session-resolution.v1"
+        );
+        assert_eq!(
+            fixture["provenance"]["reference_commit"],
+            "9a24f09927944a795e7ba1bd8243a625bf419479"
+        );
+        for (key, source) in [
+            (
+                "observer_sha256",
+                include_bytes!("../../../tools/native-session-resolution-golden/main.cpp")
+                    .as_slice(),
+            ),
+            (
+                "generator_sha256",
+                include_bytes!("../../../tools/native-session-resolution-golden/build.py")
+                    .as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                fixture["provenance"][key],
+                format!("{:x}", Sha256::digest(source))
+            );
+        }
+        let cases = fixture["capture"]["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 91);
+        let mut ids = std::collections::BTreeSet::new();
+        for case in cases {
+            let id = case["id"].as_str().unwrap();
+            assert!(ids.insert(id));
+            let config = config(case["overrides_json"].as_str().unwrap(), "");
+            let result = validate_reference_training_options(&config);
+            assert_eq!(
+                result.is_ok(),
+                case["accepted"],
+                "{id}: {result:?}; reference={}",
+                case["reference_message"]
+            );
+            assert_eq!(
+                case["reference_message"].as_str().unwrap().is_empty(),
+                case["accepted"]
+            );
+            if let Err(error) = result {
+                assert_eq!(
+                    error.context_value(ContextKey::Field),
+                    case["rust_field"].as_str(),
+                    "{id}"
+                );
+                assert_eq!(
+                    error.code(),
+                    if id == "common-before-schedule" {
+                        ErrorCode::UnimplementedOption
+                    } else {
+                        ErrorCode::ValueOutOfRange
+                    }
                 );
             }
         }

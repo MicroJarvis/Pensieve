@@ -294,3 +294,16 @@ GUI/LPIPS/下游 Engine 与全部激活正反例仍开放，P5-F02 保持当前�
 required-GPU 完整 verify **9/9（252.1 秒）**，291 fixtures / 10 format checks；
 docs 75 features / 117 files / 765 links / 26 error codes。代码 tip 与 FF 合并对应
 本切片提交。完整 S00.4 和 P5-F02 仍开放。
+
+S00.4 / S01 的[会话分辨率准入](reference-session-resolution.md)调用原版
+`TrainerSession::check_config` 观测 91 个启用/关闭、自动/手工、整数/范围/排序
+和 first-error case（61 接受 / 30 拒绝），Rust 在新 plan、worker 与 native
+owner 初始化前共享条件检查。历史 schema/digest 可读；旧非法配置在执行时拒绝。
+两次 raw 逐字节一致；字段账本重打包为 300 个词法读取。本切片不实现实际
+progressive 执行，也不覆盖独立 budget parser，P5-F02 保持当前。
+
+最终 required-GPU `verify` **9/9（355.6 秒）**，292 fixtures / 10 format
+checks；docs 75 features / 118 files / 774 links / 26 error codes。首次完整
+门禁 workspace test 通过（452.8 秒），随后 clippy 指出分隔字符 closure 的写法，
+改为等价字符数组并重打包账本；以上最终门禁是修正后的验收结果。
+代码 tip 与 FF 合并对应本切片提交；完整 S00.4 和 P5-F02 保持开放。

@@ -9,7 +9,7 @@ use spirula_train::{
 };
 use std::path::Path;
 
-fn old_plan_with_unsupported_bvh() -> TrainPlan {
+fn old_plan_with_options(change: impl FnOnce(&mut TrainConfig)) -> TrainPlan {
     let mut value: Value = serde_json::from_str(include_str!(
         "../../../fixtures/train-plan/strategy-initial-v1/default.plan.json"
     ))
@@ -17,7 +17,7 @@ fn old_plan_with_unsupported_bvh() -> TrainPlan {
     let mut config = LoadedTrainConfig::parse(value["config"].as_str().unwrap())
         .unwrap()
         .config;
-    config.use_bvh = true;
+    change(&mut config);
     value["config"] = Value::String(config.to_current_json().unwrap());
     let mut payload = value.as_object().unwrap().clone();
     payload.remove("digest");
@@ -124,7 +124,7 @@ fn unsupported_guards_run_before_gpu_or_memory_admission() {
 
 #[test]
 fn historical_plan_remains_readable_but_both_execution_owners_refuse_it() {
-    let plan = old_plan_with_unsupported_bvh();
+    let plan = old_plan_with_options(|c| c.use_bvh = true);
     let error =
         match TrainingWorker::new(1, plan.clone(), dataset(), TrainingWorkerOptions::default()) {
             Err(error) => error,
@@ -149,4 +149,95 @@ fn historical_plan_remains_readable_but_both_execution_owners_refuse_it() {
     };
     assert_eq!(error.code(), ErrorCode::UnimplementedOption);
     assert_eq!(error.context_value(ContextKey::Field), Some("use_bvh"));
+}
+
+#[test]
+fn malformed_resolution_is_refused_before_allocation_but_archived_payload_is_preserved() {
+    for (field, config) in [
+        (
+            "progressive_resolution_start",
+            TrainConfig {
+                progressive_resolution: true,
+                progressive_resolution_start: 3,
+                ..Default::default()
+            },
+        ),
+        (
+            "progressive_resolution_full_at",
+            TrainConfig {
+                progressive_resolution: true,
+                progressive_resolution_full_at: 0.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "progressive_resolution_schedule",
+            TrainConfig {
+                progressive_resolution: true,
+                progressive_resolution_schedule: "0:2,0:1".into(),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut request = request(config.clone());
+        request.budget.host_bytes = 1;
+        let error = resolve_train_plan(&request).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+        assert_eq!(error.context_value(ContextKey::Field), Some(field));
+        let plan = old_plan_with_options(|c| {
+            c.progressive_resolution = true;
+            c.progressive_resolution_start = config.progressive_resolution_start;
+            c.progressive_resolution_full_at = config.progressive_resolution_full_at;
+            c.progressive_resolution_schedule = config.progressive_resolution_schedule.clone();
+        });
+        let error =
+            match TrainingWorker::new(1, plan.clone(), dataset(), TrainingWorkerOptions::default())
+            {
+                Err(e) => e,
+                Ok(_) => panic!("worker accepted malformed resolution"),
+            };
+        assert_eq!(error.context_value(ContextKey::Field), Some(field));
+        let prepared = PreparedDataset::prepare(dataset(), &CancelToken::new()).unwrap();
+        let config = LoadedTrainConfig::parse(&plan.config).unwrap().config;
+        let error = match NativeModelOwnerStep::try_new(
+            plan,
+            config,
+            prepared,
+            BoundedLoaderConfig::default(),
+            NativeModelOwnerBudgets::default(),
+            &CancelToken::new(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("native owner accepted malformed resolution"),
+        };
+        assert_eq!(error.context_value(ContextKey::Field), Some(field));
+    }
+}
+
+#[test]
+fn disabled_and_explicit_schedule_controls_still_reach_device_admission() {
+    for config in [
+        TrainConfig {
+            progressive_resolution_start: 3,
+            progressive_resolution_full_at: 0.0,
+            progressive_resolution_schedule: "bad".into(),
+            ..Default::default()
+        },
+        TrainConfig {
+            progressive_resolution: true,
+            progressive_resolution_start: 3,
+            progressive_resolution_full_at: 0.0,
+            progressive_resolution_schedule: "0:2,10:1".into(),
+            ..Default::default()
+        },
+        TrainConfig {
+            progressive_resolution: true,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            resolve_train_plan(&request(config)).unwrap_err().code(),
+            ErrorCode::NoAdapter
+        );
+    }
 }

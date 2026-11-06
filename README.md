@@ -70,6 +70,9 @@ archived plans retain their decoding and digest semantics.
 The [reference field ledger](docs/phase-5/reference-field-ledger.md) now indexes
 all 251 declarations against typed host AST references and reviewed Rust source
 reads; runtime branch activation and downstream engine coverage remain open.
+[Session resolution admission](docs/phase-5/reference-session-resolution.md) also
+checks enabled automatic/manual schedules before training allocation, backed by
+91 production session observations.
 The first gate still requires typed production goldens and RNG control: the
 reference's fixed initialization seed does not control its default clock-seeded
 image sampler. Unmerged oracle work and native test PASS

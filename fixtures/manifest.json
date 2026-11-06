@@ -255,8 +255,8 @@
     },
     {
       "path": "oracle/field-ledger-v1/ledger.json",
-      "bytes": 535372,
-      "sha256": "8e82c241f39c1f023437308e2a219828f6426a7b36a50aa7d7839e23117b0dd5"
+      "bytes": 537952,
+      "sha256": "efdda5cd516510fc8d31d63858ee954c5ebed98d0acf91175d41d07ed425b3aa"
     },
     {
       "path": "oracle/field-ledger-v1/reference-ast.json",
@@ -1137,6 +1137,11 @@
       "path": "oracle/seed-config-step-v1/step/step-26.json",
       "bytes": 1887,
       "sha256": "ca26ba51eb126fa210c2138b67418b594c5468d2a172c9ea5fb5353b89c85c48"
+    },
+    {
+      "path": "oracle/session-resolution-v1.json",
+      "bytes": 26376,
+      "sha256": "28dd445ed836f5fbc49a9464bd88c7fa1839d0aa8d9d0cf3b4d7ab7bd6714f0e"
     },
     {
       "path": "preview/request.json",
