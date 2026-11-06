@@ -243,3 +243,12 @@ canonical root、固定 local origin 与全部 tracked blob/mode；baseline/shel
 2026-11-07，最终代码 required-GPU 完整 verify **9/9（231.1 秒）**，112 fixtures；
 docs 75 features / 112 files / 729 links / 26 error codes。两次 fresh observer 的
 数值数组与原 fixture 精确相同；坏 pin/隐藏修改/Git 环境重定向的拒绝证据见契约。
+
+S00.1 的[构建来源凭据](reference-build-identity.md)在独占 fresh CMake 树构建
+production CLI，再只替换 entry object 链接既有 step-config observer；保留实际
+objects/SPIR-V/embedding/compile/link/dependency 与 binary 身份，并提供只读
+receipt 核对。S00 的 typed 生产张量、随机控制和 replay 等出口仍开放。
+2026-11-07，fresh 构建 136 objects / 1,115 SPIR-V / 1 embedding TU，host observer
+27 cases 与旧 fixture 精确相同；receipt 小回归 11/11、真实七类反例均通过。
+required-GPU 完整 verify **9/9（428.8 秒）**，112 fixtures；最终 docs
+75 features / 113 files / 738 links / 26 error codes。代码 tip/合并对应本切片 FF 提交。

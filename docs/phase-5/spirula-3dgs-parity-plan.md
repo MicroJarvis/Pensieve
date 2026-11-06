@@ -78,8 +78,9 @@ fallback 才是 0.5。不能拿旧二进制的帮助、默认值和输出替代�
 等于 oracle 张量或 S00 已验收。构建命令、工具链和依赖 hash 必须随采集 manifest
 归档。原计划记录的 `.git` 目录误判及 baseline 只警告问题，现由
 [源码身份硬门](reference-source-identity.md)修复；有参考时 verify 增加真实源码硬门，
-但完整 build/shader/object/binary 来源链仍待验收，不能从 workspace verify
-推断完整 S00 已通过。
+并有 [fresh CMake 凭据](reference-build-identity.md)核对初始 CLI/host observer
+profile 的 build/shader/object/binary 来源链；完整生产张量/RNG/replay 仍待验收，
+不能从 workspace verify 推断完整 S00 已通过。
 
 ## 3. 参考入口和差异账本
 

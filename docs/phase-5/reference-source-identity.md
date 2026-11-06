@@ -4,6 +4,10 @@ P5-F02 保持当前。本切片修复 S00 中已登记的 `.git` 文件误拒绝
 问题，交付**源码身份层**及真实 observer consumer；S00.1 的完整源码→CMake→
 对象/shader→程序来源链、S00.2–S00.7 仍开放，不把本层称为完整 oracle 验收。
 
+后续[构建来源凭据](reference-build-identity.md)为初始 production CLI/host observer
+profile 增加 fresh CMake/object/shader/link/binary 核对；本文的 source-only API
+仍只承诺源码身份，不从新凭据推断完整 S00 生产张量或重放通过。
+
 ## 身份和入口
 
 固定参考沿用 [基线事实源](../phase-0/reference-baseline.md)：
