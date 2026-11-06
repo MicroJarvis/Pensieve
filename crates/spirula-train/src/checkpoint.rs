@@ -38,6 +38,7 @@ impl TrainingCheckpoint {
         adam: AdamState,
     ) -> Result<Self, DomainError> {
         plan.verify_digest()?;
+        validate_sampler(plan, &sampler)?;
         validate_parameter_count(plan, parameters.len())?;
         if adam.first_len() != parameters.len() {
             return Err(err(
@@ -192,6 +193,7 @@ impl TrainingCheckpoint {
                 "sampler state missing",
             )
         })?)?;
+        validate_sampler(plan, &sampler)?;
         let parameter_values = object
             .get("parameters")
             .and_then(serde_json::Value::as_array)
@@ -225,6 +227,27 @@ fn validate_parameter_count(plan: &TrainPlan, count: usize) -> Result<(), Domain
             ErrorCode::AllocationFailed,
             "parameters",
             format!("checkpoint parameter count {count} exceeds limit {limit}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sampler(plan: &TrainPlan, sampler: &SamplerState) -> Result<(), DomainError> {
+    let expected = usize::try_from(plan.dataset.train_images).map_err(|_| {
+        err(
+            ErrorCode::ValueOutOfRange,
+            "sampler",
+            "planned train image count exceeds host range",
+        )
+    })?;
+    if sampler.frame_indices.len() != expected {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "sampler.frame_indices",
+            format!(
+                "checkpoint sampler has {} frames but the plan has {expected} train frames",
+                sampler.frame_indices.len()
+            ),
         ));
     }
     Ok(())
@@ -395,5 +418,29 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code(), ErrorCode::AllocationFailed);
+    }
+
+    #[test]
+    fn sampler_frame_count_is_bound_to_the_plan_train_split() {
+        let plan = plan();
+        let parameter = TrainableSplat {
+            mean: [0.0, 0.0, 1.0],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            scale_log: [-1.0; 3],
+            opacity_logit: -1.0,
+            dc: [0.0; 3],
+        };
+        let error = TrainingCheckpoint::new(
+            &plan,
+            SamplerState::new(7, &[0, 1]).unwrap(),
+            vec![parameter],
+            AdamState::new(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+        assert_eq!(
+            error.context_value(ContextKey::Field),
+            Some("sampler.frame_indices")
+        );
     }
 }
