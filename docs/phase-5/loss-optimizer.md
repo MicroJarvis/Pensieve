@@ -11,7 +11,11 @@
 生产 CPU/GPU step 使用默认 `LossOptions` 时，会从已签名 `TrainPlan.config` 解析
 原生 RGB/YUV 与 L1/L2/SSIM 权重，并通过有界 CPU loss composition 生成同一
 `PixelGradient`；这条接线不宣称 GPU-native loss kernel 或完整 alpha/geometry
-监督已完成。LPIPS 属于评估项，不因本页的 RGB loss 支持而被声明可用。
+监督已完成。损失调用预算先扣除模型、Adam、汇总梯度、request、saved forward
+和 f64 target 的实际保留容量；默认损失在转换前联合预检两个 f32 staging buffer
+与完整计算图，采用可失败的预留并每 4096 像素检查取消。显式诊断损失也检查
+输出梯度预算。CPU forward 使用同一剩余预算，但 CPU backward/update 的完整
+峰值门禁仍开放；不据此声明全进程内存上界。LPIPS 属于评估项，不因本页的 RGB loss 支持而被声明可用。
 
 `AdamState` 为每个 full-source 参数保存 14 个一阶和二阶矩，执行 bias
 correction、分组学习率和四元数归一化。更新先复制候选参数；梯度、选项、
@@ -37,6 +41,10 @@ GPU batch 训练并返回 portable 参数的入口；`render_gpu_parameters` 可
 
 测试覆盖 loss 与 pixel VJP、Adam 首步和四元数归一化、非有限梯度、取消无发布，
 以及微型数据集的一步 CPU 和真实 Metal GPU forward→loss→VJP→Adam 调度。
+可见合成场景另验证 L1/L2 配置两步后的 loss、参数和 moments 均有差异；
+真实 GPU forward 后的损失预算失败保持模型/Adam，释放全部 device allocation，
+补足预算可从同一 step 重试。1×1 单元测试覆盖 staging+graph 精确预算及少 1 字节
+拒绝、取消优先和非法输入形状。
 单文件 checkpoint 和早期 CLI 入口已有；仍需按复刻计划补齐真实预算/初始化、
 完整 loss/schedule/appearance/量化/GPU 常驻及逐阶段参考证据后才能完成。
 

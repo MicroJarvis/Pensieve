@@ -48,7 +48,13 @@ The current optimizer is on the host; no persistent device model is invented.
 is negotiated separately against the adapter's `max_buffer_size`. Total
 device peak is checked against `PlanBudget.device_bytes`. The loader/worker
 and step runtime checks continue to enforce their actual budgets and actual
-Vec capacities. Per-buffer storage binding and dispatch limits remain enforced
+Vec capacities. At loss entry both CPU and GPU callers deduct their live model,
+Adam, summed gradient, request, saved forward and f64 target payload. The loss
+owner admits f32 staging plus the complete graph before conversion and passes
+only the remainder after actual staging capacities to the graph. A real GPU
+regression covers graph-alone budget rejection after forward, unchanged
+parameters/moments, zero live GPU bytes and successful retry. This runtime fix
+does not change the signed estimator or memory-contract tag. Per-buffer storage binding and dispatch limits remain enforced
 by the real GPU execution owners.
 
 ## Version and compatibility

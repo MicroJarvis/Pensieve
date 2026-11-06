@@ -189,3 +189,12 @@ post-write failure 语义；forward/loss/VJP 常驻与默认 worker 仍开放。
 
 本次文档修改的验证记录统一见
 [详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。
+
+2026-11-06，P5-F02 默认 loss 运行时预算补强（不提升功能状态）：
+[loss 契约](loss-optimizer.md)与[owner 准入](owner-memory-admission.md)记录
+caller 保留状态扣减、staging+graph 联合预检和转换取消检查。真实 Metal 测试
+覆盖预算不足后的无发布/释放/重试，以及 L1/L2 配置两步参数/moments 差异。
+在 macOS / Metal、固定参考 checkout、`SPIRULA_REQUIRE_RENDER_GPU=1` 下，
+`cargo run -p spirula-xtask -- verify` **8/8 通过（195.2 秒）**。首轮因外部
+`CARGO_TARGET_DIR` 与打包测试的固定路径不一致失败，改用 worktree 的标准
+`target` 路径后全部通过；未修改无关打包代码。

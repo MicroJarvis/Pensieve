@@ -128,7 +128,21 @@ fn configured_image_loss(
     host_budget: u64,
     cancel: &CancelToken,
 ) -> Result<ImageLoss, DomainError> {
+    cancel.check()?;
+    let pixels = u64::from(image.width) * u64::from(image.height);
+    if pixels == 0 || pixels != image.pixels.len() as u64 || target_rgb.len() != image.pixels.len()
+    {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "image",
+            "loss inputs must match nonempty image dimensions",
+        ));
+    }
     if options != LossOptions::default() {
+        host_remainder(
+            host_budget,
+            payload_bytes::<PixelGradient>(image.pixels.len())?,
+        )?;
         return rgb_loss(image, target_rgb, options);
     }
     let config = LoadedTrainConfig::parse(&plan.config)
@@ -141,15 +155,41 @@ fn configured_image_loss(
         })?
         .config;
     let weights = crate::resolve_native_default_loss_weights(&config)?;
-    let render = image
-        .pixels
-        .iter()
-        .map(|pixel| pixel.rgb.map(|value| value as f32))
-        .collect::<Vec<_>>();
-    let target = target_rgb
-        .iter()
-        .map(|pixel| pixel.map(|value| value as f32))
-        .collect::<Vec<_>>();
+    // Caller has already deducted its live model/request/forward/target
+    // owners. Admit both staging buffers and the whole graph before conversion.
+    let graph_peak = crate::native_default_loss_host_peak(image.width, image.height, weights)?;
+    let staging_bytes = payload_bytes::<[f32; 3]>(image.pixels.len())?;
+    host_remainder(
+        host_budget,
+        payload_sum(&[staging_bytes, staging_bytes, graph_peak])?,
+    )?;
+    let mut render = Vec::new();
+    let mut target = Vec::new();
+    for buffer in [&mut render, &mut target] {
+        buffer.try_reserve_exact(image.pixels.len()).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "loss staging allocation failed",
+            )
+        })?;
+    }
+    let graph_budget = host_remainder(
+        host_budget,
+        payload_sum(&[
+            payload_bytes::<[f32; 3]>(render.capacity())?,
+            payload_bytes::<[f32; 3]>(target.capacity())?,
+        ])?,
+    )?;
+    host_remainder(graph_budget, graph_peak)?;
+    for (index, (pixel, target_pixel)) in image.pixels.iter().zip(target_rgb).enumerate() {
+        if index % 4096 == 0 {
+            cancel.check()?;
+        }
+        render.push(pixel.rgb.map(|value| value as f32));
+        target.push(target_pixel.map(|value| value as f32));
+    }
+    cancel.check()?;
     let output = crate::native_default_loss_cpu(
         image.width,
         image.height,
@@ -157,7 +197,7 @@ fn configured_image_loss(
         &target,
         None,
         weights,
-        host_budget,
+        graph_budget,
         u64::MAX,
         cancel,
     )?;
@@ -802,7 +842,10 @@ impl TrainingStep for GpuTrainingStep {
                 &forward.image,
                 &target,
                 self.loss,
-                host_budget,
+                host_remainder(
+                    host_budget,
+                    payload_sum(&[frame_host, payload_bytes::<[f64; 3]>(target.capacity())?])?,
+                )?,
                 cancel,
             )?;
             drop(target);
@@ -973,7 +1016,23 @@ impl TrainingStep for CpuTrainingStep {
         schedule: StepSchedule,
         cancel: &CancelToken,
     ) -> Result<TrainingStepResult, DomainError> {
+        cancel.check()?;
         validate_schedule_step(self.adam.step, schedule)?;
+        if batch.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "batch",
+                "training batch is empty",
+            ));
+        }
+        let host_budget = schedule.kernel_host_byte_budget.min(plan.budget.host_bytes);
+        let base_host = payload_sum(&[
+            payload_bytes::<TrainableSplat>(self.parameters.capacity())?,
+            self.adam.retained_host_bytes(),
+            payload_bytes::<ParameterGradient>(self.parameters.len())?,
+            256,
+        ])?;
+        host_remainder(host_budget, base_host)?;
         let mut total_loss = 0.0;
         let mut summed = vec![
             ParameterGradient {
@@ -988,13 +1047,44 @@ impl TrainingStep for CpuTrainingStep {
         ];
         for frame in batch {
             cancel.check()?;
+            let pixels = u64::from(frame.width) * u64::from(frame.height);
+            if pixels.checked_mul(3) != Some(frame.rgb.len() as u64) {
+                return Err(err(
+                    ErrorCode::InvalidArgument,
+                    "image",
+                    "RGB8 payload must match frame dimensions",
+                ));
+            }
+            let frame_host = payload_sum(&[
+                base_host,
+                payload_bytes::<GaussianSplat>(self.parameters.len())?,
+            ])?;
+            let forward_budget = host_remainder(host_budget, frame_host)?;
             let request = self.request(dataset, frame)?;
             let forward = CpuTrainingForward::run(
                 &request,
                 TrainingForwardOptions {
                     state_policy: spirula_render::ForwardStatePolicy::Save,
-                    ..TrainingForwardOptions::default()
+                    max_state_host_bytes: forward_budget
+                        .min(TrainingForwardOptions::default().max_state_host_bytes),
+                    composite: spirula_render::CompositeOptions {
+                        max_host_bytes: forward_budget
+                            .min(spirula_render::CompositeOptions::default().max_host_bytes),
+                        ..spirula_render::CompositeOptions::default()
+                    },
                 },
+            )?;
+            let frame_host = payload_sum(&[frame_host, forward.retained_host_bytes])?;
+            let pixel_count = usize::try_from(pixels).map_err(|_| {
+                err(
+                    ErrorCode::ValueOutOfRange,
+                    "image",
+                    "pixel count exceeds host range",
+                )
+            })?;
+            host_remainder(
+                host_budget,
+                payload_sum(&[frame_host, payload_bytes::<[f64; 3]>(pixel_count)?])?,
             )?;
             let target = frame
                 .rgb
@@ -1014,9 +1104,13 @@ impl TrainingStep for CpuTrainingStep {
                 &forward.image,
                 &target,
                 self.loss,
-                schedule.kernel_host_byte_budget,
+                host_remainder(
+                    host_budget,
+                    payload_sum(&[frame_host, payload_bytes::<[f64; 3]>(target.capacity())?])?,
+                )?,
                 cancel,
             )?;
+            drop(target);
             total_loss += image_loss.value;
             let raster = CpuRasterVjp::run(
                 &request,
@@ -1400,9 +1494,8 @@ mod tests {
         assert_eq!(options.dc_lr, 0.375);
     }
 
-    #[test]
-    fn production_default_loss_consumes_plan_weights() {
-        let plan = crate::resolve_train_plan_from_config(
+    fn loss_plan() -> TrainPlan {
+        crate::resolve_train_plan_from_config(
             spirula_core::TrainConfig {
                 num_iterations: 1,
                 max_steps: Some(1),
@@ -1426,7 +1519,77 @@ mod tests {
             },
             Some(GpuCapabilitySnapshot::host_test()),
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn production_loss_admits_staging_and_graph_together() {
+        let plan = loss_plan();
+        let weights = crate::resolve_native_default_loss_weights(
+            &LoadedTrainConfig::parse(&plan.config).unwrap().config,
+        )
         .unwrap();
+        let peak = crate::native_default_loss_host_peak(1, 1, weights).unwrap()
+            + 2 * std::mem::size_of::<[f32; 3]>() as u64;
+        let rendered = image(CompositePixel::default());
+        let target = [[0.5; 3]];
+        let error = configured_image_loss(
+            &plan,
+            &rendered,
+            &target,
+            LossOptions::default(),
+            peak - 1,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+        assert_eq!(
+            error.context_value(spirula_core::ContextKey::Field),
+            Some("host_bytes")
+        );
+        configured_image_loss(
+            &plan,
+            &rendered,
+            &target,
+            LossOptions::default(),
+            peak,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn configured_loss_checks_cancel_and_shape_before_conversion() {
+        let plan = loss_plan();
+        let rendered = image(CompositePixel::default());
+        for options in [
+            LossOptions::default(),
+            LossOptions {
+                rgb_weight: 2.0,
+                ..LossOptions::default()
+            },
+        ] {
+            let cancel = CancelToken::new();
+            cancel.request(spirula_core::CancelReason::User);
+            let error =
+                configured_image_loss(&plan, &rendered, &[], options, 0, &cancel).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Canceled);
+            let error = configured_image_loss(
+                &plan,
+                &rendered,
+                &[],
+                options,
+                u64::MAX,
+                &CancelToken::new(),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn production_default_loss_consumes_plan_weights() {
+        let plan = loss_plan();
         let rendered = image(CompositePixel {
             rgb: [0.8, 0.2, 0.4],
             ..Default::default()
