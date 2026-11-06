@@ -35,6 +35,11 @@ fn model_and_pair_memory_use_actual_host_layout_and_render_owner_counts() {
         memory.model_parameter_bytes,
         65 * std::mem::size_of::<TrainableSplat>() as u64
     );
+    assert_eq!(
+        memory.snapshot_bytes,
+        memory.model_parameter_bytes + memory.adam_bytes
+    );
+    assert!(memory.host_peak_bytes >= memory.snapshot_bytes);
     assert!(
         memory.sort_pair_bytes
             >= render.pair_bound * std::mem::size_of::<spirula_render::TilePair>() as u64

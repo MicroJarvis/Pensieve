@@ -31,14 +31,15 @@ prepared model fact in S03 before full strategy admission can close.
 | Loss | One sequential frame's f64 RGB target and `PixelGradient` array |
 | Forward/backward | [Render owner's bounds](render-resource-bounds.md), including pair caps, saved state, packed inputs, staging and outputs |
 | Adam candidate | Candidate parameters and both candidate moment arrays, after per-frame scratch is released |
+| Snapshot | A second typed model + Adam payload retained while the live state remains resident |
 
-Host peak is batch RGB8 plus the maximum simultaneous forward, loss, backward
-or update payload, with persistent model/Adam/summed gradients included in
-each stage. Categories are diagnostic components rather than a sum of all
+Host peak is batch RGB8 plus the maximum simultaneous forward, loss, backward,
+update or snapshot payload, with persistent model/Adam/summed gradients included
+in each stage. Categories are diagnostic components rather than a sum of all
 fields: saved forward state is already part of the appropriate render-stage
-bound. No fictitious growth/snapshot/SH arrays are added; those fields are zero
-under this explicit scope. Declared higher SH/config compatibility is still
-not proof that the current execution path implements it.
+bound. The snapshot owner is the typed model plus Adam payload; JSON encoding
+and atomic publication are persistence costs, not hidden host bytes. Growth,
+higher SH and appearance arrays remain outside this explicit scope.
 
 Device peak is the maximum of the owner's forward and backward stage totals.
 The current optimizer is on the host; no persistent device model is invented.
@@ -73,8 +74,9 @@ budget, updates the model/Adam, and returns allocation accounting to zero.
 
 This is not a whole-process or complete-reference memory guarantee. Parsed
 dataset/plan copies, loader cache/decode/path metadata, initialization peak,
-higher SH, quantization/appearance, growth/state migration, checkpoint/export
-buffers and snapshot lifetimes still need their own integrated bounds. Custom
+higher SH, quantization/appearance, growth/state migration and checkpoint/export
+encoding buffers still need their own integrated bounds. Snapshot lifetime is
+now included in the schema-3 typed host peak. Custom
 loader capacities are not present in DatasetSummary; worker validation is
 therefore still required after plan admission. The current seed path must not
 be confused with reference cap/min_init/preallocate semantics. CPU-reference

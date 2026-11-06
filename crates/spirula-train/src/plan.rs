@@ -1582,6 +1582,12 @@ fn estimate_memory(
     ])?;
     let optimizer_update_bytes = add(&[model_parameter_bytes, moment_bytes, moment_bytes])?;
     let during_update = add(&[base, optimizer_update_bytes])?;
+    // A save/resume snapshot retains a second typed copy of the model and
+    // both Adam moment arrays while the live training state remains resident.
+    // JSON encoding is a persistence concern; this owner bound covers the
+    // in-memory snapshot payload before atomic publication.
+    let snapshot_bytes = add(&[model_parameter_bytes, adam_bytes])?;
+    let during_snapshot = add(&[base, snapshot_bytes])?;
     Ok(PlanMemoryBreakdown {
         model_parameter_bytes,
         sh_bytes: 0,
@@ -1591,13 +1597,14 @@ fn estimate_memory(
         sort_pair_bytes: mul(render.pair_bound, size_of::<TilePair>() as u64)?,
         forward_state_bytes: render.forward_retained_host_bytes,
         growth_migration_bytes: 0,
-        snapshot_bytes: 0,
+        snapshot_bytes,
         host_peak_bytes: add(&[
             image_bytes,
             during_forward
                 .max(during_loss)
                 .max(during_backward)
-                .max(during_update),
+                .max(during_update)
+                .max(during_snapshot),
         ])?,
         device_peak_bytes: render
             .forward_gpu_peak_bytes
