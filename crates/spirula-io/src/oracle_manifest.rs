@@ -2,6 +2,9 @@
 //!
 //! This profile repackages existing host observations; it does not certify
 //! production Engine tensors, RNG replay, or the remaining S00 acceptance gates.
+//! The separate [`production`] module admits bounded production-stage captures.
+pub mod production;
+
 use crate::hash::sha256_hex;
 use serde_json::{Map, Value, json};
 use spirula_core::{

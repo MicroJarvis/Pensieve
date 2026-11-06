@@ -1,0 +1,2 @@
+# COLMAP text stores an empty second line for the final image's observations.
+fixtures/oracle/production-stage-v1/input/images.txt whitespace=-blank-at-eof

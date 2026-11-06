@@ -1,0 +1,65 @@
+use spirula_io::TempHarness;
+use spirula_xtask::production_oracle::check_sources;
+use spirula_xtask::workspace_root;
+use std::fs;
+
+fn source_copy() -> TempHarness {
+    let temp = TempHarness::new().unwrap();
+    for file in ["observer.cpp", "build.py", "repackage.py"] {
+        let relative = format!("tools/native-production-stage-golden/{file}");
+        fs::copy(
+            workspace_root().join(&relative),
+            temp.prepare_file(&relative).unwrap(),
+        )
+        .unwrap();
+    }
+    temp
+}
+fn fixtures_copy() -> TempHarness {
+    let temp = TempHarness::new().unwrap();
+    let relative = "oracle/production-stage-v1/manifest.json";
+    fs::copy(
+        spirula_io::fixtures::default_fixture_root().join(relative),
+        temp.prepare_file(relative).unwrap(),
+    )
+    .unwrap();
+    temp
+}
+
+#[test]
+fn external_fixture_root_and_workspace_sources_are_bound_independently() {
+    let ws = source_copy();
+    let fixtures = fixtures_copy();
+    check_sources(ws.path(), fixtures.path()).unwrap();
+    assert!(check_sources(ws.path(), ws.path()).is_err());
+}
+#[test]
+fn each_stale_source_is_refused() {
+    for file in ["observer.cpp", "build.py", "repackage.py"] {
+        let ws = source_copy();
+        let fixtures = fixtures_copy();
+        let path = ws
+            .path()
+            .join(format!("tools/native-production-stage-golden/{file}"));
+        fs::write(path, b"stale offline tool").unwrap();
+        let error = check_sources(ws.path(), fixtures.path()).unwrap_err();
+        assert!(
+            error.contains("source identity mismatch") && error.contains(file),
+            "{error}"
+        );
+    }
+}
+#[cfg(unix)]
+#[test]
+fn linked_source_is_refused() {
+    let ws = source_copy();
+    let fixtures = fixtures_copy();
+    let relative = "tools/native-production-stage-golden/observer.cpp";
+    fs::remove_file(ws.path().join(relative)).unwrap();
+    std::os::unix::fs::symlink(workspace_root().join(relative), ws.path().join(relative)).unwrap();
+    assert!(
+        check_sources(ws.path(), fixtures.path())
+            .unwrap_err()
+            .contains("linked production")
+    );
+}

@@ -307,3 +307,18 @@ checks；docs 75 features / 118 files / 774 links / 26 error codes。首次完�
 门禁 workspace test 通过（452.8 秒），随后 clippy 指出分隔字符 closure 的写法，
 改为等价字符数组并重打包账本；以上最终门禁是修正后的验收结果。
 代码 tip 与 FF 合并对应本切片提交；完整 S00.4 和 P5-F02 保持开放。
+
+S00.5 / S00.6 的[生产阶段typed观测](production-stage-oracle.md)已调用真实
+TrainerSession/Engine，保留原版执行顺序，三进程六步与两次4→5→6增长。
+96 records / 1,242段含完整checkpoint，正常f32全部finite；Rust严格读取、
+噪声重算和源码绑定进入普通fixtures/verify。最终同seed帧序相同、84通道存在
+差异（bilateral grid max_abs约0.08）；不冻结为Rust容差。完整随机状态、默认
+变体、逐阶段Rust重放与S00/P5-F02出口仍开放。代码tip与FF合并对应本切片提交。
+
+2026-11-07 最终 required-GPU `cargo run -p spirula-xtask -- verify` **9/9，
+489.4秒**（workspace tests451.2秒，clippy30.2秒）；308 fixtures / 11 format
+checks；docs75 features / 119 files / 786 links / 26 error codes。首次门禁发现
+广域JSON浮点特性破坏历史checkpoint摘要，撤回该依赖特性后，新报告精确解析和
+历史恢复10/10均通过，再执行以上完整门禁。最终仅补文档验收记录与清单归档，
+再次docs/fixtures/diff检查；COLMAP输入必需的末尾空observation行使用单路径
+whitespace例外，原始字节保留。没有提升P5-F02或S00状态。

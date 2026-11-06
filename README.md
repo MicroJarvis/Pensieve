@@ -73,10 +73,13 @@ reads; runtime branch activation and downstream engine coverage remain open.
 [Session resolution admission](docs/phase-5/reference-session-resolution.md) also
 checks enabled automatic/manual schedules before training allocation, backed by
 91 production session observations.
-The first gate still requires typed production goldens and RNG control: the
-reference's fixed initialization seed does not control its default clock-seeded
-image sampler. Unmerged oracle work and native test PASS
-messages do not establish healthy production training or paired-seed parity.
+[Typed production-stage observations](docs/phase-5/production-stage-oracle.md) now
+record a real six-step FP32/nonfused CPU/B1 session, two growths, finite stage
+states and all raw checkpoint arrays. Rust validates 1,242 typed segments and
+recomputes same-seed noise. Identical sampler frames still produce 84 differing
+channels in the final capture, including appearance checkpoint differences up
+to 0.08. Full RNG state/order, wider production coverage, Rust trajectory replay
+and frozen acceptance tolerances remain required; P5-F02 stays current.
 The [production sampling evidence](docs/phase-5/sampling-order-evidence.md)
 also shows that the reference's default disk cache consumes completed decode
 jobs in completion order: a controlled sampler seed alone does not fix consumed

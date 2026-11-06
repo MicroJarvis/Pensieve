@@ -92,6 +92,8 @@ const REQUIRED_FILES: &[&str] = &[
     "oracle/field-ledger-v1/reference-ast.json",
     "oracle/field-ledger-v1/ledger.json",
     "oracle/session-resolution-v1.json",
+    "oracle/production-stage-v1/manifest.json",
+    "oracle/production-stage-v1/tensors.bin",
 ];
 
 /// Verify the manifest, every checksum, and every format/golden pairing.
@@ -151,6 +153,7 @@ pub fn check_fixtures(root: &Path) -> Result<FixtureReport> {
         check_render(root)?,
         check_preview(root)?,
         check_oracle(root, &checked)?,
+        check_production_oracle(root, &checked)?,
     ];
 
     Ok(FixtureReport {
@@ -158,6 +161,29 @@ pub fn check_fixtures(root: &Path) -> Result<FixtureReport> {
         checked_files: checked.len(),
         checks,
     })
+}
+
+fn check_production_oracle(root: &Path, listed: &BTreeSet<String>) -> Result<String> {
+    let relative = "oracle/production-stage-v1";
+    let oracle_root = root.join(relative);
+    let bundle = crate::oracle_manifest::production::ProductionBundle::open(
+        &oracle_root,
+        crate::oracle_manifest::production::ProductionBudget::default(),
+    )
+    .map_err(|e| FixtureError::new(format!("production oracle: {e}")))?;
+    let manifest = read_json(&oracle_root.join("manifest.json"))?;
+    for entry in as_array(get(&manifest, "files", "production")?, "production.files")? {
+        let path = as_str(get(entry, "path", "production")?, "production.path")?;
+        if !listed.contains(&format!("{relative}/{path}")) {
+            return fail(format!(
+                "root fixture manifest omits production payload {path}"
+            ));
+        }
+    }
+    Ok(format!(
+        "production oracle: {} runs; 96 stages; 1242 typed segments",
+        bundle.runs().len()
+    ))
 }
 
 fn check_oracle(root: &Path, listed: &BTreeSet<String>) -> Result<String> {

@@ -401,6 +401,12 @@ required-GPU verify 9/9。[共同参考准入 guards](phase-5/reference-config-a
 补充自动/手工 schedule 的条件与拒绝；三个入口共享检查且历史读取保留，
 实际 progressive 执行和独立 splat-budget 分支仍开放。
 
+[S00.5 / S00.6 生产阶段观测](phase-5/production-stage-oracle.md)已采集真实会话
+六步、两次4→5→6增长、完整checkpoint和1,242段有限typed张量，并接入Rust
+布局/内容/噪声重算与工具源码绑定。最终同seed帧序相同但84通道有差异，最大
+appearance差异约0.08；完整随机后态/顺序、默认变体和Rust重放/冻结阈值仍开放。
+不据此关闭S00或推进P5-F02。
+
 受限 [raw score-map](phase-5/native-score-map.md)补充 plain/BT 双图、逐层折叠、提交发布和资源回滚证据；[raster score 消费](phase-5/native-raster-score.md)接通像素 map→每源 Max/Sum/Avg 统计（CPU+WGSL，owner 只读缝）；完整 conditioning 与 densify 动作仍开放，不提升 P5-F02。
 
 [原生 uniform/B1 发号](phase-5/native-uniform-schedule.md)接入 opt-in owner，

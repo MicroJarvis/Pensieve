@@ -10,6 +10,7 @@ pub mod gate;
 pub mod oracle;
 pub mod package;
 pub mod policy;
+pub mod production_oracle;
 mod publication;
 pub mod reference;
 
@@ -54,6 +55,7 @@ pub fn fixture_check() -> Result<String, String> {
     let root = spirula_io::fixtures::default_fixture_root();
     let report = spirula_io::fixtures::check_fixtures(&root).map_err(|e| e.to_string())?;
     field_ledger::check_field_ledger(&workspace_root(), &root)?;
+    production_oracle::check_sources(&workspace_root(), &root)?;
     Ok(format!(
         "{} files verified; {} format checks",
         report.checked_files,
