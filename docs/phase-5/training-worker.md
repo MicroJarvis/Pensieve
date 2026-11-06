@@ -47,7 +47,10 @@ owner 可在每次 `advance` 之间暂停，取消 token 直接进入加载/执�
 P5-F02 的 `CpuTrainingStep` 与 `GpuTrainingStep` 在执行入口校验
 `StepSchedule.step == AdamState.step`；迟到或重复的 schedule 返回 `InvalidState`
 并在任何前向/更新前终止，避免 sampler 已提交到错误逻辑步。完整的 LR/SH warmup、
-eval/save/refine 触发仍待 S04.1 的后续接入。
+eval/save/refine 触发仍待 S04.1 的后续接入。生产构造器使用默认
+`AdamOptions` 时，step 会从已签名 `TrainPlan.config` 解析 means/scales/quaternion/
+opacity/DC 学习率，并按 `step/lr_max_steps` 与 final-LR 做几何调度；显式注入的
+AdamOptions 仍是诊断/测试覆盖的固定选项。
 
 ## 校验和资源
 

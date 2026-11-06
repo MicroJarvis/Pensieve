@@ -7,7 +7,8 @@ use crate::{
 };
 use spirula_core::{CameraPose, Mat3, OpenCvDistortion, SplatSet};
 use spirula_core::{
-    CancelToken, DomainError, ErrorCode, GaussianSplat, Vec3, quat_wxyz, try_quat_wxyz,
+    CancelToken, DomainError, ErrorCode, GaussianSplat, LoadedTrainConfig, Vec3, quat_wxyz,
+    try_quat_wxyz,
 };
 use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{LoadedRgbFrame, ParsedDataset, PreparedDataset};
@@ -597,6 +598,57 @@ fn validate_schedule_step(expected: u64, schedule: StepSchedule) -> Result<(), D
     Ok(())
 }
 
+fn scheduled_learning_rate(step: u64, max_steps: u64, lr: f64, final_lr: Option<f64>) -> f64 {
+    let Some(final_lr) = final_lr else {
+        return lr;
+    };
+    if lr == 0.0 || final_lr == 0.0 {
+        return lr;
+    }
+    let t = (step as f64 / max_steps.max(1) as f64).min(1.0);
+    lr * (final_lr / lr).powf(t)
+}
+
+fn scheduled_adam_options(
+    plan: &TrainPlan,
+    schedule: StepSchedule,
+    fallback: AdamOptions,
+) -> Result<AdamOptions, DomainError> {
+    // Callers that inject explicit AdamOptions retain the test/diagnostic
+    // contract. Production constructors use Default and consume the resolved
+    // TrainConfig rates carried by the immutable plan.
+    if fallback != AdamOptions::default() {
+        return Ok(fallback);
+    }
+    let config = LoadedTrainConfig::parse(&plan.config)
+        .map_err(|_| {
+            err(
+                ErrorCode::MalformedRecord,
+                "config",
+                "plan config is malformed",
+            )
+        })?
+        .config;
+    Ok(AdamOptions {
+        means_lr: scheduled_learning_rate(
+            schedule.step,
+            schedule.lr_max_steps,
+            f64::from(config.means_lr),
+            config.means_lr_final.map(f64::from),
+        ),
+        scales_lr: scheduled_learning_rate(
+            schedule.step,
+            schedule.lr_max_steps,
+            f64::from(config.scales_lr),
+            config.scales_lr_final.map(f64::from),
+        ),
+        rotation_lr: f64::from(config.quats_lr),
+        opacity_lr: f64::from(config.opacities_lr),
+        dc_lr: f64::from(config.features_dc_lr),
+        ..fallback
+    })
+}
+
 impl TrainingStep for GpuTrainingStep {
     fn execute(
         &mut self,
@@ -777,8 +829,9 @@ impl TrainingStep for GpuTrainingStep {
             host_peak_bound_bytes: retained_host_bytes,
         };
         gradients.validate(self.parameters.len())?;
+        let adam_options = scheduled_adam_options(plan, schedule, self.adam_options)?;
         self.adam
-            .update(&mut self.parameters, &gradients, self.adam_options, cancel)?;
+            .update(&mut self.parameters, &gradients, adam_options, cancel)?;
         Ok(TrainingStepResult {
             loss: total_loss * inv,
             splats: self.parameters.len() as u64,
@@ -856,7 +909,7 @@ impl CpuTrainingStep {
 impl TrainingStep for CpuTrainingStep {
     fn execute(
         &mut self,
-        _plan: &TrainPlan,
+        plan: &TrainPlan,
         dataset: &ParsedDataset,
         batch: &[LoadedRgbFrame],
         schedule: StepSchedule,
@@ -951,8 +1004,9 @@ impl TrainingStep for CpuTrainingStep {
                 + 256,
             host_peak_bound_bytes: u64::MAX,
         };
+        let adam_options = scheduled_adam_options(plan, schedule, self.adam_options)?;
         self.adam
-            .update(&mut self.parameters, &gradients, self.adam_options, cancel)?;
+            .update(&mut self.parameters, &gradients, adam_options, cancel)?;
         Ok(TrainingStepResult {
             loss: total_loss * inv,
             splats: self.parameters.len() as u64,
@@ -1224,6 +1278,14 @@ mod tests {
             error.context_value(spirula_core::ContextKey::Field),
             Some("step")
         );
+    }
+
+    #[test]
+    fn scheduled_learning_rate_matches_reference_geometric_decay() {
+        let value = scheduled_learning_rate(1, 4, 1.0, Some(0.0625));
+        assert!((value - 0.5).abs() < 1e-12);
+        assert_eq!(scheduled_learning_rate(9, 4, 0.0, Some(1.0)), 0.0);
+        assert_eq!(scheduled_learning_rate(0, 4, 1.0, None), 1.0);
     }
 
     #[test]
