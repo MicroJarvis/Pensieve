@@ -17,6 +17,7 @@ fn minimal_cfg(scalar_step: i32) -> NativeFp32UpdateConfig {
     NativeFp32UpdateConfig {
         scalar_step,
         per_splat_steps: true,
+        plain_color_extent: spirula_train::NativePlainColorExtent::ActiveRows,
         scale_agnostic: true,
         color_trust: false,
         linear: false,
@@ -144,6 +145,7 @@ fn settings(c: &Value, scalar_step: i32) -> NativeFp32UpdateConfig {
         color_trust: boolish(&v["color_trust"]),
         linear: boolish(&v["linear"]),
         per_splat_steps: true,
+        plain_color_extent: spirula_train::NativePlainColorExtent::ActiveRows,
         zero_grad: boolish(&v["zero_grad"]),
         reg_rendered_only: boolish(&v["reg_rendered_only"]),
         lr_means: f("lr_means"),
@@ -453,6 +455,7 @@ fn overflow_malformed_and_cancel_leave_owners_unchanged() {
     let cfg = NativeFp32UpdateConfig {
         scalar_step: 1,
         per_splat_steps: true,
+        plain_color_extent: spirula_train::NativePlainColorExtent::ActiveRows,
         scale_agnostic: true,
         color_trust: false,
         linear: false,
@@ -689,6 +692,7 @@ fn logical_step_max_refuses_update_before_dispatch_without_mutating_owners() {
     let cfg = NativeFp32UpdateConfig {
         scalar_step: i32::MAX.wrapping_add(1),
         per_splat_steps: true,
+        plain_color_extent: spirula_train::NativePlainColorExtent::ActiveRows,
         scale_agnostic: true,
         color_trust: false,
         linear: false,

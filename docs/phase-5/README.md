@@ -323,6 +323,12 @@ checks；docs75 features / 119 files / 786 links / 26 error codes。首次门禁
 再次docs/fixtures/diff检查；COLMAP输入必需的末尾空observation行使用单路径
 whitespace例外，原始字节保留。没有提升P5-F02或S00状态。
 
+S00.5/S00.7 的[生产阶段边界重放](production-stage-oracle.md)已补齐真实会话的
+Rust 初态与 optimizer consumer：initialized 的 2,832 个 f32 逐位一致，三进程六步
+共18个 CPU-with-device-bias/GPU 更新边界通过既有门限；同时修正预分配容量下
+plain-color Adam 的 allocated-row stride/step 语义。固定输入边界重放不等于完整
+前向、loss、sampler、growth 或恢复轨迹，P5-F02保持当前。
+
 S00.6的[真实生产采样后态](production-rng-state.md)复用原版会话与seed接缝，
 只读导出MT19937-64标准stream全312字及持续group/schedule/issued/cursor。
 36边界与现有Rust uniform sampler逐一对照，22,464个continuation输出、group/

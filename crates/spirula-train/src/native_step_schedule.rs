@@ -155,6 +155,7 @@ pub fn resolve_native_step_schedule(
         color_trust: input.splat_linear,
         linear: input.splat_linear,
         per_splat_steps: c.use_per_splat_bias_correction,
+        plain_color_extent: crate::NativePlainColorExtent::AllocatedRows,
         zero_grad: false,
         reg_rendered_only: c.reg_rendered_only,
         lr_means: means_lr,
@@ -243,6 +244,7 @@ fn admit_common(
     schedule.update.validate()?;
     Ok(NativeFp32UpdateConfig {
         per_splat_steps: allow_per_splat,
+        plain_color_extent: crate::NativePlainColorExtent::AllocatedRows,
         ..schedule.update
     })
 }

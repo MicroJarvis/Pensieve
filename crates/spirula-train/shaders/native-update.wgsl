@@ -109,7 +109,12 @@ fn native_update(@builtin(global_invocation_id) gid:vec3<u32>){
  let tbc1=c(20u);let tbc2=c(21u);let op=max(1.0/(1.0+exp(-r[10u])),1e-12);
  let sh=word(3u);
  for(var j=11u;j<dim;j++){
-  let isdc=j<14u;let sb=!isdc&&j-14u>=sh;var lr=c(5u);if isdc{lr=c(4u);}else if sb{lr=c(6u);}
+  let isdc=j<14u;let width=select(dim-14u,3u,isdc);let cell=select(j-14u,j-11u,isdc);
+  var stride=width;if flag(64u){stride=cap*width/n;}
+  let column=(id*width+cell)%stride;
+  var sb=!isdc&&j-14u>=sh;
+  if !flag(2u){sb=!isdc&&dim-14u>sh&&column>=sh;}
+  var lr=c(5u);if isdc{lr=c(4u);}else if sb{lr=c(6u);}
   var g=c(7u)*r[dim+j];let x=r[j];
   if flag(2u){
    if isdc{let off=0.5/C0;g+=(2.0*c(16u)/3.0)*max(x-off,0.0)+(2.0*c(16u)/3.0+2.0*c(17u)/(3.0*f32(n)))*min(x+off,0.0);}
@@ -128,10 +133,15 @@ fn native_update(@builtin(global_invocation_id) gid:vec3<u32>){
    else{r[j]=x+delta;}
   }else{
    if !finite(r[dim+j]){g=0.0;}
-   if !sb{var decay=2.0*c(17u)/(f32(n)*f32(sh));var off=0.0;if isdc{decay=2.0*c(16u)/3.0;off=0.5/C0;}
+   if !sb{var reg_width=stride;if dim-14u>sh{reg_width=sh;}
+    var decay=2.0*c(17u)/f32(n*reg_width);var off=0.0;
+    if isdc{decay=2.0*c(16u)/3.0;if flag(64u){decay=2.0*(c(16u)*f32(n))/f32(n*stride);}off=0.5/C0;}
     g+=decay*(max(x-off,0.0)+min(x+off,0.0));}
    if !finite(r[2u*dim+j]){r[2u*dim+j]=0.0;}if !finite(r[3u*dim+j]){r[3u*dim+j]=0.0;}
-   let oldm=r[2u*dim+j];let oldv=r[3u*dim+j];let next=x+adam(j,g,lr,bc1,bc2);
+   var color_step=f32(word(5u));
+   if flag(8u){let source=(id*width+cell)/stride;color_step=f32(bitcast<i32>(input[source*words+4u*dim+1u]));}
+   let color_bc=geometry_bias(color_step);
+   let oldm=r[2u*dim+j];let oldv=r[3u*dim+j];let next=x+adam(j,g,lr,color_bc.x,color_bc.y);
    if finite(next){r[j]=next;}if !finite(r[2u*dim+j]){r[2u*dim+j]=oldm;}if !finite(r[3u*dim+j]){r[3u*dim+j]=oldv;}
   }
  }

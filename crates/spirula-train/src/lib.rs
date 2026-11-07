@@ -48,8 +48,8 @@ mod gpu_native_update;
 pub use gpu_native_update::{NativeDeviceBias, capture_native_device_bias};
 mod native_update;
 pub use native_update::{
-    NATIVE_FP32_UPDATE_PROFILE, NativeFp32Optimizer, NativeFp32UpdateConfig, NativeUpdateBounds,
-    NativeUpdateBudget,
+    NATIVE_FP32_UPDATE_PROFILE, NativeFp32Optimizer, NativeFp32UpdateConfig,
+    NativePlainColorExtent, NativeUpdateBounds, NativeUpdateBudget,
 };
 mod native_resident_loop;
 pub use native_resident_loop::{

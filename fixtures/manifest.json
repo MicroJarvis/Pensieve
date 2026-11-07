@@ -256,7 +256,7 @@
     {
       "path": "oracle/field-ledger-v1/ledger.json",
       "bytes": 537952,
-      "sha256": "efdda5cd516510fc8d31d63858ee954c5ebed98d0acf91175d41d07ed425b3aa"
+      "sha256": "d8b3d6bf0e1a50ed7bd62e64e7a80c2f1ab1c2e27995892875eac0efd96728d3"
     },
     {
       "path": "oracle/field-ledger-v1/reference-ast.json",

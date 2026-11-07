@@ -361,6 +361,7 @@ impl NativeResidentLoop {
         self.ensure_device(ctx)?;
         cancel.check()?;
         config.validate()?;
+        config.validate_color_extent(model)?;
         if model_identity(model, cancel)? != self.identity {
             return Err(err(
                 ErrorCode::InvalidState,
@@ -413,7 +414,10 @@ impl NativeResidentLoop {
                 | u32::from(config.linear) << 2
                 | u32::from(config.per_splat_steps) << 3
                 | u32::from(config.zero_grad) << 4
-                | u32::from(config.reg_rendered_only) << 5;
+                | u32::from(config.reg_rendered_only) << 5
+                | u32::from(
+                    config.plain_color_extent == crate::NativePlainColorExtent::AllocatedRows,
+                ) << 6;
             let cap = self.capacity as u32;
             for (i, v) in [
                 self.count as u32,

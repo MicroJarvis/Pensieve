@@ -23,6 +23,16 @@ pub(crate) fn error(message: &str) -> DomainError {
 /// Explicit restricted execution contract: no TrainConfig is admitted here.
 /// Quantization/FPBO, schedules, appearance and complete lifecycle admission
 /// must enter their real implementation before the production worker switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativePlainColorExtent {
+    /// Operator diagnostic tensors expose only active rows.
+    ActiveRows,
+    /// EngineOptim passes full preallocated tensors to plain color Adam. The
+    /// original stride is floor(capacity * row_width / active_count), including
+    /// its per-cell step indexing and regularization denominator.
+    AllocatedRows,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NativeFp32UpdateConfig {
     pub scalar_step: i32,
@@ -30,6 +40,7 @@ pub struct NativeFp32UpdateConfig {
     pub color_trust: bool,
     pub linear: bool,
     pub per_splat_steps: bool,
+    pub plain_color_extent: NativePlainColorExtent,
     pub zero_grad: bool,
     pub reg_rendered_only: bool,
     pub lr_means: f32,
@@ -54,6 +65,29 @@ pub struct NativeFp32UpdateConfig {
     pub screen_penalty: f32,
 }
 impl NativeFp32UpdateConfig {
+    pub(crate) fn validate_color_extent(
+        self,
+        model: &ReferenceSplatModel,
+    ) -> Result<(), DomainError> {
+        if self.color_trust || self.plain_color_extent == NativePlainColorExtent::ActiveRows {
+            return Ok(());
+        }
+        let layout = model.layout();
+        let width = layout.basis().row_floats();
+        let stride = layout
+            .capacity()
+            .checked_mul(width)
+            .ok_or_else(|| error("plain color extent overflow"))?
+            / layout.count();
+        let first = 3 * layout.basis().sh_cells();
+        if layout.basis().sb_lobes() != 0 && (stride < first || !(stride - first).is_multiple_of(6))
+        {
+            return Err(error(
+                "plain color allocated extent does not contain whole SB lobes",
+            ));
+        }
+        Ok(())
+    }
     pub(crate) fn values(self) -> [f32; 23] {
         [
             self.lr_means,
@@ -518,6 +552,12 @@ impl NativeFp32Optimizer {
                 model.layout().count(),
                 config,
                 bias.map(|v| v.for_row(i)),
+                CpuPlainColorBias {
+                    source: i,
+                    capacity: model.layout().capacity(),
+                    steps: &self.steps,
+                    device: bias,
+                },
             );
             for (j, value) in row[..row_words].iter().enumerate() {
                 put_f32(&mut packed, (i * row_words + j) * 4, *value);
@@ -537,6 +577,7 @@ impl NativeFp32Optimizer {
     ) -> Result<NativeUpdateBounds, DomainError> {
         cancel.check()?;
         config.validate()?;
+        config.validate_color_extent(model)?;
         self.validate(model, cancel)?;
         if config.linear != model.layout().color_space().linear {
             return Err(error(
@@ -935,6 +976,12 @@ impl NativeFp32Optimizer {
                 model.layout().count(),
                 config,
                 bias.map(|v| v.for_row(i)),
+                CpuPlainColorBias {
+                    source: i,
+                    capacity: model.layout().capacity(),
+                    steps: ages,
+                    device: bias,
+                },
             );
             for (j, value) in row[..row_words].iter().enumerate() {
                 put_f32(&mut packed, (i * row_words + j) * 4, *value);
@@ -957,6 +1004,7 @@ impl NativeFp32Optimizer {
     ) -> Result<NativeUpdateBounds, DomainError> {
         cancel.check()?;
         config.validate()?;
+        config.validate_color_extent(model)?;
         if !config.per_splat_steps {
             return Err(error("pre-step update requires per_splat_steps"));
         }
@@ -1191,6 +1239,34 @@ fn srgb_grad(x: f32) -> f32 {
         1.055 * (1.0 / 2.4) * x.powf(1.0 / 2.4 - 1.0)
     }
 }
+struct CpuPlainColorBias<'a> {
+    source: usize,
+    capacity: usize,
+    steps: &'a [i32],
+    device: Option<&'a crate::NativeDeviceBias>,
+}
+impl CpuPlainColorBias<'_> {
+    fn stride(&self, c: NativeFp32UpdateConfig, n: usize, width: usize) -> usize {
+        if c.plain_color_extent == NativePlainColorExtent::AllocatedRows {
+            self.capacity * width / n
+        } else {
+            width
+        }
+    }
+    fn for_cell(&self, c: NativeFp32UpdateConfig, n: usize, width: usize, cell: usize) -> [f32; 2] {
+        let row = (self.source * width + cell) / self.stride(c, n, width);
+        let step = if c.per_splat_steps {
+            self.steps[row]
+        } else {
+            c.scalar_step
+        };
+        self.device.map_or_else(
+            || [1.0 - B1.powf(step as f32), 1.0 - B2.powf(step as f32)],
+            |b| b.for_row(row),
+        )
+    }
+}
+
 fn cpu_row(
     row: &mut [f32; 540],
     d: usize,
@@ -1198,6 +1274,7 @@ fn cpu_row(
     n: usize,
     c: NativeFp32UpdateConfig,
     device_bias: Option<[f32; 2]>,
+    color_bias: CpuPlainColorBias<'_>,
 ) {
     // The row stores the original i32 bits, not its floating point conversion.
     let step = if c.per_splat_steps {
@@ -1311,7 +1388,17 @@ fn cpu_row(
     let opac = (1.0 / (1.0 + (-row[10]).exp())).max(1e-12);
     for j in 11..d {
         let dc = j < 14;
-        let sb = !dc && j - 14 >= sh;
+        let width = if dc { 3 } else { d - 14 };
+        let cell = if dc { j - 11 } else { j - 14 };
+        let stride = color_bias.stride(c, n, width);
+        let column = (color_bias.source * width + cell) % stride;
+        let sb = !dc
+            && d - 14 > sh
+            && if c.color_trust {
+                cell >= sh
+            } else {
+                column >= sh
+            };
         let lr = if dc {
             c.lr_dc
         } else if sb {
@@ -1364,9 +1451,13 @@ fn cpu_row(
             }
             if !sb {
                 let decay = if dc {
-                    2.0 * c.dc_reg / 3.0
+                    if c.plain_color_extent == NativePlainColorExtent::AllocatedRows {
+                        2.0 * (c.dc_reg * n as f32) / (n * stride) as f32
+                    } else {
+                        2.0 * c.dc_reg / 3.0
+                    }
                 } else {
-                    2.0 * c.sh_reg / (n * sh) as f32
+                    2.0 * c.sh_reg / (n * if d - 14 > sh { sh } else { stride }) as f32
                 };
                 let off = if dc { 0.5 / C0 } else { 0.0 };
                 g += decay * ((x - off).max(0.0) + (x + off).min(0.0));
@@ -1379,7 +1470,8 @@ fn cpu_row(
             }
             let oldm = row[2 * d + j];
             let oldv = row[3 * d + j];
-            let next = x + adam(row, d, j, g, lr, bc1, bc2);
+            let [cbc1, cbc2] = color_bias.for_cell(c, n, width, cell);
+            let next = x + adam(row, d, j, g, lr, cbc1, cbc2);
             if next.is_finite() {
                 row[j] = next;
             }
@@ -1443,6 +1535,7 @@ mod tests {
             color_trust: false,
             linear: layout.splat_color_space.linear,
             per_splat_steps: false,
+            plain_color_extent: crate::NativePlainColorExtent::ActiveRows,
             zero_grad: true,
             reg_rendered_only: false,
             lr_means: 0.,
@@ -1473,7 +1566,20 @@ mod tests {
         for (j, v) in row[..60].iter_mut().enumerate() {
             *v = get_f32(&candidate, j * 4);
         }
-        cpu_row(&mut row, 14, 0, 1, c, None);
+        cpu_row(
+            &mut row,
+            14,
+            0,
+            1,
+            c,
+            None,
+            CpuPlainColorBias {
+                source: 0,
+                capacity: 1,
+                steps: &[1],
+                device: None,
+            },
+        );
         for (j, v) in row[..60].iter().enumerate() {
             put_f32(&mut candidate, j * 4, *v);
         }

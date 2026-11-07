@@ -106,6 +106,7 @@ fn settings(c: &Value) -> NativeFp32UpdateConfig {
         color_trust: b("color_trust"),
         linear: b("linear"),
         per_splat_steps: b("per_splat_steps"),
+        plain_color_extent: spirula_train::NativePlainColorExtent::ActiveRows,
         zero_grad: b("zero_grad"),
         reg_rendered_only: b("reg_rendered_only"),
         lr_means: f("lr_means"),

@@ -291,7 +291,10 @@ impl NativeFp32Optimizer {
                 | u32::from(config.linear) << 2
                 | u32::from(config.per_splat_steps) << 3
                 | u32::from(config.zero_grad) << 4
-                | u32::from(config.reg_rendered_only) << 5;
+                | u32::from(config.reg_rendered_only) << 5
+                | u32::from(
+                    config.plain_color_extent == crate::NativePlainColorExtent::AllocatedRows,
+                ) << 6;
             for (i, v) in [
                 model.layout().count() as u32,
                 cap,
@@ -431,7 +434,10 @@ impl NativeFp32Optimizer {
                 | u32::from(config.linear) << 2
                 | u32::from(config.per_splat_steps) << 3
                 | u32::from(config.zero_grad) << 4
-                | u32::from(config.reg_rendered_only) << 5;
+                | u32::from(config.reg_rendered_only) << 5
+                | u32::from(
+                    config.plain_color_extent == crate::NativePlainColorExtent::AllocatedRows,
+                ) << 6;
             for (i, v) in [
                 model.layout().count() as u32,
                 cap,

@@ -107,6 +107,7 @@ fn settings(scale: f32) -> NativeFp32UpdateConfig {
         color_trust: false,
         linear: false,
         per_splat_steps: true,
+        plain_color_extent: spirula_train::NativePlainColorExtent::ActiveRows,
         zero_grad: true,
         reg_rendered_only: false,
         lr_means: 0.00016,

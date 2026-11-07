@@ -110,6 +110,23 @@ consume trace；真实Rust逐算子/轨迹重放和冻结阈值；正式质量/�
 weight/key/stable-rank/donor，并由Rust CPU独立重算；完整relocation/appearance/
 noise及连续生产轨迹仍开放，本页96个stage与checkpoint原始字节不变。
 
+## 2026-11-07：生产阶段边界的 Rust 重放
+
+新增 `spirula-train/tests/production_stage_replay.rs` 读取同一 typed bundle：三个
+真实进程的 initialized full-capacity 模型共 **2,832 个 f32** 与 Rust
+`ReferenceSplatModel::initialize` 逐位一致（包含 SH3 存储和容量尾部零填充）。随后
+以每一步真实 backward 的梯度、更新前模型、moments、packed visits/ages 和只读
+radii 作为固定输入，分别执行 Rust CPU（显式设备 bias）和真实 Metal GPU 更新；
+三进程六步共 **18 个 optimizer boundary** 均满足既有
+`abs <= 2e-5 + 3e-5 * abs(reference)` 门限，最大门限占比分别为 CPU **0.00176**、
+GPU **0.00163**。
+
+重放暴露并修复了预分配容量下 plain-color Adam 的生产 stride/计数器语义：诊断
+active-row fixture 保持原行为，生产 `NativeStepSchedule` 明确使用 allocated-row
+profile；GPU flags、CPU bias 读取和 regularization denominator 一致。该测试仍是
+step-boundary replay，不把固定输入重放宣称为完整前向、loss、sampler、growth 或
+checkpoint resume；默认 worker 切换和完整生产轨迹继续开放。
+
 ## 重现与验证记录
 
 生成命令见工具 README。2026-11-07，macOS arm64 / Apple M5 Max，headless
