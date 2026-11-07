@@ -664,3 +664,7 @@ refinement oracle、全部参数 GPU 前向有限差分及高重叠压力/恢复
 Apple M5 Max / Metal 的 GPU 必需完整 verify **8/8（96.7 s）**，focused
 **6/6**。契约 [phase-4/gradient-aggregation.md](phase-4/gradient-aggregation.md)。
 当前进入 P5-F01；训练一步更新、完整训练与 UI 展示仍未完成。
+
+S12.1 的[staged refinement score state](phase-5/native-refinement-score.md)已实现
+原版 score accumulation 与 dead 判定的 CPU seam；donor、relocation、split、迁移
+和增长事务仍开放，P5-F03 状态不变。

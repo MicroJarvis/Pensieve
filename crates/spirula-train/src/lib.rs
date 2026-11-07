@@ -95,11 +95,13 @@ mod native_step_counters;
 pub use native_step_counters::{NativeFp32LifecycleFingerprint, NativeFp32StepLifecycle};
 
 mod gpu_weighted_sample;
+mod native_refinement_score;
 mod native_weighted_sample;
 pub use gpu_weighted_sample::{
     NativeWeightedSampleGpuBounds, NativeWeightedSampleGpuBudget, NativeWeightedSampleGpuOutput,
     native_weighted_sample_gpu,
 };
+pub use native_refinement_score::*;
 pub use native_weighted_sample::{
     NativeWeightedSample, NativeWeightedSampleBudget, native_refinement_hash,
     native_weighted_sample_cpu,

@@ -373,3 +373,8 @@ checks；docs75 features / 122 files / 824 links / 26 error codes。新增GPU专
 docs/fixtures/diff；提交前移除本任务临时target链接。外部artifact ID
 `gpu-weighted-sampling`保存源码/既有原版fixture身份、专项与完整日志、提交patch
 和合入时用户改动保留证据；本次无新增native采集，P5-F02保持当前。
+
+新增[S12.1 staged refinement score state](native-refinement-score.md)：CPU owner
+已覆盖 mean/max/geom、oversize、max-weight half-life、visit scaling 和 dead
+criterion/stale 判定，并以 staging 事务保证取消不发布。它仍未接 donor、relocation、
+split 或 growth，P5-F03 保持未开始。
