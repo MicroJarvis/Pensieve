@@ -15,7 +15,8 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
 
 - Owner：`spirula-train::NativeModelOwnerStep`（契约标签
   `native-model-owner-step-v4`）。
-- 初始化复用参考 seed/`ReferenceSplatModel::initialize`；拒绝
+- 初始化经 [native-production-init](native-production-init.md) 绑定
+  prepared/plan 身份与 SeedLayout 事实后再移交 `ReferenceSplatModel`；拒绝
   `primitive!=3dgs`、量化/fused、progressive、非 per-splat、身份失配、
   非 pinhole/缺 pose·intrinsics/退化未位姿序列。
 - 在初始化模型、生命周期或 sampler 前，完整 251 字段有效配置必须与

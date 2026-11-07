@@ -31,6 +31,11 @@ mod model;
 pub use model::{
     REFERENCE_MODEL_CONTRACT, ReferenceModelLayout, ReferenceModelTensors, ReferenceSplatModel,
 };
+mod native_production_init;
+pub use native_production_init::{
+    NATIVE_PRODUCTION_INIT_CONTRACT, NativeProductionInitIdentity, NativeProductionInitialized,
+    admit_native_production_layout, native_production_initialize,
+};
 
 mod native_eval_metrics;
 mod native_rgb_loss;

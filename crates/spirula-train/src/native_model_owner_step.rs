@@ -667,13 +667,12 @@ impl NativeModelOwnerStep {
             let frame = &prepared.dataset().frames[index];
             loss_weights.validate_for_shape(frame.width, frame.height)?;
         }
+        // S03 production/native init: bind SeedLayout facts to prepared + plan
+        // identity and admit init/retained budgets before publishing the model.
         let model_budget = budgets.max_host_bytes.saturating_sub(1 << 20).max(1 << 20);
-        let model = ReferenceSplatModel::initialize(
-            &prepared.dataset().points,
-            &config,
-            model_budget,
-            cancel,
-        )?;
+        let initialized =
+            crate::native_production_initialize(&plan, &config, &prepared, model_budget, cancel)?;
+        let model = initialized.into_model();
         let life_budget = budgets
             .max_host_bytes
             .saturating_sub(model.retained_host_bytes())

@@ -2,7 +2,9 @@
 
 P5-F02 仍为当前。本切片提供 `ReferenceSplatModel` 的可执行 CPU 初始化入口和
 只读原生张量视图，供后续 reference renderer/optimizer 共用；**尚未替换生产
-`run_gpu_dataset` 的 SH0/f64 参数**。它不完成 S03、S05、完整预算或 checkpoint。
+`run_gpu_dataset` 的 SH0/f64 参数**。opt-in 的计划/数据集绑定消费者见
+[native-production-init.md](native-production-init.md)。它不完成 S03、S05、
+完整预算或 checkpoint。
 
 ## 源码与布局
 

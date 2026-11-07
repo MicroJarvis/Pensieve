@@ -129,8 +129,9 @@ fmt/check/workspace test/clippy/diff。文档检查 75 features、75 files、414
 
 ## 接下来必须采用的生产方案
 
-1. 将 SeedLayout 的有效 n、capacity、K 与配置/数据身份纳入新模型契约和预算，
-   保留已有 plan schema/digest 的历史读取；测试单点扩到多点与超 cap 抽取。
+1. ~~将 SeedLayout 的有效 n、capacity、K 与配置/数据身份纳入新模型契约和预算~~：
+   opt-in 消费者见[native-production-init.md](native-production-init.md)；
+   默认 `run_gpu_dataset` 仍未切换。保留已有 plan schema/digest 的历史读取。
 2. 共享模型必须保存更高 SH/SB 和预分配状态；初始化到 GPU、参数 stride、
    active degree、optimizer、checkpoint/result/viewport 都消费同一布局。
    禁止转换成当前 TrainableSplat 后丢弃高阶/容量来“完成”初始化。
