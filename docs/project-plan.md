@@ -668,3 +668,7 @@ Apple M5 Max / Metal 的 GPU 必需完整 verify **8/8（96.7 s）**，focused
 S12.1 的[staged refinement score state](phase-5/native-refinement-score.md)已实现
 原版 score accumulation 与 dead 判定的 CPU seam；donor、relocation、split、迁移
 和增长事务仍开放，P5-F03 状态不变。
+
+S13.1 的[relocation decision plan](phase-5/native-relocation-plan.md)已把 dead
+destination 与 weighted live donor 配对并检查 cap/split budget；参数、optimizer、
+量化状态迁移和增长事务仍开放，P5-F03状态不变。

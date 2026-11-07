@@ -378,3 +378,7 @@ docs/fixtures/diff；提交前移除本任务临时target链接。外部artifact
 已覆盖 mean/max/geom、oversize、max-weight half-life、visit scaling 和 dead
 criterion/stale 判定，并以 staging 事务保证取消不发布。它仍未接 donor、relocation、
 split 或 growth，P5-F03 保持未开始。
+
+S13.1 新增[relocation decision plan](native-relocation-plan.md)：dead destination、
+weighted live donor、max relocate、cap 和 split budget 已有 CPU staged seam；全状态
+迁移与增长提交仍开放，P5-F03保持未开始。

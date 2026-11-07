@@ -96,6 +96,8 @@ pub use native_step_counters::{NativeFp32LifecycleFingerprint, NativeFp32StepLif
 
 mod gpu_weighted_sample;
 mod native_refinement_score;
+mod native_relocation_plan;
+pub use native_relocation_plan::*;
 mod native_weighted_sample;
 pub use gpu_weighted_sample::{
     NativeWeightedSampleGpuBounds, NativeWeightedSampleGpuBudget, NativeWeightedSampleGpuOutput,
