@@ -10,9 +10,10 @@ The family and writer commit are recorded in the generator README. These are
 small synthetic Rust compatibility examples, not reference-Spirula training
 goldens or final PSNR/time benchmark data.
 
-Six writer families cover schema 1/2/3/4. `step-v3` was captured from the actual
+Writer families cover schema 1/2/3/4/5. `step-v3` was captured from the actual
 `0cfb101` writer before changing initialized model/count/capacity admission;
-schema 3 now reads with that frozen formula, while new plans use schema 5.
+schema 3 now reads with that frozen formula, while new plans use schema 6.
+
 `step-v3/exact-host.plan.json` reproduces the actual old writer at its exact
 600,998-byte host boundary. `memory-bounds.json` contains seven full breakdowns
 from the same writer across zero/many sources, odd/wide images, batches and cap.
@@ -21,3 +22,9 @@ Neither observation edits the historical payloads or rebinds checkpoints.
 `configured-v4` comes from the actual `bf929b1` writer. Its plans/checkpoints
 preserve the configured host-loss/snapshot budget, original ledger and CPU-loss
 execution before schema 5 introduced GPU loss scratch admission.
+
+`gpu-loss-v5` comes from the actual `aa87329` writer (see
+[gpu-loss-v5/SOURCE.md](gpu-loss-v5/SOURCE.md)). It freezes schema 5 /
+`existing-sh0-gpu-loss-snapshot-v3` bytes and digests without `native_init`.
+Schema 6 keeps that step estimator and adds signed native-init facts; it does
+not rewrite these payloads.

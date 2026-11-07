@@ -145,7 +145,14 @@ pub fn admit_native_production_layout(
     }
     let layout = ReferenceModelLayout::for_prepared(prepared, config)?;
     let source_count = layout.source_count();
-    if plan.dataset.point_count != source_count as u64 {
+    let seed = SeedLayout::for_points(source_count, config)?;
+    if layout.source_count() != seed.source_count
+        || layout.count() != seed.count
+        || layout.capacity() != seed.capacity
+        || layout.basis() != seed.color_basis
+        || layout.color_space() != seed.splat_color_space
+        || plan.dataset.point_count != source_count as u64
+    {
         return Err(err(
             ErrorCode::IntegrityMismatch,
             "point_count",
@@ -166,6 +173,41 @@ pub fn admit_native_production_layout(
             "color_basis",
             "effective ColorBasis differs from plan.config SH/SB identity",
         ));
+    }
+    // Schema 6 plans sign the same layout facts used here; mismatch means the
+    // plan was not admitted for this prepared source/config identity.
+    if let Some(signed) = plan.native_init_facts() {
+        if !signed.matches_layout(layout) {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "native_init",
+                "plan native_init facts differ from admit_native_production_layout",
+            ));
+        }
+        if signed.initialization_peak_bytes != layout.initialization_peak_bytes()
+            || signed.retained_payload_bytes != layout.storage_payload_bytes()
+        {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "native_init",
+                "plan native peak/retained differ from layout owner facts",
+            ));
+        }
+        // Default resolve may leave plan.budget below the signed native peak
+        // when only the legacy step fits. Opt-in native execution still refuses
+        // rather than allocating under a plan that cannot cover its own facts.
+        if layout.initialization_peak_bytes() > plan.budget.host_bytes
+            || layout.storage_payload_bytes() > plan.budget.host_bytes
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                format!(
+                    "native initialization peak/retained exceed plan host budget {}",
+                    plan.budget.host_bytes
+                ),
+            ));
+        }
     }
     if layout.initialization_peak_bytes() > max_host_bytes {
         return Err(err(

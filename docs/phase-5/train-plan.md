@@ -40,13 +40,16 @@ P5-F08 的 owner 是 `spirula-train`。它建立了一个 host 侧业务计划�
 - `TrainPlan::memory_breakdown()` 的新计划实现已接入
   [owner-based admission](owner-memory-admission.md)：按当前 f64 host 类型计数，
   复用 render source×tile/pair-cap 界限，并分开总 device 峰值与单 buffer limit。
-  schema 5 的 `existing-sh0-gpu-loss-snapshot-v3` 明确只涵盖现有 step payload；
+  schema 6 的 `existing-sh0-gpu-loss-native-init-v4` 保留现有 SH0/f64 step
+  payload 计费，并独立签名 native 初始化峰值/retained（与
+  [native production init](native-production-init.md) /
+  `admit_native_production_layout` 精确一致）；互斥路径不求和。
   **尚未满足完整 S01.3 的同时存活预算验收**。[GPU step 运行时修复](training-step-budgets.md)
   已接通 worker 剩余 host 预算及扣除存活资源后的 device 预算，复用 render
   preflight，计入实际 f64 参数/Adam、保存态及 update 临时数组。仍须扩展到
-  初始化/loader/增长/编码快照生命周期；不只用估计式边界单测，另有实际 GPU 峰值
+  loader/增长/编码快照生命周期；不只用估计式边界单测，另有实际 GPU 峰值
   和一步更新对照。
-  旧 schema 的错误估计只保留在兼容读取中，不作为新计划准入依据。
+  旧 schema（含 schema 5）的估计只保留在兼容读取中，不作为新计划准入依据。
 
 **执行支持缺口（2026-11-01）**：上述范围是现有 plan resolver 的准入范围，
 不是实际训练消费者的能力证明。当前默认训练仍为 SH0/host Adam；已消费配置 RGB/YUV/L1/L2/SSIM
@@ -64,11 +67,11 @@ adapter 身份返回 `SP-GPU-001`；不支持的训练选项返回 `SP-INP-004`�
 
 ## 持久化与恢复
 
-`TrainPlan::to_json` 对新计划输出 schema version 3、digest version
-`sha256-canonical-json-v1`、规范化 payload 和 SHA-256 digest。
+`TrainPlan::to_json` 对新计划输出 schema version 6、digest version
+`sha256-canonical-json-v1`、规范化 payload（含 `native_init`）和 SHA-256 digest。
 `TrainPlan::from_json` 验证 schema/digest 版本、payload digest、未知字段 JSON、
 预算、resolved 选项、字段 consumer、资源估算和配置可读性；修改 payload 或版本会稳定失败。
-[兼容读取契约](train-plan-compatibility.md)覆盖三个历史 schema-1 writer 和 schema 2，保留
+[兼容读取契约](train-plan-compatibility.md)覆盖三个历史 schema-1 writer 和 schema 2–5，保留
 字段存在性、旧迭代语义、旧预算与原 digest；不补造 ledger 或静默迁移检查点。
 不完整的新布局拒绝。`re_admit` 是显式的真实 GPU 重新准入，产生新版本和摘要，
 不修改旧 plan/checkpoint。重新读取后 `to_json` 保持原规范化文本。

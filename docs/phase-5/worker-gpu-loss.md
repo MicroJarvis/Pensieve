@@ -1,6 +1,6 @@
 # P5-F02 / S06：默认 worker 的 GPU 损失执行
 
-P5-F02 保持当前。新 schema-5 计划下，`GpuTrainingStep` 的默认
+P5-F02 保持当前。schema-5/6 计划下，`GpuTrainingStep` 的默认
 `LossOptions` 现在执行 GPU forward → GPU RGB/YUV/SSIM/多尺度 loss → GPU
 raster/parameter VJP → host Adam。CLI 与 application 的既有默认训练入口
 通过同一 step 获得此行为，没有新增入口、配置项或运行时依赖。
@@ -28,20 +28,28 @@ worker 中接到 refinement。
 
 ## 预算、版本与恢复
 
-新计划 schema 5 / `existing-sh0-gpu-loss-snapshot-v3` 的 device 峰值取
-forward、loss 和 backward 峰值的最大值；这些调用完成 submission 后只
-保留 host 状态，因此不相加。loss 的上界复用 RGB/SSIM 和 multiscale owner；
-单 buffer 上界包含 RGB 输入/输出、SSIM workspace/output/scratch 与 uniform。
-高分辨率 RGB/SSIM 缓冲覆盖更粗层及 pyramid/fold 的单个缓冲。
-max-buffer limit 与总 device budget 分开准入，实际 owner 仍检查 storage
-binding/dispatch 限制。
+新计划 schema 6 / `existing-sh0-gpu-loss-native-init-v4`（及历史 schema 5 /
+`existing-sh0-gpu-loss-snapshot-v3`）的 device 峰值取 forward、loss 和
+backward 峰值的最大值；这些调用完成 submission 后只保留 host 状态，因此
+不相加。loss 的上界复用 RGB/SSIM 和 multiscale owner；单 buffer 上界包含
+RGB 输入/输出、SSIM workspace/output/scratch 与 uniform。高分辨率 RGB/SSIM
+缓冲覆盖更粗层及 pyramid/fold 的单个缓冲。max-buffer limit 与总 device
+budget 分开准入，实际 owner 仍检查 storage binding/dispatch 限制。schema 6
+另独立签名 native 初始化峰值/retained，不改写本默认 worker 的 step host 峰值。
 
-schema 4 保留原有 host-loss/snapshot 估计、ledger、摘要与 CPU-loss 执行。
-其真实 writer/checkpoint 已在 `configured-v4` family 归档。schema 1/2/3
-也沿用历史读取路径。旧计划不会因为使用 `GpuTrainingStep` 就改用 GPU
-loss；显式 `re_admit` 创建新摘要，不重新绑定旧 checkpoint。
+执行语义按 schema 区分：
 
-schema 5 的 ledger 更新已消费的 loss 字段和基础学习率/LR horizon 的实际
+| Schema | Loss 执行 | 说明 |
+|---|---|---|
+| 1–4 | **CPU loss** | 保留各自历史 host/snapshot 估计与 ledger；`configured-v4` 归档 schema 4 |
+| 5 | **GPU loss** | `existing-sh0-gpu-loss-snapshot-v3`；真实 writer 归档于 `gpu-loss-v5` |
+| 6（当前） | **GPU loss** + 签名 `native_init` | step 计费与 schema 5 同路径；另签 native 初始化峰值/retained，不改写本默认 worker 的 step host 峰值 |
+
+schema 1–5 均沿用历史读取路径与原 digest。加载历史 schema 1–4 计划时，即使
+调用方使用 `GpuTrainingStep` 也不会改走 GPU loss；schema 5/6 计划则按上表走
+GPU loss。显式 `re_admit` 创建新摘要，不重新绑定旧 checkpoint。
+
+schema 5/6 的 ledger 更新已消费的 loss 字段和基础学习率/LR horizon 的实际
 consumer；其余字段仍按原有状态登记，不把 admission 当作完整训练支持。
 详见[计划兼容](train-plan-compatibility.md)。
 

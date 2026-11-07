@@ -8,14 +8,20 @@ mkdir "$compat_output"
 compat_output="$(cd "$compat_output" && pwd)"
 compat_tmp="$(mktemp -d "${TMPDIR:-/tmp}/spirula-plan-compat.XXXXXX")"
 trap 'rm -rf "$compat_tmp"' EXIT
+# Optional: pass a family name as $2 to regenerate only that family.
+compat_only="${2:-}"
 for compat_case in \
   legacy-v1:cdfeb64a9864b0ebed866279a1f49ed15fbd7435 \
   strategy-initial-v1:51b1798ce00f0f8a1fc31ec6706f6ce60ec4b31c \
   strategy-v1:4297462ea49384befe83d2bf1d315139bc185617 \
   strategy-v2:8244a0cac7b1ae0cbbb2950b836f3216ad4ded57 \
   step-v3:0cfb1016e2c2eafac85b4b55ba1f45df87c00adf \
-  configured-v4:bf929b1ef51a28e0213dec6ef4548096886e0753; do
+  configured-v4:bf929b1ef51a28e0213dec6ef4548096886e0753 \
+  gpu-loss-v5:aa87329662daed6ee1476c7e7cf6d52d84f7106b; do
   compat_family="${compat_case%%:*}"
+  if [ -n "$compat_only" ] && [ "$compat_family" != "$compat_only" ]; then
+    continue
+  fi
   compat_revision="${compat_case#*:}"
   compat_source="$compat_tmp/$compat_family/source"
   compat_driver="$compat_tmp/$compat_family/driver"

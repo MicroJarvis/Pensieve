@@ -25,6 +25,10 @@ const CONFIGURED_V4: &str =
     include_str!("../../../fixtures/train-plan/configured-v4/default.plan.json");
 const CONFIGURED_V4_HORIZONS: &str =
     include_str!("../../../fixtures/train-plan/configured-v4/separate-horizons.plan.json");
+const GPU_LOSS_V5: &str =
+    include_str!("../../../fixtures/train-plan/gpu-loss-v5/default.plan.json");
+const GPU_LOSS_V5_HORIZONS: &str =
+    include_str!("../../../fixtures/train-plan/gpu-loss-v5/separate-horizons.plan.json");
 
 #[test]
 fn actual_archived_writers_remain_readable_without_digest_or_payload_changes() {
@@ -41,6 +45,8 @@ fn actual_archived_writers_remain_readable_without_digest_or_payload_changes() {
         (STEP_V3_HORIZONS, 100),
         (CONFIGURED_V4, 100),
         (CONFIGURED_V4_HORIZONS, 100),
+        (GPU_LOSS_V5, 100),
+        (GPU_LOSS_V5_HORIZONS, 100),
     ] {
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
         let plan = TrainPlan::from_json(text).unwrap();
@@ -56,6 +62,74 @@ fn actual_archived_writers_remain_readable_without_digest_or_payload_changes() {
 }
 
 #[test]
+fn archived_schema5_gpu_loss_writer_preserves_bytes_budget_and_checkpoint() {
+    let original: serde_json::Value = serde_json::from_str(GPU_LOSS_V5).unwrap();
+    assert_eq!(original["schema_version"], 5);
+    assert_eq!(
+        original["memory_contract"],
+        "existing-sh0-gpu-loss-snapshot-v3"
+    );
+    assert!(original.get("native_init").is_none());
+    let plan = TrainPlan::from_json(GPU_LOSS_V5).unwrap();
+    assert_eq!(plan.schema_version, 5);
+    assert!(plan.is_legacy());
+    assert_eq!(plan.native_init_facts(), None);
+    assert_eq!(
+        plan.memory_contract(),
+        Some("existing-sh0-gpu-loss-snapshot-v3")
+    );
+    assert_eq!(plan.to_json().unwrap(), GPU_LOSS_V5);
+    let memory = plan.memory_breakdown().unwrap();
+    assert_eq!(memory.native_initialization_peak_bytes, 0);
+    assert_eq!(memory.native_retained_payload_bytes, 0);
+    assert!(memory.host_peak_bytes > 0);
+    assert!(memory.host_peak_bytes <= plan.budget.host_bytes);
+    assert_eq!(memory.device_peak_bytes, plan.required_device_bytes);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/train-plan/gpu-loss-v5");
+    let checkpoint = TrainingCheckpoint::load(
+        &dir.join("default.checkpoint.json"),
+        &plan,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(checkpoint.plan_digest, plan.digest);
+    assert_eq!(checkpoint.adam.step, 1);
+    assert_eq!(checkpoint.sampler.cursor, 1);
+    let temp = spirula_io::TempHarness::new().unwrap();
+    let path = temp.path().join("checkpoint.json");
+    checkpoint.save(&path, &plan, &CancelToken::new()).unwrap();
+    assert_eq!(
+        TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap(),
+        checkpoint
+    );
+    // Re-admission creates schema 6 identity and must not rebind the old checkpoint.
+    let current = spirula_train::resolve_train_plan(&spirula_train::TrainPlanRequest::new(
+        spirula_core::LoadedTrainConfig::parse(&plan.config)
+            .unwrap()
+            .config,
+        plan.dataset.clone(),
+        Some(GpuCapabilitySnapshot::host_test()),
+    ))
+    .unwrap();
+    assert_eq!(
+        current.schema_version,
+        spirula_train::TRAIN_PLAN_SCHEMA_VERSION
+    );
+    assert!(current.native_init_facts().is_some());
+    assert_ne!(current.digest, plan.digest);
+    assert_eq!(
+        TrainingCheckpoint::load(
+            &dir.join("default.checkpoint.json"),
+            &current,
+            &CancelToken::new(),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::IntegrityMismatch
+    );
+}
+
+#[test]
 fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
     for family in [
         "legacy-v1",
@@ -64,6 +138,7 @@ fn old_checkpoint_moments_and_sampler_remain_bound_to_original_plan() {
         "strategy-v2",
         "step-v3",
         "configured-v4",
+        "gpu-loss-v5",
     ] {
         for name in ["default", "separate-horizons"] {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -177,6 +252,7 @@ fn live_readmission_is_explicit_and_keeps_old_checkpoint_identity() {
         (STRATEGY_V2_HORIZONS, true),
         (STEP_V3_HORIZONS, true),
         (CONFIGURED_V4_HORIZONS, true),
+        (GPU_LOSS_V5_HORIZONS, true),
     ] {
         let old = TrainPlan::from_json(text).unwrap();
         assert_eq!(old.is_legacy(), historical);
@@ -198,6 +274,9 @@ fn live_readmission_is_explicit_and_keeps_old_checkpoint_identity() {
             TrainPlan::from_json(&current.to_json().unwrap()).unwrap(),
             current
         );
+        if text == GPU_LOSS_V5_HORIZONS {
+            assert!(current.native_init_facts().is_some());
+        }
     }
     let old = TrainPlan::from_json(LEGACY_HORIZONS).unwrap();
     let current = old
@@ -230,6 +309,7 @@ fn historical_worker_resume_preserves_stop_horizon_and_restored_adam() {
         ("strategy-v2", 100),
         ("step-v3", 100),
         ("configured-v4", 100),
+        ("gpu-loss-v5", 100),
     ] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         let dir = root.join("train-plan").join(family);

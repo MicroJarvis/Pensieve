@@ -147,14 +147,29 @@ host 预算及实际存活 GPU 资源扣减，复用 forward/backward owner 的 
 覆盖拒绝、状态不变与恢复预算后重试。计划层估计式、初始化和增长预算仍开放。
 
 S01 的[历史计划兼容修复](train-plan-compatibility.md)保留三个 schema-1 writer
-和 schema 2 的 payload、摘要、迭代语义和匹配检查点；新计划使用 schema 5，真实 GPU
-重新准入显式生成新摘要。完整 CLI 历史恢复和计划内存估算仍未验收。
+和 schema 2–5 的 payload、摘要、迭代语义和匹配检查点；schema 5
+(`gpu-loss-v5`) 由基线 `aa87329` 真实 writer 冻结。新计划使用 schema 6，真实 GPU
+重新准入显式生成新摘要。完整 CLI 历史恢复和完整计划内存估算仍未验收。
 
 S01.3 的[render owner 查询](render-resource-bounds.md)已接入
-[schema-5 step memory admission](owner-memory-admission.md)：实际 f64 参数/Adam，
-source×tile/pair-cap 界限、阶段同时存活 payload 和单 buffer/总 GPU 峰值分离。
-历史 schema 1/2/3/4 保留原摘要。初始化、loader/解析数据、增长和快照等全生命周期
-预算仍未验收；不把现有 SH0 step 范围冒充完整训练内存准入。
+[schema-6 step+native-init memory admission](owner-memory-admission.md)：实际
+f64 参数/Adam，source×tile/pair-cap 界限、阶段同时存活 payload 和单 buffer/总
+GPU 峰值分离；schema 6 另独立签名
+[native production init](native-production-init.md) 的峰值/retained 布局事实，
+与 `admit_native_production_layout` 精确一致，且不与互斥的 legacy step 载荷相加。
+历史 schema 1/2/3/4/5 保留原摘要。loader/解析数据、增长、appearance/量化和编码
+快照等全生命周期预算仍未验收；不把现有 SH0 step + native init 范围冒充完整
+S01.3 或完整训练内存准入。
+
+本切片候选由 Lead 独立门禁（DSH `bash-9a403daea7524ab5`，非 `aa87329`
+历史记录）：`SPIRULA_REQUIRE_RENDER_GPU=1 cargo run -p spirula-xtask -- verify`
+退出码 0，**9/9 通过 / 188.4 秒**；fixtures 315/13 format；docs 75/127/842/26；
+policy 9/19；reference source identity 1837 + pin `9a24f099…`（不认证
+build/binary）。相关 suite：`native_plan_budget` 5/5、`native_production_init`
+9/9、`plan_compatibility` 11/11、`owner_memory_admission` 7/7、S01 admission
+15/15。host `aarch64-apple-darwin`。详见
+[native-production-init](native-production-init.md)。不宣布完整 S01.3/S00/
+P5-F02 完成。
 
 S03 的[参考种子数值实现](seed-initialization.md)已有 20 组固定源码对照，
 包含 KNN、cap/repeat/pick、RNG 和 SH0–4/SB 布局。生产模型/预算/颜色及

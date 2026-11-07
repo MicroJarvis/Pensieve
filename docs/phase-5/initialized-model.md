@@ -74,8 +74,9 @@ render/loader/快照同时存活阶段，再引入新计划版本；不能重写
 本次从 `git archive 0cfb101` 的真实 Rust writer 新增
 `fixtures/train-plan/step-v3`：两份 schema-3 plan 及匹配的非零 Adam/采样
 checkpoint。[离线生成器](../../tools/train-plan-compat/README.md)和
-[兼容测试](train-plan-compatibility.md)现在覆盖五个 writer family。
-当前 writer 已改为 schema 5（GPU loss/snapshot 预算）；旧 schema 1/2/3 的公式、canonical bytes、digest、
+[兼容测试](train-plan-compatibility.md)现在覆盖七个 writer family（含
+schema 5 `gpu-loss-v5`）。
+当前 writer 已改为 schema 6（GPU loss/snapshot + native-init 预算）；旧 schema 1/2/3/4/5 的公式、canonical bytes、digest、
 stop/LR horizons 与 checkpoint 关联不变。没有自动迁移或重新绑定 checkpoint。
 回滚本切片无需改写已有文件；新 native 模型的持久化格式仍由后续切片定义。
 

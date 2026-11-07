@@ -274,6 +274,96 @@
       "sha256": "0d46470e943d9bead415f497a78b5be5939c2bbda557f0d701210d5345bf7e45"
     },
     {
+      "path": "oracle/production-rng-v1.json",
+      "bytes": 263807,
+      "sha256": "b26f77bb7b5564162216362d64e94ae8bea88d0bb0003cf8a8b1d2df69b4381d"
+    },
+    {
+      "path": "oracle/production-stage-v1/effective-config.json",
+      "bytes": 6493,
+      "sha256": "6a28db43a0236c5477b91dd38de9a2d8a7713043f1a19d4dc37eb7eab67ee58e"
+    },
+    {
+      "path": "oracle/production-stage-v1/input/cameras.txt",
+      "bytes": 22,
+      "sha256": "99c682094fcb5f7dc57a7585059c445a1a7e1f96cecc0f4702205218b1ed1ec5"
+    },
+    {
+      "path": "oracle/production-stage-v1/input/images.txt",
+      "bytes": 134,
+      "sha256": "b2ee7a662dd43b7b90cf2bc5d26f3ee2ffce2be544fcc01bdc92fbfe88dae8f1"
+    },
+    {
+      "path": "oracle/production-stage-v1/input/images/frame-0.png",
+      "bytes": 222,
+      "sha256": "92d9a2567d13d825a69b83b1f9507d343731b5288c4e512323272c5e94658d52"
+    },
+    {
+      "path": "oracle/production-stage-v1/input/images/frame-1.png",
+      "bytes": 224,
+      "sha256": "c8f2a7612c9c40146e919d83b8f60d8d0f3ea5b1b8f9daebc38ec6a62b4bcf90"
+    },
+    {
+      "path": "oracle/production-stage-v1/input/images/frame-2.png",
+      "bytes": 225,
+      "sha256": "210d8f42cb29bda679c4277dba330a1e8f9e67a4f61293174dd99a87d8cdc461"
+    },
+    {
+      "path": "oracle/production-stage-v1/input/images/frame-3.png",
+      "bytes": 226,
+      "sha256": "3029c3fd5887fb3c49814a096952af26489262ff09e225c6fa2112ae71585144"
+    },
+    {
+      "path": "oracle/production-stage-v1/input/points3D.txt",
+      "bytes": 116,
+      "sha256": "a1d461b87525b532260a8c23f65001ac29405c8ed508817f1d54242a067b9c17"
+    },
+    {
+      "path": "oracle/production-stage-v1/manifest.json",
+      "bytes": 296555,
+      "sha256": "d2896266c00a51db590b02467cdf745e93a4502ac69d4e75404ce54bd4a1198b"
+    },
+    {
+      "path": "oracle/production-stage-v1/recipe.json",
+      "bytes": 495,
+      "sha256": "cf26c0e582ab2ff558f20b196e751b7d7114b5b6a3519045b18135e48cbcda56"
+    },
+    {
+      "path": "oracle/production-stage-v1/repeat.json",
+      "bytes": 40046,
+      "sha256": "cf1a4dce76507e58a160fda9b6fa91eae420104b8abbf24a439ecdd1bd68c1f9"
+    },
+    {
+      "path": "oracle/production-stage-v1/seed42-a-state.json",
+      "bytes": 805,
+      "sha256": "ad9b787ff89d9ef41d7625e73f17651f1315c3629566ec2489cfe7c0275a6b61"
+    },
+    {
+      "path": "oracle/production-stage-v1/seed42-b-state.json",
+      "bytes": 805,
+      "sha256": "ad9b787ff89d9ef41d7625e73f17651f1315c3629566ec2489cfe7c0275a6b61"
+    },
+    {
+      "path": "oracle/production-stage-v1/seed7-state.json",
+      "bytes": 805,
+      "sha256": "ad9b787ff89d9ef41d7625e73f17651f1315c3629566ec2489cfe7c0275a6b61"
+    },
+    {
+      "path": "oracle/production-stage-v1/source-count.json",
+      "bytes": 13,
+      "sha256": "cee6af0058c2972eba947908edfdc7c19d09a81a6a6409813ae5dae1036cb2ee"
+    },
+    {
+      "path": "oracle/production-stage-v1/tensors.bin",
+      "bytes": 2396232,
+      "sha256": "f654b782e8b8481a92ac4ebfd49db9d9a9e00c92b6d65d4aecf65611beb09096"
+    },
+    {
+      "path": "oracle/refinement-sampling-v1.json",
+      "bytes": 135081,
+      "sha256": "19ab1a013bd3a649c48fcdf654f700d53df2c50fef3f9634c1ee06e2bb0da593"
+    },
+    {
       "path": "oracle/seed-config-step-v1/manifest.json",
       "bytes": 83665,
       "sha256": "5f35d607173153d287071ebefc4e5ac411dd3eef5bce31dab7a99e2f77cc8a9f"
@@ -1340,8 +1430,8 @@
     },
     {
       "path": "train-plan/README.md",
-      "bytes": 1405,
-      "sha256": "d1ebde27da565cb9ec14db6beb4b15957b9aa6f86926a365a3f35e6c31d516eb"
+      "bytes": 1717,
+      "sha256": "62c5b252ed0213fe01647dd0449a1f32d9248640276386f29d0b808665d0bebf"
     },
     {
       "path": "train-plan/configured-v4/default.checkpoint.json",
@@ -1362,6 +1452,31 @@
       "path": "train-plan/configured-v4/separate-horizons.plan.json",
       "bytes": 35452,
       "sha256": "1a054dc07692edb7e2974e49d41e1398f3e349a8673b74b8578e8574443f5f4c"
+    },
+    {
+      "path": "train-plan/gpu-loss-v5/SOURCE.md",
+      "bytes": 516,
+      "sha256": "ade31c26e7664c716ad6819524f5871a206e3a6dc527247ef932c70eefd24eaa"
+    },
+    {
+      "path": "train-plan/gpu-loss-v5/default.checkpoint.json",
+      "bytes": 2320,
+      "sha256": "108c23272a014af6bd37ae72d02b566805dcf478c8431628c0b040d2f657505a"
+    },
+    {
+      "path": "train-plan/gpu-loss-v5/default.plan.json",
+      "bytes": 35435,
+      "sha256": "f93a24c4757fa5a5d5b19546ed2ec8482c02a6b5330cc91e76de62591579ff8a"
+    },
+    {
+      "path": "train-plan/gpu-loss-v5/separate-horizons.checkpoint.json",
+      "bytes": 2320,
+      "sha256": "224418b97c3380e36b429842b58e652d95effb629b65e597c256e4707ccf9b75"
+    },
+    {
+      "path": "train-plan/gpu-loss-v5/separate-horizons.plan.json",
+      "bytes": 35428,
+      "sha256": "ecfd3a0cd86d6d72d9ad6e365457836ff8dab4340387010e2c31973b24c2e71a"
     },
     {
       "path": "train-plan/legacy-v1/default.checkpoint.json",
@@ -1472,96 +1587,6 @@
       "path": "train-plan/strategy-v2/separate-horizons.plan.json",
       "bytes": 35392,
       "sha256": "62fa9ceaf08374d1712fa16a9d10a2b9fbc81d19bcdb8356fb0c8a0eba727f44"
-    },
-    {
-      "path": "oracle/production-stage-v1/effective-config.json",
-      "bytes": 6493,
-      "sha256": "6a28db43a0236c5477b91dd38de9a2d8a7713043f1a19d4dc37eb7eab67ee58e"
-    },
-    {
-      "path": "oracle/production-stage-v1/input/cameras.txt",
-      "bytes": 22,
-      "sha256": "99c682094fcb5f7dc57a7585059c445a1a7e1f96cecc0f4702205218b1ed1ec5"
-    },
-    {
-      "path": "oracle/production-stage-v1/input/images/frame-0.png",
-      "bytes": 222,
-      "sha256": "92d9a2567d13d825a69b83b1f9507d343731b5288c4e512323272c5e94658d52"
-    },
-    {
-      "path": "oracle/production-stage-v1/input/images/frame-1.png",
-      "bytes": 224,
-      "sha256": "c8f2a7612c9c40146e919d83b8f60d8d0f3ea5b1b8f9daebc38ec6a62b4bcf90"
-    },
-    {
-      "path": "oracle/production-stage-v1/input/images/frame-2.png",
-      "bytes": 225,
-      "sha256": "210d8f42cb29bda679c4277dba330a1e8f9e67a4f61293174dd99a87d8cdc461"
-    },
-    {
-      "path": "oracle/production-stage-v1/input/images/frame-3.png",
-      "bytes": 226,
-      "sha256": "3029c3fd5887fb3c49814a096952af26489262ff09e225c6fa2112ae71585144"
-    },
-    {
-      "path": "oracle/production-stage-v1/input/images.txt",
-      "bytes": 134,
-      "sha256": "b2ee7a662dd43b7b90cf2bc5d26f3ee2ffce2be544fcc01bdc92fbfe88dae8f1"
-    },
-    {
-      "path": "oracle/production-stage-v1/input/points3D.txt",
-      "bytes": 116,
-      "sha256": "a1d461b87525b532260a8c23f65001ac29405c8ed508817f1d54242a067b9c17"
-    },
-    {
-      "path": "oracle/production-stage-v1/manifest.json",
-      "bytes": 296555,
-      "sha256": "d2896266c00a51db590b02467cdf745e93a4502ac69d4e75404ce54bd4a1198b"
-    },
-    {
-      "path": "oracle/production-stage-v1/recipe.json",
-      "bytes": 495,
-      "sha256": "cf26c0e582ab2ff558f20b196e751b7d7114b5b6a3519045b18135e48cbcda56"
-    },
-    {
-      "path": "oracle/production-stage-v1/repeat.json",
-      "bytes": 40046,
-      "sha256": "cf1a4dce76507e58a160fda9b6fa91eae420104b8abbf24a439ecdd1bd68c1f9"
-    },
-    {
-      "path": "oracle/production-stage-v1/seed42-a-state.json",
-      "bytes": 805,
-      "sha256": "ad9b787ff89d9ef41d7625e73f17651f1315c3629566ec2489cfe7c0275a6b61"
-    },
-    {
-      "path": "oracle/production-stage-v1/seed42-b-state.json",
-      "bytes": 805,
-      "sha256": "ad9b787ff89d9ef41d7625e73f17651f1315c3629566ec2489cfe7c0275a6b61"
-    },
-    {
-      "path": "oracle/production-stage-v1/seed7-state.json",
-      "bytes": 805,
-      "sha256": "ad9b787ff89d9ef41d7625e73f17651f1315c3629566ec2489cfe7c0275a6b61"
-    },
-    {
-      "path": "oracle/production-stage-v1/source-count.json",
-      "bytes": 13,
-      "sha256": "cee6af0058c2972eba947908edfdc7c19d09a81a6a6409813ae5dae1036cb2ee"
-    },
-    {
-      "path": "oracle/production-stage-v1/tensors.bin",
-      "bytes": 2396232,
-      "sha256": "f654b782e8b8481a92ac4ebfd49db9d9a9e00c92b6d65d4aecf65611beb09096"
-    },
-    {
-      "path": "oracle/production-rng-v1.json",
-      "bytes": 263807,
-      "sha256": "b26f77bb7b5564162216362d64e94ae8bea88d0bb0003cf8a8b1d2df69b4381d"
-    },
-    {
-      "path": "oracle/refinement-sampling-v1.json",
-      "bytes": 135081,
-      "sha256": "19ab1a013bd3a649c48fcdf654f700d53df2c50fef3f9634c1ee06e2bb0da593"
     }
   ]
 }

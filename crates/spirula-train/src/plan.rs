@@ -21,9 +21,11 @@ use spirula_gpu::{
 
 use crate::strategy::expand_train_config;
 
-pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 5;
+pub const TRAIN_PLAN_SCHEMA_VERSION: u64 = 6;
 pub const TRAIN_PLAN_DIGEST_VERSION: &str = "sha256-canonical-json-v1";
-pub const TRAIN_PLAN_MEMORY_CONTRACT: &str = "existing-sh0-gpu-loss-snapshot-v3";
+/// Schema 6: default SH0/f64 step owners plus signed native-init layout facts.
+pub const TRAIN_PLAN_MEMORY_CONTRACT: &str = "existing-sh0-gpu-loss-native-init-v4";
+const HISTORICAL_GPU_LOSS_MEMORY_CONTRACT: &str = "existing-sh0-gpu-loss-snapshot-v3";
 const HISTORICAL_CONFIGURED_MEMORY_CONTRACT: &str = "existing-sh0-configured-loss-snapshot-v2";
 const HISTORICAL_STEP_MEMORY_CONTRACT: &str = "existing-sh0-step-payload-v1";
 
@@ -174,6 +176,13 @@ pub struct PlanBudget {
 /// are outside this scope; typed snapshots are included in current plans.
 /// Runtime steps also charge actual Vec capacities.
 /// Historical plans expose their frozen estimator for compatibility only.
+///
+/// Schema 6 adds [`Self::native_initialization_peak_bytes`] /
+/// [`Self::native_retained_payload_bytes`] as **independent** native-init facts.
+/// They are not folded into [`Self::host_peak_bytes`]: the default SH0/f64 worker
+/// and the opt-in native owner are mutually exclusive execution paths, so their
+/// payloads must not be summed, and native retained must not replace still-live
+/// legacy parameter/moment accounting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanMemoryBreakdown {
     pub model_parameter_bytes: u64,
@@ -194,6 +203,90 @@ pub struct PlanMemoryBreakdown {
     pub optimizer_update_bytes: u64,
     pub render_forward_host_peak_bytes: u64,
     pub render_backward_host_peak_bytes: u64,
+    /// Allocation-free native init peak from [`crate::ReferenceModelLayout`].
+    /// Zero on historical schema ≤5 breakdowns.
+    pub native_initialization_peak_bytes: u64,
+    /// Native retained SoA payload; exact with owner storage when schema 6.
+    pub native_retained_payload_bytes: u64,
+}
+
+/// Signed native initialization layout facts for schema 6 plans.
+///
+/// These mirror [`crate::ReferenceModelLayout`] / [`crate::SeedLayout`] before any
+/// large allocation. Equal-K bases (SH2/SB0 vs SH0/SB4) stay distinct via SH/SB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeInitPlanFacts {
+    pub source_count: u64,
+    pub distinct_count: u64,
+    pub count: u64,
+    pub capacity: u64,
+    pub sh_degree: u32,
+    pub sb_lobes: u32,
+    pub initialization_peak_bytes: u64,
+    pub retained_payload_bytes: u64,
+}
+
+impl NativeInitPlanFacts {
+    /// Allocation-free layout from dataset source count and effective config.
+    /// Empty clouds stay zeroed: native production init still rejects them.
+    pub fn for_dataset(
+        dataset: &DatasetSummary,
+        config: &TrainConfig,
+    ) -> Result<Self, DomainError> {
+        if dataset.point_count == 0 {
+            return Ok(Self {
+                source_count: 0,
+                distinct_count: 0,
+                count: 0,
+                capacity: 0,
+                sh_degree: u32::try_from(config.sh_degree).map_err(|_| {
+                    error(
+                        ErrorCode::ValueOutOfRange,
+                        "sh_degree",
+                        "sh_degree exceeds u32",
+                    )
+                })?,
+                sb_lobes: u32::try_from(config.sb_lobes).map_err(|_| {
+                    error(
+                        ErrorCode::ValueOutOfRange,
+                        "sb_lobes",
+                        "sb_lobes exceeds u32",
+                    )
+                })?,
+                initialization_peak_bytes: 0,
+                retained_payload_bytes: 0,
+            });
+        }
+        let source = usize::try_from(dataset.point_count).map_err(|_| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "point_count",
+                "point_count exceeds addressable source range",
+            )
+        })?;
+        let layout = crate::ReferenceModelLayout::for_points(source, config)?;
+        Ok(Self {
+            source_count: layout.source_count() as u64,
+            distinct_count: layout.distinct_count() as u64,
+            count: layout.count() as u64,
+            capacity: layout.capacity() as u64,
+            sh_degree: layout.basis().sh_degree(),
+            sb_lobes: layout.basis().sb_lobes(),
+            initialization_peak_bytes: layout.initialization_peak_bytes(),
+            retained_payload_bytes: layout.storage_payload_bytes(),
+        })
+    }
+
+    pub fn matches_layout(self, layout: crate::ReferenceModelLayout) -> bool {
+        self.source_count == layout.source_count() as u64
+            && self.distinct_count == layout.distinct_count() as u64
+            && self.count == layout.count() as u64
+            && self.capacity == layout.capacity() as u64
+            && self.sh_degree == layout.basis().sh_degree()
+            && self.sb_lobes == layout.basis().sb_lobes()
+            && self.initialization_peak_bytes == layout.initialization_peak_bytes()
+            && self.retained_payload_bytes == layout.storage_payload_bytes()
+    }
 }
 
 impl PlanMemoryBreakdown {
@@ -372,6 +465,8 @@ pub struct TrainPlan {
     pub gpu: ResolvedGpuPlan,
     pub budget: PlanBudget,
     pub required_device_bytes: u64,
+    /// Present only on schema 6+; historical plans keep `None`.
+    native_init: Option<NativeInitPlanFacts>,
     pub digest: String,
 }
 
@@ -385,7 +480,9 @@ enum PlanFormat {
     BudgetV2,
     StepV3,
     ConfiguredV4,
-    CurrentV5,
+    /// Frozen schema-5 GPU-loss/snapshot estimator without native-init facts.
+    GpuLossV5,
+    CurrentV6,
 }
 
 impl PlanFormat {
@@ -395,7 +492,8 @@ impl PlanFormat {
             Self::BudgetV2 => 2,
             Self::StepV3 => 3,
             Self::ConfiguredV4 => 4,
-            Self::CurrentV5 => TRAIN_PLAN_SCHEMA_VERSION,
+            Self::GpuLossV5 => 5,
+            Self::CurrentV6 => TRAIN_PLAN_SCHEMA_VERSION,
         }
     }
 
@@ -403,6 +501,7 @@ impl PlanFormat {
         let expected_contract = match schema {
             3 => Some(HISTORICAL_STEP_MEMORY_CONTRACT),
             4 => Some(HISTORICAL_CONFIGURED_MEMORY_CONTRACT),
+            5 => Some(HISTORICAL_GPU_LOSS_MEMORY_CONTRACT),
             TRAIN_PLAN_SCHEMA_VERSION => Some(TRAIN_PLAN_MEMORY_CONTRACT),
             _ => None,
         };
@@ -426,8 +525,9 @@ impl PlanFormat {
             (2, true, true) => Ok(Self::BudgetV2),
             (3, true, true) => Ok(Self::StepV3),
             (4, true, true) => Ok(Self::ConfiguredV4),
-            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV5),
-            (1 | 2 | 3 | 4 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
+            (5, true, true) => Ok(Self::GpuLossV5),
+            (TRAIN_PLAN_SCHEMA_VERSION, true, true) => Ok(Self::CurrentV6),
+            (1 | 2 | 3 | 4 | 5 | TRAIN_PLAN_SCHEMA_VERSION, _, _) => Err(error(
                 ErrorCode::MalformedRecord,
                 "plan_layout",
                 "plan contains incomplete strategy fields",
@@ -466,6 +566,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     validate_unknown_fields(&request.unknown_fields)?;
     let resolved = resolve_options(&config)?;
     let field_consumers = build_current_field_consumers(&config, &resolved, &request.preset);
+    let native_init = NativeInitPlanFacts::for_dataset(&request.dataset, &config)?;
     let memory = estimate_memory(&request.dataset, &resolved, &config)?;
     if memory.host_peak_bytes > request.budget.host_bytes {
         return Err(error(
@@ -477,6 +578,12 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
             ),
         ));
     }
+    // Native init is opt-in and exclusive of the default SH0/f64 step path.
+    // Schema 6 signs its peak/retained facts for later owner equality checks,
+    // but does not gate default resolve on them: large cap/preallocate native
+    // peaks must not reject plans that only run the legacy worker under the
+    // same PlanBudget.host_bytes. admit_native_production_layout enforces the
+    // native budget against the caller allowance (and plan.budget).
     if memory.device_peak_bytes > request.budget.device_bytes {
         return Err(error(
             ErrorCode::ValueOutOfRange,
@@ -545,7 +652,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
     };
     let config_json = config.to_current_json()?;
     let mut plan = TrainPlan {
-        format: PlanFormat::CurrentV5,
+        format: PlanFormat::CurrentV6,
         schema_version: TRAIN_PLAN_SCHEMA_VERSION,
         digest_version: TRAIN_PLAN_DIGEST_VERSION.to_owned(),
         config: config_json,
@@ -556,6 +663,7 @@ pub fn resolve_train_plan(request: &TrainPlanRequest) -> Result<TrainPlan, Domai
         gpu: resolved_gpu,
         budget: request.budget.clone(),
         required_device_bytes: memory.device_peak_bytes,
+        native_init: Some(native_init),
         digest: String::new(),
     };
     plan.digest = plan.compute_digest()?;
@@ -681,9 +789,16 @@ impl TrainPlan {
                 "legacy plans have historical aggregate estimates; re-admit explicitly for a current breakdown",
             ));
         }
-        if self.format == PlanFormat::CurrentV5 {
+        if self.format == PlanFormat::CurrentV6 {
             let config = LoadedTrainConfig::parse(&self.config)?.config;
             estimate_memory(&self.dataset, &self.resolved, &config)
+        } else if self.format == PlanFormat::GpuLossV5 {
+            let config = LoadedTrainConfig::parse(&self.config)?.config;
+            // Schema 5 freezes the GPU-loss step estimator without native facts.
+            let mut memory = estimate_gpu_loss_step_memory(&self.dataset, &self.resolved, &config)?;
+            memory.native_initialization_peak_bytes = 0;
+            memory.native_retained_payload_bytes = 0;
+            Ok(memory)
         } else if self.format == PlanFormat::ConfiguredV4 {
             let config = LoadedTrainConfig::parse(&self.config)?.config;
             configured_host_loss_memory(&self.dataset, &self.resolved, &config)
@@ -694,19 +809,25 @@ impl TrainPlan {
         }
     }
 
+    /// Signed native-init layout facts when the plan is schema 6+.
+    pub fn native_init_facts(&self) -> Option<NativeInitPlanFacts> {
+        self.native_init
+    }
+
     /// Old plans keep their signed payload, historical estimates, and stop
     /// horizon. Re-admission is explicit and changes checkpoint identity.
     pub fn is_legacy(&self) -> bool {
-        self.format != PlanFormat::CurrentV5
+        self.format != PlanFormat::CurrentV6
     }
 
     pub(crate) fn uses_gpu_loss(&self) -> bool {
-        self.format == PlanFormat::CurrentV5
+        matches!(self.format, PlanFormat::CurrentV6 | PlanFormat::GpuLossV5)
     }
 
     pub fn memory_contract(&self) -> Option<&'static str> {
         match self.format {
-            PlanFormat::CurrentV5 => Some(TRAIN_PLAN_MEMORY_CONTRACT),
+            PlanFormat::CurrentV6 => Some(TRAIN_PLAN_MEMORY_CONTRACT),
+            PlanFormat::GpuLossV5 => Some(HISTORICAL_GPU_LOSS_MEMORY_CONTRACT),
             PlanFormat::ConfiguredV4 => Some(HISTORICAL_CONFIGURED_MEMORY_CONTRACT),
             PlanFormat::StepV3 => Some(HISTORICAL_STEP_MEMORY_CONTRACT),
             _ => None,
@@ -842,6 +963,19 @@ impl TrainPlan {
             })?
             .to_owned();
         validate_digest_version(&digest_version)?;
+        let native_init = match format {
+            PlanFormat::CurrentV6 => Some(parse_native_init(object.get("native_init"))?),
+            _ => {
+                if object.contains_key("native_init") {
+                    return Err(error(
+                        ErrorCode::MalformedRecord,
+                        "native_init",
+                        "native_init is only valid on schema 6 plans",
+                    ));
+                }
+                None
+            }
+        };
         let plan = Self {
             format,
             schema_version,
@@ -854,6 +988,7 @@ impl TrainPlan {
             gpu,
             budget,
             required_device_bytes,
+            native_init,
             digest: digest.clone(),
         };
         validate_loaded_plan(&plan)?;
@@ -907,6 +1042,21 @@ impl TrainPlan {
                 .as_object_mut()
                 .expect("plan object")
                 .insert("memory_contract".into(), Value::String(contract.into()));
+        }
+        if let Some(native) = self.native_init {
+            payload.as_object_mut().expect("plan object").insert(
+                "native_init".into(),
+                json!({
+                    "source_count": native.source_count,
+                    "distinct_count": native.distinct_count,
+                    "count": native.count,
+                    "capacity": native.capacity,
+                    "sh_degree": native.sh_degree,
+                    "sb_lobes": native.sb_lobes,
+                    "initialization_peak_bytes": native.initialization_peak_bytes,
+                    "retained_payload_bytes": native.retained_payload_bytes,
+                }),
+            );
         }
         payload
     }
@@ -1625,7 +1775,8 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
         .find(|binding| binding.field == "preset")
         .and_then(|binding| binding.resolved.clone())
         .unwrap_or_else(|| "3dgs".into());
-    let expected_consumers = if plan.format == PlanFormat::CurrentV5 {
+    let expected_consumers = if matches!(plan.format, PlanFormat::CurrentV6 | PlanFormat::GpuLossV5)
+    {
         build_current_field_consumers(&loaded.config, &expected_resolved, &preset)
     } else {
         build_field_consumers(&loaded.config, &expected_resolved, &preset)
@@ -1635,6 +1786,32 @@ pub(crate) fn validate_loaded_plan(plan: &TrainPlan) -> Result<(), DomainError> 
             ErrorCode::IntegrityMismatch,
             "field_consumers",
             "field consumers do not match the compatibility config",
+        ));
+    }
+    if plan.format == PlanFormat::CurrentV6 {
+        let Some(signed) = plan.native_init else {
+            return Err(error(
+                ErrorCode::MalformedRecord,
+                "native_init",
+                "schema 6 plan is missing native_init facts",
+            ));
+        };
+        let expected = NativeInitPlanFacts::for_dataset(&plan.dataset, &loaded.config)?;
+        if signed != expected {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "native_init",
+                "signed native_init facts do not match config/dataset layout",
+            ));
+        }
+        // Native peak may exceed plan.budget.host_bytes while the legacy step
+        // peak still fits; that is not a load integrity failure. The opt-in
+        // native owner rejects such budgets at admit time.
+    } else if plan.native_init.is_some() {
+        return Err(error(
+            ErrorCode::IntegrityMismatch,
+            "native_init",
+            "historical plans must not carry native_init facts",
         ));
     }
     Ok(())
@@ -2063,6 +2240,8 @@ fn historical_strategy_memory(
         optimizer_update_bytes: 0,
         render_forward_host_peak_bytes: 0,
         render_backward_host_peak_bytes: 0,
+        native_initialization_peak_bytes: 0,
+        native_retained_payload_bytes: 0,
     })
 }
 
@@ -2212,10 +2391,26 @@ fn historical_step_memory(
         optimizer_update_bytes,
         render_forward_host_peak_bytes: forward_host,
         render_backward_host_peak_bytes: backward_host,
+        native_initialization_peak_bytes: 0,
+        native_retained_payload_bytes: 0,
     })
 }
 
 fn estimate_memory(
+    dataset: &DatasetSummary,
+    resolved: &ResolvedTrainOptions,
+    config: &TrainConfig,
+) -> Result<PlanMemoryBreakdown, DomainError> {
+    let mut memory = estimate_gpu_loss_step_memory(dataset, resolved, config)?;
+    let native = NativeInitPlanFacts::for_dataset(dataset, config)?;
+    memory.native_initialization_peak_bytes = native.initialization_peak_bytes;
+    memory.native_retained_payload_bytes = native.retained_payload_bytes;
+    Ok(memory)
+}
+
+/// Schema-5/6 shared default-worker step estimator (SH0/f64 + GPU loss).
+/// Does not include native-init facts; callers attach those independently.
+fn estimate_gpu_loss_step_memory(
     dataset: &DatasetSummary,
     resolved: &ResolvedTrainOptions,
     config: &TrainConfig,
@@ -2332,6 +2527,40 @@ fn configured_host_loss_memory(
         optimizer_update_bytes,
         render_forward_host_peak_bytes: render.forward_host_peak_bytes,
         render_backward_host_peak_bytes: render.backward_host_peak_bytes,
+        native_initialization_peak_bytes: 0,
+        native_retained_payload_bytes: 0,
+    })
+}
+
+fn parse_native_init(value: Option<&Value>) -> Result<NativeInitPlanFacts, DomainError> {
+    let object = value.and_then(Value::as_object).ok_or_else(|| {
+        error(
+            ErrorCode::MalformedRecord,
+            "native_init",
+            "native_init section missing",
+        )
+    })?;
+    Ok(NativeInitPlanFacts {
+        source_count: required_u64(object, "source_count")?,
+        distinct_count: required_u64(object, "distinct_count")?,
+        count: required_u64(object, "count")?,
+        capacity: required_u64(object, "capacity")?,
+        sh_degree: u32::try_from(required_u64(object, "sh_degree")?).map_err(|_| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "sh_degree",
+                "native_init sh_degree exceeds u32",
+            )
+        })?,
+        sb_lobes: u32::try_from(required_u64(object, "sb_lobes")?).map_err(|_| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "sb_lobes",
+                "native_init sb_lobes exceeds u32",
+            )
+        })?,
+        initialization_peak_bytes: required_u64(object, "initialization_peak_bytes")?,
+        retained_payload_bytes: required_u64(object, "retained_payload_bytes")?,
     })
 }
 
@@ -2808,6 +3037,7 @@ mod tests {
             max_height: 48,
         }
     }
+
     #[test]
     fn frozen_schema3_memory_matches_archived_writer_across_shapes() {
         let cases: Value = serde_json::from_str(include_str!(
