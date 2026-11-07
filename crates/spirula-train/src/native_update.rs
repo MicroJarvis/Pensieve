@@ -309,6 +309,52 @@ impl NativeFp32Optimizer {
             + self.scores.capacity()) as u64
             + 512
     }
+
+    /// Apply the state part of a revised relocation. Parameters are migrated
+    /// by the model owner in a separate staged operation; this method only
+    /// handles full-capacity Adam/visit/score rows.
+    pub fn migrate_relocation_state(
+        &mut self,
+        active_count: usize,
+        donors: &[u32],
+        destinations: &[u32],
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if donors.len() != destinations.len() || active_count > self.steps.len() {
+            return Err(error("relocation state shape"));
+        }
+        let d = self.first.len() / self.steps.len();
+        let mut seen_donor = std::collections::BTreeSet::new();
+        let mut seen_destination = std::collections::BTreeSet::new();
+        for (i, (&src, &dst)) in donors.iter().zip(destinations).enumerate() {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let src = src as usize;
+            let dst = dst as usize;
+            if src >= active_count
+                || dst >= self.steps.len()
+                || src == dst
+                || !seen_donor.insert(src)
+                || !seen_destination.insert(dst)
+                || seen_donor.contains(&dst)
+            {
+                return Err(error("relocation state indices"));
+            }
+        }
+        // All validation and cancellation happen before the first mutation.
+        for (&src, &dst) in donors.iter().zip(destinations) {
+            let src = src as usize;
+            let dst = dst as usize;
+            self.first[dst * d..(dst + 1) * d].fill(0.0);
+            self.second[dst * d..(dst + 1) * d].fill(0.0);
+            self.steps[dst] = 0;
+            self.visits[src] = 0;
+            self.visits[dst] = 0;
+            self.scores[dst] = self.scores[src];
+        }
+        Ok(())
+    }
     fn validate(
         &self,
         model: &ReferenceSplatModel,
@@ -1613,5 +1659,37 @@ mod tests {
             .unwrap();
         assert_eq!(state.visits(), [65536, 0]);
         assert_eq!(g.quats_wxyz, [[0.; 4]; 2]);
+    }
+
+    #[test]
+    fn relocation_state_clears_destination_and_visit_rows_transactionally() {
+        let cancel = CancelToken::new();
+        let config = TrainConfig {
+            cap_max: 2,
+            min_init_fraction: 0.0,
+            preallocate_splat_tensors: true,
+            sh_degree: 0,
+            sb_lobes: 0,
+            ..Default::default()
+        };
+        let layout = SeedLayout::for_points(1, &config).unwrap();
+        let seed = SeedInitialization {
+            layout,
+            means: vec![Vector3::zeros(); 2],
+            quats_wxyz: vec![[1., 0., 0., 0.], [0.; 4]],
+            scales_log: vec![Vector3::zeros(); 2],
+            opacities_logit: vec![0.; 2],
+            features_dc: vec![Vector3::zeros(); 2],
+            features_sh: vec![],
+            rng_draws: 0,
+        };
+        let model = ReferenceSplatModel::try_from_seed(seed, &config, u64::MAX, &cancel).unwrap();
+        let mut state = NativeFp32Optimizer::new(&model, u64::MAX, &cancel).unwrap();
+        state
+            .migrate_relocation_state(1, &[0], &[1], &cancel)
+            .unwrap();
+        assert_eq!(state.steps()[1], 0);
+        assert_eq!(state.visits(), &[0, 0]);
+        assert_eq!(state.scores(), &[0., 0.]);
     }
 }

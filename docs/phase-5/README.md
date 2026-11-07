@@ -382,3 +382,7 @@ split 或 growth，P5-F03 保持未开始。
 S13.1 新增[relocation decision plan](native-relocation-plan.md)：dead destination、
 weighted live donor、max relocate、cap 和 split budget 已有 CPU staged seam；全状态
 迁移与增长提交仍开放，P5-F03保持未开始。
+
+S13.2 新增[optimizer state migration seam](native-state-migration.md)：relocation 的
+full-capacity moments、bias step、visit 和 score 规则已 staged 验证；模型参数、SH/
+量化状态、generation 发布与增长回滚仍开放，P5-F03保持未开始。

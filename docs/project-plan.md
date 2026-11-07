@@ -672,3 +672,7 @@ S12.1 的[staged refinement score state](phase-5/native-refinement-score.md)已�
 S13.1 的[relocation decision plan](phase-5/native-relocation-plan.md)已把 dead
 destination 与 weighted live donor 配对并检查 cap/split budget；参数、optimizer、
 量化状态迁移和增长事务仍开放，P5-F03状态不变。
+
+S13.2 的[optimizer state migration seam](phase-5/native-state-migration.md)已验证
+relocation 目标 moments/step 清零、visit 重置与 score 继承；模型参数、量化状态和
+增长发布回滚仍开放，P5-F03状态不变。
