@@ -1,7 +1,7 @@
 //! Native f32 model ownership for the reference strategy. This is distinct
 //! from the historical SH0/f64 `TrainableSplat` step and checkpoint. No implicit
 //! conversion between those contracts is provided.
-use nalgebra::Vector3;
+use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use spirula_core::{
     CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, TrainConfig, WorkingColorSpace,
 };
@@ -213,6 +213,77 @@ impl ReferenceSplatModel {
         }
     }
 
+    /// Apply the parameter half of pinned long-axis split relocation. The
+    /// caller must stage optimizer state separately and publish both owners at
+    /// one transaction boundary.
+    #[allow(dead_code)]
+    pub(crate) fn apply_long_axis_split_rows(
+        &mut self,
+        donors: &[u32],
+        destinations: &[u32],
+        opacity_k: f32,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if donors.len() != destinations.len()
+            || !opacity_k.is_finite()
+            || opacity_k <= 0.0
+            || opacity_k >= 1.0
+        {
+            return Err(error("split", "split row shape/opacity factor"));
+        }
+        let n = self.layout.count();
+        let cap = self.layout.capacity();
+        let stride = self.layout.basis().row_floats();
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, (&src, &dst)) in donors.iter().zip(destinations).enumerate() {
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let (src, dst) = (src as usize, dst as usize);
+            if src >= n || dst >= cap || src == dst || !seen.insert(src) || !seen.insert(dst) {
+                return Err(error("split", "split row indices"));
+            }
+        }
+        for (&src, &dst) in donors.iter().zip(destinations) {
+            let (src, dst) = (src as usize, dst as usize);
+            let scale = self.tensors.scales_log[src];
+            let max_scale = scale.x.max(scale.y).max(scale.z);
+            let d = 00.5 * max_scale.exp();
+            let (kl, ks) = (00.5_f32.ln(), 0.85_f32.ln());
+            let mut next = scale;
+            let mut delta = Vector3::zeros();
+            if scale.x > scale.y && scale.x > scale.z {
+                next += Vector3::new(kl, ks, ks);
+                delta.x = d;
+            } else if scale.y > scale.z {
+                next += Vector3::new(ks, kl, ks);
+                delta.y = d;
+            } else {
+                next += Vector3::new(ks, ks, kl);
+                delta.z = d;
+            }
+            let q = self.tensors.quats_wxyz[src];
+            let uq = UnitQuaternion::new_normalize(Quaternion::new(q[0], q[1], q[2], q[3]));
+            let delta = uq.transform_vector(&delta);
+            let mean = self.tensors.means[src];
+            let opacity = self.tensors.opacities_logit[src];
+            let p = 1.0 / (1.0 + (-opacity).exp());
+            let new_opacity = (opacity_k / (1.0 + p - opacity_k)).ln();
+            self.tensors.means[src] = mean - delta;
+            self.tensors.means[dst] = mean + delta;
+            self.tensors.scales_log[src] = next;
+            self.tensors.scales_log[dst] = next;
+            self.tensors.opacities_logit[src] = new_opacity;
+            self.tensors.opacities_logit[dst] = new_opacity;
+            self.tensors.quats_wxyz[dst] = q;
+            self.tensors.features_dc[dst] = self.tensors.features_dc[src];
+            let a = src * stride;
+            let b = dst * stride;
+            self.tensors.features_sh.copy_within(a..a + stride, b);
+        }
+        Ok(())
+    }
+
     /// Infallible publication after native update validated the complete staged
     /// payload. Retains the six allocations and the original layout/seed facts.
     pub(crate) fn commit_native_rows(&mut self, packed: &[u8], d: usize) {
@@ -233,5 +304,42 @@ impl ReferenceSplatModel {
                 self.tensors.features_sh[i * stride + j] = get_f32(packed, at + 4 * (14 + j));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_axis_split_copies_appearance_and_moves_means() {
+        let cancel = CancelToken::new();
+        let cfg = TrainConfig {
+            cap_max: 2,
+            min_init_fraction: 0.,
+            preallocate_splat_tensors: true,
+            sh_degree: 0,
+            sb_lobes: 0,
+            ..Default::default()
+        };
+        let layout = SeedLayout::for_points(1, &cfg).unwrap();
+        let seed = SeedInitialization {
+            layout,
+            means: vec![Vector3::new(1., 2., 3.), Vector3::zeros()],
+            quats_wxyz: vec![[1., 0., 0., 0.], [0.; 4]],
+            scales_log: vec![Vector3::new(0., -1., -1.), Vector3::zeros()],
+            opacities_logit: vec![0., 0.],
+            features_dc: vec![Vector3::new(0.2, 0.3, 0.4), Vector3::zeros()],
+            features_sh: vec![],
+            rng_draws: 0,
+        };
+        let mut model = ReferenceSplatModel::try_from_seed(seed, &cfg, u64::MAX, &cancel).unwrap();
+        model
+            .apply_long_axis_split_rows(&[0], &[1], 0.5, &cancel)
+            .unwrap();
+        let t = model.tensors();
+        assert!(t.means[0].x < 1. && t.means[1].x > 1.);
+        assert_eq!(t.features_dc[0], t.features_dc[1]);
+        assert!(t.scales_log[0].x < 0.);
+        assert_eq!(t.scales_log[0], t.scales_log[1]);
     }
 }

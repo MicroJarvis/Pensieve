@@ -676,3 +676,7 @@ destination 与 weighted live donor 配对并检查 cap/split budget；参数、
 S13.2 的[optimizer state migration seam](phase-5/native-state-migration.md)已验证
 relocation 目标 moments/step 清零、visit 重置与 score 继承；模型参数、量化状态和
 增长发布回滚仍开放，P5-F03状态不变。
+
+S13.2 的[long-axis model split rows](phase-5/native-model-split.md)已接通 donor 参数
+行的几何/opacity/appearance staged 迁移；generation、量化和增长回滚仍开放，
+P5-F03状态不变。

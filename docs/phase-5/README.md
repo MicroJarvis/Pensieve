@@ -386,3 +386,7 @@ weighted live donor、max relocate、cap 和 split budget 已有 CPU staged seam
 S13.2 新增[optimizer state migration seam](native-state-migration.md)：relocation 的
 full-capacity moments、bias step、visit 和 score 规则已 staged 验证；模型参数、SH/
 量化状态、generation 发布与增长回滚仍开放，P5-F03保持未开始。
+
+S13.2 新增[long-axis model split rows](native-model-split.md)：参数行的 longest-axis
+几何、opacity、DC/SH 复制已按 pinned 公式 staged 验证；generation、量化 codec、
+增长回滚和默认 worker 接入仍开放，P5-F03保持未开始。
