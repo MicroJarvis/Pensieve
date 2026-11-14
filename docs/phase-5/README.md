@@ -11,6 +11,9 @@ S00.1–S00.7，关闭身份/安全采集/schema/生产张量/随机控制/重�
 S01–S04 的真实计划、输入、精确初始化和实际调度消费。所有项均为待验收要求，
 未合并 worktree 的产物不提升本表状态。
 
+P5-F02 的 S00–S11 按 [内部里程碑 M1–M7](p5-f02-milestones.md) 关闭，每个里程碑
+列出先行证据、剩余任务和验收标准。下文各切片记录都是先行证据，不关闭里程碑。
+
 S00/S04 新增[实际采样与参考重复证据](sampling-order-evidence.md)：默认磁盘
 预取按完成顺序消费，固定 seed 仍可能改变帧序；显式 CPU 缓存可用于受控
 trace，但跨增长重复仍有状态/relocation 差异待定位。既有“乱序预取不改变
@@ -134,7 +137,7 @@ full-capacity 年龄 owner 与调度准入，生产 worker 仍历史路径，P5-
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |
-| P5-F02 | 参考初始化、loss 与优化器 | [现状契约](loss-optimizer.md)；[S00–S11 方案](spirula-3dgs-parity-plan.md) | 当前 |
+| P5-F02 | 参考初始化、loss 与优化器 | [现状契约](loss-optimizer.md)；[S00–S11 方案](spirula-3dgs-parity-plan.md)；[里程碑 M1–M7](p5-f02-milestones.md) | 当前 |
 | P5-F03 | refinement 与剪枝语义 | [S12–S15 实施方案](spirula-3dgs-parity-plan.md)；实现未开始 | 未开始 |
 | P5-F04 | 参考评估与进度事件 | [S16–S17 实施方案](spirula-3dgs-parity-plan.md)；实现未开始 | 未开始 |
 | P5-F05 | checkpoint 保存与 resume | [checkpoint.md](checkpoint.md) | 进行中 |

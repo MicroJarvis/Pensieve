@@ -59,7 +59,7 @@ scan/radix 要验证空输入、重复键、非整块长度、溢出和稳定性
 | P4-F08 | raster/compositing VJP；像素梯度到投影参数梯度；多层透明度、遮挡、提前终止和 cutoff 边界 |
 | P4-F09 | projection/covariance/SH VJP；归一化四元数、exp/log-scale、opacity 参数化及 SH viewdir→mean；覆盖每类可训练参数 |
 | P4-F10 | 跨 tile 聚合、可见/全量梯度映射、refinement 统计；有限值检查、CAS/归约策略及高重叠压力测试 |
-| P5-F02 | loss 导数、Adam moments/计数/LR schedule；与 CPU 微型样本比较一次完整参数更新 |
+| P5-F02 | S00–S11 的默认与全部可达分支：参考基线、生效计划、输入/初始化、调度采样、前后向、loss/评分图、更新/正则、设备常驻、appearance、量化；按[内部里程碑 M1–M7](phase-5/p5-f02-milestones.md)逐项验收，不以一次 CPU 微型参数更新代替 |
 | P5-F03 | split/prune/relocation 同步重映射参数、Adam 和累计统计；资源预检失败不发布半更新 |
 
 前向 golden 与导数验证分别记录。有限差分选择远离离散裁剪/排序切换的输入；

@@ -12,4 +12,5 @@
 | 跨任务的依赖、兼容和失败语义约束 | [working-rules.md](working-rules.md) |
 
 项目级计划见 [../project-plan.md](../project-plan.md)，当前架构说明见
-[../architecture.md](../architecture.md)。
+[../architecture.md](../architecture.md)，阶段执行顺序、技术方案和验收矩阵见
+[../phase-execution-plan.md](../phase-execution-plan.md)。

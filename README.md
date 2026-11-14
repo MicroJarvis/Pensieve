@@ -12,6 +12,8 @@ The target architecture uses:
 The migration is intentionally staged. The architecture and compatibility
 contracts are defined before feature work begins. See
 [docs/project-plan.md](docs/project-plan.md) for the Chinese project plan,
+[docs/phase-execution-plan.md](docs/phase-execution-plan.md) for the phase-by-phase
+technical plan and acceptance matrix,
 [AGENTS.md](AGENTS.md) for the working rules and execution contract, and
 [docs/architecture.md](docs/architecture.md) for the target architecture.
 
@@ -28,7 +30,10 @@ defines 28 slices and separate coverage, numerical, RNG and product gates.
 The final paired benchmark requires held-out PSNR at least as high as Spirula
 and complete training wall time no longer than Spirula on every scene.
 **P5-F02 remains current**; existing SH0/L2 training, CLI train/resume and Slint
-frame probes are partial implementations, not full strategy parity. A fresh
+frame probes are partial implementations, not full strategy parity. P5-F02 is
+split into seven internal milestones (M1–M7) with acceptance criteria in
+[docs/phase-5/p5-f02-milestones.md](docs/phase-5/p5-f02-milestones.md); the
+75 global feature IDs are unchanged. A fresh
 pinned reference build has been identified locally; strict provenance validation,
 consumer coverage and replayable tensor goldens remain the first implementation
 gate. Section 5.2 of the plan gives the initial A–H implementation tasks, and
