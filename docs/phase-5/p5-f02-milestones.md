@@ -1,10 +1,14 @@
 # P5-F02 内部里程碑与验收标准
 
-日期：2026-11-08。本文把 P5-F02（S00–S11）拆成七个可独立关闭的内部里程碑
+日期：2026-11-08；2026-11-15 按用户决策把 M1 改为直接 C++ 对照基线（见第 5 节）。本文把 P5-F02（S00–S11）拆成七个可独立关闭的内部里程碑
 M1–M7。M/S 编号只在 Phase 5 内部使用，不新增全局功能编号，75 个编号不变。
 功能状态仍以 [project-plan.md](../project-plan.md) 为准；切片范围以
 [复刻计划](spirula-3dgs-parity-plan.md) 为准；提交级子任务以
-[执行任务书](spirula-3dgs-execution-tasks.md) 为准。本文只负责顺序和关闭条件。
+[执行任务书](spirula-3dgs-execution-tasks.md) 为准。本文只负责关闭条件。
+
+**2026-11-17 调整**：开发顺序改由[第一里程碑 FT（默认 medium 第一次训练）](first-training-milestone.md)
+决定。M1 并入 FT0；M2–M6 中主线需要的默认路径任务并入 FT1–FT6，以端到端质量门禁先行
+验收。本文 M2-AC*–M7-AC* 的逐阶段严格验收仍是 P5-F02 的关闭条件，在 FT 之后继续闭账。
 
 ## 1. 为什么拆分
 
@@ -18,14 +22,14 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
 拆分要解决三件事：
 
 1. 每个里程碑有明确的入口条件和可核验的出口，能单独宣布关闭；
-2. 数值门禁（M1）先于数值对齐（M2 起）冻结，避免看到 Rust 结果后再定阈值；
+2. 对照门禁（M1）由 C++ 重复运行的波动确定，先于数值对齐（M2 起）冻结，避免看到 Rust 结果后再定阈值；
 3. 默认路径对齐（M2–M6）与可选分支闭账（M7）分开，避免二者互相拖延。
 
 ## 2. 里程碑总览
 
 | 里程碑 | 范围 | S 子任务 | 前置 | 对应复刻计划检查点 | 状态 |
 |---|---|---|---|---|---|
-| M1 | 参考基线闭环：身份、账本、健康张量、随机源、重放与门禁冻结 | S00.1–S00.7 | — | §6 检查点 A | 进行中 |
+| M1 | 直接 C++ 对照基线：原生构建、真实训练/评估/保存产物、Rust 对应运行、随机性登记与门禁冻结 | S00 中直接运行可得的部分 | — | §6 检查点 A | 进行中 |
 | M2 | 生效计划、输入与初始状态进入训练入口 | S01.1–S01.3、S02.1–S02.3、S03.1–S03.3 的默认路径部分 | M1 | §6 检查点 B 前半 | 进行中 |
 | M3 | 默认 step 调度与采样 | S04.1–S04.3 的默认路径部分 | M1、M2 | §6 检查点 B 前半 | 进行中 |
 | M4 | 默认 FP32 非 fused 固定数量闭环，并切换默认训练入口 | S05.1–S05.2、S06.1、S07.2、S08.1–S08.2 的默认路径部分 | M2、M3 | §6 检查点 B | 进行中 |
@@ -33,10 +37,10 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
 | M6 | 默认 appearance、量化与执行变体 | S10.1、S11.1–S11.2 的默认路径部分，S04.3 appearance beta | M4（M5 可并行） | §6 检查点 C 中属于 P5-F02 的部分 | 未开始 |
 | M7 | S00–S11 可选分支闭账与 P5-F02 出口审计 | S01–S11 全部非默认可达分支 | M1–M6 | §6 检查点 E 中属于 P5-F02 的部分 | 未开始 |
 
-“默认路径”指 M1 账本中，benchmark 数据在固定参考默认 medium 配置下实际触发
+“默认路径”指已有[字段账本](reference-field-ledger.md)与 C++ 有效配置记录中，benchmark 数据在固定参考默认 medium 配置下实际触发
 的分支。只在其他 quality 或显式覆写下可达的分支都归 M7。M4 固定数量 recipe
-中关闭的每一项（增长、噪声等）都必须逐项列出，并在 M1 账本中证明是参考允许
-的覆写。
+中关闭的每一项（增长、噪声等）都必须逐项列出，并以 C++ 源码或直接运行证明是
+参考允许的覆写。
 
 状态列沿用主计划的五个状态词，但只记录里程碑进度，不进入
 `spirula-xtask docs` 的功能表解析。M2–M5 标为“进行中”是因为已有先行证据，
@@ -46,11 +50,14 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
 
 1. **证据**：每条验收标准在本文第 5 节记录测试名或命令、fixture/artifact ID
    和结果。没有执行的项写明“未执行”，不能打勾。
-2. **入口**：关闭必须由该里程碑声明的入口实际消费。M1 的入口是 verify 和离线
-   oracle。M2、M3 的入口是 application/CLI `train-native-owner`，它是 M4.5 将要
+2. **入口**：关闭必须由该里程碑声明的入口实际消费。M1 的入口是直接运行的 C++
+   `spirula train 3dgs` 与 Rust 实际训练入口，以及 verify。M2、M3 的入口是 application/CLI `train-native-owner`，它是 M4.5 将要
    设为默认的路径；M4 起的入口是默认 `TrainingWorker`/CLI train。独立 seam、
    单元测试和未经上述入口的 opt-in 调用只算“先行证据”，不关闭条目。
-3. **门禁**：数值比较一律使用 M1 冻结的门禁。M1 关闭前的数值对照只算诊断。
+3. **门禁**：数值比较一律使用 M1 冻结的门禁；逐阶段比较复用已有参考 fixture，
+   端到端比较直接对照 C++ 产物。M1 关闭前的数值对照只算诊断。
+   比较不依赖新增 Python 工具或通用 observer/重放平台（见
+   [working-rules.md](../agent/working-rules.md)）。
 4. **总门禁**：关闭时运行带参考的 required-GPU 完整 verify 并记录结果；focused
    tests 和历史 verify 不能替代。
 5. **状态**：关闭 M1–M6 不改变 `project-plan.md` 的状态。M7 关闭时才把 P5-F02
@@ -58,18 +65,22 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
    收尾清单同步 phase README、能力矩阵和根 README。
 6. **回退**：已关闭的里程碑在后续发现分歧（如 M4 发现初始化差异）时重新标为
    `进行中`，在第 5 节记录原因，不在后续里程碑里吸收或放宽。
-7. **顺序**：新工作优先投向编号最小的未关闭里程碑。P5-F03 的新 seam（S12–S15）
-   在 M4 关闭前暂停，因为 refinement 必须消费 M4 的真实评分图和状态布局，
-   提前实现会在布局变化时返工。已合入的 S12.1/S13.1/S13.2 seam 保留，不回退。
+7. **顺序**：自 2026-11-17 起按 [FT 阶段顺序](first-training-milestone.md#3-阶段与顺序)推进。
+   P5-F03 默认 refinement（FT5）在 FT3 完成后开始，因为它需要消费 FT3 的评分图和状态
+   布局；原“M4 关闭前暂停”的规则被取代。已合入的 S12.1/S13.1/S13.2 seam 保留，不回退。
 
 ## 4. 各里程碑任务与验收标准
 
-### M1 参考基线闭环（S00）
+### M1 直接 C++ 对照基线（S00）
 
-目标：建立可重放、可防篡改的参考基线，并冻结逐算子门禁。M1 不要求 Rust
-实现对齐，只要求比较依据完整。
+2026-11-17 起 M1 作为 FT0 执行，任务清单见 [FT0 任务清单](M1-TASKS.md)（编号 M1.n 对应 FT0.n）；
+本节验收标准不变。
 
-先行证据（已合入）：[源码身份硬门](reference-source-identity.md)、
+目标：直接编译、运行固定提交的 Spirula C++ 生产程序，取得真实训练、评估和保存
+产物；在同输入、同有效配置下运行 Rust 实际入口，得到第一份可核对的差异清单，
+并用 C++ 重复运行的波动冻结对照门禁。M1 不要求 Rust 实现对齐，只要求比较依据完整。
+
+先行证据（已合入，保留但不再扩展工具链）：[源码身份硬门](reference-source-identity.md)、
 [fresh CMake 凭据](reference-build-identity.md)、[安全采集](safe-oracle-capture.md)、
 [typed manifest](typed-oracle-manifest.md)、[共同准入 guards](reference-config-admission.md)、
 [字段账本](reference-field-ledger.md)、[会话分辨率准入](reference-session-resolution.md)、
@@ -80,25 +91,30 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
 
 | 任务 | 内容 | 对应 |
 |---|---|---|
-| M1.1 | 构建凭据覆盖 oracle 实际使用的全部 observer/profile，不止初始 CLI/host observer | S00.1 |
-| M1.2 | 字段账本扩展为分支账本：每行有触发条件、参考 consumer、Rust owner、里程碑和 fixture；默认关闭项至少一个启用正例，每个拒绝谓词至少一个反例 | S00.4 |
-| M1.3 | 健康生产张量覆盖默认 medium 及 low/high/ultra 的初始化、step config、forward、loss/map、梯度、moments、更新 | S00.5 |
-| M1.4 | 登记全部随机源（初始化 mt19937、DataManager mt19937_64、背景、GPU noise/refinement hash）的算法、状态、抽取顺序和后态；DISK 完成顺序要么受控，要么在账本中限定为 CPU cache profile | S00.6 |
-| M1.5 | 定位同 seed 同帧序下 84 个通道差异（含 bilateral grid 约 0.08）的来源：随机源、原子归约或未受控状态 | S00.5/S00.6 |
-| M1.6 | 用参考重复采集的噪声底冻结复刻计划 §7 的阈值表，逐算子/通道给出 atol/rtol 和理由，作为 fixture 提交 | S00.7 |
-| M1.7 | Rust 重放 harness 在篡改、缺段、交换次序、身份不符时失败，并报告首个分歧段 | S00.7 |
+| M1.1 | 按参考仓库原生方式（CMake/Ninja）编译固定提交的正常生产程序；登记源码提交、binary hash、构建命令/配置、编译器、硬件/后端 | S00.1 |
+| M1.2 | 直接运行 C++ `spirula train 3dgs`（默认 medium）于 Truck：保存有效配置、命令、退出码、原始日志、模型、checkpoint 及现有评估输出；先短跑确认契约，再跑完整默认 | S00.2–S00.3 |
+| M1.3 | 用同输入/split/预处理/步数运行 Rust 实际训练入口，产出模型与评估；Rust 不支持的选项逐项列出，不伪称工作量等价 | S00.5 |
+| M1.4 | 依据 C++ 源码登记随机源（初始化 mt19937、DataManager mt19937_64、背景、GPU noise/refinement hash）及可否经 CLI/配置控制；不可控者如实登记对配对的影响 | S00.6 |
+| M1.5 | 同命令重复运行 C++ ≥3 次，记录 loss 曲线、高斯数、评估指标的波动，作为噪声底 | S00.5/S00.6 |
+| M1.6 | 依据 M1.5 噪声底冻结对照门禁表（指标、容差、理由），以 fixture/文档提交；Rust 结果出现后不得顺手放宽 | S00.7 |
+| M1.7 | 汇总 M1.2/M1.3 的首份 C++/Rust 差异清单，逐项映射到 M2–M7 的任务 | S00.7 |
 
 验收标准：
 
 | 编号 | 标准 | 核验方式 |
 |---|---|---|
-| M1-AC1 | 有参考时，源码或构建来源不符则 verify 失败；无参考时显式 skip | 坏 pin、脏源码、旧 binary、缺 receipt 四类反例 |
-| M1-AC2 | 251 个字段全部有 owner 和里程碑归属，账本无“待核验”行；每个默认关闭项有启用正例，每个拒绝谓词有反例 | 账本 fixture 检查纳入 verify |
-| M1-AC3 | 每个 quality 预设有严格 typed 张量包，正常 f32 全部 finite，预期异常按 case 指定 | Rust 严格读取测试 |
-| M1-AC4 | 每个随机源有 manifest 后态，或在账本登记为不可控并说明对配对的影响 | RNG manifest 检查 |
-| M1-AC5 | 84 个差异通道都有归因结论，才可用于冻结阈值 | 归因报告进入 fixture 索引 |
-| M1-AC6 | 冻结阈值表提交后，变更需要单独审查，不能在 Rust 失败后顺手放宽 | 阈值 fixture 带 hash，verify 核对 |
-| M1-AC7 | 篡改、缺段、换序、错身份四类反例使重放失败 | harness 负例测试 |
+| M1-AC1 | 有参考时源码身份不符则 verify 失败；无参考时显式 skip（已有门禁保留） | verify 日志 |
+| M1-AC2 | C++ 正常程序完整默认训练成功，产物和原始日志归档，两端版本/binary/配置可核对 | 运行记录 |
+| M1-AC3 | Rust 实际入口在同输入上完成对应运行，不支持项有逐项清单 | 运行记录与清单 |
+| M1-AC4 | 每个随机源有“可控/不可控”结论和对配对的影响说明 | 随机源登记 |
+| M1-AC5 | 噪声底来自 ≥3 次 C++ 正常运行，不来自短跑或 PNG 相似 | 运行记录 |
+| M1-AC6 | 门禁表提交后变更需单独审查 | 门禁 fixture 带 hash 或独立提交 |
+| M1-AC7 | 差异清单每项有归属里程碑 | 清单检查 |
+
+已冻结（不再作为 M1 出口，已有文件、fixture 与失败记录保留，不补记通过）：全部
+observer/profile 构建凭据、字段账本扩展为分支账本、全 quality typed 张量包、
+84 通道 observer 差异归因、通用 Rust oracle 重放 harness。若真实对照出现无法定位
+的差异，只做最小 C++ 调试或只读观测，见 [working-rules.md](../agent/working-rules.md)。
 
 非目标：Rust 实现对齐（M2 起）、可选分支实现（M7）、正式质量与耗时（P5-F07）。
 
@@ -131,7 +147,7 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
 | M2-AC1 | 生产路径中不存在 `host_test` capability；缺 adapter、缺 limit、不支持字段、用户预算不足分别返回稳定错误码 | 代码检索加四类拒绝测试 |
 | M2-AC2 | 原尺寸 Truck 准入要么通过，要么按分项字节给出拒绝诊断和可执行尺寸；失败时无部分训练状态 | 真实设备准入测试，缩图不计 |
 | M2-AC3 | 修改相机、图像、split 或变换会改变数据 digest；只换目录不改变 | digest 测试 |
-| M2-AC4 | 训练入口生成的初始模型（参数、有效数、容量、SH stride、RNG 后态）与 M1 golden 在冻结门禁内一致 | 对照测试，覆盖 0/1/重复点/超 cap/同色两种 all_same 分支 |
+| M2-AC4 | 训练入口生成的初始模型（参数、有效数、容量、SH stride、RNG 后态）与已有参考初始化 golden 或 C++ 直接输出在冻结门禁内一致 | 对照测试，覆盖 0/1/重复点/超 cap/同色两种 all_same 分支 |
 | M2-AC5 | KNN 在小样本上与穷举结果一致；benchmark 规模点云有内存和时间记录 | 对照与测量报告 |
 | M2-AC6 | 损坏、取消、超预算不推进 sampler；导出尺寸不足在训练开始前报告 | 故障注入测试 |
 
@@ -159,10 +175,10 @@ sampler 状态完整可表示。
 
 | 编号 | 标准 | 核验方式 |
 |---|---|---|
-| M3-AC1 | 受控 CPU profile 下，跨至少 2 个 epoch、SH 升级、warmup 结束和首次 refine 触发点前后一步，issued/consumed/committed trace 与 M1 采集逐项相同 | trace 对照测试 |
+| M3-AC1 | 受控 CPU profile 下，跨至少 2 个 epoch、SH 升级、warmup 结束和首次 refine 触发点前后一步，issued/consumed/committed trace 与已有参考 trace fixture 或 C++ 源码推导逐项相同；参考默认时钟采样不可控时如实登记 | trace 对照测试 |
 | M3-AC2 | 每个调度谓词有 0/1/边界测试；max_steps 与终止步数不同的配置单独测试 | 单元测试 |
 | M3-AC3 | 失败重试、取消和预取乱序不提前提交 sampler | 故障注入测试 |
-| M3-AC4 | DISK 顺序差异在账本中有明确条目和影响说明，不写成参考等价 | 账本检查 |
+| M3-AC4 | DISK 顺序差异有明确条目和影响说明，不写成参考等价 | 随机源/差异登记检查 |
 | M3-AC5 | sampler 状态往返后，后续 N 步 trace 与未中断运行相同 | 往返测试 |
 
 ### M4 默认 FP32 非 fused 闭环与默认入口切换（S05–S08 默认路径）
@@ -192,8 +208,8 @@ sampler 状态完整可表示。
 
 | 编号 | 标准 | 核验方式 |
 |---|---|---|
-| M4-AC1 | 从默认入口启动的固定数量 tiny recipe，跨 SH 升级和至少一个 LR/正则变化点的 N 步内，forward/loss/map/VJP/moments/update 逐阶段在 M1 门禁内，首个分歧报告为空 | CPU 和真实 GPU 各一次 |
-| M4-AC2 | 100 步轨迹通过 M1 冻结的多步门禁，包括各向同性/近各向同性组合门禁 | 轨迹对照 |
+| M4-AC1 | 从默认入口启动的固定数量 tiny recipe，跨 SH 升级和至少一个 LR/正则变化点的 N 步内，forward/loss/map/VJP/moments/update 与已有参考 fixture 逐阶段在门禁内 | CPU 和真实 GPU 各一次 |
+| M4-AC2 | 同配置固定数量短程训练与 C++ 直接运行对照，loss 曲线、模型统计和评估指标在 M1 冻结门禁内 | 两端运行记录 |
 | M4-AC3 | 评分图 conditioning 输出与 golden 一致，可供 S12 直接消费 | fixture 测试 |
 | M4-AC4 | 默认入口不再运行旧 SH0/L2/f64 Adam；旧 checkpoint 仍可读取 | 入口测试与历史恢复测试 |
 | M4-AC5 | loss、反向、更新边界故障注入后，状态按当前 TrainingStep 契约处理 | 故障注入测试 |
@@ -228,7 +244,7 @@ sampler 状态完整可表示。
 
 目标：默认 medium 不关闭任何默认启用项即可对齐。[生产阶段观测](production-stage-oracle.md)
 已确认受限会话中 bilateral grid / PPISP 处于启用状态；默认量化与执行变体以
-M1 账本为准。
+字段账本和 C++ 有效配置记录为准。
 
 剩余任务：
 
@@ -243,7 +259,7 @@ M1 账本为准。
 
 | 编号 | 标准 | 核验方式 |
 |---|---|---|
-| M6-AC1 | 默认 medium tiny recipe 不覆写 appearance 和量化，逐阶段在 M1 门禁内 | CPU 和真实 GPU 对照 |
+| M6-AC1 | 默认 medium tiny recipe 不覆写 appearance 和量化，与 C++ 直接运行对照在 M1 门禁内 | CPU 和真实 GPU 对照 |
 | M6-AC2 | 量化 codec 对相同 f32 输入精确一致，前处理误差与 codec 误差分开报告 | codec golden |
 | M6-AC3 | appearance 与量化状态计入预算和快照；逐相机隔离测试通过 | 预算与隔离测试 |
 | M6-AC4 | fused 与非 fused 各自对照 golden，不假设两者位级一致 | 双路径对照 |
@@ -275,7 +291,7 @@ refinement 属于 P5-F03。
 |---|---|---|
 | M7-AC1 | 账本中 S00–S11 范围的每一行可达分支状态为“实现+golden”或“参考拒绝+拒绝证据”，无其他状态 | 账本 fixture 检查 |
 | M7-AC2 | 每个默认关闭项有启用、关闭、边界测试；共享状态的组合有成对测试 | 测试清单 |
-| M7-AC3 | 带参考的 required-GPU 完整 verify 和离线 oracle replay 通过，并经独立审查 | 门禁日志 |
+| M7-AC3 | 带参考的 required-GPU 完整 verify 通过，对应 C++ 直接运行对照记录齐全，并经独立审查 | 门禁日志与运行记录 |
 | M7-AC4 | 同一提交中把 P5-F02 改为 `已完成`、P5-F03 改为 `当前`，并同步 phase README、能力矩阵和根 README | docs 检查 |
 
 M7 关闭不代表 PSNR 或耗时目标达成；这两项由 P5-F07（S25）和 P9-F02（S26）验收。
@@ -285,30 +301,15 @@ M7 关闭不代表 PSNR 或耗时目标达成；这两项由 P5-F07（S25）和 
 | 日期 | 里程碑 | 事件 | 证据 |
 |---|---|---|---|
 | 2026-11-08 | M1–M7 | 建立拆分。先行证据按 2026-11-07 前已合入的契约文档登记，没有任何里程碑关闭 | 本文为纯文档变更；编写时工作环境无法执行 shell，`cargo run -p spirula-xtask -- docs` 未运行，需在提交前补跑 |
-| 2026-11-14 | 全局 | 审查项目进展，确认 M1 为关键阻塞点。创建 [DEVELOPMENT-ROADMAP.md](DEVELOPMENT-ROADMAP.md) 详细开发计划 | 182 次提交（自 2026-11-01）；M1.5（84 通道差异）、M1.6（冻结门禁）、M1.7（重放 harness）为 P0 任务 |
+| 2026-11-14 | 全局 | 审查项目进展，确认 M1 为关键阻塞点。创建 [DEVELOPMENT-ROADMAP.md](DEVELOPMENT-ROADMAP.md) 详细开发计划 | 182 次提交（自 2026-11-01）；当时以 observer 差异归因、门禁冻结、重放 harness 为 P0（已被 11-15 调整取代） |
+| 2026-11-17 | 全部 | 用户决策：设定第一里程碑 FT（默认 medium 第一次训练，跑通且质量接近 C++）。开发顺序改由 FT 决定；M1 并入 FT0；P5-F03 暂停规则改为 FT3 后开始 | 纯文档变更；没有里程碑关闭，功能状态不变 |
+| 2026-11-15 | M1 | 用户决策：直接编译、运行 Spirula C++ 对比，不再开发 Python 评测工具。M1 改为直接 C++ 对照基线；observer/typed/provenance/重放工具任务冻结；M2–M7 门禁改为引用已有 fixture 与 C++ 直接产物 | 纯文档变更；没有里程碑关闭，功能状态不变 |
 
-## 6. M1 当前进展与下一步
+## 6. 当前进展与下一步
 
-**关键阻塞**：M1.5 的 84 个通道差异尚未归因。同 seed、同帧序下，最终输出仍有差异
-（包含 bilateral grid 约 0.08）。必须在冻结门禁前完成归因，否则无法建立可信的
-数值基线。
+当前执行 [FT0](M1-TASKS.md)：原生编译 C++ 程序，在 Truck 上以默认 medium（加评估划分覆写）
+完整运行 ≥3 次，冻结质量门禁并形成首份差异清单。之后按
+[FT 阶段顺序](first-training-milestone.md#3-阶段与顺序)推进。
 
-**M1 剩余任务优先级**：
-
-| 优先级 | 任务 | 状态 | 阻塞 |
-|--------|------|------|------|
-| **P0** | M1.5 差异归因 | 未完成 | 阻塞 M1.6 |
-| **P0** | M1.6 冻结门禁 | 未开始 | 依赖 M1.5 |
-| **P0** | M1.7 重放 harness | 未开始 | 依赖 M1.6 |
-| P1 | M1.1 完整构建凭据 | 部分完成 | — |
-| P1 | M1.2 分支账本 | 部分完成 | — |
-| P1 | M1.3 健康张量（全 quality） | 部分完成 | — |
-| P1 | M1.4 随机源控制 | 部分完成 | — |
-
-**下周行动计划**：
-1. 补充 `production-stage-oracle.md` § 差异归因章节
-2. 实现 `tools/s00-oracle/freeze_gates.py` 冻结脚本
-3. 实现 `crates/spirula-train/tests/oracle_replay.rs` 重放测试
-4. 运行完整 verify，记录 M1 关闭证据
-
-详细执行计划见 [DEVELOPMENT-ROADMAP.md](DEVELOPMENT-ROADMAP.md)。
+已有 Truck 诊断（Rust 14.742 dB、旧参考 SH0 基线 16.925 dB）只算诊断，需由 FT0 的正式
+运行替换。
