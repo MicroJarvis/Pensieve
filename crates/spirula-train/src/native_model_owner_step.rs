@@ -5,14 +5,17 @@
 //! pre-step update. Opt-in [`SamplerTraceBoundary`] records issue/complete/
 //! consume/commit; the default [`crate::TrainingWorker`] path is unchanged.
 use crate::{
-    BoundedSamplerTraceSink, CompletionPolicy, NativeDefaultLossFingerprint,
-    NativeDefaultLossWeights, NativeDeviceBias, NativeFp32StepLifecycle, NativeUpdateBudget,
+    BoundedSamplerTraceSink, CompletionPolicy, NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
+    NativeDefaultLossFingerprint, NativeDefaultLossWeights, NativeDeviceBias,
+    NativeFp32StepLifecycle, NativeOwnerSetupBounds, NativeUpdateBudget, ReferenceModelLayout,
     ReferenceSplatModel, SamplerScheduleAdmit, SamplerTraceBoundary, TrainPlan,
-    native_default_loss_cpu, native_default_loss_gpu, resolve_native_default_loss_weights,
+    native_default_loss_cpu, native_default_loss_gpu, native_default_loss_host_peak,
+    native_owner_plan_config_payload_bytes, resolve_native_default_loss_weights,
 };
+use sha2::{Digest, Sha256};
 use spirula_core::{
-    CameraModel, CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, LoadedTrainConfig,
-    Mat3, OpenCvDistortion, PinholeCamera, TrainConfig,
+    CameraModel, CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, Mat3,
+    OpenCvDistortion, PinholeCamera, TrainConfig,
 };
 use spirula_gpu::GpuContext;
 use spirula_io::{
@@ -23,6 +26,10 @@ use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, R
 
 /// Versioned contract label for this adapter (not a TrainPlan schema).
 pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v4";
+
+fn plan_config_sha256(config_json: &str) -> [u8; 32] {
+    Sha256::digest(config_json.as_bytes()).into()
+}
 
 /// Read-only single held-out view from a committed owner. No training work or
 /// sampler consumption. This is a diagnostic endpoint, not full strategy eval.
@@ -223,6 +230,10 @@ pub struct NativeModelOwnerStep {
     plan: TrainPlan,
     config: TrainConfig,
     prepared_digest: String,
+    /// Immutable prepared dataset/content payload counted once (shared Arcs).
+    prepared_input_bytes: u64,
+    /// Retained plan + config + prepared-digest typed payload counted once.
+    plan_config_bytes: u64,
     loader: BoundedDatasetLoader,
     model: ReferenceSplatModel,
     lifecycle: NativeFp32StepLifecycle,
@@ -234,6 +245,11 @@ pub struct NativeModelOwnerStep {
     thresholds: RenderThresholds,
     loss_weights: NativeDefaultLossWeights,
     loss_fingerprint: NativeDefaultLossFingerprint,
+    /// SHA-256 of admitted `plan.config` text; detects public-field mutation
+    /// without reparsing nested JSON on the hot path.
+    plan_config_content_digest: [u8; 32],
+    /// Distinct from sink: issue/complete/consume typed workspace for batch.
+    trace_workspace_bytes: u64,
     /// Last committed raw densify/score map (unprocessed; power/normalize not applied).
     published_raw_score_map: Option<Vec<f32>>,
     published_raw_score: crate::ResolvedRawScoreMap,
@@ -553,19 +569,55 @@ impl NativeModelOwnerStep {
     ) -> Result<Self, DomainError> {
         cancel.check()?;
         admit_config(&config)?;
-        plan.verify_digest()?;
-        crate::plan::validate_loaded_plan(&plan)?;
-        // Cross-check supplied config against the admitted plan.config payload
-        // before any model/lifecycle initialization. A valid plan that admits
-        // default L1+.2 blur must not silently run under a mismatched L2-only
-        // owner TrainConfig (or the reverse).
-        let plan_loaded = LoadedTrainConfig::parse(&plan.config).map_err(|e| {
+        let prepared_input_bytes = prepared.retained_owned_payload_bytes(cancel)?;
+        let plan_meta = native_owner_plan_config_payload_bytes(
+            &plan,
+            &config,
+            &prepared.identity().digest,
+            cancel,
+        )?;
+        let remainder = budgets
+            .max_host_bytes
+            .checked_sub(prepared_input_bytes)
+            .and_then(|v| v.checked_sub(plan_meta))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    format!(
+                        "prepared input {prepared_input_bytes} + plan/config/digest live {plan_meta} exceeds host budget {}",
+                        budgets.max_host_bytes
+                    ),
+                )
+            })?;
+        let digest_need = plan.digest_verify_scratch_bytes(cancel)?;
+        let validation_need =
+            crate::plan_transient::plan_loaded_validation_scratch_bytes(&plan, cancel)?;
+        let integrity = digest_need.checked_add(validation_need).ok_or_else(|| {
             err(
-                e.code(),
-                "plan.config",
-                format!("admitted plan config parse failed: {e}"),
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "integrity scratch overflow",
             )
         })?;
+        if integrity > remainder {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                format!(
+                    "plan integrity scratch {integrity} (digest {digest_need} + validation {validation_need}) exceeds host remainder {remainder}"
+                ),
+            ));
+        }
+        crate::admit_plan_digest_verify(&plan, remainder, cancel)?;
+        let after_digest = remainder.checked_sub(digest_need).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "digest scratch underflow",
+            )
+        })?;
+        let plan_loaded = crate::admit_plan_loaded_validation(&plan, after_digest, cancel)?;
         let plan_loss = resolve_native_default_loss_weights(&plan_loaded.config)?;
         let loss_weights = resolve_native_default_loss_weights(&config)?;
         if plan_loss.fingerprint() != loss_weights.fingerprint() {
@@ -576,6 +628,7 @@ impl NativeModelOwnerStep {
             ));
         }
         let loss_fingerprint = loss_weights.fingerprint();
+        let plan_config_content_digest = plan_config_sha256(&plan.config);
         if plan.dataset.dataset_id != prepared.identity().digest {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
@@ -614,13 +667,45 @@ impl NativeModelOwnerStep {
                 "supplied effective TrainConfig differs from admitted plan.config",
             ));
         }
+        drop(plan_loaded);
         // Native setup policy uses prepared seed points and original input
         // cameras; expansion precedes initialization and sampler allocation.
+        let prepared_input_bytes = prepared.retained_owned_payload_bytes(cancel)?;
+        let prepared_digest = prepared.identity().digest.clone();
+        let plan_config_bytes = crate::native_owner_plan_config_payload_bytes(
+            &plan,
+            &config,
+            &prepared_digest,
+            cancel,
+        )?;
+        let live_meta = prepared_input_bytes
+            .checked_add(plan_config_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "plan_config_bytes",
+                    "prepared input + plan/config payload overflow",
+                )
+            })?;
+        let host_after_input = budgets
+            .max_host_bytes
+            .checked_sub(live_meta)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "plan_config_bytes",
+                    format!(
+                        "prepared input {prepared_input_bytes} + plan/config {plan_config_bytes} \
+                     exceeds host budget {}",
+                        budgets.max_host_bytes
+                    ),
+                )
+            })?;
         let count = prepared.dataset().split.train.len();
         let batch = crate::resolve_native_train_batch_size(
             prepared.dataset(),
             &config,
-            budgets.max_host_bytes,
+            host_after_input,
             cancel,
         )?;
         if config.view_sampling != "uniform" {
@@ -651,14 +736,9 @@ impl NativeModelOwnerStep {
             }
             let _ = native_raw_accum_mode(&config)?;
         }
-        let sampler_bound = NativeUniformSchedule::host_peak_bound_for_batch(count, batch)?;
-        if sampler_bound >= budgets.max_host_bytes || loader.seed == 0 {
+        if loader.seed == 0 {
             return Err(err(
-                if loader.seed == 0 {
-                    ErrorCode::UnimplementedOption
-                } else {
-                    ErrorCode::AllocationFailed
-                },
+                ErrorCode::UnimplementedOption,
                 "sampler_seed",
                 "native issue profile needs an explicit nonzero seed and bounded train count",
             ));
@@ -667,21 +747,40 @@ impl NativeModelOwnerStep {
             let frame = &prepared.dataset().frames[index];
             loss_weights.validate_for_shape(frame.width, frame.height)?;
         }
-        // S03 production/native init: bind SeedLayout facts to prepared + plan
-        // identity and admit init/retained budgets before publishing the model.
-        let model_budget = budgets.max_host_bytes.saturating_sub(1 << 20).max(1 << 20);
-        let initialized =
-            crate::native_production_initialize(&plan, &config, &prepared, model_budget, cancel)?;
+        let layout = ReferenceModelLayout::for_points(prepared.dataset().points.num(), &config)?;
+        let setup = NativeOwnerSetupBounds::for_layout(
+            layout,
+            count,
+            batch,
+            NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
+        )?
+        .with_prepared_input(prepared_input_bytes)?
+        .with_plan_config_bytes(plan_config_bytes)?;
+        setup.admit(budgets.max_host_bytes)?;
+        cancel.check()?;
+        let initialized = crate::native_production_initialize(
+            &plan,
+            &config,
+            &prepared,
+            host_after_input,
+            cancel,
+        )?;
         let model = initialized.into_model();
-        let life_budget = budgets
-            .max_host_bytes
-            .saturating_sub(model.retained_host_bytes())
-            .max(64 << 10);
+        let life_budget = host_after_input
+            .checked_sub(model.retained_host_bytes())
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "lifecycle_bytes",
+                    "no lifecycle budget remains after prepared input, plan/config, and model retention",
+                )
+            })?;
         let lifecycle = NativeFp32StepLifecycle::fresh(&model, life_budget, cancel)?;
         let seed = loader.seed;
-        let base = model
-            .retained_host_bytes()
-            .checked_add(lifecycle.retained_host_bytes()?)
+        let lifecycle_bytes = lifecycle.retained_host_bytes()?;
+        let base = live_meta
+            .checked_add(model.retained_host_bytes())
+            .and_then(|v| v.checked_add(lifecycle_bytes))
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
@@ -703,7 +802,40 @@ impl NativeModelOwnerStep {
             sampler_budget,
             cancel,
         )?;
-        let loader = BoundedDatasetLoader::new_prepared(prepared.clone(), loader)?;
+        let sampler_bound = NativeUniformSchedule::host_peak_bound_for_batch(count, batch)?;
+        let trace_workspace_bytes = SamplerTraceBoundary::batch_workspace_bound_bytes(batch)?;
+        let loader_meta =
+            BoundedDatasetLoader::constructor_metadata_bound_bytes(prepared.dataset(), &loader)?;
+        let after_sampler = base
+            .checked_add(sampler_bound)
+            .and_then(|v| v.checked_add(trace_workspace_bytes))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "trace_workspace",
+                    "sampler+trace workspace overflow",
+                )
+            })?;
+        let loader_meta_budget = budgets
+            .max_host_bytes
+            .checked_sub(after_sampler)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    format!("no host remainder for loader metadata after owners {after_sampler}"),
+                )
+            })?;
+        if loader_meta > loader_meta_budget {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!(
+                    "loader metadata bound {loader_meta} exceeds host remainder {loader_meta_budget}"
+                ),
+            ));
+        }
+        let loader = BoundedDatasetLoader::new_prepared_budgeted(prepared, loader, loader_meta)?;
         let trace = SamplerTraceBoundary::new(SamplerScheduleAdmit {
             completion: CompletionPolicy::IssueOrdered,
             train_batch_size: batch,
@@ -711,30 +843,48 @@ impl NativeModelOwnerStep {
             deficit_sampling: false,
             has_resolution_stages: false,
         })?;
-        let sink = BoundedSamplerTraceSink::try_new(256, 4 << 20)?;
-        let retained = model
-            .retained_host_bytes()
-            .checked_add(lifecycle.retained_host_bytes()?)
-            .and_then(|v| v.checked_add(sink.retained_host_bytes()))
-            .and_then(|v| v.checked_add(sampler_bound))
+        const TRACE_EVENT_CEILING: u64 = 4 << 20;
+        let sink_remainder = budgets
+            .max_host_bytes
+            .checked_sub(after_sampler)
+            .and_then(|v| v.checked_sub(loader_meta))
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
-                    "host_bytes",
-                    "owner retained host bytes overflow",
+                    "trace_bytes",
+                    format!(
+                        "no host remainder for trace sink after owners {after_sampler} and loader metadata {loader_meta}"
+                    ),
                 )
             })?;
-        if retained >= budgets.max_host_bytes {
+        if sink_remainder < setup.trace_sink_bytes {
             return Err(err(
                 ErrorCode::AllocationFailed,
-                "host_bytes",
-                "model/lifecycle/trace leave no step host budget",
+                "trace_bytes",
+                format!(
+                    "trace empty ring {} exceeds host remainder {sink_remainder}",
+                    setup.trace_sink_bytes
+                ),
             ));
         }
+        let sink_event_ceiling = sink_remainder.min(TRACE_EVENT_CEILING);
+        let sink = BoundedSamplerTraceSink::try_new(
+            NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
+            sink_event_ceiling,
+        )?;
+        setup.validate_constructed(
+            &model,
+            lifecycle.retained_host_bytes()?,
+            sampler_bound,
+            sink.retained_host_bytes(),
+            cancel,
+        )?;
         Ok(Self {
             plan,
             config,
-            prepared_digest: prepared.identity().digest.clone(),
+            prepared_digest,
+            prepared_input_bytes,
+            plan_config_bytes,
             loader,
             model,
             lifecycle,
@@ -749,6 +899,8 @@ impl NativeModelOwnerStep {
             },
             loss_weights,
             loss_fingerprint,
+            plan_config_content_digest,
+            trace_workspace_bytes,
             published_raw_score_map: None,
             published_raw_score: loss_weights.raw_score,
             published_raster_score: None,
@@ -766,6 +918,16 @@ impl NativeModelOwnerStep {
             next_commit_admit_sink: None,
             fixed_view_guard: std::sync::Mutex::new(()),
         })
+    }
+
+    /// Immutable prepared dataset/content payload retained for this owner run.
+    pub fn prepared_input_bytes(&self) -> u64 {
+        self.prepared_input_bytes
+    }
+
+    /// Retained plan + config + prepared-digest typed payload for this owner run.
+    pub fn plan_config_bytes(&self) -> u64 {
+        self.plan_config_bytes
     }
 
     /// Readonly view of the last committed raw densify/score map.
@@ -894,19 +1056,11 @@ impl NativeModelOwnerStep {
                 "effective loss coefficients differ from the admitted owner fingerprint",
             ));
         }
-        let plan_loaded = LoadedTrainConfig::parse(&self.plan.config).map_err(|e| {
-            err(
-                e.code(),
-                "plan.config",
-                format!("admitted plan config parse failed: {e}"),
-            )
-        })?;
-        let plan_loss = resolve_native_default_loss_weights(&plan_loaded.config)?;
-        if plan_loss.fingerprint() != self.loss_fingerprint {
+        if plan_config_sha256(&self.plan.config) != self.plan_config_content_digest {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
-                "loss_fingerprint",
-                "owner loss fingerprint diverged from admitted plan.config",
+                "plan.config",
+                "admitted plan.config text mutated after owner construction",
             ));
         }
         Ok(())
@@ -952,11 +1106,15 @@ impl NativeModelOwnerStep {
 
     // The last committed map remains live through staging of the next step.
     fn retained_step_owner_bytes(&self) -> Result<u64, DomainError> {
-        self.model
-            .retained_host_bytes()
-            .checked_add(self.lifecycle.retained_host_bytes()?)
+        let lifecycle_bytes = self.lifecycle.retained_host_bytes()?;
+        let sampler_bytes = self.native_sampler.workspace_bound()?;
+        self.prepared_input_bytes
+            .checked_add(self.plan_config_bytes)
+            .and_then(|v| v.checked_add(self.model.retained_host_bytes()))
+            .and_then(|v| v.checked_add(lifecycle_bytes))
             .and_then(|v| v.checked_add(self.sink.retained_host_bytes()))
-            .and_then(|v| v.checked_add(self.native_sampler.workspace_bound().ok()?))
+            .and_then(|v| v.checked_add(sampler_bytes))
+            .and_then(|v| v.checked_add(self.trace_workspace_bytes))
             .and_then(|v| {
                 let score = self
                     .published_raw_score_map
@@ -994,13 +1152,24 @@ impl NativeModelOwnerStep {
                 "prepared identity drifted from plan",
             ));
         }
-        if self.retained_step_owner_bytes()? >= self.budgets.max_host_bytes {
-            return Err(err(
-                ErrorCode::AllocationFailed,
-                "host_bytes",
-                "live owner and sampler workspace exhaust run budget before epoch staging",
-            ));
-        }
+        let retained = self.retained_step_owner_bytes()?;
+        let loader_bound = self.loader.indexed_payload_bound_bytes()?;
+        let _host_after_loader = self
+            .budgets
+            .max_host_bytes
+            .checked_sub(retained)
+            .and_then(|v| v.checked_sub(loader_bound))
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    format!(
+                        "live owners {retained} + loader overlap {loader_bound} leave no step host budget under {}",
+                        self.budgets.max_host_bytes
+                    ),
+                )
+            })?;
         if self.native_sampler.batch_size() > 1 {
             return self.execute_split_batch(ctx, bias, cancel);
         }
@@ -1313,8 +1482,13 @@ impl NativeModelOwnerStep {
                 {
                     self.next_loss_fault = self.batch_loss_fault.take().map(|(_, fault)| fault);
                 }
-                let stage =
-                    self.differentiate_native_frame(ctx.as_deref_mut(), &frame, remaining, cancel)?;
+                let stage = self.differentiate_native_frame(
+                    ctx.as_deref_mut(),
+                    &frame,
+                    remaining,
+                    false,
+                    cancel,
+                )?;
                 active_sh = stage.active_sh;
                 // Keep at most the final raw pixel map; never B full-resolution maps.
                 if let Some(map) = stage.raw_score_map {
@@ -1599,6 +1773,22 @@ impl NativeModelOwnerStep {
         }
     }
 
+    /// Post-decode B1 graph live loader charge: quiescent cache + container
+    /// metadata capacities plus the owned [`LoadedRgbFrame`] RGB and path
+    /// capacities. Requires exclusive sync load (no prefetch); rejects if
+    /// decode work is still outstanding.
+    fn graph_stage_loader_live_bytes(&self, frame: &LoadedRgbFrame) -> Result<u64, DomainError> {
+        let cache = self.loader.quiescent_retained_payload_bytes()?;
+        let owned = frame.retained_owned_payload_bytes();
+        cache.checked_add(owned).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!("quiescent loader live {cache} + owned frame {owned} overflow"),
+            )
+        })
+    }
+
     fn run_native_step(
         &mut self,
         mut ctx: Option<&mut GpuContext>,
@@ -1606,19 +1796,27 @@ impl NativeModelOwnerStep {
         frame: &LoadedRgbFrame,
         cancel: &CancelToken,
     ) -> Result<StepOutputs, DomainError> {
+        cancel.check()?;
+        let retained = self.retained_step_owner_bytes()?;
+        let loader_live = self.graph_stage_loader_live_bytes(frame)?;
         let host_left = self
             .budgets
             .max_host_bytes
-            .checked_sub(self.retained_step_owner_bytes()?)
+            .checked_sub(retained)
+            .and_then(|v| v.checked_sub(loader_live))
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
                     "host_bytes",
-                    "owner payload exhausts budget",
+                    format!(
+                        "owners {retained} + quiescent loader live {loader_live} \
+                         (cache+owned frame) exhaust host budget {}",
+                        self.budgets.max_host_bytes
+                    ),
                 )
             })?;
         let mut stage =
-            self.differentiate_native_frame(ctx.as_deref_mut(), frame, host_left, cancel)?;
+            self.differentiate_native_frame(ctx.as_deref_mut(), frame, host_left, true, cancel)?;
         let (_, mut update) = self.resolve_update(1, cancel)?;
         update.zero_grad = true;
         let budget = NativeUpdateBudget {
@@ -1654,11 +1852,56 @@ impl NativeModelOwnerStep {
             raster_score: stage.raster_score,
         })
     }
+    fn loss_stage_host_left_after_cache_reclaim(
+        &self,
+        allow_loader_cache_reclaim: bool,
+        loss_live: u64,
+        frame: &LoadedRgbFrame,
+        host_left: &mut u64,
+        cancel: &CancelToken,
+    ) -> Result<u64, DomainError> {
+        cancel.check()?;
+        let loss_peak =
+            native_default_loss_host_peak(frame.width, frame.height, self.loss_weights)?;
+        let required = loss_live.checked_add(loss_peak).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "loss required host overflow",
+            )
+        })?;
+        if required > *host_left && allow_loader_cache_reclaim {
+            let deficit = required - *host_left;
+            let cache_bytes = self.loader.metrics().cache_bytes;
+            if deficit <= cache_bytes {
+                let retained = cache_bytes - deficit;
+                let released = self
+                    .loader
+                    .trim_quiescent_cache_to_retained_payload(retained, Some(cancel))?;
+                *host_left = host_left.checked_add(released).ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "host_bytes",
+                        "cache reclaim credit overflow",
+                    )
+                })?;
+            }
+        }
+        host_left.checked_sub(loss_live).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "forward/target leave no RGB loss host budget",
+            )
+        })
+    }
+
     fn differentiate_native_frame(
         &mut self,
         ctx: Option<&mut GpuContext>,
         frame: &LoadedRgbFrame,
-        host_left: u64,
+        mut host_left: u64,
+        allow_loader_cache_reclaim: bool,
         cancel: &CancelToken,
     ) -> Result<FrameAdjoints, DomainError> {
         cancel.check()?;
@@ -1753,15 +1996,26 @@ impl NativeModelOwnerStep {
                     )?;
                     let forward = NativeRenderer::forward_gpu(ctx, &request, options, cancel)?;
                     let rgb = frame_render_rgb(&forward, cancel)?;
-                    let loss_live = forward.retained_host_bytes()
-                        + ((rgb.capacity() + target.len()) * 12) as u64;
-                    let loss_host = host_left.checked_sub(loss_live).ok_or_else(|| {
-                        err(
-                            ErrorCode::AllocationFailed,
-                            "host_bytes",
-                            "forward/target leave no RGB loss host budget",
-                        )
-                    })?;
+                    let loss_live = rgb
+                        .capacity()
+                        .checked_add(target.len())
+                        .and_then(|n| n.checked_mul(12))
+                        .and_then(|n| u64::try_from(n).ok())
+                        .and_then(|n| forward.retained_host_bytes().checked_add(n))
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "host_bytes",
+                                "loss live payload overflow",
+                            )
+                        })?;
+                    let loss_host = self.loss_stage_host_left_after_cache_reclaim(
+                        allow_loader_cache_reclaim,
+                        loss_live,
+                        frame,
+                        &mut host_left,
+                        cancel,
+                    )?;
                     self.ensure_loss_fingerprint()?;
                     let weights = self.loss_weights;
                     #[cfg(test)]
@@ -1901,15 +2155,26 @@ impl NativeModelOwnerStep {
                     )?;
                     let forward = NativeRenderer::forward_cpu(&request, options, cancel)?;
                     let rgb = frame_render_rgb(&forward, cancel)?;
-                    let loss_live = forward.retained_host_bytes()
-                        + ((rgb.capacity() + target.len()) * 12) as u64;
-                    let loss_host = host_left.checked_sub(loss_live).ok_or_else(|| {
-                        err(
-                            ErrorCode::AllocationFailed,
-                            "host_bytes",
-                            "forward/target leave no RGB loss host budget",
-                        )
-                    })?;
+                    let loss_live = rgb
+                        .capacity()
+                        .checked_add(target.len())
+                        .and_then(|n| n.checked_mul(12))
+                        .and_then(|n| u64::try_from(n).ok())
+                        .and_then(|n| forward.retained_host_bytes().checked_add(n))
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "host_bytes",
+                                "loss live payload overflow",
+                            )
+                        })?;
+                    let loss_host = self.loss_stage_host_left_after_cache_reclaim(
+                        allow_loader_cache_reclaim,
+                        loss_live,
+                        frame,
+                        &mut host_left,
+                        cancel,
+                    )?;
                     self.ensure_loss_fingerprint()?;
                     let weights = self.loss_weights;
                     #[cfg(test)]
@@ -2402,6 +2667,14 @@ fn clamp_eval_prediction(rgb: [f64; 3]) -> Result<[f32; 3], DomainError> {
         ));
     }
     Ok(rgb.map(|v| (v as f32).clamp(0.0, 1.0)))
+}
+
+/// Allocation-free native owner config admission (same guards as `try_new`).
+///
+/// Formal entry calls this before dataset prepare / GPU open / model allocation
+/// so unsupported default-medium fields reject without expensive work.
+pub fn admit_native_model_owner_config(config: &TrainConfig) -> Result<(), DomainError> {
+    admit_config(config)
 }
 
 fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
@@ -2905,11 +3178,14 @@ mod ablation_tests {
         for _ in 0..2 {
             let map = owner.published_raw_score_map().unwrap().to_vec();
             let map_bytes = owner.published_raw_score_map.as_ref().unwrap().capacity() as u64 * 4;
-            let base = owner.model.retained_host_bytes()
+            let base = owner.prepared_input_bytes()
+                + owner.plan_config_bytes()
+                + owner.model.retained_host_bytes()
                 + owner.lifecycle.retained_host_bytes().unwrap()
                 + owner.sink.retained_host_bytes()
                 + NativeUniformSchedule::host_peak_bound(owner.sampler.frame_indices.len())
-                    .unwrap();
+                    .unwrap()
+                + owner.trace_workspace_bytes;
             let raster = owner.published_raw_raster_score().unwrap();
             let raster_bytes = raster.retained_host_bytes();
             let raster_values = raster.scores().to_vec();
@@ -3046,6 +3322,299 @@ mod ablation_tests {
             assert!(device_owner.published_raster_score_mode().is_none());
             assert_eq!(ctx.resource_accounting().current_bytes, 0);
         }
+    }
+
+    #[test]
+    fn b1_graph_stage_charges_quiescent_cache_plus_owned_frame() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+        .unwrap();
+        let frame_id = owner.sampler.frame_indices[owner.sampler.cursor];
+        let frame = owner.load_issued_frame(frame_id, &cancel).unwrap();
+        let indexed = owner.loader.indexed_payload_bound_bytes().unwrap();
+        let cache = owner.loader.quiescent_retained_payload_bytes().unwrap();
+        let meta = owner.loader.predecode_metadata_bound_bytes().unwrap();
+        assert_eq!(cache, owner.loader.metrics().cache_bytes + meta);
+        assert_eq!(owner.loader.metrics().in_flight_bytes, 0);
+        assert_eq!(owner.loader.metrics().queue_count, 0);
+        let staged = owner.graph_stage_loader_live_bytes(&frame).unwrap();
+        assert_eq!(staged, cache + frame.retained_owned_payload_bytes());
+        assert!(
+            indexed > staged,
+            "decode envelope {indexed} must exceed post-decode live {staged}"
+        );
+        assert!(frame.retained_rgb_bytes() >= frame.rgb.len() as u64);
+        let ok = owner.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(ok.committed_trace_steps, 1);
+        if let Ok(mut ctx) = GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+            let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+            let config = owner_config();
+            let mut gpu_owner = NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu),
+                config,
+                prepared,
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                NativeModelOwnerBudgets::default(),
+                &cancel,
+            )
+            .unwrap();
+            let frame_id = gpu_owner.sampler.frame_indices[gpu_owner.sampler.cursor];
+            let frame = gpu_owner.load_issued_frame(frame_id, &cancel).unwrap();
+            let staged = gpu_owner.graph_stage_loader_live_bytes(&frame).unwrap();
+            let indexed = gpu_owner.loader.indexed_payload_bound_bytes().unwrap();
+            assert!(indexed > staged);
+            gpu_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        } else {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "required GPU unavailable for staged loader graph smoke"
+            );
+        }
+    }
+
+    #[test]
+    fn b1_loss_stage_credit_tracks_only_released_cache() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        let owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+        .unwrap();
+        let sampler = owner.sampler.clone();
+        let mut warm = owner.sampler.clone();
+        let frame = owner.loader.next(&mut warm, Some(&cancel)).unwrap();
+        let before = owner.loader.metrics().cache_bytes;
+        assert!(before > 0);
+        let live_copies = frame.retained_rgb_bytes() * 8;
+        let loss_peak =
+            native_default_loss_host_peak(frame.width, frame.height, owner.loss_weights).unwrap();
+        let mut host_left = live_copies + loss_peak - 1;
+        let initial = host_left;
+        assert_eq!(
+            owner
+                .loss_stage_host_left_after_cache_reclaim(
+                    false,
+                    live_copies,
+                    &frame,
+                    &mut host_left,
+                    &cancel,
+                )
+                .unwrap(),
+            loss_peak - 1
+        );
+        assert_eq!(owner.loader.metrics().cache_bytes, before);
+        let loss_budget = owner
+            .loss_stage_host_left_after_cache_reclaim(
+                true,
+                live_copies,
+                &frame,
+                &mut host_left,
+                &cancel,
+            )
+            .unwrap();
+        let released = before - owner.loader.metrics().cache_bytes;
+        assert!(released > 0);
+        assert_eq!(host_left - initial, released);
+        assert!(loss_budget >= loss_peak);
+        assert_eq!(
+            frame.rgb.len(),
+            frame.width as usize * frame.height as usize * 3
+        );
+        assert_eq!(owner.sampler, sampler);
+    }
+
+    #[test]
+    fn b1_loader_overlap_rejects_before_decode_or_epoch_mutation() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        assert!(!config.split_batch);
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+        .unwrap();
+        let life = owner.lifecycle.owner_fingerprint();
+        let sampler = owner.sampler.clone();
+        let commit = owner.trace.committed_step();
+        let model = spirula_render::NativeModelIdentity::for_model(
+            owner.model.tensors(),
+            owner.model.layout().count(),
+            owner.model.layout().basis(),
+            owner.model.layout().color_space(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(owner.loader.metrics().cache_entries, 0);
+        assert!(owner.prepared_input_bytes() > 0);
+        assert!(owner.plan_config_bytes() > 0);
+        let retained = owner.retained_step_owner_bytes().unwrap();
+        assert!(
+            retained
+                >= owner.prepared_input_bytes()
+                    + owner.plan_config_bytes()
+                    + owner.model.retained_host_bytes()
+        );
+        let loader = owner.loader.indexed_payload_bound_bytes().unwrap();
+        let original = owner.budgets.max_host_bytes;
+        owner.budgets.max_host_bytes = retained + loader;
+        let err = match owner.execute_cpu(None, &cancel) {
+            Ok(_) => panic!("retained+loader with no step remainder must reject"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert!(
+            err.message().contains("loader overlap"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(owner.loader.metrics().cache_entries, 0);
+        assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+        assert_eq!(owner.sampler, sampler);
+        assert_eq!(owner.trace.committed_step(), commit);
+        let after = spirula_render::NativeModelIdentity::for_model(
+            owner.model.tensors(),
+            owner.model.layout().count(),
+            owner.model.layout().basis(),
+            owner.model.layout().color_space(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(after, model);
+        owner.budgets.max_host_bytes = original;
+        let ok = owner.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(ok.committed_trace_steps, commit + 1);
+        assert_eq!(owner.lifecycle.logical_step(), life.logical_step + 1);
+        if let Ok(mut ctx) = GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+            let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+            let config = owner_config();
+            let mut gpu_owner = NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu),
+                config,
+                prepared,
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                NativeModelOwnerBudgets::default(),
+                &cancel,
+            )
+            .unwrap();
+            let retained = gpu_owner.retained_step_owner_bytes().unwrap();
+            let loader = gpu_owner.loader.indexed_payload_bound_bytes().unwrap();
+            let life = gpu_owner.lifecycle.owner_fingerprint();
+            let sampler = gpu_owner.sampler.clone();
+            gpu_owner.budgets.max_host_bytes = retained + loader;
+            assert_eq!(
+                gpu_owner.execute_gpu(&mut ctx, &cancel).unwrap_err().code(),
+                ErrorCode::AllocationFailed
+            );
+            assert_eq!(gpu_owner.loader.metrics().cache_entries, 0);
+            assert_eq!(gpu_owner.lifecycle.owner_fingerprint(), life);
+            assert_eq!(gpu_owner.sampler, sampler);
+            gpu_owner.budgets.max_host_bytes = NativeModelOwnerBudgets::default().max_host_bytes;
+            gpu_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        } else {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "required GPU unavailable for B1 loader-overlap smoke"
+            );
+        }
+    }
+
+    #[test]
+    fn b1_exhausted_epoch_loader_overlap_keeps_sampler() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+        .unwrap();
+        while owner.sampler.remaining() > 0 {
+            owner.execute_cpu(None, &cancel).unwrap();
+        }
+        let life = owner.lifecycle.owner_fingerprint();
+        let sampler = owner.sampler.clone();
+        let commit = owner.trace.committed_step();
+        let cache_before = owner.loader.metrics().cache_entries;
+        assert_eq!(owner.sampler.remaining(), 0);
+        let retained = owner.retained_step_owner_bytes().unwrap();
+        let loader = owner.loader.indexed_payload_bound_bytes().unwrap();
+        let original = owner.budgets.max_host_bytes;
+        owner.budgets.max_host_bytes = retained + loader;
+        let err = match owner.execute_cpu(None, &cancel) {
+            Ok(_) => panic!("exhausted-epoch loader overlap must reject before roll"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert_eq!(owner.sampler, sampler);
+        assert_eq!(owner.lifecycle.owner_fingerprint(), life);
+        assert_eq!(owner.trace.committed_step(), commit);
+        assert_eq!(owner.loader.metrics().cache_entries, cache_before);
+        owner.budgets.max_host_bytes = original;
+        let ok = owner.execute_cpu(None, &cancel).unwrap();
+        assert!(ok.sampler_epoch > sampler.epoch || ok.sampler_cursor > 0);
+        assert_eq!(ok.committed_trace_steps, commit + 1);
     }
 
     #[test]
@@ -3342,7 +3911,7 @@ mod ablation_tests {
             let allocated = ctx.resource_accounting().allocated_bytes;
             assert_eq!(
                 owner
-                    .differentiate_native_frame(Some(&mut ctx), &frame, 1, &token)
+                    .differentiate_native_frame(Some(&mut ctx), &frame, 1, false, &token)
                     .err()
                     .expect("float-copy preflight")
                     .code(),
@@ -4302,7 +4871,8 @@ mod ablation_tests {
                     .unwrap();
                 assert_eq!(ctx.resource_accounting().current_bytes, 0);
             }
-            let rejecting = BoundedSamplerTraceSink::try_new(64, 128).unwrap();
+            let empty = BoundedSamplerTraceSink::empty_storage_bound_bytes(64).unwrap();
+            let rejecting = BoundedSamplerTraceSink::try_new(64, empty).unwrap();
             gpu_owner.inject_next_commit_admit_sink(rejecting);
             let err = gpu_owner
                 .execute_gpu(&mut ctx, &CancelToken::new())

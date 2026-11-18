@@ -6,15 +6,16 @@
 //! Stop (e.g. Ready between load and run) does not clear intent, the next
 //! stage is not started, and Stop is retried once a probe is active.
 
-use crate::args::CliAction;
+use crate::args::{CliAction, TrainMode};
 use crate::present::{self, OUTPUT_QUEUE_CAPACITY, OutputSink, capabilities_text, help_text};
 use crate::signals;
 use crate::usage_error;
 use spirula_application::{
-    ApplicationService, Command, CommandId, CommandPayload, CommandResult, DiskLogConfig,
-    DiskLogLimits, Event, EventCursor, EventEnvelope, FakeWorkerBehavior,
-    NativeOwnerBridgeTerminal, ReplayOutcome, RunOutcome, SessionLimits, SubmitOutcome,
-    run_native_owner_bridge_from_dataset, run_native_owner_bridge_from_dataset_with_eval,
+    ApplicationService, Command, CommandId, CommandPayload, CommandResult,
+    ConfiguredNativeTrainRequest, DiskLogConfig, DiskLogLimits, Event, EventCursor, EventEnvelope,
+    FakeWorkerBehavior, NativeOwnerBridgeTerminal, NativeOwnerDatasetOptions, ReplayOutcome,
+    RunOutcome, SessionLimits, SubmitOutcome, run_configured_native_train,
+    run_native_owner_bridge_from_dataset_with_options,
 };
 use spirula_application::{
     produce_training_png_from_checkpoint, produce_training_png_with_checkpoint,
@@ -185,20 +186,119 @@ pub fn run_action(action: CliAction) -> CliExit {
             step_delay_ms: None,
             save_on_stop: true,
         }),
-        CliAction::Train {
-            dataset,
-            steps,
-            batch_size,
-            output,
-            checkpoint,
-            resume,
-        } => run_train(dataset, steps, batch_size, output, checkpoint, resume),
+        CliAction::Train { dataset, mode } => match mode {
+            TrainMode::Legacy {
+                steps,
+                batch_size,
+                output,
+                checkpoint,
+                resume,
+            } => run_train_legacy(dataset, steps, batch_size, output, checkpoint, resume),
+            TrainMode::ConfiguredNative {
+                steps,
+                seed,
+                config,
+                eval_mode,
+                eval_interval,
+            } => {
+                run_train_configured_native(dataset, steps, seed, config, eval_mode, eval_interval)
+            }
+        },
         CliAction::TrainNativeOwner {
             dataset,
             steps,
             seed,
             eval_index,
-        } => run_train_native_owner(dataset, steps, seed, eval_index),
+            eval_mode,
+            eval_interval,
+        } => run_train_native_owner(dataset, steps, seed, eval_index, eval_mode, eval_interval),
+    }
+}
+
+fn run_train_configured_native(
+    dataset: PathBuf,
+    steps: Option<u64>,
+    seed: Option<u64>,
+    config: Option<PathBuf>,
+    eval_mode: Option<String>,
+    eval_interval: Option<i32>,
+) -> CliExit {
+    signals::install();
+    let cancel = CancelToken::new();
+    let watch = cancel.clone();
+    let watcher = std::thread::Builder::new()
+        .name("spirula-cli-configured-native-cancel".into())
+        .spawn(move || {
+            while !watch.is_cancelled() {
+                if signals::stop_requested() {
+                    let _ = watch.request(CancelReason::User);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .ok();
+
+    let out = OutputSink::start(OUTPUT_QUEUE_CAPACITY);
+    let output_failed = std::sync::atomic::AtomicBool::new(false);
+    let request = ConfiguredNativeTrainRequest {
+        dataset,
+        config_path: config,
+        steps,
+        seed,
+        eval_mode,
+        eval_interval,
+        budgets: Default::default(),
+    };
+    let result = run_configured_native_train(request, &cancel, |event| {
+        if !out.try_write_line(event.json_line()) {
+            output_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = cancel.request(CancelReason::User);
+        }
+    });
+    if let Some(handle) = watcher {
+        let _ = cancel.request(CancelReason::User);
+        let _ = handle.join();
+    }
+    let flushed = out.flush(Duration::from_millis(200));
+    let stopped = out.shutdown(Duration::from_millis(200));
+    if signals::stop_requested() {
+        return CliExit::Code(EXIT_CANCELED);
+    }
+    if output_failed.load(std::sync::atomic::Ordering::Relaxed)
+        || !flushed
+        || !stopped
+        || out.drops() != 0
+    {
+        return CliExit::Error {
+            error: DomainError::try_new(
+                ErrorCode::WriteFailed,
+                "configured native train output delivery failed or timed out",
+            )
+            .expect("message"),
+            stage: ProcessStage::InSession,
+        };
+    }
+
+    match result {
+        Ok(report) => match report.bridge.terminal {
+            NativeOwnerBridgeTerminal::Finished { .. } => {
+                if signals::stop_requested() {
+                    CliExit::Code(EXIT_CANCELED)
+                } else {
+                    CliExit::Code(EXIT_SUCCESS)
+                }
+            }
+            NativeOwnerBridgeTerminal::Cancelled { .. } => CliExit::Code(EXIT_CANCELED),
+            NativeOwnerBridgeTerminal::Failed { error, .. } => CliExit::Error {
+                error,
+                stage: ProcessStage::InSession,
+            },
+        },
+        Err(error) => CliExit::Error {
+            error,
+            stage: ProcessStage::InSession,
+        },
     }
 }
 
@@ -207,6 +307,8 @@ fn run_train_native_owner(
     steps: u64,
     seed: u64,
     eval_index: Option<usize>,
+    eval_mode: Option<String>,
+    eval_interval: Option<i32>,
 ) -> CliExit {
     signals::install();
     let cancel = CancelToken::new();
@@ -232,17 +334,19 @@ fn run_train_native_owner(
             let _ = cancel.request(CancelReason::User);
         }
     };
-    let result = match eval_index {
-        Some(index) => run_native_owner_bridge_from_dataset_with_eval(
-            &dataset,
-            steps,
-            seed,
-            index,
-            &cancel,
-            &mut on_event,
-        ),
-        None => run_native_owner_bridge_from_dataset(&dataset, steps, seed, &cancel, &mut on_event),
+    let options = NativeOwnerDatasetOptions {
+        eval_index,
+        eval_mode,
+        eval_interval,
     };
+    let result = run_native_owner_bridge_from_dataset_with_options(
+        &dataset,
+        steps,
+        seed,
+        options,
+        &cancel,
+        &mut on_event,
+    );
     if let Some(handle) = watcher {
         let _ = cancel.request(CancelReason::User);
         let _ = handle.join();
@@ -285,7 +389,7 @@ fn run_train_native_owner(
     }
 }
 
-fn run_train(
+fn run_train_legacy(
     dataset: PathBuf,
     steps: u64,
     batch_size: usize,

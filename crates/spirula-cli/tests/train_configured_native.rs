@@ -1,0 +1,517 @@
+//! Formal `spirula train` configured native route (FT1).
+//!
+//! Preserves historical `--out` PNG/checkpoint behavior elsewhere. GPU step
+//! commits follow `SPIRULA_REQUIRE_RENDER_GPU` skip policy.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn spirula_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_spirula"))
+}
+
+fn tiny_colmap() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap")
+}
+
+fn run(args: &[&str], budget: Duration) -> Output {
+    let mut child = Command::new(spirula_bin())
+        .args(args)
+        .env("SPIRULA_ERROR_CODES", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spirula");
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().expect("output"),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                return child.wait_with_output().expect("killed output");
+            }
+        }
+    }
+}
+
+fn json_event_name(line: &str) -> Option<&str> {
+    let key = "\"event\":\"";
+    let start = line.find(key)? + key.len();
+    let end = line[start..].find('"')? + start;
+    Some(&line[start..end])
+}
+
+fn write_supported_config(path: &Path) {
+    fs::write(
+        path,
+        r#"{
+  "schema_version": 1,
+  "preset": "3dgs",
+  "quality": "medium",
+  "quantization_level": 0,
+  "use_fused_proj_bwd_optim": false,
+  "progressive_resolution": false,
+  "progressive_splat_budget": false,
+  "use_ppisp": false,
+  "use_bilateral_grid": false,
+  "use_bilateral_grid_for_geometry": false,
+  "load_masks": true,
+  "load_depths": true,
+  "load_normals": true,
+  "warp_to_pinhole": false,
+  "warp_spherical_to_pinhole": false,
+  "exif_orientation": "none",
+  "image_color_gamut": "Rec.709",
+  "image_color_is_linear": false,
+  "splat_color_gamut": "Rec.709",
+  "splat_color_is_linear": false,
+  "background_mode": "color",
+  "background_color": [0.0, 0.0, 0.0],
+  "background_match_luminance": false,
+  "noise_lr": 0.0,
+  "noise_lr_final": 0.0,
+  "refine_every": 0,
+  "max_screen_size_clip_hardness": 1.0,
+  "max_world_size": Infinity,
+  "sh_degree": 2,
+  "cap_max": 64,
+  "min_init_fraction": 0.0,
+  "preallocate_splat_tensors": true,
+  "use_per_splat_bias_correction": true,
+  "num_iterations": 2,
+  "max_steps": 30000,
+  "scale_init": 0.3,
+  "steps_per_save": 0
+}"#,
+    )
+    .unwrap();
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "spirula-train-configured-{tag}-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn help_and_capabilities_list_configured_train_without_claiming_medium() {
+    let help = run(&["help"], Duration::from_secs(5));
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("spirula train --dataset"));
+    assert!(help_out.contains("--config"));
+    assert!(help_out.contains("train-native-owner"));
+    assert!(
+        !help_out.contains("unavailable: train")
+            && !help_out.to_lowercase().contains("default medium is ready"),
+        "help must not claim medium is ready: {help_out}"
+    );
+
+    let caps = run(&["capabilities"], Duration::from_secs(5));
+    assert_eq!(caps.status.code(), Some(0));
+    let caps_out = String::from_utf8_lossy(&caps.stdout);
+    assert!(caps_out.contains("train,") || caps_out.contains("train "));
+    assert!(
+        caps_out.contains("appearance")
+            || caps_out.contains("executable-config")
+            || caps_out.contains("SetupAdmitted")
+    );
+    assert!(!caps_out.contains("unavailable: train"));
+}
+
+#[test]
+fn default_medium_rejects_before_expensive_work() {
+    let dataset = tiny_colmap();
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--steps",
+            "1",
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().filter(|l| l.starts_with("error:")).count(), 1);
+    assert!(
+        err.contains("quantization_level")
+            || err.contains("appearance")
+            || err.contains("noise_lr")
+            || err.contains("refine_every")
+            || err.contains("SP-INP-004"),
+        "must reject real medium unsupported field, stderr={err}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("StepCommitted")),
+        "must not commit steps on medium reject: {stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("SetupAdmitted")),
+        "must reject before setup admission/allocation: {stdout}"
+    );
+}
+
+#[test]
+fn present_mask_sidecar_rejects_before_setup_admitted() {
+    let tiny = tiny_colmap();
+    let dir = temp_dir("mask-sidecar");
+    let dataset = dir.join("ds");
+    fs::create_dir_all(dataset.join("images")).unwrap();
+    for name in ["cameras.txt", "images.txt", "points3D.txt"] {
+        fs::copy(tiny.join(name), dataset.join(name)).unwrap();
+    }
+    fs::copy(
+        tiny.join("images/tiny.png"),
+        dataset.join("images/tiny.png"),
+    )
+    .unwrap();
+    fs::create_dir_all(dataset.join("masks")).unwrap();
+    fs::write(dataset.join("masks/tiny_mask.png"), b"sidecar").unwrap();
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+        ],
+        Duration::from_secs(60),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("load_masks") || err.contains("mask") || err.contains("SP-INP-004"),
+        "stderr={err}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("SetupAdmitted")),
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("Started")),
+        "stdout={stdout}"
+    );
+}
+
+#[test]
+fn rgba_source_rejects_before_setup_even_with_load_masks_false() {
+    let tiny = tiny_colmap();
+    let dir = temp_dir("rgba-src");
+    let dataset = dir.join("ds");
+    fs::create_dir_all(dataset.join("images")).unwrap();
+    for name in ["cameras.txt", "images.txt", "points3D.txt"] {
+        fs::copy(tiny.join(name), dataset.join(name)).unwrap();
+    }
+    fs::write(
+        dataset.join("images/tiny.png"),
+        [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 96, 100,
+            98, 110, 96, 97, 101, 251, 207, 0, 99, 0, 0, 21, 234, 3, 41, 165, 186, 10, 230, 0, 0,
+            0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ],
+    )
+    .unwrap();
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let body = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"load_masks\": true", "\"load_masks\": false")
+        .replace("\"load_depths\": true", "\"load_depths\": false")
+        .replace("\"load_normals\": true", "\"load_normals\": false");
+    fs::write(&config, body).unwrap();
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+        ],
+        Duration::from_secs(60),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("image_type")
+            || err.contains("alpha")
+            || err.contains("RGB")
+            || err.contains("SP-INP-004"),
+        "stderr={err}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("SetupAdmitted"))
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("Started"))
+    );
+}
+
+#[test]
+fn appearance_enabled_config_rejects() {
+    let dir = temp_dir("appearance");
+    let config = dir.join("bad.json");
+    write_supported_config(&config);
+    let body = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"use_ppisp\": false", "\"use_ppisp\": true");
+    fs::write(&config, body).unwrap();
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+        ],
+        Duration::from_secs(30),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("appearance") || err.contains("ppisp") || err.contains("SP-INP-004"),
+        "stderr={err}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| json_event_name(l) == Some("SetupAdmitted"))
+    );
+}
+
+#[test]
+fn default_noise_rejects_one_step_supported_base() {
+    let dir = temp_dir("noise");
+    let config = dir.join("noise.json");
+    write_supported_config(&config);
+    let body = fs::read_to_string(&config).unwrap().replace(
+        "\"noise_lr\": 0.0,\n  \"noise_lr_final\": 0.0,",
+        "\"noise_lr\": 160.0,\n  \"noise_lr_final\": 1.6,",
+    );
+    fs::write(&config, body).unwrap();
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+        ],
+        Duration::from_secs(30),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("noise_lr") || err.contains("SP-INP-004"),
+        "stderr={err}"
+    );
+}
+
+#[test]
+fn seed_zero_rejects_usage_or_session_before_dataset() {
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--steps",
+            "1",
+            "--seed",
+            "0",
+        ],
+        Duration::from_secs(5),
+    );
+    assert_ne!(out.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().filter(|l| l.starts_with("error:")).count(), 1);
+    assert!(err.contains("seed") || err.contains("SP-"), "stderr={err}");
+}
+
+#[test]
+fn mixed_legacy_and_native_flags_reject_usage() {
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--out",
+            "x.png",
+            "--config",
+            "c.json",
+        ],
+        Duration::from_secs(5),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().filter(|l| l.starts_with("error:")).count(), 1);
+}
+
+#[test]
+fn supported_config_commits_owner_steps_preserving_horizon_and_non_diagnostic_shape() {
+    let dataset = tiny_colmap();
+    assert!(Path::new(&dataset).is_dir());
+    let dir = temp_dir("ok");
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "2",
+            "--seed",
+            "42",
+        ],
+        Duration::from_secs(180),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    match out.status.code() {
+        Some(0) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let events: Vec<_> = stdout.lines().filter_map(json_event_name).collect();
+            assert_eq!(
+                events.first().copied(),
+                Some("SetupAdmitted"),
+                "stdout={stdout}"
+            );
+            assert!(events.contains(&"Started"), "stdout={stdout}");
+            let started = stdout
+                .lines()
+                .find(|l| json_event_name(l) == Some("Started"))
+                .unwrap();
+            assert!(
+                started.contains("\"max_steps\":2"),
+                "run length must be num_iterations/CLI steps, not LR horizon: {started}"
+            );
+            assert_eq!(
+                events.iter().filter(|e| **e == "StepCommitted").count(),
+                2,
+                "stdout={stdout}"
+            );
+            assert!(events.contains(&"Finished"), "stdout={stdout}");
+            let step = stdout
+                .lines()
+                .find(|l| json_event_name(l) == Some("StepCommitted"))
+                .unwrap();
+            assert!(
+                step.contains("\"splats\":"),
+                "stdout step line missing splats: {step}"
+            );
+        }
+        Some(1) => assert!(
+            std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+            "required GPU configured train failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        other => panic!(
+            "unexpected exit {other:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+#[test]
+fn truck_env_invalid_directory_fails_not_skips() {
+    let out = Command::new(spirula_bin())
+        .args([
+            "train",
+            "--dataset",
+            "/no/such/spirula/truck/dataset",
+            "--steps",
+            "1",
+        ])
+        .env("SPIRULA_ERROR_CODES", "1")
+        .env("SPIRULA_TRUCK_DATASET", "/no/such/spirula/truck/dataset")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error:"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn eval_interval_with_config_interval_mode_accepted() {
+    let dir = temp_dir("interval-cfg");
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let body = fs::read_to_string(&config).unwrap().replacen(
+        '{',
+        "{\n  \"eval_mode\": \"interval\",\n  \"eval_interval\": 4,",
+        1,
+    );
+    fs::write(&config, body).unwrap();
+
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+            "--eval-interval",
+            "8",
+        ],
+        Duration::from_secs(120),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

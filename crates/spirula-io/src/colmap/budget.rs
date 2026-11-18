@@ -112,9 +112,19 @@ impl ParseMem {
         self.used
     }
 
+    pub fn remaining(&self) -> u64 {
+        self.cap.saturating_sub(self.used)
+    }
+
     /// Charge `bytes` against the cumulative budget.
     pub fn charge(&mut self, bytes: u64, field: &str) -> Result<(), DomainError> {
-        let next = self.used.saturating_add(bytes);
+        let next = self.used.checked_add(bytes).ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                field,
+                format!("{field} parse memory charge overflow beyond u64::MAX"),
+            )
+        })?;
         if next > self.cap {
             return Err(err(
                 ErrorCode::ValueOutOfRange,
@@ -124,6 +134,11 @@ impl ParseMem {
         }
         self.used = next;
         Ok(())
+    }
+
+    /// Release a prior temporary charge (e.g. one-frame image probe scratch).
+    pub fn release(&mut self, bytes: u64) {
+        self.used = self.used.saturating_sub(bytes);
     }
 
     pub fn charge_elems<T>(&mut self, n: usize, field: &str) -> Result<(), DomainError> {

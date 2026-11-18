@@ -70,6 +70,10 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 并行关系：FT1→FT2→FT3 是主线，必须串行。FT3 完成后 FT4、FT5、FT6 可并行；FT7 在 FT1
 之后可随时并行。FT5 依赖 FT3 的评分图与状态布局，取代原“P5-F03 新 seam 等 M4 关闭”的规则。
 
+2026-11-17 执行点：FT0 已冻结于 `bf62618`；[FT1 实现与验收已完成](ft1-input-split.md#最终完整门禁与完成边界)，
+仍在独立 worktree、未提交/合入。内部下一项为 FT2；唯一全局当前保持 P5-F02。
+第 5 节验收记录保留历史切片及其当时的开放项，以最后一行的完成记录为当前结论。
+
 ## 4. 与原计划的关系
 
 - 原 P5-F02 内部里程碑 M1（直接 C++ 对照基线）并入 FT0。
@@ -87,3 +91,12 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 |---|---|---|---|
 | 2026-11-17 | FT | 设定第一里程碑：默认 medium、跑通且质量接近 C++ | 纯文档变更；未运行训练，功能状态不变。提交前 `cargo run --offline -p spirula-xtask -- verify` 通过（9 checks，400.5s，参考源码身份 ok，build/binary 未认证） |
 | 2026-11-17 | FT0 | 7/7 完成，用户授权后随本次独立提交冻结 FT0.6 门禁 | [构建、输入、三轮指标、随机源和差异证据](ft0-direct-baseline.md)：三轮均 30000 步、32 帧评估、退出码 0，终态 1000000 个高斯；均值 PSNR 25.395067、SSIM 0.896078。[门禁 v1](ft0-quality-gate.md)规定 PSNR≥24.395066666666665、SSIM≥0.8940783333333332。真实设备 Rust 在 step 前预算拒绝，CLI 不能表达 interval-8。带参考、要求真实 GPU 的完整 verify 通过（9 checks，291.7 s）；最后补文档后复查 docs/fixtures/diff。下一步 FT1；P5-F02 状态不提升。 |
+| 2026-11-17 | FT1 部分 | 共同划分与原图尺寸拟合切片（未提交、未合入，未关闭 FT1） | [契约、回归和输入切片构建证据](ft1-input-split.md)：真实 GPU 完整 verify 9 checks / 280.3 s，Truck 精确 219/32 划分通过；输入切片构建在原尺寸输入上提交一步，退出 0，splats32。cap32/SH1 诊断入口不能表达默认 medium，不作为其质量证明。FT0 冻结于 `bf62618`；后续仍需完整生命周期预算和默认 `spirula train` 原生接入。P5-F02 保持当前。 |
+| 2026-11-17 | FT1 部分 | 原生 owner **setup** 主机分项准入（未合入、未关闭 FT1） | `NativeOwnerSetupBounds`：在 `NativeModelOwnerStep::try_new` 分配 model/optimizer/sampler/trace 前做无分配分项峰值准入；去掉 1MiB/64KiB floor；构造后核对 capacity。覆盖 setup 同时段峰值，不是完整生命周期。cap32/SH1 仍不能表达 medium。剩余：步内全生命周期预算、`spirula train` 默认 medium 接入。P5-F02 保持当前。 |
+| 2026-11-17 | FT1 部分 | 单图解码与训练图分阶段计费（未提交、未合入） | [失败复现、同命令两步成功与最终完整验证](ft1-input-split.md)：先补齐单图 loader 漏计，再按独占同步解码的真实生命周期，分别准入解码上界与训练阶段的 cache + owned RGB。未提高 512 MiB 上限；原尺寸 Truck 219/32 划分下两次提交，active SH 0→1，退出 0，3903 ms。最终真实 GPU verify 9/9、243.5 s；cap32/SH1 诊断不关闭默认 medium 或完整生命周期门禁。 |
+| 2026-11-17 | FT1 部分 | 正式 `spirula train` 配置化原生入口 + setup 分项报告（未提交、未合入，未关闭 FT1） | 无 `--out`/`--checkpoint`/`--resume` 时 `train --dataset` 经 application `run_configured_native_train`：strategy 展开并保留 preset；`--steps` 只覆写 `num_iterations`，保留显式 `max_steps` LR horizon。Formal guard 要求显式关闭 noise/refine_every/steps_per_save/硬裁剪与无消费方 scene/init/ROI。默认 `load_masks/depths/normals=true` 可保留：IO `admit_absent_auxiliary_inputs` 按 pin 的 find_aux_file + TrainerCore 活性在 SetupAdmitted 前拒绝活性 sidecar / 非 COLMAP aux / 非 RGB8 header，权重为 0 的 depth 可跳过。不改写 effective 字段。`SPIRULA_TRUCK_DATASET` interval-8 核对 219/32。历史 `--out` 与诊断入口不变。FT2/FT3 边界不变；P5-F02 保持当前。 |
+| 2026-11-17 | FT1 部分 | 正式入口独立 Truck 与完整门禁（未提交、未合入） | [实测与最终门禁](ft1-input-split.md#正式入口最终完整门禁)：真实 GPU cap64/SH2、运行两步且 LR horizon=30000，退出 0；默认 medium 明确拒绝量化，百万容量在模型分配前列出 required 724032624 / allowed 536870912 及各组件。初轮仅 clippy 两处测试初始化写法失败，Cursor 修正后完整 verify **9/9、258.3 s**；最终 binary 再跑两步通过，Finished.elapsed_ms=3762。未提高 512 MiB 预算，不关闭完整生命周期或默认 medium 门禁；P5-F02 保持当前。 |
+| 2026-11-17 | FT1 部分 | 默认辅助输入缺席与源图检查（未提交、未合入） | Cursor 实现、独立审查修正后，IO 在 SetupAdmitted/GPU 前按参考发现活性 sidecar；无文件或零权重时保留 `load_*` 原值；formal 即使关闭 mask 仍检查源图 RGB8，避免遗漏 alpha。路径回退、Unix 文件名、短读和真实大 IDAT 的精确预算反例有回归。[独立验收](ft1-input-split.md#默认辅助输入缺席切片验收)：真实 GPU verify **9/9、277.6 s**；省略三个辅助字段、采用默认 true 的 cap64/SH2 Truck 两步退出 0，219/32 划分，SH 0→1，3605 ms。默认 medium 仍拒绝量化；512 MiB 上限、FT1/P5-F02 状态不变，下一项仍为 FT1 生命周期预算。 |
+| 2026-11-17 | FT1 部分 | 常驻 TrainPlan/TrainConfig payload（未提交、未合入） | Cursor 实现、独立审查修正：[独立验收](ft1-input-split.md#常驻计划与配置切片独立验收)真实 GPU verify **9/9、320.1 s**；最终 CLI Truck 两步退出 0，计划/配置 `50321`、外层配置 `2204` 字节分别计费，owner setup `82300957`。百万容量在 GPU/模型前以初步峰值 `805162148 > 536870912` 拒绝。保留默认 load_* true、旧 schema/digest/worker；loader/parse/prepare 与 plan 校验瞬时峰值等生命周期账目仍开放，FT1/P5-F02 不关闭。 |
+| 2026-11-17 | FT1 部分 | Prepared 输入载荷计入 setup/runtime（未提交、未合入） | IO checked capacity 载荷（BTree 仅占用条目；节点/Arc 控制块在契约外）；formal/try_new/bridge 在头部、batch 预检与模型前扣除 live 输入，所有 runtime 预算含该载荷，公开图像计费 API 不变。[独立验收](ft1-input-split.md#常驻输入切片独立验收)：真实 GPU verify **9/9、285.7 s**；最终 CLI cap64/SH2 Truck 两步退出 0，输入 `81127268`、setup 峰值 `82250636` 字节，百万容量拒绝 `805159892 > 536870912`。首轮格式/旧转录边界回归经 Cursor 修正；默认 medium 仍拒绝量化。完整生命周期与 FT1/P5-F02 仍开放。 |
+| 2026-11-17 | FT1 | 已完成实现与验收（未提交、未合入） | [最终证据](ft1-input-split.md#缓存压力修复与最终验收)：Cursor 实现、独立审查修正正式原生入口、真实设备能力、共同 219/32 划分、原图拟合、默认辅助缺席及受管 typed payload 生命周期预算。保留第 37 步缓存压力失败，按实际释放容量回收未被 pin 的 quiescent LRU RGB；三 epoch 周转回归通过。最终 Metal Truck 48 步/48 帧、两步及百万容量/默认 medium 拒绝反例通过；完整真实 GPU verify **9/9、319.2 s**。512 MiB 主机/设备上限不变，allocator/RSS 等排除项见契约；默认 medium 质量/增长/量化/评估/保存仍属 FT2–FT8。下一项 FT2，P5-F02 保持当前。 |

@@ -6,7 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use spirula_core::{CancelToken, ErrorCode};
 
 use super::bake::bake_and_fit_cancelable;
-use super::binary::{read_cameras_binary, read_images_binary, read_points3d_binary};
+use super::binary::{
+    read_cameras_binary_with_mem, read_images_binary_with_mem, read_points3d_binary_with_mem,
+};
 use super::budget::{
     MAX_LOAD_MEMORY_BYTES, ParseCancel, ParseMem, err, err_path, try_reserve_elems,
 };
@@ -16,23 +18,28 @@ use super::probe::{
     colmap_model_fmt, find_colmap_recon_cancelable, preferred_table_path, probe_dataset_cancelable,
 };
 use super::split::compute_splits;
-use super::text::{read_cameras_text, read_images_text, read_points3d_text};
+use super::text::{
+    read_cameras_text_with_mem, read_images_text_with_mem, read_points3d_text_with_mem,
+};
 use super::types::{
     BakedIntrinsics, ColmapCamera, ColmapFileFmt, ColmapImage, ColmapObservation, ColmapPoint3D,
     ColmapPoints3D, DatasetFormat, DatasetLoadSummary, DatasetProbe, LoadedFrame, ParsedDataset,
     SplitIndices,
 };
+use crate::camera_resolution::{CameraResolutionState, fit_camera_to_probed_size};
+use crate::image_probe::probe_image_size_streaming;
 
 fn read_cameras(
     recon: &Path,
     fmt: ColmapFileFmt,
     cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
 ) -> Result<BTreeMap<i32, ColmapCamera>, spirula_core::DomainError> {
     let path = preferred_table_path(recon, "cameras", fmt)
         .ok_or_else(|| err(ErrorCode::NotFound, "cameras", "cameras.bin/txt missing"))?;
     match fmt {
-        ColmapFileFmt::Bin => read_cameras_binary(&path, cancel),
-        ColmapFileFmt::Text => read_cameras_text(&path, cancel),
+        ColmapFileFmt::Bin => read_cameras_binary_with_mem(&path, cancel, mem),
+        ColmapFileFmt::Text => read_cameras_text_with_mem(&path, cancel, mem),
         ColmapFileFmt::None => Err(err(ErrorCode::NotFound, "cameras", "cameras missing")),
     }
 }
@@ -41,12 +48,13 @@ fn read_images(
     recon: &Path,
     fmt: ColmapFileFmt,
     cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
 ) -> Result<BTreeMap<i32, ColmapImage>, spirula_core::DomainError> {
     let path = preferred_table_path(recon, "images", fmt)
         .ok_or_else(|| err(ErrorCode::NotFound, "images", "images.bin/txt missing"))?;
     match fmt {
-        ColmapFileFmt::Bin => read_images_binary(&path, cancel),
-        ColmapFileFmt::Text => read_images_text(&path, cancel),
+        ColmapFileFmt::Bin => read_images_binary_with_mem(&path, cancel, mem),
+        ColmapFileFmt::Text => read_images_text_with_mem(&path, cancel, mem),
         ColmapFileFmt::None => Err(err(ErrorCode::NotFound, "images", "images missing")),
     }
 }
@@ -55,15 +63,32 @@ fn read_points(
     recon: &Path,
     fmt: ColmapFileFmt,
     cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
 ) -> Result<ColmapPoints3D, spirula_core::DomainError> {
     match preferred_table_path(recon, "points3D", fmt) {
         None => Ok(ColmapPoints3D::default()),
         Some(path) => match fmt {
-            ColmapFileFmt::Bin => read_points3d_binary(&path, cancel),
-            ColmapFileFmt::Text => read_points3d_text(&path, cancel),
+            ColmapFileFmt::Bin => read_points3d_binary_with_mem(&path, cancel, mem),
+            ColmapFileFmt::Text => read_points3d_text_with_mem(&path, cancel, mem),
             ColmapFileFmt::None => Ok(ColmapPoints3D::default()),
         },
     }
+}
+
+/// Read one table against the shared load budget, then replace the reader's
+/// transient file+record charges with the retained load-wide ledger formula so
+/// previous tables remain charged while the current raw file overlaps.
+fn read_table_then_retain<T>(
+    mem: &mut ParseMem,
+    read: impl FnOnce(&mut ParseMem) -> Result<T, spirula_core::DomainError>,
+    retain: impl FnOnce(&mut ParseMem, &T) -> Result<(), spirula_core::DomainError>,
+) -> Result<T, spirula_core::DomainError> {
+    let before = mem.used();
+    let value = read(mem)?;
+    let added = mem.used().saturating_sub(before);
+    mem.release(added);
+    retain(mem, &value)?;
+    Ok(value)
 }
 
 fn path_sort_key(path: &Path) -> String {
@@ -80,40 +105,42 @@ struct FrameBuild {
     sort_key: String,
 }
 
-/// Charge live camera table into the load-wide cumulative budget.
+/// Charge retained camera table using inspectable String/Vec capacities (not
+/// `.len()`), so text `prepare_vec_push` spare backing stays on the load ledger
+/// before the next table overlaps.
 fn charge_cameras(
     mem: &mut ParseMem,
     cameras: &BTreeMap<i32, ColmapCamera>,
 ) -> Result<(), spirula_core::DomainError> {
     mem.charge_btree_entries::<(i32, ColmapCamera)>(cameras.len(), "cameras")?;
     for cam in cameras.values() {
-        mem.charge_str_bytes(cam.model.len(), "cameras")?;
-        mem.charge_elems::<f64>(cam.params.len(), "cameras")?;
+        mem.charge_str_bytes(cam.model.capacity(), "cameras")?;
+        mem.charge_elems::<f64>(cam.params.capacity(), "cameras")?;
     }
     Ok(())
 }
 
-/// Charge live image table (including observation payloads).
+/// Charge retained image table using inspectable name/observation capacities.
 fn charge_images(
     mem: &mut ParseMem,
     images: &BTreeMap<i32, ColmapImage>,
 ) -> Result<(), spirula_core::DomainError> {
     mem.charge_btree_entries::<(i32, ColmapImage)>(images.len(), "images")?;
     for im in images.values() {
-        mem.charge_str_bytes(im.name.len(), "images")?;
-        mem.charge_elems::<ColmapObservation>(im.observations.len(), "observations")?;
+        mem.charge_str_bytes(im.name.capacity(), "images")?;
+        mem.charge_elems::<ColmapObservation>(im.observations.capacity(), "observations")?;
     }
     Ok(())
 }
 
-/// Charge live points + tracks.
+/// Charge retained points + tracks using Vec capacities.
 fn charge_points(
     mem: &mut ParseMem,
     points: &ColmapPoints3D,
 ) -> Result<(), spirula_core::DomainError> {
-    mem.charge_elems::<ColmapPoint3D>(points.points.len(), "points3D")?;
+    mem.charge_elems::<ColmapPoint3D>(points.points.capacity(), "points3D")?;
     for pt in &points.points {
-        mem.charge_elems::<super::types::ColmapTrackElem>(pt.track.len(), "track")?;
+        mem.charge_elems::<super::types::ColmapTrackElem>(pt.track.capacity(), "track")?;
     }
     Ok(())
 }
@@ -185,14 +212,23 @@ pub fn load_colmap_dataset_budgeted(
     }
 
     cp.poll_now()?;
-    let cameras = read_cameras(&recon_dir, fmt.cameras, cancel)?;
-    charge_cameras(&mut mem, &cameras)?;
+    let cameras = read_table_then_retain(
+        &mut mem,
+        |m| read_cameras(&recon_dir, fmt.cameras, cancel, m),
+        charge_cameras,
+    )?;
     cp.poll_now()?;
-    let images = read_images(&recon_dir, fmt.images, cancel)?;
-    charge_images(&mut mem, &images)?;
+    let images = read_table_then_retain(
+        &mut mem,
+        |m| read_images(&recon_dir, fmt.images, cancel, m),
+        charge_images,
+    )?;
     cp.poll_now()?;
-    let points = read_points(&recon_dir, fmt.points3d, cancel)?;
-    charge_points(&mut mem, &points)?;
+    let points = read_table_then_retain(
+        &mut mem,
+        |m| read_points(&recon_dir, fmt.points3d, cancel, m),
+        charge_points,
+    )?;
     cp.poll_now()?;
 
     // Bake once per camera id. Cancelable fit polls azimuth/candidate steps;
@@ -320,14 +356,14 @@ pub fn load_colmap_dataset_budgeted(
         let cam = &cameras[&b.im.camera_id];
         let bi = &baked[&b.im.camera_id];
         let c2w = colmap_to_c2w(b.im.qvec, b.im.tvec)?;
-        let width = u32::try_from(cam.width).map_err(|_| {
+        let mut width = u32::try_from(cam.width).map_err(|_| {
             err(
                 ErrorCode::ValueOutOfRange,
                 "width",
                 format!("width {} exceeds u32", cam.width),
             )
         })?;
-        let height = u32::try_from(cam.height).map_err(|_| {
+        let mut height = u32::try_from(cam.height).map_err(|_| {
             err(
                 ErrorCode::ValueOutOfRange,
                 "height",
@@ -337,6 +373,39 @@ pub fn load_colmap_dataset_budgeted(
         let name = std::mem::take(&mut b.im.name);
         let path = std::mem::take(&mut b.path);
         let observations = std::mem::take(&mut b.im.observations);
+        let mut redistort = bi.source.clone();
+        let mut state = CameraResolutionState {
+            width: f64::from(width),
+            height: f64::from(height),
+            fx: f64::from(bi.fx),
+            fy: f64::from(bi.fy),
+            cx: f64::from(bi.cx),
+            cy: f64::from(bi.cy),
+        };
+        if cfg.fit_to_image && path.is_file() {
+            let used_before = mem.used();
+            let remaining = mem.remaining();
+            let mut peak_scratch = 0usize;
+            let probe = probe_image_size_streaming(&path, remaining, cancel, |need| {
+                if need > peak_scratch {
+                    let add = (need - peak_scratch) as u64;
+                    mem.charge(add, "image_probe")?;
+                    peak_scratch = need;
+                }
+                Ok(())
+            });
+            let released = mem.used().saturating_sub(used_before);
+            mem.release(released);
+            let (probed_width, probed_height) = probe?;
+            fit_camera_to_probed_size(
+                &mut state,
+                probed_width,
+                probed_height,
+                Some(&mut redistort),
+            )?;
+            width = state.width.round() as u32;
+            height = state.height.round() as u32;
+        }
         frames.push(LoadedFrame {
             image_id: b.im.image_id,
             camera_id: b.im.camera_id,
@@ -345,11 +414,16 @@ pub fn load_colmap_dataset_budgeted(
             c2w,
             width,
             height,
-            intrins: [bi.fx, bi.fy, bi.cx, bi.cy],
+            intrins: [
+                state.fx as f32,
+                state.fy as f32,
+                state.cx as f32,
+                state.cy as f32,
+            ],
             model: bi.model,
             distortion: bi.distortion,
             dist_coeffs: bi.dist,
-            redistort: bi.source.clone(),
+            redistort,
             observations,
         });
     }

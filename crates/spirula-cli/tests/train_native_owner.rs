@@ -90,21 +90,29 @@ fn malformed_dataset_and_zero_steps_reject_with_bounded_output() {
 }
 
 #[test]
-fn help_and_capabilities_list_opt_in_without_claiming_default_train() {
+fn help_and_capabilities_list_opt_in_without_claiming_default_medium() {
     let help = run(&["help"], Duration::from_secs(5));
     assert_eq!(help.status.code(), Some(0));
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(help_out.contains("train-native-owner"));
+    assert!(help_out.contains("--eval-mode"));
+    assert!(help_out.contains("--eval-interval"));
     assert!(
-        help_out.contains("Unavailable") && help_out.contains("train"),
-        "help must keep historical train unavailable: {help_out}"
+        help_out.contains("spirula train --dataset"),
+        "help must list configured train: {help_out}"
+    );
+    assert!(
+        !help_out.to_lowercase().contains("default medium is ready"),
+        "help must not claim default-medium native train is ready: {help_out}"
     );
 
     let caps = run(&["capabilities"], Duration::from_secs(5));
     assert_eq!(caps.status.code(), Some(0));
     let caps_out = String::from_utf8_lossy(&caps.stdout);
     assert!(caps_out.contains("train-native-owner"));
-    assert!(caps_out.contains("unavailable: train"));
+    assert!(caps_out.contains("train"));
+    assert!(!caps_out.contains("unavailable: train"));
+    assert!(caps_out.contains("--eval-mode") || caps_out.contains("eval-mode"));
 }
 
 #[test]
@@ -285,11 +293,15 @@ fn eval_flag_usage_and_single_frame_refusal_do_not_silently_skip_requested_eval(
         vec!["--eval-index"],
         vec!["--eval-index", "abc"],
         vec!["--eval-index", "1", "--eval-index", "2"],
+        vec!["--eval-mode", "interval", "--eval-index", "1"],
+        vec!["--eval-interval", "8"],
+        vec!["--eval-mode", "all", "--eval-interval", "8"],
+        vec!["--eval-mode", "nope"],
     ] {
         let mut args = vec!["train-native-owner", "--dataset", "unused", "--steps", "2"];
-        args.extend(tail);
+        args.extend(tail.iter().copied());
         let out = run(&args, Duration::from_secs(5));
-        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.status.code(), Some(2), "{tail:?}");
     }
     let out = run(
         &[
@@ -311,5 +323,35 @@ fn eval_flag_usage_and_single_frame_refusal_do_not_silently_skip_requested_eval(
             .filter(|l| l.starts_with("error:"))
             .count(),
         1
+    );
+}
+
+#[test]
+fn interval_eval_mode_is_accepted_by_parser_and_help() {
+    let help = run(&["help"], Duration::from_secs(5));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--eval-interval"));
+    let usage = run(
+        &[
+            "train-native-owner",
+            "--dataset",
+            "/no/such/dataset",
+            "--steps",
+            "1",
+            "--eval-mode",
+            "interval",
+            "--eval-interval",
+            "8",
+        ],
+        Duration::from_secs(10),
+    );
+    let err = String::from_utf8_lossy(&usage.stderr);
+    assert!(
+        !err.contains("unknown train-native-owner flag"),
+        "interval flags must parse: {err}"
+    );
+    assert_ne!(
+        usage.status.code(),
+        Some(2),
+        "missing dataset is runtime, not usage"
     );
 }

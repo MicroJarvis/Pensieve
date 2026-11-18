@@ -16,11 +16,30 @@ P5-F02 保持当前。这条窄路径把[已提交模型只读评估](native-fix
 - `run_native_owner_bridge_from_dataset_with_eval` 经现有 COLMAP loader，先从
   train/validation 删除选中帧并将 eval split 设为该帧，然后 prepare、生成 plan。
   index 是加载器按文件名排序后的零基帧索引，不是 COLMAP image ID。
-- CLI：`spirula train-native-owner --dataset <colmap-dir> --steps <n>
-  --eval-index <index> [--seed <n>]`。无该选项的既有入口和函数签名保留。
-- 诊断 config 明确采用已支持的非线性 Rec.709 RGB8、黑背景、无 appearance/
-  auxiliary/warp/EXIF 操作；保留原 CLI 的 cap32、SH1、FP32/nonfused 和非渐进限制。
-  此处显式留出规则不是参考默认 split/cache 策略等价证明。原始无位姿图片不获支持。
+- FT1 共同划分：`NativeOwnerDatasetOptions` / CLI `--eval-mode` + 可选
+  `--eval-interval` 复用 IO `ColmapLoadConfig` 的 interval/fraction/filename 规则，
+  在 PreparedDataset 身份与 TrainPlan 准入之前生效；与 `--eval-index` 互斥。
+  `interval` 使用 `split=all` 保留留出帧于 prepared 数据集，训练只消费 train 索引。
+  不得用单帧 `--eval-index` 冒充 interval-8。
+- FT1 原图尺寸：COLMAP emit 用流式 header probe（计入单帧临时 `ParseMem` 后释放）
+  拟合帧 W/H 与轴内参。仅当探测尺寸各轴 ≤ 重建元数据时采纳探测尺寸；任一轴更大
+  时返回 `UnimplementedOption`（C++ 会 clamp 后再缩放解码像素，原生 RGB loader
+  不重采样且拒绝 reserved/decoded 不一致）。不提供 divisor/downscale 表面。
+- CLI 诊断：`spirula train-native-owner --dataset <colmap-dir> --steps <n>
+  [--eval-index <index> | --eval-mode all|fraction|interval|filename [--eval-interval <n>]]
+  [--seed <n>]`。无这些选项的既有入口和函数签名保留。
+- CLI 正式入口：`spirula train --dataset <colmap-dir> [--config <json>]
+  [--steps <n>] [--seed <n>]
+  [--eval-mode all|fraction|interval|filename [--eval-interval <n>]]`
+  （无 `--out`/`--checkpoint`/`--resume`）。走配置化原生路由；默认 medium 当前
+  在分配前拒绝未实现字段，不冒充可跑通。历史 `train --out` 不变。
+- 诊断 config（仅 `train-native-owner` / `--eval-index` 路径）明确采用已支持的非线性 Rec.709 RGB8、黑背景、无 appearance/
+  auxiliary/warp/EXIF 操作；保留原 CLI 的 cap32、SH1、FP32/nonfused 和非渐进
+  限制。该诊断入口不能表达默认 medium；正式 `train` 也不再把历史 schema5 SH0
+  估计器当作 native 生命周期上界。
+  FT1 输入切片的[契约与入口记录](ft1-input-split.md)仍在未合入 worktree；
+  FT0 冻结于 `bf62618`。此处显式留出规则不是参考默认 split/cache 策略等价证明。
+  原始无位姿图片不获支持。
 - UI/session mailbox 仍走既有无 eval 请求，snapshot 不存储本次指标；不另建 session
   状态机，不新增 CLI→IO/GPU/train 依赖。UI eval 和正式多帧/多场景评估仍开放。
 

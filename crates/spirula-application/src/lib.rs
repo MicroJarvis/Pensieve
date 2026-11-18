@@ -9,6 +9,7 @@
 
 mod bound;
 mod command;
+mod configured_native_train;
 mod dataset_ops;
 mod disk_log;
 mod event;
@@ -28,6 +29,9 @@ mod training_presentation;
 mod worker;
 
 pub use command::{Command, CommandPayload, SubmitOutcome};
+pub use configured_native_train::{
+    ConfiguredNativeTrainReport, ConfiguredNativeTrainRequest, run_configured_native_train,
+};
 pub use disk_log::{
     DiskLogConfig, DiskLogCounters, DiskLogHandle, DiskLogLimits, validate_file_stem,
 };
@@ -41,8 +45,9 @@ pub use limits::SessionLimits;
 pub use native_owner_bridge::{
     NATIVE_OWNER_BRIDGE_CONTRACT, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
     NativeOwnerBridgeReport, NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal,
-    preflight_native_owner_bridge, run_native_owner_bridge, run_native_owner_bridge_from_dataset,
-    run_native_owner_bridge_from_dataset_with_eval, run_native_owner_bridge_with_eval,
+    NativeOwnerDatasetOptions, preflight_native_owner_bridge, run_native_owner_bridge,
+    run_native_owner_bridge_from_dataset, run_native_owner_bridge_from_dataset_with_eval,
+    run_native_owner_bridge_from_dataset_with_options, run_native_owner_bridge_with_eval,
 };
 pub use native_owner_presentation::{
     NativeOwnerPresentation, NativeOwnerRunConfig, NativeOwnerRunPhase, NativeOwnerRunSnapshot,

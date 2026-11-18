@@ -11,11 +11,11 @@ use std::time::Instant;
 
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{CapabilityRequest, GpuContext};
-use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
+use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_dataset_budgeted};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeFixedViewEval, NativeModelOwnerBudgets,
     NativeModelOwnerStep, NativeModelOwnerStepResult, TrainPlan, TrainPlanRequest,
-    resolve_train_plan,
+    admit_plan_digest_verify, resolve_train_plan,
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
@@ -98,6 +98,24 @@ pub enum NativeOwnerBridgeEvent {
     Finished {
         steps_committed: u64,
         elapsed_ms: u64,
+    },
+    /// Setup-host admission only (formal configured route). Emitted after the
+    /// final setup admission that includes measured plan/config payload, and
+    /// before model allocation / Started. Not a full lifecycle contract.
+    SetupAdmitted {
+        setup_peak_bytes: u64,
+        allowed_host_bytes: u64,
+        allowed_device_bytes: u64,
+        prepared_input_bytes: u64,
+        plan_config_bytes: u64,
+        /// Formal outer effective_config clone retained across the bridge.
+        outer_config_bytes: u64,
+        model_initialization_peak_bytes: u64,
+        model_retained_bytes: u64,
+        optimizer_retained_bytes: u64,
+        lifecycle_retained_bytes: u64,
+        sampler_peak_bytes: u64,
+        trace_sink_bytes: u64,
     },
 }
 
@@ -200,6 +218,22 @@ impl NativeOwnerBridgeEvent {
             } => format!(
                 "{{\"event\":\"Finished\",\"steps_committed\":{steps_committed},\"elapsed_ms\":{elapsed_ms}}}\n"
             ),
+            Self::SetupAdmitted {
+                setup_peak_bytes,
+                allowed_host_bytes,
+                allowed_device_bytes,
+                prepared_input_bytes,
+                plan_config_bytes,
+                outer_config_bytes,
+                model_initialization_peak_bytes,
+                model_retained_bytes,
+                optimizer_retained_bytes,
+                lifecycle_retained_bytes,
+                sampler_peak_bytes,
+                trace_sink_bytes,
+            } => format!(
+                "{{\"event\":\"SetupAdmitted\",\"setup_peak_bytes\":{setup_peak_bytes},\"allowed_host_bytes\":{allowed_host_bytes},\"allowed_device_bytes\":{allowed_device_bytes},\"prepared_input_bytes\":{prepared_input_bytes},\"plan_config_bytes\":{plan_config_bytes},\"outer_config_bytes\":{outer_config_bytes},\"model_initialization_peak_bytes\":{model_initialization_peak_bytes},\"model_retained_bytes\":{model_retained_bytes},\"optimizer_retained_bytes\":{optimizer_retained_bytes},\"lifecycle_retained_bytes\":{lifecycle_retained_bytes},\"sampler_peak_bytes\":{sampler_peak_bytes},\"trace_sink_bytes\":{trace_sink_bytes}}}\n"
+            ),
         }
     }
 }
@@ -246,7 +280,32 @@ pub fn preflight_native_owner_bridge(
             "max_steps exceeds admitted plan iterations",
         ));
     }
-    request.plan.verify_digest()?;
+    let prepared_meta = request.prepared.retained_owned_payload_bytes(cancel)?;
+    let after_input = request
+        .budgets
+        .max_host_bytes
+        .checked_sub(prepared_meta)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "prepared_input_bytes",
+                format!(
+                    "prepared input {prepared_meta} exceeds host budget {}",
+                    request.budgets.max_host_bytes
+                ),
+            )
+        })?;
+    let plan_config = spirula_train::native_owner_plan_config_payload_bytes(
+        &request.plan,
+        &request.config,
+        &request.prepared.identity().digest,
+        cancel,
+    )?;
+    let digest_budget = after_input.checked_sub(plan_config).ok_or_else(|| err(
+        ErrorCode::AllocationFailed, "plan_config_bytes",
+        format!("plan/config/digest payload {plan_config} exceeds host remainder {after_input} after prepared input {prepared_meta}"),
+    ))?;
+    admit_plan_digest_verify(&request.plan, digest_budget, cancel)?;
     if request.plan.dataset.dataset_id != request.prepared.identity().digest {
         return Err(err(
             ErrorCode::IntegrityMismatch,
@@ -316,10 +375,40 @@ fn run_bridge_inner(
                 "event count overflow",
             )
         })?;
+    let prepared_input_bytes = request.prepared.retained_owned_payload_bytes(cancel)?;
+    if prepared_input_bytes > request.budgets.max_host_bytes {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "prepared_input_bytes",
+            format!(
+                "prepared input {prepared_input_bytes} exceeds host budget {}",
+                request.budgets.max_host_bytes
+            ),
+        ));
+    }
+    let plan_config_bytes = spirula_train::native_owner_plan_config_payload_bytes(
+        &request.plan,
+        &request.config,
+        &request.prepared.identity().digest,
+        cancel,
+    )?;
+    let host_after_input = request.budgets.max_host_bytes - prepared_input_bytes;
+    let batch_host = host_after_input
+        .checked_sub(plan_config_bytes)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "plan_config_bytes",
+                format!(
+                    "plan/config/digest payload {plan_config_bytes} exceeds host remainder \
+                 {host_after_input} after prepared input {prepared_input_bytes}"
+                ),
+            )
+        })?;
     let batch = spirula_train::resolve_native_train_batch_size(
         request.prepared.dataset(),
         &request.config,
-        request.budgets.max_host_bytes,
+        batch_host,
         cancel,
     )?
     .min(request.prepared.dataset().split.train.len());
@@ -730,6 +819,65 @@ fn json_number(value: f64) -> String {
     }
 }
 
+/// Loader/split options for the path-based native-owner entry.
+///
+/// Two mutually exclusive families:
+/// - [`Self::eval_index`]: single-frame diagnostic hold-out (historical).
+/// - [`Self::eval_mode`] / [`Self::eval_interval`]: IO-owned COLMAP split
+///   (`interval` / `fraction` / `filename` / `all`), applied before prepare.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeOwnerDatasetOptions {
+    pub eval_index: Option<usize>,
+    pub eval_mode: Option<String>,
+    pub eval_interval: Option<i32>,
+}
+
+impl NativeOwnerDatasetOptions {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let has_index = self.eval_index.is_some();
+        let has_mode = self.eval_mode.is_some();
+        let has_interval = self.eval_interval.is_some();
+        if has_index && (has_mode || has_interval) {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "eval",
+                "cannot combine --eval-index with --eval-mode/--eval-interval",
+            ));
+        }
+        if let Some(mode) = &self.eval_mode {
+            match mode.as_str() {
+                "all" | "fraction" | "interval" | "filename" => {}
+                _ => {
+                    return Err(err(
+                        ErrorCode::InvalidArgument,
+                        "eval_mode",
+                        "unknown eval_mode (expected all|fraction|interval|filename)",
+                    ));
+                }
+            }
+        }
+        if has_interval {
+            let mode = self.eval_mode.as_deref().unwrap_or("");
+            if mode != "interval" {
+                return Err(err(
+                    ErrorCode::InvalidArgument,
+                    "eval_interval",
+                    "--eval-interval requires --eval-mode interval",
+                ));
+            }
+            let interval = self.eval_interval.expect("checked");
+            if interval <= 0 {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "eval_interval",
+                    "eval_interval must be positive",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Opt-in path-based entry for CLI/UI: load COLMAP → prepare → admit plan →
 /// run the GPU bridge. Does not replace the historical training worker.
 pub fn run_native_owner_bridge_from_dataset(
@@ -739,11 +887,11 @@ pub fn run_native_owner_bridge_from_dataset(
     cancel: &CancelToken,
     on_event: impl FnMut(&NativeOwnerBridgeEvent),
 ) -> Result<NativeOwnerBridgeReport, DomainError> {
-    run_native_owner_bridge_from_dataset_options(
+    run_native_owner_bridge_from_dataset_with_options(
         dataset_path,
         max_steps,
         seed,
-        None,
+        NativeOwnerDatasetOptions::default(),
         cancel,
         on_event,
     )
@@ -759,33 +907,72 @@ pub fn run_native_owner_bridge_from_dataset_with_eval(
     cancel: &CancelToken,
     on_event: impl FnMut(&NativeOwnerBridgeEvent),
 ) -> Result<NativeOwnerBridgeReport, DomainError> {
-    run_native_owner_bridge_from_dataset_options(
+    run_native_owner_bridge_from_dataset_with_options(
         dataset_path,
         max_steps,
         seed,
-        Some(eval_index),
+        NativeOwnerDatasetOptions {
+            eval_index: Some(eval_index),
+            ..Default::default()
+        },
         cancel,
         on_event,
     )
 }
 
-fn run_native_owner_bridge_from_dataset_options(
+/// Diagnostic path: start from [`ColmapLoadConfig::default`], overlay eval
+/// options, then prepare. Preserves historical train-native-owner defaults
+/// (including `scene_center=none`).
+pub(crate) fn prepare_native_owner_dataset(
     dataset_path: &Path,
-    max_steps: u64,
-    seed: u64,
+    options: &NativeOwnerDatasetOptions,
+    cancel: &CancelToken,
+) -> Result<(PreparedDataset, Option<usize>), DomainError> {
+    options.validate()?;
+    let mut load_cfg = ColmapLoadConfig::default();
+    if let Some(mode) = &options.eval_mode {
+        load_cfg.eval_mode = mode.clone();
+        if mode != "all" {
+            load_cfg.split = "all".into();
+        }
+    }
+    if let Some(interval) = options.eval_interval {
+        load_cfg.eval_interval = interval;
+    }
+    prepare_native_owner_dataset_with_load(dataset_path, load_cfg, options.eval_index, cancel)
+}
+
+/// Shared prepare seam: load with an explicit [`ColmapLoadConfig`], optional
+/// diagnostic eval-index hold-out, then [`PreparedDataset::prepare`]. Split /
+/// scene / image paths are fixed before identity.
+pub(crate) fn prepare_native_owner_dataset_with_load(
+    dataset_path: &Path,
+    load_cfg: ColmapLoadConfig,
     eval_index: Option<usize>,
     cancel: &CancelToken,
-    on_event: impl FnMut(&NativeOwnerBridgeEvent),
-) -> Result<NativeOwnerBridgeReport, DomainError> {
+) -> Result<(PreparedDataset, Option<usize>), DomainError> {
+    prepare_native_owner_dataset_with_load_budgeted(
+        dataset_path,
+        load_cfg,
+        eval_index,
+        cancel,
+        u64::MAX,
+    )
+}
+
+/// Same as [`prepare_native_owner_dataset_with_load`] with an explicit shared
+/// host payload budget for COLMAP load peaks and prepared FrameContent/scratch.
+pub(crate) fn prepare_native_owner_dataset_with_load_budgeted(
+    dataset_path: &Path,
+    load_cfg: ColmapLoadConfig,
+    eval_index: Option<usize>,
+    cancel: &CancelToken,
+    memory_budget_bytes: u64,
+) -> Result<(PreparedDataset, Option<usize>), DomainError> {
     cancel.check()?;
-    if max_steps == 0 {
-        return Err(err(
-            ErrorCode::ValueOutOfRange,
-            "max_steps",
-            "max_steps must be positive",
-        ));
-    }
-    let mut loaded = load_colmap_dataset(dataset_path, &ColmapLoadConfig::default(), Some(cancel))?;
+    let mut loaded =
+        load_dataset_budgeted(dataset_path, &load_cfg, Some(cancel), memory_budget_bytes)?;
+    drop(load_cfg);
     if let Some(index) = eval_index {
         if index >= loaded.frames.len() || loaded.frames.len() < 2 {
             return Err(err(
@@ -807,8 +994,30 @@ fn run_native_owner_bridge_from_dataset_options(
         }
     }
     cancel.check()?;
-    let prepared = PreparedDataset::prepare(loaded, cancel)?;
+    let prepared = PreparedDataset::prepare_budgeted(loaded, cancel, memory_budget_bytes)?;
     cancel.check()?;
+    Ok((prepared, eval_index))
+}
+
+/// Path-based entry with shared COLMAP eval split and/or diagnostic eval-index.
+pub fn run_native_owner_bridge_from_dataset_with_options(
+    dataset_path: &Path,
+    max_steps: u64,
+    seed: u64,
+    options: NativeOwnerDatasetOptions,
+    cancel: &CancelToken,
+    on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<NativeOwnerBridgeReport, DomainError> {
+    cancel.check()?;
+    if max_steps == 0 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "max_steps",
+            "max_steps must be positive",
+        ));
+    }
+
+    let (prepared, eval_index) = prepare_native_owner_dataset(dataset_path, &options, cancel)?;
 
     let mut config = native_owner_cli_config(max_steps);
     if eval_index.is_some() {
@@ -894,7 +1103,7 @@ fn native_owner_cli_config(max_steps: u64) -> TrainConfig {
     }
 }
 
-fn dataset_summary_from_prepared(prepared: &PreparedDataset) -> DatasetSummary {
+pub(crate) fn dataset_summary_from_prepared(prepared: &PreparedDataset) -> DatasetSummary {
     let dataset = prepared.dataset();
     DatasetSummary {
         dataset_id: prepared.identity().digest.clone(),
@@ -910,3 +1119,7 @@ fn dataset_summary_from_prepared(prepared: &PreparedDataset) -> DatasetSummary {
 #[cfg(test)]
 #[path = "native_endpoint_eval_tests.rs"]
 mod endpoint_eval_tests;
+
+#[cfg(test)]
+#[path = "native_owner_prepare_tests.rs"]
+mod prepare_tests;

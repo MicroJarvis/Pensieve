@@ -3,7 +3,8 @@
 use crate::DomainError;
 use crate::config::{ChoiceKind, FieldSpec, field_spec};
 use crate::json_doc::{
-    JsonKind, JsonNumber, JsonValue, choice_error, format_f32, quote_json, range_error, shape_error,
+    CanonicalFloat, JsonKind, JsonNumber, JsonValue, choice_error, format_f32, format_numeric,
+    quote_json, range_error, shape_error,
 };
 
 pub(crate) enum Take<T> {
@@ -136,7 +137,7 @@ pub(crate) fn canonical_bool(value: bool) -> String {
 }
 
 pub(crate) fn canonical_i32(value: i32) -> String {
-    value.to_string()
+    format_numeric(format_args!("{value}"))
 }
 
 pub(crate) fn canonical_f32(value: f32) -> String {
@@ -162,16 +163,16 @@ pub(crate) fn canonical_opt_f32(value: Option<f32>) -> String {
 }
 
 pub(crate) fn canonical_vec3_i(value: &[i32; 3]) -> String {
-    format!("[{},{},{}]", value[0], value[1], value[2])
+    format_numeric(format_args!("[{},{},{}]", value[0], value[1], value[2]))
 }
 
 pub(crate) fn canonical_vec3_f(value: &[f32; 3]) -> String {
-    format!(
+    format_numeric(format_args!(
         "[{},{},{}]",
-        format_f32(value[0]),
-        format_f32(value[1]),
-        format_f32(value[2])
-    )
+        CanonicalFloat(value[0]),
+        CanonicalFloat(value[1]),
+        CanonicalFloat(value[2])
+    ))
 }
 
 pub(crate) fn check_choice(spec: &FieldSpec, value: &str) -> Result<(), DomainError> {

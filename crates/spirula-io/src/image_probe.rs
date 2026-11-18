@@ -11,9 +11,12 @@ use std::io::Read;
 use std::path::Path;
 
 use image::ImageDecoder;
-use spirula_core::{ContextKey, DomainError, ErrorCode};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 
 use crate::image_orient::{MAX_ENCODED_BYTES, MAX_IMAGE_PIXELS};
+
+/// Chunk size for streaming header probes (JPEG SOF scan / capped formats).
+const PROBE_READ_CHUNK: usize = 64 * 1024;
 
 fn err(code: ErrorCode, field: &str, msg: impl Into<String>) -> DomainError {
     DomainError::try_new(code, msg)
@@ -156,11 +159,11 @@ pub(crate) fn probe_image_size_bytes_hinted(
     Ok((w, h))
 }
 
-fn is_png(bytes: &[u8]) -> bool {
+pub(crate) fn is_png(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[..8] == [137, 80, 78, 71, 13, 10, 26, 10]
 }
 
-fn is_jpeg(bytes: &[u8]) -> bool {
+pub(crate) fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8
 }
 
@@ -178,7 +181,7 @@ fn is_tiff(bytes: &[u8]) -> bool {
             || (bytes[0] == b'M' && bytes[1] == b'M' && bytes[2] == 0 && bytes[3] == 42))
 }
 
-fn probe_png_ihdr(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
+pub(crate) fn probe_png_ihdr(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
     if bytes.len() < 24 {
         return Err(err(
             ErrorCode::MalformedRecord,
@@ -194,7 +197,7 @@ fn probe_png_ihdr(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
     Ok((w, h))
 }
 
-fn probe_bmp_header(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
+pub(crate) fn probe_bmp_header(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
     // BITMAPFILEHEADER (14) + DIB header size at offset 14.
     if bytes.len() < 18 {
         return Err(err(
@@ -249,7 +252,7 @@ fn probe_bmp_header(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
     Ok((w, h))
 }
 
-fn probe_jpeg_sof(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
+pub(crate) fn probe_jpeg_sof(bytes: &[u8]) -> Result<(u32, u32), DomainError> {
     let mut i = 2usize;
     while i + 3 < bytes.len() {
         if bytes[i] != 0xFF {
@@ -523,6 +526,228 @@ pub fn decode_rgb_auto(path: &Path) -> Result<DecodedRgb, DomainError> {
     decode_rgb_auto_bytes(&bytes)
 }
 
+/// Streaming dimension probe with caller-owned temporary capacity accounting.
+///
+/// `ensure_capacity(n)` must make room for an `n`-byte live scratch Vec and is
+/// invoked before each growth. `max_bytes` caps how much of the file may be
+/// read (derived from the caller's remaining load budget). Cancellation is
+/// observed between chunk reads. Does not retain the whole file when a short
+/// header (PNG IHDR / JPEG SOF / BMP) is enough.
+pub fn probe_image_size_streaming(
+    path: &Path,
+    max_bytes: u64,
+    cancel: Option<&CancelToken>,
+    mut ensure_capacity: impl FnMut(usize) -> Result<(), DomainError>,
+) -> Result<(u32, u32), DomainError> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    supported_ext(path)?;
+    let meta = fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            err(
+                ErrorCode::NotFound,
+                "path",
+                format!("missing {}", path.display()),
+            )
+        } else {
+            err(
+                ErrorCode::ReadFailed,
+                "path",
+                format!("stat {}: {e}", path.display()),
+            )
+        }
+    })?;
+    let file_len = meta.len();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut file = fs::File::open(path).map_err(|e| {
+        err(
+            ErrorCode::ReadFailed,
+            "path",
+            format!("open {}: {e}", path.display()),
+        )
+    })?;
+
+    if file_len > MAX_ENCODED_BYTES {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "encoded_bytes",
+            format!("{file_len} exceeds MAX_ENCODED_BYTES ({MAX_ENCODED_BYTES})"),
+        ));
+    }
+    let max_total = file_len.min(max_bytes);
+    if max_total == 0 && file_len > 0 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "image_probe",
+            "no remaining load budget for image header probe",
+        ));
+    }
+
+    let mut buf = Vec::new();
+    let mut admitted_cap = 0usize;
+    let mut read_more = |file: &mut fs::File, buf: &mut Vec<u8>| -> Result<usize, DomainError> {
+        if let Some(token) = cancel {
+            token.check()?;
+        }
+        if (buf.len() as u64) >= max_total {
+            if file_len > max_total {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "image_probe",
+                    format!("image header probe exhausted byte budget ({max_total})"),
+                ));
+            }
+            return Ok(0);
+        }
+        let room = (max_total as usize)
+            .saturating_sub(buf.len())
+            .min(PROBE_READ_CHUNK);
+        if room == 0 {
+            return Ok(0);
+        }
+        let need = buf.len() + room;
+        let additional = need.saturating_sub(buf.len());
+        if need > admitted_cap {
+            ensure_capacity(need)?;
+            admitted_cap = need;
+        }
+        if additional > 0 {
+            buf.try_reserve_exact(additional).map_err(|_| {
+                err(
+                    ErrorCode::ValueOutOfRange,
+                    "image_probe",
+                    "image probe scratch reservation failed",
+                )
+            })?;
+        }
+        let cap = buf.capacity();
+        if cap < need {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "image_probe",
+                format!("probe capacity {cap} below need {need}"),
+            ));
+        }
+        if cap > admitted_cap {
+            ensure_capacity(cap)?;
+            admitted_cap = cap;
+        }
+        let start = buf.len();
+        buf.resize(need, 0);
+        let n = file.read(&mut buf[start..need]).map_err(|e| {
+            err(
+                ErrorCode::ReadFailed,
+                "path",
+                format!("read {}: {e}", path.display()),
+            )
+        })?;
+        buf.truncate(start + n);
+        if let Some(token) = cancel {
+            token.check()?;
+        }
+        Ok(n)
+    };
+
+    let result = (|| -> Result<(u32, u32), DomainError> {
+        match ext.as_str() {
+            "png" => {
+                while buf.len() < 24 {
+                    let n = read_more(&mut file, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if !is_png(&buf) {
+                    return Err(err(ErrorCode::MalformedRecord, "png", "not a PNG stream"));
+                }
+                let (w, h) = probe_png_ihdr(&buf)?;
+                ensure_pixel_budget(w, h)?;
+                Ok((w, h))
+            }
+            "jpg" | "jpeg" => {
+                while buf.len() < 2 {
+                    let n = read_more(&mut file, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if !is_jpeg(&buf) {
+                    return Err(err(
+                        ErrorCode::MalformedRecord,
+                        "jpeg",
+                        "missing JPEG SOI magic",
+                    ));
+                }
+                loop {
+                    match probe_jpeg_sof(&buf) {
+                        Ok((w, h)) => {
+                            ensure_pixel_budget(w, h)?;
+                            return Ok((w, h));
+                        }
+                        Err(e) if e.code() == ErrorCode::MalformedRecord => {
+                            let n = read_more(&mut file, &mut buf)?;
+                            if n == 0 {
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            "bmp" => {
+                while buf.len() < 26 {
+                    let n = read_more(&mut file, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if !is_bmp(&buf) {
+                    return Err(err(ErrorCode::MalformedRecord, "bmp", "not a BMP stream"));
+                }
+                let (w, h) = probe_bmp_header(&buf)?;
+                ensure_pixel_budget(w, h)?;
+                Ok((w, h))
+            }
+            "tga" | "tif" | "tiff" | "exr" => {
+                if file_len > max_total {
+                    return Err(err(
+                        ErrorCode::ValueOutOfRange,
+                        "image_probe",
+                        format!(
+                            "{ext} probe needs up to {file_len} encoded bytes; budget allows {max_total}"
+                        ),
+                    ));
+                }
+                while (buf.len() as u64) < file_len.min(max_total) {
+                    let n = read_more(&mut file, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                ensure_encoded_budget(buf.len())?;
+                let (w, h) = probe_image_size_bytes_hinted(&buf, Some(ext.as_str()))?;
+                Ok((w, h))
+            }
+            _ => Err(err(
+                ErrorCode::UnsupportedFormat,
+                "path",
+                format!("unsupported image extension .{ext} in P3-F02"),
+            )),
+        }
+    })();
+    match result {
+        Ok(size) => Ok(size),
+        Err(e) => Err(e
+            .with_context(ContextKey::Path, path.display().to_string())
+            .expect("image probe path context")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +858,89 @@ mod tests {
     fn u32_max_dims_reject_before_alloc() {
         let e = ensure_pixel_budget(u32::MAX, u32::MAX).unwrap_err();
         assert_eq!(e.code(), ErrorCode::ValueOutOfRange);
+    }
+
+    fn jpeg_soi_com_then_sof(pad: usize, width: u16, height: u16) -> Vec<u8> {
+        assert!(pad <= (u16::MAX as usize) - 2);
+        let mut bytes = vec![0xFFu8, 0xD8];
+        let seglen = 2 + pad;
+        bytes.push(0xFF);
+        bytes.push(0xFE);
+        bytes.extend_from_slice(&(seglen as u16).to_be_bytes());
+        bytes.resize(bytes.len() + pad, 0x41);
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        bytes
+    }
+
+    #[test]
+    fn streaming_rejects_jpeg_without_soi_magic() {
+        let h = crate::TempHarness::new().unwrap();
+        let path = h.path().join("fake.jpg");
+        let mut bytes = vec![0x00u8, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+        bytes.extend_from_slice(&48u16.to_be_bytes());
+        bytes.extend_from_slice(&64u16.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        std::fs::write(&path, &bytes).unwrap();
+        let err =
+            probe_image_size_streaming(&path, MAX_ENCODED_BYTES, None, |_| Ok(())).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::MalformedRecord);
+        assert!(
+            format!("{err}").contains("SOI"),
+            "expected SOI magic failure, got {err}"
+        );
+    }
+
+    #[test]
+    fn streaming_jpeg_grows_across_chunks_and_refuses_short_budget() {
+        let h = crate::TempHarness::new().unwrap();
+        let path = h.path().join("padded.jpg");
+        let pad = PROBE_READ_CHUNK - 6;
+        let bytes = jpeg_soi_com_then_sof(pad, 64, 48);
+        assert!(bytes.len() > PROBE_READ_CHUNK);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut peaks = Vec::new();
+        let (w, hgt) = probe_image_size_streaming(&path, bytes.len() as u64, None, |n| {
+            peaks.push(n);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((w, hgt), (64, 48));
+        assert!(
+            peaks.iter().any(|&n| n > PROBE_READ_CHUNK),
+            "expected multi-chunk growth admissions, got {peaks:?}"
+        );
+
+        let short = (PROBE_READ_CHUNK as u64) / 2;
+        let err = probe_image_size_streaming(&path, short, None, |_| Ok(())).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+    }
+
+    #[test]
+    fn streaming_png_budget_exhaustion_differs_from_truncation() {
+        let h = crate::TempHarness::new().unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&64u32.to_be_bytes());
+        bytes.extend_from_slice(&48u32.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bytes.resize(4096, 0x5A);
+
+        let padded = h.path().join("padded.png");
+        std::fs::write(&padded, &bytes).unwrap();
+        let budget_err = probe_image_size_streaming(&padded, 16, None, |_| Ok(())).unwrap_err();
+        assert_eq!(budget_err.code(), ErrorCode::ValueOutOfRange);
+
+        let trunc = h.path().join("trunc.png");
+        std::fs::write(&trunc, &bytes[..16]).unwrap();
+        let trunc_err =
+            probe_image_size_streaming(&trunc, MAX_ENCODED_BYTES, None, |_| Ok(())).unwrap_err();
+        assert_eq!(trunc_err.code(), ErrorCode::MalformedRecord);
     }
 
     #[test]

@@ -96,6 +96,84 @@ step budgeting and full legacy CLI resume are also outside this slice.
 P5-F02 stays current; no final PSNR, wall-time or complete S01.3 acceptance is
 claimed from these resource tests.
 
+## FT1 native setup admission
+
+The native owner now uses `NativeOwnerSetupBounds` before allocating its model,
+optimizer, uniform sampler and trace ring. It derives initialized count,
+allocated capacity and complete SH/SB storage from `ReferenceModelLayout`;
+initialization scratch and simultaneous retained owners contribute separate
+stage peaks. `with_prepared_input` and `with_plan_config_bytes` compose the
+immutable prepared dataset / frame-content payload and the retained
+plan+config+prepared-digest copies (typed shells + inspectable capacities;
+Vec shell behind `Arc<Vec<FrameContent>>` charged once; BTreeMap
+nodes/unused slots and Arc control blocks outside; targets counted once) so
+setup peak is
+`prepared_input + plan_config + max(init, simultaneous_without_live)`.
+Formal aux header scratch, bridge/constructor batch preflight,
+init/lifecycle/sampler/sink, and every runtime `retained_step_owner_bytes`
+path deduct that live metadata first without rewriting the public
+`image_identity_bytes() -> u64` API. See
+[native owner](native-model-owner-step.md) and [FT1 evidence](ft1-input-split.md).
+
+`NativeOwnerSetupBounds` remains a model/setup-stage bound, separate from the
+schema-5 historical step contract above. Plan integrity is an earlier, disjoint
+startup stage: constructor admission takes the larger of setup and
+`prepared_input + plan_config + plan_integrity_scratch`. Small fixtures can be
+dominated by config parsing rather than model allocation. Exact/minus-one tests
+exercise both boundaries; the raw setup bound alone does not promise that the
+entire constructor can run within it. Signed plans/checkpoints are unchanged.
+
+Formal `spirula train` uses two-phase
+setup admission: early reject charges prepared input plus pre-plan material
+(`size_of::<MaterializedConfig>() - size_of::<TrainConfig>()` + TrainConfig
+payload once + unknown Vec backing + preset capacity) before GPU; after
+capability, unknown/preset move into the plan request and are released, then
+final admission measures the owner config **clone** capacities and the outer
+retained `effective_config`, separately admits integrity scratch, emits one `SetupAdmitted`
+(`prepared_input_bytes`, `plan_config_bytes`, `outer_config_bytes`), and only
+then starts the bridge/model. Dataset paths move rather than clone; request
+config/eval strings are charged while materializing and released before prepare.
+
+The FT1 configured native path also admits these managed lifetimes:
+
+- Config: same-handle file metadata and capped cancellable reads reject truncation
+  and growth. Allocation-free JSON/document bounds include source, tree, default
+  and assigned string copies, root slots and occupied seen keys. Consuming
+  training parts releases source/baseline and moves unknown strings. Canonical
+  output has exact reserved backing; numeric fragments use bounded stack formatting.
+- Strategy: the new bounded path reuses presets/macros and restores explicit
+  fields through the existing codec one field at a time. It admits config clones,
+  literal assignments and per-field parse scratch; the historical strategy reader
+  and pinned source evidence remain unchanged.
+- Input: shared COLMAP parse charges previous tables while the next raw file
+  overlaps. Prepare admits parsed input, frame-content backing and its actual
+  64 KiB hash buffer before scanning; retained capacities are checked afterward.
+- Plan: canonical serialization is admitted before producing its text, then
+  validation/resolve copies and catalog-derived consumers are admitted. Digest
+  streaming needs sort-index backing plus 64-byte hex output. Integrity validation
+  deducts prepared input and retained plan/config first.
+- Loader/step: future occupied typed BTree entries, exact deque/worker backing and
+  typed loader shells are admitted at construction. Decode reserves the existing
+  cache/in-flight envelope; exclusive synchronous B1 graph execution instead
+  charges quiescent cache plus owned RGB/path. Before default loss allocation,
+  B1 compares the loss-stage peak with the remaining host budget and trims only
+  enough unpinned LRU RGB cache to cover a reclaimable deficit. The trim rejects
+  queued/pending/in-flight work and cancellation, visits each initial entry at
+  most once, and credits only capacities actually dropped. Pinned RGB, owned
+  output, metadata and deque backing stay charged. Both CPU and GPU loss paths
+  propagate the credited remainder into subsequent scoring/backward/update;
+  conservative split-batch paths retain their original envelope. No cache or
+  owner limit is raised. Render/loss/update deduct resident
+  input, plan/config, model/lifecycle, sampler, trace and loader payloads.
+
+Host/device caps remain 512 MiB each. These bounds cover inspectable managed
+payload, excluding allocator/RSS, opaque BTree nodes, Arc control blocks, worker
+stacks and driver-internal allocations. Appearance, growth, persistence and
+default-medium execution remain later FT stages; this does not close full S01.3.
+Final commands and evidence are recorded in [FT1](ft1-input-split.md).
+
+## Historical schema-5 verification
+
 2026-11-02, macOS / Apple M5 Max / Metal:
 
 - Old implementation: three of four initial admission regressions failed

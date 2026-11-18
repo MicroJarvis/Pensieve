@@ -19,7 +19,7 @@ use spirula_gpu::GpuContext;
 use spirula_render::PixelGradient;
 use std::mem::size_of;
 
-fn err(code: ErrorCode, message: &str) -> DomainError {
+fn err(code: ErrorCode, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
         .expect("default loss")
         .with_context(ContextKey::Field, "native_default_loss")
@@ -300,9 +300,24 @@ fn preflight_one_scale(
         gpu = gpu.max(b.gpu_peak_bytes);
     }
     if host > budget_host {
+        let ssim = if needs_ssim_pass(weights) {
+            NativeSsimBounds::for_shape_with_blur(width, height, weights.blur_tolerance > 0.0)
+                .map(|b| b.host_peak_bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         return Err(err(
             ErrorCode::AllocationFailed,
-            "whole loss graph host peak exceeds budget",
+            format!(
+                "whole loss graph host peak {host} exceeds budget {budget_host} \
+                 ({width}x{height}, rgb_host_peak={}, rgb_retained={}, ssim_host_peak={ssim}, \
+                 raw_score={}, blur_tol={})",
+                rgb.host_peak_bytes,
+                rgb.retained_host_bytes,
+                weights.raw_score.enabled,
+                weights.blur_tolerance
+            ),
         ));
     }
     if let Some(ctx) = ctx {
@@ -316,13 +331,19 @@ fn preflight_one_scale(
         if total > budget_gpu || account.budget_limit.is_some_and(|v| total > v) {
             return Err(err(
                 ErrorCode::AllocationFailed,
-                "whole loss graph GPU peak plus caller exceeds budget",
+                format!(
+                    "whole loss graph GPU peak {gpu} plus caller {} exceeds budget {budget_gpu} \
+                     ({width}x{height})",
+                    account.current_bytes
+                ),
             ));
         }
     } else if gpu > budget_gpu {
         return Err(err(
             ErrorCode::AllocationFailed,
-            "whole loss graph GPU peak exceeds budget",
+            format!(
+                "whole loss graph GPU peak {gpu} exceeds budget {budget_gpu} ({width}x{height})"
+            ),
         ));
     }
     Ok(())

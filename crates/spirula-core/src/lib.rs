@@ -23,6 +23,7 @@ mod color_space;
 mod config;
 mod config_bind;
 mod config_doc;
+mod config_payload;
 mod config_value;
 mod distortion_fit;
 mod error;
@@ -57,6 +58,14 @@ pub use config::{
 };
 pub use config_doc::{
     LoadedTrainConfig, TRAIN_CONFIG_SCHEMA_VERSION, UnknownField, field_catalog_json,
+    train_config_current_json_byte_len, train_config_current_json_peak_bound_bytes,
+    train_config_document_parse_bound_bytes,
+};
+pub use config_payload::{
+    F32_CANONICAL_DISPLAY_MAX_BYTES, TRAIN_CONFIG_STRING_FIELD_COUNT, TRAIN_CONFIG_STRING_FIELDS,
+    for_each_train_config_string_field, option_string_capacity_bytes, quote_json_upper_bound_bytes,
+    string_capacity_bytes, train_config_default_owned_payload_bytes,
+    train_config_owned_payload_bytes, unknown_fields_backing_bytes,
 };
 pub use distortion_fit::{
     FitOptions, FitResult, FitTarget, FittedWithSource, K_EXACT_FIT_PX, SourceProject,
@@ -67,7 +76,7 @@ pub use error::{
     EXIT_USAGE, ErrorCategory, ErrorCode, InvalidMessage, ProcessStage, UnknownContextKey,
     UnknownErrorCode, UserAction, process_exit_code,
 };
-pub use json_doc::{JsonKind, JsonNumber, JsonValue, parse_json};
+pub use json_doc::{JsonKind, JsonNumber, JsonValue, json_parse_payload_bound_bytes, parse_json};
 pub use math::{
     Mat3, Quat, Vec2, Vec3, mat3_column_major, mat3_row_major, quat_rotate, quat_to_rotation,
     quat_wxyz, quat_xyzw, try_inverse, try_mat_mul, try_mat_vec, try_mat3_column_major,

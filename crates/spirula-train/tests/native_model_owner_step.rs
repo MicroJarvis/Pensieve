@@ -796,7 +796,8 @@ fn injected_commit_admit_sink_failure_does_not_start_update() {
     let cursor = owner.sampler().cursor;
     let epoch = owner.sampler().epoch;
     // Rejecting sink: base retained already equals max, so any event is oversized.
-    let rejecting = BoundedSamplerTraceSink::try_new(64, 128).unwrap();
+    let empty = BoundedSamplerTraceSink::empty_storage_bound_bytes(64).unwrap();
+    let rejecting = BoundedSamplerTraceSink::try_new(64, empty).unwrap();
     owner.inject_next_commit_admit_sink(rejecting);
     let err = owner
         .execute_gpu(&mut ctx, &cancel)

@@ -34,6 +34,59 @@ fn deterministic_state_roundtrip_and_decode() {
 }
 
 #[test]
+fn pressure_trim_preserves_owned_rgb_and_schedule_across_cache_turnover() {
+    let cancel = CancelToken::new();
+    let mut parsed = dataset();
+    let original = parsed.frames[0].clone();
+    parsed.frames = (0..9)
+        .map(|index| {
+            let mut frame = original.clone();
+            frame.image_id = index + 1;
+            frame
+        })
+        .collect();
+    parsed.split.train = (0..parsed.frames.len()).collect();
+    let frame_bytes = u64::from(original.width) * u64::from(original.height) * 3;
+    let loader = BoundedDatasetLoader::new(
+        parsed,
+        BoundedLoaderConfig {
+            cache_byte_cap: frame_bytes * 4,
+            in_flight_decode_byte_cap: frame_bytes * 2,
+            prefetch_queue_cap: 1,
+            worker_count: 1,
+            seed: 42,
+        },
+    )
+    .unwrap();
+    let mut sampler = loader.new_sampler().unwrap();
+    let mut released_total = 0u64;
+    let mut expected_rgb = None;
+    for _ in 0..3 {
+        while sampler.remaining() > 0 {
+            let expected_id = sampler.frame_indices[sampler.cursor];
+            let frame = loader.next(&mut sampler, Some(&cancel)).unwrap();
+            assert_eq!(frame.frame_index, expected_id);
+            let cursor = sampler.clone();
+            let before = loader.quiescent_retained_payload_bytes().unwrap();
+            let released = loader
+                .trim_quiescent_cache_to_retained_payload(frame_bytes * 2, Some(&cancel))
+                .unwrap();
+            let after = loader.quiescent_retained_payload_bytes().unwrap();
+            assert_eq!(released, before - after);
+            assert!(loader.metrics().cache_bytes <= frame_bytes * 2);
+            assert_eq!(sampler, cursor);
+            let expected = expected_rgb.get_or_insert_with(|| frame.rgb.clone());
+            assert_eq!(&frame.rgb, expected);
+            released_total += released;
+        }
+        sampler.next_epoch();
+    }
+    assert!(released_total >= frame_bytes * 20);
+    assert!(loader.metrics().cache_misses >= 20);
+    assert_eq!(loader.metrics().in_flight_bytes, 0);
+}
+
+#[test]
 fn over_budget_and_cancel_are_typed() {
     let ds = dataset();
     let err = BoundedDatasetLoader::new(
@@ -218,7 +271,11 @@ fn indexed_prepared_read_shares_pixels_without_sampler_and_rejects_before_schedu
     assert!(first.is_native_rgb8());
     assert_eq!(first.rgb().as_ptr(), second.rgb().as_ptr());
     assert_eq!(sampler.to_json(), before);
-    assert_eq!(loader.indexed_payload_bound_bytes().unwrap(), 4 << 20);
+    let meta = loader.predecode_metadata_bound_bytes().unwrap();
+    assert_eq!(
+        loader.indexed_payload_bound_bytes().unwrap(),
+        (4 << 20) + meta
+    );
     assert!(first.retained_rgb_bytes() <= bytes);
     let canceled = CancelToken::new();
     canceled.request(CancelReason::User);
@@ -296,4 +353,30 @@ fn oversized_heldout_decode_is_error_instead_of_endless_backpressure() {
     );
     assert_eq!(loader.metrics().cache_entries, 0);
     assert_eq!(loader.metrics().queue_count, 0);
+}
+
+#[test]
+fn quiescent_payload_after_sync_next_matches_cache_capacity() {
+    let ds = dataset();
+    let mut sampler = SamplerState::from_dataset(&ds, 11).unwrap();
+    let loader = BoundedDatasetLoader::new(
+        ds,
+        BoundedLoaderConfig {
+            worker_count: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let frame = loader.next(&mut sampler, None).unwrap();
+    let quiescent = loader.quiescent_retained_payload_bytes().unwrap();
+    let meta = loader.predecode_metadata_bound_bytes().unwrap();
+    assert_eq!(quiescent, loader.metrics().cache_bytes + meta);
+    assert!(frame.retained_rgb_bytes() >= frame.rgb.len() as u64);
+    assert_eq!(loader.metrics().in_flight_bytes, 0);
+    assert_eq!(loader.metrics().queue_count, 0);
+    let indexed = loader.indexed_payload_bound_bytes().unwrap();
+    assert!(
+        indexed > quiescent + frame.retained_owned_payload_bytes(),
+        "decode envelope must exceed post-decode live charge"
+    );
 }

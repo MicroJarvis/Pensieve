@@ -469,6 +469,7 @@ fn apply_event_to_snapshot(snap: &mut NativeOwnerRunSnapshot, event: &NativeOwne
         // Current formal mailbox does not request eval; direct diagnostic API
         // consumers receive the typed result. No metric is mislabeled as progress.
         NativeOwnerBridgeEvent::Evaluated { .. } => {}
+        NativeOwnerBridgeEvent::SetupAdmitted { .. } => {}
         NativeOwnerBridgeEvent::Failed { after_steps, error } => {
             snap.phase = NativeOwnerRunPhase::Failed;
             snap.step = *after_steps;

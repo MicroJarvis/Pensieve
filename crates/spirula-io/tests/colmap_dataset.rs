@@ -998,5 +998,192 @@ fn load_budget_injection_preserves_normal_results() {
     assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
 }
 
+#[test]
+fn asymmetric_metadata_fits_per_axis_intrinsics_without_rewriting_bytes() {
+    let h = TempHarness::new().unwrap();
+    let d = h.path().join("mismatch");
+    fs::create_dir_all(d.join("images")).unwrap();
+    fs::copy(tiny().join("images/tiny.png"), d.join("images/tiny.png")).unwrap();
+    fs::write(
+        d.join("cameras.txt"),
+        "1 PINHOLE 128 100 200.0 180.0 64.0 50.0\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("images.txt"),
+        "1 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 tiny.png\n\n",
+    )
+    .unwrap();
+    let before = fs::metadata(d.join("images/tiny.png")).unwrap().len();
+    let ds = load_colmap_dataset(&d, &ColmapLoadConfig::default(), None).unwrap();
+    assert_eq!(ds.frames[0].width, 64);
+    assert_eq!(ds.frames[0].height, 48);
+    assert!((ds.frames[0].intrins[0] - 100.0).abs() < 1e-5);
+    assert!((ds.frames[0].intrins[1] - 86.4).abs() < 1e-5);
+    assert!((ds.frames[0].intrins[2] - 32.0).abs() < 1e-5);
+    assert!((ds.frames[0].intrins[3] - 24.0).abs() < 1e-5);
+    assert_eq!(ds.cameras[&1].width, 128);
+    assert_eq!(ds.cameras[&1].height, 100);
+    assert_eq!(
+        fs::metadata(d.join("images/tiny.png")).unwrap().len(),
+        before
+    );
+}
+
+#[test]
+fn image_larger_than_metadata_is_rejected_without_resampling() {
+    let h = TempHarness::new().unwrap();
+    let d = h.path().join("upscale");
+    fs::create_dir_all(d.join("images")).unwrap();
+    fs::copy(tiny().join("images/tiny.png"), d.join("images/tiny.png")).unwrap();
+    fs::write(
+        d.join("cameras.txt"),
+        "1 PINHOLE 32 24 50.0 50.0 16.0 12.0\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("images.txt"),
+        "1 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 tiny.png\n\n",
+    )
+    .unwrap();
+    let err = load_colmap_dataset(&d, &ColmapLoadConfig::default(), None).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+}
+
+#[test]
+fn padded_png_probe_respects_tight_budget_and_cancel() {
+    let h = TempHarness::new().unwrap();
+    let d = h.path().join("padded");
+    fs::create_dir_all(d.join("images")).unwrap();
+    let mut png = fs::read(tiny().join("images/tiny.png")).unwrap();
+    let header_len = png.len();
+    let padded_len = png.len() + 2 * 1024 * 1024;
+    png.resize(padded_len, 0);
+    fs::write(d.join("images/tiny.png"), &png).unwrap();
+    fs::write(
+        d.join("cameras.txt"),
+        "1 PINHOLE 64 48 100.0 100.0 32.0 24.0\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("images.txt"),
+        "1 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 tiny.png\n\n",
+    )
+    .unwrap();
+
+    let tight = (header_len as u64) + 512 * 1024;
+    assert!(tight < padded_len as u64);
+    let ok = load_colmap_dataset_budgeted(&d, &ColmapLoadConfig::default(), None, tight).unwrap();
+    assert_eq!((ok.frames[0].width, ok.frames[0].height), (64, 48));
+
+    let cancel = CancelToken::new();
+    let _ = cancel.request(CancelReason::User);
+    let err = load_colmap_dataset(&d, &ColmapLoadConfig::default(), Some(&cancel)).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Canceled);
+}
+
+#[test]
+fn truck_interval8_optional_via_env() {
+    let Some(root) = std::env::var_os("SPIRULA_TRUCK_DATASET").map(PathBuf::from) else {
+        return;
+    };
+    assert!(
+        root.is_dir(),
+        "SPIRULA_TRUCK_DATASET is set but not a directory: {}",
+        root.display()
+    );
+    let cfg = ColmapLoadConfig {
+        eval_mode: "interval".into(),
+        eval_interval: 8,
+        split: "all".into(),
+        ..Default::default()
+    };
+    let loaded = load_colmap_dataset(&root, &cfg, None).unwrap();
+    assert_eq!(loaded.frames.len(), 251);
+    assert_eq!(loaded.split.train.len(), 219);
+    assert_eq!(loaded.split.eval.len(), 32);
+    let expected_held: Vec<String> = (0..32).map(|i| format!("{:06}.jpg", 1 + i * 8)).collect();
+    let held: Vec<String> = loaded
+        .split
+        .eval
+        .iter()
+        .map(|&i| {
+            Path::new(&loaded.frames[i].name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(held, expected_held);
+    for &i in &loaded.split.train {
+        assert!(
+            !loaded.split.eval.contains(&i),
+            "train index {i} must be disjoint from eval"
+        );
+    }
+    assert_eq!(
+        (loaded.frames[0].width, loaded.frames[0].height),
+        (979, 546)
+    );
+}
+
+#[test]
+fn interval_split_excludes_exact_heldout_basenames_from_train() {
+    let names: Vec<String> = (0..16).map(|i| format!("/ds/{i:06}.jpg")).collect();
+    let cfg = SplitConfig {
+        eval_mode: "interval".into(),
+        eval_interval: 8,
+        split: "all".into(),
+        ..Default::default()
+    };
+    let plan = compute_splits(&names, &cfg).unwrap();
+    assert_eq!(plan.eval.len(), 2);
+    let held: Vec<&str> = plan
+        .eval
+        .iter()
+        .map(|&i| {
+            Path::new(&names[plan.emit[i]])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(held, ["000000.jpg", "000008.jpg"]);
+    for &i in &plan.train {
+        assert!(!plan.eval.contains(&i));
+    }
+    assert_eq!(plan.train.len(), 14);
+}
+
+#[test]
+fn corrupt_image_header_rejects_during_fit() {
+    let h = TempHarness::new().unwrap();
+    let d = h.path().join("bad");
+    fs::create_dir_all(d.join("images")).unwrap();
+    fs::write(d.join("images/tiny.png"), b"not-a-png").unwrap();
+    fs::write(
+        d.join("cameras.txt"),
+        "1 PINHOLE 64 48 100.0 100.0 32.0 24.0\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("images.txt"),
+        "1 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 tiny.png\n\n",
+    )
+    .unwrap();
+    let err = load_colmap_dataset(&d, &ColmapLoadConfig::default(), None).unwrap_err();
+    assert_ne!(err.code(), ErrorCode::Canceled);
+}
+
+#[test]
+fn fit_honors_cancel_token() {
+    let cancel = CancelToken::new();
+    let _ = cancel.request(CancelReason::User);
+    let err =
+        load_colmap_dataset(&tiny(), &ColmapLoadConfig::default(), Some(&cancel)).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Canceled);
+}
+
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}

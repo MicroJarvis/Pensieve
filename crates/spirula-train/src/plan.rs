@@ -6,12 +6,13 @@
 //! only explicitly resolved fields are executable behavior.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use spirula_core::{
-    ContextKey, DomainError, ErrorCode, JsonKind, JsonNumber, LoadedTrainConfig,
-    TRAIN_CONFIG_FIELDS, TrainConfig, UnknownField, parse_json,
+    CancelToken, ContextKey, DomainError, ErrorCode, JsonKind, JsonNumber, LoadedTrainConfig,
+    TRAIN_CONFIG_FIELDS, TrainConfig, UnknownField, json_parse_payload_bound_bytes, parse_json,
 };
 use spirula_gpu::{
     AdapterCapabilities, AdapterClass, AdapterIdentity, AdapterLimits, BackendKind, CapabilityId,
@@ -577,6 +578,74 @@ impl TrainPlan {
     pub fn compute_digest(&self) -> Result<String, DomainError> {
         self.validate_format()?;
         validate_digest_version(&self.digest_version)?;
+        let cancel = CancelToken::new();
+        let mut hasher = Sha256::new();
+        write_canonical_digest_payload(self, &cancel, &mut DigestWriter(&mut hasher))?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = hasher.finalize();
+        let mut out = String::new();
+        out.try_reserve_exact(64).map_err(|_| {
+            error(
+                ErrorCode::AllocationFailed,
+                "digest",
+                "digest hex reserve failed",
+            )
+        })?;
+        if out.capacity() != 64 {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "digest",
+                "digest hex capacity exceeds admitted bytes",
+            ));
+        }
+        for byte in digest {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0xf) as usize] as char);
+        }
+        debug_assert_eq!(out.len(), 64);
+        Ok(out)
+    }
+
+    /// Exact canonical digest payload byte length (streaming; no `Value` tree).
+    #[cfg(test)]
+    pub(crate) fn canonical_payload_byte_len(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<u64, DomainError> {
+        let mut counter = ByteCountWriter::default();
+        write_canonical_digest_payload(self, cancel, &mut counter)?;
+        Ok(counter.0)
+    }
+
+    /// Transient scratch for [`Self::verify_digest`] / [`Self::compute_digest`]:
+    /// stable-sort index vec, streaming write, and hex output shell.
+    pub(crate) fn digest_verify_scratch_bytes(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<u64, DomainError> {
+        cancel.check()?;
+        let sort = (self.unknown_fields.len() as u64)
+            .checked_mul(std::mem::size_of::<usize>() as u64)
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "digest sort scratch overflow",
+                )
+            })?;
+        sort.checked_add(64).ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "digest verify scratch overflow",
+            )
+        })
+    }
+
+    #[cfg(test)]
+    fn compute_digest_via_value_tree(&self) -> Result<String, DomainError> {
+        self.validate_format()?;
+        validate_digest_version(&self.digest_version)?;
         let bytes = serde_json::to_vec(&self.payload_value()).map_err(|_| {
             error(
                 ErrorCode::Internal,
@@ -674,7 +743,7 @@ impl TrainPlan {
         Ok(result)
     }
 
-    fn validate_format(&self) -> Result<(), DomainError> {
+    pub(crate) fn validate_format(&self) -> Result<(), DomainError> {
         if self.schema_version != self.format.schema_version()
             || (self.format == PlanFormat::LegacyV1
                 && (!self.field_consumers.is_empty()
@@ -986,7 +1055,7 @@ fn validate_numeric_and_combinations(config: &TrainConfig) -> Result<(), DomainE
     Ok(())
 }
 
-fn validate_digest_version(version: &str) -> Result<(), DomainError> {
+pub(crate) fn validate_digest_version(version: &str) -> Result<(), DomainError> {
     if version != TRAIN_PLAN_DIGEST_VERSION {
         return Err(error(
             ErrorCode::UnsupportedVersion,
@@ -995,6 +1064,414 @@ fn validate_digest_version(version: &str) -> Result<(), DomainError> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn unknown_fields_validate_peak_bytes(
+    fields: &[UnknownField],
+    cancel: &CancelToken,
+) -> Result<u64, DomainError> {
+    cancel.check()?;
+    let mut total = (fields.len() as u64)
+        .checked_mul(size_of::<String>() as u64)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "unknown field name shell overflow",
+            )
+        })?;
+    for field in fields {
+        cancel.check()?;
+        total = total
+            .checked_add(field.name.capacity() as u64)
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "unknown field name overflow",
+                )
+            })?;
+        let raw = json_parse_payload_bound_bytes(&field.raw, cancel)?;
+        total = total.checked_add(raw).ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "unknown field raw parse bound overflow",
+            )
+        })?;
+    }
+    cancel.check()?;
+    Ok(total)
+}
+
+const U64_BINDING_TEXT_MAX: u64 = 20;
+
+pub(crate) fn field_consumers_catalog_peak_from_resolved(
+    resolved: &ResolvedTrainOptions,
+    preset: &str,
+    cancel: &CancelToken,
+) -> Result<u64, DomainError> {
+    cancel.check()?;
+    let count = TRAIN_CONFIG_FIELDS.len().saturating_add(1);
+    let mut total = (count as u64)
+        .checked_mul(size_of::<FieldConsumerBinding>() as u64)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "field consumers vec overflow",
+            )
+        })?;
+    for spec in TRAIN_CONFIG_FIELDS {
+        cancel.check()?;
+        total = total.checked_add(spec.name.len() as u64).ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "field name overflow",
+            )
+        })?;
+        let (role, consumer, resolved_cap) =
+            field_consumer_binding_text_caps_from_resolved(spec.name, resolved)?;
+        total = total
+            .checked_add(role.len() as u64)
+            .and_then(|v| v.checked_add(consumer.len() as u64))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "field consumer literal overflow",
+                )
+            })?;
+        if let Some(cap) = resolved_cap {
+            total = total.checked_add(cap).ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "field consumer resolved overflow",
+                )
+            })?;
+        }
+        total = total
+            .checked_add(field_consumer_rewrite_peak_bytes(spec.name))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "consumer rewrite overflow",
+                )
+            })?;
+    }
+    total = total
+        .checked_add("preset".len() as u64)
+        .and_then(|v| v.checked_add("planned".len() as u64))
+        .and_then(|v| v.checked_add("strategy.preset".len() as u64))
+        .and_then(|v| v.checked_add(preset.len() as u64))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "preset consumer overflow",
+            )
+        })?;
+    cancel.check()?;
+    Ok(total)
+}
+
+fn field_consumer_binding_text_caps_from_resolved(
+    field: &str,
+    resolved: &ResolvedTrainOptions,
+) -> Result<(&'static str, &'static str, Option<u64>), DomainError> {
+    if matches!(
+        field,
+        "max_steps"
+            | "means_lr"
+            | "means_lr_final"
+            | "scales_lr"
+            | "scales_lr_final"
+            | "quats_lr"
+            | "opacities_lr"
+            | "features_dc_lr"
+    ) {
+        return Ok((
+            "executable",
+            "step.scheduled_adam_options",
+            Some(U64_BINDING_TEXT_MAX),
+        ));
+    }
+    if matches!(
+        field,
+        "l1_weight"
+            | "l2_weight"
+            | "l1_weight_y"
+            | "l2_weight_y"
+            | "l2_weight_u"
+            | "l2_weight_v"
+            | "ssim_lambda"
+            | "perceptual_loss"
+            | "loss_saturation_threshold"
+            | "num_loss_scales"
+            | "loss_scale_min_pixels"
+    ) {
+        return Ok((
+            "executable",
+            "step.configured_image_loss",
+            Some(U64_BINDING_TEXT_MAX),
+        ));
+    }
+    let caps = match field {
+        "primitive" => (
+            "admission_resolved",
+            "plan.resolved.primitive",
+            Some(resolved.primitive.capacity() as u64),
+        ),
+        "sh_degree" => (
+            "admission_resolved",
+            "plan.resolved.sh_degree",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "num_iterations" => (
+            "executable",
+            "worker.stop_iterations",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "eval_interval" => (
+            "executable",
+            "worker.evaluate_after",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "train_split_fraction" => (
+            "admission_resolved",
+            "plan.resolved.train_split_percent",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "validation_fraction" => (
+            "admission_resolved",
+            "plan.resolved.validation_split_percent",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "cap_max" => (
+            "admission_resolved",
+            "plan.resolved.max_splats",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "max_train_batch_size" => ("executable", "worker.batch_cap", Some(U64_BINDING_TEXT_MAX)),
+        "perceptual_loss" => (
+            "admission_resolved",
+            "plan.resolved.loss",
+            Some(resolved.loss.capacity() as u64),
+        ),
+        "quality" => (
+            "planned",
+            "strategy.quality_macro",
+            Some(
+                spirula_core::field_spec("quality")
+                    .expect("quality")
+                    .choices
+                    .split('|')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0) as u64,
+            ),
+        ),
+        _ => ("retained_compat", "config_payload_retained", None),
+    };
+    Ok(caps)
+}
+
+pub(crate) fn field_consumers_catalog_peak_bytes(
+    config: &TrainConfig,
+    preset: &str,
+    cancel: &CancelToken,
+) -> Result<u64, DomainError> {
+    cancel.check()?;
+    let count = TRAIN_CONFIG_FIELDS.len().saturating_add(1);
+    let mut total = (count as u64)
+        .checked_mul(size_of::<FieldConsumerBinding>() as u64)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "field consumers vec overflow",
+            )
+        })?;
+    for spec in TRAIN_CONFIG_FIELDS {
+        cancel.check()?;
+        total = total.checked_add(spec.name.len() as u64).ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "field name overflow",
+            )
+        })?;
+        let (role, consumer, resolved_cap) = field_consumer_binding_text_caps(spec.name, config)?;
+        total = total
+            .checked_add(role.len() as u64)
+            .and_then(|v| v.checked_add(consumer.len() as u64))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "field consumer literal overflow",
+                )
+            })?;
+        if let Some(cap) = resolved_cap {
+            total = total.checked_add(cap).ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "field consumer resolved overflow",
+                )
+            })?;
+        }
+        total = total
+            .checked_add(field_consumer_rewrite_peak_bytes(spec.name))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AllocationFailed,
+                    "plan_transient_bytes",
+                    "consumer rewrite overflow",
+                )
+            })?;
+    }
+    total = total
+        .checked_add("preset".len() as u64)
+        .and_then(|v| v.checked_add("planned".len() as u64))
+        .and_then(|v| v.checked_add("strategy.preset".len() as u64))
+        .and_then(|v| v.checked_add(preset.len() as u64))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::AllocationFailed,
+                "plan_transient_bytes",
+                "preset consumer overflow",
+            )
+        })?;
+    cancel.check()?;
+    Ok(total)
+}
+
+fn field_consumer_binding_text_caps(
+    field: &str,
+    config: &TrainConfig,
+) -> Result<(&'static str, &'static str, Option<u64>), DomainError> {
+    if matches!(
+        field,
+        "max_steps"
+            | "means_lr"
+            | "means_lr_final"
+            | "scales_lr"
+            | "scales_lr_final"
+            | "quats_lr"
+            | "opacities_lr"
+            | "features_dc_lr"
+    ) {
+        return Ok((
+            "executable",
+            "step.scheduled_adam_options",
+            Some(U64_BINDING_TEXT_MAX),
+        ));
+    }
+    if matches!(
+        field,
+        "l1_weight"
+            | "l2_weight"
+            | "l1_weight_y"
+            | "l2_weight_y"
+            | "l2_weight_u"
+            | "l2_weight_v"
+            | "ssim_lambda"
+            | "perceptual_loss"
+            | "loss_saturation_threshold"
+            | "num_loss_scales"
+            | "loss_scale_min_pixels"
+    ) {
+        return Ok((
+            "executable",
+            "step.configured_image_loss",
+            Some(U64_BINDING_TEXT_MAX),
+        ));
+    }
+    let caps = match field {
+        "primitive" => (
+            "admission_resolved",
+            "plan.resolved.primitive",
+            Some(config.primitive.capacity() as u64),
+        ),
+        "sh_degree" => (
+            "admission_resolved",
+            "plan.resolved.sh_degree",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "num_iterations" => (
+            "executable",
+            "worker.stop_iterations",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "eval_interval" => (
+            "executable",
+            "worker.evaluate_after",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "train_split_fraction" => (
+            "admission_resolved",
+            "plan.resolved.train_split_percent",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "validation_fraction" => (
+            "admission_resolved",
+            "plan.resolved.validation_split_percent",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "cap_max" => (
+            "admission_resolved",
+            "plan.resolved.max_splats",
+            Some(U64_BINDING_TEXT_MAX),
+        ),
+        "max_train_batch_size" => ("executable", "worker.batch_cap", Some(U64_BINDING_TEXT_MAX)),
+        "perceptual_loss" => (
+            "admission_resolved",
+            "plan.resolved.loss",
+            Some(if config.perceptual_loss.is_empty() {
+                4
+            } else {
+                config.perceptual_loss.capacity() as u64
+            }),
+        ),
+        "quality" => (
+            "planned",
+            "strategy.quality_macro",
+            Some(config.quality.capacity() as u64),
+        ),
+        _ => ("retained_compat", "config_payload_retained", None),
+    };
+    Ok(caps)
+}
+
+fn field_consumer_rewrite_peak_bytes(field: &str) -> u64 {
+    match field {
+        "max_steps" => ("planned".len() + "schedule.lr_max_steps".len()) as u64,
+        "perceptual_loss" => ("admission_resolved".len() + "plan.resolved.loss".len()) as u64,
+        "means_lr"
+        | "means_lr_final"
+        | "scales_lr"
+        | "scales_lr_final"
+        | "quats_lr"
+        | "opacities_lr"
+        | "features_dc_lr"
+        | "l1_weight"
+        | "l2_weight"
+        | "l1_weight_y"
+        | "l2_weight_y"
+        | "l2_weight_u"
+        | "l2_weight_v"
+        | "ssim_lambda"
+        | "loss_saturation_threshold"
+        | "num_loss_scales"
+        | "loss_scale_min_pixels" => {
+            ("retained_compat".len() + "config_payload_retained".len()) as u64
+        }
+        _ => 0,
+    }
 }
 
 fn validate_unknown_fields(fields: &[UnknownField]) -> Result<(), DomainError> {
@@ -1858,11 +2335,260 @@ fn configured_host_loss_memory(
     })
 }
 
+#[cfg(test)]
 fn hex_digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn digest_serialization_failed() -> DomainError {
+    error(
+        ErrorCode::Internal,
+        "digest",
+        "canonical plan serialization failed",
+    )
+}
+
+fn write_raw<W: Write + ?Sized>(w: &mut W, bytes: &[u8]) -> Result<(), DomainError> {
+    w.write_all(bytes)
+        .map_err(|_| digest_serialization_failed())
+}
+
+macro_rules! write_json_part {
+    ($w:expr, $value:expr) => {{
+        serde_json::to_writer(&mut *$w, &$value).map_err(|_| digest_serialization_failed())?;
+    }};
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ByteCountWriter(u64);
+
+#[cfg(test)]
+impl Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct DigestWriter<'a>(&'a mut Sha256);
+
+impl Write for DigestWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn write_canonical_digest_payload<W: Write + ?Sized>(
+    plan: &TrainPlan,
+    cancel: &CancelToken,
+    w: &mut W,
+) -> Result<(), DomainError> {
+    cancel.check()?;
+    plan.validate_format()?;
+    validate_digest_version(&plan.digest_version)?;
+    let include_consumers = plan.format != PlanFormat::LegacyV1;
+    let include_max_steps = plan.format != PlanFormat::LegacyV1;
+    write_raw(w, b"{")?;
+    write_raw(w, b"\"budget\":")?;
+    write_budget(w, &plan.budget)?;
+    write_raw(w, b",\"config\":")?;
+    write_json_part!(w, plan.config);
+    write_raw(w, b",\"dataset\":")?;
+    write_dataset(w, &plan.dataset)?;
+    write_raw(w, b",\"digest_version\":")?;
+    write_json_part!(w, plan.digest_version);
+    if include_consumers {
+        write_raw(w, b",\"field_consumers\":")?;
+        write_field_consumers(w, &plan.field_consumers, cancel)?;
+    }
+    write_raw(w, b",\"gpu\":")?;
+    write_gpu(w, &plan.gpu)?;
+    if let Some(contract) = plan.memory_contract() {
+        write_raw(w, b",\"memory_contract\":")?;
+        write_json_part!(w, contract);
+    }
+    write_raw(w, b",\"required_device_bytes\":")?;
+    write_json_part!(w, plan.required_device_bytes);
+    write_raw(w, b",\"resolved\":")?;
+    write_resolved(w, &plan.resolved, include_max_steps)?;
+    write_raw(w, b",\"schema_version\":")?;
+    write_json_part!(w, plan.schema_version);
+    write_raw(w, b",\"unknown_fields\":")?;
+    write_unknown_fields(w, &plan.unknown_fields, cancel)?;
+    write_raw(w, b"}")?;
+    cancel.check()?;
+    Ok(())
+}
+
+fn write_budget<W: Write + ?Sized>(w: &mut W, budget: &PlanBudget) -> Result<(), DomainError> {
+    write_raw(w, b"{\"device_bytes\":")?;
+    write_json_part!(w, budget.device_bytes);
+    write_raw(w, b",\"host_bytes\":")?;
+    write_json_part!(w, budget.host_bytes);
+    write_raw(w, b"}")?;
+    Ok(())
+}
+
+fn write_dataset<W: Write + ?Sized>(
+    w: &mut W,
+    dataset: &DatasetSummary,
+) -> Result<(), DomainError> {
+    write_raw(w, b"{\"dataset_id\":")?;
+    write_json_part!(w, dataset.dataset_id);
+    write_raw(w, b",\"eval_images\":")?;
+    write_json_part!(w, dataset.eval_images);
+    write_raw(w, b",\"max_height\":")?;
+    write_json_part!(w, dataset.max_height);
+    write_raw(w, b",\"max_width\":")?;
+    write_json_part!(w, dataset.max_width);
+    write_raw(w, b",\"point_count\":")?;
+    write_json_part!(w, dataset.point_count);
+    write_raw(w, b",\"train_images\":")?;
+    write_json_part!(w, dataset.train_images);
+    write_raw(w, b",\"validation_images\":")?;
+    write_json_part!(w, dataset.validation_images);
+    write_raw(w, b"}")?;
+    Ok(())
+}
+
+fn write_resolved<W: Write + ?Sized>(
+    w: &mut W,
+    resolved: &ResolvedTrainOptions,
+    include_max_steps: bool,
+) -> Result<(), DomainError> {
+    write_raw(w, b"{\"eval_interval\":")?;
+    write_json_part!(w, resolved.eval_interval);
+    write_raw(w, b",\"iterations\":")?;
+    write_json_part!(w, resolved.iterations);
+    write_raw(w, b",\"loss\":")?;
+    write_json_part!(w, resolved.loss);
+    write_raw(w, b",\"max_splats\":")?;
+    write_json_part!(w, resolved.max_splats);
+    if include_max_steps {
+        write_raw(w, b",\"max_steps\":")?;
+        write_json_part!(w, resolved.max_steps);
+    }
+    write_raw(w, b",\"max_train_batch_size\":")?;
+    write_json_part!(w, resolved.max_train_batch_size);
+    write_raw(w, b",\"primitive\":")?;
+    write_json_part!(w, resolved.primitive);
+    write_raw(w, b",\"sh_degree\":")?;
+    write_json_part!(w, resolved.sh_degree);
+    write_raw(w, b",\"train_split_percent\":")?;
+    write_json_part!(w, resolved.train_split_percent);
+    write_raw(w, b",\"validation_split_percent\":")?;
+    write_json_part!(w, resolved.validation_split_percent);
+    write_raw(w, b"}")?;
+    Ok(())
+}
+
+fn write_gpu<W: Write + ?Sized>(w: &mut W, gpu: &ResolvedGpuPlan) -> Result<(), DomainError> {
+    write_raw(w, b"{\"adapter_name\":")?;
+    write_json_part!(w, gpu.adapter_name);
+    write_raw(w, b",\"backend\":")?;
+    write_json_part!(w, gpu.backend);
+    write_raw(w, b",\"float32_atomic_add\":")?;
+    write_json_part!(w, gpu.float32_atomic_add);
+    write_raw(w, b",\"max_buffer_size\":")?;
+    write_json_part!(w, gpu.max_buffer_size);
+    write_raw(w, b",\"max_compute_workgroup_storage_size\":")?;
+    write_json_part!(w, gpu.max_compute_workgroup_storage_size);
+    write_raw(w, b",\"max_storage_buffers_per_shader_stage\":")?;
+    write_json_part!(w, gpu.max_storage_buffers_per_shader_stage);
+    write_raw(w, b",\"shader_f16\":")?;
+    write_json_part!(w, gpu.shader_f16);
+    write_raw(w, b",\"subgroup\":")?;
+    write_json_part!(w, gpu.subgroup);
+    write_raw(w, b",\"timestamp_query\":")?;
+    write_json_part!(w, gpu.timestamp_query);
+    write_raw(w, b"}")?;
+    Ok(())
+}
+
+fn write_field_consumers<W: Write + ?Sized>(
+    w: &mut W,
+    bindings: &[FieldConsumerBinding],
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    write_raw(w, b"[")?;
+    for (index, binding) in bindings.iter().enumerate() {
+        if index > 0 {
+            write_raw(w, b",")?;
+        }
+        if index.is_multiple_of(32) {
+            cancel.check()?;
+        }
+        write_raw(w, b"{\"consumer\":")?;
+        write_json_part!(w, binding.consumer);
+        write_raw(w, b",\"field\":")?;
+        write_json_part!(w, binding.field);
+        write_raw(w, b",\"resolved\":")?;
+        write_json_part!(w, binding.resolved);
+        write_raw(w, b",\"role\":")?;
+        write_json_part!(w, binding.role);
+        write_raw(w, b"}")?;
+    }
+    write_raw(w, b"]")?;
+    Ok(())
+}
+
+fn write_unknown_fields<W: Write + ?Sized>(
+    w: &mut W,
+    fields: &[UnknownField],
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    let mut order = Vec::new();
+    order.try_reserve_exact(fields.len()).map_err(|_| {
+        error(
+            ErrorCode::AllocationFailed,
+            "plan_transient_bytes",
+            "digest sort allocation failed",
+        )
+    })?;
+    if order.capacity() != fields.len() {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "plan_transient_bytes",
+            "digest sort capacity exceeds admitted indices",
+        ));
+    }
+    order.extend(0..fields.len());
+    order.sort_unstable_by(|left, right| {
+        fields[*left]
+            .name
+            .cmp(&fields[*right].name)
+            .then(fields[*left].raw.cmp(&fields[*right].raw))
+    });
+    write_raw(w, b"[")?;
+    for (index, field_idx) in order.iter().enumerate() {
+        let field = &fields[*field_idx];
+        if index > 0 {
+            write_raw(w, b",")?;
+        }
+        if index.is_multiple_of(8) {
+            cancel.check()?;
+        }
+        write_raw(w, b"{\"name\":")?;
+        write_json_part!(w, field.name);
+        write_raw(w, b",\"raw\":")?;
+        write_json_part!(w, field.raw);
+        write_raw(w, b"}")?;
+    }
+    write_raw(w, b"]")?;
+    Ok(())
 }
 
 fn parse_dataset(value: Option<&Value>) -> Result<DatasetSummary, DomainError> {
@@ -2447,6 +3173,77 @@ mod tests {
         let err = resolve_train_plan_from_config(TrainConfig::default(), dataset(), Some(blank))
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NoAdapter);
+    }
+
+    #[test]
+    fn canonical_byte_len_respects_cancel_before_walk() {
+        use spirula_core::CancelReason;
+
+        let plan = resolve_train_plan_from_config(
+            TrainConfig::default(),
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+        cancel.request(CancelReason::User);
+        let err = plan.canonical_payload_byte_len(&cancel).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Canceled);
+    }
+
+    #[test]
+    fn digest_verify_scratch_is_sort_indices_and_hex_only() {
+        let plan = resolve_train_plan_from_config(
+            TrainConfig::default(),
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+        let scratch = plan.digest_verify_scratch_bytes(&cancel).unwrap();
+        let sort = (plan.unknown_fields.len() as u64) * (size_of::<usize>() as u64);
+        assert_eq!(scratch, sort + 64);
+        assert_eq!(plan.compute_digest().unwrap().capacity(), 64);
+    }
+
+    #[test]
+    fn streaming_digest_matches_value_tree_on_resolved_plan() {
+        let plan = resolve_train_plan_from_config(
+            TrainConfig::default(),
+            dataset(),
+            Some(GpuCapabilitySnapshot::host_test()),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.compute_digest().unwrap(),
+            plan.compute_digest_via_value_tree().unwrap()
+        );
+        let value_len = serde_json::to_vec(&plan.payload_value()).unwrap().len() as u64;
+        assert_eq!(
+            plan.canonical_payload_byte_len(&CancelToken::new())
+                .unwrap(),
+            value_len
+        );
+    }
+
+    #[test]
+    fn streaming_digest_matches_archived_fixtures() {
+        const LEGACY: &str =
+            include_str!("../../../fixtures/train-plan/legacy-v1/default.plan.json");
+        const STRATEGY_V2: &str =
+            include_str!("../../../fixtures/train-plan/strategy-v2/default.plan.json");
+        const STEP_V3: &str =
+            include_str!("../../../fixtures/train-plan/step-v3/default.plan.json");
+        const CONFIGURED_V4: &str =
+            include_str!("../../../fixtures/train-plan/configured-v4/default.plan.json");
+        for text in [LEGACY, STRATEGY_V2, STEP_V3, CONFIGURED_V4] {
+            let plan = TrainPlan::from_json(text).unwrap();
+            assert_eq!(
+                plan.compute_digest().unwrap(),
+                plan.compute_digest_via_value_tree().unwrap(),
+                "fixture digest mismatch"
+            );
+        }
     }
 
     #[test]

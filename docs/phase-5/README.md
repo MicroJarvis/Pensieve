@@ -3,7 +3,7 @@
 训练目标为固定 Spirula 版本的 **3dgs 策略完整复刻**。执行方案见
 [spirula-3dgs-parity-plan.md](spirula-3dgs-parity-plan.md)：S00–S27 共 28 个内部
 切片，含源码入口、模块/API、golden、失败语义、资源及最终覆盖门禁。
-功能状态仍以主计划为准；本次文档变更没有完成新的训练能力。
+功能状态仍以主计划为准；内部 FT 切片不单独提升全局功能状态。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。
@@ -19,8 +19,43 @@ typed/provenance 工具完善作为全局前置；已有文件与失败记录保
 FT0 已取得[正常 C++ 原生构建、两步训练/保存/评估和随机源记录](ft0-direct-baseline.md)；
 原始输入目录及样本已核验；完整三次运行均完成，平均 PSNR 25.395067，
 带参考且要求真实 GPU 的完整 verify 已通过（9 checks，291.7 s）。
-[质量门禁 v1](ft0-quality-gate.md)随本次独立提交冻结；FT0 为 7/7 完成，下一步 FT1。
-Rust 实际设备准入的预算拒绝和共同划分参数不可表达的结果已保留。
+[质量门禁 v1](ft0-quality-gate.md)随本次独立提交冻结；FT0 为 7/7 完成。
+FT1 的[契约与最终验收](ft1-input-split.md#缓存压力修复与最终验收)覆盖正式
+`spirula train` 经 application 的配置化原生路由、真实设备能力、共同划分、
+原图内参拟合、默认辅助输入缺席与 RGB8 header 准入，以及配置/解析/prepare/
+plan/完整性检查/loader/步内阶段的受管载荷预算。
+Cursor 实现并经独立审查修正；代码仍在基于 FT0 `bf62618` 的独立 worktree，
+未提交、未合入，无新的代码 tip 或合并提交。
+
+最终 CLI 在 Apple M5 Max / Metal 上完成原尺寸 Truck **48 步、48 个不同帧**，
+cap64/SH2、251 帧的 219/32 interval-8 划分，默认 `load_*=true`，
+运行长度 48、LR horizon=30000。延长训练发现的第 37 步 cache 压力失败保留；
+修复仅在 B1 loss 分配前按需求回收未被 pin 的 quiescent LRU RGB cache，
+以实际释放 capacity 增加后续余量。三个 epoch 的 loader 周转与精确 credit
+回归通过。主机/设备上限仍各为 **512 MiB**，不宣称 allocator/RSS、
+opaque BTree 节点、Arc 控制块、线程栈或驱动内部存储的进程总量。
+
+同一最终 CLI 两步复核通过：prepared 输入 `81127268`、plan/config
+`47635`、owner setup `82298271`、外层配置 `2204` 字节，输入和计划摘要
+保持不变；百万容量在 GPU/模型前以 **805162148 > 536870912** 分项拒绝。
+无 config 的默认 medium 仍明确拒绝量化；受限入口不替代默认 medium、
+留出集质量、增长、评估或导出验收。
+`--steps` 只覆写 `num_iterations`，保留 `max_steps` LR horizon；
+`--config`/`--eval-*`/`--seed` 在身份和计划前生效。
+Formal guard 要求显式关闭尚无 consumer 的后续阶段功能；默认辅助字段在
+数据集缺席/非活性证明后保留原值。历史 schema/digest、`train --out`
+checkpoint/PNG 与 cap32/SH1 诊断保留。FT2 仍拥有完整初始化/调度，
+FT3 仍拥有默认 `TrainingWorker` 迁移。详见
+[owner 契约](native-model-owner-step.md)与
+[第一里程碑验收记录](first-training-milestone.md#5-验收记录)；
+P5-F02 保持当前。
+
+FT1 **实现与验收已完成**：最终要求真实 GPU、固定参考与 Truck 的完整
+`cargo run --offline -p spirula-xtask -- verify` **9/9、319.2 s**，
+tests 302.8 s、clippy 8.1 s；日志和 SHA-256 见
+[最终门禁](ft1-input-split.md#最终完整门禁与完成边界)。
+文档收尾后复查 docs/fixtures/diff，未再改 Rust。内部下一执行点为 FT2，
+全局唯一当前仍为 P5-F02；完整默认 medium 里程碑尚未关闭。
 
 P5-F02 的 S00–S11 按 [内部里程碑 M1–M7](p5-f02-milestones.md) 关闭，每个里程碑
 列出先行证据、剩余任务和验收标准。M1 已改为直接 C++ 对照基线，并作为 FT0

@@ -74,7 +74,7 @@ impl BinReader {
         })?;
         let mut data = Vec::new();
         if len > 0 {
-            data.try_reserve(len as usize).map_err(|_| {
+            data.try_reserve_exact(len as usize).map_err(|_| {
                 err(
                     ErrorCode::ValueOutOfRange,
                     "file",
@@ -84,6 +84,17 @@ impl BinReader {
                     ),
                 )
             })?;
+            if data.capacity() != len as usize {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "file",
+                    format!(
+                        "COLMAP file {} capacity {} differs from admitted {len}",
+                        path.display(),
+                        data.capacity()
+                    ),
+                ));
+            }
         }
         let mut cp = ParseCancel::new(cancel);
         cp.poll_now()?;
@@ -205,7 +216,16 @@ pub fn read_cameras_binary(
     cancel: Option<&CancelToken>,
 ) -> Result<BTreeMap<i32, ColmapCamera>, spirula_core::DomainError> {
     let mut mem = ParseMem::new();
-    let mut r = BinReader::open(path, &mut mem, cancel)?;
+    read_cameras_binary_with_mem(path, cancel, &mut mem)
+}
+
+/// Internal shared-budget reader: charges raw file + parsed records into `mem`.
+pub(crate) fn read_cameras_binary_with_mem(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<BTreeMap<i32, ColmapCamera>, spirula_core::DomainError> {
+    let mut r = BinReader::open(path, mem, cancel)?;
     let n = r.u64()?;
     ensure_count(n, MAX_CAMERAS, "cameras")?;
     let mut cameras = BTreeMap::new();
@@ -218,7 +238,7 @@ pub fn read_cameras_binary(
         let height = r.u64()?;
         let info = require_model_by_id(model_id)?;
         let mut params = Vec::new();
-        try_reserve_elems(&mut params, info.num_params, &mut mem, "params")?;
+        try_reserve_elems(&mut params, info.num_params, mem, "params")?;
         for _ in 0..info.num_params {
             params.push(r.f64()?);
         }
@@ -251,7 +271,16 @@ pub fn read_images_binary(
     cancel: Option<&CancelToken>,
 ) -> Result<BTreeMap<i32, ColmapImage>, spirula_core::DomainError> {
     let mut mem = ParseMem::new();
-    let mut r = BinReader::open(path, &mut mem, cancel)?;
+    read_images_binary_with_mem(path, cancel, &mut mem)
+}
+
+/// Internal shared-budget reader: charges raw file + parsed records into `mem`.
+pub(crate) fn read_images_binary_with_mem(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<BTreeMap<i32, ColmapImage>, spirula_core::DomainError> {
+    let mut r = BinReader::open(path, mem, cancel)?;
     let n = r.u64()?;
     ensure_count(n, MAX_IMAGES, "images")?;
     let mut images = BTreeMap::new();
@@ -291,7 +320,7 @@ pub fn read_images_binary(
             )
         })?;
         let mut observations = Vec::new();
-        try_reserve_elems(&mut observations, n_obs, &mut mem, "observations")?;
+        try_reserve_elems(&mut observations, n_obs, mem, "observations")?;
         for i in 0..num_points2d {
             cp.tick(1)?;
             if i > 0 && i % 4096 == 0 {
@@ -331,7 +360,16 @@ pub fn read_points3d_binary(
     cancel: Option<&CancelToken>,
 ) -> Result<ColmapPoints3D, spirula_core::DomainError> {
     let mut mem = ParseMem::new();
-    let mut r = BinReader::open(path, &mut mem, cancel)?;
+    read_points3d_binary_with_mem(path, cancel, &mut mem)
+}
+
+/// Internal shared-budget reader: charges raw file + parsed records into `mem`.
+pub(crate) fn read_points3d_binary_with_mem(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<ColmapPoints3D, spirula_core::DomainError> {
+    let mut r = BinReader::open(path, mem, cancel)?;
     let n = r.u64()?;
     ensure_count(n, MAX_POINTS, "points3D")?;
     // Reject multi-GB reserve from a tiny file declaring huge `n`.
@@ -345,7 +383,7 @@ pub fn read_points3d_binary(
             format!("point count {n} exceeds usize"),
         )
     })?;
-    try_reserve_elems(&mut points, n_usize, &mut mem, "points3D")?;
+    try_reserve_elems(&mut points, n_usize, mem, "points3D")?;
     let mut seen_ids = BTreeSet::new();
     // Conservative BTreeSet node overhead for duplicate-id seen set.
     mem.charge_btree_entries::<u64>(n_usize, "points3D_seen")?;
@@ -377,7 +415,7 @@ pub fn read_points3d_binary(
             )
         })?;
         let mut track = Vec::new();
-        try_reserve_elems(&mut track, n_track, &mut mem, "track")?;
+        try_reserve_elems(&mut track, n_track, mem, "track")?;
         for i in 0..track_len {
             cp.tick(1)?;
             if i > 0 && i % 4096 == 0 {

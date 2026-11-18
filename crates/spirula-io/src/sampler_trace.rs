@@ -84,14 +84,16 @@ pub enum SamplerTraceEvent {
 }
 
 impl SamplerTraceEvent {
+    /// Host bytes for this event, charging `Vec`/`String` **capacities** so
+    /// spare caller buffers cannot hide under a short `len`.
     pub fn retained_host_bytes(&self) -> u64 {
         const BASE: u64 = 64;
         match self {
             Self::Issued { frame_ids, .. } | Self::CommittedSuccess { frame_ids, .. } => {
-                BASE + (frame_ids.len() as u64).saturating_mul(16)
+                BASE.saturating_add((frame_ids.capacity() as u64).saturating_mul(16))
             }
-            Self::Completed { .. } | Self::Consumed { .. } => BASE + 24,
-            Self::Aborted { reason, .. } => BASE + reason.len() as u64,
+            Self::Completed { .. } | Self::Consumed { .. } => BASE.saturating_add(24),
+            Self::Aborted { reason, .. } => BASE.saturating_add(reason.capacity() as u64),
         }
     }
 }
@@ -102,31 +104,81 @@ pub struct BoundedSamplerTraceSink {
     capacity: usize,
     events: VecDeque<SamplerTraceEvent>,
     dropped: u64,
+    /// Ring storage charge with no events (actual reserved deque slots).
+    empty_retained_bytes: u64,
     retained_bytes: u64,
     max_retained_bytes: u64,
 }
 
 impl BoundedSamplerTraceSink {
-    pub fn try_new(capacity: usize, max_retained_bytes: u64) -> Result<Self, DomainError> {
-        if capacity == 0 {
+    /// Allocation-free host bytes for an empty sink of `slots` ring entries:
+    /// reserved element storage plus the constructor bookkeeping floor.
+    pub fn empty_storage_bound_bytes(slots: usize) -> Result<u64, DomainError> {
+        if slots == 0 {
             return Err(err(
                 ErrorCode::ValueOutOfRange,
                 "capacity",
                 "sampler trace sink capacity must be positive",
             ));
         }
-        if max_retained_bytes < 128 {
+        const BOOKKEEPING: u64 = 128;
+        (slots as u64)
+            .checked_mul(std::mem::size_of::<SamplerTraceEvent>() as u64)
+            .and_then(|v| v.checked_add(BOOKKEEPING))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "capacity",
+                    "sampler trace sink empty storage bound overflow",
+                )
+            })
+    }
+
+    pub fn try_new(capacity: usize, max_retained_bytes: u64) -> Result<Self, DomainError> {
+        let empty = Self::empty_storage_bound_bytes(capacity)?;
+        if empty > max_retained_bytes {
             return Err(err(
                 ErrorCode::AllocationFailed,
                 "max_retained_bytes",
-                "sampler trace sink host budget too small",
+                format!(
+                    "sampler trace sink empty storage {empty} exceeds host budget {max_retained_bytes}"
+                ),
+            ));
+        }
+        let mut events = VecDeque::new();
+        events.try_reserve_exact(capacity).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "capacity",
+                "sampler trace sink ring reservation failed",
+            )
+        })?;
+        if events.capacity() < capacity {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "capacity",
+                format!(
+                    "sampler trace sink ring capacity {} below requested {capacity}",
+                    events.capacity()
+                ),
+            ));
+        }
+        let empty_retained_bytes = Self::empty_storage_bound_bytes(events.capacity())?;
+        if empty_retained_bytes > max_retained_bytes {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "max_retained_bytes",
+                format!(
+                    "sampler trace sink actual ring storage {empty_retained_bytes} exceeds host budget {max_retained_bytes}"
+                ),
             ));
         }
         Ok(Self {
             capacity,
-            events: VecDeque::with_capacity(capacity),
+            events,
             dropped: 0,
-            retained_bytes: 128,
+            empty_retained_bytes,
+            retained_bytes: empty_retained_bytes,
             max_retained_bytes,
         })
     }
@@ -155,6 +207,20 @@ impl BoundedSamplerTraceSink {
 
     pub fn push(&mut self, event: SamplerTraceEvent) -> Result<(), DomainError> {
         let need = event.retained_host_bytes();
+        if self
+            .empty_retained_bytes
+            .checked_add(need)
+            .is_none_or(|v| v > self.max_retained_bytes)
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "sink",
+                format!(
+                    "sampler trace event {need} exceeds sink host budget {} with empty ring {}",
+                    self.max_retained_bytes, self.empty_retained_bytes
+                ),
+            ));
+        }
         while self.events.len() >= self.capacity
             || self
                 .retained_bytes
@@ -297,6 +363,75 @@ impl SamplerTraceBoundary {
             consumed: BTreeSet::new(),
             pending_commit: None,
         })
+    }
+
+    /// Peak typed workspace for one issue/complete/consume cycle at `batch`,
+    /// distinct from [`BoundedSamplerTraceSink`] event backing: four simultaneous
+    /// ID vectors during issue, retained in-flight IDs, and occupied
+    /// completed_waiting / consumed entry shells (BTree/allocator nodes excluded).
+    pub fn batch_workspace_bound_bytes(batch: usize) -> Result<u64, DomainError> {
+        if batch == 0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "train_batch_size",
+                "trace workspace batch must be positive",
+            ));
+        }
+        let n = batch as u64;
+        let id = std::mem::size_of::<usize>() as u64;
+        let pair = std::mem::size_of::<(usize, u64)>() as u64;
+        let issued_ids = n.checked_mul(id).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "trace_workspace",
+                "issued ID vec overflow",
+            )
+        })?;
+        let in_flight_ids = n.checked_mul(id).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "trace_workspace",
+                "in-flight ID vec overflow",
+            )
+        })?;
+        let issue_peak = issued_ids
+            .checked_add(in_flight_ids)
+            .and_then(|v| v.checked_add(std::mem::size_of::<InFlight>() as u64))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "trace_workspace",
+                    "issue workspace overflow",
+                )
+            })?;
+        let waiting = n.checked_mul(pair).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "trace_workspace",
+                "completed_waiting workspace overflow",
+            )
+        })?;
+        let consumed = n.checked_mul(id).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "trace_workspace",
+                "consumed workspace overflow",
+            )
+        })?;
+        let shell = std::mem::size_of::<SamplerTraceBoundary>() as u64;
+        let pending_commit = std::mem::size_of::<PendingCommit>() as u64;
+        issue_peak
+            .checked_add(waiting)
+            .and_then(|v| v.checked_add(consumed))
+            .and_then(|v| v.checked_add(shell))
+            .and_then(|v| v.checked_add(pending_commit))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "trace_workspace",
+                    "trace workspace bound overflow",
+                )
+            })
     }
 
     pub fn committed_step(&self) -> u64 {
@@ -990,7 +1125,8 @@ mod atomicity_tests {
 
     /// max_retained_bytes == base retained ⇒ any event is oversized.
     fn rejecting_sink() -> BoundedSamplerTraceSink {
-        BoundedSamplerTraceSink::try_new(64, 128).unwrap()
+        let empty = BoundedSamplerTraceSink::empty_storage_bound_bytes(64).unwrap();
+        BoundedSamplerTraceSink::try_new(64, empty).unwrap()
     }
 
     #[test]
@@ -1100,6 +1236,36 @@ mod atomicity_tests {
         assert_eq!(err.code(), ErrorCode::AllocationFailed);
         assert_eq!(sink.len(), 0);
         assert_eq!(sink.dropped(), 0);
+    }
+
+    #[test]
+    fn spare_capacity_event_rejected_without_evicting_prior() {
+        let mut sink = BoundedSamplerTraceSink::try_new(8, 1 << 20).unwrap();
+        sink.push(SamplerTraceEvent::Completed {
+            logical_step: 0,
+            frame_id: 7,
+            completion_seq: 1,
+        })
+        .unwrap();
+        let before_len = sink.len();
+        let before_dropped = sink.dropped();
+        let before_retained = sink.retained_host_bytes();
+        let mut frame_ids = Vec::with_capacity(250_000);
+        frame_ids.push(1);
+        let err = sink
+            .push(SamplerTraceEvent::Issued {
+                logical_step: 1,
+                epoch: 0,
+                cursor_before: 0,
+                frame_ids,
+                slot: 0,
+                divisor: 1,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert_eq!(sink.len(), before_len);
+        assert_eq!(sink.dropped(), before_dropped);
+        assert_eq!(sink.retained_host_bytes(), before_retained);
     }
 
     #[test]

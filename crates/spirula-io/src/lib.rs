@@ -12,8 +12,10 @@
 //! metadata on [`ParsedDataset`]. Checkpoint bundle schema stays in P5-F05.
 
 pub mod atomic;
+pub mod auxiliary_admit;
 pub mod bounded_loader;
 pub mod camera_catalog;
+pub mod camera_resolution;
 pub mod cancel_checkpoint;
 pub mod checkpoint;
 pub mod colmap;
@@ -34,6 +36,7 @@ pub mod oracle_manifest;
 pub mod perf;
 pub mod ply;
 pub mod prepared;
+pub mod prepared_payload;
 pub mod preview;
 pub mod region_io;
 pub mod sample_workload;
@@ -47,6 +50,7 @@ pub use bounded_loader::{
     SamplerState,
 };
 pub use camera_catalog::{CameraCatalogEntry, parse_catalog_bytes, roundtrip_entry};
+pub use camera_resolution::{CameraResolutionState, fit_camera_to_probed_size};
 pub use cancel_checkpoint::{CANCEL_CHECK_INTERVAL, CANCEL_WORK_CHUNK, CancelCheckpoint};
 pub use checkpoint::{
     CheckpointClass, CheckpointMetadata, CheckpointStateMetadata, NpyBlockMetadata,
@@ -57,13 +61,16 @@ pub use colmap::{
     load_colmap_dataset, load_colmap_dataset_budgeted, load_dataset, load_dataset_budgeted,
     probe_dataset,
 };
+pub use image_probe::probe_image_size_streaming;
 pub use metashape::{load_metashape_dataset, load_metashape_dataset_budgeted};
 pub use nerfstudio::{load_nerfstudio_dataset, load_nerfstudio_dataset_budgeted};
 pub use ply::{
     read_ply_points, read_ply_points_budgeted, read_ply_splats, read_ply_splats_budgeted,
     write_ply_splats, write_ply_splats_budgeted,
 };
-pub use prepared::{PREPARED_DATASET_SCHEMA, PreparedDataset, PreparedDatasetIdentity};
+pub use prepared::{
+    PREPARE_HASH_SCRATCH_BYTES, PREPARED_DATASET_SCHEMA, PreparedDataset, PreparedDatasetIdentity,
+};
 pub use preview::{
     LoadedPreviewScene, PREVIEW_REQUEST_HARDCAP_BYTES, PREVIEW_REQUEST_SCHEMA,
     PREVIEW_REQUEST_VERSION, PreviewBudgets, PreviewRequestV1, decode_preview_png_rgb8,
@@ -94,7 +101,11 @@ pub use atomic::{
     publish_bytes_validated_on_lease, publish_writer, publish_writer_on_lease,
     recover_publish_orphans,
 };
-pub use config_fs::{load_train_config, migrate_train_config, save_train_config};
+pub use auxiliary_admit::{AbsentAuxiliaryAdmission, admit_absent_auxiliary_inputs};
+pub use config_fs::{
+    load_train_config, load_train_config_budgeted, load_train_config_budgeted_cancel,
+    migrate_train_config, save_train_config,
+};
 pub use hash::{sha256_file, sha256_hex};
 pub use image_depth::{cpu_bilinear_resize_u16, decode_depth16_bytes, normalize_depth16};
 pub use image_edt::{

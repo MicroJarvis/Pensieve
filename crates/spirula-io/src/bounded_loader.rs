@@ -8,7 +8,7 @@
 //! payload and read scratch, and decode only verified owned bytes. Decoder
 //! internal allocations are outside these payload counters.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -314,6 +314,24 @@ pub struct LoadedRgbFrame {
     pub rgb: Vec<u8>,
 }
 
+impl LoadedRgbFrame {
+    /// Owned RGB buffer charge (`capacity`, not `len`).
+    pub fn retained_rgb_bytes(&self) -> u64 {
+        self.rgb.capacity() as u64
+    }
+
+    /// Owned path buffer capacity (`OsString` backing), not display length.
+    pub fn retained_path_bytes(&self) -> u64 {
+        self.path.capacity() as u64
+    }
+
+    /// Owned RGB + path capacities for post-decode live accounting.
+    pub fn retained_owned_payload_bytes(&self) -> u64 {
+        self.retained_rgb_bytes()
+            .saturating_add(self.retained_path_bytes())
+    }
+}
+
 /// Immutable indexed decode. Sharing a cached payload does not allocate/copy its
 /// pixels or advance a sampler. Pinned payload remains caller-owned if evicted.
 #[derive(Clone, Debug)]
@@ -357,14 +375,14 @@ struct CacheItem {
 }
 
 struct LoaderState {
-    cache: HashMap<usize, CacheItem>,
+    cache: BTreeMap<usize, CacheItem>,
     lru: VecDeque<usize>,
     cache_bytes: u64,
     in_flight_bytes: u64,
     queue_count: usize,
-    pending: HashSet<usize>,
+    pending: BTreeSet<usize>,
     failures: VecDeque<(usize, DomainError)>,
-    reported_failures: HashSet<usize>,
+    reported_failures: BTreeSet<usize>,
     cache_hits: u64,
     cache_misses: u64,
     live_workers: usize,
@@ -373,14 +391,14 @@ struct LoaderState {
 impl LoaderState {
     fn new(worker_count: usize) -> Self {
         Self {
-            cache: HashMap::new(),
+            cache: BTreeMap::new(),
             lru: VecDeque::new(),
             cache_bytes: 0,
             in_flight_bytes: 0,
             queue_count: 0,
-            pending: HashSet::new(),
+            pending: BTreeSet::new(),
             failures: VecDeque::new(),
-            reported_failures: HashSet::new(),
+            reported_failures: BTreeSet::new(),
             cache_hits: 0,
             cache_misses: 0,
             live_workers: worker_count,
@@ -391,6 +409,73 @@ impl LoaderState {
         self.lru.retain(|candidate| *candidate != index);
         self.lru.push_back(index);
     }
+
+    /// Inspectable typed container backing: occupied BTree/VecDeque entry
+    /// shells. Excludes Arc control blocks, RGB payloads (tracked in
+    /// `cache_bytes`), and opaque node storage.
+    fn container_metadata_bytes(&self) -> Result<u64, DomainError> {
+        let mut total = 0u64;
+        total = add_meta(
+            total,
+            btree_map_typed_bytes::<usize, CacheItem>(self.cache.len())?,
+        )?;
+        total = add_meta(total, deque_typed_bytes::<usize>(self.lru.capacity())?)?;
+        total = add_meta(total, btree_set_typed_bytes::<usize>(self.pending.len())?)?;
+        total = add_meta(
+            total,
+            deque_typed_bytes::<(usize, DomainError)>(self.failures.capacity())?,
+        )?;
+        total = add_meta(
+            total,
+            btree_set_typed_bytes::<usize>(self.reported_failures.len())?,
+        )?;
+        Ok(total)
+    }
+}
+
+fn add_meta(acc: u64, n: u64) -> Result<u64, DomainError> {
+    acc.checked_add(n).ok_or_else(|| {
+        err(
+            ErrorCode::AllocationFailed,
+            "loader_bytes",
+            "loader metadata byte overflow",
+        )
+    })
+}
+
+fn btree_map_typed_bytes<K, V>(entries: usize) -> Result<u64, DomainError> {
+    (entries as u64)
+        .checked_mul(std::mem::size_of::<(K, V)>() as u64)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                "loader BTreeMap typed entry overflow",
+            )
+        })
+}
+
+fn btree_set_typed_bytes<T>(entries: usize) -> Result<u64, DomainError> {
+    (entries as u64)
+        .checked_mul(std::mem::size_of::<T>() as u64)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                "loader BTreeSet typed entry overflow",
+            )
+        })
+}
+
+fn deque_typed_bytes<T>(capacity: usize) -> Result<u64, DomainError> {
+    let elem = std::mem::size_of::<T>() as u64;
+    (capacity as u64).checked_mul(elem).ok_or_else(|| {
+        err(
+            ErrorCode::AllocationFailed,
+            "loader_bytes",
+            "loader VecDeque typed capacity overflow",
+        )
+    })
 }
 
 struct Task {
@@ -402,12 +487,95 @@ struct Inner {
     dataset: Arc<ParsedDataset>,
     images: Option<Arc<Vec<FrameContent>>>,
     config: BoundedLoaderConfig,
+    /// Pre-admitted typed metadata bound covering future cache/task growth.
+    metadata_bound_bytes: u64,
     state: Mutex<LoaderState>,
     changed: Condvar,
     queue: Mutex<VecDeque<Task>>,
     queue_changed: Condvar,
     stopping: AtomicBool,
     cancel: CancelToken,
+}
+
+struct MetadataReservationCaps {
+    cache_entries: usize,
+    pending_cap: usize,
+    queue_cap: usize,
+    failure_cap: usize,
+}
+
+fn metadata_reservation_caps(
+    dataset: &ParsedDataset,
+    config: &BoundedLoaderConfig,
+) -> Result<MetadataReservationCaps, DomainError> {
+    let mut min_rgb = u64::MAX;
+    for frame in &dataset.frames {
+        min_rgb = min_rgb.min(expected_bytes(frame)?);
+    }
+    let cache_entries = if min_rgb == 0 || min_rgb == u64::MAX {
+        1usize
+    } else {
+        usize::try_from(config.cache_byte_cap / min_rgb)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+            .max(1)
+            .min(dataset.frames.len())
+    };
+    let pending_cap = config
+        .prefetch_queue_cap
+        .saturating_add(config.worker_count)
+        .max(1);
+    let failure_cap = dataset.frames.len().max(1);
+    Ok(MetadataReservationCaps {
+        cache_entries,
+        pending_cap,
+        queue_cap: config.prefetch_queue_cap.max(1),
+        failure_cap,
+    })
+}
+
+fn max_train_path_capacity(dataset: &ParsedDataset) -> Result<u64, DomainError> {
+    let mut max_path = 0u64;
+    for frame in &dataset.frames {
+        max_path = max_path.max(frame.path.capacity() as u64);
+    }
+    Ok(max_path)
+}
+
+fn metadata_bound_from_caps(
+    caps: &MetadataReservationCaps,
+    dataset: &ParsedDataset,
+    config: &BoundedLoaderConfig,
+) -> Result<u64, DomainError> {
+    let mut total = 0u64;
+    total = add_meta(
+        total,
+        btree_map_typed_bytes::<usize, CacheItem>(caps.cache_entries)?,
+    )?;
+    total = add_meta(total, deque_typed_bytes::<usize>(caps.cache_entries)?)?;
+    total = add_meta(total, btree_set_typed_bytes::<usize>(caps.pending_cap)?)?;
+    total = add_meta(
+        total,
+        deque_typed_bytes::<(usize, DomainError)>(caps.failure_cap)?,
+    )?;
+    total = add_meta(total, btree_set_typed_bytes::<usize>(caps.failure_cap)?)?;
+    total = add_meta(total, deque_typed_bytes::<Task>(caps.queue_cap)?)?;
+    total = add_meta(total, max_train_path_capacity(dataset)?)?;
+    total = add_meta(total, std::mem::size_of::<BoundedDatasetLoader>() as u64)?;
+    total = add_meta(total, std::mem::size_of::<Inner>() as u64)?;
+    total = add_meta(
+        total,
+        (config.worker_count as u64)
+            .checked_mul(std::mem::size_of::<JoinHandle<()>>() as u64)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "loader worker handle overflow",
+                )
+            })?,
+    )?;
+    Ok(total)
 }
 
 /// Host-only bounded RGB8 decoder and packed-byte cache.
@@ -427,7 +595,17 @@ impl std::fmt::Debug for BoundedDatasetLoader {
 
 impl BoundedDatasetLoader {
     pub fn new(dataset: ParsedDataset, config: BoundedLoaderConfig) -> Result<Self, DomainError> {
-        Self::new_inner(Arc::new(dataset), None, config)
+        Self::new_budgeted(dataset, config, u64::MAX)
+    }
+
+    /// Same as [`Self::new`] with an explicit host metadata budget checked
+    /// before queue/set/cache reservations and worker spawn.
+    pub fn new_budgeted(
+        dataset: ParsedDataset,
+        config: BoundedLoaderConfig,
+        metadata_budget_bytes: u64,
+    ) -> Result<Self, DomainError> {
+        Self::new_inner(Arc::new(dataset), None, config, metadata_budget_bytes)
     }
 
     /// Decode only bytes matching the prepared content identity. The encoded
@@ -436,14 +614,38 @@ impl BoundedDatasetLoader {
         dataset: PreparedDataset,
         config: BoundedLoaderConfig,
     ) -> Result<Self, DomainError> {
+        Self::new_prepared_budgeted(dataset, config, u64::MAX)
+    }
+
+    /// Prepared constructor with host metadata preadmission covering future
+    /// cache/lru/pending/failure growth (not a live capacity snapshot).
+    pub fn new_prepared_budgeted(
+        dataset: PreparedDataset,
+        config: BoundedLoaderConfig,
+        metadata_budget_bytes: u64,
+    ) -> Result<Self, DomainError> {
         let (dataset, images) = dataset.into_parts();
-        Self::new_inner(dataset, Some(images), config)
+        Self::new_inner(dataset, Some(images), config, metadata_budget_bytes)
+    }
+
+    /// Inspectable typed metadata bound for constructor reservations and
+    /// predecode admission: guaranteed HashMap/HashSet/VecDeque entry shells
+    /// for max cache turnover + task/pending caps + one returned path.
+    /// Opaque hash bucket slack and allocator control blocks are excluded.
+    pub fn constructor_metadata_bound_bytes(
+        dataset: &ParsedDataset,
+        config: &BoundedLoaderConfig,
+    ) -> Result<u64, DomainError> {
+        config.validate()?;
+        let caps = metadata_reservation_caps(dataset, config)?;
+        metadata_bound_from_caps(&caps, dataset, config)
     }
 
     fn new_inner(
         dataset: Arc<ParsedDataset>,
         images: Option<Arc<Vec<FrameContent>>>,
         config: BoundedLoaderConfig,
+        metadata_budget_bytes: u64,
     ) -> Result<Self, DomainError> {
         config.validate()?;
         if dataset.split.train.is_empty() {
@@ -484,18 +686,112 @@ impl BoundedDatasetLoader {
                 ));
             }
         }
+        let caps = metadata_reservation_caps(&dataset, &config)?;
+        let metadata_bound = metadata_bound_from_caps(&caps, &dataset, &config)?;
+        if metadata_bound > metadata_budget_bytes {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!(
+                    "loader metadata bound {metadata_bound} exceeds host remainder {metadata_budget_bytes}"
+                ),
+            ));
+        }
+        let mut queue = VecDeque::new();
+        queue.try_reserve_exact(caps.queue_cap).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                "loader task queue reservation failed",
+            )
+        })?;
+        if queue.capacity() != caps.queue_cap {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!(
+                    "loader task queue capacity {} differs from admitted {}",
+                    queue.capacity(),
+                    caps.queue_cap
+                ),
+            ));
+        }
+        let mut state = LoaderState::new(config.worker_count);
+        state
+            .lru
+            .try_reserve_exact(caps.cache_entries)
+            .map_err(|_| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "loader lru reservation failed",
+                )
+            })?;
+        state
+            .failures
+            .try_reserve_exact(caps.failure_cap)
+            .map_err(|_| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "loader failure deque reservation failed",
+                )
+            })?;
+        if state.lru.capacity() != caps.cache_entries {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!(
+                    "loader lru capacity {} differs from admitted {}",
+                    state.lru.capacity(),
+                    caps.cache_entries
+                ),
+            ));
+        }
+        if state.failures.capacity() != caps.failure_cap {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!(
+                    "loader failure deque capacity {} differs from admitted {}",
+                    state.failures.capacity(),
+                    caps.failure_cap
+                ),
+            ));
+        }
         let inner = Arc::new(Inner {
             dataset,
             images,
             config: config.clone(),
-            state: Mutex::new(LoaderState::new(config.worker_count)),
+            metadata_bound_bytes: metadata_bound,
+            state: Mutex::new(state),
             changed: Condvar::new(),
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(queue),
             queue_changed: Condvar::new(),
             stopping: AtomicBool::new(false),
             cancel: CancelToken::new(),
         });
-        let mut workers = Vec::with_capacity(config.worker_count);
+        let mut workers = Vec::new();
+        workers
+            .try_reserve_exact(config.worker_count)
+            .map_err(|_| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "loader worker handle reservation failed",
+                )
+            })?;
+        if workers.capacity() != config.worker_count {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!(
+                    "loader worker capacity {} differs from admitted {}",
+                    workers.capacity(),
+                    config.worker_count
+                ),
+            ));
+        }
         for _ in 0..config.worker_count {
             let worker_inner = Arc::clone(&inner);
             workers.push(thread::spawn(move || worker_loop(worker_inner)));
@@ -536,9 +832,12 @@ impl BoundedDatasetLoader {
     }
 
     /// Conservative simultaneously live cache + decoding + one pinned indexed
-    /// payload. Metadata/worker stacks/decoder internals are outside this ledger.
+    /// payload, plus the constructor-preadmitted metadata bound (future growth).
+    /// Worker stacks, allocator/hash control overhead, opaque bucket slack, and
+    /// Arc control blocks remain outside this ledger.
     pub fn indexed_payload_bound_bytes(&self) -> Result<u64, DomainError> {
-        self.inner
+        let rgb = self
+            .inner
             .config
             .cache_byte_cap
             .checked_mul(2)
@@ -549,7 +848,154 @@ impl BoundedDatasetLoader {
                     "loader_bytes",
                     "indexed loader payload bound overflow",
                 )
+            })?;
+        rgb.checked_add(self.inner.metadata_bound_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "indexed loader payload+metadata bound overflow",
+                )
             })
+    }
+
+    /// Pre-decode metadata bound fixed at construction (covers cache turnover).
+    pub fn predecode_metadata_bound_bytes(&self) -> Result<u64, DomainError> {
+        Ok(self.inner.metadata_bound_bytes)
+    }
+
+    /// Live inspectable container + task-queue typed capacities (guaranteed
+    /// entry shells via `capacity()`, not opaque bucket slack).
+    pub fn live_container_metadata_bytes(&self) -> Result<u64, DomainError> {
+        let queue = lock_queue(&self.inner.queue);
+        let state = lock_state(&self.inner.state);
+        let mut total = state.container_metadata_bytes()?;
+        total = add_meta(total, deque_typed_bytes::<Task>(queue.capacity())?)?;
+        Ok(total)
+    }
+
+    /// Retained packed cache capacity after exclusive synchronous decode, plus
+    /// the constructor metadata bound (reserved containers stay live).
+    ///
+    /// Requires no queued, pending, or in-flight decode work. Intended for the
+    /// native owner (and similar exclusive schedulers) that never call
+    /// [`Self::prefetch`] and only issue synchronous `next`/`next_batch` loads
+    /// so workers only drain this loader's own queue. Snapshot under the loader
+    /// mutex; not a process-RSS guarantee. Rejects rather than returning zero
+    /// when decode work is still outstanding.
+    pub fn quiescent_retained_payload_bytes(&self) -> Result<u64, DomainError> {
+        let state = lock_state(&self.inner.state);
+        if state.queue_count != 0 || state.in_flight_bytes != 0 || !state.pending.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "loader_bytes",
+                format!(
+                    "loader not quiescent for post-decode accounting (queue={}, in_flight={}, pending={})",
+                    state.queue_count,
+                    state.in_flight_bytes,
+                    state.pending.len()
+                ),
+            ));
+        }
+        state
+            .cache_bytes
+            .checked_add(self.inner.metadata_bound_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "quiescent loader cache+metadata overflow",
+                )
+            })
+    }
+
+    /// Drop unpinned packed cache down to `retained_cache_bytes` while the loader
+    /// is quiescent. Returns the sum of released RGB capacities. Constructor
+    /// metadata and deque backing stay charged; pinned entries are skipped and
+    /// never credited.
+    pub fn trim_quiescent_cache_to_retained_payload(
+        &self,
+        retained_cache_bytes: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<u64, DomainError> {
+        canceled(cancel)?;
+        let mut state = lock_state(&self.inner.state);
+        if state.queue_count != 0 || state.in_flight_bytes != 0 || !state.pending.is_empty() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "loader_bytes",
+                format!(
+                    "loader not quiescent for cache trim (queue={}, in_flight={}, pending={})",
+                    state.queue_count,
+                    state.in_flight_bytes,
+                    state.pending.len()
+                ),
+            ));
+        }
+        if state.cache_bytes <= retained_cache_bytes {
+            return Ok(0);
+        }
+        let mut released = 0u64;
+        let mut pinned_skipped = 0u64;
+        let scan_budget = state.lru.len();
+        for _ in 0..scan_budget {
+            canceled(cancel)?;
+            if state.cache_bytes <= retained_cache_bytes {
+                break;
+            }
+            let Some(oldest) = state.lru.pop_front() else {
+                break;
+            };
+            let entry = state.cache.get(&oldest).map(|item| {
+                (
+                    item.bytes.capacity() as u64,
+                    Arc::strong_count(&item.bytes) > 1,
+                )
+            });
+            let Some((capacity, pinned)) = entry else {
+                continue;
+            };
+            if pinned {
+                state.lru.push_back(oldest);
+                pinned_skipped = pinned_skipped.checked_add(capacity).ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "loader_bytes",
+                        "pinned cache-byte overflow",
+                    )
+                })?;
+                continue;
+            }
+            let remaining = state.cache_bytes.checked_sub(capacity).ok_or_else(|| {
+                err(
+                    ErrorCode::InvalidState,
+                    "loader_bytes",
+                    "cache trim accounting underflow",
+                )
+            })?;
+            let next_released = released.checked_add(capacity).ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "loader_bytes",
+                    "trim released-byte overflow",
+                )
+            })?;
+            drop(state.cache.remove(&oldest));
+            state.cache_bytes = remaining;
+            released = next_released;
+        }
+        if state.cache_bytes > retained_cache_bytes {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "loader_bytes",
+                format!(
+                    "quiescent cache trim refused: cache_bytes={} target={retained_cache_bytes} \
+                     released={released} pinned_skipped={pinned_skipped}",
+                    state.cache_bytes
+                ),
+            ));
+        }
+        Ok(released)
     }
 
     /// Read by dataset index without touching a training sampler. The supplied
@@ -1158,6 +1604,10 @@ fn lock_state<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn lock_queue(mutex: &Mutex<VecDeque<Task>>) -> MutexGuard<'_, VecDeque<Task>> {
+    lock_state(mutex)
+}
+
 fn wait_state<'a>(
     condvar: &'a Condvar,
     state: MutexGuard<'a, LoaderState>,
@@ -1173,4 +1623,177 @@ fn wait_state_timeout<'a>(
     state: MutexGuard<'a, LoaderState>,
 ) -> MutexGuard<'a, LoaderState> {
     wait_state(condvar, state)
+}
+
+#[cfg(test)]
+mod quiescent_unit_tests {
+    use super::*;
+    use crate::colmap::ColmapLoadConfig;
+    use crate::load_colmap_dataset;
+    use std::path::PathBuf;
+
+    fn tiny_loader() -> BoundedDatasetLoader {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let ds = load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap();
+        BoundedDatasetLoader::new(
+            ds,
+            BoundedLoaderConfig {
+                worker_count: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn constructor_metadata_bound_exact_and_minus_one() {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let ds = load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap();
+        let cfg = BoundedLoaderConfig {
+            worker_count: 1,
+            prefetch_queue_cap: 1,
+            ..Default::default()
+        };
+        let bound = BoundedDatasetLoader::constructor_metadata_bound_bytes(&ds, &cfg).unwrap();
+        assert!(bound > 0);
+        BoundedDatasetLoader::new_budgeted(ds.clone(), cfg.clone(), bound).unwrap();
+        let err = BoundedDatasetLoader::new_budgeted(ds, cfg, bound - 1).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert_eq!(err.context_value(ContextKey::Field), Some("loader_bytes"));
+        assert!(err.message().contains("loader metadata bound"));
+    }
+
+    #[test]
+    fn quiescent_query_rejects_pending_queue_or_in_flight() {
+        let loader = tiny_loader();
+        let empty = loader.quiescent_retained_payload_bytes().unwrap();
+        assert_eq!(empty, loader.inner.metadata_bound_bytes);
+        {
+            let mut state = lock_state(&loader.inner.state);
+            state.pending.insert(0);
+            state.in_flight_bytes = 64;
+        }
+        let err = loader.quiescent_retained_payload_bytes().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidState);
+        {
+            let mut state = lock_state(&loader.inner.state);
+            state.pending.clear();
+            state.in_flight_bytes = 0;
+            state.queue_count = 2;
+        }
+        assert_eq!(
+            loader
+                .quiescent_retained_payload_bytes()
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        {
+            let mut state = lock_state(&loader.inner.state);
+            state.queue_count = 0;
+        }
+        assert_eq!(
+            loader.quiescent_retained_payload_bytes().unwrap(),
+            loader.inner.metadata_bound_bytes
+        );
+    }
+
+    fn two_frame_loader() -> (BoundedDatasetLoader, SamplerState) {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let mut ds = load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap();
+        let mut second = ds.frames[0].clone();
+        second.image_id = 2;
+        ds.frames.push(second);
+        ds.split.train = vec![0, 1];
+        let frame_bytes = (ds.frames[0].width * ds.frames[0].height * 3) as u64;
+        let loader = BoundedDatasetLoader::new(
+            ds,
+            BoundedLoaderConfig {
+                cache_byte_cap: frame_bytes.saturating_mul(2),
+                in_flight_decode_byte_cap: frame_bytes.saturating_mul(4),
+                prefetch_queue_cap: 2,
+                worker_count: 1,
+                seed: 0,
+            },
+        )
+        .unwrap();
+        let sampler = loader.new_sampler().unwrap();
+        (loader, sampler)
+    }
+
+    #[test]
+    fn trim_quiescent_cache_releases_exact_unpinned_capacity() {
+        let (loader, mut sampler) = two_frame_loader();
+        let first = loader.next(&mut sampler, None).unwrap();
+        let b0 = loader.metrics().cache_bytes;
+        assert!(b0 > 0);
+        let _second = loader.next(&mut sampler, None).unwrap();
+        let before = loader.metrics().cache_bytes;
+        assert!(before > b0);
+        let released = loader
+            .trim_quiescent_cache_to_retained_payload(b0, None)
+            .unwrap();
+        assert_eq!(released, before - b0);
+        assert_eq!(loader.metrics().cache_bytes, b0);
+        assert_eq!(
+            first.rgb.len(),
+            first.width as usize * first.height as usize * 3
+        );
+        assert_eq!(sampler.cursor, 2);
+    }
+
+    #[test]
+    fn trim_quiescent_cache_rejects_busy_and_cancel() {
+        let loader = tiny_loader();
+        {
+            let mut state = lock_state(&loader.inner.state);
+            state.queue_count = 1;
+        }
+        assert_eq!(
+            loader
+                .trim_quiescent_cache_to_retained_payload(0, None)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        {
+            let mut state = lock_state(&loader.inner.state);
+            state.queue_count = 0;
+        }
+        let cancel = CancelToken::new();
+        cancel.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            loader
+                .trim_quiescent_cache_to_retained_payload(0, Some(&cancel))
+                .unwrap_err()
+                .code(),
+            ErrorCode::Canceled
+        );
+    }
+
+    #[test]
+    fn trim_quiescent_cache_never_credits_pinned_entries() {
+        let loader = tiny_loader();
+        let mut sampler = loader.new_sampler().unwrap();
+        let _ = loader.next(&mut sampler, None).unwrap();
+        let before = loader.metrics().cache_bytes;
+        let pinned = loader.read_indexed(0, before, None).unwrap();
+        let pinned_bytes = pinned.retained_rgb_bytes();
+        let err = loader
+            .trim_quiescent_cache_to_retained_payload(0, None)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert!(err.message().contains("pinned_skipped"));
+        assert!(err.message().contains(&pinned_bytes.to_string()));
+        assert_eq!(loader.metrics().cache_bytes, before);
+        drop(pinned);
+        let released = loader
+            .trim_quiescent_cache_to_retained_payload(0, None)
+            .unwrap();
+        assert_eq!(released, before);
+        assert_eq!(loader.metrics().cache_bytes, 0);
+    }
 }

@@ -44,20 +44,40 @@ pub enum CliAction {
         output: PathBuf,
         log_dir: Option<PathBuf>,
     },
+    /// Historical checkpoint/PNG train (`--out`) or configured native route
+    /// (no `--out`/`--checkpoint`/`--resume`).
     Train {
         dataset: PathBuf,
+        mode: TrainMode,
+    },
+    /// Opt-in native owner diagnostic (cap32/SH1 short runs; not default medium).
+    TrainNativeOwner {
+        dataset: PathBuf,
+        steps: u64,
+        seed: u64,
+        eval_index: Option<usize>,
+        eval_mode: Option<String>,
+        eval_interval: Option<i32>,
+    },
+}
+
+/// `spirula train` dispatch: historical PNG path vs configured native owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrainMode {
+    Legacy {
         steps: u64,
         batch_size: usize,
         output: PathBuf,
         checkpoint: Option<PathBuf>,
         resume: bool,
     },
-    /// Opt-in native owner session bridge (does not replace historical train).
-    TrainNativeOwner {
-        dataset: PathBuf,
-        steps: u64,
-        seed: u64,
-        eval_index: Option<usize>,
+    ConfiguredNative {
+        /// Explicit `--steps` override; absent uses effective config bound.
+        steps: Option<u64>,
+        seed: Option<u64>,
+        config: Option<PathBuf>,
+        eval_mode: Option<String>,
+        eval_interval: Option<i32>,
     },
 }
 
@@ -105,28 +125,127 @@ where
     I: Iterator<Item = &'a str>,
 {
     let mut dataset = None;
-    let mut steps = 1;
-    let mut batch_size = 1;
+    let mut steps: Option<u64> = None;
+    let mut batch_size: Option<usize> = None;
     let mut output = None;
     let mut checkpoint = None;
     let mut resume = false;
+    let mut seed: Option<u64> = None;
+    let mut config = None;
+    let mut eval_mode = None;
+    let mut eval_interval = None;
     while let Some(arg) = iter.next() {
         match arg {
             "--dataset" => dataset = Some(PathBuf::from(require_value(iter, "--dataset")?)),
-            "--steps" => steps = parse_u64(require_value(iter, "--steps")?, "steps")?,
+            "--steps" => {
+                if steps.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --steps",
+                    )));
+                }
+                steps = Some(parse_u64(require_value(iter, "--steps")?, "steps")?);
+            }
             "--batch-size" => {
-                batch_size = require_value(iter, "--batch-size")?.parse().map_err(|_| {
+                if batch_size.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --batch-size",
+                    )));
+                }
+                batch_size = Some(require_value(iter, "--batch-size")?.parse().map_err(|_| {
                     ParseError::Usage(usage_error(
                         ErrorCode::ValueOutOfRange,
                         "batch-size must be a positive integer",
                     ))
-                })?
+                })?);
             }
-            "--out" => output = Some(PathBuf::from(require_value(iter, "--out")?)),
+            "--out" => {
+                if output.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --out",
+                    )));
+                }
+                output = Some(PathBuf::from(require_value(iter, "--out")?));
+            }
             "--checkpoint" => {
-                checkpoint = Some(PathBuf::from(require_value(iter, "--checkpoint")?))
+                if checkpoint.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --checkpoint",
+                    )));
+                }
+                checkpoint = Some(PathBuf::from(require_value(iter, "--checkpoint")?));
             }
-            "--resume" => resume = true,
+            "--resume" => {
+                if resume {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --resume",
+                    )));
+                }
+                resume = true;
+            }
+            "--seed" => {
+                if seed.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --seed",
+                    )));
+                }
+                seed = Some(parse_u64(require_value(iter, "--seed")?, "seed")?);
+            }
+            "--config" => {
+                if config.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --config",
+                    )));
+                }
+                config = Some(PathBuf::from(require_value(iter, "--config")?));
+            }
+            "--eval-mode" => {
+                if eval_mode.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --eval-mode",
+                    )));
+                }
+                let value = require_value(iter, "--eval-mode")?.to_string();
+                match value.as_str() {
+                    "all" | "fraction" | "interval" | "filename" => {}
+                    other => {
+                        return Err(ParseError::Usage(usage_error(
+                            ErrorCode::InvalidArgument,
+                            &format!("unknown eval_mode '{other}'"),
+                        )));
+                    }
+                }
+                eval_mode = Some(value);
+            }
+            "--eval-interval" => {
+                if eval_interval.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --eval-interval",
+                    )));
+                }
+                let value = require_value(iter, "--eval-interval")?;
+                let parsed = value.parse::<i32>().map_err(|_| {
+                    ParseError::Usage(usage_error(
+                        ErrorCode::ValueOutOfRange,
+                        "eval-interval must be a positive integer",
+                    ))
+                })?;
+                if parsed <= 0 {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::ValueOutOfRange,
+                        "eval-interval must be positive",
+                    )));
+                }
+                eval_interval = Some(parsed);
+            }
             "--help" | "-h" => return Err(ParseError::Help),
             other => {
                 return Err(ParseError::Usage(usage_error(
@@ -136,29 +255,91 @@ where
             }
         }
     }
-    if steps == 0 || batch_size == 0 {
+
+    let dataset = dataset.ok_or_else(|| {
+        ParseError::Usage(usage_error(
+            ErrorCode::InvalidArgument,
+            "train requires --dataset",
+        ))
+    })?;
+
+    let legacy_selected = output.is_some() || checkpoint.is_some() || resume;
+    let native_selected =
+        config.is_some() || seed.is_some() || eval_mode.is_some() || eval_interval.is_some();
+    let batch_selected = batch_size.is_some();
+
+    if legacy_selected {
+        if native_selected {
+            return Err(ParseError::Usage(usage_error(
+                ErrorCode::InvalidArgument,
+                "cannot mix historical --out/--checkpoint/--resume with --config/--seed/--eval-mode/--eval-interval",
+            )));
+        }
+        let output = output.ok_or_else(|| {
+            ParseError::Usage(usage_error(
+                ErrorCode::InvalidArgument,
+                "historical train requires --out when --checkpoint/--resume is set",
+            ))
+        })?;
+        let steps = steps.unwrap_or(1);
+        let batch_size = batch_size.unwrap_or(1);
+        if steps == 0 || batch_size == 0 {
+            return Err(ParseError::Usage(usage_error(
+                ErrorCode::ValueOutOfRange,
+                "steps and batch-size must be positive",
+            )));
+        }
+        return Ok(CliAction::Train {
+            dataset,
+            mode: TrainMode::Legacy {
+                steps,
+                batch_size,
+                output,
+                checkpoint,
+                resume,
+            },
+        });
+    }
+
+    if batch_selected {
         return Err(ParseError::Usage(usage_error(
-            ErrorCode::ValueOutOfRange,
-            "steps and batch-size must be positive",
+            ErrorCode::InvalidArgument,
+            "configured native train rejects --batch-size; use historical --out path or omit batch-size",
         )));
     }
+    if eval_interval.is_some()
+        && let Some(mode) = eval_mode.as_deref()
+        && mode != "interval"
+    {
+        return Err(ParseError::Usage(usage_error(
+            ErrorCode::InvalidArgument,
+            "--eval-interval requires --eval-mode interval (or a config with eval_mode=interval)",
+        )));
+    }
+    if let Some(steps) = steps
+        && steps == 0
+    {
+        return Err(ParseError::Usage(usage_error(
+            ErrorCode::ValueOutOfRange,
+            "steps must be positive",
+        )));
+    }
+    if let Some(0) = seed {
+        return Err(ParseError::Usage(usage_error(
+            ErrorCode::ValueOutOfRange,
+            "seed must be positive",
+        )));
+    }
+
     Ok(CliAction::Train {
-        dataset: dataset.ok_or_else(|| {
-            ParseError::Usage(usage_error(
-                ErrorCode::InvalidArgument,
-                "train requires --dataset",
-            ))
-        })?,
-        steps,
-        batch_size,
-        output: output.ok_or_else(|| {
-            ParseError::Usage(usage_error(
-                ErrorCode::InvalidArgument,
-                "train requires --out",
-            ))
-        })?,
-        checkpoint,
-        resume,
+        dataset,
+        mode: TrainMode::ConfiguredNative {
+            steps,
+            seed,
+            config,
+            eval_mode,
+            eval_interval,
+        },
     })
 }
 
@@ -172,6 +353,8 @@ where
     let mut steps: Option<u64> = None;
     let mut seed = 42_u64;
     let mut eval_index = None;
+    let mut eval_mode = None;
+    let mut eval_interval = None;
     while let Some(arg) = iter.next() {
         match arg {
             "--dataset" => dataset = Some(PathBuf::from(require_value(iter, "--dataset")?)),
@@ -192,6 +375,47 @@ where
                     ))
                 })?);
             }
+            "--eval-mode" => {
+                if eval_mode.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --eval-mode",
+                    )));
+                }
+                let value = require_value(iter, "--eval-mode")?.to_string();
+                match value.as_str() {
+                    "all" | "fraction" | "interval" | "filename" => {}
+                    other => {
+                        return Err(ParseError::Usage(usage_error(
+                            ErrorCode::InvalidArgument,
+                            &format!("unknown eval_mode '{other}'"),
+                        )));
+                    }
+                }
+                eval_mode = Some(value);
+            }
+            "--eval-interval" => {
+                if eval_interval.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --eval-interval",
+                    )));
+                }
+                let raw = require_value(iter, "--eval-interval")?;
+                let value = raw.parse::<i32>().map_err(|_| {
+                    ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "eval-interval must be a positive integer",
+                    ))
+                })?;
+                if value <= 0 {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::ValueOutOfRange,
+                        "eval-interval must be positive",
+                    )));
+                }
+                eval_interval = Some(value);
+            }
             "--help" | "-h" => return Err(ParseError::Help),
             other => {
                 return Err(ParseError::Usage(usage_error(
@@ -200,6 +424,18 @@ where
                 )));
             }
         }
+    }
+    if eval_index.is_some() && (eval_mode.is_some() || eval_interval.is_some()) {
+        return Err(ParseError::Usage(usage_error(
+            ErrorCode::InvalidArgument,
+            "cannot combine --eval-index with --eval-mode/--eval-interval",
+        )));
+    }
+    if eval_interval.is_some() && eval_mode.as_deref() != Some("interval") {
+        return Err(ParseError::Usage(usage_error(
+            ErrorCode::InvalidArgument,
+            "--eval-interval requires --eval-mode interval",
+        )));
     }
     let steps = steps.ok_or_else(|| {
         ParseError::Usage(usage_error(
@@ -218,6 +454,8 @@ where
         steps,
         seed,
         eval_index,
+        eval_mode,
+        eval_interval,
     })
 }
 
@@ -548,12 +786,40 @@ mod tests {
     }
 
     #[test]
-    fn train_requires_dataset_and_output() {
+    fn train_requires_dataset_and_dispatches_legacy_or_configured() {
         assert!(matches!(parse_args(&["train"]), Err(ParseError::Usage(_))));
         assert!(matches!(
             parse_args(&["train", "--dataset", "x", "--out", "y"]),
-            Ok(CliAction::Train { .. })
+            Ok(CliAction::Train {
+                mode: TrainMode::Legacy { .. },
+                ..
+            })
         ));
+        assert!(matches!(
+            parse_args(&["train", "--dataset", "x", "--steps", "2"]),
+            Ok(CliAction::Train {
+                mode: TrainMode::ConfiguredNative { steps: Some(2), .. },
+                ..
+            })
+        ));
+        match parse_args(&[
+            "train",
+            "--dataset",
+            "x",
+            "--out",
+            "y",
+            "--config",
+            "c.json",
+        ])
+        .unwrap_err()
+        {
+            ParseError::Usage(e) => assert_eq!(e.code(), ErrorCode::InvalidArgument),
+            ParseError::Help => panic!("expected usage"),
+        }
+        match parse_args(&["train", "--dataset", "x", "--batch-size", "2"]).unwrap_err() {
+            ParseError::Usage(e) => assert_eq!(e.code(), ErrorCode::InvalidArgument),
+            ParseError::Help => panic!("expected usage"),
+        }
     }
 
     #[test]
@@ -572,9 +838,83 @@ mod tests {
             CliAction::TrainNativeOwner {
                 steps: 2,
                 seed: 42,
+                eval_mode: None,
+                eval_interval: None,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn train_native_owner_accepts_interval_and_rejects_incompatible_eval_flags() {
+        let action = parse_args(&[
+            "train-native-owner",
+            "--dataset",
+            "x",
+            "--steps",
+            "2",
+            "--eval-mode",
+            "interval",
+            "--eval-interval",
+            "8",
+        ])
+        .unwrap();
+        assert!(matches!(
+            action,
+            CliAction::TrainNativeOwner {
+                eval_mode: Some(ref mode),
+                eval_interval: Some(8),
+                eval_index: None,
+                ..
+            } if mode == "interval"
+        ));
+        for bad in [
+            vec![
+                "train-native-owner",
+                "--dataset",
+                "x",
+                "--steps",
+                "2",
+                "--eval-index",
+                "1",
+                "--eval-mode",
+                "interval",
+            ],
+            vec![
+                "train-native-owner",
+                "--dataset",
+                "x",
+                "--steps",
+                "2",
+                "--eval-interval",
+                "8",
+            ],
+            vec![
+                "train-native-owner",
+                "--dataset",
+                "x",
+                "--steps",
+                "2",
+                "--eval-mode",
+                "all",
+                "--eval-interval",
+                "8",
+            ],
+            vec![
+                "train-native-owner",
+                "--dataset",
+                "x",
+                "--steps",
+                "2",
+                "--eval-mode",
+                "nope",
+            ],
+        ] {
+            assert!(
+                matches!(parse_args(&bad), Err(ParseError::Usage(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

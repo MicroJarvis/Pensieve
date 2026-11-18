@@ -2,9 +2,18 @@
 
 mod plan;
 pub use plan::*;
+mod plan_payload;
+pub use plan_payload::{native_owner_plan_config_payload_bytes, train_plan_owned_payload_bytes};
+mod plan_transient;
+pub use plan_transient::{
+    admit_plan_digest_verify, admit_plan_loaded_validation,
+    native_owner_plan_integrity_scratch_bytes, resolve_train_plan_budgeted,
+};
 mod reference_admission;
 mod strategy;
 pub use strategy::{apply_preset, expand_train_config, resolve_macros};
+mod strategy_budgeted;
+pub use strategy_budgeted::expand_train_config_budgeted;
 mod optimization;
 pub use optimization::*;
 mod checkpoint;
@@ -116,11 +125,17 @@ pub use native_weighted_sample::{
 
 mod native_batch_policy;
 pub use native_batch_policy::resolve_native_train_batch_size;
+mod native_owner_setup_bounds;
+pub use native_owner_setup_bounds::{
+    NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY, NativeOwnerSetupBounds,
+};
+mod formal_native_admission;
 mod native_model_owner_step;
 mod native_split_batch;
+pub use formal_native_admission::admit_formal_configured_native_train;
 pub use native_model_owner_step::{
     NATIVE_MODEL_OWNER_STEP_CONTRACT, NativeFixedViewBounds, NativeFixedViewEval,
     NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
-    NativeRawRasterScore,
+    NativeRawRasterScore, admit_native_model_owner_config,
 };
 pub use native_split_batch::{NativeSplitBatchGradients, native_gradient_bytes};

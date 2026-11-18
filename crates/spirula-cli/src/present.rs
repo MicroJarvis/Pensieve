@@ -51,10 +51,17 @@ pub fn help_text() -> String {
     );
     out.push_str("  spirula preview --request <json> --out <png> [--log-dir <path>]\n");
     out.push_str(
-        "  spirula train-native-owner --dataset <colmap-dir> --steps <n> [--seed <n>] [--eval-index <dataset-index>]\n\n",
+        "  spirula train --dataset <colmap-dir> [--steps <n>] [--seed <n>] [--config <json>]\n",
     );
-    out.push_str("Unavailable in this build:\n");
-    out.push_str("  train     (historical default worker / P5-F07 full flow)\n\n");
+    out.push_str("      [--eval-mode all|fraction|interval|filename [--eval-interval <n>]]\n");
+    out.push_str(
+        "  spirula train --dataset <colmap-dir> --out <png> [--steps <n>] [--batch-size <n>]\n",
+    );
+    out.push_str("      [--checkpoint <path>] [--resume]\n");
+    out.push_str("  spirula train-native-owner --dataset <colmap-dir> --steps <n> [--seed <n>]\n");
+    out.push_str(
+        "      [--eval-index <dataset-index> | --eval-mode all|fraction|interval|filename [--eval-interval <n>]]\n\n",
+    );
     out.push_str(
         "Exit codes: 0 success, 1 failure, 2 usage (before session), 130 cancel/SIGINT.\n",
     );
@@ -67,15 +74,17 @@ pub fn capabilities_text() -> String {
     let mut out = String::new();
     out.push_str("capabilities:\n");
     out.push_str(
-        "  available: help, capabilities, probe-load, probe-run, probe, load-dataset, preview, train-native-owner\n",
+        "  available: help, capabilities, probe-load, probe-run, probe, load-dataset, preview, train, train-native-owner\n",
     );
-    out.push_str("  unavailable: train\n");
     out.push_str(
-        "  session: shared spirula-application (probes + COLMAP load + preview + opt-in native owner bridge)\n",
+        "  session: shared spirula-application (probes + COLMAP load + preview + configured/native owner bridges)\n",
     );
     out.push_str("  disk_log: optional --log-dir (application-owned rotated sink)\n");
     out.push_str(
-        "  train-native-owner: JSON-lines Started/StepCommitted/terminal; optional held-out Evaluated diagnostic; no full strategy/checkpoint claim\n",
+        "  train: without --out/--checkpoint/--resume uses configured native owner (strategy expand; --steps overrides num_iterations only and preserves explicit max_steps LR horizon); formal executable-config guard rejects appearance/nonblack background/file-metadata color, nonzero MCMC noise, refine_every>0, steps_per_save!=0, unsupported hard-clip bounds, and unused scene/init/ROI; default load_masks/depths/normals may remain true when dataset-dependent IO proves absent/inactive aux before SetupAdmitted; formal also requires bounded JPEG/PNG RGB8 source headers (rejects unproven alpha even if load_masks=false); --config loads LoadedTrainConfig; --eval-mode/--eval-interval/--seed apply before identity/plan; --eval-interval alone accepted when config already has eval_mode=interval; seed 0 rejected; with --out keeps historical checkpoint/PNG worker unchanged; mixed legacy/native flags reject. SetupAdmitted is setup-host only, not full lifecycle\n",
+    );
+    out.push_str(
+        "  train-native-owner: bounded diagnostic only (SH1/cap32); JSON-lines Started/StepCommitted/terminal; shared --eval-mode/--eval-interval or single --eval-index; cannot express default medium; no product-adoption claim. FT3 still owns default TrainingWorker migration\n",
     );
     out.push_str("  errors: DomainError codes; SPIRULA_ERROR_CODES=1 appends (code: …)\n");
     out

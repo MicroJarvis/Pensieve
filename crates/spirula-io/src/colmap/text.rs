@@ -66,7 +66,7 @@ fn read_capped(
     let mut file = File::open(path).map_err(|e| open_err(path, e))?;
     let mut data = Vec::new();
     if len > 0 {
-        data.try_reserve(len as usize).map_err(|_| {
+        data.try_reserve_exact(len as usize).map_err(|_| {
             err(
                 ErrorCode::ValueOutOfRange,
                 "file",
@@ -76,6 +76,17 @@ fn read_capped(
                 ),
             )
         })?;
+        if data.capacity() != len as usize {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "file",
+                format!(
+                    "COLMAP file {} capacity {} differs from admitted {len}",
+                    path.display(),
+                    data.capacity()
+                ),
+            ));
+        }
     }
 
     let mut cp = ParseCancel::new(cancel);
@@ -213,7 +224,16 @@ pub fn read_cameras_text(
     cancel: Option<&CancelToken>,
 ) -> Result<BTreeMap<i32, ColmapCamera>, spirula_core::DomainError> {
     let mut mem = ParseMem::new();
-    let bytes = read_capped(path, &mut mem, cancel)?;
+    read_cameras_text_with_mem(path, cancel, &mut mem)
+}
+
+/// Internal shared-budget reader: charges raw file + parsed records into `mem`.
+pub(crate) fn read_cameras_text_with_mem(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<BTreeMap<i32, ColmapCamera>, spirula_core::DomainError> {
+    let bytes = read_capped(path, mem, cancel)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         err_path(
             ErrorCode::MalformedRecord,
@@ -276,7 +296,7 @@ pub fn read_cameras_text(
         // Exact arity via iterator — charge/reserve before any param push; no
         // intermediate `Vec<&str>` of unbounded leftover tokens.
         let mut params = Vec::new();
-        try_reserve_elems(&mut params, info.num_params, &mut mem, "params")?;
+        try_reserve_elems(&mut params, info.num_params, mem, "params")?;
         for _ in 0..info.num_params {
             let tok = it.next().ok_or_else(|| {
                 err(
@@ -323,7 +343,6 @@ pub fn read_cameras_text(
         );
     }
     cp.poll_now()?;
-    let _ = mem.used();
     Ok(cameras)
 }
 
@@ -380,7 +399,16 @@ pub fn read_images_text(
     cancel: Option<&CancelToken>,
 ) -> Result<BTreeMap<i32, ColmapImage>, spirula_core::DomainError> {
     let mut mem = ParseMem::new();
-    let bytes = read_capped(path, &mut mem, cancel)?;
+    read_images_text_with_mem(path, cancel, &mut mem)
+}
+
+/// Internal shared-budget reader: charges raw file + parsed records into `mem`.
+pub(crate) fn read_images_text_with_mem(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<BTreeMap<i32, ColmapImage>, spirula_core::DomainError> {
+    let bytes = read_capped(path, mem, cancel)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         err_path(
             ErrorCode::MalformedRecord,
@@ -461,8 +489,7 @@ pub fn read_images_text(
         mem.charge_str_bytes(name.len(), "images")?;
         // POINTS2D line — may be empty; always consume one raw line (pin).
         let obs_line = lines.next_raw_line().unwrap_or("");
-        let observations =
-            parse_observations(trim_line(obs_line), &mut obs_budget, &mut mem, &mut cp)?;
+        let observations = parse_observations(trim_line(obs_line), &mut obs_budget, mem, &mut cp)?;
         ensure_count(images.len() as u64 + 1, MAX_IMAGES, "images")?;
         if images.contains_key(&image_id) {
             return Err(err(
@@ -485,7 +512,6 @@ pub fn read_images_text(
         );
     }
     cp.poll_now()?;
-    let _ = mem.used();
     Ok(images)
 }
 
@@ -495,7 +521,16 @@ pub fn read_points3d_text(
     cancel: Option<&CancelToken>,
 ) -> Result<ColmapPoints3D, spirula_core::DomainError> {
     let mut mem = ParseMem::new();
-    let bytes = read_capped(path, &mut mem, cancel)?;
+    read_points3d_text_with_mem(path, cancel, &mut mem)
+}
+
+/// Internal shared-budget reader: charges raw file + parsed records into `mem`.
+pub(crate) fn read_points3d_text_with_mem(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<ColmapPoints3D, spirula_core::DomainError> {
+    let bytes = read_capped(path, mem, cancel)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         err_path(
             ErrorCode::MalformedRecord,
@@ -610,7 +645,7 @@ pub fn read_points3d_text(
         track_budget = track_budget.saturating_add(n as u64);
         ensure_count(track_budget, MAX_TRACK_ELEMS, "track")?;
         let mut track = Vec::new();
-        try_reserve_elems(&mut track, n, &mut mem, "track")?;
+        try_reserve_elems(&mut track, n, mem, "track")?;
         for i in 0..n {
             cp.tick(1)?;
             if i > 0 && i % 4096 == 0 {
@@ -634,6 +669,5 @@ pub fn read_points3d_text(
         });
     }
     cp.poll_now()?;
-    let _ = mem.used();
     Ok(ColmapPoints3D { points })
 }

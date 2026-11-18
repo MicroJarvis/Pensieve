@@ -9,7 +9,7 @@ mod present;
 mod run;
 mod signals;
 
-pub use args::{CliAction, ParseError, parse_args};
+pub use args::{CliAction, ParseError, TrainMode, parse_args};
 pub use present::{OutputSink, capabilities_text, help_text, show_error_codes};
 pub use run::{CliExit, run_action};
 

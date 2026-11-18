@@ -243,6 +243,26 @@ fn heldout_real_gpu_and_cpu_metrics_bind_identity_and_leave_training_unchanged()
 }
 
 #[test]
+fn fixed_view_bounds_include_prepared_input() {
+    let (_tmp, ds) = data();
+    let owner = owner(ds, config(), GpuCapabilitySnapshot::host_test());
+    let cancel = CancelToken::new();
+    let input = owner.prepared_input_bytes();
+    let meta = owner.plan_config_bytes();
+    assert!(input > 0);
+    assert!(meta > 0);
+    let bounds = owner.fixed_view_bounds(1, &cancel).unwrap();
+    assert!(
+        bounds.host_peak_bytes >= input + meta + owner.model().retained_host_bytes(),
+        "host={} input={} meta={} model={}",
+        bounds.host_peak_bytes,
+        input,
+        meta,
+        owner.model().retained_host_bytes()
+    );
+}
+
+#[test]
 fn eval_admission_budget_and_gpu_faults_preserve_full_owner_then_retry() {
     let Some(mut ctx) = open() else { return };
     let (_tmp, ds) = data();

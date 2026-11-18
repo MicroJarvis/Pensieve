@@ -19,6 +19,23 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
   prepared/plan 身份与 SeedLayout 事实后再移交 `ReferenceSplatModel`；拒绝
   `primitive!=3dgs`、量化/fused、progressive、非 per-splat、身份失配、
   非 pinhole/缺 pose·intrinsics/退化未位姿序列。
+- **Setup 主机准入**（`NativeOwnerSetupBounds`）：在 `try_new` 完成配置/身份/
+  batch 校验之后、调用 `native_production_initialize` 之前，按
+  `ReferenceModelLayout` / `SeedLayout` 做无分配分项预算。`for_layout` /
+  `for_points` 仍只覆盖 model/optimizer/lifecycle/sampler/trace；正式、
+  `try_new` 与 owner bridge 经 `with_prepared_input` /
+  `with_plan_config_bytes` / scratch 扣除并入 IO prepared 输入与常驻
+  plan/config/prepared-digest 拷贝（typed shell + String/Vec/UnknownField/
+  FieldConsumerBinding/Option<String> capacity；公开
+  `image_identity_bytes() -> u64` 不变）。临时 `plan_loaded` 在 setup/model
+  初始化前 drop。`setup_peak = prepared_input + plan_config +
+  max(init, simultaneous_without_live)`；`retained_step_owner_bytes` 与
+  B1/split-batch/fixed-view 共用该 live 元数据。FT1 进一步准入
+  plan.validate/digest、loader 元数据、parse/prepare 与步内阶段峰值，
+  见[生命周期契约](owner-memory-admission.md#ft1-native-setup-admission)。
+  计费限于可检查的受管 typed payload；Arc 控制块、opaque BTree 节点、
+  allocator/RSS、线程栈和驱动内部存储不在契约内。appearance、
+  growth、persistence 与默认 medium 执行仍待后续 FT 阶段。
 - 在初始化模型、生命周期或 sampler 前，完整 251 字段有效配置必须与
   `plan.config` 同值；复用 `TrainConfig::same_values`，包括 optional 和浮点
   bits（区分正负零）。调用者传入 preset/macro 展开后的配置；owner 不重新
@@ -36,6 +53,20 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
   不双消费帧。
 - 全容量 radii；host/device 预检计入 model/lifecycle/trace/forward/loss/
   target/grad/staging；成功或失败后 GPU accounted `current_bytes==0`。
+- B1 loader **分阶段**主机账本：步前（epoch/issue/decode 前）仍预检
+  `retained_step_owner_bytes + indexed_payload_bound_bytes`（默认
+  `2*cache_cap + in_flight_cap`，含 decode 重叠包络）。同步 `next_batch`
+  之后、进入 forward/loss/update 图之前，经 IO
+  `quiescent_retained_payload_bytes` 确认无 queue/pending/in-flight，再只扣除
+  **实际 cache capacity + Owned `LoadedRgbFrame.rgb` capacity** 一次。
+  两阶段取各自峰值语义，不是把 decode 包络贯穿整图。前提：native owner
+  独占调度且不调用 prefetch。B>1 / fixed-view 仍保守使用 indexed 包络。
+  `retained_step_owner_bytes` 已含 prepared 输入；`indexed_payload_bound_bytes`
+  包含 loader typed 元数据与 cache/decode 包络，不重复计
+  `image_identity_bytes`。默认 loss 分配前若 cache 挤占计算预算，只淘汰
+  quiescent、未被 pin 的 LRU RGB；以实际 drop 的 capacity 增加后续
+  loss/score/backward/update 余量，owned RGB 与元数据继续计费。不提高预算，
+  不含 appearance/growth 或进程 RSS。
 - CPU 路径接受显式 device-bias；不声称纯 host Metal bit 身份。比较门限沿用
   FP32 更新门禁 `2e-5+3e-5*|ref|`。
 
@@ -47,8 +78,10 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
 
 ## 仍开放
 
-densify、checkpoint/resume、量化/fused、S09 常驻设备、UI/
-默认 worker 切换、正式 PSNR/耗时门禁。不推进 P5-F02。
+`spirula train` 默认 medium 执行、densify、checkpoint/resume、量化/fused、
+S09 常驻设备、UI/默认 worker 切换、正式 PSNR/耗时门禁。cap32/SH1 诊断配置
+不能表达默认 medium。FT1 的受限正式入口、分阶段预算与原尺寸 Truck
+验收见[FT1 记录](ft1-input-split.md)，不关闭 P5-F02。
 
 应用侧有界多步桥接见
 [native-owner-session-bridge.md](../phase-6/native-owner-session-bridge.md)

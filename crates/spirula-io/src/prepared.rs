@@ -3,6 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
@@ -40,11 +41,92 @@ pub struct PreparedDataset {
     images: Arc<Vec<FrameContent>>,
 }
 
+/// Hash-scan scratch charged alongside retained parsed payload during prepare.
+pub const PREPARE_HASH_SCRATCH_BYTES: u64 = 64 * 1024;
+
 impl PreparedDataset {
     pub fn prepare(dataset: ParsedDataset, cancel: &CancelToken) -> Result<Self, DomainError> {
+        Self::prepare_budgeted(dataset, cancel, u64::MAX)
+    }
+
+    /// Host peak for the hash-scan stage: retained parsed payload + FrameContent
+    /// vector shell + [`PREPARE_HASH_SCRATCH_BYTES`]. Allocation-free.
+    pub fn prepare_scan_peak_bytes(
+        dataset: &ParsedDataset,
+        cancel: &CancelToken,
+    ) -> Result<u64, DomainError> {
         cancel.check()?;
+        let parsed_bytes = dataset.retained_owned_payload_bytes(cancel)?;
+        let frame_vec = (dataset.frames.len() as u64)
+            .checked_mul(size_of::<FrameContent>() as u64)
+            .ok_or_else(|| {
+                DomainError::try_new(
+                    ErrorCode::ValueOutOfRange,
+                    "prepared frame identity allocation overflow",
+                )
+                .expect("message")
+            })?;
+        parsed_bytes
+            .checked_add(frame_vec)
+            .and_then(|v| v.checked_add(PREPARE_HASH_SCRATCH_BYTES))
+            .ok_or_else(|| {
+                DomainError::try_new(ErrorCode::ValueOutOfRange, "prepared peak byte overflow")
+                    .expect("message")
+            })
+    }
+
+    /// Prepare under an explicit host payload budget covering retained parsed
+    /// bytes plus the FrameContent vector backing and hash-scan scratch before
+    /// any scan/reserve.
+    pub fn prepare_budgeted(
+        dataset: ParsedDataset,
+        cancel: &CancelToken,
+        memory_budget_bytes: u64,
+    ) -> Result<Self, DomainError> {
+        cancel.check()?;
+        let parsed_bytes = dataset.retained_owned_payload_bytes(cancel)?;
+        let need = Self::prepare_scan_peak_bytes(&dataset, cancel)?;
+        if need > memory_budget_bytes {
+            return Err(DomainError::try_new(
+                ErrorCode::ValueOutOfRange,
+                format!(
+                    "prepared peak {need} (parsed {parsed_bytes} + FrameContent shell + \
+                     hash scratch {PREPARE_HASH_SCRATCH_BYTES}) exceeds budget {memory_budget_bytes}"
+                ),
+            )
+            .expect("message")
+            .with_context(ContextKey::Field, "prepare_bytes")
+            .expect("field"));
+        }
+        let frame_vec = need
+            .checked_sub(parsed_bytes)
+            .and_then(|v| v.checked_sub(PREPARE_HASH_SCRATCH_BYTES))
+            .ok_or_else(|| {
+                DomainError::try_new(ErrorCode::Internal, "prepared peak decomposition underflow")
+                    .expect("message")
+            })?;
         let (digest, images) = digest_dataset(&dataset, cancel)?;
         cancel.check()?;
+        let images_cap = (images.capacity() as u64)
+            .checked_mul(size_of::<FrameContent>() as u64)
+            .ok_or_else(|| {
+                DomainError::try_new(
+                    ErrorCode::ValueOutOfRange,
+                    "prepared FrameContent capacity overflow",
+                )
+                .expect("message")
+            })?;
+        if images_cap > frame_vec {
+            return Err(DomainError::try_new(
+                ErrorCode::ValueOutOfRange,
+                format!(
+                    "prepared FrameContent capacity bytes {images_cap} exceed admitted {frame_vec}"
+                ),
+            )
+            .expect("message")
+            .with_context(ContextKey::Field, "prepare_bytes")
+            .expect("field"));
+        }
         let identity = PreparedDatasetIdentity {
             schema: PREPARED_DATASET_SCHEMA.into(),
             format: dataset.format.as_str().into(),
@@ -54,6 +136,28 @@ impl PreparedDataset {
             validation_count: dataset.split.validation.len() as u64,
             digest,
         };
+        let identity_bytes = (identity.schema.capacity()
+            + identity.format.capacity()
+            + identity.digest.capacity()) as u64;
+        let scan_peak = need;
+        let final_peak = parsed_bytes
+            .checked_add(images_cap)
+            .and_then(|v| v.checked_add(identity_bytes))
+            .and_then(|v| v.checked_add(size_of::<PreparedDataset>() as u64))
+            .ok_or_else(|| {
+                DomainError::try_new(ErrorCode::ValueOutOfRange, "prepared final peak overflow")
+                    .expect("message")
+            })?;
+        let stage_peak = scan_peak.max(final_peak);
+        if stage_peak > memory_budget_bytes {
+            return Err(DomainError::try_new(
+                ErrorCode::ValueOutOfRange,
+                format!("prepared stage peak {stage_peak} exceeds budget {memory_budget_bytes}"),
+            )
+            .expect("message")
+            .with_context(ContextKey::Field, "prepare_bytes")
+            .expect("field"));
+        }
         Ok(Self {
             dataset: Arc::new(dataset),
             identity,
@@ -72,6 +176,10 @@ impl PreparedDataset {
     /// Retained per-frame content records; parsed scene storage is separate.
     pub fn image_identity_bytes(&self) -> u64 {
         (self.images.capacity() * size_of::<FrameContent>()) as u64
+    }
+
+    pub(crate) fn frame_contents(&self) -> &Vec<FrameContent> {
+        &self.images
     }
 
     pub(crate) fn into_parts(self) -> (Arc<ParsedDataset>, Arc<Vec<FrameContent>>) {
@@ -103,6 +211,7 @@ fn scan_image(
     expected: Option<&FrameContent>,
     cancel: &CancelToken,
     mut bytes: Option<&mut Vec<u8>>,
+    scratch: &mut [u8],
 ) -> Result<FrameContent, DomainError> {
     cancel.check()?;
     let read_error = |source| {
@@ -126,6 +235,13 @@ fn scan_image(
             "prepared image length changed",
         ));
     }
+    if scratch.is_empty() {
+        return Err(image_error(
+            ErrorCode::Internal,
+            path,
+            "prepared hash scratch is empty",
+        ));
+    }
     if let Some(out) = &mut bytes {
         out.try_reserve_exact(len as usize).map_err(|_| {
             image_error(
@@ -136,12 +252,11 @@ fn scan_image(
         })?;
     }
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
     let mut remaining = len;
     while remaining > 0 {
         cancel.check()?;
-        let chunk = remaining.min(buffer.len() as u64) as usize;
-        let count = file.read(&mut buffer[..chunk]).map_err(read_error)?;
+        let chunk = remaining.min(scratch.len() as u64) as usize;
+        let count = file.read(&mut scratch[..chunk]).map_err(read_error)?;
         if count == 0 {
             return Err(image_error(
                 ErrorCode::IntegrityMismatch,
@@ -149,14 +264,14 @@ fn scan_image(
                 "prepared image was truncated during read",
             ));
         }
-        hasher.update(&buffer[..count]);
+        hasher.update(&scratch[..count]);
         if let Some(out) = &mut bytes {
-            out.extend_from_slice(&buffer[..count]);
+            out.extend_from_slice(&scratch[..count]);
         }
         remaining -= count as u64;
     }
     cancel.check()?;
-    if file.read(&mut buffer[..1]).map_err(read_error)? != 0 {
+    if file.read(&mut scratch[..1]).map_err(read_error)? != 0 {
         return Err(image_error(
             ErrorCode::IntegrityMismatch,
             path,
@@ -184,7 +299,8 @@ pub(crate) fn verified_image_bytes(
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, DomainError> {
     let mut bytes = Vec::new();
-    scan_image(path, Some(content), cancel, Some(&mut bytes))?;
+    let mut scratch = vec![0_u8; PREPARE_HASH_SCRATCH_BYTES as usize];
+    scan_image(path, Some(content), cancel, Some(&mut bytes), &mut scratch)?;
     Ok(bytes)
 }
 
@@ -235,6 +351,24 @@ fn digest_dataset(
             )
             .expect("message")
         })?;
+    let mut scratch = Vec::new();
+    scratch
+        .try_reserve_exact(PREPARE_HASH_SCRATCH_BYTES as usize)
+        .map_err(|_| {
+            DomainError::try_new(
+                ErrorCode::ValueOutOfRange,
+                "prepared hash scratch allocation failed",
+            )
+            .expect("message")
+        })?;
+    scratch.resize(PREPARE_HASH_SCRATCH_BYTES as usize, 0);
+    if scratch.capacity() < PREPARE_HASH_SCRATCH_BYTES as usize {
+        return Err(DomainError::try_new(
+            ErrorCode::ValueOutOfRange,
+            "prepared hash scratch capacity below admitted bound",
+        )
+        .expect("message"));
+    }
     let mut hasher = Sha256::new();
     put_str(&mut hasher, PREPARED_DATASET_SCHEMA);
     put_str(&mut hasher, dataset.format.as_str());
@@ -303,7 +437,7 @@ fn digest_dataset(
             put_f64(&mut hasher, observation.y)?;
             hasher.update(observation.point3d_id.to_le_bytes());
         }
-        let content = scan_image(&frame.path, None, cancel, None)?;
+        let content = scan_image(&frame.path, None, cancel, None, &mut scratch)?;
         hasher.update(content.hash);
         images.push(content);
     }

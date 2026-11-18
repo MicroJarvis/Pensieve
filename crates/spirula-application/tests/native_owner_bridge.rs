@@ -15,7 +15,7 @@ use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, TrainPlanRequest,
-    resolve_train_plan,
+    resolve_native_train_batch_size, resolve_train_plan,
 };
 
 fn dataset() -> spirula_io::ParsedDataset {
@@ -105,6 +105,7 @@ fn collect_events(
 
 fn event_label(event: &NativeOwnerBridgeEvent) -> String {
     match event {
+        NativeOwnerBridgeEvent::SetupAdmitted { .. } => "SetupAdmitted".into(),
         NativeOwnerBridgeEvent::Started { .. } => "Started".into(),
         NativeOwnerBridgeEvent::Evaluated { .. } => "Evaluated".into(),
         NativeOwnerBridgeEvent::StepCommitted { step_index, .. } => {
@@ -272,6 +273,82 @@ fn cancel_before_start_rejects_without_started_event() {
     .expect_err("cancel before start");
     assert_eq!(err.code(), ErrorCode::Canceled);
     assert!(!saw, "no events when preflight cancel rejects");
+}
+
+#[test]
+fn prepared_input_over_budget_rejects_before_started() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let input = prepared.retained_owned_payload_bytes(&cancel).unwrap();
+    assert!(input > 0);
+    let request = request_for(
+        &prepared,
+        owner_config(),
+        GpuCapabilitySnapshot::host_test(),
+        1,
+        NativeModelOwnerBudgets {
+            max_host_bytes: input - 1,
+            max_gpu_bytes: 64 << 20,
+        },
+    );
+    let mut saw_started = false;
+    let err = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &cancel, |event| {
+        if matches!(event, NativeOwnerBridgeEvent::Started { .. }) {
+            saw_started = true;
+        }
+    })
+    .expect_err("prepared input over host must reject");
+    assert!(!saw_started, "must reject before Started");
+    assert_eq!(err.code(), ErrorCode::AllocationFailed);
+    assert_eq!(
+        err.context_value(spirula_core::ContextKey::Field),
+        Some("prepared_input_bytes")
+    );
+    assert!(
+        err.message().contains("prepared input"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn plan_config_metadata_over_budget_rejects_before_started() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let config = owner_config();
+    let input = prepared.retained_owned_payload_bytes(&cancel).unwrap();
+    let mut request = request_for(
+        &prepared,
+        config,
+        GpuCapabilitySnapshot::host_test(),
+        1,
+        NativeModelOwnerBudgets::default(),
+    );
+    let before = request.plan.config.capacity();
+    request.plan.config.reserve(before.saturating_add(2 << 20));
+    let plan_config = spirula_train::native_owner_plan_config_payload_bytes(
+        &request.plan,
+        &request.config,
+        &prepared.identity().digest,
+        &cancel,
+    )
+    .unwrap();
+    assert!(plan_config > (1 << 20));
+    request.budgets.max_host_bytes = input + 1024;
+    request.budgets.max_gpu_bytes = 64 << 20;
+    let mut saw_started = false;
+    let err = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &cancel, |event| {
+        if matches!(event, NativeOwnerBridgeEvent::Started { .. }) {
+            saw_started = true;
+        }
+    })
+    .expect_err("plan/config metadata over host must reject");
+    assert!(!saw_started, "must reject before Started");
+    assert_eq!(err.code(), ErrorCode::AllocationFailed);
+    assert_eq!(
+        err.context_value(spirula_core::ContextKey::Field),
+        Some("plan_config_bytes")
+    );
 }
 
 #[test]
@@ -777,9 +854,10 @@ fn render_floor_transcript_rejects_one_byte_short_for_expanded_source_ids() {
     ds.split.eval.clear();
     ds.split.validation.clear();
     let prepared = PreparedDataset::prepare(ds, &token).unwrap();
+    let steps = 512u64;
     let mut config = owner_config();
-    config.num_iterations = 9;
-    config.max_steps = Some(9);
+    config.num_iterations = 512;
+    config.max_steps = Some(512);
     config.max_batch_per_epoch = 1000;
     config.split_batch = true;
     config.min_renders_per_refine = 20.0;
@@ -787,16 +865,48 @@ fn render_floor_transcript_rejects_one_byte_short_for_expanded_source_ids() {
     config.max_train_batch_size = 3;
     let mut request = request_for(
         &prepared,
-        config,
+        config.clone(),
         GpuCapabilitySnapshot::host_test(),
-        9,
+        steps,
         Default::default(),
     );
-    let event_bytes = 12 * std::mem::size_of::<NativeOwnerBridgeEvent>()
-        + 9 * 3 * std::mem::size_of::<usize>()
-        + request.plan.digest.len()
-        + prepared.identity().digest.len();
-    request.budgets.max_host_bytes = event_bytes as u64 - 1;
+    let input = prepared.retained_owned_payload_bytes(&token).unwrap();
+    let plan_config = spirula_train::native_owner_plan_config_payload_bytes(
+        &request.plan,
+        &config,
+        &prepared.identity().digest,
+        &token,
+    )
+    .unwrap();
+    let steps_usize = usize::try_from(steps).unwrap();
+    let count = steps_usize + 3;
+    let digests = request.plan.digest.len() + prepared.identity().digest.len();
+    let event_slot = std::mem::size_of::<NativeOwnerBridgeEvent>();
+    let index_bytes = std::mem::size_of::<usize>();
+    let b3_event_bytes = count * event_slot + steps_usize * 3 * index_bytes + digests;
+    let b1_event_bytes = count * event_slot + steps_usize * index_bytes + digests;
+    let host = (b3_event_bytes as u64) - 1;
+    assert!(
+        input + plan_config <= host,
+        "live prepared input {input} + plan/config {plan_config} must clear admission under short host {host}"
+    );
+    assert!(
+        (b1_event_bytes as u64) <= host,
+        "incorrect B1 transcript {b1_event_bytes} would fit under short host {host}"
+    );
+    let batch = resolve_native_train_batch_size(
+        prepared.dataset(),
+        &config,
+        host - input - plan_config,
+        &token,
+    )
+    .unwrap()
+    .min(prepared.dataset().split.train.len());
+    assert_eq!(
+        batch, 3,
+        "B3 batch preflight must fit host-input-metadata remainder"
+    );
+    request.budgets.max_host_bytes = host;
     let mut emitted = 0;
     let error = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &token, |_| {
         emitted += 1

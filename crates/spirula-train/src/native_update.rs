@@ -147,12 +147,12 @@ pub struct NativeUpdateBounds {
     pub gpu_peak_bytes: u64,
 }
 impl NativeUpdateBounds {
-    /// Includes caller model, caller adjoints, optimizer state and transient
-    /// staging/readback/shader strings. Excludes forward/loss/loader owners;
-    /// their live allocations must be subtracted from caller admission first.
-    pub fn for_model(model: &ReferenceSplatModel) -> Result<Self, DomainError> {
-        let cap = model.layout().capacity() as u64;
-        let d = 14 + model.layout().basis().row_floats() as u64;
+    /// Allocation-free optimizer/pack bounds from an admitted model layout.
+    /// State bytes depend only on capacity and SH/SB row width; host peak uses
+    /// layout storage payload (not a live model Vec).
+    pub fn for_layout(layout: crate::ReferenceModelLayout) -> Result<Self, DomainError> {
+        let cap = layout.capacity() as u64;
+        let d = 14 + layout.basis().row_floats() as u64;
         let retained_state_bytes = cap
             .checked_mul(8 * d + 12)
             .and_then(|v| v.checked_add(512))
@@ -160,8 +160,8 @@ impl NativeUpdateBounds {
         let packed_bytes = cap
             .checked_mul(4 * (4 * d + 4))
             .ok_or_else(|| error("native pack bytes overflow"))?;
-        let host_peak_bytes = model
-            .retained_host_bytes()
+        let host_peak_bytes = layout
+            .storage_payload_bytes()
             .checked_add(cap * 4 * d)
             .and_then(|v| v.checked_add(retained_state_bytes))
             .and_then(|v| v.checked_add(4 * packed_bytes))
@@ -180,6 +180,24 @@ impl NativeUpdateBounds {
             host_peak_bytes,
             gpu_peak_bytes,
         })
+    }
+
+    /// Includes caller model, caller adjoints, optimizer state and transient
+    /// staging/readback/shader strings. Excludes forward/loss/loader owners;
+    /// their live allocations must be subtracted from caller admission first.
+    pub fn for_model(model: &ReferenceSplatModel) -> Result<Self, DomainError> {
+        let layout = model.layout();
+        let mut bounds = Self::for_layout(layout)?;
+        let storage = layout.storage_payload_bytes();
+        let actual = model.retained_host_bytes();
+        if actual != storage {
+            bounds.host_peak_bytes = bounds
+                .host_peak_bytes
+                .checked_sub(storage)
+                .and_then(|v| v.checked_add(actual))
+                .ok_or_else(|| error("native host peak overflow"))?;
+        }
+        Ok(bounds)
     }
 }
 

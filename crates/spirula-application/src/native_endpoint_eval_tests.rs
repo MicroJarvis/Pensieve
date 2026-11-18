@@ -1,5 +1,6 @@
 use super::*;
 use spirula_core::CancelReason;
+use spirula_io::load_colmap_dataset;
 use spirula_io::temp_harness::TempHarness;
 use spirula_train::NativeModelOwnerStep;
 
