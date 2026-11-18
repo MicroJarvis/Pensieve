@@ -107,6 +107,8 @@ C-TRN-02/03/12 与 C-CLI-03 的 FT3 证据覆盖正式训练入口的 SH3、默�
 FP32 lifecycle 更新、原生 worker 步数约束和已提交状态，以及原尺寸 Truck 的 4 步与
 48 步 C++/Rust 同覆写对照。留出 PSNR 来自同一个固定视角。参见
 [FT3 训练与诊断](../phase-5/ft3-native-training-worker.md)。
+FT1–FT3 的已验收代码已进入 `main`，合入记录见
+[第一里程碑](../phase-5/first-training-milestone.md#5-验收记录)。
 
 ## UI
 

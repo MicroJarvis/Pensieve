@@ -17,15 +17,15 @@
 推进：Truck 默认 medium 跑完 30000 步、高斯增长、导出 PLY、留出集 PSNR 与同配置 C++
 差距在冻结门禁内。FT0–FT8 预计 8–12 周；P5-F02 原 M2–M7 的严格对齐随后进行。
 
-2026-11-17 内部进展：FT0 冻结于 `bf62618`；
+2026-11-18 合入进展。FT0 冻结于 `bf62618`，合并提交为 `82b1546`。
 [FT1 实现与验收已完成](phase-5/ft1-input-split.md#最终完整门禁与完成边界)，
-代码仍在独立 worktree、未提交/合入。正式 `spirula train` 使用真实设备能力、
+代码随 `432dc0c` 快进合入。正式 `spirula train` 使用真实设备能力、
 共同输入/划分与分阶段受管载荷预算；原尺寸 Truck 48 步通过，最终真实 GPU
-完整 verify 9/9（319.2 s），主机/设备各 512 MiB 上限不变。
+集成复跑 verify 9/9（271.3 s），主机/设备上限各 512 MiB。
 默认 medium 完整训练仍需后续阶段，不提升 P5-F02 或其它全局功能的状态。
 
 [FT2 初始化与默认调度](phase-5/ft2-initialization-schedule.md)已完成实现与验收，
-仍在继承 FT1 快照的独立 worktree、未提交/合入：17 组实际 owner 初始化
+代码随 `545d21f` 快进合入。17 组实际 owner 初始化
 tensor 与原版 golden 最大绝对误差 0；组合 LR/SH/refinement/noise 谓词，
 接受默认 inactive budget 并以实际模型容量约束 cap；Metal Truck SH3
 48 步/48 帧通过，真实 GPU 完整 verify **9/9、360.5 s**。
@@ -33,8 +33,8 @@ tensor 与原版 golden 最大绝对误差 0；组合 LR/SH/refinement/noise 谓
 
 2026-11-18，FT3 的正式训练入口使用 `NativeTrainingWorker`。原尺寸 Truck 的
 C++/Rust 4 步与 48 步对照显示末步 loss 下降，同一留出帧 PSNR 上升。
-要求真实 GPU 的完整 verify 9/9 通过（395.7 s）。FT3 已验收，待提交与合入。
-内部下一项为 FT4。详见
+要求真实 GPU 的完整 verify 9/9 通过（395.7 s），代码随 `1c3edc0` 快进合入。
+FT4、FT5、FT6 可并行，优先推进 FT6 以解锁 FT4 带默认量化和 fused 配置的短训对照。详见
 [FT3 验收](phase-5/ft3-native-training-worker.md)。
 
 2026-11-01 起，训练主线以**完整复刻固定 Spirula 版本的 3dgs 训练策略**为目标。

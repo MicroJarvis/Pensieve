@@ -2,29 +2,30 @@
 
 日期：2026-11-14；2026-11-17 按第一里程碑 FT 重组。
 目标：完成一次正确的 3DGS 训练，先按默认 medium 跑通并接近 C++ 质量，再严格对齐。
-P5-F02 为 `当前` 功能。FT0 已冻结，FT1–FT3 已完成实现和验收，待提交和合入。
-下一阶段为 FT4，FT5 与 FT6 可并行。执行顺序见 [第一里程碑 FT](first-training-milestone.md)。
+P5-F02 为 `当前` 功能。FT0–FT3 已验收并进入 `main`。
+FT4、FT5、FT6 可并行。优先推进 FT6 以解锁 FT4 带默认量化和 fused 配置的短训对照。
+执行顺序见 [第一里程碑 FT](first-training-milestone.md)。
 
 ## 执行摘要
 
 - **第一里程碑 FT**：Rust 实际入口在 Truck 上以默认 medium 跑完 30000 步，高斯数量
-  增长，导出 PLY，留出集 PSNR 与同配置 C++ 的差距在 FT0 冻结的门禁内（暂定 ≤1 dB）。
+  增长，导出 PLY，留出集 PSNR 和 SSIM 达到 FT0 的[冻结阈值](ft0-quality-gate.md)。
   分 FT0–FT8 九个阶段，预计 8–12 周。
 - **FT 之后**：继续 [P5-F02 原 M2–M7](p5-f02-milestones.md) 的逐阶段严格对齐与可选分支闭账，
   然后是恢复、生命周期、UI 和三场景质量/耗时验收。完整 P5 预计 3–6 个月以上。
 - **比较方式**：直接编译、运行固定提交的 C++ 程序，不开发 Python 评测工具，见
   [working-rules.md](../agent/working-rules.md)。
 - **现有诊断值**（SH0/f64 旧路径，只作参考）：Rust 14.742 dB，旧参考 SH0 基线 16.925 dB；
-  高斯数 Rust 固定 500，参考增长到 606。由 FT0 的正式运行替换。
+  高斯数 Rust 固定 500，参考增长到 606。正式验收使用 FT0 的直接运行结果。
 
 ## 1. FT 阶段
 
 | 阶段 | 范围 | 前置 / 并行 |
 |---|---|---|
-| FT0 | 直接 C++ 对照基线，冻结质量门禁（[任务清单](M1-TASKS.md)） | — |
-| FT1 | 已完成实现与验收、未提交/合入：[正式 `spirula train` 原生入口、真实设备能力、共同划分/原图拟合、默认辅助输入缺席与受管载荷生命周期预算](ft1-input-split.md)；原尺寸 Truck 48 步及最终真实 GPU verify 9/9（319.2 s），主机/设备各 512 MiB；默认 medium 后续功能仍明确拒绝 | FT0 |
-| FT2 | 已完成默认路径实现与验收、未提交/合入：[实际 owner 初始化、组合 LR/SH/refine/noise 谓词、inactive 默认 budget 与实际容量 cap](ft2-initialization-schedule.md)，复用 batch policy；17 组初始 tensor 与 C++ golden 误差 0，SH3 Truck 48 帧通过，真实 GPU verify 9/9（360.5 s）；非默认 active resolution 仍拒绝 | FT1 |
-| FT3 | 已完成。原生 worker 覆盖正式训练的 SH3、默认 loss 和 FP32 更新。Truck 同一留出帧的 PSNR 提升，完整 verify 9/9（395.7 s）。见 [FT3 验收](ft3-native-training-worker.md) | FT2 |
+| FT0 | 已合入 `82b1546`。C++ 三次完整运行，冻结[质量门禁](ft0-quality-gate.md) | — |
+| FT1 | 已合入 `432dc0c`。[正式原生入口与预算准入](ft1-input-split.md)复跑原尺寸 Truck 48 步及真实 GPU verify 9/9（271.3 s），主机/设备各 512 MiB | FT0 |
+| FT2 | 已合入 `545d21f`。[默认初始化与调度](ft2-initialization-schedule.md)的 17 组实际 owner 初始 tensor 与 C++ golden 误差 0，SH3 Truck 48 帧通过，真实 GPU verify 9/9（360.5 s） | FT1 |
+| FT3 | 已合入 `1c3edc0`。原生 worker 覆盖正式训练的 SH3、默认 loss 和 FP32 更新。Truck 同一留出帧的 PSNR 提升，完整 verify 9/9（395.7 s）。见 [FT3 验收](ft3-native-training-worker.md) | FT2 |
 | FT4 | 默认 appearance（bilateral grid、PPISP） | FT3；与 FT5/FT6 并行 |
 | FT5 | 默认 refinement 与 noise | FT3；与 FT4/FT6 并行 |
 | FT6 | `quantization_level=1`；接受 fused 配置并以等价路径执行 | FT3；与 FT4/FT5 并行 |

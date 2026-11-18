@@ -70,10 +70,10 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 并行关系：FT1→FT2→FT3 是主线，必须串行。FT3 完成后 FT4、FT5、FT6 可并行；FT7 在 FT1
 之后可随时并行。FT5 依赖 FT3 的评分图与状态布局，取代原“P5-F03 新 seam 等 M4 关闭”的规则。
 
-2026-11-17 执行点：FT0 已冻结于 `bf62618`；[FT1 实现与验收已完成](ft1-input-split.md#最终完整门禁与完成边界)，
-[FT2 默认初始化与调度也已完成](ft2-initialization-schedule.md#最终完整门禁与完成边界)，
-FT1–FT3 的实现与验收均已完成，保存在各自的独立 worktree，待提交和合入。
-下一阶段为 FT4，FT5 与 FT6 可并行。参见 [FT3 验收](ft3-native-training-worker.md)。
+2026-11-18，FT0 冻结提交 `bf62618` 随 `82b1546` 合入 `main`。
+[FT1](ft1-input-split.md)、[FT2](ft2-initialization-schedule.md)和
+[FT3](ft3-native-training-worker.md)依次以 `432dc0c`、`545d21f`、`1c3edc0` 快进合入。
+FT4、FT5 和 FT6 可并行，优先推进 FT6 以解锁 FT4 带默认量化和 fused 配置的短训对照。
 唯一全局当前保持 P5-F02。
 第 5 节验收记录保留历史切片及其当时的开放项，以最后一行的完成记录为当前结论。
 
@@ -105,3 +105,4 @@ FT1–FT3 的实现与验收均已完成，保存在各自的独立 worktree，�
 | 2026-11-17 | FT1 | 已完成实现与验收（未提交、未合入） | [最终证据](ft1-input-split.md#缓存压力修复与最终验收)：Cursor 实现、独立审查修正正式原生入口、真实设备能力、共同 219/32 划分、原图拟合、默认辅助缺席及受管 typed payload 生命周期预算。保留第 37 步缓存压力失败，按实际释放容量回收未被 pin 的 quiescent LRU RGB；三 epoch 周转回归通过。最终 Metal Truck 48 步/48 帧、两步及百万容量/默认 medium 拒绝反例通过；完整真实 GPU verify **9/9、319.2 s**。512 MiB 主机/设备上限不变，allocator/RSS 等排除项见契约；默认 medium 质量/增长/量化/评估/保存仍属 FT2–FT8。下一项 FT2，P5-F02 保持当前。 |
 | 2026-11-17 | FT2 | 已完成默认路径实现与验收（未提交、未合入） | [最终证据](ft2-initialization-schedule.md#最终完整门禁与完成边界)：Cursor 两项实现、独立审查修正；17 组实际 owner 初始 tensor 与 C++ golden 最大绝对误差 0，两个 SH4 与 empty 明确拒绝；组合 LR/SH/refinement/noise 谓词及实际容量 cap，14 组实际 C++ refinement 边界通过。默认 inactive budget=true 不改写、不减少预分配；真实 GPU CLI 13/13、原尺寸 Truck cap64/SH3 48 步/48 帧通过，active SH 0→1→2→3。完整真实 GPU verify **9/9、360.5 s**；512 MiB 上限不变。非默认 active resolution、完整 S03/S04、实际增长/noise、appearance、量化及最终质量/评估/导出仍开放。下一项 FT3，P5-F02 保持当前。 |
 | 2026-11-18 | FT3 | 已完成实现与验收（待提交、合入） | 正式配置化训练经 `NativeTrainingWorker` 驱动 SH3、默认 loss 和 FP32 lifecycle。原尺寸 Truck 4 步与 48 步末步 loss 均下降，留出帧 PSNR 从 6.51 升至 10.52 dB（C++），从 6.49 升至 10.91 dB（Rust）。真实 GPU verify **9/9，395.7 秒**。详见 [FT3 验收](ft3-native-training-worker.md)。 |
+| 2026-11-18 | FT0–FT3 | 合入 `main` | FT0 合并树与 `bf62618` 完全一致。FT1–FT3 合入树与各自验收工作树的快照完全一致，最终源码清单复核通过。FT1 集成复跑真实 Metal Truck 48 步，百万容量按分项 `805162148 > 536870912` 拒绝，完整 verify **9/9，271.3 秒**。 |

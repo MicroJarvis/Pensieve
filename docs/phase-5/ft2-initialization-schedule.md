@@ -1,7 +1,7 @@
 # FT2：参考初始化与默认步调度
 
 日期：2026-11-17。FT1 验收后的独立 worktree，继承其未提交代码快照；
-FT1 原 worktree 与主 checkout 保留不动。本切片默认路径的实现与验收已完成，尚未提交/合入，
+FT1 原 worktree 保留。本切片默认路径的实现与验收已完成，随 `545d21f` 快进合入 `main`，
 P5-F02 保持唯一全局当前。范围见[第一里程碑](first-training-milestone.md)。
 
 ## 参考行为与范围
@@ -190,5 +190,4 @@ FT2 的默认初始化与调度出口已满足，内部下一项 FT3：默认前
 `TrainingWorker` 原生迁移与两端同覆写早期诊断。非默认 active progressive
 resolution、完整 S03/S04 可选分支、实际 growth/noise、appearance、量化、
 完整 medium 30000 步、正式评估与导出仍待后续阶段，P5-F02 保持唯一当前。
-代码 tip 仍为 FT0 `bf62618` 上继承 FT1 的未提交快照，没有 FT2 提交或合并 ID；
-本切片独立 worktree 保留，主 checkout 与 FT1 原 worktree 未改动。
+代码 tip 为 `545d21f`，与验收工作树快照一致。原始验收工作树保留。

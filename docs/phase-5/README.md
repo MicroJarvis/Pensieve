@@ -19,13 +19,12 @@ typed/provenance 工具完善作为全局前置；已有文件与失败记录保
 FT0 已取得[正常 C++ 原生构建、两步训练/保存/评估和随机源记录](ft0-direct-baseline.md)；
 原始输入目录及样本已核验；完整三次运行均完成，平均 PSNR 25.395067，
 带参考且要求真实 GPU 的完整 verify 已通过（9 checks，291.7 s）。
-[质量门禁 v1](ft0-quality-gate.md)随本次独立提交冻结；FT0 为 7/7 完成。
+[质量门禁 v1](ft0-quality-gate.md)在 `bf62618` 冻结。FT0 的 7 项任务均已完成，合并提交为 `82b1546`。
 FT1 的[契约与最终验收](ft1-input-split.md#缓存压力修复与最终验收)覆盖正式
 `spirula train` 经 application 的配置化原生路由、真实设备能力、共同划分、
 原图内参拟合、默认辅助输入缺席与 RGB8 header 准入，以及配置/解析/prepare/
 plan/完整性检查/loader/步内阶段的受管载荷预算。
-Cursor 实现并经独立审查修正；代码仍在基于 FT0 `bf62618` 的独立 worktree，
-未提交、未合入，无新的代码 tip 或合并提交。
+Cursor 实现并经独立审查修正。代码 tip 为 `432dc0c`，经快进进入 `main`。
 
 最终 CLI 在 Apple M5 Max / Metal 上完成原尺寸 Truck **48 步、48 个不同帧**，
 cap64/SH2、251 帧的 219/32 interval-8 划分，默认 `load_*=true`，
@@ -65,14 +64,19 @@ refinement/noise 谓词，14 组实际 C++ 边界对照通过；默认 inactive 
 最终正式 CLI 的 13 项真实 GPU 回归及 cap64/SH3 Truck 48 步/48 帧通过，
 active SH 0→1→2→3；完整 verify **9/9、360.5 s**（test331.6 s、
 clippy12.3 s），原始日志、源码/二进制哈希见契约。
-内部下一执行点为 FT3；active progressive resolution 和完整 S03/S04
-可选分支不在 FT2 默认出口内。FT2 仍为 FT0 `bf62618` 上继承 FT1 的未提交
-快照，无新代码 tip 或合并提交；FT1 原 worktree 与主 checkout 保留不动。
+FT2 的代码 tip 为 `545d21f`，经快进进入 `main`。
+active progressive resolution 和完整 S03/S04 可选分支仍开放。
 
 FT3 由 Cursor 实现正式 `spirula train` 的原生 worker 步进和留出帧诊断。
+代码 tip 为 `1c3edc0`，经快进进入 `main`。
 原尺寸 Truck 的 C++/Rust 4 步和 48 步对照均退出 0，末步 loss 下降，同一留出帧
 PSNR 上升。完整真实 GPU verify 9/9 通过（395.7 s）。命令、指标与日志见
 [FT3 验收](ft3-native-training-worker.md)。
+
+2026-11-18 在 `main` 上使用固定参考源码、原尺寸 Truck 和真实 GPU 复跑完整
+`cargo run --offline -p spirula-xtask -- verify`，**9/9** 项通过，用时 **618.1 秒**。
+日志 `artifacts/ft0-ft3-main-verify.log` 的 SHA-256 为
+`7e58c0c65c6897f588a7c9442f0e7e7eace08d8dec698aeb93d7c3785d80aa8b`。
 
 P5-F02 的 S00–S11 按 [内部里程碑 M1–M7](p5-f02-milestones.md) 关闭，每个里程碑
 列出先行证据、剩余任务和验收标准。M1 已改为直接 C++ 对照基线，并作为 FT0

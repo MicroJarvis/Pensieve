@@ -867,8 +867,10 @@ typed payload 生命周期预算完成；48 步原尺寸训练及明确分项拒
 主机/设备仍各 512 MiB，范围与排除项按本页契约，不声称进程/RSS 峰值。
 后续 FT2 接入完整参考初始化/调度、渐进预算与 `max_batch_per_epoch`；
 FT3–FT7 完成其余默认策略、增长、量化、评估和保存，FT8 才验收默认 medium
-30000 步及质量。代码基线仍为 `bf62618`，实际实现身份见上述源码清单，
-未提交、未合入，无可登记的合并提交；P5-F02 全局状态保持当前。
+30000 步及质量。代码在 `432dc0c` 快进进入 `main`，P5-F02 全局状态保持当前。
+集成复跑完成全部 48 步，百万容量继续按 `805162148 > 536870912` 分项拒绝。
+真实 GPU 完整 `verify` 共 9 项通过，用时 271.3 秒。日志为
+`artifacts/ft1-integration-{truck48.stdout,capacity.stderr,verify}.log`。
 
 收尾同步 project-plan、phase README、根 README、路线图、第一里程碑和能力
 矩阵后，`xtask docs` 通过（75 features / 141 files / 1013 links /

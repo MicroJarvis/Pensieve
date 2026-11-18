@@ -37,21 +37,20 @@ configuration for 30000 steps, growing splats, exporting PLY, and reaching
 held-out PSNR within a frozen gate of the same-configuration C++ run. Strict
 per-stage parity follows.
 
-FT0 is frozen at `bf62618` with three complete C++ runs and the
+FT0 is frozen at `bf62618` and integrated by `82b1546` with three complete C++ runs and the
 [quality gate](docs/phase-5/ft0-quality-gate.md).
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
-input/split identity and managed stage budgets. The independent worktree
-remains uncommitted and unmerged. FT1 implementation and acceptance are complete:
-the final required-GPU `verify` passes 9/9 (319.2 s).
+input/split identity and managed stage budgets. FT1 landed at `432dc0c`.
+The integration rerun passed all nine `verify` checks with GPU required.
 [FT2 initialization and scheduling](docs/phase-5/ft2-initialization-schedule.md)
-is also complete in a separate, uncommitted worktree: 17 actual owner
+landed at `545d21f`. All 17 actual owner
 initializations match all C++ golden tensors exactly, and required-GPU `verify`
 passes 9/9 (360.5 s). Its final Metal Truck run commits 48 distinct frames at
 cap64/SH3 with active SH 0→1→2→3, default inactive budget and auxiliary flags
 preserved. Active progressive resolution remains explicitly unsupported.
 
-FT3 runs configured `spirula train` through `NativeTrainingWorker` and adds
+FT3 landed at `1c3edc0`. It runs configured `spirula train` through `NativeTrainingWorker` and adds
 an explicit held-out view diagnostic. On Truck, both C++ and Rust show falling
 endpoint training loss and rising PSNR on `000001.jpg` over 4 to 48 steps.
 The required-GPU `verify` passes 9/9 (395.7 s). See the [FT3 record](docs/phase-5/ft3-native-training-worker.md).

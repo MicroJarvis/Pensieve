@@ -93,5 +93,5 @@ Cursor 负责 worker 和诊断 CLI 两个切片。独立审查收回 worker 的�
 最终源码清单 `artifacts/ft3-final-source-files.sha256` 的 SHA-256 为
 `1c82fdf29b0659f5a40f2b4c64bde28f38cd0741766cfbbf93fd5af899a4849b`。
 
-FT3 出口已完成。代码与文档在独立 worktree 中待提交和合入，基线 `bf62618`。
-内部下一阶段是 FT4 默认 appearance。FT5 与 FT6 可并行推进。
+FT3 出口已完成，代码与文档随 `1c3edc0` 快进合入 `main`，与验收工作树快照一致。
+FT4、FT5 和 FT6 可并行推进。FT6 的量化和 fused 配置支持是 FT4 完整短训对照的前置条件。
