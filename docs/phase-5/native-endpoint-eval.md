@@ -102,3 +102,8 @@ bridge 结束时在自有 context 上尝试最多30s settle，再 teardown，保
 原版默认 appearance、颜色/codec 完整等价、多帧正式指标、默认量化/fused、
 refinement、checkpoint/恢复、UI metric，以及 Truck/bicycle/room 三次配对的
 最终 PSNR 和完整 wall time 仍未完成。
+
+## FT3 配置化入口
+
+正式 `spirula train` 可用 `--diagnostic-eval-index` 评估已有划分中的单个留出帧。
+参数和 Truck 对照见 [FT3 原生训练 worker](ft3-native-training-worker.md)。

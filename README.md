@@ -50,7 +50,11 @@ initializations match all C++ golden tensors exactly, and required-GPU `verify`
 passes 9/9 (360.5 s). Its final Metal Truck run commits 48 distinct frames at
 cap64/SH3 with active SH 0→1→2→3, default inactive budget and auxiliary flags
 preserved. Active progressive resolution remains explicitly unsupported.
-The next internal stage is FT3; P5-F02 remains current.
+
+FT3 runs configured `spirula train` through `NativeTrainingWorker` and adds
+an explicit held-out view diagnostic. On Truck, both C++ and Rust show falling
+endpoint training loss and rising PSNR on `000001.jpg` over 4 to 48 steps.
+The required-GPU `verify` passes 9/9 (395.7 s). See the [FT3 record](docs/phase-5/ft3-native-training-worker.md).
 
 The FT1 CLI completed 48 real-Metal Truck steps over 48 distinct original
 979×546 frames, plus a two-step identity/setup check: cap64/SH2, 219 train /
@@ -71,9 +75,8 @@ JPEG/PNG RGB8. Unsupported active inputs and default-medium quantization
 reject explicitly. Million-capacity FP32 setup rejects before GPU/model
 allocation at 805,162,148 > 536,870,912 bytes. Historical schemas/digests,
 `train --out` and the cap32/SH1 diagnostic remain compatible. These restricted
-runs do not establish default-medium quality, full evaluation or export;
-FT3–FT7 supply the remaining default features and outputs,
-and FT3 still owns default TrainingWorker migration.
+runs support early training diagnosis. FT4–FT8 cover appearance, growth,
+quantization, formal evaluation, export and default-medium acceptance.
 
 The training target is full behavioral coverage of the pinned Spirula **3dgs**
 strategy, including initialization, sampling/schedules, losses, optimizer,

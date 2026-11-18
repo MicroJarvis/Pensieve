@@ -54,6 +54,7 @@ pub fn help_text() -> String {
         "  spirula train --dataset <colmap-dir> [--steps <n>] [--seed <n>] [--config <json>]\n",
     );
     out.push_str("      [--eval-mode all|fraction|interval|filename [--eval-interval <n>]]\n");
+    out.push_str("      [--diagnostic-eval-index <global-frame-index>]\n");
     out.push_str(
         "  spirula train --dataset <colmap-dir> --out <png> [--steps <n>] [--batch-size <n>]\n",
     );
@@ -84,7 +85,7 @@ pub fn capabilities_text() -> String {
         "  train: without --out/--checkpoint/--resume uses configured native owner (strategy expand; --steps overrides num_iterations only and preserves explicit max_steps LR horizon); formal executable-config guard rejects appearance/nonblack background/file-metadata color, nonzero MCMC noise, refine_every>0, steps_per_save!=0, unsupported hard-clip bounds, and unused scene/init/ROI; default load_masks/depths/normals may remain true when dataset-dependent IO proves absent/inactive aux before SetupAdmitted; formal also requires bounded JPEG/PNG RGB8 source headers (rejects unproven alpha even if load_masks=false); --config loads LoadedTrainConfig; --eval-mode/--eval-interval/--seed apply before identity/plan; --eval-interval alone accepted when config already has eval_mode=interval; seed 0 rejected; with --out keeps historical checkpoint/PNG worker unchanged; mixed legacy/native flags reject. SetupAdmitted is setup-host only, not full lifecycle\n",
     );
     out.push_str(
-        "  train-native-owner: bounded diagnostic only (SH1/cap32); JSON-lines Started/StepCommitted/terminal; shared --eval-mode/--eval-interval or single --eval-index; cannot express default medium; no product-adoption claim. FT3 still owns default TrainingWorker migration\n",
+        "  train-native-owner: bounded diagnostic only (SH1/cap32); JSON-lines Started/StepCommitted/terminal; shared --eval-mode/--eval-interval or single --eval-index\n",
     );
     out.push_str("  errors: DomainError codes; SPIRULA_ERROR_CODES=1 appends (code: …)\n");
     out

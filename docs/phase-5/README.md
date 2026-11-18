@@ -45,7 +45,7 @@ opaque BTree 节点、Arc 控制块、线程栈或驱动内部存储的进程总
 Formal guard 要求显式关闭尚无 consumer 的后续阶段功能；默认辅助字段在
 数据集缺席/非活性证明后保留原值。历史 schema/digest、`train --out`
 checkpoint/PNG 与 cap32/SH1 诊断保留。FT2 的默认初始化/调度验收见下文，
-FT3 仍拥有默认 `TrainingWorker` 迁移。详见
+FT3 的正式训练 worker 迁移见下文。详见
 [owner 契约](native-model-owner-step.md)与
 [第一里程碑验收记录](first-training-milestone.md#5-验收记录)；
 P5-F02 保持当前。
@@ -68,6 +68,11 @@ clippy12.3 s），原始日志、源码/二进制哈希见契约。
 内部下一执行点为 FT3；active progressive resolution 和完整 S03/S04
 可选分支不在 FT2 默认出口内。FT2 仍为 FT0 `bf62618` 上继承 FT1 的未提交
 快照，无新代码 tip 或合并提交；FT1 原 worktree 与主 checkout 保留不动。
+
+FT3 由 Cursor 实现正式 `spirula train` 的原生 worker 步进和留出帧诊断。
+原尺寸 Truck 的 C++/Rust 4 步和 48 步对照均退出 0，末步 loss 下降，同一留出帧
+PSNR 上升。完整真实 GPU verify 9/9 通过（395.7 s）。命令、指标与日志见
+[FT3 验收](ft3-native-training-worker.md)。
 
 P5-F02 的 S00–S11 按 [内部里程碑 M1–M7](p5-f02-milestones.md) 关闭，每个里程碑
 列出先行证据、剩余任务和验收标准。M1 已改为直接 C++ 对照基线，并作为 FT0

@@ -29,8 +29,13 @@
 tensor 与原版 golden 最大绝对误差 0；组合 LR/SH/refinement/noise 谓词，
 接受默认 inactive budget 并以实际模型容量约束 cap；Metal Truck SH3
 48 步/48 帧通过，真实 GPU 完整 verify **9/9、360.5 s**。
-FT1 原 worktree 与主 checkout 保留不动。内部下一项 FT3；非默认 active
-progressive resolution 及完整 S03/S04 分支仍开放，默认 medium 仍需 FT3–FT8。
+非默认 active progressive resolution 及完整 S03/S04 分支仍开放。
+
+2026-11-18，FT3 的正式训练入口使用 `NativeTrainingWorker`。原尺寸 Truck 的
+C++/Rust 4 步与 48 步对照显示末步 loss 下降，同一留出帧 PSNR 上升。
+要求真实 GPU 的完整 verify 9/9 通过（395.7 s）。FT3 已验收，待提交与合入。
+内部下一项为 FT4。详见
+[FT3 验收](phase-5/ft3-native-training-worker.md)。
 
 2026-11-01 起，训练主线以**完整复刻固定 Spirula 版本的 3dgs 训练策略**为目标。
 详细切片、源码入口、接口方案和验收见

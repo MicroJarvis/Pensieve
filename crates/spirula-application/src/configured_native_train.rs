@@ -30,7 +30,9 @@ use crate::native_owner_bridge::{
     NativeOwnerBridgeEvent, NativeOwnerBridgeMode, NativeOwnerBridgeReport,
     NativeOwnerBridgeRequest, dataset_summary_from_prepared,
     prepare_native_owner_dataset_with_load_budgeted, run_native_owner_bridge,
+    run_native_owner_bridge_with_eval,
 };
+use spirula_io::PreparedDataset;
 
 fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -51,6 +53,8 @@ pub struct ConfiguredNativeTrainRequest {
     /// Explicit CLI eval overrides (validated before formal config admit).
     pub eval_mode: Option<String>,
     pub eval_interval: Option<i32>,
+    /// Post-train single-view diagnostic on an existing eval-split frame (no split rewrite).
+    pub diagnostic_eval_index: Option<usize>,
     pub budgets: NativeModelOwnerBudgets,
 }
 
@@ -78,6 +82,7 @@ pub fn run_configured_native_train(
     validate_request_overrides(&request)?;
 
     let budgets = request.budgets;
+    let diagnostic_eval_index = request.diagnostic_eval_index;
     let seed = request.seed.unwrap_or(42);
     let allowed_host_bytes = budgets.max_host_bytes;
     let allowed_device_bytes = budgets.max_gpu_bytes;
@@ -138,6 +143,9 @@ pub fn run_configured_native_train(
             "eval_index",
             "formal configured train must not use diagnostic eval-index hold-out",
         ));
+    }
+    if let Some(index) = diagnostic_eval_index {
+        validate_diagnostic_eval_index(&prepared, index)?;
     }
 
     let prepared_input_bytes = prepared.retained_owned_payload_bytes(cancel)?;
@@ -308,12 +316,21 @@ pub fn run_configured_native_train(
             ..Default::default()
         },
     };
-    let bridge = run_native_owner_bridge(
-        bridge_request,
-        NativeOwnerBridgeMode::Gpu,
-        cancel,
-        &mut on_event,
-    )?;
+    let bridge = match diagnostic_eval_index {
+        Some(index) => run_native_owner_bridge_with_eval(
+            bridge_request,
+            NativeOwnerBridgeMode::Gpu,
+            index,
+            cancel,
+            &mut on_event,
+        )?,
+        None => run_native_owner_bridge(
+            bridge_request,
+            NativeOwnerBridgeMode::Gpu,
+            cancel,
+            &mut on_event,
+        )?,
+    };
     Ok(ConfiguredNativeTrainReport {
         effective_config: effective,
         setup_admission: setup,
@@ -410,6 +427,31 @@ fn validate_request_overrides(request: &ConfiguredNativeTrainRequest) -> Result<
         }
     }
     Ok(())
+}
+
+fn validate_diagnostic_eval_index(
+    prepared: &PreparedDataset,
+    index: usize,
+) -> Result<(), DomainError> {
+    let dataset = prepared.dataset();
+    if index >= dataset.frames.len() {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "diagnostic_eval_index",
+            "held-out index out of range",
+        ));
+    }
+    let in_eval = dataset.split.eval.contains(&index);
+    let in_train = dataset.split.train.contains(&index);
+    if in_eval && !in_train {
+        Ok(())
+    } else {
+        Err(err(
+            ErrorCode::InvalidArgument,
+            "diagnostic_eval_index",
+            "fixed-view index must belong exclusively to held-out eval split",
+        ))
+    }
 }
 
 fn validate_effective_eval(
@@ -774,6 +816,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         }
     }
@@ -812,6 +855,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
@@ -858,6 +902,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let mut saw_setup = false;
@@ -906,6 +951,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let mut saw_setup = false;
@@ -957,6 +1003,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let mut saw_setup = false;
@@ -985,6 +1032,7 @@ mod tests {
                 seed: None,
                 eval_mode: None,
                 eval_interval: None,
+                diagnostic_eval_index: None,
                 budgets: NativeModelOwnerBudgets::default(),
             },
             &CancelToken::new(),
@@ -1058,6 +1106,7 @@ mod tests {
                 seed: None,
                 eval_mode: None,
                 eval_interval: None,
+                diagnostic_eval_index: None,
                 budgets: NativeModelOwnerBudgets::default(),
             },
             &CancelToken::new(),
@@ -1115,6 +1164,7 @@ mod tests {
                 seed: None,
                 eval_mode: None,
                 eval_interval: None,
+                diagnostic_eval_index: None,
                 budgets: NativeModelOwnerBudgets::default(),
             },
             &CancelToken::new(),
@@ -1175,6 +1225,7 @@ mod tests {
                 seed: None,
                 eval_mode: None,
                 eval_interval: None,
+                diagnostic_eval_index: None,
                 budgets: NativeModelOwnerBudgets::default(),
             },
             &CancelToken::new(),
@@ -1227,6 +1278,7 @@ mod tests {
                 seed: None,
                 eval_mode: None,
                 eval_interval: None,
+                diagnostic_eval_index: None,
                 budgets: NativeModelOwnerBudgets::default(),
             },
             &CancelToken::new(),
@@ -1240,6 +1292,7 @@ mod tests {
                 seed: None,
                 eval_mode: None,
                 eval_interval: None,
+                diagnostic_eval_index: None,
                 budgets: NativeModelOwnerBudgets::default(),
             },
             &CancelToken::new(),
@@ -1261,6 +1314,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let host = min_materialize_file_budget(&probe_small, &cancel);
@@ -1275,6 +1329,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets {
                 max_host_bytes: host,
                 max_gpu_bytes: 64 << 20,
@@ -1320,6 +1375,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let mut admitted = None;
@@ -1424,6 +1480,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
@@ -1456,6 +1513,7 @@ mod tests {
             seed: Some(0),
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let err = validate_request_overrides(&request).unwrap_err();
@@ -1472,6 +1530,7 @@ mod tests {
             seed: None,
             eval_mode: Some("all".into()),
             eval_interval: Some(8),
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let err = validate_request_overrides(&request).unwrap_err();
@@ -1505,6 +1564,7 @@ mod tests {
             seed: None,
             eval_mode: None,
             eval_interval: None,
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         validate_request_overrides(&request).unwrap();
@@ -1554,6 +1614,56 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_eval_index_train_frame_rejects_before_setup_admitted() {
+        let tiny =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let h = TempHarness::new().unwrap();
+        let root = h.path();
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::write(
+            root.join("cameras.txt"),
+            "1 PINHOLE 128 100 200.0 180.0 64.0 50.0\n",
+        )
+        .unwrap();
+        let mut images = String::from("# images\n");
+        let src = tiny.join("images/tiny.png");
+        for i in 0..16 {
+            let name = format!("{i:06}.png");
+            std::fs::copy(&src, root.join("images").join(&name)).unwrap();
+            images.push_str(&format!(
+                "{id} 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 {name}\n\n",
+                id = i + 1
+            ));
+        }
+        std::fs::write(root.join("images.txt"), images).unwrap();
+        std::fs::write(root.join("points3D.txt"), "").unwrap();
+        let cfg_path = root.join("supported.json");
+        std::fs::write(&cfg_path, supported_json()).unwrap();
+        let request = ConfiguredNativeTrainRequest {
+            dataset: root.to_path_buf(),
+            config_path: Some(cfg_path),
+            steps: Some(1),
+            seed: None,
+            eval_mode: Some("interval".into()),
+            eval_interval: Some(8),
+            diagnostic_eval_index: Some(1),
+            budgets: NativeModelOwnerBudgets::default(),
+        };
+        let mut saw_setup = false;
+        let err = run_configured_native_train(request, &CancelToken::new(), |ev| {
+            if matches!(ev, NativeOwnerBridgeEvent::SetupAdmitted { .. }) {
+                saw_setup = true;
+            }
+        })
+        .unwrap_err();
+        assert!(!saw_setup);
+        assert_eq!(
+            err.context_value(ContextKey::Field),
+            Some("diagnostic_eval_index")
+        );
+    }
+
+    #[test]
     fn eval_interval_shapes_prepare_identity_before_plan() {
         let tiny =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
@@ -1586,6 +1696,7 @@ mod tests {
             seed: None,
             eval_mode: Some("interval".into()),
             eval_interval: Some(8),
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
@@ -1621,6 +1732,7 @@ mod tests {
             seed: None,
             eval_mode: Some("interval".into()),
             eval_interval: Some(8),
+            diagnostic_eval_index: None,
             budgets: NativeModelOwnerBudgets::default(),
         };
         let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();

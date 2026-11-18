@@ -78,6 +78,7 @@ pub enum TrainMode {
         config: Option<PathBuf>,
         eval_mode: Option<String>,
         eval_interval: Option<i32>,
+        diagnostic_eval_index: Option<usize>,
     },
 }
 
@@ -134,6 +135,7 @@ where
     let mut config = None;
     let mut eval_mode = None;
     let mut eval_interval = None;
+    let mut diagnostic_eval_index = None;
     while let Some(arg) = iter.next() {
         match arg {
             "--dataset" => dataset = Some(PathBuf::from(require_value(iter, "--dataset")?)),
@@ -246,6 +248,24 @@ where
                 }
                 eval_interval = Some(parsed);
             }
+            "--diagnostic-eval-index" => {
+                if diagnostic_eval_index.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --diagnostic-eval-index",
+                    )));
+                }
+                let value = parse_u64(
+                    require_value(iter, "--diagnostic-eval-index")?,
+                    "diagnostic-eval-index",
+                )?;
+                diagnostic_eval_index = Some(usize::try_from(value).map_err(|_| {
+                    ParseError::Usage(usage_error(
+                        ErrorCode::ValueOutOfRange,
+                        "diagnostic-eval-index exceeds platform range",
+                    ))
+                })?);
+            }
             "--help" | "-h" => return Err(ParseError::Help),
             other => {
                 return Err(ParseError::Usage(usage_error(
@@ -264,15 +284,18 @@ where
     })?;
 
     let legacy_selected = output.is_some() || checkpoint.is_some() || resume;
-    let native_selected =
-        config.is_some() || seed.is_some() || eval_mode.is_some() || eval_interval.is_some();
+    let native_selected = config.is_some()
+        || seed.is_some()
+        || eval_mode.is_some()
+        || eval_interval.is_some()
+        || diagnostic_eval_index.is_some();
     let batch_selected = batch_size.is_some();
 
     if legacy_selected {
         if native_selected {
             return Err(ParseError::Usage(usage_error(
                 ErrorCode::InvalidArgument,
-                "cannot mix historical --out/--checkpoint/--resume with --config/--seed/--eval-mode/--eval-interval",
+                "cannot mix historical --out/--checkpoint/--resume with --config/--seed/--eval-mode/--eval-interval/--diagnostic-eval-index",
             )));
         }
         let output = output.ok_or_else(|| {
@@ -339,6 +362,7 @@ where
             config,
             eval_mode,
             eval_interval,
+            diagnostic_eval_index,
         },
     })
 }

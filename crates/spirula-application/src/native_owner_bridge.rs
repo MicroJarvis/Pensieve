@@ -14,8 +14,8 @@ use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_dataset_budgeted};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeFixedViewEval, NativeModelOwnerBudgets,
-    NativeModelOwnerStep, NativeModelOwnerStepResult, TrainPlan, TrainPlanRequest,
-    admit_plan_digest_verify, resolve_train_plan,
+    NativeModelOwnerStepResult, NativeTrainingWorker, NativeTrainingWorkerBackend, TrainPlan,
+    TrainPlanRequest, preflight_native_training_worker, resolve_train_plan,
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
@@ -265,69 +265,14 @@ pub fn preflight_native_owner_bridge(
     request: &NativeOwnerBridgeRequest,
     cancel: &CancelToken,
 ) -> Result<(), DomainError> {
-    cancel.check()?;
-    if request.max_steps == 0 {
-        return Err(err(
-            ErrorCode::ValueOutOfRange,
-            "max_steps",
-            "max_steps must be positive",
-        ));
-    }
-    if request.max_steps > request.plan.resolved.iterations {
-        return Err(err(
-            ErrorCode::ValueOutOfRange,
-            "max_steps",
-            "max_steps exceeds admitted plan iterations",
-        ));
-    }
-    let prepared_meta = request.prepared.retained_owned_payload_bytes(cancel)?;
-    let after_input = request
-        .budgets
-        .max_host_bytes
-        .checked_sub(prepared_meta)
-        .ok_or_else(|| {
-            err(
-                ErrorCode::AllocationFailed,
-                "prepared_input_bytes",
-                format!(
-                    "prepared input {prepared_meta} exceeds host budget {}",
-                    request.budgets.max_host_bytes
-                ),
-            )
-        })?;
-    let plan_config = spirula_train::native_owner_plan_config_payload_bytes(
+    preflight_native_training_worker(
         &request.plan,
+        &request.prepared,
         &request.config,
-        &request.prepared.identity().digest,
+        &request.budgets,
+        request.max_steps,
         cancel,
-    )?;
-    let digest_budget = after_input.checked_sub(plan_config).ok_or_else(|| err(
-        ErrorCode::AllocationFailed, "plan_config_bytes",
-        format!("plan/config/digest payload {plan_config} exceeds host remainder {after_input} after prepared input {prepared_meta}"),
-    ))?;
-    admit_plan_digest_verify(&request.plan, digest_budget, cancel)?;
-    if request.plan.dataset.dataset_id != request.prepared.identity().digest {
-        return Err(err(
-            ErrorCode::IntegrityMismatch,
-            "dataset_id",
-            "prepared content differs from the training plan",
-        ));
-    }
-    if request.config.primitive != request.plan.resolved.primitive {
-        return Err(err(
-            ErrorCode::IntegrityMismatch,
-            "primitive",
-            "TrainConfig primitive differs from resolved plan",
-        ));
-    }
-    if request.budgets.max_host_bytes < 128 || request.budgets.max_gpu_bytes == 0 {
-        return Err(err(
-            ErrorCode::AllocationFailed,
-            "budgets",
-            "host/device budgets too small for native owner bridge",
-        ));
-    }
-    Ok(())
+    )
 }
 
 /// Run a bounded opt-in native owner loop. Emits typed events; progress only
@@ -493,15 +438,16 @@ fn run_bridge_inner(
         mode,
     });
 
-    let mut owner = match NativeModelOwnerStep::try_new(
+    let mut worker = match NativeTrainingWorker::try_new(
         request.plan,
         request.config,
         request.prepared,
         request.loader,
         request.budgets,
+        request.max_steps,
         cancel,
     ) {
-        Ok(owner) => owner,
+        Ok(worker) => worker,
         Err(error) if error.code() == ErrorCode::Canceled => {
             emit(NativeOwnerBridgeEvent::Cancelled { after_steps: 0 });
             return Ok(NativeOwnerBridgeReport {
@@ -527,20 +473,23 @@ fn run_bridge_inner(
     };
 
     if let Some(index) = eval_index {
-        let admission = owner.fixed_view_bounds(index, cancel).and_then(|bounds| {
-            if bounds.host_peak_bytes > request.budgets.max_host_bytes
-                || (mode == NativeOwnerBridgeMode::Gpu
-                    && bounds.gpu_peak_bytes > request.budgets.max_gpu_bytes)
-            {
-                Err(err(
-                    ErrorCode::AllocationFailed,
-                    "eval_bytes",
-                    "initial owner eval bound exceeds run budget",
-                ))
-            } else {
-                Ok(())
-            }
-        });
+        let admission = worker
+            .owner()
+            .fixed_view_bounds(index, cancel)
+            .and_then(|bounds| {
+                if bounds.host_peak_bytes > request.budgets.max_host_bytes
+                    || (mode == NativeOwnerBridgeMode::Gpu
+                        && bounds.gpu_peak_bytes > request.budgets.max_gpu_bytes)
+                {
+                    Err(err(
+                        ErrorCode::AllocationFailed,
+                        "eval_bytes",
+                        "initial owner eval bound exceeds run budget",
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
         if let Err(error) = admission {
             let terminal = if error.code() == ErrorCode::Canceled {
                 emit(NativeOwnerBridgeEvent::Cancelled { after_steps: 0 });
@@ -612,9 +561,13 @@ fn run_bridge_inner(
         NativeOwnerBridgeMode::Cpu => None,
     };
 
-    let mut steps_committed = 0_u64;
+    let worker_backend = match mode {
+        NativeOwnerBridgeMode::Gpu => NativeTrainingWorkerBackend::Gpu,
+        NativeOwnerBridgeMode::Cpu => NativeTrainingWorkerBackend::Cpu,
+    };
     let terminal = loop {
-        if steps_committed == request.max_steps {
+        if worker.run_complete() {
+            let steps_committed = worker.committed_steps();
             if let Some(index) = eval_index {
                 let training_elapsed_ms = elapsed_ms(started);
                 let eval_started = Instant::now();
@@ -634,8 +587,14 @@ fn run_bridge_inner(
                     }
                 }
                 let result = match ctx.as_mut() {
-                    Some(ctx) => owner.evaluate_fixed_view_gpu(ctx, index, request.budgets, cancel),
-                    None => owner.evaluate_fixed_view_cpu(index, request.budgets, cancel),
+                    Some(ctx) => {
+                        worker
+                            .owner()
+                            .evaluate_fixed_view_gpu(ctx, index, request.budgets, cancel)
+                    }
+                    None => worker
+                        .owner()
+                        .evaluate_fixed_view_cpu(index, request.budgets, cancel),
                 };
                 match result {
                     Ok(result) => {
@@ -644,7 +603,6 @@ fn run_bridge_inner(
                             training_elapsed_ms,
                             eval_elapsed_ms: elapsed_ms(eval_started),
                         });
-                        // A consumer can request stop while processing metrics.
                         if cancel.is_cancelled() {
                             emit(NativeOwnerBridgeEvent::Cancelled {
                                 after_steps: steps_committed,
@@ -677,8 +635,8 @@ fn run_bridge_inner(
             emit(finished);
             break NativeOwnerBridgeTerminal::Finished { steps_committed };
         }
-        // Cooperative stop at step boundary before starting the next owner step.
         if let Err(error) = cancel.check() {
+            let steps_committed = worker.committed_steps();
             let cancelled = NativeOwnerBridgeEvent::Cancelled {
                 after_steps: steps_committed,
             };
@@ -688,16 +646,18 @@ fn run_bridge_inner(
         }
 
         let step_started = Instant::now();
-        let result = match mode {
-            NativeOwnerBridgeMode::Gpu => {
-                let ctx = ctx.as_mut().expect("gpu mode opens context");
-                owner.execute_gpu(ctx, cancel)
-            }
-            NativeOwnerBridgeMode::Cpu => owner.execute_cpu(None, cancel),
-        };
+        let result = worker.execute_step(worker_backend, ctx.as_mut(), None, cancel);
 
         match result {
             Ok(step) => {
+                let steps_committed = worker.committed_steps();
+                let splats = worker.owner().model().layout().count() as u64;
+                emit(step_committed_event(
+                    steps_committed,
+                    step,
+                    splats,
+                    step_started,
+                ));
                 if let Some(ctx) = ctx.as_ref()
                     && ctx.resource_accounting().current_bytes != 0
                 {
@@ -715,22 +675,16 @@ fn run_bridge_inner(
                         error,
                     };
                 }
-                steps_committed = steps_committed.saturating_add(1);
-                let splats = owner.model().layout().count() as u64;
-                emit(step_committed_event(
-                    steps_committed,
-                    step,
-                    splats,
-                    step_started,
-                ));
             }
             Err(error) if error.code() == ErrorCode::Canceled => {
+                let steps_committed = worker.committed_steps();
                 emit(NativeOwnerBridgeEvent::Cancelled {
                     after_steps: steps_committed,
                 });
                 break NativeOwnerBridgeTerminal::Cancelled { steps_committed };
             }
             Err(error) => {
+                let steps_committed = worker.committed_steps();
                 emit(NativeOwnerBridgeEvent::Failed {
                     after_steps: steps_committed,
                     error: error.without_source(),
@@ -756,7 +710,7 @@ fn run_bridge_inner(
         EVAL_PENDING_AFTER_SETTLE.with(|cell| cell.set(ctx.resource_accounting().current_bytes));
     }
     drop(ctx);
-    drop(owner);
+    drop(worker);
 
     debug_assert_eq!(
         events.iter().filter(|e| e.is_terminal()).count(),

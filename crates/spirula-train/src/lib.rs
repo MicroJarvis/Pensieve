@@ -141,6 +141,7 @@ pub use native_owner_setup_bounds::{
 mod formal_native_admission;
 mod native_model_owner_step;
 mod native_split_batch;
+mod native_training_worker;
 pub use formal_native_admission::admit_formal_configured_native_train;
 pub use native_model_owner_step::{
     NATIVE_MODEL_OWNER_STEP_CONTRACT, NativeFixedViewBounds, NativeFixedViewEval,
@@ -148,3 +149,7 @@ pub use native_model_owner_step::{
     NativeRawRasterScore, admit_native_model_owner_config,
 };
 pub use native_split_batch::{NativeSplitBatchGradients, native_gradient_bytes};
+pub use native_training_worker::{
+    NATIVE_TRAINING_WORKER_CONTRACT, NativeTrainingWorker, NativeTrainingWorkerBackend,
+    preflight_native_training_worker,
+};

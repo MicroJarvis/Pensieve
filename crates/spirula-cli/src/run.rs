@@ -200,9 +200,16 @@ pub fn run_action(action: CliAction) -> CliExit {
                 config,
                 eval_mode,
                 eval_interval,
-            } => {
-                run_train_configured_native(dataset, steps, seed, config, eval_mode, eval_interval)
-            }
+                diagnostic_eval_index,
+            } => run_train_configured_native(
+                dataset,
+                steps,
+                seed,
+                config,
+                eval_mode,
+                eval_interval,
+                diagnostic_eval_index,
+            ),
         },
         CliAction::TrainNativeOwner {
             dataset,
@@ -222,6 +229,7 @@ fn run_train_configured_native(
     config: Option<PathBuf>,
     eval_mode: Option<String>,
     eval_interval: Option<i32>,
+    diagnostic_eval_index: Option<usize>,
 ) -> CliExit {
     signals::install();
     let cancel = CancelToken::new();
@@ -248,6 +256,7 @@ fn run_train_configured_native(
         seed,
         eval_mode,
         eval_interval,
+        diagnostic_eval_index,
         budgets: Default::default(),
     };
     let result = run_configured_native_train(request, &cancel, |event| {

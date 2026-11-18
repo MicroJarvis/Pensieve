@@ -125,6 +125,7 @@ fn help_and_capabilities_list_configured_train_without_claiming_medium() {
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(help_out.contains("spirula train --dataset"));
     assert!(help_out.contains("--config"));
+    assert!(help_out.contains("--diagnostic-eval-index"));
     assert!(help_out.contains("train-native-owner"));
     assert!(
         !help_out.contains("unavailable: train")
@@ -616,6 +617,226 @@ fn truck_env_invalid_directory_fails_not_skips() {
             .count(),
         1
     );
+}
+
+#[test]
+fn diagnostic_eval_index_duplicate_flag_rejects_usage() {
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--steps",
+            "1",
+            "--diagnostic-eval-index",
+            "0",
+            "--diagnostic-eval-index",
+            "1",
+        ],
+        Duration::from_secs(5),
+    );
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn diagnostic_eval_index_mixed_with_legacy_out_rejects_usage() {
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--out",
+            "x.png",
+            "--diagnostic-eval-index",
+            "0",
+        ],
+        Duration::from_secs(5),
+    );
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn diagnostic_eval_index_train_frame_rejects_before_setup_admitted() {
+    let tiny = tiny_colmap();
+    let dir = temp_dir("diag-train-frame");
+    let dataset = dir.join("ds");
+    fs::create_dir_all(dataset.join("images")).unwrap();
+    fs::write(
+        dataset.join("cameras.txt"),
+        "1 PINHOLE 128 100 200.0 180.0 64.0 50.0\n",
+    )
+    .unwrap();
+    let mut images = String::from("# images\n");
+    for i in 0..16 {
+        let name = format!("{i:06}.png");
+        fs::copy(
+            tiny.join("images/tiny.png"),
+            dataset.join("images").join(&name),
+        )
+        .unwrap();
+        images.push_str(&format!(
+            "{id} 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 {name}\n\n",
+            id = i + 1
+        ));
+    }
+    fs::write(dataset.join("images.txt"), images).unwrap();
+    fs::write(dataset.join("points3D.txt"), "").unwrap();
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+            "--eval-mode",
+            "interval",
+            "--eval-interval",
+            "8",
+            "--diagnostic-eval-index",
+            "1",
+        ],
+        Duration::from_secs(60),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("diagnostic_eval_index") || err.contains("eval") || err.contains("SP-INP"),
+        "stderr={err}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("SetupAdmitted"))
+    );
+}
+
+#[test]
+fn diagnostic_eval_index_out_of_range_rejects_before_setup() {
+    let dir = temp_dir("diag-oob");
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+            "--diagnostic-eval-index",
+            "99999",
+        ],
+        Duration::from_secs(60),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout
+            .lines()
+            .any(|l| json_event_name(l) == Some("SetupAdmitted"))
+    );
+}
+
+#[test]
+fn diagnostic_eval_index_on_eval_split_emits_evaluated_when_gpu_available() {
+    let tiny = tiny_colmap();
+    let dir = temp_dir("diag-ok");
+    let dataset = dir.join("ds");
+    fs::create_dir_all(dataset.join("images")).unwrap();
+    fs::write(
+        dataset.join("cameras.txt"),
+        "1 PINHOLE 128 100 200.0 180.0 64.0 50.0\n",
+    )
+    .unwrap();
+    let mut images = String::from("# images\n");
+    for i in 0..16 {
+        let name = format!("{i:06}.png");
+        fs::copy(
+            tiny.join("images/tiny.png"),
+            dataset.join("images").join(&name),
+        )
+        .unwrap();
+        images.push_str(&format!(
+            "{id} 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 {name}\n\n",
+            id = i + 1
+        ));
+    }
+    fs::write(dataset.join("images.txt"), images).unwrap();
+    fs::copy(tiny.join("points3D.txt"), dataset.join("points3D.txt")).unwrap();
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let mut body = fs::read_to_string(&config).unwrap();
+    for field in ["load_masks", "load_depths", "load_normals"] {
+        body = body.replace(
+            &format!("\"{field}\": true"),
+            &format!("\"{field}\": false"),
+        );
+    }
+    fs::write(&config, body).unwrap();
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+            "--eval-mode",
+            "interval",
+            "--eval-interval",
+            "8",
+            "--diagnostic-eval-index",
+            "0",
+        ],
+        Duration::from_secs(180),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    match out.status.code() {
+        Some(0) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let events: Vec<_> = stdout.lines().filter_map(json_event_name).collect();
+            assert_eq!(
+                events,
+                [
+                    "SetupAdmitted",
+                    "Started",
+                    "StepCommitted",
+                    "Evaluated",
+                    "Finished"
+                ],
+                "stdout={stdout}"
+            );
+            let evaluated = stdout
+                .lines()
+                .find(|line| json_event_name(line) == Some("Evaluated"))
+                .unwrap();
+            assert_eq!(json_f64_field(evaluated, "frame_index"), Some(0.0));
+            assert_eq!(json_f64_field(evaluated, "steps_committed"), Some(1.0));
+            assert!(json_f64_field(evaluated, "psnr").is_some_and(f64::is_finite));
+        }
+        Some(1) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none()
+                    && stderr.contains("SP-GPU-001"),
+                "required GPU diagnostic train failed: {stderr}"
+            );
+        }
+        other => panic!(
+            "unexpected exit {other:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
 }
 
 #[test]

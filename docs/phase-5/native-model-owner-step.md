@@ -6,7 +6,9 @@ P5-F02 保持当前。本切片提供可被测试/窄 CLI 边界调用的
 `ReferenceSplatModel`、`NativeFp32StepLifecycle` 与 opt-in
 `SamplerTraceBoundary`，对已加载的 prepared RGB 帧执行一步
 forward → configured RGB/YUV/SSIM/多尺度 loss → backward → lifecycle pre-step GPU/CPU 更新。
-**不**切换默认 `TrainingWorker` / 历史 `GpuTrainingStep`。
+FT3 由 `NativeTrainingWorker` 持有正式配置化训练的 owner 和步数上限。
+显式检查点和 `--out` 路径继续使用历史 `GpuTrainingStep`。
+参见 [FT3 原生训练 worker](ft3-native-training-worker.md)。
 
 [异尺寸 uniform split-batch](native-heterogeneous-batch.md)扩展多尺寸 group/tail packing；
 v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 checkpoint 格式。

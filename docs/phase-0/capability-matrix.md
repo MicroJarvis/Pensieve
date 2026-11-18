@@ -103,6 +103,11 @@ C-TRN-09/12 与 C-CLI-03 的 [FT2 默认调度证据](../phase-5/ft2-initializat
 提交与失败重试；旧 false 配方和 active resolution 分配前拒绝均通过 CLI 回归。
 没有新增持久化调度载荷或改变历史 schema/digest；上述全局状态保持不变。
 
+C-TRN-02/03/12 与 C-CLI-03 的 FT3 证据覆盖正式训练入口的 SH3、默认 RGB loss、
+FP32 lifecycle 更新、原生 worker 步数约束和已提交状态，以及原尺寸 Truck 的 4 步与
+48 步 C++/Rust 同覆写对照。留出 PSNR 来自同一个固定视角。参见
+[FT3 训练与诊断](../phase-5/ft3-native-training-worker.md)。
+
 ## UI
 
 | ID | capability | reference | input | output | compatibility assumption | verification (target) | owner | state |
