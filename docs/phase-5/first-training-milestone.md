@@ -16,7 +16,7 @@ FT 是跨功能的交付目标，不新增全局功能编号，75 个编号和�
 | FT-AC2 | 训练中高斯数量按默认 refinement 增长，增长次数和最终数量写入日志 | 日志与模型统计 |
 | FT-AC3 | 导出最终模型 PLY，可由 `spirula-io` 读回，并可在参考程序中加载 | 读回测试与加载记录 |
 | FT-AC4 | 留出集 PSNR/SSIM 按[主计划 §7.1](spirula-3dgs-parity-plan.md) 的共同指标定义计算（量化前 float、逐图 PSNR 算术平均） | 评估输出 |
-| FT-AC5 | Rust PSNR 与同配置 C++ 均值之差在 FT0 冻结的门禁内（暂定不低于 C++ 1 dB 以上，最终阈值由 C++ 重复运行波动确定，先于 Rust 完整结果冻结） | 两端运行记录 |
+| FT-AC5 | Rust PSNR/SSIM 满足先于 Rust 完整结果冻结的 [FT0 门禁 v1](ft0-quality-gate.md)，依据三轮 C++ 波动保留最多落后 1 dB / 0.002 的额度 | 两端运行记录及独立冻结提交 |
 | FT-AC6 | 耗时、峰值显存/内存只记录不卡门禁 | 测量记录 |
 | FT-AC7 | 带参考的完整 `cargo run -p spirula-xtask -- verify` 通过 | verify 日志 |
 
@@ -86,3 +86,4 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 | 日期 | 阶段 | 事件 | 证据 |
 |---|---|---|---|
 | 2026-11-17 | FT | 设定第一里程碑：默认 medium、跑通且质量接近 C++ | 纯文档变更；未运行训练，功能状态不变。提交前 `cargo run --offline -p spirula-xtask -- verify` 通过（9 checks，400.5s，参考源码身份 ok，build/binary 未认证） |
+| 2026-11-17 | FT0 | 7/7 完成，用户授权后随本次独立提交冻结 FT0.6 门禁 | [构建、输入、三轮指标、随机源和差异证据](ft0-direct-baseline.md)：三轮均 30000 步、32 帧评估、退出码 0，终态 1000000 个高斯；均值 PSNR 25.395067、SSIM 0.896078。[门禁 v1](ft0-quality-gate.md)规定 PSNR≥24.395066666666665、SSIM≥0.8940783333333332。真实设备 Rust 在 step 前预算拒绝，CLI 不能表达 interval-8。带参考、要求真实 GPU 的完整 verify 通过（9 checks，291.7 s）；最后补文档后复查 docs/fixtures/diff。下一步 FT1；P5-F02 状态不提升。 |

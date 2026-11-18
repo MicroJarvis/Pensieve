@@ -16,6 +16,11 @@ typed/provenance 工具完善作为全局前置；已有文件与失败记录保
 
 **2026-11-17 第一里程碑**：开发顺序改按[第一里程碑 FT（默认 medium 第一次训练）](first-training-milestone.md)
 推进，FT0–FT8；路线图见 [DEVELOPMENT-ROADMAP.md](DEVELOPMENT-ROADMAP.md)。
+FT0 已取得[正常 C++ 原生构建、两步训练/保存/评估和随机源记录](ft0-direct-baseline.md)；
+原始输入目录及样本已核验；完整三次运行均完成，平均 PSNR 25.395067，
+带参考且要求真实 GPU 的完整 verify 已通过（9 checks，291.7 s）。
+[质量门禁 v1](ft0-quality-gate.md)随本次独立提交冻结；FT0 为 7/7 完成，下一步 FT1。
+Rust 实际设备准入的预算拒绝和共同划分参数不可表达的结果已保留。
 
 P5-F02 的 S00–S11 按 [内部里程碑 M1–M7](p5-f02-milestones.md) 关闭，每个里程碑
 列出先行证据、剩余任务和验收标准。M1 已改为直接 C++ 对照基线，并作为 FT0
