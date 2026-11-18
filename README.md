@@ -22,6 +22,20 @@ pinned commit, toolchain and build/test entry points are recorded in
 [docs/phase-0/reference-baseline.md](docs/phase-0/reference-baseline.md); set
 `SPIRULA_REFERENCE_REPO` to locate the checkout (default `../spirula-studio`).
 
+As of 2026-11-15, training comparisons directly build and run the pinned Spirula
+C++ production program. Do not add or extend Python evaluation tooling. Establish
+real C++/Rust training, evaluation and saved-output baselines before fixing actual
+product differences; observer/provenance tooling is not a global prerequisite.
+Existing tools and evidence remain preserved, without promoting unadmitted results.
+See the [comparison rules](docs/agent/working-rules.md) and updated
+[execution order](docs/phase-5/spirula-3dgs-execution-tasks.md).
+
+As of 2026-11-17 the first milestone is
+[FT: first default-medium training](docs/phase-5/first-training-milestone.md):
+the Rust training entry runs Truck with the pinned default medium configuration
+for 30000 steps, grows splats, exports PLY, and reaches held-out PSNR within a
+frozen gate of the same-configuration C++ run. Strict per-stage parity follows.
+
 The training target is full behavioral coverage of the pinned Spirula **3dgs**
 strategy, including initialization, sampling/schedules, losses, optimizer,
 appearance, quantization, revised/MCMC refinement, evaluation and full resume.
