@@ -38,17 +38,17 @@ FT 是跨功能的交付目标，不新增全局功能编号，75 个编号和�
 
 | 默认项 | 默认值 | Rust 现状 | 所在阶段 |
 |---|---|---|---|
-| SH | `sh_degree=3`，暖启动逐级激活 | 渲染器支持 SH0–4；训练入口未接入完整调度 | FT2/FT3 |
+| SH | `sh_degree=3`，暖启动逐级激活 | FT2 正式原生入口真实 GPU 已验证 SH0→1→2→3；默认前后向/更新的配对诊断仍属 FT3 | FT2/FT3 |
 | 量化 | `quantization_level=1` | 训练入口拒绝 | FT6 |
 | fused 执行 | `use_fused_proj_bwd_optim=true` | 训练入口拒绝 | FT6 |
-| 渐进高斯预算 | `progressive_splat_budget=true` | 训练入口拒绝 | FT2 |
+| 渐进高斯预算 | `progressive_splat_budget=true`，但默认 `progressive_resolution=false` | FT2 按原版接受 inactive 默认 flag，使用完整 cap/实际容量；非默认 active resolution 仍拒绝 | FT2 |
 | appearance | `use_bilateral_grid=true`（含 geometry）、`use_ppisp=true` | 未合并的 `cursor/p5-f02-*` 分支有 loss/VJP/PPISP Adam 单步 | FT4 |
 | refinement | `use_revised_densification=true`、`use_long_axis_split=true`、`dead_criterion=either`、`densify_loss_map_mode=auto`、`cap_max=1000000`、`refine_every=100` | 评分、relocation、split、状态迁移为独立模块，未接入训练 | FT5 |
 | noise | `noise_lr=160` | 未实现 | FT5 |
 | 优化器 | per-splat bias correction、scale-agnostic mean、Riemannian 四元数 | 部分在原生 owner 中；默认 worker 仍走旧 SH0/f64 Adam | FT3 |
 | loss | L1 + `ssim_lambda=0.2`，多尺度，饱和阈值 | 原生 owner 已有默认 loss | FT3 |
 | 背景 | `background_mode=color` | 待核对 | FT3 |
-| 数据 | `load_masks/depths/normals=true`（文件不存在时按参考行为跳过）、`max_batch_per_epoch=800` | 部分 | FT1/FT2 |
+| 数据 | `load_masks/depths/normals=true`（文件不存在时按参考行为跳过）、`max_batch_per_epoch=800` | FT1 正式入口支持辅助缺席的 RGB8 输入；FT2 复用已接入的 batch policy 与 uniform/split-batch，Truck 219/32、B1；活性辅助输入仍拒绝 | FT1/FT2 |
 | 保存 | `steps_per_save=2000`、只保留最新 | checkpoint 写入器未接入 | FT7 |
 
 FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补入对应阶段，不在后续阶段临时放宽。
@@ -59,7 +59,7 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 |---|---|---|---|---|
 | FT0 | 直接 C++ 对照基线：原生构建；Truck 默认 medium（加评估划分覆写）完整运行 ≥3 次；登记有效配置、随机源和噪声底；冻结 FT-AC5 门禁。细节见 [FT0 任务清单](M1-TASKS.md) | S00 | — | 门禁冻结；C++ 产物与日志归档 |
 | FT1 | 训练入口与输入：`spirula train` 经 application 接入原生 owner；真实设备能力（去掉 `host_test`）；全生命周期预算使原尺寸 Truck 可准入；默认数据链 | S01–S02、S21 部分 | FT0 | 原尺寸 Truck 能启动训练，或给出分项字节的拒绝诊断 |
-| FT2 | 初始化与调度：参考初始化接入入口；完整 StepSchedule（SH 暖启动、LR、refine/noise 触发点、warmup）；渐进高斯预算；`max_batch_per_epoch` | S03–S04 | FT1 | 默认调度谓词有边界测试；初始模型与已有参考 golden 一致 |
+| FT2 | 初始化与默认调度：参考初始化接入入口；组合 StepSchedule（SH 暖启动、LR、refine/noise 触发点、warmup）；默认 inactive 渐进高斯预算及实际容量边界；`max_batch_per_epoch` | S03–S04 默认路径 | FT1 | 默认调度谓词有边界测试；初始模型与已有参考 golden 一致；非默认 active resolution 不在本出口内 |
 | FT3 | 默认前后向与更新：SH3、默认 loss/背景、per-splat bias correction、scale-agnostic mean、Riemannian 四元数、默认正则；`TrainingWorker` 默认入口切到原生路径 | S05–S08、S09 部分 | FT2 | 早期诊断：两端都关闭 appearance/量化/refinement 的同覆写短程训练，loss 曲线和 PSNR 趋势一致 |
 | FT4 | 默认 appearance：bilateral grid（含 geometry）与 PPISP 的初始化、前向、VJP、优化器和 eval bypass；先审查、合并 `cursor/p5-f02-*` 已有工作 | S10 | FT3 | 两端都只关闭 refinement 的短程对照趋势一致 |
 | FT5 | 默认 refinement：loss-map 评分、revised densification、dead 判定、long-axis split、relocation、noise、cap、全状态迁移（含 appearance/量化状态）、增长原子提交 | S12–S15 默认路径 | FT3 | 高斯数量增长轨迹与 C++ 同量级 |
@@ -71,7 +71,8 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 之后可随时并行。FT5 依赖 FT3 的评分图与状态布局，取代原“P5-F03 新 seam 等 M4 关闭”的规则。
 
 2026-11-17 执行点：FT0 已冻结于 `bf62618`；[FT1 实现与验收已完成](ft1-input-split.md#最终完整门禁与完成边界)，
-仍在独立 worktree、未提交/合入。内部下一项为 FT2；唯一全局当前保持 P5-F02。
+[FT2 默认初始化与调度也已完成](ft2-initialization-schedule.md#最终完整门禁与完成边界)，
+仍在各自独立 worktree、未提交/合入。内部下一项为 FT3；唯一全局当前保持 P5-F02。
 第 5 节验收记录保留历史切片及其当时的开放项，以最后一行的完成记录为当前结论。
 
 ## 4. 与原计划的关系
@@ -100,3 +101,4 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 | 2026-11-17 | FT1 部分 | 常驻 TrainPlan/TrainConfig payload（未提交、未合入） | Cursor 实现、独立审查修正：[独立验收](ft1-input-split.md#常驻计划与配置切片独立验收)真实 GPU verify **9/9、320.1 s**；最终 CLI Truck 两步退出 0，计划/配置 `50321`、外层配置 `2204` 字节分别计费，owner setup `82300957`。百万容量在 GPU/模型前以初步峰值 `805162148 > 536870912` 拒绝。保留默认 load_* true、旧 schema/digest/worker；loader/parse/prepare 与 plan 校验瞬时峰值等生命周期账目仍开放，FT1/P5-F02 不关闭。 |
 | 2026-11-17 | FT1 部分 | Prepared 输入载荷计入 setup/runtime（未提交、未合入） | IO checked capacity 载荷（BTree 仅占用条目；节点/Arc 控制块在契约外）；formal/try_new/bridge 在头部、batch 预检与模型前扣除 live 输入，所有 runtime 预算含该载荷，公开图像计费 API 不变。[独立验收](ft1-input-split.md#常驻输入切片独立验收)：真实 GPU verify **9/9、285.7 s**；最终 CLI cap64/SH2 Truck 两步退出 0，输入 `81127268`、setup 峰值 `82250636` 字节，百万容量拒绝 `805159892 > 536870912`。首轮格式/旧转录边界回归经 Cursor 修正；默认 medium 仍拒绝量化。完整生命周期与 FT1/P5-F02 仍开放。 |
 | 2026-11-17 | FT1 | 已完成实现与验收（未提交、未合入） | [最终证据](ft1-input-split.md#缓存压力修复与最终验收)：Cursor 实现、独立审查修正正式原生入口、真实设备能力、共同 219/32 划分、原图拟合、默认辅助缺席及受管 typed payload 生命周期预算。保留第 37 步缓存压力失败，按实际释放容量回收未被 pin 的 quiescent LRU RGB；三 epoch 周转回归通过。最终 Metal Truck 48 步/48 帧、两步及百万容量/默认 medium 拒绝反例通过；完整真实 GPU verify **9/9、319.2 s**。512 MiB 主机/设备上限不变，allocator/RSS 等排除项见契约；默认 medium 质量/增长/量化/评估/保存仍属 FT2–FT8。下一项 FT2，P5-F02 保持当前。 |
+| 2026-11-17 | FT2 | 已完成默认路径实现与验收（未提交、未合入） | [最终证据](ft2-initialization-schedule.md#最终完整门禁与完成边界)：Cursor 两项实现、独立审查修正；17 组实际 owner 初始 tensor 与 C++ golden 最大绝对误差 0，两个 SH4 与 empty 明确拒绝；组合 LR/SH/refinement/noise 谓词及实际容量 cap，14 组实际 C++ refinement 边界通过。默认 inactive budget=true 不改写、不减少预分配；真实 GPU CLI 13/13、原尺寸 Truck cap64/SH3 48 步/48 帧通过，active SH 0→1→2→3。完整真实 GPU verify **9/9、360.5 s**；512 MiB 上限不变。非默认 active resolution、完整 S03/S04、实际增长/noise、appearance、量化及最终质量/评估/导出仍开放。下一项 FT3，P5-F02 保持当前。 |

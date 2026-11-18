@@ -17,8 +17,13 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
   `native-model-owner-step-v4`）。
 - 初始化经 [native-production-init](native-production-init.md) 绑定
   prepared/plan 身份与 SeedLayout 事实后再移交 `ReferenceSplatModel`；拒绝
-  `primitive!=3dgs`、量化/fused、progressive、非 per-splat、身份失配、
+  `primitive!=3dgs`、量化/fused、active progressive resolution、非 per-splat、身份失配、
   非 pinhole/缺 pose·intrinsics/退化未位姿序列。
+  [FT2 默认调度](ft2-initialization-schedule.md)允许 resolution=false 时的默认
+  `progressive_splat_budget=true`，与原版一致不解析其 dormant 文本、不降低
+  预分配容量；实际 owner 的 growth cap 以真实模型 capacity 为上界。
+  forward/update 共用组合后的 LR/SH/refinement/noise 调度，只在成功提交后
+  推进 logical step；active noise/growth 的正式执行仍待 FT5。
 - **Setup 主机准入**（`NativeOwnerSetupBounds`）：在 `try_new` 完成配置/身份/
   batch 校验之后、调用 `native_production_initialize` 之前，按
   `ReferenceModelLayout` / `SeedLayout` 做无分配分项预算。`for_layout` /

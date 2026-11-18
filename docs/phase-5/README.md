@@ -44,7 +44,7 @@ opaque BTree 节点、Arc 控制块、线程栈或驱动内部存储的进程总
 `--config`/`--eval-*`/`--seed` 在身份和计划前生效。
 Formal guard 要求显式关闭尚无 consumer 的后续阶段功能；默认辅助字段在
 数据集缺席/非活性证明后保留原值。历史 schema/digest、`train --out`
-checkpoint/PNG 与 cap32/SH1 诊断保留。FT2 仍拥有完整初始化/调度，
+checkpoint/PNG 与 cap32/SH1 诊断保留。FT2 的默认初始化/调度验收见下文，
 FT3 仍拥有默认 `TrainingWorker` 迁移。详见
 [owner 契约](native-model-owner-step.md)与
 [第一里程碑验收记录](first-training-milestone.md#5-验收记录)；
@@ -54,8 +54,20 @@ FT1 **实现与验收已完成**：最终要求真实 GPU、固定参考与 Truc
 `cargo run --offline -p spirula-xtask -- verify` **9/9、319.2 s**，
 tests 302.8 s、clippy 8.1 s；日志和 SHA-256 见
 [最终门禁](ft1-input-split.md#最终完整门禁与完成边界)。
-文档收尾后复查 docs/fixtures/diff，未再改 Rust。内部下一执行点为 FT2，
+文档收尾后复查 docs/fixtures/diff，未再改 Rust。当时内部下一执行点为 FT2，
 全局唯一当前仍为 P5-F02；完整默认 medium 里程碑尚未关闭。
+
+[FT2 参考初始化与默认调度](ft2-initialization-schedule.md)的默认路径**实现与验收
+已完成**：Cursor 分两项实现，独立审查修正后，17 组实际 owner 初始化全部
+tensor 最大绝对误差 0；两个 SH4 与 empty 明确拒绝。组合既有 LR/SH 与
+refinement/noise 谓词，14 组实际 C++ 边界对照通过；默认 inactive budget
+不降低预分配，实际 cap 受模型 capacity 限制，失败重试不推进调度。
+最终正式 CLI 的 13 项真实 GPU 回归及 cap64/SH3 Truck 48 步/48 帧通过，
+active SH 0→1→2→3；完整 verify **9/9、360.5 s**（test331.6 s、
+clippy12.3 s），原始日志、源码/二进制哈希见契约。
+内部下一执行点为 FT3；active progressive resolution 和完整 S03/S04
+可选分支不在 FT2 默认出口内。FT2 仍为 FT0 `bf62618` 上继承 FT1 的未提交
+快照，无新代码 tip 或合并提交；FT1 原 worktree 与主 checkout 保留不动。
 
 P5-F02 的 S00–S11 按 [内部里程碑 M1–M7](p5-f02-milestones.md) 关闭，每个里程碑
 列出先行证据、剩余任务和验收标准。M1 已改为直接 C++ 对照基线，并作为 FT0

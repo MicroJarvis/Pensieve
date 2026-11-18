@@ -105,6 +105,15 @@ pub use native_step_schedule::{
     resolve_admitted_native_fp32_update_with_lifecycle, resolve_admitted_native_split_batch_update,
     resolve_native_step_schedule, scheduled_lr,
 };
+mod native_training_schedule;
+pub use native_training_schedule::{
+    NativeMcmcNoiseSchedule, NativeRefinementSchedule, NativeTrainingSchedule,
+    NativeTrainingScheduleInput, admit_native_progressive_splat_budget, densify_grows_at,
+    densify_ongoing_at, densify_refine_stop_exclusive, progressive_splat_budget_active,
+    resolve_admitted_native_split_batch_training_update, resolve_admitted_native_training_update,
+    resolve_admitted_native_training_update_with_lifecycle, resolve_default_growth_cap,
+    resolve_mcmc_noise_schedule, resolve_native_training_schedule,
+};
 mod native_step_counters;
 pub use native_step_counters::{NativeFp32LifecycleFingerprint, NativeFp32StepLifecycle};
 

@@ -7,10 +7,12 @@
 use crate::{
     BoundedSamplerTraceSink, CompletionPolicy, NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
     NativeDefaultLossFingerprint, NativeDefaultLossWeights, NativeDeviceBias,
-    NativeFp32StepLifecycle, NativeOwnerSetupBounds, NativeUpdateBudget, ReferenceModelLayout,
-    ReferenceSplatModel, SamplerScheduleAdmit, SamplerTraceBoundary, TrainPlan,
-    native_default_loss_cpu, native_default_loss_gpu, native_default_loss_host_peak,
-    native_owner_plan_config_payload_bytes, resolve_native_default_loss_weights,
+    NativeFp32StepLifecycle, NativeOwnerSetupBounds, NativeTrainingSchedule, NativeUpdateBudget,
+    ReferenceModelLayout, ReferenceSplatModel, SamplerScheduleAdmit, SamplerTraceBoundary,
+    TrainPlan, admit_native_progressive_splat_budget, native_default_loss_cpu,
+    native_default_loss_gpu, native_default_loss_host_peak, native_owner_plan_config_payload_bytes,
+    resolve_admitted_native_split_batch_training_update,
+    resolve_admitted_native_training_update_with_lifecycle, resolve_native_default_loss_weights,
 };
 use sha2::{Digest, Sha256};
 use spirula_core::{
@@ -930,6 +932,15 @@ impl NativeModelOwnerStep {
         self.plan_config_bytes
     }
 
+    /// Readonly schedule for the current lifecycle step (no allocations).
+    pub fn peek_next_training_schedule(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<NativeTrainingSchedule, DomainError> {
+        self.consume_training_schedule(1, cancel)
+            .map(|(schedule, _)| schedule)
+    }
+
     /// Readonly view of the last committed raw densify/score map.
     /// Unprocessed (EngineLoss power/normalize/clip not applied). `None` when
     /// mode is none or no successful commit has published a map yet.
@@ -1532,7 +1543,7 @@ impl NativeModelOwnerStep {
             let loss = batch.mean_loss();
             let scale = batch.grad_scale();
             let (mut grad, radii) = batch.into_parts();
-            let (_, mut update) = self.resolve_update(issued.len(), cancel)?;
+            let (_, mut update) = self.consume_training_schedule(issued.len(), cancel)?;
             update.zero_grad = true;
             update.grad_scale = scale;
             let score_live = fold_num.as_ref().map_or(0, |v| (v.capacity() * 4) as u64)
@@ -1748,13 +1759,13 @@ impl NativeModelOwnerStep {
         Ok(frame)
     }
 
-    fn resolve_update(
+    fn consume_training_schedule(
         &self,
         count: usize,
         cancel: &CancelToken,
-    ) -> Result<(crate::NativeStepSchedule, crate::NativeFp32UpdateConfig), DomainError> {
+    ) -> Result<(NativeTrainingSchedule, crate::NativeFp32UpdateConfig), DomainError> {
         if self.config.split_batch {
-            crate::resolve_admitted_native_split_batch_update(
+            resolve_admitted_native_split_batch_training_update(
                 &self.config,
                 &self.model,
                 self.train_frame_scale,
@@ -1763,7 +1774,7 @@ impl NativeModelOwnerStep {
                 cancel,
             )
         } else {
-            crate::resolve_admitted_native_fp32_update_with_lifecycle(
+            resolve_admitted_native_training_update_with_lifecycle(
                 &self.config,
                 &self.model,
                 self.train_frame_scale,
@@ -1817,7 +1828,7 @@ impl NativeModelOwnerStep {
             })?;
         let mut stage =
             self.differentiate_native_frame(ctx.as_deref_mut(), frame, host_left, true, cancel)?;
-        let (_, mut update) = self.resolve_update(1, cancel)?;
+        let (_, mut update) = self.consume_training_schedule(1, cancel)?;
         update.zero_grad = true;
         let budget = NativeUpdateBudget {
             max_host_bytes: stage.update_host,
@@ -1910,10 +1921,11 @@ impl NativeModelOwnerStep {
         self.loss_weights
             .validate_for_shape(frame.width, frame.height)?;
         let camera = camera_from_frame(self.loader.dataset(), frame)?;
-        let (schedule, _update) = self.resolve_update(1, cancel)?;
+        let schedule = self.peek_next_training_schedule(cancel)?;
+        let step_schedule = schedule.step;
 
         let layout = self.model.layout();
-        let active_basis = layout.basis().activate_sh(schedule.active_sh);
+        let active_basis = layout.basis().activate_sh(step_schedule.active_sh);
         let color_space = layout.color_space();
         let count = layout.count();
         let capacity = layout.capacity();
@@ -2050,7 +2062,7 @@ impl NativeModelOwnerStep {
                         &forward,
                         &loss,
                         frame,
-                        schedule.active_sh,
+                        step_schedule.active_sh,
                         host_left
                             .checked_sub(loss_live + loss.retained_host_bytes)
                             .ok_or_else(|| {
@@ -2198,7 +2210,7 @@ impl NativeModelOwnerStep {
                         &forward,
                         &loss,
                         frame,
-                        schedule.active_sh,
+                        step_schedule.active_sh,
                         host_left
                             .checked_sub(loss_live + loss.retained_host_bytes)
                             .ok_or_else(|| {
@@ -2299,7 +2311,7 @@ impl NativeModelOwnerStep {
             radii,
             update_host,
             loss: loss_value,
-            active_sh: schedule.active_sh,
+            active_sh: step_schedule.active_sh,
             raw_score_map: raw_map,
             raw_score,
             raster_score,
@@ -2704,13 +2716,7 @@ fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
             "native model owner rejects fused proj-bwd-optim in this slice",
         ));
     }
-    if config.progressive_resolution || config.progressive_splat_budget {
-        return Err(err(
-            ErrorCode::UnimplementedOption,
-            "progressive",
-            "native model owner rejects progressive resolution/splat budget",
-        ));
-    }
+    admit_native_progressive_splat_budget(config)?;
     if !config.use_per_splat_bias_correction {
         return Err(err(
             ErrorCode::InvalidArgument,
@@ -2981,6 +2987,96 @@ mod ablation_tests {
             request = request.with_production_gpu_guard();
         }
         resolve_train_plan(&request).unwrap()
+    }
+
+    #[test]
+    fn default_progressive_splat_budget_inactive_admits_and_full_cap() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let mut config = owner_config();
+        config.progressive_splat_budget = true;
+        config.progressive_splat_budget_schedule = "not:a:valid:schedule".into();
+        let owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config.clone(),
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let schedule = owner.peek_next_training_schedule(&cancel).unwrap();
+        assert!(!schedule.progressive_budget_active);
+        assert_eq!(schedule.growth_cap, i64::from(config.cap_max));
+    }
+
+    #[test]
+    fn training_schedule_consumed_only_after_successful_update() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            owner
+                .peek_next_training_schedule(&cancel)
+                .unwrap()
+                .step
+                .logical_step,
+            0
+        );
+        owner.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(
+            owner
+                .peek_next_training_schedule(&cancel)
+                .unwrap()
+                .step
+                .logical_step,
+            1
+        );
+        let life = owner.lifecycle().logical_step();
+        owner.next_loss_fault = Some(TestLossFault::InvalidWeight);
+        assert!(owner.execute_cpu(None, &cancel).is_err());
+        assert_eq!(owner.lifecycle.logical_step(), life);
+        assert_eq!(
+            owner
+                .peek_next_training_schedule(&cancel)
+                .unwrap()
+                .step
+                .logical_step,
+            1
+        );
+        owner.next_loss_fault = None;
+        owner.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(
+            owner
+                .peek_next_training_schedule(&cancel)
+                .unwrap()
+                .step
+                .logical_step,
+            2
+        );
     }
 
     #[test]

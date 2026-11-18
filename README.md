@@ -43,10 +43,16 @@ FT0 is frozen at `bf62618` with three complete C++ runs and the
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. The independent worktree
 remains uncommitted and unmerged. FT1 implementation and acceptance are complete:
-the final required-GPU `verify` passes 9/9 (319.2 s). The next internal stage is FT2;
-P5-F02 remains current.
+the final required-GPU `verify` passes 9/9 (319.2 s).
+[FT2 initialization and scheduling](docs/phase-5/ft2-initialization-schedule.md)
+is also complete in a separate, uncommitted worktree: 17 actual owner
+initializations match all C++ golden tensors exactly, and required-GPU `verify`
+passes 9/9 (360.5 s). Its final Metal Truck run commits 48 distinct frames at
+cap64/SH3 with active SH 0→1→2→3, default inactive budget and auxiliary flags
+preserved. Active progressive resolution remains explicitly unsupported.
+The next internal stage is FT3; P5-F02 remains current.
 
-The final CLI completed 48 real-Metal Truck steps over 48 distinct original
+The FT1 CLI completed 48 real-Metal Truck steps over 48 distinct original
 979×546 frames, plus a two-step identity/setup check: cap64/SH2, 219 train /
 32 held-out, default auxiliary flags left true, LR horizon 30000. Host/device
 caps stay 512 MiB each. Config/JSON, COLMAP/prepare, plan/integrity,
@@ -66,7 +72,7 @@ reject explicitly. Million-capacity FP32 setup rejects before GPU/model
 allocation at 805,162,148 > 536,870,912 bytes. Historical schemas/digests,
 `train --out` and the cap32/SH1 diagnostic remain compatible. These restricted
 runs do not establish default-medium quality, full evaluation or export;
-FT2–FT7 supply initialization/schedules, remaining default features and outputs,
+FT3–FT7 supply the remaining default features and outputs,
 and FT3 still owns default TrainingWorker migration.
 
 The training target is full behavioral coverage of the pinned Spirula **3dgs**

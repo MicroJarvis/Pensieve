@@ -22,8 +22,15 @@
 代码仍在独立 worktree、未提交/合入。正式 `spirula train` 使用真实设备能力、
 共同输入/划分与分阶段受管载荷预算；原尺寸 Truck 48 步通过，最终真实 GPU
 完整 verify 9/9（319.2 s），主机/设备各 512 MiB 上限不变。
-内部下一项 FT2 的参考初始化、完整调度与渐进预算；默认 medium 完整训练
-仍需 FT2–FT8，不提升 P5-F02 或其它全局功能的状态。
+默认 medium 完整训练仍需后续阶段，不提升 P5-F02 或其它全局功能的状态。
+
+[FT2 初始化与默认调度](phase-5/ft2-initialization-schedule.md)已完成实现与验收，
+仍在继承 FT1 快照的独立 worktree、未提交/合入：17 组实际 owner 初始化
+tensor 与原版 golden 最大绝对误差 0；组合 LR/SH/refinement/noise 谓词，
+接受默认 inactive budget 并以实际模型容量约束 cap；Metal Truck SH3
+48 步/48 帧通过，真实 GPU 完整 verify **9/9、360.5 s**。
+FT1 原 worktree 与主 checkout 保留不动。内部下一项 FT3；非默认 active
+progressive resolution 及完整 S03/S04 分支仍开放，默认 medium 仍需 FT3–FT8。
 
 2026-11-01 起，训练主线以**完整复刻固定 Spirula 版本的 3dgs 训练策略**为目标。
 详细切片、源码入口、接口方案和验收见

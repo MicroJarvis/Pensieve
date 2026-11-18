@@ -1,4 +1,4 @@
-//! Formal `spirula train` configured native route (FT1).
+//! Formal `spirula train` configured native route (FT1 / FT2).
 //!
 //! Preserves historical `--out` PNG/checkpoint behavior elsewhere. GPU step
 //! commits follow `SPIRULA_REQUIRE_RENDER_GPU` skip policy.
@@ -44,6 +44,22 @@ fn json_event_name(line: &str) -> Option<&str> {
     let start = line.find(key)? + key.len();
     let end = line[start..].find('"')? + start;
     Some(&line[start..end])
+}
+
+fn json_f64_field(line: &str, field: &str) -> Option<f64> {
+    let key = format!("\"{field}\":");
+    let start = line.find(&key)? + key.len();
+    let rest = line[start..].trim_start();
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    rest[..end].trim().parse().ok()
+}
+
+fn write_supported_config_inactive_default_budget(path: &Path) {
+    write_supported_config(path);
+    let explicit = fs::read_to_string(path).unwrap();
+    let implicit = explicit.replace("  \"progressive_splat_budget\": false,\n", "");
+    assert_ne!(explicit, implicit);
+    fs::write(path, implicit).unwrap();
 }
 
 fn write_supported_config(path: &Path) {
@@ -384,6 +400,127 @@ fn mixed_legacy_and_native_flags_reject_usage() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(err.lines().filter(|l| l.starts_with("error:")).count(), 1);
+}
+
+#[test]
+fn inactive_default_progressive_budget_commits_two_steps_on_gpu() {
+    let dataset = tiny_colmap();
+    let dir = temp_dir("ft2-default-budget");
+    let config = dir.join("supported.json");
+    write_supported_config_inactive_default_budget(&config);
+
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "2",
+            "--seed",
+            "42",
+        ],
+        Duration::from_secs(180),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    match out.status.code() {
+        Some(0) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let events: Vec<_> = stdout.lines().filter_map(json_event_name).collect();
+            assert_eq!(
+                events.first().copied(),
+                Some("SetupAdmitted"),
+                "stdout={stdout}"
+            );
+            let started = stdout
+                .lines()
+                .find(|line| json_event_name(line) == Some("Started"))
+                .unwrap();
+            assert!(
+                started.contains("\"mode\":\"Gpu\""),
+                "expected GPU owner: {started}"
+            );
+            assert!(
+                started.contains("\"max_steps\":2"),
+                "run length must be CLI steps, not LR horizon: {started}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| **event == "StepCommitted")
+                    .count(),
+                2,
+                "stdout={stdout}"
+            );
+            for line in stdout
+                .lines()
+                .filter(|line| json_event_name(line) == Some("StepCommitted"))
+            {
+                let loss = json_f64_field(line, "loss").expect("loss field");
+                assert!(loss.is_finite(), "loss must be finite: {line}");
+            }
+            assert!(events.contains(&"Finished"), "stdout={stdout}");
+        }
+        Some(1) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none()
+                    && stderr.contains("SP-GPU-001"),
+                "configured train failed: {stderr}"
+            );
+        }
+        other => panic!(
+            "unexpected exit {other:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+#[test]
+fn active_progressive_resolution_rejects_before_setup_admitted() {
+    let dir = temp_dir("ft2-progressive-resolution");
+    let config = dir.join("supported.json");
+    write_supported_config_inactive_default_budget(&config);
+    let body = fs::read_to_string(&config).unwrap().replace(
+        "\"progressive_resolution\": false",
+        "\"progressive_resolution\": true",
+    );
+    fs::write(&config, body).unwrap();
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            tiny_colmap().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "2",
+        ],
+        Duration::from_secs(30),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.is_empty(), "stdout must stay empty: {stdout}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.lines()
+            .filter(|line| line.starts_with("error:"))
+            .count(),
+        1
+    );
+    assert!(
+        err.contains("progressive_resolution") || err.contains("progressive"),
+        "stderr={err}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| json_event_name(line) == Some("SetupAdmitted")),
+        "must reject before setup: {stdout}"
+    );
 }
 
 #[test]

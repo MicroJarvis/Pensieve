@@ -240,7 +240,7 @@ mod tests {
             use_per_splat_bias_correction: true,
             split_batch: false,
             progressive_resolution: false,
-            progressive_splat_budget: false,
+            progressive_splat_budget: true,
             scale_init: Some(0.3),
             use_ppisp: false,
             use_bilateral_grid: false,
@@ -266,6 +266,26 @@ mod tests {
             max_world_size: f32::INFINITY,
             ..TrainConfig::default()
         }
+    }
+
+    #[test]
+    fn default_inactive_progressive_splat_budget_admits() {
+        let c = supported_short();
+        assert!(c.progressive_splat_budget);
+        assert!(!c.progressive_resolution);
+        admit_formal_configured_native_train(&c, 2).unwrap();
+    }
+
+    #[test]
+    fn active_progressive_resolution_rejects() {
+        let mut c = supported_short();
+        c.progressive_resolution = true;
+        assert_eq!(
+            admit_formal_configured_native_train(&c, 2)
+                .unwrap_err()
+                .context_value(ContextKey::Field),
+            Some("progressive_resolution")
+        );
     }
 
     #[test]
