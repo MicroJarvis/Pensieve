@@ -26,6 +26,8 @@ FT 是跨功能的交付目标，不新增全局功能编号，75 个编号和�
 **执行变体**：默认 `use_fused_proj_bwd_optim=true` 是 kernel 融合。Rust 可以用数学等价的
 非融合路径执行，但必须接受该配置并在日志和差异清单中登记，不能报错拒绝或静默忽略。
 `quantization_level=1` 改变优化器状态与图像的存储语义，FT 中必须实现。
+完整复刻按 [C++ 实现复刻计划](cpp-training-implementation-parity.md)验收生产 Q1 布局和
+实际 fused dispatch，并执行 S25/S26 的质量与耗时门槛。
 
 **非目标**（FT 之后做）：新进程 resume、完整 Stop/Cancel/Pause 语义、Slint 模型视口、
 非默认可选分支、bicycle/room、耗时门禁、逐阶段严格数值对齐（原 M2–M7 的严格验收）。
@@ -73,9 +75,9 @@ FT0 用 C++ 直接运行时打印的有效配置复核本表；有遗漏时补�
 2026-11-18，FT0 冻结提交 `bf62618` 随 `82b1546` 合入 `main`。
 [FT1](ft1-input-split.md)、[FT2](ft2-initialization-schedule.md)和
 [FT3](ft3-native-training-worker.md)依次以 `432dc0c`、`545d21f`、`1c3edc0` 快进合入。
-FT4、FT5 和 FT6 可并行，优先推进 FT6 以解锁 FT4 带默认量化和 fused 配置的短训对照。
-唯一全局当前保持 P5-F02。
-第 5 节验收记录保留历史切片及其当时的开放项，以最后一行的完成记录为当前结论。
+FT4–FT7 候选已通过集成短训和门禁。FT8 正式运行停在第 6,529 步，30,000 步与最终质量门禁仍待完成。
+当前先做 Q1 常驻、Q0 评分常驻及同步合并、Q0 光栅反向优化，详见[优先开发任务](cpp-training-implementation-parity.md#优先开发任务)。
+第 5 节保留各切片的历史验收记录，项目当前功能为 P5-F02。
 
 ## 4. 与原计划的关系
 

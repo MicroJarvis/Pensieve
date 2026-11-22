@@ -34,8 +34,8 @@ tensor 与原版 golden 最大绝对误差 0；组合 LR/SH/refinement/noise 谓
 2026-11-18，FT3 的正式训练入口使用 `NativeTrainingWorker`。原尺寸 Truck 的
 C++/Rust 4 步与 48 步对照显示末步 loss 下降，同一留出帧 PSNR 上升。
 要求真实 GPU 的完整 verify 9/9 通过（395.7 s），代码随 `1c3edc0` 快进合入。
-FT4、FT5、FT6 可并行，优先推进 FT6 以解锁 FT4 带默认量化和 fused 配置的短训对照。详见
-[FT3 验收](phase-5/ft3-native-training-worker.md)。
+FT4–FT7 在后续集成候选中通过短训和相关门禁。正式默认 medium 的 30,000 步运行停在第 6,529 步，
+FT8 仍待完成。执行顺序见[优先开发任务](phase-5/cpp-training-implementation-parity.md#优先开发任务)。
 
 2026-11-01 起，训练主线以**完整复刻固定 Spirula 版本的 3dgs 训练策略**为目标。
 详细切片、源码入口、接口方案和验收见
@@ -346,6 +346,13 @@ M1 参考基线闭环→M2 生效计划/输入/初始状态→M3 默认调度采
 每个里程碑有剩余任务和验收标准；关闭 M1–M6 不改变本表状态，M7 关闭时
 P5-F02 才改为 `已完成`。
 
+[C++ 训练实现复刻与性能计划](phase-5/cpp-training-implementation-parity.md)列出
+冻结 FT8 与参考 Release 的实现差异及 S25/S26 配对协议。当前优先执行
+三项提速任务，依次为默认 medium Q1 packed 状态与 Adam 常驻、Q0 评分常驻及同步合并、
+Q0 光栅反向优化。Truck 固定视角 Q0 的 3,000 步正常训练耗时为 Rust 142.831 s、
+C++ 42.485 s。任务详情和验收见[优先开发任务](phase-5/cpp-training-implementation-parity.md#优先开发任务)。
+真实 GPU 验证串行，FT8 继续使用首次训练质量门槛。正式 refinement、恢复及整程配对仍待验收。
+
 ### Phase 6：CLI 与 Slint 应用壳
 
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |
@@ -397,7 +404,7 @@ Phase 8 退出条件：P8-F01 至 P8-F07 各有隔离测试、能力矩阵和失
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |
 |---|---|---|---|---|---|---|
 | P9-F01 | 跨平台 adapter 验证 | `spirula-gpu`/CI | P2-F06 | 在三平台枚举 adapter；记录 backend、limits 和 feature；归档不可用设备原因 | macOS、Linux、Windows 的设备能力和不可用结果有记录 | 未开始 |
-| P9-F02 | 正确性与性能基线汇总 | workspace | P1-F08, P4-F10, P5-F07 | 对齐计划 S26：同机 release/同策略和预算、预热/至少三次；质量/轨迹/time-to-quality、step 分布、CPU/GPU/IO/峰值/同步/保存恢复与取消 | 同设备/数据/recipe 可复现；算子对照与端到端 time-to-quality 分开；不把编译或测试存在视为 GPU 实测 | 未开始 |
+| P9-F02 | 正确性与性能基线汇总 | workspace | P1-F08, P4-F10, P5-F07 | 执行 [S25/S26 正式配对](phase-5/cpp-training-implementation-parity.md#4-性能和质量验收)，同机 Release、同工作量、每场景至少三次同 seed 配对；报告阶段耗时、质量、轨迹与资源 | 同设备/数据/recipe 可复现；每场景逐对及均值 Rust 端到端壁钟耗时不长于 C++，且通过质量门禁 | 未开始 |
 | P9-F03 | profiling 与 GPU 缓存 | `spirula-gpu`/`spirula-render` | P9-F02 | 采集 profile 和热点；实现 shader/pipeline 缓存；用同一基线解释性能收益和回归 | 先有基线，再用 profile 证明 shader/pipeline 缓存和优化没有未解释回归 | 未开始 |
 | P9-F04 | 完整安装包与发布清单 | workspace/CI | P2-F07, P6-F02, P6-F03, P7-F05 | 在最小 CLI 包上完成 Slint 安装包/三平台矩阵/签名政策；版本/hash、能力/依赖/许可证清单；干净环境验证 | 隔离安装后微型真实流程可复现；平台未实测范围明确；不得由构建成功推断训练可用 | 未开始 |
 | P9-F05 | 崩溃报告与已知差异 | application/文档 | P6-F01, P9-F01 | 定义崩溃报告字段和隐私边界；记录平台差异和已知限制；编写回滚和问题复现步骤 | 崩溃信息、隐私边界、已知平台差异和回滚步骤有文档 | 未开始 |
@@ -514,7 +521,7 @@ CPU/GPU owner 消费，保留完整来源和跨 epoch 整批重试；
    P5-F08、P4-F01 以及几乎所有 P3 后续编号都直接或间接依赖它。
 5. **P5-F08：可执行训练计划（已完成）** → **P4-F01：渲染场景与相机接口（已完成）** → **P4-F02：splat 上传与资源绑定（已完成）** → **P4-F03：投影与 tile/bin 构建（已完成）** → **P4-F04：排序与光栅化（已完成）** → **P4-F05：合成与深度（已完成）** → **P4-F06：readback 与预览输出（已完成）** → **P4-F07：训练前向状态与索引契约（已完成）** → **P4-F08：光栅化与合成反向传播（已完成）**，经共享 CLI 输出真实预览并复用 CPU reference。
 6. P4-F09（已完成）：CPU/GPU 投影/SH0 VJP → P4-F10（已完成）：GPU raster VJP、梯度聚合与数值验收。
-7. P5-F01（已完成）→ P5-F02（当前，按[里程碑](phase-5/p5-f02-milestones.md) M1→M7 关闭）→ P5-F03 → P5-F04：开发顺序按[第一里程碑 FT](phase-5/first-training-milestone.md) FT0→FT8 推进，先跑通默认 medium 第一次训练，再按 M2–M7 严格闭账；P5-F03 默认 refinement 作为 FT5 在 FT3 完成后开始；固定视角只读诊断可先行，不提前完成正式 eval。
+7. P5-F01（已完成）→ P5-F02（当前，按[里程碑](phase-5/p5-f02-milestones.md) M1→M7 关闭）→ P5-F03 → P5-F04。[第一里程碑 FT](phase-5/first-training-milestone.md)验收默认 medium 第一次训练。P5-F02 优先推进[提速任务](phase-5/cpp-training-implementation-parity.md#优先开发任务)，依次验证生产路径和后续性能。P5-F03 默认 refinement 和固定视角只读诊断的先行范围沿用 FT。
 8. P5-F05/P5-F06 → P5-F07：完整检查点、新进程恢复与微型训练包。P5-F05 在 P5-F02 的 M6 确定完整状态集前，只推进与状态集无关的发布/读取保护。
 9. P6-F01–P6-F06：完善业务集成、完整 CLI 和 Slint，共享同一会话。
 10. **P2-F08（surface present 验证）**：与第 4–9 步并行，不阻塞数据/渲染/训练

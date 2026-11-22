@@ -1,10 +1,10 @@
 # Spirula 3DGS 训练完成开发路线图
 
-日期：2026-11-14；2026-11-17 按第一里程碑 FT 重组。
+日期：2026-11-14，2026-11-22 更新执行顺序。
 目标：完成一次正确的 3DGS 训练，先按默认 medium 跑通并接近 C++ 质量，再严格对齐。
 P5-F02 为 `当前` 功能。FT0–FT3 已验收并进入 `main`。
-FT4、FT5、FT6 可并行。优先推进 FT6 以解锁 FT4 带默认量化和 fused 配置的短训对照。
-执行顺序见 [第一里程碑 FT](first-training-milestone.md)。
+FT4–FT7 在集成候选中已有短训及门禁证据，FT8 正式训练停在第 6,529 步。
+当前先做 Q1 常驻、Q0 评分常驻及同步合并、Q0 光栅反向优化，详见[优先开发任务](cpp-training-implementation-parity.md#优先开发任务)。
 
 ## 执行摘要
 
@@ -13,6 +13,8 @@ FT4、FT5、FT6 可并行。优先推进 FT6 以解锁 FT4 带默认量化和 fu
   分 FT0–FT8 九个阶段，预计 8–12 周。
 - **FT 之后**：继续 [P5-F02 原 M2–M7](p5-f02-milestones.md) 的逐阶段严格对齐与可选分支闭账，
   然后是恢复、生命周期、UI 和三场景质量/耗时验收。完整 P5 预计 3–6 个月以上。
+  [C++ 实现复刻计划](cpp-training-implementation-parity.md)规定生产实现的修改依赖和
+  严格耗时门槛，候选开发可在 FT8 期间并行。
 - **比较方式**：直接编译、运行固定提交的 C++ 程序，不开发 Python 评测工具，见
   [working-rules.md](../agent/working-rules.md)。
 - **现有诊断值**（SH0/f64 旧路径，只作参考）：Rust 14.742 dB，旧参考 SH0 基线 16.925 dB；
@@ -30,7 +32,7 @@ FT4、FT5、FT6 可并行。优先推进 FT6 以解锁 FT4 带默认量化和 fu
 | FT5 | 默认 refinement 与 noise | FT3；与 FT4/FT6 并行 |
 | FT6 | `quantization_level=1`；接受 fused 配置并以等价路径执行 | FT3；与 FT4/FT5 并行 |
 | FT7 | 留出集评估、PLY 导出、定期保存、进度事件 | FT1 之后随时并行 |
-| FT8 | Truck 默认 medium 完整运行验收 | FT0–FT7 |
+| FT8 | Truck 默认 medium 30,000 步及最终质量验收待完成 | FT0–FT7，当前优先实施性能任务 |
 
 各阶段内容、出口和默认能力表见[第一里程碑](first-training-milestone.md)。
 
@@ -38,10 +40,8 @@ FT4、FT5、FT6 可并行。优先推进 FT6 以解锁 FT4 带默认量化和 fu
 
 - 原生 owner 已有：真实 GPU 前向、默认 loss（L1+SSIM 多尺度）、反向、FP32 Adam 更新、
   参考初始化、uniform 调度、单视角诊断评估。渲染器支持 SH0–4。
-- 独立模块未接入训练：refinement 评分、relocation、long-axis split、状态迁移
-  （FT5 使用）；checkpoint 写入器（FT7 使用）；`spirula-io` 的 PLY 读写（FT7 使用）。
-- 未合并的 `cursor/p5-f02-*` 分支：appearance loss/VJP、PPISP Adam 单步，FT4 开始时
-  先审查再决定合并。
+- FT4–FT7 集成候选已短程验证 appearance、默认 refinement 与增长、Q1 存储路径、留出评估和 PLY 产物。
+  设备常驻 Q1 与完整生命周期验收仍开放，细项见[第一里程碑](first-training-milestone.md)。
 
 ## 3. FT 之后
 
@@ -59,6 +59,6 @@ FT4、FT5、FT6 可并行。优先推进 FT6 以解锁 FT4 带默认量化和 fu
 |---|---|---|
 | C++ 默认时钟采样不可控 | 无法严格同 seed 配对 | FT0 如实登记，用 ≥3 次运行的波动定门禁，不放宽标准 |
 | 默认 medium 容量及增长超出预算 | 后续默认策略无法准入 | FT1/FT2 已证明受限配置原尺寸 48 步与分项拒绝；默认 inactive budget 不降低预分配；FT5/FT6 继续准入增长/量化存储，不提高上限掩盖峰值 |
-| appearance/量化工作量大 | FT4/FT6 拖长 | 与 FT5 并行；先审查已有 cursor 分支 |
-| refinement 依赖评分图布局 | FT5 返工 | FT5 在 FT3 之后开始 |
+| Q1 逐步编解码与传输 | 正式运行耗时过长 | 先验证设备 packed codec 和候选槽发布，再复测默认 medium |
+| 设备 refinement 依赖评分和量化布局 | 增长迁移可能破坏状态 | 利用常驻评分和 Q1 接口，验证增长前后状态、取消与恢复 |
 | 质量差距超出门禁 | FT8 不通过 | 用 FT3/FT4 的同覆写短程对照提前定位差异 |

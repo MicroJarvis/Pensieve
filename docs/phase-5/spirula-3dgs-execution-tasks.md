@@ -194,10 +194,12 @@ Rust 状态；增强点显式记录。P2-F08 surface present 仍独立验收，�
 本节取代原“先完成全部 S00 工具再开发训练”的顺序；上文 S00–S27 仍为覆盖/
 证据清单，不是工具平台建设的串行前置。规则见[working-rules.md](../agent/working-rules.md)。
 
-**2026-11-17**：具体执行顺序以[第一里程碑 FT](first-training-milestone.md) 为准；下表 P0 对应
-FT0，P1 中默认路径部分对应 FT1–FT7，P2 在 FT 之后进行。
+首次训练按[第一里程碑 FT](first-training-milestone.md)验收。FT0 基线已冻结，下表保留后续取证、
+产品实现与验收依赖。当前开发顺序为 Q1 常驻、Q0 评分与同步、Q0 光栅反向，详见
+[C++ 性能复刻任务表](cpp-training-implementation-parity.md#优先开发任务)。
+S09.2 继续核对剩余身份校验边界，S26.1 按同 seed、同工作量正式配对。
 
-| 优先级 | 下一任务 | 可核验出口 |
+| 原优先级 | 验收依赖 | 可核验出口 |
 |---|---|---|
 | P0 | 核对固定版本的 C++ checkout，直接用原生构建方式编译正常生产程序；登记两端 binary、构建、硬件、输入/split/预处理与有效配置 | 保存实际命令、退出码和原始日志；不新增 Python builder/issuer/repackager，不把旧 observer binary 当正常程序 |
 | P0 | 直接运行 C++ `3dgs` 训练及现有评估/保存能力，再运行 Rust 实际入口的对应受控任务 | 两端都产生真实模型和可核对结果；先短跑确认契约和失败，再扩至完整默认；不支持项逐项列出，不伪称工作量等价 |

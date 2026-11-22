@@ -223,6 +223,9 @@ sampler 状态完整可表示。
 
 先行证据：[常驻 FP32 优化器循环](native-resident-loop.md)、[worker GPU loss](worker-gpu-loss.md)。
 
+按 [C++ 实现复刻计划](cpp-training-implementation-parity.md#2-实现差异与修改顺序)
+验证生产入口的设备数据流，周期快照与控制统计单列。
+
 剩余任务：
 
 | 任务 | 内容 | 对应 |
@@ -236,7 +239,7 @@ sampler 状态完整可表示。
 | 编号 | 标准 | 核验方式 |
 |---|---|---|
 | M5-AC1 | 常驻与非常驻路径的一步及短轨迹在 M1 门禁内 | 对照测试 |
-| M5-AC2 | 稳态每步 host↔device 传输只有有界指标，无全量参数读回 | 计数断言 |
+| M5-AC2 | 稳态只传未命中输入、小型参数和有界指标，无全量模型/梯度/moments 往返、逐 SH 块 host 等待和全模型重复哈希 | 计数断言 |
 | M5-AC3 | 在每个 submit/wait/readback/update 边界注入故障，sampler 与模型不会错一帧；原地写入后失败的 run 不可继续 | 故障注入测试 |
 | M5-AC4 | 失败后资源释放，下一个 run 可用 | 生命周期测试 |
 
@@ -245,6 +248,10 @@ sampler 状态完整可表示。
 目标：默认 medium 不关闭任何默认启用项即可对齐。[生产阶段观测](production-stage-oracle.md)
 已确认受限会话中 bilateral grid / PPISP 处于启用状态；默认量化与执行变体以
 字段账本和 C++ 有效配置记录为准。
+
+[C++ 实现复刻计划](cpp-training-implementation-parity.md#2-实现差异与修改顺序)
+要求 Truck medium 的正常训练入口执行原生 Q1 和实际 fused projection-backward–Adam。
+有效 split 分支按 C++ 的批次和 face pass 规则验收。
 
 剩余任务：
 
@@ -308,7 +315,7 @@ M7 关闭不代表 PSNR 或耗时目标达成；这两项由 P5-F07（S25）和 
 ## 6. 当前进展与下一步
 
 M1 随 [FT0](M1-TASKS.md) 完成。C++ 三轮直接训练和冻结门禁随 `82b1546` 合入 `main`，
-详见 [FT0 验收](ft0-direct-baseline.md)。FT1–FT3 已合入，按
-[FT 阶段顺序](first-training-milestone.md#3-阶段与顺序)推进 FT4–FT7。
+详见 [FT0 验收](ft0-direct-baseline.md)。FT1–FT3 已合入，FT4–FT7 的集成候选已有短训与门禁证据。
+FT8 的 30,000 步与最终质量验收尚待完成。当前优先收敛 M5/M6 的训练热路径，见[优先开发任务](cpp-training-implementation-parity.md#优先开发任务)。
 
 历史 Truck SH0 诊断继续留档。默认 medium 验收使用 FT0 的冻结门禁。
