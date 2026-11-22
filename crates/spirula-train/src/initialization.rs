@@ -41,10 +41,34 @@ pub struct SeedLayout {
     pub host_peak_bound_bytes: u64,
 }
 
+/// Growth-disabled q1 keeps `cap_max` / `preallocate_splat_tensors` in the
+/// effective config digest, but does not materialize inactive spare rows.
+/// Physical model/optimizer/packed length equals the initialized active count;
+/// level-1 FPBO still block-pads cell storage via `ceil(N/256)`.
+/// q0 and growth-enabled q1 keep the historical preallocate→cap contract.
+pub fn growth_disabled_q1_uses_initialized_physical_rows(config: &TrainConfig) -> bool {
+    config.quantization_level == 1 && config.refine_every == 0
+}
+
 impl SeedLayout {
     /// Input must be an effective configuration. The query does not expand
     /// presets, allocate scene arrays, modify points, or open a GPU context.
     pub fn for_points(source_count: usize, config: &TrainConfig) -> Result<Self, DomainError> {
+        Self::for_point_capacity(
+            source_count,
+            config,
+            config.cap_max.max(0) as usize,
+            config.preallocate_splat_tensors
+                && !growth_disabled_q1_uses_initialized_physical_rows(config),
+        )
+    }
+
+    fn for_point_capacity(
+        source_count: usize,
+        config: &TrainConfig,
+        cap: usize,
+        preallocate: bool,
+    ) -> Result<Self, DomainError> {
         let colors = validate(config)?;
         if source_count == 0 || source_count > i32::MAX as usize {
             return Err(error(
@@ -53,9 +77,8 @@ impl SeedLayout {
                 "seed points must fit a nonempty i32 index range",
             ));
         }
-        let cap = usize::try_from(config.cap_max).map_err(|_| overflow())?;
         // Reference casts after f32 multiply, not f64 and not integer fraction.
-        let minimum = ((config.min_init_fraction.min(1.0) * config.cap_max as f32) as usize)
+        let minimum = ((config.min_init_fraction.min(1.0) * cap as f32) as usize)
             .max(1)
             .min(cap);
         let count = if source_count > cap {
@@ -63,11 +86,93 @@ impl SeedLayout {
         } else {
             source_count.max(minimum)
         };
-        let capacity = if config.preallocate_splat_tensors {
-            count.max(cap)
+        let distinct = source_count.min(count);
+        let pick_bytes = (source_count.max(count) as u64)
+            .checked_mul(size_of::<usize>() as u64)
+            .ok_or_else(overflow)?;
+        let scratch_bytes = pick_bytes
+            .checked_add(seed_knn_host_bytes(distinct)?)
+            .and_then(|bytes| bytes.checked_add(8192))
+            .ok_or_else(overflow)?;
+        Self::from_counts(
+            source_count,
+            distinct,
+            count,
+            if preallocate { cap } else { count },
+            config,
+            colors,
+            scratch_bytes,
+        )
+    }
+
+    pub(crate) fn for_ply(
+        ply_rows: usize,
+        point_count: usize,
+        config: &TrainConfig,
+    ) -> Result<(Self, Option<Self>), DomainError> {
+        let colors = validate(config)?;
+        let cap = config.cap_max as usize;
+        if ply_rows == 0 || ply_rows > i32::MAX as usize {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "init_ply",
+                "initial PLY rows must fit a nonempty i32 index range",
+            ));
+        }
+        let ply_count = ply_rows.min(cap);
+        let pick_bytes = if ply_rows > cap {
+            (ply_count as u64)
+                .checked_mul(size_of::<usize>() as u64)
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
+        let append = if config.init_ply_add_points && point_count > 0 && ply_count < cap {
+            Some(Self::for_point_capacity(
+                point_count,
+                config,
+                cap - ply_count,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let source_count = ply_rows
+            .checked_add(append.map_or(0, |layout| layout.source_count))
+            .ok_or_else(overflow)?;
+        let distinct = ply_count + append.map_or(0, |layout| layout.distinct_count);
+        let count = ply_count + append.map_or(0, |layout| layout.count);
+        let scratch_bytes = pick_bytes.max(append.map_or(0, |layout| layout.host_peak_bound_bytes));
+        let capacity = if config.preallocate_splat_tensors
+            && !growth_disabled_q1_uses_initialized_physical_rows(config)
+        {
+            cap
         } else {
             count
         };
+        Ok((
+            Self::from_counts(
+                source_count,
+                distinct,
+                count,
+                capacity,
+                config,
+                colors,
+                scratch_bytes,
+            )?,
+            append,
+        ))
+    }
+
+    fn from_counts(
+        source_count: usize,
+        distinct_count: usize,
+        count: usize,
+        capacity: usize,
+        config: &TrainConfig,
+        colors: TrainingColorSpaces,
+        scratch_bytes: u64,
+    ) -> Result<Self, DomainError> {
         let color_basis = ColorBasis::try_new(config.sh_degree as u32, config.sb_lobes as u32)?;
         let coefficients = color_basis.row_cells();
         let floats = 14u64
@@ -77,18 +182,10 @@ impl SeedLayout {
             .checked_mul(floats)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(overflow)?;
-        let distinct = source_count.min(count);
-        let pick_bytes = (source_count.max(count) as u64)
-            .checked_mul(size_of::<usize>() as u64)
-            .ok_or_else(overflow)?;
-        let peak = retained
-            .checked_add(pick_bytes)
-            .and_then(|bytes| bytes.checked_add(seed_knn_host_bytes(distinct).ok()?))
-            .and_then(|bytes| bytes.checked_add(8192))
-            .ok_or_else(overflow)?;
+        let peak = retained.checked_add(scratch_bytes).ok_or_else(overflow)?;
         Ok(Self {
             source_count,
-            distinct_count: distinct,
+            distinct_count,
             count,
             capacity,
             color_basis,
@@ -98,6 +195,99 @@ impl SeedLayout {
             host_peak_bound_bytes: peak,
         })
     }
+}
+
+pub(crate) fn pick_ply_rows(
+    opacities: &[f32],
+    count: usize,
+    cancel: &CancelToken,
+) -> Result<Vec<usize>, DomainError> {
+    if opacities.len() <= count {
+        return Ok(Vec::new());
+    }
+    let mut rows = allocate(count)?;
+    if rows.capacity() != count {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "init_ply",
+            "PLY selection capacity differs from the admitted size",
+        ));
+    }
+    for row in 0..count {
+        if row.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        rows.push(row);
+    }
+    let lighter_child = |heap: &[usize], parent: usize| {
+        let left = parent * 2 + 1;
+        let right = left + 1;
+        if left >= heap.len() {
+            None
+        } else if right < heap.len() && opacities[heap[right]] < opacities[heap[left]] {
+            Some(right)
+        } else {
+            Some(left)
+        }
+    };
+    let sift_down = |heap: &mut [usize], mut parent: usize| {
+        while let Some(child) = lighter_child(heap, parent) {
+            if opacities[heap[child]] > opacities[heap[parent]] {
+                break;
+            }
+            heap.swap(parent, child);
+            parent = child;
+        }
+    };
+    let sift_up = |heap: &mut [usize], mut child: usize| {
+        while child > 0 {
+            let parent = (child - 1) / 2;
+            if opacities[heap[parent]] <= opacities[heap[child]] {
+                break;
+            }
+            heap.swap(parent, child);
+            child = parent;
+        }
+    };
+    let paired_prefix = if count.is_multiple_of(2) {
+        count - 1
+    } else {
+        count
+    };
+    for parent in (0..paired_prefix / 2).rev() {
+        if parent.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        sift_down(&mut rows[..paired_prefix], parent);
+    }
+    sift_up(&mut rows, count - 1);
+    for row in count..opacities.len() {
+        if row.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        if opacities[row] > opacities[rows[0]] {
+            rows[0] = row;
+            sift_down(&mut rows, 0);
+        }
+    }
+    for last in (1..count).rev() {
+        if last.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        let root = rows[0];
+        let mut hole = 0;
+        while let Some(child) = lighter_child(&rows[..=last], hole) {
+            rows[hole] = rows[child];
+            hole = child;
+        }
+        if hole != last {
+            rows[hole] = rows[last];
+            sift_up(&mut rows[..last], hole);
+        }
+        rows[last] = root;
+    }
+    cancel.check()?;
+    Ok(rows)
 }
 
 /// Native f32 storage, including zero-filled inactive capacity. WXYZ arrays are
@@ -116,6 +306,26 @@ pub struct SeedInitialization {
     pub rng_draws: u64,
 }
 
+impl SeedInitialization {
+    pub(crate) fn zeroed(layout: SeedLayout, cancel: &CancelToken) -> Result<Self, DomainError> {
+        let zero = Vector3::zeros();
+        let color_len = layout
+            .capacity
+            .checked_mul(layout.color_basis.row_floats())
+            .ok_or_else(overflow)?;
+        Ok(Self {
+            layout,
+            means: zeroed(layout.capacity, zero, cancel)?,
+            quats_wxyz: zeroed(layout.capacity, [0.0; 4], cancel)?,
+            scales_log: zeroed(layout.capacity, zero, cancel)?,
+            opacities_logit: zeroed(layout.capacity, 0.0, cancel)?,
+            features_dc: zeroed(layout.capacity, zero, cancel)?,
+            features_sh: zeroed(color_len, 0.0, cancel)?,
+            rng_draws: 0,
+        })
+    }
+}
+
 /// Reproduce the pinned CPU seed algorithm, including point→splat conversion
 /// through the shared color owner. Storage encoding and output tone curves
 /// remain independent; equal curves skip the clipped tone roundtrip.
@@ -129,6 +339,17 @@ pub fn initialize_seed_points(
 ) -> Result<SeedInitialization, DomainError> {
     cancel.check()?;
     let layout = SeedLayout::for_points(points.num(), config)?;
+    initialize_seed_points_with_layout(points, config, layout, max_host_bytes, cancel)
+}
+
+pub(crate) fn initialize_seed_points_with_layout(
+    points: &ColmapPoints3D,
+    config: &TrainConfig,
+    layout: SeedLayout,
+    max_host_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<SeedInitialization, DomainError> {
+    cancel.check()?;
     if layout.host_peak_bound_bytes > max_host_bytes {
         return Err(error(
             ErrorCode::ValueOutOfRange,
@@ -173,25 +394,7 @@ pub fn initialize_seed_points(
             pick.push(i % layout.source_count);
         }
     }
-    let zero = Vector3::<f32>::zeros();
-    let mut result = SeedInitialization {
-        layout,
-        means: zeroed(layout.capacity, zero, cancel)?,
-        quats_wxyz: zeroed(layout.capacity, [0.0; 4], cancel)?,
-        scales_log: zeroed(layout.capacity, zero, cancel)?,
-        opacities_logit: zeroed(layout.capacity, 0.0, cancel)?,
-        features_dc: zeroed(layout.capacity, zero, cancel)?,
-        features_sh: zeroed(
-            layout
-                .capacity
-                .checked_mul(layout.color_coefficients)
-                .and_then(|n| n.checked_mul(3))
-                .ok_or_else(overflow)?,
-            0.0,
-            cancel,
-        )?,
-        rng_draws: 0,
-    };
+    let mut result = SeedInitialization::zeroed(layout, cancel)?;
     for (i, &source) in pick.iter().enumerate() {
         if i % 1024 == 0 {
             cancel.check()?;

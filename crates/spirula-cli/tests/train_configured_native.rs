@@ -137,11 +137,8 @@ fn help_and_capabilities_list_configured_train_without_claiming_medium() {
     assert_eq!(caps.status.code(), Some(0));
     let caps_out = String::from_utf8_lossy(&caps.stdout);
     assert!(caps_out.contains("train,") || caps_out.contains("train "));
-    assert!(
-        caps_out.contains("appearance")
-            || caps_out.contains("executable-config")
-            || caps_out.contains("SetupAdmitted")
-    );
+    assert!(caps_out.contains("explicit split execution"));
+    assert!(caps_out.contains("periodic/final model PLY"));
     assert!(!caps_out.contains("unavailable: train"));
 }
 
@@ -181,6 +178,153 @@ fn default_medium_rejects_before_expensive_work() {
             .lines()
             .any(|l| json_event_name(l) == Some("SetupAdmitted")),
         "must reject before setup admission/allocation: {stdout}"
+    );
+}
+
+#[test]
+fn missing_init_ply_rejects_before_setup_admitted() {
+    let dataset = tiny_colmap();
+    let dir = temp_dir("missing-init-ply");
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let source = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        source.replace(
+            "\"cap_max\": 64,",
+            &format!(
+                "\"init_ply\": {:?}, \"cap_max\": 64,",
+                dir.join("missing.ply")
+            ),
+        ),
+    )
+    .unwrap();
+
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "1",
+        ],
+        Duration::from_secs(30),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SP-IO-001") && stderr.contains("PLY: cannot open"),
+        "stderr={stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().find_map(json_event_name), None, "{stdout}");
+}
+
+#[test]
+fn invalid_init_ply_cap_rejects_before_loading_dataset() {
+    let dir = temp_dir("init-ply-invalid-cap");
+    let config = dir.join("supported.json");
+    write_supported_config(&config);
+    let source = fs::read_to_string(&config).unwrap();
+    for invalid_cap in [-1, 0] {
+        fs::write(
+            &config,
+            source.replace(
+                "\"cap_max\": 64,",
+                &format!("\"init_ply\": \"missing.ply\", \"cap_max\": {invalid_cap},"),
+            ),
+        )
+        .unwrap();
+        let out = run(
+            &[
+                "train",
+                "--dataset",
+                dir.join("nonexistent-dataset").to_str().unwrap(),
+                "--config",
+                config.to_str().unwrap(),
+                "--steps",
+                "1",
+            ],
+            Duration::from_secs(30),
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cap_max"), "stderr={stderr}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.lines().find_map(json_event_name), None, "{stdout}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn configured_init_ply_add_points_commits_and_saves_on_gpu() {
+    let dataset = tiny_colmap();
+    let dir = temp_dir("init-ply-gpu");
+    let config = dir.join("supported.json");
+    let model =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/splats/tiny_splat.ply");
+    write_supported_config(&config);
+    let source = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        source
+            .replace(
+                "\"cap_max\": 64,",
+                &format!(
+                    "\"init_ply\": {model:?}, \"init_ply_add_points\": true, \"cap_max\": 4,\
+                     \"output_dir_prefix\": {dir:?}, \"output_dir_name\": \"output\",\
+                     \"max_train_batch_size\": 1, \"view_sampling\": \"uniform\",\
+                     \"save_only_latest_checkpoint\": false,"
+                ),
+            )
+            .replace("\"steps_per_save\": 0", "\"steps_per_save\": 2"),
+    )
+    .unwrap();
+
+    let out = run(
+        &[
+            "train",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--steps",
+            "4",
+        ],
+        Duration::from_secs(180),
+    );
+    let saved_models = ["step-000000002.ply", "step-000000004.ply"]
+        .map(|name| fs::read(dir.join("output").join(name)));
+    let _ = fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(1)
+        && stderr.contains("SP-GPU-001")
+        && std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none()
+    {
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let steps: Vec<_> = stdout
+        .lines()
+        .filter(|line| json_event_name(line) == Some("StepCommitted"))
+        .collect();
+    assert_eq!(steps.len(), 4, "{stdout}");
+    for step in steps {
+        assert_eq!(json_f64_field(step, "splats"), Some(4.0), "{step}");
+        assert!(
+            json_f64_field(step, "retained_optimizer_device_bytes")
+                .is_some_and(|bytes| bytes > 0.0),
+            "expected the production Q0 resident optimizer: {step}",
+        );
+    }
+    let [periodic, final_model] = saved_models;
+    assert_ne!(
+        periodic.expect("periodic PLY"),
+        final_model.expect("final PLY")
     );
 }
 
@@ -299,14 +443,28 @@ fn rgba_source_rejects_before_setup_even_with_load_masks_false() {
 }
 
 #[test]
-fn appearance_enabled_config_rejects() {
-    let dir = temp_dir("appearance");
-    let config = dir.join("bad.json");
+fn default_rgb_fp32_appearance_executes_one_step() {
+    let dir = temp_dir("rgb-fp32");
+    let config = dir.join("rgb.json");
     write_supported_config(&config);
-    let body = fs::read_to_string(&config)
-        .unwrap()
-        .replace("\"use_ppisp\": false", "\"use_ppisp\": true");
-    fs::write(&config, body).unwrap();
+    let mut cfg = fs::read_to_string(&config).unwrap();
+    for field in [
+        "use_ppisp",
+        "use_bilateral_grid",
+        "use_bilateral_grid_for_geometry",
+    ] {
+        cfg = cfg.replace(
+            &format!("\"{field}\": false"),
+            &format!("\"{field}\": true"),
+        );
+    }
+    for field in ["load_masks", "load_depths", "load_normals"] {
+        cfg = cfg.replace(
+            &format!("\"{field}\": true"),
+            &format!("\"{field}\": false"),
+        );
+    }
+    fs::write(&config, cfg).unwrap();
     let out = run(
         &[
             "train",
@@ -317,30 +475,47 @@ fn appearance_enabled_config_rejects() {
             "--steps",
             "1",
         ],
-        Duration::from_secs(30),
+        Duration::from_secs(180),
     );
     let _ = fs::remove_dir_all(&dir);
-    assert_eq!(out.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("appearance") || err.contains("ppisp") || err.contains("SP-INP-004"),
-        "stderr={err}"
-    );
-    assert!(
-        !String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|l| json_event_name(l) == Some("SetupAdmitted"))
-    );
+    match out.status.code() {
+        Some(0) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| json_event_name(l) == Some("SetupAdmitted"))
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| json_event_name(l) == Some("StepCommitted"))
+            );
+        }
+        Some(1) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none()
+                    && stderr.contains("SP-GPU-001"),
+                "rgb fp32 train failed: {stderr}"
+            );
+        }
+        other => panic!(
+            "unexpected exit {other:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
 }
 
 #[test]
-fn default_noise_rejects_one_step_supported_base() {
+fn one_sided_noise_rejects_before_training() {
     let dir = temp_dir("noise");
     let config = dir.join("noise.json");
     write_supported_config(&config);
     let body = fs::read_to_string(&config).unwrap().replace(
         "\"noise_lr\": 0.0,\n  \"noise_lr_final\": 0.0,",
-        "\"noise_lr\": 160.0,\n  \"noise_lr_final\": 1.6,",
+        "\"noise_lr\": 160.0,\n  \"noise_lr_final\": 0.0,",
     );
     fs::write(&config, body).unwrap();
     let out = run(
@@ -680,7 +855,7 @@ fn diagnostic_eval_index_train_frame_rejects_before_setup_admitted() {
         ));
     }
     fs::write(dataset.join("images.txt"), images).unwrap();
-    fs::write(dataset.join("points3D.txt"), "").unwrap();
+    fs::copy(tiny.join("points3D.txt"), dataset.join("points3D.txt")).unwrap();
     let config = dir.join("supported.json");
     write_supported_config(&config);
     let out = run(
@@ -705,7 +880,7 @@ fn diagnostic_eval_index_train_frame_rejects_before_setup_admitted() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("diagnostic_eval_index") || err.contains("eval") || err.contains("SP-INP"),
+        err.contains("fixed-view index must belong exclusively to held-out eval split"),
         "stderr={err}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -780,6 +955,10 @@ fn diagnostic_eval_index_on_eval_split_emits_evaluated_when_gpu_available() {
             &format!("\"{field}\": false"),
         );
     }
+    body = body.replace(
+        "\"cap_max\": 64,",
+        "\"cap_max\": 64, \"max_train_batch_size\": 1, \"view_sampling\": \"uniform\",",
+    );
     fs::write(&config, body).unwrap();
     let out = run(
         &[
@@ -789,7 +968,7 @@ fn diagnostic_eval_index_on_eval_split_emits_evaluated_when_gpu_available() {
             "--config",
             config.to_str().unwrap(),
             "--steps",
-            "1",
+            "2",
             "--eval-mode",
             "interval",
             "--eval-interval",
@@ -810,6 +989,7 @@ fn diagnostic_eval_index_on_eval_split_emits_evaluated_when_gpu_available() {
                     "SetupAdmitted",
                     "Started",
                     "StepCommitted",
+                    "StepCommitted",
                     "Evaluated",
                     "Finished"
                 ],
@@ -820,8 +1000,18 @@ fn diagnostic_eval_index_on_eval_split_emits_evaluated_when_gpu_available() {
                 .find(|line| json_event_name(line) == Some("Evaluated"))
                 .unwrap();
             assert_eq!(json_f64_field(evaluated, "frame_index"), Some(0.0));
-            assert_eq!(json_f64_field(evaluated, "steps_committed"), Some(1.0));
+            assert_eq!(json_f64_field(evaluated, "steps_committed"), Some(2.0));
             assert!(json_f64_field(evaluated, "psnr").is_some_and(f64::is_finite));
+            for step in stdout
+                .lines()
+                .filter(|line| json_event_name(line) == Some("StepCommitted"))
+            {
+                assert!(
+                    json_f64_field(step, "retained_optimizer_device_bytes")
+                        .is_some_and(|bytes| bytes > 0.0),
+                    "{step}"
+                );
+            }
         }
         Some(1) => {
             let stderr = String::from_utf8_lossy(&out.stderr);

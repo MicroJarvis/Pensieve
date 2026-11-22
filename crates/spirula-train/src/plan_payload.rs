@@ -87,7 +87,7 @@ impl TrainPlan {
     }
 }
 
-/// Live owner metadata for the retained plan + config + prepared-digest copies.
+/// Live owner metadata with the plan, config, prepared digest and resolution stages.
 pub fn native_owner_plan_config_payload_bytes(
     plan: &TrainPlan,
     config: &spirula_core::TrainConfig,
@@ -98,6 +98,10 @@ pub fn native_owner_plan_config_payload_bytes(
     let mut total = train_plan_owned_payload_bytes(plan, cancel)?;
     total = add(total, config.retained_owned_payload_bytes(cancel)?)?;
     total = add(total, string_capacity_bytes(prepared_digest)?)?;
+    total = add(
+        total,
+        crate::reference_admission::resolution_stage_payload_bound(config),
+    )?;
     cancel.check()?;
     Ok(total)
 }

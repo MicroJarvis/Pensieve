@@ -45,7 +45,7 @@ error/fatal AST diagnostic 都终止采集。它在前后重新验证基础构�
 该 child 一定被执行或字段一定影响最终梯度。三元表达式、内层调用和阶段外状态
 仍需后续逐项运行观测；不得把 155 个 control 节点换称 155 个已验证执行分支。
 
-Rust 一侧的 300 个读取点来自九个已审阅 seam 文件，保留函数、行、原文本、
+Rust 一侧的 318 个读取点来自九个已审阅 seam 文件，保留函数、行、原文本、
 profile 和既有 fixture/契约。这里是词法源码读取索引，**不具备 Rust 编译器的
 类型/可达性证明**；它不声称宏间接转发、其它字段 consumer 或 GPU kernel 已
 全部覆盖。计划落点单独记录；没有已登记读取点时为空数组，不能用一个通用
@@ -64,6 +64,20 @@ profile 和既有 fixture/契约。这里是词法源码读取索引，**不具�
 `source-indexed-runtime-coverage-open` 或 `no-direct-host-read-in-profile`，均不
 表示该功能已经完成。S00.4 后续须把默认关闭项的合法激活、所有拒绝谓词、
 映射结构/引擎/后端消费和实际动态证据继续加入；S00.5–S00.7 仍独立开放。
+
+## M7.2 种子点云
+
+`seed_pointcloud` 的 COLMAP 正式入口已接通。固定参考
+`TrainerCore.cpp:964`、`ColmapParser.cpp:823` 和 `DatasetCommon.cpp:28`
+先选择替换点云再计算场景中心。Rust 将空值和 `sparse` 交给原生稀疏重建，
+将数据集相对或绝对路径交给受预算约束的 XYZ+RGB PLY reader。后续中心、
+`relative_scale` 和 `random_init` 决定实际传入 prepared identity 和模型初始化的点集。
+
+CPU 回归从正式配置 materialization 进入同一输入准备函数，核对相对与绝对路径、
+显式稀疏、点均值中心、缩放、模型 means/SH DC，以及同长度颜色替换后的 prepared digest。
+入口在 GPU 打开前拒绝托管 `dense/roma.ply` 和 `dense/generations/<generation>/roma.ply`。
+`Generation.h:194` 的 dense 清单校验、`current.json` 解析和自动发现仍开放，
+非 COLMAP 的 seed 路径也仍开放。机器账本的该字段保留 `source-indexed-runtime-coverage-open`。
 
 ## 实际 gate 与拒绝证据
 
@@ -129,5 +143,6 @@ focused **9/9**；最终 required-GPU verify **9/9（252.1 秒）**，291 fixtur
 以最后这次完整门禁作为最终证据。未提升 S00.4 或任何全局功能状态。
 
 后续[会话分辨率准入](reference-session-resolution.md)增加六个源码读取并重打包
-ledger，当前为 300 个；上述 294 个/原始 ledger hash 与 verify 属于首次账本
-交付的历史证据。当前字节/hash 以 fixture manifest 为准，不覆盖历史采集记录。
+ledger，增至 302 个。M7.2 集成时刷新初始化和准入源码索引，增至 318 个，
+固定参考 AST 未变。上述 294 个/原始 ledger hash 与 verify 属于首次账本交付
+的历史证据。当前字节/hash 以 fixture manifest 为准。

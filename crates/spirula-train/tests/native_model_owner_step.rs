@@ -31,6 +31,9 @@ fn owner_config() -> TrainConfig {
         progressive_resolution: false,
         progressive_splat_budget: false,
         scale_init: Some(0.3),
+        use_ppisp: false,
+        use_bilateral_grid: false,
+        use_bilateral_grid_for_geometry: false,
         ..Default::default()
     }
 }
@@ -223,21 +226,21 @@ fn prepared_colmap_owner_constructs_and_rejects_unsupported_modes() {
 
     let mut fused = owner_config();
     fused.use_fused_proj_bwd_optim = true;
-    let plan = plan_for(&prepared, owner_config(), gpu.clone());
-    assert!(
-        NativeModelOwnerStep::try_new(
-            plan,
-            fused,
-            prepared.clone(),
-            BoundedLoaderConfig {
-                seed: 42,
-                ..Default::default()
-            },
-            Default::default(),
-            &cancel
-        )
-        .is_err()
-    );
+    let plan = plan_for(&prepared, fused.clone(), gpu.clone());
+    let fused_owner = NativeModelOwnerStep::try_new(
+        plan,
+        fused.clone(),
+        prepared.clone(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        Default::default(),
+        &cancel,
+    )
+    .expect("FT6 admits fused=true with explicit-split execution");
+    assert!(fused.use_fused_proj_bwd_optim);
+    drop(fused_owner);
 
     let mut progressive = owner_config();
     progressive.progressive_resolution = true;
@@ -343,7 +346,8 @@ fn native_owner_rejects_initialization_schedule_and_update_outside_plan_identity
 fn native_owner_binds_materialized_config_instead_of_reexpanding_input() {
     let cancel = CancelToken::new();
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
-    let input = owner_config();
+    let mut input = owner_config();
+    input.use_ppisp = true;
     let unexpanded = plan_for(&prepared, input.clone(), GpuCapabilitySnapshot::host_test());
     let mut request = TrainPlanRequest::new(
         input.clone(),
@@ -472,6 +476,70 @@ fn one_real_gpu_step_and_cpu_bias_reference() {
         "owner GPU↔CPU(device-bias) one step: frame={} loss_gpu={:.6} loss_cpu={:.6}",
         gpu_step.frame_index, gpu_step.loss_value, cpu.loss_value
     );
+}
+
+#[test]
+fn owner_schedule_uses_prepared_frame_scale_when_auto_scale_is_enabled() {
+    let cancel = CancelToken::new();
+    let mut parsed = dataset();
+    parsed.train_frame_scale = 2.5;
+    let prepared = PreparedDataset::prepare(parsed, &cancel).unwrap();
+    for auto_scale_poses in [false, true] {
+        let config = TrainConfig {
+            auto_scale_poses,
+            means_lr: 0.002,
+            use_scale_agnostic_mean: false,
+            scale_reg: 0.075,
+            scale_reg_decay_power: 0.0,
+            ..owner_config()
+        };
+        let plan = plan_for(
+            &prepared,
+            config.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let owner = NativeModelOwnerStep::try_new(
+            plan,
+            config.clone(),
+            prepared.clone(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let schedule = owner.peek_next_training_schedule(&cancel).unwrap();
+        let expected_scale = if auto_scale_poses { 2.5 } else { 1.0 };
+        assert_eq!(
+            schedule.step.update.lr_means,
+            config.means_lr * expected_scale
+        );
+        assert_eq!(
+            schedule.step.update.mcmc_scale_reg,
+            config.scale_reg / expected_scale
+        );
+    }
+}
+
+#[test]
+fn owner_sampler_snapshot_captures_the_last_committed_step() {
+    let cancel = CancelToken::new();
+    let mut owner = make_owner(
+        &GpuCapabilitySnapshot::host_test(),
+        NativeModelOwnerBudgets::default(),
+    );
+    let first = owner.execute_cpu(None, &cancel).unwrap();
+    let (schedule, view, trace) = owner.sampler_snapshot(1 << 20, &cancel).unwrap().restore();
+    let second = owner.execute_cpu(None, &cancel).unwrap();
+    assert_eq!(trace.committed_step(), first.committed_trace_steps);
+    assert_eq!(view.epoch, first.sampler_epoch);
+    assert_eq!(view.cursor, first.sampler_cursor);
+    assert_eq!(view.remaining(), 0);
+    let (_, next) = schedule.prepare_next_epoch(1 << 20, &cancel).unwrap();
+    assert_eq!(next.peek(), Some(second.frame_index));
+    assert_eq!(next.epoch, second.sampler_epoch);
 }
 
 #[test]
@@ -1140,4 +1208,102 @@ fn split_batch_streams_33_views_without_multiplying_gpu_payload_peak() {
         peaks[0], peaks[1],
         "streamed batch keeps identical per-view GPU payload peak"
     );
+}
+
+fn q1_owner_config() -> TrainConfig {
+    TrainConfig {
+        quantization_level: 1,
+        use_fused_proj_bwd_optim: true,
+        use_ppisp: false,
+        use_bilateral_grid: false,
+        use_bilateral_grid_for_geometry: false,
+        ..owner_config()
+    }
+}
+
+#[test]
+fn q1_fused_owner_constructs_and_rejects_non_fused_q1() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut non_fused = q1_owner_config();
+    non_fused.use_fused_proj_bwd_optim = false;
+    let err = NativeModelOwnerStep::try_new(
+        plan_for(&prepared, non_fused.clone(), gpu.clone()),
+        non_fused,
+        prepared.clone(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        Default::default(),
+        &cancel,
+    )
+    .err()
+    .expect("non-fused q1 must reject");
+    assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+
+    let owner = NativeModelOwnerStep::try_new(
+        plan_for(&prepared, q1_owner_config(), gpu),
+        q1_owner_config(),
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        Default::default(),
+        &cancel,
+    )
+    .expect("q1+fused B1 owner");
+    assert_eq!(owner.lifecycle().logical_step(), 0);
+}
+
+#[test]
+fn q1_fused_cpu_step_cancel_then_retry_preserves_then_advances() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut owner = NativeModelOwnerStep::try_new(
+        plan_for(&prepared, q1_owner_config(), gpu),
+        q1_owner_config(),
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        Default::default(),
+        &cancel,
+    )
+    .expect("q1 owner");
+    let before = owner.lifecycle().owner_fingerprint();
+    let stopped = CancelToken::new();
+    stopped.request(CancelReason::User);
+    let err = owner.execute_cpu(None, &stopped).expect_err("pre-cancel");
+    assert_eq!(err.code(), ErrorCode::Canceled);
+    assert_eq!(owner.lifecycle().owner_fingerprint(), before);
+    assert_eq!(owner.lifecycle().logical_step(), 0);
+    let ok = owner.execute_cpu(None, &CancelToken::new()).expect("retry");
+    assert_eq!(ok.lifecycle_logical_step, 1);
+    assert_eq!(owner.lifecycle().logical_step(), 1);
+}
+
+#[test]
+fn q0_cpu_owner_step_regression_untouched() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut owner = NativeModelOwnerStep::try_new(
+        plan_for(&prepared, owner_config(), gpu),
+        owner_config(),
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        Default::default(),
+        &cancel,
+    )
+    .expect("q0 owner");
+    let result = owner.execute_cpu(None, &cancel).expect("q0 step");
+    assert_eq!(result.lifecycle_logical_step, 1);
 }

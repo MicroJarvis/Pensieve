@@ -85,6 +85,38 @@ pub struct SortedRaster {
     pub pixels: Vec<PixelCoverage>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TileOrder<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub tile_size: u32,
+    pub alpha_cutoff: f64,
+    pub effective_alpha_cutoff: f32,
+    pub pairs: &'a [SortedTilePair],
+    pub tile_ranges: &'a [TileRange],
+}
+
+#[derive(Debug)]
+pub(crate) struct SortedTiles {
+    pub alpha_cutoff: f64,
+    pub pairs: Vec<SortedTilePair>,
+    pub tile_ranges: Vec<TileRange>,
+}
+
+impl SortedTiles {
+    pub(crate) fn order(&self, bins: &TileBins) -> TileOrder<'_> {
+        TileOrder {
+            width: bins.width,
+            height: bins.height,
+            tile_size: bins.tile_size,
+            alpha_cutoff: self.alpha_cutoff,
+            effective_alpha_cutoff: self.alpha_cutoff as f32,
+            pairs: &self.pairs,
+            tile_ranges: &self.tile_ranges,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RasterPlan {
     pub n: u32,
@@ -361,6 +393,18 @@ pub(crate) fn coverage_alpha(
 }
 
 impl SortedRaster {
+    pub(crate) fn order(&self) -> TileOrder<'_> {
+        TileOrder {
+            width: self.width,
+            height: self.height,
+            tile_size: self.tile_size,
+            alpha_cutoff: self.alpha_cutoff,
+            effective_alpha_cutoff: self.effective_alpha_cutoff,
+            pairs: &self.pairs,
+            tile_ranges: &self.tile_ranges,
+        }
+    }
+
     pub fn validate_against(&self, bins: &TileBins) -> Result<(), DomainError> {
         bins.validate()?;
         if self.contract_version != SORT_RASTER_VERSION {
@@ -370,10 +414,44 @@ impl SortedRaster {
                 "unsupported sort/raster contract",
             ));
         }
+        if self.pixels.len() != self.width as usize * self.height as usize {
+            return Err(range("sort_raster_structure"));
+        }
+        self.order().validate_against(bins)?;
+        for (i, pixel) in self.pixels.iter().enumerate() {
+            let x = (i as u32) % self.width;
+            let y = (i as u32) / self.width;
+            let tile = (y / self.tile_size) * bins.tiles_x + (x / self.tile_size);
+            let tile_range = self.tile_ranges[tile as usize];
+            if pixel.count > tile_range.count
+                || !pixel.max_alpha.is_finite()
+                || pixel.max_alpha < 0.0
+                || pixel.max_alpha > 0.999 + 1e-7
+            {
+                return Err(range("pixel_coverage"));
+            }
+            if pixel.count == 0 {
+                if pixel.first_source != NO_SOURCE || pixel.max_alpha != 0.0 {
+                    return Err(range("empty_pixel"));
+                }
+            } else if pixel.max_alpha <= self.alpha_cutoff
+                || !self.pairs
+                    [tile_range.start as usize..(tile_range.start + tile_range.count) as usize]
+                    .iter()
+                    .any(|pair| pair.source_index == pixel.first_source)
+            {
+                return Err(range("covered_pixel"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TileOrder<'_> {
+    pub(crate) fn validate_against(self, bins: &TileBins) -> Result<(), DomainError> {
         if (self.width, self.height, self.tile_size) != (bins.width, bins.height, bins.tile_size)
             || self.pairs.len() != bins.pairs.len()
             || self.tile_ranges.len() != bins.tile_count()
-            || self.pixels.len() != self.width as usize * self.height as usize
             || !self.alpha_cutoff.is_finite()
             || self.alpha_cutoff <= 0.0
             || self.alpha_cutoff > 1.0
@@ -386,7 +464,7 @@ impl SortedRaster {
         }
         let mut seen = vec![false; self.pairs.len()];
         let mut previous = None;
-        for pair in &self.pairs {
+        for pair in self.pairs {
             let i = pair.input_index as usize;
             let Some(input) = bins.pairs.get(i) else {
                 return Err(range("input_index"));
@@ -430,31 +508,6 @@ impl SortedRaster {
         }
         if end != self.pairs.len() {
             return Err(range("tile_ranges"));
-        }
-        for (i, pixel) in self.pixels.iter().enumerate() {
-            let x = (i as u32) % self.width;
-            let y = (i as u32) / self.width;
-            let tile = (y / self.tile_size) * bins.tiles_x + (x / self.tile_size);
-            let tile_range = self.tile_ranges[tile as usize];
-            if pixel.count > tile_range.count
-                || !pixel.max_alpha.is_finite()
-                || pixel.max_alpha < 0.0
-                || pixel.max_alpha > 0.999 + 1e-7
-            {
-                return Err(range("pixel_coverage"));
-            }
-            if pixel.count == 0 {
-                if pixel.first_source != NO_SOURCE || pixel.max_alpha != 0.0 {
-                    return Err(range("empty_pixel"));
-                }
-            } else if pixel.max_alpha <= self.alpha_cutoff
-                || !self.pairs
-                    [tile_range.start as usize..(tile_range.start + tile_range.count) as usize]
-                    .iter()
-                    .any(|pair| pair.source_index == pixel.first_source)
-            {
-                return Err(range("covered_pixel"));
-            }
         }
         Ok(())
     }
@@ -513,6 +566,7 @@ mod tests {
             inclusive_offsets: (1..=depths.len())
                 .map(|n| (n * tile_count) as u32)
                 .collect(),
+            training_tile_mask: None,
         };
         bins.validate().unwrap();
         bins

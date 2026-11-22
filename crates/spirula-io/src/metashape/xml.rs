@@ -602,18 +602,21 @@ mod tests {
 
     #[test]
     fn after_start_cancel_during_long_attribute() {
-        let mut body = String::from("<root label=\"");
-        body.extend(std::iter::repeat_n('x', 300_000));
-        body.push_str("\"/>");
+        let mut chars = vec!['"'];
+        chars.extend(std::iter::repeat_n('x', 2 * crate::CANCEL_WORK_CHUNK));
+        chars.push('"');
         let cancel = CancelToken::new();
-        let c2 = cancel.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            assert!(c2.request(CancelReason::User));
-        });
         let mut mem = ParseMem::with_cap(1 << 30);
-        let e = parse_xml_bytes(body.as_bytes(), &mut mem, Some(&cancel)).unwrap_err();
-        handle.join().unwrap();
-        assert_eq!(e.code(), ErrorCode::Canceled);
+        let mut ctx = ParseCtx {
+            chars: &chars,
+            mem: &mut mem,
+            cp: ParseCancel::new(Some(&cancel)),
+        };
+        ctx.cp.poll_now().unwrap();
+        assert!(cancel.request(CancelReason::User));
+        let mut cursor = 0;
+        let error = parse_attr_value(&mut ctx, &mut cursor).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Canceled);
+        assert!((1..=crate::CANCEL_WORK_CHUNK).contains(&cursor));
     }
 }

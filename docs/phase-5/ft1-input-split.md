@@ -184,8 +184,8 @@ FT0 两份冻结契约也未修改。
   要求 `steps_per_save=0`（终态 checkpoint 在短程也会触发）；
   要求 `max_world_size=+∞` 且 `max_screen_size_clip_hardness<=1`（硬裁剪至 FT5；
   软 `max_screen_size` penalty 仍可保留）。另拒绝无消费方的非默认
-  orientation/center/auto_scale/outlier 与 resume/init_ply/seed_pointcloud/
-  partition/ROI。不改写用户字段，不改变诊断路径语义。
+  orientation/center/auto_scale/outlier 与 resume/partition/ROI。
+  `init_ply` 和 COLMAP `seed_pointcloud` 的后续准入见 [M7.2](p5-f02-milestones.md)。
   **`load_masks`/`load_depths`/`load_normals` 默认可为 true**：配置层不静默改写；
   数据集相关缺席由 IO `admit_absent_auxiliary_inputs` 在 SetupAdmitted/GPU 前判定。
 - **Aux 缺席准入（IO，对照同一 pin）**：
@@ -879,3 +879,86 @@ FT3–FT7 完成其余默认策略、增长、量化、评估和保存，FT8 才
 `artifacts/ft1-final-r4-fixtures.log`、`artifacts/ft1-final-r4-diff-check.log`。
 主 checkout 保持干净，FT0 两份冻结契约、历史 strategy reader 与 fixtures
 均未修改。
+
+## 默认 Truck 输入元数据补充
+
+参考 `9a24f09927944a795e7ba1bd8243a625bf419479` 的 `ImageFile.cpp`
+仅从 EXR/TIFF 读取颜色声明。JPEG 按 `TrainerCore.cpp::resolve_color` 使用
+Rec.709、非线性 sRGB，未设置的 splat 颜色继承图像。`DatasetCommon.cpp`
+在全部 JPEG orientation 为 1 时返回空数组，`PostSplit.cpp` 的
+`warp_spherical_to_pinhole` 对 pinhole 不触发。
+
+配置化入口只在实际 COLMAP 输入证明成立后使用等价配置。颜色回退限于 JPEG，
+EXIF `orient` 只接收没有 EXIF APP1 的 JPEG，球面 warp 默认项只接收
+pinhole。元数据检查使用与 `PreparedDataset` 内容摘要一致的 JPEG 字节，
+并在 GPU 准入前完成。显式颜色、RGB8 源文件验证及活性预处理拒绝继续生效。
+
+固定 C++ EXIF 解析器检查 251 张 Truck JPEG，EXIF APP1 和非 identity
+orientation 均为 0。Rust CPU 专项通过 Truck 219/32 划分、JPEG/RGB8
+准入、活性 EXIF、球面相机及内容变化拒绝。配置化入口的默认 medium
+配置 guard 专项通过。
+
+### M2.3 COLMAP EXIF `apply` CPU 切片
+
+固定版本 `9a24f09927944a795e7ba1bd8243a625bf419479` 在
+`src/data/parsers/DatasetCommon.cpp:45` 只对 JPEG 文件名读取 orientation。
+`src/data/parsers/ColmapParser.cpp:847` 的 `orient` 用于归一化计算，`apply`
+记录每帧顺时针圈数。`ColmapParser.cpp:916` 和 `DatasetCommon.cpp:638`
+用转后探测尺寸匹配重建相机，按对应轴比例缩放焦距和主点。
+`ColmapParser.cpp:938` 保留 c2w。`src/data/DataManager.cpp:377`
+和 `:420` 用圈数转 RGB，忽略镜像，然后按相机尺寸决定是否 resize。
+
+配置化入口接收无畸变 pinhole 的原生 RGB8 JPEG，要求固定分辨率、旋转后尺寸
+等于 COLMAP 相机声明尺寸。这一档的内参和 c2w 保持原值，输入前置阶段绑定已验
+哈希的编码文件、相机元数据和旋转计划。执行配置将已消费的 `apply` 记为
+`none`，配置报告保留 `apply`。训练取样与留出评估在同一个 prepared RGB
+解码边界使用该计划。
+逐图元数据峰值计入编码长度和 64 KiB 校验 scratch。非零圈的解码预留另外计入
+一个完整 RGB8 目标缓冲，返回与缓存预算仍只计一份 RGB8。
+
+转后尺寸不同的组合继续拒绝。存储 `3×2` JPEG 的 tag 5 将像素转成 `2×3`。
+若相机仍声明 `3×2`，C++ 会将结果 resize 为 `2×2`，并以 `2/3` 缩放
+`fx` 和 `cx`。当前 CPU 切片要求这张图的相机声明为 `2×3`。
+存在 Exif 子 IFD 或重复 Orientation 条目时也拒绝，因为 C++ 的递归与后续条目
+可能覆盖 IFD0 先读到的值（`src/sfm/core/Exif.h:225`）。
+有源 mask、开启的 depth/normal supervision、渐进分辨率、非 JPEG 和非无畸变
+pinhole 也不在准入范围。需要应用到场景归一化的非 identity `orient`
+仍由现有准入拒绝。
+
+`colmap_exif_apply` CPU 回归使用非方形 tag 5 JPEG，逐像素验证只旋转，
+核对 train/eval、原始内参和 c2w、身份摘要与同长度文件替换拒绝，并分别验证
+元数据和解码预算的精确边界。`configured_colmap_exif_apply` 验证真实配置化入口
+在 GPU setup 前拒绝非 JPEG 和渐进分辨率。GPU 与全量 verify 未执行。
+
+### M2.3 COLMAP 固定分辨率 CPU 切片
+
+固定 C++ `9a24f09927944a795e7ba1bd8243a625bf419479` 在
+`src/app/TrainerCore.cpp:989` 和 `:2016` 向训练和留出解析传递同一个
+`train_resolution_divisor` 与 `downscale_rounding_mode`。`TrainConfig.h:168`
+声明除数为 `float`，`TrainConfigJson.h:41` 与 `src/data/JsonField.h:51`
+按字段类型读取显式覆盖，
+`src/data/parsers/DatasetCommon.cpp:658` 将该值转为 `double` 后直接相除。
+固定 C++ 的 JSON CPU 检查保留了显式 `2.5` 和 `ceil`。每轴先取相机声明尺寸和探测尺寸的较小值，再独立
+执行 `floor`、`ceil` 或正数半值向上 `round`，最后保证至少为 1 像素。
+`:674` 使用整数结果与原相机声明尺寸的实际比例缩放每轴焦距和主点。
+`src/data/DataManager.cpp:272`、`:311` 和 `:420` 对缩小的 RGB8 使用
+按覆盖面积加权的盒式平均，逐通道舍入到最近整数。
+
+配置化 Rust 路径接收声明尺寸与源尺寸完全一致的 COLMAP `PINHOLE` 或
+`SIMPLE_PINHOLE` RGB8 JPEG/PNG。保留原始分割、相机 ID 和位姿，为所有
+已选择帧准备相机和 RGB 缩放计划，报告保留原配置除数。`0` 和 `1` 走原路径，
+固定缩放接收有限 `>1`，其余值保持拒绝。需要额外相机尺寸拟合的输入、
+EXIF `apply`、渐进分辨率及开启的 depth/normal supervision 继续拒绝，
+活动 mask 仍走现有准入门。固定 C++ 会先做 EXIF 像素旋转再缩放
+（`DataManager.cpp:422`），当前入口显式拒绝该组合。
+
+`colmap_fixed_resolution` 回归覆盖 `5×3 / 2` 的 floor 结果 `2×1`、实际内参
+比例 `2/5` 和 `1/3`，以及训练与留出相同的面积滤波结果。用固定 C++
+`DataManager.cpp:230` 的原始 CPU 模板运行同一组输入，输出 `[8, 10, 11, 32, 10, 11]`。
+Rust 回归还覆盖 JPEG、分数除数、三种取整、最小 `1×1`、文件替换拒绝及预算边界。
+冷解码预留编码长度、
+源 RGB8 与 64 KiB 校验 scratch 的较大值，再加发生缩放时的目标 RGB8。
+缓存只计输出 RGB8。I/O 定向回归通过。应用回归
+`configured_colmap_fixed_resolution_consumes_fraction_and_rejects_exif_apply`
+在 `CARGO_BUILD_JOBS=1` 的定向 CPU 测试中通过，覆盖显式 `2.5` 的配置消费、
+prepared RGB 读取和 EXIF `apply` 组合在 GPU 设置前的拒绝。

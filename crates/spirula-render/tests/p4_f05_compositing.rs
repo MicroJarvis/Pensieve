@@ -14,8 +14,14 @@ use spirula_render::{
 };
 use std::time::Instant;
 
-const COMP_WGSL: &str = include_str!("../shaders/compositing.wgsl");
-const TILE_WGSL: &str = include_str!("../shaders/projection-tiles.wgsl");
+const COMP_WGSL: &str = concat!(
+    include_str!("../shaders/compositing.wgsl"),
+    include_str!("../shaders/ellipse-binning.inc.wgsl")
+);
+const TILE_WGSL: &str = concat!(
+    include_str!("../shaders/projection-tiles.wgsl"),
+    include_str!("../shaders/ellipse-binning.inc.wgsl")
+);
 
 fn host() -> Option<GpuContext> {
     match GpuContext::open(&CapabilityRequest::diagnose_default()) {

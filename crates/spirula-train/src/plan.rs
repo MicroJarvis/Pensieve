@@ -1020,10 +1020,10 @@ fn validate_numeric_and_combinations(config: &TrainConfig) -> Result<(), DomainE
         }
     }
     match config.densify_loss_map_mode.as_str() {
-        "auto" | "none" | "loss_full" | "ssim_full" | "ssim_cs" | "ssim_structure" => {}
-        "edge_aware" | "robust_edge_aware" | "loss_full_nms" | "ssim_full_nms" | "ssim_cs_nms"
-        | "ssim_structure_nms" | "s_cielab" | "s_cielab_nms" | "flip" | "flip_nms"
-        | "flip_feature" | "flip_feature_nms" => {
+        "auto" | "none" | "loss_full" | "ssim_full" | "ssim_cs" | "ssim_structure"
+        | "loss_full_nms" | "ssim_full_nms" | "ssim_cs_nms" | "ssim_structure_nms"
+        | "edge_aware" | "robust_edge_aware" => {}
+        "s_cielab" | "s_cielab_nms" | "flip" | "flip_nms" | "flip_feature" | "flip_feature_nms" => {
             return Err(error(
                 ErrorCode::UnimplementedOption,
                 "densify_loss_map_mode",
@@ -3138,6 +3138,68 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unsupported.code(), ErrorCode::UnimplementedOption);
+    }
+
+    #[test]
+    fn nms_plan_binds_mode_and_falloff_and_round_trips() {
+        let mut config = TrainConfig {
+            densify_loss_map_mode: "ssim_full_nms".into(),
+            densify_nms_falloff: 0.5,
+            ..Default::default()
+        };
+        let resolve = |config| {
+            resolve_train_plan_from_config(
+                config,
+                dataset(),
+                Some(GpuCapabilitySnapshot::host_test()),
+            )
+        };
+        let first = resolve(config.clone()).unwrap();
+        assert_eq!(
+            TrainPlan::from_json(&first.to_json().unwrap())
+                .unwrap()
+                .digest,
+            first.digest
+        );
+        config.densify_nms_falloff = 0.25;
+        let softer = resolve(config.clone()).unwrap();
+        assert_ne!(first.digest, softer.digest);
+        config.densify_loss_map_mode = "ssim_cs_nms".into();
+        assert_ne!(softer.digest, resolve(config.clone()).unwrap().digest);
+        config.densify_nms_falloff = 1.01;
+        let invalid = resolve(config).unwrap_err();
+        assert_eq!(invalid.code(), ErrorCode::ValueOutOfRange);
+        assert_eq!(
+            invalid.context_value(ContextKey::Field),
+            Some("densify_nms_falloff")
+        );
+    }
+
+    #[test]
+    fn edge_score_train_plan_admits_both_modes_and_binds_robust_quantile() {
+        let mut config = TrainConfig {
+            densify_loss_map_mode: "edge_aware".into(),
+            ..Default::default()
+        };
+        let resolve = |config| {
+            resolve_train_plan_from_config(
+                config,
+                dataset(),
+                Some(GpuCapabilitySnapshot::host_test()),
+            )
+        };
+        let edge = resolve(config.clone()).unwrap();
+        config.densify_loss_map_mode = "robust_edge_aware".into();
+        let robust = resolve(config.clone()).unwrap();
+        assert_ne!(edge.digest, robust.digest);
+        assert_eq!(
+            TrainPlan::from_json(&robust.to_json().unwrap())
+                .unwrap()
+                .digest,
+            robust.digest
+        );
+        config.densify_robust_edge_aware_quantile = 0.375;
+        assert_ne!(resolve(config).unwrap().digest, robust.digest);
     }
 
     #[test]

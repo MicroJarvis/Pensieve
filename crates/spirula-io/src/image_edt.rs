@@ -17,6 +17,15 @@ fn err(code: ErrorCode, field: &str, msg: impl Into<String>) -> DomainError {
 
 const COL_BLOCK: usize = 16;
 
+pub(crate) fn boundary_offset_scratch_bytes(width: u32, height: u32, offset_px: f32) -> u64 {
+    if offset_px == 0.0 || (width, height) == (1, 1) {
+        return 0;
+    }
+    let width = u64::from(width);
+    let height = u64::from(height);
+    8 * width * height + 8 * (COL_BLOCK as u64 + 1) * height + 12 * width.max(height) + 8
+}
+
 #[allow(clippy::needless_range_loop)] // mirrors DistanceTransform.h indexing
 fn dt_1d_squared(
     f: &[f32],

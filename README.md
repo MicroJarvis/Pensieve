@@ -55,6 +55,15 @@ an explicit held-out view diagnostic. On Truck, both C++ and Rust show falling
 endpoint training loss and rising PSNR on `000001.jpg` over 4 to 48 steps.
 The required-GPU `verify` passes 9/9 (395.7 s). See the [FT3 record](docs/phase-5/ft3-native-training-worker.md).
 
+FT4 adds default PPISP and RGB bilateral-grid correction to the configured FP32
+training path. Metal Truck runs complete 4 and 48 steps within the 512 MiB
+host/device bounds and raise held-out PSNR from 6.49 to 10.91 dB. The configured
+trainer also accepts same-resolution PNG16 depth and RGB8 normal supervision
+on unwarped pinhole cameras, with optional geometry grids. The default
+quantized/fused comparison remains open.
+See the [RGB record](docs/phase-5/ft4-native-appearance.md) and
+[geometry record](docs/phase-5/ft4-geometry-appearance.md).
+
 The FT1 CLI completed 48 real-Metal Truck steps over 48 distinct original
 979×546 frames, plus a two-step identity/setup check: cap64/SH2, 219 train /
 32 held-out, default auxiliary flags left true, LR horizon 30000. Host/device

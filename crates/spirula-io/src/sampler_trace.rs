@@ -205,6 +205,13 @@ impl BoundedSamplerTraceSink {
         self.events.iter().cloned().collect()
     }
 
+    /// Start recording a new trace suffix in the existing ring.
+    pub fn clear_history(&mut self) {
+        self.events.clear();
+        self.dropped = 0;
+        self.retained_bytes = self.empty_retained_bytes;
+    }
+
     pub fn push(&mut self, event: SamplerTraceEvent) -> Result<(), DomainError> {
         let need = event.retained_host_bytes();
         if self
@@ -353,7 +360,21 @@ pub struct SamplerTraceBoundary {
 impl SamplerTraceBoundary {
     pub fn new(admit: SamplerScheduleAdmit) -> Result<Self, DomainError> {
         admit.validate()?;
-        Ok(Self {
+        Ok(Self::new_boundary(admit))
+    }
+
+    pub fn new_cpu_deficit() -> Self {
+        Self::new_boundary(SamplerScheduleAdmit {
+            completion: CompletionPolicy::IssueOrdered,
+            train_batch_size: 1,
+            divisor: 1,
+            deficit_sampling: true,
+            has_resolution_stages: false,
+        })
+    }
+
+    fn new_boundary(admit: SamplerScheduleAdmit) -> Self {
+        Self {
             admit,
             committed_step: 0,
             next_completion_seq: 0,
@@ -362,7 +383,7 @@ impl SamplerTraceBoundary {
             completed_waiting: BTreeMap::new(),
             consumed: BTreeSet::new(),
             pending_commit: None,
-        })
+        }
     }
 
     /// Peak typed workspace for one issue/complete/consume cycle at `batch`,
@@ -441,6 +462,31 @@ impl SamplerTraceBoundary {
         &self.admit
     }
 
+    /// Require a completed or aborted step transaction and no pending commit.
+    pub fn require_idle(&self) -> Result<(), DomainError> {
+        if self.in_flight.is_some()
+            || self.pending_commit.is_some()
+            || !self.completed_waiting.is_empty()
+            || !self.consumed.is_empty()
+        {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "in_flight",
+                "sampler snapshot requires an idle commit boundary",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clone_idle(&self) -> Result<Self, DomainError> {
+        self.require_idle()?;
+        let mut boundary = Self::new_boundary(self.admit.clone());
+        boundary.committed_step = self.committed_step;
+        boundary.next_completion_seq = self.next_completion_seq;
+        boundary.next_consume_seq = self.next_consume_seq;
+        Ok(boundary)
+    }
+
     /// Peek the next batch without advancing the live sampler. Records Issued.
     pub fn issue(
         &mut self,
@@ -472,7 +518,25 @@ impl SamplerTraceBoundary {
         sink: &mut BoundedSamplerTraceSink,
         cancel: &CancelToken,
     ) -> Result<Vec<usize>, DomainError> {
+        self.issue_count_at_divisor(sampler, count, self.admit.divisor, sink, cancel)
+    }
+
+    pub fn issue_count_at_divisor(
+        &mut self,
+        sampler: &SamplerState,
+        count: usize,
+        divisor: i32,
+        sink: &mut BoundedSamplerTraceSink,
+        cancel: &CancelToken,
+    ) -> Result<Vec<usize>, DomainError> {
         cancel.check()?;
+        if divisor <= 0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "divisor",
+                "invalid issue divisor",
+            ));
+        }
         if count == 0 || count > self.admit.train_batch_size || count > sampler.remaining() {
             return Err(err(
                 ErrorCode::InvalidArgument,
@@ -526,7 +590,7 @@ impl SamplerTraceBoundary {
             cursor_before: sampler.cursor,
             frame_ids: event_ids,
             slot: 0,
-            divisor: self.admit.divisor,
+            divisor,
         })?;
         self.in_flight = Some(InFlight {
             logical_step,

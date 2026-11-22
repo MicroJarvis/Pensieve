@@ -21,6 +21,29 @@ const BT_TEMP:f32=50.0;
 const BT_LN2:f32=0.69314718;
 const PW:u32=12u;
 const SW:u32=32u;
+const TILE_SIDE:u32=8u;
+const WINDOW_SIDE:u32=2u*u32(HALO)+1u;
+const TILE_STRIDE:u32=TILE_SIDE+2u*u32(HALO);
+const TILE_PIXELS:u32=TILE_STRIDE*TILE_STRIDE;
+const TILE_ROWS:u32=TILE_STRIDE*TILE_SIDE;
+override BT_TILE_VECTORS:u32=1u;
+var<workgroup> window_tile:array<vec4<f32>,BT_TILE_VECTORS>;
+
+fn tile_origin(group:u32)->vec2<i32>{
+ let tiles_x=(p.width-1u)/TILE_SIDE+1u;
+ return vec2<i32>(vec2<u32>(group%tiles_x,group/tiles_x)*TILE_SIDE);
+}
+fn tile_coords(pixel:u32,stride:u32)->vec2<i32>{
+ return vec2<i32>(i32(pixel%stride),i32(pixel/stride));
+}
+fn tile_centre(lane:u32)->i32{
+ let local=tile_coords(lane,TILE_SIDE)+vec2<i32>(HALO);
+ return local.y*i32(TILE_STRIDE)+local.x;
+}
+fn tile_offset(centre:i32,dx:i32,dy:i32)->u32{
+ return u32(centre+dy*i32(TILE_STRIDE)+dx);
+}
+
 fn gauss(k:i32)->f32{
  if(k==0){return bitcast<f32>(0x3a86cab6u);}
  if(k==1){return bitcast<f32>(0x3bf8ff01u);}
@@ -28,6 +51,15 @@ fn gauss(k:i32)->f32{
  if(k==3){return bitcast<f32>(0x3ddff87fu);}
  if(k==4){return bitcast<f32>(0x3e5a1e1fu);}
  return bitcast<f32>(0x3e8832b0u);
+}
+fn kernel_weight(tap:u32)->f32{return gauss(HALO-abs(i32(tap)-HALO));}
+fn vertical_sum(lane:u32,plane:u32)->vec4<f32>{
+ let row=TILE_PIXELS+plane*TILE_ROWS+lane;
+ var sum=window_tile[row]*gauss(0);
+ for(var tap=1u;tap<WINDOW_SIDE;tap++){
+  sum=fma(window_tile[row+tap*TILE_SIDE],vec4<f32>(kernel_weight(tap)),sum);
+ }
+ return sum;
 }
 fn sf(i:u32)->f32{return bitcast<f32>(src[i]);}
 fn in_img(x:i32,y:i32)->bool{return x>=0 && y>=0 && x<i32(p.width) && y<i32(p.height);}
@@ -47,38 +79,78 @@ fn kept_at(x:i32,y:i32)->bool{
  }
  return true;
 }
-fn pix_at(which:u32,x:i32,y:i32,c:u32)->f32{
- if(!in_img(x,y)){return 0.0;}
- return sf(PW*idx(x,y)+which*3u+c);
+fn tile_kept(cx:i32,cy:i32,centre:i32,dx:i32,dy:i32)->bool{
+ if(BT_TILE_VECTORS>1u){return window_tile[tile_offset(centre,dx,dy)].w!=0.0;}
+ return kept_at(cx+dx,cy+dy);
 }
-fn blur_at(x:i32,y:i32,c:u32)->f32{
- if(!in_img(x,y)){return 0.0;}
- return sf(PW*idx(x,y)+8u+c);
-}
-fn coverage_horiz(cx:i32,yy:i32)->f32{
+fn coverage_horiz(cx:i32,cy:i32,centre:i32,dy:i32)->f32{
  var acc=0.0;
- var first=0.0;
  for(var d=1;d<=HALO;d++){
   let w=gauss(HALO-d);
-  let ml=select(0.0,1.0,kept_at(cx-d,yy));
-  let mr=select(0.0,1.0,kept_at(cx+d,yy));
+  let ml=select(0.0,1.0,tile_kept(cx,cy,centre,-d,dy));
+  let mr=select(0.0,1.0,tile_kept(cx,cy,centre,d,dy));
   acc=fma(w,ml+mr,acc);
  }
- acc=fma(gauss(HALO),select(0.0,1.0,kept_at(cx,yy)),acc);
+ acc=fma(gauss(HALO),select(0.0,1.0,tile_kept(cx,cy,centre,0,dy)),acc);
  return acc;
 }
-fn coverage(cx:i32,cy:i32)->f32{
+fn coverage(cx:i32,cy:i32,centre:i32)->f32{
  var acc=0.0;
  var first=0.0;
  for(var d=1;d<=HALO;d++){
   let w=gauss(HALO-d);
   let lo=cy-d;let hi=cy+d;
-  let a=select(coverage_horiz(cx,lo),GAUSS_SUM,lo<0 || lo>=i32(p.height));
-  let c=select(coverage_horiz(cx,hi),GAUSS_SUM,hi<0 || hi>=i32(p.height));
+  let a=select(coverage_horiz(cx,cy,centre,-d),GAUSS_SUM,lo<0 || lo>=i32(p.height));
+  let c=select(coverage_horiz(cx,cy,centre,d),GAUSS_SUM,hi<0 || hi>=i32(p.height));
   if(d==1){first=a+c;}else if(d==2){acc=fma(gauss(4),first,w*(a+c));}else{acc=fma(w,a+c,acc);}
  }
- acc=fma(gauss(HALO),coverage_horiz(cx,cy),acc);
+ acc=fma(gauss(HALO),coverage_horiz(cx,cy,centre,0),acc);
  return acc;
+}
+
+fn moment_sample(xy:vec2<i32>,channel:u32)->vec4<f32>{
+ if(!in_img(xy.x,xy.y)){return vec4<f32>(0.0,0.0,0.0,1.0);}
+ if(!kept_at(xy.x,xy.y)){return vec4<f32>(0.0);}
+ let offset=PW*idx(xy.x,xy.y)+channel;
+ return vec4<f32>(sf(offset),sf(offset+3u),sf(offset+8u),1.0);
+}
+fn moment_terms(sample:vec4<f32>)->array<vec4<f32>,2>{
+ let x=sample.x;let y=sample.y;let b=sample.z;
+ return array<vec4<f32>,2>(vec4<f32>(x,x*x,y,y*y),vec4<f32>(x*y,b,b*b,b*y));
+}
+fn moment_row(start:vec2<i32>,tile_start:u32,channel:u32)->array<vec4<f32>,2>{
+ var sample:vec4<f32>;
+ if(BT_TILE_VECTORS>1u){
+  sample=window_tile[tile_start];
+ }else{
+  sample=moment_sample(start,channel);
+ }
+ let first=moment_terms(sample);
+ var low=first[0]*gauss(0);var high=first[1]*gauss(0);
+ for(var tap=1u;tap<WINDOW_SIDE;tap++){
+  if(BT_TILE_VECTORS>1u){
+   sample=window_tile[tile_start+tap];
+  }else{
+   sample=moment_sample(start+vec2<i32>(i32(tap),0),channel);
+  }
+  let terms=moment_terms(sample);
+  let w=vec4<f32>(kernel_weight(tap));
+  low=fma(terms[0],w,low);
+  high=fma(terms[1],w,high);
+ }
+ return array<vec4<f32>,2>(low,high);
+}
+fn linear_moments(xy:vec2<i32>,channel:u32)->array<vec4<f32>,2>{
+ let start=xy-vec2<i32>(HALO);
+ let first=moment_row(start,0u,channel);
+ var low=first[0]*gauss(0);var high=first[1]*gauss(0);
+ for(var tap=1u;tap<WINDOW_SIDE;tap++){
+  let row=moment_row(start+vec2<i32>(0,i32(tap)),0u,channel);
+  let w=vec4<f32>(kernel_weight(tap));
+  low=fma(row[0],w,low);
+  high=fma(row[1],w,high);
+ }
+ return array<vec4<f32>,2>(low,high);
 }
 
 @compute @workgroup_size(64)
@@ -110,17 +182,11 @@ fn blur_v(@builtin(global_invocation_id) id:vec3<u32>){
  // One Newton residual restores the correctly-rounded native reciprocal.
  // WGSL division alone can differ by 1 ULP and amplify structure-map error.
  let nrm=acc.w;let recip=1.0/nrm;let inv=select(0.0,fma(recip,fma(-nrm,recip,1.0),recip),nrm>0.0);
- let o=i*4u;
- dst[o]=bitcast<u32>(acc.x*inv);dst[o+1u]=bitcast<u32>(acc.y*inv);
- dst[o+2u]=bitcast<u32>(acc.z*inv);dst[o+3u]=bitcast<u32>(nrm);
-}
-
-@compute @workgroup_size(64)
-fn embed(@builtin(global_invocation_id) id:vec3<u32>){
- let i=id.x;if i>=p.count{return;}
- let s=i*4u;let base=PW*i;
- dst[base+8u]=src[s];dst[base+9u]=src[s+1u];
- dst[base+10u]=src[s+2u];dst[base+11u]=src[s+3u];
+ let base=PW*i;
+ dst[base+8u]=bitcast<u32>(acc.x*inv);
+ dst[base+9u]=bitcast<u32>(acc.y*inv);
+ dst[base+10u]=bitcast<u32>(acc.z*inv);
+ dst[base+11u]=bitcast<u32>(nrm);
 }
 
 fn soft_max(s0:f32,s1:f32)->vec3<f32>{
@@ -136,15 +202,17 @@ fn ssim_deriv(mu1:f32,mu2:f32,s11:f32,s22:f32,s12:f32)->vec4<f32>{
 }
 
 @compute @workgroup_size(64)
-fn moments(@builtin(global_invocation_id) id:vec3<u32>){
- let i=id.x;if i>=p.count{return;}
+fn moments(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let origin=tile_origin(group.x);
+ let xy=select(tile_coords(id.x,p.width),origin+tile_coords(lane,TILE_SIDE),BT_TILE_VECTORS>1u);
+ let valid=in_img(xy.x,xy.y);
+ let centre=tile_centre(lane);
+ let i=select(0u,idx(xy.x,xy.y),valid);
  let base=i*SW;
- for(var j=0u;j<SW;j++){dst[base+j]=0u;}
- let cx=i32(i%p.width);let cy=i32(i/p.width);
+ let cx=xy.x;let cy=xy.y;
  let need_cov=p.has_mask!=0u || p.sat>0.0;
- let centre_keep=kept_at(cx,cy);
- let inv_cov=select(1.0,1.0/max(coverage(cx,cy),1e-6),need_cov);
- let gw=select(0.0,(-p.loss_w)/(3.0*f32(p.width)*f32(p.height))*inv_cov,centre_keep);
+ var centre_keep=false;
+ var inv_cov=1.0;
  var ssim_acc=0.0;
  var map_acc=0.0;
  var dmu0=vec3<f32>(0.0);var ds10=vec3<f32>(0.0);var ds120=vec3<f32>(0.0);
@@ -155,31 +223,38 @@ fn moments(@builtin(global_invocation_id) id:vec3<u32>){
  let bv=vec3<f32>(sf(s0+8u),sf(s0+9u),sf(s0+10u));
  let nrm=sf(s0+11u);
  for(var c=0u;c<3u;c++){
-  var sx=0.0;var sx2=0.0;var sy=0.0;var sy2=0.0;var sxy=0.0;
-  var sb=0.0;var sb2=0.0;var sby=0.0;
-  var sums=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
-  var first_y=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
-  for(var dy=-HALO;dy<=HALO;dy++){
-   var row=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
-   var first_x=array<f32,8>(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
-   for(var dx=-HALO;dx<=HALO;dx++){
-    let wx=gauss(HALO-abs(dx));let xx=cx+dx;let yy=cy+dy;let keep=kept_at(xx,yy);
-    let x=select(0.0,pix_at(0u,xx,yy,c),keep);let y=select(0.0,pix_at(1u,xx,yy,c),keep);let b=select(0.0,blur_at(xx,yy,c),keep);
-    let terms=array<f32,8>(x,x*x,y,y*y,x*y,b,b*b,b*y);
-    for(var j=0u;j<8u;j++){
-     if(dx == -HALO){first_x[j]=terms[j];}
-     else if(dx == -HALO+1){row[j]=fma(terms[j],wx,first_x[j]*gauss(0));}
-     else{row[j]=fma(terms[j],wx,row[j]);}
+  var sums:array<vec4<f32>,2>;
+  if(BT_TILE_VECTORS>1u){
+   for(var pixel=lane;pixel<TILE_PIXELS;pixel+=64u){
+    let coord=origin+tile_coords(pixel,TILE_STRIDE)-vec2<i32>(HALO);
+    window_tile[pixel]=moment_sample(coord,c);
+   }
+   workgroupBarrier();
+   for(var row=lane;row<TILE_ROWS;row+=64u){
+    let start=(row/TILE_SIDE)*TILE_STRIDE+row%TILE_SIDE;
+    let horizontal=moment_row(vec2<i32>(0),start,c);
+    window_tile[TILE_PIXELS+row]=horizontal[0];
+    window_tile[TILE_PIXELS+TILE_ROWS+row]=horizontal[1];
+   }
+   workgroupBarrier();
+   sums=array<vec4<f32>,2>(vertical_sum(lane,0u),vertical_sum(lane,1u));
+   if(c==0u && valid){
+    centre_keep=tile_kept(cx,cy,centre,0,0);
+    if(need_cov){inv_cov=1.0/max(coverage(cx,cy,centre),1e-6);}
+   }
+   workgroupBarrier();
+  }else{
+   if(valid){
+    sums=linear_moments(xy,c);
+    if(c==0u){
+     centre_keep=kept_at(cx,cy);
+     if(need_cov){inv_cov=1.0/max(coverage(cx,cy,centre),1e-6);}
     }
    }
-   let wy=gauss(HALO-abs(dy));
-   for(var j=0u;j<8u;j++){
-    if(dy == -HALO){first_y[j]=row[j];}
-    else if(dy == -HALO+1){sums[j]=fma(row[j],wy,first_y[j]*gauss(0));}
-    else{sums[j]=fma(row[j],wy,sums[j]);}
-   }
   }
-  sx=sums[0];sx2=sums[1];sy=sums[2];sy2=sums[3];sxy=sums[4];sb=sums[5];sb2=sums[6];sby=sums[7];
+  let gw=select(0.0,(-p.loss_w)/(3.0*f32(p.width)*f32(p.height))*inv_cov,centre_keep);
+  let sx=sums[0].x;let sx2=sums[0].y;let sy=sums[0].z;let sy2=sums[0].w;
+  let sxy=sums[1].x;let sb=sums[1].y;let sb2=sums[1].z;let sby=sums[1].w;
   let mx=sx*inv_cov;let my=sy*inv_cov;
   let sxx=fma(sx2,inv_cov,-(mx*mx));let syy=fma(sy2,inv_cov,-(my*my));let sxyv=fma(sxy,inv_cov,-(mx*my));
   let mb=sb*inv_cov;let sbb=fma(sb2,inv_cov,-(mb*mb));let sbyv=fma(sby,inv_cov,-(mb*my));
@@ -202,6 +277,7 @@ fn moments(@builtin(global_invocation_id) id:vec3<u32>){
   dmu0[c]=d0.y*sm.y*gw;ds10[c]=d0.z*sm.y*gw;ds120[c]=d0.w*sm.y*gw;
   dmu1[c]=d1.y*sm.z*gw;ds11[c]=d1.z*sm.z*gw;ds121[c]=d1.w*sm.z*gw;
  }
+ if(!valid){return;}
  let ssim=ssim_acc/3.0;
  let map_lm=map_acc/3.0;
  dst[base]=bitcast<u32>(ssim);
@@ -222,61 +298,86 @@ fn moments(@builtin(global_invocation_id) id:vec3<u32>){
 }
 
 fn scratch_f(i:u32, off:u32)->f32{return bitcast<f32>(src[i*SW+off]);}
-fn scratch_deriv(x:i32,y:i32,off:u32)->f32{
- if(!in_img(x,y)){return 0.0;}
- return scratch_f(idx(x,y),off);
+fn scratch_deriv(x:i32,y:i32,off:u32)->vec3<f32>{
+ if(!in_img(x,y)){return vec3<f32>(0.0);}
+ let i=idx(x,y);
+ return vec3<f32>(scratch_f(i,off),scratch_f(i,off+3u),scratch_f(i,off+6u));
+}
+fn gather_pixel(i:u32,origin:vec2<i32>,lane:u32)->u32{
+ if(BT_TILE_VECTORS>1u){
+  let xy=origin+tile_coords(lane,TILE_SIDE);
+  if(!in_img(xy.x,xy.y)){return p.count;}
+  return idx(xy.x,xy.y);
+ }
+ return i;
+}
+fn sum_derivatives(i:u32,origin:vec2<i32>,lane:u32,off:u32,keep:bool)->vec3<f32>{
+ if(BT_TILE_VECTORS>1u){
+  for(var pixel=lane;pixel<TILE_PIXELS;pixel+=64u){
+   let xy=origin+tile_coords(pixel,TILE_STRIDE)-vec2<i32>(HALO);
+   window_tile[pixel]=vec4<f32>(scratch_deriv(xy.x,xy.y,off),0.0);
+  }
+  workgroupBarrier();
+  for(var row=lane;row<TILE_ROWS;row+=64u){
+   let start=(row/TILE_SIDE)*TILE_STRIDE+row%TILE_SIDE;
+   var sum=window_tile[start]*gauss(0);
+   for(var tap=1u;tap<WINDOW_SIDE;tap++){
+    sum=fma(window_tile[start+tap],vec4<f32>(kernel_weight(tap)),sum);
+   }
+   window_tile[TILE_PIXELS+row]=sum;
+  }
+  workgroupBarrier();
+  let result=vertical_sum(lane,0u).xyz;
+  workgroupBarrier();
+  return result;
+ }
+ if(!keep){return vec3<f32>(0.0);}
+ let px=i32(i%p.width);let py=i32(i/p.width);
+ var sums=vec3<f32>(0.0);
+ for(var dy=-HALO;dy<=HALO;dy++){
+  for(var dx=-HALO;dx<=HALO;dx++){
+   let ww=gauss(HALO-abs(dx))*gauss(HALO-abs(dy));
+   sums+=ww*scratch_deriv(px-dx,py-dy,off);
+  }
+ }
+ return sums;
 }
 
 @compute @workgroup_size(64)
-fn gather(@builtin(global_invocation_id) id:vec3<u32>){
- let i=id.x;if i>=p.count{return;}
- let o=i*7u;let px=i32(i%p.width);let py=i32(i/p.width);
- dst[o]=src[i*SW];dst[o+1u]=src[i*SW+1u];dst[o+2u]=src[i*SW+2u];
+fn gather(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let origin=tile_origin(group.x);
+ let i=gather_pixel(id.x,origin,lane);
  var g=vec3<f32>(0.0);
- let pixel_kept=src[i*SW+3u]!=0u;
- if(pixel_kept){
-  for(var c=0u;c<3u;c++){
-   var sum0=0.0;var sum1=0.0;var sum2=0.0;
-   for(var dy=-HALO;dy<=HALO;dy++){
-    for(var dx=-HALO;dx<=HALO;dx++){
-     let ww=gauss(HALO-abs(dx))*gauss(HALO-abs(dy));
-     let cx=px-dx;let cy=py-dy;
-     sum0+=ww*scratch_deriv(cx,cy,4u+c);
-     sum1+=ww*scratch_deriv(cx,cy,7u+c);
-     sum2+=ww*scratch_deriv(cx,cy,10u+c);
-    }
-   }
+ let pixel_kept=i<p.count && src[i*SW+3u]!=0u;
+ for(var c=0u;c<3u;c++){
+  let sums=sum_derivatives(i,origin,lane,4u+c,pixel_kept);
+  if(pixel_kept){
    let p1v=scratch_f(i,22u+c);let p2v=scratch_f(i,25u+c);
-   g[c]=sum0+(2.0*p1v)*sum1+p2v*sum2;
+   g[c]=sums.x+(2.0*p1v)*sums.y+p2v*sums.z;
   }
  }
+ if(i>=p.count){return;}
+ let o=i*7u;
+ dst[o]=src[i*SW];dst[o+1u]=src[i*SW+1u];dst[o+2u]=src[i*SW+2u];
  dst[o+3u]=bitcast<u32>(g.x);dst[o+4u]=bitcast<u32>(g.y);dst[o+5u]=bitcast<u32>(g.z);
  // Reuse the saved full SSIM scalar; do not overwrite the blur normalizer.
  dst[o+6u]=bitcast<u32>(p.map_w*(1.0-scratch_f(i,0u)));
 }
 
 @compute @workgroup_size(64)
-fn gather_blur(@builtin(global_invocation_id) id:vec3<u32>){
- let i=id.x;if i>=p.count{return;}
- let px=i32(i%p.width);let py=i32(i/p.width);
+fn gather_blur(@builtin(global_invocation_id) id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let origin=tile_origin(group.x);
+ let i=gather_pixel(id.x,origin,lane);
  var gb=vec3<f32>(0.0);
- let pixel_kept=src[i*SW+3u]!=0u;
- if(pixel_kept){
-  for(var c=0u;c<3u;c++){
-   var b0=0.0;var b1=0.0;var b2=0.0;
-   for(var dy=-HALO;dy<=HALO;dy++){
-    for(var dx=-HALO;dx<=HALO;dx++){
-     let ww=gauss(HALO-abs(dx))*gauss(HALO-abs(dy));
-     let cx=px-dx;let cy=py-dy;
-     b0+=ww*scratch_deriv(cx,cy,13u+c);
-     b1+=ww*scratch_deriv(cx,cy,16u+c);
-     b2+=ww*scratch_deriv(cx,cy,19u+c);
-    }
-   }
+ let pixel_kept=i<p.count && src[i*SW+3u]!=0u;
+ for(var c=0u;c<3u;c++){
+  let sums=sum_derivatives(i,origin,lane,13u+c,pixel_kept);
+  if(pixel_kept){
    let p2v=scratch_f(i,25u+c);let bv=scratch_f(i,28u+c);let nrm=scratch_f(i,31u);
-   gb[c]=select(0.0,(b0+(2.0*bv)*b1+p2v*b2)/nrm,nrm>0.0);
+   gb[c]=select(0.0,(sums.x+(2.0*bv)*sums.y+p2v*sums.z)/nrm,nrm>0.0);
   }
  }
+ if(i>=p.count){return;}
  let o=i*4u;
  dst[o]=bitcast<u32>(gb.x);dst[o+1u]=bitcast<u32>(gb.y);
  dst[o+2u]=bitcast<u32>(gb.z);dst[o+3u]=select(0u,1u,pixel_kept);

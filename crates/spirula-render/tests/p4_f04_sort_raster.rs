@@ -17,7 +17,10 @@ use spirula_render::{
 use std::time::Instant;
 
 const SORT_WGSL: &str = include_str!("../shaders/sort-raster.wgsl");
-const TILE_WGSL: &str = include_str!("../shaders/projection-tiles.wgsl");
+const TILE_WGSL: &str = concat!(
+    include_str!("../shaders/projection-tiles.wgsl"),
+    include_str!("../shaders/ellipse-binning.inc.wgsl")
+);
 
 fn host() -> Option<GpuContext> {
     match GpuContext::open(&CapabilityRequest::diagnose_default()) {
@@ -86,6 +89,7 @@ fn full_tile_fixture(width: u32, height: u32, depths: &[f64]) -> TileBins {
         inclusive_offsets: (1..=depths.len())
             .map(|n| (n * tile_count) as u32)
             .collect(),
+        training_tile_mask: None,
     };
     bins.validate().unwrap();
     bins
@@ -210,7 +214,7 @@ fn empty_non_block_duplicate_and_f32_tie_paths_match() {
 
     let (gpu, metrics) = GpuSortRaster::build(&mut ctx, &bins, 0.01, options).unwrap();
     assert_cpu_gpu_match(&cpu, &gpu);
-    assert_eq!(metrics.dispatch_count, 51);
+    assert_eq!(metrics.dispatch_count, 30);
     assert!(ctx.resource_accounting().peak_bytes <= metrics.accounted_peak_bound_bytes);
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
     assert_eq!(ctx.retained_submission_count(), 0);
@@ -501,6 +505,92 @@ fn build_path_closed_lost_oom_pending_cancel_timeout() {
 }
 
 #[test]
+fn sort_keys_cover_the_folded_dispatch_row_and_tail() {
+    let Some(mut ctx) = host() else {
+        return;
+    };
+    let limits = ctx.report().unwrap().device_limits;
+    let row_limit = limits.max_compute_workgroups_per_dimension;
+    let count = row_limit * 64 + 1;
+    let group_count = count.div_ceil(64);
+    let row_start = group_count.div_ceil(2) * 64;
+    let source_bytes = 32 + 64 + 8 * u64::from(count);
+    let state_bytes = 32 + 16 * u64::from(count) + 64 * u64::from(group_count) + 8 + 64;
+    assert!(ctx.supports_sort_raster_dispatch(count));
+    let params = ctx
+        .create_buffer(BufferDesc {
+            label: label("spirula:render:buffer:sr-folded-params"),
+            size: 16,
+            usage: BufferUsage::UNIFORM_UPLOAD,
+        })
+        .unwrap();
+    let source = ctx
+        .create_buffer(BufferDesc {
+            label: label("spirula:render:buffer:sr-folded-source"),
+            size: source_bytes,
+            usage: BufferUsage::STORAGE_COPY,
+        })
+        .unwrap();
+    let state = ctx
+        .create_buffer(BufferDesc {
+            label: label("spirula:render:buffer:sr-folded-state"),
+            size: state_bytes,
+            usage: BufferUsage::STORAGE_COPY,
+        })
+        .unwrap();
+    let params_data: Vec<u8> = [count, 1, 0, 1]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    ctx.upload_buffer(&params, 0, &params_data).unwrap();
+    let keys = ctx
+        .obtain_compute_pipeline(ComputePipelineDesc {
+            source: SORT_WGSL.to_owned(),
+            entry_point: "keys".into(),
+            spec: SpecConstants::empty(),
+            bind_layout_version: 1,
+            label: label("spirula:render:pipeline:sr-folded-keys"),
+        })
+        .unwrap();
+    ctx.dispatch_sort_raster(
+        &keys,
+        &params,
+        &source,
+        &state,
+        source_bytes,
+        state_bytes,
+        count,
+    )
+    .unwrap();
+    let reads: Vec<_> = [row_start - 1, row_start, count - 1]
+        .into_iter()
+        .map(|index| {
+            let ticket = ctx
+                .readback_buffer(&state, 32 + 16 * u64::from(index), 16)
+                .unwrap();
+            (index, ticket)
+        })
+        .collect();
+    let submission = ctx.submit().unwrap();
+    ctx.wait(submission, None).unwrap();
+    for (index, ticket) in reads {
+        let bytes = ctx.map_readback(&ticket).unwrap();
+        let decoded: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        assert_eq!(decoded, [0, 0x8000_0000, 0, index]);
+    }
+    drop(state);
+    drop(source);
+    drop(params);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
 fn dispatch_sort_raster_family_layout_alias_cross_context_and_range() {
     let Some(mut ctx) = host() else {
         return;
@@ -576,10 +666,12 @@ fn dispatch_sort_raster_family_layout_alias_cross_context_and_range() {
         ErrorCode::InvalidArgument
     );
 
-    let v2_src = SORT_WGSL.replacen("version: 1", "version: 2", 1);
+    let source_after_header = SORT_WGSL.split_once('\n').unwrap().1;
+    let unsupported_src =
+        format!("// spirula-shader: sort-raster version: 999\n{source_after_header}");
     let bad_version = ctx
         .obtain_compute_pipeline(ComputePipelineDesc {
-            source: v2_src,
+            source: unsupported_src,
             entry_point: "prefix".into(),
             spec: SpecConstants::empty(),
             bind_layout_version: 1,
@@ -591,6 +683,22 @@ fn dispatch_sort_raster_family_layout_alias_cross_context_and_range() {
             .unwrap_err()
             .code(),
         ErrorCode::InvalidArgument
+    );
+
+    let block_prefix = ctx
+        .obtain_compute_pipeline(ComputePipelineDesc {
+            source: SORT_WGSL.to_owned(),
+            entry_point: "prefix_blocks".into(),
+            spec: SpecConstants::empty(),
+            bind_layout_version: 1,
+            label: label("spirula:render:pipeline:sr-block-prefix"),
+        })
+        .unwrap();
+    assert_eq!(
+        ctx.dispatch_sort_raster(&block_prefix, &params, &inn, &out, 256, 256, 65)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ValueOutOfRange
     );
 
     // Valid shader entry outside the admitted sort-raster set.

@@ -274,6 +274,21 @@ pub fn read_images_binary(
     read_images_binary_with_mem(path, cancel, &mut mem)
 }
 
+fn read_rows(
+    count: u64,
+    checkpoint: &mut ParseCancel<'_>,
+    mut read_row: impl FnMut() -> Result<(), spirula_core::DomainError>,
+) -> Result<(), spirula_core::DomainError> {
+    for index in 0..count {
+        checkpoint.tick(1)?;
+        if index > 0 && index % 4096 == 0 {
+            checkpoint.poll_now()?;
+        }
+        read_row()?;
+    }
+    Ok(())
+}
+
 /// Internal shared-budget reader: charges raw file + parsed records into `mem`.
 pub(crate) fn read_images_binary_with_mem(
     path: &Path,
@@ -321,16 +336,13 @@ pub(crate) fn read_images_binary_with_mem(
         })?;
         let mut observations = Vec::new();
         try_reserve_elems(&mut observations, n_obs, mem, "observations")?;
-        for i in 0..num_points2d {
-            cp.tick(1)?;
-            if i > 0 && i % 4096 == 0 {
-                cp.poll_now()?;
-            }
+        read_rows(num_points2d, &mut cp, || {
             let x = r.f64()?;
             let y = r.f64()?;
             let point3d_id = r.u64()? as i64;
             observations.push(ColmapObservation { x, y, point3d_id });
-        }
+            Ok(())
+        })?;
         if images.contains_key(&image_id) {
             return Err(err(
                 ErrorCode::MalformedRecord,
@@ -416,16 +428,13 @@ pub(crate) fn read_points3d_binary_with_mem(
         })?;
         let mut track = Vec::new();
         try_reserve_elems(&mut track, n_track, mem, "track")?;
-        for i in 0..track_len {
-            cp.tick(1)?;
-            if i > 0 && i % 4096 == 0 {
-                cp.poll_now()?;
-            }
+        read_rows(track_len, &mut cp, || {
             track.push(ColmapTrackElem {
                 image_id: r.i32()?,
                 point2d_idx: r.i32()?,
             });
-        }
+            Ok(())
+        })?;
         points.push(ColmapPoint3D {
             point3d_id,
             xyz,
@@ -444,6 +453,24 @@ mod tests {
     use spirula_core::{ContextKey, ErrorCode};
 
     use crate::temp_harness::TempHarness;
+
+    #[test]
+    fn binary_row_reader_cancels_after_first_row() {
+        let cancel = CancelToken::new();
+        let mut checkpoint = ParseCancel::new(Some(&cancel));
+        checkpoint.poll_now().unwrap();
+        let mut rows = 0;
+        let error = read_rows(8_192, &mut checkpoint, || {
+            rows += 1;
+            if rows == 1 {
+                assert!(cancel.request(spirula_core::CancelReason::User));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Canceled);
+        assert!((1..=4_096).contains(&rows));
+    }
 
     #[test]
     fn open_charges_file_bytes_before_reserve() {

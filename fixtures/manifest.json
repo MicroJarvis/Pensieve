@@ -194,6 +194,16 @@
       "sha256": "e89632a593188fbd4e965bb0d16aef70cb2d65eb6af7dca3c16412a92bc32905"
     },
     {
+      "path": "images/ft4_geometry_depth_64x48.png",
+      "bytes": 308,
+      "sha256": "775a0baca8c27ca3dd6a260b278753a38993047d5dd862f620e573bf3e839a62"
+    },
+    {
+      "path": "images/ft4_geometry_normal_64x48.png",
+      "bytes": 395,
+      "sha256": "de3fef1f9c9b944314ee8b3338a667d107b45c409c46130b0c3211d1935725f7"
+    },
+    {
       "path": "images/golden.json",
       "bytes": 1362,
       "sha256": "4d09c16a6123ebecfb056b315a76f251ff4c34d13bc785bf9086a7be1b82db39"
@@ -255,8 +265,8 @@
     },
     {
       "path": "oracle/field-ledger-v1/ledger.json",
-      "bytes": 537952,
-      "sha256": "d8b3d6bf0e1a50ed7bd62e64e7a80c2f1ab1c2e27995892875eac0efd96728d3"
+      "bytes": 546989,
+      "sha256": "98d5fdee3b93ae22ed0aa86a30ec7b84cc72d8cefebf5f49892cc4e95ac6c036"
     },
     {
       "path": "oracle/field-ledger-v1/reference-ast.json",

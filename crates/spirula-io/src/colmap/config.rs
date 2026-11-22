@@ -16,6 +16,9 @@ fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError 
 pub struct ColmapLoadConfig {
     /// Reconstruction dir relative to dataset dir. Empty / `None` = auto-detect.
     pub recon_dir: Option<String>,
+    /// COLMAP seed PLY path, relative to the dataset or absolute.
+    /// Empty or `"sparse"` uses the reconstruction's own points.
+    pub seed_pointcloud: String,
     pub image_dir: String,
     /// When true, frames whose image file is missing are skipped; all missing → error.
     pub require_image_files: bool,
@@ -37,6 +40,8 @@ pub struct ColmapLoadConfig {
     pub scene_center: String,
     /// Auto threshold in scene radii (C++ `center_auto_threshold`). Default 20.
     pub scene_center_threshold: f32,
+    /// COLMAP camera cutoff in median-distance units. Positive infinity disables it.
+    pub outlier_threshold: f32,
     /// Explicit center override; when set, `scene_center` must not be `auto`.
     pub scene_center_explicit: Option<[f64; 3]>,
     /// When true (default), undo applied_transform (NS), apply center, fill normalize.
@@ -49,6 +54,7 @@ impl Default for ColmapLoadConfig {
     fn default() -> Self {
         Self {
             recon_dir: None,
+            seed_pointcloud: String::new(),
             image_dir: "images".into(),
             require_image_files: true,
             eval_mode: "all".into(),
@@ -62,6 +68,7 @@ impl Default for ColmapLoadConfig {
             metashape_psx: None,
             scene_center: "none".into(),
             scene_center_threshold: 20.0,
+            outlier_threshold: f32::INFINITY,
             scene_center_explicit: None,
             apply_scene: true,
             fit_to_image: true,
@@ -73,6 +80,7 @@ impl ColmapLoadConfig {
     /// Inspectable String/Option<String> capacities for early formal live accounting.
     pub fn retained_string_payload_bytes(&self) -> u64 {
         let mut total = self.image_dir.capacity() as u64;
+        total = total.saturating_add(self.seed_pointcloud.capacity() as u64);
         total = total.saturating_add(self.eval_mode.capacity() as u64);
         total = total.saturating_add(self.split.capacity() as u64);
         total = total.saturating_add(self.scene_center.capacity() as u64);
@@ -165,6 +173,7 @@ impl ColmapLoadConfig {
             } else {
                 Some(config.colmap_recon_dir.clone())
             },
+            seed_pointcloud: config.seed_pointcloud.clone(),
             image_dir: config.image_dir.clone(),
             require_image_files: true,
             eval_mode: config.eval_mode.clone(),
@@ -182,6 +191,7 @@ impl ColmapLoadConfig {
             metashape_psx: nonempty_opt(&config.metashape_psx),
             scene_center: config.scene_center.clone(),
             scene_center_threshold: config.scene_center_threshold,
+            outlier_threshold: config.outlier_threshold,
             scene_center_explicit: None,
             apply_scene: true,
             fit_to_image: true,

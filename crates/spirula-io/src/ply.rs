@@ -6,15 +6,19 @@
 //! write binary little-endian float32. Pin: `NerfstudioParser.cpp`
 //! `PlyVertexReader` / `read_ply_points`, `SplatPly.cpp`.
 
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use spirula_core::{
-    CancelToken, ErrorCode, GaussianSplat, SplatSet, quat_wxyz, try_quat_wxyz, try_vec3, vec3_array,
+    CancelToken, ColorBasis, ErrorCode, GaussianSplat, ReferenceModelTensors, SplatSet, quat_wxyz,
+    try_quat_wxyz, try_vec3, vec3_array,
 };
 
-use crate::atomic::{PublishOptions, publish_bytes_validated};
+use crate::atomic::{PublishOptions, publish_bytes_validated, publish_writer};
 use crate::colmap::budget::{
     MAX_COLMAP_FILE_BYTES, MAX_LOAD_MEMORY_BYTES, MAX_POINTS, ParseCancel, ParseMem, ensure_count,
     err, err_path, prepare_vec_push, try_reserve_elems,
@@ -122,10 +126,6 @@ fn open_err(path: &Path, e: std::io::Error) -> spirula_core::DomainError {
         &path.display().to_string(),
         format!("PLY: cannot open: {e}"),
     )
-}
-
-fn split_ws(s: &str) -> Vec<&str> {
-    s.split([' ', '\t']).filter(|t| !t.is_empty()).collect()
 }
 
 fn read_capped(
@@ -343,21 +343,21 @@ impl<'a> PlyVertexView<'a> {
         loop {
             cp.tick(1)?;
             let line = header_line(bytes, &mut pos, what)?;
-            let tok = split_ws(line);
-            if tok.is_empty() {
+            let mut tokens = line.split([' ', '\t']).filter(|token| !token.is_empty());
+            let Some(kind) = tokens.next() else {
                 continue;
-            }
-            match tok[0] {
+            };
+            match kind {
                 "comment" | "obj_info" => continue,
                 "format" => {
-                    if tok.len() < 2 {
-                        return Err(err(
+                    let format = tokens.next().ok_or_else(|| {
+                        err(
                             ErrorCode::MalformedRecord,
                             "ply_format",
                             "PLY: bad format line",
-                        ));
-                    }
-                    match tok[1] {
+                        )
+                    })?;
+                    match format {
                         "ascii" => binary = false,
                         "binary_little_endian" => binary = true,
                         other => {
@@ -372,24 +372,24 @@ impl<'a> PlyVertexView<'a> {
                     }
                 }
                 "element" => {
-                    if tok.len() < 3 {
+                    let (Some(name), Some(count)) = (tokens.next(), tokens.next()) else {
                         return Err(err(
                             ErrorCode::MalformedRecord,
                             "ply_element",
                             "PLY: bad element line",
                         ));
-                    }
-                    let count: u64 = tok[2].parse().map_err(|_| {
+                    };
+                    let count: u64 = count.parse().map_err(|_| {
                         err(
                             ErrorCode::MalformedRecord,
                             "ply_element",
-                            format!("PLY: bad element count {}", tok[2]),
+                            format!("PLY: bad element count {count}"),
                         )
                     })?;
-                    mem.charge_str_bytes(tok[1].len(), "ply_element")?;
+                    mem.charge_str_bytes(name.len(), "ply_element")?;
                     prepare_vec_push(&mut elements, mem, "ply_element")?;
                     elements.push(PlyElement {
-                        name: tok[1].to_owned(),
+                        name: name.to_owned(),
                         count,
                         props: Vec::new(),
                         has_list: false,
@@ -403,29 +403,29 @@ impl<'a> PlyVertexView<'a> {
                             "PLY: property before element",
                         )
                     })?;
-                    if tok.len() < 2 {
-                        return Err(err(
+                    let ty = tokens.next().ok_or_else(|| {
+                        err(
                             ErrorCode::MalformedRecord,
                             "ply_property",
                             "PLY: bad property line",
-                        ));
-                    }
-                    if tok[1] == "list" {
+                        )
+                    })?;
+                    if ty == "list" {
                         el.has_list = true;
                         continue;
                     }
-                    if tok.len() < 3 {
-                        return Err(err(
+                    let name = tokens.next().ok_or_else(|| {
+                        err(
                             ErrorCode::MalformedRecord,
                             "ply_property",
                             "PLY: bad property line",
-                        ));
-                    }
-                    mem.charge_str_bytes(tok[2].len(), "ply_property")?;
+                        )
+                    })?;
+                    mem.charge_str_bytes(name.len(), "ply_property")?;
                     prepare_vec_push(&mut el.props, mem, "ply_property")?;
                     el.props.push(PlyProp {
-                        name: tok[2].to_owned(),
-                        ty: PlyType::from_name(tok[1])?,
+                        name: name.to_owned(),
+                        ty: PlyType::from_name(ty)?,
                     });
                 }
                 "end_header" => break,
@@ -606,6 +606,23 @@ pub(crate) fn read_ply_points_mem(
     cancel: Option<&CancelToken>,
     mem: &mut ParseMem,
 ) -> Result<ColmapPoints3D, spirula_core::DomainError> {
+    read_ply_points_with_rgb_policy(path, cancel, mem, false)
+}
+
+pub(crate) fn read_colmap_seed_ply_mem(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<ColmapPoints3D, spirula_core::DomainError> {
+    read_ply_points_with_rgb_policy(path, cancel, mem, true)
+}
+
+fn read_ply_points_with_rgb_policy(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+    require_rgb: bool,
+) -> Result<ColmapPoints3D, spirula_core::DomainError> {
     let mut cp = ParseCancel::new(cancel);
     cp.poll_now()?;
     let bytes = read_capped(path, mem, cancel)?;
@@ -639,6 +656,13 @@ pub(crate) fn read_ply_points_mem(
     let ir = view.column("red");
     let ig = view.column("green");
     let ib = view.column("blue");
+    if require_rgb && (ir.is_none() || ig.is_none() || ib.is_none()) {
+        return Err(err(
+            ErrorCode::MalformedRecord,
+            "ply_rgb",
+            format!("PLY: vertex element missing red/green/blue in {what}"),
+        ));
+    }
 
     let rgb_scale = [
         ir.map(|c| if view.is_float_col(c) { 255.0 } else { 1.0 })
@@ -892,6 +916,355 @@ pub fn read_ply_splats_budgeted_with_file_cap(
     parse_splat_bytes(&bytes, &path.display().to_string(), &mut mem, cancel)
 }
 
+/// Raw model tensors from a native binary float32 splat PLY.
+#[derive(Debug)]
+pub struct NativeSplatPly {
+    pub basis: ColorBasis,
+    pub means: Vec<[f32; 3]>,
+    pub quats_wxyz: Vec<[f32; 4]>,
+    pub scales_log: Vec<[f32; 3]>,
+    pub opacities_logit: Vec<f32>,
+    pub features_dc: Vec<[f32; 3]>,
+    /// Row-major, with coefficient-major RGB inside each row.
+    pub features_sh: Vec<f32>,
+}
+
+/// Read the binary float32 SH0–SH4 layout emitted by [`write_native_splat_ply`].
+/// Only model tensors are returned. Vertex normals have no native tensor.
+pub fn read_native_splat_ply(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+) -> Result<NativeSplatPly, spirula_core::DomainError> {
+    read_native_splat_ply_budgeted(path, cancel, MAX_LOAD_MEMORY_BYTES)
+}
+
+/// Read a native PLY with a cumulative budget for input and decoded storage.
+pub fn read_native_splat_ply_budgeted(
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    memory_budget_bytes: u64,
+) -> Result<NativeSplatPly, spirula_core::DomainError> {
+    let mut mem = ParseMem::with_cap(memory_budget_bytes);
+    let bytes = read_capped(path, &mut mem, cancel)?;
+    decode_native_splat_ply(&bytes, path, MAX_POINTS, &mut mem, cancel)
+}
+
+fn reserve_init_ply_path(
+    root: &Path,
+    extra_bytes: usize,
+    mem: &mut ParseMem,
+) -> Result<PathBuf, spirula_core::DomainError> {
+    let capacity = root
+        .as_os_str()
+        .len()
+        .checked_add(extra_bytes)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "init_ply",
+                "PLY path capacity overflow",
+            )
+        })?;
+    mem.charge_str_bytes(capacity, "init_ply")?;
+    let mut path = PathBuf::new();
+    path.try_reserve_exact(capacity).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "init_ply",
+            "PLY path reservation failed",
+        )
+    })?;
+    if path.capacity() != capacity {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "init_ply",
+            "PLY path capacity differs from the admitted size",
+        ));
+    }
+    path.push(root);
+    Ok(path)
+}
+
+fn checkpoint_name_cmp(left: &OsStr, right: &OsStr) -> std::cmp::Ordering {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        left.encode_wide().cmp(right.encode_wide())
+    }
+    #[cfg(not(windows))]
+    left.cmp(right)
+}
+
+/// `SplatPly.cpp::find_splat_ply` sorts native paths and visits them in reverse.
+/// A one-pass maximum over usable entries needs only the current and best name.
+fn find_init_ply_in_run(
+    root: &Path,
+    mem: &mut ParseMem,
+    cancel: &CancelToken,
+) -> Result<PathBuf, spirula_core::DomainError> {
+    const MAX_ENTRY_NAME_BYTES: usize = 4096;
+    let scratch_bytes = (3 * MAX_ENTRY_NAME_BYTES) as u64 + root.as_os_str().len() as u64;
+    mem.charge(scratch_bytes, "init_ply_discovery")?;
+    let mut candidate =
+        reserve_init_ply_path(root, 1 + MAX_ENTRY_NAME_BYTES + "/splat.ply".len(), mem)?;
+    {
+        let mut best = None;
+        cancel.check()?;
+        let entries = std::fs::read_dir(root).map_err(|error| open_err(root, error))?;
+        for entry in entries {
+            cancel.check()?;
+            let name = entry.map_err(|error| open_err(root, error))?.file_name();
+            if name.capacity() > MAX_ENTRY_NAME_BYTES {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "init_ply_discovery",
+                    "checkpoint directory name exceeds the discovery bound",
+                ));
+            }
+            let bytes = name.as_encoded_bytes();
+            if !bytes.starts_with(b"step-") && !bytes.windows(5).any(|part| part == b".ckpt") {
+                continue;
+            }
+            if best.as_ref().is_some_and(|current: &std::ffi::OsString| {
+                !checkpoint_name_cmp(&name, current).is_gt()
+            }) {
+                continue;
+            }
+            candidate.clear();
+            candidate.push(root);
+            candidate.push(&name);
+            candidate.push("splat.ply");
+            if std::fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_file()) {
+                best = Some(name);
+            }
+        }
+        cancel.check()?;
+        let name = best.ok_or_else(|| {
+            err_path(
+                ErrorCode::NotFound,
+                &root.display().to_string(),
+                "no splat.ply found under the run directory",
+            )
+        })?;
+        candidate.clear();
+        candidate.push(root);
+        candidate.push(name);
+        candidate.push("splat.ply");
+    }
+    mem.release(scratch_bytes);
+    Ok(candidate)
+}
+
+/// Snapshot the PLY selected by `SplatPly.cpp::find_splat_ply` and hash the
+/// exact bytes used for decoding.
+pub(crate) fn read_init_ply_snapshot(
+    path: &Path,
+    max_rows: usize,
+    memory_budget_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<(NativeSplatPly, [u8; 32]), spirula_core::DomainError> {
+    cancel.check()?;
+    let mut mem = ParseMem::with_cap(memory_budget_bytes);
+    let metadata = std::fs::metadata(path).map_err(|error| open_err(path, error))?;
+    let resolved = if metadata.is_file() && path.extension().is_some_and(|ext| ext == "ply") {
+        Cow::Borrowed(path)
+    } else if metadata.is_dir() {
+        let mut direct = reserve_init_ply_path(path, "/splat.ply".len(), &mut mem)?;
+        direct.push("splat.ply");
+        if std::fs::metadata(&direct).is_ok_and(|metadata| metadata.is_file()) {
+            Cow::Owned(direct)
+        } else {
+            let capacity = direct.capacity() as u64;
+            drop(direct);
+            mem.release(capacity);
+            Cow::Owned(find_init_ply_in_run(path, &mut mem, cancel)?)
+        }
+    } else {
+        return Err(err(
+            ErrorCode::UnsupportedFormat,
+            "init_ply",
+            "expected a .ply file or a directory containing splat.ply",
+        ));
+    };
+    let mut file = File::open(resolved.as_ref()).map_err(|error| open_err(&resolved, error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| open_err(&resolved, error))?;
+    if !metadata.is_file() {
+        return Err(err(
+            ErrorCode::UnsupportedFormat,
+            "init_ply",
+            "init PLY must be a regular file",
+        ));
+    }
+    let len = metadata.len();
+    if len > MAX_COLMAP_FILE_BYTES {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "file_size",
+            "init PLY exceeds the file size cap",
+        ));
+    }
+    let len = len as usize;
+    mem.charge_elems::<u8>(len, "ply_file")?;
+    cancel.check()?;
+    let mut bytes = reserve_native_ply_values(len)?;
+    bytes.resize(len, 0);
+    let mut hash = Sha256::new();
+    for chunk in bytes.chunks_mut(PLY_READ_CHUNK) {
+        cancel.check()?;
+        file.read_exact(chunk).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                err(
+                    ErrorCode::IntegrityMismatch,
+                    "init_ply",
+                    "PLY shortened during read",
+                )
+            } else {
+                open_err(&resolved, error)
+            }
+        })?;
+        hash.update(chunk);
+    }
+    cancel.check()?;
+    if file
+        .read(&mut [0])
+        .map_err(|error| open_err(&resolved, error))?
+        != 0
+    {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "init_ply",
+            "PLY grew during read",
+        ));
+    }
+    let model =
+        decode_native_splat_ply(&bytes, &resolved, max_rows as u64, &mut mem, Some(cancel))?;
+    Ok((model, hash.finalize().into()))
+}
+
+fn decode_native_splat_ply(
+    bytes: &[u8],
+    path: &Path,
+    max_rows: u64,
+    mem: &mut ParseMem,
+    cancel: Option<&CancelToken>,
+) -> Result<NativeSplatPly, spirula_core::DomainError> {
+    let path_label = path.to_str().unwrap_or("native splat PLY");
+    let view = PlyVertexView::parse(bytes, path_label, mem, cancel)?;
+    ensure_count(view.count, MAX_POINTS, "ply_splats")?;
+    ensure_count(view.count, max_rows, "init_ply_rows")?;
+    if !view.binary || view.types.iter().any(|ty| !matches!(ty, PlyType::F32)) {
+        return Err(err(
+            ErrorCode::UnsupportedFormat,
+            "ply_format",
+            "native splat PLY requires binary little-endian float32 properties",
+        ));
+    }
+    let rest_count = view.names.len().saturating_sub(SPLAT_PROPERTIES.len());
+    let basis = (0..=4)
+        .map(|degree| ColorBasis::try_new(degree, 0).expect("supported SH degree"))
+        .find(|basis| basis.row_floats() == rest_count)
+        .filter(|_| {
+            view.names.len() >= SPLAT_PROPERTIES.len()
+                && view.names[..9].iter().eq(SPLAT_PROPERTIES[..9].iter())
+                && view.names[9 + rest_count..]
+                    .iter()
+                    .eq(SPLAT_PROPERTIES[9..].iter())
+                && view.names[9..9 + rest_count]
+                    .iter()
+                    .enumerate()
+                    .all(|(index, property)| {
+                        property.strip_prefix("f_rest_").is_some_and(|suffix| {
+                            suffix.bytes().all(|byte| byte.is_ascii_digit())
+                                && (suffix.len() == 1 || !suffix.starts_with('0'))
+                                && suffix.parse::<usize>().ok() == Some(index)
+                        })
+                    })
+        })
+        .ok_or_else(|| {
+            splat_error(
+                "splat_properties",
+                "native splat PLY requires the reference SH property order",
+            )
+        })?;
+    let stride = (SPLAT_PROPERTIES.len() + rest_count) * size_of::<f32>();
+    let body = &bytes[view.data_off..];
+    let count = view.count as usize;
+    if count == 0 || count.checked_mul(stride) != Some(body.len()) {
+        return Err(splat_error(
+            "ply_splat_body",
+            "native splat PLY requires a nonempty and exact vertex payload",
+        ));
+    }
+
+    mem.charge_elems::<f32>(count * (14 + rest_count), "native_ply_model")?;
+    let mut cp = ParseCancel::new(cancel);
+    cp.poll_now()?;
+    let mut model = NativeSplatPly {
+        basis,
+        means: reserve_native_ply_values(count)?,
+        quats_wxyz: reserve_native_ply_values(count)?,
+        scales_log: reserve_native_ply_values(count)?,
+        opacities_logit: reserve_native_ply_values(count)?,
+        features_dc: reserve_native_ply_values(count)?,
+        features_sh: reserve_native_ply_values(count * rest_count)?,
+    };
+    let coeffs = basis.sh_cells();
+    let mut values = [0.0; SPLAT_PROPERTIES.len() + 3 * 24];
+    for row in body.chunks_exact(stride) {
+        cp.tick(1)?;
+        for (value, chunk) in values.iter_mut().zip(row.as_chunks::<4>().0) {
+            *value = f32::from_le_bytes(*chunk);
+            if !value.is_finite() {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "ply_splat",
+                    "native splat PLY requires finite float32 values",
+                ));
+            }
+        }
+        let opacity = 9 + rest_count;
+        model.means.push(values[..3].try_into().expect("mean"));
+        model.features_dc.push(values[6..9].try_into().expect("DC"));
+        for coeff in 0..coeffs {
+            for channel in 0..3 {
+                model.features_sh.push(values[9 + channel * coeffs + coeff]);
+            }
+        }
+        model.opacities_logit.push(values[opacity]);
+        model
+            .scales_log
+            .push(values[opacity + 1..opacity + 4].try_into().expect("scale"));
+        model.quats_wxyz.push(
+            values[opacity + 4..opacity + 8]
+                .try_into()
+                .expect("quaternion"),
+        );
+    }
+    cp.poll_now()?;
+    Ok(model)
+}
+
+fn reserve_native_ply_values<T>(count: usize) -> Result<Vec<T>, spirula_core::DomainError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count).map_err(|_| {
+        err(
+            ErrorCode::ValueOutOfRange,
+            "native_ply_model",
+            "native PLY tensor allocation failed",
+        )
+    })?;
+    if values.capacity() != count {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "native_ply_model",
+            "native PLY capacity differs from the admitted size",
+        ));
+    }
+    Ok(values)
+}
+
 fn write_f32(out: &mut Vec<u8>, value: f64) {
     out.extend_from_slice(&(value as f32).to_le_bytes());
 }
@@ -1011,11 +1384,233 @@ pub fn write_ply_splats_budgeted(
     Ok(())
 }
 
+fn native_splat_ply_header(
+    count: usize,
+    basis: ColorBasis,
+) -> Result<(String, u64), spirula_core::DomainError> {
+    use std::fmt::Write as _;
+
+    let stride = basis.row_floats();
+    if basis.sb_lobes() != 0 {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "ply_color_basis",
+            "native PLY export supports SH without spherical beta lobes",
+        ));
+    }
+    if count == 0 {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "ply_splat_size",
+            "native PLY export requires at least one active row",
+        ));
+    }
+    let mut header = format!("ply\nformat binary_little_endian 1.0\nelement vertex {count}\n");
+    for property in &SPLAT_PROPERTIES[..9] {
+        writeln!(header, "property float {property}").expect("string write");
+    }
+    for index in 0..stride {
+        writeln!(header, "property float f_rest_{index}").expect("string write");
+    }
+    for property in &SPLAT_PROPERTIES[9..] {
+        writeln!(header, "property float {property}").expect("string write");
+    }
+    header.push_str("end_header\n");
+    let bytes = (count as u64)
+        .checked_mul(((SPLAT_PROPERTIES.len() + stride) * 4) as u64)
+        .and_then(|body| body.checked_add(header.len() as u64))
+        .ok_or_else(|| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "ply_splat_size",
+                "native PLY file size overflow",
+            )
+        })?;
+    if bytes > MAX_COLMAP_FILE_BYTES {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "ply_splat_size",
+            format!("native PLY requires {bytes} bytes, file cap is {MAX_COLMAP_FILE_BYTES}"),
+        ));
+    }
+    Ok((header, bytes))
+}
+
+/// Calculate the exact output size subject to the native PLY format and file cap.
+pub fn native_splat_ply_file_bytes(
+    count: usize,
+    basis: ColorBasis,
+) -> Result<u64, spirula_core::DomainError> {
+    native_splat_ply_header(count, basis).map(|(_, bytes)| bytes)
+}
+
+/// Publish the active native rows using the reference full-SH PLY layout.
+pub fn write_native_splat_ply(
+    path: &Path,
+    tensors: ReferenceModelTensors<'_>,
+    count: usize,
+    basis: ColorBasis,
+    cancel: &CancelToken,
+) -> Result<(), spirula_core::DomainError> {
+    cancel.check()?;
+    let (header, bytes) = native_splat_ply_header(count, basis)?;
+    let stride = basis.row_floats();
+    if [
+        tensors.means.len(),
+        tensors.quats_wxyz.len(),
+        tensors.scales_log.len(),
+        tensors.opacities_logit.len(),
+        tensors.features_dc.len(),
+    ]
+    .into_iter()
+    .any(|len| len < count)
+        || count
+            .checked_mul(stride)
+            .is_none_or(|len| len > tensors.features_sh.len())
+    {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "ply_splat_size",
+            "invalid native PLY tensor shape",
+        ));
+    }
+    let path_label = path.to_string_lossy();
+    let map_write = |source| {
+        err_path(
+            ErrorCode::WriteFailed,
+            &path_label,
+            format!("native PLY write: {source}"),
+        )
+    };
+    publish_writer(
+        path,
+        PublishOptions::default().with_cancel(cancel),
+        |file| {
+            let mut writer = BufWriter::new(file);
+            writer.write_all(header.as_bytes()).map_err(map_write)?;
+            let mut poll = ParseCancel::new(Some(cancel));
+            for row in 0..count {
+                poll.tick(1)?;
+                let rest = &tensors.features_sh[row * stride..(row + 1) * stride];
+                let channel_major = (0..3).flat_map(|channel| rest.iter().skip(channel).step_by(3));
+                let values = tensors.means[row]
+                    .iter()
+                    .chain(&[0.0; 3])
+                    .chain(tensors.features_dc[row].iter())
+                    .chain(channel_major)
+                    .chain(std::iter::once(&tensors.opacities_logit[row]))
+                    .chain(tensors.scales_log[row].iter())
+                    .chain(&tensors.quats_wxyz[row]);
+                for &value in values {
+                    if !value.is_finite() {
+                        return Err(err(
+                            ErrorCode::ValueOutOfRange,
+                            "ply_splat",
+                            "native PLY requires finite float32 values",
+                        ));
+                    }
+                    writer.write_all(&value.to_le_bytes()).map_err(map_write)?;
+                }
+            }
+            writer.flush().map_err(map_write)?;
+            Ok(bytes)
+        },
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::temp_harness::TempHarness;
     use spirula_core::ErrorCode;
+
+    #[test]
+    fn ascii_number_does_not_validate_the_remaining_body() {
+        let mut body: &[u8] = b" 1.25 \xff";
+        assert_eq!(parse_ascii_f64(&mut body, "test").unwrap(), 1.25);
+        assert_eq!(body, b" \xff");
+        let error = parse_ascii_f64(&mut body, "test").unwrap_err();
+        assert_eq!(error.code(), ErrorCode::MalformedRecord);
+    }
+
+    #[test]
+    fn ft7_native_ply_preserves_full_sh_layout_and_active_rows() {
+        let temp = TempHarness::new().unwrap();
+        let path = temp.child("model.ply").unwrap();
+        let vectors = [
+            try_vec3(1.0, 2.0, 3.0).unwrap().cast::<f32>(),
+            try_vec3(0.0, 0.0, 0.0).unwrap().cast::<f32>(),
+        ];
+        let rest = [
+            10.0, 20.0, 30.0, 11.0, 21.0, 31.0, 12.0, 22.0, 32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0,
+        ];
+        let mut tensors = ReferenceModelTensors {
+            means: &vectors,
+            quats_wxyz: &[[1.0, 0.0, 0.0, 0.0], [0.0; 4]],
+            scales_log: &vectors,
+            opacities_logit: &[-1.0, 0.0],
+            features_dc: &vectors,
+            features_sh: &rest,
+        };
+        let basis = ColorBasis::try_new(1, 0).unwrap();
+        let cancel = CancelToken::new();
+        write_native_splat_ply(&path, tensors, 1, basis, &cancel).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            native_splat_ply_file_bytes(1, basis).unwrap(),
+            bytes.len() as u64
+        );
+        let header_end = bytes
+            .windows(11)
+            .position(|bytes| bytes == b"end_header\n")
+            .unwrap()
+            + 11;
+        let header = std::str::from_utf8(&bytes[..header_end]).unwrap();
+        assert!(header.contains("element vertex 1\n"));
+        assert!(header.contains("property float f_rest_8\nproperty float opacity\n"));
+        let row: Vec<_> = bytes[header_end..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        assert_eq!(
+            row,
+            [
+                1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 20.0, 21.0, 22.0,
+                30.0, 31.0, 32.0, -1.0, 1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0,
+            ]
+        );
+        tensors.opacities_logit = &[f32::NAN, 0.0];
+        assert_eq!(
+            write_native_splat_ply(&path, tensors, 1, basis, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ValueOutOfRange,
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn native_ply_file_cap_rejects_before_tensor_allocation() {
+        let basis = ColorBasis::try_new(3, 0).unwrap();
+        let row_bytes = (SPLAT_PROPERTIES.len() + basis.row_floats()) * 4;
+        let count = MAX_COLMAP_FILE_BYTES as usize / row_bytes;
+        assert_eq!(
+            native_splat_ply_file_bytes(0, basis).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+        assert!(native_splat_ply_file_bytes(1_000_000, basis).is_ok());
+        let error = native_splat_ply_file_bytes(count, basis).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+        assert_eq!(
+            error.context_value(spirula_core::ContextKey::Field),
+            Some("ply_splat_size")
+        );
+    }
 
     #[test]
     fn ascii_xyz_rgb() {

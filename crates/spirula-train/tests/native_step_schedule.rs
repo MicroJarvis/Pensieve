@@ -280,18 +280,16 @@ fn malformed_cancel_and_runtime_admission_boundaries() {
         };
         assert!(resolve_admitted_native_fp32_update(&bad, &model, 1., 0, &cancel).is_err());
     }
-    for field in [
-        "quantized",
-        "fused",
-        "birth",
-        "split",
-        "negative",
-        "nonfinite",
-    ] {
+    // FT6: fused request is admitted on the scalar FP32 path (explicit split).
+    let mut fused_ok = cfg.clone();
+    fused_ok.use_fused_proj_bwd_optim = true;
+    let (sched_fused, _) =
+        resolve_admitted_native_fp32_update(&fused_ok, &model, 1., 0, &cancel).unwrap();
+    assert!(sched_fused.use_fused_proj_bwd_optim);
+    for field in ["quantized", "birth", "split", "negative", "nonfinite"] {
         let mut bad = cfg.clone();
         match field {
             "quantized" => bad.quantization_level = 1,
-            "fused" => bad.use_fused_proj_bwd_optim = true,
             "birth" => bad.use_per_splat_bias_correction = true,
             "split" => bad.split_batch = true,
             "negative" => bad.features_dc_lr = -1.,

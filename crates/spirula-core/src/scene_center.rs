@@ -68,16 +68,18 @@ fn sample_step(n: usize, max_samples: usize) -> usize {
     }
 }
 
-fn median_of(mut values: Vec<f64>) -> f64 {
+fn median_of(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        0.5 * (values[mid - 1] + values[mid])
+    let even = values.len().is_multiple_of(2);
+    let (lower, upper, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
+    if even {
+        let lower = lower.iter().copied().max_by(f64::total_cmp).unwrap();
+        0.5 * (lower + *upper)
     } else {
-        values[mid]
+        *upper
     }
 }
 
@@ -97,14 +99,33 @@ fn mean_of(pos: &[[f64; 3]]) -> [f64; 3] {
 
 /// Weiszfeld geometric median from per-axis median init (~8 passes).
 pub fn geometric_median(points: &[[f64; 3]], max_samples: usize) -> Result<Vec3, DomainError> {
+    let step = sample_step(points.len(), max_samples);
+    let mut scratch = vec![0.0; points.len().div_ceil(step)];
+    geometric_median_with_scratch(points, step, &mut scratch, &mut || Ok(()))
+}
+
+fn geometric_median_with_scratch(
+    points: &[[f64; 3]],
+    step: usize,
+    scratch: &mut [f64],
+    check: &mut impl FnMut() -> Result<(), DomainError>,
+) -> Result<Vec3, DomainError> {
     if points.is_empty() {
         return try_vec3(0.0, 0.0, 0.0);
     }
-    let step = sample_step(points.len(), max_samples);
     let mut y = [0.0; 3];
     for d in 0..3 {
-        let col: Vec<f64> = points.iter().step_by(step).map(|p| p[d]).collect();
-        y[d] = median_of(col);
+        for (index, (value, point)) in scratch
+            .iter_mut()
+            .zip(points.iter().step_by(step))
+            .enumerate()
+        {
+            if index.is_multiple_of(4096) {
+                check()?;
+            }
+            *value = point[d];
+        }
+        y[d] = median_of(scratch);
     }
     for _ in 0..8 {
         let mut tx = 0.0;
@@ -113,7 +134,10 @@ pub fn geometric_median(points: &[[f64; 3]], max_samples: usize) -> Result<Vec3,
         let mut dinvs = 0.0;
         let mut num_zeros = 0usize;
         let mut cnt = 0usize;
-        for p in points.iter().step_by(step) {
+        for (index, p) in points.iter().step_by(step).enumerate() {
+            if index.is_multiple_of(4096) {
+                check()?;
+            }
             let dx = p[0] - y[0];
             let dy = p[1] - y[1];
             let dz = p[2] - y[2];
@@ -180,6 +204,52 @@ pub fn geometric_median(points: &[[f64; 3]], max_samples: usize) -> Result<Vec3,
     try_vec3(y[0], y[1], y[2])
 }
 
+/// Mark cameras within `threshold` times the median distance to the geometric
+/// median. Pass a finite positive threshold and one scratch and mask element per camera.
+pub fn camera_outlier_keep_mask(
+    positions: &[[f64; 3]],
+    threshold: f32,
+    scratch: &mut [f64],
+    keep: &mut [bool],
+    mut check: impl FnMut() -> Result<(), DomainError>,
+) -> Result<(), DomainError> {
+    if scratch.len() != positions.len() || keep.len() != positions.len() {
+        return Err(invalid(
+            "outlier_threshold",
+            "scratch and mask must match camera count",
+        ));
+    }
+    check()?;
+    let center = geometric_median_with_scratch(positions, 1, scratch, &mut check)?;
+    let distance = |point: &[f64; 3]| {
+        let dx = point[0] - center[0];
+        let dy = point[1] - center[1];
+        let dz = point[2] - center[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    for (index, (value, point)) in scratch.iter_mut().zip(positions).enumerate() {
+        if index.is_multiple_of(4096) {
+            check()?;
+        }
+        *value = distance(point);
+        if !value.is_finite() {
+            return Err(invalid(
+                "outlier_threshold",
+                "camera distance must be finite",
+            ));
+        }
+    }
+    let median_distance = median_of(scratch);
+    let cutoff = f64::from(threshold) * median_distance;
+    for (index, (keep, point)) in keep.iter_mut().zip(positions).enumerate() {
+        if index.is_multiple_of(4096) {
+            check()?;
+        }
+        *keep = median_distance == 0.0 || distance(point) <= cutoff;
+    }
+    check()
+}
+
 /// Camera origins from OpenGL c2w 3×4 rows (`[N*12]`).
 pub fn camera_positions(c2w: &[[f64; 12]]) -> Vec<[f64; 3]> {
     c2w.iter().map(|m| [m[3], m[7], m[11]]).collect()
@@ -223,7 +293,7 @@ pub fn focus_of_attention(c2w: &[[f64; 12]], init: [f64; 3]) -> Result<Vec3, Dom
         let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
             - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
             + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-        if !det.is_finite() || det.abs() < 1e-18 {
+        if !det.is_finite() || det.abs() < 1e-30 {
             break;
         }
         let inv = [
@@ -325,7 +395,7 @@ fn far_from_origin(pos: &[[f64; 3]], c: [f64; 3], threshold: f32, step: usize) -
         let dz = p[2] - c[2];
         dist.push((dx * dx + dy * dy + dz * dz).sqrt());
     }
-    let radius = median_of(dist);
+    let radius = median_of(&mut dist);
     (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() > f64::from(threshold) * radius
 }
 
@@ -428,6 +498,33 @@ mod tests {
         let c2w = [[1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]];
         let c = scene_center(CenterMode::PointMean, &c2w, &[]).unwrap();
         assert_eq!(vec3_array(&c), [2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn camera_focus_matches_reference_near_parallel_rays() {
+        let tilt = 1.0 / 4_294_967_296.0;
+        let cameras = [
+            [
+                1.0, 0.0, tilt, -1.0, 0.0, 1.0, 0.0, 0.0, -tilt, 0.0, 1.0, 0.0,
+            ],
+            [
+                1.0,
+                0.0,
+                -2.0 * tilt,
+                1.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                2.0 * tilt,
+                0.0,
+                1.0,
+                0.0,
+            ],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -3.0],
+        ];
+        let focus = scene_center(CenterMode::CameraFocus, &cameras, &[]).unwrap();
+        assert_eq!(vec3_array(&focus), [3.0, 0.0, -25_769_803_776.0]);
     }
 
     #[test]

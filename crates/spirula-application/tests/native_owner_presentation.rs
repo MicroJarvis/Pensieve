@@ -116,6 +116,10 @@ fn apply_event_transitions_and_blocks_progress_after_terminal() {
             prepared_digest: "prep".into(),
             max_steps: 2,
             mode: NativeOwnerBridgeMode::Cpu,
+            proj_bwd_optim_requested: "split",
+            proj_bwd_optim_executed: "explicit-split-projection-bwd-optim",
+            proj_bwd_optim_note:
+                "requested fused=false; executed explicit split projection-bwd then optim",
         },
     );
     let s = p.snapshot();
@@ -135,6 +139,7 @@ fn apply_event_transitions_and_blocks_progress_after_terminal() {
             splats: 4,
             active_sh: 1,
             elapsed_ms: 10,
+            gpu_work: None,
         },
     );
     assert_eq!(p.snapshot().step, 1);
@@ -162,6 +167,7 @@ fn apply_event_transitions_and_blocks_progress_after_terminal() {
             splats: 4,
             active_sh: 1,
             elapsed_ms: 1,
+            gpu_work: None,
         },
     );
     let s = p.snapshot();

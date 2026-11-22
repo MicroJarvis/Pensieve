@@ -34,6 +34,45 @@ fn deterministic_state_roundtrip_and_decode() {
 }
 
 #[test]
+fn progressive_rgb_preserves_odd_extent_box_weights_and_failure_state() {
+    let mut frame = spirula_io::LoadedRgbFrame {
+        frame_index: 2,
+        image_id: 3,
+        width: 5,
+        height: 3,
+        path: PathBuf::from("rgb.png"),
+        rgb: (0..3)
+            .flat_map(|row| (0..5).flat_map(move |column| [column * 10, row * 20, 7]))
+            .collect(),
+    };
+    let original = frame.clone();
+    let cancel = CancelToken::new();
+    assert_eq!(
+        frame
+            .downscale_training_rgb(2, 5, &cancel)
+            .unwrap_err()
+            .code(),
+        ErrorCode::AllocationFailed
+    );
+    assert_eq!(frame, original);
+    frame.downscale_training_rgb(2, 6, &cancel).unwrap();
+    assert_eq!((frame.width, frame.height), (2, 1));
+    assert_eq!(frame.rgb, [8, 20, 7, 32, 20, 7]);
+    assert_eq!(frame.frame_index, original.frame_index);
+    assert_eq!(frame.image_id, original.image_id);
+    assert_eq!(frame.path, original.path);
+    cancel.request(CancelReason::User);
+    assert_eq!(
+        frame
+            .downscale_training_rgb(2, 3, &cancel)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Canceled
+    );
+    assert_eq!(frame.rgb, [8, 20, 7, 32, 20, 7]);
+}
+
+#[test]
 fn pressure_trim_preserves_owned_rgb_and_schedule_across_cache_turnover() {
     let cancel = CancelToken::new();
     let mut parsed = dataset();

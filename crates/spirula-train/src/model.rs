@@ -1,14 +1,17 @@
 //! Native f32 model ownership for the reference strategy. This is distinct
 //! from the historical SH0/f64 `TrainableSplat` step and checkpoint. No implicit
 //! conversion between those contracts is provided.
-use nalgebra::{Quaternion, UnitQuaternion, Vector3};
+use nalgebra::{Quaternion, UnitQuaternion, Vector3, Vector4};
 use spirula_core::{
-    CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, TrainConfig, WorkingColorSpace,
+    CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, PointToSplatTransform, SH_C0,
+    TrainConfig, WorkingColorSpace,
 };
 use spirula_io::colmap::ColmapPoints3D;
+use spirula_io::{NativeSplatPly, PreparedDataset};
 
 pub use spirula_core::ReferenceModelTensors;
 
+use crate::initialization::{initialize_seed_points_with_layout, pick_ply_rows};
 use crate::{SeedInitialization, SeedLayout, initialize_seed_points};
 
 pub const REFERENCE_MODEL_CONTRACT: &str = "reference-f32-soa-v2";
@@ -26,6 +29,7 @@ fn error(field: &str, message: &str) -> DomainError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReferenceModelLayout {
     seed: SeedLayout,
+    ply_append: Option<SeedLayout>,
 }
 
 impl ReferenceModelLayout {
@@ -33,7 +37,29 @@ impl ReferenceModelLayout {
     /// create/re-sign a TrainPlan or claim lifecycle admission.
     pub fn for_points(source_count: usize, config: &TrainConfig) -> Result<Self, DomainError> {
         let seed = SeedLayout::for_points(source_count, config)?;
-        Ok(Self { seed })
+        Ok(Self {
+            seed,
+            ply_append: None,
+        })
+    }
+
+    pub fn for_prepared(
+        prepared: &PreparedDataset,
+        config: &TrainConfig,
+    ) -> Result<Self, DomainError> {
+        crate::native_production_init::admit_native_ply_config(config)?;
+        match (config.init_ply.is_empty(), prepared.init_ply()) {
+            (true, None) => Self::for_points(prepared.dataset().points.num(), config),
+            (false, Some(ply)) => {
+                let (seed, ply_append) =
+                    SeedLayout::for_ply(ply.means.len(), prepared.dataset().points.num(), config)?;
+                Ok(Self { seed, ply_append })
+            }
+            _ => Err(error(
+                "init_ply",
+                "prepared PLY does not match the effective config",
+            )),
+        }
     }
 
     pub fn source_count(self) -> usize {
@@ -82,6 +108,13 @@ pub struct ReferenceSplatModel {
     retained_host_bytes: u64,
 }
 
+pub(crate) type RefinementGeometry<'model> = (
+    &'model mut [Vector3<f32>],
+    &'model mut [Vector3<f32>],
+    &'model [[f32; 4]],
+    &'model [f32],
+);
+
 impl ReferenceSplatModel {
     pub fn initialize(
         points: &ColmapPoints3D,
@@ -113,6 +146,92 @@ impl ReferenceSplatModel {
                 "seed layout differs from effective configuration",
             ));
         }
+        Self::try_from_layout_seed(layout, seed, max_retained_bytes, cancel)
+    }
+
+    pub(crate) fn initialize_from_ply(
+        ply: &NativeSplatPly,
+        points: &ColmapPoints3D,
+        layout: ReferenceModelLayout,
+        config: &TrainConfig,
+        max_host_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        cancel.check()?;
+        if layout.initialization_peak_bytes() > max_host_bytes {
+            return Err(DomainError::try_new(
+                ErrorCode::AllocationFailed,
+                "PLY model payload exceeds initialization budget",
+            )
+            .expect("message")
+            .with_context(ContextKey::Field, "init_ply")
+            .expect("field"));
+        }
+        let scale = config.relative_scale.unwrap_or(1.0);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(error(
+                "relative_scale",
+                "PLY scale must be finite and positive",
+            ));
+        }
+        let log_scale = scale.max(1e-12).ln();
+        let color_transform = PointToSplatTransform::from_config(config)?;
+        let ply_count = layout.count() - layout.ply_append.map_or(0, |append| append.count);
+        let selected = pick_ply_rows(&ply.opacities_logit, ply_count, cancel)?;
+        let mut seed = SeedInitialization::zeroed(layout.seed, cancel)?;
+        let source_stride = ply.basis.row_floats();
+        let output_stride = layout.basis().row_floats();
+        let copied = source_stride.min(output_stride);
+        let sh0 = SH_C0 as f32;
+        for row in 0..ply_count {
+            if row.is_multiple_of(1024) {
+                cancel.check()?;
+            }
+            let source = selected.get(row).copied().unwrap_or(row);
+            seed.means[row] = scale * Vector3::from(ply.means[source]);
+            seed.scales_log[row] = Vector3::from(ply.scales_log[source]).add_scalar(log_scale);
+            let quat = Vector4::from(ply.quats_wxyz[source]);
+            seed.quats_wxyz[row] = (quat / quat.norm().max(1e-12)).into();
+            seed.opacities_logit[row] = ply.opacities_logit[source];
+            let rgb = Vector3::from(ply.features_dc[source]).map(|value| value.mul_add(sh0, 0.5));
+            seed.features_dc[row] = color_transform.apply(rgb)?.add_scalar(-0.5) / sh0;
+            seed.features_sh[row * output_stride..row * output_stride + copied].copy_from_slice(
+                &ply.features_sh[source * source_stride..source * source_stride + copied],
+            );
+        }
+        drop(selected);
+        if let Some(append) = layout.ply_append {
+            let tail = initialize_seed_points_with_layout(
+                points,
+                config,
+                append,
+                max_host_bytes - layout.storage_payload_bytes(),
+                cancel,
+            )?;
+            for (index, row) in (ply_count..layout.count()).enumerate() {
+                if index.is_multiple_of(1024) {
+                    cancel.check()?;
+                }
+                seed.means[row] = tail.means[index];
+                seed.quats_wxyz[row] = tail.quats_wxyz[index];
+                seed.scales_log[row] = tail.scales_log[index];
+                seed.opacities_logit[row] = tail.opacities_logit[index];
+                seed.features_dc[row] = tail.features_dc[index];
+                seed.features_sh[row * output_stride..(row + 1) * output_stride].copy_from_slice(
+                    &tail.features_sh[index * output_stride..(index + 1) * output_stride],
+                );
+            }
+            seed.rng_draws = tail.rng_draws;
+        }
+        Self::try_from_layout_seed(layout, seed, max_host_bytes, cancel)
+    }
+
+    fn try_from_layout_seed(
+        layout: ReferenceModelLayout,
+        seed: SeedInitialization,
+        max_retained_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
         let capacity = layout.capacity();
         let color_len = capacity
             .checked_mul(layout.basis().row_floats())
@@ -213,10 +332,46 @@ impl ReferenceSplatModel {
         }
     }
 
+    /// Mutable higher-SH row storage for level-1 packed hydrate/encode.
+    pub(crate) fn features_sh_mut(&mut self) -> &mut [f32] {
+        &mut self.tensors.features_sh
+    }
+
+    pub(crate) fn stage_refinement(&self, cancel: &CancelToken) -> Result<Self, DomainError> {
+        use crate::native_owner_refinement::copy_rows;
+        Ok(Self {
+            layout: self.layout,
+            tensors: SeedInitialization {
+                means: copy_rows(&self.tensors.means, cancel)?,
+                quats_wxyz: copy_rows(&self.tensors.quats_wxyz, cancel)?,
+                scales_log: copy_rows(&self.tensors.scales_log, cancel)?,
+                opacities_logit: copy_rows(&self.tensors.opacities_logit, cancel)?,
+                features_dc: copy_rows(&self.tensors.features_dc, cancel)?,
+                features_sh: copy_rows(&self.tensors.features_sh, cancel)?,
+                layout: self.tensors.layout,
+                rng_draws: self.tensors.rng_draws,
+            },
+            retained_host_bytes: self.retained_host_bytes,
+        })
+    }
+
+    pub(crate) fn finish_growth(&mut self, count: usize) {
+        debug_assert!((self.layout.count()..=self.layout.capacity()).contains(&count));
+        self.layout.seed.count = count;
+    }
+
+    pub(crate) fn refinement_geometry(&mut self) -> RefinementGeometry<'_> {
+        (
+            &mut self.tensors.means,
+            &mut self.tensors.scales_log,
+            &self.tensors.quats_wxyz,
+            &self.tensors.opacities_logit,
+        )
+    }
+
     /// Apply the parameter half of pinned long-axis split relocation. The
     /// caller must stage optimizer state separately and publish both owners at
     /// one transaction boundary.
-    #[allow(dead_code)]
     pub(crate) fn apply_long_axis_split_rows(
         &mut self,
         donors: &[u32],
@@ -234,22 +389,24 @@ impl ReferenceSplatModel {
         let n = self.layout.count();
         let cap = self.layout.capacity();
         let stride = self.layout.basis().row_floats();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = crate::native_owner_refinement::zero_rows(cap, false)?;
         for (i, (&src, &dst)) in donors.iter().zip(destinations).enumerate() {
             if i.is_multiple_of(256) {
                 cancel.check()?;
             }
             let (src, dst) = (src as usize, dst as usize);
-            if src >= n || dst >= cap || src == dst || !seen.insert(src) || !seen.insert(dst) {
+            if src >= n || dst >= cap || src == dst || seen[src] || seen[dst] {
                 return Err(error("split", "split row indices"));
             }
+            seen[src] = true;
+            seen[dst] = true;
         }
         for (&src, &dst) in donors.iter().zip(destinations) {
             let (src, dst) = (src as usize, dst as usize);
             let scale = self.tensors.scales_log[src];
             let max_scale = scale.x.max(scale.y).max(scale.z);
-            let d = 00.5 * max_scale.exp();
-            let (kl, ks) = (00.5_f32.ln(), 0.85_f32.ln());
+            let d = 0.5 * max_scale.exp();
+            let (kl, ks) = (0.5_f32.ln(), 0.85_f32.ln());
             let mut next = scale;
             let mut delta = Vector3::zeros();
             if scale.x > scale.y && scale.x > scale.z {
@@ -267,8 +424,20 @@ impl ReferenceSplatModel {
             let delta = uq.transform_vector(&delta);
             let mean = self.tensors.means[src];
             let opacity = self.tensors.opacities_logit[src];
-            let p = 1.0 / (1.0 + (-opacity).exp());
-            let new_opacity = (opacity_k / (1.0 + p - opacity_k)).ln();
+            let new_opacity = opacity_k.ln()
+                - if opacity < -80.0 {
+                    -opacity
+                } else {
+                    (1.0 + (-opacity).exp() - opacity_k).ln()
+                };
+            if !(mean - delta)
+                .iter()
+                .chain((mean + delta).iter())
+                .all(|v| v.is_finite())
+                || !new_opacity.is_finite()
+            {
+                return Err(error("split", "split produced nonfinite geometry"));
+            }
             self.tensors.means[src] = mean - delta;
             self.tensors.means[dst] = mean + delta;
             self.tensors.scales_log[src] = next;
@@ -286,22 +455,38 @@ impl ReferenceSplatModel {
 
     /// Infallible publication after native update validated the complete staged
     /// payload. Retains the six allocations and the original layout/seed facts.
-    pub(crate) fn commit_native_rows(&mut self, packed: &[u8], d: usize) {
+    pub(crate) fn commit_native_rows(
+        &mut self,
+        packed: &[u8],
+        d: usize,
+        words: usize,
+        rows: usize,
+    ) {
         use crate::native_update::get_f32;
-        let stride = d - 14;
-        for i in 0..self.layout.capacity() {
-            let at = 4 * i * (4 * d + 4);
+        self.commit_native_values(d, rows, |row, column| {
+            get_f32(packed, 4 * (row * words + column))
+        });
+    }
+
+    pub(crate) fn commit_native_values(
+        &mut self,
+        dimension: usize,
+        rows: usize,
+        get: impl Fn(usize, usize) -> f32,
+    ) {
+        let stride = dimension - 14;
+        for i in 0..rows {
             for j in 0..3 {
-                self.tensors.means[i][j] = get_f32(packed, at + 4 * j);
-                self.tensors.scales_log[i][j] = get_f32(packed, at + 4 * (7 + j));
-                self.tensors.features_dc[i][j] = get_f32(packed, at + 4 * (11 + j));
+                self.tensors.means[i][j] = get(i, j);
+                self.tensors.scales_log[i][j] = get(i, 7 + j);
+                self.tensors.features_dc[i][j] = get(i, 11 + j);
             }
             for j in 0..4 {
-                self.tensors.quats_wxyz[i][j] = get_f32(packed, at + 4 * (3 + j));
+                self.tensors.quats_wxyz[i][j] = get(i, 3 + j);
             }
-            self.tensors.opacities_logit[i] = get_f32(packed, at + 40);
+            self.tensors.opacities_logit[i] = get(i, 10);
             for j in 0..stride {
-                self.tensors.features_sh[i * stride + j] = get_f32(packed, at + 4 * (14 + j));
+                self.tensors.features_sh[i * stride + j] = get(i, 14 + j);
             }
         }
     }
@@ -341,5 +526,8 @@ mod tests {
         assert_eq!(t.features_dc[0], t.features_dc[1]);
         assert!(t.scales_log[0].x < 0.);
         assert_eq!(t.scales_log[0], t.scales_log[1]);
+        for &opacity in t.opacities_logit {
+            assert!((opacity - (1.0_f32 / 3.0).ln()).abs() < 1e-6);
+        }
     }
 }

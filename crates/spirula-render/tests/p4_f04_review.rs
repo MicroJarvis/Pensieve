@@ -53,6 +53,7 @@ fn full_tile_fixture(width: u32, height: u32, depths: &[f64]) -> TileBins {
         inclusive_offsets: (1..=depths.len())
             .map(|n| (n * tile_count) as u32)
             .collect(),
+        training_tile_mask: None,
     };
     bins.validate().unwrap();
     bins

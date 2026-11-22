@@ -5,8 +5,12 @@
 //! state is only an epoch view for the existing loader/trace; it cannot resume
 //! this schedule without the separate persistent MT/group state.
 use crate::native_remainder_sort::{Remainder, sort_remainders};
+use crate::sampler_trace::SamplerTraceBoundary;
 use crate::{ParsedDataset, SamplerState};
 use spirula_core::{CameraModel, CancelToken, ContextKey, DomainError, ErrorCode};
+
+mod deficit;
+pub use deficit::{DeficitSamplingConfig, DeficitViewStat, NativeDeficitSchedule};
 
 fn error(code: ErrorCode, message: &str) -> DomainError {
     DomainError::try_new(code, message)
@@ -16,13 +20,13 @@ fn error(code: ErrorCode, message: &str) -> DomainError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Mt64 {
+pub(crate) struct Mt64 {
     words: [u64; 312],
     cursor: usize,
     draws: u64,
 }
 impl Mt64 {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let mut words = [0; 312];
         words[0] = seed;
         for i in 1..312 {
@@ -36,7 +40,7 @@ impl Mt64 {
             draws: 0,
         }
     }
-    fn next(&mut self) -> Result<u64, DomainError> {
+    pub(crate) fn next(&mut self) -> Result<u64, DomainError> {
         let draws = self
             .draws
             .checked_add(1)
@@ -94,6 +98,19 @@ pub struct NativeUniformSchedule {
     epoch: u64,
     batch_size: usize,
     step_ends: Vec<usize>,
+}
+
+#[derive(Debug)]
+pub struct NativeUniformSamplerSnapshot {
+    schedule: NativeUniformSchedule,
+    view: SamplerState,
+    trace: SamplerTraceBoundary,
+}
+
+impl NativeUniformSamplerSnapshot {
+    pub fn restore(self) -> (NativeUniformSchedule, SamplerState, SamplerTraceBoundary) {
+        (self.schedule, self.view, self.trace)
+    }
 }
 
 fn copy<T: Copy>(values: &[T], cancel: &CancelToken) -> Result<Vec<T>, DomainError> {
@@ -179,6 +196,18 @@ impl NativeUniformSchedule {
                 "sampler host budget rejected before allocation",
             ));
         }
+        let mut result = Self::rewound_groups(dataset, seed, batch_size, cancel)?;
+        let view = result.build_epoch(cancel)?; // schedule builder shuffles again
+        Ok((result, view))
+    }
+
+    fn rewound_groups(
+        dataset: &ParsedDataset,
+        seed: u64,
+        batch_size: usize,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        let n = dataset.split.train.len();
         if seed == 0 {
             return Err(error(
                 ErrorCode::UnimplementedOption,
@@ -245,8 +274,7 @@ impl NativeUniformSchedule {
             step_ends: Vec::new(),
         };
         result.shuffle_groups(cancel)?; // constructor IndexGroup::rewind
-        let view = result.build_epoch(cancel)?; // schedule builder shuffles again
-        Ok((result, view))
+        Ok(result)
     }
     fn shuffle_groups(&mut self, cancel: &CancelToken) -> Result<(), DomainError> {
         for span in self.offsets.windows(2) {
@@ -422,11 +450,17 @@ impl NativeUniformSchedule {
                 "next epoch exceeds sampler budget",
             ));
         }
-        let epoch = self
-            .epoch
+        let mut next = self.copy_for_epoch(self.next_epoch_number()?, cancel)?;
+        let view = next.build_epoch(cancel)?;
+        Ok((next, view))
+    }
+    fn next_epoch_number(&self) -> Result<u64, DomainError> {
+        self.epoch
             .checked_add(1)
-            .ok_or_else(|| error(ErrorCode::ValueOutOfRange, "sampler epoch overflow"))?;
-        let mut next = Self {
+            .ok_or_else(|| error(ErrorCode::ValueOutOfRange, "sampler epoch overflow"))
+    }
+    fn copy_for_epoch(&self, epoch: u64, cancel: &CancelToken) -> Result<Self, DomainError> {
+        Ok(Self {
             rng: self.rng.clone(),
             grouped: copy(&self.grouped, cancel)?,
             offsets: copy(&self.offsets, cancel)?,
@@ -434,9 +468,7 @@ impl NativeUniformSchedule {
             epoch,
             batch_size: self.batch_size,
             step_ends: Vec::new(),
-        };
-        let view = next.build_epoch(cancel)?;
-        Ok((next, view))
+        })
     }
     pub fn clone_epoch_view(
         view: &SamplerState,
@@ -448,6 +480,71 @@ impl NativeUniformSchedule {
             epoch: view.epoch,
             cursor: view.cursor,
             frame_indices: copy(&view.frame_indices, cancel)?,
+        })
+    }
+    pub fn snapshot_host_bytes(&self) -> u64 {
+        self.snapshot_bytes_for_epoch_len(self.grouped.len())
+    }
+    /// Snapshot charge for a realized epoch, including a cropped deficit epoch.
+    pub fn snapshot_host_bytes_for_view(&self, view: &SamplerState) -> u64 {
+        self.snapshot_bytes_for_epoch_len(view.frame_indices.len())
+    }
+    fn snapshot_bytes_for_epoch_len(&self, epoch_len: usize) -> u64 {
+        let indices = self.grouped.len() as u64
+            + self.offsets.len() as u64
+            + self.step_ends.len() as u64
+            + epoch_len as u64;
+        size_of::<NativeUniformSamplerSnapshot>() as u64 + indices * size_of::<usize>() as u64
+    }
+    pub fn snapshot(
+        &self,
+        view: &SamplerState,
+        trace: &SamplerTraceBoundary,
+        max_snapshot_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<NativeUniformSamplerSnapshot, DomainError> {
+        cancel.check()?;
+        let epoch_len = view.frame_indices.len();
+        let deficit = trace.admit().deficit_sampling;
+        let valid_epoch_len = if deficit {
+            self.batch_size == 1 && (1..=2 * self.grouped.len()).contains(&epoch_len)
+        } else {
+            epoch_len == self.grouped.len()
+        };
+        if view.version != 1
+            || view.seed != self.seed
+            || view.epoch != self.epoch
+            || !valid_epoch_len
+            || view.cursor > epoch_len
+            || trace.admit().train_batch_size != self.batch_size
+        {
+            return Err(error(
+                ErrorCode::InvalidState,
+                "sampler epoch view or trace does not match the schedule",
+            ));
+        }
+        if !deficit && view.cursor < epoch_len {
+            self.next_batch_count(view.cursor)?;
+        }
+        let trace = trace.clone_idle()?;
+        if self.snapshot_host_bytes_for_view(view) > max_snapshot_bytes {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "sampler snapshot exceeds host budget",
+            ));
+        }
+        Ok(NativeUniformSamplerSnapshot {
+            schedule: Self {
+                rng: self.rng.clone(),
+                grouped: copy(&self.grouped, cancel)?,
+                offsets: copy(&self.offsets, cancel)?,
+                seed: self.seed,
+                epoch: self.epoch,
+                batch_size: self.batch_size,
+                step_ends: copy(&self.step_ends, cancel)?,
+            },
+            view: Self::clone_epoch_view(view, cancel)?,
+            trace,
         })
     }
     pub fn batch_size(&self) -> usize {

@@ -10,6 +10,7 @@ fn f(i:u32)->f32 {return bitcast<f32>(src[i]);}
 fn finite(v:f32)->bool {return abs(v)<=3.402823466e38;}
 fn soff()->u32 {return 16u+16u*p.sources;}
 fn roff()->u32 {return soff()+4u*p.pairs;}
+fn micro_bit(x: u32, y: u32) -> u32 { return 1u << (2u * (y / 8u % 2u) + x / 8u % 2u); }
 fn moff()->u32 {return src[12];}
 fn counters()->u32 {return 8u*p.sources;}
 fn invalid(){atomicOr(&dst[counters()+7u],1u);}
@@ -72,7 +73,9 @@ fn raster_max(pixel:u32) {
     let map_v=f(moff()+pixel);
     if !finite(map_v) {invalid();return;}
     var T=1.0;
+    let micro = micro_bit(x, y);
     for(var j=begin;j<begin+count;j++) {
+        if src[15] != 0u && (src[soff() + 4u * j] & micro) == 0u { continue; }
         let source=src[soff()+4u*j+2u];let at=16u+16u*source;
         let a=alpha(at,px);
         if a<=cutoff {atomicAdd(&dst[counters()+1u],1u);continue;}
@@ -112,7 +115,9 @@ fn raster_score(@builtin(workgroup_id) group:vec3<u32>,
         if !finite(map_v) {invalid();live=false;}
     }
     var T=1.0;
+    let micro = micro_bit(bx, by);
     for(var j=begin;j<begin+count;j++) {
+        if src[15] != 0u && (src[soff() + 4u * j] & micro) == 0u { continue; }
         let source=src[soff()+4u*j+2u];let at=16u+16u*source;
         var vis=0.0;var contributes=0u;
         if live {

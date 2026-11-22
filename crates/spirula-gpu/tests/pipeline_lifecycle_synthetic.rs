@@ -197,6 +197,7 @@ fn cached_pipeline_preserves_fault_for_next_resource_scope() {
 #[test]
 fn synthetic_pipeline_key_fields_and_cache_hit() {
     let mut ctx = open_ctx();
+    assert_eq!(ctx.pipeline_cache_stats().successful_build_ns, 0);
     let base = AFFINE_U32_WGSL;
     let a = ctx
         .obtain_compute_pipeline(affine_desc(
@@ -222,6 +223,10 @@ fn synthetic_pipeline_key_fields_and_cache_hit() {
     let stats_hit = ctx.pipeline_cache_stats();
     assert_eq!(stats_hit.hits, 1);
     assert_eq!(stats_hit.misses, 1);
+    assert_eq!(
+        stats_hit.successful_build_ns,
+        stats_after_miss.successful_build_ns
+    );
 
     // spec MODE
     let b = ctx
@@ -284,11 +289,13 @@ fn synthetic_pipeline_key_fields_and_cache_hit() {
     assert_ne!(a.key().bind_layout_version, v2.key().bind_layout_version);
     let after_v2 = ctx.pipeline_cache_stats();
     assert!(after_v2.misses > before_v2.misses);
+    assert!(after_v2.successful_build_ns >= before_v2.successful_build_ns);
     // unsupported epoch → typed reject
     let err = ctx
         .obtain_compute_pipeline(affine_desc(base, AFFINE_U32_ENTRY, 0, 99))
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(ctx.pipeline_cache_stats(), after_v2);
 
     // same key, different source body → digest miss / rebuild (no quiet reuse)
     let mutated = format!("{base}\n// body-change-marker\n");
@@ -303,7 +310,21 @@ fn synthetic_pipeline_key_fields_and_cache_hit() {
         .unwrap();
     let after = ctx.pipeline_cache_stats();
     assert!(after.misses > before.misses);
+    assert!(after.successful_build_ns >= before.successful_build_ns);
+    assert!(after.successful_build_ns > 0);
     assert_ne!(a.id(), f.id());
+    ctx.reopen_synthetic(
+        &CapabilityRequest::diagnose_default(),
+        sample_adapter(),
+        false,
+    )
+    .unwrap();
+    let reopened = ctx.pipeline_cache_stats();
+    assert_eq!(reopened.successful_build_ns, after.successful_build_ns);
+    assert_eq!(
+        (reopened.hits, reopened.misses, reopened.entries),
+        (0, 0, 0)
+    );
 }
 
 #[test]

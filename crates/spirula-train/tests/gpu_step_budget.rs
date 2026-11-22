@@ -263,9 +263,11 @@ fn loss_budget_includes_live_forward_and_staging_and_failure_can_retry() {
     .unwrap();
     // The graph fits this budget on its own. It cannot also cover the model,
     // request, saved GPU forward output, f64 target and f32 conversion buffers.
-    let graph_only = rgb
-        .host_peak_bytes
-        .max(rgb.retained_host_bytes + ssim.host_peak_bytes + 2 * ssim.retained_host_bytes);
+    let pixels = u64::from(frame.width) * u64::from(frame.height);
+    let ssim_peak = ssim
+        .host_peak_bytes_with_external_gradients(pixels)
+        .unwrap();
+    let graph_only = rgb.host_peak_bytes.max(rgb.retained_host_bytes + ssim_peak);
     let parameters = step.parameters.clone();
     let adam = step.adam.clone();
     let error = step

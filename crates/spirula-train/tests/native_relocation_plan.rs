@@ -72,3 +72,46 @@ fn no_dead_or_no_positive_donor_is_a_safe_empty_plan() {
     assert!(p.destinations.is_empty());
     assert_eq!(p.split_budget, 0);
 }
+
+#[test]
+fn relocation_at_capacity_never_uses_dead_or_zero_weight_donors() {
+    let inputs = [
+        RelocationPlanInput {
+            score: 0.0,
+            dead: false,
+            oversize: 0.0,
+        },
+        RelocationPlanInput {
+            score: 1.0,
+            dead: true,
+            oversize: 0.0,
+        },
+        RelocationPlanInput {
+            score: 1.0,
+            dead: false,
+            oversize: 0.0,
+        },
+        RelocationPlanInput {
+            score: 1.0,
+            dead: true,
+            oversize: 0.0,
+        },
+    ];
+    let plan = plan_relocation(
+        &inputs,
+        4,
+        4,
+        5,
+        4,
+        1.0,
+        RelocationPlanBudget {
+            max_sources: 4,
+            max_host_bytes: 1024,
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(plan.num_dead, 2);
+    assert_eq!(plan.donors, [2]);
+    assert_eq!(plan.destinations, [1]);
+}

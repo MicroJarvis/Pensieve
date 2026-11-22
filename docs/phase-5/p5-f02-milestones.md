@@ -34,8 +34,8 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
 | M3 | 默认 step 调度与采样 | S04.1–S04.3 的默认路径部分 | M1、M2 | §6 检查点 B 前半 | 进行中 |
 | M4 | 默认 FP32 非 fused 固定数量闭环，并切换默认训练入口 | S05.1–S05.2、S06.1、S07.2、S08.1–S08.2 的默认路径部分 | M2、M3 | §6 检查点 B | 进行中 |
 | M5 | 设备常驻与提交/失败契约 | S09.1–S09.2 | M4 | §6 检查点 B 补充 | 进行中 |
-| M6 | 默认 appearance、量化与执行变体 | S10.1、S11.1–S11.2 的默认路径部分，S04.3 appearance beta | M4（M5 可并行） | §6 检查点 C 中属于 P5-F02 的部分 | 未开始 |
-| M7 | S00–S11 可选分支闭账与 P5-F02 出口审计 | S01–S11 全部非默认可达分支 | M1–M6 | §6 检查点 E 中属于 P5-F02 的部分 | 未开始 |
+| M6 | 默认 appearance、量化与执行变体 | S10.1、S11.1–S11.2 的默认路径部分，S04.3 appearance beta | M4（M5 可并行） | §6 检查点 C 中属于 P5-F02 的部分 | 进行中 |
+| M7 | S00–S11 可选分支闭账与 P5-F02 出口审计 | S01–S11 全部非默认可达分支 | M1–M6 | §6 检查点 E 中属于 P5-F02 的部分 | 进行中 |
 
 “默认路径”指已有[字段账本](reference-field-ledger.md)与 C++ 有效配置记录中，benchmark 数据在固定参考默认 medium 配置下实际触发
 的分支。只在其他 quality 或显式覆写下可达的分支都归 M7。M4 固定数量 recipe
@@ -43,7 +43,7 @@ opt-in 原生路径或独立 seam。默认 `TrainingWorker` 仍走历史 SH0/f64
 参考允许的覆写。
 
 状态列沿用主计划的五个状态词，但只记录里程碑进度，不进入
-`spirula-xtask docs` 的功能表解析。M2–M5 标为“进行中”是因为已有先行证据，
+`spirula-xtask docs` 的功能表解析。M2–M7 标为“进行中”是因为已有实现或先行证据，
 它们的关闭仍须等待前置里程碑关闭。
 
 ## 3. 里程碑关闭规则
@@ -151,6 +151,21 @@ observer/profile 构建凭据、字段账本扩展为分支账本、全 quality 
 | M2-AC5 | KNN 在小样本上与穷举结果一致；benchmark 规模点云有内存和时间记录 | 对照与测量报告 |
 | M2-AC6 | 损坏、取消、超预算不推进 sampler；导出尺寸不足在训练开始前报告 | 故障注入测试 |
 
+2026-11-18，CPU 专项复核 `prepared_dataset` 11/11、
+`ft2_native_initialization` 1/1、`seed_initialization` 13/13。
+Truck 的 136029 个 COLMAP 点使用生产 KNN，预测工作载荷上界 1784761 字节，
+借用的 f32 坐标另计 1632348 字节。两次 debug 测量耗时 2061 和 2067 ms。
+采样期间 Metal 正式训练在运行，耗时用于登记工作量。小样本穷举和初始化 golden
+均通过。正式入口现用 PLY writer 的精确大小公式在首步前检查输出容量，CPU
+覆盖上限拒绝、实际文件大小和既有留出评估及保存流程。新增提交候选的完整 GPU
+验证等待当前正式训练结束后执行。
+
+同日补齐 M2-AC3 的活性几何输入身份。正式入口在生成计划前将深度与法线图的
+帧索引和内容哈希纳入 prepared digest。训练 owner 核对接手的文件身份，之后在每次
+读取时验证文件内容。无活性几何图的训练沿用已有 digest。`prepared_dataset` 12/12
+通过，包括同字节长度的有效 PNG 替换和目录迁移。深度与法线 owner 的 CPU 测试
+19/19 通过，包括在解码前拒绝同长度改写。
+
 ### M3 默认 step 调度与采样（S04 默认路径）
 
 目标：默认 recipe 的每步 frame/slot/divisor/LR/SH/触发谓词与参考一致，
@@ -180,6 +195,60 @@ sampler 状态完整可表示。
 | M3-AC3 | 失败重试、取消和预取乱序不提前提交 sampler | 故障注入测试 |
 | M3-AC4 | DISK 顺序差异有明确条目和影响说明，不写成参考等价 | 随机源/差异登记检查 |
 | M3-AC5 | sampler 状态往返后，后续 N 步 trace 与未中断运行相同 | 往返测试 |
+
+2026-11-18，生产 owner 提供 uniform 采样的有界内存快照。快照保存完整 MT64、
+分组顺序和边界、批次端点、当前 epoch 排列与游标以及 trace 的提交数和事件序号。
+捕获要求 trace 已结束本步事务。`cargo test --offline -p spirula-io --test native_uniform_schedule`
+通过 7/7。B1 和异尺寸 B5 在事务中止后捕获，从 epoch 中段及耗尽边界恢复，
+连续跨过两个 epoch 切换，后续 issued/completed/consumed/committed 事件逐项一致。
+同时覆盖在途拒绝、预取消和预算差一字节。owner CPU 回归验证了提交状态与下一帧。
+
+2026-11-19，M3.5 增加正式 FP32/B1 deficit owner 的有界内存往返。
+从裁剪 epoch 第 1 个已消费项恢复，后续 11 步跨分辨率切换及下一次 epoch 回绕，
+issued/completed/consumed/committed 后缀与连续训练逐项一致。第 100 步发布
+stats 后取消并快照，恢复后保留两张表和中止前已发出的事件序号。拒绝路径
+覆盖在途、预取消、跨 prepared 输入/plan/seed、错步及预算差一字节。
+单作业 CPU 验证通过 IO `native_uniform_schedule`（7 项）和
+`native_deficit_schedule`（4 项），以及 train `cpu_deficit_`（2 项）与
+`cpu_progressive_deficit_cuts_a_shuffled_epoch_at_the_resolution_boundary`（1 项）。
+契约见 [deficit 采样快照](native-model-owner-step.md#m35-deficit-采样快照)。
+P5-F05 落盘、新进程恢复及 progressive+deficit 下一正式阶段的直接 C++ 对照仍待验收。
+
+CPU owner 另跑 21 步 `seven_seed42`。issued、completed、consumed、committed
+逐项匹配固定 C++ CPU/uniform 捕获的帧序和同步消费边界，覆盖 3 个 epoch。
+`TrainerCore.cpp` 的 SH 升级与监督暖启动，以及 `EngineConfig.h` 的增长谓词
+以相同逻辑步核对。该用例在逻辑步 14 提交首次实际增长，在第 21 次提交结束，
+并保留 30000 步 LR 时域。覆盖范围为受控 CPU/uniform/B1。
+
+正式 owner 从 prepared 输入取得 `train_frame_scale`，供学习率、正则和噪声调度使用。
+`TrainerCore.cpp:1036` 和 `:1434` 规定启用自动尺度时沿用数据集尺度，关闭时
+调度使用 1.0。CPU 回归覆盖尺度 2.5 对均值学习率和 MCMC 尺度正则的影响，
+以及关闭自动尺度的路径。
+
+B1、RGB FP32 路径接入渐进分辨率。固定 `src/data/ResolutionSchedule.h` 和
+`TrainerCore.cpp:1400` 把自动或显式切换点对齐到最近的 epoch 边界，同一边界
+取更细的分辨率。`DataManager.cpp::scale_batch` 将尺寸按除数向下取整，
+至少保留一个像素，内参按实际横纵比例缩放；RGB 复用 IO 的 f64 面积加权。
+预算覆盖原帧与缩放输出同时存活的峰值，issued 事件携带该步实际除数。
+CPU owner 覆盖从半尺寸切换到全尺寸、边界取消后重试和实际 loss-map 尺寸。
+CPU IO 覆盖奇数尺寸、精确预算和取消。渐进高斯上限支持自动等比例增长、
+每阶段计数/比例/百分比，以及指定逻辑步的计数/百分比。自动和按阶段上限按
+原始阶段计算再对齐，显式按步上限直接按逻辑步生效。训练回归覆盖早期上限
+低于初始数量时保留已有点和后续增长。几何监督、appearance、q1 和多视图
+组合仍待开发。
+
+有界 deficit 调度器支持受控 CPU/B1、pinhole、无分辨率切换和外部提供的每视图
+统计值。固定 C++ 的 DataManager 捕获为 51 个 frame 发号、5 个 epoch 切换，
+Rust 逐项一致。测试覆盖取消、重试和内存快照恢复。正式 owner 的 FP32 B1 路径
+从已有 raster VJP 结果筛选非零 opacity 梯度，并累加优化器更新前的 visit 低
+16 位。提交后写入当前视图的统计，按 `EngineDataManager.cpp:333` 在逻辑步
+100、200 等发号前发布完整表，下一 epoch 消费。101 步 CPU owner 回归覆盖
+留出视图隔离、发布边界取消和重试。Metal 接入复用已有读回，真实设备测试待
+FT8 结束后串行运行。B1 FP32 渐进组合同样使用固定 C++ `DataManager.cpp` 的
+调度规则。先完整洗牌，再在下一分辨率切换步裁掉跨界的 epoch 尾部。CPU 回归
+覆盖跨界舍弃、完整洗牌 RNG 计数、取消重试以及切换步按新 epoch 发号。该组合
+仍需直接运行对照。参考压缩行序、超过 `2^24` 的 GPU 原子累加舍入、多视图组合
+和 owner 状态落盘恢复仍待验收。
 
 ### M4 默认 FP32 非 fused 闭环与默认入口切换（S05–S08 默认路径）
 
@@ -214,6 +283,14 @@ sampler 状态完整可表示。
 | M4-AC4 | 默认入口不再运行旧 SH0/L2/f64 Adam；旧 checkpoint 仍可读取 | 入口测试与历史恢复测试 |
 | M4-AC5 | loss、反向、更新边界故障注入后，状态按当前 TrainingStep 契约处理 | 故障注入测试 |
 
+2026-11-18，B1 训练 owner 增加像素 loss-map 分位数裁剪和中位数归一化。
+选择统计量与输出共享已预算的单张 f32 图，处理结果进入现有 raster score，
+原图仍供诊断。固定 C++ 源码推导的案例及启用两项后 q1 训练步取消和增长重试
+通过 CPU 定向验证。默认 Truck 的 `q=1` 和归一化关闭继续沿用 power-only。
+[FT5](ft5-default-refinement.md)记录了算法和验证范围。独立 C++/Metal 对照和
+[评分图算术审计](score-conditioning-arithmetic-audit.md)中的 `2e-5` 严格门
+仍是 M4.3 的待验收项。
+
 非目标：设备常驻（M5）、appearance/量化（M6）、refinement（P5-F03）。
 
 ### M5 设备常驻与提交/失败契约（S09）
@@ -242,6 +319,47 @@ sampler 状态完整可表示。
 | M5-AC2 | 稳态只传未命中输入、小型参数和有界指标，无全量模型/梯度/moments 往返、逐 SH 块 host 等待和全模型重复哈希 | 计数断言 |
 | M5-AC3 | 在每个 submit/wait/readback/update 边界注入故障，sampler 与模型不会错一帧；原地写入后失败的 run 不可继续 | 故障注入测试 |
 | M5-AC4 | 失败后资源释放，下一个 run 可用 | 生命周期测试 |
+
+2026-11-18，GPU `StepCommitted` 新增 `gpu_work`，记录本步已接纳的逻辑上传字节、
+已映射的主机字节、提交数、成功等待和映射次数。pipeline cache 命中、未命中及成功构建
+纳秒单独记录。采样点位于训练 step 调用边界，周期保存和留出评估有各自的计时记录。
+计数描述资源 API 的逻辑工作量。CPU 事件的 `gpu_work` 为 `null`。GPU crate 的
+35 项 synthetic 测试与应用 CPU 生命周期回归通过。真实 Metal 两步计数回归等待
+当前正式训练结束后串行执行。
+
+正式 FT8 的训练线程在 149971 高斯时做了 2 秒采样。687 个栈样本中有
+168 个等待 sort/radix 提交完成，143 个在前向快照的 SHA-256 压缩上。
+该采样用于定位瓶颈。排序候选依据已验证的 tile 总数省去恒零高位的 radix
+轮次，保留全部深度位和原稳定次序。每轮三个通道共享相同的 uniform。
+训练前向、反向和评分共享同一不可变请求的原 SHA-256 摘要。CPU 回归比较了
+缓存和独立重算请求的梯度、模型标识和修改后拒绝语义。
+反向和评分由各自入口校验前向缓冲。上层 native 入口只核对模型和相机身份，
+省去重复的投影、排序和像素覆盖扫描。
+真实 Metal 的 487500 对压力回归及 Truck 耗时对照待串行验证。
+radix 候选将 digit-major 直方图的独占前缀分成 64 个连续区间。单个工作组
+求各区间总和并传播起始偏移，保留原散射的输入顺序。两份 WGSL 通过 Naga
+验证。已冻结改动前的压力测试程序，诊断结束后在同一 Metal 设备交替运行
+三轮基线和候选，记录 `sort_sync_ns` 并比较输出和资源门禁。
+
+2026-11-19，native owner 的 GPU 训练步接入 sort-only `forward_gpu_for_training`。
+合成沿用原来的颜色、透射率和深度边界，在 early-out 后继续检查尾部候选的
+`det/sigma/alpha`，通过原合成状态字报告错误。VJP 和 score 共用同一排序视图，
+各自检查请求身份、排序结构和图像。公开 `forward_gpu` 仍交付完整覆盖对象。
+将 `native.rs` 的 `TRAINING_SORT_ONLY` 设为 `false` 并重建即可回到完整覆盖路径。
+外层准入仍用原有上界，步内按实际保存态容量计费。
+
+5 项 CPU forward 回归与 owner 跨阶段 CPU 回归通过。保存态覆盖错请求、坏排序
+索引和预算差一字节。合成 WGSL 通过 Naga 校验。两项 Metal 回归于 2026-11-19 串行通过。
+`native_training_gpu_coverage_elision_matches_full_forward_and_reduces_work`
+核对输出、VJP、score、实际保留容量和 GPU 计数，
+`gpu_training_coverage_checks_numeric_tail_after_early_out` 核对尾部数值拒绝。
+非空视图的 A/B 门限为少一次 submit、wait 和 map，少 `16 × 像素数` 的映射字节，
+并减少至少 `32 × 像素数` 的 GPU 累计记账分配。整步峰值与耗时待实测。
+历史回归日志和退出码存于 `artifacts/worktree-evidence-20261122/m5-coverage/`。
+排序 v2 保留三缓冲绑定布局，并在工作组数超过设备单轴上限时按两维派发。
+单轴 65535 的设备上，800 万对的 dispatch 为 `62500 × 2` 个工作组。
+CPU 边界回归通过。Metal 回归读取折行前后与末尾的 key，覆盖超过 419 万对
+时的连续索引。v1 调用继续使用单轴派发。
 
 ### M6 默认 appearance、量化与执行变体（S10、S11 默认路径）
 
@@ -285,12 +403,152 @@ refinement 属于 P5-F03。
 | 任务 | 内容 |
 |---|---|
 | M7.1 | 非默认像素语义：F16/F32/HDR、depth/normal 单位、畸变与 warp 相机 |
-| M7.2 | 初始化来源：random never/auto/always、init-ply/add-points、relative scale、resume 优先级 |
+| M7.2 | 初始化来源：COLMAP seed_pointcloud、random never/auto/always、init-ply/add-points、relative scale、resume 优先级 |
 | M7.3 | 渲染通道：expected/median depth、normal、distortion moments、可达 sb_lobes、mask tile skip |
 | M7.4 | 监督与评分：s_cielab/FLIP、alpha/depth/normal 监督、SSIM full/cs/structure、edge/robust-edge、NMS |
 | M7.5 | 非默认正则与 trust-region |
 | M7.6 | 非默认 appearance 模式：背景模式、transfer/gamut、bilateral grid 的 affine/ppisp/loglinear |
 | M7.7 | 其他量化等级与执行变体；offload 等参考拒绝项只复刻拒绝 |
+
+M7.2 的 `relative_scale` 由正式入口在生成 prepared digest 前应用。固定
+`TrainerCore.cpp:1029` 与 `:2031` 在视图矩阵构造前缩放种子点和训练或留出
+相机的平移。实现沿用 f64 点坐标乘法和 f32 相机平移乘法。CPU 回归以 16
+张相机和尺度 2.5 核对两种精度、14/2 划分和变换后的内容身份。
+
+`auto_scale_poses=false` 在 `relative_scale` 之后将训练尺度设为 1，并将两个
+归一化矩阵设为单位矩阵，跟随固定 `TrainerCore.cpp:1028` 和 `:1036`。准备数据
+的内容身份包含这三项。`scene_center` 仍由 COLMAP 解析器对相机和点云应用
+（`ColmapParser.cpp:831`）。`orientation_method` 与 `center_method` 在固定
+`TrainerCore.cpp:917` 只触发警告，Rust 正式入口对这两个字段的非默认值报错。
+
+COLMAP 的 `outlier_threshold` 支持有限正数，`+Infinity` 跳过筛选。固定
+`ColmapParser.cpp:795` 先按路径排序，在缺图过滤后提取原始重建坐标中的 f64 相机中心。
+`DatasetCommon.cpp:335` 用逐坐标中位数和最多八次带零距离修正的 Weiszfeld 迭代
+求几何中位数。`DatasetCommon.cpp:585` 取到该中心的欧氏距离的中位数作为半径，
+距离 `<= outlier_threshold * 半径` 的帧保留。半径为零时保留全部帧。
+阈值是无量纲倍数。`ColmapParser.cpp:831` 用完整保留集计算场景中心和归一化，
+再于 `:859` 选训练或留出子集。`TrainerCore.cpp:2011` 将同一阈值传给评估重解析。
+Rust 正式入口为 train/eval 保留完整筛选后的集合，因此两侧使用同一中心与归一化。
+配置回归以路径序 `[20, -2, -1, 0, 1]` 和阈值 `2` 核对边界值保留、
+interval 索引重排、中心、训练尺度和 prepared digest。预算回归覆盖临时分配
+超限和半径为零的分支。Nerfstudio 的参考过滤位于 `NerfstudioParser.cpp:495`，
+Rust 的有限阈值能力限定为 COLMAP。
+
+`seed_pointcloud` 在 COLMAP 解析时替换稀疏点，随后参与中心计算、相对缩放和
+`random_init` 的选择。正式入口支持 `sparse` 和相对或绝对 XYZ+RGB PLY 路径。
+CPU 回归核对配置到 prepared identity 及六类参数初始化中的 means 与 SH DC。
+托管 dense 路径、自动 dense 发现及非 COLMAP seed 的覆盖范围见[字段账本](reference-field-ledger.md#m72-种子点云)。
+
+随机种子源以 `TrainerCore.cpp:936` 和 `RandomPoints.cpp:32` 为参考。
+`never` 要求输入点云，`auto` 仅为空点云生成，`always` 覆盖点云。生成发生在
+`relative_scale` 之后，点数为默认容量乘以配置比例四舍五入且至少为 1。
+参考使用固定种子 42 的 MT19937-64 和 Apple libc++ 分布。摄像机二阶矩的
+主轴、离散 RGB 和结果点坐标分别核对。接近对角矩阵时保留参考坐标轴。
+相机焦点采用固定 C++ 的 `1e-30` 行列式阈值，三相机近共线用例逐值吻合。
+`nalgebra::Rotation2` 重现固定 C++ 的平面旋转顺序。回归覆盖稠密矩阵的主轴符号、
+重特征值空间的轴序，以及四相机种子云的点坐标与 RGB。
+
+`init_ply` 已进入正式入口的 SH 路径，支持 FP32 和一级量化。直接文件、目录的 `splat.ply`
+和按参考顺序搜索的训练或检查点目录均按预算读取。Prepared digest 绑定参与
+解码的文件内容。`TrainerCore.cpp:324` 的超容量路径按 opacity logit 降序选取，
+包括 Apple libc++ 对同分行的顺序。CPU 测试用固定比较式的 8 组 C++ 行序
+核对 1–8 行的容量和对应张量。`TrainerCore.cpp:413` 的 `init_ply_add_points`
+以剩余容量初始化紧凑的点云尾部，覆盖六类张量、RNG 计数和预算差一字节。
+保存的 PLY 用于模型初始化。优化器、采样器恢复和 `resume` 优先级归 P5-F05。
+真实 Metal 的配置训练与保存回归待 FT8 结束后串行运行。
+
+M7.6 的非黑常量背景已接入 FP32、非线性 Rec.709/sRGB 的训练与留出评估。
+依据固定 C++ `EngineBackground.cpp` 和 `EngineForward.cpp`，显示颜色先转到
+splat 工作空间，再按透射率混合。appearance 消费混合后的 RGB，反向沿用
+compositor 的透射率伴随。CPU 回归用纯背景画面核对留出 PSNR 和训练 loss。
+量化、RGBA 输入及其组合仍待相应验收。
+
+FP32 单视图整图随机背景复用常量背景的合成和 VJP。固定
+`TrainerCore.cpp:718` 按逻辑步计算随机权重，`background_noise.slang` 以
+`block_px=0`、`bid=0` 生成整图统一的 RGB。Rust 复用相同的整数哈希和逐通道
+色彩转换。留出评估沿用最近一次提交的背景，训练前使用灰色，对应
+`EngineDataManager.cpp:553` 的 eval forward 和 `EngineBackground.cpp:193`
+的背景参数。固定分辨率 RGB8 训练复用目标亮度采样，按 `EngineDataManager.cpp:260`
+计算 `p = -log2(clamp(luma * 2^-exposure, 1/255, 1))`，再逐通道求 RGB 的
+`p` 次幂。PPISP 曝光读取当前训练帧的已提交参数。留出 eval 沿用随机权重和种子，
+训练的一次性亮度指数在 eval 中回到 1。常量背景的亮度匹配配置按固定 C++ 视为无效。
+三项 CPU 回归通过，覆盖固定源码推导的随机 RGB、预热边界、弃置步骤后的评估，
+以及非零 PPISP 曝光。`noise`、`pseudorandom` 和 SH 背景仍待实现。
+
+FP32 单视图过曝正则在关闭 RGB PPISP 和双边网格时进入训练 VJP。
+固定 `EngineLoss.cpp:849` 与 `pixel_wise.slang:60` 将
+`2 * weight / (3 * width * height)` 乘以 `min(rgb, 0) + max(rgb - 1, 0)`，
+增量注入工作 RGB 的伴随。常量背景启用时使用已经合成的 RGB，现有合成伴随将
+该增量传至透射率。训练 loss 和评分图用原监督输出。两项 CPU 回归通过，分别
+核对逐通道梯度和带常量背景的首步 Adam moments。量化和 RGB appearance 组合及
+直接 C++/Metal 对照仍开放。
+
+M7.4 的 `loss_luminance_normalization` 已接入单视图、固定分辨率的非线性
+Rec.709/sRGB RGB8 训练。固定 C++ `EngineDataManager.cpp` 用与行宽互质的步长
+采样参考图，按平均亮度缩放 RGB、YUV、SSIM 权重，再按生效 SSIM 权重计算
+评分图。CPU 用例核对 64 灰阶和全黑地板值。正式 CPU owner 的首步 loss 按
+60 灰阶推导的比例变化。多视图加权与渐进分辨率缓存待直接对照。
+
+M7.1 接入显式图像色域、线性度与 transfer 的 RGB8 目标图，splat 继续采用
+非线性 Rec.709/sRGB。固定 `EngineColorSpace.cpp::_engine_color_space_apply_to_gt`
+在解码到线性光后乘 Rec.709 矩阵，再执行图像的输出曲线。训练、亮度采样和留出
+评估共享转换，保留超出 1 的目标图值。准入按 `TrainerCore.cpp:135` 推导未指定的
+splat 色域和线性度。CPU 回归核对线性灰阶的首步 loss 和留出 PSNR。DCI-P3 的
+`[255, 128, 10]` 用固定 `ColorSpace.h` 的 sRGB 与 filmic 输出 RGB 和亮度核对。
+线性 splat、非 RGB8 输入及直接 C++/Metal 端到端对照仍待验收。
+
+M7.4 的基础评分支持 `loss_full_nms`、`ssim_full_nms`、`ssim_cs_nms` 和
+`ssim_structure_nms`。固定 C++ `multi_scale_loss.slang:895` 和 `:937`
+先用边界钳位的 Sobel 确定方向，再统计两侧严格大于当前像素的邻居数，
+以 `1`、`falloff` 或 `falloff²` 乘评分。`PerPixelLoss.cpp:1309` 在每级
+评分图完成后、向全分辨率折叠前执行此操作。Rust 用现有 RGB/SSIM 每级
+输出在主机完成 NMS 及其评分图折叠，GPU 路径继续计算现有 objective、诊断
+图和梯度。单尺度为临时掩码预留每像素一字节，多尺度还计入粗级评分副本。
+生效的模式与 `[0, 1]` 内的 falloff 绑定 owner loss 指纹，训练方案的配置
+摘要同时保留这两个字段。现有 owner 多视图评分仍限于基础 `loss_full`。
+`loss_full_nms` 使用现有基础 RGB/SSIM 评分图，C++ 完整图中的额外监督项
+仍需单独接线和验证。`CARGO_BUILD_JOBS=1 cargo test -p spirula-train --lib nms_ -- --test-threads=1`
+通过 6 项 CPU 回归，覆盖原始邻域、边界、逐级 fold、预算差一字节、取消、
+loss/伴随不变及模式身份。真实 GPU 与固定 C++ 运行对照仍待串行验收。
+`edge_aware` 与 `robust_edge_aware` 已接入单尺度和多尺度 loss 评分图。各级在主机
+按掩码生成 Canny 图后折叠，robust 模式的生效 quantile 绑定 loss 指纹。集成 worktree
+共通过 13 项 edge/NMS CPU 回归及 train Clippy 检查。正式配置入口已接纳两种模式，
+活性评分沿用 B1 限制，固定 C++/Metal 对照待串行验收。
+验证命令和 cutoff 规则见 [M7.4 评分图](native-score-map.md#m74-评分图)。
+
+M2.3/M7.4 已接入 FP32 单视图训练的 COLMAP 灰度 PNG 遮罩、alpha 监督和正则。
+支持与 RGB 同尺寸的灰度图、`1×1` 广播，以及由同组 RGB 尺寸遮罩或缺失遮罩
+确定目标尺寸的训练组。后一种情况允许小遮罩按最近邻放大，要求边界偏移为零。
+正式配置入口的 CPU 回归核对了放大后的二值遮罩、同组缺失行的全有效回退，
+以及关闭遮罩时的 prepared identity 变化。
+固定 C++ `TrainerCore.cpp:513` 将 `apply_loss_for_mask` 用于 alpha 监督，
+RGB/SSIM 始终使用存在的遮罩。`per_pixel_losses.slang:237`、`:415` 分别按背景、
+前景和 RGB 有效像素归一化，正则权重按 `reg_warmup_length` 与 `alpha_reg_warmup`
+调度。Rust 在 RGB 反传前加入对 `1-T` 的梯度，多尺度复用已有 RGB/遮罩金字塔，
+按 `PerPixelLoss.cpp:1091` 对 `T` 做有效子像素池化，并以 `0.25^scale / levels`
+折叠各级伴随。奇数尺寸的边缘只接收存在的粗级像素，粗级 alpha 伴随保留在
+背景像素上。单尺度零 MSE 或全遮罩仍保留现有非有限 RGB 伴随拒绝。
+
+单尺度深度与法线监督现在将遮罩与饱和判断合并，遵循
+`per_pixel_losses.slang:190` 与 `:201` 的有效像素规则。
+CPU 定向回归覆盖前景/背景归一化、正则预热、粗级伴随、正式 owner 中可选监督、
+全遮罩几何伴随归零及遮罩内容被替换后的回滚。真实 Metal 的双尺度 loss 与
+Adam moments 对照进入串行队列。`multi_scale_loss.slang:388` 将每像素的未归一化
+alpha 项加入 `loss_full`，Rust 对每级计算该评分后再执行 NMS 和多尺度折叠。
+单尺度、双尺度 CPU 回归通过。
+
+M7.3 的训练 tile 裁剪按固定 `EngineTrainStep.cpp:173` 和
+`intersect_tile.slang::tile_active_map` 的一像素边界计算活跃 tile。
+两项生效 alpha 监督权重均为零时，CPU/GPU 的交集计数和写入由同一个位图过滤。
+留出评估保留完整图像。CPU 回归覆盖交集顺序、边界和预算拒绝，Metal 交集对照
+通过。固定 C++ 端到端轨迹对照待验收。
+
+M7.6 已接入 FP32 单视图的 `noise` 和 `pseudorandom` 背景。固定 C++ 的
+`EngineBackground.cpp:111` 用 `std::mt19937(step_seed)` 在有效 loss 层数间选取方格尺寸。
+`background_noise.slang` 用步种子平移网格，分别采样连续色值和 RGB 立方体顶点。
+训练在现有 RGB 缓冲内计算 `RGB + T × background`，并将透明度伴随加到 raster VJP。
+留出渲染复用最近一次提交的步号。两个 CPU 回归覆盖采样和训练至留出指标，
+真实 Metal 和固定 C++ 对照待验证。
 
 验收标准：
 

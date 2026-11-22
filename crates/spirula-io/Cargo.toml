@@ -12,6 +12,7 @@ name = "spirula-perf-sample"
 path = "src/bin/perf_sample.rs"
 
 [dependencies]
+nalgebra.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 spirula-core = { path = "../spirula-core" }

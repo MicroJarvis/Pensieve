@@ -224,7 +224,10 @@ pub struct GpuContext {
     lost_notices: Vec<LostNotice>,
     closed: bool,
     pub(crate) resource_ledger: std::sync::Arc<std::sync::Mutex<crate::resource::ResourceLedger>>,
+    pub(crate) work_counters: crate::resource::GpuWorkCounters,
+    pub(crate) stage_timing: Option<crate::timing::StageTimingCapture>,
     pub(crate) pipeline_cache: std::sync::Arc<std::sync::Mutex<crate::pipeline::PipelineCache>>,
+    pub(crate) successful_pipeline_build_ns: u64,
     pub(crate) diagnostics: DiagnosticRing,
     pub(crate) pending_submit_inject: bool,
     pub(crate) pending_scope_inject: Option<ScopeErrorInject>,
@@ -268,6 +271,7 @@ impl GpuContext {
         }
         self.resource_ledger = Self::fresh_ledger(self.id, self.generation);
         self.pipeline_cache = Self::fresh_pipeline_cache(self.id, self.generation);
+        self.stage_timing = None;
         self.diagnostics
             .clear_for_generation(self.id, self.generation);
         self.pending_submit_inject = false;
@@ -291,7 +295,10 @@ impl GpuContext {
                 lost_notices: Vec::new(),
                 closed: false,
                 resource_ledger: Self::fresh_ledger(id, ContextGeneration(1)),
+                work_counters: Default::default(),
+                stage_timing: None,
                 pipeline_cache: Self::fresh_pipeline_cache(id, ContextGeneration(1)),
+                successful_pipeline_build_ns: 0,
                 diagnostics: DiagnosticRing::new(
                     id,
                     ContextGeneration(1),
@@ -375,7 +382,10 @@ impl GpuContext {
             lost_notices: Vec::new(),
             closed: false,
             resource_ledger: Self::fresh_ledger(id, generation),
+            work_counters: Default::default(),
+            stage_timing: None,
             pipeline_cache: Self::fresh_pipeline_cache(id, generation),
+            successful_pipeline_build_ns: 0,
             diagnostics: DiagnosticRing::new(id, generation, DEFAULT_DIAGNOSTIC_CAPACITY),
             pending_submit_inject: false,
             pending_scope_inject: None,
@@ -461,6 +471,7 @@ impl GpuContext {
     }
 
     fn invalidate_pipelines(&mut self) {
+        self.stage_timing = None;
         if let Ok(mut cache) = self.pipeline_cache.lock() {
             cache.invalidate_all();
         }

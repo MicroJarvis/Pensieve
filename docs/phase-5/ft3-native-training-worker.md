@@ -74,7 +74,8 @@ C++ 的 per-image 指标使用保存图的槽位编号。用 `magick compare
 两端 loss 和同一留出帧的 PSNR 方向一致。原版 CLI 对这些短跑只打印首末步 loss，
 端点趋势来自不同采样序列。逐步同 RNG 对照与完整留出集指标属于后续门禁。
 
-原始记录位于 worktree 的 `artifacts/`。`ft3-cpp-truck{4,48}-r2/` 保存有效配置、
+原始记录已归档至 `artifacts/worktree-evidence-20261122/ft3-training/artifacts/`。
+`ft3-cpp-truck{4,48}-r2/` 保存有效配置、
 评估图和指标，`-frame000001-match.log` 保存槽位核对。Rust 最终复跑日志与退出码为
 `ft3-rust-truck{4,48}-final.{stdout.log,stderr.log,exit}`。预处理首次拒绝与初轮输出也留存。
 最终 Rust binary SHA-256 为 `4dd3fee1f844deecf10c5de3372fe7b0b8d300821e27a63346deb1e6a12e7d9d`。
@@ -88,9 +89,9 @@ Cursor 负责 worker 和诊断 CLI 两个切片。独立审查收回 worker 的�
 
 使用固定参考和 Truck，设置 `SPIRULA_REQUIRE_RENDER_GPU=1` 后运行
 `cargo run --offline -p spirula-xtask -- verify`，9/9 通过（395.7 秒）。
-退出码和日志保存在 `artifacts/ft3-final-verify.{exit,log}`。
+退出码和日志保存在上述目录的 `ft3-final-verify.{exit,log}`。
 日志 SHA-256 为 `fd915ca6e84b9effba872e3b52a22e8f53a56a005f5c5fd170127dcd16c65e8c`。
-最终源码清单 `artifacts/ft3-final-source-files.sha256` 的 SHA-256 为
+最终源码清单 `ft3-final-source-files.sha256` 的 SHA-256 为
 `1c82fdf29b0659f5a40f2b4c64bde28f38cd0741766cfbbf93fd5af899a4849b`。
 
 FT3 出口已完成，代码与文档随 `1c3edc0` 快进合入 `main`，与验收工作树快照一致。

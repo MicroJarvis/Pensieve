@@ -37,6 +37,14 @@ C++/Rust 4 步与 48 步对照显示末步 loss 下降，同一留出帧 PSNR �
 FT4–FT7 在后续集成候选中通过短训和相关门禁。正式默认 medium 的 30,000 步运行停在第 6,529 步，
 FT8 仍待完成。执行顺序见[优先开发任务](phase-5/cpp-training-implementation-parity.md#优先开发任务)。
 
+FT4 的 FP32 RGB appearance 已通过 18 条固定 C++ 捕获回放与真实 GPU Truck
+4/48 步对照。同尺寸深度和法线监督在正式 Metal 训练中通过各自运行与
+共同运行的网格开关检查。FT4/FT6 集成候选保留默认 q1 和 fused 请求，
+与固定 C++ 各完成全尺寸 Truck 4/48 步短训。Rust 显式 split 执行，主机
+和设备预算各 512 MiB。详见
+[全尺寸量化对照](phase-5/ft4-native-appearance.md#全尺寸-truck-量化短程对照) 和
+[geometry 验收](phase-5/ft4-geometry-appearance.md)。
+
 2026-11-01 起，训练主线以**完整复刻固定 Spirula 版本的 3dgs 训练策略**为目标。
 详细切片、源码入口、接口方案和验收见
 [Spirula 3DGS 训练策略完整复刻计划](phase-5/spirula-3dgs-parity-plan.md)。

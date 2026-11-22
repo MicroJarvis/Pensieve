@@ -2,18 +2,25 @@
 
 [Split-batch 扩展](../phase-5/native-split-batch.md)为 StepCommitted 增加有序 `frame_indices`，`frame_index` 保留为首张；既有 presentation 只显示首张，完整列表由 typed event/JSON-lines 携带。
 P5-F02 保持当前。本切片在 `spirula-application` 增加窄的 opt-in 服务
-`run_native_owner_bridge`（契约 `native-owner-session-bridge-v4`）：接受已准入
+`run_native_owner_bridge`（契约 `native-owner-session-bridge-v5`）：接受已准入
 的 `TrainPlan` + `PreparedDataset` 身份 + 生效 `TrainConfig`，经 AD-P6-F07-01
 打开 GPU，构造 `NativeModelOwnerStep`，合作地跑有界 `max_steps`，并排放类型化
 Started / StepCommitted / Failed / Cancelled / Finished。
 
+v5：`Started` 增加 `proj_bwd_optim_requested` / `proj_bwd_optim_executed` /
+`proj_bwd_optim_note`（FT6：请求 fused=true 时仍执行显式 split，不改写生效配置）。
+`SetupAdmitted` 含 level-1 packed 分项，以及 growth-disabled q1 的
+`logical_cap_max` / `allocated_capacity` / `growth_disabled_q1_physical_fit`。
+见 [ft6-quantization-fused.md](../phase-5/ft6-quantization-fused.md) 与
+[native-quantization-storage.md](../phase-5/native-quantization-storage.md)。
+
 **不**新建第二套 session 状态机，**不**替换默认 `TrainingWorker`，**不**声称
-完整 eval/checkpoint/densify/SSIM 组合/量化/fused/常驻闭环。CLI 窄入口见
+完整 eval/checkpoint/densify/SSIM 组合/量化/常驻闭环。CLI 窄入口见
 [native-owner-cli-adapter.md](native-owner-cli-adapter.md)
 （`train-native-owner`；历史 `train` 仍标 unavailable）。
 
 [异尺寸 uniform 扩展](../phase-5/native-heterogeneous-batch.md)由同一 owner 消费；
-v4 保持既有事件布局及一个终态，`frame_indices` 包括所有尺寸片段。
+v5 保持一个终态；`frame_indices` 包括所有尺寸片段。
 
 [Render-floor batch](../phase-5/native-render-batch-policy.md)与 owner 共享 train 的
 setup 查询，transcript 在分配前按实际 B 的完整来源界限预检。

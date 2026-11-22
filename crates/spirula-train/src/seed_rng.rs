@@ -11,8 +11,12 @@ pub(crate) struct SeedRng {
 
 impl SeedRng {
     pub(crate) fn new() -> Self {
+        Self::with_seed(42)
+    }
+
+    pub(crate) fn with_seed(seed: u32) -> Self {
         let mut state = [0; 624];
-        state[0] = 42;
+        state[0] = seed;
         for i in 1..624 {
             state[i] = 1812433253_u32
                 .wrapping_mul(state[i - 1] ^ (state[i - 1] >> 30))

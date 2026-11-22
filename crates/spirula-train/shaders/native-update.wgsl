@@ -5,12 +5,26 @@ struct Params { v: array<vec4<u32>,8> }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage,read> input: array<u32>;
 @group(0) @binding(2) var<storage,read_write> output: array<u32>;
+@group(0) @binding(2) var<storage,read_write> publication_status: array<atomic<u32>>;
+@group(0) @binding(3) var<storage,read> projection_radii: array<u32>;
+@group(0) @binding(4) var<storage,read> projection_gradients: array<u32>;
+@group(0) @binding(5) var<storage,read> color_gradients: array<u32>;
+var<workgroup> invalid_color_rows: array<atomic<u32>, 4>;
 var<private> r: array<f32,540>;
 var<private> dim: u32;
 const B1:f32=0.9; const B2:f32=0.999; const EPS:f32=1e-15; const C0:f32=0.28209479177387814;
 fn word(i:u32)->u32 {return p.v[i/4u][i%4u];}
 fn c(i:u32)->f32 {return bitcast<f32>(word(8u+i));}
 fn flag(bit:u32)->bool {return (word(4u)&bit)!=0u;}
+fn model_word(row: u32, column: u32, dimension: u32) -> u32 {
+    if !flag(4096u) { return row * (4u * dimension + 4u) + column; }
+    if column >= 4u * dimension { return 48u * row + 44u + column - 4u * dimension; }
+    let plane = column / dimension;
+    let field = column % dimension;
+    if field < 11u { return 48u * row + 11u * plane + field; }
+    let width = dimension - 11u;
+    return 48u * word(0u) + width * (plane * word(0u) + row) + field - 11u;
+}
 fn finite(x:f32)->bool{return (bitcast<u32>(x)&0x7f800000u)!=0x7f800000u;}
 struct Dual {v:f32,g:vec3<f32>}
 fn dc(x:f32)->Dual{return Dual(x,vec3(0.0));}
@@ -68,18 +82,351 @@ fn native_bias(@builtin(global_invocation_id) gid:vec3<u32>){
  let b=geometry_bias(f32(bitcast<i32>(input[id])));
  output[2u*id]=bitcast<u32>(b.x);output[2u*id+1u]=bitcast<u32>(b.y);
 }
+fn copy_model_row(row: u32, dimension: u32, stride: u32) {
+    let destination = row * stride;
+    for (var column = 0u; column < dimension; column++) {
+        output[destination + column] = input[model_word(row, column, dimension)];
+    }
+}
+fn step_input_row(row: u32, dimension: u32) -> u32 {
+    let base = word(0u) * (4u * dimension + 4u);
+    if flag(1024u) { return base + step_metadata_words() * word(0u) + row * 11u; }
+    return base + row * select(dimension + 2u, 13u, flag(256u));
+}
+fn step_color_row(row: u32, dimension: u32) -> u32 {
+    return step_input_row(word(0u), dimension) + row * (dimension - 11u);
+}
+fn step_metadata_words() -> u32 {
+    return select(2u, 1u, flag(2048u));
+}
+fn step_metadata_row(row: u32, dimension: u32) -> u32 {
+    if flag(1024u) { return word(0u) * (4u * dimension + 4u) + step_metadata_words() * row; }
+    return step_input_row(row, dimension) + select(dimension, 11u, flag(256u));
+}
+fn source_age(row: u32, dimension: u32) -> u32 {
+    if flag(16384u) {
+        return input[model_word(row, 4u * dimension + 1u, dimension)] + 1u;
+    }
+    if flag(128u) {
+        return input[step_metadata_row(row, dimension) + step_metadata_words() - 1u];
+    }
+    return input[row * (4u * dimension + 4u) + 4u * dimension + 1u];
+}
+@compute @workgroup_size(64)
+fn native_read_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if row >= word(0u) { return; }
+    let dimension = word(2u);
+    let stride = dimension + 5u;
+    let source = row * (4u * dimension + 4u);
+    let metadata = row * stride + dimension;
+    copy_model_row(row, dimension, stride);
+    var valid = true;
+    for (var column = 0u; column < dimension; column++) {
+        let first = bitcast<f32>(input[model_word(row, 2u * dimension + column, dimension)]);
+        let second = bitcast<f32>(input[model_word(row, 3u * dimension + column, dimension)]);
+        valid = valid && input[model_word(row, dimension + column, dimension)] == 0u
+            && finite(first) && finite(second) && second >= 0.0;
+    }
+    let rotation = vec4<f32>(
+        bitcast<f32>(input[model_word(row, 3u, dimension)]), bitcast<f32>(input[model_word(row, 4u, dimension)]),
+        bitcast<f32>(input[model_word(row, 5u, dimension)]), bitcast<f32>(input[model_word(row, 6u, dimension)]),
+    );
+    let norm = dot(rotation, rotation);
+    valid = valid && finite(norm) && norm > 0.0;
+    for (var field = 0u; field < 4u; field++) {
+        output[metadata + field] = input[model_word(row, 4u * dimension + field, dimension)];
+    }
+    output[metadata + 4u] = select(0u, 1u, valid);
+}
+fn window_publication_row(row: u32) -> u32 {
+    return word(0u) * (4u * dim + 4u) + 2u * row;
+}
+fn next_visits(visits: u32, rendered: bool) -> u32 {
+    let missing = select(min((visits >> 16u) + 1u, 65535u), 0u, rendered);
+    return min((visits & 65535u) + u32(rendered), 65535u) | (missing << 16u);
+}
+fn publish_window_row(row: u32, radius: u32, age: u32, columns: u32, color_valid: bool, rendered: bool) {
+    let rotation = vec4<f32>(r[3u], r[4u], r[5u], r[6u]);
+    let norm = dot(rotation, rotation);
+    var valid = color_valid && finite(norm) && norm > 0.0
+        && bitcast<f32>(radius) >= 0.0 && bitcast<f32>(radius) <= 1.0
+        && bitcast<u32>(r[4u * dim]) == radius
+        && bitcast<u32>(r[4u * dim + 1u]) == age;
+    for (var column = 0u; column < columns; column++) {
+        let first = r[2u * dim + column];
+        let second = r[3u * dim + column];
+        valid = valid && bitcast<u32>(r[dim + column]) == 0u
+            && finite(r[column]) && finite(first) && finite(second) && second >= 0.0;
+    }
+    let visits = bitcast<u32>(r[4u * dim + 2u]);
+    let score = r[4u * dim + 3u];
+    if flag(8192u) {
+        let previous = input[model_word(row, 4u * dim + 2u, dim)];
+        valid = valid && age > 0u && age <= 0x7fffffffu
+            && visits == next_visits(previous, rendered) && finite(score) && score >= 0.0;
+    }
+    let destination = window_publication_row(row);
+    output[destination] = visits;
+    output[destination + 1u] = select(0x7fc00000u, bitcast<u32>(score), valid);
+}
+
+@compute @workgroup_size(64)
+fn native_validate_publication(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let row = invocation.x;
+    if row >= word(0u) { return; }
+    let offset = word(0u) * (4u * word(2u) + 4u) + 2u * row;
+    let score = bitcast<f32>(input[offset + 1u]);
+    if !finite(score) || score < 0.0 {
+        atomicMax(&publication_status[0], row + 1u);
+    }
+}
+fn plain_color_update(id:u32,j:u32,n:u32,cap:u32,sh:u32,grad:f32,state:vec3<f32>)->vec3<f32>{
+ let isdc=j<14u;let width=select(dim-14u,3u,isdc);let cell=select(j-14u,j-11u,isdc);
+ var stride=width;if flag(64u){stride=cap*width/n;}
+ let column=(id*width+cell)%stride;
+ let sb=!isdc&&dim-14u>sh&&column>=sh;
+ var lr=c(5u);if isdc{lr=c(4u);}else if sb{lr=c(6u);}
+ let x=state.x;var g=select(0.0,c(7u)*grad,finite(grad));
+ if !sb{
+  var reg_width=stride;if dim-14u>sh{reg_width=sh;}
+  var decay=2.0*c(17u)/f32(n*reg_width);var off=0.0;
+  if isdc{decay=2.0*c(16u)/3.0;if flag(64u){decay=2.0*(c(16u)*f32(n))/f32(n*stride);}off=0.5/C0;}
+  g+=decay*(max(x-off,0.0)+min(x+off,0.0));
+ }
+ let oldm=select(0.0,state.y,finite(state.y));let oldv=select(0.0,state.z,finite(state.z));
+ var color_step=f32(word(5u));
+ if flag(8u){let source=(id*width+cell)/stride;color_step=f32(bitcast<i32>(source_age(source,dim)));}
+ let bc=geometry_bias(color_step);
+ let m=B1*oldm+(1.0-B1)*g;
+ let v=B2*oldv+(1.0-B2)*g*g;
+ let delta=-(lr*(1.0/bc.x))*m/(sqrt(max(v*(1.0/bc.y),0.0))+EPS);
+ let next=x+delta;
+ return vec3(select(x,next,finite(next)),select(oldm,m,finite(m)),select(oldv,v,finite(v)));
+}
+fn store_plain_color_coefficient(id:u32,j:u32,n:u32,cap:u32,sh:u32,gradient:f32)->bool{
+ let param=model_word(id,j,dim);let first=model_word(id,2u*dim+j,dim);let second=model_word(id,3u*dim+j,dim);
+ let state=bitcast<vec3<f32>>(vec3(input[param],input[first],input[second]));
+ let next=plain_color_update(id,j,n,cap,sh,gradient,state);
+ output[param]=bitcast<u32>(next.x);output[first]=bitcast<u32>(next.y);output[second]=bitcast<u32>(next.z);
+ return finite(next.x)&&finite(next.y)&&finite(next.z)&&next.z>=0.0;
+}
+fn stream_plain_color(id:u32,n:u32,cap:u32)->bool{
+ let source=step_input_row(id,dim);
+ let color=step_color_row(id,dim);
+ let sh=word(3u);
+ var valid=true;
+ for(var j=11u;j<dim;j++){
+  let grad=select(source+j,color+j-11u,flag(256u));
+  let coefficient_valid=store_plain_color_coefficient(id,j,n,cap,sh,bitcast<f32>(input[grad]));
+  valid=valid&&coefficient_valid;
+ }
+ return valid;
+}
+@compute @workgroup_size(64)
+fn native_scatter_projection(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if row >= word(0u) { return; }
+    let source = 16u * row;
+    let pose = step_input_row(row, word(2u));
+    for (var column = 0u; column < 11u; column++) {
+        output[pose + column] = input[source + column + select(0u, 1u, column >= 3u)];
+    }
+    if input[source + 15u] != 0u { output[pose] = 0x7fc00000u; }
+}
+@compute @workgroup_size(64)
+fn native_scatter_color(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= word(6u) { return; }
+    let dimension = word(2u);
+    let row = word(1u) + gid.x;
+    let source = gid.x * (dimension - 5u);
+    let pose = step_input_row(row, dimension);
+    let color = step_color_row(row, dimension);
+    var valid = finite(bitcast<f32>(output[pose]));
+    for (var column = 0u; column < dimension - 5u; column++) {
+        valid = valid && finite(bitcast<f32>(input[source + column]));
+    }
+    for (var axis = 0u; axis < 3u; axis++) {
+        let sum = bitcast<f32>(output[pose + axis]) + bitcast<f32>(input[source + 6u + axis]);
+        valid = valid && finite(sum);
+        output[pose + axis] = bitcast<u32>(sum);
+        output[color + axis] = input[source + 3u + axis];
+    }
+    for (var column = 3u; column < dimension - 11u; column++) {
+        output[color + column] = input[source + 6u + column];
+    }
+    if !valid { output[pose] = 0x7fc00000u; }
+}
 @compute @workgroup_size(64)
 fn native_update(@builtin(global_invocation_id) gid:vec3<u32>){
- let id=gid.x;let n=word(0u);let cap=word(1u);if id>=cap{return;}
+ native_update_row(gid.x,false,0u);
+}
+@compute @workgroup_size(64)
+fn native_update_device_radii(@builtin(global_invocation_id) gid:vec3<u32>){
+ let id=gid.x;
+ if id>=word(0u){return;}
+ let radius=projection_radii[id];
+ native_update_row(id,true,select(radius,0u,radius==0xffffffffu));
+}
+@compute @workgroup_size(64)
+fn native_update_device_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
+    update_device_gradient_geometry(gid.x, false);
+}
+@compute @workgroup_size(64)
+fn native_update_device_geometry(@builtin(global_invocation_id) gid: vec3<u32>) {
+    update_device_gradient_geometry(gid.x, true);
+}
+@compute @workgroup_size(64, 4)
+fn native_update_device_color(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    if local.x == 0u { atomicStore(&invalid_color_rows[local.y], 0u); }
+    workgroupBarrier();
+    let chunk_row = 4u * (group.y * grid.x + group.x) + local.y;
+    let id = word(31u) + chunk_row;
+    dim = word(2u);
+    let column = 11u + local.x;
+    if chunk_row < word(7u) && column < dim {
+        if !update_device_color_coefficient(id, chunk_row, column) {
+            atomicOr(&invalid_color_rows[local.y], 1u);
+        }
+    }
+    workgroupBarrier();
+    if chunk_row < word(7u) && local.x == 0u {
+        output[window_publication_row(id)] = atomicLoad(&invalid_color_rows[local.y]);
+    }
+}
+fn update_device_color_coefficient(id: u32, chunk_row: u32, column: u32) -> bool {
+    let color_source = chunk_row * (dim - 5u);
+    let index = select(column - 5u, column - 8u, column < 14u);
+    let gradient = bitcast<f32>(color_gradients[color_source + index]);
+    let valid = store_plain_color_coefficient(id, column, word(0u), word(1u), word(3u), gradient);
+    return finite(gradient) && valid;
+}
+fn update_device_gradient_geometry(chunk_row: u32, color_precomputed: bool) {
+    if chunk_row >= word(7u) { return; }
+    let id = word(31u) + chunk_row;
+    dim = word(2u);
+    let color_source = chunk_row * (dim - 5u);
+    if !load_device_gradients(id, color_source) {
+        output[window_publication_row(id) + 1u] = 0x7fc00000u;
+        return;
+    }
+    let count = word(0u);
+    let capacity = word(1u);
+    let words = 4u * dim + 4u;
+    let raw_radius = projection_radii[id];
+    let radius = select(raw_radius, 0u, raw_radius == 0xffffffffu);
+    let age = source_age(id, dim);
+    load_window_row(id, words, 11u);
+    r[4u * dim] = bitcast<f32>(radius);
+    r[4u * dim + 1u] = bitcast<f32>(age);
+    let rendered = r[dim + 10u] != 0.0;
+    update_parameters(id, count, capacity, 11u);
+    var valid = true;
+    if color_precomputed {
+        valid = output[window_publication_row(id)] == 0u;
+    } else {
+        for (var column = 11u; column < dim; column++) {
+            let coefficient_valid = update_device_color_coefficient(id, chunk_row, column);
+            valid = valid && coefficient_valid;
+        }
+    }
+    store_window_row(id, words, 11u);
+    publish_window_row(id, radius, age, 11u, valid, rendered);
+}
+fn load_device_gradients(id: u32, color_source: u32) -> bool {
+    let pose_source = 16u * id;
+    var valid = projection_gradients[pose_source + 15u] == 0u;
+    for (var axis = 0u; axis < 3u; axis++) {
+        let rgb = bitcast<f32>(color_gradients[color_source + axis]);
+        let direction = bitcast<f32>(color_gradients[color_source + 6u + axis]);
+        let mean = bitcast<f32>(projection_gradients[pose_source + axis]) + direction;
+        valid = valid && finite(rgb) && finite(direction) && finite(mean);
+        r[dim + axis] = mean;
+    }
+    for (var column = 3u; column < 11u; column++) {
+        r[dim + column] = bitcast<f32>(projection_gradients[pose_source + column + 1u]);
+    }
+    return valid;
+}
+fn load_window_row(row: u32, words: u32, columns: u32) {
+    for (var column = 0u; column < columns; column++) {
+        r[column] = bitcast<f32>(input[model_word(row, column, dim)]);
+        r[2u * dim + column] = bitcast<f32>(input[model_word(row, 2u * dim + column, dim)]);
+        r[3u * dim + column] = bitcast<f32>(input[model_word(row, 3u * dim + column, dim)]);
+    }
+    for (var column = 4u * dim; column < words; column++) {
+        r[column] = bitcast<f32>(input[model_word(row, column, dim)]);
+    }
+}
+
+fn store_window_row(row: u32, words: u32, columns: u32) {
+    for (var column = 0u; column < columns; column++) {
+        output[model_word(row, column, dim)] = bitcast<u32>(r[column]);
+        output[model_word(row, 2u * dim + column, dim)] = bitcast<u32>(r[2u * dim + column]);
+        output[model_word(row, 3u * dim + column, dim)] = bitcast<u32>(r[3u * dim + column]);
+    }
+    for (var column = 4u * dim; column < words; column++) {
+        output[model_word(row, column, dim)] = bitcast<u32>(r[column]);
+    }
+}
+
+fn native_update_row(id:u32,device_radius:bool,device_radius_bits:u32){
+ let n=word(0u);let cap=word(1u);if id>=select(cap,n,word(6u)!=0u){return;}
  dim=word(2u);let words=4u*dim+4u;let base=id*words;
- for(var j=0u;j<words;j++){r[j]=bitcast<f32>(input[base+j]);}
- if id<n{
+ let warm_window=flag(512u);
+ let stream_color=warm_window&&!flag(2u);
+ let row_columns=select(dim,11u,stream_color);
+ if warm_window{
+  load_window_row(id,words,row_columns);
+ }else{
+  for(var j=0u;j<words;j++){r[j]=bitcast<f32>(input[base+j]);}
+ }
+ var radius=0u;
+ var age=0u;
+ if flag(128u){
+  let source=step_input_row(id,dim);
+  if flag(256u){
+   if !finite(bitcast<f32>(input[source])){
+    if warm_window{
+     output[window_publication_row(id)+1u]=0x7fc00000u;
+    }else{
+     output[base+dim]=1u;
+    }
+    return;
+   }
+   let color=step_color_row(id,dim);
+   for(var j=0u;j<11u;j++){r[dim+j]=bitcast<f32>(input[source+j]);}
+   for(var j=11u;j<row_columns;j++){r[dim+j]=bitcast<f32>(input[color+j-11u]);}
+  }else{
+   for(var j=0u;j<row_columns;j++){r[dim+j]=bitcast<f32>(input[source+j]);}
+  }
+  let metadata=step_metadata_row(id,dim);
+  radius=select(input[metadata],device_radius_bits,device_radius);
+  age=source_age(id,dim);
+  r[4u*dim]=bitcast<f32>(radius);
+  r[4u*dim+1u]=bitcast<f32>(age);
+ }
+ let rendered=r[dim+10u]!=0.0;
+ if id<n{update_parameters(id,n,cap,row_columns);}
+ if warm_window{
+  var color_valid=true;
+  if stream_color{color_valid=stream_plain_color(id,n,cap);}
+  store_window_row(id,words,row_columns);
+  publish_window_row(id,radius,age,row_columns,color_valid,rendered);
+ }else{
+  for(var j=0u;j<words;j++){output[model_word(id,j,dim)]=bitcast<u32>(r[j]);}
+ }
+}
+fn update_parameters(id:u32,n:u32,cap:u32,row_columns:u32){
  var step=f32(word(5u));if flag(8u){step=f32(bitcast<i32>(bitcast<u32>(r[4u*dim+1u])));}
  let bias=geometry_bias(step);let bc1=bias.x;let bc2=bias.y;
  let s0=vec3(r[7u],r[8u],r[9u]);let q=normalize(vec4(r[3u],r[4u],r[5u],r[6u]));let op0=r[10u];
- let rendered=r[dim+10u]!=0.0;let vis=bitcast<u32>(r[4u*dim+2u]);
- var missing=0u;if !rendered{missing=min((vis>>16u)+1u,65535u);}
- r[4u*dim+2u]=bitcast<f32>(min((vis&65535u)+select(0u,1u,rendered),65535u)|(missing<<16u));
+ let rendered=r[dim+10u]!=0.0;
+ r[4u*dim+2u]=bitcast<f32>(next_visits(bitcast<u32>(r[4u*dim+2u]),rendered));
  let regularize=!(flag(32u)&&!rendered);
  var gs=vec3(0.0);var gq=vec4(0.0);
  if regularize{gs=regscale(s0,f32(n));let norm=length(q);gq=q*((c(15u)/f32(n))*(1.0-1.0/norm)/norm);}
@@ -108,15 +455,11 @@ fn native_update(@builtin(global_invocation_id) gid:vec3<u32>){
  }
  let tbc1=c(20u);let tbc2=c(21u);let op=max(1.0/(1.0+exp(-r[10u])),1e-12);
  let sh=word(3u);
- for(var j=11u;j<dim;j++){
-  let isdc=j<14u;let width=select(dim-14u,3u,isdc);let cell=select(j-14u,j-11u,isdc);
-  var stride=width;if flag(64u){stride=cap*width/n;}
-  let column=(id*width+cell)%stride;
-  var sb=!isdc&&j-14u>=sh;
-  if !flag(2u){sb=!isdc&&dim-14u>sh&&column>=sh;}
-  var lr=c(5u);if isdc{lr=c(4u);}else if sb{lr=c(6u);}
-  var g=c(7u)*r[dim+j];let x=r[j];
+ for(var j=11u;j<row_columns;j++){
   if flag(2u){
+   let isdc=j<14u;let sb=!isdc&&j-14u>=sh;
+   var lr=c(5u);if isdc{lr=c(4u);}else if sb{lr=c(6u);}
+   var g=c(7u)*r[dim+j];let x=r[j];
    if isdc{let off=0.5/C0;g+=(2.0*c(16u)/3.0)*max(x-off,0.0)+(2.0*c(16u)/3.0+2.0*c(17u)/(3.0*f32(n)))*min(x+off,0.0);}
    else if !sb{g+=(2.0*c(17u)/(f32(n)*f32(sh)))*x;}
    var color=C0*x+0.5;if !isdc{color=C0*r[11u+(j-14u)%3u]+0.5;}
@@ -132,20 +475,9 @@ fn native_update(@builtin(global_invocation_id) gid:vec3<u32>){
    if isdc&&flag(4u){r[j]=(exp(0.5*(2.0*log(max(2.0*C0*x+1.0,1e-12))+delta))-1.0)*(0.5/C0);}
    else{r[j]=x+delta;}
   }else{
-   if !finite(r[dim+j]){g=0.0;}
-   if !sb{var reg_width=stride;if dim-14u>sh{reg_width=sh;}
-    var decay=2.0*c(17u)/f32(n*reg_width);var off=0.0;
-    if isdc{decay=2.0*c(16u)/3.0;if flag(64u){decay=2.0*(c(16u)*f32(n))/f32(n*stride);}off=0.5/C0;}
-    g+=decay*(max(x-off,0.0)+min(x+off,0.0));}
-   if !finite(r[2u*dim+j]){r[2u*dim+j]=0.0;}if !finite(r[3u*dim+j]){r[3u*dim+j]=0.0;}
-   var color_step=f32(word(5u));
-   if flag(8u){let source=(id*width+cell)/stride;color_step=f32(bitcast<i32>(input[source*words+4u*dim+1u]));}
-   let color_bc=geometry_bias(color_step);
-   let oldm=r[2u*dim+j];let oldv=r[3u*dim+j];let next=x+adam(j,g,lr,color_bc.x,color_bc.y);
-   if finite(next){r[j]=next;}if !finite(r[2u*dim+j]){r[2u*dim+j]=oldm;}if !finite(r[3u*dim+j]){r[3u*dim+j]=oldv;}
+   let next=plain_color_update(id,j,n,cap,sh,r[dim+j],vec3(r[j],r[2u*dim+j],r[3u*dim+j]));
+   r[j]=next.x;r[2u*dim+j]=next.y;r[3u*dim+j]=next.z;
   }
  }
- if flag(16u){for(var j=dim;j<2u*dim;j++){r[j]=0.0;}}
- }
- for(var j=0u;j<words;j++){output[base+j]=bitcast<u32>(r[j]);}
+ if flag(16u){for(var j=dim;j<dim+row_columns;j++){r[j]=0.0;}}
 }

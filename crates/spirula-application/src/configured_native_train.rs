@@ -7,30 +7,30 @@
 
 use std::collections::BTreeSet;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use spirula_core::{
     CancelToken, ContextKey, DomainError, ErrorCode, JsonKind, TrainConfig, UnknownField,
     parse_json, string_capacity_bytes, unknown_fields_backing_bytes,
 };
 use spirula_gpu::{CapabilityRequest, GpuContext};
-use spirula_io::{
-    BoundedLoaderConfig, ColmapLoadConfig, admit_absent_auxiliary_inputs,
-    load_train_config_budgeted_cancel,
+use spirula_io::auxiliary_admit::{
+    ColmapInputDefaults, admit_colmap_input_defaults, admit_prepared_auxiliary_inputs,
 };
+use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, load_train_config_budgeted_cancel};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
-    NativeModelOwnerBudgets, NativeOwnerSetupBounds, TrainPlanRequest,
-    admit_formal_configured_native_train, expand_train_config_budgeted,
-    native_owner_plan_config_payload_bytes, resolve_native_train_batch_size,
-    resolve_train_plan_budgeted,
+    NativeModelOwnerBudgets, NativeOwnerSetupBounds, ProjBwdOptimExecutionReport, TrainPlanRequest,
+    admit_configured_native_refinement_batch, admit_formal_configured_native_train,
+    expand_train_config_budgeted, native_owner_plan_config_payload_bytes,
+    resolve_native_train_batch_size, resolve_proj_bwd_optim_execution, resolve_train_plan_budgeted,
 };
 
 use crate::native_owner_bridge::{
     NativeOwnerBridgeEvent, NativeOwnerBridgeMode, NativeOwnerBridgeReport,
     NativeOwnerBridgeRequest, dataset_summary_from_prepared,
-    prepare_native_owner_dataset_with_load_budgeted, run_native_owner_bridge,
-    run_native_owner_bridge_with_eval,
+    prepare_native_owner_dataset_with_load_budgeted, run_native_owner_bridge_with_artifacts,
 };
 use spirula_io::PreparedDataset;
 
@@ -66,6 +66,8 @@ pub struct ConfiguredNativeTrainReport {
     pub outer_config_bytes: u64,
     pub allowed_host_bytes: u64,
     pub allowed_device_bytes: u64,
+    /// Truthful fused request vs executed projection-bwd+optim implementation.
+    pub proj_bwd_optim: ProjBwdOptimExecutionReport,
     pub bridge: NativeOwnerBridgeReport,
 }
 
@@ -97,11 +99,20 @@ pub fn run_configured_native_train(
                 "dataset path backing exceeds host budget",
             )
         })?;
-    let material =
+    let mut material =
         materialize_configured_train_config_budgeted(&request, host_for_materialize, cancel)?;
     validate_effective_eval(&material.effective, &request)?;
     let run_iterations = resolve_run_iterations(&material.effective)?;
+    let input_defaults = canonicalize_input_defaults(&mut material.effective);
+    let input_transform = resolve_colmap_input_transform(&mut material.effective)?;
     admit_formal_configured_native_train(&material.effective, run_iterations)?;
+    if !material.effective.init_ply.is_empty() && material.effective.cap_max <= 0 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "cap_max",
+            "cap_max must be positive for init PLY",
+        ));
+    }
     drop(request);
 
     let early_material_bytes = material_pre_plan_payload_bytes(&material, cancel)?;
@@ -129,23 +140,26 @@ pub fn run_configured_native_train(
         )
     })?;
 
-    let (prepared, eval_index) = prepare_native_owner_dataset_with_load_budgeted(
+    let mut prepared = prepare_configured_native_input(
         &dataset,
         load_cfg,
-        None,
+        &material.effective,
+        input_transform,
         cancel,
         host_for_input,
     )?;
+    let output_directory = output_directory(&dataset, &material.effective);
     drop(dataset);
-    if eval_index.is_some() {
-        return Err(err(
-            ErrorCode::Internal,
-            "eval_index",
-            "formal configured train must not use diagnostic eval-index hold-out",
-        ));
-    }
     if let Some(index) = diagnostic_eval_index {
         validate_diagnostic_eval_index(&prepared, index)?;
+    }
+    if !material.effective.init_ply.is_empty() {
+        prepared.bind_init_ply(
+            Path::new(&material.effective.init_ply),
+            usize::MAX,
+            host_for_input,
+            cancel,
+        )?;
     }
 
     let prepared_input_bytes = prepared.retained_owned_payload_bytes(cancel)?;
@@ -162,12 +176,8 @@ pub fn run_configured_native_train(
             )
         })?;
     let host_after_material = host_after_input;
-    admit_absent_auxiliary_inputs(
-        prepared.dataset(),
-        &material.effective,
-        cancel,
-        host_after_material,
-    )?;
+    admit_colmap_input_defaults(&prepared, input_defaults, cancel, host_after_material)?;
+    admit_prepared_auxiliary_inputs(&prepared, &material.effective, cancel, host_after_material)?;
 
     let batch = resolve_native_train_batch_size(
         prepared.dataset(),
@@ -176,16 +186,48 @@ pub fn run_configured_native_train(
         cancel,
     )?
     .min(prepared.dataset().split.train.len());
-    NativeOwnerSetupBounds::for_points(
-        prepared.dataset().points.num(),
+    admit_configured_native_refinement_batch(&material.effective, batch)?;
+    let mut early_setup = NativeOwnerSetupBounds::for_prepared(
+        &prepared,
         &material.effective,
-        prepared.dataset().split.train.len(),
         batch,
         NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
     )?
     .with_prepared_input(prepared_input_bytes)?
-    .with_plan_config_bytes(early_material_bytes)?
-    .admit(allowed_host_bytes)?;
+    .with_plan_config_bytes(early_material_bytes)?;
+    {
+        let mut retained = 0u64;
+        let mut staging = 0u64;
+        if spirula_train::appearance_enabled(&material.effective) {
+            let app = spirula_train::native_default_appearance_setup_parts(
+                &material.effective,
+                prepared.dataset(),
+            )?;
+            retained = retained.saturating_add(app.retained_bytes);
+            staging = staging.saturating_add(app.step_staging_bytes);
+        }
+        if spirula_train::depth_supervision_enabled(&material.effective) {
+            let depth = spirula_train::native_depth_geometry_setup_parts(
+                &material.effective,
+                prepared.dataset(),
+            )?;
+            retained = retained.saturating_add(depth.retained_bytes);
+            staging = staging.saturating_add(depth.step_staging_bytes);
+        }
+        if spirula_train::normal_supervision_enabled(&material.effective) {
+            let normal = spirula_train::native_normal_geometry_setup_parts(
+                &material.effective,
+                prepared.dataset(),
+            )?;
+            retained = retained.saturating_add(normal.retained_bytes);
+            staging = staging.saturating_add(normal.step_staging_bytes);
+        }
+        if retained > 0 || staging > 0 {
+            early_setup = early_setup.with_appearance_setup(retained, staging)?;
+        }
+    }
+    early_setup.admit(allowed_host_bytes)?;
+    prepared.bind_geometry_supervision(&material.effective, cancel)?;
     cancel.check()?;
     let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
         err(
@@ -212,11 +254,12 @@ pub fn run_configured_native_train(
     }
 
     let MaterializedConfig {
-        effective,
+        mut effective,
         preset,
         unknown_fields,
     } = material;
-    let summary = dataset_summary_from_prepared(&prepared);
+    let mut summary = dataset_summary_from_prepared(&prepared);
+    summary.point_count = early_setup.source_count as u64;
     let plan = resolve_plan_for_effective(
         effective.clone(),
         preset,
@@ -258,15 +301,41 @@ pub fn run_configured_native_train(
                 ),
             )
         })?;
-    let setup = NativeOwnerSetupBounds::for_points(
-        prepared.dataset().points.num(),
+    let mut setup = NativeOwnerSetupBounds::for_prepared(
+        &prepared,
         &effective,
-        prepared.dataset().split.train.len(),
         batch,
         NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
     )?
     .with_prepared_input(prepared_input_bytes)?
     .with_plan_config_bytes(plan_config_bytes)?;
+    {
+        let mut retained = 0u64;
+        let mut staging = 0u64;
+        if spirula_train::appearance_enabled(&effective) {
+            let app = spirula_train::native_default_appearance_setup_parts(
+                &effective,
+                prepared.dataset(),
+            )?;
+            retained = retained.saturating_add(app.retained_bytes);
+            staging = staging.saturating_add(app.step_staging_bytes);
+        }
+        if spirula_train::depth_supervision_enabled(&effective) {
+            let depth =
+                spirula_train::native_depth_geometry_setup_parts(&effective, prepared.dataset())?;
+            retained = retained.saturating_add(depth.retained_bytes);
+            staging = staging.saturating_add(depth.step_staging_bytes);
+        }
+        if spirula_train::normal_supervision_enabled(&effective) {
+            let normal =
+                spirula_train::native_normal_geometry_setup_parts(&effective, prepared.dataset())?;
+            retained = retained.saturating_add(normal.retained_bytes);
+            staging = staging.saturating_add(normal.step_staging_bytes);
+        }
+        if retained > 0 || staging > 0 {
+            setup = setup.with_appearance_setup(retained, staging)?;
+        }
+    }
     setup.admit(host_for_owner_setup)?;
     let integrity = spirula_train::native_owner_plan_integrity_scratch_bytes(&plan, cancel)?;
     let integrity_budget = host_for_owner_setup
@@ -301,6 +370,13 @@ pub fn run_configured_native_train(
         lifecycle_retained_bytes: setup.lifecycle_retained_bytes,
         sampler_peak_bytes: setup.sampler_peak_bytes,
         trace_sink_bytes: setup.trace_sink_bytes,
+        level1_packed_retained_bytes: setup.level1_packed_retained_bytes,
+        level1_packed_candidate_bytes: setup.level1_packed_candidate_bytes,
+        level1_packed_peak_bytes: setup.level1_packed_peak_bytes,
+        fp32_full_capacity_buffers_retained: setup.fp32_full_capacity_buffers_retained,
+        logical_cap_max: setup.logical_cap_max as u64,
+        allocated_capacity: setup.allocated_capacity as u64,
+        growth_disabled_q1_physical_fit: setup.growth_disabled_q1_physical_fit,
     });
 
     let mut bridge_budgets = budgets;
@@ -316,29 +392,243 @@ pub fn run_configured_native_train(
             ..Default::default()
         },
     };
-    let bridge = match diagnostic_eval_index {
-        Some(index) => run_native_owner_bridge_with_eval(
-            bridge_request,
-            NativeOwnerBridgeMode::Gpu,
-            index,
-            cancel,
-            &mut on_event,
-        )?,
-        None => run_native_owner_bridge(
-            bridge_request,
-            NativeOwnerBridgeMode::Gpu,
-            cancel,
-            &mut on_event,
-        )?,
-    };
+    let bridge = run_native_owner_bridge_with_artifacts(
+        bridge_request,
+        NativeOwnerBridgeMode::Gpu,
+        diagnostic_eval_index,
+        &output_directory,
+        cancel,
+        &mut on_event,
+    )?;
+    let proj_bwd_optim = resolve_proj_bwd_optim_execution(&effective);
+    match input_transform {
+        ColmapInputTransform::ExifApply => {
+            effective.exif_orientation.clear();
+            effective.exif_orientation.push_str("apply");
+        }
+        ColmapInputTransform::FixedResolution(divisor) => {
+            effective.train_resolution_divisor = divisor;
+        }
+        ColmapInputTransform::None => {}
+    }
     Ok(ConfiguredNativeTrainReport {
         effective_config: effective,
         setup_admission: setup,
         outer_config_bytes,
         allowed_host_bytes,
         allowed_device_bytes,
+        proj_bwd_optim,
         bridge,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColmapInputTransform {
+    None,
+    ExifApply,
+    FixedResolution(f32),
+}
+
+fn prepare_configured_native_input(
+    dataset: &Path,
+    mut load_cfg: ColmapLoadConfig,
+    config: &TrainConfig,
+    transform: ColmapInputTransform,
+    cancel: &CancelToken,
+    host_budget: u64,
+) -> Result<PreparedDataset, DomainError> {
+    cancel.check()?;
+    admit_explicit_seed_path(dataset, &config.seed_pointcloud)?;
+    if transform == ColmapInputTransform::ExifApply {
+        load_cfg.fit_to_image = false;
+    }
+    let (prepared, _) = prepare_native_owner_dataset_with_load_budgeted(
+        dataset,
+        load_cfg,
+        None,
+        Some(config),
+        cancel,
+        host_budget,
+    )?;
+    let allowance = |prepared: &PreparedDataset| {
+        host_budget
+            .checked_sub(prepared.retained_owned_payload_bytes(cancel)?)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "input_metadata_bytes",
+                    "no host budget remains for image metadata after preparing input",
+                )
+            })
+    };
+    let mut prepared = match transform {
+        ColmapInputTransform::ExifApply => {
+            let remaining = allowance(&prepared)?;
+            prepared.with_colmap_exif_apply(cancel, remaining)?
+        }
+        ColmapInputTransform::FixedResolution(divisor) => {
+            let remaining = allowance(&prepared)?;
+            prepared.with_colmap_fixed_resolution(
+                divisor,
+                &config.downscale_rounding_mode,
+                cancel,
+                remaining,
+            )?
+        }
+        ColmapInputTransform::None => prepared,
+    };
+    if config.load_masks {
+        let remaining = allowance(&prepared)?;
+        prepared.bind_colmap_masks(config, cancel, remaining)?;
+    }
+    Ok(prepared)
+}
+
+fn resolve_colmap_input_transform(
+    config: &mut TrainConfig,
+) -> Result<ColmapInputTransform, DomainError> {
+    let divisor = config.train_resolution_divisor;
+    let exif_apply = config.exif_orientation == "apply";
+    let incompatible = config.progressive_resolution
+        || spirula_train::depth_supervision_enabled(config)
+        || spirula_train::normal_supervision_enabled(config);
+    if !matches!(divisor, 0.0 | 1.0) {
+        if !divisor.is_finite() || divisor <= 1.0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "train_resolution_divisor",
+                "expected 0, 1, or a finite divisor greater than one",
+            ));
+        }
+        if exif_apply || incompatible {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "train_resolution_divisor",
+                "fixed COLMAP resize is unsupported with EXIF apply, progressive resolution, depth or normal supervision",
+            ));
+        }
+        config.train_resolution_divisor = 1.0;
+        return Ok(ColmapInputTransform::FixedResolution(divisor));
+    }
+    if !exif_apply {
+        return Ok(ColmapInputTransform::None);
+    }
+    if incompatible {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "exif_orientation",
+            "COLMAP EXIF apply requires fixed resolution without depth or normal supervision",
+        ));
+    }
+    config.exif_orientation.clear();
+    config.exif_orientation.push_str("none");
+    Ok(ColmapInputTransform::ExifApply)
+}
+
+fn admit_explicit_seed_path(dataset: &Path, seed: &str) -> Result<(), DomainError> {
+    if matches!(seed, "" | "sparse") {
+        return Ok(());
+    }
+    let dense = dataset.join("dense");
+    let Ok(dense) = std::fs::canonicalize(dense) else {
+        return Ok(());
+    };
+    let seed = dataset.join(seed);
+    let current = dense.join("roma.ply");
+    let generations = std::fs::canonicalize(dense.join("generations")).ok();
+    let is_managed_name = |path: &Path| {
+        if path.file_name().is_none_or(|name| name != "roma.ply") {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if std::fs::canonicalize(parent).is_ok_and(|parent| parent == dense) {
+            return true;
+        }
+        let valid_generation = parent.file_name().is_some_and(|name| {
+            name.as_encoded_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        });
+        valid_generation
+            && generations.as_ref().is_some_and(|generations| {
+                parent
+                    .parent()
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .is_some_and(|parent| parent == *generations)
+            })
+    };
+    let managed = is_managed_name(&seed)
+        || std::fs::canonicalize(&seed).is_ok_and(|resolved| {
+            is_managed_name(&resolved)
+                || std::fs::canonicalize(&current).is_ok_and(|current| resolved == current)
+        });
+    #[cfg(unix)]
+    let managed = managed || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&seed)
+            .ok()
+            .zip(std::fs::metadata(&current).ok())
+            .is_some_and(|(seed, current)| {
+                seed.dev() == current.dev() && seed.ino() == current.ino()
+            })
+    };
+    if managed {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "seed_pointcloud",
+            "managed dense seed manifests and generation resolution are unsupported",
+        ));
+    }
+    Ok(())
+}
+
+fn canonicalize_input_defaults(config: &mut TrainConfig) -> ColmapInputDefaults {
+    let mut unresolved_color = false;
+    if config.image_color_gamut.is_empty() || config.image_color_gamut == "none" {
+        unresolved_color = true;
+        config.image_color_gamut = "Rec.709".into();
+    }
+    if config.splat_color_gamut.is_empty() || config.splat_color_gamut == "none" {
+        unresolved_color = true;
+        config.splat_color_gamut = config.image_color_gamut.clone();
+    }
+    if config.image_color_is_linear.is_none() {
+        unresolved_color = true;
+        config.image_color_is_linear = Some(false);
+    }
+    if config.splat_color_is_linear.is_none() {
+        unresolved_color = true;
+        config.splat_color_is_linear = config.image_color_is_linear;
+    }
+    let defaults = ColmapInputDefaults {
+        jpeg_color: unresolved_color,
+        exif_orient: config.exif_orientation == "orient",
+        spherical_warp: config.warp_spherical_to_pinhole,
+    };
+    if defaults.exif_orient {
+        config.exif_orientation = "none".into();
+    }
+    config.warp_spherical_to_pinhole = false;
+    defaults
+}
+
+fn output_directory(dataset: &Path, config: &TrainConfig) -> PathBuf {
+    let prefix = Path::new(&config.output_dir_prefix);
+    if !config.output_dir_name.is_empty() {
+        return prefix.join(&config.output_dir_name);
+    }
+    let mut name = dataset
+        .file_stem()
+        .unwrap_or(std::ffi::OsStr::new("train"))
+        .to_owned();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    name.push(format!("_{stamp}-{}", std::process::id()));
+    prefix.join(name)
 }
 
 fn material_pre_plan_payload_bytes(
@@ -741,7 +1031,10 @@ mod tests {
         prepare_native_owner_dataset_with_load, prepare_native_owner_dataset_with_load_budgeted,
     };
     use spirula_core::ErrorCode;
-    use spirula_io::{PREPARE_HASH_SCRATCH_BYTES, PreparedDataset, TempHarness};
+    use spirula_io::{
+        MaskPartition, MaskRow, PREPARE_HASH_SCRATCH_BYTES, PreparedDataset, TempHarness,
+        admit_absent_auxiliary_inputs,
+    };
 
     fn min_materialize_file_budget(
         request: &ConfiguredNativeTrainRequest,
@@ -822,6 +1115,144 @@ mod tests {
     }
 
     #[test]
+    fn configured_seed_pointcloud_reaches_cpu_initializer_and_prepared_identity() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let temp = TempHarness::new().unwrap();
+        let dataset = temp.path();
+        for file in [
+            "cameras.txt",
+            "images.txt",
+            "points3D.txt",
+            "images/tiny.png",
+        ] {
+            std::fs::copy(fixture.join(file), temp.prepare_file(file).unwrap()).unwrap();
+        }
+        let seed = dataset.join("lidar.ply");
+        let ply = "ply\nformat ascii 1.0\nelement vertex 4\n\
+                   property double x\nproperty double y\nproperty double z\n\
+                   property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n\
+                   3 4 5 10 20 30\n5 4 5 40 50 60\n3 6 5 70 80 90\n5 6 5 100 110 120\n";
+        std::fs::write(&seed, ply).unwrap();
+        let config_path = dataset.join("train.json");
+        std::fs::write(
+            &config_path,
+            supported_json().replace(
+                "\"schema_version\": 1,",
+                "\"schema_version\": 1, \"seed_pointcloud\": \"lidar.ply\", \
+                 \"data_format\": \"colmap\", \"scene_center\": \"point-mean\", \
+                 \"relative_scale\": 2.0, \"random_init\": \"auto\", \
+                 \"point_color_gamut\": \"Rec.709\", \"point_color_is_linear\": false,",
+            ),
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+        let material =
+            materialize_configured_train_config(&request_with_config(config_path), &cancel)
+                .unwrap();
+        let prepare = |config: &TrainConfig| {
+            admit_formal_configured_native_train(config, 2).unwrap();
+            prepare_configured_native_input(
+                dataset,
+                ColmapLoadConfig::try_from_train_config(config).unwrap(),
+                config,
+                ColmapInputTransform::None,
+                &cancel,
+                16 << 20,
+            )
+            .unwrap()
+        };
+        let config = material.effective;
+        let prepared = prepare(&config);
+        let mut absolute = config.clone();
+        absolute.seed_pointcloud = seed.to_str().unwrap().into();
+        assert_eq!(prepared.identity(), prepare(&absolute).identity());
+        let mut sparse = config.clone();
+        sparse.seed_pointcloud = "sparse".into();
+        assert_ne!(prepared.identity(), prepare(&sparse).identity());
+        sparse.seed_pointcloud.clear();
+        let default_seed = prepare(&sparse);
+        sparse.seed_pointcloud = "sparse".into();
+        assert_eq!(default_seed.identity(), prepare(&sparse).identity());
+        assert_eq!(prepared.dataset().center, [4.0, 5.0, 5.0]);
+        let mut request = TrainPlanRequest::new(
+            config.clone(),
+            dataset_summary_from_prepared(&prepared),
+            Some(GpuCapabilitySnapshot::host_test()),
+        );
+        request.materialize_strategy = false;
+        request.preset = material.preset;
+        request.unknown_fields = material.unknown_fields;
+        let plan = resolve_train_plan_budgeted(&request, 16 << 20, &cancel).unwrap();
+        let initialized = spirula_train::native_production_initialize(
+            &plan,
+            &config,
+            &prepared,
+            16 << 20,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(initialized.identity().source_count, 4);
+        let tensors = initialized.model().tensors();
+        assert_eq!(tensors.means[0].as_slice(), &[-2.0, -2.0, 0.0]);
+        assert_eq!(tensors.means[3].as_slice(), &[2.0, 2.0, 0.0]);
+        let dc = [10_u8, 20, 30].map(|value| (f32::from(value) / 255.0 - 0.5) / 0.282_094_8);
+        for (actual, expected) in tensors.features_dc[0].iter().zip(dc) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        let replacement = ply.replace("10 20 30", "11 20 30");
+        assert_eq!(replacement.len(), ply.len());
+        std::fs::write(seed, replacement).unwrap();
+        assert_ne!(prepared.identity(), prepare(&config).identity());
+    }
+
+    #[test]
+    fn configured_seed_pointcloud_rejects_managed_dense_paths_before_gpu() {
+        let temp = TempHarness::new().unwrap();
+        let config = temp.path().join("train.json");
+        let current = temp.prepare_file("dense/roma.ply").unwrap();
+        std::fs::write(&current, b"not a verified dense artifact").unwrap();
+        let generation = temp
+            .prepare_file("dense/generations/old-1/roma.ply")
+            .unwrap();
+        std::fs::copy(&current, &generation).unwrap();
+        for seed in ["dense/roma.ply", "dense/generations/old-1/roma.ply"] {
+            std::fs::write(
+                &config,
+                supported_json().replace(
+                    "\"schema_version\": 1,",
+                    &format!("\"schema_version\": 1, \"seed_pointcloud\": \"{seed}\","),
+                ),
+            )
+            .unwrap();
+            let mut request = request_with_config(config.clone());
+            request.dataset = temp.path().to_path_buf();
+            let error = run_configured_native_train(request, &CancelToken::new(), |_| {
+                panic!("invalid seed emitted an event before admission")
+            })
+            .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::UnimplementedOption);
+            assert_eq!(
+                error.context_value(ContextKey::Field),
+                Some("seed_pointcloud")
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&generation, temp.path().join("linked.ply")).unwrap();
+            std::fs::hard_link(&current, temp.path().join("hard-linked.ply")).unwrap();
+            for alias in ["linked.ply", "hard-linked.ply"] {
+                assert_eq!(
+                    admit_explicit_seed_path(temp.path(), alias)
+                        .unwrap_err()
+                        .code(),
+                    ErrorCode::UnimplementedOption
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cli_steps_overrides_run_length_preserves_lr_horizon() {
         let h = TempHarness::new().unwrap();
         let path = h.path().join("horizon.json");
@@ -881,7 +1312,83 @@ mod tests {
     }
 
     #[test]
-    fn present_mask_sidecar_rejects_before_setup_event() {
+    fn valid_mask_sidecar_is_bound_by_configured_input() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let tiny = fixtures.join("datasets/tiny-colmap");
+        let temp = TempHarness::new().unwrap();
+        let root = temp.path();
+        for name in ["cameras.txt", "points3D.txt"] {
+            std::fs::copy(tiny.join(name), root.join(name)).unwrap();
+        }
+        std::fs::write(
+            root.join("images.txt"),
+            "1 1 0 0 0 0 0 0 1 masked.png\n\n2 1 0 0 0 1 0 0 1 other.png\n\n",
+        )
+        .unwrap();
+        for name in ["masked.png", "other.png"] {
+            std::fs::copy(
+                tiny.join("images/tiny.png"),
+                temp.prepare_file(format!("images/{name}")).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::copy(
+            fixtures.join("images/mask_4x2.png"),
+            temp.prepare_file("masks/masked_mask.png").unwrap(),
+        )
+        .unwrap();
+        let cfg_path = root.join("supported.json");
+        std::fs::write(&cfg_path, supported_json()).unwrap();
+        let cancel = CancelToken::new();
+        let request = request_with_config(cfg_path);
+        let material = materialize_configured_train_config(&request, &cancel).unwrap();
+        let budget = request.budgets.max_host_bytes;
+        let prepare = |config: &TrainConfig| {
+            admit_formal_configured_native_train(config, 2).unwrap();
+            let prepared = prepare_configured_native_input(
+                root,
+                ColmapLoadConfig::try_from_train_config(config).unwrap(),
+                config,
+                ColmapInputTransform::None,
+                &cancel,
+                budget,
+            )
+            .unwrap();
+            admit_prepared_auxiliary_inputs(&prepared, config, &cancel, budget).unwrap();
+            prepared
+        };
+        let mut config = material.effective;
+        let masked = prepare(&config);
+        let masks = masked.colmap_masks().unwrap();
+        let [masked_index, other_index] = masked.dataset().split.train.as_slice() else {
+            panic!("expected both cameras in the training split");
+        };
+        let MaskRow::Binary {
+            width,
+            height,
+            pixels,
+        } = masks
+            .read(*masked_index, MaskPartition::Training, budget, &cancel)
+            .unwrap()
+        else {
+            panic!("expected a bound mask for masked.png");
+        };
+        assert_eq!((width, height, pixels.len()), (64, 48, 64 * 48));
+        assert!(pixels.contains(&0) && pixels.contains(&1));
+        assert_eq!(
+            masks
+                .read(*other_index, MaskPartition::Training, budget, &cancel)
+                .unwrap(),
+            MaskRow::AllValid
+        );
+        config.load_masks = false;
+        let unmasked = prepare(&config);
+        assert!(unmasked.colmap_masks().is_none());
+        assert_ne!(masked.identity(), unmasked.identity());
+    }
+
+    #[test]
+    fn malformed_mask_sidecar_rejects_before_setup_event() {
         let tiny =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
         let h = TempHarness::new().unwrap();
@@ -918,6 +1425,7 @@ mod tests {
         .unwrap_err();
         assert!(!saw_setup, "must reject before SetupAdmitted");
         assert!(!saw_started, "must reject before Started");
+        assert_eq!(err.code(), ErrorCode::MalformedRecord);
         assert_eq!(err.context_value(ContextKey::Field), Some("load_masks"));
     }
 
@@ -934,7 +1442,7 @@ mod tests {
             "1 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 images/nested/frame.png\n\n",
         )
         .unwrap();
-        std::fs::write(root.join("points3D.txt"), "").unwrap();
+        std::fs::copy(tiny.join("points3D.txt"), root.join("points3D.txt")).unwrap();
         std::fs::copy(
             tiny.join("images/tiny.png"),
             root.join("images/nested/frame.png"),
@@ -962,6 +1470,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(!saw_setup);
+        assert_eq!(err.code(), ErrorCode::MalformedRecord, "{err:?}");
         assert_eq!(err.context_value(ContextKey::Field), Some("load_masks"));
         assert!(
             err.context_value(ContextKey::Path)
@@ -1080,6 +1589,7 @@ mod tests {
             &tiny,
             load_for_prepare,
             None,
+            Some(&material.effective),
             &cancel,
             live_without_scratch,
         )
@@ -1204,6 +1714,7 @@ mod tests {
             &tiny,
             load_for_prepare,
             None,
+            Some(&material.effective),
             &CancelToken::new(),
             live_without_scratch,
         )
@@ -1459,11 +1970,21 @@ mod tests {
             lifecycle_retained_bytes: lifecycle_retained,
             sampler_peak_bytes: sampler_peak,
             trace_sink_bytes: trace_sink,
+            level1_packed_retained_bytes: 0,
+            level1_packed_candidate_bytes: 0,
+            level1_packed_peak_bytes: 0,
+            fp32_full_capacity_buffers_retained: true,
+            logical_cap_max: 32,
+            allocated_capacity: 32,
+            growth_disabled_q1_physical_fit: false,
         }
         .json_line();
         assert!(line.contains(&format!("\"prepared_input_bytes\":{prepared_input}")));
         assert!(line.contains(&format!("\"plan_config_bytes\":{plan_config}")));
         assert!(line.contains(&format!("\"outer_config_bytes\":{outer_config}")));
+        assert!(line.contains("\"logical_cap_max\":32"));
+        assert!(line.contains("\"allocated_capacity\":32"));
+        assert!(line.contains("\"growth_disabled_q1_physical_fit\":false"));
     }
 
     #[test]
@@ -1568,21 +2089,230 @@ mod tests {
             budgets: NativeModelOwnerBudgets::default(),
         };
         validate_request_overrides(&request).unwrap();
-        let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
+        let mut material =
+            materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
         let err = admit_formal_configured_native_train(&material.effective, 1).unwrap_err();
         assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+        let pending = canonicalize_input_defaults(&mut material.effective);
+        assert!(pending.jpeg_color && pending.exif_orient && pending.spherical_warp);
+        admit_formal_configured_native_train(&material.effective, 1).unwrap();
     }
 
     #[test]
-    fn appearance_enabled_supported_base_rejects() {
+    fn configured_input_defaults_preserve_reference_color_inheritance() {
+        let mut config = TrainConfig {
+            image_color_gamut: "DCI-P3".into(),
+            image_color_is_linear: Some(true),
+            image_color_transfer: "filmic".into(),
+            splat_color_gamut: "none".into(),
+            splat_color_is_linear: None,
+            splat_color_transfer: "none".into(),
+            ..Default::default()
+        };
+        canonicalize_input_defaults(&mut config);
+        let inherited = spirula_core::TrainingColorSpaces::resolve(&config).unwrap();
+        assert_eq!(inherited.image, inherited.splat);
+        assert_eq!(inherited.image.gamut, spirula_core::ColorGamut::DciP3);
+        assert!(inherited.image.linear);
+        assert_eq!(
+            inherited.image.transfer,
+            spirula_core::ColorTransfer::Filmic
+        );
+
+        config.splat_color_gamut = "Rec.709".into();
+        config.splat_color_is_linear = Some(false);
+        config.splat_color_transfer = "srgb".into();
+        assert!(!canonicalize_input_defaults(&mut config).jpeg_color);
+        let explicit = spirula_core::TrainingColorSpaces::resolve(&config).unwrap();
+        assert_eq!(explicit.image, inherited.image);
+        assert_eq!(explicit.splat.gamut, spirula_core::ColorGamut::Rec709);
+        assert!(!explicit.splat.linear);
+        assert_eq!(explicit.splat.transfer, spirula_core::ColorTransfer::Srgb);
+    }
+
+    #[test]
+    fn configured_colmap_exif_apply_reaches_input_admission_before_gpu() {
+        let temp = TempHarness::new().unwrap();
+        let path = temp.prepare_file("apply.json").unwrap();
+        let body = supported_json()
+            .replace(
+                "\"exif_orientation\": \"none\"",
+                "\"exif_orientation\": \"apply\"",
+            )
+            .replace("\"load_depths\": true", "\"load_depths\": false")
+            .replace("\"load_normals\": true", "\"load_normals\": false");
+        std::fs::write(&path, &body).unwrap();
+        let mut request = request_with_config(path.clone());
+        request.dataset =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let failure = run_configured_native_train(request.clone(), &CancelToken::new(), |_| {
+            panic!("unsupported EXIF input reached owner setup")
+        })
+        .unwrap_err();
+        assert_eq!(failure.code(), ErrorCode::UnimplementedOption);
+        assert_eq!(
+            failure.context_value(ContextKey::Field),
+            Some("exif_orientation")
+        );
+        assert!(failure.message().contains("pinhole JPEG"));
+
+        let body = body.replace(
+            "\"progressive_resolution\": false",
+            "\"progressive_resolution\": true",
+        );
+        std::fs::write(path, body).unwrap();
+        let failure = run_configured_native_train(request, &CancelToken::new(), |_| {
+            panic!("unsupported EXIF combination reached owner setup")
+        })
+        .unwrap_err();
+        assert_eq!(failure.code(), ErrorCode::UnimplementedOption);
+        assert_eq!(
+            failure.context_value(ContextKey::Field),
+            Some("exif_orientation")
+        );
+        assert!(failure.message().contains("fixed resolution"));
+    }
+
+    #[test]
+    fn configured_colmap_fixed_resolution_consumes_fraction_and_rejects_exif_apply() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let temp = TempHarness::new().unwrap();
+        let path = temp.prepare_file("scaled.json").unwrap();
+        let body = supported_json()
+            .replace(
+                "\"schema_version\": 1,",
+                "\"schema_version\": 1, \"train_resolution_divisor\": 2.5,",
+            )
+            .replace("\"load_depths\": true", "\"load_depths\": false")
+            .replace("\"load_normals\": true", "\"load_normals\": false");
+        std::fs::write(&path, &body).unwrap();
+        let cancel = CancelToken::new();
+        let mut request = request_with_config(path.clone());
+        request.dataset = fixture;
+        let mut material = materialize_configured_train_config(&request, &cancel).unwrap();
+        assert_eq!(material.effective.train_resolution_divisor, 2.5);
+        let transform = resolve_colmap_input_transform(&mut material.effective).unwrap();
+        assert_eq!(transform, ColmapInputTransform::FixedResolution(2.5));
+        assert_eq!(material.effective.train_resolution_divisor, 1.0);
+        admit_formal_configured_native_train(&material.effective, 2).unwrap();
+        let prepared = prepare_configured_native_input(
+            &request.dataset,
+            ColmapLoadConfig::try_from_train_config(&material.effective).unwrap(),
+            &material.effective,
+            transform,
+            &cancel,
+            16 << 20,
+        )
+        .unwrap();
+        let frame = &prepared.dataset().frames[0];
+        assert_eq!((frame.width, frame.height), (25, 19));
+        let loader = spirula_io::BoundedDatasetLoader::new_prepared(
+            prepared,
+            BoundedLoaderConfig::default(),
+        )
+        .unwrap();
+        let rgb = loader.read_indexed(0, 25 * 19 * 3, Some(&cancel)).unwrap();
+        assert_eq!(rgb.rgb().len(), 25 * 19 * 3);
+
+        let body = body.replace(
+            "\"exif_orientation\": \"none\"",
+            "\"exif_orientation\": \"apply\"",
+        );
+        std::fs::write(path, body).unwrap();
+        let failure = run_configured_native_train(request, &cancel, |_| {
+            panic!("incompatible input transforms reached owner setup")
+        })
+        .unwrap_err();
+        assert_eq!(failure.code(), ErrorCode::UnimplementedOption);
+        assert_eq!(
+            failure.context_value(ContextKey::Field),
+            Some("train_resolution_divisor")
+        );
+        assert!(failure.message().contains("EXIF apply"));
+    }
+
+    #[test]
+    fn default_rgb_appearance_admits_on_formal_route() {
         let h = TempHarness::new().unwrap();
         let path = h.path().join("appearance.json");
-        let body = supported_json().replace("\"use_ppisp\": false", "\"use_ppisp\": true");
+        let body = supported_json()
+            .replace("\"use_ppisp\": false", "\"use_ppisp\": true")
+            .replace(
+                "\"use_bilateral_grid\": false",
+                "\"use_bilateral_grid\": true",
+            );
         std::fs::write(&path, body).unwrap();
         let request = request_with_config(path);
         let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
+        admit_formal_configured_native_train(&material.effective, 2).unwrap();
+    }
+
+    #[test]
+    fn fused_true_fp32_admits_without_rewriting_effective_flag() {
+        let h = TempHarness::new().unwrap();
+        let path = h.path().join("fused.json");
+        let body = supported_json().replace(
+            "\"use_fused_proj_bwd_optim\": false",
+            "\"use_fused_proj_bwd_optim\": true",
+        );
+        std::fs::write(&path, body).unwrap();
+        let request = request_with_config(path);
+        let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
+        assert!(material.effective.use_fused_proj_bwd_optim);
+        assert_eq!(material.effective.quantization_level, 0);
+        admit_formal_configured_native_train(&material.effective, 2).unwrap();
+        let report = resolve_proj_bwd_optim_execution(&material.effective);
+        assert!(report.requested_fused);
+        assert_eq!(
+            report.executed,
+            spirula_train::EXPLICIT_SPLIT_PROJ_BWD_OPTIM
+        );
+        // Truthful effective config: do not silently flip fused to false.
+        assert!(material.effective.use_fused_proj_bwd_optim);
+    }
+
+    #[test]
+    fn quantization_level_one_without_fused_still_rejected_on_formal_route() {
+        let h = TempHarness::new().unwrap();
+        let path = h.path().join("quant.json");
+        let body =
+            supported_json().replace("\"quantization_level\": 0", "\"quantization_level\": 1");
+        std::fs::write(&path, body).unwrap();
+        let request = request_with_config(path);
+        let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
+        assert_eq!(material.effective.quantization_level, 1);
+        assert!(!material.effective.use_fused_proj_bwd_optim);
         let err = admit_formal_configured_native_train(&material.effective, 2).unwrap_err();
-        assert_eq!(err.context_value(ContextKey::Field), Some("appearance"));
+        assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+        assert_eq!(
+            err.context_value(ContextKey::Field),
+            Some("quantization_level")
+        );
+    }
+
+    #[test]
+    fn quantization_level_one_with_fused_admits_on_formal_route() {
+        let h = TempHarness::new().unwrap();
+        let path = h.path().join("quant-fused.json");
+        let body = supported_json()
+            .replace("\"quantization_level\": 0", "\"quantization_level\": 1")
+            .replace(
+                "\"use_fused_proj_bwd_optim\": false",
+                "\"use_fused_proj_bwd_optim\": true",
+            );
+        std::fs::write(&path, body).unwrap();
+        let request = request_with_config(path);
+        let material = materialize_configured_train_config(&request, &CancelToken::new()).unwrap();
+        assert_eq!(material.effective.quantization_level, 1);
+        assert!(material.effective.use_fused_proj_bwd_optim);
+        admit_formal_configured_native_train(&material.effective, 2).unwrap();
+        let report = resolve_proj_bwd_optim_execution(&material.effective);
+        assert!(report.requested_fused);
+        assert_eq!(
+            report.executed,
+            spirula_train::EXPLICIT_SPLIT_PROJ_BWD_OPTIM
+        );
     }
 
     #[test]
@@ -1636,7 +2366,7 @@ mod tests {
             ));
         }
         std::fs::write(root.join("images.txt"), images).unwrap();
-        std::fs::write(root.join("points3D.txt"), "").unwrap();
+        std::fs::copy(tiny.join("points3D.txt"), root.join("points3D.txt")).unwrap();
         let cfg_path = root.join("supported.json");
         std::fs::write(&cfg_path, supported_json()).unwrap();
         let request = ConfiguredNativeTrainRequest {
@@ -1664,7 +2394,143 @@ mod tests {
     }
 
     #[test]
-    fn eval_interval_shapes_prepare_identity_before_plan() {
+    fn configured_colmap_outlier_threshold_filters_before_split_and_scene_metadata() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+        let temp = TempHarness::new().unwrap();
+        for file in ["cameras.txt", "points3D.txt"] {
+            std::fs::copy(fixture.join(file), temp.prepare_file(file).unwrap()).unwrap();
+        }
+        let mut poses = String::new();
+        for (index, translation) in [20, -2, -1, 0, 1].into_iter().enumerate() {
+            let name = format!("frame_{index}.png");
+            std::fs::copy(
+                fixture.join("images/tiny.png"),
+                temp.prepare_file(format!("images/{name}")).unwrap(),
+            )
+            .unwrap();
+            poses.push_str(&format!(
+                "{} 1 0 0 0 {} 0 0 1 {name}\n\n",
+                index + 1,
+                -translation
+            ));
+        }
+        std::fs::write(temp.prepare_file("images.txt").unwrap(), poses).unwrap();
+        let path = temp.prepare_file("train.json").unwrap();
+        let json = supported_json()
+            .replace(
+                "\"schema_version\": 1,",
+                "\"schema_version\": 1, \"outlier_threshold\": 2, \"scene_center\": \"camera-mean\", \
+                 \"eval_interval\": 2,",
+            )
+            .replace("\"eval_mode\": \"all\"", "\"eval_mode\": \"interval\"");
+        std::fs::write(&path, json).unwrap();
+        let cancel = CancelToken::new();
+        let material =
+            materialize_configured_train_config(&request_with_config(path), &cancel).unwrap();
+        let mut config = material.effective;
+        let prepare = |config: &TrainConfig| {
+            admit_formal_configured_native_train(config, 2).unwrap();
+            prepare_configured_native_input(
+                temp.path(),
+                ColmapLoadConfig::try_from_train_config(config).unwrap(),
+                config,
+                ColmapInputTransform::None,
+                &cancel,
+                16 << 20,
+            )
+            .unwrap()
+        };
+        let filtered = prepare(&config);
+        config.outlier_threshold = f32::INFINITY;
+        let unfiltered = prepare(&config);
+        let dataset = filtered.dataset();
+        let image_ids: Vec<_> = dataset.frames.iter().map(|frame| frame.image_id).collect();
+        assert_eq!(image_ids, [2, 3, 4, 5]);
+        assert_eq!(dataset.split.train, [1, 3]);
+        assert_eq!(dataset.split.eval, [0, 2]);
+        assert_eq!(dataset.center, [-0.5, 0.0, 0.0]);
+        assert_eq!(dataset.train_frame_scale, 1.5);
+        assert_eq!(dataset.frames[0].c2w[3], -1.5);
+        assert_eq!(dataset.points.points[0].xyz, [0.5, 0.0, 0.0]);
+        assert_eq!(unfiltered.dataset().frames.len(), 5);
+        assert_ne!(filtered.identity().digest, unfiltered.identity().digest);
+    }
+
+    #[test]
+    fn configured_auto_scale_poses_false_resets_normalization_before_prepare_identity() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets");
+        let posed = fixtures.join("colmap-goldens/nontrivial");
+        let temp = TempHarness::new().unwrap();
+        for file in [
+            "cameras.txt",
+            "images.txt",
+            "images/img_eval_b.png",
+            "images/img_train_a.png",
+        ] {
+            std::fs::copy(posed.join(file), temp.prepare_file(file).unwrap()).unwrap();
+        }
+        std::fs::copy(
+            fixtures.join("tiny-colmap/points3D.txt"),
+            temp.prepare_file("points3D.txt").unwrap(),
+        )
+        .unwrap();
+        let path = temp.prepare_file("train.json").unwrap();
+        let json = supported_json()
+            .replace(
+                "\"schema_version\": 1,",
+                "\"schema_version\": 1, \"auto_scale_poses\": false, \
+                 \"scene_center\": \"camera-mean\", \"relative_scale\": 2.5,",
+            )
+            .replace("\"eval_mode\": \"all\"", "\"eval_mode\": \"filename\"");
+        std::fs::write(&path, json).unwrap();
+        let cancel = CancelToken::new();
+        let material =
+            materialize_configured_train_config(&request_with_config(path), &cancel).unwrap();
+        let mut config = material.effective;
+        assert!(!config.auto_scale_poses);
+        let prepare = |config: &TrainConfig| {
+            admit_formal_configured_native_train(config, 2).unwrap();
+            prepare_configured_native_input(
+                temp.path(),
+                ColmapLoadConfig::try_from_train_config(config).unwrap(),
+                config,
+                ColmapInputTransform::None,
+                &cancel,
+                16 << 20,
+            )
+            .unwrap()
+        };
+        let unnormalized = prepare(&config);
+        config.auto_scale_poses = true;
+        let normalized = prepare(&config);
+        let unnormalized_dataset = unnormalized.dataset();
+        let normalized_dataset = normalized.dataset();
+        assert_eq!(unnormalized_dataset.train_frame_scale, 1.0);
+        assert_ne!(normalized_dataset.train_frame_scale, 1.0);
+        assert_eq!(
+            unnormalized_dataset.train_to_normalized,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0
+            ]
+        );
+        assert_eq!(
+            unnormalized_dataset.normalized_rotation,
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(unnormalized_dataset.center_mode, "camera-mean");
+        assert_ne!(unnormalized_dataset.center, [0.0; 3]);
+        assert_eq!(unnormalized_dataset.center, normalized_dataset.center);
+        assert_eq!(unnormalized_dataset.frames, normalized_dataset.frames);
+        assert!(!unnormalized_dataset.points.points.is_empty());
+        assert_eq!(unnormalized_dataset.points, normalized_dataset.points);
+        assert_eq!(unnormalized_dataset.split.eval.len(), 1);
+        assert_eq!(unnormalized_dataset.split, normalized_dataset.split);
+        assert_ne!(unnormalized.identity().digest, normalized.identity().digest);
+    }
+
+    #[test]
+    fn split_scale_and_seed_source_shape_prepare_identity_before_plan() {
         let tiny =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
         let h = TempHarness::new().unwrap();
@@ -1681,14 +2547,20 @@ mod tests {
             let name = format!("{i:06}.png");
             std::fs::copy(&src, root.join("images").join(&name)).unwrap();
             images.push_str(&format!(
-                "{id} 1.0 0.0 0.0 0.0 0.0 0.0 0.0 1 {name}\n\n",
-                id = i + 1
+                "{id} 1.0 0.0 0.0 0.0 {translation:.10} 0.0 0.0 1 {name}\n\n",
+                id = i + 1,
+                translation = 0.123_456_789 * (i + 1) as f64,
             ));
         }
         std::fs::write(root.join("images.txt"), images).unwrap();
+        std::fs::copy(tiny.join("points3D.txt"), root.join("points3D.txt")).unwrap();
 
         let cfg_path = root.join("supported.json");
-        std::fs::write(&cfg_path, supported_json()).unwrap();
+        let json = supported_json().replace(
+            "\"schema_version\": 1,",
+            "\"schema_version\": 1, \"scene_center\": \"none\", \"relative_scale\": 2.5,",
+        );
+        std::fs::write(&cfg_path, json).unwrap();
         let request = ConfiguredNativeTrainRequest {
             dataset: root.to_path_buf(),
             config_path: Some(cfg_path),
@@ -1703,13 +2575,72 @@ mod tests {
         validate_effective_eval(&material.effective, &request).unwrap();
         assert_eq!(material.effective.eval_mode, "interval");
         assert_eq!(material.effective.eval_interval, 8);
+        assert_eq!(material.effective.relative_scale, Some(2.5));
         let load = ColmapLoadConfig::try_from_train_config(&material.effective).unwrap();
         let cancel = CancelToken::new();
-        let (prepared, eval_index) =
-            prepare_native_owner_dataset_with_load(root, load, None, &cancel).unwrap();
+        let (unscaled, _) =
+            prepare_native_owner_dataset_with_load(root, load.clone(), None, &cancel).unwrap();
+        let (prepared, eval_index) = prepare_native_owner_dataset_with_load_budgeted(
+            root,
+            load,
+            None,
+            Some(&material.effective),
+            &cancel,
+            u64::MAX,
+        )
+        .unwrap();
         assert!(eval_index.is_none());
         assert_eq!(prepared.dataset().split.eval.len(), 2);
         assert_eq!(prepared.dataset().split.train.len(), 14);
+        assert_ne!(prepared.identity().digest, unscaled.identity().digest);
+        let scaled = prepared.dataset();
+        let original = unscaled.dataset();
+        assert_eq!(scaled.split, original.split);
+        assert_eq!(scaled.train_frame_scale, original.train_frame_scale);
+        assert_eq!(scaled.train_to_normalized, original.train_to_normalized);
+        for (scaled_frame, original_frame) in scaled.frames.iter().zip(&original.frames) {
+            let mut expected = original_frame.c2w;
+            for index in [3, 7, 11] {
+                expected[index] = f64::from(expected[index] as f32 * 2.5);
+            }
+            assert_eq!(scaled_frame.c2w, expected);
+        }
+        assert!(!scaled.points.points.is_empty());
+        for (scaled_point, original_point) in
+            scaled.points.points.iter().zip(&original.points.points)
+        {
+            assert_eq!(
+                scaled_point.xyz,
+                original_point.xyz.map(|value| value * 2.5)
+            );
+        }
+        let mut config = material.effective;
+        config.random_init = "always".into();
+        config.random_init_fraction = 0.125;
+        let prepare_with = |config: &TrainConfig| {
+            let load = ColmapLoadConfig::try_from_train_config(config).unwrap();
+            prepare_native_owner_dataset_with_load_budgeted(
+                root,
+                load,
+                None,
+                Some(config),
+                &cancel,
+                u64::MAX,
+            )
+        };
+        let (random, _) = prepare_with(&config).unwrap();
+        assert_eq!(random.dataset().points.num(), 8);
+        assert_eq!(random.dataset().summary.num_points, 8);
+        assert_ne!(random.identity().digest, prepared.identity().digest);
+        assert_eq!(random.dataset().split, prepared.dataset().split);
+        std::fs::write(root.join("points3D.txt"), "").unwrap();
+        config.random_init = "auto".into();
+        let (fallback, _) = prepare_with(&config).unwrap();
+        assert_eq!(fallback.dataset().points, random.dataset().points);
+        config.random_init = "never".into();
+        let error = prepare_with(&config).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(error.context_value(ContextKey::Field), Some("random_init"));
     }
 
     #[test]

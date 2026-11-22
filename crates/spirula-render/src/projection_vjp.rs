@@ -134,7 +134,12 @@ impl CpuProjectionVjp {
         options: ProjectionVjpOptions,
         cancel: &CancelToken,
     ) -> Result<ParameterVjpOutput, DomainError> {
-        let (retained, peak) = preflight(request, raster, options, cancel)?;
+        let (retained, peak) = preflight(
+            crate::scene::RenderInput::Host(request),
+            raster,
+            options,
+            cancel,
+        )?;
         let mut gradients = Vec::with_capacity(request.scene.len());
         for (splat, adjoint) in request.scene.splats().iter().zip(&raster.gradients) {
             cancel.check()?;
@@ -152,22 +157,22 @@ impl CpuProjectionVjp {
 }
 
 pub(crate) fn preflight(
-    request: &RenderRequest,
+    request: crate::scene::RenderInput<'_>,
     raster: &RasterVjpOutput,
     options: ProjectionVjpOptions,
     cancel: &CancelToken,
 ) -> Result<(u64, u64), DomainError> {
     cancel.check()?;
-    crate::tiles::validate_request(request)?;
-    raster.validate(request.scene.len())?;
-    if (raster.width, raster.height) != (request.camera.width(), request.camera.height()) {
+    crate::tiles::validate_input(request)?;
+    raster.validate(request.count())?;
+    if (raster.width, raster.height) != request.extent() {
         return Err(error(
             ErrorCode::InvalidArgument,
             "image_size",
             "projection VJP request/raster dimensions differ",
         ));
     }
-    let retained = (request.scene.len() as u64)
+    let retained = (request.count() as u64)
         .checked_mul(size_of::<ParameterGradient>() as u64)
         .and_then(|v| v.checked_add(256))
         .ok_or_else(|| {

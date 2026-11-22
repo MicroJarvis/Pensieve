@@ -354,6 +354,34 @@ pub struct ResourceAccountingSnapshot {
     pub budget_limit: Option<u64>,
 }
 
+/// Saturating totals for resource API work over a single context's lifetime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuWorkCounters {
+    /// Logical bytes accepted for staging by upload calls, excluding row padding.
+    pub upload_bytes: u64,
+    /// Tightly packed host payload bytes returned by successful readback maps.
+    pub readback_bytes: u64,
+    /// Accepted submissions, including empty submissions and latched scope failures.
+    pub submissions: u64,
+    /// Explicit submission waits that return success.
+    pub waits: u64,
+    /// Readback maps that return host payloads successfully.
+    pub readback_maps: u64,
+}
+
+impl GpuWorkCounters {
+    /// Subtract an earlier snapshot component by component, saturating at zero.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            upload_bytes: self.upload_bytes.saturating_sub(earlier.upload_bytes),
+            readback_bytes: self.readback_bytes.saturating_sub(earlier.readback_bytes),
+            submissions: self.submissions.saturating_sub(earlier.submissions),
+            waits: self.waits.saturating_sub(earlier.waits),
+            readback_maps: self.readback_maps.saturating_sub(earlier.readback_maps),
+        }
+    }
+}
+
 pub fn rgba8_logical_bytes(width: u32, height: u32) -> Result<u64, DomainError> {
     let w = u64::from(width);
     let h = u64::from(height);
@@ -841,6 +869,11 @@ pub(crate) fn wgpu_scoped<T>(
 }
 
 impl GpuContext {
+    /// Snapshot cumulative resource API work, including across device reopens.
+    pub fn work_counters(&self) -> GpuWorkCounters {
+        self.work_counters
+    }
+
     pub(crate) fn ledger_arc(&self) -> Arc<Mutex<ResourceLedger>> {
         Arc::clone(&self.resource_ledger)
     }
@@ -903,6 +936,9 @@ impl GpuContext {
     pub fn abandon_unsubmitted_pending(&mut self) {
         if let Ok(mut led) = self.resource_ledger.lock() {
             led.abandon_all_unsubmitted_pending();
+            if let Some(capture) = &mut self.stage_timing {
+                capture.discard_pending();
+            }
         }
     }
 
@@ -1404,6 +1440,69 @@ impl GpuContext {
         }
         led.pending_staging.push(staging_id);
         led.note_pending_buffer(handle.id());
+        self.work_counters.upload_bytes = self.work_counters.upload_bytes.saturating_add(size);
+        Ok(())
+    }
+
+    /// Queue a device-to-device storage buffer copy.
+    pub fn copy_buffer(
+        &mut self,
+        source: &BufferHandle,
+        source_offset: u64,
+        destination: &BufferHandle,
+        destination_offset: u64,
+        size: u64,
+    ) -> Result<(), DomainError> {
+        self.require_live()?;
+        check_copy_buffer_align(source_offset, size)?;
+        check_copy_buffer_align(destination_offset, size)?;
+        if source.id() == destination.id() {
+            return Err(inp("buffer copy requires distinct buffers", "buffer"));
+        }
+        let (device, _) = self
+            .backend_device_queue()
+            .ok_or_else(|| inp("buffer copy requires a real GPU", "context"))?;
+        let mut led = self.resource_ledger.lock().expect("ledger");
+        for (handle, offset, read) in [
+            (source, source_offset, true),
+            (destination, destination_offset, false),
+        ] {
+            led.ensure_live(handle.context_id(), handle.generation())?;
+            let entry = led
+                .buffers
+                .get(&handle.id())
+                .ok_or_else(|| inp("unknown handle for device buffer copy", "buffer"))?;
+            if (read && !entry.usage.copy_src) || (!read && !entry.usage.copy_dst) {
+                return Err(inp("invalid usage for device buffer copy", "usage"));
+            }
+            if offset.checked_add(size).is_none_or(|end| end > entry.size) {
+                return Err(range_err("device buffer copy exceeds buffer size"));
+            }
+        }
+        let src = led
+            .wgpu_buffer(&source.id())
+            .ok_or_else(|| gpu_lost("copy source storage missing"))?;
+        let dst = led
+            .wgpu_buffer(&destination.id())
+            .ok_or_else(|| gpu_lost("copy destination storage missing"))?;
+        let command = wgpu_scoped(
+            &device,
+            crate::diagnostics::ScopeClass::Resource,
+            None,
+            || {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("spirula:gpu:encoder:copy-buffer"),
+                });
+                encoder.copy_buffer_to_buffer(&src, source_offset, &dst, destination_offset, size);
+                encoder.finish()
+            },
+        )?;
+        led.pending_commands.push(PendingGpuCommand {
+            command,
+            staging_id: None,
+        });
+        led.note_pending_buffer(source.id());
+        led.note_pending_buffer(destination.id());
         Ok(())
     }
 
@@ -1606,6 +1705,7 @@ impl GpuContext {
         }
         led.pending_staging.push(staging_id);
         led.note_pending_texture(handle.id());
+        self.work_counters.upload_bytes = self.work_counters.upload_bytes.saturating_add(logical);
         Ok(())
     }
 
@@ -2066,6 +2166,13 @@ impl GpuContext {
         );
         drop(led);
 
+        if let Some(capture) = &mut self.stage_timing {
+            if latched_failure.is_some() {
+                self.stage_timing = None;
+            } else {
+                capture.mark_submitted();
+            }
+        }
         let handle = SubmissionHandle {
             context_id: self.id(),
             generation: self.generation(),
@@ -2084,6 +2191,7 @@ impl GpuContext {
             );
         }
 
+        self.work_counters.submissions = self.work_counters.submissions.saturating_add(1);
         Ok(handle)
     }
 
@@ -2100,6 +2208,16 @@ impl GpuContext {
     /// is observed before reclaim/Ok and returns `SP-GPU-002` (resources freed
     /// only via Lost teardown).
     pub fn wait(
+        &mut self,
+        submission: SubmissionHandle,
+        timeout: Option<Duration>,
+    ) -> Result<(), DomainError> {
+        self.wait_submission(submission, timeout)?;
+        self.work_counters.waits = self.work_counters.waits.saturating_add(1);
+        Ok(())
+    }
+
+    fn wait_submission(
         &mut self,
         submission: SubmissionHandle,
         timeout: Option<Duration>,
@@ -2506,7 +2624,7 @@ impl GpuContext {
             None => return Err(gpu_lost("readback staging missing")),
         };
 
-        if let Some((bpr, height)) = texture_pitch {
+        let payload = if let Some((bpr, height)) = texture_pitch {
             let row_logical = (logical_len / u64::from(height)) as usize;
             let mut out = Vec::with_capacity(logical_len as usize);
             let pitch = bpr as usize;
@@ -2514,10 +2632,16 @@ impl GpuContext {
                 let start = y * pitch;
                 out.extend_from_slice(&padded[start..start + row_logical]);
             }
-            Ok(out)
+            out
         } else {
-            Ok(padded)
-        }
+            padded
+        };
+        self.work_counters.readback_bytes = self
+            .work_counters
+            .readback_bytes
+            .saturating_add(payload.len() as u64);
+        self.work_counters.readback_maps = self.work_counters.readback_maps.saturating_add(1);
+        Ok(payload)
     }
 
     fn require_live(&mut self) -> Result<(), DomainError> {

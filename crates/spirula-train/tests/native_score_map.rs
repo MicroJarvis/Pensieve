@@ -468,7 +468,7 @@ fn gpu_plain_and_bt_dual_map_readback() {
 #[test]
 fn whole_graph_rejects_known_remainders_before_gpu_allocation() {
     use spirula_gpu::{BufferDesc, BufferUsage, ResourceLabel};
-    use spirula_train::NativeSsimBounds;
+    use spirula_train::{NativeRgbLossBounds, NativeSsimBounds};
     let Some(mut ctx) = open_gpu() else { return };
     for blur in [false, true] {
         for caller_gpu in [false, true] {
@@ -482,6 +482,11 @@ fn whole_graph_rejects_known_remainders_before_gpu_allocation() {
             };
             let weights = resolve_native_default_loss_weights(&cfg).unwrap();
             let bounds = NativeSsimBounds::for_shape_with_blur(13, 1, blur).unwrap();
+            let rgb_bounds = NativeRgbLossBounds::for_shape(13, 1).unwrap();
+            let ssim_peak = bounds.host_peak_bytes_with_external_gradients(13).unwrap();
+            let host_peak = rgb_bounds
+                .host_peak_bytes
+                .max(rgb_bounds.retained_host_bytes + ssim_peak);
             let caller = if caller_gpu {
                 Some(
                     ctx.create_buffer(BufferDesc {
@@ -495,11 +500,7 @@ fn whole_graph_rejects_known_remainders_before_gpu_allocation() {
             } else {
                 None
             };
-            let host = if caller_gpu {
-                512 << 20
-            } else {
-                bounds.host_peak_bytes + 2 * bounds.retained_host_bytes
-            };
+            let host = if caller_gpu { 512 << 20 } else { host_peak - 1 };
             let gpu = if caller_gpu {
                 bounds.gpu_peak_bytes
             } else {

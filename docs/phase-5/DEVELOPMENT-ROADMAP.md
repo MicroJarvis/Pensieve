@@ -30,7 +30,7 @@ FT4–FT7 在集成候选中已有短训及门禁证据，FT8 正式训练停在
 | FT3 | 已合入 `1c3edc0`。原生 worker 覆盖正式训练的 SH3、默认 loss 和 FP32 更新。Truck 同一留出帧的 PSNR 提升，完整 verify 9/9（395.7 s）。见 [FT3 验收](ft3-native-training-worker.md) | FT2 |
 | FT4 | 默认 appearance（bilateral grid、PPISP） | FT3；与 FT5/FT6 并行 |
 | FT5 | 默认 refinement 与 noise | FT3；与 FT4/FT6 并行 |
-| FT6 | `quantization_level=1`；接受 fused 配置并以等价路径执行 | FT3；与 FT4/FT5 并行 |
+| FT6 | `quantization_level=1`；接受 fused 配置并以等价路径执行 | FT3；与 FT4/FT5 并行；切片 A（fused 接受/报告）见 [ft6-quantization-fused.md](ft6-quantization-fused.md) |
 | FT7 | 留出集评估、PLY 导出、定期保存、进度事件 | FT1 之后随时并行 |
 | FT8 | Truck 默认 medium 30,000 步及最终质量验收待完成 | FT0–FT7，当前优先实施性能任务 |
 

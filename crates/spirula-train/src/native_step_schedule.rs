@@ -201,8 +201,11 @@ pub fn resolve_native_step_schedule(
 }
 
 /// Admit the resolved schedule into the restricted scalar FP32 kernel path.
-/// Rejects quantized / fused / split-batch. Per-splat birth requires the
-/// transactional [`crate::NativeFp32StepLifecycle`] owner (see
+/// Rejects unsupported quantized variants / split-batch. Requested fused is
+/// accepted (FT6): the consumer runs explicit split projection-bwd then Adam.
+/// Default level-1 fused storage admits `quantization_level=1` with fused.
+/// Per-splat birth requires the transactional
+/// [`crate::NativeFp32StepLifecycle`] owner (see
 /// [`resolve_admitted_native_fp32_update_with_lifecycle`]).
 fn admit_native_fp32_update(
     schedule: NativeStepSchedule,
@@ -215,16 +218,25 @@ fn admit_common(
     allow_per_splat: bool,
     allow_split: bool,
 ) -> Result<NativeFp32UpdateConfig, DomainError> {
-    if schedule.quantization_level != 0 {
-        return Err(error(
-            "native step schedule rejects quantized optim; FP32 scalar only",
-        ));
+    match schedule.quantization_level {
+        0 => {}
+        1 if schedule.use_fused_proj_bwd_optim => {
+            // Narrow q1 B1 default-fused layout: packed SH16 / Adam codecs with
+            // explicit-split execution. Unsupported non-fused q1 stays rejected.
+        }
+        1 => {
+            return Err(error(
+                "native step schedule admits quantization_level=1 only with use_fused_proj_bwd_optim=true (default fused layout)",
+            ));
+        }
+        _ => {
+            return Err(error(
+                "native step schedule rejects quantization_level outside 0/1",
+            ));
+        }
     }
-    if schedule.use_fused_proj_bwd_optim {
-        return Err(error(
-            "native step schedule rejects fused proj-bwd-optim in this slice",
-        ));
-    }
+    // Requested fused is retained on the schedule for truthful effective config /
+    // reporting; this gate does not rewrite or reject it.
     if schedule.split_batch && !allow_split {
         return Err(error(
             "native step schedule rejects split_batch grad_scale in this slice",

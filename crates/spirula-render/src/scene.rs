@@ -117,6 +117,67 @@ pub(crate) struct NativeSnapshot {
     pub source_digest: [u8; 32],
 }
 
+#[derive(Debug)]
+pub(crate) struct ResidentRenderFrame {
+    pub device_radii: bool,
+    pub camera: PinholeCamera,
+    pub count: usize,
+    pub thresholds: RenderThresholds,
+    pub source_digest: [u8; 32],
+    pub model_slot: (spirula_gpu::ContextId, spirula_gpu::ContextGeneration, u64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RenderInput<'a> {
+    Host(&'a RenderRequest),
+    Resident(&'a ResidentRenderFrame),
+}
+
+impl<'a> RenderInput<'a> {
+    pub(crate) fn camera(self) -> &'a PinholeCamera {
+        match self {
+            Self::Host(request) => &request.camera,
+            Self::Resident(frame) => &frame.camera,
+        }
+    }
+
+    pub(crate) fn count(self) -> usize {
+        match self {
+            Self::Host(request) => request.scene.len(),
+            Self::Resident(frame) => frame.count,
+        }
+    }
+
+    pub(crate) fn thresholds(self) -> RenderThresholds {
+        match self {
+            Self::Host(request) => request.thresholds,
+            Self::Resident(frame) => frame.thresholds,
+        }
+    }
+
+    pub(crate) fn extent(self) -> (u32, u32) {
+        (self.camera().width(), self.camera().height())
+    }
+
+    pub(crate) fn validate(self) -> Result<(), DomainError> {
+        match self {
+            Self::Host(request) => request.validate(),
+            Self::Resident(frame) => frame.thresholds.validate(),
+        }
+    }
+
+    pub(crate) fn host(self) -> Result<&'a RenderRequest, DomainError> {
+        match self {
+            Self::Host(request) => Ok(request),
+            Self::Resident(_) => Err(error(
+                ErrorCode::InvalidArgument,
+                "scene",
+                "operation requires host render parameters",
+            )),
+        }
+    }
+}
+
 impl RenderRequest {
     pub fn try_new(
         camera: PinholeCamera,

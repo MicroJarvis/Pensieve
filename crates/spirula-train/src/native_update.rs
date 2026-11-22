@@ -1,7 +1,7 @@
 //! Native fp32 model update. The explicit Apple/MoltenVK reference profile
 //! follows observed runtime buffer-read timing, not a presumed generic Adam.
 //! Operation-local staging is transactional; this is not the persistent S09 loop.
-use crate::ReferenceSplatModel;
+use crate::{Level1QuantStorage, Level1StorageBounds, ReferenceSplatModel};
 use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector3, Vector4};
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, ReferenceModelTensors};
 use spirula_render::{NativeModelGradients, NativeModelIdentity};
@@ -11,7 +11,7 @@ const B2: f32 = 0.999;
 const EPS: f32 = 1e-15;
 const C0: f32 = 0.282_094_8;
 pub const NATIVE_FP32_UPDATE_PROFILE: &str = "spirula-9a24f099-apple-moltenvk-fp32-post-scale-v1";
-pub(crate) const WGSL: &str = include_str!("../shaders/native-update.wgsl");
+pub const WGSL: &str = include_str!("../shaders/native-update.wgsl");
 
 pub(crate) fn error(message: &str) -> DomainError {
     DomainError::try_new(ErrorCode::ValueOutOfRange, message)
@@ -160,11 +160,13 @@ impl NativeUpdateBounds {
         let packed_bytes = cap
             .checked_mul(4 * (4 * d + 4))
             .ok_or_else(|| error("native pack bytes overflow"))?;
+        // Host pack staging: packed input is released after upload; readback
+        // follows. Peak is max(pack, readback)=P plus shader text — not 4P.
         let host_peak_bytes = layout
             .storage_payload_bytes()
             .checked_add(cap * 4 * d)
             .and_then(|v| v.checked_add(retained_state_bytes))
-            .and_then(|v| v.checked_add(4 * packed_bytes))
+            .and_then(|v| v.checked_add(packed_bytes))
             .and_then(|v| v.checked_add(2 * WGSL.len() as u64 + 16384))
             .ok_or_else(|| error("native host peak overflow"))?;
         let gpu_peak_bytes = packed_bytes
@@ -310,6 +312,9 @@ impl NativeFp32Optimizer {
     pub fn second(&self) -> &[f32] {
         &self.second
     }
+    pub(crate) fn moments_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (&mut self.first, &mut self.second)
+    }
     pub fn steps(&self) -> &[i32] {
         &self.steps
     }
@@ -328,6 +333,27 @@ impl NativeFp32Optimizer {
             + 512
     }
 
+    pub(crate) fn stage_refinement(&self, cancel: &CancelToken) -> Result<Self, DomainError> {
+        use crate::native_owner_refinement::copy_rows;
+        Ok(Self {
+            identity: self.identity,
+            first: copy_rows(&self.first, cancel)?,
+            second: copy_rows(&self.second, cancel)?,
+            steps: copy_rows(&self.steps, cancel)?,
+            visits: copy_rows(&self.visits, cancel)?,
+            scores: copy_rows(&self.scores, cancel)?,
+        })
+    }
+
+    pub(crate) fn bind_refined_model(
+        &mut self,
+        model: &ReferenceSplatModel,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        self.identity = identity(model, cancel)?;
+        Ok(())
+    }
+
     /// Apply the state part of a revised relocation. Parameters are migrated
     /// by the model owner in a separate staged operation; this method only
     /// handles full-capacity Adam/visit/score rows.
@@ -342,8 +368,7 @@ impl NativeFp32Optimizer {
             return Err(error("relocation state shape"));
         }
         let d = self.first.len() / self.steps.len();
-        let mut seen_donor = std::collections::BTreeSet::new();
-        let mut seen_destination = std::collections::BTreeSet::new();
+        let mut seen = crate::native_owner_refinement::zero_rows(self.steps.len(), false)?;
         for (i, (&src, &dst)) in donors.iter().zip(destinations).enumerate() {
             if i.is_multiple_of(256) {
                 cancel.check()?;
@@ -353,12 +378,13 @@ impl NativeFp32Optimizer {
             if src >= active_count
                 || dst >= self.steps.len()
                 || src == dst
-                || !seen_donor.insert(src)
-                || !seen_destination.insert(dst)
-                || seen_donor.contains(&dst)
+                || seen[src]
+                || seen[dst]
             {
                 return Err(error("relocation state indices"));
             }
+            seen[src] = true;
+            seen[dst] = true;
         }
         // All validation and cancellation happen before the first mutation.
         for (&src, &dst) in donors.iter().zip(destinations) {
@@ -452,6 +478,14 @@ impl NativeFp32Optimizer {
         if self.identity != identity(model, cancel)? {
             return Err(error("native optimizer model identity mismatch"));
         }
+        self.validate_lifecycle_age_rows(model, cancel)
+    }
+
+    fn validate_lifecycle_age_rows(
+        &self,
+        model: &ReferenceSplatModel,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
         let cap = model.layout().capacity();
         let n = model.layout().count();
         let d = 14 + model.layout().basis().row_floats();
@@ -671,8 +705,22 @@ impl NativeFp32Optimizer {
             ..b
         };
         b.retained_state_bytes = self.retained_host_bytes();
-        if b.host_peak_bytes > budget.max_host_bytes {
-            return Err(error("native update host peak exceeds budget"));
+        // Model, optimizer state, and adjoints are already caller-resident;
+        // only admit the transient peak beyond those live payloads.
+        let live_model = model.retained_host_bytes();
+        let additional = b
+            .host_peak_bytes
+            .saturating_sub(b.retained_state_bytes)
+            .saturating_sub(live_model)
+            .saturating_sub(actual_grad);
+        if additional > budget.max_host_bytes {
+            let message = format!(
+                "native update host peak exceeds budget \
+                 (additional={additional} peak={} budget={} retained_state={} \
+                  live_model={live_model} actual_grad={actual_grad} packed={})",
+                b.host_peak_bytes, budget.max_host_bytes, b.retained_state_bytes, b.packed_bytes,
+            );
+            return Err(error(&message));
         }
         if grad.model_identity() != self.identity {
             return Err(error("native gradient belongs to another model snapshot"));
@@ -685,7 +733,7 @@ impl NativeFp32Optimizer {
             features_dc: &grad.features_dc,
             features_sh: &grad.features_sh,
         };
-        validate_adjoints(model, t, cancel)?;
+        validate_adjoints(model, t, false, false, cancel)?;
         for q in model
             .tensors()
             .quats_wxyz
@@ -726,13 +774,26 @@ impl NativeFp32Optimizer {
         steps: &[i32],
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, DomainError> {
+        self.pack_rows(model, grad, radii, steps, model.layout().capacity(), cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_rows(
+        &self,
+        model: &ReferenceSplatModel,
+        grad: &NativeModelGradients,
+        radii: &[f32],
+        steps: &[i32],
+        rows: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, DomainError> {
         let cap = model.layout().capacity();
         if steps.len() != cap {
             return Err(error("native pack steps length mismatch"));
         }
         let d = 14 + model.layout().basis().row_floats();
         let words = 4 * d + 4;
-        let mut out = zeroed(cap * words * 4, 0_u8)?;
+        let mut out = zeroed(rows * words * 4, 0_u8)?;
         let p = model.tensors();
         let g = ReferenceModelTensors {
             means: &grad.means,
@@ -742,7 +803,7 @@ impl NativeFp32Optimizer {
             features_dc: &grad.features_dc,
             features_sh: &grad.features_sh,
         };
-        for (i, &radius) in radii.iter().enumerate() {
+        for (i, &radius) in radii.iter().take(rows).enumerate() {
             if i.is_multiple_of(256) {
                 cancel.check()?;
             }
@@ -800,7 +861,7 @@ impl NativeFp32Optimizer {
     ) -> Result<(), DomainError> {
         let steps = self.steps.clone();
         self.commit_with_steps_mode(
-            model, grad, packed, radii, config, &steps, false, true, cancel,
+            model, grad, packed, radii, config, &steps, false, true, false, cancel,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -824,6 +885,7 @@ impl NativeFp32Optimizer {
             expected_steps,
             publish_steps,
             false,
+            false,
             cancel,
         )
     }
@@ -838,16 +900,18 @@ impl NativeFp32Optimizer {
         expected_steps: &[i32],
         publish_steps: bool,
         device_visits: bool,
+        active_rows_only: bool,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
         let cap = model.layout().capacity();
         let n = model.layout().count();
         let d = 14 + model.layout().basis().row_floats();
         let words = 4 * d + 4;
-        if packed.len() != cap * words * 4 || radii.len() != cap || expected_steps.len() != cap {
+        let rows = if active_rows_only { n } else { cap };
+        if packed.len() != rows * words * 4 || radii.len() != cap || expected_steps.len() != cap {
             return Err(error("native update readback length mismatch"));
         }
-        for (i, radius) in radii.iter().enumerate() {
+        for (i, radius) in radii.iter().take(rows).enumerate() {
             if i.is_multiple_of(256) {
                 cancel.check()?;
             }
@@ -918,8 +982,8 @@ impl NativeFp32Optimizer {
         // The only publication boundary. No allocation, validation, cancellation
         // or other fallible operation may occur until all exclusive owners are
         // updated. Retain the model's actual six allocations and layout.
-        model.commit_native_rows(packed, d);
-        for i in 0..cap {
+        model.commit_native_rows(packed, d, words, rows);
+        for i in 0..rows {
             for j in 0..d {
                 self.first[i * d + j] = get_f32(packed, 4 * (i * words + 2 * d + j));
                 self.second[i * d + j] = get_f32(packed, 4 * (i * words + 3 * d + j));
@@ -947,15 +1011,99 @@ impl NativeFp32Optimizer {
             for j in 0..d - 14 {
                 grad.features_sh[i * (d - 14) + j] = get_f32(packed, base + 4 * (14 + j));
             }
-            if publish_steps {
-                self.steps[i] = expected_steps[i];
-            }
+        }
+        if publish_steps {
+            self.steps.copy_from_slice(expected_steps);
         }
         // Validation cannot fail after checked output, and cancellation must not
         // turn a completed transaction into a reported rollback. Use a fresh
         // uncanceled token for the allocation-free new content digest.
         self.identity = identity(model, &commit_token).expect("validated model output");
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_window_step(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        host_opacity_gradients: Option<&[f32]>,
+        packed: &[u8],
+        radii: &[f32],
+        ages: &[i32],
+        device_identity: Option<NativeModelIdentity>,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        let layout = model.layout();
+        let count = layout.count();
+        let dimension = 14 + layout.basis().row_floats();
+        let (words, visits_column) = if device_identity.is_some() {
+            (crate::native_resident_window::WARM_PUBLICATION_WORDS, 0)
+        } else {
+            (dimension + 5, dimension + 2)
+        };
+        let score_column = visits_column + 1;
+        if packed.len() != count * words * 4 || ages.len() != layout.capacity() {
+            return Err(error("resident update readback length mismatch"));
+        }
+        for (row, bytes) in packed.chunks_exact(words * 4).enumerate() {
+            if row.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let bits = |column| get_f32(bytes, 4 * column).to_bits();
+            let old = self.visits[row];
+            let rendered = ((old & 65535) + 1).min(65535);
+            let missed = (old & 65535) | (((old >> 16) + 1).min(65535) << 16);
+            let visits = bits(visits_column);
+            let score = get_f32(bytes, 4 * score_column);
+            let valid_visits = match host_opacity_gradients {
+                Some(gradients) => {
+                    visits
+                        == if gradients[row] != 0.0 {
+                            rendered
+                        } else {
+                            missed
+                        }
+                }
+                None => visits == rendered || visits == missed,
+            };
+            let invalid_cold = device_identity.is_none()
+                && ((0..dimension).any(|column| !get_f32(bytes, 4 * column).is_finite())
+                    || (3..7).all(|column| get_f32(bytes, 4 * column) == 0.0)
+                    || bits(dimension) != radii[row].to_bits()
+                    || bits(dimension + 1) != ages[row] as u32
+                    || bits(dimension + 4) != 1);
+            if invalid_cold || !valid_visits || !score.is_finite() || score < 0.0 {
+                return Err(error("resident update readback integrity mismatch"));
+            }
+        }
+        cancel.check()?;
+        self.identity = if let Some(device_identity) = device_identity {
+            device_identity
+        } else {
+            model.commit_native_rows(packed, dimension, words, count);
+            identity(model, &CancelToken::new()).expect("validated model output")
+        };
+        for (row, bytes) in packed.chunks_exact(words * 4).enumerate() {
+            self.visits[row] = get_f32(bytes, 4 * visits_column).to_bits();
+            self.scores[row] = get_f32(bytes, 4 * score_column);
+        }
+        self.steps.copy_from_slice(ages);
+        Ok(())
+    }
+
+    pub(crate) fn commit_resident_identity(&mut self, identity: NativeModelIdentity, ages: &[i32]) {
+        self.identity = identity;
+        self.steps.copy_from_slice(ages);
+    }
+
+    pub(crate) fn commit_resident_metadata(
+        &mut self,
+        count: usize,
+        mut metadata: impl FnMut(usize) -> (u32, f32),
+    ) {
+        for row in 0..count {
+            (self.visits[row], self.scores[row]) = metadata(row);
+        }
     }
     /// Transactional per-splat pre-step: stage ages `old+1`, run the update with
     /// those ages, and publish ages with the same final model/moment boundary.
@@ -997,6 +1145,66 @@ impl NativeFp32Optimizer {
         ages: &[i32],
         ages_capacity: usize,
     ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_cpu_with_pre_step_ages_inner(
+            model,
+            grad,
+            radii,
+            config,
+            budget,
+            cancel,
+            bias,
+            ages,
+            ages_capacity,
+            None,
+        )
+    }
+
+    /// Same as [`Self::update_cpu_with_pre_step_ages`], but packs level-1 quant
+    /// from the validated readback and publishes quantized SH with model/
+    /// moments/identity in one boundary. Live quant storage is unchanged until
+    /// that publish succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_cpu_with_pre_step_ages_level1(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        bias: Option<&crate::NativeDeviceBias>,
+        ages: &[i32],
+        ages_capacity: usize,
+        quant: &mut Level1QuantStorage,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_cpu_with_pre_step_ages_inner(
+            model,
+            grad,
+            radii,
+            config,
+            budget,
+            cancel,
+            bias,
+            ages,
+            ages_capacity,
+            Some(quant),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_cpu_with_pre_step_ages_inner(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        bias: Option<&crate::NativeDeviceBias>,
+        ages: &[i32],
+        ages_capacity: usize,
+        mut quant: Option<&mut Level1QuantStorage>,
+    ) -> Result<NativeUpdateBounds, DomainError> {
         cancel.check()?;
         let mut bounds = self.preflight_pre_step(
             model,
@@ -1008,6 +1216,16 @@ impl NativeFp32Optimizer {
             ages_capacity,
             cancel,
         )?;
+        if let Some(storage) = quant.as_ref() {
+            let q_peak = Level1StorageBounds::for_layout(storage.layout())?
+                .post_update_candidate_peak_bytes()?;
+            // Candidate is charged here; live packed retained stays in the owner.
+            bounds.host_peak_bytes = bounds
+                .host_peak_bytes
+                .checked_add(q_peak)
+                .filter(|v| *v <= budget.max_host_bytes)
+                .ok_or_else(|| error("level-1 quant candidate exceeds update host budget"))?;
+        }
         let bias_bytes = bias.map_or(0, crate::NativeDeviceBias::retained_host_bytes);
         if let Some(bias) = bias {
             bias.validate_steps(
@@ -1051,8 +1269,79 @@ impl NativeFp32Optimizer {
                 put_f32(&mut packed, (i * row_words + j) * 4, *value);
             }
         }
-        self.commit_with_steps(model, grad, &packed, radii, config, ages, true, cancel)?;
+        if let Some(storage) = quant.as_mut() {
+            self.commit_with_steps_level1_quant(
+                model,
+                grad,
+                &mut packed,
+                radii,
+                config,
+                ages,
+                true,
+                false,
+                false,
+                storage,
+                cancel,
+            )?;
+        } else {
+            self.commit_with_steps(model, grad, &packed, radii, config, ages, true, cancel)?;
+        }
         Ok(bounds)
+    }
+
+    /// Rebind optimizer identity to the current model (setup quant hydrate).
+    pub(crate) fn rebind_identity(
+        &mut self,
+        model: &ReferenceSplatModel,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        self.identity = identity(model, cancel)?;
+        Ok(())
+    }
+
+    /// Pack level-1 candidate + decode SH into readback, then publish native
+    /// state and install the candidate together. Fallible pack/hydrate run
+    /// before any exclusive model/moment/identity/quant publish.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_with_steps_level1_quant(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        packed: &mut [u8],
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        expected_steps: &[i32],
+        publish_steps: bool,
+        device_visits: bool,
+        active_rows_only: bool,
+        quant: &mut Level1QuantStorage,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        let d = 14 + model.layout().basis().row_floats();
+        let candidate = Level1QuantStorage::candidate_from_native_update_readback(
+            quant.layout(),
+            packed,
+            d,
+            cancel,
+        )?;
+        candidate.write_quantized_sh_into_update_readback(packed, d, cancel)?;
+        cancel.check()?;
+        // Publication boundary: model/moments/identity/steps then quant install.
+        self.commit_with_steps_mode(
+            model,
+            grad,
+            packed,
+            radii,
+            config,
+            expected_steps,
+            publish_steps,
+            device_visits,
+            active_rows_only,
+            cancel,
+        )?;
+        // Infallible after a successful native publish; keeps quant aligned.
+        quant.install_candidate(candidate);
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn preflight_pre_step(
@@ -1067,8 +1356,6 @@ impl NativeFp32Optimizer {
         cancel: &CancelToken,
     ) -> Result<NativeUpdateBounds, DomainError> {
         cancel.check()?;
-        config.validate()?;
-        config.validate_color_extent(model)?;
         if !config.per_splat_steps {
             return Err(error("pre-step update requires per_splat_steps"));
         }
@@ -1086,12 +1373,10 @@ impl NativeFp32Optimizer {
                 return Err(error("pre-step candidate ages must be positive"));
             }
         }
-        self.validate_lifecycle_ages(model, cancel)?;
-        if config.linear != model.layout().color_space().linear {
-            return Err(error(
-                "native update linear profile differs from model storage identity",
-            ));
+        if grad.model_identity() != self.identity {
+            return Err(error("native gradient belongs to another model snapshot"));
         }
+        self.validate_lifecycle_age_rows(model, cancel)?;
         let b = NativeUpdateBounds::for_model(model)?;
         let actual_grad = 4
             * (grad.means.capacity() * 3
@@ -1116,8 +1401,44 @@ impl NativeFp32Optimizer {
             ..b
         };
         b.retained_state_bytes = self.retained_host_bytes();
-        if b.host_peak_bytes > budget.max_host_bytes {
-            return Err(error("native update host peak exceeds budget"));
+        // Model, optimizer state, and adjoints are already caller-resident;
+        // only admit the transient peak beyond those live payloads.
+        let live_model = model.retained_host_bytes();
+        let additional = b
+            .host_peak_bytes
+            .saturating_sub(b.retained_state_bytes)
+            .saturating_sub(live_model)
+            .saturating_sub(actual_grad);
+        if additional > budget.max_host_bytes {
+            let message = format!(
+                "native update host peak exceeds budget \
+                 (additional={additional} peak={} budget={} retained_state={} \
+                  live_model={live_model} actual_grad={actual_grad} packed={} ages_staging={ages_staging})",
+                b.host_peak_bytes, budget.max_host_bytes, b.retained_state_bytes, b.packed_bytes,
+            );
+            return Err(error(&message));
+        }
+        self.validate_pre_step_inputs(model, grad, Some(radii), config, false, false, cancel)?;
+        Ok(b)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_pre_step_inputs(
+        &self,
+        model: &ReferenceSplatModel,
+        grad: &NativeModelGradients,
+        radii: Option<&[f32]>,
+        config: NativeFp32UpdateConfig,
+        device_color: bool,
+        device_pose: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        config.validate()?;
+        config.validate_color_extent(model)?;
+        if config.linear != model.layout().color_space().linear {
+            return Err(error(
+                "native update linear profile differs from model storage identity",
+            ));
         }
         if grad.model_identity() != self.identity {
             return Err(error("native gradient belongs to another model snapshot"));
@@ -1130,7 +1451,7 @@ impl NativeFp32Optimizer {
             features_dc: &grad.features_dc,
             features_sh: &grad.features_sh,
         };
-        validate_adjoints(model, t, cancel)?;
+        validate_adjoints(model, t, device_color, device_pose, cancel)?;
         for q in model
             .tensors()
             .quats_wxyz
@@ -1142,17 +1463,22 @@ impl NativeFp32Optimizer {
                 return Err(error("native update quaternion cannot normalize in fp32"));
             }
         }
-        if radii.len() != model.layout().capacity()
-            || radii
-                .iter()
-                .any(|r| !r.is_finite() || !(0.0..=1.0).contains(r))
-            || radii[model.layout().count()..]
-                .iter()
-                .any(|r| r.to_bits() != 0)
+        if let Some(radii) = radii
+            && (radii.len() != model.layout().capacity()
+                || radii
+                    .iter()
+                    .any(|r| !r.is_finite() || !(0.0..=1.0).contains(r))
+                || radii[model.layout().count()..]
+                    .iter()
+                    .any(|r| r.to_bits() != 0))
         {
             return Err(error("native radii shape/value/padding mismatch"));
         }
-        Ok(b)
+        Ok(())
+    }
+
+    pub(crate) fn model_identity(&self) -> NativeModelIdentity {
+        self.identity
     }
 }
 fn identity(
@@ -1170,31 +1496,50 @@ fn identity(
 fn validate_adjoints(
     model: &ReferenceSplatModel,
     g: ReferenceModelTensors<'_>,
+    device_color: bool,
+    device_pose: bool,
     cancel: &CancelToken,
 ) -> Result<(), DomainError> {
     let cap = model.layout().capacity();
     let n = model.layout().count();
     let stride = model.layout().basis().row_floats();
-    if g.means.len() != cap
-        || g.quats_wxyz.len() != cap
-        || g.scales_log.len() != cap
-        || g.opacities_logit.len() != cap
-        || g.features_dc.len() != cap
-        || g.features_sh.len() != cap * stride
+    let pose_rows = if device_pose { 0 } else { cap };
+    if g.means.len() != pose_rows
+        || g.quats_wxyz.len() != pose_rows
+        || g.scales_log.len() != pose_rows
+        || g.opacities_logit.len() != pose_rows
+        || if device_color {
+            !g.features_dc.is_empty() || !g.features_sh.is_empty()
+        } else {
+            g.features_dc.len() != cap || g.features_sh.len() != cap * stride
+        }
     {
         return Err(error("native gradient shape mismatch"));
     }
-    for i in 0..cap {
+    if device_pose && !device_color {
+        return Err(error(
+            "device pose gradients require device color gradients",
+        ));
+    }
+    for i in 0..pose_rows {
         if i.is_multiple_of(256) {
             cancel.check()?;
         }
+        let (dc, sh) = if device_color {
+            (&[][..], &[][..])
+        } else {
+            (
+                g.features_dc[i].as_slice(),
+                &g.features_sh[i * stride..(i + 1) * stride],
+            )
+        };
         for (j, v) in g.means[i]
             .iter()
             .chain(&g.quats_wxyz[i])
             .chain(g.scales_log[i].iter())
             .chain(std::iter::once(&g.opacities_logit[i]))
-            .chain(g.features_dc[i].iter())
-            .chain(&g.features_sh[i * stride..(i + 1) * stride])
+            .chain(dc)
+            .chain(sh)
             .enumerate()
         {
             if (j < 11 && !v.is_finite()) || (i >= n && v.to_bits() != 0) {

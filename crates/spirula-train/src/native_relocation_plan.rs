@@ -47,9 +47,9 @@ pub fn plan_relocation(
     {
         return Err(error("relocation shape/capacity"));
     }
-    let mut weights = Vec::with_capacity(inputs.len());
-    let mut mask = Vec::with_capacity(inputs.len());
-    let mut destinations = Vec::new();
+    let mut weights = crate::native_owner_refinement::reserve_rows(inputs.len())?;
+    let mut mask = crate::native_owner_refinement::reserve_rows(inputs.len())?;
+    let mut destinations = crate::native_owner_refinement::reserve_rows(current_count as usize)?;
     let mut oversize_total = 0.;
     for (i, x) in inputs.iter().enumerate() {
         if i.is_multiple_of(256) {
@@ -94,10 +94,14 @@ pub fn plan_relocation(
         },
         cancel,
     )?;
-    let pairs = sample.selected.len().min(destinations.len());
+    let pairs = (sample.eligible as usize)
+        .min(sample.selected.len())
+        .min(destinations.len());
     destinations.truncate(pairs);
+    let mut donors = sample.selected;
+    donors.truncate(pairs);
     Ok(RelocationPlan {
-        donors: sample.selected[..pairs].to_vec(),
+        donors,
         destinations,
         num_dead: inputs.iter().filter(|x| x.dead).count() as u32,
         eligible_donors: sample.eligible,

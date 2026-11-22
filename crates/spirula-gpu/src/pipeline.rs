@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use spirula_core::{ContextKey, DomainError, ErrorCode, UserAction};
 
@@ -32,7 +33,36 @@ pub fn affine_bind_layout_supported(version: u32) -> bool {
     version == AFFINE_U32_BIND_LAYOUT_VERSION || version == AFFINE_U32_BIND_LAYOUT_VERSION_V2
 }
 
+fn uses_resident_render_input(family: &str, entry: &str) -> bool {
+    matches!(
+        (family, entry),
+        (
+            "projection-tiles",
+            "project_resident"
+                | "projection_device_metadata"
+                | "projection_reduce_compact_metadata"
+                | "scan_tile_counts"
+                | "emit_tile_offsets"
+        ) | ("view-color", "view_color_resident" | "view_color_projected")
+            | ("native-update", "native_update_device_radii")
+            | ("projection-vjp", "parameter_vjp_resident")
+            | ("sort-raster", "keys_resident")
+            | ("compositing", "pack_resident")
+            | ("compositing", "composite_saved" | "composite_saved_macro")
+            | ("raster-vjp", "raster_vjp_saved" | "raster_vjp_tile")
+            | ("native-pixel-adjoint", "rgb" | "ssim")
+            | ("native-loss-images", "pack")
+    )
+}
+
 static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub struct SortRadixDispatch<'a> {
+    pub pipeline: &'a ComputePipelineHandle,
+    pub params: &'a BufferHandle,
+    pub reverse: bool,
+    pub invocations: u32,
+}
 
 fn shader_err(msg: impl Into<String>) -> DomainError {
     DomainError::try_new(ErrorCode::ShaderFailed, msg)
@@ -52,6 +82,35 @@ fn range_err(msg: impl Into<String>) -> DomainError {
     DomainError::try_new(ErrorCode::ValueOutOfRange, msg)
         .expect("non-empty")
         .with_user_action(UserAction::CorrectInput)
+}
+
+fn folded_sort_workgroups(groups: u32, dimension_limit: u32) -> Option<(u32, u32)> {
+    if groups == 0 || dimension_limit == 0 {
+        return None;
+    }
+    let rows = groups.div_ceil(dimension_limit);
+    let columns = groups.div_ceil(rows);
+    let dispatch_groups = u64::from(columns) * u64::from(rows);
+    if rows > dimension_limit || dispatch_groups * 64 > u64::from(u32::MAX) + 1 {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+#[cfg(test)]
+mod sort_dispatch_tests {
+    use super::folded_sort_workgroups;
+
+    #[test]
+    fn folds_across_rows_without_overflow_or_exceeding_device_axes() {
+        assert_eq!(folded_sort_workgroups(65_535, 65_535), Some((65_535, 1)));
+        assert_eq!(folded_sort_workgroups(65_536, 65_535), Some((32_768, 2)));
+        assert_eq!(folded_sort_workgroups(125_000, 65_535), Some((62_500, 2)));
+        assert_eq!(folded_sort_workgroups(129, 8), None);
+        assert_eq!(folded_sort_workgroups(0, 65_535), None);
+        assert_eq!(folded_sort_workgroups(1, 0), None);
+        assert_eq!(folded_sort_workgroups(u32::MAX.div_ceil(64), 65_535), None);
+    }
 }
 
 fn gpu_lost(msg: impl Into<String>) -> DomainError {
@@ -325,6 +384,9 @@ pub struct PipelineCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub entries: usize,
+    /// Elapsed nanoseconds spent building and inserting successful cache misses
+    /// over the context's lifetime, including across device reopens.
+    pub successful_build_ns: u64,
 }
 
 impl GpuContext {
@@ -339,11 +401,13 @@ impl GpuContext {
                 hits: c.hits,
                 misses: c.misses,
                 entries: c.entries.len(),
+                successful_build_ns: self.successful_pipeline_build_ns,
             })
             .unwrap_or(PipelineCacheStats {
                 hits: 0,
                 misses: 0,
                 entries: 0,
+                successful_build_ns: self.successful_pipeline_build_ns,
             })
     }
 
@@ -413,6 +477,7 @@ impl GpuContext {
         }
 
         cache.misses = cache.misses.saturating_add(1);
+        let build_started = Instant::now();
         let id = NEXT_PIPELINE_ID.fetch_add(1, Ordering::SeqCst);
         let mode = key
             .spec
@@ -469,9 +534,16 @@ impl GpuContext {
                                         ty: wgpu::BufferBindingType::Uniform,
                                         has_dynamic_offset: false,
                                         min_binding_size: std::num::NonZeroU64::new(
-                                            match header.name.as_str() {
-                                                "native-update" => 128,
-                                                "native-ssim-bt" | "native-multiscale" => 64,
+                                            match (header.name.as_str(), desc.entry_point.as_str())
+                                            {
+                                                ("native-update", _) => 128,
+                                                ("native-ssim-bt" | "native-multiscale", _) => 64,
+                                                (
+                                                    "view-color",
+                                                    "view_color_projected"
+                                                    | "view_color_projected_raster"
+                                                    | "view_color_compact_raster",
+                                                ) => 48,
                                                 _ => 16,
                                             },
                                         ),
@@ -498,7 +570,87 @@ impl GpuContext {
                                     },
                                     count: None,
                                 },
-                            ],
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 3,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Storage {
+                                            read_only: !matches!(
+                                                desc.entry_point.as_str(),
+                                                "composite_saved" | "composite_saved_macro"
+                                            ) && desc.entry_point
+                                                != "projection_device_metadata"
+                                                && desc.entry_point
+                                                    != "projection_compact_metadata"
+                                                && desc.entry_point
+                                                    != "projection_reduce_compact_metadata"
+                                                && desc.entry_point != "scan_tile_counts"
+                                                && header.name != "native-pixel-adjoint",
+                                        },
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 4,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Storage {
+                                            read_only: desc.entry_point
+                                                != "projection_compact_metadata",
+                                        },
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 5,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                            ][..if matches!(
+                                (header.name.as_str(), desc.entry_point.as_str()),
+                                (
+                                    "native-update",
+                                    "native_update_device_gradients"
+                                        | "native_update_device_color"
+                                        | "native_update_device_geometry"
+                                )
+                            ) || matches!(
+                                (header.name.as_str(), desc.entry_point.as_str()),
+                                ("projection-vjp", "parameter_vjp_compact_raster")
+                                    | ("view-color", "view_color_compact_raster")
+                            ) {
+                                6
+                            } else if matches!(
+                                (header.name.as_str(), desc.entry_point.as_str()),
+                                ("projection-vjp", "parameter_vjp_device_raster")
+                                    | (
+                                        "view-color",
+                                        "view_color_device_raster" | "view_color_projected_raster"
+                                    )
+                            ) || matches!(
+                                (
+                                    header.name.as_str(),
+                                    desc.entry_point.as_str(),
+                                    desc.bind_layout_version
+                                ),
+                                ("projection-tiles", "projection_compact_metadata", 2)
+                                    | ("raster-vjp", "raster_vjp_tile", 2)
+                            ) {
+                                5
+                            } else if uses_resident_render_input(&header.name, &desc.entry_point) {
+                                4
+                            } else {
+                                3
+                            }],
                         })
                     },
                 ) {
@@ -603,6 +755,9 @@ impl GpuContext {
                 );
             }
         }
+        let build_ns = u64::try_from(build_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.successful_pipeline_build_ns =
+            self.successful_pipeline_build_ns.saturating_add(build_ns);
         drop(cache);
 
         Ok(ComputePipelineHandle {
@@ -843,15 +998,20 @@ impl GpuContext {
                     pipeline.key().shader_version,
                     pipeline.key().bind_layout_version
                 ),
-                (1, 1) | (2, 2)
+                (1, 1) | (2..=4, 2)
             )
             || !matches!(
                 pipeline.key().entry_point.as_str(),
-                "project" | "scan" | "emit"
+                "project"
+                    | "scan"
+                    | "emit"
+                    | "projection_metadata"
+                    | "projection_reduce_metadata"
+                    | "scan_tile_blocks"
             )
         {
             return Err(inp(
-                "not a projection-tiles v1/layout1 or v2/layout2 pipeline",
+                "not a supported projection-tiles three-buffer pipeline",
                 "pipeline",
             ));
         }
@@ -1019,7 +1179,17 @@ impl GpuContext {
         )
     }
 
-    /// Encode the P4-F04 stable-radix/raster family through the proven v1 ABI.
+    pub fn supports_sort_raster_dispatch(&self, invocations: u32) -> bool {
+        self.report().is_some_and(|report| {
+            folded_sort_workgroups(
+                invocations.div_ceil(64),
+                report.device_limits.max_compute_workgroups_per_dimension,
+            )
+            .is_some()
+        })
+    }
+
+    /// Encode the stable-radix/raster family through the v1 binding ABI.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_sort_raster(
         &mut self,
@@ -1032,15 +1202,25 @@ impl GpuContext {
         invocations: u32,
     ) -> Result<(), DomainError> {
         self.require_live_for_pipeline()?;
-        if pipeline.key().shader_name != "sort-raster"
-            || pipeline.key().shader_version != 1
-            || pipeline.key().bind_layout_version != 1
-            || !matches!(
-                pipeline.key().entry_point.as_str(),
+        let key = pipeline.key();
+        let supported = matches!(
+            (
+                key.shader_name.as_str(),
+                key.shader_version,
+                key.entry_point.as_str()
+            ),
+            (
+                "sort-raster",
+                1..=3,
                 "keys" | "histogram" | "prefix" | "scatter" | "ranges" | "raster"
-            )
-        {
-            return Err(inp("not a sort-raster v1 pipeline", "pipeline"));
+            ) | ("sort-raster", 3, "prefix_blocks" | "ranges_in_place")
+                | ("sort-radix-scatter", 1, "scatter")
+        );
+        if !supported || key.bind_layout_version != 1 {
+            return Err(inp("not a supported sort-raster pipeline", "pipeline"));
+        }
+        if pipeline.key().entry_point == "prefix_blocks" && invocations > 64 {
+            return Err(range_err("sort block prefix requires a single workgroup"));
         }
         self.dispatch_render_three_buffer(
             pipeline,
@@ -1051,6 +1231,185 @@ impl GpuContext {
             output_bytes,
             invocations,
         )
+    }
+
+    /// Record radix rounds against alternating state buffers in one compute pass.
+    pub fn dispatch_sort_radix_pass(
+        &mut self,
+        state: [&BufferHandle; 2],
+        state_bytes: u64,
+        dispatches: &[SortRadixDispatch<'_>],
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let [first, second] = state;
+        let limits = self
+            .report()
+            .ok_or_else(|| gpu_lost("device report missing"))?
+            .device_limits;
+        if dispatches.is_empty()
+            || dispatches.len() > 64
+            || state_bytes == 0
+            || !state_bytes.is_multiple_of(4)
+            || state_bytes > limits.max_storage_buffer_binding_size
+        {
+            return Err(range_err(
+                "invalid radix pass dispatch list or storage range",
+            ));
+        }
+        if let Some(inj) = self.take_scope_inject() {
+            let (requested, current, budget) = inj.oom_meta();
+            return Err(self.fail_gpu(
+                inj.into_domain_error(crate::diagnostics::ScopeClass::Resource),
+                crate::diagnostics::GpuOperation::Dispatch,
+                None,
+                requested,
+                current,
+                budget,
+            ));
+        }
+        let (device, _) = self
+            .backend_device_queue()
+            .ok_or_else(|| inp("radix compute requires a real GPU context", "context"))?;
+        let timing_start = self.stage_timing.as_ref().map(|_| Instant::now());
+        let cache = self.pipeline_cache.lock().expect("pipeline cache");
+        let mut led = self.resource_ledger.lock().expect("ledger");
+        for buffer in state {
+            led.ensure_live(buffer.context_id(), buffer.generation())?;
+        }
+        let mut prepared = Vec::with_capacity(dispatches.len());
+        for dispatch in dispatches {
+            let pipeline = dispatch.pipeline;
+            let key = pipeline.key();
+            if key.bind_layout_version != 1
+                || !matches!(
+                    (
+                        key.shader_name.as_str(),
+                        key.shader_version,
+                        key.entry_point.as_str()
+                    ),
+                    (
+                        "sort-raster",
+                        3,
+                        "histogram" | "prefix" | "prefix_blocks" | "scatter"
+                    ) | ("sort-radix-scatter", 1, "scatter")
+                )
+            {
+                return Err(inp("not a supported radix pass pipeline", "pipeline"));
+            }
+            if key.entry_point == "prefix_blocks" && dispatch.invocations > 64 {
+                return Err(range_err("sort block prefix requires a single workgroup"));
+            }
+            let groups = folded_sort_workgroups(
+                dispatch.invocations.div_ceil(64),
+                limits.max_compute_workgroups_per_dimension,
+            )
+            .ok_or_else(|| range_err("radix pass dispatch exceeds device limit"))?;
+            validate_affine_aliases(dispatch.params, first, second)?;
+            led.ensure_live(dispatch.params.context_id(), dispatch.params.generation())?;
+            validate_affine_buffers(&led, dispatch.params, first, second, state_bytes)?;
+            let CachedPipeline::Wgpu {
+                pipeline,
+                bind_layout,
+                ..
+            } = cache.lookup_by_handle(pipeline)?
+            else {
+                return Err(inp("pipeline not in wgpu cache", "pipeline"));
+            };
+            let params = led
+                .wgpu_buffer(&dispatch.params.id())
+                .ok_or_else(|| gpu_lost("radix params gpu missing"))?;
+            prepared.push((pipeline, bind_layout, params, dispatch.reverse, groups));
+        }
+        let first_gpu = led
+            .wgpu_buffer(&first.id())
+            .ok_or_else(|| gpu_lost("radix state gpu missing"))?;
+        let second_gpu = led
+            .wgpu_buffer(&second.id())
+            .ok_or_else(|| gpu_lost("radix state gpu missing"))?;
+        let encode = || {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("spirula:gpu:encoder:sort-radix"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("spirula:gpu:compute:sort-radix"),
+                    timestamp_writes: self
+                        .stage_timing
+                        .as_ref()
+                        .and_then(|capture| capture.compute_writes()),
+                });
+                for (pipeline, layout, params, reverse, (groups_x, groups_y)) in prepared {
+                    let (input, output) = if reverse {
+                        (&second_gpu, &first_gpu)
+                    } else {
+                        (&first_gpu, &second_gpu)
+                    };
+                    let buffers = [
+                        (&params, AFFINE_U32_PARAMS_BYTES),
+                        (input, state_bytes),
+                        (output, state_bytes),
+                    ];
+                    let entries: [_; 3] = std::array::from_fn(|binding| {
+                        let (buffer, size) = buffers[binding];
+                        wgpu::BindGroupEntry {
+                            binding: binding as u32,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer,
+                                offset: 0,
+                                size: std::num::NonZeroU64::new(size),
+                            }),
+                        }
+                    });
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("spirula:gpu:bg:sort-radix"),
+                        layout,
+                        entries: &entries,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                }
+            }
+            encoder.finish()
+        };
+        let result = wgpu_scoped(
+            &device,
+            crate::diagnostics::ScopeClass::Resource,
+            None,
+            encode,
+        );
+        drop(cache);
+        let command = match result {
+            Ok(command) => command,
+            Err(error) => {
+                drop(led);
+                return Err(self.fail_gpu(
+                    error,
+                    crate::diagnostics::GpuOperation::Dispatch,
+                    None,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        };
+        led.pending_commands
+            .push(crate::resource::PendingGpuCommand {
+                command,
+                staging_id: None,
+            });
+        for buffer in state {
+            led.note_pending_buffer(buffer.id());
+        }
+        for dispatch in dispatches {
+            led.note_pending_buffer(dispatch.params.id());
+        }
+        drop(led);
+        if let (Some(start), Some(capture)) = (timing_start, &mut self.stage_timing) {
+            capture.record_pass("sort_radix_pass", start);
+            self.record_stage_work_count("sort_radix_dispatches", dispatches.len() as u32);
+        }
+        Ok(())
     }
 
     /// Encode the P4-F05 compositing family through the proven v1 three-buffer ABI.
@@ -1069,7 +1428,10 @@ impl GpuContext {
         if pipeline.key().shader_name != "compositing"
             || pipeline.key().shader_version != 1
             || pipeline.key().bind_layout_version != 1
-            || pipeline.key().entry_point.as_str() != "composite"
+            || !matches!(
+                pipeline.key().entry_point.as_str(),
+                "composite" | "pack_resident_colors"
+            )
         {
             return Err(inp("not a compositing v1 pipeline", "pipeline"));
         }
@@ -1115,7 +1477,90 @@ impl GpuContext {
         )
     }
 
-    /// Native fp32 stored SH/SB forward and VJP, three-buffer ABI v1.
+    /// Projection VJP with separate read-only resident model and raster inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_projection_vjp_device_raster(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        camera: (&BufferHandle, u64),
+        output: (&BufferHandle, u64),
+        model: (&BufferHandle, u64),
+        raster: (&BufferHandle, u64),
+        slots: Option<(&BufferHandle, u64)>,
+        sources: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if key.shader_name != "projection-vjp"
+            || key.shader_version != 1
+            || key.bind_layout_version != 1
+            || key.entry_point
+                != if slots.is_some() {
+                    "parameter_vjp_compact_raster"
+                } else {
+                    "parameter_vjp_device_raster"
+                }
+        {
+            return Err(inp(
+                "not a device-raster projection-vjp pipeline",
+                "pipeline",
+            ));
+        }
+        let bindings = [model, raster, slots.unwrap_or(raster)];
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            camera.0,
+            output.0,
+            camera.1,
+            output.1,
+            sources,
+            &bindings[..2 + usize::from(slots.is_some())],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_view_color_device_raster(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        model: (&BufferHandle, u64),
+        output: (&BufferHandle, u64),
+        visibility: (&BufferHandle, u64),
+        raster: (&BufferHandle, u64),
+        slots: Option<(&BufferHandle, u64)>,
+        sources: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if key.shader_name != "view-color"
+            || key.shader_version != 2
+            || key.bind_layout_version != 1
+            || !matches!(
+                key.entry_point.as_str(),
+                "view_color_device_raster"
+                    | "view_color_projected_raster"
+                    | "view_color_compact_raster"
+            )
+            || (key.entry_point == "view_color_compact_raster") != slots.is_some()
+        {
+            return Err(inp("not a device-raster view-color pipeline", "pipeline"));
+        }
+        let bindings = [visibility, raster, slots.unwrap_or(raster)];
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            model.0,
+            output.0,
+            model.1,
+            output.1,
+            sources,
+            &bindings[..2 + usize::from(slots.is_some())],
+        )
+    }
+
+    /// Native fp32 stored SH/SB forward and VJP with a runtime coefficient stride.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_view_color(
         &mut self,
@@ -1129,11 +1574,11 @@ impl GpuContext {
     ) -> Result<(), DomainError> {
         self.require_live_for_pipeline()?;
         if pipeline.key().shader_name != "view-color"
-            || pipeline.key().shader_version != 1
+            || pipeline.key().shader_version != 2
             || pipeline.key().bind_layout_version != 1
             || pipeline.key().entry_point != "view_color"
         {
-            return Err(inp("not a view-color v1 pipeline", "pipeline"));
+            return Err(inp("not a view-color v2 pipeline", "pipeline"));
         }
         self.dispatch_render_three_buffer(
             pipeline,
@@ -1206,7 +1651,12 @@ impl GpuContext {
             || pipeline.key().bind_layout_version != 1
             || !matches!(
                 pipeline.key().entry_point.as_str(),
-                "native_update" | "native_bias"
+                "native_update"
+                    | "native_bias"
+                    | "native_read_step"
+                    | "native_validate_publication"
+                    | "native_scatter_color"
+                    | "native_scatter_projection"
             )
         {
             return Err(inp("not a native-update v1 pipeline", "pipeline"));
@@ -1253,6 +1703,46 @@ impl GpuContext {
         )
     }
 
+    pub fn supports_native_level1_codec(&self, max_binding_bytes: u64, groups: u32) -> bool {
+        self.backend_device_queue().is_some_and(|(device, _)| {
+            let limits = device.limits();
+            groups != 0
+                && groups <= limits.max_compute_workgroups_per_dimension
+                && max_binding_bytes <= limits.max_buffer_size
+                && max_binding_bytes <= limits.max_storage_buffer_binding_size
+                && limits.max_storage_buffers_per_shader_stage >= 2
+                && limits.max_uniform_buffer_binding_size >= 16
+                && limits.max_compute_invocations_per_workgroup >= 64
+                && limits.max_compute_workgroup_size_x >= 64
+                && limits.max_compute_workgroup_storage_size >= 64 * 16
+        })
+    }
+
+    pub fn dispatch_native_level1_codec(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        input: (&BufferHandle, u64),
+        output: (&BufferHandle, u64),
+        work_items: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if key.shader_name != "native-level1-codec"
+            || key.shader_version != 1
+            || key.bind_layout_version != 1
+            || !matches!(key.entry_point.as_str(), "pack" | "unpack" | "validate")
+        {
+            return Err(inp(
+                "not a native-level1-codec v1/layout1 pipeline",
+                "pipeline",
+            ));
+        }
+        self.dispatch_render_three_buffer(
+            pipeline, params, input.0, output.0, input.1, output.1, work_items,
+        )
+    }
+
     /// S07.2 pixel score → per-source densify accum_weight (Max/Sum/Avg).
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_raster_score(
@@ -1287,6 +1777,174 @@ impl GpuContext {
         )
     }
 
+    pub fn dispatch_native_pixel_adjoint(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        input: (&BufferHandle, u64),
+        summary: (&BufferHandle, u64),
+        gradients: (&BufferHandle, u64),
+        pixels: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if key.shader_name != "native-pixel-adjoint"
+            || key.shader_version != 1
+            || key.bind_layout_version != 1
+            || !matches!(key.entry_point.as_str(), "rgb" | "ssim")
+        {
+            return Err(inp(
+                "not a native-pixel-adjoint v1/layout1 pipeline",
+                "pipeline",
+            ));
+        }
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            input.0,
+            summary.0,
+            input.1,
+            summary.1,
+            pixels,
+            &[gradients],
+        )
+    }
+
+    /// `raster_vjp_tile` takes a tile count, with one workgroup per tile.
+    /// Other resident render kernels take a count of individual invocations.
+    pub fn dispatch_resident_render(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        input: (&BufferHandle, u64),
+        output: (&BufferHandle, u64),
+        additional_input: (&BufferHandle, u64),
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if !uses_resident_render_input(&key.shader_name, &key.entry_point)
+            || !matches!(
+                (
+                    key.shader_name.as_str(),
+                    key.shader_version,
+                    key.bind_layout_version
+                ),
+                ("projection-tiles", 3 | 4, 2)
+                    | ("view-color", 2, 1)
+                    | ("projection-vjp", 1, 1)
+                    | ("sort-raster", 2 | 3, 1)
+                    | ("compositing", 1, 1)
+                    | ("raster-vjp", 1, 1)
+                    | ("native-loss-images", 1, 1)
+                    | ("native-update", 1, 1)
+            )
+        {
+            return Err(inp("not a supported resident render pipeline", "pipeline"));
+        }
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            input.0,
+            output.0,
+            input.1,
+            output.1,
+            invocations,
+            &[additional_input],
+        )
+    }
+
+    pub fn supports_native_update_device_color(&self, rows: u32) -> bool {
+        self.backend_device_queue().is_some_and(|(device, _)| {
+            let limits = device.limits();
+            limits.max_compute_invocations_per_workgroup >= 256
+                && limits.max_compute_workgroup_size_x >= 64
+                && limits.max_compute_workgroup_size_y >= 4
+                && limits.max_compute_workgroup_storage_size >= 16
+                && folded_sort_workgroups(
+                    rows.div_ceil(4),
+                    limits.max_compute_workgroups_per_dimension,
+                )
+                .is_some()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_compact_raster(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        input: (&BufferHandle, u64),
+        output: (&BufferHandle, u64),
+        retained: (&BufferHandle, u64),
+        slots: (&BufferHandle, u64),
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if !matches!(
+            (
+                key.shader_name.as_str(),
+                key.shader_version,
+                key.entry_point.as_str(),
+                key.bind_layout_version
+            ),
+            ("projection-tiles", 4, "projection_compact_metadata", 2)
+                | ("raster-vjp", 1, "raster_vjp_tile", 2)
+        ) {
+            return Err(inp("not a compact raster pipeline", "pipeline"));
+        }
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            input.0,
+            output.0,
+            input.1,
+            output.1,
+            invocations,
+            &[retained, slots],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_native_update_device_gradients(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        current: (&BufferHandle, u64),
+        candidate: (&BufferHandle, u64),
+        inputs: [(&BufferHandle, u64); 3],
+        rows: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if key.shader_name != "native-update"
+            || key.shader_version != 1
+            || key.bind_layout_version != 1
+            || !matches!(
+                key.entry_point.as_str(),
+                "native_update_device_gradients"
+                    | "native_update_device_color"
+                    | "native_update_device_geometry"
+            )
+        {
+            return Err(inp(
+                "not a device-gradient native-update pipeline",
+                "pipeline",
+            ));
+        }
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            current.0,
+            candidate.0,
+            current.1,
+            candidate.1,
+            rows,
+            &inputs,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_render_three_buffer(
         &mut self,
@@ -1298,6 +1956,35 @@ impl GpuContext {
         output_bytes: u64,
         invocations: u32,
     ) -> Result<(), DomainError> {
+        self.dispatch_render_buffers(
+            pipeline,
+            params_buf,
+            input,
+            output,
+            input_bytes,
+            output_bytes,
+            invocations,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_render_buffers(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params_buf: &BufferHandle,
+        input: &BufferHandle,
+        output: &BufferHandle,
+        input_bytes: u64,
+        output_bytes: u64,
+        invocations: u32,
+        metadata: &[(&BufferHandle, u64)],
+    ) -> Result<(), DomainError> {
+        let timing = self
+            .stage_timing
+            .as_ref()
+            .and_then(|_| crate::timing::compute_stage(pipeline.key()))
+            .map(|stage| (stage, std::time::Instant::now()));
         validate_affine_aliases(params_buf, input, output)?;
         let limits = self
             .report()
@@ -1314,12 +2001,34 @@ impl GpuContext {
                 "render-three-buffer storage range exceeds device limit",
             ));
         }
-        let groups = invocations.div_ceil(64);
-        if groups == 0 || groups > limits.max_compute_workgroups_per_dimension {
-            return Err(range_err(
-                "render-three-buffer dispatch exceeds device limit",
-            ));
+        let dimension_limit = limits.max_compute_workgroups_per_dimension;
+        let tile_dispatch = pipeline.key().shader_name == "raster-vjp"
+            && pipeline.key().entry_point == "raster_vjp_tile";
+        let color_dispatch = pipeline.key().shader_name == "native-update"
+            && pipeline.key().entry_point == "native_update_device_color";
+        let level1_pack = pipeline.key().shader_name == "native-level1-codec"
+            && pipeline.key().entry_point == "pack";
+        let groups = if color_dispatch {
+            invocations.div_ceil(4)
+        } else if tile_dispatch || level1_pack {
+            invocations
+        } else {
+            invocations.div_ceil(64)
+        };
+        let sort_fold = matches!(
+            (
+                pipeline.key().shader_name.as_str(),
+                pipeline.key().shader_version
+            ),
+            ("sort-raster", 2 | 3) | ("sort-radix-scatter", 1)
+        ) || (pipeline.key().shader_name == "compositing"
+            && pipeline.key().entry_point == "pack_resident");
+        let (groups_x, groups_y) = if sort_fold || color_dispatch {
+            folded_sort_workgroups(groups, dimension_limit)
+        } else {
+            (groups != 0 && groups <= dimension_limit).then_some((groups, 1))
         }
+        .ok_or_else(|| range_err("render-three-buffer dispatch exceeds device limit"))?;
         let scope_inject = self.take_scope_inject();
         if let Some(inj) = scope_inject {
             let (req, cur, bud) = inj.oom_meta();
@@ -1362,6 +2071,39 @@ impl GpuContext {
         led.ensure_live(output.context_id(), output.generation())?;
 
         validate_affine_buffers(&led, params_buf, input, output, 4)?;
+        let mut metadata_bindings = [const { None }; 3];
+        for (index, &(buffer, bytes)) in metadata.iter().enumerate() {
+            led.ensure_live(buffer.context_id(), buffer.generation())?;
+            if [params_buf.id(), input.id(), output.id()].contains(&buffer.id())
+                || metadata[..index]
+                    .iter()
+                    .any(|(bound, _)| bound.id() == buffer.id())
+            {
+                return Err(inp(
+                    "resident render metadata aliases a binding",
+                    "metadata",
+                ));
+            }
+            let entry = led
+                .buffers
+                .get(&buffer.id())
+                .ok_or_else(|| inp("unknown metadata buffer", "metadata"))?;
+            if !entry.usage.storage
+                || bytes == 0
+                || !bytes.is_multiple_of(4)
+                || bytes > entry.size
+                || bytes > limits.max_storage_buffer_binding_size
+            {
+                return Err(range_err(
+                    "resident render metadata range exceeds storage bounds",
+                ));
+            }
+            metadata_bindings[index] = Some((
+                led.wgpu_buffer(&buffer.id())
+                    .ok_or_else(|| gpu_lost("metadata gpu missing"))?,
+                bytes,
+            ));
+        }
         if led.buffers[&input.id()].size < input_bytes
             || led.buffers[&output.id()].size < output_bytes
         {
@@ -1378,9 +2120,18 @@ impl GpuContext {
             .wgpu_buffer(&output.id())
             .ok_or_else(|| gpu_lost("output gpu missing"))?;
 
-        let params_bytes = match pipeline.key().shader_name.as_str() {
-            "native-update" => 128,
-            "native-ssim-bt" | "native-multiscale" => 64,
+        let params_bytes = match (
+            pipeline.key().shader_name.as_str(),
+            pipeline.key().entry_point.as_str(),
+        ) {
+            ("native-update", _) => 128,
+            ("native-ssim-bt" | "native-multiscale", _) => 64,
+            (
+                "view-color",
+                "view_color_projected"
+                | "view_color_projected_raster"
+                | "view_color_compact_raster",
+            ) => 48,
             _ => AFFINE_U32_PARAMS_BYTES,
         };
         if led.buffers[&params_buf.id()].size < params_bytes {
@@ -1398,35 +2149,47 @@ impl GpuContext {
             crate::diagnostics::ScopeClass::Resource,
             None,
             || {
+                let mut entries = Vec::with_capacity(3 + metadata.len());
+                entries.extend([
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params_b,
+                            offset: 0,
+                            size: Some(params_size),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &in_b,
+                            offset: 0,
+                            size: Some(input_size),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &out_b,
+                            offset: 0,
+                            size: Some(output_size),
+                        }),
+                    },
+                ]);
+                for (index, (buffer, bytes)) in metadata_bindings.iter().flatten().enumerate() {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 3 + index as u32,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(*bytes),
+                        }),
+                    });
+                }
                 let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("spirula:gpu:bg:render-three-buffer"),
                     layout: &bind_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &params_b,
-                                offset: 0,
-                                size: Some(params_size),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &in_b,
-                                offset: 0,
-                                size: Some(input_size),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &out_b,
-                                offset: 0,
-                                size: Some(output_size),
-                            }),
-                        },
-                    ],
+                    entries: &entries,
                 });
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("spirula:gpu:encoder:render-three-buffer"),
@@ -1434,11 +2197,15 @@ impl GpuContext {
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("spirula:gpu:compute:render-three-buffer"),
-                        timestamp_writes: None,
+                        timestamp_writes: timing.and_then(|_| {
+                            self.stage_timing
+                                .as_ref()
+                                .and_then(|capture| capture.compute_writes())
+                        }),
                     });
                     pass.set_pipeline(&gpu_pipe);
                     pass.set_bind_group(0, &bind_group, &[]);
-                    pass.dispatch_workgroups(groups, 1, 1);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
                 }
                 encoder.finish()
             },
@@ -1468,6 +2235,14 @@ impl GpuContext {
         led.note_pending_buffer(params_buf.id());
         led.note_pending_buffer(input.id());
         led.note_pending_buffer(output.id());
+        for (buffer, _) in metadata {
+            led.note_pending_buffer(buffer.id());
+        }
+        if let Some((stage, start)) = timing
+            && let Some(capture) = &mut self.stage_timing
+        {
+            capture.record_pass(stage, start);
+        }
         Ok(())
     }
 
@@ -1637,6 +2412,7 @@ fn enrich_shader_error(err: DomainError, name: &str) -> DomainError {
                 name,
                 "projection-tiles"
                     | "sort-raster"
+                    | "sort-radix-scatter"
                     | "compositing"
                     | "projection-vjp"
                     | "raster-vjp"

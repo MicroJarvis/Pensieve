@@ -149,7 +149,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0279"
+        "rust-0297"
       ],
       "planned_owner": {
         "group": "resume",
@@ -368,15 +368,16 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0019",
-        "rust-0020",
-        "rust-0046",
-        "rust-0057",
-        "rust-0261",
-        "rust-0263",
-        "rust-0265",
-        "rust-0267",
-        "rust-0290"
+        "rust-0023",
+        "rust-0024",
+        "rust-0050",
+        "rust-0061",
+        "rust-0137",
+        "rust-0279",
+        "rust-0281",
+        "rust-0283",
+        "rust-0285",
+        "rust-0308"
       ],
       "planned_owner": {
         "group": "run-horizon",
@@ -1381,7 +1382,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0171"
+        "rust-0189"
       ],
       "planned_owner": {
         "group": "input-root",
@@ -1521,8 +1522,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0155",
-        "rust-0162"
+        "rust-0173",
+        "rust-0180"
       ],
       "planned_owner": {
         "group": "input-root",
@@ -1725,8 +1726,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0160",
-        "rust-0213"
+        "rust-0178",
+        "rust-0231"
       ],
       "planned_owner": {
         "group": "input-root",
@@ -1797,8 +1798,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0161",
-        "rust-0214"
+        "rust-0179",
+        "rust-0232"
       ],
       "planned_owner": {
         "group": "input-root",
@@ -2207,7 +2208,7 @@
         "contract": "dataset format/root, input paths, masks/depth/normal units and external seed sources"
       },
       "audit": "source-indexed-runtime-coverage-open",
-      "gap": "No claim of complete runtime branch coverage; follow downstream callee/backend and activation cases."
+      "gap": "Configured COLMAP sparse and explicit XYZ+RGB PLY have CPU preparation and initialization coverage in docs/phase-5/reference-field-ledger.md. Automatic dense discovery, managed generation verification, non-COLMAP seed input and configured GPU runtime coverage remain open."
     },
     {
       "field": "init_ply",
@@ -2337,7 +2338,9 @@
         14,
         15
       ],
-      "rust_source_reads": [],
+      "rust_source_reads": [
+        "rust-0006"
+      ],
       "planned_owner": {
         "group": "seed-initialization",
         "slice": "S03",
@@ -3017,7 +3020,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0123"
+        "rust-0127",
+        "rust-0129",
+        "rust-0140"
       ],
       "planned_owner": {
         "group": "progressive-schedule",
@@ -3085,8 +3090,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0125",
-        "rust-0126"
+        "rust-0131",
+        "rust-0132",
+        "rust-0135",
+        "rust-0138",
+        "rust-0142"
       ],
       "planned_owner": {
         "group": "progressive-schedule",
@@ -3154,8 +3162,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0127",
-        "rust-0128"
+        "rust-0133",
+        "rust-0134",
+        "rust-0136"
       ],
       "planned_owner": {
         "group": "progressive-schedule",
@@ -3223,7 +3232,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0124"
+        "rust-0130",
+        "rust-0139",
+        "rust-0141",
+        "rust-0143"
       ],
       "planned_owner": {
         "group": "progressive-schedule",
@@ -3292,7 +3304,10 @@
         14,
         15
       ],
-      "rust_source_reads": [],
+      "rust_source_reads": [
+        "rust-0128",
+        "rust-0144"
+      ],
       "planned_owner": {
         "group": "progressive-schedule",
         "slice": "S17",
@@ -3360,7 +3375,10 @@
         14,
         15
       ],
-      "rust_source_reads": [],
+      "rust_source_reads": [
+        "rust-0145",
+        "rust-0146"
+      ],
       "planned_owner": {
         "group": "progressive-schedule",
         "slice": "S17",
@@ -3431,7 +3449,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0208"
+        "rust-0226"
       ],
       "planned_owner": {
         "group": "evaluation",
@@ -3502,7 +3520,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0209"
+        "rust-0227"
       ],
       "planned_owner": {
         "group": "evaluation",
@@ -3708,7 +3726,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0154"
+        "rust-0172"
       ],
       "planned_owner": {
         "group": "image-resolution",
@@ -3977,7 +3995,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0107"
+        "rust-0111"
       ],
       "planned_owner": {
         "group": "image-resolution",
@@ -4113,7 +4131,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0211"
+        "rust-0229"
       ],
       "planned_owner": {
         "group": "scene-transform",
@@ -4185,9 +4203,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0158",
-        "rust-0172",
-        "rust-0210"
+        "rust-0176",
+        "rust-0190",
+        "rust-0228"
       ],
       "planned_owner": {
         "group": "scene-transform",
@@ -4334,7 +4352,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0159"
+        "rust-0177"
       ],
       "planned_owner": {
         "group": "scene-transform",
@@ -4544,7 +4562,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0216"
+        "rust-0234"
       ],
       "planned_owner": {
         "group": "scene-transform",
@@ -4612,7 +4630,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0110"
+        "rust-0114"
       ],
       "planned_owner": {
         "group": "scene-transform",
@@ -4689,11 +4707,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0079",
-        "rust-0081",
-        "rust-0111",
-        "rust-0193",
-        "rust-0215"
+        "rust-0083",
+        "rust-0085",
+        "rust-0115",
+        "rust-0211",
+        "rust-0233"
       ],
       "planned_owner": {
         "group": "stored-color-basis",
@@ -4771,10 +4789,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0004",
-        "rust-0010",
-        "rust-0194",
-        "rust-0280"
+        "rust-0008",
+        "rust-0014",
+        "rust-0212",
+        "rust-0298"
       ],
       "planned_owner": {
         "group": "stored-color-basis",
@@ -4852,12 +4870,12 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0005",
-        "rust-0008",
-        "rust-0011",
-        "rust-0113",
-        "rust-0114",
-        "rust-0278"
+        "rust-0009",
+        "rust-0012",
+        "rust-0015",
+        "rust-0117",
+        "rust-0118",
+        "rust-0296"
       ],
       "planned_owner": {
         "group": "stored-color-basis",
@@ -4929,9 +4947,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0022",
-        "rust-0062",
-        "rust-0163"
+        "rust-0026",
+        "rust-0066",
+        "rust-0181"
       ],
       "planned_owner": {
         "group": "stored-color-basis",
@@ -5011,9 +5029,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0173",
-        "rust-0182",
-        "rust-0198"
+        "rust-0191",
+        "rust-0200",
+        "rust-0216"
       ],
       "planned_owner": {
         "group": "background",
@@ -5367,7 +5385,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0183"
+        "rust-0201"
       ],
       "planned_owner": {
         "group": "background",
@@ -5436,10 +5454,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0006",
-        "rust-0014",
-        "rust-0015",
-        "rust-0232"
+        "rust-0010",
+        "rust-0018",
+        "rust-0019",
+        "rust-0250"
       ],
       "planned_owner": {
         "group": "seed-initialization",
@@ -5508,11 +5526,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0007",
-        "rust-0016",
-        "rust-0017",
-        "rust-0018",
-        "rust-0233"
+        "rust-0011",
+        "rust-0020",
+        "rust-0021",
+        "rust-0022",
+        "rust-0251"
       ],
       "planned_owner": {
         "group": "seed-initialization",
@@ -5580,7 +5598,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0231"
+        "rust-0249"
       ],
       "planned_owner": {
         "group": "seed-initialization",
@@ -6041,7 +6059,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0106"
+        "rust-0110"
       ],
       "planned_owner": {
         "group": "reference-unported",
@@ -6112,8 +6130,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0258",
-        "rust-0259"
+        "rust-0276",
+        "rust-0277"
       ],
       "planned_owner": {
         "group": "strategy-macros",
@@ -6203,14 +6221,14 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0000",
         "rust-0002",
-        "rust-0009",
-        "rust-0170",
-        "rust-0260",
-        "rust-0262",
-        "rust-0264",
-        "rust-0266"
+        "rust-0005",
+        "rust-0013",
+        "rust-0188",
+        "rust-0278",
+        "rust-0280",
+        "rust-0282",
+        "rust-0284"
       ],
       "planned_owner": {
         "group": "seed-initialization",
@@ -6278,10 +6296,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0268",
-        "rust-0272",
-        "rust-0276",
-        "rust-0277"
+        "rust-0286",
+        "rust-0290",
+        "rust-0294",
+        "rust-0295"
       ],
       "planned_owner": {
         "group": "strategy-macros",
@@ -6349,9 +6367,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0001",
-        "rust-0012",
-        "rust-0013"
+        "rust-0004",
+        "rust-0016",
+        "rust-0017"
       ],
       "planned_owner": {
         "group": "seed-initialization",
@@ -6553,7 +6571,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0115"
+        "rust-0119"
       ],
       "planned_owner": {
         "group": "refinement-schedule",
@@ -6622,7 +6640,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0134"
+        "rust-0001",
+        "rust-0152"
       ],
       "planned_owner": {
         "group": "refinement-schedule",
@@ -6894,7 +6913,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0165"
+        "rust-0183"
       ],
       "planned_owner": {
         "group": "refinement-schedule",
@@ -6964,7 +6983,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0166"
+        "rust-0184"
       ],
       "planned_owner": {
         "group": "refinement-schedule",
@@ -7039,9 +7058,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0116",
-        "rust-0118",
-        "rust-0220"
+        "rust-0120",
+        "rust-0122",
+        "rust-0238"
       ],
       "planned_owner": {
         "group": "refinement-schedule",
@@ -7112,7 +7131,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0275"
+        "rust-0293"
       ],
       "planned_owner": {
         "group": "score-map",
@@ -7184,9 +7203,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0120",
-        "rust-0139",
-        "rust-0141"
+        "rust-0124",
+        "rust-0157",
+        "rust-0159"
       ],
       "planned_owner": {
         "group": "score-map",
@@ -7259,10 +7278,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0119",
-        "rust-0140",
-        "rust-0225",
-        "rust-0273"
+        "rust-0123",
+        "rust-0158",
+        "rust-0243",
+        "rust-0291"
       ],
       "planned_owner": {
         "group": "score-map",
@@ -7332,7 +7351,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0274"
+        "rust-0292",
+        "rust-0320"
       ],
       "planned_owner": {
         "group": "score-map",
@@ -7399,7 +7419,10 @@
         14,
         15
       ],
-      "rust_source_reads": [],
+      "rust_source_reads": [
+        "rust-0318",
+        "rust-0319"
+      ],
       "planned_owner": {
         "group": "score-map",
         "slice": "S07",
@@ -7602,8 +7625,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0122",
-        "rust-0269"
+        "rust-0126",
+        "rust-0287"
       ],
       "planned_owner": {
         "group": "score-map",
@@ -7740,8 +7763,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0121",
-        "rust-0270"
+        "rust-0125",
+        "rust-0288"
       ],
       "planned_owner": {
         "group": "score-map",
@@ -7945,7 +7968,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0117"
+        "rust-0121"
       ],
       "planned_owner": {
         "group": "score-map",
@@ -8145,7 +8168,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0226"
+        "rust-0244"
       ],
       "planned_owner": {
         "group": "refinement-actions",
@@ -8238,9 +8261,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0157",
-        "rust-0164",
-        "rust-0192"
+        "rust-0175",
+        "rust-0182",
+        "rust-0210"
       ],
       "planned_owner": {
         "group": "refinement-actions",
@@ -8310,7 +8333,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0224"
+        "rust-0242"
       ],
       "planned_owner": {
         "group": "refinement-actions",
@@ -8380,7 +8403,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0223"
+        "rust-0241"
       ],
       "planned_owner": {
         "group": "refinement-actions",
@@ -8451,7 +8474,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0222"
+        "rust-0240"
       ],
       "planned_owner": {
         "group": "refinement-schedule",
@@ -8525,11 +8548,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0041",
-        "rust-0073",
-        "rust-0186",
-        "rust-0229",
-        "rust-0288"
+        "rust-0045",
+        "rust-0077",
+        "rust-0204",
+        "rust-0247",
+        "rust-0306"
       ],
       "planned_owner": {
         "group": "size-clipping",
@@ -8599,7 +8622,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0289"
+        "rust-0307"
       ],
       "planned_owner": {
         "group": "size-clipping",
@@ -8668,8 +8691,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0042",
-        "rust-0074"
+        "rust-0046",
+        "rust-0078"
       ],
       "planned_owner": {
         "group": "size-clipping",
@@ -8749,7 +8772,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0230"
+        "rust-0248"
       ],
       "planned_owner": {
         "group": "size-clipping",
@@ -8822,16 +8845,16 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0083",
-        "rust-0084",
-        "rust-0085",
-        "rust-0100",
-        "rust-0101",
-        "rust-0142",
-        "rust-0143",
-        "rust-0144",
-        "rust-0188",
-        "rust-0271"
+        "rust-0087",
+        "rust-0088",
+        "rust-0089",
+        "rust-0104",
+        "rust-0105",
+        "rust-0160",
+        "rust-0161",
+        "rust-0162",
+        "rust-0206",
+        "rust-0289"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -8899,7 +8922,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0138"
+        "rust-0156"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -8967,8 +8990,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0088",
-        "rust-0094"
+        "rust-0092",
+        "rust-0098"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9036,8 +9059,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0089",
-        "rust-0095"
+        "rust-0093",
+        "rust-0099"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9105,8 +9128,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0090",
-        "rust-0096"
+        "rust-0094",
+        "rust-0100"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9174,8 +9197,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0091",
-        "rust-0097"
+        "rust-0095",
+        "rust-0101"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9243,8 +9266,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0092",
-        "rust-0098"
+        "rust-0096",
+        "rust-0102"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9312,8 +9335,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0093",
-        "rust-0099"
+        "rust-0097",
+        "rust-0103"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9381,8 +9404,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0087",
-        "rust-0104"
+        "rust-0091",
+        "rust-0108"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9450,8 +9473,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0082",
-        "rust-0103"
+        "rust-0086",
+        "rust-0107"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9521,7 +9544,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0237"
+        "rust-0255"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -9591,7 +9614,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0238"
+        "rust-0256"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -9661,9 +9684,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0086",
-        "rust-0102",
-        "rust-0184"
+        "rust-0090",
+        "rust-0106",
+        "rust-0202"
       ],
       "planned_owner": {
         "group": "rgb-loss",
@@ -9994,10 +10017,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0281",
-        "rust-0282",
-        "rust-0283",
-        "rust-0284"
+        "rust-0299",
+        "rust-0300",
+        "rust-0301",
+        "rust-0302"
       ],
       "planned_owner": {
         "group": "strategy-macros",
@@ -10072,10 +10095,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0174",
-        "rust-0199",
-        "rust-0234",
-        "rust-0285"
+        "rust-0192",
+        "rust-0217",
+        "rust-0252",
+        "rust-0303"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -10146,7 +10169,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0200"
+        "rust-0218"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -10219,8 +10242,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0175",
-        "rust-0286"
+        "rust-0193",
+        "rust-0304"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -10356,7 +10379,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0235"
+        "rust-0253"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -10490,7 +10513,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0236"
+        "rust-0254"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -10763,8 +10786,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0203",
-        "rust-0244"
+        "rust-0221",
+        "rust-0262"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -10968,7 +10991,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0201"
+        "rust-0219"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -11039,7 +11062,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0202"
+        "rust-0220"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -11111,7 +11134,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0204"
+        "rust-0222"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -11182,7 +11205,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0205"
+        "rust-0223"
       ],
       "planned_owner": {
         "group": "auxiliary-supervision",
@@ -11318,9 +11341,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0030",
-        "rust-0058",
-        "rust-0245"
+        "rust-0034",
+        "rust-0062",
+        "rust-0263"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -11390,8 +11413,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0065",
-        "rust-0221"
+        "rust-0069",
+        "rust-0239"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -11461,9 +11484,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0031",
-        "rust-0060",
-        "rust-0246"
+        "rust-0035",
+        "rust-0064",
+        "rust-0264"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -11531,8 +11554,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0032",
-        "rust-0059"
+        "rust-0036",
+        "rust-0063"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -11600,8 +11623,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0033",
-        "rust-0061"
+        "rust-0037",
+        "rust-0065"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -11803,13 +11826,13 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0034",
-        "rust-0068",
-        "rust-0156",
-        "rust-0167",
-        "rust-0176",
-        "rust-0206",
-        "rust-0239"
+        "rust-0038",
+        "rust-0072",
+        "rust-0174",
+        "rust-0185",
+        "rust-0194",
+        "rust-0224",
+        "rust-0257"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -11880,10 +11903,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0035",
-        "rust-0069",
-        "rust-0207",
-        "rust-0240"
+        "rust-0039",
+        "rust-0073",
+        "rust-0225",
+        "rust-0258"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -11951,8 +11974,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0036",
-        "rust-0067"
+        "rust-0040",
+        "rust-0071"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -12020,8 +12043,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0037",
-        "rust-0066"
+        "rust-0041",
+        "rust-0070"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -12093,11 +12116,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0038",
-        "rust-0071",
-        "rust-0185",
-        "rust-0195",
-        "rust-0242"
+        "rust-0042",
+        "rust-0075",
+        "rust-0203",
+        "rust-0213",
+        "rust-0260"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -12170,11 +12193,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0039",
-        "rust-0072",
-        "rust-0196",
-        "rust-0243",
-        "rust-0287"
+        "rust-0043",
+        "rust-0076",
+        "rust-0214",
+        "rust-0261",
+        "rust-0305"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -12244,7 +12267,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0197"
+        "rust-0215"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -12314,9 +12337,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0040",
-        "rust-0070",
-        "rust-0241"
+        "rust-0044",
+        "rust-0074",
+        "rust-0259"
       ],
       "planned_owner": {
         "group": "optimizer-regularization",
@@ -12387,8 +12410,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0189",
-        "rust-0217"
+        "rust-0207",
+        "rust-0235"
       ],
       "planned_owner": {
         "group": "bilateral-grid",
@@ -12811,8 +12834,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0191",
-        "rust-0218"
+        "rust-0209",
+        "rust-0236"
       ],
       "planned_owner": {
         "group": "bilateral-grid",
@@ -13116,8 +13139,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0190",
-        "rust-0219"
+        "rust-0208",
+        "rust-0237"
       ],
       "planned_owner": {
         "group": "ppisp",
@@ -13252,7 +13275,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0181"
+        "rust-0199"
       ],
       "planned_owner": {
         "group": "ppisp",
@@ -15048,8 +15071,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0146",
-        "rust-0180"
+        "rust-0164",
+        "rust-0198"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15116,7 +15139,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0147"
+        "rust-0165"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15190,8 +15213,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0145",
-        "rust-0179"
+        "rust-0163",
+        "rust-0197"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15260,8 +15283,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0152",
-        "rust-0178"
+        "rust-0170",
+        "rust-0196"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15328,7 +15351,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0153"
+        "rust-0171"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15398,8 +15421,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0151",
-        "rust-0177"
+        "rust-0169",
+        "rust-0195"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15466,7 +15489,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0149"
+        "rust-0167"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15533,7 +15556,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0150"
+        "rust-0168"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15601,7 +15624,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0148"
+        "rust-0166"
       ],
       "planned_owner": {
         "group": "color-transfer",
@@ -15671,7 +15694,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0109"
+        "rust-0113"
       ],
       "planned_owner": {
         "group": "sampling",
@@ -15742,8 +15765,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0131",
-        "rust-0212"
+        "rust-0149",
+        "rust-0230"
       ],
       "planned_owner": {
         "group": "sampling",
@@ -15812,9 +15835,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0129",
-        "rust-0132",
-        "rust-0135"
+        "rust-0147",
+        "rust-0150",
+        "rust-0153"
       ],
       "planned_owner": {
         "group": "sampling",
@@ -15882,8 +15905,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0130",
-        "rust-0133"
+        "rust-0148",
+        "rust-0151"
       ],
       "planned_owner": {
         "group": "sampling",
@@ -15952,8 +15975,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0136",
-        "rust-0137"
+        "rust-0154",
+        "rust-0155"
       ],
       "planned_owner": {
         "group": "sampling",
@@ -16021,8 +16044,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0078",
-        "rust-0080"
+        "rust-0082",
+        "rust-0084"
       ],
       "planned_owner": {
         "group": "sampling",
@@ -16092,8 +16115,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0076",
-        "rust-0227"
+        "rust-0080",
+        "rust-0245"
       ],
       "planned_owner": {
         "group": "packed-execution",
@@ -16240,9 +16263,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0075",
-        "rust-0112",
-        "rust-0228"
+        "rust-0000",
+        "rust-0079",
+        "rust-0116",
+        "rust-0246"
       ],
       "planned_owner": {
         "group": "packed-execution",
@@ -16378,7 +16402,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0003"
+        "rust-0003",
+        "rust-0007"
       ],
       "planned_owner": {
         "group": "seed-initialization",
@@ -16445,7 +16470,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0108"
+        "rust-0112"
       ],
       "planned_owner": {
         "group": "reference-unported",
@@ -16516,7 +16541,7 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0105"
+        "rust-0109"
       ],
       "planned_owner": {
         "group": "reference-unported",
@@ -16587,11 +16612,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0023",
-        "rust-0047",
-        "rust-0168",
-        "rust-0250",
-        "rust-0293"
+        "rust-0027",
+        "rust-0051",
+        "rust-0186",
+        "rust-0268",
+        "rust-0311"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -16661,11 +16686,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0043",
-        "rust-0048",
-        "rust-0169",
-        "rust-0251",
-        "rust-0294"
+        "rust-0047",
+        "rust-0052",
+        "rust-0187",
+        "rust-0269",
+        "rust-0312"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -16735,10 +16760,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0024",
-        "rust-0051",
-        "rust-0252",
-        "rust-0295"
+        "rust-0028",
+        "rust-0055",
+        "rust-0270",
+        "rust-0313"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -16807,10 +16832,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0044",
-        "rust-0052",
-        "rust-0253",
-        "rust-0296"
+        "rust-0048",
+        "rust-0056",
+        "rust-0271",
+        "rust-0314"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -16880,10 +16905,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0025",
-        "rust-0050",
-        "rust-0254",
-        "rust-0297"
+        "rust-0029",
+        "rust-0054",
+        "rust-0272",
+        "rust-0315"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -16953,10 +16978,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0026",
-        "rust-0053",
-        "rust-0255",
-        "rust-0298"
+        "rust-0030",
+        "rust-0057",
+        "rust-0273",
+        "rust-0316"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -17026,10 +17051,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0027",
-        "rust-0054",
-        "rust-0256",
-        "rust-0299"
+        "rust-0031",
+        "rust-0058",
+        "rust-0274",
+        "rust-0317"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -17100,10 +17125,10 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0028",
-        "rust-0055",
-        "rust-0187",
-        "rust-0257"
+        "rust-0032",
+        "rust-0059",
+        "rust-0205",
+        "rust-0275"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -17171,8 +17196,8 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0029",
-        "rust-0056"
+        "rust-0033",
+        "rust-0060"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -17373,11 +17398,11 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0021",
-        "rust-0045",
-        "rust-0247",
-        "rust-0291",
-        "rust-0292"
+        "rust-0025",
+        "rust-0049",
+        "rust-0265",
+        "rust-0309",
+        "rust-0310"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -17448,9 +17473,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0049",
-        "rust-0063",
-        "rust-0248"
+        "rust-0053",
+        "rust-0067",
+        "rust-0266"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -17520,9 +17545,9 @@
         15
       ],
       "rust_source_reads": [
-        "rust-0064",
-        "rust-0077",
-        "rust-0249"
+        "rust-0068",
+        "rust-0081",
+        "rust-0267"
       ],
       "planned_owner": {
         "group": "optimizer-schedule",
@@ -17537,21 +17562,21 @@
   "rust_source_reads": [
     {
       "id": "rust-0000",
-      "field": "cap_max",
+      "field": "quantization_level",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 56,
-      "function": "for_points",
-      "text": "        let cap = usize::try_from(config.cap_max).map_err(|_| overflow())?;",
+      "line": 50,
+      "function": "growth_disabled_q1_uses_initialized_physical_rows",
+      "text": "    config.quantization_level == 1 && config.refine_every == 0",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
       "id": "rust-0001",
-      "field": "min_init_fraction",
+      "field": "refine_every",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 58,
-      "function": "for_points",
-      "text": "        let minimum = ((config.min_init_fraction.min(1.0) * config.cap_max as f32) as usize)",
+      "line": 50,
+      "function": "growth_disabled_q1_uses_initialized_physical_rows",
+      "text": "    config.quantization_level == 1 && config.refine_every == 0",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
@@ -17559,9 +17584,9 @@
       "id": "rust-0002",
       "field": "cap_max",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 58,
+      "line": 60,
       "function": "for_points",
-      "text": "        let minimum = ((config.min_init_fraction.min(1.0) * config.cap_max as f32) as usize)",
+      "text": "            config.cap_max.max(0) as usize,",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
@@ -17569,164 +17594,204 @@
       "id": "rust-0003",
       "field": "preallocate_splat_tensors",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 66,
+      "line": 61,
       "function": "for_points",
-      "text": "        let capacity = if config.preallocate_splat_tensors {",
+      "text": "            config.preallocate_splat_tensors",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
       "id": "rust-0004",
-      "field": "sh_degree",
+      "field": "min_init_fraction",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 71,
-      "function": "for_points",
-      "text": "        let color_basis = ColorBasis::try_new(config.sh_degree as u32, config.sb_lobes as u32)?;",
+      "line": 81,
+      "function": "for_point_capacity",
+      "text": "        let minimum = ((config.min_init_fraction.min(1.0) * cap as f32) as usize)",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
       "id": "rust-0005",
-      "field": "sb_lobes",
+      "field": "cap_max",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 71,
-      "function": "for_points",
-      "text": "        let color_basis = ColorBasis::try_new(config.sh_degree as u32, config.sb_lobes as u32)?;",
+      "line": 114,
+      "function": "for_ply",
+      "text": "        let cap = config.cap_max as usize;",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
       "id": "rust-0006",
-      "field": "scale_init",
+      "field": "init_ply_add_points",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 206,
-      "function": "initialize_seed_points",
-      "text": "    let scale_init = config.scale_init.unwrap_or(0.5);",
+      "line": 130,
+      "function": "for_ply",
+      "text": "        let append = if config.init_ply_add_points && point_count > 0 && ply_count < cap {",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
       "id": "rust-0007",
-      "field": "opacity_init",
+      "field": "preallocate_splat_tensors",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 221,
-      "function": "initialize_seed_points",
-      "text": "    let opacity = config.opacity_init.unwrap_or(0.1);",
+      "line": 146,
+      "function": "for_ply",
+      "text": "        let capacity = if config.preallocate_splat_tensors",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
       "id": "rust-0008",
-      "field": "sb_lobes",
+      "field": "sh_degree",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 267,
-      "function": "initialize_seed_points",
-      "text": "        for lobe in 0..config.sb_lobes as usize {",
+      "line": 176,
+      "function": "from_counts",
+      "text": "        let color_basis = ColorBasis::try_new(config.sh_degree as u32, config.sb_lobes as u32)?;",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
       "id": "rust-0009",
+      "field": "sb_lobes",
+      "path": "crates/spirula-train/src/initialization.rs",
+      "line": 176,
+      "function": "from_counts",
+      "text": "        let color_basis = ColorBasis::try_new(config.sh_degree as u32, config.sb_lobes as u32)?;",
+      "profile": "opt-in-native-seed",
+      "evidence": "fixtures/train-init/seed-splats.json"
+    },
+    {
+      "id": "rust-0010",
+      "field": "scale_init",
+      "path": "crates/spirula-train/src/initialization.rs",
+      "line": 409,
+      "function": "initialize_seed_points_with_layout",
+      "text": "    let scale_init = config.scale_init.unwrap_or(0.5);",
+      "profile": "opt-in-native-seed",
+      "evidence": "fixtures/train-init/seed-splats.json"
+    },
+    {
+      "id": "rust-0011",
+      "field": "opacity_init",
+      "path": "crates/spirula-train/src/initialization.rs",
+      "line": 424,
+      "function": "initialize_seed_points_with_layout",
+      "text": "    let opacity = config.opacity_init.unwrap_or(0.1);",
+      "profile": "opt-in-native-seed",
+      "evidence": "fixtures/train-init/seed-splats.json"
+    },
+    {
+      "id": "rust-0012",
+      "field": "sb_lobes",
+      "path": "crates/spirula-train/src/initialization.rs",
+      "line": 470,
+      "function": "initialize_seed_points_with_layout",
+      "text": "        for lobe in 0..config.sb_lobes as usize {",
+      "profile": "opt-in-native-seed",
+      "evidence": "fixtures/train-init/seed-splats.json"
+    },
+    {
+      "id": "rust-0013",
       "field": "cap_max",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 323,
+      "line": 526,
       "function": "validate",
       "text": "    if config.cap_max <= 0",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0010",
+      "id": "rust-0014",
       "field": "sh_degree",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 324,
+      "line": 527,
       "function": "validate",
       "text": "        || !(0..=4).contains(&config.sh_degree)",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0011",
+      "id": "rust-0015",
       "field": "sb_lobes",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 325,
+      "line": 528,
       "function": "validate",
       "text": "        || !(0..=8).contains(&config.sb_lobes)",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0012",
+      "id": "rust-0016",
       "field": "min_init_fraction",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 326,
+      "line": 529,
       "function": "validate",
       "text": "        || !config.min_init_fraction.is_finite()",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0013",
+      "id": "rust-0017",
       "field": "min_init_fraction",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 327,
+      "line": 530,
       "function": "validate",
       "text": "        || config.min_init_fraction < 0.0",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0014",
+      "id": "rust-0018",
       "field": "scale_init",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 328,
+      "line": 531,
       "function": "validate",
       "text": "        || !config.scale_init.unwrap_or(0.5).is_finite()",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0015",
+      "id": "rust-0019",
       "field": "scale_init",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 329,
+      "line": 532,
       "function": "validate",
       "text": "        || config.scale_init.unwrap_or(0.5) < 0.0",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0016",
+      "id": "rust-0020",
       "field": "opacity_init",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 330,
+      "line": 533,
       "function": "validate",
       "text": "        || !config.opacity_init.unwrap_or(0.1).is_finite()",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0017",
+      "id": "rust-0021",
       "field": "opacity_init",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 331,
+      "line": 534,
       "function": "validate",
       "text": "        || !(0.0..1.0).contains(&config.opacity_init.unwrap_or(0.1))",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0018",
+      "id": "rust-0022",
       "field": "opacity_init",
       "path": "crates/spirula-train/src/initialization.rs",
-      "line": 332,
+      "line": 535,
       "function": "validate",
       "text": "        || config.opacity_init == Some(0.0)",
       "profile": "opt-in-native-seed",
       "evidence": "fixtures/train-init/seed-splats.json"
     },
     {
-      "id": "rust-0019",
+      "id": "rust-0023",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 79,
@@ -17736,7 +17801,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0020",
+      "id": "rust-0024",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 79,
@@ -17746,7 +17811,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0021",
+      "id": "rust-0025",
       "field": "max_steps",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 82,
@@ -17756,7 +17821,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0022",
+      "id": "rust-0026",
       "field": "sh_degree_warmup_every",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 88,
@@ -17766,7 +17831,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0023",
+      "id": "rust-0027",
       "field": "means_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 93,
@@ -17776,7 +17841,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0024",
+      "id": "rust-0028",
       "field": "scales_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 94,
@@ -17786,7 +17851,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0025",
+      "id": "rust-0029",
       "field": "quats_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 95,
@@ -17796,7 +17861,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0026",
+      "id": "rust-0030",
       "field": "opacities_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 96,
@@ -17806,7 +17871,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0027",
+      "id": "rust-0031",
       "field": "features_dc_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 97,
@@ -17816,7 +17881,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0028",
+      "id": "rust-0032",
       "field": "features_sh_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 98,
@@ -17826,7 +17891,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0029",
+      "id": "rust-0033",
       "field": "features_sb_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 99,
@@ -17836,7 +17901,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0030",
+      "id": "rust-0034",
       "field": "opacity_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 100,
@@ -17846,7 +17911,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0031",
+      "id": "rust-0035",
       "field": "scale_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 101,
@@ -17856,7 +17921,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0032",
+      "id": "rust-0036",
       "field": "opacity_reg_decay_power",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 102,
@@ -17866,7 +17931,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0033",
+      "id": "rust-0037",
       "field": "scale_reg_decay_power",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 103,
@@ -17876,7 +17941,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0034",
+      "id": "rust-0038",
       "field": "erank_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 104,
@@ -17886,7 +17951,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0035",
+      "id": "rust-0039",
       "field": "erank_reg_s3",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 105,
@@ -17896,7 +17961,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0036",
+      "id": "rust-0040",
       "field": "scale_regularization_weight",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 106,
@@ -17906,7 +17971,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0037",
+      "id": "rust-0041",
       "field": "max_gauss_ratio",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 107,
@@ -17916,7 +17981,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0038",
+      "id": "rust-0042",
       "field": "dc_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 108,
@@ -17926,7 +17991,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0039",
+      "id": "rust-0043",
       "field": "sh_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 109,
@@ -17936,7 +18001,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0040",
+      "id": "rust-0044",
       "field": "quat_norm_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 110,
@@ -17946,7 +18011,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0041",
+      "id": "rust-0045",
       "field": "max_screen_size",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 111,
@@ -17956,7 +18021,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0042",
+      "id": "rust-0046",
       "field": "max_screen_size_penalty",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 112,
@@ -17966,7 +18031,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0043",
+      "id": "rust-0047",
       "field": "means_lr_final",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 115,
@@ -17976,7 +18041,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0044",
+      "id": "rust-0048",
       "field": "scales_lr_final",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 116,
@@ -17986,7 +18051,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0045",
+      "id": "rust-0049",
       "field": "max_steps",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 134,
@@ -17996,7 +18061,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0046",
+      "id": "rust-0050",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 134,
@@ -18006,7 +18071,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0047",
+      "id": "rust-0051",
       "field": "means_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 135,
@@ -18016,7 +18081,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0048",
+      "id": "rust-0052",
       "field": "means_lr_final",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 135,
@@ -18026,7 +18091,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0049",
+      "id": "rust-0053",
       "field": "use_scale_agnostic_mean",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 136,
@@ -18036,7 +18101,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0050",
+      "id": "rust-0054",
       "field": "quats_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 139,
@@ -18046,7 +18111,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0051",
+      "id": "rust-0055",
       "field": "scales_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 140,
@@ -18056,7 +18121,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0052",
+      "id": "rust-0056",
       "field": "scales_lr_final",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 140,
@@ -18066,7 +18131,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0053",
+      "id": "rust-0057",
       "field": "opacities_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 141,
@@ -18076,7 +18141,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0054",
+      "id": "rust-0058",
       "field": "features_dc_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 142,
@@ -18086,7 +18151,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0055",
+      "id": "rust-0059",
       "field": "features_sh_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 143,
@@ -18096,7 +18161,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0056",
+      "id": "rust-0060",
       "field": "features_sb_lr",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 144,
@@ -18106,7 +18171,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0057",
+      "id": "rust-0061",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 145,
@@ -18116,7 +18181,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0058",
+      "id": "rust-0062",
       "field": "opacity_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 146,
@@ -18126,7 +18191,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0059",
+      "id": "rust-0063",
       "field": "opacity_reg_decay_power",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 146,
@@ -18136,7 +18201,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0060",
+      "id": "rust-0064",
       "field": "scale_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 147,
@@ -18146,7 +18211,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0061",
+      "id": "rust-0065",
       "field": "scale_reg_decay_power",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 147,
@@ -18156,7 +18221,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0062",
+      "id": "rust-0066",
       "field": "sh_degree_warmup_every",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 149,
@@ -18166,7 +18231,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0063",
+      "id": "rust-0067",
       "field": "use_scale_agnostic_mean",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 154,
@@ -18176,7 +18241,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0064",
+      "id": "rust-0068",
       "field": "use_per_splat_bias_correction",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 157,
@@ -18186,7 +18251,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0065",
+      "id": "rust-0069",
       "field": "reg_rendered_only",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 160,
@@ -18196,7 +18261,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0066",
+      "id": "rust-0070",
       "field": "max_gauss_ratio",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 170,
@@ -18206,7 +18271,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0067",
+      "id": "rust-0071",
       "field": "scale_regularization_weight",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 171,
@@ -18216,7 +18281,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0068",
+      "id": "rust-0072",
       "field": "erank_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 174,
@@ -18226,7 +18291,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0069",
+      "id": "rust-0073",
       "field": "erank_reg_s3",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 175,
@@ -18236,7 +18301,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0070",
+      "id": "rust-0074",
       "field": "quat_norm_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 176,
@@ -18246,7 +18311,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0071",
+      "id": "rust-0075",
       "field": "dc_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 177,
@@ -18256,7 +18321,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0072",
+      "id": "rust-0076",
       "field": "sh_reg",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 178,
@@ -18266,7 +18331,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0073",
+      "id": "rust-0077",
       "field": "max_screen_size",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 179,
@@ -18276,7 +18341,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0074",
+      "id": "rust-0078",
       "field": "max_screen_size_penalty",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 180,
@@ -18286,7 +18351,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0075",
+      "id": "rust-0079",
       "field": "quantization_level",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 195,
@@ -18296,7 +18361,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0076",
+      "id": "rust-0080",
       "field": "use_fused_proj_bwd_optim",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 196,
@@ -18306,7 +18371,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0077",
+      "id": "rust-0081",
       "field": "use_per_splat_bias_correction",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 197,
@@ -18316,7 +18381,7 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0078",
+      "id": "rust-0082",
       "field": "split_batch",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
       "line": 198,
@@ -18326,267 +18391,267 @@
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0079",
+      "id": "rust-0083",
       "field": "primitive",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
-      "line": 261,
+      "line": 273,
       "function": "resolve_admitted_native_fp32_update",
       "text": "    if config.primitive != \"3dgs\" {",
       "profile": "opt-in-native-step-schedule",
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0080",
+      "id": "rust-0084",
       "field": "split_batch",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
-      "line": 302,
+      "line": 314,
       "function": "resolve_admitted_native_split_batch_update",
       "text": "    if !config.split_batch || batch_count == 0 || batch_count > i32::MAX as usize {",
       "profile": "opt-in-native-step-schedule",
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0081",
+      "id": "rust-0085",
       "field": "primitive",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
-      "line": 326,
+      "line": 338,
       "function": "resolve_lifecycle",
       "text": "    if config.primitive != \"3dgs\" {",
       "profile": "opt-in-native-step-schedule",
       "evidence": "fixtures/train-optim/native-step-schedule.json"
     },
     {
-      "id": "rust-0082",
+      "id": "rust-0086",
       "field": "num_loss_scales",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 139,
+      "line": 141,
       "function": "resolve_native_default_loss_weights",
       "text": "    if !(0..=3).contains(&config.num_loss_scales) {",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0083",
+      "id": "rust-0087",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 146,
+      "line": 148,
       "function": "resolve_native_default_loss_weights",
       "text": "    if !config.ssim_lambda.is_finite() || config.ssim_lambda < 0.0 || config.ssim_lambda > 1.0 {",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0084",
+      "id": "rust-0088",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 146,
+      "line": 148,
       "function": "resolve_native_default_loss_weights",
       "text": "    if !config.ssim_lambda.is_finite() || config.ssim_lambda < 0.0 || config.ssim_lambda > 1.0 {",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0085",
+      "id": "rust-0089",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 146,
+      "line": 148,
       "function": "resolve_native_default_loss_weights",
       "text": "    if !config.ssim_lambda.is_finite() || config.ssim_lambda < 0.0 || config.ssim_lambda > 1.0 {",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0086",
+      "id": "rust-0090",
       "field": "loss_saturation_threshold",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 153,
+      "line": 155,
       "function": "resolve_native_default_loss_weights",
       "text": "    if !config.loss_saturation_threshold.is_finite() {",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0087",
+      "id": "rust-0091",
       "field": "loss_scale_min_pixels",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 160,
+      "line": 162,
       "function": "resolve_native_default_loss_weights",
       "text": "    if config.loss_scale_min_pixels < 0 {",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0088",
+      "id": "rust-0092",
       "field": "l1_weight",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 168,
+      "line": 170,
       "function": "resolve_native_default_loss_weights",
       "text": "        (\"l1_weight\", config.l1_weight),",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0089",
+      "id": "rust-0093",
       "field": "l2_weight",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 169,
+      "line": 171,
       "function": "resolve_native_default_loss_weights",
       "text": "        (\"l2_weight\", config.l2_weight),",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0090",
+      "id": "rust-0094",
       "field": "l1_weight_y",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 170,
+      "line": 172,
       "function": "resolve_native_default_loss_weights",
       "text": "        (\"l1_weight_y\", config.l1_weight_y),",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0091",
+      "id": "rust-0095",
       "field": "l2_weight_y",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 171,
+      "line": 173,
       "function": "resolve_native_default_loss_weights",
       "text": "        (\"l2_weight_y\", config.l2_weight_y),",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0092",
+      "id": "rust-0096",
       "field": "l2_weight_u",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 172,
+      "line": 174,
       "function": "resolve_native_default_loss_weights",
       "text": "        (\"l2_weight_u\", config.l2_weight_u),",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0093",
+      "id": "rust-0097",
       "field": "l2_weight_v",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 173,
+      "line": 175,
       "function": "resolve_native_default_loss_weights",
       "text": "        (\"l2_weight_v\", config.l2_weight_v),",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0094",
+      "id": "rust-0098",
       "field": "l1_weight",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 184,
+      "line": 186,
       "function": "resolve_native_default_loss_weights",
       "text": "    let w_rgb_l1 = config.l1_weight.max(0.0);",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0095",
+      "id": "rust-0099",
       "field": "l2_weight",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 185,
+      "line": 187,
       "function": "resolve_native_default_loss_weights",
       "text": "    let w_rgb_l2 = config.l2_weight.max(0.0);",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0096",
+      "id": "rust-0100",
       "field": "l1_weight_y",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 186,
+      "line": 188,
       "function": "resolve_native_default_loss_weights",
       "text": "    let w_y_l1 = config.l1_weight_y.max(0.0);",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0097",
+      "id": "rust-0101",
       "field": "l2_weight_y",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 187,
+      "line": 189,
       "function": "resolve_native_default_loss_weights",
       "text": "    let w_y_l2 = config.l2_weight_y.max(0.0);",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0098",
+      "id": "rust-0102",
       "field": "l2_weight_u",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 188,
+      "line": 190,
       "function": "resolve_native_default_loss_weights",
       "text": "    let w_u_l2 = config.l2_weight_u.max(0.0);",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0099",
+      "id": "rust-0103",
       "field": "l2_weight_v",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 189,
+      "line": 191,
       "function": "resolve_native_default_loss_weights",
       "text": "    let w_v_l2 = config.l2_weight_v.max(0.0);",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0100",
+      "id": "rust-0104",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 192,
+      "line": 194,
       "function": "resolve_native_default_loss_weights",
       "text": "        (1.0 - config.ssim_lambda) / total",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0101",
+      "id": "rust-0105",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 216,
+      "line": 218,
       "function": "resolve_native_default_loss_weights",
       "text": "        ssim_lambda: config.ssim_lambda,",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0102",
+      "id": "rust-0106",
       "field": "loss_saturation_threshold",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 217,
+      "line": 219,
       "function": "resolve_native_default_loss_weights",
       "text": "        saturation_threshold: config.loss_saturation_threshold,",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0103",
+      "id": "rust-0107",
       "field": "num_loss_scales",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 219,
+      "line": 221,
       "function": "resolve_native_default_loss_weights",
       "text": "        num_loss_scales: config.num_loss_scales + 1,",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0104",
+      "id": "rust-0108",
       "field": "loss_scale_min_pixels",
       "path": "crates/spirula-train/src/native_loss_weights.rs",
-      "line": 220,
+      "line": 222,
       "function": "resolve_native_default_loss_weights",
       "text": "        loss_scale_min_pixels: config.loss_scale_min_pixels,",
       "profile": "default-and-native-configured-loss",
       "evidence": "docs/phase-5/native-default-loss.md"
     },
     {
-      "id": "rust-0105",
+      "id": "rust-0109",
       "field": "use_bvh",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 10,
@@ -18596,7 +18661,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0106",
+      "id": "rust-0110",
       "field": "use_camera_optimizer",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 12,
@@ -18606,7 +18671,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0107",
+      "id": "rust-0111",
       "field": "deblur_training_images",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 14,
@@ -18616,7 +18681,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0108",
+      "id": "rust-0112",
       "field": "optimizer_offload",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 16,
@@ -18626,7 +18691,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0109",
+      "id": "rust-0113",
       "field": "cache_images",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 18,
@@ -18636,7 +18701,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0110",
+      "id": "rust-0114",
       "field": "train_frame",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 20,
@@ -18646,7 +18711,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0111",
+      "id": "rust-0115",
       "field": "primitive",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 22,
@@ -18656,7 +18721,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0112",
+      "id": "rust-0116",
       "field": "quantization_level",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 24,
@@ -18666,7 +18731,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0113",
+      "id": "rust-0117",
       "field": "sb_lobes",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 26,
@@ -18676,7 +18741,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0114",
+      "id": "rust-0118",
       "field": "sb_lobes",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 26,
@@ -18686,7 +18751,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0115",
+      "id": "rust-0119",
       "field": "dead_criterion",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 28,
@@ -18696,7 +18761,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0116",
+      "id": "rust-0120",
       "field": "use_revised_densification",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 28,
@@ -18706,7 +18771,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0117",
+      "id": "rust-0121",
       "field": "densify_learned_score",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 30,
@@ -18716,7 +18781,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0118",
+      "id": "rust-0122",
       "field": "use_revised_densification",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 31,
@@ -18726,7 +18791,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0119",
+      "id": "rust-0123",
       "field": "densify_loss_map_mode",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 32,
@@ -18736,7 +18801,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0120",
+      "id": "rust-0124",
       "field": "densify_score_blend_world_grad",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 33,
@@ -18746,7 +18811,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0121",
+      "id": "rust-0125",
       "field": "densify_score_power",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 34,
@@ -18756,7 +18821,7 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0122",
+      "id": "rust-0126",
       "field": "densify_loss_map_power",
       "path": "crates/spirula-train/src/reference_admission.rs",
       "line": 35,
@@ -18766,67 +18831,207 @@
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0123",
+      "id": "rust-0127",
       "field": "progressive_resolution",
       "path": "crates/spirula-train/src/reference_admission.rs",
-      "line": 63,
+      "line": 51,
+      "function": "validate_reference_training_options",
+      "text": "    if c.progressive_resolution && c.progressive_splat_budget {",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0128",
+      "field": "progressive_splat_budget",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 51,
+      "function": "validate_reference_training_options",
+      "text": "    if c.progressive_resolution && c.progressive_splat_budget {",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0129",
+      "field": "progressive_resolution",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 66,
       "function": "invalid",
       "text": "    if !c.progressive_resolution {",
       "profile": "new-plan-and-execution-guard",
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0124",
+      "id": "rust-0130",
       "field": "progressive_resolution_schedule",
       "path": "crates/spirula-train/src/reference_admission.rs",
-      "line": 66,
+      "line": 69,
       "function": "invalid",
       "text": "    if c.progressive_resolution_schedule.is_empty() {",
       "profile": "new-plan-and-execution-guard",
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0125",
+      "id": "rust-0131",
       "field": "progressive_resolution_start",
       "path": "crates/spirula-train/src/reference_admission.rs",
-      "line": 67,
+      "line": 70,
       "function": "invalid",
       "text": "        if c.progressive_resolution_start < 2 || c.progressive_resolution_start.count_ones() != 1 {",
       "profile": "new-plan-and-execution-guard",
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0126",
+      "id": "rust-0132",
       "field": "progressive_resolution_start",
       "path": "crates/spirula-train/src/reference_admission.rs",
-      "line": 67,
+      "line": 70,
       "function": "invalid",
       "text": "        if c.progressive_resolution_start < 2 || c.progressive_resolution_start.count_ones() != 1 {",
       "profile": "new-plan-and-execution-guard",
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0127",
+      "id": "rust-0133",
       "field": "progressive_resolution_full_at",
       "path": "crates/spirula-train/src/reference_admission.rs",
-      "line": 73,
+      "line": 76,
       "function": "invalid",
       "text": "        if !(c.progressive_resolution_full_at > 0.0 && c.progressive_resolution_full_at <= 1.0) {",
       "profile": "new-plan-and-execution-guard",
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0128",
+      "id": "rust-0134",
       "field": "progressive_resolution_full_at",
       "path": "crates/spirula-train/src/reference_admission.rs",
-      "line": 73,
+      "line": 76,
       "function": "invalid",
       "text": "        if !(c.progressive_resolution_full_at > 0.0 && c.progressive_resolution_full_at <= 1.0) {",
       "profile": "new-plan-and-execution-guard",
       "evidence": "fixtures/oracle/config-admission-v1.json"
     },
     {
-      "id": "rust-0129",
+      "id": "rust-0135",
+      "field": "progressive_resolution_start",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 82,
+      "function": "invalid",
+      "text": "        let stages = c.progressive_resolution_start.trailing_zeros();",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0136",
+      "field": "progressive_resolution_full_at",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 83,
+      "function": "invalid",
+      "text": "        let end = f64::from(c.progressive_resolution_full_at) * f64::from(c.num_iterations);",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0137",
+      "field": "num_iterations",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 83,
+      "function": "invalid",
+      "text": "        let end = f64::from(c.progressive_resolution_full_at) * f64::from(c.num_iterations);",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0138",
+      "field": "progressive_resolution_start",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 88,
+      "function": "invalid",
+      "text": "                (step, (c.progressive_resolution_start as u32) >> stage)",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0139",
+      "field": "progressive_resolution_schedule",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 94,
+      "function": "invalid",
+      "text": "    let tokens = schedule_tokens(&c.progressive_resolution_schedule);",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0140",
+      "field": "progressive_resolution",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 148,
+      "function": "resolution_stage_payload_bound",
+      "text": "    if !config.progressive_resolution {",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0141",
+      "field": "progressive_resolution_schedule",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 151,
+      "function": "resolution_stage_payload_bound",
+      "text": "    let resolution_count = if config.progressive_resolution_schedule.is_empty() {",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0142",
+      "field": "progressive_resolution_start",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 152,
+      "function": "resolution_stage_payload_bound",
+      "text": "        u64::from(config.progressive_resolution_start.trailing_zeros()) + 1",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0143",
+      "field": "progressive_resolution_schedule",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 154,
+      "function": "resolution_stage_payload_bound",
+      "text": "        schedule_tokens(&config.progressive_resolution_schedule).count() as u64 + 1",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0144",
+      "field": "progressive_splat_budget",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 156,
+      "function": "resolution_stage_payload_bound",
+      "text": "    let cap_count = if !config.progressive_splat_budget {",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0145",
+      "field": "progressive_splat_budget_schedule",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 158,
+      "function": "resolution_stage_payload_bound",
+      "text": "    } else if config.progressive_splat_budget_schedule.contains(':') {",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0146",
+      "field": "progressive_splat_budget_schedule",
+      "path": "crates/spirula-train/src/reference_admission.rs",
+      "line": 159,
+      "function": "resolution_stage_payload_bound",
+      "text": "        schedule_tokens(&config.progressive_splat_budget_schedule).count() as u64 + 1",
+      "profile": "new-plan-and-execution-guard",
+      "evidence": "fixtures/oracle/config-admission-v1.json"
+    },
+    {
+      "id": "rust-0147",
       "field": "min_renders_per_refine",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 170,
@@ -18836,7 +19041,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0130",
+      "id": "rust-0148",
       "field": "render_quantile",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 170,
@@ -18846,7 +19051,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0131",
+      "id": "rust-0149",
       "field": "max_batch_per_epoch",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 177,
@@ -18856,7 +19061,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0132",
+      "id": "rust-0150",
       "field": "min_renders_per_refine",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 178,
@@ -18866,7 +19071,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0133",
+      "id": "rust-0151",
       "field": "render_quantile",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 179,
@@ -18876,7 +19081,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0134",
+      "id": "rust-0152",
       "field": "refine_every",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 180,
@@ -18886,7 +19091,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0135",
+      "id": "rust-0153",
       "field": "min_renders_per_refine",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 181,
@@ -18896,7 +19101,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0136",
+      "id": "rust-0154",
       "field": "max_train_batch_size",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 190,
@@ -18906,7 +19111,7 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0137",
+      "id": "rust-0155",
       "field": "max_train_batch_size",
       "path": "crates/spirula-train/src/native_batch_policy.rs",
       "line": 193,
@@ -18916,77 +19121,77 @@
       "evidence": "docs/phase-5/native-render-batch-policy.md"
     },
     {
-      "id": "rust-0138",
+      "id": "rust-0156",
       "field": "perceptual_loss",
       "path": "crates/spirula-train/src/native_score_map.rs",
-      "line": 171,
+      "line": 276,
       "function": "resolve_raw_score_map",
       "text": "    let perceptual = resolve_native_perceptual_loss(&config.perceptual_loss)?;",
       "profile": "restricted-raw-score-resolution",
       "evidence": "docs/phase-5/native-score-map.md"
     },
     {
-      "id": "rust-0139",
+      "id": "rust-0157",
       "field": "densify_score_blend_world_grad",
       "path": "crates/spirula-train/src/native_score_map.rs",
-      "line": 172,
+      "line": 277,
       "function": "resolve_raw_score_map",
       "text": "    if !config.densify_score_blend_world_grad.is_finite() {",
       "profile": "restricted-raw-score-resolution",
       "evidence": "docs/phase-5/native-score-map.md"
     },
     {
-      "id": "rust-0140",
+      "id": "rust-0158",
       "field": "densify_loss_map_mode",
       "path": "crates/spirula-train/src/native_score_map.rs",
-      "line": 180,
+      "line": 285,
       "function": "resolve_raw_score_map",
       "text": "        resolve_native_densify_loss_map_mode(&config.densify_loss_map_mode, perceptual)?;",
       "profile": "restricted-raw-score-resolution",
       "evidence": "docs/phase-5/native-score-map.md"
     },
     {
-      "id": "rust-0141",
+      "id": "rust-0159",
       "field": "densify_score_blend_world_grad",
       "path": "crates/spirula-train/src/native_score_map.rs",
-      "line": 181,
+      "line": 286,
       "function": "resolve_raw_score_map",
       "text": "    if config.densify_score_blend_world_grad >= 1.0 {",
       "profile": "restricted-raw-score-resolution",
       "evidence": "docs/phase-5/native-score-map.md"
     },
     {
-      "id": "rust-0142",
+      "id": "rust-0160",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_score_map.rs",
-      "line": 184,
+      "line": 289,
       "function": "resolve_raw_score_map",
       "text": "    if !config.ssim_lambda.is_finite() || !(0.0..=1.0).contains(&config.ssim_lambda) {",
       "profile": "restricted-raw-score-resolution",
       "evidence": "docs/phase-5/native-score-map.md"
     },
     {
-      "id": "rust-0143",
+      "id": "rust-0161",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_score_map.rs",
-      "line": 184,
+      "line": 289,
       "function": "resolve_raw_score_map",
       "text": "    if !config.ssim_lambda.is_finite() || !(0.0..=1.0).contains(&config.ssim_lambda) {",
       "profile": "restricted-raw-score-resolution",
       "evidence": "docs/phase-5/native-score-map.md"
     },
     {
-      "id": "rust-0144",
+      "id": "rust-0162",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/native_score_map.rs",
-      "line": 192,
+      "line": 297,
       "function": "resolve_raw_score_map",
       "text": "    let map_weight = effective_ssim_map_weight(densify, config.ssim_lambda);",
       "profile": "restricted-raw-score-resolution",
       "evidence": "docs/phase-5/native-score-map.md"
     },
     {
-      "id": "rust-0145",
+      "id": "rust-0163",
       "field": "image_color_gamut",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 272,
@@ -18996,7 +19201,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0146",
+      "id": "rust-0164",
       "field": "image_color_is_linear",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 273,
@@ -19006,7 +19211,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0147",
+      "id": "rust-0165",
       "field": "image_color_transfer",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 274,
@@ -19016,7 +19221,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0148",
+      "id": "rust-0166",
       "field": "point_color_gamut",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 286,
@@ -19026,7 +19231,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0149",
+      "id": "rust-0167",
       "field": "point_color_is_linear",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 287,
@@ -19036,7 +19241,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0150",
+      "id": "rust-0168",
       "field": "point_color_transfer",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 288,
@@ -19046,7 +19251,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0151",
+      "id": "rust-0169",
       "field": "splat_color_gamut",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 294,
@@ -19056,7 +19261,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0152",
+      "id": "rust-0170",
       "field": "splat_color_is_linear",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 295,
@@ -19066,7 +19271,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0153",
+      "id": "rust-0171",
       "field": "splat_color_transfer",
       "path": "crates/spirula-core/src/color_space.rs",
       "line": 296,
@@ -19076,7 +19281,7 @@
       "evidence": "docs/phase-5/native-color-rendering.md"
     },
     {
-      "id": "rust-0154",
+      "id": "rust-0172",
       "field": "warp_to_pinhole",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 24,
@@ -19086,7 +19291,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0155",
+      "id": "rust-0173",
       "field": "mask_boundary_offset",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 25,
@@ -19096,7 +19301,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0156",
+      "id": "rust-0174",
       "field": "erank_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 26,
@@ -19106,7 +19311,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0157",
+      "id": "rust-0175",
       "field": "long_axis_split_opacity_k",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 27,
@@ -19116,7 +19321,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0158",
+      "id": "rust-0176",
       "field": "center_method",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 31,
@@ -19126,7 +19331,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0159",
+      "id": "rust-0177",
       "field": "outlier_threshold",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 32,
@@ -19136,7 +19341,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0160",
+      "id": "rust-0178",
       "field": "load_depths",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 33,
@@ -19146,7 +19351,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0161",
+      "id": "rust-0179",
       "field": "load_normals",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 34,
@@ -19156,7 +19361,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0162",
+      "id": "rust-0180",
       "field": "mask_boundary_offset",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 35,
@@ -19166,7 +19371,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0163",
+      "id": "rust-0181",
       "field": "sh_degree_warmup_every",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 36,
@@ -19176,7 +19381,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0164",
+      "id": "rust-0182",
       "field": "long_axis_split_opacity_k",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 37,
@@ -19186,7 +19391,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0165",
+      "id": "rust-0183",
       "field": "noise_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 38,
@@ -19196,7 +19401,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0166",
+      "id": "rust-0184",
       "field": "noise_lr_final",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 39,
@@ -19206,7 +19411,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0167",
+      "id": "rust-0185",
       "field": "erank_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 40,
@@ -19216,7 +19421,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0168",
+      "id": "rust-0186",
       "field": "means_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 41,
@@ -19226,7 +19431,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0169",
+      "id": "rust-0187",
       "field": "means_lr_final",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 42,
@@ -19236,7 +19441,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0170",
+      "id": "rust-0188",
       "field": "cap_max",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 46,
@@ -19246,7 +19451,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0171",
+      "id": "rust-0189",
       "field": "apply_loss_for_mask",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 47,
@@ -19256,7 +19461,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0172",
+      "id": "rust-0190",
       "field": "center_method",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 48,
@@ -19266,7 +19471,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0173",
+      "id": "rust-0191",
       "field": "background_mode",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 49,
@@ -19276,7 +19481,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0174",
+      "id": "rust-0192",
       "field": "depth_distortion_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 50,
@@ -19286,7 +19491,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0175",
+      "id": "rust-0193",
       "field": "rgb_distortion_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 51,
@@ -19296,7 +19501,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0176",
+      "id": "rust-0194",
       "field": "erank_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 52,
@@ -19306,7 +19511,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0177",
+      "id": "rust-0195",
       "field": "splat_color_gamut",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 56,
@@ -19316,7 +19521,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0178",
+      "id": "rust-0196",
       "field": "splat_color_is_linear",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 57,
@@ -19326,7 +19531,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0179",
+      "id": "rust-0197",
       "field": "image_color_gamut",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 58,
@@ -19336,7 +19541,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0180",
+      "id": "rust-0198",
       "field": "image_color_is_linear",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 59,
@@ -19346,7 +19551,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0181",
+      "id": "rust-0199",
       "field": "ppisp_exposure_from_exif",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 60,
@@ -19356,7 +19561,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0182",
+      "id": "rust-0200",
       "field": "background_mode",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 61,
@@ -19366,7 +19571,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0183",
+      "id": "rust-0201",
       "field": "background_match_luminance",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 62,
@@ -19376,7 +19581,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0184",
+      "id": "rust-0202",
       "field": "loss_saturation_threshold",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 63,
@@ -19386,7 +19591,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0185",
+      "id": "rust-0203",
       "field": "dc_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 64,
@@ -19396,7 +19601,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0186",
+      "id": "rust-0204",
       "field": "max_screen_size",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 65,
@@ -19406,7 +19611,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0187",
+      "id": "rust-0205",
       "field": "features_sh_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 66,
@@ -19416,7 +19621,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0188",
+      "id": "rust-0206",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 67,
@@ -19426,7 +19631,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0189",
+      "id": "rust-0207",
       "field": "use_bilateral_grid",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 71,
@@ -19436,7 +19641,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0190",
+      "id": "rust-0208",
       "field": "use_ppisp",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 72,
@@ -19446,7 +19651,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0191",
+      "id": "rust-0209",
       "field": "use_bilateral_grid_for_geometry",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 73,
@@ -19456,7 +19661,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0192",
+      "id": "rust-0210",
       "field": "long_axis_split_opacity_k",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 74,
@@ -19466,7 +19671,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0193",
+      "id": "rust-0211",
       "field": "primitive",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 79,
@@ -19476,7 +19681,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0194",
+      "id": "rust-0212",
       "field": "sh_degree",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 80,
@@ -19486,7 +19691,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0195",
+      "id": "rust-0213",
       "field": "dc_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 81,
@@ -19496,7 +19701,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0196",
+      "id": "rust-0214",
       "field": "sh_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 82,
@@ -19506,7 +19711,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0197",
+      "id": "rust-0215",
       "field": "overexposure_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 83,
@@ -19516,7 +19721,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0198",
+      "id": "rust-0216",
       "field": "background_mode",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 84,
@@ -19526,7 +19731,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0199",
+      "id": "rust-0217",
       "field": "depth_distortion_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 85,
@@ -19536,7 +19741,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0200",
+      "id": "rust-0218",
       "field": "normal_distortion_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 86,
@@ -19546,7 +19751,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0201",
+      "id": "rust-0219",
       "field": "mean_median_depth_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 87,
@@ -19556,7 +19761,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0202",
+      "id": "rust-0220",
       "field": "median_depth_normal_reg_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 88,
@@ -19566,7 +19771,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0203",
+      "id": "rust-0221",
       "field": "normal_supervision_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 89,
@@ -19576,7 +19781,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0204",
+      "id": "rust-0222",
       "field": "median_normal_supervision_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 90,
@@ -19586,7 +19791,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0205",
+      "id": "rust-0223",
       "field": "median_render_normal_reg_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 91,
@@ -19596,7 +19801,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0206",
+      "id": "rust-0224",
       "field": "erank_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 92,
@@ -19606,7 +19811,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0207",
+      "id": "rust-0225",
       "field": "erank_reg_s3",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 93,
@@ -19616,7 +19821,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0208",
+      "id": "rust-0226",
       "field": "eval_mode",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 98,
@@ -19626,7 +19831,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0209",
+      "id": "rust-0227",
       "field": "eval_interval",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 99,
@@ -19636,7 +19841,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0210",
+      "id": "rust-0228",
       "field": "center_method",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 100,
@@ -19646,7 +19851,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0211",
+      "id": "rust-0229",
       "field": "orientation_method",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 101,
@@ -19656,7 +19861,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0212",
+      "id": "rust-0230",
       "field": "max_batch_per_epoch",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 102,
@@ -19666,7 +19871,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0213",
+      "id": "rust-0231",
       "field": "load_depths",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 103,
@@ -19676,7 +19881,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0214",
+      "id": "rust-0232",
       "field": "load_normals",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 104,
@@ -19686,7 +19891,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0215",
+      "id": "rust-0233",
       "field": "primitive",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 105,
@@ -19696,7 +19901,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0216",
+      "id": "rust-0234",
       "field": "relative_scale",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 106,
@@ -19706,7 +19911,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0217",
+      "id": "rust-0235",
       "field": "use_bilateral_grid",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 107,
@@ -19716,7 +19921,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0218",
+      "id": "rust-0236",
       "field": "use_bilateral_grid_for_geometry",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 108,
@@ -19726,7 +19931,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0219",
+      "id": "rust-0237",
       "field": "use_ppisp",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 109,
@@ -19736,7 +19941,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0220",
+      "id": "rust-0238",
       "field": "use_revised_densification",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 110,
@@ -19746,7 +19951,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0221",
+      "id": "rust-0239",
       "field": "reg_rendered_only",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 111,
@@ -19756,7 +19961,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0222",
+      "id": "rust-0240",
       "field": "dead_after_epochs",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 112,
@@ -19766,7 +19971,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0223",
+      "id": "rust-0241",
       "field": "split_weight_by_renders",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 113,
@@ -19776,7 +19981,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0224",
+      "id": "rust-0242",
       "field": "max_split_fraction",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 114,
@@ -19786,7 +19991,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0225",
+      "id": "rust-0243",
       "field": "densify_loss_map_mode",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 115,
@@ -19796,7 +20001,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0226",
+      "id": "rust-0244",
       "field": "use_long_axis_split",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 116,
@@ -19806,7 +20011,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0227",
+      "id": "rust-0245",
       "field": "use_fused_proj_bwd_optim",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 117,
@@ -19816,7 +20021,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0228",
+      "id": "rust-0246",
       "field": "quantization_level",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 118,
@@ -19826,7 +20031,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0229",
+      "id": "rust-0247",
       "field": "max_screen_size",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 119,
@@ -19836,7 +20041,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0230",
+      "id": "rust-0248",
       "field": "max_world_size",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 120,
@@ -19846,7 +20051,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0231",
+      "id": "rust-0249",
       "field": "suppress_initial_scales",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 121,
@@ -19856,7 +20061,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0232",
+      "id": "rust-0250",
       "field": "scale_init",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 122,
@@ -19866,7 +20071,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0233",
+      "id": "rust-0251",
       "field": "opacity_init",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 123,
@@ -19876,7 +20081,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0234",
+      "id": "rust-0252",
       "field": "depth_distortion_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 124,
@@ -19886,7 +20091,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0235",
+      "id": "rust-0253",
       "field": "normal_reg_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 125,
@@ -19896,7 +20101,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0236",
+      "id": "rust-0254",
       "field": "alpha_reg_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 126,
@@ -19906,7 +20111,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0237",
+      "id": "rust-0255",
       "field": "alpha_loss_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 127,
@@ -19916,7 +20121,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0238",
+      "id": "rust-0256",
       "field": "alpha_loss_weight_under",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 128,
@@ -19926,7 +20131,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0239",
+      "id": "rust-0257",
       "field": "erank_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 129,
@@ -19936,7 +20141,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0240",
+      "id": "rust-0258",
       "field": "erank_reg_s3",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 130,
@@ -19946,7 +20151,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0241",
+      "id": "rust-0259",
       "field": "quat_norm_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 131,
@@ -19956,7 +20161,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0242",
+      "id": "rust-0260",
       "field": "dc_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 132,
@@ -19966,7 +20171,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0243",
+      "id": "rust-0261",
       "field": "sh_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 133,
@@ -19976,7 +20181,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0244",
+      "id": "rust-0262",
       "field": "normal_supervision_weight",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 134,
@@ -19986,7 +20191,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0245",
+      "id": "rust-0263",
       "field": "opacity_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 135,
@@ -19996,7 +20201,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0246",
+      "id": "rust-0264",
       "field": "scale_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 136,
@@ -20006,7 +20211,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0247",
+      "id": "rust-0265",
       "field": "max_steps",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 137,
@@ -20016,7 +20221,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0248",
+      "id": "rust-0266",
       "field": "use_scale_agnostic_mean",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 138,
@@ -20026,7 +20231,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0249",
+      "id": "rust-0267",
       "field": "use_per_splat_bias_correction",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 139,
@@ -20036,7 +20241,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0250",
+      "id": "rust-0268",
       "field": "means_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 140,
@@ -20046,7 +20251,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0251",
+      "id": "rust-0269",
       "field": "means_lr_final",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 141,
@@ -20056,7 +20261,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0252",
+      "id": "rust-0270",
       "field": "scales_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 142,
@@ -20066,7 +20271,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0253",
+      "id": "rust-0271",
       "field": "scales_lr_final",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 143,
@@ -20076,7 +20281,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0254",
+      "id": "rust-0272",
       "field": "quats_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 144,
@@ -20086,7 +20291,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0255",
+      "id": "rust-0273",
       "field": "opacities_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 145,
@@ -20096,7 +20301,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0256",
+      "id": "rust-0274",
       "field": "features_dc_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 146,
@@ -20106,7 +20311,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0257",
+      "id": "rust-0275",
       "field": "features_sh_lr",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 147,
@@ -20116,7 +20321,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0258",
+      "id": "rust-0276",
       "field": "quality",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 179,
@@ -20126,7 +20331,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0259",
+      "id": "rust-0277",
       "field": "quality",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 180,
@@ -20136,7 +20341,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0260",
+      "id": "rust-0278",
       "field": "cap_max",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 182,
@@ -20146,7 +20351,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0261",
+      "id": "rust-0279",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 183,
@@ -20156,7 +20361,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0262",
+      "id": "rust-0280",
       "field": "cap_max",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 186,
@@ -20166,7 +20371,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0263",
+      "id": "rust-0281",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 187,
@@ -20176,7 +20381,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0264",
+      "id": "rust-0282",
       "field": "cap_max",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 190,
@@ -20186,7 +20391,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0265",
+      "id": "rust-0283",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 191,
@@ -20196,7 +20401,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0266",
+      "id": "rust-0284",
       "field": "cap_max",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 194,
@@ -20206,7 +20411,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0267",
+      "id": "rust-0285",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 195,
@@ -20216,7 +20421,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0268",
+      "id": "rust-0286",
       "field": "distraction_robustness",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 207,
@@ -20226,7 +20431,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0269",
+      "id": "rust-0287",
       "field": "densify_loss_map_power",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 210,
@@ -20236,7 +20441,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0270",
+      "id": "rust-0288",
       "field": "densify_score_power",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 213,
@@ -20246,7 +20451,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0271",
+      "id": "rust-0289",
       "field": "ssim_lambda",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 214,
@@ -20256,7 +20461,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0272",
+      "id": "rust-0290",
       "field": "distraction_robustness",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 215,
@@ -20266,7 +20471,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0273",
+      "id": "rust-0291",
       "field": "densify_loss_map_mode",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 218,
@@ -20276,7 +20481,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0274",
+      "id": "rust-0292",
       "field": "densify_robust_edge_aware_quantile",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 223,
@@ -20286,7 +20491,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0275",
+      "id": "rust-0293",
       "field": "densify_score_mode",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 228,
@@ -20296,7 +20501,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0276",
+      "id": "rust-0294",
       "field": "distraction_robustness",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 231,
@@ -20306,7 +20511,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0277",
+      "id": "rust-0295",
       "field": "distraction_robustness",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 237,
@@ -20316,7 +20521,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0278",
+      "id": "rust-0296",
       "field": "sb_lobes",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 243,
@@ -20326,7 +20531,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0279",
+      "id": "rust-0297",
       "field": "resume",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 243,
@@ -20336,7 +20541,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0280",
+      "id": "rust-0298",
       "field": "sh_degree",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 244,
@@ -20346,7 +20551,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0281",
+      "id": "rust-0299",
       "field": "floater_suppression",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 247,
@@ -20356,7 +20561,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0282",
+      "id": "rust-0300",
       "field": "floater_suppression",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 248,
@@ -20366,7 +20571,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0283",
+      "id": "rust-0301",
       "field": "floater_suppression",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 249,
@@ -20376,7 +20581,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0284",
+      "id": "rust-0302",
       "field": "floater_suppression",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 255,
@@ -20386,7 +20591,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0285",
+      "id": "rust-0303",
       "field": "depth_distortion_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 261,
@@ -20396,7 +20601,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0286",
+      "id": "rust-0304",
       "field": "rgb_distortion_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 266,
@@ -20406,7 +20611,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0287",
+      "id": "rust-0305",
       "field": "sh_reg",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 271,
@@ -20416,7 +20621,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0288",
+      "id": "rust-0306",
       "field": "max_screen_size",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 276,
@@ -20426,7 +20631,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0289",
+      "id": "rust-0307",
       "field": "max_screen_size_clip_hardness",
       "path": "crates/spirula-train/src/strategy.rs",
       "line": 281,
@@ -20436,7 +20641,7 @@
       "evidence": "fixtures/config/strategy-expansion.json"
     },
     {
-      "id": "rust-0290",
+      "id": "rust-0308",
       "field": "num_iterations",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 468,
@@ -20446,7 +20651,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0291",
+      "id": "rust-0309",
       "field": "max_steps",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 469,
@@ -20456,7 +20661,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0292",
+      "id": "rust-0310",
       "field": "max_steps",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 470,
@@ -20466,7 +20671,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0293",
+      "id": "rust-0311",
       "field": "means_lr",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 774,
@@ -20476,7 +20681,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0294",
+      "id": "rust-0312",
       "field": "means_lr_final",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 775,
@@ -20486,7 +20691,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0295",
+      "id": "rust-0313",
       "field": "scales_lr",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 780,
@@ -20496,7 +20701,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0296",
+      "id": "rust-0314",
       "field": "scales_lr_final",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 781,
@@ -20506,7 +20711,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0297",
+      "id": "rust-0315",
       "field": "quats_lr",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 783,
@@ -20516,7 +20721,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0298",
+      "id": "rust-0316",
       "field": "opacities_lr",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 784,
@@ -20526,7 +20731,7 @@
       "evidence": "docs/phase-5/worker-gpu-loss.md"
     },
     {
-      "id": "rust-0299",
+      "id": "rust-0317",
       "field": "features_dc_lr",
       "path": "crates/spirula-train/src/optimization.rs",
       "line": 785,
@@ -20534,32 +20739,62 @@
       "text": "        dc_lr: f64::from(config.features_dc_lr),",
       "profile": "default-worker-lr-and-loss",
       "evidence": "docs/phase-5/worker-gpu-loss.md"
+    },
+    {
+      "id": "rust-0318",
+      "field": "densify_nms_falloff",
+      "path": "crates/spirula-train/src/native_score_map.rs",
+      "line": 300,
+      "function": "resolve_raw_score_map",
+      "text": "        validate_nms_falloff(config.densify_nms_falloff)?;",
+      "profile": "restricted-raw-score-resolution",
+      "evidence": "docs/phase-5/native-score-map.md"
+    },
+    {
+      "id": "rust-0319",
+      "field": "densify_nms_falloff",
+      "path": "crates/spirula-train/src/native_score_map.rs",
+      "line": 301,
+      "function": "resolve_raw_score_map",
+      "text": "        Some(config.densify_nms_falloff)",
+      "profile": "restricted-raw-score-resolution",
+      "evidence": "docs/phase-5/native-score-map.md"
+    },
+    {
+      "id": "rust-0320",
+      "field": "densify_robust_edge_aware_quantile",
+      "path": "crates/spirula-train/src/native_score_map.rs",
+      "line": 306,
+      "function": "resolve_raw_score_map",
+      "text": "        let quantile = config.densify_robust_edge_aware_quantile;",
+      "profile": "restricted-raw-score-resolution",
+      "evidence": "docs/phase-5/native-score-map.md"
     }
   ],
   "rust_sources": {
     "crates/spirula-train/src/initialization.rs": {
-      "sha256": "c6ceb9574d2cb71da9651206e6ab2688f769b65e58315f8330fc84c55d22c160",
-      "production_end": 12145
+      "sha256": "fac90390f736eac1431eb1d43e8a4052bbeaac5168ed532241e98046d953fce0",
+      "production_end": 18455
     },
     "crates/spirula-train/src/native_step_schedule.rs": {
-      "sha256": "fb400ccf2b295bc3abb8e65bc634cc1686a0a887d7ac328c5e709c9830f5290f",
-      "production_end": 12795
+      "sha256": "9bc28763cf11d9c9720e896e7fe9a240e64aa78493e5a32196a92b0f3717e8ce",
+      "production_end": 13437
     },
     "crates/spirula-train/src/native_loss_weights.rs": {
-      "sha256": "1edb8a469adbd44382da0a811210e1bcce560cfb90e1d9ed9f6fd0d67ddbc10e",
-      "production_end": 8387
+      "sha256": "b59e7d5eba8662d2c68aca2568645cd654526d429042184a2cba21151baec56b",
+      "production_end": 8421
     },
     "crates/spirula-train/src/reference_admission.rs": {
-      "sha256": "9a87e79872dc76ba6e47c72da7db8dfe47abacf33ced89f4adf5472cc2d50d17",
-      "production_end": 5324
+      "sha256": "1458fe34545a7b9acbf52691717b6c2a70885082d5ae153adec10feb27376112",
+      "production_end": 6833
     },
     "crates/spirula-train/src/native_batch_policy.rs": {
       "sha256": "e7e054c9bc7f8748bdf26c1d1e2c9ea3212afb80afcc68b81a20e8a50e0fb9ec",
       "production_end": 6844
     },
     "crates/spirula-train/src/native_score_map.rs": {
-      "sha256": "775ce6a5e60dd6f4616e573c1087cdbf2134e65e553078a7afb67363c42e1057",
-      "production_end": 8074
+      "sha256": "ddf51b6761707e0ea7f125ca5a641b950785488cd5bd48b8e389e2fb32e2913e",
+      "production_end": 15324
     },
     "crates/spirula-core/src/color_space.rs": {
       "sha256": "e194e4618ed832424906d313a25d7821c3d47b2fe16c67378e46e1ba71ba290f",

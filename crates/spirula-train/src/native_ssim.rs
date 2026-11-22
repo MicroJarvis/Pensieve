@@ -157,13 +157,22 @@ impl NativeSsimBounds {
         } else {
             SHADER.len() as u64
         };
-        let host_peak_bytes = input_bytes
+        // Host peak: max(GPU packing/readback, CPU scratch + transient owned
+        // gradient) then retained + fixed/shader padding once. GPU scratch +
+        // BT aux live in device accounting (`gpu_peak_bytes`).
+        let gpu_workspace = input_bytes
             .checked_mul(2)
             .and_then(|v| v.checked_add(output_bytes.checked_mul(2)?))
-            .and_then(|v| v.checked_add(retained_host_bytes))
-            .and_then(|v| v.checked_add(cpu_scratch_bytes))
-            .and_then(|v| v.checked_add(gpu_scratch_bytes))
-            .and_then(|v| v.checked_add(gpu_aux_bytes))
+            .ok_or_else(|| error("native SSIM GPU workspace overflow"))?;
+        let cpu_workspace = cpu_scratch_bytes
+            .checked_add(
+                n.checked_mul(size_of::<PixelGradient>() as u64)
+                    .ok_or_else(|| error("native SSIM CPU workspace overflow"))?,
+            )
+            .ok_or_else(|| error("native SSIM CPU workspace overflow"))?;
+        let host_peak_bytes = gpu_workspace
+            .max(cpu_workspace)
+            .checked_add(retained_host_bytes)
             .and_then(|v| v.checked_add(16384))
             .and_then(|v| v.checked_add(2 * shader_bytes))
             .ok_or_else(|| error("native SSIM host peak overflow"))?;
@@ -183,6 +192,21 @@ impl NativeSsimBounds {
             cpu_scratch_bytes,
             gpu_scratch_bytes,
         })
+    }
+
+    /// Host peak when cotangent RGB accumulates into a caller-owned `PixelGradient`
+    /// map (default RGB+SSIM composition). Drops one full gradient vector from
+    /// retained; mode/LCS maps and packing scratch stay charged.
+    pub fn host_peak_bytes_with_external_gradients(
+        &self,
+        pixel_count: u64,
+    ) -> Result<u64, DomainError> {
+        let pg = pixel_count
+            .checked_mul(size_of::<PixelGradient>() as u64)
+            .ok_or_else(|| error("ssim external gradient byte overflow"))?;
+        self.host_peak_bytes
+            .checked_sub(pg)
+            .ok_or_else(|| error("ssim host peak smaller than external gradient payload"))
     }
 }
 
@@ -207,6 +231,24 @@ pub(crate) fn validate(
     budget: NativeSsimBudget,
     cancel: &CancelToken,
 ) -> Result<NativeSsimBounds, DomainError> {
+    let bounds = validate_shape(input, budget, input.render.len(), cancel)?;
+    for (i, (a, b)) in input.render.iter().zip(input.target).enumerate() {
+        if i % 256 == 0 {
+            cancel.check()?;
+        }
+        if a.iter().chain(b).any(|v| !v.is_finite()) {
+            return Err(error("native SSIM colors must be finite"));
+        }
+    }
+    Ok(bounds)
+}
+
+pub(crate) fn validate_shape(
+    input: NativeSsimInput<'_>,
+    budget: NativeSsimBudget,
+    render_len: usize,
+    cancel: &CancelToken,
+) -> Result<NativeSsimBounds, DomainError> {
     cancel.check()?;
     let bounds = NativeSsimBounds::for_shape_with_blur(
         input.width,
@@ -217,7 +259,7 @@ pub(crate) fn validate(
     if n > budget.max_pixels || bounds.host_peak_bytes > budget.max_host_bytes {
         return Err(error("native SSIM exceeds pixel/host budget"));
     }
-    if input.render.len() as u64 != n
+    if render_len as u64 != n
         || input.target.len() as u64 != n
         || input.mask.is_some_and(|m| m.len() as u64 != n)
         || !input.loss_weight.is_finite()
@@ -229,14 +271,6 @@ pub(crate) fn validate(
         || input.blur_tolerance < 0.0
     {
         return Err(error("native SSIM shape/options invalid"));
-    }
-    for (i, (a, b)) in input.render.iter().zip(input.target).enumerate() {
-        if i % 256 == 0 {
-            cancel.check()?;
-        }
-        if a.iter().chain(b).any(|v| !v.is_finite()) {
-            return Err(error("native SSIM colors must be finite"));
-        }
     }
     Ok(bounds)
 }
@@ -499,6 +533,52 @@ fn deriv_at(field: &[f32], w: i32, h: i32, x: i32, y: i32) -> f32 {
     } else {
         field[(y * w + x) as usize]
     }
+}
+
+/// Accumulate SSIM RGB cotangents into a caller-owned gradient map (default loss).
+/// Host peak charged by the caller must use [`NativeSsimBounds::host_peak_bytes_with_external_gradients`].
+pub fn native_ssim_cpu_accumulate_into(
+    input: NativeSsimInput<'_>,
+    budget: NativeSsimBudget,
+    grads: &mut [PixelGradient],
+    cancel: &CancelToken,
+) -> Result<NativeSsimOutput, DomainError> {
+    let n = (input.width as usize)
+        .checked_mul(input.height as usize)
+        .ok_or_else(|| error("ssim pixel count overflow"))?;
+    if grads.len() != n {
+        return Err(error("SSIM into-grads length mismatch"));
+    }
+    let bounds = NativeSsimBounds::for_shape_with_blur(
+        input.width,
+        input.height,
+        input.blur_tolerance > 0.0,
+    )?;
+    let need = bounds.host_peak_bytes_with_external_gradients(n as u64)?;
+    if need > budget.max_host_bytes || (n as u64) > budget.max_pixels {
+        return Err(error("native SSIM exceeds pixel/host budget"));
+    }
+    // Fixture CPU path may still allocate a transient owned map internally, then
+    // fold into `grads` and drop it before return. Production GPU uses true into.
+    let mut shape_budget = budget;
+    shape_budget.max_host_bytes = u64::MAX;
+    let mut out = native_ssim_cpu(input, shape_budget, cancel)?;
+    if out.gradients.len() != n {
+        return Err(error("SSIM into-grads length mismatch"));
+    }
+    for (i, (dst, src)) in grads.iter_mut().zip(&out.gradients).enumerate() {
+        if i.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        dst.rgb[0] += src.rgb[0];
+        dst.rgb[1] += src.rgb[1];
+        dst.rgb[2] += src.rgb[2];
+    }
+    out.gradients.clear();
+    out.gradients.shrink_to_fit();
+    out.retained_host_bytes =
+        (out.loss_map.capacity() * 4 + out.full_lcs_map.capacity() * 4) as u64 + 512;
+    Ok(out)
 }
 
 /// f32 reference: moments once per centre, then reverse gather — not O(N·121²).

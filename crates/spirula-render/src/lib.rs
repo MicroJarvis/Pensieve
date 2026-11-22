@@ -16,7 +16,7 @@ pub use splat_buffer::{
 };
 pub use tiles::{
     CpuTileBuilder, ProjectedTileSplat, TILE_CONTRACT_VERSION, TileBins, TileBuildOptions,
-    TileCoverage, TilePair,
+    TileCoverage, TilePair, TrainingTileMask,
 };
 
 mod gpu_sort_raster;
@@ -46,12 +46,12 @@ pub use forward::{
     CpuTrainingForward, ForwardStatePolicy, GpuTrainingForward, TRAINING_FORWARD_CONTRACT_VERSION,
     TrainingForwardOptions, TrainingForwardState,
 };
-pub use gpu_compositing::{CompositeMetrics, GpuCompositor};
+pub use gpu_compositing::{CompositeMetrics, DeviceCompositeImage, GpuCompositor};
 pub use gpu_projection_vjp::{GpuProjectionVjp, GpuProjectionVjpOptions, ProjectionVjpMetrics};
 pub use gpu_raster_score::{GpuRasterScore, GpuRasterScoreOptions, RasterScoreMetrics};
 pub use gpu_raster_vjp::{
     GPU_GRADIENT_STRATEGY, GpuBackward, GpuBackwardOutput, GpuRasterVjp, GpuRasterVjpOptions,
-    GpuRasterVjpOutput, RasterVjpMetrics, RefinementStat,
+    GpuRasterVjpOutput, RasterPixelGradients, RasterVjpMetrics, RefinementStat,
 };
 pub use preview::{
     HeadlessPreviewMetrics, HeadlessPreviewResult, PREVIEW_FLOAT_BYTES_PER_PIXEL,
@@ -77,10 +77,14 @@ mod view_color;
 pub use view_color::{MAX_COLOR_ROW_FLOATS, ViewColorInput, ViewColorOutput, evaluate_view_color};
 
 mod gpu_view_color;
-pub use gpu_view_color::{GpuViewColor, ViewColorMetrics, ViewColorOptions, view_color_bounds};
+pub use gpu_view_color::{
+    EncodedViewColorChunk, GpuViewColor, ViewColorMetrics, ViewColorOptions, view_color_bounds,
+};
 
 mod native;
 pub use native::{
-    NativeForwardState, NativeModelGradients, NativeModelIdentity, NativeRenderBounds,
-    NativeRenderOptions, NativeRenderRequest, NativeRenderer,
+    DeviceModelRows, EncodedProjectionGradients, EncodedProjectionRadii, NativeForwardState,
+    NativeModelGradients, NativeModelIdentity, NativeRenderBounds, NativeRenderOptions,
+    NativeRenderRequest, NativeRenderer, NativeTrainingForwardState, QueuedTrainingGradients,
+    tightened_backward_scratch_bound,
 };

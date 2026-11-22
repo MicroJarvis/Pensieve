@@ -133,3 +133,33 @@ owner raw / processed OOM 回滚 1/1。显式运行严格数值测试时 **2/2 �
 [score-conditioning-primitive-accuracy.md](score-conditioning-primitive-accuracy.md)
 与 `tools/score-conditioning-accuracy/`。它报告原语包络分类，同时保留绝对门
 证据；在独立审查冻结前不改生产测试。
+
+## 2026-11-19 M4.3 生产 CPU 路径复查
+
+当前训练用 `native_owner_refinement.rs` 的 `condition_map` 生成 raster 消费的评分图。
+固定原版 Vulkan `quantile.slang:39–46` 以整数位选择正有限元素，包含次正规数。
+`quantile.slang:159–184,210–214` 的半最大值与倒数，以及 `densify.slang:1342–1355`
+的裁剪比较和归一化，使用浮点运算。历史 Metal 捕获显示这些运算将次正规操作数
+视为零（FTZ）。裁剪比较相等时仍存回原像素位。例如，只有一个 `0x00000002`
+像素的行，clip-only 输出为 `0x00000002`，加 median normalize 后为 NaN，
+再应用 `power=2` 的非负下限和幂运算后为 `+0`。
+
+生产 CPU 路径现在以整数位筛选 quantile 总体，并在相应浮点操作处实现 FTZ。
+两条定向回归都在改动前失败，改动后与四条现有 conditioning 测试一同通过。
+以归档 Git 对象 `5c70010` 中的 `fixtures/train-optim/native-score-conditioning-boundary.json`
+复核 384 次调用、3,981,888 个输出位置。非有限分类或无穷符号不符为 0，
+`power=1` 有限结果位差为 0，有限结果逐位置 `2e-5` 超限仍有 19,779 项。
+其中包含本审计记录的 `22.5^2` 反例在重复像素处的超限。
+这些结果由小型 CPU 测试程序从当前 Rust 源码提取并使用已有的依赖产物取得。
+
+当前生产 `powf` 在同一个独立 holdout 的 1,536 个正指数样本中仍有 114 项超限，
+其中默认 `power=2` 为 11/128。显式严格测试如下，当前预期失败。
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test -p spirula-train --lib \
+  configured_refinement_power_holdout_strict_abs_2e5 -- --ignored
+```
+
+M4-AC3 仍待验收。剩余差异包含进入 power 前输入位相同的正常数样本。
+固定源码的 `pow` 表达式与已有捕获不足以确定可移植的 CPU 实现来重现
+MoltenVK/Metal `powr` 的舍入结果。此轮复核覆盖生产 CPU 的无 fit 分支。

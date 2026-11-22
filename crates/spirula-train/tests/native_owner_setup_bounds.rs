@@ -32,6 +32,12 @@ fn owner_config() -> TrainConfig {
         progressive_resolution: false,
         progressive_splat_budget: false,
         scale_init: Some(0.3),
+        // Setup composition tests cover prepared/plan/model peaks without appearance staging.
+        use_ppisp: false,
+        use_bilateral_grid: false,
+        use_bilateral_grid_for_geometry: false,
+        depth_supervision_weight: 0.0,
+        normal_supervision_weight: 0.0,
         ..Default::default()
     }
 }

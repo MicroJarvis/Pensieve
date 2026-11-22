@@ -98,8 +98,8 @@ pub use progress::{
 pub use region::{Aabb, CsgOp, Region, RegionGeom, RegionKind};
 pub use scene::{GaussianSplat, SH_C0, SceneTransform, SplatSet};
 pub use scene_center::{
-    CENTER_MODE_NAMES, CenterMode, ResolvedCenter, camera_positions, focus_of_attention,
-    geometric_median, resolve_scene_center, scene_center,
+    CENTER_MODE_NAMES, CenterMode, ResolvedCenter, camera_outlier_keep_mask, camera_positions,
+    focus_of_attention, geometric_median, resolve_scene_center, scene_center,
 };
 pub use source_camera::{
     COLMAP_DIVISION, COLMAP_EUCM, COLMAP_FOV, COLMAP_FULL_OPENCV,

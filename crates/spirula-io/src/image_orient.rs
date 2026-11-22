@@ -346,6 +346,30 @@ pub fn read_exif_orientations(
 }
 
 fn parse_jpeg_orientation(bytes: &[u8]) -> Result<ExifOrientation, DomainError> {
+    Ok(
+        find_jpeg_app1(bytes, |segment| orientation_from_exif_app1(segment, false))?
+            .unwrap_or(ExifOrientation::IDENTITY),
+    )
+}
+
+pub(crate) fn read_colmap_apply_orientation(bytes: &[u8]) -> Result<ExifOrientation, DomainError> {
+    Ok(
+        find_jpeg_app1(bytes, |segment| orientation_from_exif_app1(segment, true))?
+            .unwrap_or(ExifOrientation::IDENTITY),
+    )
+}
+
+pub(crate) fn jpeg_has_exif(bytes: &[u8]) -> Result<bool, DomainError> {
+    find_jpeg_app1(bytes, |segment| {
+        Ok(segment.starts_with(b"Exif\0\0").then_some(()))
+    })
+    .map(|exif| exif.is_some())
+}
+
+fn find_jpeg_app1<T>(
+    bytes: &[u8],
+    mut inspect: impl FnMut(&[u8]) -> Result<Option<T>, DomainError>,
+) -> Result<Option<T>, DomainError> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err(err(
             ErrorCode::UnsupportedFormat,
@@ -373,6 +397,9 @@ fn parse_jpeg_orientation(bytes: &[u8]) -> Result<ExifOrientation, DomainError> 
         if marker == 0xD9 || marker == 0xDA {
             break;
         }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
         if i + 1 >= bytes.len() {
             return Err(err(
                 ErrorCode::MalformedRecord,
@@ -391,15 +418,18 @@ fn parse_jpeg_orientation(bytes: &[u8]) -> Result<ExifOrientation, DomainError> 
         let seg = &bytes[i + 2..i + seglen];
         i += seglen;
         if marker == 0xE1
-            && let Some(o) = orientation_from_exif_app1(seg)?
+            && let Some(value) = inspect(seg)?
         {
-            return Ok(o);
+            return Ok(Some(value));
         }
     }
-    Ok(ExifOrientation::IDENTITY)
+    Ok(None)
 }
 
-fn orientation_from_exif_app1(seg: &[u8]) -> Result<Option<ExifOrientation>, DomainError> {
+fn orientation_from_exif_app1(
+    seg: &[u8],
+    colmap_apply: bool,
+) -> Result<Option<ExifOrientation>, DomainError> {
     // Unrelated / non-EXIF APP1 → absent (caller keeps scanning / identity).
     if seg.len() < 6 || &seg[0..6] != b"Exif\0\0" {
         return Ok(None);
@@ -450,7 +480,7 @@ fn orientation_from_exif_app1(seg: &[u8]) -> Result<Option<ExifOrientation>, Dom
     }
     let ifd0 = read_u32(4)? as usize;
     // Reject IFD offsets that cannot hold the entry count.
-    if ifd0.checked_add(2).is_none_or(|end| end > tiff.len()) {
+    if (colmap_apply && ifd0 < 8) || ifd0.checked_add(2).is_none_or(|end| end > tiff.len()) {
         return Err(err(
             ErrorCode::MalformedRecord,
             "exif",
@@ -470,12 +500,20 @@ fn orientation_from_exif_app1(seg: &[u8]) -> Result<Option<ExifOrientation>, Dom
         ));
     }
     let mut ifd = ifd0 + 2;
+    let mut orientation = None;
     for _ in 0..count {
         let off = ifd;
         ifd += 12;
         let tag = read_u16(off)?;
         let typ = read_u16(off + 2)?;
         let n = read_u32(off + 4)?;
+        if colmap_apply && (tag == 0x8769 || (tag == 0x0112 && orientation.is_some())) {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "exif_orientation",
+                "COLMAP apply requires unambiguous IFD0 orientation without an Exif sub-IFD",
+            ));
+        }
         if tag != 0x0112 {
             continue;
         }
@@ -489,9 +527,16 @@ fn orientation_from_exif_app1(seg: &[u8]) -> Result<Option<ExifOrientation>, Dom
         }
         // Value fits in the 4-byte value/offset field for SHORT/1.
         let v = read_u16(off + 8)?;
-        return Ok(Some(ExifOrientation::from_u16(v)?));
+        orientation = Some(ExifOrientation::from_u16(v)?);
+        if !colmap_apply {
+            return Ok(orientation);
+        }
     }
-    Ok(None)
+    Ok(if colmap_apply {
+        Some(orientation.unwrap_or(ExifOrientation::IDENTITY))
+    } else {
+        None
+    })
 }
 
 #[cfg(test)]

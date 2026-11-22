@@ -7,10 +7,14 @@ use crate::compositing::{
     CompositeImage, CompositeOptions, CpuCompositor, bins_payload_bytes,
     compose_from_sorted_cancellable,
 };
+use crate::gpu_tiles::{ProjectionRows, ResidentProjection};
+use crate::scene::{RenderInput, ResidentRenderFrame};
+use crate::sort_raster::{SortedTiles, TileOrder};
 use crate::{CpuSortRaster, CpuTileBuilder, NO_SOURCE, RenderRequest, SortedRaster, TileBins};
 use sha2::{Digest, Sha256};
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use std::mem::size_of;
+use std::sync::Arc;
 
 pub const TRAINING_FORWARD_CONTRACT_VERSION: u32 = 2;
 
@@ -147,42 +151,7 @@ impl TrainingForwardState {
                 }
             }
         }
-        if self.width == 0
-            || self.height == 0
-            || self.image.contract_version != crate::COMPOSITE_CONTRACT_VERSION
-            || self.image.width != self.width
-            || self.image.height != self.height
-            || self.image.pixels.len() != self.width as usize * self.height as usize
-        {
-            return Err(error(
-                ErrorCode::InvalidArgument,
-                "image",
-                "training-forward image dimensions do not match state",
-            ));
-        }
-        self.image.background.validate()?;
-        let thresholds = crate::RenderThresholds {
-            alpha_cutoff: self.image.alpha_cutoff,
-            early_out_transmittance: self.image.early_out_transmittance,
-        };
-        if !thresholds.alpha_cutoff.is_finite()
-            || thresholds.alpha_cutoff <= 0.0
-            || thresholds.alpha_cutoff > 1.0
-            || !thresholds.early_out_transmittance.is_finite()
-            || thresholds.early_out_transmittance <= 0.0
-            || thresholds.early_out_transmittance > 1.0
-            || self.image.effective_alpha_cutoff != thresholds.alpha_cutoff as f32
-            || self.image.effective_early_out != thresholds.early_out_transmittance as f32
-        {
-            return Err(error(
-                ErrorCode::InvalidArgument,
-                "thresholds",
-                "invalid saved thresholds",
-            ));
-        }
-        for pixel in &self.image.pixels {
-            pixel.validate_finite()?;
-        }
+        validate_image(&self.image, self.width, self.height)?;
         if self.state_policy == ForwardStatePolicy::Save {
             let (Some(bins), Some(sorted)) = (&self.bins, &self.sorted) else {
                 return Err(error(
@@ -191,7 +160,6 @@ impl TrainingForwardState {
                     "saved state is missing forward intermediates",
                 ));
             };
-            bins.validate()?;
             sorted.validate_against(bins)?;
             if bins.projected.len() != full
                 || sorted.width != self.width
@@ -238,19 +206,13 @@ impl TrainingForwardState {
     }
 
     pub(crate) fn validate_for_request(&self, request: &RenderRequest) -> Result<(), DomainError> {
-        request.validate()?;
-        if self.request_digest != request_digest(request)
-            || self.width != request.camera.width()
-            || self.height != request.camera.height()
-            || self.image.alpha_cutoff != request.thresholds.alpha_cutoff
-            || self.image.early_out_transmittance != request.thresholds.early_out_transmittance
-        {
-            return Err(error(
-                ErrorCode::InvalidArgument,
-                "request",
-                "backward request differs from saved forward",
-            ));
-        }
+        validate_request_binding(
+            request,
+            self.request_digest,
+            self.width,
+            self.height,
+            &self.image,
+        )?;
         self.validate()
     }
 
@@ -265,6 +227,313 @@ impl TrainingForwardState {
     ) -> Result<Self, DomainError> {
         options.state_policy = ForwardStatePolicy::Save;
         CpuTrainingForward::run(request, options)
+    }
+}
+
+fn validate_image(image: &CompositeImage, width: u32, height: u32) -> Result<(), DomainError> {
+    if width == 0
+        || height == 0
+        || image.contract_version != crate::COMPOSITE_CONTRACT_VERSION
+        || image.width != width
+        || image.height != height
+        || image.pixels.len() != width as usize * height as usize
+    {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "image",
+            "training-forward image dimensions do not match state",
+        ));
+    }
+    image.background.validate()?;
+    let cutoff = image.alpha_cutoff;
+    let early = image.early_out_transmittance;
+    if !cutoff.is_finite()
+        || cutoff <= 0.0
+        || cutoff > 1.0
+        || !early.is_finite()
+        || early <= 0.0
+        || early > 1.0
+        || image.effective_alpha_cutoff != cutoff as f32
+        || image.effective_early_out != early as f32
+    {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "thresholds",
+            "invalid saved thresholds",
+        ));
+    }
+    for pixel in &image.pixels {
+        pixel.validate_finite()?;
+    }
+    Ok(())
+}
+
+fn validate_request_binding(
+    request: &RenderRequest,
+    digest: [u8; 32],
+    width: u32,
+    height: u32,
+    image: &CompositeImage,
+) -> Result<(), DomainError> {
+    request.validate()?;
+    if digest != request_digest(request)
+        || width != request.camera.width()
+        || height != request.camera.height()
+        || image.alpha_cutoff != request.thresholds.alpha_cutoff
+        || image.early_out_transmittance != request.thresholds.early_out_transmittance
+    {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "request",
+            "backward request differs from saved forward",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct TrainForwardState {
+    bins: TileBins,
+    sorted: SortedTiles,
+    image: CompositeImage,
+    request: Arc<RenderRequest>,
+    pub retained_host_bytes: u64,
+}
+
+impl TrainForwardState {
+    pub(crate) fn finish(
+        request: &Arc<RenderRequest>,
+        options: TrainingForwardOptions,
+        bins: TileBins,
+        sorted: SortedTiles,
+        image: CompositeImage,
+    ) -> Result<Self, DomainError> {
+        let payloads = [
+            bins_payload_bytes(&bins)?,
+            capacity_bytes::<crate::SortedTilePair>(sorted.pairs.capacity())?,
+            capacity_bytes::<crate::TileRange>(sorted.tile_ranges.capacity())?,
+            capacity_bytes::<crate::CompositePixel>(image.pixels.capacity())?,
+        ];
+        let retained_host_bytes = payloads
+            .into_iter()
+            .try_fold(768_u64, u64::checked_add)
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "state_host_bytes",
+                    "state bytes overflow",
+                )
+            })?;
+        if retained_host_bytes > options.max_state_host_bytes {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "max_state_host_bytes",
+                "training forward state exceeds retained host budget",
+            ));
+        }
+        let state = Self {
+            bins,
+            sorted,
+            image,
+            request: Arc::clone(request),
+            retained_host_bytes,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn validate(&self) -> Result<(), DomainError> {
+        let request = self.request.as_ref();
+        request.validate()?;
+        if self.bins.width != request.camera.width()
+            || self.bins.height != request.camera.height()
+            || self.image.alpha_cutoff != request.thresholds.alpha_cutoff
+            || self.image.early_out_transmittance != request.thresholds.early_out_transmittance
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "request",
+                "backward request differs from saved forward",
+            ));
+        }
+        if self.bins.projected.len() != request.scene.len() {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "intermediates",
+                "training raster source count differs from the request",
+            ));
+        }
+        validate_image(&self.image, self.bins.width, self.bins.height)?;
+        self.bins.validate()?;
+        self.sorted.order(&self.bins).validate_against(&self.bins)?;
+        if self.bins.projection_alpha_cutoff != self.image.alpha_cutoff
+            || self.sorted.alpha_cutoff != self.image.alpha_cutoff
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "intermediates",
+                "training raster cutoffs disagree",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_for_request(&self, request: &RenderRequest) -> Result<(), DomainError> {
+        if std::ptr::eq(self.request.as_ref(), request) {
+            return Ok(());
+        }
+        Err(error(
+            ErrorCode::InvalidArgument,
+            "request",
+            "backward request differs from saved forward",
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SavedForward<'a> {
+    Full(&'a TrainingForwardState),
+    Train(&'a TrainForwardState),
+    Device(&'a DeviceForwardState),
+}
+
+#[derive(Debug)]
+pub(crate) struct DeviceForwardState {
+    pub projection: ResidentProjection,
+    pub pair_count: u32,
+    pub tile_count: u32,
+    pub tile_size: u32,
+    pub image: Option<CompositeImage>,
+    pub device_image: Option<crate::DeviceCompositeImage>,
+    request: Arc<ResidentRenderFrame>,
+    pub retained_host_bytes: u64,
+    max_state_host_bytes: u64,
+}
+
+impl DeviceForwardState {
+    pub(crate) fn finish(
+        request: &Arc<ResidentRenderFrame>,
+        options: TrainingForwardOptions,
+        tiles: crate::gpu_tiles::DeviceTiles,
+        image: crate::DeviceCompositeImage,
+    ) -> Result<Self, DomainError> {
+        let retained_host_bytes = 768
+            + match &tiles.projection {
+                ResidentProjection::Host(radii) => capacity_bytes::<Option<f32>>(radii.capacity())?,
+                ResidentProjection::Gpu(..) => 0,
+            };
+        if retained_host_bytes > options.max_state_host_bytes {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "max_state_host_bytes",
+                "training forward state exceeds retained host budget",
+            ));
+        }
+        Ok(Self {
+            projection: tiles.projection,
+            pair_count: tiles.pair_count,
+            tile_count: tiles.tiles_x * tiles.tiles_y,
+            tile_size: tiles.bin_size,
+            image: None,
+            device_image: Some(image),
+            request: Arc::clone(request),
+            retained_host_bytes,
+            max_state_host_bytes: options.max_state_host_bytes,
+        })
+    }
+
+    pub(crate) fn materialize_image(
+        &mut self,
+        ctx: &mut spirula_gpu::GpuContext,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if let Some(device_image) = &self.device_image {
+            let (width, height) = device_image.extent();
+            let image_bytes = capacity_bytes::<crate::CompositePixel>((width * height) as usize)?;
+            let retained = self.retained_host_bytes + image_bytes;
+            if retained > self.max_state_host_bytes {
+                return Err(error(
+                    ErrorCode::ValueOutOfRange,
+                    "max_state_host_bytes",
+                    "training forward state exceeds retained host budget",
+                ));
+            }
+            self.image = Some(device_image.read(ctx, cancel)?);
+            self.device_image = None;
+            self.retained_host_bytes = retained;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> SavedForward<'a> {
+    pub(crate) fn raster(self) -> Option<(&'a TileBins, TileOrder<'a>)> {
+        match self {
+            Self::Full(state) => Some((state.bins.as_ref()?, state.sorted.as_ref()?.order())),
+            Self::Train(state) => Some((&state.bins, state.sorted.order(&state.bins))),
+            Self::Device(_) => None,
+        }
+    }
+
+    pub(crate) fn raster_shape(self) -> Option<(u64, u64, u32)> {
+        match self {
+            Self::Device(state) => Some((
+                state.pair_count.into(),
+                state.tile_count.into(),
+                state.tile_size,
+            )),
+            _ => self.raster().map(|(_, sorted)| {
+                (
+                    sorted.pairs.len() as u64,
+                    sorted.tile_ranges.len() as u64,
+                    sorted.tile_size,
+                )
+            }),
+        }
+    }
+
+    pub(crate) fn projected(self) -> Option<ProjectionRows<'a>> {
+        match self {
+            Self::Device(state) => Some(state.projection.rows()),
+            _ => self
+                .raster()
+                .map(|(bins, _)| ProjectionRows::Host(&bins.projected)),
+        }
+    }
+
+    pub(crate) fn image(self) -> &'a CompositeImage {
+        match self {
+            Self::Full(state) => &state.image,
+            Self::Train(state) => &state.image,
+            Self::Device(state) => state.image.as_ref().expect("materialized training image"),
+        }
+    }
+
+    pub(crate) fn extent(self) -> (u32, u32) {
+        if let Self::Device(state) = self
+            && let Some(image) = &state.device_image
+        {
+            return image.extent();
+        }
+        let image = self.image();
+        (image.width, image.height)
+    }
+
+    pub(crate) fn validate_for_request(self, request: RenderInput<'_>) -> Result<(), DomainError> {
+        match (self, request) {
+            (Self::Full(state), RenderInput::Host(request)) => state.validate_for_request(request),
+            (Self::Train(state), RenderInput::Host(request)) => state.validate_for_request(request),
+            (Self::Device(state), RenderInput::Resident(request))
+                if std::ptr::eq(state.request.as_ref(), request) =>
+            {
+                Ok(())
+            }
+            _ => Err(error(
+                ErrorCode::InvalidArgument,
+                "request",
+                "backward request differs from saved forward",
+            )),
+        }
     }
 }
 
@@ -520,17 +789,30 @@ pub(crate) fn preflight(
     request: &RenderRequest,
     options: TrainingForwardOptions,
 ) -> Result<CompositeOptions, DomainError> {
+    preflight_with_tile_mask(request, options, 0)
+}
+
+pub(crate) fn preflight_with_tile_mask(
+    request: &RenderRequest,
+    options: TrainingForwardOptions,
+    tile_mask_bytes: u64,
+) -> Result<CompositeOptions, DomainError> {
+    preflight_input(RenderInput::Host(request), options, tile_mask_bytes)
+}
+
+pub(crate) fn preflight_input(
+    request: RenderInput<'_>,
+    options: TrainingForwardOptions,
+    tile_mask_bytes: u64,
+) -> Result<CompositeOptions, DomainError> {
     let mut composite = options.composite.capped();
     composite.background.validate()?;
     composite.background.preflight_f32()?;
-    let n = request.scene.len() as u64;
-    let (tx, ty) = composite.tile.dimensions(
-        request.camera.width(),
-        request.camera.height(),
-        request.scene.len(),
-    )?;
+    let (width, height) = request.extent();
+    let n = request.count() as u64;
+    let (tx, ty) = composite.tile.dimensions(width, height, request.count())?;
     let t = u64::from(tx) * u64::from(ty);
-    let m = u64::from(request.camera.width()) * u64::from(request.camera.height());
+    let m = u64::from(width) * u64::from(height);
     let p = n
         .checked_mul(t)
         .ok_or_else(|| {
@@ -555,6 +837,7 @@ pub(crate) fn preflight(
     // produced only after its color/scratch allocations have been released.
     let stage_peak = crate::compositing::host_peak_bound(n, p, t, m)?
         .checked_add(mappings)
+        .and_then(|bytes| bytes.checked_add(2 * tile_mask_bytes))
         .ok_or_else(|| {
             error(
                 ErrorCode::ValueOutOfRange,
@@ -562,7 +845,15 @@ pub(crate) fn preflight(
                 "forward bytes overflow",
             )
         })?;
-    let retained_upper = retained_upper_bytes(n, p, t, m, options.state_policy)?;
+    let retained_upper = retained_upper_bytes(n, p, t, m, options.state_policy)?
+        .checked_add(tile_mask_bytes)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                "forward state bytes overflow",
+            )
+        })?;
     if m > composite.max_pixels
         || stage_peak > composite.max_host_bytes
         || retained_upper > options.max_state_host_bytes
@@ -784,6 +1075,56 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::ValueOutOfRange);
+    }
+
+    #[test]
+    fn train_saved_forward_checks_order_identity_and_actual_budget() {
+        let request = Arc::new(request());
+        let options = TrainingForwardOptions::default();
+        let full = CpuTrainingForward::run(&request, options).unwrap();
+        let bins = full.bins.as_ref().unwrap();
+        let sorted = full.sorted.as_ref().unwrap();
+        let make = |budget, pairs| {
+            TrainForwardState::finish(
+                &request,
+                TrainingForwardOptions {
+                    max_state_host_bytes: budget,
+                    ..options
+                },
+                bins.clone(),
+                SortedTiles {
+                    alpha_cutoff: sorted.alpha_cutoff,
+                    pairs,
+                    tile_ranges: sorted.tile_ranges.clone(),
+                },
+                full.image.clone(),
+            )
+        };
+        let train = make(u64::MAX, sorted.pairs.clone()).unwrap();
+        let bytes = train.retained_host_bytes;
+        assert!(
+            bytes + (sorted.pixels.len() * size_of::<crate::PixelCoverage>()) as u64
+                <= full.retained_host_bytes
+        );
+        assert_eq!(
+            make(bytes, sorted.pairs.clone())
+                .unwrap()
+                .retained_host_bytes,
+            bytes
+        );
+        assert_eq!(
+            make(bytes - 1, sorted.pairs.clone()).unwrap_err().code(),
+            ErrorCode::ValueOutOfRange
+        );
+        let same_snapshot = Arc::clone(&request);
+        train.validate_for_request(&same_snapshot).unwrap();
+        let mut changed = request.as_ref().clone();
+        assert!(train.validate_for_request(&changed).is_err());
+        changed.thresholds.early_out_transmittance *= 2.0;
+        assert!(train.validate_for_request(&changed).is_err());
+        let mut invalid_pairs = sorted.pairs.clone();
+        invalid_pairs[0].input_index = u32::MAX;
+        assert!(make(u64::MAX, invalid_pairs).is_err());
     }
 
     #[test]

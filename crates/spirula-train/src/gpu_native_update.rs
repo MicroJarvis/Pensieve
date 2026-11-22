@@ -1,8 +1,8 @@
 //! Bounded staged GPU update. All publication remains in the native owner.
 use crate::native_update::{WGSL, error};
 use crate::{
-    NativeFp32Optimizer, NativeFp32UpdateConfig, NativeUpdateBounds, NativeUpdateBudget,
-    ReferenceSplatModel,
+    Level1QuantStorage, Level1StorageBounds, NativeFp32Optimizer, NativeFp32UpdateConfig,
+    NativeUpdateBounds, NativeUpdateBudget, ReferenceSplatModel,
 };
 use spirula_core::{CancelToken, DomainError, ErrorCode};
 use spirula_gpu::{
@@ -152,6 +152,8 @@ pub fn capture_native_device_bias(
             usage: BufferUsage::STORAGE_COPY,
         })?;
         ctx.upload_buffer(&input, 0, &packed)?;
+        // Upload owns the bytes on device; drop host pack instead of shrink_to_fit.
+        drop(std::mem::take(&mut packed));
         let output = ctx.create_buffer(BufferDesc {
             label: label("buffer", "native-bias-output"),
             size: output_bytes,
@@ -271,7 +273,7 @@ impl NativeFp32Optimizer {
         {
             return Err(error("native optimizer launch exceeds device limits"));
         }
-        let packed = self.pack(model, grad, radii, cancel)?;
+        let mut packed = self.pack(model, grad, radii, cancel)?;
         let result = (|| {
             let pipeline = ctx.obtain_compute_pipeline(ComputePipelineDesc {
                 source: WGSL.to_owned(),
@@ -320,6 +322,8 @@ impl NativeFp32Optimizer {
                 usage: BufferUsage::STORAGE_COPY,
             })?;
             ctx.upload_buffer(&input, 0, &packed)?;
+            // Upload owns the bytes on device; drop host pack instead of shrink_to_fit.
+            drop(std::mem::take(&mut packed));
             let output = ctx.create_buffer(BufferDesc {
                 label: label("buffer", "native-update-output"),
                 size: bounds.packed_bytes,
@@ -358,13 +362,44 @@ impl NativeFp32Optimizer {
         model: &mut ReferenceSplatModel,
         grad: &mut NativeModelGradients,
         radii: &[f32],
-        mut config: NativeFp32UpdateConfig,
+        config: NativeFp32UpdateConfig,
         budget: NativeUpdateBudget,
         cancel: &CancelToken,
     ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_gpu_pre_step_inner(ctx, model, grad, radii, config, budget, cancel, None)
+    }
+
+    /// GPU pre-step that publishes level-1 packed quant with the native commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_gpu_pre_step_level1(
+        &mut self,
+        ctx: &mut GpuContext,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        quant: &mut Level1QuantStorage,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_gpu_pre_step_inner(ctx, model, grad, radii, config, budget, cancel, Some(quant))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_gpu_pre_step_inner(
+        &mut self,
+        ctx: &mut GpuContext,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        mut config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        mut quant: Option<&mut Level1QuantStorage>,
+    ) -> Result<NativeUpdateBounds, DomainError> {
         let ages = self.candidate_pre_step_ages(cancel)?;
         config.per_splat_steps = true;
-        let bounds = self.preflight_pre_step(
+        let mut bounds = self.preflight_pre_step(
             model,
             grad,
             radii,
@@ -374,6 +409,23 @@ impl NativeFp32Optimizer {
             ages.capacity(),
             cancel,
         )?;
+        if let Some(storage) = quant.as_ref() {
+            let q_peak = Level1StorageBounds::for_layout(storage.layout())?
+                .post_update_candidate_peak_bytes()?;
+            // Candidate staging is incremental; model/optimizer/adjoints are
+            // already live and were excluded from the preflight remainder check.
+            if q_peak > budget.max_host_bytes {
+                return Err(error(&format!(
+                    "level-1 quant candidate exceeds update host budget \
+                     (candidate={q_peak} budget={})",
+                    budget.max_host_bytes
+                )));
+            }
+            bounds.host_peak_bytes = bounds
+                .host_peak_bytes
+                .checked_add(q_peak)
+                .ok_or_else(|| error("level-1 quant candidate host peak overflow"))?;
+        }
         ctx.poll_host_lost();
         ctx.device_handle()?;
         if !ctx.backend_is_host() {
@@ -405,16 +457,30 @@ impl NativeFp32Optimizer {
             )
             .expect("message"));
         }
-        let cap = u32::try_from(model.layout().capacity())
-            .map_err(|_| error("native capacity exceeds u32"))?;
+        let layout = model.layout();
+        let cap =
+            u32::try_from(layout.capacity()).map_err(|_| error("native capacity exceeds u32"))?;
+        if let Some(storage) = quant.as_ref()
+            && storage.layout() != crate::Level1StorageLayout::for_model_layout(layout)?
+        {
+            return Err(error("level-1 storage and optimizer model layouts differ"));
+        }
+        let active_only = quant.is_some();
+        let rows = if active_only {
+            layout.count()
+        } else {
+            layout.capacity()
+        };
+        let dispatch_rows = rows as u32;
+        let packed_bytes = bounds.packed_bytes / u64::from(cap) * u64::from(dispatch_rows);
         let limits = ctx.report().expect("live report").device_limits;
-        if bounds.packed_bytes > limits.max_storage_buffer_binding_size
-            || bounds.packed_bytes > limits.max_buffer_size
-            || cap.div_ceil(64) > limits.max_compute_workgroups_per_dimension
+        if packed_bytes > limits.max_storage_buffer_binding_size
+            || packed_bytes > limits.max_buffer_size
+            || dispatch_rows.div_ceil(64) > limits.max_compute_workgroups_per_dimension
         {
             return Err(error("native optimizer launch exceeds device limits"));
         }
-        let packed = self.pack_with_steps(model, grad, radii, &ages, cancel)?;
+        let mut packed = self.pack_rows(model, grad, radii, &ages, rows, cancel)?;
         let result = (|| {
             let pipeline = ctx.obtain_compute_pipeline(ComputePipelineDesc {
                 source: WGSL.to_owned(),
@@ -445,7 +511,7 @@ impl NativeFp32Optimizer {
                 3 * model.layout().basis().sh_cells() as u32,
                 flags,
                 config.scalar_step as u32,
-                0,
+                u32::from(active_only),
                 0,
             ]
             .iter()
@@ -459,13 +525,15 @@ impl NativeFp32Optimizer {
             ctx.upload_buffer(&params, 0, &bytes)?;
             let input = ctx.create_buffer(BufferDesc {
                 label: label("buffer", "native-update-input"),
-                size: bounds.packed_bytes,
+                size: packed_bytes,
                 usage: BufferUsage::STORAGE_COPY,
             })?;
             ctx.upload_buffer(&input, 0, &packed)?;
+            // Upload owns the bytes on device; drop host pack instead of shrink_to_fit.
+            drop(std::mem::take(&mut packed));
             let output = ctx.create_buffer(BufferDesc {
                 label: label("buffer", "native-update-output"),
-                size: bounds.packed_bytes,
+                size: packed_bytes,
                 usage: BufferUsage::STORAGE_COPY,
             })?;
             cancel.check()?;
@@ -474,16 +542,32 @@ impl NativeFp32Optimizer {
                 &params,
                 &input,
                 &output,
-                bounds.packed_bytes,
-                bounds.packed_bytes,
-                cap,
+                packed_bytes,
+                packed_bytes,
+                dispatch_rows,
             )?;
-            let ticket = ctx.readback_buffer(&output, 0, bounds.packed_bytes)?;
+            let ticket = ctx.readback_buffer(&output, 0, packed_bytes)?;
             cancel.check()?;
             let submission = ctx.submit()?;
             ctx.wait(submission, Some(Duration::from_secs(30)))?;
-            let bytes = ctx.map_readback(&ticket)?;
-            self.commit_with_steps(model, grad, &bytes, radii, config, &ages, true, cancel)?;
+            let mut bytes = ctx.map_readback(&ticket)?;
+            if let Some(storage) = quant.as_mut() {
+                self.commit_with_steps_level1_quant(
+                    model,
+                    grad,
+                    bytes.as_mut_slice(),
+                    radii,
+                    config,
+                    &ages,
+                    true,
+                    false,
+                    active_only,
+                    storage,
+                    cancel,
+                )?;
+            } else {
+                self.commit_with_steps(model, grad, &bytes, radii, config, &ages, true, cancel)?;
+            }
             Ok(bounds)
         })();
         if result.is_err() {

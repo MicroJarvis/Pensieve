@@ -13,6 +13,8 @@ sha2.workspace = true
 spirula-core = { path = "../spirula-core" }
 spirula-gpu = { path = "../spirula-gpu" }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
 
 [lints]
 workspace = true

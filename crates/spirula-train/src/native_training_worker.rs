@@ -8,6 +8,7 @@ use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig}
 use spirula_gpu::GpuContext;
 use spirula_io::{BoundedLoaderConfig, PreparedDataset};
 
+use crate::native_resident_window::ResidentState;
 use crate::{
     NativeDeviceBias, NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
     TrainPlan, admit_plan_digest_verify, native_owner_plan_config_payload_bytes,
@@ -32,6 +33,8 @@ pub enum NativeTrainingWorkerBackend {
 pub struct NativeTrainingWorker {
     owner: NativeModelOwnerStep,
     max_steps: u64,
+    resident: Option<ResidentState>,
+    resident_enabled: bool,
 }
 
 impl NativeTrainingWorker {
@@ -51,8 +54,41 @@ impl NativeTrainingWorker {
         self.committed_steps() >= self.max_steps
     }
 
+    /// Layout and logical step track committed steps. When residency is enabled,
+    /// call `materialize_gpu_optimizer` before reading host parameters, moments,
+    /// per-splat visit counters or optimizer scores.
     pub fn owner(&self) -> &NativeModelOwnerStep {
         &self.owner
+    }
+
+    pub fn enable_gpu_optimizer_residency(&mut self) {
+        self.resident_enabled = true;
+    }
+
+    /// Defer GPU visit counters and optimizer scores until materialization on
+    /// eligible resident windows. The next window adopts this setting.
+    #[doc(hidden)]
+    pub fn enable_deferred_optimizer_publication(&mut self) {
+        self.owner.enable_deferred_optimizer_publication();
+    }
+
+    pub fn retained_optimizer_device_bytes(&self) -> u64 {
+        self.resident
+            .as_ref()
+            .map_or(0, ResidentState::retained_gpu_bytes)
+    }
+
+    pub fn materialize_gpu_optimizer(
+        &mut self,
+        ctx: &mut GpuContext,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        self.owner
+            .materialize_resident_gpu(&mut self.resident, ctx, cancel)
+    }
+
+    pub fn enable_configured_refinement(&mut self) -> Result<(), DomainError> {
+        self.owner.enable_configured_refinement()
     }
 
     pub fn try_new(
@@ -80,7 +116,12 @@ impl NativeTrainingWorker {
             ));
         }
         let owner = NativeModelOwnerStep::try_new(plan, config, prepared, loader, budgets, cancel)?;
-        Ok(Self { owner, max_steps })
+        Ok(Self {
+            owner,
+            max_steps,
+            resident: None,
+            resident_enabled: false,
+        })
     }
 
     pub fn execute_step(
@@ -106,16 +147,33 @@ impl NativeTrainingWorker {
                         "GPU backend requires an open GpuContext",
                     )
                 })?;
-                if gpu.resource_accounting().current_bytes != 0 {
+                if gpu.resource_accounting().current_bytes != self.retained_optimizer_device_bytes()
+                {
                     return Err(err(
                         ErrorCode::InvalidState,
                         "device_bytes",
                         "GPU context must be settled before a worker step",
                     ));
                 }
-                self.owner.execute_gpu(gpu, cancel)?
+                if self.resident_enabled
+                    && self
+                        .owner
+                        .can_execute_resident_gpu(gpu, self.resident.is_none(), cancel)?
+                {
+                    self.owner
+                        .execute_resident_gpu(&mut self.resident, gpu, cancel)?
+                } else {
+                    self.materialize_gpu_optimizer(gpu, cancel)?;
+                    self.owner.execute_gpu(gpu, cancel)?
+                }
             }
-            NativeTrainingWorkerBackend::Cpu => self.owner.execute_cpu(device_bias, cancel)?,
+            NativeTrainingWorkerBackend::Cpu => {
+                if self.resident.is_some() {
+                    let gpu = ctx.ok_or_else(|| err(ErrorCode::InvalidState, "gpu", "materialize the resident optimizer on its device before switching to CPU"))?;
+                    self.materialize_gpu_optimizer(gpu, cancel)?;
+                }
+                self.owner.execute_cpu(device_bias, cancel)?
+            }
         };
         debug_assert_eq!(
             result.committed_trace_steps,

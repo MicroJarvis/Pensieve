@@ -455,6 +455,7 @@ fn apply_event_to_snapshot(snap: &mut NativeOwnerRunSnapshot, event: &NativeOwne
             splats,
             active_sh,
             elapsed_ms,
+            ..
         } => {
             snap.phase = NativeOwnerRunPhase::Running;
             snap.step = *step_index;
@@ -468,7 +469,9 @@ fn apply_event_to_snapshot(snap: &mut NativeOwnerRunSnapshot, event: &NativeOwne
         }
         // Current formal mailbox does not request eval; direct diagnostic API
         // consumers receive the typed result. No metric is mislabeled as progress.
-        NativeOwnerBridgeEvent::Evaluated { .. } => {}
+        NativeOwnerBridgeEvent::Evaluated { .. }
+        | NativeOwnerBridgeEvent::HeldOutEvaluated { .. }
+        | NativeOwnerBridgeEvent::ArtifactSaved { .. } => {}
         NativeOwnerBridgeEvent::SetupAdmitted { .. } => {}
         NativeOwnerBridgeEvent::Failed { after_steps, error } => {
             snap.phase = NativeOwnerRunPhase::Failed;
@@ -531,6 +534,9 @@ mod tests {
                     prepared_digest: "d".into(),
                     max_steps: 1,
                     mode: NativeOwnerBridgeMode::Cpu,
+                    proj_bwd_optim_requested: "split",
+                    proj_bwd_optim_executed: "explicit-split-projection-bwd-optim",
+                    proj_bwd_optim_note: "requested fused=false; executed explicit split projection-bwd then optim",
                 });
                 // Ignoring cancel would let a mistaken Drop still report
                 // Finished — poll the token so a false cancel fails the run.
@@ -585,6 +591,9 @@ mod tests {
                     prepared_digest: "d".into(),
                     max_steps: 1,
                     mode: NativeOwnerBridgeMode::Cpu,
+                    proj_bwd_optim_requested: "split",
+                    proj_bwd_optim_executed: "explicit-split-projection-bwd-optim",
+                    proj_bwd_optim_note: "requested fused=false; executed explicit split projection-bwd then optim",
                 });
                 on_event(&NativeOwnerBridgeEvent::Finished {
                     steps_committed: 1,

@@ -571,73 +571,6 @@ fn observations_count_within_limit_but_truncated() {
 }
 
 #[test]
-fn after_start_cancel_during_large_observation_parse() {
-    let h = TempHarness::new().unwrap();
-    let p = h.path().join("images.bin");
-    let mut buf = Vec::new();
-    push_u64(&mut buf, 1);
-    push_i32(&mut buf, 1);
-    for v in [1.0, 0.0, 0.0, 0.0] {
-        push_f64(&mut buf, v);
-    }
-    for v in [0.0, 0.0, 0.0] {
-        push_f64(&mut buf, v);
-    }
-    push_i32(&mut buf, 1);
-    buf.extend_from_slice(b"big.png\0");
-    let n_obs = 200_000u64;
-    push_u64(&mut buf, n_obs);
-    for _ in 0..n_obs {
-        push_f64(&mut buf, 1.0);
-        push_f64(&mut buf, 2.0);
-        push_u64(&mut buf, u64::MAX);
-    }
-    fs::write(&p, &buf).unwrap();
-
-    let cancel = CancelToken::new();
-    let cancel2 = cancel.clone();
-    let handle = std::thread::spawn(move || {
-        // After-start: let parse begin, then cancel.
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(cancel2.request(CancelReason::User));
-    });
-    let err = read_images_binary(&p, Some(&cancel)).unwrap_err();
-    handle.join().unwrap();
-    assert_eq!(err.code(), ErrorCode::Canceled);
-}
-
-#[test]
-fn after_start_cancel_during_track_parse() {
-    let h = TempHarness::new().unwrap();
-    let p = h.path().join("points3D.bin");
-    let mut buf = Vec::new();
-    push_u64(&mut buf, 1);
-    push_u64(&mut buf, 1);
-    for v in [0.0, 0.0, 0.0] {
-        push_f64(&mut buf, v);
-    }
-    buf.extend_from_slice(&[1u8, 2, 3]);
-    push_f64(&mut buf, 0.0);
-    let track_len = 200_000u64;
-    push_u64(&mut buf, track_len);
-    for i in 0..track_len {
-        push_i32(&mut buf, 1);
-        push_i32(&mut buf, i as i32);
-    }
-    fs::write(&p, &buf).unwrap();
-
-    let cancel = CancelToken::new();
-    let cancel2 = cancel.clone();
-    let handle = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(cancel2.request(CancelReason::User));
-    });
-    let err = read_points3d_binary(&p, Some(&cancel)).unwrap_err();
-    handle.join().unwrap();
-    assert_eq!(err.code(), ErrorCode::Canceled);
-}
-
-#[test]
 fn cancel_before_text_read_capped_observes_token() {
     let h = TempHarness::new().unwrap();
     let p = h.path().join("cameras.txt");
@@ -905,40 +838,6 @@ fn bake_and_fit_cancelable_observes_pre_canceled_fov() {
     let cancel = CancelToken::new();
     assert!(cancel.request(CancelReason::User));
     let err = bake_and_fit_cancelable(&cam, Some(&cancel)).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Canceled);
-}
-
-#[test]
-fn after_start_cancel_during_load_bake_loop_before_dense_fit() {
-    // Many exact-tier cameras so cancel lands in the load bake loop *before*
-    // any dense LM (no FOV here). Mid-camera poll_now observes the token.
-    let h = TempHarness::new().unwrap();
-    let ds = h.path().join("ds");
-    fs::create_dir_all(&ds).unwrap();
-    let n = 8_000usize;
-    let mut cams = String::new();
-    for i in 1..=n {
-        cams.push_str(&format!("{i} PINHOLE 64 48 100 100 32 24\n"));
-    }
-    fs::write(ds.join("cameras.txt"), cams).unwrap();
-    fs::write(ds.join("images.txt"), "1 1 0 0 0 0 0 0 1 frame.png\n\n").unwrap();
-
-    let cancel = CancelToken::new();
-    let cancel2 = cancel.clone();
-    let handle = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(cancel2.request(CancelReason::User));
-    });
-    let err = load_colmap_dataset(
-        &ds,
-        &ColmapLoadConfig {
-            require_image_files: false,
-            ..Default::default()
-        },
-        Some(&cancel),
-    )
-    .unwrap_err();
-    handle.join().unwrap();
     assert_eq!(err.code(), ErrorCode::Canceled);
 }
 

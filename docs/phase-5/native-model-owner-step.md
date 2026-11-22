@@ -25,7 +25,8 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
   `progressive_splat_budget=true`，与原版一致不解析其 dormant 文本、不降低
   预分配容量；实际 owner 的 growth cap 以真实模型 capacity 为上界。
   forward/update 共用组合后的 LR/SH/refinement/noise 调度，只在成功提交后
-  推进 logical step；active noise/growth 的正式执行仍待 FT5。
+  推进 logical step。配置化 B1 路径的 FP32 refinement 接入及其验收边界见
+  [FT5 owner 切片](ft5-default-refinement.md)。
 - **Setup 主机准入**（`NativeOwnerSetupBounds`）：在 `try_new` 完成配置/身份/
   batch 校验之后、调用 `native_production_initialize` 之前，按
   `ReferenceModelLayout` / `SeedLayout` 做无分配分项预算。`for_layout` /
@@ -82,6 +83,26 @@ v4 保留同一事务、完整来源和 sampler profile，未改事件字段或 
 
 [Render-floor batch 推导](native-render-batch-policy.md)扩展 uniform profile 的
 可见性分位数/cap 消费；只读预检在初始化前完成。
+
+## M3.5 Deficit 采样快照
+
+正式 FP32/B1 owner 在同步 issue-ordered 边界提供
+`deficit_sampler_snapshot(max_snapshot_bytes, cancel)`。不透明快照复用 IO sampler
+状态，保存 MT64、分组顺序和边界、批次端点、实际裁剪后的 epoch 与游标、提交步和
+completion/consume 序号，以及 owner 已提交和已发布的两张 view stats 表（含留出视角）。
+固定 C++ `9a24f09927944a795e7ba1bd8243a625bf419479` 的
+`src/data/DataManager.cpp:1996` 在阶段切换前先洗牌再截断。
+`src/engine/EngineDataManager.cpp:333` 在每个正的 100 步边界发号前发布 stats。
+因此快照保存实际排列及两张表，避免恢复时重建 epoch 或从已提交表推断已发布表。
+
+捕获在分配前检查调用者的增量预算和 owner 的总主机预算。
+`retained_host_bytes()` 给出每份快照的 typed payload 费用，调用者负责累加
+同时持有的快照。捕获拒绝在途 trace、loader 工作或并发固定视角读取。
+`restore_deficit_sampler_snapshot(snapshot, cancel)` 消耗快照，要求 prepared 输入、
+plan、seed、trace profile 和已提交步匹配，并在替换前核验旧状态与快照
+同时驻留的预算。拒绝时保留目标状态。成功时复用原 trace ring，从保存的序号
+记录后续事件。调用者负责配对同提交边界的模型、优化器和其他训练状态。
+P5-F05 负责落盘和新进程恢复。
 
 ## 仍开放
 

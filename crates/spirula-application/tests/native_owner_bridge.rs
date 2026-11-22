@@ -7,8 +7,8 @@ use std::sync::Mutex;
 
 use spirula_application::{
     NATIVE_OWNER_BRIDGE_CONTRACT, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
-    NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal, preflight_native_owner_bridge,
-    run_native_owner_bridge,
+    NativeOwnerBridgeReport, NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal,
+    preflight_native_owner_bridge, run_native_owner_bridge,
 };
 use spirula_core::{CancelReason, CancelToken, ErrorCode, TrainConfig};
 use spirula_gpu::{CapabilityRequest, GpuContext};
@@ -108,6 +108,8 @@ fn event_label(event: &NativeOwnerBridgeEvent) -> String {
         NativeOwnerBridgeEvent::SetupAdmitted { .. } => "SetupAdmitted".into(),
         NativeOwnerBridgeEvent::Started { .. } => "Started".into(),
         NativeOwnerBridgeEvent::Evaluated { .. } => "Evaluated".into(),
+        NativeOwnerBridgeEvent::HeldOutEvaluated { .. } => "HeldOutEvaluated".into(),
+        NativeOwnerBridgeEvent::ArtifactSaved { .. } => "ArtifactSaved".into(),
         NativeOwnerBridgeEvent::StepCommitted { step_index, .. } => {
             format!("StepCommitted({step_index})")
         }
@@ -227,8 +229,10 @@ fn cpu_lifecycle_emits_started_commits_and_single_finished() {
             splats,
             active_sh,
             elapsed_ms: _,
+            gpu_work,
         } = event
         {
+            assert!(gpu_work.is_none());
             assert!(*loss > 0.0 && loss.is_finite(), "loss={loss}");
             assert!(*splats > 0, "splats");
             assert!(*active_sh >= 0);
@@ -454,13 +458,63 @@ fn identity_and_budget_and_max_steps_preflight_reject() {
 }
 
 #[test]
-fn unsupported_owner_mode_fails_after_started_without_progress() {
+fn fused_owner_mode_reports_explicit_split_and_finishes() {
     let cancel = CancelToken::new();
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
     let gpu = GpuCapabilitySnapshot::host_test();
     let mut fused = owner_config();
     fused.use_fused_proj_bwd_optim = true;
-    // Plan resolved against the supported config; owner admit rejects fused.
+    let mut request = request_for(
+        &prepared,
+        fused.clone(),
+        gpu.clone(),
+        1,
+        NativeModelOwnerBudgets::default(),
+    );
+    request.config.primitive = request.plan.resolved.primitive.clone();
+    assert!(request.config.use_fused_proj_bwd_optim);
+
+    let labels = Mutex::new(Vec::new());
+    let mut started_requested = None;
+    let mut started_executed = None;
+    let report = run_native_owner_bridge(request, NativeOwnerBridgeMode::Cpu, &cancel, |event| {
+        if let NativeOwnerBridgeEvent::Started {
+            proj_bwd_optim_requested,
+            proj_bwd_optim_executed,
+            ..
+        } = event
+        {
+            started_requested = Some(*proj_bwd_optim_requested);
+            started_executed = Some(*proj_bwd_optim_executed);
+        }
+        labels.lock().unwrap().push(event_label(event))
+    })
+    .expect("Finished terminal");
+    let labels = labels.into_inner().unwrap();
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 1 }
+    ));
+    assert_eq!(started_requested, Some("fused"));
+    assert_eq!(
+        started_executed,
+        Some("explicit-split-projection-bwd-optim")
+    );
+    assert!(labels.first().is_some_and(|l| l == "Started"));
+    assert!(labels.last().is_some_and(|l| l.starts_with("Finished")));
+    assert_single_terminal(&report.events);
+    assert!(fused.use_fused_proj_bwd_optim);
+}
+
+#[test]
+fn unsupported_owner_mode_fails_after_started_without_progress() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut progressive = owner_config();
+    progressive.progressive_resolution = true;
+    // Plan resolved against the supported config; owner admit rejects active
+    // progressive resolution.
     let mut request = request_for(
         &prepared,
         owner_config(),
@@ -468,8 +522,7 @@ fn unsupported_owner_mode_fails_after_started_without_progress() {
         1,
         NativeModelOwnerBudgets::default(),
     );
-    request.config = fused;
-    // Align plan primitive field so preflight passes; owner still rejects fused.
+    request.config = progressive;
     request.config.primitive = request.plan.resolved.primitive.clone();
 
     let labels = Mutex::new(Vec::new());
@@ -494,6 +547,160 @@ fn unsupported_owner_mode_fails_after_started_without_progress() {
             .iter()
             .any(|e| matches!(e, NativeOwnerBridgeEvent::StepCommitted { .. }))
     );
+}
+
+fn assert_fused_vs_split_parity(
+    prepared: &PreparedDataset,
+    gpu: GpuCapabilitySnapshot,
+    mode: NativeOwnerBridgeMode,
+    cancel: &CancelToken,
+) {
+    use spirula_train::NativeOwnerSetupBounds;
+
+    let mut fused = owner_config();
+    fused.use_fused_proj_bwd_optim = true;
+    let split = owner_config();
+    assert!(!split.use_fused_proj_bwd_optim);
+
+    let fused_bounds = NativeOwnerSetupBounds::for_points(
+        prepared.dataset().points.num(),
+        &fused,
+        prepared.dataset().split.train.len(),
+        1,
+        spirula_train::NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
+    )
+    .unwrap();
+    let split_bounds = NativeOwnerSetupBounds::for_points(
+        prepared.dataset().points.num(),
+        &split,
+        prepared.dataset().split.train.len(),
+        1,
+        spirula_train::NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
+    )
+    .unwrap();
+    assert_eq!(
+        fused_bounds.simultaneous_retained_bytes,
+        split_bounds.simultaneous_retained_bytes
+    );
+    assert_eq!(
+        fused_bounds.optimizer_retained_bytes,
+        split_bounds.optimizer_retained_bytes
+    );
+    assert_eq!(fused_bounds.setup_peak_bytes, split_bounds.setup_peak_bytes);
+
+    let (report_fused, _) = collect_events(
+        request_for(
+            prepared,
+            fused,
+            gpu.clone(),
+            2,
+            NativeModelOwnerBudgets::default(),
+        ),
+        mode,
+        cancel,
+    );
+    let (report_split, _) = collect_events(
+        request_for(prepared, split, gpu, 2, NativeModelOwnerBudgets::default()),
+        mode,
+        cancel,
+    );
+    assert!(matches!(
+        report_fused.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    assert!(matches!(
+        report_split.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+
+    let losses = |report: &NativeOwnerBridgeReport| -> Vec<(u64, f64)> {
+        report
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                NativeOwnerBridgeEvent::StepCommitted {
+                    step_index, loss, ..
+                } => Some((*step_index, *loss)),
+                _ => None,
+            })
+            .collect()
+    };
+    let fused_losses = losses(&report_fused);
+    let split_losses = losses(&report_split);
+    assert_eq!(fused_losses.len(), 2);
+    assert_eq!(
+        fused_losses.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        split_losses.iter().map(|(s, _)| *s).collect::<Vec<_>>()
+    );
+    for ((_, a), (_, b)) in fused_losses.iter().zip(split_losses.iter()) {
+        if mode == NativeOwnerBridgeMode::Cpu {
+            assert_eq!(
+                a, b,
+                "CPU fused vs split must share the same explicit-split path bit-for-bit"
+            );
+        } else {
+            let denom = a.abs().max(b.abs()).max(1e-12);
+            let rel = (a - b).abs() / denom;
+            assert!(
+                rel <= 1e-6 || (a - b).abs() <= 1e-7,
+                "fused vs split loss diverge beyond GPU atomic noise: {a} vs {b}"
+            );
+        }
+    }
+
+    match (&report_fused.events[0], &report_split.events[0]) {
+        (
+            NativeOwnerBridgeEvent::Started {
+                proj_bwd_optim_requested: req_f,
+                proj_bwd_optim_executed: exec_f,
+                ..
+            },
+            NativeOwnerBridgeEvent::Started {
+                proj_bwd_optim_requested: req_s,
+                proj_bwd_optim_executed: exec_s,
+                ..
+            },
+        ) => {
+            assert_eq!(*req_f, "fused");
+            assert_eq!(*req_s, "split");
+            assert_eq!(*exec_f, *exec_s);
+            assert_eq!(*exec_f, "explicit-split-projection-bwd-optim");
+        }
+        _ => panic!("first event must be Started"),
+    }
+}
+
+#[test]
+fn cpu_fused_true_matches_false_loss_and_budgets() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    assert_fused_vs_split_parity(
+        &prepared,
+        GpuCapabilitySnapshot::host_test(),
+        NativeOwnerBridgeMode::Cpu,
+        &cancel,
+    );
+}
+
+#[test]
+fn real_gpu_fused_true_matches_false_loss_and_budgets() {
+    let ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "required GPU unavailable: {error:?}"
+            );
+            return;
+        }
+    };
+    let report_gpu = ctx.report().expect("capability report");
+    let gpu = GpuCapabilitySnapshot::from_device_report(report_gpu);
+    drop(ctx);
+
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    assert_fused_vs_split_parity(&prepared, gpu, NativeOwnerBridgeMode::Gpu, &cancel);
 }
 
 #[test]
@@ -541,17 +748,36 @@ fn real_gpu_two_steps_reclaim_resources() {
     let mut loss_values = Vec::new();
     for event in &report.events {
         if let NativeOwnerBridgeEvent::StepCommitted {
+            step_index,
             epoch,
             cursor,
             loss,
             splats,
             active_sh,
+            gpu_work,
             ..
         } = event
         {
             assert!(loss.is_finite() && *loss > 0.0);
             assert!(*splats > 0);
             assert!(*active_sh >= 0);
+            let work = gpu_work.expect("GPU step work");
+            assert!(work.transfers.upload_bytes > 0);
+            assert!(work.transfers.readback_bytes > 0);
+            assert!(work.transfers.submissions > 0);
+            assert!(work.transfers.waits > 0);
+            assert!(work.transfers.readback_maps > 0);
+            if *step_index == 1 {
+                assert!(work.pipeline_misses > 0);
+                assert!(work.pipeline_build_ns > 0);
+            } else {
+                assert!(work.pipeline_hits > 0);
+            }
+            let json: serde_json::Value = serde_json::from_str(&event.json_line()).unwrap();
+            assert_eq!(
+                json["gpu_work"]["readback_bytes"],
+                work.transfers.readback_bytes
+            );
             loss_values.push((*epoch, *cursor, *loss));
         }
     }
@@ -669,6 +895,14 @@ fn gpu_split_batch_bridge_emits_every_source_and_one_commit_per_update() {
         assert_eq!(line["frame_indices"], case["steps"][step]);
         assert_eq!(line["frame_index"], case["steps"][step][0]);
         assert_eq!(line["step_index"], step + 1);
+        let work = &line["gpu_work"];
+        assert!(work["upload_bytes"].as_u64().is_some_and(|bytes| bytes > 0));
+        assert!(
+            work["readback_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+        );
+        assert!(work["submissions"].as_u64().is_some_and(|count| count > 0));
     }
     assert_single_terminal(&report.events);
     assert_no_progress_after_terminal(&report.events);

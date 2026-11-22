@@ -51,6 +51,7 @@ pub struct NativeTrainingSchedule {
     pub refinement: NativeRefinementSchedule,
     pub noise: NativeMcmcNoiseSchedule,
     pub growth_cap: i64,
+    pub geometry_supervision_active: bool,
     /// True only when both progressive resolution and splat budget are enabled.
     pub progressive_budget_active: bool,
 }
@@ -198,14 +199,163 @@ pub fn resolve_default_growth_cap(config: &TrainConfig) -> Result<i64, DomainErr
 
 /// Owner/formal admission for progressive options (C++ TrainerCore setup).
 pub fn admit_native_progressive_splat_budget(config: &TrainConfig) -> Result<(), DomainError> {
-    if config.progressive_resolution {
+    if config.progressive_resolution
+        && (config.quantization_level != 0
+            || crate::appearance_enabled(config)
+            || crate::depth_supervision_enabled(config)
+            || crate::normal_supervision_enabled(config))
+    {
         return Err(field_err(
             ErrorCode::UnimplementedOption,
             "progressive_resolution",
-            "active progressive resolution is unsupported before model/loader allocation",
+            "progressive resolution requires RGB FP32 without appearance or geometry",
         ));
     }
     Ok(())
+}
+
+pub(crate) fn resolve_native_resolution_stages(
+    mut stages: Vec<(i64, u32)>,
+    steps_per_epoch: i64,
+) -> Result<Vec<(i64, u32)>, DomainError> {
+    for (step, _) in &mut stages {
+        *step = rounded_epoch_step(*step, steps_per_epoch)?;
+    }
+    stages.dedup_by(|later, earlier| {
+        if earlier.0 == later.0 {
+            earlier.1 = later.1;
+            true
+        } else {
+            false
+        }
+    });
+    stages.dedup_by_key(|(_, divisor)| *divisor);
+    Ok(stages)
+}
+
+fn rounded_epoch_step(step: i64, steps_per_epoch: i64) -> Result<i64, DomainError> {
+    let epoch_length = steps_per_epoch.max(1);
+    step.checked_add(epoch_length / 2)
+        .and_then(|rounded| (rounded / epoch_length).checked_mul(epoch_length))
+        .ok_or_else(|| {
+            field_err(
+                ErrorCode::ValueOutOfRange,
+                "progressive_resolution_schedule",
+                "rounded epoch boundary exceeds i64",
+            )
+        })
+}
+
+pub(crate) fn resolve_native_growth_caps(
+    config: &TrainConfig,
+    steps: &[(i64, u32)],
+    seeded: usize,
+    steps_per_epoch: i64,
+) -> Result<Vec<(i64, i64)>, DomainError> {
+    let mut caps = Vec::new();
+    if !progressive_splat_budget_active(config) {
+        return Ok(caps);
+    }
+    let text = config
+        .progressive_splat_budget_schedule
+        .trim_matches([' ', '\t']);
+    let cap = resolve_default_growth_cap(config)?;
+    let explicit_steps = text.contains(':');
+    let capacity = if explicit_steps {
+        crate::reference_admission::schedule_tokens(text).count() + 1
+    } else {
+        steps.len()
+    };
+    caps.try_reserve_exact(capacity).map_err(|_| {
+        field_err(
+            ErrorCode::AllocationFailed,
+            "progressive_splat_budget",
+            "progressive growth budget allocation failed",
+        )
+    })?;
+    if explicit_steps {
+        for item in crate::reference_admission::schedule_tokens(text) {
+            let (step, value) = item
+                .split_once(':')
+                .ok_or_else(|| growth_budget_error("expected a step:splats pair"))?;
+            let step = step
+                .parse::<i64>()
+                .ok()
+                .filter(|step| *step >= 0)
+                .ok_or_else(|| growth_budget_error("step must be a nonnegative integer"))?;
+            caps.push((step, growth_budget_value(value, cap, false)?));
+        }
+        caps.sort_unstable();
+        for pair in caps.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(growth_budget_error("growth budget step repeats"));
+            }
+        }
+        let &(first_step, first_cap) = caps
+            .first()
+            .ok_or_else(|| growth_budget_error("growth budget is empty"))?;
+        if first_step != 0 {
+            caps.insert(0, (0, first_cap));
+        }
+        for (step, _) in &mut caps {
+            *step = (*step).min(i64::from(i32::MAX));
+        }
+    } else {
+        let mut overrides = text.split(',');
+        let seed = seeded as f64;
+        let cap_ratio = cap as f64 / seed.max(1.0);
+        for (index, &(step, _)) in steps.iter().enumerate() {
+            let value = overrides.next().unwrap_or("").trim_matches([' ', '\t']);
+            let limit = if !value.is_empty() {
+                growth_budget_value(value, cap, true)?
+            } else if seed > 0.0 && cap_ratio > 1.0 && index + 1 < steps.len() {
+                let fraction = (index + 1) as f64 / steps.len() as f64;
+                ((seed * cap_ratio.powf(fraction)).round() as i64).clamp(1, cap)
+            } else {
+                cap
+            };
+            caps.push((rounded_epoch_step(step, steps_per_epoch)?, limit));
+        }
+        if !text.is_empty() && overrides.next().is_some() {
+            return Err(growth_budget_error(
+                "more growth budgets than resolution stages",
+            ));
+        }
+    }
+    if caps.windows(2).any(|pair| pair[0].1 > pair[1].1) {
+        return Err(growth_budget_error("growth budget may not shrink"));
+    }
+    Ok(caps)
+}
+
+fn growth_budget_error(message: &str) -> DomainError {
+    field_err(
+        ErrorCode::ValueOutOfRange,
+        "progressive_splat_budget_schedule",
+        message,
+    )
+}
+
+fn growth_budget_value(token: &str, cap: i64, fraction: bool) -> Result<i64, DomainError> {
+    let (number, percent) = token
+        .strip_suffix('%')
+        .map_or((token, false), |number| (number, true));
+    let value = number
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0 && (!percent || *value <= 100.0))
+        .ok_or_else(|| growth_budget_error("invalid growth budget value"))?;
+    let splats = if percent {
+        (value / 100.0) * cap as f64
+    } else if fraction && value <= 1.0 {
+        value * cap as f64
+    } else {
+        value
+    };
+    if splats >= i64::MAX as f64 {
+        return Err(growth_budget_error("growth budget exceeds i64"));
+    }
+    Ok((splats.round() as i64).clamp(1, cap))
 }
 
 fn enrich_training_schedule(
@@ -213,6 +363,7 @@ fn enrich_training_schedule(
     train_frame_scale: f32,
     step: NativeStepSchedule,
     run_iterations: i32,
+    resolved_growth_cap: Option<i64>,
 ) -> Result<NativeTrainingSchedule, DomainError> {
     let stop = densify_refine_stop_exclusive(config, run_iterations)?;
     let grows = densify_grows_at(config, step.logical_step, run_iterations)?;
@@ -232,11 +383,13 @@ fn enrich_training_schedule(
         resolve_mcmc_noise_schedule(config, train_frame_scale, step.logical_step, run_iterations)?;
     let progressive_budget_active = progressive_splat_budget_active(config);
     let growth_cap = if progressive_budget_active {
-        return Err(field_err(
-            ErrorCode::UnimplementedOption,
-            "progressive_splat_budget",
-            "active progressive splat budget requires resolution staging (unsupported)",
-        ));
+        resolved_growth_cap.ok_or_else(|| {
+            field_err(
+                ErrorCode::UnimplementedOption,
+                "progressive_splat_budget",
+                "active progressive splat budget requires the owner's initialized model and stages",
+            )
+        })?
     } else {
         resolve_default_growth_cap(config)?
     };
@@ -253,6 +406,7 @@ fn enrich_training_schedule(
         },
         noise,
         growth_cap,
+        geometry_supervision_active: step.logical_step > config.supervision_warmup,
         progressive_budget_active,
     })
 }
@@ -284,17 +438,24 @@ pub fn resolve_native_training_schedule(
         input.train_frame_scale,
         step,
         input.run_iterations,
+        None,
     )
 }
 
-fn enrich_model_training_schedule(
+pub(crate) fn enrich_model_training_schedule(
     config: &TrainConfig,
     model: &ReferenceSplatModel,
     train_frame_scale: f32,
     step: NativeStepSchedule,
+    resolved_growth_cap: Option<i64>,
 ) -> Result<NativeTrainingSchedule, DomainError> {
-    let mut schedule =
-        enrich_training_schedule(config, train_frame_scale, step, config.num_iterations)?;
+    let mut schedule = enrich_training_schedule(
+        config,
+        train_frame_scale,
+        step,
+        config.num_iterations,
+        resolved_growth_cap,
+    )?;
     let allocated = i64::try_from(model.layout().capacity()).map_err(|_| {
         field_err(
             ErrorCode::ValueOutOfRange,
@@ -320,7 +481,7 @@ pub fn resolve_admitted_native_training_update(
         logical_step,
         cancel,
     )?;
-    let training = enrich_model_training_schedule(config, model, train_frame_scale, step)?;
+    let training = enrich_model_training_schedule(config, model, train_frame_scale, step, None)?;
     cancel.check()?;
     Ok((training, update))
 }
@@ -339,7 +500,7 @@ pub fn resolve_admitted_native_training_update_with_lifecycle(
         lifecycle,
         cancel,
     )?;
-    let training = enrich_model_training_schedule(config, model, train_frame_scale, step)?;
+    let training = enrich_model_training_schedule(config, model, train_frame_scale, step, None)?;
     cancel.check()?;
     Ok((training, update))
 }
@@ -360,7 +521,7 @@ pub fn resolve_admitted_native_split_batch_training_update(
         batch_count,
         cancel,
     )?;
-    let training = enrich_model_training_schedule(config, model, train_frame_scale, step)?;
+    let training = enrich_model_training_schedule(config, model, train_frame_scale, step, None)?;
     cancel.check()?;
     Ok((training, update))
 }
@@ -544,6 +705,101 @@ mod tests {
         let schedule = resolve_native_training_schedule(input, &cancel).unwrap();
         assert!(!schedule.progressive_budget_active);
         assert_eq!(schedule.growth_cap, i64::from(cfg.cap_max));
+    }
+
+    #[test]
+    fn progressive_resolution_schedule_snaps_merges_and_rejects_overflow() {
+        let mut config = TrainConfig {
+            progressive_resolution: true,
+            progressive_resolution_start: 4,
+            progressive_resolution_full_at: 0.3,
+            num_iterations: 30_000,
+            ..Default::default()
+        };
+        let resolve = |config: &TrainConfig, per_epoch| {
+            let steps = crate::reference_admission::resolve_reference_resolution_steps(config)?;
+            resolve_native_resolution_stages(steps, per_epoch)
+        };
+        assert_eq!(
+            resolve(&config, 1_000).unwrap(),
+            [(0, 4), (3_000, 2), (9_000, 1)]
+        );
+        assert_eq!(resolve(&config, 10_000).unwrap(), [(0, 2), (10_000, 1)]);
+        config.progressive_resolution_schedule = "3000:2, 9000:1, 4500:2".into();
+        assert_eq!(resolve(&config, 1_000).unwrap(), [(0, 2), (9_000, 1)]);
+        config.progressive_resolution_schedule = format!("{}:1", i64::MAX);
+        assert_eq!(
+            resolve(&config, 2).unwrap_err().code(),
+            ErrorCode::ValueOutOfRange
+        );
+    }
+
+    #[test]
+    fn progressive_resolution_budget_uses_pre_merge_stages() {
+        let config = TrainConfig {
+            progressive_resolution: true,
+            progressive_splat_budget: true,
+            cap_max: 8_000_000,
+            ..Default::default()
+        };
+        let steps = [(0, 4), (3_000, 2), (9_000, 1)];
+        assert_eq!(
+            resolve_native_growth_caps(&config, &steps, 1_000_000, 1_000).unwrap(),
+            [(0, 2_000_000), (3_000, 4_000_000), (9_000, 8_000_000)]
+        );
+        assert_eq!(
+            resolve_native_growth_caps(&config, &steps, 1_000_000, 10_000).unwrap(),
+            [(0, 2_000_000), (0, 4_000_000), (10_000, 8_000_000)]
+        );
+    }
+
+    #[test]
+    fn progressive_resolution_budget_parses_stage_and_step_controls() {
+        let mut config = TrainConfig {
+            progressive_resolution: true,
+            progressive_splat_budget: true,
+            progressive_splat_budget_schedule: "500000, 0.5, 100%".into(),
+            cap_max: 8_000_000,
+            ..Default::default()
+        };
+        let steps = [(0, 4), (3_000, 2), (9_000, 1)];
+        assert_eq!(
+            resolve_native_growth_caps(&config, &steps, 1_000_000, 2_000).unwrap(),
+            [(0, 500_000), (4_000, 4_000_000), (10_000, 8_000_000)]
+        );
+        config.progressive_splat_budget_schedule = " , 3000000".into();
+        assert_eq!(
+            resolve_native_growth_caps(&config, &steps, 1_000_000, 1_000).unwrap(),
+            [(0, 2_000_000), (3_000, 3_000_000), (9_000, 8_000_000)]
+        );
+        config.progressive_splat_budget_schedule = "3000:25%, 9000:1000000 6000:600000".into();
+        config.cap_max = 1_000_000;
+        assert_eq!(
+            resolve_native_growth_caps(&config, &steps, 12_000, 2_000).unwrap(),
+            [
+                (0, 250_000),
+                (3_000, 250_000),
+                (6_000, 600_000),
+                (9_000, 1_000_000)
+            ]
+        );
+        for bad in [
+            "0:50%, 100:20%",
+            "0:150%",
+            "0:inf",
+            "5:10, 5:20",
+            "4,3",
+            "1,2,3,4",
+        ] {
+            config.progressive_splat_budget_schedule = bad.into();
+            assert_eq!(
+                resolve_native_growth_caps(&config, &steps, 1, 1)
+                    .unwrap_err()
+                    .context_value(ContextKey::Field),
+                Some("progressive_splat_budget_schedule"),
+                "{bad}",
+            );
+        }
     }
 
     #[test]

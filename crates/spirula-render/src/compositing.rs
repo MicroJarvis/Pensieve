@@ -389,7 +389,7 @@ fn checked_mul(a: u64, b: u64) -> Result<u64, DomainError> {
 }
 
 /// Len-based bins body; pre-build estimates multiply by 2 for Vec capacity growth.
-fn bins_owned_len_bytes(n: u64, p: u64) -> Result<u64, DomainError> {
+pub(crate) fn bins_owned_len_bytes(n: u64, p: u64) -> Result<u64, DomainError> {
     let per_n = (size_of::<Option<ProjectedTileSplat>>()
         + size_of::<TileCoverage>()
         + size_of::<u32>()) as u64;
@@ -419,11 +419,14 @@ pub(crate) fn bins_payload_bytes(bins: &TileBins) -> Result<u64, DomainError> {
                 checked_mul(p, size_of::<TilePair>() as u64)?,
             )?,
         )?,
-        256,
+        256 + bins
+            .training_tile_mask
+            .as_ref()
+            .map_or(0, |mask| mask.host_bytes()),
     )
 }
 
-fn sorted_owned_bytes(p: u64, t: u64, m: u64) -> Result<u64, DomainError> {
+pub(crate) fn sorted_owned_bytes(p: u64, t: u64, m: u64) -> Result<u64, DomainError> {
     checked_add(
         checked_add(
             checked_add(
@@ -434,6 +437,17 @@ fn sorted_owned_bytes(p: u64, t: u64, m: u64) -> Result<u64, DomainError> {
         )?,
         256,
     )
+}
+
+/// Host retained after tile+sort builders finish with exact `with_capacity`
+/// lengths (no compose image / color workspace).
+pub(crate) fn after_sort_retained_host_bytes(
+    n: u64,
+    p: u64,
+    t: u64,
+    m: u64,
+) -> Result<u64, DomainError> {
+    checked_add(bins_owned_len_bytes(n, p)?, sorted_owned_bytes(p, t, m)?)
 }
 
 /// F03 `TileBuildOptions::host_preflight` shape: `256N + 32P + 4096`.

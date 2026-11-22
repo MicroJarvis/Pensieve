@@ -71,7 +71,7 @@ cargo run -p spirula-xtask -- verify
 
 正常 Rust 门禁只读提交的 fixture，不执行 C++/Python。更新参考输入后必须重新
 观测；不能依据 Rust 返回值重写 reference expected。字段账本同时重新打包，
-新增六个本次 guard 的词法读取，当前总计 300 个，仍非完整 consumer 覆盖。
+新增六个本次 guard 的词法读取，当前总计 302 个，仍非完整 consumer 覆盖。
 
 2026-11-07 外部 artifact ID：`session-resolution`。`first observer with spaces`
 和 `repeat observer with spaces` 保留两次完整生产链接与 raw；raw 逐字节一致。

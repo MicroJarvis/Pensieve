@@ -79,7 +79,7 @@ fn every_field_and_record_has_an_exact_source_assignment() {
     assert_eq!(report.fields, 251);
     assert_eq!(report.reference_reads, 2337);
     assert_eq!(report.controls, 155);
-    assert_eq!(report.rust_source_reads, 300);
+    assert_eq!(report.rust_source_reads, 321);
 }
 #[test]
 fn omitted_or_swapped_fields_and_unassigned_reads_are_refused() {

@@ -1,9 +1,10 @@
 //! Production COLMAP load pipeline (P3-F03). No scene center/normalize (P3-F05).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use spirula_core::{CancelToken, ErrorCode};
+use spirula_core::{CancelToken, ErrorCode, camera_outlier_keep_mask};
 
 use super::bake::bake_and_fit_cancelable;
 use super::binary::{
@@ -28,6 +29,21 @@ use super::types::{
 };
 use crate::camera_resolution::{CameraResolutionState, fit_camera_to_probed_size};
 use crate::image_probe::probe_image_size_streaming;
+use crate::ply::read_colmap_seed_ply_mem;
+
+fn bake_cameras(
+    cameras: &BTreeMap<i32, ColmapCamera>,
+    checkpoint: &mut ParseCancel<'_>,
+    mut bake: impl FnMut(&ColmapCamera) -> Result<BakedIntrinsics, spirula_core::DomainError>,
+) -> Result<BTreeMap<i32, BakedIntrinsics>, spirula_core::DomainError> {
+    let mut baked = BTreeMap::new();
+    for (&id, camera) in cameras {
+        checkpoint.poll_now()?;
+        baked.insert(id, bake(camera)?);
+        checkpoint.poll_now()?;
+    }
+    Ok(baked)
+}
 
 fn read_cameras(
     recon: &Path,
@@ -75,6 +91,66 @@ fn read_points(
     }
 }
 
+fn read_explicit_seed(
+    dataset_dir: &Path,
+    path: &Path,
+    cancel: Option<&CancelToken>,
+    mem: &mut ParseMem,
+) -> Result<ColmapPoints3D, spirula_core::DomainError> {
+    let resolved = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else {
+        let capacity = dataset_dir
+            .as_os_str()
+            .len()
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(1);
+        mem.charge_str_bytes(capacity, "seed_pointcloud")?;
+        let mut resolved = PathBuf::new();
+        resolved.try_reserve_exact(capacity).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "seed_pointcloud",
+                "seed PLY path reservation failed",
+            )
+        })?;
+        if resolved.capacity() != capacity {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "seed_pointcloud",
+                "seed PLY path capacity differs from the admitted size",
+            ));
+        }
+        resolved.push(dataset_dir);
+        resolved.push(path);
+        Cow::Owned(resolved)
+    };
+    let metadata = std::fs::metadata(&resolved).map_err(|source| {
+        let code = match source.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+            std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+            _ => ErrorCode::ReadFailed,
+        };
+        err_path(code, &resolved.to_string_lossy(), source.to_string())
+    })?;
+    if !metadata.is_file() {
+        return Err(err_path(
+            ErrorCode::UnsupportedFormat,
+            &resolved.to_string_lossy(),
+            "seed PLY must be a regular file",
+        ));
+    }
+    let points = read_colmap_seed_ply_mem(&resolved, cancel, mem)?;
+    if points.num() == 0 {
+        return Err(err_path(
+            ErrorCode::MalformedRecord,
+            &resolved.to_string_lossy(),
+            "seed PLY has no points",
+        ));
+    }
+    Ok(points)
+}
+
 /// Read one table against the shared load budget, then replace the reader's
 /// transient file+record charges with the retained load-wide ledger formula so
 /// previous tables remain charged while the current raw file overlaps.
@@ -103,6 +179,39 @@ struct FrameBuild {
     im: ColmapImage,
     path: PathBuf,
     sort_key: String,
+}
+
+fn filter_outlier_frames(
+    builds: &mut Vec<FrameBuild>,
+    threshold: f32,
+    mem: &mut ParseMem,
+    cp: &mut ParseCancel<'_>,
+) -> Result<(), spirula_core::DomainError> {
+    let live_before = mem.used();
+    let len = builds.len();
+    let mut positions = Vec::new();
+    let mut scratch = Vec::new();
+    let mut keep = Vec::new();
+    try_reserve_elems(&mut positions, len.max(8), mem, "outlier_positions")?;
+    try_reserve_elems(&mut scratch, len.max(8), mem, "outlier_distances")?;
+    try_reserve_elems(&mut keep, len.max(8), mem, "outlier_mask")?;
+    for build in builds.iter() {
+        cp.tick(1)?;
+        let pose = colmap_to_c2w(build.im.qvec, build.im.tvec)?;
+        positions.push([pose[3], pose[7], pose[11]]);
+    }
+    scratch.resize(len, 0.0);
+    keep.resize(len, false);
+    camera_outlier_keep_mask(&positions, threshold, &mut scratch, &mut keep, || {
+        cp.poll_now()
+    })?;
+    let mut keep = keep.into_iter();
+    builds.retain(|_| keep.next().unwrap());
+    drop(keep);
+    drop(scratch);
+    drop(positions);
+    mem.release(mem.used() - live_before);
+    cp.poll_now()
 }
 
 /// Charge retained camera table using inspectable String/Vec capacities (not
@@ -198,6 +307,13 @@ pub fn load_colmap_dataset_budgeted(
     let mut cp = ParseCancel::new(cancel);
     let mut mem = ParseMem::with_cap(memory_budget_bytes);
     cp.poll_now()?;
+    if cfg.outlier_threshold.is_nan() || cfg.outlier_threshold <= 0.0 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "outlier_threshold",
+            "outlier_threshold must be positive or +Infinity",
+        ));
+    }
 
     let recon_hint = cfg.recon_dir.as_deref();
     let (recon_dir, _, _) = find_colmap_recon_cancelable(dataset_dir, recon_hint, cancel)?;
@@ -226,7 +342,10 @@ pub fn load_colmap_dataset_budgeted(
     cp.poll_now()?;
     let points = read_table_then_retain(
         &mut mem,
-        |m| read_points(&recon_dir, fmt.points3d, cancel, m),
+        |mem| match cfg.seed_pointcloud.as_str() {
+            "" | "sparse" => read_points(&recon_dir, fmt.points3d, cancel, mem),
+            seed => read_explicit_seed(dataset_dir, Path::new(seed), cancel, mem),
+        },
         charge_points,
     )?;
     cp.poll_now()?;
@@ -234,12 +353,9 @@ pub fn load_colmap_dataset_budgeted(
     // Bake once per camera id. Cancelable fit polls azimuth/candidate steps;
     // dense mid-`fit_model` LM remains non-preemptible. Poll around each cam.
     mem.charge_btree_entries::<(i32, BakedIntrinsics)>(cameras.len(), "baked")?;
-    let mut baked = BTreeMap::new();
-    for (id, cam) in &cameras {
-        cp.poll_now()?;
-        baked.insert(*id, bake_and_fit_cancelable(cam, cancel)?);
-        cp.poll_now()?;
-    }
+    let baked = bake_cameras(&cameras, &mut cp, |camera| {
+        bake_and_fit_cancelable(camera, cancel)
+    })?;
 
     // Association set for track checks (before consuming `images`).
     mem.charge_btree_entries::<i32>(images.len(), "image_ids")?;
@@ -328,6 +444,10 @@ pub fn load_colmap_dataset_budgeted(
                 ),
             ));
         }
+    }
+
+    if cfg.outlier_threshold.is_finite() {
+        filter_outlier_frames(&mut builds, cfg.outlier_threshold, &mut mem, &mut cp)?;
     }
 
     let mut names = Vec::new();
@@ -527,6 +647,24 @@ pub fn load_dataset_budgeted(
         }
     };
 
+    if format != DatasetFormat::Colmap && !cfg.seed_pointcloud.is_empty() {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "seed_pointcloud",
+            "seed_pointcloud is supported only for COLMAP input",
+        ));
+    }
+    if cfg.outlier_threshold != f32::INFINITY
+        && (format != DatasetFormat::Colmap
+            || (cfg.apply_scene && cfg.eval_mode != "all" && cfg.split != "all"))
+    {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "outlier_threshold",
+            "outlier_threshold requires COLMAP and all retained frames for scene normalization",
+        ));
+    }
+
     let mut ds = match format {
         DatasetFormat::Colmap => {
             load_colmap_dataset_budgeted(dataset_dir, cfg, cancel, memory_budget_bytes)?
@@ -578,6 +716,34 @@ mod tests {
     use crate::temp_harness::TempHarness;
 
     #[test]
+    fn bake_stops_after_cancel_during_first_camera() {
+        let cameras = [1, 2].map(|camera_id| {
+            (
+                camera_id,
+                ColmapCamera {
+                    camera_id,
+                    model: "PINHOLE".into(),
+                    width: 64,
+                    height: 48,
+                    params: vec![50.0, 50.0, 32.0, 24.0],
+                },
+            )
+        });
+        let cancel = CancelToken::new();
+        let mut checkpoint = ParseCancel::new(Some(&cancel));
+        let mut baked = Vec::new();
+        let err = bake_cameras(&BTreeMap::from(cameras), &mut checkpoint, |camera| {
+            let result = bake_and_fit_cancelable(camera, Some(&cancel))?;
+            baked.push(camera.camera_id);
+            assert!(cancel.request(spirula_core::CancelReason::User));
+            Ok(result)
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Canceled);
+        assert_eq!(baked, [1]);
+    }
+
+    #[test]
     fn rejects_parent_absolute_and_root_names() {
         assert!(validate_image_name("ok/rel.png").is_ok());
         assert!(validate_image_name("./ok.png").is_ok());
@@ -608,6 +774,40 @@ mod tests {
             imgs.push_str(&format!("{i} 1 0 0 0 0 0 0 {cam} frame_{i:04}.png\n\n"));
         }
         fs::write(dir.join("images.txt"), imgs).unwrap();
+    }
+
+    #[test]
+    fn colmap_outlier_scratch_is_budgeted_and_released() {
+        use spirula_core::ContextKey;
+
+        let mut builds: Vec<_> = (0..8)
+            .map(|index| FrameBuild {
+                im: ColmapImage {
+                    image_id: 1,
+                    camera_id: 1,
+                    qvec: [1.0, 0.0, 0.0, 0.0],
+                    tvec: [if index == 7 { 100.0 } else { 0.0 }, 0.0, 0.0],
+                    name: String::new(),
+                    observations: Vec::new(),
+                },
+                path: PathBuf::new(),
+                sort_key: String::new(),
+            })
+            .collect();
+        let exact_bytes = 8 * (size_of::<[f64; 3]>() + size_of::<f64>() + size_of::<bool>()) as u64;
+        let error = filter_outlier_frames(
+            &mut builds,
+            2.0,
+            &mut ParseMem::with_cap(exact_bytes - 1),
+            &mut ParseCancel::new(None),
+        )
+        .unwrap_err();
+        assert_eq!(error.context_value(ContextKey::Field), Some("outlier_mask"));
+        assert_eq!(builds.len(), 8);
+        let mut mem = ParseMem::with_cap(exact_bytes);
+        filter_outlier_frames(&mut builds, 2.0, &mut mem, &mut ParseCancel::new(None)).unwrap();
+        assert_eq!(builds.len(), 8);
+        assert_eq!(mem.used(), 0);
     }
 
     #[test]

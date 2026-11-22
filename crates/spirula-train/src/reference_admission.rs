@@ -47,13 +47,16 @@ pub(crate) fn validate_reference_training_options(c: &TrainConfig) -> Result<(),
         .with_context(ContextKey::Field, field)
         .expect("field"));
     }
-    validate_reference_resolution_options(c)
+    let resolution = resolve_reference_resolution_steps(c)?;
+    if c.progressive_resolution && c.progressive_splat_budget {
+        crate::native_training_schedule::resolve_native_growth_caps(c, &resolution, 1, 1)?;
+    }
+    Ok(())
 }
 
-// TrainerSession::check_config calls resolution_setpoints only when enabled.
-// This validates that call's input; it does not execute a progressive schedule
-// or validate the separate progressive splat-budget parser.
-fn validate_reference_resolution_options(c: &TrainConfig) -> Result<(), DomainError> {
+pub(crate) fn resolve_reference_resolution_steps(
+    c: &TrainConfig,
+) -> Result<Vec<(i64, u32)>, DomainError> {
     fn invalid(field: &str, message: &str) -> DomainError {
         DomainError::try_new(ErrorCode::ValueOutOfRange, message)
             .expect("message")
@@ -61,7 +64,7 @@ fn validate_reference_resolution_options(c: &TrainConfig) -> Result<(), DomainEr
             .expect("field")
     }
     if !c.progressive_resolution {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if c.progressive_resolution_schedule.is_empty() {
         if c.progressive_resolution_start < 2 || c.progressive_resolution_start.count_ones() != 1 {
@@ -76,20 +79,30 @@ fn validate_reference_resolution_options(c: &TrainConfig) -> Result<(), DomainEr
                 "progressive resolution full_at must be in (0,1]",
             ));
         }
-        return Ok(());
+        let stages = c.progressive_resolution_start.trailing_zeros();
+        let end = f64::from(c.progressive_resolution_full_at) * f64::from(c.num_iterations);
+        let total = f64::from((1 << stages) - 1);
+        return Ok((0..=stages)
+            .map(|stage| {
+                let step = (end * f64::from((1 << stage) - 1) / total).round() as i64;
+                (step, (c.progressive_resolution_start as u32) >> stage)
+            })
+            .collect());
     }
     let field = "progressive_resolution_schedule";
     let mut points = Vec::new();
-    // C++ uses the classic stream whitespace set, including vertical tab.
-    // parse::<i64> consumes the entire decimal token and checks signed overflow,
-    // matching the reference's stoll/stol + used-character check on this profile.
-    for token in c
-        .progressive_resolution_schedule
-        .split([',', ' ', '\t', '\n', '\r', '\u{b}', '\u{c}'])
-    {
-        if token.is_empty() {
-            continue;
-        }
+    let tokens = schedule_tokens(&c.progressive_resolution_schedule);
+    let capacity = tokens.clone().count() + 1;
+    points.try_reserve_exact(capacity).map_err(|_| {
+        DomainError::try_new(
+            ErrorCode::AllocationFailed,
+            "resolution schedule reserve failed",
+        )
+        .expect("message")
+        .with_context(ContextKey::Field, field)
+        .expect("field")
+    })?;
+    for token in tokens {
         let pair = token.split_once(':').and_then(|(step, divisor)| {
             Some((step.parse::<i64>().ok()?, divisor.parse::<i64>().ok()?))
         });
@@ -100,7 +113,7 @@ fn validate_reference_resolution_options(c: &TrainConfig) -> Result<(), DomainEr
                 "progressive schedule requires step:divisor with step >= 0 and divisor 1..64",
             ));
         };
-        points.push((step, divisor));
+        points.push((step, divisor as u32));
     }
     if points.is_empty() {
         return Err(invalid(field, "progressive resolution schedule is empty"));
@@ -120,7 +133,34 @@ fn validate_reference_resolution_options(c: &TrainConfig) -> Result<(), DomainEr
             ));
         }
     }
-    Ok(())
+    if points[0].0 != 0 {
+        points.insert(0, (0, points[0].1));
+    }
+    Ok(points)
+}
+
+pub(crate) fn schedule_tokens(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split([',', ' ', '\t', '\n', '\r', '\u{b}', '\u{c}'])
+        .filter(|item| !item.is_empty())
+}
+
+pub(crate) fn resolution_stage_payload_bound(config: &TrainConfig) -> u64 {
+    if !config.progressive_resolution {
+        return 0;
+    }
+    let resolution_count = if config.progressive_resolution_schedule.is_empty() {
+        u64::from(config.progressive_resolution_start.trailing_zeros()) + 1
+    } else {
+        schedule_tokens(&config.progressive_resolution_schedule).count() as u64 + 1
+    };
+    let cap_count = if !config.progressive_splat_budget {
+        0
+    } else if config.progressive_splat_budget_schedule.contains(':') {
+        schedule_tokens(&config.progressive_splat_budget_schedule).count() as u64 + 1
+    } else {
+        resolution_count
+    };
+    resolution_count * size_of::<(i64, u32)>() as u64 + cap_count * size_of::<(i64, i64)>() as u64
 }
 
 #[cfg(test)]

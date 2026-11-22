@@ -43,7 +43,7 @@ pub struct RefinementScoreStep {
     pub max_weights: Vec<f32>,
     pub dead: Vec<bool>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NativeRefinementScoreState {
     accum: Vec<[f32; 2]>,
     oversize: Vec<f32>,
@@ -52,6 +52,59 @@ pub struct NativeRefinementScoreState {
     retained_host_bytes: u64,
 }
 impl NativeRefinementScoreState {
+    pub(crate) fn stage(&self, cancel: &CancelToken) -> Result<Self, DomainError> {
+        use crate::native_owner_refinement::copy_rows;
+        Ok(Self {
+            accum: copy_rows(&self.accum, cancel)?,
+            oversize: copy_rows(&self.oversize, cancel)?,
+            max_weights: copy_rows(&self.max_weights, cancel)?,
+            base_step: self.base_step,
+            retained_host_bytes: self.retained_host_bytes,
+        })
+    }
+
+    pub(crate) fn migrate_split(
+        &mut self,
+        src: usize,
+        dst: usize,
+        old_opacity: f32,
+        new_opacity: f32,
+    ) -> Result<(), DomainError> {
+        if dst == self.accum.len() {
+            self.accum.push([0.0; 2]);
+            self.oversize.push(0.0);
+            self.max_weights.push(0.0);
+        }
+        self.accum[dst] = self.accum[src];
+        let weight = self.max_weights[src] * sigmoid(new_opacity) / sigmoid(old_opacity).max(1e-12);
+        if !weight.is_finite() {
+            return Err(error("split weight is nonfinite"));
+        }
+        self.max_weights[src] = weight;
+        self.max_weights[dst] = weight;
+        self.retained_host_bytes = (self.accum.len() * 16 + 128) as u64;
+        Ok(())
+    }
+
+    pub(crate) fn reserve_growth(&mut self, count: usize) -> Result<(), DomainError> {
+        let extra = count.saturating_sub(self.accum.len());
+        self.accum
+            .try_reserve_exact(extra)
+            .map_err(|_| error("split score allocation"))?;
+        self.oversize
+            .try_reserve_exact(extra)
+            .map_err(|_| error("split oversize allocation"))?;
+        self.max_weights
+            .try_reserve_exact(extra)
+            .map_err(|_| error("split weight allocation"))?;
+        Ok(())
+    }
+
+    pub(crate) fn reset_draw_accumulators(&mut self) {
+        self.accum.fill([0.0; 2]);
+        self.oversize.fill(0.0);
+    }
+
     pub fn new(
         inputs: &[RefinementScoreInput],
         step: i32,
@@ -60,10 +113,8 @@ impl NativeRefinementScoreState {
         if inputs.is_empty() || step < 0 {
             return Err(error("refinement score shape/step"));
         }
-        let mut max_weights = Vec::new();
-        max_weights
-            .try_reserve_exact(inputs.len())
-            .map_err(|_| error("refinement score allocation"))?;
+        use crate::native_owner_refinement::{reserve_rows, zero_rows};
+        let mut max_weights = reserve_rows(inputs.len())?;
         for (i, input) in inputs.iter().enumerate() {
             if i.is_multiple_of(256) {
                 cancel.check()?;
@@ -72,8 +123,8 @@ impl NativeRefinementScoreState {
             max_weights.push(sigmoid(input.opacity_logit));
         }
         Ok(Self {
-            accum: vec![[0.; 2]; inputs.len()],
-            oversize: vec![0.; inputs.len()],
+            accum: zero_rows(inputs.len(), [0.; 2])?,
+            oversize: zero_rows(inputs.len(), 0.)?,
             max_weights,
             base_step: step,
             retained_host_bytes: (inputs.len() * 16 + 128) as u64,
@@ -98,20 +149,37 @@ impl NativeRefinementScoreState {
         config: RefinementScoreConfig,
         cancel: &CancelToken,
     ) -> Result<RefinementScoreStep, DomainError> {
+        let mut next = self.stage(cancel)?;
+        next.accumulate(step, inputs, config, true, cancel)?;
+        let result = next.draw_state(inputs, config, true, cancel)?;
+        *self = next;
+        Ok(result)
+    }
+
+    pub(crate) fn accumulate(
+        &mut self,
+        step: i32,
+        inputs: &[RefinementScoreInput],
+        config: RefinementScoreConfig,
+        weight_by_opacity: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
         if step < self.base_step || inputs.len() != self.accum.len() {
             return Err(error("refinement score state identity/step"));
         }
         validate_config(config)?;
         let decay = 2.0_f32.powf(-((step - self.base_step) as f32) / config.max_weight_half_life);
-        let mut next = self.clone();
         for (i, input) in inputs.iter().enumerate() {
             if i.is_multiple_of(256) {
                 cancel.check()?;
             }
             validate_input(input)?;
-            next.max_weights[i] = (next.max_weights[i] * decay).max(input.max_weight);
+            self.max_weights[i] = (self.max_weights[i] * decay).max(input.max_weight);
             if input.radius > config.max_screen_size {
-                next.oversize[i] += (input.radius / config.max_screen_size).log2();
+                self.oversize[i] += (input.radius / config.max_screen_size).log2();
+                if !self.oversize[i].is_finite() {
+                    return Err(error("refinement oversize accumulation overflow"));
+                }
             }
             if input.radius <= 0.0 {
                 continue;
@@ -121,12 +189,17 @@ impl NativeRefinementScoreState {
                 weight =
                     weight.powf(1. - input.blend_weight) * score2.abs().powf(input.blend_weight);
             }
-            weight *= sigmoid(input.opacity_logit);
+            if weight_by_opacity {
+                weight *= sigmoid(input.opacity_logit);
+            }
             if weight == 0. {
                 continue;
             }
             weight = weight.powf(config.score_power);
-            let a = &mut next.accum[i];
+            if !weight.is_finite() {
+                return Err(error("refinement score power overflow"));
+            }
+            let a = &mut self.accum[i];
             match config.mode {
                 RefinementScoreMode::Mean => {
                     a[0] = (a[0] * a[1] + weight) / (a[1] + 1.);
@@ -142,15 +215,37 @@ impl NativeRefinementScoreState {
                     a[1] += 1.;
                 }
             }
+            if !a[0].is_finite() {
+                return Err(error("refinement score accumulation overflow"));
+            }
         }
         cancel.check()?;
-        next.base_step = step;
-        let mut sample_scores = Vec::with_capacity(inputs.len());
-        let mut dead = Vec::with_capacity(inputs.len());
+        self.base_step = step;
+        Ok(())
+    }
+
+    pub(crate) fn draw_state(
+        &self,
+        inputs: &[RefinementScoreInput],
+        config: RefinementScoreConfig,
+        weight_by_renders: bool,
+        cancel: &CancelToken,
+    ) -> Result<RefinementScoreStep, DomainError> {
+        use crate::native_owner_refinement::{copy_rows, reserve_rows};
+        let mut sample_scores = reserve_rows(inputs.len())?;
+        let mut dead = reserve_rows(inputs.len())?;
         for (i, input) in inputs.iter().enumerate() {
-            sample_scores.push(next.accum[i][0] * (input.visits & 0xffff) as f32);
+            if i.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let multiplier = if weight_by_renders {
+                (input.visits & 0xffff) as f32
+            } else {
+                1.0
+            };
+            sample_scores.push(self.accum[i][0] * multiplier);
             let opacity = sigmoid(input.opacity_logit) <= config.min_opacity;
-            let max_weight = next.max_weights[i] <= config.min_opacity;
+            let max_weight = self.max_weights[i] <= config.min_opacity;
             let stale =
                 config.dead_after_steps != 0 && (input.visits >> 16) >= config.dead_after_steps;
             let criterion = match config.dead_criterion {
@@ -160,11 +255,10 @@ impl NativeRefinementScoreState {
             };
             dead.push(criterion || stale);
         }
-        *self = next.clone();
         Ok(RefinementScoreStep {
             sample_scores,
-            oversize: next.oversize,
-            max_weights: next.max_weights,
+            oversize: copy_rows(&self.oversize, cancel)?,
+            max_weights: copy_rows(&self.max_weights, cancel)?,
             dead,
         })
     }

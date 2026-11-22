@@ -79,12 +79,16 @@ backward 使用 saved forward 的 caps 推导界限，调用者不能通过缩�
 - 快照 bound：`N*(sizeof(GaussianSplat)+40)+4096`，包含 raw WXYZ 与 RGB。
 - 梯度 payload：`4*C*(14+K)`，六个实际容量数组。
 - 颜色 GPU 输入 `I=528N`、输出 `O=516N`，GPU peak `2I+2O+4096`。
-- 颜色 host peak `2I+2O+2*WGSL.len()+8192`，含 packing/upload copy、
-  readback/decoded outputs、shader strings；descriptor Vec 单独按真实 sizeof
-  计入 native orchestration。
-- native forward 为旧 forward peak + 快照 + descriptors + 颜色 host；
-  backward 为旧 backward peak + saved upper + 快照 + 新梯度 + descriptors +
-  颜色 host + 4096。阶段相加保守估计，GPU 采用释放后各阶段的最大值。
+- 颜色 host peak `max(I,2O)+2*WGSL.len()+8192`：upload 后释放 packed，随后
+  readback+decoded；upload staging 计入 GPU peak。descriptor Vec 单独按真实
+  sizeof 计入 native orchestration；与 packed 重叠时按
+  `max(descriptors+packed, 颜色 host)`。
+- native forward host 取 `max(旧 forward peak+快照, 快照+after-sort retained+
+  max(descriptors+packed, 颜色 host))`。backward 仅对 view-color 按源序分块
+  （默认每块 ≤16384 行）复用同一 `GpuViewColor`/`cpu_colors`，光栅结果保持
+  存活；scratch 阶段 max 为 raster /（raster+projection）/（pose+geometry）/
+  （满容量梯度+raster+分块颜色 workspace）。已持有 forward 的 backward/score
+  只对增量 peak 或 score 自身预算准入。GPU 采用释放后各阶段的最大值。
 
 这些是 owned payload/accounted GPU bounds，不是 RSS/驱动显存。借入原模型、
 像素梯度输入、allocator metadata 不在本 owner 内；生产接入必须把它们与

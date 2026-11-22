@@ -3,8 +3,9 @@
 use spirula_core::ErrorCode;
 use spirula_gpu::{
     AdapterCapabilities, AdapterClass, AdapterIdentity, AdapterLimits, BackendKind, BufferDesc,
-    BufferUsage, CapabilityRequest, FeatureBits, FieldAvailability, GpuContext, ResourceLabel,
-    Texture2dDesc, TextureFormat, TextureUsage, rgba8_bytes_per_row,
+    BufferUsage, CapabilityRequest, FeatureBits, FieldAvailability, GpuContext, GpuWorkCounters,
+    ResourceLabel, ScopeErrorInject, Texture2dDesc, TextureFormat, TextureUsage,
+    rgba8_bytes_per_row,
 };
 use std::time::Duration;
 
@@ -48,6 +49,110 @@ fn open_ctx_with_max_buffer(max_buffer_size: u64) -> GpuContext {
     let mut req = CapabilityRequest::diagnose_default();
     req.optional_desired_limits.max_buffer_size = Some(max_buffer_size);
     GpuContext::open_synthetic(&req, sample_adapter(), false).expect("synthetic open")
+}
+
+#[test]
+fn stage_timing_without_gpu_timestamps_reports_host_measurements() {
+    let mut ctx = open_ctx();
+    let work = ctx.work_counters();
+    assert!(!ctx.stage_timing_active());
+    ctx.start_stage_timing().unwrap();
+    ctx.record_host_stage_timing("readback", std::time::Instant::now());
+    let report = ctx.finish_stage_timing().unwrap();
+    assert!(!report.gpu_timestamps);
+    assert_eq!(report.stages["readback"].calls, 1);
+    assert_eq!(report.stages["readback"].gpu_ns, None);
+    assert_eq!(ctx.work_counters(), work);
+    assert!(!ctx.stage_timing_active());
+}
+
+#[test]
+fn synthetic_work_counters_track_resource_api_outcomes() {
+    let mut ctx = open_ctx();
+    let start = ctx.work_counters();
+    assert_eq!(start, GpuWorkCounters::default());
+    let buffer = ctx
+        .create_buffer(BufferDesc {
+            label: ResourceLabel::parse("spirula:gpu:buffer:counters").unwrap(),
+            size: 16,
+            usage: BufferUsage::COPY_SRC_DST,
+        })
+        .unwrap();
+    let texture = ctx
+        .create_texture_2d(Texture2dDesc {
+            label: ResourceLabel::parse("spirula:gpu:texture:counters").unwrap(),
+            width: 1,
+            height: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::COPY_SRC_DST,
+        })
+        .unwrap();
+    assert!(ctx.upload_buffer(&buffer, 0, &[0; 20]).is_err());
+    assert!(ctx.upload_texture_rgba8(&texture, &[0; 512]).is_err());
+    assert_eq!(ctx.work_counters(), start);
+
+    ctx.upload_buffer(&buffer, 4, &[1; 12]).unwrap();
+    ctx.upload_texture_rgba8(&texture, &[2; 8]).unwrap();
+    let buffer_ticket = ctx.readback_buffer(&buffer, 8, 8).unwrap();
+    let texture_ticket = ctx.readback_texture_rgba8(&texture).unwrap();
+    assert!(ctx.map_readback(&buffer_ticket).is_err());
+    ctx.inject_next_submit_error();
+    assert!(ctx.submit().is_err());
+    let staged = GpuWorkCounters {
+        upload_bytes: 20,
+        ..start
+    };
+    assert_eq!(ctx.work_counters(), staged);
+
+    let submission = ctx.submit().unwrap();
+    ctx.inject_next_wait_timeout();
+    assert!(ctx.wait(submission, None).is_err());
+    assert_eq!(
+        ctx.work_counters().since(staged),
+        GpuWorkCounters {
+            submissions: 1,
+            ..start
+        }
+    );
+    ctx.wait(submission, None).unwrap();
+    let waited = ctx.work_counters();
+    ctx.inject_next_map_deadline();
+    assert!(ctx.map_readback(&texture_ticket).is_err());
+    assert_eq!(ctx.work_counters(), waited);
+    assert_eq!(ctx.map_readback(&buffer_ticket).unwrap(), [1; 8]);
+    assert_eq!(ctx.map_readback(&texture_ticket).unwrap(), [2; 8]);
+    assert!(ctx.map_readback(&texture_ticket).is_err());
+    assert_eq!(
+        ctx.work_counters().since(staged),
+        GpuWorkCounters {
+            readback_bytes: 16,
+            submissions: 1,
+            waits: 1,
+            readback_maps: 2,
+            ..start
+        }
+    );
+    assert_eq!(start.since(ctx.work_counters()), start);
+
+    let before_latched_failure = ctx.work_counters();
+    ctx.inject_next_post_submit_scope_error(ScopeErrorInject::Validation);
+    let empty_submission = ctx.submit().unwrap();
+    assert!(ctx.wait(empty_submission, None).is_err());
+    assert_eq!(
+        ctx.work_counters().since(before_latched_failure),
+        GpuWorkCounters {
+            submissions: 1,
+            ..start
+        }
+    );
+    let before_reopen = ctx.work_counters();
+    ctx.reopen_synthetic(
+        &CapabilityRequest::diagnose_default(),
+        sample_adapter(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ctx.work_counters(), before_reopen);
 }
 
 #[test]

@@ -3,8 +3,8 @@
 //! capacity rows once per accepted update; densify growth/reset remains S13.
 use crate::native_update::error;
 use crate::{
-    NativeDeviceBias, NativeFp32Optimizer, NativeFp32UpdateConfig, NativeUpdateBounds,
-    NativeUpdateBudget, ReferenceSplatModel, capture_native_device_bias,
+    Level1QuantStorage, NativeDeviceBias, NativeFp32Optimizer, NativeFp32UpdateConfig,
+    NativeUpdateBounds, NativeUpdateBudget, ReferenceSplatModel, capture_native_device_bias,
 };
 use spirula_core::{CancelToken, DomainError};
 use spirula_gpu::GpuContext;
@@ -86,6 +86,22 @@ impl NativeFp32StepLifecycle {
     pub fn optimizer(&self) -> &NativeFp32Optimizer {
         &self.optimizer
     }
+
+    pub(crate) fn optimizer_mut(&mut self) -> &mut NativeFp32Optimizer {
+        &mut self.optimizer
+    }
+
+    pub(crate) fn publish_resident_step(&mut self, next: i32) {
+        debug_assert_eq!(self.logical_step.checked_add(1), Some(next));
+        self.logical_step = next;
+    }
+
+    pub(crate) fn stage_refinement(&self, cancel: &CancelToken) -> Result<Self, DomainError> {
+        Ok(Self {
+            optimizer: self.optimizer.stage_refinement(cancel)?,
+            logical_step: self.logical_step,
+        })
+    }
     pub fn steps(&self) -> &[i32] {
         self.optimizer.steps()
     }
@@ -112,7 +128,7 @@ impl NativeFp32StepLifecycle {
         }
     }
     /// Next committed logical step, or refuse before any dispatch/publish.
-    fn next_logical_step(&self) -> Result<i32, DomainError> {
+    pub(crate) fn next_logical_step(&self) -> Result<i32, DomainError> {
         self.logical_step
             .checked_add(1)
             .ok_or_else(|| error("committed logical step overflow"))
@@ -123,10 +139,50 @@ impl NativeFp32StepLifecycle {
         model: &mut ReferenceSplatModel,
         grad: &mut NativeModelGradients,
         radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        bias: Option<&NativeDeviceBias>,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_cpu_inner(model, grad, radii, config, budget, cancel, bias, None)
+    }
+
+    /// CPU lifecycle update that publishes level-1 packed quant with the model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cpu_level1(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        bias: Option<&NativeDeviceBias>,
+        quant: &mut Level1QuantStorage,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_cpu_inner(
+            model,
+            grad,
+            radii,
+            config,
+            budget,
+            cancel,
+            bias,
+            Some(quant),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_cpu_inner(
+        &mut self,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
         mut config: NativeFp32UpdateConfig,
         budget: NativeUpdateBudget,
         cancel: &CancelToken,
         bias: Option<&NativeDeviceBias>,
+        quant: Option<&mut Level1QuantStorage>,
     ) -> Result<NativeUpdateBounds, DomainError> {
         if !config.per_splat_steps {
             return Err(error("lifecycle owner requires per_splat_steps"));
@@ -141,20 +197,36 @@ impl NativeFp32StepLifecycle {
         }
         let ages = self.optimizer.candidate_pre_step_ages(cancel)?;
         config.per_splat_steps = true;
-        let bounds = self.optimizer.update_cpu_with_pre_step_ages(
-            model,
-            grad,
-            radii,
-            config,
-            budget,
-            cancel,
-            bias,
-            &ages,
-            ages.capacity(),
-        )?;
+        let bounds = if let Some(storage) = quant {
+            self.optimizer.update_cpu_with_pre_step_ages_level1(
+                model,
+                grad,
+                radii,
+                config,
+                budget,
+                cancel,
+                bias,
+                &ages,
+                ages.capacity(),
+                storage,
+            )?
+        } else {
+            self.optimizer.update_cpu_with_pre_step_ages(
+                model,
+                grad,
+                radii,
+                config,
+                budget,
+                cancel,
+                bias,
+                &ages,
+                ages.capacity(),
+            )?
+        };
         self.logical_step = next_logical;
         Ok(bounds)
     }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_gpu(
         &mut self,
@@ -166,6 +238,37 @@ impl NativeFp32StepLifecycle {
         budget: NativeUpdateBudget,
         cancel: &CancelToken,
     ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_gpu_inner(ctx, model, grad, radii, config, budget, cancel, None)
+    }
+
+    /// GPU lifecycle update that publishes level-1 packed quant with the model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_gpu_level1(
+        &mut self,
+        ctx: &mut GpuContext,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        quant: &mut Level1QuantStorage,
+    ) -> Result<NativeUpdateBounds, DomainError> {
+        self.update_gpu_inner(ctx, model, grad, radii, config, budget, cancel, Some(quant))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_gpu_inner(
+        &mut self,
+        ctx: &mut GpuContext,
+        model: &mut ReferenceSplatModel,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+        quant: Option<&mut Level1QuantStorage>,
+    ) -> Result<NativeUpdateBounds, DomainError> {
         if !config.per_splat_steps {
             return Err(error("lifecycle owner requires per_splat_steps"));
         }
@@ -175,11 +278,24 @@ impl NativeFp32StepLifecycle {
                 "lifecycle scalar_step must equal committed logical_step+1",
             ));
         }
-        let bounds = self
-            .optimizer
-            .update_gpu_pre_step(ctx, model, grad, radii, config, budget, cancel)?;
+        let bounds = if let Some(storage) = quant {
+            self.optimizer.update_gpu_pre_step_level1(
+                ctx, model, grad, radii, config, budget, cancel, storage,
+            )?
+        } else {
+            self.optimizer
+                .update_gpu_pre_step(ctx, model, grad, radii, config, budget, cancel)?
+        };
         self.logical_step = next_logical;
         Ok(bounds)
+    }
+
+    pub(crate) fn rebind_optimizer_identity(
+        &mut self,
+        model: &ReferenceSplatModel,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        self.optimizer.rebind_identity(model, cancel)
     }
     /// Device pow snapshot for the active-count prefix of the next ages.
     pub fn capture_device_bias_for_next(

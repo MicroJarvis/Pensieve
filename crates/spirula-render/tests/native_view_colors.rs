@@ -79,13 +79,29 @@ fn gpu_matches_native_slang_components() {
         .collect();
     let (outputs, metrics) = GpuViewColor::run(
         &mut ctx,
-        &inputs,
+        inputs,
         ViewColorOptions::default(),
         &CancelToken::new(),
     )
     .unwrap();
     let mut max = 0.0f32;
     for (i, (actual, case)) in outputs.iter().zip(cases).enumerate() {
+        let input = input(case, &values[i]);
+        let row_words = input.row.len() as u64;
+        let before = ctx.work_counters();
+        let (compact, _) = GpuViewColor::run(
+            &mut ctx,
+            vec![None, Some(input), None],
+            ViewColorOptions::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let work = ctx.work_counters().since(before);
+        assert_eq!(work.upload_bytes, 16 + 3 * (12 + row_words) * 4);
+        assert_eq!(work.readback_bytes, 3 * (9 + row_words) * 4);
+        assert!(flatten(&compact[0]).iter().all(|v| v.to_bits() == 0));
+        assert!(flatten(&compact[2]).iter().all(|v| v.to_bits() == 0));
+        assert_eq!(flatten(&compact[1]), flatten(actual), "GPU case {i}");
         for (slot, (a, b)) in flatten(actual)
             .iter()
             .zip(bits(&case["output_bits"]))
@@ -100,6 +116,88 @@ fn gpu_matches_native_slang_components() {
         }
     }
     eprintln!("native GPU color max error {max}, {metrics:?}");
+}
+
+#[test]
+fn encoded_color_chunks_share_a_submission_and_preserve_the_fixed_stride() {
+    let mut ctx =
+        match spirula_gpu::GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "required GPU: {error:?}"
+                );
+                return;
+            }
+        };
+    let basis = ColorBasis::try_new(3, 0).unwrap().activate_sh(2);
+    let row = [0.01; 45];
+    let input = ViewColorInput {
+        basis,
+        direction: Vector3::new(0.2, -0.3, -2.0),
+        dc: Vector3::new(0.2, 0.3, 0.4),
+        row: &row,
+        upstream: Vector3::new(0.1, -0.2, 0.3),
+    };
+    let cancel = CancelToken::new();
+    let options = ViewColorOptions::default();
+    let (staged, _) = GpuViewColor::run(&mut ctx, vec![Some(input)], options, &cancel).unwrap();
+    let before = ctx.work_counters();
+    let visible =
+        GpuViewColor::encode_chunk(&mut ctx, vec![Some(input)], row.len(), options, &cancel)
+            .unwrap();
+    let pending = ctx.pending_resource_counts();
+    assert!(pending.commands > 0);
+    assert!(
+        GpuViewColor::encode_chunk(&mut ctx, vec![Some(input)], row.len() - 1, options, &cancel,)
+            .is_err()
+    );
+    assert_eq!(ctx.pending_resource_counts().commands, pending.commands);
+    ctx.set_resource_budget(Some(ctx.resource_accounting().current_bytes));
+    assert!(
+        GpuViewColor::encode_chunk(&mut ctx, vec![None; 2], row.len(), options, &cancel).is_err()
+    );
+    assert_eq!(ctx.pending_resource_counts().commands, pending.commands);
+    ctx.set_resource_budget(Some(options.max_gpu_bytes));
+    let culled =
+        GpuViewColor::encode_chunk(&mut ctx, vec![None; 2], row.len(), options, &cancel).unwrap();
+    let work = ctx.work_counters().since(before);
+    assert_eq!(
+        (
+            work.submissions,
+            work.waits,
+            work.readback_maps,
+            work.readback_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(culled.coefficient_words(), row.len());
+    assert_eq!(culled.rows(), 2);
+    assert_eq!(culled.output_bytes(), 2 * visible.output_bytes());
+    let visible_ticket = ctx
+        .readback_buffer(visible.output(), 0, visible.output_bytes())
+        .unwrap();
+    let culled_ticket = ctx
+        .readback_buffer(culled.output(), 0, culled.output_bytes())
+        .unwrap();
+    let done = ctx.submit().unwrap();
+    ctx.wait(done, Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let bytes = ctx.map_readback(&visible_ticket).unwrap();
+    assert_eq!(bytes.len() as u64, visible.output_bytes());
+    for (actual, expected) in bytes.as_chunks::<4>().0.iter().zip(flatten(&staged[0])) {
+        assert_eq!(*actual, expected.to_le_bytes());
+    }
+    assert!(
+        ctx.map_readback(&culled_ticket)
+            .unwrap()
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    assert_eq!(ctx.work_counters().since(before).submissions, 1);
+    drop((visible, culled, visible_ticket, culled_ticket));
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
 }
 
 #[test]
@@ -151,7 +249,7 @@ fn invalid_color_inputs_culled_rows_and_failure_recovery() {
     assert!(
         GpuViewColor::run(
             &mut ctx,
-            &[Some(input)],
+            vec![Some(input)],
             ViewColorOptions {
                 max_host_bytes: 1,
                 ..options
@@ -163,10 +261,10 @@ fn invalid_color_inputs_culled_rows_and_failure_recovery() {
     assert_eq!(ctx.resource_accounting().peak_bytes, peak);
     let canceled = CancelToken::new();
     canceled.request(spirula_core::CancelReason::User);
-    assert!(GpuViewColor::run(&mut ctx, &[Some(input)], options, &canceled).is_err());
+    assert!(GpuViewColor::run(&mut ctx, vec![Some(input)], options, &canceled).is_err());
     assert_eq!(ctx.resource_accounting().peak_bytes, peak);
     ctx.inject_next_wait_timeout();
-    assert!(GpuViewColor::run(&mut ctx, &[Some(input)], options, &cancel).is_err());
+    assert!(GpuViewColor::run(&mut ctx, vec![Some(input)], options, &cancel).is_err());
     assert!(ctx.retained_submission_count() > 0);
     ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
         .unwrap();
@@ -176,13 +274,14 @@ fn invalid_color_inputs_culled_rows_and_failure_recovery() {
         current_bytes: Some(0),
         budget_bytes: Some(1),
     });
-    assert!(GpuViewColor::run(&mut ctx, &[Some(input)], options, &cancel).is_err());
+    assert!(GpuViewColor::run(&mut ctx, vec![Some(input)], options, &cancel).is_err());
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
     ctx.inject_next_submit_error();
-    assert!(GpuViewColor::run(&mut ctx, &[Some(input)], options, &cancel).is_err());
+    assert!(GpuViewColor::run(&mut ctx, vec![Some(input)], options, &cancel).is_err());
     assert_eq!(ctx.pending_resource_counts().commands, 0);
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
-    let (outputs, _) = GpuViewColor::run(&mut ctx, &[None, Some(input)], options, &cancel).unwrap();
+    let (outputs, _) =
+        GpuViewColor::run(&mut ctx, vec![None, Some(input)], options, &cancel).unwrap();
     assert!(flatten(&outputs[0]).iter().all(|v| v.to_bits() == 0));
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
     let mut bad_row = row;
@@ -190,7 +289,7 @@ fn invalid_color_inputs_culled_rows_and_failure_recovery() {
     assert!(
         GpuViewColor::run(
             &mut ctx,
-            &[Some(ViewColorInput {
+            vec![Some(ViewColorInput {
                 row: &bad_row,
                 ..input
             })],

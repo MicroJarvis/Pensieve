@@ -120,7 +120,7 @@ P5-F02 只有 S00–S11 的全部适用条款通过才可关闭。
 | S09.1 常驻设备状态 | train 拥有模型/梯度/moments/counter，render 提供不透明设备前后向句柄，gpu 限定 family/version/layout/context；loss→VJP→optim 共享 buffer | 无每阶段全量 host 往返；每步上传/读回/同步及峰值报告；f64 host update 只保留诊断用途 |
 | S09.2 提交/失败契约 | 更新 TrainingStep 的可继续性约定：提交前失败可重试，原地更新后失败标记 run 不可继续并要求完整恢复；application 保持唯一终态 owner | 在每个 GPU submit/wait/readback/update 边界注入故障；sampler 与模型不会错一帧；禁止只回滚游标继续 |
 | S10.1 appearance 状态 | 背景模式、transfer/gamut、PPISP、bilateral grid affine/ppisp/loglinear、EXIF exposure/per-camera/warp-slot；初始化/forward/VJP/update/eval bypass 成套实现 | 独立 LR/warmup/Adam或AdaGrad/TV 等正则，全部计入预算与快照；逐相机隔离、饱和/HDR golden |
-| S11.1 编码与量化 | 非 fused FP32 先验收；再实现参考实际 4/8/16/32-bit 图像/梯度/SH/optimizer 编码，bounds、rounding、尾块、共享 word 写规则 | codec 精确一致与前处理误差分报；f16 不可用时仅允许已证明等价的打包方案；无静默 FP32 替代 |
+| S11.1 编码与量化 | 非 fused FP32 先验收；再实现参考实际 4/8/16/32-bit 图像/梯度/SH/optimizer 编码，bounds、rounding、尾块、共享 word 写规则。[图像 FP16 存储边界](native-image16.md)已提供 host RTE pack/unpack、偶数像素尾块与 owner render→loss 选择缝（q=1 准入仍关）；梯度/SH/optimizer 编码另任务 | codec 精确一致与前处理误差分报；f16 不可用时仅允许已证明等价的打包方案；无静默 FP32 替代 |
 | S11.2 执行变体 | fused projection-bwd-optim、split/packed 的顺序/counter/scratch 生命周期按生产分支接入；offload 等参考拒绝项不另造算法 | 每路径对应 golden；counter 一步一次；fused 与非 fused 分别验收，不要求它们天然位级一致 |
 
 此批允许先得到“固定点数、FP32、非 fused 的受控对齐”检查点，随后必须完成

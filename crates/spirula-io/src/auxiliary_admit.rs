@@ -7,27 +7,38 @@
 //! bounded source RGB8 header proof because `background_mode=color` configures
 //! `composite_alpha` independently of `load_masks`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
+use std::mem::size_of;
 use std::path::{Component, Path, PathBuf};
 
-use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
+use sha2::{Digest, Sha256};
+use spirula_core::{CameraModel, CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
 
 use crate::colmap::types::{DatasetFormat, LoadedFrame, ParsedDataset};
-use crate::image_orient::MAX_ENCODED_BYTES;
+use crate::image_orient::{MAX_ENCODED_BYTES, jpeg_has_exif};
 use crate::image_probe::{ensure_pixel_budget, is_jpeg, is_png};
+use crate::prepared::{
+    FrameContent, PREPARE_HASH_SCRATCH_BYTES, PreparedDataset, scan_image, verified_image_bytes,
+};
 
 const AUX_EXTS: [&str; 6] = [".png", ".PNG", ".jpg", ".JPG", ".jpeg", ".JPEG"];
 const HEADER_READ_CHUNK: usize = 64 * 1024;
 
-fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
+pub(crate) fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
         .expect("aux admit")
         .with_context(ContextKey::Field, field)
         .expect("field")
 }
 
-fn err_path(code: ErrorCode, field: &str, path: &Path, message: impl Into<String>) -> DomainError {
+pub(crate) fn err_path(
+    code: ErrorCode,
+    field: &str,
+    path: &Path,
+    message: impl Into<String>,
+) -> DomainError {
     err(code, field, message)
         .with_context(ContextKey::Path, path.display().to_string())
         .expect("path")
@@ -44,6 +55,100 @@ pub struct AbsentAuxiliaryAdmission {
     pub normal_weight_active: bool,
 }
 
+/// Evidence required to resolve the default input options on the COLMAP route.
+#[derive(Clone, Copy, Debug)]
+pub struct ColmapInputDefaults {
+    pub jpeg_color: bool,
+    pub exif_orient: bool,
+    pub spherical_warp: bool,
+}
+
+/// Verify default color and identity-only preprocessing against prepared inputs.
+pub fn admit_colmap_input_defaults(
+    prepared: &PreparedDataset,
+    defaults: ColmapInputDefaults,
+    cancel: &CancelToken,
+    host_budget: u64,
+) -> Result<(), DomainError> {
+    cancel.check()?;
+    if !(defaults.jpeg_color || defaults.exif_orient || defaults.spherical_warp) {
+        return Ok(());
+    }
+    let dataset = prepared.dataset();
+    if dataset.format != DatasetFormat::Colmap {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "input_pipeline",
+            "default input metadata admission currently requires COLMAP",
+        ));
+    }
+    if defaults.jpeg_color && dataset.frames.is_empty() {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "color_space",
+            "default color admission requires JPEG source frames",
+        ));
+    }
+    for (frame, content) in dataset.frames.iter().zip(prepared.frame_contents()) {
+        cancel.check()?;
+        if defaults.spherical_warp && frame.model != CameraModel::Pinhole {
+            return Err(err_path(
+                ErrorCode::UnimplementedOption,
+                "warp_spherical_to_pinhole",
+                &frame.path,
+                "identity spherical-warp admission requires pinhole cameras",
+            ));
+        }
+        let is_jpeg_path = frame
+            .path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
+            });
+        if defaults.jpeg_color && !is_jpeg_path {
+            return Err(err_path(
+                ErrorCode::UnimplementedOption,
+                "color_space",
+                &frame.path,
+                "default Rec.709/nonlinear color admission requires JPEG source frames",
+            ));
+        }
+        if is_jpeg_path && (defaults.jpeg_color || defaults.exif_orient) {
+            if content
+                .encoded_len
+                .saturating_add(PREPARE_HASH_SCRATCH_BYTES)
+                > host_budget
+            {
+                return Err(err_path(
+                    ErrorCode::AllocationFailed,
+                    "input_metadata_bytes",
+                    &frame.path,
+                    "prepared JPEG metadata proof exceeds the host budget",
+                ));
+            }
+            let bytes = verified_image_bytes(&frame.path, content, cancel)?;
+            if !is_jpeg(&bytes) {
+                return Err(err_path(
+                    ErrorCode::UnimplementedOption,
+                    "input_pipeline",
+                    &frame.path,
+                    "default input metadata requires JPEG bytes for a JPEG source path",
+                ));
+            }
+            if defaults.exif_orient && jpeg_has_exif(&bytes)? {
+                return Err(err_path(
+                    ErrorCode::UnimplementedOption,
+                    "exif_orientation",
+                    &frame.path,
+                    "identity EXIF orient admission requires JPEGs without an EXIF APP1 segment",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Admit the absent-modality case for formal configured native train.
 ///
 /// Preserves config flags. Rejects present/active COLMAP sidecars and
@@ -56,6 +161,32 @@ pub fn admit_absent_auxiliary_inputs(
     config: &TrainConfig,
     cancel: &CancelToken,
     header_budget_bytes: u64,
+) -> Result<AbsentAuxiliaryAdmission, DomainError> {
+    admit_auxiliary_inputs(dataset, config, cancel, header_budget_bytes, true)
+}
+
+/// Check the remaining auxiliary input rules after resolving prepared masks.
+pub fn admit_prepared_auxiliary_inputs(
+    prepared: &PreparedDataset,
+    config: &TrainConfig,
+    cancel: &CancelToken,
+    header_budget_bytes: u64,
+) -> Result<AbsentAuxiliaryAdmission, DomainError> {
+    admit_auxiliary_inputs(
+        prepared.dataset(),
+        config,
+        cancel,
+        header_budget_bytes,
+        !prepared.colmap_masks_probed(),
+    )
+}
+
+fn admit_auxiliary_inputs(
+    dataset: &ParsedDataset,
+    config: &TrainConfig,
+    cancel: &CancelToken,
+    header_budget_bytes: u64,
+    reject_mask_files: bool,
 ) -> Result<AbsentAuxiliaryAdmission, DomainError> {
     cancel.check()?;
     let depth_weight_active = config.depth_supervision_weight > 0.0;
@@ -91,7 +222,7 @@ pub fn admit_absent_auxiliary_inputs(
         validate_relative_option(&config.normal_dir, "normal_dir")?;
         validate_relative_option(&config.image_dir, "image_dir")?;
 
-        let mask_dir = if need_mask_files {
+        let mask_dir = if need_mask_files && reject_mask_files {
             resolve_optional_aux_dir(&dataset.dataset_dir.join(&config.mask_dir), "mask_dir")?
         } else {
             None
@@ -128,26 +259,18 @@ pub fn admit_absent_auxiliary_inputs(
             if let Some(dir) = depth_dir.as_deref()
                 && let Some(path) = find_aux_file(dir, &aux_name, "depth", cancel)?
             {
-                return Err(err_path(
-                    ErrorCode::UnimplementedOption,
-                    "load_depths",
-                    &path,
-                    format!(
-                        "formal native train found active depth sidecar for aux name `{aux_name}` with depth_supervision_weight>0; aux consumers are not admitted"
-                    ),
-                ));
+                // Active depth is consumed by FT4 depth supervision / geometry.
+                // Keep scanning so later frames still prove RGB8 headers; path
+                // maps are resolved by `admit_active_depth_sidecars`.
+                let _ = path;
             }
             if let Some(dir) = normal_dir.as_deref()
                 && let Some(path) = find_aux_file(dir, &aux_name, "normal", cancel)?
             {
-                return Err(err_path(
-                    ErrorCode::UnimplementedOption,
-                    "load_normals",
-                    &path,
-                    format!(
-                        "formal native train found active normal sidecar for aux name `{aux_name}` with normal supervision weight>0; aux consumers are not admitted"
-                    ),
-                ));
+                // Active normal is consumed by FT4 normal supervision / geometry.
+                // Keep scanning so later frames still prove RGB8 headers; path
+                // maps are resolved by `admit_active_normal_sidecars`.
+                let _ = path;
             }
         }
     }
@@ -160,7 +283,7 @@ pub fn admit_absent_auxiliary_inputs(
     Ok(outcome)
 }
 
-fn validate_relative_option(value: &str, field: &str) -> Result<(), DomainError> {
+pub(crate) fn validate_relative_option(value: &str, field: &str) -> Result<(), DomainError> {
     let path = Path::new(value);
     if value.is_empty() || path.as_os_str().is_empty() {
         return Err(err(
@@ -191,7 +314,10 @@ fn validate_relative_option(value: &str, field: &str) -> Result<(), DomainError>
     Ok(())
 }
 
-fn resolve_optional_aux_dir(path: &Path, field: &str) -> Result<Option<PathBuf>, DomainError> {
+pub(crate) fn resolve_optional_aux_dir(
+    path: &Path,
+    field: &str,
+) -> Result<Option<PathBuf>, DomainError> {
     match fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(err_path(
@@ -205,7 +331,7 @@ fn resolve_optional_aux_dir(path: &Path, field: &str) -> Result<Option<PathBuf>,
     }
 }
 
-fn lexical_normal(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -240,7 +366,7 @@ fn relative_under(path: &Path, dir: &Path) -> Option<PathBuf> {
     Some(rel.to_path_buf())
 }
 
-fn frame_aux_rel_name(
+pub(crate) fn frame_aux_rel_name(
     frame: &LoadedFrame,
     image_dir: &Path,
     dataset_dir: &Path,
@@ -294,9 +420,80 @@ fn frame_aux_rel_name(
     Ok(text)
 }
 
+/// Pinned `TrainerCore` depth/normal activity: file on disk with positive weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrainerCoreAuxActivity {
+    pub has_depth: bool,
+    pub has_normal: bool,
+}
+
+/// Probe whether depth/normal supervision sidecars exist on train frames.
+///
+/// Matches pinned `TrainerCore` (`has_depth` / `has_normal`) for geometry gating.
+/// Absent files leave the corresponding flag false even when config weights are positive.
+pub fn probe_trainer_core_aux_activity(
+    dataset: &ParsedDataset,
+    config: &TrainConfig,
+    cancel: &CancelToken,
+) -> Result<TrainerCoreAuxActivity, DomainError> {
+    cancel.check()?;
+    let depth_weight_active = config.load_depths && config.depth_supervision_weight > 0.0;
+    let normal_weight_active = config.load_normals
+        && (config.normal_supervision_weight > 0.0
+            || config.median_normal_supervision_weight > 0.0);
+    if !depth_weight_active && !normal_weight_active {
+        return Ok(TrainerCoreAuxActivity::default());
+    }
+    if dataset.format != DatasetFormat::Colmap {
+        return Ok(TrainerCoreAuxActivity::default());
+    }
+    validate_relative_option(&config.depth_dir, "depth_dir")?;
+    validate_relative_option(&config.normal_dir, "normal_dir")?;
+    validate_relative_option(&config.image_dir, "image_dir")?;
+    let image_dir = lexical_normal(&dataset.dataset_dir.join(&config.image_dir));
+    let dataset_dir = lexical_normal(&dataset.dataset_dir);
+    let depth_dir = if depth_weight_active {
+        resolve_optional_aux_dir(&dataset.dataset_dir.join(&config.depth_dir), "depth_dir")?
+    } else {
+        None
+    };
+    let normal_dir = if normal_weight_active {
+        resolve_optional_aux_dir(&dataset.dataset_dir.join(&config.normal_dir), "normal_dir")?
+    } else {
+        None
+    };
+    let mut out = TrainerCoreAuxActivity::default();
+    for &frame_index in &dataset.split.train {
+        cancel.check()?;
+        if frame_index >= dataset.frames.len() {
+            continue;
+        }
+        let frame = &dataset.frames[frame_index];
+        let Ok(aux_name) = frame_aux_rel_name(frame, &image_dir, &dataset_dir) else {
+            continue;
+        };
+        if !out.has_depth
+            && let Some(dir) = depth_dir.as_deref()
+            && find_aux_file(dir, &aux_name, "depth", cancel)?.is_some()
+        {
+            out.has_depth = true;
+        }
+        if !out.has_normal
+            && let Some(dir) = normal_dir.as_deref()
+            && find_aux_file(dir, &aux_name, "normal", cancel)?.is_some()
+        {
+            out.has_normal = true;
+        }
+        if out.has_depth && out.has_normal {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Pinned `DatasetCommon.cpp::find_aux_file` candidate order. `aux_dir` must
 /// already be a confirmed directory from [`resolve_optional_aux_dir`].
-fn find_aux_file(
+pub(crate) fn find_aux_file(
     aux_dir: &Path,
     rel_name: &str,
     suffix_tag: &str,
@@ -348,6 +545,501 @@ fn find_aux_file(
     probe_aux_candidate(aux_dir, &tagged)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedGeometrySidecar {
+    pub path: PathBuf,
+    pub encoded_len: u64,
+    hash: Option<[u8; 32]>,
+}
+
+pub type AdmittedDepthSidecar = AdmittedGeometrySidecar;
+pub type AdmittedNormalSidecar = AdmittedGeometrySidecar;
+
+impl AdmittedGeometrySidecar {
+    pub fn read_verified(&self, cancel: &CancelToken) -> Result<Vec<u8>, DomainError> {
+        let hash = self.hash.ok_or_else(|| {
+            err_path(
+                ErrorCode::InvalidState,
+                "geometry_sidecar",
+                &self.path,
+                "sidecar content has not been bound",
+            )
+        })?;
+        let content = FrameContent {
+            transform: Default::default(),
+            encoded_len: self.encoded_len,
+            hash,
+        };
+        let mut bytes = Vec::new();
+        scan_image(
+            &self.path,
+            Some(&content),
+            cancel,
+            Some(&mut bytes),
+            &mut [0; 4096],
+        )?;
+        Ok(bytes)
+    }
+}
+
+pub fn bind_geometry_sidecar_contents(
+    sidecars: &mut BTreeMap<usize, AdmittedGeometrySidecar>,
+    cancel: &CancelToken,
+) -> Result<[u8; 32], DomainError> {
+    let mut scratch = [0; 4096];
+    let mut hasher = Sha256::new();
+    hasher.update((sidecars.len() as u64).to_le_bytes());
+    for (&index, side) in sidecars.iter_mut() {
+        let content = scan_image(&side.path, None, cancel, None, &mut scratch)?;
+        if content.encoded_len != side.encoded_len {
+            return Err(err_path(
+                ErrorCode::IntegrityMismatch,
+                "geometry_sidecar",
+                &side.path,
+                "geometry sidecar changed size after admission",
+            ));
+        }
+        side.hash = Some(content.hash);
+        hasher.update((index as u64).to_le_bytes());
+        hasher.update(content.hash);
+    }
+    cancel.check()?;
+    Ok(hasher.finalize().into())
+}
+
+/// Path-table retained bytes for admitted depth sidecars (capacities + keys).
+pub fn depth_sidecar_path_table_bytes(
+    sidecars: &std::collections::BTreeMap<usize, AdmittedDepthSidecar>,
+) -> Result<u64, DomainError> {
+    let mut total = 0u64;
+    for (idx, side) in sidecars {
+        let key = u64::try_from(size_of::<usize>()).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "depth_path_table",
+                "usize width unsupported",
+            )
+        })?;
+        let path = u64::try_from(side.path.capacity()).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "depth_path_table",
+                "depth path capacity unsupported",
+            )
+        })?;
+        let entry = key
+            .checked_add(path)
+            .and_then(|v| v.checked_add(size_of::<AdmittedDepthSidecar>() as u64))
+            .and_then(|v| v.checked_add(48))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "depth_path_table",
+                    "depth path table entry overflow",
+                )
+            })?;
+        let _ = idx;
+        total = total.checked_add(entry).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "depth_path_table",
+                "depth path table overflow",
+            )
+        })?;
+    }
+    Ok(total)
+}
+
+/// Resolve optional per-train-frame depth sidecars for active depth supervision.
+///
+/// Requires COLMAP, `load_depths`, and `depth_supervision_weight>0`. At least one
+/// train frame must have a discoverable grayscale PNG16 under `depth_dir`.
+/// Missing frames stay absent and use a zero-plane sentinel at step time.
+pub fn admit_active_depth_sidecars(
+    dataset: &ParsedDataset,
+    config: &TrainConfig,
+    cancel: &CancelToken,
+) -> Result<std::collections::BTreeMap<usize, AdmittedDepthSidecar>, DomainError> {
+    cancel.check()?;
+    if !(config.load_depths && config.depth_supervision_weight > 0.0) {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    if dataset.format != DatasetFormat::Colmap {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "auxiliary_inputs",
+            format!(
+                "active depth sidecars are only admitted for COLMAP datasets; got {}",
+                dataset.format.as_str()
+            ),
+        ));
+    }
+    validate_relative_option(&config.depth_dir, "depth_dir")?;
+    validate_relative_option(&config.image_dir, "image_dir")?;
+    let depth_dir =
+        resolve_optional_aux_dir(&dataset.dataset_dir.join(&config.depth_dir), "depth_dir")?
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::NotFound,
+                    "depth_dir",
+                    format!(
+                        "depth_dir `{}` is missing while depth_supervision_weight>0",
+                        config.depth_dir
+                    ),
+                )
+            })?;
+    let image_dir = lexical_normal(&dataset.dataset_dir.join(&config.image_dir));
+    let dataset_dir = lexical_normal(&dataset.dataset_dir);
+    let mut out = std::collections::BTreeMap::new();
+    for &frame_index in &dataset.split.train {
+        cancel.check()?;
+        if frame_index >= dataset.frames.len() {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "train_split",
+                "train split references unknown frame index",
+            ));
+        }
+        let frame = &dataset.frames[frame_index];
+        let aux_name = frame_aux_rel_name(frame, &image_dir, &dataset_dir)?;
+        let Some(path) = find_aux_file(&depth_dir, &aux_name, "depth", cancel)? else {
+            continue;
+        };
+        let meta = fs::metadata(&path).map_err(|e| {
+            err_path(
+                ErrorCode::ReadFailed,
+                "depth",
+                &path,
+                format!("stat depth sidecar: {e}"),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(err_path(
+                ErrorCode::InvalidArgument,
+                "depth",
+                &path,
+                "depth sidecar must be a regular file",
+            ));
+        }
+        let encoded_len = meta.len();
+        if encoded_len > MAX_ENCODED_BYTES {
+            return Err(err_path(
+                ErrorCode::ValueOutOfRange,
+                "encoded_bytes",
+                &path,
+                format!("{encoded_len} exceeds MAX_ENCODED_BYTES ({MAX_ENCODED_BYTES})"),
+            ));
+        }
+        let (dw, dh) = prove_png16_grayscale_depth_header(&path, encoded_len, cancel)?;
+        if dw != frame.width || dh != frame.height {
+            return Err(err_path(
+                ErrorCode::UnimplementedOption,
+                "depth",
+                &path,
+                format!(
+                    "GT depth {dw}x{dh} does not match render frame {}x{}; shared resampling is not implemented",
+                    frame.width, frame.height
+                ),
+            ));
+        }
+        out.insert(
+            frame_index,
+            AdmittedDepthSidecar {
+                path,
+                encoded_len,
+                hash: None,
+            },
+        );
+    }
+    if out.is_empty() {
+        return Err(err(
+            ErrorCode::NotFound,
+            "load_depths",
+            format!(
+                "no train-split depth sidecars found under {} while depth_supervision_weight>0",
+                depth_dir.display()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// Path-table retained bytes for admitted normal sidecars (capacities + keys).
+pub fn normal_sidecar_path_table_bytes(
+    sidecars: &std::collections::BTreeMap<usize, AdmittedNormalSidecar>,
+) -> Result<u64, DomainError> {
+    let mut total = 0u64;
+    for (idx, side) in sidecars {
+        let key = u64::try_from(size_of::<usize>()).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "normal_path_table",
+                "usize width unsupported",
+            )
+        })?;
+        let path = u64::try_from(side.path.capacity()).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "normal_path_table",
+                "normal path capacity unsupported",
+            )
+        })?;
+        let entry = key
+            .checked_add(path)
+            .and_then(|v| v.checked_add(size_of::<AdmittedNormalSidecar>() as u64))
+            .and_then(|v| v.checked_add(48))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "normal_path_table",
+                    "normal path table entry overflow",
+                )
+            })?;
+        let _ = idx;
+        total = total.checked_add(entry).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "normal_path_table",
+                "normal path table overflow",
+            )
+        })?;
+    }
+    Ok(total)
+}
+
+/// Resolve optional per-train-frame normal sidecars for active normal supervision.
+///
+/// Requires COLMAP, `load_normals`, and `normal_supervision_weight>0` (median
+/// normal remains explicitly unsupported elsewhere). At least one train frame
+/// must have a discoverable RGB8 PNG under `normal_dir`. Missing frames stay
+/// absent and use a zero-plane sentinel at step time.
+pub fn admit_active_normal_sidecars(
+    dataset: &ParsedDataset,
+    config: &TrainConfig,
+    cancel: &CancelToken,
+) -> Result<std::collections::BTreeMap<usize, AdmittedNormalSidecar>, DomainError> {
+    cancel.check()?;
+    if !(config.load_normals && config.normal_supervision_weight > 0.0) {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    if dataset.format != DatasetFormat::Colmap {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "auxiliary_inputs",
+            format!(
+                "active normal sidecars are only admitted for COLMAP datasets; got {}",
+                dataset.format.as_str()
+            ),
+        ));
+    }
+    validate_relative_option(&config.normal_dir, "normal_dir")?;
+    validate_relative_option(&config.image_dir, "image_dir")?;
+    let normal_dir =
+        resolve_optional_aux_dir(&dataset.dataset_dir.join(&config.normal_dir), "normal_dir")?
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::NotFound,
+                    "normal_dir",
+                    format!(
+                        "normal_dir `{}` is missing while normal_supervision_weight>0",
+                        config.normal_dir
+                    ),
+                )
+            })?;
+    let image_dir = lexical_normal(&dataset.dataset_dir.join(&config.image_dir));
+    let dataset_dir = lexical_normal(&dataset.dataset_dir);
+    let mut out = std::collections::BTreeMap::new();
+    for &frame_index in &dataset.split.train {
+        cancel.check()?;
+        if frame_index >= dataset.frames.len() {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "train_split",
+                "train split references unknown frame index",
+            ));
+        }
+        let frame = &dataset.frames[frame_index];
+        let aux_name = frame_aux_rel_name(frame, &image_dir, &dataset_dir)?;
+        let Some(path) = find_aux_file(&normal_dir, &aux_name, "normal", cancel)? else {
+            continue;
+        };
+        let meta = fs::metadata(&path).map_err(|e| {
+            err_path(
+                ErrorCode::ReadFailed,
+                "normal",
+                &path,
+                format!("stat normal sidecar: {e}"),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(err_path(
+                ErrorCode::InvalidArgument,
+                "normal",
+                &path,
+                "normal sidecar must be a regular file",
+            ));
+        }
+        let encoded_len = meta.len();
+        if encoded_len > MAX_ENCODED_BYTES {
+            return Err(err_path(
+                ErrorCode::ValueOutOfRange,
+                "encoded_bytes",
+                &path,
+                format!("{encoded_len} exceeds MAX_ENCODED_BYTES ({MAX_ENCODED_BYTES})"),
+            ));
+        }
+        let (nw, nh) = prove_png_rgb8_normal_header(&path, encoded_len, cancel)?;
+        if nw != frame.width || nh != frame.height {
+            return Err(err_path(
+                ErrorCode::UnimplementedOption,
+                "normal",
+                &path,
+                format!(
+                    "GT normal {nw}x{nh} does not match render frame {}x{}; shared resampling is not implemented",
+                    frame.width, frame.height
+                ),
+            ));
+        }
+        out.insert(
+            frame_index,
+            AdmittedNormalSidecar {
+                path,
+                encoded_len,
+                hash: None,
+            },
+        );
+    }
+    if out.is_empty() {
+        return Err(err(
+            ErrorCode::NotFound,
+            "load_normals",
+            format!(
+                "no train-split normal sidecars found under {} while normal_supervision_weight>0",
+                normal_dir.display()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+fn prove_png_rgb8_normal_header(
+    path: &Path,
+    file_len: u64,
+    cancel: &CancelToken,
+) -> Result<(u32, u32), DomainError> {
+    cancel.check()?;
+    let mut f = File::open(path).map_err(|e| {
+        err_path(
+            ErrorCode::ReadFailed,
+            "normal",
+            path,
+            format!("open normal sidecar: {e}"),
+        )
+    })?;
+    let to_read = (file_len as usize).clamp(33, HEADER_READ_CHUNK);
+    let mut buf = vec![0u8; to_read];
+    let n = f.read(&mut buf).map_err(|e| {
+        err_path(
+            ErrorCode::ReadFailed,
+            "normal",
+            path,
+            format!("read normal header: {e}"),
+        )
+    })?;
+    buf.truncate(n);
+    if !is_png(&buf) {
+        return Err(err_path(
+            ErrorCode::UnimplementedOption,
+            "normal",
+            path,
+            "active normal admits only RGB8 PNG normal maps on this slice",
+        ));
+    }
+    if buf.len() < 33 || &buf[12..16] != b"IHDR" {
+        return Err(err_path(
+            ErrorCode::MalformedRecord,
+            "normal",
+            path,
+            "normal PNG missing IHDR",
+        ));
+    }
+    let width = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    let height = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+    let bit_depth = buf[24];
+    let color_type = buf[25];
+    ensure_pixel_budget(width, height)?;
+    if color_type != 2 || bit_depth != 8 {
+        return Err(err_path(
+            ErrorCode::UnimplementedOption,
+            "normal",
+            path,
+            format!(
+                "active normal requires PNG RGB8 (color_type=2 bit_depth=8); got color_type={color_type} bit_depth={bit_depth}"
+            ),
+        ));
+    }
+    Ok((width, height))
+}
+
+fn prove_png16_grayscale_depth_header(
+    path: &Path,
+    file_len: u64,
+    cancel: &CancelToken,
+) -> Result<(u32, u32), DomainError> {
+    cancel.check()?;
+    let mut f = File::open(path).map_err(|e| {
+        err_path(
+            ErrorCode::ReadFailed,
+            "depth",
+            path,
+            format!("open depth sidecar: {e}"),
+        )
+    })?;
+    let to_read = (file_len as usize).clamp(33, HEADER_READ_CHUNK);
+    let mut buf = vec![0u8; to_read];
+    let n = f.read(&mut buf).map_err(|e| {
+        err_path(
+            ErrorCode::ReadFailed,
+            "depth",
+            path,
+            format!("read depth header: {e}"),
+        )
+    })?;
+    buf.truncate(n);
+    if !is_png(&buf) {
+        return Err(err_path(
+            ErrorCode::UnimplementedOption,
+            "depth",
+            path,
+            "active depth admits only grayscale PNG16 depth maps on this slice",
+        ));
+    }
+    if buf.len() < 33 || &buf[12..16] != b"IHDR" {
+        return Err(err_path(
+            ErrorCode::MalformedRecord,
+            "depth",
+            path,
+            "depth PNG missing IHDR",
+        ));
+    }
+    let width = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    let height = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+    let bit_depth = buf[24];
+    let color_type = buf[25];
+    ensure_pixel_budget(width, height)?;
+    if color_type != 0 || bit_depth != 16 {
+        return Err(err_path(
+            ErrorCode::UnimplementedOption,
+            "depth",
+            path,
+            format!(
+                "active depth requires PNG16 grayscale (color_type=0 bit_depth=16); got color_type={color_type} bit_depth={bit_depth}"
+            ),
+        ));
+    }
+    Ok((width, height))
+}
+
 fn probe_aux_candidate(aux_dir: &Path, cand: &str) -> Result<Option<PathBuf>, DomainError> {
     let path = aux_dir.join(cand);
     match path.try_exists() {
@@ -362,7 +1054,7 @@ fn probe_aux_candidate(aux_dir: &Path, cand: &str) -> Result<Option<PathBuf>, Do
     }
 }
 
-fn prove_header_native_rgb8_no_alpha(
+pub(crate) fn prove_header_native_rgb8_no_alpha(
     path: &Path,
     cancel: &CancelToken,
     budget: u64,
@@ -547,6 +1239,42 @@ enum SofScan {
     Incomplete,
     Complete,
     Rejected(String),
+}
+
+pub(crate) fn prove_prepared_jpeg_rgb8(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
+    if is_jpeg(bytes) && jpeg_sof_rgb8(bytes)? == SofScan::Complete {
+        return Ok(());
+    }
+    Err(err_path(
+        ErrorCode::UnimplementedOption,
+        "exif_orientation",
+        path,
+        "COLMAP apply requires an RGB8 JPEG source",
+    ))
+}
+
+pub(crate) fn prove_prepared_rgb8(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    let valid = if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        is_jpeg(bytes) && jpeg_sof_rgb8(bytes)? == SofScan::Complete
+    } else if ext.eq_ignore_ascii_case("png") {
+        is_png(bytes) && matches!(png_rgb8_scan(bytes)?, PngScan::Complete { .. })
+    } else {
+        false
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(err_path(
+            ErrorCode::UnimplementedOption,
+            "image_type",
+            path,
+            "fixed resolution requires an RGB8 JPEG or PNG source without alpha",
+        ))
+    }
 }
 
 fn jpeg_sof_rgb8(bytes: &[u8]) -> Result<SofScan, DomainError> {
@@ -912,6 +1640,86 @@ mod tests {
     }
 
     #[test]
+    fn colmap_input_defaults_bind_jpeg_identity_and_reject_active_metadata() {
+        let temp = TempHarness::new().unwrap();
+        let path = temp.child("view.jpg").unwrap();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[100; 12], 2, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        fs::write(&path, &jpeg).unwrap();
+        let mut dataset = load_colmap_dataset(&tiny(), &ColmapLoadConfig::default(), None).unwrap();
+        dataset.frames[0].path = path.clone();
+        let defaults = ColmapInputDefaults {
+            jpeg_color: true,
+            exif_orient: true,
+            spherical_warp: true,
+        };
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset.clone(), &cancel).unwrap();
+        admit_colmap_input_defaults(&prepared, defaults, &cancel, 1 << 20).unwrap();
+
+        let exif_app1 = [
+            0xff, 0xe1, 0, 34, b'E', b'x', b'i', b'f', 0, 0, b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0,
+            0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        jpeg.splice(2..2, exif_app1);
+        fs::write(&path, jpeg).unwrap();
+        assert_eq!(
+            admit_colmap_input_defaults(&prepared, defaults, &cancel, 1 << 20)
+                .unwrap_err()
+                .code(),
+            ErrorCode::IntegrityMismatch,
+        );
+        let prepared_with_exif = PreparedDataset::prepare(dataset.clone(), &cancel).unwrap();
+        assert_eq!(
+            admit_colmap_input_defaults(&prepared_with_exif, defaults, &cancel, 1 << 20)
+                .unwrap_err()
+                .context_value(ContextKey::Field),
+            Some("exif_orientation"),
+        );
+        dataset.frames[0].model = CameraModel::Equirectangular;
+        let prepared_with_spherical = PreparedDataset::prepare(dataset, &cancel).unwrap();
+        assert_eq!(
+            admit_colmap_input_defaults(&prepared_with_spherical, defaults, &cancel, 1 << 20)
+                .unwrap_err()
+                .context_value(ContextKey::Field),
+            Some("warp_spherical_to_pinhole"),
+        );
+    }
+
+    #[test]
+    fn colmap_input_defaults_admit_local_truck_when_requested() {
+        let Some(root) = std::env::var_os("SPIRULA_TRUCK_DATASET") else {
+            return;
+        };
+        let cancel = CancelToken::new();
+        let defaults = ColmapInputDefaults {
+            jpeg_color: true,
+            exif_orient: true,
+            spherical_warp: true,
+        };
+        let config = ColmapLoadConfig {
+            eval_mode: "interval".into(),
+            split: "all".into(),
+            ..Default::default()
+        };
+        let dataset = load_colmap_dataset(Path::new(&root), &config, Some(&cancel)).unwrap();
+        let prepared = PreparedDataset::prepare(dataset, &cancel).unwrap();
+        assert_eq!(prepared.identity().frame_count, 251);
+        assert_eq!(prepared.identity().train_count, 219);
+        assert_eq!(prepared.identity().eval_count, 32);
+        admit_colmap_input_defaults(&prepared, defaults, &cancel, 1 << 20).unwrap();
+        admit_absent_auxiliary_inputs(
+            prepared.dataset(),
+            &TrainConfig::default(),
+            &cancel,
+            1 << 20,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn empty_aux_dirs_are_ordinary_absence() {
         let h = TempHarness::new().unwrap();
         let root = h.path();
@@ -1029,24 +1837,141 @@ mod tests {
         let mut cfg = supported_config();
         cfg.depth_supervision_weight = 0.0;
         admit_absent_auxiliary_inputs(&ds, &cfg, &CancelToken::new(), 1 << 20).unwrap();
+        // Weight>0 admits the absent-scan (FT4 depth consumer resolves paths).
         cfg.depth_supervision_weight = 1.0;
-        let err =
-            admit_absent_auxiliary_inputs(&ds, &cfg, &CancelToken::new(), 1 << 20).unwrap_err();
-        assert_eq!(err.context_value(ContextKey::Field), Some("load_depths"));
+        admit_absent_auxiliary_inputs(&ds, &cfg, &CancelToken::new(), 1 << 20).unwrap();
+    }
+
+    fn geometry_fixture_depth() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/images/ft4_geometry_depth_64x48.png")
+    }
+
+    fn geometry_fixture_normal() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/images/ft4_geometry_normal_64x48.png")
     }
 
     #[test]
-    fn normal_files_reject_with_default_positive_weight() {
+    fn active_depth_sidecars_require_png16_train_maps() {
+        let h = TempHarness::new().unwrap();
+        let root = h.path();
+        copy_tiny(root);
+        fs::create_dir_all(root.join("depths")).unwrap();
+        fs::copy(geometry_fixture_depth(), root.join("depths/tiny.png")).unwrap();
+        let ds = load_colmap_dataset(root, &ColmapLoadConfig::default(), None).unwrap();
+        let mut cfg = supported_config();
+        cfg.depth_supervision_weight = 0.1;
+        cfg.load_depths = true;
+        let map = admit_active_depth_sidecars(&ds, &cfg, &CancelToken::new()).unwrap();
+        assert_eq!(map.len(), ds.split.train.len());
+        let side = map.values().next().unwrap();
+        assert_eq!(side.encoded_len, fs::metadata(&side.path).unwrap().len());
+        assert!(depth_sidecar_path_table_bytes(&map).unwrap() > 0);
+    }
+
+    #[test]
+    fn active_depth_allows_missing_train_frame_sentinel() {
+        let h = TempHarness::new().unwrap();
+        let root = h.path();
+        copy_tiny(root);
+        // Two-frame tiny is uncommon; simulate by requiring at least one map and
+        // accepting a partial table when only the discovered name is present.
+        fs::create_dir_all(root.join("depths")).unwrap();
+        fs::copy(geometry_fixture_depth(), root.join("depths/tiny.png")).unwrap();
+        let ds = load_colmap_dataset(root, &ColmapLoadConfig::default(), None).unwrap();
+        let mut cfg = supported_config();
+        cfg.depth_supervision_weight = 0.1;
+        cfg.load_depths = true;
+        let map = admit_active_depth_sidecars(&ds, &cfg, &CancelToken::new()).unwrap();
+        assert!(!map.is_empty());
+    }
+
+    #[test]
+    fn active_normal_sidecars_require_rgb8_train_maps() {
         let h = TempHarness::new().unwrap();
         let root = h.path();
         copy_tiny(root);
         fs::create_dir_all(root.join("normals")).unwrap();
-        fs::write(root.join("normals/tiny.png"), b"n").unwrap();
+        fs::copy(geometry_fixture_normal(), root.join("normals/tiny.png")).unwrap();
         let ds = load_colmap_dataset(root, &ColmapLoadConfig::default(), None).unwrap();
-        let err =
-            admit_absent_auxiliary_inputs(&ds, &supported_config(), &CancelToken::new(), 1 << 20)
-                .unwrap_err();
-        assert_eq!(err.context_value(ContextKey::Field), Some("load_normals"));
+        let mut cfg = supported_config();
+        cfg.normal_supervision_weight = 0.01;
+        cfg.load_normals = true;
+        let map = admit_active_normal_sidecars(&ds, &cfg, &CancelToken::new()).unwrap();
+        assert_eq!(map.len(), ds.split.train.len());
+        let side = map.values().next().unwrap();
+        assert_eq!(side.encoded_len, fs::metadata(&side.path).unwrap().len());
+        assert!(normal_sidecar_path_table_bytes(&map).unwrap() > 0);
+    }
+
+    #[test]
+    fn active_depth_rejects_gt_render_resolution_mismatch() {
+        let h = TempHarness::new().unwrap();
+        let root = h.path();
+        copy_tiny(root);
+        fs::create_dir_all(root.join("depths")).unwrap();
+        // Valid PNG16 gray, but 1x1 ≠ tiny frame 64x48.
+        let path = root.join("depths/tiny.png");
+        let file = fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(file, 1, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 1]).unwrap();
+        drop(writer);
+        let ds = load_colmap_dataset(root, &ColmapLoadConfig::default(), None).unwrap();
+        let mut cfg = supported_config();
+        cfg.depth_supervision_weight = 0.1;
+        cfg.load_depths = true;
+        let err = admit_active_depth_sidecars(&ds, &cfg, &CancelToken::new()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UnimplementedOption);
+        assert_eq!(err.context_value(ContextKey::Field), Some("depth"));
+        assert!(
+            err.message()
+                .contains("shared resampling is not implemented"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn active_depth_rejects_oversize_encoded_file() {
+        let h = TempHarness::new().unwrap();
+        let root = h.path();
+        copy_tiny(root);
+        fs::create_dir_all(root.join("depths")).unwrap();
+        let path = root.join("depths/tiny.png");
+        // Minimal PNG signature + IHDR gray16 claiming tiny size, but file length
+        // over the encoded cap is rejected before decode.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        bytes.extend_from_slice(&(13u32).to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&[16, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // crc placeholder
+        bytes.resize((MAX_ENCODED_BYTES as usize) + 1, 0);
+        fs::write(&path, &bytes).unwrap();
+        let ds = load_colmap_dataset(root, &ColmapLoadConfig::default(), None).unwrap();
+        let mut cfg = supported_config();
+        cfg.depth_supervision_weight = 0.1;
+        cfg.load_depths = true;
+        let err = admit_active_depth_sidecars(&ds, &cfg, &CancelToken::new()).unwrap_err();
+        assert_eq!(err.context_value(ContextKey::Field), Some("encoded_bytes"));
+    }
+
+    #[test]
+    fn normal_files_admit_absent_scan_when_weight_positive() {
+        let h = TempHarness::new().unwrap();
+        let root = h.path();
+        copy_tiny(root);
+        fs::create_dir_all(root.join("normals")).unwrap();
+        fs::copy(geometry_fixture_normal(), root.join("normals/tiny.png")).unwrap();
+        let ds = load_colmap_dataset(root, &ColmapLoadConfig::default(), None).unwrap();
+        admit_absent_auxiliary_inputs(&ds, &supported_config(), &CancelToken::new(), 1 << 20)
+            .unwrap();
     }
 
     #[test]

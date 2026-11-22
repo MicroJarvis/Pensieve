@@ -79,6 +79,7 @@ pub enum TrainMode {
         eval_mode: Option<String>,
         eval_interval: Option<i32>,
         diagnostic_eval_index: Option<usize>,
+        memory_budget_bytes: Option<u64>,
     },
 }
 
@@ -136,6 +137,7 @@ where
     let mut eval_mode = None;
     let mut eval_interval = None;
     let mut diagnostic_eval_index = None;
+    let mut memory_budget_bytes = None;
     while let Some(arg) = iter.next() {
         match arg {
             "--dataset" => dataset = Some(PathBuf::from(require_value(iter, "--dataset")?)),
@@ -266,6 +268,28 @@ where
                     ))
                 })?);
             }
+            "--memory-budget-mib" => {
+                if memory_budget_bytes.is_some() {
+                    return Err(ParseError::Usage(usage_error(
+                        ErrorCode::InvalidArgument,
+                        "duplicate --memory-budget-mib",
+                    )));
+                }
+                let mib = parse_u64(
+                    require_value(iter, "--memory-budget-mib")?,
+                    "memory-budget-mib",
+                )?;
+                memory_budget_bytes = Some(
+                    mib.checked_mul(1 << 20)
+                        .filter(|bytes| *bytes > 0)
+                        .ok_or_else(|| {
+                            ParseError::Usage(usage_error(
+                                ErrorCode::ValueOutOfRange,
+                                "memory-budget-mib must fit in bytes and be positive",
+                            ))
+                        })?,
+                );
+            }
             "--help" | "-h" => return Err(ParseError::Help),
             other => {
                 return Err(ParseError::Usage(usage_error(
@@ -288,14 +312,15 @@ where
         || seed.is_some()
         || eval_mode.is_some()
         || eval_interval.is_some()
-        || diagnostic_eval_index.is_some();
+        || diagnostic_eval_index.is_some()
+        || memory_budget_bytes.is_some();
     let batch_selected = batch_size.is_some();
 
     if legacy_selected {
         if native_selected {
             return Err(ParseError::Usage(usage_error(
                 ErrorCode::InvalidArgument,
-                "cannot mix historical --out/--checkpoint/--resume with --config/--seed/--eval-mode/--eval-interval/--diagnostic-eval-index",
+                "cannot mix historical --out/--checkpoint/--resume with configured native train options",
             )));
         }
         let output = output.ok_or_else(|| {
@@ -363,6 +388,7 @@ where
             eval_mode,
             eval_interval,
             diagnostic_eval_index,
+            memory_budget_bytes,
         },
     })
 }
@@ -844,6 +870,37 @@ mod tests {
             ParseError::Usage(e) => assert_eq!(e.code(), ErrorCode::InvalidArgument),
             ParseError::Help => panic!("expected usage"),
         }
+    }
+
+    #[test]
+    fn configured_train_accepts_only_a_positive_representable_memory_budget() {
+        let parse =
+            |mib| parse_args(&["train", "--dataset", "fixture", "--memory-budget-mib", mib]);
+        assert!(matches!(
+            parse("4096").unwrap(),
+            CliAction::Train {
+                mode: TrainMode::ConfiguredNative {
+                    memory_budget_bytes: Some(4_294_967_296),
+                    ..
+                },
+                ..
+            }
+        ));
+        for invalid in ["0", "-1", "18446744073709551615"] {
+            assert!(matches!(parse(invalid), Err(ParseError::Usage(_))));
+        }
+        assert!(matches!(
+            parse_args(&[
+                "train",
+                "--dataset",
+                "fixture",
+                "--out",
+                "legacy.png",
+                "--memory-budget-mib",
+                "4096",
+            ]),
+            Err(ParseError::Usage(_))
+        ));
     }
 
     #[test]

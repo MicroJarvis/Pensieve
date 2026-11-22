@@ -239,12 +239,17 @@ impl ParsedDataset {
         self.raw_to_file = [
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
+        self.reset_pose_normalization();
+        self
+    }
+
+    /// Reset pose-normalization metadata while preserving scene centering.
+    pub fn reset_pose_normalization(&mut self) {
         self.train_frame_scale = 1.0;
         self.train_to_normalized = [
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         self.normalized_rotation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        self
     }
 }
 

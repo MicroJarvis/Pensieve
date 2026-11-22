@@ -171,6 +171,10 @@ mod tests {
                 prepared_digest: "d".into(),
                 max_steps: 2,
                 mode: spirula_application::NativeOwnerBridgeMode::Cpu,
+                proj_bwd_optim_requested: "split",
+                proj_bwd_optim_executed: "explicit-split-projection-bwd-optim",
+                proj_bwd_optim_note:
+                    "requested fused=false; executed explicit split projection-bwd then optim",
             },
         );
         // run_id 0 with default snapshot run_id 0 works for Idle→… but phase Idle run_id 0.
@@ -191,6 +195,7 @@ mod tests {
                 splats: 8,
                 active_sh: 1,
                 elapsed_ms: 3,
+                gpu_work: None,
             },
         );
         let mid = vm.view_state();
@@ -222,6 +227,7 @@ mod tests {
                 splats: 8,
                 active_sh: 1,
                 elapsed_ms: 1,
+                gpu_work: None,
             },
         );
         assert!(presentation.snapshot().progress_after_terminal);

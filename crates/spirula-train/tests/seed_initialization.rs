@@ -1,9 +1,10 @@
 use nalgebra::Vector3;
 use spirula_core::{CancelReason, CancelToken, ErrorCode, TrainConfig};
-use spirula_io::colmap::{ColmapPoint3D, ColmapPoints3D};
+use spirula_io::colmap::{ColmapPoint3D, ColmapPoints3D, read_points3d_binary};
 use spirula_train::{
-    ReferenceModelLayout, ReferenceSplatModel, SeedLayout, initialize_seed_points,
-    seed_knn_distances, seed_knn_host_bytes,
+    ReferenceModelLayout, ReferenceSplatModel, SeedLayout,
+    growth_disabled_q1_uses_initialized_physical_rows, initialize_seed_points, seed_knn_distances,
+    seed_knn_host_bytes,
 };
 
 fn cases() -> serde_json::Value {
@@ -564,6 +565,38 @@ fn representative_knn_pressure_uses_bounded_linear_storage() {
 }
 
 #[test]
+fn truck_knn_reports_real_cloud_working_set_and_duration() {
+    let Some(root) = std::env::var_os("SPIRULA_TRUCK_DATASET").map(std::path::PathBuf::from) else {
+        eprintln!("Truck KNN measurement skipped because SPIRULA_TRUCK_DATASET is unset");
+        return;
+    };
+    let cancel = CancelToken::new();
+    let cloud = read_points3d_binary(&root.join("sparse/0/points3D.bin"), Some(&cancel)).unwrap();
+    let points: Vec<_> = cloud
+        .points
+        .iter()
+        .map(|point| Vector3::from(point.xyz.map(|coordinate| coordinate as f32)))
+        .collect();
+    drop(cloud);
+    assert_eq!(points.len(), 136_029);
+    let host_payload_bound = seed_knn_host_bytes(points.len()).unwrap();
+    let started = std::time::Instant::now();
+    let distances = seed_knn_distances(&points, host_payload_bound, &cancel).unwrap();
+    let elapsed_ms = started.elapsed().as_millis();
+    assert_eq!(distances.len(), points.len());
+    assert!(
+        distances
+            .iter()
+            .all(|&value| value.is_finite() && value >= 0.0)
+    );
+    eprintln!(
+        "Truck seed KNN rows={} host_payload_bound={host_payload_bound} borrowed_point_bytes={} elapsed_ms={elapsed_ms}",
+        points.len(),
+        std::mem::size_of_val(points.as_slice())
+    );
+}
+
+#[test]
 fn in_progress_knn_cancellation_returns_no_output_and_can_retry() {
     let points: Vec<_> = (0..100_000)
         .map(|i| {
@@ -633,4 +666,29 @@ fn returned_capacity_payload_is_within_admitted_layout_and_repeat_is_determinist
     assert_eq!(repeated.means, result.means);
     assert_eq!(repeated.quats_wxyz, result.quats_wxyz);
     assert_eq!(repeated.rng_draws, result.rng_draws);
+}
+
+#[test]
+fn growth_disabled_q1_keeps_logical_cap_but_allocates_initialized_rows() {
+    let mut config = TrainConfig {
+        cap_max: 1_000_000,
+        min_init_fraction: 0.0,
+        preallocate_splat_tensors: true,
+        sh_degree: 3,
+        quantization_level: 1,
+        use_fused_proj_bwd_optim: true,
+        refine_every: 0,
+        ..Default::default()
+    };
+    assert!(growth_disabled_q1_uses_initialized_physical_rows(&config));
+    let layout = SeedLayout::for_points(136_029, &config).unwrap();
+    assert_eq!(layout.count, 136_029);
+    assert_eq!(layout.capacity, 136_029);
+    assert_eq!(config.cap_max, 1_000_000);
+    assert!(config.preallocate_splat_tensors);
+    config.quantization_level = 0;
+    assert!(!growth_disabled_q1_uses_initialized_physical_rows(&config));
+    let q0 = SeedLayout::for_points(136_029, &config).unwrap();
+    assert_eq!(q0.count, 136_029);
+    assert_eq!(q0.capacity, 1_000_000);
 }

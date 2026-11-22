@@ -4,8 +4,8 @@
 //! and signed [`TrainPlan`] before publishing a [`ReferenceSplatModel`]. This is
 //! an opt-in seam for the native owner path; it does **not** migrate
 //! `run_gpu_dataset` or the default [`crate::TrainingWorker`].
+use crate::TrainPlan;
 use crate::model::{REFERENCE_MODEL_CONTRACT, ReferenceModelLayout, ReferenceSplatModel};
-use crate::{SeedLayout, TrainPlan};
 use spirula_core::{
     CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, LoadedTrainConfig, TrainConfig,
     WorkingColorSpace,
@@ -20,6 +20,20 @@ fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError 
         .expect("production-init")
         .with_context(ContextKey::Field, field)
         .expect("field")
+}
+
+pub(crate) fn admit_native_ply_config(config: &TrainConfig) -> Result<(), DomainError> {
+    if !config.init_ply.is_empty() && (config.sb_lobes != 0 || !config.resume.is_empty()) {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "init_ply",
+            "configured native PLY seeding requires fresh SH state without spherical beta lobes",
+        ));
+    }
+    if !config.init_ply.is_empty() {
+        crate::admit_level1_quant_training(config)?;
+    }
+    Ok(())
 }
 
 /// Explicit layout/plan/dataset identity recorded at successful admission.
@@ -115,24 +129,6 @@ pub fn admit_native_production_layout(
             "prepared content differs from the training plan",
         ));
     }
-    let source_count = prepared.dataset().points.num();
-    if plan.dataset.point_count != source_count as u64 {
-        return Err(err(
-            ErrorCode::IntegrityMismatch,
-            "point_count",
-            format!(
-                "plan point_count {} differs from prepared source count {source_count}",
-                plan.dataset.point_count
-            ),
-        ));
-    }
-    if source_count == 0 {
-        return Err(err(
-            ErrorCode::ValueOutOfRange,
-            "points",
-            "production init requires a nonempty source point cloud",
-        ));
-    }
     let plan_loaded = LoadedTrainConfig::parse(&plan.config).map_err(|e| {
         err(
             e.code(),
@@ -147,20 +143,16 @@ pub fn admit_native_production_layout(
             "supplied effective TrainConfig differs from admitted plan.config",
         ));
     }
-    // Layout from prepared sources + effective config. Cap/preallocate/basis
-    // come from the config, never from raw source count alone.
-    let layout = ReferenceModelLayout::for_points(source_count, config)?;
-    let seed = SeedLayout::for_points(source_count, config)?;
-    if layout.source_count() != seed.source_count
-        || layout.count() != seed.count
-        || layout.capacity() != seed.capacity
-        || layout.basis() != seed.color_basis
-        || layout.color_space() != seed.splat_color_space
-    {
+    let layout = ReferenceModelLayout::for_prepared(prepared, config)?;
+    let source_count = layout.source_count();
+    if plan.dataset.point_count != source_count as u64 {
         return Err(err(
             ErrorCode::IntegrityMismatch,
-            "model_layout",
-            "reference model layout diverged from seed layout facts",
+            "point_count",
+            format!(
+                "plan point_count {} differs from prepared source count {source_count}",
+                plan.dataset.point_count
+            ),
         ));
     }
     // Equal coefficient-count bases (e.g. SH2/SB0 vs SH0/SB4) must not collapse.
@@ -210,13 +202,18 @@ pub fn native_production_initialize(
 ) -> Result<NativeProductionInitialized, DomainError> {
     let layout = admit_native_production_layout(plan, config, prepared, max_host_bytes, cancel)?;
     let peak = layout.initialization_peak_bytes();
-    // Initialize under the admitted peak; retained check happens inside try_from_seed.
-    let model = ReferenceSplatModel::initialize(
-        &prepared.dataset().points,
-        config,
-        max_host_bytes,
-        cancel,
-    )?;
+    let model = if let Some(ply) = prepared.init_ply() {
+        ReferenceSplatModel::initialize_from_ply(
+            ply,
+            &prepared.dataset().points,
+            layout,
+            config,
+            max_host_bytes,
+            cancel,
+        )?
+    } else {
+        ReferenceSplatModel::initialize(&prepared.dataset().points, config, max_host_bytes, cancel)?
+    };
     if model.layout() != layout {
         return Err(err(
             ErrorCode::IntegrityMismatch,

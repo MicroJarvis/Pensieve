@@ -5,23 +5,36 @@ use spirula_io::temp_harness::TempHarness;
 use spirula_train::NativeModelOwnerStep;
 
 fn request(gpu: GpuCapabilitySnapshot) -> (TempHarness, NativeOwnerBridgeRequest) {
+    request_with_views(gpu, 1)
+}
+
+fn request_with_views(
+    gpu: GpuCapabilitySnapshot,
+    held_out_count: usize,
+) -> (TempHarness, NativeOwnerBridgeRequest) {
     let temp = TempHarness::new().unwrap();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/datasets/tiny-colmap");
     let mut ds = load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap();
-    let mut other = ds.frames[0].clone();
-    other.name = "held-out.png".into();
-    other.image_id = 2;
-    other.path = temp.child("held-out.png").unwrap();
-    let rgb = vec![95; (other.width * other.height * 3) as usize];
-    let png =
-        spirula_io::preview::encode_preview_png_rgb8(other.width, other.height, &rgb, 1 << 20)
-            .unwrap();
-    std::fs::write(&other.path, png).unwrap();
-    other.c2w[3] += 0.02;
-    ds.frames.push(other);
+    for view in 0..held_out_count {
+        let mut other = ds.frames[0].clone();
+        other.name = if view == 0 {
+            "held-out.png".into()
+        } else {
+            format!("held-out-{view}.png")
+        };
+        other.image_id = 2 + view as i32;
+        other.path = temp.child(&other.name).unwrap();
+        let rgb = vec![95 + view as u8; (other.width * other.height * 3) as usize];
+        let png =
+            spirula_io::preview::encode_preview_png_rgb8(other.width, other.height, &rgb, 1 << 20)
+                .unwrap();
+        std::fs::write(&other.path, png).unwrap();
+        other.c2w[3] += 0.02;
+        ds.frames.push(other);
+    }
     ds.split.train = vec![0];
-    ds.split.eval = vec![1];
+    ds.split.eval = (1..=held_out_count).collect();
     let prepared = PreparedDataset::prepare(ds, &CancelToken::new()).unwrap();
     let mut config = native_owner_cli_config(2);
     config.use_ppisp = false;
@@ -77,6 +90,125 @@ fn gpu() -> Option<GpuCapabilitySnapshot> {
 fn assert_terminal(report: &NativeOwnerBridgeReport) {
     assert_eq!(report.events.iter().filter(|e| e.is_terminal()).count(), 1);
     assert!(report.events.last().unwrap().is_terminal());
+}
+
+#[test]
+fn ft7_cpu_evaluates_all_held_out_views_and_saves_the_committed_model() {
+    let (temp, mut req) = request_with_views(GpuCapabilitySnapshot::host_test(), 2);
+    req.config.steps_per_save = 1;
+    req.config.save_only_latest_checkpoint = true;
+    req.plan = resolve_train_plan(&TrainPlanRequest::new(
+        req.config.clone(),
+        dataset_summary_from_prepared(&req.prepared),
+        Some(GpuCapabilitySnapshot::host_test()),
+    ))
+    .unwrap();
+    let cancel = CancelToken::new();
+    let output = temp.child("artifacts").unwrap();
+    let mut control = NativeTrainingWorker::try_new(
+        req.plan.clone(),
+        req.config.clone(),
+        req.prepared.clone(),
+        req.loader.clone(),
+        req.budgets,
+        req.max_steps,
+        &cancel,
+    )
+    .unwrap();
+    control.enable_configured_refinement().unwrap();
+    control
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    let step_one_model = control
+        .owner()
+        .evaluate_fixed_view_cpu(1, req.budgets, &cancel)
+        .unwrap()
+        .model_identity;
+    control
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    let step_two_model = control
+        .owner()
+        .evaluate_fixed_view_cpu(1, req.budgets, &cancel)
+        .unwrap()
+        .model_identity;
+    assert_ne!(step_one_model, step_two_model);
+    let report = run_native_owner_bridge_with_artifacts(
+        req,
+        NativeOwnerBridgeMode::Cpu,
+        None,
+        &output,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_terminal(&report);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    assert!(
+        report
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                NativeOwnerBridgeEvent::StepCommitted { frame_indices, .. } => Some(frame_indices),
+                _ => None,
+            })
+            .all(|indices| indices.as_slice() == [0])
+    );
+    let saves: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            NativeOwnerBridgeEvent::ArtifactSaved {
+                steps_committed,
+                model_identity,
+                path,
+                ..
+            } => Some((*steps_committed, *model_identity, path.as_path())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saves.len(), 2);
+    assert_eq!((saves[0].0, saves[0].1), (1, step_one_model));
+    assert!(!saves[0].2.exists());
+    assert_eq!((saves[1].0, saves[1].1), (2, step_two_model));
+    let model = control.owner().model();
+    let layout = model.layout();
+    let expected = temp.child("expected.ply").unwrap();
+    spirula_io::write_native_splat_ply(
+        &expected,
+        model.tensors(),
+        layout.count(),
+        layout.basis(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(saves[1].2).unwrap(),
+        std::fs::read(expected).unwrap()
+    );
+    let event = &report.events[report.events.len() - 2];
+    let NativeOwnerBridgeEvent::HeldOutEvaluated { evaluation } = event else {
+        panic!("missing held-out evaluation");
+    };
+    assert_eq!(evaluation.steps_committed, 2);
+    assert_eq!(evaluation.model_identity, step_two_model);
+    let json: serde_json::Value = serde_json::from_str(&event.json_line()).unwrap();
+    assert_eq!(json["num_eval_images"], 2);
+    assert_eq!(json["per_view"][0]["image_id"], 2);
+    assert_eq!(json["per_view"][1]["image_id"], 3);
+    for metric in ["psnr", "ssim", "l1"] {
+        let first = json["per_view"][0][metric].as_f64().unwrap();
+        let second = json["per_view"][1][metric].as_f64().unwrap();
+        let mean = json[format!("avg_{metric}")].as_f64().unwrap();
+        assert!((mean - (first + second) / 2.0).abs() < 0.000_01);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&evaluation.metrics_path).unwrap(),
+        event.json_line()
+    );
 }
 
 #[test]

@@ -174,9 +174,16 @@ fn isolated_blur_tolerant_matches_original_api_cpu_gpu() {
         if let Some(ctx) = ctx.as_mut() {
             let gpu_out = native_ssim_gpu(ctx, input, Default::default(), &cancel).unwrap();
             close(gpu_out.mean_ssim, cpu.mean_ssim, 2e-5);
+            assert_eq!(gpu_out.gradients.len(), cpu.gradients.len());
             for (a, b) in gpu_out.gradients.iter().zip(&cpu.gradients) {
                 for j in 0..3 {
                     close(a.rgb[j], b.rgb[j], 2e-5);
+                }
+            }
+            for map in [&gpu_out.loss_map, &gpu_out.full_lcs_map] {
+                assert_eq!(map.len(), em.len());
+                for (&actual, &expected) in map.iter().zip(&em) {
+                    close(f64::from(actual), f64::from(expected), 2e-5);
                 }
             }
             assert_eq!(ctx.resource_accounting().current_bytes, 0);

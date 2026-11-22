@@ -4,6 +4,9 @@ struct Params { count: u32, unused0: u32, unused1: u32, unused2: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> src: array<u32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(3) var<storage, read> model: array<u32>;
+@group(0) @binding(4) var<storage, read> raster: array<u32>;
+@group(0) @binding(5) var<storage, read> slots: array<u32>;
 fn f(i: u32) -> f32 { return bitcast<f32>(src[i]); }
 fn v3(i: u32) -> vec3<f32> { return vec3<f32>(f(i), f(i+1u), f(i+2u)); }
 fn put(i: u32, v: f32) { dst[i] = bitcast<u32>(v); }
@@ -16,27 +19,103 @@ fn skew(v: vec3<f32>) -> mat3x3<f32> {
 }
 fn outer(a: vec3<f32>, b: vec3<f32>) -> mat3x3<f32> { return mat3x3<f32>(a*b.x,a*b.y,a*b.z); }
 fn frobenius(a: mat3x3<f32>, b: mat3x3<f32>) -> f32 { return dot(a[0],b[0])+dot(a[1],b[1])+dot(a[2],b[2]); }
+fn m(index: u32) -> f32 { return bitcast<f32>(model[index]); }
+fn model_vec(index: u32) -> vec3<f32> { return vec3<f32>(m(index), m(index+1u), m(index+2u)); }
+struct ModelRow {
+    mean: vec3<f32>,
+    rotation: vec4<f32>,
+    scales: vec3<f32>,
+    logit: f32,
+    dc: vec3<f32>,
+}
+
+struct Adjoint {
+    color: vec3<f32>,
+    opacity: f32,
+    pixel: vec2<f32>,
+    covariance: vec3<f32>,
+    ray_depth: f32,
+}
+
+fn packed_adjoint(at: u32) -> Adjoint {
+    return Adjoint(v3(at), f(at+3u), vec2<f32>(f(at+4u),f(at+5u)), v3(at+6u), f(at+9u));
+}
+
+fn resident_model_row(i: u32) -> ModelRow {
+    let at = i*p.unused0;
+    return ModelRow(model_vec(at),vec4<f32>(m(at+3u),m(at+4u),m(at+5u),m(at+6u)),
+        model_vec(at+7u),m(at+10u),model_vec(at+11u));
+}
 
 @compute @workgroup_size(64)
 fn parameter_vjp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if i >= p.count { return; }
-    let out = 16u*i;
-    for (var j=0u; j<16u; j++) { dst[out+j] = 0u; }
     let at = 32u+32u*i;
-    let color_g = v3(at+16u);
-    let opacity_g = f(at+19u);
-    let pixel_g = vec2<f32>(f(at+20u),f(at+21u));
-    let cov_g = v3(at+22u);
-    let ray_g = f(at+25u);
+    let row = ModelRow(v3(at), vec4<f32>(f(at+4u),f(at+5u),f(at+6u),f(at+7u)),
+        v3(at+8u), f(at+11u), v3(at+12u));
+    parameter_row(i,row,packed_adjoint(at+16u));
+}
+
+@compute @workgroup_size(64)
+fn parameter_vjp_resident(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i >= p.count { return; }
+    parameter_row(i,resident_model_row(i),packed_adjoint(32u+10u*i));
+}
+
+fn raster_f(index: u32) -> f32 { return bitcast<f32>(raster[index]); }
+
+@compute @workgroup_size(64)
+fn parameter_vjp_device_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i >= p.count { return; }
+    parameter_raster_row(i, i);
+}
+
+@compute @workgroup_size(64)
+fn parameter_vjp_compact_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i >= p.count { return; }
+    let rank = slots[i];
+    if rank == 0xffffffffu {
+        clear_parameter_row(16u*i);
+        return;
+    }
+    parameter_raster_row(i, rank + slots[p.count + i/64u]);
+}
+
+fn parameter_raster_row(i: u32, slot: u32) {
+    let at = 16u*slot;
+    let upstream = Adjoint(
+        vec3<f32>(raster_f(at),raster_f(at+1u),raster_f(at+2u)),
+        raster_f(at+3u),
+        vec2<f32>(raster_f(at+4u),raster_f(at+5u)),
+        vec3<f32>(raster_f(at+6u),raster_f(at+7u),raster_f(at+8u)),
+        raster_f(at+9u));
+    parameter_row(i,resident_model_row(i),upstream);
+}
+
+fn clear_parameter_row(out: u32) {
+    for (var j=0u; j<16u; j++) { dst[out+j] = 0u; }
+}
+
+fn parameter_row(i: u32, row: ModelRow, upstream: Adjoint) {
+    let out = 16u*i;
+    clear_parameter_row(out);
+    let color_g = upstream.color;
+    let opacity_g = upstream.opacity;
+    let pixel_g = upstream.pixel;
+    let cov_g = upstream.covariance;
+    let ray_g = upstream.ray_depth;
     if all(color_g==vec3<f32>(0.0)) && opacity_g==0.0 && all(pixel_g==vec2<f32>(0.0))
         && all(cov_g==vec3<f32>(0.0)) && ray_g==0.0 { return; }
     let view = mat3x3<f32>(vec3<f32>(f(8u),f(11u),f(14u)), vec3<f32>(f(9u),f(12u),f(15u)), vec3<f32>(f(10u),f(13u),f(16u)));
-    let c = view*(v3(at)-v3(20u));
+    let c = view*(row.mean-v3(20u));
     let d = -c.z;
     let ray = length(c);
     if !finite(d) || d<=0.0 || !finite(ray) || ray<=0.0 { dst[out+15u]=1u; return; }
-    let raw_q = vec4<f32>(f(at+4u),f(at+5u),f(at+6u),f(at+7u));
+    let raw_q = row.rotation;
     let qnorm = length(raw_q);
     if !finite(qnorm) || qnorm<=0.0 { dst[out+15u]=1u; return; }
     let q = raw_q/qnorm;
@@ -52,7 +131,7 @@ fn parameter_vjp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cu=clamp(u,xlo,xhi); let cv=clamp(v,ylo,yhi);
     let mu=select(0.0,1.0,u>xlo && u<xhi); let mv=select(0.0,1.0,v>ylo && v<yhi);
     let jac=mat3x2<f32>(vec2<f32>(fx/d,0.0),vec2<f32>(0.0,-fy/d),vec2<f32>(cu/d,cv/d));
-    let scales=exp(v3(at+8u));
+    let scales=exp(row.scales);
     let diag=mat3x3<f32>(vec3<f32>(scales.x,0.0,0.0),vec3<f32>(0.0,scales.y,0.0),vec3<f32>(0.0,0.0,scales.z));
     let axes=view*rotation;
     let k=axes*diag;
@@ -81,11 +160,11 @@ fn parameter_vjp(@builtin(global_invocation_id) gid: vec3<u32>) {
         gq[axis+1u]=frobenius(gr,dr);
     }
     let quat_g=(gq-q*dot(q,gq))/qnorm;
-    let logit=f(at+11u);
+    let logit=row.logit;
     let e=exp(-abs(logit));
     let opacity=select(e/(1.0+e),1.0/(1.0+e),logit>=0.0);
     let logit_g=opacity_g*opacity*(1.0-opacity);
-    let dc_raw=v3(at+12u)*0.28209479177387814+0.5;
+    let dc_raw=row.dc*0.28209479177387814+0.5;
     let dc_g=select(vec3<f32>(0.0),color_g*0.28209479177387814,dc_raw>vec3<f32>(0.0));
     for (var axis=0u; axis<3u; axis++) {
         put(out+axis,mean_g[axis]); put(out+8u+axis,scale_g[axis]); put(out+12u+axis,dc_g[axis]);

@@ -129,11 +129,17 @@ impl Default for RasterScoreOptions {
 /// Upper bound on per-pixel pair probes: each tile's pairs are visited once
 /// per pixel in that tile (`count * tile_size²`), summed over tiles.
 pub fn tile_area_visit_bound(sorted: &crate::SortedRaster) -> Result<u64, DomainError> {
+    tile_order_visit_bound(sorted.order())
+}
+
+pub(crate) fn tile_order_visit_bound(
+    sorted: crate::sort_raster::TileOrder<'_>,
+) -> Result<u64, DomainError> {
     let area = u64::from(sorted.tile_size)
         .checked_mul(u64::from(sorted.tile_size))
         .ok_or_else(|| range("tile_area"))?;
     let mut total = 0u64;
-    for tr in &sorted.tile_ranges {
+    for tr in sorted.tile_ranges {
         let add = u64::from(tr.count)
             .checked_mul(area)
             .ok_or_else(|| range("tile_area_visits"))?;

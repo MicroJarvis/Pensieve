@@ -1,8 +1,8 @@
 //! P4-F03 projection and conservative AABB tile intersections, before sorting.
 use crate::RenderRequest;
 use spirula_core::{
-    ContextKey, DomainError, ErrorCode, mat3_row_major, try_mat_mul, try_mat_vec, try_vec_sub,
-    vec3_array,
+    CancelToken, ContextKey, DomainError, ErrorCode, mat3_row_major, try_mat_mul, try_mat_vec,
+    try_vec_sub, vec3_array,
 };
 
 pub const TILE_CONTRACT_VERSION: u32 = 3;
@@ -18,7 +18,7 @@ fn range(field: &str) -> DomainError {
     error(
         ErrorCode::ValueOutOfRange,
         field,
-        "tile extent or resource budget exceeded",
+        format!("tile extent or resource budget exceeded: {field}"),
     )
 }
 
@@ -77,17 +77,130 @@ impl TileBuildOptions {
             .and_then(|v| v.checked_add(4096))
             .ok_or_else(|| range("host_bytes"))?;
         if bytes > self.max_host_bytes {
-            return Err(range("host_bytes"));
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "host_bytes",
+                format!(
+                    "tile host bytes required {bytes} exceed limit {}",
+                    self.max_host_bytes
+                ),
+            ));
         }
         Ok(bytes)
     }
     pub(crate) fn pair_preflight(self, total: u64, n: usize) -> Result<(), DomainError> {
-        if total > self.max_pairs || total > i32::MAX as u64 {
-            return Err(range("max_pairs"));
+        let limit = self.max_pairs.min(i32::MAX as u64);
+        if total > limit {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "max_pairs",
+                format!("tile pair count {total} exceeds limit {limit}"),
+            ));
         }
         self.host_preflight(n, total)?;
         Ok(())
     }
+
+    pub(crate) fn debit_mask_host(mut self, bytes: u64) -> Result<Self, DomainError> {
+        self.max_host_bytes = self
+            .max_host_bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| range("host_bytes"))?;
+        Ok(self)
+    }
+}
+
+/// Training-only tile liveness for an exact render grid.
+///
+/// `true` in the row-major input means the pixel participates in training.
+/// Construct from the raw supervision mask only where every active training
+/// term permits skipping masked pixels.
+/// A tile stays live if any pixel in its clipped one-pixel halo is live,
+/// matching Spirula C++ `9a24f099` `IntersectTile.cu::tile_active_kernel`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrainingTileMask {
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    words: Vec<u32>,
+}
+
+impl TrainingTileMask {
+    pub fn from_pixels(
+        width: u32,
+        height: u32,
+        options: TileBuildOptions,
+        raw_mask: &[bool],
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        cancel.check()?;
+        let (tiles_x, tiles_y) = options.dimensions(width, height, 0)?;
+        if raw_mask.len() as u64 != u64::from(width) * u64::from(height) {
+            return Err(range("training_tile_mask_pixels"));
+        }
+        let word_count = (tiles_x as usize * tiles_y as usize).div_ceil(32);
+        options
+            .debit_mask_host(word_count as u64 * 4)?
+            .host_preflight(0, 0)?;
+        let mut words = vec![0; word_count];
+        let tile_size = options.tile_size;
+        for tile_y in 0..tiles_y {
+            for tile_x in 0..tiles_x {
+                cancel.check()?;
+                let x_start = (tile_x * tile_size).saturating_sub(1) as usize;
+                let x_end = ((tile_x + 1) * tile_size + 1).min(width) as usize;
+                let y_start = (tile_y * tile_size).saturating_sub(1);
+                let y_end = ((tile_y + 1) * tile_size + 1).min(height);
+                if (y_start..y_end).any(|row| {
+                    let base = (row * width) as usize;
+                    raw_mask[base + x_start..base + x_end].contains(&true)
+                }) {
+                    let tile = (tile_y * tiles_x + tile_x) as usize;
+                    words[tile / 32] |= 1 << (tile % 32);
+                }
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            tile_size,
+            words,
+        })
+    }
+
+    pub(crate) fn validate_grid(
+        &self,
+        width: u32,
+        height: u32,
+        tile_size: u32,
+    ) -> Result<(), DomainError> {
+        if (self.width, self.height, self.tile_size) != (width, height, tile_size) {
+            return Err(range("training_tile_mask_grid"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_bytes(&self) -> u64 {
+        self.words.capacity() as u64 * 4
+    }
+
+    pub(crate) fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    fn keeps(&self, tile: usize) -> bool {
+        self.words[tile / 32] & (1 << (tile % 32)) != 0
+    }
+}
+
+fn active_tiles(
+    bounds: [u32; 4],
+    tiles_x: u32,
+    mask: Option<&TrainingTileMask>,
+) -> impl Iterator<Item = usize> + '_ {
+    (bounds[1]..bounds[3])
+        .flat_map(move |row| (bounds[0]..bounds[2]).map(move |col| (row * tiles_x + col) as usize))
+        .filter(move |&tile| mask.is_none_or(|mask| mask.keeps(tile)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,10 +250,11 @@ pub struct TileBins {
     pub pairs: Vec<TilePair>,
     /// Inclusive scan of each source's intersection count.
     pub inclusive_offsets: Vec<u32>,
+    pub training_tile_mask: Option<TrainingTileMask>,
 }
 impl TileBins {
     pub fn empty(width: u32, height: u32, options: TileBuildOptions) -> Result<Self, DomainError> {
-        finish(width, height, options, vec![], vec![], vec![], 0.0)
+        finish(width, height, options, vec![], vec![], vec![], 0.0, None)
     }
     pub fn tile_count(&self) -> usize {
         self.tiles_x as usize * self.tiles_y as usize
@@ -168,6 +282,9 @@ impl TileBins {
             ..TileBuildOptions::default()
         };
         let (tx, ty) = options.dimensions(self.width, self.height, self.projected.len())?;
+        if let Some(mask) = &self.training_tile_mask {
+            mask.validate_grid(self.width, self.height, self.tile_size)?;
+        }
         if (tx, ty) != (self.tiles_x, self.tiles_y)
             || self.coverage.len() != self.projected.len()
             || self.inclusive_offsets.len() != self.projected.len()
@@ -209,7 +326,11 @@ impl TileBins {
                 {
                     return Err(range("projected"));
                 }
-                ((b[2] - b[0]) as usize) * ((b[3] - b[1]) as usize)
+                if self.training_tile_mask.is_some() {
+                    c.pair_count
+                } else {
+                    ((b[2] - b[0]) as usize) * ((b[3] - b[1]) as usize)
+                }
             } else {
                 0
             };
@@ -222,12 +343,13 @@ impl TileBins {
             }
             if let Some(p) = self.projected[i] {
                 let b = p.tile_bounds;
-                for (k, pair) in self.pairs[c.pair_offset..end].iter().enumerate() {
-                    let x = b[0] + (k as u32) % (b[2] - b[0]);
-                    let y = b[1] + (k as u32) / (b[2] - b[0]);
-                    if pair.source_index != i || pair.tile_id != (y * tx + x) as usize {
-                        return Err(range("pairs"));
-                    }
+                let expected =
+                    active_tiles(b, tx, self.training_tile_mask.as_ref()).map(|tile_id| TilePair {
+                        tile_id,
+                        source_index: i,
+                    });
+                if !self.pairs[c.pair_offset..end].iter().copied().eq(expected) {
+                    return Err(range("pairs"));
                 }
             }
         }
@@ -243,7 +365,25 @@ impl CpuTileBuilder {
         request: &RenderRequest,
         options: TileBuildOptions,
     ) -> Result<TileBins, DomainError> {
+        Self::build_with_training_tile_mask(request, options, None)
+    }
+
+    pub fn build_with_training_tile_mask(
+        request: &RenderRequest,
+        options: TileBuildOptions,
+        mask: Option<TrainingTileMask>,
+    ) -> Result<TileBins, DomainError> {
         validate_request(request)?;
+        let options = if let Some(mask) = &mask {
+            mask.validate_grid(
+                request.camera.width(),
+                request.camera.height(),
+                options.tile_size,
+            )?;
+            options.debit_mask_host(mask.host_bytes())?
+        } else {
+            options
+        };
         let (tx, ty) = options.dimensions(
             request.camera.width(),
             request.camera.height(),
@@ -256,9 +396,12 @@ impl CpuTileBuilder {
             let p = project(request, i, options.tile_size, tx, ty)?;
             if let Some(p) = p {
                 let b = p.tile_bounds;
-                total = total
-                    .checked_add(u64::from(b[2] - b[0]) * u64::from(b[3] - b[1]))
-                    .ok_or_else(|| range("max_pairs"))?;
+                let count = if mask.is_some() {
+                    active_tiles(b, tx, mask.as_ref()).count() as u64
+                } else {
+                    u64::from(b[2] - b[0]) * u64::from(b[3] - b[1])
+                };
+                total = total.checked_add(count).ok_or_else(|| range("max_pairs"))?;
             }
             options.pair_preflight(total, request.scene.len())?;
             offsets.push(total as u32);
@@ -266,15 +409,12 @@ impl CpuTileBuilder {
         }
         let mut pairs = Vec::with_capacity(total as usize);
         for p in projected.iter().flatten() {
-            let b = p.tile_bounds;
-            for y in b[1]..b[3] {
-                for x in b[0]..b[2] {
-                    pairs.push(TilePair {
-                        tile_id: (y * tx + x) as usize,
-                        source_index: p.source_index,
-                    });
-                }
-            }
+            pairs.extend(
+                active_tiles(p.tile_bounds, tx, mask.as_ref()).map(|tile_id| TilePair {
+                    tile_id,
+                    source_index: p.source_index,
+                }),
+            );
         }
         finish(
             request.camera.width(),
@@ -284,6 +424,7 @@ impl CpuTileBuilder {
             offsets,
             pairs,
             request.thresholds.alpha_cutoff,
+            mask,
         )
     }
     pub fn build_empty(
@@ -295,15 +436,19 @@ impl CpuTileBuilder {
     }
 }
 pub(crate) fn validate_request(request: &RenderRequest) -> Result<(), DomainError> {
+    validate_input(crate::scene::RenderInput::Host(request))
+}
+
+pub(crate) fn validate_input(request: crate::scene::RenderInput<'_>) -> Result<(), DomainError> {
     request.validate()?;
-    if request.camera.distortion().coefficients() != [0.0; 4] {
+    if request.camera().distortion().coefficients() != [0.0; 4] {
         return Err(error(
             ErrorCode::UnimplementedOption,
             "distortion",
             "projection tiles currently require undistorted pinhole camera",
         ));
     }
-    if request.thresholds.alpha_cutoff <= 0.0 {
+    if request.thresholds().alpha_cutoff <= 0.0 {
         return Err(error(
             ErrorCode::ValueOutOfRange,
             "alpha_cutoff",
@@ -371,9 +516,11 @@ fn project(
             .chain(radius.iter())
             .chain(cov.iter())
             .all(|v| v.is_finite())
-        || det <= 0.0
     {
         return Err(range("projection"));
+    }
+    if det <= 0.0 {
+        return Ok(None);
     }
     let bounds = [
         pixel[0] - radius[0],
@@ -432,6 +579,7 @@ fn view_radius(request: &RenderRequest, index: usize, aabb: [f64; 4]) -> Result<
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     width: u32,
     height: u32,
@@ -440,6 +588,7 @@ pub(crate) fn finish(
     inclusive_offsets: Vec<u32>,
     pairs: Vec<TilePair>,
     projection_alpha_cutoff: f64,
+    training_tile_mask: Option<TrainingTileMask>,
 ) -> Result<TileBins, DomainError> {
     let (tx, ty) = options.dimensions(width, height, projected.len())?;
     options.pair_preflight(pairs.len() as u64, projected.len())?;
@@ -470,6 +619,7 @@ pub(crate) fn finish(
         coverage,
         pairs,
         inclusive_offsets,
+        training_tile_mask,
     };
     bins.validate()?;
     Ok(bins)

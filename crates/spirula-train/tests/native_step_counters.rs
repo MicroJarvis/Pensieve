@@ -980,6 +980,89 @@ fn initialized_model(train: &TrainConfig) -> ReferenceSplatModel {
 }
 
 #[test]
+fn gpu_level1_transfers_active_rows_and_advances_padding_ages() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    let case = capture();
+    let train = TrainConfig {
+        cap_max: case["capacity"].as_i64().unwrap() as i32,
+        min_init_fraction: 0.,
+        preallocate_splat_tensors: true,
+        sh_degree: case["sh"].as_i64().unwrap() as i32,
+        sb_lobes: case["sb"].as_i64().unwrap() as i32,
+        ..Default::default()
+    };
+    let layout = SeedLayout::for_points(case["count"].as_u64().unwrap() as usize, &train).unwrap();
+    let mut model =
+        ReferenceSplatModel::try_from_seed(seed(&case, "input", layout), &train, u64::MAX, &cancel)
+            .unwrap();
+    let ages = ints(&case["steps_initial"]);
+    let mut life = NativeFp32StepLifecycle::from_imported(
+        &model,
+        rows(tensors(&seed(&case, "m1", layout))),
+        rows(tensors(&seed(&case, "m2", layout))),
+        ages.clone(),
+        uints(&case["visits"]),
+        vec![0.; layout.capacity],
+        0,
+        u64::MAX,
+        &cancel,
+    )
+    .unwrap();
+    let mut grad = NativeModelGradients::bind_raw(
+        model.tensors(),
+        layout.count,
+        layout.color_basis,
+        layout.splat_color_space,
+        tensors(&seed(&case, "grad", layout)),
+        u64::MAX,
+        &cancel,
+    )
+    .unwrap();
+    let mut quant = spirula_train::Level1QuantStorage::for_model_layout(model.layout()).unwrap();
+    let radii = floats(&case["radii"]);
+    let config = settings(&case, 1);
+    let before = life.owner_fingerprint();
+    let before_quant = quant.sh_adam_packed().to_vec();
+    ctx.inject_next_submit_error();
+    assert!(
+        life.update_gpu_level1(
+            &mut ctx,
+            &mut model,
+            &mut grad,
+            &radii,
+            config,
+            NativeUpdateBudget::default(),
+            &cancel,
+            &mut quant,
+        )
+        .is_err()
+    );
+    assert_eq!(life.owner_fingerprint(), before);
+    assert_eq!(quant.sh_adam_packed(), before_quant);
+    let start = ctx.work_counters();
+    life.update_gpu_level1(
+        &mut ctx,
+        &mut model,
+        &mut grad,
+        &radii,
+        config,
+        NativeUpdateBudget::default(),
+        &cancel,
+        &mut quant,
+    )
+    .unwrap();
+    let work = ctx.work_counters().since(start);
+    let row_bytes = (4 * (14 + layout.color_basis.row_floats()) + 4) * 4;
+    assert_eq!(work.readback_bytes, (layout.count * row_bytes) as u64);
+    assert_eq!(work.upload_bytes, work.readback_bytes + 128);
+    let advanced_ages: Vec<_> = ages.iter().map(|age| age + 1).collect();
+    assert_eq!(life.steps(), advanced_ages);
+    assert_eq!(life.logical_step(), 1);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
 fn lifecycle_schedule_drives_three_gpu_steps_with_full_capacity_ages() {
     use spirula_core::{CameraPose, OpenCvDistortion, PinholeCamera};
     let Some(mut ctx) = gpu() else { return };

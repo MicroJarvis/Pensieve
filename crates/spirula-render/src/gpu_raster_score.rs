@@ -1,9 +1,12 @@
 //! GPU WGSL pixel-score → per-source densify accum_weight.
 use crate::compositing::{collect_scene_sh0_colors, pack_f32};
+use crate::forward::SavedForward;
+use crate::gpu_compositing::{RasterInput, RetainedRasterInput};
 use crate::raster_score::{
     DensifyAccumMode, RASTER_SCORE_CONTRACT_VERSION, RasterScoreOptions, RasterScoreOutput,
-    ScoreArithmetic, ScoreMapIdentity, SourceRasterScore, tile_area_visit_bound,
+    ScoreArithmetic, ScoreMapIdentity, SourceRasterScore, tile_order_visit_bound,
 };
+use crate::scene::RenderInput;
 use crate::{RenderRequest, TrainingForwardState};
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use spirula_gpu::{
@@ -61,6 +64,31 @@ impl GpuRasterScore {
         options: GpuRasterScoreOptions,
         cancel: &CancelToken,
     ) -> Result<(RasterScoreOutput, RasterScoreMetrics), DomainError> {
+        Self::run_saved(
+            ctx,
+            RenderInput::Host(request),
+            SavedForward::Full(state),
+            None,
+            score_map,
+            mode,
+            identity,
+            options,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_saved(
+        ctx: &mut GpuContext,
+        request: RenderInput<'_>,
+        state: SavedForward<'_>,
+        retained_input: Option<&RetainedRasterInput>,
+        score_map: &[f32],
+        mode: DensifyAccumMode,
+        identity: ScoreMapIdentity,
+        options: GpuRasterScoreOptions,
+        cancel: &CancelToken,
+    ) -> Result<(RasterScoreOutput, RasterScoreMetrics), DomainError> {
         cancel.check()?;
         identity.validate()?;
         request.validate()?;
@@ -71,7 +99,7 @@ impl GpuRasterScore {
                 "GPU raster score requires Max/Sum/Avg",
             ));
         }
-        let (Some(bins), Some(sorted)) = (&state.bins, &state.sorted) else {
+        let Some((pairs, tiles, tile_size)) = state.raster_shape() else {
             return Err(error(
                 ErrorCode::InvalidArgument,
                 "state",
@@ -79,8 +107,9 @@ impl GpuRasterScore {
             ));
         };
         state.validate_for_request(request)?;
-        let n = request.scene.len() as u64;
-        let m = u64::from(request.camera.width()) * u64::from(request.camera.height());
+        let n = request.count() as u64;
+        let (width, height) = request.extent();
+        let m = u64::from(width) * u64::from(height);
         if score_map.len() as u64 != m {
             return Err(error(
                 ErrorCode::InvalidArgument,
@@ -95,9 +124,18 @@ impl GpuRasterScore {
                 "score map must be finite",
             ));
         }
-        let pairs = sorted.pairs.len() as u64;
-        let tiles = sorted.tile_ranges.len() as u64;
-        let visits = tile_area_visit_bound(sorted)?;
+        let visits = match state.raster() {
+            Some((_, sorted)) => tile_order_visit_bound(sorted)?,
+            None => pairs
+                .checked_mul(u64::from(tile_size).pow(2))
+                .ok_or_else(|| {
+                    error(
+                        ErrorCode::ValueOutOfRange,
+                        "tile_area_visits",
+                        "tile area visit overflow",
+                    )
+                })?,
+        };
         if visits > options.cpu.max_tile_area_visits || m > u64::from(u32::MAX) {
             return Err(error(
                 ErrorCode::ValueOutOfRange,
@@ -105,13 +143,14 @@ impl GpuRasterScore {
                 "GPU raster score tile-area visit/dimension budget exceeded",
             ));
         }
-        let edge = u64::from(sorted.tile_size.min(8));
+        let edge = u64::from(tile_size.min(8));
         let groups = if mode == DensifyAccumMode::Max {
             m.div_ceil(64)
         } else {
-            u64::from(state.width)
+            let (width, height) = state.extent();
+            u64::from(width)
                 .div_ceil(edge)
-                .checked_mul(u64::from(state.height).div_ceil(edge))
+                .checked_mul(u64::from(height).div_ceil(edge))
                 .ok_or_else(|| {
                     error(
                         ErrorCode::ValueOutOfRange,
@@ -217,10 +256,15 @@ impl GpuRasterScore {
             ));
         }
         let current = ctx.resource_accounting();
+        let tail_bytes = 4 * m;
+        let incremental_gpu_peak =
+            retained_input.map_or(gpu_peak, |_| tail_bytes + 4 + 2 * output_bytes + 4096);
+        let retained_bytes = retained_input.map_or(0, RetainedRasterInput::allocation_bytes);
         if gpu_peak > options.max_gpu_bytes
+            || retained_bytes + incremental_gpu_peak > options.max_gpu_bytes
             || current
                 .current_bytes
-                .checked_add(gpu_peak)
+                .checked_add(incremental_gpu_peak)
                 .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
         {
             return Err(error(
@@ -244,22 +288,35 @@ impl GpuRasterScore {
             ));
         }
         let adapter = format!("{:?}/{}", report.backend, report.adapter.identity.name);
-        let colors = collect_scene_sh0_colors(request)?;
-        let mut words = crate::gpu_compositing::pack_input(
-            bins,
-            sorted,
-            &colors,
-            state.image.alpha_cutoff,
-            state.image.early_out_transmittance,
-            state.image.background.rgb(),
-        )?;
-        let map_offset = u32::try_from(words.len()).map_err(|_| {
-            error(
-                ErrorCode::ValueOutOfRange,
-                "input",
-                "raster score map offset exceeds u32",
-            )
-        })?;
+        let mut words = if retained_input.is_some() {
+            Vec::new()
+        } else {
+            let (bins, sorted) = state.raster().ok_or_else(|| {
+                error(
+                    ErrorCode::InvalidArgument,
+                    "state",
+                    "device raster score requires its original GPU context",
+                )
+            })?;
+            let colors = collect_scene_sh0_colors(request.host()?)?;
+            let mut words = crate::gpu_compositing::pack_input(
+                bins,
+                sorted,
+                &colors,
+                state.image().alpha_cutoff,
+                state.image().early_out_transmittance,
+                state.image().background.rgb(),
+            )?;
+            words[12] = u32::try_from(words.len()).map_err(|_| {
+                error(
+                    ErrorCode::ValueOutOfRange,
+                    "input",
+                    "raster score map offset exceeds u32",
+                )
+            })?;
+            words[13] = u32::from(options.cpu.track_max_weight);
+            words
+        };
         words.try_reserve_exact(score_map.len()).map_err(|_| {
             error(
                 ErrorCode::AllocationFailed,
@@ -267,16 +324,18 @@ impl GpuRasterScore {
                 "score map packing reserve failed",
             )
         })?;
-        words[12] = map_offset;
-        words[13] = u32::from(options.cpu.track_max_weight);
         for &v in score_map {
             cancel.check()?;
             words.push(pack_f32(f64::from(v))?);
         }
-        debug_assert_eq!((words.len() * 4) as u64, input_bytes);
-        drop(colors);
+        let packed_bytes = if retained_input.is_some() {
+            tail_bytes
+        } else {
+            input_bytes
+        };
+        debug_assert_eq!((words.len() * 4) as u64, packed_bytes);
         let mut data = Vec::new();
-        data.try_reserve_exact(input_bytes as usize).map_err(|_| {
+        data.try_reserve_exact(packed_bytes as usize).map_err(|_| {
             error(
                 ErrorCode::AllocationFailed,
                 "input",
@@ -286,28 +345,34 @@ impl GpuRasterScore {
         for word in words {
             data.extend_from_slice(&word.to_le_bytes());
         }
-        debug_assert_eq!(data.len() as u64, input_bytes);
+        debug_assert_eq!(data.len() as u64, packed_bytes);
+        let input =
+            retained_input.map_or(RasterInput::Packed(&data), |input| RasterInput::Retained {
+                input,
+                tail: &data,
+                track_max_weight: Some(options.cpu.track_max_weight),
+            });
         let metrics = RasterScoreMetrics {
             adapter,
             host_peak_bound_bytes: host_peak,
-            accounted_peak_bound_bytes: gpu_peak,
+            accounted_peak_bound_bytes: retained_bytes + incremental_gpu_peak,
             dispatch_count: 2,
             encode_ns: 0,
             sync_ns: 0,
         };
         let result = execute(
             ctx,
-            request.scene.len() as u32,
+            n as u32,
             m as u32,
             pairs as u32,
             invocations,
             mode as u32,
-            &data,
+            input,
             output_bytes,
             mode,
             identity,
-            request.camera.width(),
-            request.camera.height(),
+            width,
+            height,
             host_peak,
             retained,
             metrics,
@@ -317,7 +382,7 @@ impl GpuRasterScore {
             ctx.abandon_unsubmitted_pending();
         }
         let (output, metrics) = result?;
-        output.validate(request.scene.len())?;
+        output.validate(request.count())?;
         let _ = tiles;
         cancel.check()?;
         Ok((output, metrics))
@@ -346,7 +411,7 @@ fn execute(
     pairs: u32,
     invocations: u32,
     mode: u32,
-    data: &[u8],
+    input: RasterInput<'_>,
     output_bytes: u64,
     accum_mode: DensifyAccumMode,
     identity: ScoreMapIdentity,
@@ -381,13 +446,7 @@ fn execute(
         params_data[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
     ctx.upload_buffer(&params, 0, &params_data)?;
-    let input = buffer(
-        ctx,
-        "raster-score-input",
-        data.len() as u64,
-        BufferUsage::STORAGE_COPY,
-    )?;
-    ctx.upload_buffer(&input, 0, data)?;
+    let (input, input_bytes) = input.upload(ctx, "raster-score-input")?;
     let output = buffer(
         ctx,
         "raster-score-output",
@@ -399,7 +458,7 @@ fn execute(
         &params,
         &input,
         &output,
-        data.len() as u64,
+        input_bytes,
         output_bytes,
         n + 1,
     )?;
@@ -409,7 +468,7 @@ fn execute(
         &params,
         &input,
         &output,
-        data.len() as u64,
+        input_bytes,
         output_bytes,
         invocations,
     )?;

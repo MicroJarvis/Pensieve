@@ -1,5 +1,8 @@
 use spirula_core::{CancelReason, CancelToken, ErrorCode};
-use spirula_io::{ColmapLoadConfig, NativeUniformSchedule, load_colmap_dataset};
+use spirula_io::{
+    BoundedSamplerTraceSink, ColmapLoadConfig, CompletionPolicy, NativeUniformSchedule,
+    SamplerScheduleAdmit, SamplerState, SamplerTraceBoundary, load_colmap_dataset,
+};
 fn dataset(case: &serde_json::Value) -> spirula_io::ParsedDataset {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/datasets/tiny-colmap");
@@ -32,6 +35,112 @@ fn fixture() -> serde_json::Value {
     ))
     .unwrap()
 }
+
+fn issue_and_commit(
+    schedule: &NativeUniformSchedule,
+    view: &mut SamplerState,
+    trace: &mut SamplerTraceBoundary,
+    sink: &mut BoundedSamplerTraceSink,
+    cancel: &CancelToken,
+) {
+    let count = schedule.next_batch_count(view.cursor).unwrap();
+    let ids = trace.issue_count(view, count, sink, cancel).unwrap();
+    for id in ids {
+        trace.complete(id, sink, cancel).unwrap();
+        trace.consume(id, sink, cancel).unwrap();
+    }
+    trace.commit_success(view, sink, cancel).unwrap();
+}
+
+#[test]
+fn uniform_snapshot_continues_identical_traces_across_two_epoch_rolls() {
+    let ds = dataset(&serde_json::json!({
+        "widths": [8, 8, 8, 8, 8, 8, 16, 16, 16, 16],
+        "train": [9, 2, 7, 0, 5, 8, 3, 1, 4, 6],
+    }));
+    let cancel = CancelToken::new();
+    let budget = 1 << 20;
+    for batch in [1, 5] {
+        let (mut schedule, mut view) =
+            NativeUniformSchedule::from_dataset_with_batch(&ds, 42, batch, budget, &cancel)
+                .unwrap();
+        let mut trace = SamplerTraceBoundary::new(SamplerScheduleAdmit {
+            completion: CompletionPolicy::IssueOrdered,
+            train_batch_size: batch,
+            divisor: 1,
+            deficit_sampling: false,
+            has_resolution_stages: false,
+        })
+        .unwrap();
+        let mut sink = BoundedSamplerTraceSink::try_new(256, budget).unwrap();
+        issue_and_commit(&schedule, &mut view, &mut trace, &mut sink, &cancel);
+        let bound = schedule.snapshot_host_bytes();
+        let canceled = CancelToken::new();
+        canceled.request(CancelReason::User);
+        for (allowance, token, expected) in [
+            (bound - 1, &cancel, ErrorCode::AllocationFailed),
+            (bound, &canceled, ErrorCode::Canceled),
+        ] {
+            assert_eq!(
+                schedule
+                    .snapshot(&view, &trace, allowance, token)
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+        }
+        let count = schedule.next_batch_count(view.cursor).unwrap();
+        let issued = trace.issue_count(&view, count, &mut sink, &cancel).unwrap();
+        trace.complete(issued[0], &mut sink, &cancel).unwrap();
+        trace.consume(issued[0], &mut sink, &cancel).unwrap();
+        assert_eq!(
+            schedule
+                .snapshot(&view, &trace, bound, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        trace.abort("retry", &mut sink).unwrap();
+
+        let (mut restored, mut restored_view, mut restored_trace) = schedule
+            .snapshot(&view, &trace, bound, &cancel)
+            .unwrap()
+            .restore();
+        let prefix_len = sink.len();
+        let mut suffix = BoundedSamplerTraceSink::try_new(256, budget).unwrap();
+        while view.epoch < 2 || view.remaining() > 0 {
+            if view.remaining() == 0 {
+                (restored, restored_view, restored_trace) = restored
+                    .snapshot(
+                        &restored_view,
+                        &restored_trace,
+                        restored.snapshot_host_bytes(),
+                        &cancel,
+                    )
+                    .unwrap()
+                    .restore();
+                assert_eq!(restored, schedule);
+                assert_eq!(restored_view, view);
+                (schedule, view) = schedule.prepare_next_epoch(budget, &cancel).unwrap();
+                (restored, restored_view) = restored.prepare_next_epoch(budget, &cancel).unwrap();
+                assert_eq!(schedule, restored);
+            }
+            issue_and_commit(&schedule, &mut view, &mut trace, &mut sink, &cancel);
+            issue_and_commit(
+                &restored,
+                &mut restored_view,
+                &mut restored_trace,
+                &mut suffix,
+                &cancel,
+            );
+            assert_eq!(view, restored_view);
+        }
+        assert_eq!(sink.dropped(), 0);
+        assert_eq!(suffix.dropped(), 0);
+        assert!(sink.events().skip(prefix_len).eq(suffix.events()));
+    }
+}
+
 #[test]
 fn real_data_manager_cpu_uniform_order_matches_every_epoch_and_group() {
     for case in fixture()["capture"]["cases"].as_array().unwrap() {

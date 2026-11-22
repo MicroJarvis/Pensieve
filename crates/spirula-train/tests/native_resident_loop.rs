@@ -1,12 +1,15 @@
 //! S09.1/S09.2 focused gates for the GPU-resident optimizer loop.
 use nalgebra::Vector3;
 use serde_json::Value;
-use spirula_core::{CancelToken, ReferenceModelTensors, TrainConfig};
-use spirula_gpu::{CapabilityRequest, GpuContext};
+use spirula_core::{CancelToken, ErrorCode, ReferenceModelTensors, TrainConfig};
+use spirula_gpu::{
+    AffineU32Params, BufferDesc, BufferUsage, CapabilityRequest, GpuContext, ResourceLabel,
+};
 use spirula_render::NativeModelGradients;
 use spirula_train::{
-    NativeFp32Optimizer, NativeFp32UpdateConfig, NativeResidentLoop, NativeUpdateBudget,
-    ReferenceSplatModel, SeedInitialization, SeedLayout, resident_update_publish,
+    NativeFp32Optimizer, NativeFp32UpdateConfig, NativeResidentLoop, NativeUpdateBounds,
+    NativeUpdateBudget, ReferenceSplatModel, SeedInitialization, SeedLayout,
+    resident_update_publish,
 };
 
 fn floats(v: &Value) -> Vec<f32> {
@@ -188,7 +191,8 @@ fn contract_and_peak_helpers() {
     let c = first_case();
     let (model, _) = model(&c);
     let peak = NativeResidentLoop::resident_gpu_peak_bytes(&model).unwrap();
-    assert!(peak >= model.layout().capacity() as u64 * 16);
+    let packed = NativeUpdateBounds::for_model(&model).unwrap().packed_bytes;
+    assert!(peak >= 3 * packed);
 }
 
 #[test]
@@ -303,7 +307,7 @@ fn one_step_resident_matches_staged_gpu_and_cpu() {
     .unwrap();
     assert!(report.continuable);
     assert!(report.wrote_device_state);
-    assert_eq!(stats.full_state_uploads, 2);
+    assert_eq!(stats.full_state_uploads, 1);
     assert_eq!(stats.readbacks, 1);
     assert!(stats.submits >= 2);
     assert!(stats.waits >= 2);
@@ -333,19 +337,26 @@ fn one_step_resident_matches_staged_gpu_and_cpu() {
 
 #[test]
 fn two_step_warm_no_full_state_reupload_matches_cpu() {
+    check_two_step_resident_update(false);
+}
+
+#[test]
+fn gpu_produced_gradients_feed_warm_update_without_host_round_trip() {
+    check_two_step_resident_update(true);
+}
+
+fn check_two_step_resident_update(use_device_gradients: bool) {
     let Some(mut ctx) = host() else { return };
     let c = first_case();
     let cancel = CancelToken::new();
     let radii = floats(&c["radii"]);
     let mut config = settings(&c);
-    let layout_cap = {
-        let (_, layout) = model(&c);
-        layout
-    };
 
     // CPU reference: two diagnostic steps with fixed ages (kernel diagnostic).
     let (mut cpu_model, layout) = model(&c);
     let mut cpu_grad = bound(&cpu_model, layout, &seed(&c, "grad", layout));
+    let mut next_grad = seed(&c, "grad", layout);
+    next_grad.means[0].x += 0.25;
     let mut cpu = NativeFp32Optimizer::from_parts(
         &cpu_model,
         rows(tensors(&seed(&c, "m1", layout))),
@@ -369,12 +380,17 @@ fn two_step_warm_no_full_state_reupload_matches_cpu() {
     .unwrap();
     for round in 0..2 {
         if round > 0 {
+            let next_tensors = if use_device_gradients {
+                tensors(&next_grad)
+            } else {
+                gt(&cpu_grad)
+            };
             cpu_grad = NativeModelGradients::bind_raw(
                 cpu_model.tensors(),
                 layout.count,
                 layout.color_basis,
                 layout.splat_color_space,
-                gt(&cpu_grad),
+                next_tensors,
                 u64::MAX,
                 &cancel,
             )
@@ -430,7 +446,9 @@ fn two_step_warm_no_full_state_reupload_matches_cpu() {
     .unwrap();
     let cold = loop_.cold_bind_ms().unwrap();
     let after_bind = loop_.transfer_stats();
-    assert_eq!(after_bind.full_state_uploads, 2);
+    assert_eq!(after_bind.full_state_uploads, 1);
+    assert_eq!(after_bind.upload_bytes, loop_.packed_bytes());
+    let initial_generation = loop_.device_model_generation();
     let r1 = loop_
         .update(
             &mut ctx,
@@ -441,20 +459,110 @@ fn two_step_warm_no_full_state_reupload_matches_cpu() {
             &cancel,
         )
         .unwrap();
-    // Step-2 grads remain on the GPU from step-1 output (matches staged
-    // replay rebinding gt after commit, without a host round-trip).
     config.scalar_step = c["step"].as_i64().unwrap() as i32 + 1;
     let before_warm = loop_.transfer_stats();
-    let r2 = loop_
-        .update(
-            &mut ctx,
-            &opt,
-            &model_r,
-            config,
-            NativeUpdateBudget::default(),
-            &cancel,
-        )
-        .unwrap();
+    let r2 = if use_device_gradients {
+        let generation = loop_.device_model_generation();
+        let row_width = 14 + layout.color_basis.row_floats();
+        let words = (layout.count * row_width) as u32;
+        let bytes: Vec<u8> = rows(tensors(&next_grad))
+            .into_iter()
+            .take(words as usize)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut buffer = |name, size, usage| {
+            ctx.create_buffer(BufferDesc {
+                label: ResourceLabel::parse(name).unwrap(),
+                size,
+                usage,
+            })
+            .unwrap()
+        };
+        let input = buffer(
+            "spirula:train:buffer:test-gradient-input",
+            bytes.len() as u64,
+            BufferUsage::STORAGE_COPY,
+        );
+        let output = buffer(
+            "spirula:train:buffer:test-gradient-output",
+            bytes.len() as u64,
+            BufferUsage::STORAGE_COPY,
+        );
+        let params = buffer(
+            "spirula:train:buffer:test-gradient-params",
+            16,
+            BufferUsage::UNIFORM_UPLOAD,
+        );
+        let undersized = buffer(
+            "spirula:train:buffer:test-gradient-undersized",
+            4,
+            BufferUsage::STORAGE_COPY,
+        );
+        let run_update = |loop_: &mut NativeResidentLoop, ctx: &mut GpuContext, token, handle| {
+            loop_.update_from_device_gradients(
+                ctx,
+                token,
+                handle,
+                config,
+                NativeUpdateBudget::default(),
+                &cancel,
+            )
+        };
+        let before_invalid = ctx.resource_accounting().current_bytes;
+        assert!(run_update(&mut loop_, &mut ctx, generation, &undersized).is_err());
+        assert_eq!(ctx.resource_accounting().current_bytes, before_invalid);
+        assert_eq!(ctx.pending_resource_counts().commands, 0);
+        assert!(loop_.continuable());
+        let after_invalid = loop_.transfer_stats();
+        assert_eq!(after_invalid.submits, before_warm.submits);
+
+        let producer = ctx.obtain_affine_u32_pipeline(0).unwrap();
+        ctx.upload_buffer(&input, 0, &bytes).unwrap();
+        ctx.upload_buffer(&params, 0, &AffineU32Params::new(1, 0, words).as_bytes())
+            .unwrap();
+        ctx.dispatch_affine_u32(&producer, &params, &input, &output, words)
+            .unwrap();
+        let pending_commands = ctx.pending_resource_counts().commands;
+        assert_eq!(
+            run_update(&mut loop_, &mut ctx, generation, &output)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        assert_eq!(ctx.pending_resource_counts().commands, pending_commands);
+        let produced = ctx.submit().unwrap();
+        assert_eq!(
+            run_update(&mut loop_, &mut ctx, initial_generation, &output)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        assert_eq!(loop_.transfer_stats(), after_invalid);
+
+        let report = run_update(&mut loop_, &mut ctx, generation, &output).unwrap();
+        let stats = report.stats;
+        assert_eq!(stats.upload_bytes - after_invalid.upload_bytes, 128);
+        assert_eq!(stats.submits - after_invalid.submits, 1);
+        assert_eq!(stats.waits - after_invalid.waits, 1);
+        assert_eq!(stats.readbacks, after_invalid.readbacks);
+        assert_ne!(loop_.device_model_generation(), generation);
+        assert!(run_update(&mut loop_, &mut ctx, generation, &output).is_err());
+        assert_eq!(loop_.transfer_stats(), stats);
+        ctx.wait(produced, Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        report
+    } else {
+        loop_
+            .update(
+                &mut ctx,
+                &opt,
+                &model_r,
+                config,
+                NativeUpdateBudget::default(),
+                &cancel,
+            )
+            .unwrap()
+    };
     let after_warm = loop_.transfer_stats();
     assert_eq!(
         after_warm.full_state_uploads, before_warm.full_state_uploads,
@@ -488,7 +596,6 @@ fn two_step_warm_no_full_state_reupload_matches_cpu() {
         baseline,
         "resident drop must reclaim GPU bytes"
     );
-    let _ = layout_cap;
     eprintln!(
         "S09.1 two-step ok cold_ms={cold:.3} warm1_ms={:.3} warm2_ms={:.3} uploads={} readbacks={}",
         r1.wall_ms, r2.wall_ms, final_stats.uploads, final_stats.readbacks
@@ -746,7 +853,17 @@ fn cancel_pre_write_retry_and_post_write_restore() {
     );
 
     // Restore from pre-update snapshot; host remains unpublished until publish.
+    let before_restore = loop_.transfer_stats();
     loop_.restore(&mut ctx, &snap, &cancel).unwrap();
+    let after_restore = loop_.transfer_stats();
+    assert_eq!(
+        after_restore.full_state_uploads - before_restore.full_state_uploads,
+        1
+    );
+    assert_eq!(
+        after_restore.upload_bytes - before_restore.upload_bytes,
+        loop_.packed_bytes()
+    );
     assert!(loop_.continuable());
     assert!(!loop_.device_state_dirty());
     let r = loop_

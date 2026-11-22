@@ -487,7 +487,10 @@ fn composite_dispatch_rejects_foreign_contracts_ranges_and_stale_handles() {
     context.upload_buffer(&params, 0, &[0; 16]).unwrap();
     // Width/height=0 ensures the shader returns before reading tile ranges.
     context.upload_buffer(&input, 0, &[0; 64]).unwrap();
-    let shader = include_str!("../shaders/compositing.wgsl");
+    let shader = concat!(
+        include_str!("../shaders/compositing.wgsl"),
+        include_str!("../shaders/ellipse-binning.inc.wgsl")
+    );
     let descriptor = |source: String, entry: &str, layout| ComputePipelineDesc {
         source,
         entry_point: entry.to_owned(),
@@ -503,7 +506,11 @@ fn composite_dispatch_rejects_foreign_contracts_ranges_and_stale_handles() {
         .unwrap();
     for (source, entry, layout) in [
         (
-            include_str!("../shaders/projection-tiles.wgsl").to_owned(),
+            concat!(
+                include_str!("../shaders/projection-tiles.wgsl"),
+                include_str!("../shaders/ellipse-binning.inc.wgsl")
+            )
+            .to_owned(),
             "project",
             1,
         ),

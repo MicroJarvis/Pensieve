@@ -36,8 +36,10 @@ pub mod oracle_manifest;
 pub mod perf;
 pub mod ply;
 pub mod prepared;
+mod prepared_colmap_masks;
 pub mod prepared_payload;
 pub mod preview;
+mod random_seed_cloud;
 pub mod region_io;
 pub mod sample_workload;
 pub mod sampler_trace;
@@ -65,18 +67,21 @@ pub use image_probe::probe_image_size_streaming;
 pub use metashape::{load_metashape_dataset, load_metashape_dataset_budgeted};
 pub use nerfstudio::{load_nerfstudio_dataset, load_nerfstudio_dataset_budgeted};
 pub use ply::{
-    read_ply_points, read_ply_points_budgeted, read_ply_splats, read_ply_splats_budgeted,
-    write_ply_splats, write_ply_splats_budgeted,
+    NativeSplatPly, native_splat_ply_file_bytes, read_native_splat_ply,
+    read_native_splat_ply_budgeted, read_ply_points, read_ply_points_budgeted, read_ply_splats,
+    read_ply_splats_budgeted, write_native_splat_ply, write_ply_splats, write_ply_splats_budgeted,
 };
 pub use prepared::{
     PREPARE_HASH_SCRATCH_BYTES, PREPARED_DATASET_SCHEMA, PreparedDataset, PreparedDatasetIdentity,
 };
+pub use prepared_colmap_masks::{MaskPartition, MaskRow, PreparedColmapMasks};
 pub use preview::{
     LoadedPreviewScene, PREVIEW_REQUEST_HARDCAP_BYTES, PREVIEW_REQUEST_SCHEMA,
     PREVIEW_REQUEST_VERSION, PreviewBudgets, PreviewRequestV1, decode_preview_png_rgb8,
     encode_preview_png_rgb8, load_preview_request, load_preview_scene, parse_png_ihdr_rgb8,
     preview_encode_host_need, preview_png_decode_scratch_bytes, publish_preview_png,
 };
+pub use random_seed_cloud::random_seed_cloud;
 pub use region_io::{
     parse_region_bytes, read_region_json, region_from_value, region_to_json, region_to_value,
     write_region_json,
@@ -101,7 +106,12 @@ pub use atomic::{
     publish_bytes_validated_on_lease, publish_writer, publish_writer_on_lease,
     recover_publish_orphans,
 };
-pub use auxiliary_admit::{AbsentAuxiliaryAdmission, admit_absent_auxiliary_inputs};
+pub use auxiliary_admit::{
+    AbsentAuxiliaryAdmission, AdmittedDepthSidecar, AdmittedGeometrySidecar, AdmittedNormalSidecar,
+    TrainerCoreAuxActivity, admit_absent_auxiliary_inputs, admit_active_depth_sidecars,
+    admit_active_normal_sidecars, bind_geometry_sidecar_contents, depth_sidecar_path_table_bytes,
+    normal_sidecar_path_table_bytes, probe_trainer_core_aux_activity,
+};
 pub use config_fs::{
     load_train_config, load_train_config_budgeted, load_train_config_budgeted_cancel,
     migrate_train_config, save_train_config,
@@ -142,4 +152,7 @@ pub use sample_workload::{
 };
 pub use temp_harness::TempHarness;
 
-pub use native_uniform_schedule::NativeUniformSchedule;
+pub use native_uniform_schedule::{
+    DeficitSamplingConfig, DeficitViewStat, NativeDeficitSchedule, NativeUniformSamplerSnapshot,
+    NativeUniformSchedule,
+};

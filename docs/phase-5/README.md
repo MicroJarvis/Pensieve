@@ -52,6 +52,10 @@ FT3 的正式训练 worker 迁移见下文。详见
 [第一里程碑验收记录](first-training-milestone.md#5-验收记录)；
 P5-F02 保持当前。
 
+2026-11-22 的 [Q0 计时复测与 Q1 常驻裁剪](cpp-rust-training-comparison-20261122.md)
+记录了 Truck 3,000 步配对、Q0 可见行屏幕梯度与 loss 摘要合并，以及带默认硬裁剪的
+Q1 隔离测试。默认 Medium 的设备端增长评分、噪声与 fused 路径仍待接入。
+
 FT1 **实现与验收已完成**：最终要求真实 GPU、固定参考与 Truck 的完整
 `cargo run --offline -p spirula-xtask -- verify` **9/9、319.2 s**，
 tests 302.8 s、clippy 8.1 s；日志和 SHA-256 见
@@ -76,10 +80,30 @@ FT3 由 Cursor 实现正式 `spirula train` 的原生 worker 步进和留出帧�
 PSNR 上升。完整真实 GPU verify 9/9 通过（395.7 s）。命令、指标与日志见
 [FT3 验收](ft3-native-training-worker.md)。
 
+FT7 的[留出评估和 PLY 产物切片](ft7-evaluation-artifacts.md)记录共同指标、
+末步模型身份和周期产物契约。完整 Truck 质量验收与正式耗时对照仍待完成。
+
 2026-11-18 在 `main` 上使用固定参考源码、原尺寸 Truck 和真实 GPU 复跑完整
 `cargo run --offline -p spirula-xtask -- verify`，**9/9** 项通过，用时 **618.1 秒**。
 日志 `artifacts/ft0-ft3-main-verify.log` 的 SHA-256 为
 `7e58c0c65c6897f588a7c9442f0e7e7eace08d8dec698aeb93d7c3785d80aa8b`。
+
+FT4 的 FP32 RGB appearance 已接入正式训练，通过原尺寸 Truck 4/48 步
+和固定 C++ VJP 回放。留出帧 PSNR 从 6.49 升至 10.91 dB，主机、设备预算各
+512 MiB。正式训练也已接通同尺寸 PNG16 深度和 RGB8 法线监督，Metal 上
+完成了两种监督各自运行及共同运行时的网格开关检查。集成候选保留默认 q1 和
+fused 请求，原尺寸 Truck 4/48 步均退出 0，留出帧 PSNR 从 8.69 升至
+13.84 dB，固定 C++ 从 8.72 升至 13.28 dB。见
+[全尺寸量化对照](ft4-native-appearance.md#全尺寸-truck-量化短程对照) 和
+[geometry 对照](ft4-geometry-appearance.md)。
+
+2026-11-22 的集成批次包含 FT4–FT7 训练切片、FT8 提速候选、旧检查点发布元数据读取保护
+和留出图像完整性回归。在 Apple M5 Max / Metal 上使用固定参考源码和
+`SPIRULA_REQUIRE_RENDER_GPU=1`，`cargo run --offline --locked -p spirula-xtask -- verify`
+通过 **9/9** 项（635.1 秒）。验证源码树为 `5c9da4d163a8776c13d8b85b10d6c640ecad4747`。
+日志 `artifacts/training-integration-xwqox_4q/retry-3/verify.log` 的 SHA-256 为
+`17251b31e048ef6a7f475f24b438a03b9e6a46cb2284084ae298819371549809`。
+P5-F02 保持当前，完整质量和端到端耗时门禁仍开放。
 
 P5-F02 的 S00–S11 按 [内部里程碑 M1–M7](p5-f02-milestones.md) 关闭，每个里程碑
 列出先行证据、剩余任务和验收标准。M1 已改为直接 C++ 对照基线，并作为 FT0
@@ -145,11 +169,19 @@ S00/S08 的[原生 fp32 优化器 oracle](native-optimizer-oracle.md)已采集 1
 参数/moment/visit/score 更新与联合渲染→反向→更新→新图像。Metal 轨迹的 CPU
 参考显式接收实时设备 pow 系数，原始纯 host 第29步偏差保留为反例；短/29/100步
 与200个prefix保持原误差门限。它不关闭生产准入、调度、GPU常驻或默认量化门禁。
+FT6 的[默认 level-1 量化存储](native-quantization-storage.md)已落地 fused
+SH16 / SH8·non-SH16 Adam packed consumer、owner 事务与窄 q1+B1+fused 准入；
+growth-disabled q1 将物理行定为初始化 active（逻辑 `cap_max` 仍在配置/digest），
+使原尺寸 Truck setup 落入 512 MiB；步进 Metal 证据与 densify 迁移仍开放。
 
 S05/S08 的[normalized view radius](native-view-radius.md)从实际 CPU/GPU 投影
 输出无量纲统计，按 full-capacity/source 顺序借用；原生 API 样本覆盖逐相机、
 累积 max、clipped-AABB cull 和旧值保留。该输入用于后续 SAM/screen 消费，
 不以像素半径替代，也不提升完整更新或 P5-F02 状态。
+
+S11/FT6 的[参考 FP16 图像存储边界](native-image16.md)实现 host RTE packed RGB
+（偶数像素尾、三 word 像素对）及 owner render→loss 选择缝；[fused 接受/报告](ft6-quantization-fused.md)
+保持请求标志真实并以显式 split 执行。
 
 S06 的[基础 RGB/YUV loss](native-rgb-loss.md)提供原生 scalar/map/全部 pixel
 adjoint 对照，真实 CPU/GPU 执行并接到 native backward。它使用通道均值、
@@ -377,7 +409,7 @@ S00.4 / S01 的[会话分辨率准入](reference-session-resolution.md)调用原
 `TrainerSession::check_config` 观测 91 个启用/关闭、自动/手工、整数/范围/排序
 和 first-error case（61 接受 / 30 拒绝），Rust 在新 plan、worker 与 native
 owner 初始化前共享条件检查。历史 schema/digest 可读；旧非法配置在执行时拒绝。
-两次 raw 逐字节一致；字段账本重打包为 300 个词法读取。本切片不实现实际
+两次 raw 逐字节一致；字段账本重打包为 302 个词法读取。本切片不实现实际
 progressive 执行，也不覆盖独立 budget parser，P5-F02 保持当前。
 
 最终 required-GPU `verify` **9/9（355.6 秒）**，292 fixtures / 10 format

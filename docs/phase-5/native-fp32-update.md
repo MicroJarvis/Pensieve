@@ -81,7 +81,7 @@ capacity=C，D=`14+stored-color-row-floats`（最多134），pack P=`C*4*(4D+4)`
 一个 invocation，workgroup64，padding 行完整输出。
 
 `NativeUpdateBounds` 在分配前检查：state=`C*(8D+12)+512`；host peak=实际
-model容量+gradient payload+实际state容量+`4P+2*WGSL.len()+16384`，额外输入
+model容量+gradient payload+实际state容量+`P+2*WGSL.len()+16384`（upload 后释放 pack），额外输入
 Vec capacity 补计；GPU peak=`4P+4096`。context 当前 live bytes 加入 GPU
 准入，并校验 binding/buffer/workgroup/u32 寻址限制。forward/loss/loader 等
 其它 live host owner 必须由 caller 先扣除。这是受控 payload/缓冲上界，不是

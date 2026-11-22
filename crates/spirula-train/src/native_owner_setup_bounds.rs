@@ -15,7 +15,10 @@
 //! decode/render/loss/update peaks, appearance, growth, persistence, and
 //! process RSS remain outside this bound unless separately integrated.
 
-use crate::{NativeFp32Optimizer, NativeUpdateBounds, ReferenceModelLayout, ReferenceSplatModel};
+use crate::{
+    Level1StorageBounds, Level1StorageLayout, NativeFp32Optimizer, NativeUpdateBounds,
+    ReferenceModelLayout, ReferenceSplatModel, growth_disabled_q1_uses_initialized_physical_rows,
+};
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
 use spirula_io::{BoundedSamplerTraceSink, NativeUniformSchedule};
 
@@ -38,7 +41,12 @@ pub struct NativeOwnerSetupBounds {
     pub source_count: usize,
     pub distinct_count: usize,
     pub initialized_count: usize,
+    /// Physical model/optimizer/packed row count after admission.
     pub allocated_capacity: usize,
+    /// User `cap_max` kept in the effective config / digest (may exceed physical).
+    pub logical_cap_max: usize,
+    /// True when q1 + `refine_every=0` sized physical rows to initialized count.
+    pub growth_disabled_q1_physical_fit: bool,
     pub color_row_floats: usize,
     /// Retained prepared-input payload (0 until [`Self::with_prepared_input`]).
     pub prepared_input_bytes: u64,
@@ -52,6 +60,19 @@ pub struct NativeOwnerSetupBounds {
     pub lifecycle_retained_bytes: u64,
     pub sampler_peak_bytes: u64,
     pub trace_sink_bytes: u64,
+    /// Level-1 packed SH/Adam retained between steps (0 when quantization_level=0).
+    pub level1_packed_retained_bytes: u64,
+    /// Second packed allocation while a post-update candidate is staged (0 when q0).
+    pub level1_packed_candidate_bytes: u64,
+    /// Peak for live packed + candidate + tile staging (excludes FP32 owners).
+    pub level1_packed_peak_bytes: u64,
+    /// Physical-capacity FP32 model + optimizer/lifecycle buffers still retained for
+    /// the existing split update path even when packed is canonical between steps.
+    pub fp32_full_capacity_buffers_retained: bool,
+    /// Retained appearance payload (0 when disabled).
+    pub appearance_retained_bytes: u64,
+    /// Simultaneous per-step appearance staging (0 when disabled).
+    pub appearance_step_staging_bytes: u64,
     pub simultaneous_retained_bytes: u64,
     pub setup_peak_bytes: u64,
 }
@@ -59,8 +80,29 @@ pub struct NativeOwnerSetupBounds {
 impl NativeOwnerSetupBounds {
     /// Allocation-free bound from an admitted layout, train-frame count and
     /// batch size. Trace capacity must match the owner constructor.
+    ///
+    /// `logical_cap_max` is the user `cap_max` (digest). Physical allocation is
+    /// `layout.capacity()` and may be smaller under growth-disabled q1.
     pub fn for_layout(
         layout: ReferenceModelLayout,
+        train_frame_count: usize,
+        batch_size: usize,
+        trace_sink_capacity: usize,
+    ) -> Result<Self, DomainError> {
+        Self::for_layout_with_logical_cap(
+            layout,
+            layout.capacity(),
+            false,
+            train_frame_count,
+            batch_size,
+            trace_sink_capacity,
+        )
+    }
+
+    fn for_layout_with_logical_cap(
+        layout: ReferenceModelLayout,
+        logical_cap_max: usize,
+        growth_disabled_q1_physical_fit: bool,
         train_frame_count: usize,
         batch_size: usize,
         trace_sink_capacity: usize,
@@ -99,6 +141,8 @@ impl NativeOwnerSetupBounds {
             distinct_count: layout.distinct_count(),
             initialized_count: layout.count(),
             allocated_capacity: layout.capacity(),
+            logical_cap_max,
+            growth_disabled_q1_physical_fit,
             color_row_floats: layout.basis().row_floats(),
             prepared_input_bytes: 0,
             plan_config_bytes: 0,
@@ -109,6 +153,12 @@ impl NativeOwnerSetupBounds {
             lifecycle_retained_bytes: lifecycle_retained,
             sampler_peak_bytes: sampler,
             trace_sink_bytes: trace,
+            level1_packed_retained_bytes: 0,
+            level1_packed_candidate_bytes: 0,
+            level1_packed_peak_bytes: 0,
+            fp32_full_capacity_buffers_retained: true,
+            appearance_retained_bytes: 0,
+            appearance_step_staging_bytes: 0,
             simultaneous_retained_bytes: simultaneous,
             setup_peak_bytes: model_init.max(simultaneous),
         })
@@ -121,8 +171,220 @@ impl NativeOwnerSetupBounds {
         batch_size: usize,
         trace_sink_capacity: usize,
     ) -> Result<Self, DomainError> {
+        if config.view_sampling == "deficit" {
+            return Err(err(
+                ErrorCode::InvalidArgument,
+                "view_sampling",
+                "deficit setup needs the prepared input frame count",
+            ));
+        }
         let layout = ReferenceModelLayout::for_points(source_count, config)?;
-        Self::for_layout(layout, train_frame_count, batch_size, trace_sink_capacity)
+        Self::for_configured_layout(
+            layout,
+            config,
+            train_frame_count,
+            batch_size,
+            trace_sink_capacity,
+        )
+    }
+
+    pub fn for_prepared(
+        prepared: &spirula_io::PreparedDataset,
+        config: &TrainConfig,
+        batch_size: usize,
+        trace_sink_capacity: usize,
+    ) -> Result<Self, DomainError> {
+        let layout = ReferenceModelLayout::for_prepared(prepared, config)?;
+        let train_count = prepared.dataset().split.train.len();
+        let mut bounds = Self::for_configured_layout(
+            layout,
+            config,
+            train_count,
+            batch_size,
+            trace_sink_capacity,
+        )?;
+        if config.view_sampling == "deficit" {
+            if batch_size != 1 {
+                return Err(err(
+                    ErrorCode::InvalidArgument,
+                    "view_sampling",
+                    "deficit setup requires B1",
+                ));
+            }
+            let peak = spirula_io::NativeDeficitSchedule::owner_host_peak_bound(
+                train_count,
+                prepared.dataset().frames.len(),
+            )?;
+            let extra = peak.checked_sub(bounds.sampler_peak_bytes).ok_or_else(|| {
+                err(
+                    ErrorCode::Internal,
+                    "sampler_bytes",
+                    "deficit setup peak fell below uniform bound",
+                )
+            })?;
+            bounds.sampler_peak_bytes = peak;
+            bounds.simultaneous_retained_bytes = bounds
+                .simultaneous_retained_bytes
+                .checked_add(extra)
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "sampler_bytes",
+                        "deficit setup peak overflow",
+                    )
+                })?;
+            bounds.recompute_setup_peak()?;
+        }
+        Ok(bounds)
+    }
+
+    fn for_configured_layout(
+        layout: ReferenceModelLayout,
+        config: &TrainConfig,
+        train_frame_count: usize,
+        batch_size: usize,
+        trace_sink_capacity: usize,
+    ) -> Result<Self, DomainError> {
+        let logical_cap = usize::try_from(config.cap_max).map_err(|_| {
+            err(
+                ErrorCode::ValueOutOfRange,
+                "cap_max",
+                "cap_max does not fit usize",
+            )
+        })?;
+        let mut bounds = Self::for_layout_with_logical_cap(
+            layout,
+            logical_cap,
+            growth_disabled_q1_uses_initialized_physical_rows(config),
+            train_frame_count,
+            batch_size,
+            trace_sink_capacity,
+        )?;
+        if config.quantization_level == 1 {
+            bounds = bounds.with_level1_quant(layout)?;
+        }
+        Ok(bounds)
+    }
+
+    /// Compose level-1 packed retained/candidate/peak into setup admission.
+    /// FP32 model and optimizer full-capacity buffers remain accounted separately
+    /// in `model_retained_bytes` / `optimizer_retained_bytes` /
+    /// `lifecycle_retained_bytes`.
+    pub fn with_level1_quant(mut self, layout: ReferenceModelLayout) -> Result<Self, DomainError> {
+        if self.level1_packed_retained_bytes != 0 {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "level1_packed_bytes",
+                "level-1 packed bounds already composed into setup",
+            ));
+        }
+        let quant_layout = Level1StorageLayout::for_model_layout(layout)?;
+        let quant = Level1StorageBounds::for_layout(quant_layout)?;
+        self.level1_packed_retained_bytes = quant.retained_bytes;
+        self.level1_packed_candidate_bytes = quant.candidate_allocation_bytes;
+        self.level1_packed_peak_bytes = quant.host_peak_bytes;
+        self.fp32_full_capacity_buffers_retained = true;
+        self.simultaneous_retained_bytes = self
+            .simultaneous_retained_bytes
+            .checked_add(quant.retained_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "level1_packed_bytes",
+                    "simultaneous setup retained overflow with level-1 packed",
+                )
+            })?;
+        self.recompute_setup_peak()?;
+        Ok(self)
+    }
+
+    fn recompute_setup_peak(&mut self) -> Result<(), DomainError> {
+        // Historical contract: prepared + plan + max(raw_init, raw_simultaneous).
+        // Appearance setup peak adds retained+step staging onto the init side and
+        // step staging beside simultaneous (staging is not retained). When q1 is
+        // composed, simultaneous already includes packed retained; setup encode may
+        // also stage a candidate + tile beside that live packed.
+        let appearance_setup_peak = self
+            .appearance_retained_bytes
+            .checked_add(self.appearance_step_staging_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "appearance_bytes",
+                    "appearance setup peak overflow",
+                )
+            })?;
+        let init = self
+            .model_initialization_peak_bytes
+            .checked_add(self.prepared_input_bytes)
+            .and_then(|v| v.checked_add(self.plan_config_bytes))
+            .and_then(|v| v.checked_add(appearance_setup_peak))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "setup_host_bytes",
+                    "setup init peak overflow",
+                )
+            })?;
+        let quant_extra = self
+            .level1_packed_peak_bytes
+            .saturating_sub(self.level1_packed_retained_bytes);
+        let encode_peak = self
+            .simultaneous_retained_bytes
+            .checked_add(quant_extra)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "setup_host_bytes",
+                    "setup simultaneous peak overflow with level-1 candidate",
+                )
+            })?;
+        let simultaneous_with_app_staging = self
+            .simultaneous_retained_bytes
+            .checked_add(self.appearance_step_staging_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "appearance_bytes",
+                    "simultaneous setup staging overflow with appearance",
+                )
+            })?;
+        self.setup_peak_bytes = init
+            .max(self.simultaneous_retained_bytes)
+            .max(encode_peak)
+            .max(simultaneous_with_app_staging);
+        Ok(())
+    }
+
+    /// Compose appearance retained params/accum/staging tables plus setup-only frame
+    /// workspace peak into admission. Step staging is **not** added to
+    /// [`Self::simultaneous_retained_bytes`]; it is accounted only in setup peak.
+    pub fn with_appearance_setup(
+        mut self,
+        retained_bytes: u64,
+        step_staging_bytes: u64,
+    ) -> Result<Self, DomainError> {
+        if self.appearance_retained_bytes != 0 || self.appearance_step_staging_bytes != 0 {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "appearance_bytes",
+                "appearance payload already composed into setup bounds",
+            ));
+        }
+        self.appearance_retained_bytes = retained_bytes;
+        self.appearance_step_staging_bytes = step_staging_bytes;
+        self.simultaneous_retained_bytes = self
+            .simultaneous_retained_bytes
+            .checked_add(retained_bytes)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "appearance_bytes",
+                    "simultaneous setup retained bytes overflow with appearance",
+                )
+            })?;
+        self.recompute_setup_peak()?;
+        Ok(self)
     }
 
     /// Compose immutable prepared-input payload into setup admission.
@@ -150,18 +412,7 @@ impl NativeOwnerSetupBounds {
                     "simultaneous setup retained bytes overflow with prepared input",
                 )
             })?;
-        let init_with_live = self
-            .model_initialization_peak_bytes
-            .checked_add(prepared_input_bytes)
-            .and_then(|v| v.checked_add(self.plan_config_bytes))
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::AllocationFailed,
-                    "prepared_input_bytes",
-                    "setup init peak overflow with prepared input",
-                )
-            })?;
-        self.setup_peak_bytes = init_with_live.max(self.simultaneous_retained_bytes);
+        self.recompute_setup_peak()?;
         Ok(self)
     }
 
@@ -189,18 +440,7 @@ impl NativeOwnerSetupBounds {
                     "simultaneous setup retained bytes overflow with plan/config",
                 )
             })?;
-        let init_with_meta = self
-            .model_initialization_peak_bytes
-            .checked_add(self.prepared_input_bytes)
-            .and_then(|v| v.checked_add(plan_config_bytes))
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::AllocationFailed,
-                    "plan_config_bytes",
-                    "setup init peak overflow with plan/config",
-                )
-            })?;
-        self.setup_peak_bytes = init_with_meta.max(self.simultaneous_retained_bytes);
+        self.recompute_setup_peak()?;
         Ok(self)
     }
 
@@ -215,8 +455,12 @@ impl NativeOwnerSetupBounds {
                     "native owner setup peak {} exceeds host budget {allowed}: \
                      prepared_input={} plan_config={} init_peak={} model_retained={} \
                      optimizer={} lifecycle_staging={} lifecycle_retained={} \
-                     sampler_peak={} trace_sink={} simultaneous_retained={} \
-                     (source={} distinct={} count={} capacity={} color_floats={})",
+                     sampler_peak={} trace_sink={} \
+                     level1_packed_retained={} level1_packed_candidate={} \
+                     level1_packed_peak={} fp32_full_capacity_buffers_retained={} \
+                     appearance_retained={} appearance_step={} simultaneous_retained={} \
+                     (source={} distinct={} count={} capacity={} logical_cap_max={} \
+                     growth_disabled_q1_physical_fit={} color_floats={})",
                     self.setup_peak_bytes,
                     self.prepared_input_bytes,
                     self.plan_config_bytes,
@@ -227,11 +471,19 @@ impl NativeOwnerSetupBounds {
                     self.lifecycle_retained_bytes,
                     self.sampler_peak_bytes,
                     self.trace_sink_bytes,
+                    self.level1_packed_retained_bytes,
+                    self.level1_packed_candidate_bytes,
+                    self.level1_packed_peak_bytes,
+                    self.fp32_full_capacity_buffers_retained,
+                    self.appearance_retained_bytes,
+                    self.appearance_step_staging_bytes,
                     self.simultaneous_retained_bytes,
                     self.source_count,
                     self.distinct_count,
                     self.initialized_count,
                     self.allocated_capacity,
+                    self.logical_cap_max,
+                    self.growth_disabled_q1_physical_fit,
                     self.color_row_floats
                 ),
             ));
@@ -343,8 +595,65 @@ mod tests {
             cap_max: 32,
             min_init_fraction: 0.0,
             preallocate_splat_tensors: true,
+            // Historical setup-bounds fixtures are q0; q1 packed compose is
+            // covered by dedicated level-1 setup tests / Metal diagnostics.
+            quantization_level: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn appearance_setup_retained_and_staging_split() {
+        let cfg = tiny_config();
+        let base = NativeOwnerSetupBounds::for_points(4, &cfg, 2, 1, 256).unwrap();
+        let retained = 10_000u64;
+        let staging = 90_000u64;
+        let composed = base.with_appearance_setup(retained, staging).unwrap();
+        assert_eq!(composed.appearance_retained_bytes, retained);
+        assert_eq!(composed.appearance_step_staging_bytes, staging);
+        assert_eq!(
+            composed.simultaneous_retained_bytes,
+            base.simultaneous_retained_bytes + retained
+        );
+        let expected_peak = base
+            .model_initialization_peak_bytes
+            .checked_add(retained + staging)
+            .unwrap()
+            .max(base.simultaneous_retained_bytes + staging);
+        assert_eq!(composed.setup_peak_bytes, expected_peak);
+    }
+
+    #[test]
+    fn level1_quant_compose_accounts_packed_candidate_peak() {
+        let mut cfg = tiny_config();
+        cfg.quantization_level = 1;
+        cfg.use_fused_proj_bwd_optim = true;
+        let q0 = NativeOwnerSetupBounds::for_points(
+            4,
+            &tiny_config(),
+            2,
+            1,
+            NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
+        )
+        .unwrap();
+        let q1 = NativeOwnerSetupBounds::for_points(
+            4,
+            &cfg,
+            2,
+            1,
+            NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
+        )
+        .unwrap();
+        assert_eq!(q0.level1_packed_retained_bytes, 0);
+        assert!(q1.level1_packed_retained_bytes > 0);
+        assert_eq!(
+            q1.level1_packed_candidate_bytes,
+            q1.level1_packed_retained_bytes
+        );
+        assert!(q1.level1_packed_peak_bytes > q1.level1_packed_retained_bytes);
+        assert!(q1.fp32_full_capacity_buffers_retained);
+        assert!(q1.setup_peak_bytes > q0.setup_peak_bytes);
+        assert!(q1.simultaneous_retained_bytes > q0.simultaneous_retained_bytes);
     }
 
     #[test]
@@ -407,6 +716,112 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::AllocationFailed);
         assert!(err.message().contains("setup peak"), "{}", err.message());
+    }
+
+    #[test]
+    fn growth_disabled_q1_physical_rows_ignore_preallocate_cap() {
+        let mut cfg = tiny_config();
+        cfg.quantization_level = 1;
+        cfg.use_fused_proj_bwd_optim = true;
+        cfg.refine_every = 0;
+        cfg.cap_max = 1000;
+        cfg.preallocate_splat_tensors = true;
+        cfg.sh_degree = 3;
+        let bounds = NativeOwnerSetupBounds::for_points(64, &cfg, 2, 1, 256).unwrap();
+        assert_eq!(bounds.initialized_count, 64);
+        assert_eq!(bounds.allocated_capacity, 64);
+        assert_eq!(bounds.logical_cap_max, 1000);
+        assert!(bounds.growth_disabled_q1_physical_fit);
+        assert!(bounds.level1_packed_retained_bytes > 0);
+        // q0 with the same preallocate still materializes the logical cap.
+        cfg.quantization_level = 0;
+        let q0 = NativeOwnerSetupBounds::for_points(64, &cfg, 2, 1, 256).unwrap();
+        assert_eq!(q0.allocated_capacity, 1000);
+        assert_eq!(q0.logical_cap_max, 1000);
+        assert!(!q0.growth_disabled_q1_physical_fit);
+        assert!(q0.model_retained_bytes > bounds.model_retained_bytes);
+    }
+
+    #[test]
+    fn growth_enabled_q1_keeps_preallocate_spare_rows() {
+        let mut cfg = tiny_config();
+        cfg.quantization_level = 1;
+        cfg.use_fused_proj_bwd_optim = true;
+        cfg.refine_every = 100;
+        cfg.cap_max = 1000;
+        cfg.preallocate_splat_tensors = true;
+        let bounds = NativeOwnerSetupBounds::for_points(64, &cfg, 2, 1, 256).unwrap();
+        assert_eq!(bounds.allocated_capacity, 1000);
+        assert_eq!(bounds.logical_cap_max, 1000);
+        assert!(!bounds.growth_disabled_q1_physical_fit);
+    }
+
+    #[test]
+    fn truck_scale_growth_disabled_q1_admits_512mib_host() {
+        // Original Truck active count with medium logical cap_max=1_000_000.
+        const ACTIVE: usize = 136_029;
+        const LOGICAL_CAP: i32 = 1_000_000;
+        const HOST: u64 = 512 * 1024 * 1024;
+        let mut cfg = tiny_config();
+        cfg.quantization_level = 1;
+        cfg.use_fused_proj_bwd_optim = true;
+        cfg.refine_every = 0;
+        cfg.cap_max = LOGICAL_CAP;
+        cfg.preallocate_splat_tensors = true;
+        cfg.sh_degree = 3;
+        cfg.sb_lobes = 0;
+        let bounds = NativeOwnerSetupBounds::for_points(ACTIVE, &cfg, 219, 1, 256).unwrap();
+        assert_eq!(bounds.initialized_count, ACTIVE);
+        assert_eq!(bounds.allocated_capacity, ACTIVE);
+        assert_eq!(bounds.logical_cap_max, LOGICAL_CAP as usize);
+        assert!(bounds.growth_disabled_q1_physical_fit);
+        // Artifact prepared_input from q1-fused-cap-default.stderr.log.
+        const PREPARED: u64 = 81_127_268;
+        const PLAN_CONFIG: u64 = 2_304;
+        let composed = bounds
+            .with_prepared_input(PREPARED)
+            .unwrap()
+            .with_plan_config_bytes(PLAN_CONFIG)
+            .unwrap();
+        eprintln!(
+            "TRUCK_Q1_PHYSICAL_FIT stages: peak={} model={} opt={} life={} l1_ret={} l1_cand={} l1_peak={} init={} sim={} logical={} physical={} fit={}",
+            composed.setup_peak_bytes,
+            composed.model_retained_bytes,
+            composed.optimizer_retained_bytes,
+            composed.lifecycle_retained_bytes,
+            composed.level1_packed_retained_bytes,
+            composed.level1_packed_candidate_bytes,
+            composed.level1_packed_peak_bytes,
+            composed.model_initialization_peak_bytes,
+            composed.simultaneous_retained_bytes,
+            composed.logical_cap_max,
+            composed.allocated_capacity,
+            composed.growth_disabled_q1_physical_fit
+        );
+        assert!(
+            composed.setup_peak_bytes <= HOST,
+            "setup_peak={} must fit under {HOST} (model={} opt={} life={} l1_ret={} l1_peak={} sim={})",
+            composed.setup_peak_bytes,
+            composed.model_retained_bytes,
+            composed.optimizer_retained_bytes,
+            composed.lifecycle_retained_bytes,
+            composed.level1_packed_retained_bytes,
+            composed.level1_packed_peak_bytes,
+            composed.simultaneous_retained_bytes
+        );
+        composed.admit(HOST).unwrap();
+        // Without the physical fit, preallocate-to-cap would still reject.
+        cfg.quantization_level = 0;
+        let q0 = NativeOwnerSetupBounds::for_points(ACTIVE, &cfg, 219, 1, 256).unwrap();
+        assert_eq!(q0.allocated_capacity, LOGICAL_CAP as usize);
+        assert!(q0.setup_peak_bytes > HOST);
+        let q1_msg = bounds.admit(1).unwrap_err().message().to_string();
+        assert!(q1_msg.contains("logical_cap_max=1000000"), "{q1_msg}");
+        assert!(
+            q1_msg.contains("growth_disabled_q1_physical_fit=true"),
+            "{q1_msg}"
+        );
+        assert!(q1_msg.contains(&format!("capacity={ACTIVE}")), "{q1_msg}");
     }
 
     #[test]

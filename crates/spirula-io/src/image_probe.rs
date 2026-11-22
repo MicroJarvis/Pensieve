@@ -404,7 +404,7 @@ pub(crate) fn decode_rgb8_bytes_hinted_source(
     let (w, h) = probe_image_size_bytes_hinted(bytes, ext_hint)?;
     let img = load_dynamic(bytes, ext_hint)?;
     let source_rgb8 = matches!(img, image::DynamicImage::ImageRgb8(_));
-    let rgb = img.to_rgb8();
+    let rgb = img.into_rgb8();
     if rgb.width() != w || rgb.height() != h {
         return Err(err(
             ErrorCode::MalformedRecord,

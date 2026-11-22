@@ -6,7 +6,7 @@ use spirula_core::{try_quat_wxyz, try_vec3};
 use spirula_gpu::{BufferDesc, BufferUsage, CapabilityRequest, GpuContext, ResourceLabel};
 use spirula_render::{
     ColorSpace, CpuTileBuilder, GpuTileBuilder, RenderPrimitive, RenderRequest, RenderThresholds,
-    TileBuildOptions,
+    TileBuildOptions, TrainingTileMask,
 };
 fn request(n: usize, scale: [f64; 3], mean: [f64; 3]) -> RenderRequest {
     let camera = PinholeCamera::try_new(
@@ -101,23 +101,192 @@ fn source_order_scan_culling_and_integrity() {
     assert!(empty.pairs.is_empty());
 }
 #[test]
+fn cpu_culls_finite_rank_collapse() {
+    let depth = 2.0_f64.powi(-24);
+    let req = request(1, [1e-10, 1e-10, 1.0], [depth / 2.0, -depth / 2.0, -depth]);
+    let bins = CpuTileBuilder::build(&req, TileBuildOptions::default()).unwrap();
+    assert_eq!(bins.projected, vec![None]);
+    assert_eq!(bins.inclusive_offsets, vec![0]);
+    assert!(bins.pairs.is_empty());
+}
+
+fn sparse_training_mask(options: TileBuildOptions) -> TrainingTileMask {
+    let mut pixels = vec![false; 64 * 48];
+    pixels[8 * 64 + 8] = true;
+    pixels[47 * 64 + 63] = true;
+    TrainingTileMask::from_pixels(64, 48, options, &pixels, &CancelToken::new()).unwrap()
+}
+
+#[test]
+fn cpu_training_tile_mask_filters_count_and_order_with_one_pixel_halo() {
+    let request = request(3, [100.0; 3], [0.0, 0.0, -2.0]);
+    let baseline = CpuTileBuilder::build(&request, TileBuildOptions::default()).unwrap();
+    assert_eq!(baseline.pairs.len(), 144);
+    let options = TileBuildOptions {
+        max_pairs: 15,
+        ..Default::default()
+    };
+    assert!(CpuTileBuilder::build(&request, options).is_err());
+    let masked = CpuTileBuilder::build_with_training_tile_mask(
+        &request,
+        options,
+        Some(sparse_training_mask(options)),
+    )
+    .unwrap();
+    assert_eq!(masked.projected, baseline.projected);
+    assert_eq!(masked.inclusive_offsets, vec![5, 10, 15]);
+    let (groups, remainder) = masked.pairs.as_chunks::<5>();
+    assert!(remainder.is_empty());
+    for pairs in groups {
+        assert!(pairs.iter().map(|pair| pair.tile_id).eq([0, 1, 8, 9, 47]));
+    }
+    let mut corrupt = masked;
+    corrupt.pairs[1].tile_id = 2;
+    assert!(corrupt.validate().is_err());
+
+    let none =
+        TrainingTileMask::from_pixels(64, 48, options, &[false; 64 * 48], &CancelToken::new())
+            .unwrap();
+    let empty =
+        CpuTileBuilder::build_with_training_tile_mask(&request, options, Some(none)).unwrap();
+    assert_eq!(empty.projected, baseline.projected);
+    assert_eq!(empty.inclusive_offsets, vec![0; 3]);
+    assert!(empty.pairs.is_empty());
+}
+
+#[test]
+fn cpu_training_tile_mask_rejects_shape_grid_and_host_budget_mismatch() {
+    let request = request(1, [100.0; 3], [0.0, 0.0, -2.0]);
+    let options = TileBuildOptions::default();
+    let cancel = CancelToken::new();
+    assert!(TrainingTileMask::from_pixels(64, 48, options, &[true; 64 * 48 - 1], &cancel).is_err());
+    let limited = TileBuildOptions {
+        max_host_bytes: 4096 + 7,
+        ..options
+    };
+    assert!(TrainingTileMask::from_pixels(64, 48, limited, &[true; 64 * 48], &cancel).is_err());
+    let mask = sparse_training_mask(options);
+    let different_tile = TileBuildOptions {
+        tile_size: 16,
+        ..options
+    };
+    assert!(
+        CpuTileBuilder::build_with_training_tile_mask(&request, different_tile, Some(mask))
+            .is_err()
+    );
+    cancel.request(CancelReason::User);
+    assert_eq!(
+        TrainingTileMask::from_pixels(64, 48, options, &[true; 64 * 48], &cancel)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Canceled
+    );
+}
+
+#[test]
+fn gpu_training_tile_mask_matches_cpu_after_even_and_odd_scan_passes() {
+    let Some(mut ctx) = host() else { return };
+    let cancel = CancelToken::new();
+    for source_count in [1, 2] {
+        let request = request(source_count, [100.0; 3], [0.0, 0.0, -2.0]);
+        let options = TileBuildOptions {
+            max_pairs: source_count as u64 * 5,
+            ..Default::default()
+        };
+        let mask = sparse_training_mask(options);
+        let cpu =
+            CpuTileBuilder::build_with_training_tile_mask(&request, options, Some(mask.clone()))
+                .unwrap();
+        let (gpu, metrics) = GpuTileBuilder::build_with_training_tile_mask(
+            &mut ctx,
+            &request,
+            options,
+            Some(mask),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(gpu.pairs, cpu.pairs);
+        assert_eq!(gpu.inclusive_offsets, cpu.inclusive_offsets);
+        assert_eq!(metrics.intersection_peak, source_count as u64 * 5);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+}
+
+#[test]
+fn gpu_culls_offscreen_aabb_with_overflowing_determinant() {
+    let Some(mut ctx) = host() else {
+        return;
+    };
+    let options = TileBuildOptions::default();
+    for x in [-16.0, 16.0] {
+        let req = request(1, [0.1, 0.1, 1.0], [x, 1.0, -1e-10]);
+        let cpu = CpuTileBuilder::build(&req, options).unwrap();
+        let (gpu, _) = GpuTileBuilder::build(&mut ctx, &req, options).unwrap();
+        assert_eq!(cpu.projected, vec![None]);
+        assert_eq!(gpu.projected, cpu.projected);
+        assert_eq!(gpu.inclusive_offsets, vec![0]);
+        assert!(gpu.pairs.is_empty());
+    }
+
+    let visible = request(1, [1e-10; 3], [0.0, 0.0, -1e-10]);
+    let cpu = CpuTileBuilder::build(&visible, options).unwrap();
+    let (gpu, _) = GpuTileBuilder::build(&mut ctx, &visible, options).unwrap();
+    assert!(!cpu.pairs.is_empty());
+    assert_eq!(gpu.pairs, cpu.pairs);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    assert_eq!(ctx.retained_submission_count(), 0);
+}
+
+#[test]
+fn gpu_culls_finite_rank_collapse_and_rejects_nonfinite_determinant() {
+    let Some(mut ctx) = host() else {
+        return;
+    };
+    let options = TileBuildOptions::default();
+    let depth = 2.0_f64.powi(-8);
+    let collapsed = request(1, [1e-6, 1e-6, 1.0], [depth / 2.0, -depth / 2.0, -depth]);
+    let (bins, _) = GpuTileBuilder::build(&mut ctx, &collapsed, options).unwrap();
+    assert_eq!(bins.projected, vec![None]);
+    assert_eq!(bins.inclusive_offsets, vec![0]);
+    assert!(bins.pairs.is_empty());
+
+    let overflowed = request(1, [1.0; 3], [0.0, 0.0, -1e-10]);
+    let error = GpuTileBuilder::build(&mut ctx, &overflowed, options).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+    assert!(
+        error
+            .message()
+            .starts_with("GPU projection rejected source 0: invalid projected geometry")
+    );
+    assert!(error.message().contains("determinant=inf"));
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    assert_eq!(ctx.retained_submission_count(), 0);
+
+    let healthy = request(1, [0.05; 3], [0.0, 0.0, -2.0]);
+    let (bins, _) = GpuTileBuilder::build(&mut ctx, &healthy, options).unwrap();
+    assert!(bins.projected[0].is_some());
+    assert!(!bins.pairs.is_empty());
+}
+
+#[test]
 fn budgets_and_mutated_requests_are_checked() {
     let mut req = request(1, [100.0; 3], [0.0, 0.0, -2.0]);
     let opts = TileBuildOptions {
         max_pairs: 47,
         ..TileBuildOptions::default()
     };
-    assert_eq!(
-        CpuTileBuilder::build(&req, opts).unwrap_err().code(),
-        ErrorCode::ValueOutOfRange
-    );
+    let error = CpuTileBuilder::build(&req, opts).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+    assert_eq!(error.message(), "tile pair count 48 exceeds limit 47");
     let opts = TileBuildOptions {
         max_host_bytes: 100,
         ..TileBuildOptions::default()
     };
+    let error = CpuTileBuilder::build(&req, opts).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
     assert_eq!(
-        CpuTileBuilder::build(&req, opts).unwrap_err().code(),
-        ErrorCode::ValueOutOfRange
+        error.message(),
+        "tile host bytes required 4352 exceed limit 100"
     );
     req.sh_degree = 1;
     assert_eq!(

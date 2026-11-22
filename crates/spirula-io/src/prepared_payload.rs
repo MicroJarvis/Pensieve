@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 
 use crate::colmap::types::{ColmapCamera, ColmapPoints3D, LoadedFrame, ParsedDataset};
+use crate::ply::NativeSplatPly;
 use crate::prepared::{FrameContent, PreparedDataset, PreparedDatasetIdentity};
 
 fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
@@ -83,7 +84,7 @@ pub(crate) fn parsed_dataset_owned_payload_bytes(
 }
 
 /// Owned payload for a prepared dataset: parsed Arc payload + frame-content
-/// Vec shell and element backing + identity string capacities, counted once.
+/// Vec shell and element backing + identity strings and optional init PLY.
 pub(crate) fn prepared_dataset_owned_payload_bytes(
     prepared: &PreparedDataset,
     cancel: &CancelToken,
@@ -96,8 +97,27 @@ pub(crate) fn prepared_dataset_owned_payload_bytes(
     )?;
     total = add(total, identity_string_bytes(prepared.identity())?)?;
     total = add(total, frame_content_payload_bytes(prepared)?)?;
+    if let Some(masks) = prepared.colmap_masks() {
+        total = add(total, masks.retained_bytes(cancel)?)?;
+    }
+    if let Some(model) = prepared.init_ply() {
+        total = add(total, native_ply_payload_bytes(model)?)?;
+    }
     cancel.check()?;
     Ok(total)
+}
+
+fn native_ply_payload_bytes(model: &NativeSplatPly) -> Result<u64, DomainError> {
+    [
+        vec_backing_bytes(&model.means)?,
+        vec_backing_bytes(&model.quats_wxyz)?,
+        vec_backing_bytes(&model.scales_log)?,
+        vec_backing_bytes(&model.opacities_logit)?,
+        vec_backing_bytes(&model.features_dc)?,
+        vec_backing_bytes(&model.features_sh)?,
+    ]
+    .into_iter()
+    .try_fold(usize_bytes(size_of::<NativeSplatPly>())?, add)
 }
 
 fn frame_content_payload_bytes(prepared: &PreparedDataset) -> Result<u64, DomainError> {

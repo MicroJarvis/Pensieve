@@ -38,7 +38,7 @@ pub struct NativeDefaultLossWeights {
 /// Fingerprint of the resolved coefficients (for plan/config cross-checks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeDefaultLossFingerprint {
-    pub bits: [u32; 17],
+    pub bits: [u32; 19],
 }
 
 impl NativeDefaultLossWeights {
@@ -63,6 +63,8 @@ impl NativeDefaultLossWeights {
                 score[3],
                 score[4],
                 u32::from(self.perceptual_blur_tolerant),
+                score[5],
+                score[6],
             ],
         }
     }
@@ -78,7 +80,7 @@ impl NativeDefaultLossWeights {
             ));
         }
         if !self.ssim_lambda.is_finite()
-            || !(0.0..=1.0).contains(&self.ssim_lambda)
+            || self.ssim_lambda < 0.0
             || !self.blur_tolerance.is_finite()
             || self.blur_tolerance < 0.0
             || !self.saturation_threshold.is_finite()

@@ -20,6 +20,7 @@ mod limits;
 mod native_owner_bridge;
 mod native_owner_presentation;
 mod native_owner_session_model;
+mod native_train_artifacts;
 mod notify;
 mod presentation;
 mod preview_ops;
@@ -43,7 +44,7 @@ pub use ids::{CommandId, RunId, SessionId};
 pub use image_ops::{NormalizedMask, OrientedRgb, PrepareMaskArgs};
 pub use limits::SessionLimits;
 pub use native_owner_bridge::{
-    NATIVE_OWNER_BRIDGE_CONTRACT, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
+    NATIVE_OWNER_BRIDGE_CONTRACT, NativeGpuStepWork, NativeOwnerBridgeEvent, NativeOwnerBridgeMode,
     NativeOwnerBridgeReport, NativeOwnerBridgeRequest, NativeOwnerBridgeTerminal,
     NativeOwnerDatasetOptions, preflight_native_owner_bridge, run_native_owner_bridge,
     run_native_owner_bridge_from_dataset, run_native_owner_bridge_from_dataset_with_eval,
@@ -56,6 +57,7 @@ pub use native_owner_session_model::{
     NATIVE_OWNER_UI_SESSION_MODEL_CONTRACT, NativeOwnerHostConfig, NativeOwnerSessionModel,
     NativeOwnerSessionView,
 };
+pub use native_train_artifacts::{HeldOutEvaluation, HeldOutViewMetrics};
 pub use notify::{SubscribeError, Subscription};
 pub use presentation::{
     DeliveredFrame, PresentationOwner, PresentationStats, PresentationStatus,

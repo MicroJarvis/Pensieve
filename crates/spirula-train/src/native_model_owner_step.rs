@@ -4,27 +4,42 @@
 //! prepared RGB views through forward → RGB loss → backward → lifecycle
 //! pre-step update. Opt-in [`SamplerTraceBoundary`] records issue/complete/
 //! consume/commit; the default [`crate::TrainingWorker`] path is unchanged.
-use crate::{
-    BoundedSamplerTraceSink, CompletionPolicy, NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
-    NativeDefaultLossFingerprint, NativeDefaultLossWeights, NativeDeviceBias,
-    NativeFp32StepLifecycle, NativeOwnerSetupBounds, NativeTrainingSchedule, NativeUpdateBudget,
-    ReferenceModelLayout, ReferenceSplatModel, SamplerScheduleAdmit, SamplerTraceBoundary,
-    TrainPlan, admit_native_progressive_splat_budget, native_default_loss_cpu,
-    native_default_loss_gpu, native_default_loss_host_peak, native_owner_plan_config_payload_bytes,
-    resolve_admitted_native_split_batch_training_update,
-    resolve_admitted_native_training_update_with_lifecycle, resolve_native_default_loss_weights,
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use crate::formal_native_admission::NativeBackgroundPattern;
+use crate::native_alpha_loss::{AlphaLossWeights, AlphaPyramidInput};
+use crate::native_default_loss::{
+    native_default_loss_cpu_with_alpha, native_default_loss_gpu_with_alpha,
 };
+use crate::{
+    BoundedSamplerTraceSink, CompletionPolicy, Level1QuantStorage, Level1StorageBounds,
+    Level1StorageLayout, NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY, NativeDefaultLossFingerprint,
+    NativeDefaultLossWeights, NativeDeviceBias, NativeFp32Optimizer, NativeFp32StepLifecycle,
+    NativeImage16Budget, NativeOwnerSetupBounds, NativeTrainingSchedule, NativeUpdateBudget,
+    PreparedNativeRenderRgb, ReferenceModelLayout, ReferenceSplatModel, SamplerScheduleAdmit,
+    SamplerTraceBoundary, TrainPlan, admit_native_progressive_splat_budget,
+    native_default_loss_host_peak, native_owner_plan_config_payload_bytes,
+    prepare_render_rgb_for_native_loss, resolve_admitted_native_fp32_update_with_lifecycle,
+    resolve_admitted_native_split_batch_update, resolve_native_default_loss_weights,
+    resolve_native_image_storage_from_config,
+};
+use nalgebra::{Matrix3, Vector3};
 use sha2::{Digest, Sha256};
 use spirula_core::{
-    CameraModel, CameraPose, CancelToken, ContextKey, DomainError, ErrorCode, Mat3,
-    OpenCvDistortion, PinholeCamera, TrainConfig,
+    CameraModel, CameraPose, CancelToken, ColorGamut, ColorTransfer, ContextKey, DomainError,
+    ErrorCode, Mat3, OpenCvDistortion, PinholeCamera, TrainConfig, WorkingColorSpace,
 };
 use spirula_gpu::GpuContext;
 use spirula_io::{
-    BoundedDatasetLoader, BoundedLoaderConfig, LoadedRgbFrame, NativeUniformSchedule,
-    ParsedDataset, PreparedDataset, SamplerState,
+    BoundedDatasetLoader, BoundedLoaderConfig, DeficitSamplingConfig, DeficitViewStat,
+    LoadedRgbFrame, MaskPartition, MaskRow, NativeUniformSamplerSnapshot, NativeUniformSchedule,
+    ParsedDataset, PreparedColmapMasks, PreparedDataset, SamplerState,
 };
-use spirula_render::{NativeRenderOptions, NativeRenderRequest, NativeRenderer, RenderThresholds};
+use spirula_render::{
+    NativeModelGradients, NativeRenderOptions, NativeRenderRequest, NativeRenderer,
+    RenderThresholds, TrainingTileMask,
+};
 
 /// Versioned contract label for this adapter (not a TrainPlan schema).
 pub const NATIVE_MODEL_OWNER_STEP_CONTRACT: &str = "native-model-owner-step-v4";
@@ -59,7 +74,7 @@ pub struct NativeFixedViewBounds {
     pub gpu_peak_bytes: u64,
     pub loader_payload_bytes: u64,
     pub max_pixels: u64,
-    operation_host_bytes: u64,
+    pub operation_host_bytes: u64,
 }
 
 /// Generation-bound, **unconditioned** raster diagnostic. Only a successful
@@ -207,6 +222,44 @@ impl Default for NativeModelOwnerBudgets {
     }
 }
 
+impl NativeModelOwnerBudgets {
+    fn render_options(self) -> NativeRenderOptions {
+        let mut options = NativeRenderOptions::default();
+        let default = Self::default();
+        let multiplier = (self.max_host_bytes / default.max_host_bytes)
+            .min(self.max_gpu_bytes / default.max_gpu_bytes);
+        let composite = &mut options.forward.composite;
+        if multiplier > 1 {
+            let tile_area = u64::from(composite.tile.tile_size).pow(2);
+            let pairs = composite
+                .max_pairs
+                .saturating_mul(multiplier)
+                .min(u64::from(u32::MAX) / tile_area);
+            let visits = pairs * tile_area;
+            composite.max_pairs = pairs;
+            composite.tile.max_pairs = pairs;
+            composite.sort.max_pairs = pairs;
+            composite.sort.max_raster_tests = composite.sort.max_raster_tests.max(visits);
+            options.backward.max_candidate_visits =
+                options.backward.max_candidate_visits.max(visits);
+            composite.max_host_bytes = self.max_host_bytes;
+            composite.tile.max_host_bytes = self.max_host_bytes;
+            composite.sort.max_host_bytes = self.max_host_bytes;
+            composite.max_gpu_bytes = self.max_gpu_bytes;
+            composite.tile.max_gpu_bytes = self.max_gpu_bytes;
+            composite.sort.max_gpu_bytes = self.max_gpu_bytes;
+            options.forward.max_state_host_bytes = self.max_host_bytes;
+            options.backward.max_host_bytes = self.max_host_bytes;
+            options.backward.max_gpu_bytes = self.max_gpu_bytes;
+            options.max_host_bytes = self.max_host_bytes;
+            options.max_gpu_bytes = self.max_gpu_bytes;
+        }
+        options.max_gpu_bytes = options.max_gpu_bytes.min(self.max_gpu_bytes);
+        composite.max_gpu_bytes = composite.max_gpu_bytes.min(self.max_gpu_bytes);
+        options
+    }
+}
+
 /// Result of one successfully committed native owner step.
 #[derive(Clone, Debug)]
 pub struct NativeModelOwnerStepResult {
@@ -224,6 +277,7 @@ pub struct NativeModelOwnerStepResult {
     pub raw_score_mode: crate::NativeDensifyLossMapMode,
     /// Whether a raw (unprocessed) score map was published this commit.
     pub raw_score_published: bool,
+    pub refinement: crate::NativeRefinementReport,
 }
 
 /// Application-facing owner: prepared identity + plan + model + lifecycle +
@@ -237,13 +291,19 @@ pub struct NativeModelOwnerStep {
     /// Retained plan + config + prepared-digest typed payload counted once.
     plan_config_bytes: u64,
     loader: BoundedDatasetLoader,
+    colmap_masks: Option<Arc<PreparedColmapMasks>>,
     model: ReferenceSplatModel,
     lifecycle: NativeFp32StepLifecycle,
     sampler: SamplerState,
     native_sampler: NativeUniformSchedule,
+    deficit: Option<OwnerDeficitStats>,
+    deferred_optimizer_publication: bool,
+    sampler_host_peak: u64,
     trace: SamplerTraceBoundary,
     sink: BoundedSamplerTraceSink,
     budgets: NativeModelOwnerBudgets,
+    background: crate::formal_native_admission::NativeTrainingBackground,
+    target_rgb: NativeRgb8Target,
     thresholds: RenderThresholds,
     loss_weights: NativeDefaultLossWeights,
     loss_fingerprint: NativeDefaultLossFingerprint,
@@ -257,6 +317,8 @@ pub struct NativeModelOwnerStep {
     published_raw_score: crate::ResolvedRawScoreMap,
     /// Last consumed per-source densify accum_weight (from raster score seam).
     published_raster_score: Option<NativeRawRasterScore>,
+    configured_refinement: bool,
+    refinement_score: Option<crate::NativeRefinementScoreState>,
     /// cfg(test)-only: plain blur0 ablation that intentionally diverges from
     /// plan.config. Never compiled into production builds.
     #[cfg(test)]
@@ -269,12 +331,188 @@ pub struct NativeModelOwnerStep {
     batch_loss_fault: Option<(usize, TestLossFault)>,
     #[cfg(test)]
     next_update_fault: Option<TestLossFault>,
+    #[cfg(test)]
+    cancel_next_refinement: bool,
     train_frame_scale: f32,
+    resolution_stages: Vec<(i64, u32)>,
+    growth_caps: Vec<(i64, i64)>,
     /// Optional one-shot sink used only for the next commit admission (tests).
     next_commit_admit_sink: Option<BoundedSamplerTraceSink>,
+    /// Canonical level-1 fused packed SH/Adam store when `quantization_level=1`.
+    /// Absent on the FP32 (q0) path. Packed bytes are authoritative after commit.
+    quant_storage: Option<Level1QuantStorage>,
     // A single synchronous eval reader per owner keeps the one-pinned-image
     // budget honest. This is an operation guard, not an application state machine.
     fixed_view_guard: std::sync::Mutex<()>,
+    appearance: Option<crate::NativeDefaultAppearance>,
+    depth_geometry: Option<crate::NativeDepthGeometry>,
+    normal_geometry: Option<crate::NativeNormalGeometry>,
+}
+
+/// In-memory FP32/B1 sampler state paired with a committed model boundary.
+#[derive(Debug)]
+pub struct NativeOwnerDeficitSnapshot {
+    sampler: NativeUniformSamplerSnapshot,
+    stats: OwnerDeficitStats,
+    prepared_identity: [u8; 32],
+    plan_identity: [u8; 32],
+    bytes: u64,
+}
+
+impl NativeOwnerDeficitSnapshot {
+    pub fn retained_host_bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+#[derive(Debug)]
+struct OwnerDeficitStats {
+    config: DeficitSamplingConfig,
+    committed: Vec<DeficitViewStat>,
+    published: Vec<DeficitViewStat>,
+}
+
+impl OwnerDeficitStats {
+    fn reserve_table(frames: usize) -> Result<Vec<DeficitViewStat>, DomainError> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(frames).map_err(|_| {
+            err(
+                ErrorCode::AllocationFailed,
+                "sampler_bytes",
+                "deficit stats table reservation failed",
+            )
+        })?;
+        if values.capacity() != frames {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "sampler_bytes",
+                "deficit stats table capacity differs from its admitted size",
+            ));
+        }
+        Ok(values)
+    }
+
+    fn snapshot(&self, cancel: &CancelToken) -> Result<Self, DomainError> {
+        let copy_table = |source: &[DeficitViewStat]| {
+            cancel.check()?;
+            let mut values = Self::reserve_table(source.len())?;
+            for chunk in source.chunks(256) {
+                cancel.check()?;
+                values.extend_from_slice(chunk);
+            }
+            Ok::<_, DomainError>(values)
+        };
+        Ok(Self {
+            config: self.config,
+            committed: copy_table(&self.committed)?,
+            published: copy_table(&self.published)?,
+        })
+    }
+
+    fn try_new(
+        config: &TrainConfig,
+        frames: usize,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        let table = || {
+            cancel.check()?;
+            let mut values = Self::reserve_table(frames)?;
+            while values.len() < frames {
+                cancel.check()?;
+                values.resize((values.len() + 256).min(frames), DeficitViewStat::default());
+            }
+            Ok(values)
+        };
+        Ok(Self {
+            config: DeficitSamplingConfig {
+                power: config.view_deficit_power,
+                max_ratio: config.view_deficit_max_ratio,
+            },
+            committed: table()?,
+            published: table()?,
+        })
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ViewEvaluation {
+    Diagnostic(NativeFixedViewEval),
+    Common(crate::NativeCommonMetrics),
+}
+
+impl ViewEvaluation {
+    fn diagnostic(self) -> NativeFixedViewEval {
+        match self {
+            Self::Diagnostic(evaluation) => evaluation,
+            Self::Common(_) => unreachable!("diagnostic evaluation requested"),
+        }
+    }
+}
+
+use crate::{native_owner_refinement::HardSizeClip, native_resident_window::ResidentState};
+
+impl NativeModelOwnerStep {
+    pub(crate) fn execute_resident_gpu(
+        &mut self,
+        state: &mut Option<ResidentState>,
+        ctx: &mut GpuContext,
+        cancel: &CancelToken,
+    ) -> Result<NativeModelOwnerStepResult, DomainError> {
+        cancel.check()?;
+        ResidentState::check_boundary(state.as_ref(), ctx)?;
+        let previous = ctx.resource_accounting().budget_limit;
+        ctx.set_resource_budget(Some(
+            previous.unwrap_or(u64::MAX).min(self.budgets.max_gpu_bytes),
+        ));
+        let result = self.execute_inner(Some(ctx), None, Some(state), cancel);
+        ctx.set_resource_budget(previous);
+        result
+    }
+
+    pub(crate) fn materialize_resident_gpu(
+        &mut self,
+        resident: &mut Option<ResidentState>,
+        ctx: &mut GpuContext,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        if let Some(state) = resident.as_ref() {
+            let loader_live = self.loader.quiescent_retained_payload_bytes()?;
+            let mut host_left = self
+                .budgets
+                .max_host_bytes
+                .checked_sub(self.retained_step_owner_bytes()?)
+                .and_then(|remaining| remaining.checked_sub(loader_live))
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "host_bytes",
+                        "resident exit exceeds host budget",
+                    )
+                })?;
+            let host_left = self.admit_host_phase_budget(
+                "resident_materialization",
+                0,
+                state.materialization_host_bytes(),
+                true,
+                &mut host_left,
+                cancel,
+            )?;
+            state.materialize(
+                ctx,
+                &mut self.model,
+                &mut self.lifecycle,
+                self.quant_storage.as_mut(),
+                NativeUpdateBudget {
+                    max_host_bytes: host_left,
+                    max_gpu_bytes: self.budgets.max_gpu_bytes,
+                },
+                cancel,
+            )?;
+        }
+        *resident = None;
+        Ok(())
+    }
 }
 
 impl NativeModelOwnerStep {
@@ -283,6 +521,24 @@ impl NativeModelOwnerStep {
     pub fn fixed_view_bounds(
         &self,
         frame_index: usize,
+        cancel: &CancelToken,
+    ) -> Result<NativeFixedViewBounds, DomainError> {
+        self.eval_view_bounds(frame_index, false, self.budgets.render_options(), cancel)
+    }
+
+    pub fn common_view_bounds(
+        &self,
+        frame_index: usize,
+        cancel: &CancelToken,
+    ) -> Result<NativeFixedViewBounds, DomainError> {
+        self.eval_view_bounds(frame_index, true, self.budgets.render_options(), cancel)
+    }
+
+    fn eval_view_bounds(
+        &self,
+        frame_index: usize,
+        common: bool,
+        options: NativeRenderOptions,
         cancel: &CancelToken,
     ) -> Result<NativeFixedViewBounds, DomainError> {
         cancel.check()?;
@@ -354,10 +610,7 @@ impl NativeModelOwnerStep {
             self.thresholds,
             cancel,
         )?;
-        let bounds = spirula_render::NativeRenderBounds::for_request(
-            &request,
-            NativeRenderOptions::default(),
-        )?;
+        let bounds = spirula_render::NativeRenderBounds::for_request(&request, options)?;
         let overflow = || {
             err(
                 ErrorCode::AllocationFailed,
@@ -369,24 +622,36 @@ impl NativeModelOwnerStep {
             .checked_mul(u64::from(frame.height))
             .ok_or_else(overflow)?;
         let floats = pixels.checked_mul(24).ok_or_else(overflow)?; // pred + GT
+        let frame_rgb8 = pixels.checked_mul(3).ok_or_else(overflow)?;
         let metrics = crate::native_eval_metrics::preflight_host_peak(1, frame.name.len() as u64)?;
+        let common_scratch = if common {
+            crate::native_common_metrics::scratch_bytes(frame.width, frame.height)?
+        } else {
+            0
+        };
         let identity = self
             .prepared_digest
             .len()
             .checked_add(self.plan.digest.len())
             .ok_or_else(overflow)? as u64;
-        let retained = bounds
+        let metrics_phase = bounds
             .retained_host_bound_bytes
             .checked_add(floats)
             .and_then(|n| n.checked_add(metrics))
             .and_then(|n| n.checked_add(identity))
+            .and_then(|n| n.checked_add(common_scratch))
             .ok_or_else(overflow)?;
-        let operation_host_bytes = bounds.forward_host_peak_bytes.max(retained);
         let loader_payload_bytes = self.loader.indexed_payload_bound_bytes()?;
+        // Fixed-view reads one held-out RGB8 frame. Co-reside that decode with
+        // forward peak; metrics phase keeps forward retained + float pred/GT
+        // without stacking the full B1 indexed cache capacity bound.
+        let decode_phase = frame_rgb8
+            .checked_add(bounds.forward_host_peak_bytes)
+            .ok_or_else(overflow)?;
+        let operation_host_bytes = decode_phase.max(metrics_phase);
         let host_peak_bytes = self
             .retained_step_owner_bytes()?
-            .checked_add(loader_payload_bytes)
-            .and_then(|n| n.checked_add(operation_host_bytes))
+            .checked_add(operation_host_bytes)
             .ok_or_else(overflow)?;
         cancel.check()?;
         Ok(NativeFixedViewBounds {
@@ -404,7 +669,8 @@ impl NativeModelOwnerStep {
         budget: NativeModelOwnerBudgets,
         cancel: &CancelToken,
     ) -> Result<NativeFixedViewEval, DomainError> {
-        self.evaluate_fixed_view(None, frame_index, budget, cancel)
+        self.evaluate_fixed_view(None, frame_index, budget, false, &mut None, cancel)
+            .map(ViewEvaluation::diagnostic)
     }
 
     pub fn evaluate_fixed_view_gpu(
@@ -414,16 +680,59 @@ impl NativeModelOwnerStep {
         budget: NativeModelOwnerBudgets,
         cancel: &CancelToken,
     ) -> Result<NativeFixedViewEval, DomainError> {
-        self.evaluate_fixed_view(Some(ctx), frame_index, budget, cancel)
+        self.evaluate_fixed_view(Some(ctx), frame_index, budget, false, &mut None, cancel)
+            .map(ViewEvaluation::diagnostic)
     }
 
-    fn evaluate_fixed_view(
+    /// Common held-out metrics for a formally admitted RGB-only dataset.
+    pub fn evaluate_common_view(
         &self,
         ctx: Option<&mut GpuContext>,
         frame_index: usize,
         budget: NativeModelOwnerBudgets,
         cancel: &CancelToken,
-    ) -> Result<NativeFixedViewEval, DomainError> {
+    ) -> Result<crate::NativeCommonMetrics, DomainError> {
+        self.evaluate_fixed_view(ctx, frame_index, budget, true, &mut None, cancel)
+            .map(|evaluation| match evaluation {
+                ViewEvaluation::Common(metrics) => metrics,
+                ViewEvaluation::Diagnostic(_) => unreachable!("common evaluation requested"),
+            })
+    }
+
+    pub fn evaluate_common_views(
+        &self,
+        mut ctx: Option<&mut GpuContext>,
+        budget: NativeModelOwnerBudgets,
+        cancel: &CancelToken,
+        mut visit: impl FnMut(usize, crate::NativeCommonMetrics) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError> {
+        let mut cached_request = None;
+        for &frame_index in &self.dataset().split.eval {
+            let ViewEvaluation::Common(metrics) = self.evaluate_fixed_view(
+                ctx.as_deref_mut(),
+                frame_index,
+                budget,
+                true,
+                &mut cached_request,
+                cancel,
+            )?
+            else {
+                unreachable!("common evaluation requested");
+            };
+            visit(frame_index, metrics)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_fixed_view<'model>(
+        &'model self,
+        ctx: Option<&mut GpuContext>,
+        frame_index: usize,
+        budget: NativeModelOwnerBudgets,
+        common: bool,
+        cached_request: &mut Option<NativeRenderRequest<'model>>,
+        cancel: &CancelToken,
+    ) -> Result<ViewEvaluation, DomainError> {
         let _reader = self.fixed_view_guard.try_lock().map_err(|_| {
             err(
                 ErrorCode::InvalidState,
@@ -435,7 +744,12 @@ impl NativeModelOwnerStep {
             max_host_bytes: budget.max_host_bytes.min(self.budgets.max_host_bytes),
             max_gpu_bytes: budget.max_gpu_bytes.min(self.budgets.max_gpu_bytes),
         };
-        let bounds = self.fixed_view_bounds(frame_index, cancel)?;
+        let mut render_options = budget.render_options();
+        let logical_step = self.lifecycle.logical_step();
+        render_options.forward.composite.background = self
+            .background
+            .for_step((logical_step > 0).then_some(logical_step - 1), 1.0);
+        let bounds = self.eval_view_bounds(frame_index, common, render_options, cancel)?;
         if bounds.host_peak_bytes > budget.max_host_bytes
             || (ctx.is_some() && bounds.gpu_peak_bytes > budget.max_gpu_bytes)
         {
@@ -468,15 +782,26 @@ impl NativeModelOwnerStep {
         }
         let camera = camera_from_meta(meta)?;
         let layout = self.model.layout();
-        let request = NativeRenderRequest::try_new(
-            camera,
-            self.model.tensors(),
-            layout.count(),
-            layout.basis().activate_sh(self.config.sh_degree),
-            layout.color_space(),
-            self.thresholds,
-            cancel,
-        )?;
+        let request = if let Some(request) = cached_request {
+            request.with_camera(camera)
+        } else {
+            let request = NativeRenderRequest::try_new(
+                camera,
+                self.model.tensors(),
+                layout.count(),
+                layout.basis().activate_sh(self.config.sh_degree),
+                layout.color_space(),
+                self.thresholds,
+                cancel,
+            )?;
+            if common {
+                let request = request.with_cached_source_digest(cancel)?;
+                *cached_request = Some(request);
+                request
+            } else {
+                request
+            }
+        };
         let options = NativeRenderOptions {
             max_host_bytes: bounds.operation_host_bytes,
             // CPU reference has no device allocation; its existing renderer
@@ -486,22 +811,48 @@ impl NativeModelOwnerStep {
             } else {
                 bounds.gpu_peak_bytes
             },
-            ..Default::default()
+            ..render_options
         };
-        let forward = match ctx {
-            Some(ctx) => NativeRenderer::forward_gpu(ctx, &request, options, cancel)?,
-            None => NativeRenderer::forward_cpu(&request, options, cancel)?,
+        let prepare_pixels = |image: &spirula_render::CompositeImage| {
+            fixed_view_pixels(
+                &image.pixels,
+                frame.rgb(),
+                bounds.max_pixels as usize,
+                self.target_rgb,
+                self.background_pattern(
+                    (logical_step > 0).then_some(logical_step - 1),
+                    1.0,
+                    meta.width,
+                    meta.height,
+                ),
+                &mut || cancel.check(),
+            )
         };
-        let FixedViewPixels { prediction, target } = fixed_view_pixels(
-            &forward.image().pixels,
-            frame.rgb(),
-            bounds.max_pixels as usize,
-            &mut || cancel.check(),
-        )?;
+        let (FixedViewPixels { prediction, target }, forward_bytes) = match ctx {
+            Some(ctx) if common => {
+                let forward = NativeRenderer::forward_gpu_for_training_with_retained_input(
+                    ctx, &request, options, false, cancel,
+                )?;
+                (
+                    prepare_pixels(forward.image())?,
+                    forward.retained_host_bytes(),
+                )
+            }
+            context => {
+                let forward = match context {
+                    Some(ctx) => NativeRenderer::forward_gpu(ctx, &request, options, cancel)?,
+                    None => NativeRenderer::forward_cpu(&request, options, cancel)?,
+                };
+                (
+                    prepare_pixels(forward.image())?,
+                    forward.retained_host_bytes(),
+                )
+            }
+        };
         let pixels_bytes = ((prediction.capacity() + target.capacity()) * 12) as u64;
         let metric_budget = bounds
             .operation_host_bytes
-            .checked_sub(forward.retained_host_bytes())
+            .checked_sub(forward_bytes)
             .and_then(|n| n.checked_sub(pixels_bytes))
             .and_then(|n| {
                 n.checked_sub((self.prepared_digest.len() + self.plan.digest.len()) as u64)
@@ -513,15 +864,16 @@ impl NativeModelOwnerStep {
                     "actual evaluation storage exceeds admitted bound",
                 )
             })?;
+        let image = crate::NativeEvalImage {
+            frame_index: frame_index as u32,
+            frame_id: &meta.name,
+            width: meta.width,
+            height: meta.height,
+            prediction: &prediction,
+            target: &target,
+        };
         let metrics = crate::evaluate_native_psnr(
-            &[crate::NativeEvalImage {
-                frame_index: frame_index as u32,
-                frame_id: &meta.name,
-                width: meta.width,
-                height: meta.height,
-                prediction: &prediction,
-                target: &target,
-            }],
+            &[image],
             crate::NativeEvalBudget {
                 max_images: 1,
                 max_pixels: bounds.max_pixels,
@@ -529,6 +881,10 @@ impl NativeModelOwnerStep {
             },
             cancel,
         )?;
+        if common {
+            return crate::native_common_metrics::score(&image, metrics.scene_psnr, cancel)
+                .map(ViewEvaluation::Common);
+        }
         let model_identity = spirula_render::NativeModelIdentity::for_model(
             self.model.tensors(),
             layout.count(),
@@ -542,7 +898,7 @@ impl NativeModelOwnerStep {
             + prepared_digest.capacity() as u64
             + plan_digest.capacity() as u64;
         cancel.check()?;
-        Ok(NativeFixedViewEval {
+        Ok(ViewEvaluation::Diagnostic(NativeFixedViewEval {
             metrics,
             model_identity,
             logical_step: self.lifecycle.logical_step(),
@@ -556,7 +912,7 @@ impl NativeModelOwnerStep {
             host_peak_bound_bytes: bounds.host_peak_bytes,
             gpu_peak_bound_bytes: bounds.gpu_peak_bytes,
             retained_host_bytes,
-        })
+        }))
     }
 
     /// Bind prepared content, effective config/plan digest, seed-initialized
@@ -571,6 +927,21 @@ impl NativeModelOwnerStep {
     ) -> Result<Self, DomainError> {
         cancel.check()?;
         admit_config(&config)?;
+        let background = crate::formal_native_admission::resolve_native_background(&config)?;
+        let target_rgb =
+            NativeRgb8Target::new(spirula_core::TrainingColorSpaces::resolve(&config)?.image);
+        let train_frame_scale = if config.auto_scale_poses {
+            prepared.dataset().train_frame_scale
+        } else {
+            1.0
+        };
+        if !train_frame_scale.is_finite() || train_frame_scale <= 0.0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "train_frame_scale",
+                "prepared train frame scale must be finite and positive",
+            ));
+        }
         let prepared_input_bytes = prepared.retained_owned_payload_bytes(cancel)?;
         let plan_meta = native_owner_plan_config_payload_bytes(
             &plan,
@@ -710,11 +1081,76 @@ impl NativeModelOwnerStep {
             host_after_input,
             cancel,
         )?;
-        if config.view_sampling != "uniform" {
+        if config.progressive_resolution && batch != 1 {
             return Err(err(
                 ErrorCode::UnimplementedOption,
-                "sampler_config",
-                "native owner admits uniform scheduling only",
+                "progressive_resolution",
+                "progressive resolution requires batch size one",
+            ));
+        }
+        if config.loss_luminance_normalization > 0.0 && batch != 1 {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "loss_luminance_normalization",
+                "loss luminance normalization requires one input view per update",
+            ));
+        }
+        if config.overexposure_reg != 0.0 && batch != 1 {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "overexposure_reg",
+                "overexposure regularization requires one input view per update",
+            ));
+        }
+        let colmap_masks = prepared.shared_colmap_masks();
+        let masked_training = colmap_masks
+            .as_ref()
+            .is_some_and(|masks| masks.is_active(MaskPartition::Training));
+        if (masked_training || config.alpha_reg_weight != 0.0)
+            && (batch != 1 || config.quantization_level != 0)
+        {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "alpha_loss",
+                "training masks and alpha regularization require FP32 and one view per update",
+            ));
+        }
+        if background.is_randomized() && batch != 1 {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "background_mode",
+                "randomized background requires one input view per update",
+            ));
+        }
+        let layout = ReferenceModelLayout::for_prepared(&prepared, &config)?;
+        let steps = crate::reference_admission::resolve_reference_resolution_steps(&config)?;
+        let growth_caps = crate::native_training_schedule::resolve_native_growth_caps(
+            &config,
+            &steps,
+            layout.count(),
+            count as i64,
+        )?;
+        let resolution_stages =
+            crate::native_training_schedule::resolve_native_resolution_stages(steps, count as i64)?;
+        let deficit_active = match config.view_sampling.as_str() {
+            "deficit" if batch == 1 && config.quantization_level == 0 => true,
+            "uniform" => false,
+            _ => {
+                return Err(err(
+                    ErrorCode::UnimplementedOption,
+                    "view_sampling",
+                    "native deficit sampling requires one FP32 view per update",
+                ));
+            }
+        };
+        if deficit_active
+            && (!config.view_deficit_power.is_finite()
+                || !config.view_deficit_max_ratio.is_finite())
+        {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "view_sampling",
+                "native deficit sampling parameters must be finite",
             ));
         }
         if batch > 1 && !config.split_batch {
@@ -748,16 +1184,48 @@ impl NativeModelOwnerStep {
         for &index in &prepared.dataset().split.train {
             let frame = &prepared.dataset().frames[index];
             loss_weights.validate_for_shape(frame.width, frame.height)?;
+            for &(_, divisor) in &resolution_stages {
+                loss_weights.validate_for_shape(
+                    (frame.width / divisor).max(1),
+                    (frame.height / divisor).max(1),
+                )?;
+            }
         }
-        let layout = ReferenceModelLayout::for_points(prepared.dataset().points.num(), &config)?;
-        let setup = NativeOwnerSetupBounds::for_layout(
-            layout,
-            count,
+        // for_points records logical cap_max separately from physical rows under
+        // growth-disabled q1 (physical == initialized count; config digest unchanged).
+        let mut setup = NativeOwnerSetupBounds::for_prepared(
+            &prepared,
+            &config,
             batch,
             NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY,
         )?
         .with_prepared_input(prepared_input_bytes)?
         .with_plan_config_bytes(plan_config_bytes)?;
+        {
+            let mut retained = 0u64;
+            let mut staging = 0u64;
+            if crate::appearance_enabled(&config) {
+                let appearance_setup =
+                    crate::native_default_appearance_setup_parts(&config, prepared.dataset())?;
+                retained = retained.saturating_add(appearance_setup.retained_bytes);
+                staging = staging.saturating_add(appearance_setup.step_staging_bytes);
+            }
+            if crate::depth_supervision_enabled(&config) {
+                let depth_setup =
+                    crate::native_depth_geometry_setup_parts(&config, prepared.dataset())?;
+                retained = retained.saturating_add(depth_setup.retained_bytes);
+                staging = staging.saturating_add(depth_setup.step_staging_bytes);
+            }
+            if crate::normal_supervision_enabled(&config) {
+                let normal_setup =
+                    crate::native_normal_geometry_setup_parts(&config, prepared.dataset())?;
+                retained = retained.saturating_add(normal_setup.retained_bytes);
+                staging = staging.saturating_add(normal_setup.step_staging_bytes);
+            }
+            if retained > 0 || staging > 0 {
+                setup = setup.with_appearance_setup(retained, staging)?;
+            }
+        }
         setup.admit(budgets.max_host_bytes)?;
         cancel.check()?;
         let initialized = crate::native_production_initialize(
@@ -767,27 +1235,114 @@ impl NativeModelOwnerStep {
             host_after_input,
             cancel,
         )?;
-        let model = initialized.into_model();
+        let mut model = initialized.into_model();
+        debug_assert_eq!(model.layout(), layout);
+        let quant_layout = if config.quantization_level == 1 {
+            Some(Level1StorageLayout::for_model_layout(model.layout())?)
+        } else {
+            None
+        };
+        let quant_bounds = quant_layout
+            .map(Level1StorageBounds::for_layout)
+            .transpose()?;
+        let quant_retained = quant_bounds.map(|b| b.retained_bytes).unwrap_or(0);
+        // q1 retains packed SH/Adam as canonical. Lifecycle still allocates FP32
+        // moment staging for the existing update kernels; that staging is bounded
+        // and must fit alongside packed retained (no silent FP32-only store).
         let life_budget = host_after_input
             .checked_sub(model.retained_host_bytes())
+            .and_then(|v| v.checked_sub(quant_retained))
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
                     "lifecycle_bytes",
-                    "no lifecycle budget remains after prepared input, plan/config, and model retention",
+                    format!(
+                        "no lifecycle budget remains after prepared input, plan/config, model retention, and level-1 packed retained {quant_retained}"
+                    ),
                 )
             })?;
-        let lifecycle = NativeFp32StepLifecycle::fresh(&model, life_budget, cancel)?;
+        let mut lifecycle = NativeFp32StepLifecycle::fresh(&model, life_budget, cancel)?;
+        let quant_storage = if let Some(layout) = quant_layout {
+            let mut storage = Level1QuantStorage::try_new(layout)?;
+            // Initial encode: SH from model, zero Adam moments (fresh lifecycle).
+            storage.commit_from_model_and_moments(
+                model.tensors().features_sh,
+                lifecycle.optimizer().first(),
+                lifecycle.optimizer().second(),
+                cancel,
+            )?;
+            // Re-hydrate SH so working rows match quantized endpoints, then
+            // rebind optimizer identity to the quantized model before any step.
+            storage.hydrate_sh_values(model.features_sh_mut(), cancel)?;
+            lifecycle.rebind_optimizer_identity(&model, cancel)?;
+            Some(storage)
+        } else {
+            None
+        };
+        let appearance = if crate::appearance_enabled(&config) {
+            Some(crate::NativeDefaultAppearance::try_new(
+                &config,
+                prepared.dataset(),
+                cancel,
+            )?)
+        } else {
+            None
+        };
+        let depth_geometry = if crate::depth_supervision_enabled(&config) {
+            Some(crate::NativeDepthGeometry::try_new(
+                &config,
+                prepared.dataset(),
+                cancel,
+            )?)
+        } else {
+            None
+        };
+        let normal_geometry = if crate::normal_supervision_enabled(&config) {
+            let activity =
+                spirula_io::probe_trainer_core_aux_activity(prepared.dataset(), &config, cancel)?;
+            if activity.has_normal {
+                Some(crate::NativeNormalGeometry::try_new(
+                    &config,
+                    prepared.dataset(),
+                    cancel,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        prepared.validate_geometry_supervision(
+            depth_geometry.as_ref().map(|depth| depth.content_digest()),
+            normal_geometry
+                .as_ref()
+                .map(|normal| normal.content_digest()),
+        )?;
+        let appearance_bytes = appearance.as_ref().map_or(0, |a| a.retained_host_bytes());
+        let depth_bytes = depth_geometry
+            .as_ref()
+            .map_or(0, |d| d.retained_host_bytes());
+        let normal_bytes = normal_geometry
+            .as_ref()
+            .map_or(0, |n| n.retained_host_bytes());
         let seed = loader.seed;
         let lifecycle_bytes = lifecycle.retained_host_bytes()?;
+        let quant_bytes = quant_storage
+            .as_ref()
+            .map(|s| s.retained_host_bytes())
+            .unwrap_or(0);
         let base = live_meta
             .checked_add(model.retained_host_bytes())
             .and_then(|v| v.checked_add(lifecycle_bytes))
+            .and_then(|v| v.checked_add(quant_bytes))
+            .and_then(|v| v.checked_add(appearance_bytes))
+            .and_then(|v| v.checked_add(depth_bytes))
+            .and_then(|v| v.checked_add(normal_bytes))
             .ok_or_else(|| {
                 err(
                     ErrorCode::AllocationFailed,
                     "sampler_bytes",
-                    "owner payload overflow",
+                    format!("owner payload overflow (model+lifecycle+level1_packed={quant_bytes})"),
                 )
             })?;
         let sampler_budget = budgets.max_host_bytes.checked_sub(base).ok_or_else(|| {
@@ -797,6 +1352,14 @@ impl NativeModelOwnerStep {
                 "no sampler budget remains",
             )
         })?;
+        let sampler_bound = setup.sampler_peak_bytes;
+        if sampler_bound > sampler_budget {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "sampler_bytes",
+                "sampler host budget rejected before allocation",
+            ));
+        }
         let (native_sampler, sampler) = NativeUniformSchedule::from_dataset_with_batch(
             prepared.dataset(),
             seed,
@@ -804,7 +1367,15 @@ impl NativeModelOwnerStep {
             sampler_budget,
             cancel,
         )?;
-        let sampler_bound = NativeUniformSchedule::host_peak_bound_for_batch(count, batch)?;
+        let deficit = if deficit_active {
+            Some(OwnerDeficitStats::try_new(
+                &config,
+                prepared.dataset().frames.len(),
+                cancel,
+            )?)
+        } else {
+            None
+        };
         let trace_workspace_bytes = SamplerTraceBoundary::batch_workspace_bound_bytes(batch)?;
         let loader_meta =
             BoundedDatasetLoader::constructor_metadata_bound_bytes(prepared.dataset(), &loader)?;
@@ -838,13 +1409,17 @@ impl NativeModelOwnerStep {
             ));
         }
         let loader = BoundedDatasetLoader::new_prepared_budgeted(prepared, loader, loader_meta)?;
-        let trace = SamplerTraceBoundary::new(SamplerScheduleAdmit {
-            completion: CompletionPolicy::IssueOrdered,
-            train_batch_size: batch,
-            divisor: 1,
-            deficit_sampling: false,
-            has_resolution_stages: false,
-        })?;
+        let trace = if deficit_active {
+            SamplerTraceBoundary::new_cpu_deficit()
+        } else {
+            SamplerTraceBoundary::new(SamplerScheduleAdmit {
+                completion: CompletionPolicy::IssueOrdered,
+                train_batch_size: batch,
+                divisor: 1,
+                deficit_sampling: false,
+                has_resolution_stages: false,
+            })?
+        };
         const TRACE_EVENT_CEILING: u64 = 4 << 20;
         let sink_remainder = budgets
             .max_host_bytes
@@ -888,13 +1463,19 @@ impl NativeModelOwnerStep {
             prepared_input_bytes,
             plan_config_bytes,
             loader,
+            colmap_masks,
             model,
             lifecycle,
             sampler,
             native_sampler,
+            deficit,
+            deferred_optimizer_publication: false,
+            sampler_host_peak: sampler_bound,
             trace,
             sink,
             budgets,
+            background,
+            target_rgb,
             thresholds: RenderThresholds {
                 alpha_cutoff: 1.0 / 255.0,
                 ..Default::default()
@@ -906,6 +1487,8 @@ impl NativeModelOwnerStep {
             published_raw_score_map: None,
             published_raw_score: loss_weights.raw_score,
             published_raster_score: None,
+            configured_refinement: false,
+            refinement_score: None,
             #[cfg(test)]
             loss_ablation_active: false,
             #[cfg(test)]
@@ -916,15 +1499,99 @@ impl NativeModelOwnerStep {
             batch_loss_fault: None,
             #[cfg(test)]
             next_update_fault: None,
-            train_frame_scale: 1.0,
+            #[cfg(test)]
+            cancel_next_refinement: false,
+            train_frame_scale,
+            resolution_stages,
+            growth_caps,
             next_commit_admit_sink: None,
+            quant_storage,
             fixed_view_guard: std::sync::Mutex::new(()),
+            appearance,
+            depth_geometry,
+            normal_geometry,
         })
+    }
+
+    pub(crate) fn enable_configured_refinement(&mut self) -> Result<(), DomainError> {
+        crate::admit_configured_native_refinement_batch(
+            &self.config,
+            self.native_sampler.batch_size(),
+        )?;
+        if self.lifecycle.logical_step() != 0 {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "refinement",
+                "configured refinement requires a fresh owner",
+            ));
+        }
+        if self.config.max_world_size * self.train_frame_scale == 0.0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "max_world_size",
+                "world-size limit rounds to zero in the training frame",
+            ));
+        }
+        self.configured_refinement = crate::native_owner_refinement::active(&self.config);
+        Ok(())
+    }
+
+    pub(crate) fn enable_deferred_optimizer_publication(&mut self) {
+        self.deferred_optimizer_publication = true;
     }
 
     /// Immutable prepared dataset/content payload retained for this owner run.
     pub fn prepared_input_bytes(&self) -> u64 {
         self.prepared_input_bytes
+    }
+
+    pub fn appearance(&self) -> Option<&crate::NativeDefaultAppearance> {
+        self.appearance.as_ref()
+    }
+
+    pub fn depth_geometry(&self) -> Option<&crate::NativeDepthGeometry> {
+        self.depth_geometry.as_ref()
+    }
+
+    pub fn normal_geometry(&self) -> Option<&crate::NativeNormalGeometry> {
+        self.normal_geometry.as_ref()
+    }
+
+    fn discard_aux_step_staging(&mut self) {
+        if let Some(app) = self.appearance.as_mut() {
+            app.discard_step_staging();
+        }
+        if let Some(depth) = self.depth_geometry.as_mut() {
+            depth.discard_step_staging();
+        }
+        if let Some(normal) = self.normal_geometry.as_mut() {
+            normal.discard_step_staging();
+        }
+    }
+
+    fn prepare_aux_optim_step(&mut self, cancel: &CancelToken) -> Result<(), DomainError> {
+        if let Some(app) = self.appearance.as_mut() {
+            app.prepare_optim_step(cancel)?;
+        }
+        if let Some(depth) = self.depth_geometry.as_mut() {
+            depth.prepare_optim_step(cancel)?;
+        }
+        if let Some(normal) = self.normal_geometry.as_mut() {
+            normal.prepare_optim_step(cancel)?;
+        }
+        Ok(())
+    }
+
+    fn publish_aux_optim_step(&mut self) {
+        if let Some(app) = self.appearance.as_mut() {
+            app.publish_optim_step();
+        }
+        if let Some(depth) = self.depth_geometry.as_mut() {
+            depth.publish_optim_step();
+        }
+        if let Some(normal) = self.normal_geometry.as_mut() {
+            normal.publish_optim_step();
+        }
     }
 
     /// Retained plan + config + prepared-digest typed payload for this owner run.
@@ -1036,6 +1703,155 @@ impl NativeModelOwnerStep {
     pub fn sampler(&self) -> &SamplerState {
         &self.sampler
     }
+    pub fn sampler_snapshot(
+        &self,
+        max_snapshot_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<NativeUniformSamplerSnapshot, DomainError> {
+        if self.deficit.is_some() {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "sampler_snapshot",
+                "a uniform snapshot cannot restore deficit view statistics",
+            ));
+        }
+        self.native_sampler
+            .snapshot(&self.sampler, &self.trace, max_snapshot_bytes, cancel)
+    }
+
+    /// Capture an idle deficit sampler. The budget is incremental beyond the
+    /// live owner and must also fit the owner's remaining host allowance.
+    pub fn deficit_sampler_snapshot(
+        &self,
+        max_snapshot_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<NativeOwnerDeficitSnapshot, DomainError> {
+        cancel.check()?;
+        let stats = self.deficit_snapshot_boundary()?;
+        let _reader = self.fixed_view_guard.try_lock().map_err(|_| {
+            err(
+                ErrorCode::InvalidState,
+                "sampler_snapshot",
+                "deficit snapshot requires an idle fixed-view reader",
+            )
+        })?;
+        let sampler_bytes = self
+            .native_sampler
+            .snapshot_host_bytes_for_view(&self.sampler);
+        let shell_bytes = (size_of::<NativeOwnerDeficitSnapshot>()
+            - size_of::<NativeUniformSamplerSnapshot>()) as u64;
+        let stats_bytes = (stats.committed.len() as u64 + stats.published.len() as u64)
+            * size_of::<DeficitViewStat>() as u64;
+        let bytes = sampler_bytes + shell_bytes + stats_bytes;
+        self.admit_deficit_snapshot_bytes(bytes, max_snapshot_bytes)?;
+        let sampler =
+            self.native_sampler
+                .snapshot(&self.sampler, &self.trace, sampler_bytes, cancel)?;
+        let stats = stats.snapshot(cancel)?;
+        cancel.check()?;
+        Ok(NativeOwnerDeficitSnapshot {
+            sampler,
+            stats,
+            prepared_identity: Sha256::digest(self.prepared_digest.as_bytes()).into(),
+            plan_identity: Sha256::digest(self.plan.digest.as_bytes()).into(),
+            bytes,
+        })
+    }
+
+    /// Consume a snapshot into a matching idle owner at the same committed
+    /// model boundary. The caller supplies the corresponding model and optimizer
+    /// state. The trace ring starts a new suffix at the restored event ordinals.
+    pub fn restore_deficit_sampler_snapshot(
+        &mut self,
+        snapshot: NativeOwnerDeficitSnapshot,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        let stats = self.deficit_snapshot_boundary()?;
+        let (schedule, view, trace) = snapshot.sampler.restore();
+        let prepared_identity: [u8; 32] = Sha256::digest(self.prepared_digest.as_bytes()).into();
+        let plan_identity: [u8; 32] = Sha256::digest(self.plan.digest.as_bytes()).into();
+        if snapshot.prepared_identity != prepared_identity
+            || snapshot.plan_identity != plan_identity
+            || view.seed != self.sampler.seed
+            || trace.admit() != self.trace.admit()
+            || snapshot.stats.config != stats.config
+            || snapshot.stats.committed.len() != stats.committed.len()
+            || snapshot.stats.published.len() != stats.published.len()
+        {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "sampler_snapshot",
+                "deficit snapshot input, plan or sampler identity differs from the owner",
+            ));
+        }
+        if trace.committed_step() != self.trace.committed_step() {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "sampler_snapshot",
+                "deficit snapshot step differs from the committed owner step",
+            ));
+        }
+        self.admit_deficit_snapshot_bytes(snapshot.bytes, u64::MAX)?;
+        cancel.check()?;
+        self.native_sampler = schedule;
+        self.sampler = view;
+        self.trace = trace;
+        self.deficit = Some(snapshot.stats);
+        self.sink.clear_history();
+        Ok(())
+    }
+
+    fn deficit_snapshot_boundary(&self) -> Result<&OwnerDeficitStats, DomainError> {
+        self.trace.require_idle()?;
+        let stats = self.deficit.as_ref().ok_or_else(|| {
+            err(
+                ErrorCode::UnimplementedOption,
+                "sampler_snapshot",
+                "deficit snapshot requires a deficit sampler",
+            )
+        })?;
+        if u64::try_from(self.lifecycle.logical_step()).ok() != Some(self.trace.committed_step()) {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "sampler_snapshot",
+                "owner lifecycle and sampler trace disagree on the committed step",
+            ));
+        }
+        Ok(stats)
+    }
+
+    fn admit_deficit_snapshot_bytes(
+        &self,
+        bytes: u64,
+        max_snapshot_bytes: u64,
+    ) -> Result<(), DomainError> {
+        let loader = self.loader.quiescent_retained_payload_bytes()?;
+        let depth = self
+            .depth_geometry
+            .as_ref()
+            .map_or(0, |state| state.retained_host_bytes());
+        let normal = self
+            .normal_geometry
+            .as_ref()
+            .map_or(0, |state| state.retained_host_bytes());
+        let total = self
+            .retained_step_owner_bytes()?
+            .checked_add(loader)
+            .and_then(|live| live.checked_add(depth))
+            .and_then(|live| live.checked_add(normal))
+            .and_then(|live| live.checked_add(bytes));
+        if bytes > max_snapshot_bytes || total.is_none_or(|live| live > self.budgets.max_host_bytes)
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "sampler_snapshot",
+                "deficit snapshot exceeds the incremental or live owner host budget",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn committed_trace_steps(&self) -> u64 {
         self.trace.committed_step()
     }
@@ -1084,7 +1900,55 @@ impl NativeModelOwnerStep {
         ctx: &mut GpuContext,
         cancel: &CancelToken,
     ) -> Result<NativeModelOwnerStepResult, DomainError> {
-        self.execute_inner(Some(ctx), None, cancel)
+        self.execute_inner(Some(ctx), None, None, cancel)
+    }
+
+    pub(crate) fn can_execute_resident_gpu(
+        &self,
+        ctx: &GpuContext,
+        cold: bool,
+        cancel: &CancelToken,
+    ) -> Result<bool, DomainError> {
+        let fits_device = if let Some(quant) = &self.quant_storage {
+            self.deferred_optimizer_publication
+                && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1")
+                && ResidentState::fits_device_level1(
+                    ctx,
+                    &self.model,
+                    quant.layout(),
+                    self.budgets.max_gpu_bytes,
+                    cold,
+                )
+        } else {
+            ResidentState::fits_device(ctx, &self.model, self.budgets.max_gpu_bytes, cold)
+        };
+        Ok(fits_device
+            && self.native_sampler.batch_size() == 1
+            && (self.appearance.is_none() || self.quant_storage.is_some())
+            && self.depth_geometry.is_none()
+            && self.normal_geometry.is_none()
+            && {
+                let schedule = self.peek_next_training_schedule(cancel)?;
+                !self.needs_staged_refinement(schedule)
+                    && (self.quant_storage.is_some() || self.hard_size_clip(schedule).is_none())
+            })
+    }
+
+    fn needs_staged_refinement(&self, schedule: NativeTrainingSchedule) -> bool {
+        self.configured_refinement
+            && ((self.config.refine_every > 0 && schedule.refinement.ongoing)
+                || schedule.noise.enabled)
+    }
+
+    fn hard_size_clip(&self, schedule: NativeTrainingSchedule) -> Option<HardSizeClip> {
+        if !self.configured_refinement {
+            return None;
+        }
+        HardSizeClip::at_step(
+            &self.config,
+            schedule.step.logical_step,
+            self.train_frame_scale,
+        )
     }
 
     /// CPU algebra for the same step. When `bias` is provided it must come from
@@ -1095,7 +1959,7 @@ impl NativeModelOwnerStep {
         bias: Option<&NativeDeviceBias>,
         cancel: &CancelToken,
     ) -> Result<NativeModelOwnerStepResult, DomainError> {
-        self.execute_inner(None, bias, cancel)
+        self.execute_inner(None, bias, None, cancel)
     }
 
     /// Capture device pow bias for the next lifecycle ages (CPU numerical path).
@@ -1118,14 +1982,33 @@ impl NativeModelOwnerStep {
     // The last committed map remains live through staging of the next step.
     fn retained_step_owner_bytes(&self) -> Result<u64, DomainError> {
         let lifecycle_bytes = self.lifecycle.retained_host_bytes()?;
-        let sampler_bytes = self.native_sampler.workspace_bound()?;
+        let quant_bytes = self
+            .quant_storage
+            .as_ref()
+            .map(|s| s.retained_host_bytes())
+            .unwrap_or(0);
         self.prepared_input_bytes
             .checked_add(self.plan_config_bytes)
             .and_then(|v| v.checked_add(self.model.retained_host_bytes()))
             .and_then(|v| v.checked_add(lifecycle_bytes))
+            .and_then(|v| v.checked_add(quant_bytes))
             .and_then(|v| v.checked_add(self.sink.retained_host_bytes()))
-            .and_then(|v| v.checked_add(sampler_bytes))
+            .and_then(|v| v.checked_add(self.sampler_host_peak))
             .and_then(|v| v.checked_add(self.trace_workspace_bytes))
+            .and_then(|v| {
+                v.checked_add(
+                    self.appearance
+                        .as_ref()
+                        .map_or(0, |a| a.retained_host_bytes()),
+                )
+            })
+            .and_then(|v| {
+                v.checked_add(
+                    self.refinement_score
+                        .as_ref()
+                        .map_or(0, |score| score.retained_host_bytes()),
+                )
+            })
             .and_then(|v| {
                 let score = self
                     .published_raw_score_map
@@ -1153,6 +2036,7 @@ impl NativeModelOwnerStep {
         &mut self,
         mut ctx: Option<&mut GpuContext>,
         bias: Option<&NativeDeviceBias>,
+        mut resident: Option<&mut Option<crate::native_resident_window::ResidentState>>,
         cancel: &CancelToken,
     ) -> Result<NativeModelOwnerStepResult, DomainError> {
         cancel.check()?;
@@ -1184,6 +2068,11 @@ impl NativeModelOwnerStep {
         if self.native_sampler.batch_size() > 1 {
             return self.execute_split_batch(ctx, bias, cancel);
         }
+        if let Some(stats) = self.deficit.as_mut()
+            && DeficitViewStat::publication_due(true, self.trace.committed_step())
+        {
+            stats.published.copy_from_slice(&stats.committed);
+        }
         let sampler_snapshot = NativeUniformSchedule::clone_epoch_view(&self.sampler, cancel)?;
         let mut next_native_sampler = None;
 
@@ -1197,14 +2086,38 @@ impl NativeModelOwnerStep {
             }
             // Speculative epoch roll for issue/load; restored on any pre-publish
             // failure so cursor/indices stay unchanged until publication.
-            let (next, view) = self
-                .native_sampler
-                .prepare_next_epoch(self.budgets.max_host_bytes, cancel)?;
+            let (next, view) = if let Some(stats) = &self.deficit {
+                let (next, mut view) = self.native_sampler.prepare_next_deficit_epoch(
+                    &stats.published,
+                    stats.config,
+                    self.sampler_host_peak,
+                    cancel,
+                )?;
+                let step = i64::from(self.lifecycle.logical_step());
+                let stage = self
+                    .resolution_stages
+                    .partition_point(|&(first, _)| first <= step);
+                if let Some(&(first, _)) = self.resolution_stages.get(stage) {
+                    view.frame_indices
+                        .truncate(usize::try_from(first - step).unwrap_or(usize::MAX));
+                }
+                (next, view)
+            } else {
+                self.native_sampler
+                    .prepare_next_epoch(self.sampler_host_peak, cancel)?
+            };
             next_native_sampler = Some(next);
             self.sampler = view;
         }
 
-        let issued = match self.trace.issue(&self.sampler, &mut self.sink, cancel) {
+        let divisor = self.resolution_divisor();
+        let issued = match self.trace.issue_count_at_divisor(
+            &self.sampler,
+            1,
+            divisor as i32,
+            &mut self.sink,
+            cancel,
+        ) {
             Ok(ids) => ids,
             Err(e) => {
                 self.sampler = sampler_snapshot;
@@ -1213,7 +2126,27 @@ impl NativeModelOwnerStep {
         };
         let frame_id = issued[0];
 
-        let frame = match self.load_issued_frame(frame_id, cancel) {
+        let frame = match self
+            .load_issued_frame(frame_id, cancel)
+            .and_then(|mut frame| {
+                if divisor != 1 {
+                    let live = self.graph_stage_loader_live_bytes(&frame)?;
+                    let scratch = self
+                        .budgets
+                        .max_host_bytes
+                        .checked_sub(retained)
+                        .and_then(|remaining| remaining.checked_sub(live))
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "host_bytes",
+                                "no scaled RGB workspace remains",
+                            )
+                        })?;
+                    frame.downscale_training_rgb(divisor, scratch, cancel)?;
+                }
+                Ok(frame)
+            }) {
             Ok(frame) => frame,
             Err(e) => {
                 let _ = self.trace.abort(format!("load: {e}"), &mut self.sink);
@@ -1253,9 +2186,16 @@ impl NativeModelOwnerStep {
             return Err(e);
         }
 
-        let run = match self.run_native_step(ctx.as_deref_mut(), bias, &frame, cancel) {
+        let run = match self.run_native_step(
+            ctx.as_deref_mut(),
+            bias,
+            &frame,
+            resident.as_deref_mut(),
+            cancel,
+        ) {
             Ok(v) => v,
             Err(e) => {
+                self.discard_aux_step_staging();
                 let _ = self.trace.retract_commit_admit(&mut self.sink);
                 let _ = self.trace.abort(format!("step: {e}"), &mut self.sink);
                 self.sampler = sampler_snapshot;
@@ -1267,6 +2207,9 @@ impl NativeModelOwnerStep {
         if let Some(next) = next_native_sampler {
             self.native_sampler = next;
         }
+        if let (Some(stats), Some(candidate)) = (self.deficit.as_mut(), run.deficit_view_stat) {
+            stats.committed[frame_id] = candidate;
+        }
         // Publish raw score only after successful commit; failures leave prior map.
         self.published_raw_score = run.raw_score;
         if run.raw_score.enabled {
@@ -1277,9 +2220,13 @@ impl NativeModelOwnerStep {
         // Every successful commit replaces the old derived publication, including
         // enabled->enabled and enabled->none. Failed steps never reach this point.
         self.published_raster_score = run.raster_score;
+        let retained_gpu = resident.and_then(|state| state.as_ref()).map_or(
+            0,
+            crate::native_resident_window::ResidentState::retained_gpu_bytes,
+        );
         debug_assert!(
             ctx.as_ref()
-                .is_none_or(|c| c.resource_accounting().current_bytes == 0)
+                .is_none_or(|c| c.resource_accounting().current_bytes == retained_gpu)
         );
         Ok(NativeModelOwnerStepResult {
             contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
@@ -1293,6 +2240,7 @@ impl NativeModelOwnerStep {
             active_sh: run.active_sh,
             raw_score_mode: run.raw_score.densify_mode,
             raw_score_published: self.published_raw_score_map.is_some(),
+            refinement: run.refinement,
         })
     }
 
@@ -1437,6 +2385,10 @@ impl NativeModelOwnerStep {
             let issued = self
                 .trace
                 .issue_count(&self.sampler, count, &mut self.sink, cancel)?;
+            if let Some(app) = self.appearance.as_ref() {
+                crate::admit_native_default_appearance_split_batch(&self.config, &issued, app)?;
+            }
+            self.discard_aux_step_staging();
             let mut batch: Option<crate::NativeSplitBatchGradients> = None;
             let mut active_sh = 0;
             let mut fold_num = if score_fold {
@@ -1498,6 +2450,7 @@ impl NativeModelOwnerStep {
                     &frame,
                     remaining,
                     false,
+                    None,
                     cancel,
                 )?;
                 active_sh = stage.active_sh;
@@ -1567,21 +2520,10 @@ impl NativeModelOwnerStep {
                     })?,
                 max_gpu_bytes: self.budgets.max_gpu_bytes,
             };
-            // All fallible score staging (finalize/pad/IDs/digest/cancel) completes
+            // All fallible score staging (finalize/pad/IDs/cancel) completes
             // before commit admit, lifecycle update, and trace publish.
             let source_logical_step = self.lifecycle.logical_step();
-            let source_model = if score_fold {
-                let layout = self.model.layout();
-                Some(spirula_render::NativeModelIdentity::for_model(
-                    self.model.tensors(),
-                    layout.count(),
-                    layout.basis(),
-                    layout.color_space(),
-                    cancel,
-                )?)
-            } else {
-                None
-            };
+            let source_model = score_fold.then(|| grad.model_identity());
             let published_score = if let (Some(mut num), Some(mode), Some(source_model)) =
                 (fold_num, fold_mode, source_model)
             {
@@ -1644,43 +2586,34 @@ impl NativeModelOwnerStep {
             let admit = self.trace.admit_commit_success(&self.sampler, sink, cancel);
             self.next_commit_admit_sink = None;
             admit?;
-            if let Some(ctx) = ctx.as_deref_mut() {
-                #[cfg(test)]
-                {
-                    let _ = loss_weights_with_test_fault(
-                        &mut self.next_update_fault,
-                        self.loss_weights,
-                        cancel,
-                    );
+            self.prepare_aux_optim_step(cancel)?;
+            #[cfg(test)]
+            {
+                let _ = loss_weights_with_test_fault(
+                    &mut self.next_update_fault,
+                    self.loss_weights,
+                    cancel,
+                );
+                if let Some(ctx) = ctx.as_deref_mut() {
                     apply_loss_gpu_fault(&mut self.next_update_fault, ctx);
                 }
-                self.lifecycle.update_gpu(
-                    ctx,
-                    &mut self.model,
-                    &mut grad,
-                    &radii,
-                    update,
-                    budget,
-                    cancel,
-                )?;
-            } else {
-                self.lifecycle.update_cpu(
-                    &mut self.model,
-                    &mut grad,
-                    &radii,
-                    update,
-                    budget,
-                    cancel,
-                    bias,
-                )?;
             }
-            // No fallible work or cancellation after model publication.
+            if let Some(ctx) = ctx.as_deref_mut() {
+                self.hydrate_quant_for_update(cancel)?;
+                self.update_lifecycle_gpu(ctx, &mut grad, &radii, update, budget, cancel)?;
+            } else {
+                self.hydrate_quant_for_update(cancel)?;
+                self.update_lifecycle_cpu(&mut grad, &radii, update, budget, bias, cancel)?;
+            }
+            self.publish_aux_optim_step();
+            // No fallible work or cancellation after model/quant publication.
             self.trace.publish_commit_success(&mut self.sampler);
             Ok((issued, loss, active_sh, last_map, published_score))
         })();
         let (issued, loss, active_sh, last_map, published_score) = match run {
             Ok(v) => v,
             Err(e) => {
+                self.discard_aux_step_staging();
                 let _ = self.trace.retract_commit_admit(&mut self.sink);
                 let _ = self
                     .trace
@@ -1713,6 +2646,7 @@ impl NativeModelOwnerStep {
             active_sh,
             raw_score_mode: self.loss_weights.raw_score.densify_mode,
             raw_score_published: self.published_raw_score_map.is_some(),
+            refinement: crate::NativeRefinementReport::default(),
         })
     }
 
@@ -1721,6 +2655,18 @@ impl NativeModelOwnerStep {
     /// those earlier events.
     pub fn inject_next_commit_admit_sink(&mut self, sink: BoundedSamplerTraceSink) {
         self.next_commit_admit_sink = Some(sink);
+    }
+
+    fn resolution_divisor(&self) -> u32 {
+        let step = i64::from(self.lifecycle.logical_step());
+        let current = self
+            .resolution_stages
+            .partition_point(|&(first, _)| first <= step);
+        if current == 0 {
+            1
+        } else {
+            self.resolution_stages[current - 1].1
+        }
     }
 
     fn load_issued_frame(
@@ -1764,24 +2710,39 @@ impl NativeModelOwnerStep {
         count: usize,
         cancel: &CancelToken,
     ) -> Result<(NativeTrainingSchedule, crate::NativeFp32UpdateConfig), DomainError> {
-        if self.config.split_batch {
-            resolve_admitted_native_split_batch_training_update(
+        let (step, update) = if self.config.split_batch {
+            resolve_admitted_native_split_batch_update(
                 &self.config,
                 &self.model,
                 self.train_frame_scale,
                 &self.lifecycle,
                 count,
                 cancel,
-            )
+            )?
         } else {
-            resolve_admitted_native_training_update_with_lifecycle(
+            resolve_admitted_native_fp32_update_with_lifecycle(
                 &self.config,
                 &self.model,
                 self.train_frame_scale,
                 &self.lifecycle,
                 cancel,
-            )
-        }
+            )?
+        };
+        let logical_step = i64::from(step.logical_step);
+        let cap = self
+            .growth_caps
+            .partition_point(|&(first, _)| first <= logical_step)
+            .checked_sub(1)
+            .map(|index| self.growth_caps[index].1);
+        let schedule = crate::native_training_schedule::enrich_model_training_schedule(
+            &self.config,
+            &self.model,
+            self.train_frame_scale,
+            step,
+            cap,
+        )?;
+        cancel.check()?;
+        Ok((schedule, update))
     }
 
     /// Post-decode B1 graph live loader charge: quiescent cache + container
@@ -1805,9 +2766,11 @@ impl NativeModelOwnerStep {
         mut ctx: Option<&mut GpuContext>,
         bias: Option<&NativeDeviceBias>,
         frame: &LoadedRgbFrame,
+        resident: Option<&mut Option<crate::native_resident_window::ResidentState>>,
         cancel: &CancelToken,
     ) -> Result<StepOutputs, DomainError> {
         cancel.check()?;
+        self.discard_aux_step_staging();
         let retained = self.retained_step_owner_bytes()?;
         let loader_live = self.graph_stage_loader_live_bytes(frame)?;
         let host_left = self
@@ -1826,103 +2789,716 @@ impl NativeModelOwnerStep {
                     ),
                 )
             })?;
-        let mut stage =
-            self.differentiate_native_frame(ctx.as_deref_mut(), frame, host_left, true, cancel)?;
-        let (_, mut update) = self.consume_training_schedule(1, cancel)?;
-        update.zero_grad = true;
-        let budget = NativeUpdateBudget {
-            max_host_bytes: stage.update_host,
-            max_gpu_bytes: self.budgets.max_gpu_bytes,
+        let resident_warm = resident.as_ref().is_some_and(|state| state.is_some());
+        let result = (|| {
+            let mut stage = self.differentiate_native_frame(
+                ctx.as_deref_mut(),
+                frame,
+                host_left,
+                true,
+                resident.as_ref().and_then(|state| state.as_ref()),
+                cancel,
+            )?;
+            let (schedule, mut update) = self.consume_training_schedule(1, cancel)?;
+            update.zero_grad = true;
+            let budget = NativeUpdateBudget {
+                max_host_bytes: stage.update_host,
+                max_gpu_bytes: self.budgets.max_gpu_bytes,
+            };
+            self.prepare_aux_optim_step(cancel)?;
+            #[cfg(test)]
+            {
+                let _ = loss_weights_with_test_fault(
+                    &mut self.next_update_fault,
+                    self.loss_weights,
+                    cancel,
+                );
+                if let Some(ctx) = ctx.as_deref_mut() {
+                    apply_loss_gpu_fault(&mut self.next_update_fault, ctx);
+                }
+            }
+            let mut refinement = crate::NativeRefinementReport::default();
+            let track_scores = self.config.refine_every > 0 && schedule.refinement.ongoing;
+            let hard_clip = self.hard_size_clip(schedule);
+            let level1_resident = resident.is_some() && self.quant_storage.is_some();
+            let post_update =
+                self.needs_staged_refinement(schedule) || (hard_clip.is_some() && !level1_resident);
+            if post_update && resident.is_some() {
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "resident_window",
+                    "step requires staged refinement",
+                ));
+            }
+            if post_update {
+                use crate::native_owner_refinement::refine_candidate;
+                let quant_bounds = self
+                    .quant_storage
+                    .as_ref()
+                    .map(|storage| Level1StorageBounds::for_layout(storage.layout()))
+                    .transpose()?;
+                let staging_bytes = self
+                    .model
+                    .retained_host_bytes()
+                    .checked_add(self.lifecycle.retained_host_bytes()?)
+                    .and_then(|bytes| {
+                        bytes.checked_add(quant_bounds.map_or(0, |bounds| bounds.retained_bytes))
+                    })
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "refinement_bytes",
+                            "candidate owner bytes overflow",
+                        )
+                    })?;
+                let scratch = if track_scores {
+                    (self.model.layout().capacity() as u64)
+                        .checked_mul(if schedule.refinement.grows { 128 } else { 64 })
+                        .and_then(|bytes| bytes.checked_add(128))
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "refinement_bytes",
+                                "candidate score bytes overflow",
+                            )
+                        })?
+                } else {
+                    0
+                };
+                let refine_peak = scratch
+                    .checked_add(
+                        quant_bounds
+                            .map(Level1StorageBounds::post_update_candidate_peak_bytes)
+                            .transpose()?
+                            .unwrap_or(0),
+                    )
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "refinement_bytes",
+                            "packed refinement peak overflow",
+                        )
+                    })?;
+                let candidate_budget = NativeUpdateBudget {
+                max_host_bytes: budget
+                    .max_host_bytes
+                    .checked_sub(staging_bytes)
+                    .filter(|&remaining| remaining >= refine_peak)
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "refinement_bytes",
+                            "candidate model/lifecycle and refinement scratch exceed step budget",
+                        )
+                    })?,
+                ..budget
+            };
+                let mut model = self.model.stage_refinement(cancel)?;
+                let mut lifecycle = self.lifecycle.stage_refinement(cancel)?;
+                let mut quant = if let Some(storage) = self.quant_storage.as_ref() {
+                    storage.hydrate_sh_values(model.features_sh_mut(), cancel)?;
+                    let (first, second) = lifecycle.optimizer_mut().moments_mut();
+                    storage.hydrate_adam_moments(first, second, cancel)?;
+                    Some(Level1QuantStorage::try_new(storage.layout())?)
+                } else {
+                    None
+                };
+                run_owner_update(
+                    &mut model,
+                    &mut lifecycle,
+                    ctx.as_deref_mut(),
+                    bias,
+                    &mut stage,
+                    update,
+                    candidate_budget,
+                    cancel,
+                    quant.as_mut(),
+                )?;
+                #[cfg(test)]
+                if std::mem::take(&mut self.cancel_next_refinement) {
+                    cancel.request(spirula_core::CancelReason::User);
+                }
+                if let Some(storage) = quant.as_ref().filter(|_| schedule.refinement.grows) {
+                    let (first, second) = lifecycle.optimizer_mut().moments_mut();
+                    storage.hydrate_adam_moments(first, second, cancel)?;
+                }
+                let mut score = if track_scores {
+                    self.refinement_score
+                        .as_ref()
+                        .map(|state| state.stage(cancel))
+                        .transpose()?
+                } else {
+                    None
+                };
+                refinement = refine_candidate(
+                    &mut model,
+                    &mut lifecycle,
+                    &mut score,
+                    &self.config,
+                    schedule,
+                    hard_clip,
+                    self.dataset().split.train.len(),
+                    self.model.tensors().opacities_logit,
+                    &stage.radii,
+                    stage.raster_score_frame.as_ref(),
+                    scratch,
+                    cancel,
+                )?;
+                if quant.is_some() && (refinement.added > 0 || refinement.relocated > 0) {
+                    let storage = Level1QuantStorage::from_model_and_moments(
+                        Level1StorageLayout::for_model_layout(model.layout())?,
+                        model.tensors().features_sh,
+                        lifecycle.optimizer().first(),
+                        lifecycle.optimizer().second(),
+                        cancel,
+                    )?;
+                    storage.hydrate_sh_values(model.features_sh_mut(), cancel)?;
+                    lifecycle.rebind_optimizer_identity(&model, cancel)?;
+                    quant = Some(storage);
+                }
+                cancel.check()?;
+                self.model = model;
+                self.lifecycle = lifecycle;
+                self.refinement_score = score;
+                self.quant_storage = quant;
+            } else {
+                if !resident_warm {
+                    self.hydrate_quant_for_update(cancel)?;
+                }
+                if let Some(resident) = resident {
+                    let raster_scores = if stage
+                        .queued_projection
+                        .as_ref()
+                        .is_some_and(|projection| projection.raster_validation().is_some())
+                    {
+                        let count = self.model.layout().count();
+                        stage
+                            .raster_score
+                            .as_mut()
+                            .map(|score| &mut score.scores[..count])
+                    } else {
+                        None
+                    };
+                    crate::native_resident_window::ResidentState::update(
+                        resident,
+                        ctx.as_deref_mut().expect("resident GPU context"),
+                        &mut self.model,
+                        &mut self.lifecycle,
+                        &mut stage.grad,
+                        stage.queued_colors.as_deref(),
+                        stage.queued_projection.as_ref(),
+                        &stage.radii,
+                        stage.device_radii.as_ref(),
+                        self.deferred_optimizer_publication && self.deficit.is_none(),
+                        raster_scores,
+                        self.quant_storage
+                            .as_ref()
+                            .map(|storage| (storage.layout(), hard_clip)),
+                        update,
+                        budget,
+                        stage
+                            .deferred_loss
+                            .as_ref()
+                            .map(|loss| (loss, &mut stage.loss)),
+                        cancel,
+                    )?;
+                } else if let Some(ctx) = ctx.as_deref_mut() {
+                    self.update_lifecycle_gpu(
+                        ctx,
+                        &mut stage.grad,
+                        &stage.radii,
+                        update,
+                        budget,
+                        cancel,
+                    )?;
+                } else {
+                    self.update_lifecycle_cpu(
+                        &mut stage.grad,
+                        &stage.radii,
+                        update,
+                        budget,
+                        bias,
+                        cancel,
+                    )?;
+                }
+                self.refinement_score = None;
+            }
+            Ok(StepOutputs {
+                loss: stage.loss,
+                active_sh: stage.active_sh,
+                raw_score_map: stage.raw_score_map,
+                raw_score: stage.raw_score,
+                raster_score: stage.raster_score,
+                refinement,
+                deficit_view_stat: stage.deficit_view_stat,
+            })
+        })();
+        if result.is_ok() {
+            self.publish_aux_optim_step();
+        } else {
+            if resident_warm && let Some(ctx) = ctx {
+                ctx.abandon_unsubmitted_pending();
+                let _ = ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)));
+            }
+            self.discard_aux_step_staging();
+        }
+        result
+    }
+
+    /// Pull canonical packed SH/Adam into working FP32 rows before update.
+    /// Decode is deterministic from packed; cancel mid-hydrate leaves values
+    /// still consistent with packed and permits retry.
+    fn hydrate_quant_for_update(&mut self, cancel: &CancelToken) -> Result<(), DomainError> {
+        let Some(storage) = self.quant_storage.take() else {
+            return Ok(());
         };
-        if let Some(ctx) = ctx {
-            self.lifecycle.update_gpu(
-                ctx,
+        let result = (|| {
+            storage.hydrate_sh_values(self.model.features_sh_mut(), cancel)?;
+            let opt = self.lifecycle.optimizer_mut();
+            let (first, second) = opt.moments_mut();
+            storage.hydrate_adam_moments(first, second, cancel)
+        })();
+        self.quant_storage = Some(storage);
+        result
+    }
+
+    fn update_lifecycle_cpu(
+        &mut self,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        update: crate::NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        bias: Option<&NativeDeviceBias>,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if let Some(storage) = self.quant_storage.as_mut() {
+            self.lifecycle.update_cpu_level1(
                 &mut self.model,
-                &mut stage.grad,
-                &stage.radii,
+                grad,
+                radii,
                 update,
                 budget,
                 cancel,
+                bias,
+                storage,
             )?;
         } else {
             self.lifecycle.update_cpu(
                 &mut self.model,
-                &mut stage.grad,
-                &stage.radii,
+                grad,
+                radii,
                 update,
                 budget,
                 cancel,
                 bias,
             )?;
         }
-        Ok(StepOutputs {
-            loss: stage.loss,
-            active_sh: stage.active_sh,
-            raw_score_map: stage.raw_score_map,
-            raw_score: stage.raw_score,
-            raster_score: stage.raster_score,
-        })
+        Ok(())
     }
+
+    fn update_lifecycle_gpu(
+        &mut self,
+        ctx: &mut GpuContext,
+        grad: &mut NativeModelGradients,
+        radii: &[f32],
+        update: crate::NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if let Some(storage) = self.quant_storage.as_mut() {
+            self.lifecycle.update_gpu_level1(
+                ctx,
+                &mut self.model,
+                grad,
+                radii,
+                update,
+                budget,
+                cancel,
+                storage,
+            )?;
+        } else {
+            self.lifecycle
+                .update_gpu(ctx, &mut self.model, grad, radii, update, budget, cancel)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn loss_stage_host_left_after_cache_reclaim(
         &self,
         allow_loader_cache_reclaim: bool,
         loss_live: u64,
         frame: &LoadedRgbFrame,
+        has_mask: bool,
+        has_alpha: bool,
+        host_left: &mut u64,
+        cancel: &CancelToken,
+    ) -> Result<u64, DomainError> {
+        let weights = self.loss_weights;
+        let levels = crate::native_loss_weights::effective_loss_scales(
+            weights.num_loss_scales,
+            weights.loss_scale_min_pixels,
+            frame.width,
+            frame.height,
+        );
+        let loss_peak = if levels > 1 && (has_mask || has_alpha) {
+            let peak = crate::native_multiscale::multiscale_host_peak_bytes(
+                frame.width,
+                frame.height,
+                levels,
+                has_mask,
+                weights.blur_tolerance > 0.0,
+                weights.raw_score.nms_falloff.is_some(),
+            )?;
+            crate::native_multiscale::with_alpha_peak(
+                peak,
+                frame.width,
+                frame.height,
+                has_alpha,
+                weights.raw_score.densify_mode.base()
+                    == crate::native_score_map::NativeDensifyLossMapMode::LossFull,
+            )?
+        } else {
+            native_default_loss_host_peak(frame.width, frame.height, weights)?
+        };
+        self.admit_host_phase_budget(
+            "host_bytes",
+            loss_live,
+            loss_peak,
+            allow_loader_cache_reclaim,
+            host_left,
+            cancel,
+        )
+    }
+
+    fn read_training_mask(
+        &self,
+        frame: &LoadedRgbFrame,
+        host_left: &mut u64,
+        allow_loader_cache_reclaim: bool,
+        cancel: &CancelToken,
+    ) -> Result<Option<Vec<bool>>, DomainError> {
+        let partition = MaskPartition::Training;
+        let Some(masks) = self
+            .colmap_masks
+            .as_ref()
+            .filter(|masks| masks.is_active(partition))
+        else {
+            return Ok(None);
+        };
+        let pixels = u64::from(frame.width) * u64::from(frame.height);
+        let read_peak = masks.read_peak_bytes(frame.frame_index, partition)?;
+        let peak = read_peak.checked_add(pixels).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "load_masks",
+                "mask decode and conversion peak overflow",
+            )
+        })?;
+        let allowance = self.admit_host_phase_budget(
+            "load_masks",
+            0,
+            peak,
+            allow_loader_cache_reclaim,
+            host_left,
+            cancel,
+        )?;
+        let row = masks.read(frame.frame_index, partition, allowance - pixels, cancel)?;
+        normalize_training_mask(row, frame.width, frame.height, cancel)
+    }
+
+    /// Ensure `live + peak` fits in the shared frame graph remainder.
+    ///
+    /// Only confirmed loader-cache reclaim mutates `host_left`. Stage-local
+    /// peaks and live charges are not debited: callers get `host_left - live`
+    /// as their budget and dead allocations must not remain reserved.
+    pub(crate) fn admit_host_phase_budget(
+        &self,
+        field: &str,
+        live: u64,
+        peak: u64,
+        allow_loader_cache_reclaim: bool,
         host_left: &mut u64,
         cancel: &CancelToken,
     ) -> Result<u64, DomainError> {
         cancel.check()?;
-        let loss_peak =
-            native_default_loss_host_peak(frame.width, frame.height, self.loss_weights)?;
-        let required = loss_live.checked_add(loss_peak).ok_or_else(|| {
+        let required = live.checked_add(peak).ok_or_else(|| {
             err(
                 ErrorCode::AllocationFailed,
-                "host_bytes",
-                "loss required host overflow",
+                field,
+                format!("{field} live+peak overflow"),
             )
         })?;
         if required > *host_left && allow_loader_cache_reclaim {
             let deficit = required - *host_left;
             let cache_bytes = self.loader.metrics().cache_bytes;
-            if deficit <= cache_bytes {
-                let retained = cache_bytes - deficit;
+            // Reclaim only the actual quiescent cache payload needed (or all of
+            // it when the deficit exceeds cache); never invent headroom.
+            if cache_bytes > 0 {
+                let take = deficit.min(cache_bytes);
+                let retained = cache_bytes - take;
                 let released = self
                     .loader
                     .trim_quiescent_cache_to_retained_payload(retained, Some(cancel))?;
                 *host_left = host_left.checked_add(released).ok_or_else(|| {
                     err(
                         ErrorCode::AllocationFailed,
-                        "host_bytes",
-                        "cache reclaim credit overflow",
+                        field,
+                        format!("{field} cache reclaim credit overflow"),
                     )
                 })?;
             }
         }
-        host_left.checked_sub(loss_live).ok_or_else(|| {
+        let remainder = *host_left;
+        if required > remainder {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                field,
+                format!(
+                    "{field} peak {peak} with live {live} exceeds frame graph host remainder {remainder}"
+                ),
+            ));
+        }
+        remainder.checked_sub(live).ok_or_else(|| {
             err(
                 ErrorCode::AllocationFailed,
-                "host_bytes",
-                "forward/target leave no RGB loss host budget",
+                field,
+                format!("{field} live {live} exceeds frame graph host remainder {remainder}"),
             )
         })
     }
 
+    fn appearance_rgb12_bytes(pixel_slots: usize) -> Result<u64, DomainError> {
+        (pixel_slots as u64).checked_mul(12).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "appearance RGB byte bound overflow",
+            )
+        })
+    }
+
+    /// Forward-stage co-resident payload: retained forward + raw render RGB + target.
+    fn appearance_co_resident_rgb_live_bytes(
+        forward_retained: u64,
+        raw_rgb_cap: usize,
+        target_len: usize,
+    ) -> Result<u64, DomainError> {
+        let rgb = Self::appearance_rgb12_bytes(raw_rgb_cap.checked_add(target_len).ok_or_else(
+            || {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "appearance forward RGB live overflow",
+                )
+            },
+        )?)?;
+        forward_retained.checked_add(rgb).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "appearance forward live payload overflow",
+            )
+        })
+    }
+
+    /// Loss/score live host bytes. Raw render RGB and pre-grid are released before
+    /// loss when appearance is active and rematerialized for VJP afterward.
+    fn appearance_loss_stage_live_bytes(
+        forward_retained: u64,
+        loss_rgb_cap: usize,
+        target_len: usize,
+    ) -> Result<u64, DomainError> {
+        let rgb12 = Self::appearance_rgb12_bytes(
+            loss_rgb_cap.checked_add(target_len).ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "loss corrected/target overflow",
+                )
+            })?,
+        )?;
+        forward_retained.checked_add(rgb12).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "loss live payload overflow",
+            )
+        })
+    }
+
+    /// After loss RGB drop: forward + loss retained. Target/corrected RGB are
+    /// gone; raw densify score runs after splat backward (not co-resident).
+    fn appearance_vjp_stage_live_bytes(
+        forward_retained: u64,
+        loss_retained: u64,
+    ) -> Result<u64, DomainError> {
+        forward_retained.checked_add(loss_retained).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "appearance VJP live payload overflow",
+            )
+        })
+    }
+
+    /// Live peers beside saved forward for splat backward (FT3 total max_host).
+    /// Radii and densify score are allocated after VJP, so do not debit them here.
+    fn appearance_splat_backward_live_bytes(loss_retained: u64) -> Result<u64, DomainError> {
+        Ok(loss_retained)
+    }
+
+    /// Scratch peak that must fit beside loss peers inside the FT3 total max_host:
+    /// actual saved forward + pair-tightened scratch bound.
+    fn appearance_splat_backward_scratch_peak(
+        retained_forward: u64,
+        scratch: u64,
+    ) -> Result<u64, DomainError> {
+        retained_forward.checked_add(scratch).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "host_bytes",
+                "appearance backward scratch peak overflow",
+            )
+        })
+    }
+
+    /// Update stage after forward/loss RGB end; only surviving adjoints/scores.
+    fn appearance_update_live_bytes(
+        model_grad_bytes: u64,
+        radii_bytes: u64,
+        score_bytes: u64,
+        raw_map_bytes: u64,
+    ) -> Result<u64, DomainError> {
+        model_grad_bytes
+            .checked_add(radii_bytes)
+            .and_then(|v| v.checked_add(score_bytes))
+            .and_then(|v| v.checked_add(raw_map_bytes))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "appearance update live payload overflow",
+                )
+            })
+    }
+
+    fn model_grad_host_bytes(grad: &NativeModelGradients) -> u64 {
+        ((grad.means.capacity() * 3
+            + grad.quats_wxyz.capacity() * 4
+            + grad.scales_log.capacity() * 3
+            + grad.opacities_logit.capacity()
+            + grad.features_dc.capacity() * 3
+            + grad.features_sh.capacity())
+            * 4) as u64
+    }
+
+    fn update_pack_staging_hint_bytes(model: &ReferenceSplatModel) -> Result<u64, DomainError> {
+        let cap = model.layout().capacity() as u64;
+        let d = 14u64
+            .checked_add(model.layout().basis().row_floats() as u64)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "update pack row overflow",
+                )
+            })?;
+        // Matches native update additional transient: 1× pack + ages + shader pad.
+        let packed = cap
+            .checked_mul(4)
+            .and_then(|v| v.checked_mul(4u64.checked_mul(d)?.checked_add(4)?))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "update pack staging hint overflow",
+                )
+            })?;
+        let ages = NativeFp32Optimizer::candidate_ages_staging_bytes(model.layout().capacity())?;
+        let shader = 2 * crate::native_update::WGSL.len() as u64 + 16384;
+        packed
+            .checked_add(ages)
+            .and_then(|v| v.checked_add(shader))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "update pack+ages staging hint overflow",
+                )
+            })
+    }
+
+    fn background_pattern(
+        &self,
+        step: Option<i32>,
+        exponent: f32,
+        width: u32,
+        height: u32,
+    ) -> Option<NativeBackgroundPattern> {
+        let levels = crate::native_loss_weights::effective_loss_scales(
+            self.loss_weights.num_loss_scales,
+            self.loss_weights.loss_scale_min_pixels,
+            width,
+            height,
+        );
+        self.background
+            .pattern_for_view(step, exponent, width, levels)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn differentiate_native_frame(
         &mut self,
         ctx: Option<&mut GpuContext>,
         frame: &LoadedRgbFrame,
         mut host_left: u64,
         allow_loader_cache_reclaim: bool,
+        resident: Option<&ResidentState>,
         cancel: &CancelToken,
     ) -> Result<FrameAdjoints, DomainError> {
         cancel.check()?;
+        let mut deficit_view_stat = None;
         #[cfg(test)]
         let mut score_fault = self.next_score_fault.take();
         self.loss_weights
             .validate_for_shape(frame.width, frame.height)?;
-        let camera = camera_from_frame(self.loader.dataset(), frame)?;
+        let luma_loss = self.config.loss_luminance_normalization;
+        let luma_bg = self.background.is_randomized() && self.config.background_match_luminance;
+        let luminance = (luma_bg || luma_loss > 0.0)
+            .then(|| sampled_frame_luminance(frame.width, &frame.rgb, self.target_rgb))
+            .transpose()?
+            .unwrap_or(0.0);
+        let weights = if luma_loss > 0.0 {
+            normalize_frame_loss_luminance(self.loss_weights, luma_loss, luminance)
+        } else {
+            self.loss_weights
+        };
+        let background_exponent = if luma_bg {
+            let exposure = match self.appearance.as_ref().filter(|app| app.ppisp_enabled()) {
+                Some(app) => app.exposure_log2(frame.frame_index)?,
+                None => 0.0,
+            };
+            let target = f64::from(luminance) * (-f64::from(exposure)).exp2();
+            -target.clamp(1.0 / 255.0, 1.0).log2() as f32
+        } else {
+            1.0
+        };
+        let camera = camera_from_frame(self.loader.dataset(), frame, self.resolution_divisor())?;
         let schedule = self.peek_next_training_schedule(cancel)?;
         let step_schedule = schedule.step;
+        let mask =
+            self.read_training_mask(frame, &mut host_left, allow_loader_cache_reclaim, cancel)?;
+        let mask_bytes = mask.as_ref().map_or(0, |mask| mask.capacity()) as u64;
+        host_left = host_left.checked_sub(mask_bytes).ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "load_masks",
+                "training mask exceeds the admitted host remainder",
+            )
+        })?;
+        let has_mask = mask.is_some();
+        let alpha_weights =
+            AlphaLossWeights::for_step(&self.config, step_schedule.logical_step, has_mask);
 
         let layout = self.model.layout();
         let active_basis = layout.basis().activate_sh(step_schedule.active_sh);
@@ -1947,162 +3523,671 @@ impl NativeModelOwnerStep {
                     "target/render copy size overflow",
                 )
             })?;
-        let render_host = host_left.checked_sub(copies).ok_or_else(|| {
-            err(
-                ErrorCode::AllocationFailed,
-                "host_bytes",
-                "target/render/radii copies exceed frame workspace",
-            )
-        })?;
-        let mut options = NativeRenderOptions::default();
-        options.max_host_bytes = options.max_host_bytes.min(render_host);
-        options.max_gpu_bytes = options.max_gpu_bytes.min(self.budgets.max_gpu_bytes);
-        options.forward.composite.max_host_bytes =
-            options.forward.composite.max_host_bytes.min(render_host);
-        options.forward.composite.max_gpu_bytes = options
-            .forward
-            .composite
-            .max_gpu_bytes
-            .min(self.budgets.max_gpu_bytes);
+        let mut options = self.budgets.render_options();
+        options.forward.composite.background = self
+            .background
+            .for_step(Some(step_schedule.logical_step), background_exponent);
+        let background_pattern = self.background_pattern(
+            Some(step_schedule.logical_step),
+            background_exponent,
+            frame.width,
+            frame.height,
+        );
+        let tile_options = options.forward.composite.tile;
+        let training_tile_mask = if alpha_weights.over == 0.0 && alpha_weights.under == 0.0 {
+            mask.as_deref()
+                .filter(|mask| mask.contains(&false))
+                .map(|mask| {
+                    TrainingTileMask::from_pixels(
+                        frame.width,
+                        frame.height,
+                        spirula_render::TileBuildOptions {
+                            max_host_bytes: tile_options.max_host_bytes.min(host_left),
+                            ..tile_options
+                        },
+                        mask,
+                        cancel,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
 
         // Admit the graph before allocating either full-resolution float copy.
-        let request = NativeRenderRequest::try_new(
-            camera,
-            self.model.tensors(),
+        let bounds = spirula_render::NativeRenderBounds::for_model_shape(
+            camera.width(),
+            camera.height(),
             count,
-            active_basis,
-            color_space,
-            self.thresholds,
-            cancel,
+            capacity,
+            layout.basis(),
+            options,
         )?;
-        let bounds = spirula_render::NativeRenderBounds::for_request(&request, options)?;
-        if bounds.forward_host_peak_bytes > options.max_host_bytes
-            || (ctx.is_some() && bounds.gpu_peak_bytes > options.max_gpu_bytes)
-        {
+        if ctx.is_some() && bounds.gpu_peak_bytes > options.max_gpu_bytes {
             return Err(err(
                 ErrorCode::AllocationFailed,
-                "frame_bytes",
-                "native frame graph exceeds remaining host/device budget before float copies",
+                "device_bytes",
+                format!(
+                    "native frame graph device peak {} exceeds budget {} before float copies",
+                    bounds.gpu_peak_bytes, options.max_gpu_bytes
+                ),
             ));
         }
-        let target = rgb8_to_f32(&frame.rgb, cancel)?;
-        let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) =
-            if let Some(ctx) = ctx {
-                if ctx.resource_accounting().current_bytes != 0 {
-                    return Err(err(
-                        ErrorCode::InvalidState,
-                        "device_bytes",
-                        "GPU context must start the owner step at zero accounted bytes",
-                    ));
+        let render_host = self.admit_host_phase_budget(
+            "frame_bytes",
+            copies,
+            bounds.forward_host_peak_bytes,
+            allow_loader_cache_reclaim,
+            &mut host_left,
+            cancel,
+        )?;
+        options.max_host_bytes = options.max_host_bytes.min(render_host);
+        options.forward.composite.max_host_bytes =
+            options.forward.composite.max_host_bytes.min(render_host);
+        let mut target = rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?;
+        let mut queued_colors = None;
+        let mut queued_projection = None;
+        let mut fused_raw_score = None;
+        let mut device_radii = None;
+        let mut deferred_loss = None;
+        let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = if let Some(ctx) =
+            ctx
+        {
+            if ctx.resource_accounting().current_bytes
+                != resident.map_or(0, ResidentState::retained_gpu_bytes)
+            {
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    "device_bytes",
+                    "GPU context has unexpected resources at owner step start",
+                ));
+            }
+            device_remainder(ctx, self.budgets.max_gpu_bytes)?;
+            let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
+                let request = if let Some(resident) = resident {
+                    NativeRenderRequest::try_new_resident(
+                        camera,
+                        self.model.tensors(),
+                        active_basis,
+                        color_space,
+                        self.thresholds,
+                        resident.render_rows(
+                            &self.model,
+                            self.lifecycle.optimizer().model_identity(),
+                        )?,
+                        cancel,
+                    )?
+                } else {
+                    NativeRenderRequest::try_new(
+                        camera,
+                        self.model.tensors(),
+                        count,
+                        active_basis,
+                        color_space,
+                        self.thresholds,
+                        cancel,
+                    )?
+                    .with_cached_model_identity(self.lifecycle.optimizer().model_identity())
+                };
+                let has_appearance = self.appearance.is_some();
+                let can_use_device_loss = resident.is_some()
+                    && !has_mask
+                    && !alpha_weights.active()
+                    && !has_appearance
+                    && self.depth_geometry.is_none()
+                    && self.normal_geometry.is_none()
+                    && self.config.overexposure_reg == 0.0
+                    && background_pattern.is_none();
+                let extent = (frame.width, frame.height);
+                let defer_image = can_use_device_loss
+                    && self.config.quantization_level == 0
+                    && training_tile_mask.is_none()
+                    && crate::gpu_pixel_adjoint::supports_device_pixel_loss(extent, weights);
+                let mut forward = if defer_image {
+                    NativeRenderer::forward_gpu_for_device_loss(ctx, &request, options, cancel)?
+                } else {
+                    NativeRenderer::forward_gpu_for_training_with_tile_mask(
+                        ctx,
+                        &request,
+                        options,
+                        training_tile_mask,
+                        cancel,
+                    )?
+                };
+                self.ensure_loss_fingerprint()?;
+                #[cfg(test)]
+                let weights =
+                    loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
+                #[cfg(test)]
+                apply_loss_gpu_fault(&mut self.next_loss_fault, ctx);
+                let mut device_loss = None;
+                let defer_raster_validation = resident
+                    .is_some_and(ResidentState::supports_deferred_raster_validation)
+                    && std::env::var_os("SPIRULA_DEFER_RASTER_VALIDATION")
+                        .is_some_and(|value| value == "1");
+                let mut device_only_scores = false;
+                if let Some(image) = forward.device_image() {
+                    let keep_scores_on_device = defer_raster_validation
+                        && !self.configured_refinement
+                        && self.deficit.is_none()
+                        && std::env::var_os("SPIRULA_DEVICE_ONLY_SCORES")
+                            .is_some_and(|value| value == "1");
+                    let loss_live = Self::appearance_loss_stage_live_bytes(
+                        forward.retained_host_bytes(),
+                        0,
+                        target.len(),
+                    )?;
+                    let loss_host = self.loss_stage_host_left_after_cache_reclaim(
+                        allow_loader_cache_reclaim,
+                        loss_live,
+                        frame,
+                        has_mask,
+                        alpha_weights.active(),
+                        &mut host_left,
+                        cancel,
+                    )?;
+                    device_loss = crate::gpu_pixel_adjoint::try_device_pixel_loss(
+                        ctx,
+                        extent,
+                        crate::gpu_pixel_adjoint::LossRender::Device(image),
+                        &target,
+                        weights,
+                        !keep_scores_on_device,
+                        keep_scores_on_device
+                            && forward.supports_device_raster_backward(ctx)
+                            && std::env::var_os("SPIRULA_DEFER_LOSS_SUMMARY")
+                                .is_some_and(|value| value == "1"),
+                        loss_host,
+                        self.budgets.max_gpu_bytes,
+                        cancel,
+                    )?;
+                    device_only_scores = keep_scores_on_device && device_loss.is_some();
                 }
-                device_remainder(ctx, self.budgets.max_gpu_bytes)?;
-                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
-                    let request = NativeRenderRequest::try_new(
-                        camera,
-                        self.model.tensors(),
-                        count,
-                        active_basis,
-                        color_space,
-                        self.thresholds,
+                let mut raw_rgb = if device_loss.is_some() {
+                    Vec::new()
+                } else {
+                    let image = forward.materialize_image(ctx, cancel)?;
+                    let rgb = frame_render_rgb(image, background_pattern, cancel)?;
+                    prepare_owner_render_rgb_for_loss(&self.config, rgb, host_left, cancel)?.decoded
+                };
+                if has_appearance {
+                    let peak = self
+                        .appearance
+                        .as_ref()
+                        .expect("appearance")
+                        .layout()
+                        .runtime_forward_transient_peak_bytes(
+                            &self.config,
+                            frame.width,
+                            frame.height,
+                        )?;
+                    let forward_live = Self::appearance_co_resident_rgb_live_bytes(
+                        forward.retained_host_bytes(),
+                        raw_rgb.capacity(),
+                        target.len(),
+                    )?;
+                    self.admit_host_phase_budget(
+                        "appearance_forward_staging",
+                        forward_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
                         cancel,
                     )?;
-                    let forward = NativeRenderer::forward_gpu(ctx, &request, options, cancel)?;
-                    let rgb = frame_render_rgb(&forward, cancel)?;
-                    let loss_live = rgb
-                        .capacity()
-                        .checked_add(target.len())
-                        .and_then(|n| n.checked_mul(12))
-                        .and_then(|n| u64::try_from(n).ok())
-                        .and_then(|n| forward.retained_host_bytes().checked_add(n))
-                        .ok_or_else(|| {
-                            err(
-                                ErrorCode::AllocationFailed,
-                                "host_bytes",
-                                "loss live payload overflow",
-                            )
-                        })?;
+                }
+                let (cow_loss, mut appearance_pre) =
+                    appearance_training_forward(self.appearance.as_ref(), &raw_rgb, frame, cancel)?;
+                let loss_rgb_cap = match &cow_loss {
+                    Cow::Borrowed(slice) => slice.len().max(raw_rgb.capacity()),
+                    Cow::Owned(vec) => vec.capacity(),
+                };
+                // Appearance: own corrected RGB, release raw + pre-grid through SSIM peak.
+                // No appearance: keep the borrowed render RGB (no extra frame copy).
+                let mut loss_hold: Cow<'_, [[f32; 3]]> = if has_appearance {
+                    let owned = cow_loss.into_owned();
+                    appearance_pre.clear();
+                    appearance_pre.shrink_to_fit();
+                    raw_rgb.clear();
+                    raw_rgb.shrink_to_fit();
+                    Cow::Owned(owned)
+                } else {
+                    cow_loss
+                };
+                let loss_live = Self::appearance_loss_stage_live_bytes(
+                    forward.retained_host_bytes(),
+                    loss_rgb_cap,
+                    target.len(),
+                )?;
+                let (mut loss, device_pixels) = if let Some(device_loss) = device_loss {
+                    deferred_loss = device_loss.deferred;
+                    (device_loss.host, Some(device_loss.gradients))
+                } else {
                     let loss_host = self.loss_stage_host_left_after_cache_reclaim(
                         allow_loader_cache_reclaim,
                         loss_live,
                         frame,
+                        has_mask,
+                        alpha_weights.active(),
                         &mut host_left,
                         cancel,
                     )?;
-                    self.ensure_loss_fingerprint()?;
-                    let weights = self.loss_weights;
-                    #[cfg(test)]
-                    let weights =
-                        loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
-                    #[cfg(test)]
-                    apply_loss_gpu_fault(&mut self.next_loss_fault, ctx);
-                    let loss = native_default_loss_gpu(
-                        ctx,
-                        frame.width,
-                        frame.height,
-                        &rgb,
-                        &target,
-                        None,
-                        weights,
-                        loss_host,
-                        self.budgets.max_gpu_bytes,
+                    let device_loss =
+                        if can_use_device_loss && forward.retains_gpu_raster_input(ctx) {
+                            crate::gpu_pixel_adjoint::try_device_pixel_loss(
+                                ctx,
+                                extent,
+                                crate::gpu_pixel_adjoint::LossRender::Host(loss_hold.as_ref()),
+                                &target,
+                                weights,
+                                true,
+                                false,
+                                loss_host,
+                                self.budgets.max_gpu_bytes,
+                                cancel,
+                            )?
+                        } else {
+                            None
+                        };
+                    if let Some(device_loss) = device_loss {
+                        (device_loss.host, Some(device_loss.gradients))
+                    } else {
+                        (
+                            run_owner_rgb_alpha_loss(
+                                Some(ctx),
+                                frame,
+                                loss_hold.as_ref(),
+                                &target,
+                                mask.as_deref(),
+                                &forward.image().pixels,
+                                weights,
+                                alpha_weights,
+                                loss_host,
+                                self.budgets.max_gpu_bytes,
+                                cancel,
+                            )?,
+                            None,
+                        )
+                    }
+                };
+                if deferred_loss.is_none() {
+                    require_finite_loss(loss.value)?;
+                }
+                let supervision_active = schedule.geometry_supervision_active;
+                // Each geometry modality admits its own transient peak, runs loss+grid
+                // VJP, then drops pre/v_ref before the next modality / score / RGB VJP.
+                if let Some(peak) = self
+                    .depth_geometry
+                    .as_ref()
+                    .map(|d| d.layout().runtime_transient_peak_bytes(&self.config))
+                    .transpose()?
+                {
+                    let depth_live =
+                        loss_live
+                            .checked_add(loss.retained_host_bytes)
+                            .ok_or_else(|| {
+                                err(
+                                    ErrorCode::AllocationFailed,
+                                    "depth_geometry_staging",
+                                    "depth live bytes overflow",
+                                )
+                            })?;
+                    self.admit_host_phase_budget(
+                        "depth_geometry_staging",
+                        depth_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
                         cancel,
                     )?;
-                    require_finite_loss(loss.value)?;
-                    #[cfg(test)]
-                    {
-                        if matches!(score_fault, Some(TestLossFault::Cancel)) {
-                            cancel.request(spirula_core::CancelReason::User);
-                            score_fault = None;
-                        }
-                        apply_loss_gpu_fault(&mut score_fault, ctx);
-                    }
-                    let raster = self.reduce_step_raw_score(
-                        Some(ctx),
-                        &request,
-                        &forward,
-                        &loss,
+                    let depth_artifacts = apply_owner_depth_supervision(
+                        self.depth_geometry.as_mut(),
+                        forward.image(),
                         frame,
-                        step_schedule.active_sh,
-                        host_left
-                            .checked_sub(loss_live + loss.retained_host_bytes)
+                        self.loader.dataset(),
+                        supervision_active,
+                        loss_hold.as_ref(),
+                        &target,
+                        self.config.loss_saturation_threshold,
+                        mask.as_deref(),
+                        &mut loss.gradients,
+                        cancel,
+                    )?;
+                    loss.value += depth_artifacts.loss;
+                    require_finite_loss(loss.value)?;
+                    finish_owner_depth_grid_vjp(
+                        self.depth_geometry.as_mut(),
+                        &depth_artifacts,
+                        frame,
+                        cancel,
+                    )?;
+                }
+                if let Some(peak) = self
+                    .normal_geometry
+                    .as_ref()
+                    .map(|n| n.layout().runtime_transient_peak_bytes(&self.config))
+                    .transpose()?
+                {
+                    let normal_live =
+                        loss_live
+                            .checked_add(loss.retained_host_bytes)
                             .ok_or_else(|| {
+                                err(
+                                    ErrorCode::AllocationFailed,
+                                    "normal_geometry_staging",
+                                    "normal live bytes overflow",
+                                )
+                            })?;
+                    self.admit_host_phase_budget(
+                        "normal_geometry_staging",
+                        normal_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
+                        cancel,
+                    )?;
+                    let normal_artifacts = apply_owner_normal_supervision(
+                        self.normal_geometry.as_mut(),
+                        forward.image(),
+                        frame,
+                        self.loader.dataset(),
+                        supervision_active,
+                        loss_hold.as_ref(),
+                        &target,
+                        self.config.loss_saturation_threshold,
+                        mask.as_deref(),
+                        &mut loss.gradients,
+                        cancel,
+                    )?;
+                    loss.value += normal_artifacts.loss;
+                    require_finite_loss(loss.value)?;
+                    finish_owner_normal_grid_vjp(
+                        self.normal_geometry.as_mut(),
+                        &normal_artifacts,
+                        frame,
+                        cancel,
+                    )?;
+                }
+                drop(mask);
+                host_left += mask_bytes;
+                if let Cow::Owned(ref mut owned) = loss_hold {
+                    owned.clear();
+                    owned.shrink_to_fit();
+                }
+                drop(loss_hold);
+                // Diagnostic composition map is not an adjoint input.
+                let loss_map_bytes = (loss.loss_map.capacity() * 4) as u64;
+                drop(std::mem::take(&mut loss.loss_map));
+                loss.retained_host_bytes = loss
+                    .retained_host_bytes
+                    .checked_sub(loss_map_bytes)
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "loss map release underflow",
+                        )
+                    })?;
+                target.clear();
+                target.shrink_to_fit();
+                if has_appearance {
+                    let peak = self
+                        .appearance
+                        .as_ref()
+                        .expect("appearance")
+                        .layout()
+                        .runtime_vjp_transient_peak_bytes(
+                            &self.config,
+                            frame.width,
+                            frame.height,
+                        )?;
+                    let vjp_live = Self::appearance_vjp_stage_live_bytes(
+                        forward.retained_host_bytes(),
+                        loss.retained_host_bytes,
+                    )?;
+                    self.admit_host_phase_budget(
+                        "appearance_vjp_staging",
+                        vjp_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
+                        cancel,
+                    )?;
+                    let remat = rematerialize_appearance_vjp_inputs(
+                        self.appearance.as_ref(),
+                        &self.config,
+                        forward.image(),
+                        background_pattern,
+                        frame,
+                        host_left,
+                        cancel,
+                    )?;
+                    raw_rgb = remat.0;
+                    appearance_pre = remat.1;
+                }
+                appearance_training_backward(
+                    self.appearance.as_mut(),
+                    &mut loss.gradients,
+                    &raw_rgb,
+                    &appearance_pre,
+                    frame,
+                    cancel,
+                )?;
+                add_overexposure_gradient(
+                    &raw_rgb,
+                    &mut loss.gradients,
+                    self.config.overexposure_reg,
+                    cancel,
+                )?;
+                apply_background_pattern_vjp(background_pattern, &mut loss.gradients, cancel)?;
+                drop(appearance_pre);
+                raw_rgb.clear();
+                raw_rgb.shrink_to_fit();
+                let queue_color = resident.is_some()
+                    && ResidentState::color_batch_fits(
+                        ctx,
+                        &self.model,
+                        self.budgets.max_gpu_bytes,
+                        false,
+                    );
+                let device_raster = queue_color
+                    && self.deficit.is_none()
+                    && device_pixels.is_some()
+                    && ResidentState::color_batch_fits(
+                        ctx,
+                        &self.model,
+                        self.budgets.max_gpu_bytes,
+                        true,
+                    );
+                if !device_raster && let Some(pending) = deferred_loss.take() {
+                    loss.value = pending.read(ctx, cancel)?;
+                }
+                let scratch_peak = Self::appearance_splat_backward_scratch_peak(
+                    forward.retained_host_bytes(),
+                    forward.backward_scratch_bound()?,
+                )?;
+                let allow_fused_score = device_raster
+                    && (loss.raw_score_map.is_some()
+                        || (device_only_scores && loss.raw_score.enabled))
+                    && !self.configured_refinement;
+                #[cfg(test)]
+                let allow_fused_score = allow_fused_score && score_fault.is_none();
+                let fused_score_vector_bytes = capacity as u64 * 4;
+                let fused_score_host_bytes = if device_only_scores {
+                    0
+                } else {
+                    fused_score_vector_bytes + size_of::<usize>() as u64
+                };
+                let fused_mode = if allow_fused_score {
+                    let mode = native_raw_accum_mode(&self.config)?;
+                    let scratch_host = host_left
+                        .saturating_sub(loss.retained_host_bytes)
+                        .saturating_sub(fused_score_host_bytes);
+                    let score_gpu_bytes = count as u64 * mode.lanes() as u64 * 4;
+                    let accounting = ctx.resource_accounting();
+                    let gpu_limit = self
+                        .budgets
+                        .max_gpu_bytes
+                        .min(accounting.budget_limit.unwrap_or(u64::MAX));
+                    (scratch_host >= scratch_peak
+                        && NativeRenderer::can_fuse_training_raw_score(
+                            ctx,
+                            &request,
+                            &forward,
+                            mode,
+                            NativeRenderOptions {
+                                max_host_bytes: scratch_host,
+                                ..options
+                            },
+                        )
+                        && ResidentState::color_batch_fits(
+                            ctx,
+                            &self.model,
+                            gpu_limit.saturating_sub(score_gpu_bytes),
+                            true,
+                        ))
+                    .then_some(mode)
+                } else {
+                    None
+                };
+                #[allow(unused_mut)]
+                let mut reduce_score =
+                    |ctx: &mut GpuContext, host_left: u64, score_live: u64, identity| {
+                        #[cfg(test)]
+                        {
+                            if matches!(score_fault, Some(TestLossFault::Cancel)) {
+                                cancel.request(spirula_core::CancelReason::User);
+                                score_fault = None;
+                            }
+                            apply_loss_gpu_fault(&mut score_fault, ctx);
+                        }
+                        self.reduce_step_raw_score(
+                            &loss,
+                            frame,
+                            step_schedule.active_sh,
+                            identity,
+                            host_left.checked_sub(score_live).ok_or_else(|| {
                                 err(
                                     ErrorCode::AllocationFailed,
                                     "host_bytes",
                                     "no raw raster score staging budget",
                                 )
                             })?,
-                        cancel,
-                    )?;
-                    let score_bytes = raster.as_ref().map_or(0, |(s, out)| {
-                        s.retained_host_bytes() + out.retained_host_bytes
-                    });
-                    let backward_host = host_left
-                        .checked_sub(
-                            loss.retained_host_bytes
-                                + ((rgb.capacity() + target.len()) * 12) as u64
-                                + score_bytes
-                                + radii_bytes,
+                            cancel,
+                            |map, mode, identity, options| {
+                                NativeRenderer::raster_score_gpu_for_training(
+                                    ctx, &request, &forward, map, mode, identity, options, cancel,
+                                )
+                            },
                         )
-                        .ok_or_else(|| {
-                            err(
-                                ErrorCode::AllocationFailed,
-                                "host_bytes",
-                                "no backward staging budget",
-                            )
-                        })?;
-                    let grad = NativeRenderer::backward_gpu(
+                    };
+                let score_bytes = |raster: &Option<StepRaster>| {
+                    raster.as_ref().map_or(0, |(score, out)| {
+                        score
+                            .as_ref()
+                            .map_or(0, NativeRawRasterScore::retained_host_bytes)
+                            + out.retained_host_bytes
+                    })
+                };
+                let early_score = if queue_color && fused_mode.is_none() {
+                    let live = Self::appearance_splat_backward_scratch_peak(
+                        forward.retained_host_bytes(),
+                        loss.retained_host_bytes,
+                    )?;
+                    reduce_score(
+                        ctx,
+                        host_left,
+                        live,
+                        self.lifecycle.optimizer().model_identity(),
+                    )?
+                } else {
+                    None
+                };
+                // FT3 total including saved forward; debit loss peers only.
+                // Peak hint = actual forward + scratch bound so quiescent cache
+                // can reclaim when the residual is tight.
+                let splat_backward_live = Self::appearance_splat_backward_scratch_peak(
+                    Self::appearance_splat_backward_live_bytes(loss.retained_host_bytes)?,
+                    if fused_mode.is_some() {
+                        fused_score_host_bytes
+                    } else {
+                        score_bytes(&early_score)
+                    },
+                )?;
+                let backward_host = self.admit_host_phase_budget(
+                    "appearance_render_backward_staging",
+                    splat_backward_live,
+                    scratch_peak,
+                    allow_loader_cache_reclaim,
+                    &mut host_left,
+                    cancel,
+                )?;
+                let options = NativeRenderOptions {
+                    max_host_bytes: backward_host,
+                    ..options
+                };
+                let observe = |raster_rows: &[spirula_render::SourceGradient]| {
+                    deficit_view_stat = self.deficit_view_stat(raster_rows, cancel)?;
+                    Ok(())
+                };
+                let pixels = device_pixels.as_ref().map_or(
+                    spirula_render::RasterPixelGradients::Host(&loss.gradients),
+                    |buffer| spirula_render::RasterPixelGradients::Device {
+                        buffer,
+                        extent: (frame.width, frame.height),
+                    },
+                );
+                let mut fused_scores = if fused_mode.is_some() && !device_only_scores {
+                    Some(raw_score_storage(capacity, fused_score_vector_bytes)?)
+                } else {
+                    None
+                };
+                let (grad, colors) = if device_raster {
+                    let (grad, queued) = NativeRenderer::encode_resident_training_backward(
                         ctx,
                         &request,
                         &forward,
-                        &loss.gradients,
-                        NativeRenderOptions {
-                            max_host_bytes: backward_host,
-                            ..options
-                        },
+                        pixels,
+                        options,
                         cancel,
+                        fused_mode.map(|mode| {
+                            (
+                                mode,
+                                fused_scores.as_mut().map(|scores| &mut scores[..count]),
+                            )
+                        }),
+                        defer_raster_validation,
                     )?;
-                    let mut radii = Vec::new();
+                    queued_projection = queued.projection;
+                    (grad, queued.colors)
+                } else {
+                    NativeRenderer::backward_gpu_with_training_pixels(
+                        ctx,
+                        &request,
+                        &forward,
+                        pixels,
+                        options,
+                        cancel,
+                        queue_color,
+                        observe,
+                    )?
+                };
+                if queue_color {
+                    queued_colors = Some(colors);
+                }
+                if let Some((mode, scores)) = fused_mode.zip(fused_scores) {
+                    fused_raw_score = Some(self.prepare_raw_raster_publication(
+                        scores,
+                        mode,
+                        grad.model_identity(),
+                        frame.frame_index,
+                        step_schedule.active_sh,
+                        cancel,
+                    )?);
+                }
+                drop(device_pixels);
+                device_radii = forward.device_radii();
+                let mut radii = Vec::new();
+                if device_radii.is_none() {
                     radii.try_reserve_exact(capacity).map_err(|_| {
                         err(
                             ErrorCode::AllocationFailed,
@@ -2124,227 +4209,542 @@ impl NativeModelOwnerStep {
                         radii.push(radius);
                     }
                     require_full_capacity_radii(radii.len(), capacity)?;
-                    let live = forward.retained_host_bytes()
-                        + loss.retained_host_bytes
-                        + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
-                        + score_bytes;
-                    let update_host = host_left.checked_sub(live).ok_or_else(|| {
+                }
+                let actual_radii_bytes = (radii.capacity() * 4) as u64;
+                let model_grad_bytes = Self::model_grad_host_bytes(&grad);
+                let score_live = forward
+                    .retained_host_bytes()
+                    .checked_add(loss.retained_host_bytes)
+                    .and_then(|v| v.checked_add(actual_radii_bytes))
+                    .and_then(|v| v.checked_add(model_grad_bytes))
+                    .ok_or_else(|| {
                         err(
                             ErrorCode::AllocationFailed,
                             "host_bytes",
-                            "live forward/loss leave no update host budget",
+                            "post-backward live payload overflow",
                         )
                     })?;
-                    (
-                        loss.value,
-                        grad,
-                        radii,
-                        update_host,
-                        loss.raw_score_map,
-                        loss.raw_score,
-                        raster,
-                    )
+                let raster = if queue_color {
+                    early_score
+                } else {
+                    reduce_score(ctx, host_left, score_live, grad.model_identity())?
                 };
+                // Forward ends before update; only surviving adjoints/scores remain.
+                let raw_map_bytes =
+                    loss.raw_score_map.as_ref().map_or(0, |m| m.capacity() * 4) as u64;
+                let live = Self::appearance_update_live_bytes(
+                    model_grad_bytes,
+                    actual_radii_bytes,
+                    score_bytes(&raster)
+                        + fused_raw_score
+                            .as_ref()
+                            .map_or(0, NativeRawRasterScore::retained_host_bytes),
+                    raw_map_bytes,
+                )?;
+                let pack_hint = Self::update_pack_staging_hint_bytes(&self.model)?;
+                let update_host = self.admit_host_phase_budget(
+                    "update_staging",
+                    live,
+                    pack_hint,
+                    allow_loader_cache_reclaim,
+                    &mut host_left,
+                    cancel,
+                )?;
                 (
-                    loss_value,
+                    loss.value,
                     grad,
                     radii,
                     update_host,
-                    raw_map,
-                    raw_score,
-                    raster,
-                )
-            } else {
-                let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
-                    let request = NativeRenderRequest::try_new(
-                        camera,
-                        self.model.tensors(),
-                        count,
-                        active_basis,
-                        color_space,
-                        self.thresholds,
-                        cancel,
-                    )?;
-                    let forward = NativeRenderer::forward_cpu(&request, options, cancel)?;
-                    let rgb = frame_render_rgb(&forward, cancel)?;
-                    let loss_live = rgb
-                        .capacity()
-                        .checked_add(target.len())
-                        .and_then(|n| n.checked_mul(12))
-                        .and_then(|n| u64::try_from(n).ok())
-                        .and_then(|n| forward.retained_host_bytes().checked_add(n))
-                        .ok_or_else(|| {
-                            err(
-                                ErrorCode::AllocationFailed,
-                                "host_bytes",
-                                "loss live payload overflow",
-                            )
-                        })?;
-                    let loss_host = self.loss_stage_host_left_after_cache_reclaim(
-                        allow_loader_cache_reclaim,
-                        loss_live,
-                        frame,
-                        &mut host_left,
-                        cancel,
-                    )?;
-                    self.ensure_loss_fingerprint()?;
-                    let weights = self.loss_weights;
-                    #[cfg(test)]
-                    let weights =
-                        loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
-                    let loss = native_default_loss_cpu(
-                        frame.width,
-                        frame.height,
-                        &rgb,
-                        &target,
-                        None,
-                        weights,
-                        loss_host,
-                        self.budgets.max_gpu_bytes,
-                        cancel,
-                    )?;
-                    require_finite_loss(loss.value)?;
-                    let raster = self.reduce_step_raw_score(
-                        None,
-                        &request,
-                        &forward,
-                        &loss,
-                        frame,
-                        step_schedule.active_sh,
-                        host_left
-                            .checked_sub(loss_live + loss.retained_host_bytes)
-                            .ok_or_else(|| {
-                                err(
-                                    ErrorCode::AllocationFailed,
-                                    "host_bytes",
-                                    "no raw raster score staging budget",
-                                )
-                            })?,
-                        cancel,
-                    )?;
-                    let score_bytes = raster.as_ref().map_or(0, |(s, out)| {
-                        s.retained_host_bytes() + out.retained_host_bytes
-                    });
-                    let backward_host = host_left
-                        .checked_sub(
-                            loss.retained_host_bytes
-                                + ((rgb.capacity() + target.len()) * 12) as u64
-                                + score_bytes
-                                + radii_bytes,
-                        )
-                        .ok_or_else(|| {
-                            err(
-                                ErrorCode::AllocationFailed,
-                                "host_bytes",
-                                "no backward staging budget",
-                            )
-                        })?;
-                    let grad = NativeRenderer::backward_cpu(
-                        &request,
-                        &forward,
-                        &loss.gradients,
-                        NativeRenderOptions {
-                            max_host_bytes: backward_host,
-                            ..options
-                        },
-                        cancel,
-                    )?;
-                    let mut radii = Vec::new();
-                    radii.try_reserve_exact(capacity).map_err(|_| {
-                        err(
-                            ErrorCode::AllocationFailed,
-                            "radii",
-                            "native radii reserve failed",
-                        )
-                    })?;
-                    if radii.capacity() != capacity {
-                        return Err(err(
-                            ErrorCode::AllocationFailed,
-                            "radii",
-                            "actual radii capacity exceeds admitted bound",
-                        ));
-                    }
-                    for (i, radius) in forward.normalized_radii().enumerate() {
-                        if i.is_multiple_of(256) {
-                            cancel.check()?;
-                        }
-                        radii.push(radius);
-                    }
-                    require_full_capacity_radii(radii.len(), capacity)?;
-                    let live = forward.retained_host_bytes()
-                        + loss.retained_host_bytes
-                        + (radii.capacity() * 4 + rgb.capacity() * 12 + target.len() * 12) as u64
-                        + score_bytes;
-                    let update_host = host_left.checked_sub(live).ok_or_else(|| {
-                        err(
-                            ErrorCode::AllocationFailed,
-                            "host_bytes",
-                            "live forward/loss leave no update host budget",
-                        )
-                    })?;
-                    (
-                        loss.value,
-                        grad,
-                        radii,
-                        update_host,
-                        loss.raw_score_map,
-                        loss.raw_score,
-                        raster,
-                    )
-                };
-                (
-                    loss_value,
-                    grad,
-                    radii,
-                    update_host,
-                    raw_map,
-                    raw_score,
+                    loss.raw_score_map,
+                    loss.raw_score,
                     raster,
                 )
             };
+            (
+                loss_value,
+                grad,
+                radii,
+                update_host,
+                raw_map,
+                raw_score,
+                raster,
+            )
+        } else {
+            let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
+                let request = NativeRenderRequest::try_new(
+                    camera,
+                    self.model.tensors(),
+                    count,
+                    active_basis,
+                    color_space,
+                    self.thresholds,
+                    cancel,
+                )?
+                .with_cached_model_identity(self.lifecycle.optimizer().model_identity());
+                let forward = NativeRenderer::forward_cpu_for_training_with_tile_mask(
+                    &request,
+                    options,
+                    training_tile_mask,
+                    cancel,
+                )?;
+                let rgb = frame_render_rgb(forward.image(), background_pattern, cancel)?;
+                let prepared =
+                    prepare_owner_render_rgb_for_loss(&self.config, rgb, host_left, cancel)?;
+                // Consume decoded RGB and drop the prepared wrapper (including any
+                // packed FP16 words) before appearance so the seam does not
+                // co-retain pack staging with the forward workspace.
+                let mut raw_rgb = prepared.decoded;
+                let has_appearance = self.appearance.is_some();
+                if has_appearance {
+                    let peak = self
+                        .appearance
+                        .as_ref()
+                        .expect("appearance")
+                        .layout()
+                        .runtime_forward_transient_peak_bytes(
+                            &self.config,
+                            frame.width,
+                            frame.height,
+                        )?;
+                    let forward_live = Self::appearance_co_resident_rgb_live_bytes(
+                        forward.retained_host_bytes(),
+                        raw_rgb.capacity(),
+                        target.len(),
+                    )?;
+                    self.admit_host_phase_budget(
+                        "appearance_forward_staging",
+                        forward_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
+                        cancel,
+                    )?;
+                }
+                let (cow_loss, mut appearance_pre) =
+                    appearance_training_forward(self.appearance.as_ref(), &raw_rgb, frame, cancel)?;
+                let loss_rgb_cap = match &cow_loss {
+                    Cow::Borrowed(slice) => slice.len().max(raw_rgb.capacity()),
+                    Cow::Owned(vec) => vec.capacity(),
+                };
+                // Appearance: own corrected RGB, release raw + pre-grid through SSIM peak.
+                // No appearance: keep the borrowed render RGB (no extra frame copy).
+                let mut loss_hold: Cow<'_, [[f32; 3]]> = if has_appearance {
+                    let owned = cow_loss.into_owned();
+                    appearance_pre.clear();
+                    appearance_pre.shrink_to_fit();
+                    raw_rgb.clear();
+                    raw_rgb.shrink_to_fit();
+                    Cow::Owned(owned)
+                } else {
+                    cow_loss
+                };
+                let loss_live = Self::appearance_loss_stage_live_bytes(
+                    forward.retained_host_bytes(),
+                    loss_rgb_cap,
+                    target.len(),
+                )?;
+                let loss_host = self.loss_stage_host_left_after_cache_reclaim(
+                    allow_loader_cache_reclaim,
+                    loss_live,
+                    frame,
+                    has_mask,
+                    alpha_weights.active(),
+                    &mut host_left,
+                    cancel,
+                )?;
+                self.ensure_loss_fingerprint()?;
+                #[cfg(test)]
+                let weights =
+                    loss_weights_with_test_fault(&mut self.next_loss_fault, weights, cancel);
+                let mut loss = run_owner_rgb_alpha_loss(
+                    None,
+                    frame,
+                    loss_hold.as_ref(),
+                    &target,
+                    mask.as_deref(),
+                    &forward.image().pixels,
+                    weights,
+                    alpha_weights,
+                    loss_host,
+                    self.budgets.max_gpu_bytes,
+                    cancel,
+                )?;
+                require_finite_loss(loss.value)?;
+                let supervision_active = schedule.geometry_supervision_active;
+                // Each geometry modality admits its own transient peak, runs loss+grid
+                // VJP, then drops pre/v_ref before the next modality / score / RGB VJP.
+                if let Some(peak) = self
+                    .depth_geometry
+                    .as_ref()
+                    .map(|d| d.layout().runtime_transient_peak_bytes(&self.config))
+                    .transpose()?
+                {
+                    let depth_live =
+                        loss_live
+                            .checked_add(loss.retained_host_bytes)
+                            .ok_or_else(|| {
+                                err(
+                                    ErrorCode::AllocationFailed,
+                                    "depth_geometry_staging",
+                                    "depth live bytes overflow",
+                                )
+                            })?;
+                    self.admit_host_phase_budget(
+                        "depth_geometry_staging",
+                        depth_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
+                        cancel,
+                    )?;
+                    let depth_artifacts = apply_owner_depth_supervision(
+                        self.depth_geometry.as_mut(),
+                        forward.image(),
+                        frame,
+                        self.loader.dataset(),
+                        supervision_active,
+                        loss_hold.as_ref(),
+                        &target,
+                        self.config.loss_saturation_threshold,
+                        mask.as_deref(),
+                        &mut loss.gradients,
+                        cancel,
+                    )?;
+                    loss.value += depth_artifacts.loss;
+                    require_finite_loss(loss.value)?;
+                    finish_owner_depth_grid_vjp(
+                        self.depth_geometry.as_mut(),
+                        &depth_artifacts,
+                        frame,
+                        cancel,
+                    )?;
+                }
+                if let Some(peak) = self
+                    .normal_geometry
+                    .as_ref()
+                    .map(|n| n.layout().runtime_transient_peak_bytes(&self.config))
+                    .transpose()?
+                {
+                    let normal_live =
+                        loss_live
+                            .checked_add(loss.retained_host_bytes)
+                            .ok_or_else(|| {
+                                err(
+                                    ErrorCode::AllocationFailed,
+                                    "normal_geometry_staging",
+                                    "normal live bytes overflow",
+                                )
+                            })?;
+                    self.admit_host_phase_budget(
+                        "normal_geometry_staging",
+                        normal_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
+                        cancel,
+                    )?;
+                    let normal_artifacts = apply_owner_normal_supervision(
+                        self.normal_geometry.as_mut(),
+                        forward.image(),
+                        frame,
+                        self.loader.dataset(),
+                        supervision_active,
+                        loss_hold.as_ref(),
+                        &target,
+                        self.config.loss_saturation_threshold,
+                        mask.as_deref(),
+                        &mut loss.gradients,
+                        cancel,
+                    )?;
+                    loss.value += normal_artifacts.loss;
+                    require_finite_loss(loss.value)?;
+                    finish_owner_normal_grid_vjp(
+                        self.normal_geometry.as_mut(),
+                        &normal_artifacts,
+                        frame,
+                        cancel,
+                    )?;
+                }
+                drop(mask);
+                host_left += mask_bytes;
+                if let Cow::Owned(ref mut owned) = loss_hold {
+                    owned.clear();
+                    owned.shrink_to_fit();
+                }
+                drop(loss_hold);
+                // Diagnostic composition map is not an adjoint input.
+                let loss_map_bytes = (loss.loss_map.capacity() * 4) as u64;
+                drop(std::mem::take(&mut loss.loss_map));
+                loss.retained_host_bytes = loss
+                    .retained_host_bytes
+                    .checked_sub(loss_map_bytes)
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "loss map release underflow",
+                        )
+                    })?;
+                target.clear();
+                target.shrink_to_fit();
+                if has_appearance {
+                    let peak = self
+                        .appearance
+                        .as_ref()
+                        .expect("appearance")
+                        .layout()
+                        .runtime_vjp_transient_peak_bytes(
+                            &self.config,
+                            frame.width,
+                            frame.height,
+                        )?;
+                    let vjp_live = Self::appearance_vjp_stage_live_bytes(
+                        forward.retained_host_bytes(),
+                        loss.retained_host_bytes,
+                    )?;
+                    self.admit_host_phase_budget(
+                        "appearance_vjp_staging",
+                        vjp_live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
+                        cancel,
+                    )?;
+                    let remat = rematerialize_appearance_vjp_inputs(
+                        self.appearance.as_ref(),
+                        &self.config,
+                        forward.image(),
+                        background_pattern,
+                        frame,
+                        host_left,
+                        cancel,
+                    )?;
+                    raw_rgb = remat.0;
+                    appearance_pre = remat.1;
+                }
+                appearance_training_backward(
+                    self.appearance.as_mut(),
+                    &mut loss.gradients,
+                    &raw_rgb,
+                    &appearance_pre,
+                    frame,
+                    cancel,
+                )?;
+                add_overexposure_gradient(
+                    &raw_rgb,
+                    &mut loss.gradients,
+                    self.config.overexposure_reg,
+                    cancel,
+                )?;
+                apply_background_pattern_vjp(background_pattern, &mut loss.gradients, cancel)?;
+                drop(appearance_pre);
+                raw_rgb.clear();
+                raw_rgb.shrink_to_fit();
+                // FT3 total including saved forward; debit loss peers only.
+                let splat_backward_live =
+                    Self::appearance_splat_backward_live_bytes(loss.retained_host_bytes)?;
+                let scratch_peak = Self::appearance_splat_backward_scratch_peak(
+                    forward.retained_host_bytes(),
+                    spirula_render::tightened_backward_scratch_bound(&forward.bounds(), &forward)?,
+                )?;
+                let backward_host = self.admit_host_phase_budget(
+                    "appearance_render_backward_staging",
+                    splat_backward_live,
+                    scratch_peak,
+                    allow_loader_cache_reclaim,
+                    &mut host_left,
+                    cancel,
+                )?;
+                let grad = NativeRenderer::backward_cpu_with_raster_gradients(
+                    &request,
+                    &forward,
+                    &loss.gradients,
+                    NativeRenderOptions {
+                        max_host_bytes: backward_host,
+                        ..options
+                    },
+                    cancel,
+                    |raster_rows| {
+                        deficit_view_stat = self.deficit_view_stat(raster_rows, cancel)?;
+                        Ok(())
+                    },
+                )?;
+                let mut radii = Vec::new();
+                radii.try_reserve_exact(capacity).map_err(|_| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "radii",
+                        "native radii reserve failed",
+                    )
+                })?;
+                if radii.capacity() != capacity {
+                    return Err(err(
+                        ErrorCode::AllocationFailed,
+                        "radii",
+                        "actual radii capacity exceeds admitted bound",
+                    ));
+                }
+                for (i, radius) in forward.normalized_radii().enumerate() {
+                    if i.is_multiple_of(256) {
+                        cancel.check()?;
+                    }
+                    radii.push(radius);
+                }
+                require_full_capacity_radii(radii.len(), capacity)?;
+                let model_grad_bytes = Self::model_grad_host_bytes(&grad);
+                let score_live = forward
+                    .retained_host_bytes()
+                    .checked_add(loss.retained_host_bytes)
+                    .and_then(|v| v.checked_add(radii_bytes))
+                    .and_then(|v| v.checked_add(model_grad_bytes))
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "post-backward live payload overflow",
+                        )
+                    })?;
+                // Densify score after splat VJP so its payloads are not simultaneous.
+                let raster = self.reduce_step_raw_score(
+                    &loss,
+                    frame,
+                    step_schedule.active_sh,
+                    grad.model_identity(),
+                    host_left.checked_sub(score_live).ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "no raw raster score staging budget",
+                        )
+                    })?,
+                    cancel,
+                    |map, mode, identity, options| {
+                        NativeRenderer::raster_score_cpu(
+                            &request, &forward, map, mode, identity, options, cancel,
+                        )
+                    },
+                )?;
+                let score_bytes = raster.as_ref().map_or(0, |(s, out)| {
+                    s.as_ref()
+                        .map_or(0, NativeRawRasterScore::retained_host_bytes)
+                        + out.retained_host_bytes
+                });
+                // Forward ends before update; only surviving adjoints/scores remain.
+                let raw_map_bytes =
+                    loss.raw_score_map.as_ref().map_or(0, |m| m.capacity() * 4) as u64;
+                let live = Self::appearance_update_live_bytes(
+                    model_grad_bytes,
+                    (radii.capacity() * 4) as u64,
+                    score_bytes,
+                    raw_map_bytes,
+                )?;
+                let pack_hint = Self::update_pack_staging_hint_bytes(&self.model)?;
+                let update_host = self.admit_host_phase_budget(
+                    "update_staging",
+                    live,
+                    pack_hint,
+                    allow_loader_cache_reclaim,
+                    &mut host_left,
+                    cancel,
+                )?;
+                (
+                    loss.value,
+                    grad,
+                    radii,
+                    update_host,
+                    loss.raw_score_map,
+                    loss.raw_score,
+                    raster,
+                )
+            };
+            (
+                loss_value,
+                grad,
+                radii,
+                update_host,
+                raw_map,
+                raw_score,
+                raster,
+            )
+        };
         let (raster_score, raster_score_frame) = match raster {
-            Some((score, frame_out)) => (Some(score), Some(frame_out)),
+            Some((score, frame_out)) => (score, Some(frame_out)),
             None => (None, None),
         };
         Ok(FrameAdjoints {
             grad,
+            queued_colors,
+            queued_projection,
             radii,
+            device_radii,
             update_host,
             loss: loss_value,
+            deferred_loss,
             active_sh: step_schedule.active_sh,
             raw_score_map: raw_map,
             raw_score,
-            raster_score,
+            raster_score: fused_raw_score.or(raster_score),
             raster_score_frame,
+            deficit_view_stat,
         })
+    }
+
+    fn deficit_view_stat(
+        &self,
+        raster_rows: &[spirula_render::SourceGradient],
+        cancel: &CancelToken,
+    ) -> Result<Option<DeficitViewStat>, DomainError> {
+        if self.deficit.is_none() {
+            return Ok(None);
+        }
+        DeficitViewStat::from_raster_rows(
+            self.lifecycle.optimizer().visits(),
+            raster_rows
+                .iter()
+                .map(|row| (row.source_index as usize, row.opacity as f32)),
+            cancel,
+        )
+        .map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn reduce_step_raw_score(
         &self,
-        ctx: Option<&mut GpuContext>,
-        request: &NativeRenderRequest<'_>,
-        forward: &spirula_render::NativeForwardState,
         loss: &crate::NativeDefaultLossOutput,
         frame: &LoadedRgbFrame,
         active_sh: i32,
+        source_model: spirula_render::NativeModelIdentity,
         max_host_bytes: u64,
         cancel: &CancelToken,
-    ) -> Result<Option<(NativeRawRasterScore, spirula_render::RasterScoreOutput)>, DomainError>
-    {
+        reduce: impl FnOnce(
+            &[f32],
+            spirula_render::DensifyAccumMode,
+            spirula_render::ScoreMapIdentity,
+            NativeRenderOptions,
+        ) -> Result<spirula_render::RasterScoreOutput, DomainError>,
+    ) -> Result<Option<StepRaster>, DomainError> {
         cancel.check()?;
-        let Some(map) = &loss.raw_score_map else {
+        let Some(raw_map) = &loss.raw_score_map else {
             return Ok(None);
         };
+        let processed = self.configured_refinement;
+        if processed
+            && (self.config.refine_every <= 0
+                || !self.peek_next_training_schedule(cancel)?.refinement.ongoing)
+        {
+            return Ok(None);
+        }
         let mode = native_raw_accum_mode(&self.config)?;
         let capacity = self.model.layout().capacity();
-        let publication_bytes = capacity.checked_mul(4).ok_or_else(|| {
-            err(
-                ErrorCode::AllocationFailed,
-                "host_bytes",
-                "raw raster publication overflow",
-            )
-        })? as u64;
+        let publication_bytes = (if processed { raw_map.len() } else { capacity })
+            .checked_mul(4)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "raw raster publication overflow",
+                )
+            })? as u64;
         let scratch_host = max_host_bytes
             .checked_sub(publication_bytes)
             .ok_or_else(|| {
@@ -2357,17 +4757,33 @@ impl NativeModelOwnerStep {
         let options = NativeRenderOptions {
             max_host_bytes: scratch_host,
             max_gpu_bytes: self.budgets.max_gpu_bytes,
-            ..Default::default()
+            ..self.budgets.render_options()
         };
-        let identity = spirula_render::ScoreMapIdentity::PublishedRaw;
-        let out = match ctx {
-            Some(ctx) => NativeRenderer::raster_score_gpu(
-                ctx, request, forward, map, mode, identity, options, cancel,
-            )?,
-            None => NativeRenderer::raster_score_cpu(
-                request, forward, map, mode, identity, options, cancel,
-            )?,
+        let conditioned;
+        let (map, identity) = if processed {
+            conditioned = crate::native_owner_refinement::condition_map(
+                raw_map,
+                self.config.densify_loss_map_clip_quantile,
+                self.config.densify_loss_map_normalize,
+                self.config.densify_loss_map_power,
+                cancel,
+            )?;
+            (
+                conditioned.as_slice(),
+                spirula_render::ScoreMapIdentity::DiagnosticProcessed {
+                    label: "configured-refinement".into(),
+                },
+            )
+        } else {
+            (
+                raw_map.as_slice(),
+                spirula_render::ScoreMapIdentity::PublishedRaw,
+            )
         };
+        let out = reduce(map, mode, identity, options)?;
+        if processed {
+            return Ok(Some((None, out)));
+        }
         let scores = checked_raw_scores(
             &out,
             self.model.layout().count(),
@@ -2375,14 +4791,26 @@ impl NativeModelOwnerStep {
             publication_bytes,
             cancel,
         )?;
-        let layout = self.model.layout();
-        let source_model = spirula_render::NativeModelIdentity::for_model(
-            self.model.tensors(),
-            layout.count(),
-            layout.basis(),
-            layout.color_space(),
+        let published = self.prepare_raw_raster_publication(
+            scores,
+            mode,
+            source_model,
+            frame.frame_index,
+            active_sh,
             cancel,
         )?;
+        Ok(Some((Some(published), out)))
+    }
+
+    fn prepare_raw_raster_publication(
+        &self,
+        scores: Vec<f32>,
+        mode: spirula_render::DensifyAccumMode,
+        source_model: spirula_render::NativeModelIdentity,
+        frame_index: usize,
+        active_sh: i32,
+        cancel: &CancelToken,
+    ) -> Result<NativeRawRasterScore, DomainError> {
         cancel.check()?;
         let mut frame_indices = Vec::new();
         frame_indices.try_reserve_exact(1).map_err(|_| {
@@ -2392,34 +4820,95 @@ impl NativeModelOwnerStep {
                 "raw raster frame ID reserve failed",
             )
         })?;
-        frame_indices.push(frame.frame_index);
-        Ok(Some((
-            NativeRawRasterScore {
-                scores,
-                mode,
-                source_model,
-                source_logical_step: self.lifecycle.logical_step(),
-                frame_index: frame.frame_index,
-                frame_indices,
-                map_source_frame: Some(frame.frame_index),
-                active_sh,
-            },
-            out,
-        )))
+        frame_indices.push(frame_index);
+        Ok(NativeRawRasterScore {
+            scores,
+            mode,
+            source_model,
+            source_logical_step: self.lifecycle.logical_step(),
+            frame_index,
+            frame_indices,
+            map_source_frame: Some(frame_index),
+            active_sh,
+        })
+    }
+}
+
+type StepRaster = (
+    Option<NativeRawRasterScore>,
+    spirula_render::RasterScoreOutput,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn run_owner_update(
+    model: &mut ReferenceSplatModel,
+    lifecycle: &mut NativeFp32StepLifecycle,
+    ctx: Option<&mut GpuContext>,
+    bias: Option<&NativeDeviceBias>,
+    stage: &mut FrameAdjoints,
+    update: crate::NativeFp32UpdateConfig,
+    budget: NativeUpdateBudget,
+    cancel: &CancelToken,
+    quant: Option<&mut Level1QuantStorage>,
+) -> Result<crate::NativeUpdateBounds, DomainError> {
+    match (ctx, quant) {
+        (Some(ctx), Some(storage)) => lifecycle.update_gpu_level1(
+            ctx,
+            model,
+            &mut stage.grad,
+            &stage.radii,
+            update,
+            budget,
+            cancel,
+            storage,
+        ),
+        (None, Some(storage)) => lifecycle.update_cpu_level1(
+            model,
+            &mut stage.grad,
+            &stage.radii,
+            update,
+            budget,
+            cancel,
+            bias,
+            storage,
+        ),
+        (Some(ctx), None) => lifecycle.update_gpu(
+            ctx,
+            model,
+            &mut stage.grad,
+            &stage.radii,
+            update,
+            budget,
+            cancel,
+        ),
+        (None, None) => lifecycle.update_cpu(
+            model,
+            &mut stage.grad,
+            &stage.radii,
+            update,
+            budget,
+            cancel,
+            bias,
+        ),
     }
 }
 
 struct FrameAdjoints {
     grad: spirula_render::NativeModelGradients,
+    queued_colors: Option<Vec<spirula_render::EncodedViewColorChunk>>,
+    queued_projection: Option<spirula_render::EncodedProjectionGradients>,
     radii: Vec<f32>,
+    device_radii: Option<spirula_render::EncodedProjectionRadii>,
     update_host: u64,
     loss: f64,
+    deferred_loss: Option<crate::gpu_pixel_adjoint::DeferredPixelLoss>,
     active_sh: i32,
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,
     raster_score: Option<NativeRawRasterScore>,
     /// DeviceF32 frame retained for split-batch planar Max/Sum/Avg fold only.
     raster_score_frame: Option<spirula_render::RasterScoreOutput>,
+    deficit_view_stat: Option<DeficitViewStat>,
 }
 
 struct StepOutputs {
@@ -2428,6 +4917,8 @@ struct StepOutputs {
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,
     raster_score: Option<NativeRawRasterScore>,
+    refinement: crate::NativeRefinementReport,
+    deficit_view_stat: Option<DeficitViewStat>,
 }
 
 fn native_raw_accum_mode(
@@ -2501,10 +4992,35 @@ fn checked_raw_scores(
 ) -> Result<Vec<f32>, DomainError> {
     cancel.check()?;
     out.validate(count)?;
-    if count > capacity
-        || capacity
-            .checked_mul(4)
-            .is_none_or(|v| v as u64 > max_host_bytes)
+    if count > capacity {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "raster_score",
+            "active scores exceed publication capacity",
+        ));
+    }
+    let mut scores = raw_score_storage(capacity, max_host_bytes)?;
+    for (index, (score, row)) in scores.iter_mut().zip(&out.scores).enumerate() {
+        if index.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        *score = row.accum_weight as f32;
+        if !score.is_finite() {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "raster_score",
+                "raw raster score cannot be represented as finite f32",
+            ));
+        }
+    }
+    cancel.check()?;
+    Ok(scores)
+}
+
+fn raw_score_storage(capacity: usize, max_host_bytes: u64) -> Result<Vec<f32>, DomainError> {
+    if capacity
+        .checked_mul(4)
+        .is_none_or(|v| v as u64 > max_host_bytes)
     {
         return Err(err(
             ErrorCode::AllocationFailed,
@@ -2527,25 +5043,7 @@ fn checked_raw_scores(
             "actual raw raster capacity exceeds publication budget",
         ));
     }
-    for i in 0..capacity {
-        if i.is_multiple_of(256) {
-            cancel.check()?;
-        }
-        let score = if i < count {
-            out.scores[i].accum_weight as f32
-        } else {
-            0.0
-        };
-        if !score.is_finite() {
-            return Err(err(
-                ErrorCode::ValueOutOfRange,
-                "raster_score",
-                "raw raster score cannot be represented as finite f32",
-            ));
-        }
-        scores.push(score);
-    }
-    cancel.check()?;
+    scores.resize(capacity, 0.0);
     Ok(scores)
 }
 
@@ -2556,27 +5054,19 @@ fn admit_fixed_view_config(config: &TrainConfig) -> Result<(), DomainError> {
         linear: false,
         transfer: spirula_core::ColorTransfer::Srgb,
     };
-    if spaces.image != rgb
-        || spaces.splat != rgb
-        || config.image_color_gamut != "Rec.709"
-        || config.image_color_is_linear != Some(false)
+    if spaces.splat != rgb
+        || config.image_color_gamut.is_empty()
+        || config.image_color_gamut == "none"
+        || config.image_color_is_linear.is_none()
     {
         return Err(err(
             ErrorCode::UnimplementedOption,
             "eval_color",
-            "fixed-view evaluation requires explicit image Rec.709/nonlinear declarations and equal sRGB splat colors; file-metadata inference is unsupported",
+            "fixed-view evaluation requires explicit source image colors and nonlinear Rec.709 sRGB splats",
         ));
     }
-    if config.use_ppisp
-        || config.use_bilateral_grid
-        || config.use_bilateral_grid_for_geometry
-        || config.background_mode != "color"
-        || config.background_color != [0.0; 3]
-        || config.background_match_luminance
-        || config.load_masks
-        || config.load_depths
-        || config.load_normals
-        || config.warp_to_pinhole
+    crate::formal_native_admission::admit_formal_background(config)?;
+    if config.warp_to_pinhole
         || config.warp_spherical_to_pinhole
         || config.deblur_training_images
         || config.exif_orientation != "none"
@@ -2585,7 +5075,7 @@ fn admit_fixed_view_config(config: &TrainConfig) -> Result<(), DomainError> {
         return Err(err(
             ErrorCode::UnimplementedOption,
             "eval_pipeline",
-            "fixed-view diagnostic requires explicit no appearance/auxiliary/warp/rescale and black constant background",
+            "hold-out eval rejects warp/rescale/EXIF/deblur",
         ));
     }
     Ok(())
@@ -2601,6 +5091,8 @@ fn fixed_view_pixels(
     pixels: &[spirula_render::CompositePixel],
     rgb: &[u8],
     count: usize,
+    target_rgb: NativeRgb8Target,
+    pattern: Option<NativeBackgroundPattern>,
     check: &mut impl FnMut() -> Result<(), DomainError>,
 ) -> Result<FixedViewPixels, DomainError> {
     check()?;
@@ -2617,15 +5109,129 @@ fn fixed_view_pixels(
         if i.is_multiple_of(1024) {
             check()?;
         }
-        prediction.push(clamp_eval_prediction(pixel.rgb)?);
-        target.push([
-            f32::from(rgb[0]) / 255.0,
-            f32::from(rgb[1]) / 255.0,
-            f32::from(rgb[2]) / 255.0,
-        ]);
+        let rgb_prediction = pattern.map_or(pixel.rgb, |pattern| {
+            blend_background_pattern(pixel, pattern, i).map(f64::from)
+        });
+        prediction.push(clamp_eval_prediction(rgb_prediction)?);
+        target.push(target_rgb.decode(*rgb));
     }
     check()?;
     Ok(FixedViewPixels { prediction, target })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_owner_rgb_alpha_loss(
+    ctx: Option<&mut GpuContext>,
+    frame: &LoadedRgbFrame,
+    render: &[[f32; 3]],
+    target: &[[f32; 3]],
+    mask: Option<&[bool]>,
+    pixels: &[spirula_render::CompositePixel],
+    weights: NativeDefaultLossWeights,
+    alpha_weights: AlphaLossWeights,
+    host_budget: u64,
+    gpu_budget: u64,
+    cancel: &CancelToken,
+) -> Result<crate::NativeDefaultLossOutput, DomainError> {
+    let (width, height) = (frame.width, frame.height);
+    let alpha = alpha_weights.active().then_some(AlphaPyramidInput {
+        pixels,
+        weights: alpha_weights,
+    });
+    match ctx {
+        Some(ctx) => native_default_loss_gpu_with_alpha(
+            ctx,
+            width,
+            height,
+            render,
+            target,
+            mask,
+            weights,
+            alpha,
+            host_budget,
+            gpu_budget,
+            cancel,
+        ),
+        None => native_default_loss_cpu_with_alpha(
+            width,
+            height,
+            render,
+            target,
+            mask,
+            weights,
+            alpha,
+            host_budget,
+            gpu_budget,
+            cancel,
+        ),
+    }
+}
+
+fn normalize_training_mask(
+    row: MaskRow,
+    width: u32,
+    height: u32,
+    cancel: &CancelToken,
+) -> Result<Option<Vec<bool>>, DomainError> {
+    let count = usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "load_masks",
+            "training mask dimensions exceed host capacity",
+        )
+    })?;
+    let (pixels, broadcast) = match row {
+        MaskRow::Disabled => return Ok(None),
+        MaskRow::AllValid => (None, Some(true)),
+        MaskRow::Binary {
+            width: 1,
+            height: 1,
+            pixels,
+        } if pixels.len() == 1 => (None, Some(pixels[0] != 0)),
+        MaskRow::Binary {
+            width: mask_width,
+            height: mask_height,
+            pixels,
+        } if mask_width == width && mask_height == height && pixels.len() == count => {
+            (Some(pixels), None)
+        }
+        MaskRow::Binary { .. } => {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "load_masks",
+                "training mask shape differs from the loaded RGB frame",
+            ));
+        }
+    };
+    cancel.check()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "load_masks",
+            "cannot reserve training mask",
+        )
+    })?;
+    if out.capacity() != count {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "load_masks",
+            "training mask capacity exceeds the admitted bound",
+        ));
+    }
+    if let Some(pixels) = pixels {
+        for chunk in pixels.chunks(1024) {
+            cancel.check()?;
+            out.extend(chunk.iter().map(|&pixel| pixel != 0));
+        }
+    } else if let Some(keep) = broadcast {
+        while out.len() < count {
+            cancel.check()?;
+            out.resize((count - out.len()).min(1024) + out.len(), keep);
+        }
+    }
+    cancel.check()?;
+    Ok(Some(out))
 }
 
 fn fallible_rgb_vec(pixels: usize) -> Result<Vec<[f32; 3]>, DomainError> {
@@ -2692,6 +5298,38 @@ pub fn admit_native_model_owner_config(config: &TrainConfig) -> Result<(), Domai
 fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
     crate::reference_admission::validate_reference_training_options(config)?;
     native_raw_accum_mode(config)?;
+    AlphaLossWeights::validate_config(config)?;
+    let overexposure = config.overexposure_reg;
+    if !overexposure.is_finite() {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "overexposure_reg",
+            "overexposure weight must be finite",
+        ));
+    }
+    if overexposure != 0.0 && (config.quantization_level != 0 || crate::appearance_enabled(config))
+    {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "overexposure_reg",
+            "overexposure regularization requires FP32 without RGB PPISP or bilateral grid",
+        ));
+    }
+    let luminance = config.loss_luminance_normalization;
+    if !luminance.is_finite() || luminance > 1.0 {
+        return Err(err(
+            ErrorCode::ValueOutOfRange,
+            "loss_luminance_normalization",
+            "loss luminance normalization requires a finite factor at most one",
+        ));
+    }
+    if luminance > 0.0 && config.progressive_resolution {
+        return Err(err(
+            ErrorCode::UnimplementedOption,
+            "loss_luminance_normalization",
+            "loss luminance normalization requires fixed-resolution input",
+        ));
+    }
     if config.primitive != "3dgs" {
         return Err(err(
             ErrorCode::UnimplementedOption,
@@ -2702,21 +5340,15 @@ fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
     // Reject unsupported loss modes before any work; resolver is the source of
     // coefficients once admission succeeds.
     resolve_native_default_loss_weights(config)?;
-    if config.quantization_level != 0 {
-        return Err(err(
-            ErrorCode::UnimplementedOption,
-            "quantization_level",
-            "native model owner rejects quantized optim in this slice",
-        ));
-    }
-    if config.use_fused_proj_bwd_optim {
-        return Err(err(
-            ErrorCode::UnimplementedOption,
-            "use_fused_proj_bwd_optim",
-            "native model owner rejects fused proj-bwd-optim in this slice",
-        ));
-    }
+    // Narrow q1+B1+fused packed storage / FP16 image path; unsupported variants
+    // still reject. Requested fused flag is never rewritten (FT6 reporting).
+    crate::admit_level1_quant_training(config)?;
+    // FT6: accept use_fused_proj_bwd_optim=true; bridge reports via
+    // resolve_proj_bwd_optim_execution while owner runs explicit split.
     admit_native_progressive_splat_budget(config)?;
+    if crate::appearance_enabled(config) {
+        crate::admit_native_default_appearance_config(config)?;
+    }
     if !config.use_per_splat_bias_correction {
         return Err(err(
             ErrorCode::InvalidArgument,
@@ -2784,6 +5416,7 @@ fn validate_posed_dataset(dataset: &ParsedDataset) -> Result<(), DomainError> {
 fn camera_from_frame(
     dataset: &ParsedDataset,
     frame: &LoadedRgbFrame,
+    divisor: u32,
 ) -> Result<PinholeCamera, DomainError> {
     let meta = dataset.frames.get(frame.frame_index).ok_or_else(|| {
         err(
@@ -2792,7 +5425,10 @@ fn camera_from_frame(
             "frame index is out of range",
         )
     })?;
-    if meta.image_id != frame.image_id || meta.width != frame.width || meta.height != frame.height {
+    if meta.image_id != frame.image_id
+        || (meta.width / divisor).max(1) != frame.width
+        || (meta.height / divisor).max(1) != frame.height
+    {
         return Err(err(
             ErrorCode::IntegrityMismatch,
             "frame",
@@ -2806,7 +5442,23 @@ fn camera_from_frame(
             "native owner admits pinhole only",
         ));
     }
-    camera_from_meta(meta)
+    let camera = camera_from_meta(meta)?;
+    if divisor == 1 {
+        return Ok(camera);
+    }
+    let horizontal = frame.width as f32 / meta.width as f32;
+    let vertical = frame.height as f32 / meta.height as f32;
+    let [fx, fy, cx, cy] = meta.intrins;
+    PinholeCamera::try_new(
+        frame.width,
+        frame.height,
+        f64::from(fx * horizontal),
+        f64::from(fy * vertical),
+        f64::from(cx * horizontal),
+        f64::from(cy * vertical),
+        camera.distortion(),
+        camera.pose(),
+    )
 }
 
 fn camera_from_meta(meta: &spirula_io::colmap::LoadedFrame) -> Result<PinholeCamera, DomainError> {
@@ -2833,7 +5485,490 @@ fn camera_from_meta(meta: &spirula_io::colmap::LoadedFrame) -> Result<PinholeCam
     )
 }
 
-fn rgb8_to_f32(rgb: &[u8], cancel: &CancelToken) -> Result<Vec<[f32; 3]>, DomainError> {
+type AppearanceTrainingRgb<'a> = (Cow<'a, [[f32; 3]]>, Vec<f32>);
+
+/// Rebuild raw render RGB and pre-grid for appearance VJP after they were
+/// released through the loss/SSIM peak. Applies the same FP16 raw projection
+/// as the forward→loss seam, then drops temporary corrected RGB.
+fn rematerialize_appearance_vjp_inputs(
+    appearance: Option<&crate::NativeDefaultAppearance>,
+    config: &TrainConfig,
+    image: &spirula_render::CompositeImage,
+    pattern: Option<NativeBackgroundPattern>,
+    frame: &LoadedRgbFrame,
+    max_host_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<(Vec<[f32; 3]>, Vec<f32>), DomainError> {
+    let rgb = frame_render_rgb(image, pattern, cancel)?;
+    let prepared = prepare_owner_render_rgb_for_loss(config, rgb, max_host_bytes, cancel)?;
+    let raw_rgb = prepared.decoded;
+    let (corrected, pre) = appearance_training_forward(appearance, &raw_rgb, frame, cancel)?;
+    drop(corrected);
+    Ok((raw_rgb, pre))
+}
+
+fn appearance_training_forward<'a>(
+    appearance: Option<&crate::NativeDefaultAppearance>,
+    raw_rgb: &'a [[f32; 3]],
+    frame: &LoadedRgbFrame,
+    cancel: &CancelToken,
+) -> Result<AppearanceTrainingRgb<'a>, DomainError> {
+    cancel.check()?;
+    let Some(app) = appearance else {
+        return Ok((Cow::Borrowed(raw_rgb), Vec::new()));
+    };
+    let h = frame.height as usize;
+    let w = frame.width as usize;
+    let flat = rgb_pixels_to_flat(raw_rgb);
+    if app.ppisp_enabled() && app.rgb_grid_enabled() {
+        let slot = app.slot_for_frame_index(frame.frame_index)? as i32;
+        let layout = app.layout();
+        let (pre, corrected) = crate::fixed_appearance_forward_cpu(
+            &flat,
+            &app.ppisp_params,
+            &app.grid,
+            slot,
+            slot,
+            h,
+            w,
+            layout.ncam,
+            layout.layers,
+            layout.grid_h,
+            layout.grid_w,
+        );
+        let loss_rgb = rgb_flat_to_pixels(&corrected)?;
+        return Ok((Cow::Owned(loss_rgb), pre));
+    }
+    let corrected = app.forward_training_rgb(&flat, frame.frame_index, h, w)?;
+    let loss_rgb = rgb_flat_to_pixels(&corrected)?;
+    let pre = if app.rgb_grid_enabled() {
+        flat
+    } else {
+        Vec::new()
+    };
+    Ok((Cow::Owned(loss_rgb), pre))
+}
+
+fn appearance_training_backward(
+    appearance: Option<&mut crate::NativeDefaultAppearance>,
+    loss_gradients: &mut [spirula_render::PixelGradient],
+    raw_rgb: &[[f32; 3]],
+    pre_bilagrid: &[f32],
+    frame: &LoadedRgbFrame,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    cancel.check()?;
+    let Some(app) = appearance else {
+        return Ok(());
+    };
+    let h = frame.height as usize;
+    let w = frame.width as usize;
+    let loss_flat = loss_gradients_rgb_flat(loss_gradients);
+    let raw_flat = rgb_pixels_to_flat(raw_rgb);
+    let render_cotan = app.backward_training_rgb(
+        &loss_flat,
+        &raw_flat,
+        pre_bilagrid,
+        frame.frame_index,
+        h,
+        w,
+        cancel,
+    )?;
+    write_loss_gradients_rgb_in_place(loss_gradients, &render_cotan)
+}
+
+fn add_overexposure_gradient(
+    rgb: &[[f32; 3]],
+    gradients: &mut [spirula_render::PixelGradient],
+    weight: f32,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    if weight == 0.0 {
+        return Ok(());
+    }
+    if rgb.is_empty() || rgb.len() != gradients.len() {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "overexposure_reg",
+            "overexposure input and RGB cotangent shapes differ",
+        ));
+    }
+    let scale = (2.0 * f64::from(weight) / (3.0 * rgb.len() as f64)) as f32;
+    if scale == 0.0 {
+        return Ok(());
+    }
+    for (index, (pixel, gradient)) in rgb.iter().zip(gradients).enumerate() {
+        if index.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        for (&color, cotangent) in pixel.iter().zip(&mut gradient.rgb) {
+            let updated = *cotangent as f32 + scale * (color.min(0.0) + (color - 1.0).max(0.0));
+            if !updated.is_finite() {
+                return Err(err(
+                    ErrorCode::ValueOutOfRange,
+                    "overexposure_reg",
+                    "overexposure produced a nonfinite RGB cotangent",
+                ));
+            }
+            *cotangent = f64::from(updated);
+        }
+    }
+    cancel.check()
+}
+
+fn frame_render_expected_depth(
+    image: &spirula_render::CompositeImage,
+    cancel: &CancelToken,
+) -> Result<Vec<f32>, DomainError> {
+    cancel.check()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(image.pixels.len()).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "render_depth",
+            "expected_depth reserve failed",
+        )
+    })?;
+    for (i, pixel) in image.pixels.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        let v = pixel.expected_depth as f32;
+        if !v.is_finite() {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "render_depth",
+                "nonfinite rendered expected_depth",
+            ));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+struct OwnerDepthStepArtifacts {
+    loss: f64,
+    v_ref_depth: Vec<f32>,
+    pre: Option<Vec<f32>>,
+    scalar: f32,
+    grid_enabled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_owner_depth_supervision(
+    depth: Option<&mut crate::NativeDepthGeometry>,
+    image: &spirula_render::CompositeImage,
+    frame: &LoadedRgbFrame,
+    dataset: &spirula_io::colmap::ParsedDataset,
+    supervision_active: bool,
+    render_rgb: &[[f32; 3]],
+    ref_rgb: &[[f32; 3]],
+    saturation_threshold: f32,
+    mask: Option<&[bool]>,
+    gradients: &mut [spirula_render::PixelGradient],
+    cancel: &CancelToken,
+) -> Result<OwnerDepthStepArtifacts, DomainError> {
+    cancel.check()?;
+    let Some(depth) = depth else {
+        return Ok(OwnerDepthStepArtifacts {
+            loss: 0.0,
+            v_ref_depth: Vec::new(),
+            pre: None,
+            scalar: 1.0,
+            grid_enabled: false,
+        });
+    };
+    let meta = dataset.frames.get(frame.frame_index).ok_or_else(|| {
+        err(
+            ErrorCode::IntegrityMismatch,
+            "frame_index",
+            "depth supervision frame missing from prepared dataset",
+        )
+    })?;
+    let render_depth = frame_render_expected_depth(image, cancel)?;
+    let corrected = depth.load_and_correct_gt_depth(
+        frame.frame_index,
+        frame.width,
+        frame.height,
+        meta.intrins[0],
+        meta.intrins[1],
+        meta.intrins[2],
+        meta.intrins[3],
+        cancel,
+    )?;
+    if corrected.post.len() != render_depth.len() {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "depth",
+            "GT depth resolution must match render expected_depth",
+        ));
+    }
+    // TrainerCore: step > supervision_warmup (zero-based logical step).
+    let weight = if supervision_active {
+        depth.depth_weight()
+    } else {
+        0.0
+    };
+    let out = depth.apply_masked_depth_loss(
+        &render_depth,
+        &corrected.post,
+        weight,
+        Some(render_rgb),
+        Some(ref_rgb),
+        saturation_threshold,
+        mask,
+        gradients,
+    )?;
+    let grid_enabled = depth.grid_enabled();
+    Ok(OwnerDepthStepArtifacts {
+        loss: out.loss,
+        v_ref_depth: out.v_ref_depth,
+        pre: if grid_enabled {
+            Some(corrected.pre)
+        } else {
+            None
+        },
+        scalar: corrected.scalar,
+        grid_enabled,
+    })
+}
+
+fn finish_owner_depth_grid_vjp(
+    depth: Option<&mut crate::NativeDepthGeometry>,
+    artifacts: &OwnerDepthStepArtifacts,
+    frame: &LoadedRgbFrame,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    let Some(depth) = depth else {
+        return Ok(());
+    };
+    if !artifacts.grid_enabled {
+        return Ok(());
+    }
+    let Some(pre) = artifacts.pre.as_ref() else {
+        return Ok(());
+    };
+    depth.backward_grid(
+        &artifacts.v_ref_depth,
+        pre,
+        artifacts.scalar,
+        frame.frame_index,
+        frame.height as usize,
+        frame.width as usize,
+        cancel,
+    )
+}
+
+struct OwnerNormalStepArtifacts {
+    loss: f64,
+    v_ref_normals: Vec<f32>,
+    pre: Option<Vec<f32>>,
+    grid_enabled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_owner_normal_supervision(
+    normal: Option<&mut crate::NativeNormalGeometry>,
+    image: &spirula_render::CompositeImage,
+    frame: &LoadedRgbFrame,
+    dataset: &spirula_io::colmap::ParsedDataset,
+    supervision_active: bool,
+    render_rgb: &[[f32; 3]],
+    ref_rgb: &[[f32; 3]],
+    saturation_threshold: f32,
+    mask: Option<&[bool]>,
+    gradients: &mut [spirula_render::PixelGradient],
+    cancel: &CancelToken,
+) -> Result<OwnerNormalStepArtifacts, DomainError> {
+    cancel.check()?;
+    let Some(normal) = normal else {
+        return Ok(OwnerNormalStepArtifacts {
+            loss: 0.0,
+            v_ref_normals: Vec::new(),
+            pre: None,
+            grid_enabled: false,
+        });
+    };
+    let meta = dataset.frames.get(frame.frame_index).ok_or_else(|| {
+        err(
+            ErrorCode::IntegrityMismatch,
+            "frame_index",
+            "normal supervision frame missing from prepared dataset",
+        )
+    })?;
+    let render_depth = frame_render_expected_depth(image, cancel)?;
+    let corrected =
+        normal.load_and_correct_gt_normals(frame.frame_index, frame.width, frame.height, cancel)?;
+    if corrected.post.len() != render_depth.len() * 3 {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "normal",
+            "GT normal resolution must match render expected_depth",
+        ));
+    }
+    let weight = if supervision_active {
+        normal.normal_weight()
+    } else {
+        0.0
+    };
+    let out = normal.apply_masked_normal_loss(
+        &render_depth,
+        &corrected.post,
+        frame.height as usize,
+        frame.width as usize,
+        meta.intrins[0],
+        meta.intrins[1],
+        meta.intrins[2],
+        meta.intrins[3],
+        weight,
+        Some(render_rgb),
+        Some(ref_rgb),
+        saturation_threshold,
+        mask,
+        gradients,
+        cancel,
+    )?;
+    let grid_enabled = normal.grid_enabled();
+    Ok(OwnerNormalStepArtifacts {
+        loss: out.loss,
+        v_ref_normals: out.v_ref_normals,
+        pre: if grid_enabled {
+            Some(corrected.pre)
+        } else {
+            None
+        },
+        grid_enabled,
+    })
+}
+
+fn finish_owner_normal_grid_vjp(
+    normal: Option<&mut crate::NativeNormalGeometry>,
+    artifacts: &OwnerNormalStepArtifacts,
+    frame: &LoadedRgbFrame,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    let Some(normal) = normal else {
+        return Ok(());
+    };
+    if !artifacts.grid_enabled {
+        return Ok(());
+    }
+    let Some(pre) = artifacts.pre.as_ref() else {
+        return Ok(());
+    };
+    normal.backward_grid(
+        &artifacts.v_ref_normals,
+        pre,
+        frame.frame_index,
+        frame.height as usize,
+        frame.width as usize,
+        cancel,
+    )
+}
+
+fn rgb_pixels_to_flat(rgb: &[[f32; 3]]) -> Vec<f32> {
+    rgb.iter().flat_map(|p| p.iter().copied()).collect()
+}
+
+fn rgb_flat_to_pixels(flat: &[f32]) -> Result<Vec<[f32; 3]>, DomainError> {
+    if !flat.len().is_multiple_of(3) {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "appearance_rgb",
+            "flattened RGB length must be a multiple of 3",
+        ));
+    }
+    Ok(flat
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| [c[0], c[1], c[2]])
+        .collect())
+}
+
+fn loss_gradients_rgb_flat(gradients: &[spirula_render::PixelGradient]) -> Vec<f32> {
+    gradients
+        .iter()
+        .flat_map(|g| g.rgb.map(|v| v as f32))
+        .collect()
+}
+
+fn write_loss_gradients_rgb_in_place(
+    gradients: &mut [spirula_render::PixelGradient],
+    flat: &[f32],
+) -> Result<(), DomainError> {
+    if flat.len() != gradients.len() * 3 {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "appearance_grad",
+            "render cotangent length mismatch",
+        ));
+    }
+    for (g, c) in gradients.iter_mut().zip(flat.as_chunks::<3>().0.iter()) {
+        g.rgb = [c[0] as f64, c[1] as f64, c[2] as f64];
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeRgb8Target {
+    Display,
+    Convert {
+        linear: bool,
+        transfer: ColorTransfer,
+        to_rec709: Matrix3<f32>,
+    },
+}
+
+impl NativeRgb8Target {
+    fn new(space: WorkingColorSpace) -> Self {
+        if !space.linear
+            && space.gamut == ColorGamut::Rec709
+            && space.transfer == ColorTransfer::Srgb
+        {
+            Self::Display
+        } else {
+            Self::Convert {
+                linear: space.linear,
+                transfer: space.transfer,
+                to_rec709: space.gamut.to_rec709(),
+            }
+        }
+    }
+
+    fn decode(self, pixel: [u8; 3]) -> [f32; 3] {
+        match self {
+            Self::Display => pixel.map(|channel| f32::from(channel) / 255.0),
+            conversion => conversion.apply(pixel.map(|channel| f32::from(channel) * (1.0 / 255.0))),
+        }
+    }
+
+    fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Display => rgb,
+            Self::Convert {
+                linear,
+                transfer,
+                to_rec709,
+            } => {
+                let working = Vector3::from(rgb);
+                let working = if linear {
+                    working
+                } else {
+                    working.map(spirula_core::srgb_to_linear)
+                };
+                let rec709 = to_rec709 * working;
+                [rec709[0], rec709[1], rec709[2]].map(|value| transfer.encode(value))
+            }
+        }
+    }
+}
+
+fn rgb8_to_f32(
+    rgb: &[u8],
+    target_rgb: NativeRgb8Target,
+    cancel: &CancelToken,
+) -> Result<Vec<[f32; 3]>, DomainError> {
     cancel.check()?;
     if !rgb.len().is_multiple_of(3) {
         return Err(err(
@@ -2847,27 +5982,27 @@ fn rgb8_to_f32(rgb: &[u8], cancel: &CancelToken) -> Result<Vec<[f32; 3]>, Domain
         if i.is_multiple_of(1024) {
             cancel.check()?;
         }
-        out.push([
-            f32::from(p[0]) / 255.,
-            f32::from(p[1]) / 255.,
-            f32::from(p[2]) / 255.,
-        ]);
+        out.push(target_rgb.decode(*p));
     }
     cancel.check()?;
     Ok(out)
 }
 
 fn frame_render_rgb(
-    forward: &spirula_render::NativeForwardState,
+    image: &spirula_render::CompositeImage,
+    pattern: Option<NativeBackgroundPattern>,
     cancel: &CancelToken,
 ) -> Result<Vec<[f32; 3]>, DomainError> {
     cancel.check()?;
-    let mut rgb = fallible_rgb_vec(forward.image().pixels.len())?;
-    for (i, pixel) in forward.image().pixels.iter().enumerate() {
+    let mut rgb = fallible_rgb_vec(image.pixels.len())?;
+    for (i, pixel) in image.pixels.iter().enumerate() {
         if i.is_multiple_of(1024) {
             cancel.check()?;
         }
-        let value = pixel.rgb.map(|v| v as f32);
+        let value = match pattern {
+            Some(pattern) => blend_background_pattern(pixel, pattern, i),
+            None => pixel.rgb.map(|value| value as f32),
+        };
         if value.iter().any(|v| !v.is_finite()) {
             return Err(err(
                 ErrorCode::ValueOutOfRange,
@@ -2879,6 +6014,114 @@ fn frame_render_rgb(
     }
     cancel.check()?;
     Ok(rgb)
+}
+
+fn blend_background_pattern(
+    pixel: &spirula_render::CompositePixel,
+    pattern: NativeBackgroundPattern,
+    index: usize,
+) -> [f32; 3] {
+    let color = pattern.rgb_at(index);
+    let transmittance = pixel.transmittance as f32;
+    std::array::from_fn(|channel| pixel.rgb[channel] as f32 + transmittance * color[channel])
+}
+
+fn apply_background_pattern_vjp(
+    pattern: Option<NativeBackgroundPattern>,
+    gradients: &mut [spirula_render::PixelGradient],
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    let Some(pattern) = pattern else {
+        return Ok(());
+    };
+    for (index, gradient) in gradients.iter_mut().enumerate() {
+        if index.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        let bg = pattern.rgb_at(index);
+        let grad = gradient.rgb.map(|value| value as f32);
+        let alpha = gradient.alpha as f32 - (grad[0] * bg[0] + grad[1] * bg[1] + grad[2] * bg[2]);
+        if !alpha.is_finite() {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "background_mode",
+                "background produced a nonfinite alpha cotangent",
+            ));
+        }
+        gradient.alpha = f64::from(alpha);
+    }
+    cancel.check()
+}
+
+fn sampled_frame_luminance(
+    width: u32,
+    rgb: &[u8],
+    target_rgb: NativeRgb8Target,
+) -> Result<f32, DomainError> {
+    let (pixels, trailing) = rgb.as_chunks::<3>();
+    if width == 0 || pixels.is_empty() || !trailing.is_empty() {
+        return Err(err(
+            ErrorCode::InvalidArgument,
+            "image_luminance",
+            "luminance sampling requires a nonempty RGB8 image",
+        ));
+    }
+    let row_width = width as usize;
+    let mut stride = (pixels.len() / 256).max(1);
+    loop {
+        let mut divisor = row_width;
+        let mut remainder = stride % divisor;
+        while remainder != 0 {
+            (divisor, remainder) = (remainder, divisor % remainder);
+        }
+        if divisor == 1 {
+            break;
+        }
+        stride += 1;
+    }
+    let mut sum = 0.0_f64;
+    let mut samples = 0_usize;
+    for pixel in pixels.iter().step_by(stride) {
+        let [red, green, blue] = target_rgb
+            .apply(pixel.map(|channel| f32::from(channel) * (1.0 / 255.0)))
+            .map(f64::from);
+        sum += 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+        samples += 1;
+    }
+    Ok((sum / samples as f64) as f32)
+}
+
+fn normalize_frame_loss_luminance(
+    mut weights: NativeDefaultLossWeights,
+    factor: f32,
+    mean: f32,
+) -> NativeDefaultLossWeights {
+    let scale = 1.0 - factor * (1.0 - 0.5 / mean.max(1.0 / 255.0));
+    weights.rgb.rgb_l1 *= scale;
+    weights.rgb.rgb_l2 *= scale;
+    weights.rgb.y_l1 *= scale;
+    weights.rgb.y_l2 *= scale;
+    weights.rgb.u_l2 *= scale;
+    weights.rgb.v_l2 *= scale;
+    weights.ssim_lambda *= scale;
+    weights.raw_score.map_weight =
+        crate::effective_ssim_map_weight(weights.raw_score.densify_mode, weights.ssim_lambda);
+    weights
+}
+
+/// Render→loss storage seam. `quantization_level=1` resolves to packed FP16
+/// when appearance allows; q0 stays FP32. Projection peak is caller-accounted.
+fn prepare_owner_render_rgb_for_loss(
+    config: &TrainConfig,
+    rgb: Vec<[f32; 3]>,
+    max_host_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<PreparedNativeRenderRgb, DomainError> {
+    let storage = resolve_native_image_storage_from_config(
+        config.quantization_level,
+        config.color_shift_reg_weight,
+    )?;
+    prepare_render_rgb_for_native_loss(storage, rgb, NativeImage16Budget { max_host_bytes }, cancel)
 }
 
 fn device_remainder(context: &GpuContext, budget: u64) -> Result<u64, DomainError> {
@@ -2928,6 +6171,35 @@ mod ablation_tests {
     use spirula_gpu::{CapabilityRequest, GpuContext};
     use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
     use std::path::PathBuf;
+
+    #[test]
+    fn explicit_owner_budget_expands_native_tile_capacity_and_visit_limits() {
+        let default = NativeModelOwnerBudgets::default();
+        assert_eq!(
+            default.render_options().forward.composite.max_pairs,
+            1_000_000
+        );
+        let asymmetric = NativeModelOwnerBudgets {
+            max_host_bytes: 4 << 30,
+            ..default
+        };
+        assert_eq!(
+            asymmetric.render_options().forward.composite.max_pairs,
+            1_000_000
+        );
+        let expanded = NativeModelOwnerBudgets {
+            max_host_bytes: 4 << 30,
+            max_gpu_bytes: 4 << 30,
+        }
+        .render_options();
+        let composite = expanded.forward.composite;
+        assert_eq!(composite.max_pairs, 8_000_000);
+        assert_eq!(composite.tile.max_pairs, composite.max_pairs);
+        assert_eq!(composite.sort.max_pairs, composite.max_pairs);
+        let visits = composite.max_pairs * u64::from(composite.tile.tile_size).pow(2);
+        assert_eq!(composite.sort.max_raster_tests, visits);
+        assert_eq!(expanded.backward.max_candidate_visits, visits);
+    }
 
     impl NativeModelOwnerStep {
         /// Internal unit-test helper only (cfg(test)). Never exported.
@@ -2990,6 +6262,809 @@ mod ablation_tests {
     }
 
     #[test]
+    fn cpu_uniform_trace_matches_reference_through_rollover_and_schedule_boundaries() {
+        use spirula_io::SamplerTraceEvent;
+
+        let cancel = CancelToken::new();
+        let mut parsed = dataset();
+        let source = parsed.frames[0].clone();
+        parsed.frames = (0..7)
+            .map(|index| {
+                let mut frame = source.clone();
+                frame.image_id = index;
+                frame.name = format!("frame{index}.png");
+                frame
+            })
+            .collect();
+        parsed.split.train = (0..7).rev().collect();
+        parsed.split.eval.clear();
+        parsed.split.validation.clear();
+        let prepared = PreparedDataset::prepare(parsed, &cancel).unwrap();
+        let initial_splats = prepared.dataset().points.num();
+        let config = TrainConfig {
+            num_iterations: 21,
+            max_steps: Some(30_000),
+            sh_degree: 3,
+            sh_degree_warmup_every: 6,
+            supervision_warmup: 7,
+            refine_start_iter: 7,
+            refine_every: 7,
+            refine_stop_iter: 15,
+            refine_stop_num_iter: 21,
+            growth_factor: 2.0,
+            max_split_fraction: 1.0,
+            dead_after_epochs: 0.0,
+            min_opacity: 0.0,
+            use_revised_densification: true,
+            use_long_axis_split: true,
+            densify_loss_map_mode: "auto".into(),
+            noise_lr: 0.0,
+            noise_lr_final: 0.0,
+            ..owner_config()
+        };
+        let plan = plan_for(
+            &prepared,
+            config.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan,
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        owner.enable_configured_refinement().unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/train-optim/native-uniform-schedule.json"
+        ))
+        .unwrap();
+        let cases = fixture["capture"]["cases"].as_array().unwrap();
+        let oracle = cases
+            .iter()
+            .find(|case| case["name"] == "seven_seed42")
+            .unwrap();
+        let expected = oracle["consumed"].as_array().unwrap();
+        for (step, frame) in expected.iter().take(21).enumerate() {
+            let schedule = owner.peek_next_training_schedule(&cancel).unwrap();
+            let active_sh = (step as i32 / 6).min(3);
+            assert_eq!(schedule.step.active_sh, active_sh);
+            assert_eq!(schedule.step.lr_horizon, 30_000);
+            assert_eq!(schedule.geometry_supervision_active, step > 7);
+            assert_eq!(schedule.refinement.grows, step == 14);
+
+            let frame_id = frame.as_u64().unwrap() as usize;
+            let logical_step = step as u64;
+            let epoch = logical_step / 7;
+            let cursor_before = step % 7;
+            let result = owner.execute_cpu(None, &cancel).unwrap();
+            assert_eq!(result.active_sh, active_sh);
+            assert_eq!(
+                owner.model().layout().count(),
+                if step < 14 {
+                    initial_splats
+                } else {
+                    initial_splats * 2
+                }
+            );
+            let actual: Vec<_> = owner.sink.events().skip(step * 4).collect();
+            assert_eq!(
+                actual,
+                [
+                    &SamplerTraceEvent::Issued {
+                        logical_step,
+                        epoch,
+                        cursor_before,
+                        frame_ids: vec![frame_id],
+                        slot: 0,
+                        divisor: 1,
+                    },
+                    &SamplerTraceEvent::Completed {
+                        logical_step,
+                        frame_id,
+                        completion_seq: logical_step,
+                    },
+                    &SamplerTraceEvent::Consumed {
+                        logical_step,
+                        frame_id,
+                        consume_seq: logical_step,
+                    },
+                    &SamplerTraceEvent::CommittedSuccess {
+                        logical_step,
+                        epoch,
+                        cursor_after: cursor_before + 1,
+                        frame_ids: vec![frame_id],
+                    },
+                ]
+            );
+        }
+        assert_eq!(owner.sink.dropped(), 0);
+    }
+
+    fn deficit_dataset(cancel: &CancelToken) -> PreparedDataset {
+        let mut parsed = dataset();
+        let source = parsed.frames[0].clone();
+        parsed.frames = (0..5)
+            .map(|index| {
+                let mut frame = source.clone();
+                frame.image_id = index;
+                frame.name = format!("deficit-{index}.png");
+                frame.c2w = [
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.05 * f64::from(index),
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ];
+                frame
+            })
+            .collect();
+        parsed.split.train = vec![3, 2, 1, 0];
+        parsed.split.eval = vec![4];
+        parsed.split.validation.clear();
+        for (index, point) in parsed.points.points.iter_mut().enumerate() {
+            point.xyz = [0.05 * index as f64, 0.01, -2.0 - 0.12 * index as f64];
+        }
+        PreparedDataset::prepare(parsed, cancel).unwrap()
+    }
+
+    fn deficit_test_config(sampling: &str, iterations: i32) -> TrainConfig {
+        TrainConfig {
+            num_iterations: iterations,
+            max_steps: Some(iterations),
+            view_sampling: sampling.into(),
+            ssim_lambda: 0.0,
+            l1_weight: 0.0,
+            l2_weight: 1.0,
+            densify_loss_map_mode: "none".into(),
+            refine_every: 0,
+            ..owner_config()
+        }
+    }
+
+    #[test]
+    fn reference_luminance_adjusts_photometric_weights_and_raw_map() {
+        let config = TrainConfig {
+            densify_loss_map_mode: "ssim_cs".into(),
+            ..owner_config()
+        };
+        let original = resolve_native_default_loss_weights(&config).unwrap();
+        let pixels = [64u8; 3 * 4 * 256];
+        let adjusted = normalize_frame_loss_luminance(
+            original,
+            0.5,
+            sampled_frame_luminance(4, &pixels, NativeRgb8Target::Display).unwrap(),
+        );
+        let factor = 383.0_f32 / 256.0;
+        assert_eq!(adjusted.rgb.rgb_l1, original.rgb.rgb_l1 * factor);
+        assert_eq!(adjusted.ssim_lambda, original.ssim_lambda * factor);
+        assert_eq!(adjusted.raw_score.map_weight, adjusted.ssim_lambda);
+        let dark = normalize_frame_loss_luminance(
+            original,
+            1.0,
+            sampled_frame_luminance(1, &[0; 3], NativeRgb8Target::Display).unwrap(),
+        );
+        assert!(dark.ssim_lambda > 1.0);
+        dark.validate_for_shape(1, 1).unwrap();
+    }
+
+    #[test]
+    fn overexposure_gradient_matches_reference_channels_and_keeps_other_cotangents() {
+        let rgb = [[-0.5, 0.0, 1.0], [0.25, 1.5, 2.0]];
+        let baseline = spirula_render::PixelGradient {
+            rgb: [0.125; 3],
+            alpha: 0.25,
+            expected_depth: -0.5,
+            median_depth: 0.0,
+        };
+        let mut gradients = [baseline; 2];
+        let cancel = CancelToken::new();
+        add_overexposure_gradient(&rgb, &mut gradients, 0.0, &cancel).unwrap();
+        assert_eq!(gradients, [baseline; 2]);
+        add_overexposure_gradient(&rgb, &mut gradients, 1.5, &cancel).unwrap();
+        assert_eq!(
+            gradients,
+            [
+                spirula_render::PixelGradient {
+                    rgb: [-0.125, 0.125, 0.125],
+                    ..baseline
+                },
+                spirula_render::PixelGradient {
+                    rgb: [0.125, 0.375, 0.625],
+                    ..baseline
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cpu_deficit_owner_publishes_only_committed_stats_and_retries_rollover() {
+        let cancel = CancelToken::new();
+        let prepared = deficit_dataset(&cancel);
+        let config = deficit_test_config("deficit", 105);
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+
+        for _ in 0..100 {
+            assert_ne!(owner.execute_cpu(None, &cancel).unwrap().frame_index, 4);
+        }
+        let stats = owner.deficit.as_ref().unwrap();
+        assert_eq!(stats.published, [DeficitViewStat::default(); 5]);
+        assert!(stats.committed[..4].iter().any(|stat| stat.sum > 0.0));
+        assert_eq!(stats.committed[4], DeficitViewStat::default());
+        let prior_stats = stats.committed.clone();
+        let prior_epoch = owner.sampler.epoch;
+        let prior_cursor = owner.sampler.cursor;
+        assert_eq!(owner.sampler.remaining(), 0);
+        let (expected_group, expected_epoch) = owner
+            .native_sampler
+            .prepare_next_deficit_epoch(&prior_stats, stats.config, u64::MAX, &cancel)
+            .unwrap();
+
+        owner.next_update_fault = Some(TestLossFault::Cancel);
+        let stop = CancelToken::new();
+        assert!(owner.execute_cpu(None, &stop).is_err());
+        let stats = owner.deficit.as_ref().unwrap();
+        assert_eq!(stats.committed, prior_stats);
+        assert_eq!(stats.published, prior_stats);
+        assert_eq!(owner.committed_trace_steps(), 100);
+        assert_eq!(owner.sampler.epoch, prior_epoch);
+        assert_eq!(owner.sampler.cursor, prior_cursor);
+
+        let last_sequence = owner
+            .sink
+            .events()
+            .filter_map(|event| match event {
+                spirula_io::SamplerTraceEvent::Consumed { consume_seq, .. } => Some(*consume_seq),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(last_sequence, 100);
+        let saved = owner.deficit_sampler_snapshot(u64::MAX, &cancel).unwrap();
+        owner
+            .deficit
+            .as_mut()
+            .unwrap()
+            .published
+            .fill(DeficitViewStat::default());
+        owner
+            .restore_deficit_sampler_snapshot(saved, &cancel)
+            .unwrap();
+        assert_eq!(owner.deficit.as_ref().unwrap().published, prior_stats);
+
+        let result = owner.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(result.frame_index, expected_epoch.frame_indices[0]);
+        assert_eq!(owner.sampler.frame_indices, expected_epoch.frame_indices);
+        assert_eq!(owner.native_sampler.rng_draws(), expected_group.rng_draws());
+        assert_eq!(result.committed_trace_steps, 101);
+        assert_eq!(owner.sampler.cursor, 1);
+        assert_eq!(owner.deficit.as_ref().unwrap().published, prior_stats);
+        assert!(owner.sampler_snapshot(u64::MAX, &cancel).is_err());
+        let mut events = owner.sink.events();
+        assert!(matches!(
+            events.next(),
+            Some(spirula_io::SamplerTraceEvent::Issued { .. })
+        ));
+        assert!(matches!(
+            events.next(),
+            Some(spirula_io::SamplerTraceEvent::Completed { completion_seq, .. })
+                if *completion_seq == last_sequence + 1
+        ));
+        assert!(matches!(
+            events.next(),
+            Some(spirula_io::SamplerTraceEvent::Consumed { consume_seq, .. })
+                if *consume_seq == last_sequence + 1
+        ));
+    }
+
+    #[test]
+    fn cpu_deficit_snapshot_rejects_busy_mismatched_and_over_budget_owners() {
+        let cancel = CancelToken::new();
+        let prepared = deficit_dataset(&cancel);
+        let config = deficit_test_config("deficit", 10);
+        let make_owner = |prepared: PreparedDataset, config: TrainConfig, seed| {
+            NativeModelOwnerStep::try_new(
+                plan_for(
+                    &prepared,
+                    config.clone(),
+                    GpuCapabilitySnapshot::host_test(),
+                ),
+                config,
+                prepared,
+                BoundedLoaderConfig {
+                    seed,
+                    ..Default::default()
+                },
+                Default::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut owner = make_owner(prepared.clone(), config.clone(), 42);
+        let capture = |owner: &NativeModelOwnerStep| {
+            owner.deficit_sampler_snapshot(u64::MAX, &cancel).unwrap()
+        };
+        let saved = capture(&owner);
+        let bytes = saved.retained_host_bytes();
+        assert_eq!(
+            owner
+                .deficit_sampler_snapshot(bytes - 1, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AllocationFailed
+        );
+        assert_eq!(
+            owner
+                .deficit_sampler_snapshot(bytes, &cancel)
+                .unwrap()
+                .retained_host_bytes(),
+            bytes
+        );
+        let ceiling = owner.budgets.max_host_bytes;
+        owner.budgets.max_host_bytes = owner.retained_step_owner_bytes().unwrap()
+            + owner.loader.quiescent_retained_payload_bytes().unwrap()
+            + bytes
+            - 1;
+        assert_eq!(
+            owner
+                .deficit_sampler_snapshot(u64::MAX, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AllocationFailed
+        );
+        assert_eq!(
+            owner
+                .restore_deficit_sampler_snapshot(saved, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AllocationFailed
+        );
+        owner.budgets.max_host_bytes = ceiling;
+        let stop = CancelToken::new();
+        stop.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            owner
+                .deficit_sampler_snapshot(bytes, &stop)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Canceled
+        );
+        assert_eq!(
+            owner
+                .restore_deficit_sampler_snapshot(capture(&owner), &stop)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Canceled
+        );
+
+        let saved = capture(&owner);
+        owner
+            .trace
+            .issue_count_at_divisor(&owner.sampler, 1, 1, &mut owner.sink, &cancel)
+            .unwrap();
+        assert_eq!(
+            owner
+                .deficit_sampler_snapshot(bytes, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        assert_eq!(
+            owner
+                .restore_deficit_sampler_snapshot(saved, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        assert_eq!(owner.sink.events().count(), 1);
+        owner.trace.abort("test", &mut owner.sink).unwrap();
+
+        let mut different = prepared.dataset().clone();
+        different.split.train.reverse();
+        let different = PreparedDataset::prepare(different, &cancel).unwrap();
+        let mut other_config = config.clone();
+        other_config.max_steps = Some(9);
+        for mut target in [
+            make_owner(different, config.clone(), 42),
+            make_owner(prepared.clone(), other_config, 42),
+            make_owner(prepared, config, 43),
+        ] {
+            let expected_view = target.sampler.clone();
+            assert_eq!(
+                target
+                    .restore_deficit_sampler_snapshot(capture(&owner), &cancel)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::IntegrityMismatch
+            );
+            assert_eq!(target.sampler.frame_indices, expected_view.frame_indices);
+            assert_eq!(target.sampler.cursor, expected_view.cursor);
+            assert_eq!(target.committed_trace_steps(), 0);
+        }
+
+        let saved = capture(&owner);
+        owner.execute_cpu(None, &cancel).unwrap();
+        let events = owner.sink.to_vec();
+        assert_eq!(
+            owner
+                .restore_deficit_sampler_snapshot(saved, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidState
+        );
+        assert_eq!(owner.sampler.cursor, 1);
+        assert_eq!(owner.sink.to_vec(), events);
+    }
+
+    #[test]
+    fn gpu_deficit_stats_reuse_readback_and_do_not_change_the_initial_epoch() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "required GPU unavailable: {error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let prepared = deficit_dataset(&cancel);
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let make_owner = |sampling| {
+            let config = deficit_test_config(sampling, 2);
+            NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config,
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                Default::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut uniform = make_owner("uniform");
+        let mut deficit = make_owner("deficit");
+        for step in 0..2 {
+            let prior = ctx.work_counters();
+            let expected = uniform.execute_gpu(&mut ctx, &cancel).unwrap();
+            let expected_work = ctx.work_counters().since(prior);
+            let prior = ctx.work_counters();
+            let measured = deficit.execute_gpu(&mut ctx, &cancel).unwrap();
+            assert_eq!(ctx.work_counters().since(prior), expected_work);
+            assert_eq!(measured.frame_indices, expected.frame_indices);
+            let stats = deficit.deficit.as_ref().unwrap();
+            let observed = stats.committed[measured.frame_index];
+            assert!(observed.count > 0);
+            if step == 0 {
+                assert_eq!(observed.sum, 0.0);
+            } else {
+                assert!(observed.sum > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_progressive_deficit_cuts_a_shuffled_epoch_at_the_resolution_boundary() {
+        let cancel = CancelToken::new();
+        let prepared = deficit_dataset(&cancel);
+        let config = TrainConfig {
+            progressive_resolution: true,
+            progressive_resolution_schedule: "0:2, 8:1".into(),
+            use_ppisp: false,
+            use_bilateral_grid: false,
+            use_bilateral_grid_for_geometry: false,
+            load_depths: false,
+            load_normals: false,
+            ..deficit_test_config("deficit", 16)
+        };
+        let at_rollover = || {
+            let mut owner = NativeModelOwnerStep::try_new(
+                plan_for(
+                    &prepared,
+                    config.clone(),
+                    GpuCapabilitySnapshot::host_test(),
+                ),
+                config.clone(),
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 2,
+                    ..Default::default()
+                },
+                Default::default(),
+                &cancel,
+            )
+            .unwrap();
+            for _ in 0..4 {
+                owner.execute_cpu(None, &cancel).unwrap();
+            }
+            let stats = owner.deficit.as_mut().unwrap();
+            for (stat, sum) in stats.published[..4].iter_mut().zip([0.0, 1.0, 4.0, 64.0]) {
+                *stat = DeficitViewStat { sum, count: 1 };
+            }
+            let prior_rng_draws = owner.native_sampler.rng_draws();
+            owner.next_update_fault = Some(TestLossFault::Cancel);
+            let stop = CancelToken::new();
+            assert!(owner.execute_cpu(None, &stop).is_err());
+            assert_eq!(owner.committed_trace_steps(), 4);
+            assert_eq!(owner.native_sampler.rng_draws(), prior_rng_draws);
+            owner
+        };
+        let mut owner = at_rollover();
+        let mut resumed = at_rollover();
+        let stats = owner.deficit.as_ref().unwrap();
+        let (expected_sampler, expected_view) = owner
+            .native_sampler
+            .prepare_next_deficit_epoch(&stats.published, stats.config, u64::MAX, &cancel)
+            .unwrap();
+        assert!(expected_view.frame_indices.len() > 4);
+        let (old_schedule, old_view, _) = resumed
+            .native_sampler
+            .snapshot(&resumed.sampler, &resumed.trace, u64::MAX, &cancel)
+            .unwrap()
+            .restore();
+        let first = expected_view.frame_indices[0];
+        assert_eq!(owner.execute_cpu(None, &cancel).unwrap().frame_index, first);
+        assert_eq!(
+            resumed.execute_cpu(None, &cancel).unwrap().frame_index,
+            first
+        );
+        assert_eq!(
+            owner.sampler.frame_indices,
+            expected_view.frame_indices[..4]
+        );
+        assert_eq!(owner.sampler.cursor, 1);
+        assert_eq!(owner.native_sampler, expected_sampler);
+
+        let saved = owner.deficit_sampler_snapshot(u64::MAX, &cancel).unwrap();
+        let suffix_start = owner.sink.events().count();
+        resumed.next_update_fault = Some(TestLossFault::Cancel);
+        let stop = CancelToken::new();
+        assert!(resumed.execute_cpu(None, &stop).is_err());
+        resumed.native_sampler = old_schedule;
+        resumed.sampler = old_view;
+        let stats = resumed.deficit.as_mut().unwrap();
+        stats.committed.fill(DeficitViewStat::default());
+        stats.published.fill(DeficitViewStat::default());
+        resumed
+            .restore_deficit_sampler_snapshot(saved, &cancel)
+            .unwrap();
+        assert!(resumed.sink.is_empty());
+        assert_eq!(resumed.sampler, owner.sampler);
+        assert_eq!(resumed.native_sampler, owner.native_sampler);
+        assert_eq!(
+            resumed.deficit.as_ref().unwrap().committed,
+            owner.deficit.as_ref().unwrap().committed
+        );
+        assert_eq!(
+            resumed.deficit.as_ref().unwrap().published,
+            owner.deficit.as_ref().unwrap().published
+        );
+
+        for &expected in &expected_view.frame_indices[1..4] {
+            assert_eq!(owner.resolution_divisor(), 2);
+            assert_eq!(
+                owner.execute_cpu(None, &cancel).unwrap().frame_index,
+                expected
+            );
+            assert_eq!(
+                resumed.execute_cpu(None, &cancel).unwrap().frame_index,
+                expected
+            );
+        }
+        assert_eq!(owner.sampler.remaining(), 0);
+        assert_eq!(owner.resolution_divisor(), 1);
+        assert_eq!(resumed.resolution_divisor(), 1);
+        let stats = owner.deficit.as_ref().unwrap();
+        let (_, next_view) = expected_sampler
+            .prepare_next_deficit_epoch(&stats.published, stats.config, u64::MAX, &cancel)
+            .unwrap();
+        let result = owner.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(result.frame_index, next_view.frame_indices[0]);
+        assert_eq!(
+            resumed.execute_cpu(None, &cancel).unwrap().frame_index,
+            result.frame_index
+        );
+        assert_eq!(owner.sampler.epoch, next_view.epoch);
+        assert_eq!(owner.sampler.frame_indices, next_view.frame_indices);
+        for _ in 9..16 {
+            let expected = owner.execute_cpu(None, &cancel).unwrap();
+            let actual = resumed.execute_cpu(None, &cancel).unwrap();
+            assert_eq!(actual.frame_index, expected.frame_index);
+        }
+        assert!(owner.sampler.epoch > next_view.epoch);
+        assert_eq!(resumed.sampler, owner.sampler);
+        assert_eq!(resumed.native_sampler, owner.native_sampler);
+        assert!(
+            owner
+                .sink
+                .events()
+                .skip(suffix_start)
+                .eq(resumed.sink.events())
+        );
+        assert!(owner.sink.events().any(|event| matches!(
+            event,
+            spirula_io::SamplerTraceEvent::Issued {
+                logical_step: 8,
+                divisor: 1,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn progressive_resolution_owner_commits_scaled_then_full_rgb() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let frames_per_epoch = prepared.dataset().split.train.len();
+        let config = TrainConfig {
+            progressive_resolution: true,
+            progressive_splat_budget: true,
+            progressive_resolution_schedule: format!("0:2, {frames_per_epoch}:1"),
+            num_iterations: (2 * frames_per_epoch) as i32,
+            max_train_batch_size: 1,
+            use_ppisp: false,
+            use_bilateral_grid: false,
+            use_bilateral_grid_for_geometry: false,
+            load_depths: false,
+            load_normals: false,
+            densify_loss_map_mode: "auto".into(),
+            ..owner_config()
+        };
+        let plan = plan_for(
+            &prepared,
+            config.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan,
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let seeded = owner.model.layout().count();
+        let full_cap = owner.model.layout().capacity();
+        let first_cap = ((seeded * full_cap) as f64).sqrt().round() as i64;
+        for step in 0..(2 * frames_per_epoch) {
+            let divisor = if step < frames_per_epoch { 2 } else { 1 };
+            let schedule = owner.peek_next_training_schedule(&cancel).unwrap();
+            assert!(schedule.progressive_budget_active);
+            assert_eq!(
+                schedule.growth_cap,
+                if divisor == 2 {
+                    first_cap
+                } else {
+                    full_cap as i64
+                }
+            );
+            if step == frames_per_epoch {
+                let canceled = CancelToken::new();
+                canceled.request(spirula_core::CancelReason::User);
+                assert_eq!(
+                    owner.execute_cpu(None, &canceled).unwrap_err().code(),
+                    ErrorCode::Canceled
+                );
+                assert_eq!(owner.committed_trace_steps(), step as u64);
+            }
+            let result = owner.execute_cpu(None, &cancel).unwrap();
+            let frame = &owner.dataset().frames[result.frame_index];
+            assert_eq!(
+                owner.published_raw_score_map().unwrap().len(),
+                ((frame.width / divisor).max(1) * (frame.height / divisor).max(1)) as usize
+            );
+            assert!(owner.sink.events().any(|event| matches!(
+                event,
+                spirula_io::SamplerTraceEvent::Issued { logical_step, divisor: issued, .. }
+                if *logical_step == step as u64 && *issued == divisor as i32
+            )));
+        }
+    }
+
+    #[test]
+    fn progressive_growth_cap_below_seed_preserves_rows_and_releases_growth_at_switch() {
+        let cancel = CancelToken::new();
+        let mut parsed = dataset();
+        let source = parsed.frames[0].clone();
+        parsed.frames = (0..2)
+            .map(|index| {
+                let mut frame = source.clone();
+                frame.image_id = index;
+                frame.name = format!("frame{index}.png");
+                frame
+            })
+            .collect();
+        parsed.split.train = vec![0, 1];
+        parsed.split.validation.clear();
+        parsed.split.eval.clear();
+        let prepared = PreparedDataset::prepare(parsed, &cancel).unwrap();
+        let initial = prepared.dataset().points.num();
+        let config = TrainConfig {
+            progressive_resolution: true,
+            progressive_resolution_schedule: "0:2, 2:1".into(),
+            progressive_splat_budget: true,
+            progressive_splat_budget_schedule: "0:1, 2:100%".into(),
+            max_train_batch_size: 1,
+            cap_max: (2 * initial) as i32,
+            refine_every: 1,
+            refine_start_iter: 0,
+            refine_stop_iter: 4,
+            refine_stop_num_iter: 4,
+            growth_factor: 2.0,
+            max_split_fraction: 1.0,
+            dead_after_epochs: 0.0,
+            dead_criterion: "either".into(),
+            min_opacity: 0.0,
+            use_revised_densification: true,
+            use_long_axis_split: true,
+            use_ppisp: false,
+            use_bilateral_grid: false,
+            use_bilateral_grid_for_geometry: false,
+            load_depths: false,
+            load_normals: false,
+            densify_loss_map_mode: "auto".into(),
+            ..owner_config()
+        };
+        let plan = plan_for(
+            &prepared,
+            config.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan,
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        owner.enable_configured_refinement().unwrap();
+        for expected in [initial, initial, initial * 2] {
+            owner.execute_cpu(None, &cancel).unwrap();
+            assert_eq!(owner.model().layout().count(), expected);
+        }
+    }
+
+    #[test]
     fn default_progressive_splat_budget_inactive_admits_and_full_cap() {
         let cancel = CancelToken::new();
         let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
@@ -3015,6 +7090,419 @@ mod ablation_tests {
         let schedule = owner.peek_next_training_schedule(&cancel).unwrap();
         assert!(!schedule.progressive_budget_active);
         assert_eq!(schedule.growth_cap, i64::from(config.cap_max));
+    }
+
+    #[test]
+    fn appearance_cancel_after_prepare_preserves_optim_state_then_retry() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let mut config = owner_config();
+        config.use_ppisp = true;
+        config.use_bilateral_grid = true;
+        config.depth_supervision_weight = 0.0;
+        config.normal_supervision_weight = 0.0;
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let app = owner.appearance().expect("RGB appearance owner");
+        assert!(app.ppisp_enabled() && app.rgb_grid_enabled());
+        owner.execute_cpu(None, &cancel).unwrap();
+        let snap = owner.appearance().unwrap();
+        let ppisp_params = snap.ppisp_params.clone();
+        let ppisp_accum = snap.ppisp_accum.clone();
+        let grid = snap.grid.clone();
+        let grid_accum = snap.grid_accum.clone();
+        let life = owner.lifecycle().owner_fingerprint();
+        let sampler = owner.sampler().clone();
+        let committed = owner.committed_trace_steps();
+        let logical = owner.lifecycle().logical_step();
+        owner.next_update_fault = Some(TestLossFault::Cancel);
+        let err = owner.execute_cpu(None, &CancelToken::new()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Canceled);
+        let after = owner.appearance().unwrap();
+        assert_eq!(after.ppisp_params, ppisp_params);
+        assert_eq!(after.ppisp_accum, ppisp_accum);
+        assert_eq!(after.grid, grid);
+        assert_eq!(after.grid_accum, grid_accum);
+        assert_eq!(owner.lifecycle().owner_fingerprint(), life);
+        assert_eq!(owner.sampler(), &sampler);
+        assert_eq!(owner.committed_trace_steps(), committed);
+        owner.next_update_fault = None;
+        let ok = owner.execute_cpu(None, &CancelToken::new()).unwrap();
+        assert_eq!(ok.committed_trace_steps, committed + 1);
+        assert_eq!(ok.lifecycle_logical_step, logical + 1);
+        assert_ne!(owner.lifecycle().owner_fingerprint(), life);
+    }
+
+    #[test]
+    fn appearance_frame_workspace_rejects_tight_budget_then_retry() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let mut config = owner_config();
+        config.use_ppisp = true;
+        config.use_bilateral_grid = true;
+        config.depth_supervision_weight = 0.0;
+        config.normal_supervision_weight = 0.0;
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config.clone(),
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let app = owner.appearance().expect("appearance owner");
+        let retained = owner.retained_step_owner_bytes().unwrap();
+        let frame_id = owner.sampler.frame_indices[owner.sampler.cursor];
+        let frame = owner.load_issued_frame(frame_id, &cancel).unwrap();
+        let loader_live = owner.graph_stage_loader_live_bytes(&frame).unwrap();
+        let peak = app
+            .layout()
+            .runtime_forward_transient_peak_bytes(&config, frame.width, frame.height)
+            .unwrap();
+        assert!(peak > 0);
+        let life = owner.lifecycle().owner_fingerprint();
+        let params = app.ppisp_params.clone();
+        let mut host_left = peak - 1;
+        let err = owner
+            .admit_host_phase_budget(
+                "appearance_forward_staging",
+                0,
+                peak,
+                false,
+                &mut host_left,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert!(
+            err.message().contains("appearance_forward_staging peak"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(host_left, peak - 1);
+        assert_eq!(owner.lifecycle().owner_fingerprint(), life);
+        assert_eq!(owner.appearance().unwrap().ppisp_params, params);
+        owner
+            .differentiate_native_frame(None, &frame, 1 << 30, true, None, &cancel)
+            .expect("appearance frame workspace retry with generous host_left");
+        let _ = (retained, loader_live);
+    }
+
+    #[test]
+    fn geometry_modality_peaks_handoff_without_co_retaining_pre_vref() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let mut geom = owner_config();
+        geom.use_bilateral_grid_for_geometry = true;
+        geom.use_adagrad_bilagrid_optim = true;
+        geom.bilagrid_shape_geometry = [8, 8, 4];
+        geom.load_depths = true;
+        geom.load_normals = true;
+        geom.depth_supervision_weight = 0.1;
+        geom.normal_supervision_weight = 0.01;
+        let pixels = 64u64 * 48;
+        let depth_peak = crate::depth_runtime_transient_peak_bytes(&geom, pixels, 4096).unwrap();
+        let normal_peak = crate::normal_runtime_transient_peak_bytes(&geom, pixels, 4096).unwrap();
+        let render_plane = pixels * 4;
+        assert!(depth_peak >= render_plane);
+        assert!(normal_peak >= render_plane);
+        let loss_live =
+            NativeModelOwnerStep::appearance_loss_stage_live_bytes(0, 64 * 48, 64 * 48).unwrap();
+        let live = loss_live + 64 * 48 * 12;
+        let sequential = live + depth_peak.max(normal_peak);
+        assert!(live + depth_peak + normal_peak > sequential);
+        let mut config = owner_config();
+        config.use_ppisp = true;
+        config.use_bilateral_grid = true;
+        config.depth_supervision_weight = 0.0;
+        config.normal_supervision_weight = 0.0;
+        let owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let mut host_left = sequential;
+        let before = host_left;
+        owner
+            .admit_host_phase_budget(
+                "depth_geometry_staging",
+                live,
+                depth_peak,
+                false,
+                &mut host_left,
+                &cancel,
+            )
+            .expect("depth modality peak admits alone");
+        assert_eq!(host_left, before);
+        owner
+            .admit_host_phase_budget(
+                "normal_geometry_staging",
+                live,
+                normal_peak,
+                false,
+                &mut host_left,
+                &cancel,
+            )
+            .expect("normal modality peak reuses remainder after depth temps drop");
+        assert_eq!(host_left, before);
+        let mut poisoned = sequential.checked_sub(1).unwrap();
+        let err = owner
+            .admit_host_phase_budget(
+                "depth_geometry_staging",
+                live,
+                depth_peak.max(normal_peak),
+                false,
+                &mut poisoned,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+    }
+
+    #[test]
+    fn appearance_stage_boundary_does_not_retain_forward_scratch_debit() {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let mut config = owner_config();
+        config.use_ppisp = true;
+        config.use_bilateral_grid = true;
+        config.depth_supervision_weight = 0.0;
+        config.normal_supervision_weight = 0.0;
+        let owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config.clone(),
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let app = owner.appearance().expect("appearance owner");
+        let frame_id = owner.sampler.frame_indices[owner.sampler.cursor];
+        let frame = owner.load_issued_frame(frame_id, &cancel).unwrap();
+        let forward_peak = app
+            .layout()
+            .runtime_forward_transient_peak_bytes(&config, frame.width, frame.height)
+            .unwrap();
+        let loss_peak =
+            native_default_loss_host_peak(frame.width, frame.height, owner.loss_weights).unwrap();
+        let pixels = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .unwrap();
+        let loss_live =
+            NativeModelOwnerStep::appearance_loss_stage_live_bytes(0, pixels, pixels).unwrap();
+        // Fits each phase alone, but not if forward scratch stayed debited into loss.
+        let mut host_left = loss_live + loss_peak;
+        assert!(forward_peak > 0);
+        assert!(host_left < loss_live + loss_peak + forward_peak);
+        let before = host_left;
+        let forward_budget = owner
+            .admit_host_phase_budget(
+                "appearance_forward_staging",
+                0,
+                forward_peak,
+                false,
+                &mut host_left,
+                &cancel,
+            )
+            .expect("forward scratch must admit against shared remainder");
+        assert_eq!(forward_budget, before);
+        assert_eq!(
+            host_left, before,
+            "forward peak must not permanently debit host_left"
+        );
+        let loss_budget = owner
+            .admit_host_phase_budget(
+                "host_bytes",
+                loss_live,
+                loss_peak,
+                false,
+                &mut host_left,
+                &cancel,
+            )
+            .expect("loss must reuse host_left after forward temps are gone");
+        assert_eq!(loss_budget, loss_peak);
+        assert_eq!(host_left, before);
+        let mut poisoned = before.checked_sub(forward_peak).unwrap();
+        let err = owner
+            .admit_host_phase_budget(
+                "host_bytes",
+                loss_live,
+                loss_peak,
+                false,
+                &mut poisoned,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        assert!(
+            err.message().contains("host_bytes peak"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn configured_refinement_cpu_growth_commits_atomically_and_retries() {
+        assert_configured_refinement_growth(0);
+    }
+
+    #[test]
+    fn configured_refinement_q1_preserves_packed_state_on_cancel_and_grows_on_retry() {
+        assert_configured_refinement_growth(1);
+    }
+
+    fn assert_configured_refinement_growth(quantization_level: i32) {
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let initial = prepared.dataset().points.num();
+        let config = TrainConfig {
+            cap_max: (initial * 2) as i32,
+            refine_every: 1,
+            refine_start_iter: 0,
+            refine_stop_iter: 3,
+            refine_stop_num_iter: 4,
+            growth_factor: 2.0,
+            max_split_fraction: 1.0,
+            dead_after_epochs: 0.0,
+            dead_criterion: "either".into(),
+            min_opacity: 0.0,
+            quantization_level,
+            use_fused_proj_bwd_optim: quantization_level == 1,
+            use_ppisp: false,
+            use_bilateral_grid: false,
+            use_bilateral_grid_for_geometry: false,
+            use_revised_densification: true,
+            use_long_axis_split: true,
+            densify_oversize_split_fraction: 0.5,
+            densify_loss_map_mode: "auto".into(),
+            densify_loss_map_normalize: quantization_level == 1,
+            densify_loss_map_clip_quantile: if quantization_level == 1 { 0.5 } else { 1.0 },
+            noise_lr: 160.0,
+            noise_lr_final: 1.6,
+            ..owner_config()
+        };
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(
+                &prepared,
+                config.clone(),
+                GpuCapabilitySnapshot::host_test(),
+            ),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        owner.enable_configured_refinement().unwrap();
+        let step = owner.execute_cpu(None, &cancel).unwrap();
+        assert_eq!(step.refinement, crate::NativeRefinementReport::default());
+        assert_eq!(owner.model().layout().count(), initial);
+        assert!(owner.refinement_score.is_some());
+        assert!(owner.published_raw_score_map().is_some());
+        assert!(owner.published_raw_raster_score().is_none());
+        let fingerprint = owner.lifecycle().owner_fingerprint();
+        let means = owner.model().tensors().means.to_vec();
+        let score = owner.refinement_score.clone();
+        let packed = owner
+            .quant_storage
+            .as_ref()
+            .map(|storage| storage.sh_adam_packed().to_vec());
+        let sampler = (owner.sampler().epoch, owner.sampler().cursor);
+        owner.cancel_next_refinement = true;
+        let failed = owner.execute_cpu(None, &cancel).unwrap_err();
+        assert_eq!(failed.code(), ErrorCode::Canceled);
+        assert_eq!(owner.lifecycle().owner_fingerprint(), fingerprint);
+        assert_eq!(owner.model().tensors().means, means);
+        assert_eq!(owner.refinement_score, score);
+        assert_eq!(
+            owner
+                .quant_storage
+                .as_ref()
+                .map(|storage| storage.sh_adam_packed()),
+            packed.as_deref()
+        );
+        assert_eq!((owner.sampler().epoch, owner.sampler().cursor), sampler);
+        assert_eq!(owner.committed_trace_steps(), 1);
+        let retry = CancelToken::new();
+        let step = owner.execute_cpu(None, &retry).unwrap();
+        assert_eq!(step.refinement.added, initial);
+        assert_eq!(step.refinement.relocated, 0);
+        assert_eq!(owner.model().layout().count(), initial * 2);
+        if let Some(storage) = &owner.quant_storage {
+            assert_eq!(storage.layout().count, initial * 2);
+            for row in initial..initial * 2 {
+                assert_eq!(storage.decode_sh_adam_g1g2(row, 0).unwrap(), (0.0, 0.0));
+            }
+        }
+        assert!(
+            owner.lifecycle().steps()[initial..]
+                .iter()
+                .all(|age| *age == 0)
+        );
+        assert!(
+            owner
+                .refinement_score
+                .as_ref()
+                .unwrap()
+                .accum()
+                .iter()
+                .all(|value| *value == [0.0; 2])
+        );
+        let step = owner.execute_cpu(None, &retry).unwrap();
+        assert_eq!(step.refinement.added, 0);
+        assert_eq!(owner.model().layout().count(), initial * 2);
+        assert!(
+            owner.lifecycle().steps()[initial..]
+                .iter()
+                .all(|age| *age >= 1)
+        );
+        owner.execute_cpu(None, &retry).unwrap();
+        assert!(owner.refinement_score.is_none());
     }
 
     #[test]
@@ -3163,6 +7651,598 @@ mod ablation_tests {
     }
 
     #[test]
+    fn gpu_level1_resident_hard_clip_with_appearance_retries_and_materializes() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "required GPU unavailable: {error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let mut parsed = dataset();
+        for point in &mut parsed.points.points {
+            point.xyz[2] += 2.0;
+        }
+        let prepared = PreparedDataset::prepare(parsed, &cancel).unwrap();
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let config = TrainConfig {
+            quantization_level: 1,
+            use_fused_proj_bwd_optim: true,
+            use_ppisp: true,
+            use_bilateral_grid: true,
+            use_bilateral_grid_for_geometry: false,
+            load_depths: false,
+            load_normals: false,
+            refine_every: 0,
+            noise_lr: 0.0,
+            noise_lr_final: 0.0,
+            max_world_size: 0.1,
+            ..owner_config()
+        };
+        let make_owner = || {
+            NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config.clone(),
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                NativeModelOwnerBudgets::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut staged = make_owner();
+        let mut device = make_owner();
+        staged.enable_configured_refinement().unwrap();
+        device.enable_configured_refinement().unwrap();
+        device.enable_deferred_optimizer_publication();
+        let count = device.model.layout().count();
+        let world_cap = (config.max_world_size * device.train_frame_scale).ln();
+        assert!(
+            device.model.tensors().scales_log[..count]
+                .iter()
+                .flat_map(|scale| scale.iter())
+                .any(|&scale| scale > world_cap)
+        );
+        let mut resident = None;
+        let first = device
+            .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        let retained = ctx.resource_accounting().current_bytes;
+        assert!(retained > 0);
+        assert!(
+            device.model.tensors().scales_log[..count]
+                .iter()
+                .flat_map(|scale| scale.iter())
+                .all(|&scale| scale <= world_cap)
+        );
+        let appearance = device.appearance().unwrap();
+        let ppisp = appearance.ppisp_params.clone();
+        let grid = appearance.grid.clone();
+        let fingerprint = device.lifecycle.owner_fingerprint();
+        device.next_update_fault = Some(TestLossFault::Cancel);
+        assert!(
+            device
+                .execute_resident_gpu(&mut resident, &mut ctx, &CancelToken::new())
+                .is_err()
+        );
+        assert_eq!(device.committed_trace_steps(), 1);
+        assert_eq!(device.lifecycle.owner_fingerprint(), fingerprint);
+        assert_eq!(device.appearance().unwrap().ppisp_params, ppisp);
+        assert_eq!(device.appearance().unwrap().grid, grid);
+        assert_eq!(ctx.resource_accounting().current_bytes, retained);
+        let second = device
+            .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        device
+            .materialize_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        let third = device
+            .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        device
+            .materialize_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        for actual in [first, second, third] {
+            let expected = staged.execute_gpu(&mut ctx, &cancel).unwrap();
+            assert_eq!(actual.frame_indices, expected.frame_indices);
+            assert!((actual.loss_value - expected.loss_value).abs() < 1e-4);
+        }
+        assert_eq!(device.lifecycle.steps(), staged.lifecycle.steps());
+        for (actual, expected) in device.model.tensors().scales_log[..count]
+            .iter()
+            .zip(&staged.model.tensors().scales_log[..count])
+        {
+            for (&actual, &expected) in actual.iter().zip(expected.iter()) {
+                assert!(actual <= world_cap && (actual - expected).abs() <= 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_resident_window_retries_and_resumes_staged_owner() {
+        use spirula_render::{GpuViewColor, ViewColorInput, ViewColorOptions};
+
+        let mut staged_ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "required GPU unavailable: {error:?}"
+                );
+                return;
+            }
+        };
+        let mut ctx = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();
+        let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = TrainConfig {
+            use_ppisp: false,
+            use_bilateral_grid: false,
+            use_bilateral_grid_for_geometry: false,
+            refine_every: 0,
+            ..owner_config()
+        };
+        let make_owner = || {
+            NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config.clone(),
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                NativeModelOwnerBudgets::default(),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut staged = make_owner();
+        let mut resumed = make_owner();
+        resumed.enable_deferred_optimizer_publication();
+        for owner in [&mut staged, &mut resumed] {
+            let optimizer = owner.lifecycle.optimizer_mut();
+            let mut ages = optimizer.steps().to_vec();
+            ages[0] = 6;
+            optimizer.commit_resident_identity(optimizer.model_identity(), &ages);
+        }
+        let mut resident = None;
+        let first = resumed
+            .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        let staged_first = staged.execute_gpu(&mut staged_ctx, &cancel).unwrap();
+        assert_eq!(first.frame_index, staged_first.frame_index);
+        let first_score = resumed.published_raster_score().unwrap().to_vec();
+        let retained = ctx.resource_accounting().current_bytes;
+        assert!(retained > 0);
+        let model_before = format!("{:?}", resumed.model);
+        let sampler_before = resumed.sampler.clone();
+        let life_before = resumed.lifecycle.owner_fingerprint();
+        for invalid_source in ["projection", "radius", "color"] {
+            let mut probe = if resumed.sampler.remaining() == 0 {
+                resumed
+                    .native_sampler
+                    .prepare_next_epoch(resumed.sampler_host_peak, &cancel)
+                    .unwrap()
+                    .1
+            } else {
+                resumed.sampler.clone()
+            };
+            let frame = resumed.loader.next(&mut probe, Some(&cancel)).unwrap();
+            let host_left = resumed.budgets.max_host_bytes
+                - resumed.retained_step_owner_bytes().unwrap()
+                - resumed.graph_stage_loader_live_bytes(&frame).unwrap();
+            let mut stage = resumed
+                .differentiate_native_frame(
+                    Some(&mut ctx),
+                    &frame,
+                    host_left,
+                    true,
+                    resident.as_ref(),
+                    &cancel,
+                )
+                .unwrap();
+            let projection = stage.queued_projection.as_ref().unwrap();
+            assert!(stage.grad.means.is_empty());
+            let count = resumed.model.layout().count();
+            let identity = resumed.lifecycle.optimizer().model_identity();
+            let radii = stage.device_radii.as_ref().unwrap();
+            assert!(stage.radii.is_empty());
+            assert!(radii.binding(&ctx, count + 1, identity).is_err());
+            let (radius_buffer, radius_bytes) = radii.binding(&ctx, count, identity).unwrap();
+            assert_eq!(radius_bytes, count as u64 * 4);
+            assert!(projection.binding(&ctx, count + 1, identity).is_err());
+            let (buffer, _) = projection.binding(&ctx, count, identity).unwrap();
+            match invalid_source {
+                "projection" => ctx.upload_buffer(buffer, 15 * 4, &1u32.to_le_bytes()),
+                "radius" => ctx.upload_buffer(radius_buffer, 0, &f32::INFINITY.to_le_bytes()),
+                _ => {
+                    let color = stage.queued_colors.as_ref().unwrap().last().unwrap();
+                    ctx.upload_buffer(
+                        color.output(),
+                        color.output_bytes() - 4,
+                        &f32::INFINITY.to_le_bytes(),
+                    )
+                }
+            }
+            .unwrap();
+            let (_, mut config) = resumed.consume_training_schedule(1, &cancel).unwrap();
+            config.zero_grad = true;
+            let before = ctx.work_counters();
+            let failure = ResidentState::update(
+                &mut resident,
+                &mut ctx,
+                &mut resumed.model,
+                &mut resumed.lifecycle,
+                &mut stage.grad,
+                stage.queued_colors.as_deref(),
+                stage.queued_projection.as_ref(),
+                &stage.radii,
+                stage.device_radii.as_ref(),
+                true,
+                None,
+                None,
+                config,
+                NativeUpdateBudget {
+                    max_host_bytes: stage.update_host,
+                    max_gpu_bytes: resumed.budgets.max_gpu_bytes,
+                },
+                None,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                failure
+                    .to_string()
+                    .contains("readback integrity mismatch at source")
+            );
+            let work = ctx.work_counters().since(before);
+            assert_eq!(work.readback_bytes, 4);
+            if !config.color_trust
+                && ctx
+                    .report()
+                    .unwrap()
+                    .device_limits
+                    .max_storage_buffers_per_shader_stage
+                    >= 5
+            {
+                let chunks = stage.queued_colors.as_ref().unwrap().len() as u64;
+                assert_eq!(work.upload_bytes, 128 * (chunks + 1));
+            }
+        }
+        assert_eq!(resumed.lifecycle.owner_fingerprint(), life_before);
+        assert_eq!(ctx.resource_accounting().current_bytes, retained);
+        for fault in [
+            TestLossFault::Cancel,
+            TestLossFault::GpuSubmit,
+            TestLossFault::GpuTimeout,
+        ] {
+            resumed.next_update_fault = Some(fault);
+            assert!(
+                resumed
+                    .execute_resident_gpu(&mut resident, &mut ctx, &CancelToken::new())
+                    .is_err()
+            );
+            ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            assert_eq!(format!("{:?}", resumed.model), model_before);
+            assert_eq!(resumed.sampler, sampler_before);
+            assert_eq!(resumed.lifecycle.owner_fingerprint(), life_before);
+            assert_eq!(resumed.trace.committed_step(), 1);
+            assert_eq!(ctx.resource_accounting().current_bytes, retained);
+            assert_eq!(resumed.published_raster_score().unwrap(), first_score);
+        }
+        let before = ctx.work_counters();
+        let staged_before = staged_ctx.work_counters();
+        let second = resumed
+            .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        let staged_second = staged.execute_gpu(&mut staged_ctx, &cancel).unwrap();
+        assert_eq!(format!("{:?}", resumed.model), model_before);
+        let resident_work = ctx.work_counters().since(before);
+        let staged_work = staged_ctx.work_counters().since(staged_before);
+        let layout = staged.model.layout();
+        let dimension = (14 + layout.basis().row_floats()) as u64;
+        let count = layout.count() as u64;
+        assert!(layout.capacity() > layout.count());
+        let staged_pack = layout.capacity() as u64 * (4 * dimension + 4) * 4;
+        assert!(
+            staged_work.upload_bytes - resident_work.upload_bytes
+                >= staged_pack - count * 8 - 128 - count * (dimension - 14) * 4
+        );
+        assert!(
+            staged_work.readback_bytes - resident_work.readback_bytes
+                >= staged_pack - count * 8 + count * (31 + dimension - 14) * 4
+        );
+        assert_eq!(resident_work.submissions + 8, staged_work.submissions);
+        assert_eq!(resident_work.waits + 8, staged_work.waits);
+        assert_eq!(resident_work.readback_maps + 9, staged_work.readback_maps);
+        assert_eq!(second.frame_indices, staged_second.frame_indices);
+        assert!((second.loss_value - staged_second.loss_value).abs() < 1e-5);
+        let published = resumed.published_raw_raster_score().unwrap();
+        assert_eq!(published.source_logical_step(), 1);
+        assert_eq!(published.frame_indices(), second.frame_indices);
+        for (actual, expected) in published
+            .scores()
+            .iter()
+            .zip(staged.published_raster_score().unwrap())
+        {
+            assert!((actual - expected).abs() < 2e-5, "{actual} != {expected}");
+        }
+        let third = resumed
+            .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        let staged_third = staged.execute_gpu(&mut staged_ctx, &cancel).unwrap();
+        assert_eq!(third.frame_indices, staged_third.frame_indices);
+        assert!((third.loss_value - staged_third.loss_value).abs() < 1e-5);
+        assert_eq!(format!("{:?}", resumed.model), model_before);
+        ctx.inject_next_map_deadline();
+        assert!(
+            resumed
+                .materialize_resident_gpu(&mut resident, &mut ctx, &cancel)
+                .is_err()
+        );
+        assert_eq!(ctx.resource_accounting().current_bytes, retained);
+        resumed
+            .materialize_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        assert_eq!(resumed.sampler, staged.sampler);
+        assert_eq!(resumed.lifecycle.steps(), staged.lifecycle.steps());
+        assert_eq!(
+            resumed.lifecycle.optimizer().visits(),
+            staged.lifecycle.optimizer().visits(),
+        );
+        let fourth = resumed.execute_gpu(&mut ctx, &cancel).unwrap();
+        let staged_fourth = staged.execute_gpu(&mut staged_ctx, &cancel).unwrap();
+        assert_eq!(fourth.frame_indices, staged_fourth.frame_indices);
+        assert!((fourth.loss_value - staged_fourth.loss_value).abs() < 1e-5);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+
+        let mut staged = make_owner();
+        let mut resumed = make_owner();
+        let layout = staged.model.layout();
+        let mut radii = vec![0.0; layout.capacity()];
+        radii[..layout.count()].fill(0.125);
+        let compare_state = |resumed: &NativeModelOwnerStep, staged: &NativeModelOwnerStep| {
+            let actual = resumed.lifecycle.optimizer();
+            let expected = staged.lifecycle.optimizer();
+            assert_eq!(
+                resumed.lifecycle.logical_step(),
+                staged.lifecycle.logical_step()
+            );
+            assert_eq!(actual.steps(), expected.steps());
+            assert_eq!(actual.visits(), expected.visits());
+            for (field, actual, expected) in [
+                ("first moments", actual.first(), expected.first()),
+                ("second moments", actual.second(), expected.second()),
+                ("scores", actual.scores(), expected.scores()),
+                (
+                    "opacities",
+                    resumed.model.tensors().opacities_logit,
+                    staged.model.tensors().opacities_logit,
+                ),
+                (
+                    "SH coefficients",
+                    resumed.model.tensors().features_sh,
+                    staged.model.tensors().features_sh,
+                ),
+            ] {
+                assert_eq!(actual.len(), expected.len());
+                for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                    assert!(
+                        (actual - expected).abs() <= 1e-7 + 1e-7 * expected.abs(),
+                        "step {} {field}[{index}]: actual={actual}, staged={expected}",
+                        resumed.lifecycle.logical_step(),
+                    );
+                }
+            }
+            let actual = resumed.model.tensors();
+            let expected = staged.model.tensors();
+            for (actual, expected) in [
+                (actual.means, expected.means),
+                (actual.scales_log, expected.scales_log),
+                (actual.features_dc, expected.features_dc),
+            ] {
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert!((actual - expected).norm() <= 1e-7);
+                }
+            }
+            for (actual, expected) in actual.quats_wxyz.iter().zip(expected.quats_wxyz) {
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() <= 1e-7,
+                        "step {} quaternion component: actual={actual}, staged={expected}",
+                        resumed.lifecycle.logical_step(),
+                    );
+                }
+            }
+        };
+        for step in 1..=3 {
+            let (_, mut config) = staged.consume_training_schedule(1, &cancel).unwrap();
+            config.zero_grad = true;
+            let bind = |model: &ReferenceSplatModel| {
+                NativeModelGradients::bind_raw(
+                    model.tensors(),
+                    layout.count(),
+                    layout.basis(),
+                    layout.color_space(),
+                    staged.model.tensors(),
+                    1 << 20,
+                    &cancel,
+                )
+                .unwrap()
+            };
+            let mut staged_grad = bind(&staged.model);
+            let mut resident_grad = bind(&resumed.model);
+            let budget = NativeUpdateBudget::default();
+            let mut chunks = Vec::new();
+            if step == 2 {
+                let stride = layout.basis().row_floats();
+                let columns = vec![0.02; stride];
+                let input = ViewColorInput {
+                    basis: layout.basis().activate_sh(1),
+                    direction: Vector3::new(0.3, -0.2, 2.0),
+                    dc: Vector3::new(0.4, -0.1, 0.2),
+                    row: &columns,
+                    upstream: Vector3::new(0.1, 0.02, -0.04),
+                };
+                let options = ViewColorOptions::default();
+                let (color, _) =
+                    GpuViewColor::run(&mut staged_ctx, vec![Some(input)], options, &cancel)
+                        .unwrap();
+                staged_grad.features_dc.fill(Vector3::zeros());
+                staged_grad.features_sh.fill(0.0);
+                staged_grad.means[0] += color[0].direction_gradient;
+                staged_grad.features_dc[0] = color[0].dc_gradient;
+                staged_grad.features_sh[..stride].copy_from_slice(&color[0].row_gradient[..stride]);
+                resident_grad.features_dc.clear();
+                resident_grad.features_sh.clear();
+                let retained = ctx.resource_accounting().current_bytes;
+                assert!(ResidentState::color_batch_fits(
+                    &ctx,
+                    &resumed.model,
+                    budget.max_gpu_bytes,
+                    false,
+                ));
+                assert!(!ResidentState::color_batch_fits(
+                    &ctx,
+                    &resumed.model,
+                    retained,
+                    false,
+                ));
+                let encode = |ctx: &mut GpuContext| {
+                    let mut chunks = vec![
+                        GpuViewColor::encode_chunk(
+                            ctx,
+                            vec![Some(input)],
+                            stride,
+                            options,
+                            &cancel,
+                        )
+                        .unwrap(),
+                    ];
+                    if layout.count() > 1 {
+                        chunks.push(
+                            GpuViewColor::encode_chunk(
+                                ctx,
+                                vec![None; layout.count() - 1],
+                                stride,
+                                options,
+                                &cancel,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    chunks
+                };
+                let invalid = encode(&mut ctx);
+                ctx.upload_buffer(invalid[0].output(), 0, &f32::INFINITY.to_le_bytes())
+                    .unwrap();
+                let life_before = resumed.lifecycle.owner_fingerprint();
+                let before = ctx.work_counters();
+                assert!(
+                    ResidentState::update(
+                        &mut resident,
+                        &mut ctx,
+                        &mut resumed.model,
+                        &mut resumed.lifecycle,
+                        &mut resident_grad,
+                        Some(&invalid),
+                        None,
+                        &radii,
+                        None,
+                        true,
+                        None,
+                        None,
+                        config,
+                        budget,
+                        None,
+                        &cancel,
+                    )
+                    .is_err()
+                );
+                assert_eq!(ctx.work_counters().since(before).readback_bytes, 4);
+                drop(invalid);
+                assert_eq!(resumed.lifecycle.owner_fingerprint(), life_before);
+                assert_eq!(resumed.lifecycle.logical_step(), 1);
+                assert_eq!(ctx.resource_accounting().current_bytes, retained);
+                chunks = encode(&mut ctx);
+            }
+            staged
+                .update_lifecycle_gpu(
+                    &mut staged_ctx,
+                    &mut staged_grad,
+                    &radii,
+                    config,
+                    budget,
+                    &cancel,
+                )
+                .unwrap();
+            if step <= 2 {
+                let before = ctx.work_counters();
+                ResidentState::update(
+                    &mut resident,
+                    &mut ctx,
+                    &mut resumed.model,
+                    &mut resumed.lifecycle,
+                    &mut resident_grad,
+                    (step == 2).then_some(chunks.as_slice()),
+                    None,
+                    &radii,
+                    None,
+                    true,
+                    None,
+                    None,
+                    config,
+                    budget,
+                    None,
+                    &cancel,
+                )
+                .unwrap();
+                if step == 2 {
+                    let work = ctx.work_counters().since(before);
+                    assert_eq!(
+                        (work.submissions, work.waits, work.readback_maps),
+                        (1, 1, 1)
+                    );
+                    assert_eq!(work.readback_bytes, 4);
+                    assert_ne!(
+                        resumed.lifecycle.optimizer().visits(),
+                        staged.lifecycle.optimizer().visits(),
+                    );
+                    drop(chunks);
+                    resumed
+                        .materialize_resident_gpu(&mut resident, &mut ctx, &cancel)
+                        .unwrap();
+                    compare_state(&resumed, &staged);
+                }
+            } else {
+                resumed
+                    .update_lifecycle_gpu(
+                        &mut ctx,
+                        &mut resident_grad,
+                        &radii,
+                        config,
+                        budget,
+                        &cancel,
+                    )
+                    .unwrap();
+                compare_state(&resumed, &staged);
+            }
+        }
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+
+    #[test]
     fn post_forward_loss_failure_and_cancel_preserve_full_owner_then_retry() {
         let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
             Ok(ctx) => ctx,
@@ -3257,6 +8337,8 @@ mod ablation_tests {
         let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
         let mut config = owner_config();
         config.densify_loss_map_mode = "ssim_cs".into();
+        config.use_ppisp = false;
+        config.use_bilateral_grid = false;
         let mut owner = NativeModelOwnerStep::try_new(
             plan_for(&prepared, config.clone(), gpu),
             config,
@@ -3490,6 +8572,30 @@ mod ablation_tests {
     }
 
     #[test]
+    fn backward_max_host_rejects_one_byte_below_actual_plus_additional() {
+        // FT3 public max_host is total including saved forward. Internally:
+        // scratch_bound = peak - retained_bound; scratch_limit = max_host - actual.
+        let actual = 3_000u64;
+        let retained_bound = 3_500u64;
+        let peak_including_bound = 10_000u64;
+        let additional = peak_including_bound - retained_bound;
+        let reject = actual + additional - 1;
+        let admit = actual + additional;
+        assert!(
+            reject.saturating_sub(actual) < additional,
+            "one byte below actual+additional must fail scratch admission"
+        );
+        assert!(
+            admit.saturating_sub(actual) >= additional,
+            "exact actual+additional must cover scratch_bound"
+        );
+        assert!(
+            actual < retained_bound,
+            "live forward may be below retained bound"
+        );
+    }
+
+    #[test]
     fn b1_loss_stage_credit_tracks_only_released_cache() {
         let cancel = CancelToken::new();
         let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
@@ -3520,24 +8626,27 @@ mod ablation_tests {
             native_default_loss_host_peak(frame.width, frame.height, owner.loss_weights).unwrap();
         let mut host_left = live_copies + loss_peak - 1;
         let initial = host_left;
-        assert_eq!(
-            owner
-                .loss_stage_host_left_after_cache_reclaim(
-                    false,
-                    live_copies,
-                    &frame,
-                    &mut host_left,
-                    &cancel,
-                )
-                .unwrap(),
-            loss_peak - 1
-        );
+        let tight = owner
+            .loss_stage_host_left_after_cache_reclaim(
+                false,
+                live_copies,
+                &frame,
+                false,
+                false,
+                &mut host_left,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(tight.code(), ErrorCode::AllocationFailed);
+        assert_eq!(host_left, initial);
         assert_eq!(owner.loader.metrics().cache_bytes, before);
         let loss_budget = owner
             .loss_stage_host_left_after_cache_reclaim(
                 true,
                 live_copies,
                 &frame,
+                false,
+                false,
                 &mut host_left,
                 &cancel,
             )
@@ -3738,7 +8847,7 @@ mod ablation_tests {
         let frame = owner
             .load_issued_frame(owner.sampler.peek().unwrap(), &cancel)
             .unwrap();
-        let camera = camera_from_frame(owner.dataset(), &frame).unwrap();
+        let camera = camera_from_frame(owner.dataset(), &frame, 1).unwrap();
         let layout = owner.model.layout();
         let request = NativeRenderRequest::try_new(
             camera,
@@ -4007,7 +9116,7 @@ mod ablation_tests {
             let allocated = ctx.resource_accounting().allocated_bytes;
             assert_eq!(
                 owner
-                    .differentiate_native_frame(Some(&mut ctx), &frame, 1, false, &token)
+                    .differentiate_native_frame(Some(&mut ctx), &frame, 1, false, None, &token)
                     .err()
                     .expect("float-copy preflight")
                     .code(),

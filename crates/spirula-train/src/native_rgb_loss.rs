@@ -118,13 +118,31 @@ pub(crate) fn validate(
     budget: NativeRgbLossBudget,
     cancel: &CancelToken,
 ) -> Result<NativeRgbLossBounds, DomainError> {
+    let bounds = validate_shape(input, budget, input.render.len(), cancel)?;
+    for (i, (a, b)) in input.render.iter().zip(input.target).enumerate() {
+        if i % 256 == 0 {
+            cancel.check()?;
+        }
+        if a.iter().chain(b).any(|v| !v.is_finite()) {
+            return Err(error("native RGB loss colors must be finite"));
+        }
+    }
+    Ok(bounds)
+}
+
+pub(crate) fn validate_shape(
+    input: NativeRgbLossInput<'_>,
+    budget: NativeRgbLossBudget,
+    render_len: usize,
+    cancel: &CancelToken,
+) -> Result<NativeRgbLossBounds, DomainError> {
     cancel.check()?;
     let bounds = NativeRgbLossBounds::for_shape(input.width, input.height)?;
     let n = u64::from(input.width) * u64::from(input.height);
     if n > budget.max_pixels || bounds.host_peak_bytes > budget.max_host_bytes {
         return Err(error("native RGB loss exceeds pixel/host budget"));
     }
-    if input.render.len() as u64 != n
+    if render_len as u64 != n
         || input.target.len() as u64 != n
         || input.mask.is_some_and(|m| m.len() as u64 != n)
         || !input.saturation_threshold.is_finite()
@@ -135,14 +153,6 @@ pub(crate) fn validate(
             .any(|v| !v.is_finite() || *v < 0.)
     {
         return Err(error("native RGB loss shape/options invalid"));
-    }
-    for (i, (a, b)) in input.render.iter().zip(input.target).enumerate() {
-        if i % 256 == 0 {
-            cancel.check()?;
-        }
-        if a.iter().chain(b).any(|v| !v.is_finite()) {
-            return Err(error("native RGB loss colors must be finite"));
-        }
     }
     Ok(bounds)
 }
@@ -199,7 +209,7 @@ pub(crate) fn fp32_raw_rgb_mse_contrib(render: &[f32; 3], target: &[f32; 3]) -> 
     mean.clamp(0.0, 1.0)
 }
 
-fn fp32_reduced_rgb_mse(raw_mse: f64, count: u64) -> f32 {
+pub(crate) fn fp32_reduced_rgb_mse(raw_mse: f64, count: u64) -> f32 {
     // The original PSNR reduce divides in device f32 as well. A positive
     // normal raw sum can become subnormal only after mask normalization.
     let mean = (raw_mse as f32) / count.max(1) as f32;

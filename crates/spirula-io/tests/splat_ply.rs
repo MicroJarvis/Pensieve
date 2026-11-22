@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 
 use spirula_core::{
-    CancelReason, CancelToken, ErrorCode, GaussianSplat, Quat, SplatSet, quat_wxyz, try_vec3,
-    vec3_array,
+    CancelReason, CancelToken, ColorBasis, ErrorCode, GaussianSplat, Quat, ReferenceModelTensors,
+    SplatSet, quat_wxyz, try_vec3, vec3_array,
 };
 use spirula_io::{
-    TempHarness, read_ply_splats, read_ply_splats_budgeted, write_ply_splats,
-    write_ply_splats_budgeted,
+    TempHarness, read_native_splat_ply, read_native_splat_ply_budgeted, read_ply_splats,
+    read_ply_splats_budgeted, write_native_splat_ply, write_ply_splats, write_ply_splats_budgeted,
 };
 
 fn root() -> PathBuf {
@@ -47,6 +47,102 @@ fn render_fixture_decodes_and_round_trips_as_binary_le() {
     assert!(bytes.starts_with(b"ply\nformat binary_little_endian 1.0\n"));
     let back = read_ply_splats(&out, None).unwrap();
     assert_eq!(back, set);
+}
+
+#[test]
+fn native_sh3_write_read_write_preserves_model_bits() {
+    let temp = TempHarness::new().unwrap();
+    let first = temp.child("step-000000024.ply").unwrap();
+    let second = temp.child("roundtrip.ply").unwrap();
+    let cancel = CancelToken::new();
+    let basis = ColorBasis::try_new(3, 0).unwrap();
+    let means = [[1.0, -0.0, 3.0], [4.0, 5.0, 6.0]].map(Into::into);
+    let scales = [[-1.0, -2.0, -3.0], [-4.0, -5.0, -6.0]].map(Into::into);
+    let dc = [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]].map(Into::into);
+    let quats = [[2.0, 0.5, -0.5, 0.0], [-1.0, 0.0, 0.0, -0.0]];
+    let opacities = [-3.0, 1.25];
+    let mut sh: [f32; 90] = std::array::from_fn(|index| (index as f32 - 46.0) / 7.0);
+    sh[18] = -0.0;
+    sh[86] = f32::from_bits(0x0000_0001);
+    write_native_splat_ply(
+        &first,
+        ReferenceModelTensors {
+            means: &means,
+            quats_wxyz: &quats,
+            scales_log: &scales,
+            opacities_logit: &opacities,
+            features_dc: &dc,
+            features_sh: &sh,
+        },
+        2,
+        basis,
+        &cancel,
+    )
+    .unwrap();
+
+    let model = read_native_splat_ply(&first, Some(&cancel)).unwrap();
+    assert_eq!(model.basis, basis);
+    assert_eq!(model.means, [[1.0, -0.0, 3.0], [4.0, 5.0, 6.0]]);
+    assert_eq!(model.quats_wxyz, quats);
+    assert_eq!(model.opacities_logit, opacities);
+    assert!(
+        model
+            .features_sh
+            .iter()
+            .map(|value| value.to_bits())
+            .eq(sh.map(f32::to_bits))
+    );
+    write_native_splat_ply(
+        &second,
+        ReferenceModelTensors {
+            means: &model
+                .means
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+            quats_wxyz: &model.quats_wxyz,
+            scales_log: &model
+                .scales_log
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+            opacities_logit: &model.opacities_logit,
+            features_dc: &model
+                .features_dc
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+            features_sh: &model.features_sh,
+        },
+        2,
+        model.basis,
+        &cancel,
+    )
+    .unwrap();
+    let bytes = std::fs::read(&first).unwrap();
+    assert_eq!(std::fs::read(&second).unwrap(), bytes);
+
+    assert_eq!(
+        read_native_splat_ply_budgeted(&first, None, bytes.len() as u64 + 1)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ValueOutOfRange,
+    );
+    cancel.request(CancelReason::User);
+    assert_eq!(
+        read_native_splat_ply(&first, Some(&cancel))
+            .unwrap_err()
+            .code(),
+        ErrorCode::Canceled,
+    );
+    std::fs::write(&second, &bytes[..bytes.len() - 1]).unwrap();
+    assert_eq!(
+        read_native_splat_ply(&second, None).unwrap_err().code(),
+        ErrorCode::MalformedRecord,
+    );
 }
 
 #[test]

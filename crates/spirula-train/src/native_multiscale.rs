@@ -6,11 +6,16 @@
 //! that native fold; do not substitute 1/unmasked-count transpose.
 use crate::gpu_multiscale_loss::{build_pyramid_gpu, gpu_upsample_accumulate, gpu_zero_masked_rgb};
 use crate::gpu_rgb_loss::native_rgb_loss_gpu_multiscale_level;
+use crate::native_alpha_loss::{
+    AlphaPyramidInput, FoldedAlpha, alpha_pyramid_scratch_bytes, fold_alpha_pyramid,
+};
+use crate::native_edge_score::robust_edge_score_host_peak;
 use crate::native_loss_weights::{NativeDefaultLossWeights, effective_loss_scales};
 use crate::native_rgb_loss::{
-    NativeRgbLossBudget, NativeRgbLossInput, NativeRgbLossOutput,
+    NativeRgbLossBounds, NativeRgbLossBudget, NativeRgbLossInput, NativeRgbLossOutput,
     native_rgb_loss_cpu_multiscale_level,
 };
+use crate::native_score_map::{NativeDensifyLossMapMode, ResolvedRawScoreMap, suppress_score_map};
 use crate::native_ssim::{
     NativeSsimBounds, NativeSsimBudget, NativeSsimInput, NativeSsimOutput, native_ssim_cpu,
 };
@@ -479,28 +484,6 @@ enum UpsampleBackend<'a> {
     Gpu(&'a mut GpuContext),
 }
 
-/// Fold per-scale RGB/SSIM outputs with the original upsample coefficients.
-pub(crate) fn fold_multiscale(
-    width: u32,
-    height: u32,
-    levels: i32,
-    per_scale: &[(NativeRgbLossOutput, Option<NativeSsimOutput>)],
-    full_mask: Option<&[bool]>,
-    weights: NativeDefaultLossWeights,
-    cancel: &CancelToken,
-) -> Result<crate::NativeDefaultLossOutput, DomainError> {
-    fold_multiscale_with(
-        width,
-        height,
-        levels,
-        per_scale,
-        full_mask,
-        weights,
-        UpsampleBackend::Cpu,
-        cancel,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn fold_multiscale_with(
     width: u32,
@@ -509,6 +492,7 @@ fn fold_multiscale_with(
     per_scale: &[(NativeRgbLossOutput, Option<NativeSsimOutput>)],
     full_mask: Option<&[bool]>,
     weights: NativeDefaultLossWeights,
+    alpha: Option<&FoldedAlpha>,
     mut backend: UpsampleBackend<'_>,
     cancel: &CancelToken,
 ) -> Result<crate::NativeDefaultLossOutput, DomainError> {
@@ -519,12 +503,6 @@ fn fold_multiscale_with(
     let n = (width * height) as usize;
     let mut grads = copy_slice(&per_scale[0].0.gradients, cancel)?;
     let mut map = copy_slice(&per_scale[0].0.loss_map, cancel)?;
-    // Raw score starts from scale-0 mode map when present (folded 1/N like diagnostic).
-    let mut raw_map: Option<Vec<f32>> = per_scale[0]
-        .1
-        .as_ref()
-        .map(|s| copy_slice(&s.loss_map, cancel))
-        .transpose()?;
     if let Some(s0) = &per_scale[0].1
         && weights.ssim_lambda > 0.0
     {
@@ -537,6 +515,31 @@ fn fold_multiscale_with(
             g.rgb[2] += sg.rgb[2];
             map[i] += s0.full_lcs_map[i];
         }
+    }
+    let nms_falloff = weights.raw_score.nms_falloff;
+    let alpha_scores = alpha.and_then(|alpha| alpha.scores.as_deref());
+    let fold_full_score = weights.raw_score.densify_mode == NativeDensifyLossMapMode::LossFullNms
+        || alpha_scores.is_some();
+    let mut raw_map = if weights.raw_score.densify_mode.is_edge() {
+        None
+    } else if fold_full_score {
+        let mut score = copy_slice(&map, cancel)?;
+        if let Some(alpha_scores) = alpha_scores {
+            merge_alpha_score(&mut score, &alpha_scores[0], cancel)?;
+        }
+        Some(score)
+    } else {
+        per_scale[0]
+            .1
+            .as_ref()
+            .map(|ssim| copy_slice(&ssim.loss_map, cancel))
+            .transpose()?
+    };
+    if let Some(falloff) = nms_falloff {
+        let score = raw_map
+            .as_mut()
+            .ok_or_else(|| err(ErrorCode::ValueOutOfRange, "missing scale-0 NMS score map"))?;
+        suppress_score_map(score, width, height, falloff, cancel)?;
     }
     let mut rgb_sum = per_scale[0].0.value;
     let mean_ssim = if weights.ssim_lambda > 0.0 {
@@ -672,7 +675,38 @@ fn fold_multiscale_with(
                 )?;
             }
         }
-        if let (Some(raw), Some(coarse_r)) = (raw_map.as_mut(), coarse_raw.as_ref()) {
+        if fold_full_score || nms_falloff.is_some() {
+            let mut coarse_score = if fold_full_score {
+                if let Some(alpha_scores) = alpha_scores {
+                    merge_alpha_score(&mut coarse_m, &alpha_scores[scale as usize], cancel)?;
+                }
+                coarse_m
+            } else {
+                let score = coarse_raw.ok_or_else(|| {
+                    err(ErrorCode::ValueOutOfRange, "missing coarse NMS score map")
+                })?;
+                copy_slice(score, cancel)?
+            };
+            if let Some(falloff) = nms_falloff {
+                suppress_score_map(&mut coarse_score, cw, ch, falloff, cancel)?;
+            }
+            let raw = raw_map
+                .as_mut()
+                .ok_or_else(|| err(ErrorCode::ValueOutOfRange, "missing NMS score accumulator"))?;
+            upsample_accumulate(
+                raw,
+                width,
+                height,
+                1,
+                &coarse_score,
+                cw,
+                ch,
+                1 << scale,
+                a_m,
+                b_m,
+                cancel,
+            )?;
+        } else if let (Some(raw), Some(coarse_r)) = (raw_map.as_mut(), coarse_raw.as_ref()) {
             match &mut backend {
                 UpsampleBackend::Cpu => {
                     upsample_accumulate(
@@ -735,7 +769,16 @@ fn fold_multiscale_with(
 
     let rgb_value = rgb_sum / f64::from(levels);
     // Scale-0 SSIM is the diagnostic display readout; RGB is level-averaged.
-    let value = rgb_value + ssim_value;
+    let mut value = rgb_value + ssim_value;
+    if let Some(alpha) = alpha {
+        value += alpha.value;
+        for (index, (gradient, &cotangent)) in grads.iter_mut().zip(&alpha.gradients).enumerate() {
+            if index.is_multiple_of(1024) {
+                cancel.check()?;
+            }
+            gradient.alpha += f64::from(cotangent);
+        }
+    }
     for (i, (g, m)) in grads.iter().zip(&map).enumerate() {
         if i.is_multiple_of(256) {
             cancel.check()?;
@@ -762,31 +805,24 @@ fn fold_multiscale_with(
         gradients: grads,
         loss_map: map,
         raw_score_map: raw_map,
-        raw_score: crate::ResolvedRawScoreMap {
-            densify_mode: crate::NativeDensifyLossMapMode::LossFull,
-            ssim_mode: crate::SsimLossMapMode::Full,
-            perceptual: crate::NativePerceptualLoss::SsimBlurTolerant,
-            map_weight: 0.0,
-            enabled: false,
-        },
+        raw_score: weights.raw_score,
         retained_host_bytes: retained.saturating_add(raw_bytes),
     })
 }
 
 fn finalize_multiscale_score(
     mut out: crate::NativeDefaultLossOutput,
-    weights: NativeDefaultLossWeights,
+    has_full_score: bool,
     cancel: &CancelToken,
 ) -> Result<crate::NativeDefaultLossOutput, DomainError> {
-    out.raw_score = weights.raw_score;
-    match weights.raw_score.densify_mode {
-        _ if !weights.raw_score.enabled => {
+    match out.raw_score.densify_mode {
+        _ if !out.raw_score.enabled => {
             out.raw_score_map = None;
         }
         crate::NativeDensifyLossMapMode::None => {
             out.raw_score_map = None;
         }
-        crate::NativeDensifyLossMapMode::LossFull => {
+        crate::NativeDensifyLossMapMode::LossFull if !has_full_score => {
             let mut clone = Vec::new();
             clone
                 .try_reserve_exact(out.loss_map.len())
@@ -799,15 +835,28 @@ fn finalize_multiscale_score(
             }
             out.raw_score_map = Some(clone);
         }
-        crate::NativeDensifyLossMapMode::SsimFull
-        | crate::NativeDensifyLossMapMode::SsimContrastStruct
-        | crate::NativeDensifyLossMapMode::SsimStructure => {
-            // Fold already filled mode-selected raw_score_map from SSIM passes.
-            if out.raw_score_map.is_none() {
-                return Err(err(
+        _ => {
+            let score = out.raw_score_map.as_ref().ok_or_else(|| {
+                err(
                     ErrorCode::ValueOutOfRange,
-                    "multiscale SSIM raw score map missing after fold",
-                ));
+                    "multiscale raw score map missing after fold",
+                )
+            })?;
+            if has_full_score
+                || out.raw_score.nms_falloff.is_some()
+                || out.raw_score.densify_mode.is_edge()
+            {
+                for (index, value) in score.iter().enumerate() {
+                    if index.is_multiple_of(256) {
+                        cancel.check()?;
+                    }
+                    if !value.is_finite() {
+                        return Err(err(
+                            ErrorCode::ValueOutOfRange,
+                            "folded raw score nonfinite",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -828,6 +877,7 @@ pub(crate) fn multiscale_host_peak_bytes(
     levels: i32,
     has_mask: bool,
     blur: bool,
+    nms: bool,
 ) -> Result<u64, DomainError> {
     if width == 0 || height == 0 || !(1..=4).contains(&levels) {
         return Err(err(
@@ -880,12 +930,33 @@ pub(crate) fn multiscale_host_peak_bytes(
         .checked_mul(160)
         .and_then(|v| v.checked_add(4096))
         .ok_or_else(|| err(ErrorCode::AllocationFailed, "fold peak overflow"))?;
-    live_pyramid
+    let nms_scratch = if nms {
+        let (coarse_width, coarse_height) = next_dims(width, height);
+        let coarse = u64::from(coarse_width) * u64::from(coarse_height);
+        n0.max(coarse * 5)
+    } else {
+        0
+    };
+    let supervision_peak = live_pyramid
         .checked_add(live_outputs)
         .and_then(|v| v.checked_add(max_level_scratch))
         .and_then(|v| v.checked_add(fold))
+        .and_then(|v| v.checked_add(nms_scratch))
         .and_then(|v| v.checked_add(2 * crate::gpu_multiscale_loss::SHADER.len() as u64))
-        .ok_or_else(|| err(ErrorCode::AllocationFailed, "multiscale host peak overflow"))
+        .ok_or_else(|| err(ErrorCode::AllocationFailed, "multiscale host peak overflow"))?;
+    let edge_fine = robust_edge_score_host_peak(width, height)?;
+    let edge_peak = if levels > 1 {
+        let (cw, ch) = next_dims(width, height);
+        edge_fine.max(4 * n0 + robust_edge_score_host_peak(cw, ch)?)
+    } else {
+        edge_fine
+    };
+    let output = NativeRgbLossBounds::for_shape(width, height)?.retained_host_bytes;
+    let score_peak = live_pyramid
+        .checked_add(output)
+        .and_then(|v| v.checked_add(edge_peak))
+        .ok_or_else(|| err(ErrorCode::AllocationFailed, "multiscale edge peak overflow"))?;
+    Ok(supervision_peak.max(score_peak))
 }
 
 fn validate_multiscale_images(
@@ -1004,6 +1075,7 @@ pub(crate) fn multiscale_gpu_peak_bytes(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn native_multiscale_loss_cpu(
     width: u32,
     height: u32,
@@ -1011,6 +1083,33 @@ pub fn native_multiscale_loss_cpu(
     target: &[[f32; 3]],
     mask: Option<&[bool]>,
     weights: NativeDefaultLossWeights,
+    budget_host: u64,
+    budget_gpu: u64,
+    cancel: &CancelToken,
+) -> Result<crate::NativeDefaultLossOutput, DomainError> {
+    native_multiscale_loss_cpu_with_alpha(
+        width,
+        height,
+        render,
+        target,
+        mask,
+        weights,
+        None,
+        budget_host,
+        budget_gpu,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_multiscale_loss_cpu_with_alpha(
+    width: u32,
+    height: u32,
+    render: &[[f32; 3]],
+    target: &[[f32; 3]],
+    mask: Option<&[bool]>,
+    weights: NativeDefaultLossWeights,
+    alpha: Option<AlphaPyramidInput<'_>>,
     budget_host: u64,
     budget_gpu: u64,
     cancel: &CancelToken,
@@ -1025,7 +1124,15 @@ pub fn native_multiscale_loss_cpu(
         height,
     );
     let blur = weights.blur_tolerance > 0.0;
-    let peak = multiscale_host_peak_bytes(width, height, levels, mask.is_some(), blur)?;
+    let nms = weights.raw_score.nms_falloff.is_some();
+    let full_score = weights.raw_score.densify_mode.base() == NativeDensifyLossMapMode::LossFull;
+    let peak = with_alpha_peak(
+        multiscale_host_peak_bytes(width, height, levels, mask.is_some(), blur, nms)?,
+        width,
+        height,
+        alpha.is_some(),
+        full_score,
+    )?;
     if peak > budget_host {
         return Err(err(
             ErrorCode::AllocationFailed,
@@ -1051,11 +1158,42 @@ pub fn native_multiscale_loss_cpu(
             .saturating_sub(out.1.as_ref().map_or(0, |s| s.retained_host_bytes));
         per.push(out);
     }
-    let folded = fold_multiscale(width, height, levels, &per, mask, weights, cancel)?;
-    finalize_multiscale_score(folded, weights, cancel)
+    let alpha = alpha
+        .map(|alpha| {
+            fold_alpha_pyramid(
+                alpha,
+                &pyramid,
+                weights.saturation_threshold,
+                full_score,
+                cancel,
+            )
+        })
+        .transpose()?;
+    let folded = fold_multiscale_with(
+        width,
+        height,
+        levels,
+        &per,
+        mask,
+        weights,
+        alpha.as_ref(),
+        UpsampleBackend::Cpu,
+        cancel,
+    )?;
+    drop(per);
+    let has_full_score = full_score && alpha.is_some();
+    drop(alpha);
+    finish_multiscale_loss(
+        folded,
+        &pyramid,
+        has_full_score,
+        budget_host.saturating_sub(live_pyramid),
+        cancel,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn native_multiscale_loss_gpu(
     ctx: &mut GpuContext,
     width: u32,
@@ -1064,6 +1202,35 @@ pub fn native_multiscale_loss_gpu(
     target: &[[f32; 3]],
     mask: Option<&[bool]>,
     weights: NativeDefaultLossWeights,
+    budget_host: u64,
+    budget_gpu: u64,
+    cancel: &CancelToken,
+) -> Result<crate::NativeDefaultLossOutput, DomainError> {
+    native_multiscale_loss_gpu_with_alpha(
+        ctx,
+        width,
+        height,
+        render,
+        target,
+        mask,
+        weights,
+        None,
+        budget_host,
+        budget_gpu,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_multiscale_loss_gpu_with_alpha(
+    ctx: &mut GpuContext,
+    width: u32,
+    height: u32,
+    render: &[[f32; 3]],
+    target: &[[f32; 3]],
+    mask: Option<&[bool]>,
+    weights: NativeDefaultLossWeights,
+    alpha: Option<AlphaPyramidInput<'_>>,
     budget_host: u64,
     budget_gpu: u64,
     cancel: &CancelToken,
@@ -1080,7 +1247,15 @@ pub fn native_multiscale_loss_gpu(
         height,
     );
     let blur = weights.blur_tolerance > 0.0;
-    let host_peak = multiscale_host_peak_bytes(width, height, levels, mask.is_some(), blur)?;
+    let nms = weights.raw_score.nms_falloff.is_some();
+    let full_score = weights.raw_score.densify_mode.base() == NativeDensifyLossMapMode::LossFull;
+    let host_peak = with_alpha_peak(
+        multiscale_host_peak_bytes(width, height, levels, mask.is_some(), blur, nms)?,
+        width,
+        height,
+        alpha.is_some(),
+        full_score,
+    )?;
     if host_peak > budget_host {
         return Err(err(
             ErrorCode::AllocationFailed,
@@ -1154,6 +1329,17 @@ pub fn native_multiscale_loss_gpu(
             .saturating_sub(out.1.as_ref().map_or(0, |s| s.retained_host_bytes));
         per.push(out);
     }
+    let alpha = alpha
+        .map(|alpha| {
+            fold_alpha_pyramid(
+                alpha,
+                &pyramid,
+                weights.saturation_threshold,
+                full_score,
+                cancel,
+            )
+        })
+        .transpose()?;
     let folded = fold_multiscale_with(
         width,
         height,
@@ -1161,18 +1347,384 @@ pub fn native_multiscale_loss_gpu(
         &per,
         mask,
         weights,
+        alpha.as_ref(),
         UpsampleBackend::Gpu(ctx),
         cancel,
     )?;
-    finalize_multiscale_score(folded, weights, cancel)
+    drop(per);
+    let has_full_score = full_score && alpha.is_some();
+    drop(alpha);
+    finish_multiscale_loss(
+        folded,
+        &pyramid,
+        has_full_score,
+        budget_host.saturating_sub(live_pyramid),
+        cancel,
+    )
+}
+
+pub(crate) fn with_alpha_peak(
+    peak: u64,
+    width: u32,
+    height: u32,
+    with_alpha: bool,
+    with_full_score: bool,
+) -> Result<u64, DomainError> {
+    if !with_alpha {
+        return Ok(peak);
+    }
+    peak.checked_add(alpha_pyramid_scratch_bytes(width, height, with_full_score)?)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "multiscale alpha host peak overflow",
+            )
+        })
+}
+
+fn finish_multiscale_loss(
+    mut folded: crate::NativeDefaultLossOutput,
+    pyramid: &[PyramidLevel],
+    has_full_score: bool,
+    budget_host: u64,
+    cancel: &CancelToken,
+) -> Result<crate::NativeDefaultLossOutput, DomainError> {
+    if folded.raw_score.densify_mode.is_edge() {
+        folded.raw_score_map = Some(fold_edge_scores(
+            folded.raw_score,
+            pyramid,
+            budget_host.saturating_sub(folded.retained_host_bytes),
+            cancel,
+        )?);
+    }
+    finalize_multiscale_score(folded, has_full_score, cancel)
+}
+
+fn merge_alpha_score(
+    score: &mut [f32],
+    alpha: &[f32],
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    if score.len() != alpha.len() {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "alpha score shape mismatch",
+        ));
+    }
+    for (index, (score, alpha)) in score.iter_mut().zip(alpha).enumerate() {
+        if index.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        *score += alpha;
+        if !score.is_finite() {
+            return Err(err(ErrorCode::ValueOutOfRange, "nonfinite alpha score"));
+        }
+    }
+    Ok(())
+}
+
+fn fold_edge_scores(
+    identity: ResolvedRawScoreMap,
+    pyramid: &[PyramidLevel],
+    budget_host: u64,
+    cancel: &CancelToken,
+) -> Result<Vec<f32>, DomainError> {
+    let fine = &pyramid[0];
+    let produce = |level: &PyramidLevel, budget| {
+        identity.edge_map(
+            (level.width, level.height),
+            &level.render,
+            &level.target,
+            level.mask.as_deref(),
+            budget,
+            cancel,
+        )
+    };
+    let mut map = produce(fine, budget_host)?;
+    let coarse_budget = budget_host.saturating_sub(map.capacity() as u64 * 4);
+    let weight = 1.0 / pyramid.len() as f32;
+    for (scale, level) in pyramid.iter().enumerate().skip(1) {
+        let coarse = produce(level, coarse_budget)?;
+        upsample_accumulate(
+            &mut map,
+            fine.width,
+            fine.height,
+            1,
+            &coarse,
+            level.width,
+            level.height,
+            1 << scale,
+            if scale == 1 { weight } else { 1.0 },
+            weight,
+            cancel,
+        )?;
+    }
+    Ok(map)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::NativeRgbLossWeights;
+    use crate::native_default_loss::{native_default_loss_cpu, native_default_loss_host_peak};
     use crate::native_loss_weights::NativeDefaultLossWeights;
     use spirula_core::{CancelToken, TrainConfig};
+
+    #[test]
+    fn full_score_includes_raw_alpha_before_each_nms_pass() {
+        let target = [[0.25; 3]; 12];
+        let render = [[0.5; 3]; 12];
+        let mask = [true, true, false, false, false, false].repeat(2);
+        let transmittances = [0.875, 0.125, 0.5, 0.125, 0.75, 0.875];
+        let pixels = transmittances
+            .repeat(2)
+            .into_iter()
+            .map(|transmittance| spirula_render::CompositePixel {
+                transmittance,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let cancel = CancelToken::new();
+        let mut config = TrainConfig {
+            densify_loss_map_mode: "loss_full_nms".into(),
+            densify_nms_falloff: 0.25,
+            ssim_lambda: 0.0,
+            loss_scale_min_pixels: 0,
+            apply_loss_for_mask: Some(true),
+            alpha_loss_weight: 1.0,
+            alpha_loss_weight_under: 1.0,
+            ..Default::default()
+        };
+        let alpha = AlphaPyramidInput {
+            pixels: &pixels,
+            weights: crate::native_alpha_loss::AlphaLossWeights::for_step(&config, 0, true),
+        };
+        let fine_alpha: Vec<_> = transmittances
+            .repeat(2)
+            .into_iter()
+            .zip(&mask)
+            .map(|(ts, &is_foreground)| -((if is_foreground { 1.0 - ts } else { ts }) as f32).ln())
+            .collect();
+        let coarse_alpha = [-0.5_f32.ln(), -0.3125_f32.ln(), -0.8125_f32.ln()];
+        for levels in [1, 2] {
+            config.num_loss_scales = levels - 1;
+            let weights = crate::resolve_native_default_loss_weights(&config).unwrap();
+            let run = |alpha| {
+                crate::native_default_loss::native_default_loss_cpu_with_alpha(
+                    6,
+                    2,
+                    &render,
+                    &target,
+                    Some(&mask),
+                    weights,
+                    alpha,
+                    u64::MAX,
+                    u64::MAX,
+                    &cancel,
+                )
+                .unwrap()
+            };
+            let original = run(None);
+            let scored = run(Some(alpha));
+            assert_eq!(scored.loss_map, original.loss_map);
+            assert_ne!(scored.raw_score_map, original.raw_score_map);
+            assert!(scored.value > original.value);
+
+            let mut fine = fine_alpha.clone();
+            for (score, &foreground) in fine.iter_mut().zip(&mask) {
+                *score += if foreground { 0.25 } else { 0.0 };
+            }
+            suppress_score_map(&mut fine, 6, 2, 0.25, &cancel).unwrap();
+            if levels == 2 {
+                let mut coarse = coarse_alpha;
+                coarse[0] += 0.25;
+                suppress_score_map(&mut coarse, 3, 1, 0.25, &cancel).unwrap();
+                for (index, score) in fine.iter_mut().enumerate() {
+                    *score = 0.5 * *score + 0.5 * coarse[index % 6 / 2];
+                }
+            }
+            assert_eq!(scored.raw_score_map.unwrap(), fine);
+        }
+    }
+
+    #[test]
+    fn edge_score_multiscale_folds_each_pyramid_map_with_alpha_supervision_active() {
+        use crate::native_alpha_loss::AlphaLossWeights;
+        use spirula_render::CompositePixel;
+
+        let (width, height) = (21, 3);
+        let target: [[f32; 3]; 63] =
+            std::array::from_fn(|index| [if index % 21 == 8 { 0.6 } else { 0.2 }; 3]);
+        let render: [[f32; 3]; 63] =
+            std::array::from_fn(|index| [0.3 + 0.05 * (index % 21 % 6) as f32; 3]);
+        let keep: [bool; 63] = std::array::from_fn(|index| index % 21 != 20);
+        let pixels = [CompositePixel {
+            alpha: 0.5,
+            transmittance: 0.5,
+            ..Default::default()
+        }; 63];
+        let cancel = CancelToken::new();
+        let mut config = TrainConfig {
+            densify_loss_map_mode: "none".into(),
+            perceptual_loss: "ssim".into(),
+            num_loss_scales: 1,
+            loss_scale_min_pixels: 0,
+            apply_loss_for_mask: Some(true),
+            alpha_loss_weight: 0.5,
+            ..Default::default()
+        };
+        let alpha = AlphaLossWeights::for_step(&config, 1, true);
+        assert!(alpha.active());
+        let run = |weights, budget| {
+            native_multiscale_loss_cpu_with_alpha(
+                width,
+                height,
+                &render,
+                &target,
+                Some(&keep),
+                weights,
+                Some(AlphaPyramidInput {
+                    pixels: &pixels,
+                    weights: alpha,
+                }),
+                budget,
+                u64::MAX,
+                &cancel,
+            )
+        };
+        let base = crate::resolve_native_default_loss_weights(&config).unwrap();
+        let unconditioned = run(base, u64::MAX).unwrap();
+        let pyramid =
+            build_pyramid(width, height, &render, &target, Some(&keep), 2, &cancel).unwrap();
+        let peak = with_alpha_peak(
+            multiscale_host_peak_bytes(width, height, 2, true, false, false).unwrap(),
+            width,
+            height,
+            true,
+            false,
+        )
+        .unwrap();
+        for mode in ["edge_aware", "robust_edge_aware"] {
+            config.densify_loss_map_mode = mode.into();
+            let weights = crate::resolve_native_default_loss_weights(&config).unwrap();
+            assert_eq!(
+                run(weights, peak - 1).unwrap_err().code(),
+                ErrorCode::AllocationFailed
+            );
+            let result = run(weights, peak).unwrap();
+            assert_eq!(result.value, unconditioned.value);
+            assert_eq!(result.gradients, unconditioned.gradients);
+            assert_eq!(result.loss_map, unconditioned.loss_map);
+            let raw = result.raw_score_map.unwrap();
+            let [fine, coarse] = std::array::from_fn(|scale| {
+                let level = &pyramid[scale];
+                weights
+                    .raw_score
+                    .edge_map(
+                        (level.width, level.height),
+                        &level.render,
+                        &level.target,
+                        level.mask.as_deref(),
+                        peak,
+                        &cancel,
+                    )
+                    .unwrap()
+            });
+            let mut observed_coarse = false;
+            for (index, (&value, &local)) in raw.iter().zip(&fine).enumerate() {
+                let (col, row) = (index % 21 / 2, index / 21 / 2);
+                let expected = if col < 10 && row < 1 {
+                    observed_coarse |= coarse[col] > 0.0;
+                    0.5 * local + 0.5 * coarse[col]
+                } else {
+                    0.5 * local
+                };
+                assert_eq!(value, expected);
+            }
+            assert!(observed_coarse);
+        }
+    }
+
+    #[test]
+    fn nms_multiscale_suppresses_each_level_before_the_score_fold() {
+        let render =
+            [1.0, 2.0, 4.0, 1.0, 3.0, 3.0, 1.0, 2.0, 4.0, 1.0, 3.0, 3.0].map(|x| [x / 8.0; 3]);
+        let target = [[0.0; 3]; 12];
+        let cancel = CancelToken::new();
+        let pyramid = build_pyramid(6, 2, &render, &target, None, 2, &cancel).unwrap();
+        let run = |weights, host| {
+            native_default_loss_cpu(
+                6,
+                2,
+                &render,
+                &target,
+                None,
+                weights,
+                host,
+                u64::MAX,
+                &cancel,
+            )
+        };
+        for mode in ["loss_full", "ssim_full", "ssim_cs", "ssim_structure"] {
+            let mut config = TrainConfig {
+                densify_loss_map_mode: mode.into(),
+                perceptual_loss: "ssim".into(),
+                ssim_lambda: 0.0,
+                num_loss_scales: 1,
+                loss_scale_min_pixels: 0,
+                ..Default::default()
+            };
+            let base = crate::resolve_native_default_loss_weights(&config).unwrap();
+            let legacy = run(base, u64::MAX).unwrap();
+            config.densify_loss_map_mode = format!("{mode}_nms");
+            let nms = crate::resolve_native_default_loss_weights(&config).unwrap();
+            let peak = native_default_loss_host_peak(6, 2, nms).unwrap();
+            assert_eq!(
+                peak,
+                native_default_loss_host_peak(6, 2, base).unwrap() + 15
+            );
+            assert_eq!(
+                run(nms, peak - 1).unwrap_err().code(),
+                ErrorCode::AllocationFailed
+            );
+            let result = run(nms, peak).unwrap();
+            assert_eq!(result.value, legacy.value);
+            assert_eq!(result.loss_map, legacy.loss_map);
+            assert_eq!(result.gradients, legacy.gradients);
+            let [fine, coarse] = std::array::from_fn(|scale| {
+                let level = &pyramid[scale];
+                native_default_loss_cpu(
+                    level.width,
+                    level.height,
+                    &level.render,
+                    &level.target,
+                    None,
+                    NativeDefaultLossWeights {
+                        num_loss_scales: 1,
+                        ..nms
+                    },
+                    u64::MAX,
+                    u64::MAX,
+                    &cancel,
+                )
+                .unwrap()
+                .raw_score_map
+                .unwrap()
+            });
+            let expected: Vec<_> = fine
+                .iter()
+                .enumerate()
+                .map(|(index, value)| 0.5 * value + 0.5 * coarse[(index % 6) / 2])
+                .collect();
+            assert_eq!(result.raw_score_map.as_deref(), Some(expected.as_slice()));
+            if mode == "loss_full" {
+                let mut after_fold = legacy.raw_score_map.unwrap();
+                suppress_score_map(&mut after_fold, 6, 2, 0.5, &cancel).unwrap();
+                assert_eq!(expected[3], 0.09375);
+                assert_ne!(expected[3], after_fold[3]);
+            }
+        }
+    }
 
     fn l2_weights(levels: i32) -> NativeDefaultLossWeights {
         NativeDefaultLossWeights {
@@ -1227,7 +1779,7 @@ mod tests {
             if !blur {
                 weights.blur_tolerance = 0.0;
             }
-            let host = multiscale_host_peak_bytes(7, 5, 4, true, blur).unwrap();
+            let host = multiscale_host_peak_bytes(7, 5, 4, true, blur, false).unwrap();
             let gpu = multiscale_gpu_peak_bytes(7, 5, 4, true, blur).unwrap();
             let before = ctx.resource_accounting().allocated_bytes;
             for (h, g) in [(host - 1, gpu), (host, gpu - 1)] {

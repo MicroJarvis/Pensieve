@@ -20,7 +20,8 @@ use serde_json::Value;
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 
 use crate::colmap::{LoadedFrame, ParsedDataset};
-use crate::prepared::{FrameContent, verified_image_bytes};
+use crate::image_orient::{ExifTransform, orient_pixels_cancelable, oriented_size};
+use crate::prepared::{FrameContent, FrameImageTransform, verified_image_bytes};
 use crate::{PreparedDataset, decode_rgb8};
 
 const STATE_WAIT: Duration = Duration::from_millis(10);
@@ -315,6 +316,46 @@ pub struct LoadedRgbFrame {
 }
 
 impl LoadedRgbFrame {
+    pub fn downscale_training_rgb(
+        &mut self,
+        divisor: u32,
+        max_additional_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        if divisor == 0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "divisor",
+                "zero RGB divisor",
+            ));
+        }
+        crate::image_probe::ensure_pixel_budget(self.width, self.height)?;
+        let width = (self.width / divisor).max(1);
+        let height = (self.height / divisor).max(1);
+        if self.rgb.len() as u64 != u64::from(self.width) * u64::from(self.height) * 3 {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "rgb",
+                "loaded RGB byte count differs from dimensions",
+            ));
+        }
+        if (width, height) == (self.width, self.height) {
+            return Ok(());
+        }
+        let resized = resize_rgb8_down(
+            &self.rgb,
+            (self.width, self.height),
+            (width, height),
+            max_additional_bytes,
+            cancel,
+        )?;
+        self.width = width;
+        self.height = height;
+        self.rgb = resized;
+        Ok(())
+    }
+
     /// Owned RGB buffer charge (`capacity`, not `len`).
     pub fn retained_rgb_bytes(&self) -> u64 {
         self.rgb.capacity() as u64
@@ -330,6 +371,50 @@ impl LoadedRgbFrame {
         self.retained_rgb_bytes()
             .saturating_add(self.retained_path_bytes())
     }
+}
+
+fn resize_rgb8_down(
+    rgb: &[u8],
+    source: (u32, u32),
+    target: (u32, u32),
+    max_additional_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, DomainError> {
+    let needed = target.0 as usize * target.1 as usize * 3;
+    if needed as u64 > max_additional_bytes {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "rgb_bytes",
+            "scaled RGB exceeds additional host budget",
+        ));
+    }
+    let mut resized = Vec::new();
+    resized.try_reserve_exact(needed).map_err(|_| {
+        err(
+            ErrorCode::AllocationFailed,
+            "rgb_bytes",
+            "scaled RGB reserve failed",
+        )
+    })?;
+    if resized.capacity() as u64 > max_additional_bytes {
+        return Err(err(
+            ErrorCode::AllocationFailed,
+            "rgb_bytes",
+            "scaled RGB allocation exceeds additional host budget",
+        ));
+    }
+    resized.resize(needed, 0);
+    crate::image_mask::cpu_area_resize_u8::<3>(
+        rgb,
+        source.0,
+        source.1,
+        target.0,
+        target.1,
+        &mut resized,
+        Some(cancel),
+    )?;
+    cancel.check()?;
+    Ok(resized)
 }
 
 /// Immutable indexed decode. Sharing a cached payload does not allocate/copy its
@@ -1401,7 +1486,8 @@ fn worker_loop(inner: Arc<Inner>) {
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
             if let Some(images) = &inner.images {
-                let bytes = verified_image_bytes(&frame.path, &images[task.index], &inner.cancel)?;
+                let content = &images[task.index];
+                let bytes = verified_image_bytes(&frame.path, content, &inner.cancel)?;
                 let hint = frame
                     .path
                     .extension()
@@ -1411,7 +1497,18 @@ fn worker_loop(inner: Arc<Inner>) {
                 // before the decoder allocates a destination for other sizes.
                 let size =
                     crate::image_probe::probe_image_size_bytes_hinted(&bytes, hint.as_deref())?;
-                if size != (frame.width, frame.height) {
+                let target = (frame.width, frame.height);
+                let valid_size = match content.transform {
+                    FrameImageTransform::None => size == target,
+                    FrameImageTransform::ExifApply(turns) => {
+                        oriented_size(size.0, size.1, turns) == target
+                    }
+                    FrameImageTransform::FixedResize {
+                        source_width,
+                        source_height,
+                    } => size == (source_width, source_height),
+                };
+                if !valid_size {
                     return Err(err(
                         ErrorCode::MalformedRecord,
                         "image",
@@ -1422,7 +1519,63 @@ fn worker_loop(inner: Arc<Inner>) {
                 let decoded =
                     crate::image_probe::decode_rgb8_bytes_hinted_source(&bytes, hint.as_deref())?;
                 inner.cancel.check()?;
-                Ok(decoded)
+                if !decoded.3 {
+                    let (field, message) = match content.transform {
+                        FrameImageTransform::ExifApply(_) => (
+                            "exif_orientation",
+                            "EXIF apply requires a native RGB8 decode",
+                        ),
+                        FrameImageTransform::FixedResize { .. } => (
+                            "image_type",
+                            "fixed resolution requires a native RGB8 decode",
+                        ),
+                        FrameImageTransform::None => return Ok(decoded),
+                    };
+                    return Err(err(ErrorCode::MalformedRecord, field, message));
+                }
+                drop(bytes);
+                let turns = match content.transform {
+                    FrameImageTransform::None | FrameImageTransform::ExifApply(0) => {
+                        return Ok(decoded);
+                    }
+                    FrameImageTransform::FixedResize { .. } if size == target => {
+                        return Ok(decoded);
+                    }
+                    FrameImageTransform::FixedResize { .. } => {
+                        let resized = resize_rgb8_down(
+                            &decoded.2,
+                            size,
+                            target,
+                            expected_bytes(frame)?,
+                            &inner.cancel,
+                        )?;
+                        return Ok((target.0, target.1, resized, decoded.3));
+                    }
+                    FrameImageTransform::ExifApply(turns) => turns,
+                };
+                let (width, height, rgb, source_rgb8) = decoded;
+                let mut turned = Vec::new();
+                turned.try_reserve_exact(rgb.len()).map_err(|_| {
+                    err(
+                        ErrorCode::AllocationFailed,
+                        "in_flight_decode_byte_cap",
+                        "cannot allocate EXIF rotation scratch",
+                    )
+                })?;
+                turned.resize(rgb.len(), 0);
+                let (width, height) = orient_pixels_cancelable(
+                    &rgb,
+                    width,
+                    height,
+                    3,
+                    ExifTransform {
+                        turns_cw: turns,
+                        mirror: false,
+                    },
+                    &mut turned,
+                    Some(&inner.cancel),
+                )?;
+                Ok((width, height, turned, source_rgb8))
             } else {
                 decode_rgb8(&frame.path).map(|(w, h, rgb)| (w, h, rgb, false))
             }
@@ -1558,9 +1711,28 @@ fn is_backpressure(error: &DomainError) -> bool {
 }
 
 fn decode_reservation(rgb_bytes: u64, content: Option<&FrameContent>) -> Result<u64, DomainError> {
-    rgb_bytes
+    let (source_bytes, extra_bytes) = match content.map(|item| item.transform) {
+        Some(FrameImageTransform::FixedResize {
+            source_width,
+            source_height,
+        }) => {
+            let source_bytes = u64::from(source_width) * u64::from(source_height) * 3;
+            (
+                source_bytes,
+                if source_bytes == rgb_bytes {
+                    0
+                } else {
+                    rgb_bytes
+                },
+            )
+        }
+        Some(FrameImageTransform::ExifApply(turns)) if turns != 0 => (rgb_bytes, rgb_bytes),
+        _ => (rgb_bytes, 0),
+    };
+    source_bytes
         .max(if content.is_some() { 64 * 1024 } else { 0 })
         .checked_add(content.map_or(0, |content| content.encoded_len))
+        .and_then(|bytes| bytes.checked_add(extra_bytes))
         .ok_or_else(|| {
             err(
                 ErrorCode::ValueOutOfRange,

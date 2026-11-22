@@ -64,7 +64,10 @@ fn owner(
     gpu: GpuCapabilitySnapshot,
 ) -> NativeModelOwnerStep {
     let cancel = CancelToken::new();
-    let prepared = PreparedDataset::prepare(ds, &cancel).unwrap();
+    let mut prepared = PreparedDataset::prepare(ds, &cancel).unwrap();
+    prepared
+        .bind_colmap_masks(&config, &cancel, 8 << 20)
+        .unwrap();
     let ds = prepared.dataset();
     let mut req = TrainPlanRequest::new(
         config.clone(),
@@ -99,6 +102,111 @@ fn owner(
     .unwrap()
 }
 
+fn masked_data() -> (TempHarness, ParsedDataset, PathBuf) {
+    let (temp, mut dataset) = data();
+    let train_path = temp.prepare_file("images/tiny.png").unwrap();
+    std::fs::copy(&dataset.frames[0].path, &train_path).unwrap();
+    dataset.frames[0].path = train_path;
+    dataset.dataset_dir = temp.path().to_path_buf();
+    let mask_path = temp.prepare_file("masks/tiny_mask.png").unwrap();
+    let half_valid_gray_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x40\x00\x00\x00\x30\
+        \x08\x00\x00\x00\x00\x84\x20\x23\xc3\x00\x00\x00\x29IDAT\x78\x9c\xed\xcc\xb1\x0d\x00\
+        \x00\x0c\xc2\x30\xfe\x7f\xba\x3d\x81\x19\xc9\xd9\xe3\xa4\x74\xa5\xf6\x03\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x80\x59\xe0\x01\xf8\xf3\xfa\x4c\x14\x90\x52\xdc\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    std::fs::write(&mask_path, half_valid_gray_png).unwrap();
+    (temp, dataset, mask_path)
+}
+
+#[test]
+fn masked_training_cpu_alpha_supervision_is_optional_and_content_bound() {
+    let (_temp, dataset, mask_path) = masked_data();
+    let masked = TrainConfig {
+        load_masks: true,
+        apply_loss_for_mask: Some(false),
+        densify_loss_map_mode: "none".into(),
+        ..config()
+    };
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut control = owner(
+        dataset.clone(),
+        TrainConfig {
+            load_masks: false,
+            ..masked.clone()
+        },
+        gpu.clone(),
+    );
+    let mut masked_rgb = owner(dataset.clone(), masked.clone(), gpu.clone());
+    let mut masked_alpha = owner(
+        dataset,
+        TrainConfig {
+            apply_loss_for_mask: Some(true),
+            ..masked
+        },
+        gpu,
+    );
+    for training in [&mut control, &mut masked_rgb, &mut masked_alpha] {
+        nondegenerate_diagnostic_seed(training);
+    }
+    let cancel = CancelToken::new();
+    let control = control.execute_cpu(None, &cancel).unwrap();
+    let rgb = masked_rgb.execute_cpu(None, &cancel).unwrap();
+    let alpha = masked_alpha.execute_cpu(None, &cancel).unwrap();
+    assert!(control.loss_value > 0.0);
+    assert!(rgb.loss_value > 0.0);
+    assert!((rgb.loss_value - control.loss_value).abs() > 1e-4);
+    assert!(alpha.loss_value > rgb.loss_value);
+    assert_ne!(
+        masked_alpha.lifecycle().optimizer().first(),
+        masked_rgb.lifecycle().optimizer().first()
+    );
+    let before = fingerprint(&masked_alpha);
+    std::fs::write(mask_path, b"changed after prepare").unwrap();
+    let error = masked_alpha.execute_cpu(None, &cancel).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+    assert_eq!(masked_alpha.committed_trace_steps(), 1);
+    assert_eq!(fingerprint(&masked_alpha), before);
+}
+
+#[test]
+fn masked_training_gpu_matches_cpu_alpha_update() {
+    let Some(mut ctx) = open() else { return };
+    let (_temp, dataset, _) = masked_data();
+    let base = TrainConfig {
+        load_masks: true,
+        num_loss_scales: 1,
+        loss_scale_min_pixels: 0,
+        densify_loss_map_mode: "none".into(),
+        ..config()
+    };
+    let capabilities = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let cancel = CancelToken::new();
+    for alpha_supervision in [false, true] {
+        let active = TrainConfig {
+            apply_loss_for_mask: Some(alpha_supervision),
+            ..base.clone()
+        };
+        let mut cpu = owner(
+            dataset.clone(),
+            active.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let mut gpu = owner(dataset.clone(), active, capabilities.clone());
+        nondegenerate_diagnostic_seed(&mut cpu);
+        nondegenerate_diagnostic_seed(&mut gpu);
+        let cpu_step = cpu.execute_cpu(None, &cancel).unwrap();
+        let gpu_step = gpu.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert!(cpu_step.loss_value > 0.0);
+        assert!((cpu_step.loss_value - gpu_step.loss_value).abs() <= 2e-5);
+        let cpu_moments = cpu.lifecycle().optimizer().first();
+        let gpu_moments = gpu.lifecycle().optimizer().first();
+        assert_eq!(cpu_moments.len(), gpu_moments.len());
+        for (cpu_value, gpu_value) in cpu_moments.iter().zip(gpu_moments) {
+            assert!((cpu_value - gpu_value).abs() <= 2e-5);
+        }
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+}
+
 fn open() -> Option<GpuContext> {
     match GpuContext::open(&CapabilityRequest::diagnose_default()) {
         Ok(c) => Some(c),
@@ -127,22 +235,421 @@ fn fingerprint(owner: &NativeModelOwnerStep) -> String {
 fn nondegenerate_diagnostic_seed(owner: &mut NativeModelOwnerStep) {
     // Explicit controlled probe, not a production initialization policy. The
     // default isotropic cross-run sensitivity remains a separate open gate.
-    let mut seed = crate::initialize_seed_points(
-        &owner.dataset().points,
-        &owner.config,
-        512 << 20,
-        &CancelToken::new(),
-    )
-    .unwrap();
+    install_diagnostic_seed(owner, false);
+}
+
+fn install_diagnostic_seed(owner: &mut NativeModelOwnerStep, bright: bool) {
+    let cancel = CancelToken::new();
+    let mut seed =
+        crate::initialize_seed_points(&owner.dataset().points, &owner.config, 512 << 20, &cancel)
+            .unwrap();
     for scale in &mut seed.scales_log[..seed.layout.count] {
         scale[0] += 0.2;
         scale[1] -= 0.1;
     }
+    if bright {
+        for index in 0..seed.layout.count {
+            seed.opacities_logit[index] = 4.0;
+            seed.features_dc[index].fill(16.0);
+        }
+    }
     owner.model =
-        ReferenceSplatModel::try_from_seed(seed, &owner.config, 512 << 20, &CancelToken::new())
+        ReferenceSplatModel::try_from_seed(seed, &owner.config, 512 << 20, &cancel).unwrap();
+    owner.lifecycle = NativeFp32StepLifecycle::fresh(&owner.model, 512 << 20, &cancel).unwrap();
+}
+
+#[test]
+fn constant_color_reaches_training_loss_and_heldout_rgb() {
+    let (temp, mut dataset) = data();
+    let train_image = temp.child("train-background.png").unwrap();
+    std::fs::copy(&dataset.frames[1].path, &train_image).unwrap();
+    dataset.frames[0].name = "train-background.png".into();
+    dataset.frames[0].path = train_image;
+    for frame in &mut dataset.frames[..2] {
+        frame.c2w = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -100.0,
+        ];
+    }
+    let cancel = CancelToken::new();
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut clear = owner(dataset.clone(), config(), gpu.clone());
+    let mut colored = owner(
+        dataset,
+        TrainConfig {
+            background_color: [0.25; 3],
+            ..config()
+        },
+        gpu,
+    );
+    let result = colored
+        .evaluate_fixed_view_cpu(1, Default::default(), &cancel)
+        .unwrap();
+    let difference = (0.25 - f64::from(60.0_f32 / 255.0)).abs();
+    let expected = -20.0 * difference.log10();
+    let actual = result.metrics.scene_psnr.as_f64();
+    assert!((actual - expected).abs() < 2e-4, "{actual} vs {expected}");
+
+    let clear_loss = clear.execute_cpu(None, &cancel).unwrap().loss_value;
+    let colored_loss = colored.execute_cpu(None, &cancel).unwrap().loss_value;
+    assert!(colored_loss < clear_loss);
+}
+
+#[test]
+fn linear_rec709_targets_are_encoded_for_training_and_heldout() {
+    let (temp, mut dataset) = data();
+    let train_image = temp.child("linear-rec709.png").unwrap();
+    std::fs::copy(&dataset.frames[1].path, &train_image).unwrap();
+    dataset.frames[0].name = "linear-rec709.png".into();
+    dataset.frames[0].path = train_image;
+    for frame in &mut dataset.frames[..2] {
+        frame.c2w = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -100.0,
+        ];
+    }
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut nonlinear = owner(dataset.clone(), config(), gpu.clone());
+    let mut linear = owner(
+        dataset,
+        TrainConfig {
+            image_color_is_linear: Some(true),
+            splat_color_is_linear: Some(false),
+            ..config()
+        },
+        gpu,
+    );
+    let cancel = CancelToken::new();
+    let reference = 1.055 * (60.0_f64 / 255.0).powf(1.0 / 2.4) - 0.055;
+    let expected = -20.0 * reference.log10();
+    let result = linear
+        .evaluate_fixed_view_cpu(1, Default::default(), &cancel)
+        .unwrap();
+    assert!((result.metrics.scene_psnr.as_f64() - expected).abs() < 2e-5);
+    assert!(
+        linear.execute_cpu(None, &cancel).unwrap().loss_value
+            > nonlinear.execute_cpu(None, &cancel).unwrap().loss_value
+    );
+}
+
+#[test]
+fn wide_gamut_targets_match_reference_display_rgb_and_luminance() {
+    let sample = [255, 128, 10];
+    for (transfer, reference, luma) in [
+        (
+            ColorTransfer::Srgb,
+            [1.052_437_4, 0.466_932_54, 0.0],
+            0.557_698_37,
+        ),
+        (
+            ColorTransfer::Filmic,
+            [0.855_813_7, 0.514_005_9, 0.0],
+            0.549_563,
+        ),
+    ] {
+        let target = NativeRgb8Target::new(WorkingColorSpace {
+            gamut: ColorGamut::DciP3,
+            linear: false,
+            transfer,
+        });
+        let rgb = target.decode(sample);
+        for (actual, reference) in rgb.into_iter().zip(reference) {
+            assert!((actual - reference).abs() < 2e-7);
+        }
+        let measured = sampled_frame_luminance(1, &sample, target).unwrap();
+        assert!((measured - luma).abs() < 2e-7);
+    }
+}
+
+#[test]
+fn random_background_heldout_uses_last_committed_draw() {
+    let (_temp, mut dataset) = data();
+    for frame in &mut dataset.frames[..2] {
+        frame.c2w = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -100.0,
+        ];
+    }
+    let mut training = owner(
+        dataset,
+        TrainConfig {
+            background_mode: "random".into(),
+            background_noise_warmup: 4,
+            background_noise_pre_warmup: 0.25,
+            ..config()
+        },
+        GpuCapabilitySnapshot::host_test(),
+    );
+    let cancel = CancelToken::new();
+    let evaluate = |training: &NativeModelOwnerStep, reference: [f64; 3]| {
+        let result = training
+            .evaluate_fixed_view_cpu(1, Default::default(), &cancel)
             .unwrap();
-    owner.lifecycle =
-        NativeFp32StepLifecycle::fresh(&owner.model, 512 << 20, &CancelToken::new()).unwrap();
+        let target = f64::from(60.0_f32 / 255.0);
+        let mse = reference
+            .map(|channel| (channel - target).powi(2))
+            .iter()
+            .sum::<f64>()
+            / 3.0;
+        let expected = -10.0 * mse.log10();
+        assert!((result.metrics.scene_psnr.as_f64() - expected).abs() < 2e-5);
+    };
+    evaluate(&training, [0.5; 3]);
+    training.execute_cpu(None, &cancel).unwrap();
+    evaluate(&training, [0.375, 0.552_036_166, 0.495_578_647]);
+    let stopped = CancelToken::new();
+    stopped.request(spirula_core::CancelReason::User);
+    assert!(training.execute_cpu(None, &stopped).is_err());
+    evaluate(&training, [0.375, 0.552_036_166, 0.495_578_647]);
+}
+
+#[test]
+fn patterned_background_drives_training_and_heldout_on_cpu() {
+    let (_temp, mut dataset) = data();
+    dataset.frames[1].c2w = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -100.0,
+    ];
+    let active = TrainConfig {
+        background_mode: "pseudorandom".into(),
+        background_noise_pre_warmup: 1.0,
+        densify_loss_map_mode: "none".into(),
+        ..config()
+    };
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut plain = owner(
+        dataset.clone(),
+        TrainConfig {
+            background_mode: "color".into(),
+            ..active.clone()
+        },
+        gpu.clone(),
+    );
+    let mut patterned = owner(dataset, active, gpu);
+    nondegenerate_diagnostic_seed(&mut plain);
+    nondegenerate_diagnostic_seed(&mut patterned);
+    let cancel = CancelToken::new();
+    let baseline = plain.execute_cpu(None, &cancel).unwrap();
+    let updated = patterned.execute_cpu(None, &cancel).unwrap();
+    assert!((baseline.loss_value - updated.loss_value).abs() > 1e-4);
+    assert_ne!(
+        plain.lifecycle().optimizer().first(),
+        patterned.lifecycle().optimizer().first()
+    );
+    let result = patterned
+        .evaluate_fixed_view_cpu(1, Default::default(), &cancel)
+        .unwrap();
+    let width = result.camera.width();
+    let height = result.camera.height();
+    let mut squared_error = 0.0;
+    for row in 0..height {
+        for _ in 0..width {
+            let blue = if row < 26 { 0.0 } else { 1.0 };
+            let target = f64::from(60.0_f32 * (1.0 / 255.0));
+            squared_error += 2.0 * target.powi(2) + (blue - target).powi(2);
+        }
+    }
+    let mse = squared_error / (3.0 * f64::from(width) * f64::from(height));
+    let expected = -10.0 * mse.log10();
+    let actual = result.metrics.scene_psnr.as_f64();
+    assert!((actual - expected).abs() < 2e-5, "{actual} vs {expected}");
+}
+
+#[test]
+fn patterned_background_gpu_matches_cpu_loss_and_opacity_update() {
+    let Some(mut ctx) = open() else { return };
+    let (_temp, dataset) = data();
+    let capabilities = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let cancel = CancelToken::new();
+    for mode in ["noise", "pseudorandom"] {
+        let active = TrainConfig {
+            background_mode: mode.into(),
+            background_noise_pre_warmup: 0.75,
+            background_match_luminance: true,
+            overexposure_reg: 2.0,
+            densify_loss_map_mode: "none".into(),
+            ..config()
+        };
+        let mut cpu = owner(
+            dataset.clone(),
+            active.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let mut gpu = owner(dataset.clone(), active, capabilities.clone());
+        install_diagnostic_seed(&mut cpu, true);
+        install_diagnostic_seed(&mut gpu, true);
+        let cpu_step = cpu.execute_cpu(None, &cancel).unwrap();
+        let gpu_step = gpu.execute_gpu(&mut ctx, &cancel).unwrap();
+        assert!((cpu_step.loss_value - gpu_step.loss_value).abs() <= 2e-5);
+        let cpu_parameters = cpu.model.tensors().opacities_logit;
+        let gpu_parameters = gpu.model.tensors().opacities_logit;
+        assert_eq!(cpu_parameters.len(), gpu_parameters.len());
+        for (cpu_value, gpu_value) in cpu_parameters.iter().zip(gpu_parameters) {
+            assert!((cpu_value - gpu_value).abs() <= 2e-5, "{mode}");
+        }
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+}
+
+#[test]
+fn random_background_luminance_accounts_for_current_ppisp_exposure() {
+    let (temp, mut dataset) = data();
+    let train_image = temp.child("matched-luminance.png").unwrap();
+    std::fs::copy(&dataset.frames[1].path, &train_image).unwrap();
+    dataset.frames[0].name = "matched-luminance.png".into();
+    dataset.frames[0].path = train_image;
+    dataset.frames[0].c2w = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -100.0,
+    ];
+    let base = TrainConfig {
+        background_mode: "random".into(),
+        background_noise_pre_warmup: 0.0,
+        use_ppisp: true,
+        ..config()
+    };
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut plain = owner(dataset.clone(), base.clone(), gpu.clone());
+    let mut matched = owner(
+        dataset,
+        TrainConfig {
+            background_match_luminance: true,
+            ..base
+        },
+        gpu,
+    );
+    for training in [&mut plain, &mut matched] {
+        training.appearance.as_mut().unwrap().ppisp_params[0] = 1.0;
+    }
+    let cancel = CancelToken::new();
+    assert!(plain.execute_cpu(None, &cancel).unwrap().loss_value > 0.1);
+    assert!(matched.execute_cpu(None, &cancel).unwrap().loss_value.abs() < 2e-6);
+}
+
+#[test]
+fn overexposure_changes_first_cpu_update_without_changing_reported_loss() {
+    let (_temp, dataset) = data();
+    let base = TrainConfig {
+        background_color: [0.15, 0.3, 0.55],
+        ..config()
+    };
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut control = owner(dataset.clone(), base.clone(), gpu.clone());
+    let mut regularized = owner(
+        dataset,
+        TrainConfig {
+            overexposure_reg: 4.0,
+            ..base
+        },
+        gpu,
+    );
+    let cancel = CancelToken::new();
+    for training in [&mut control, &mut regularized] {
+        install_diagnostic_seed(training, true);
+    }
+    let control_step = control.execute_cpu(None, &cancel).unwrap();
+    let regularized_step = regularized.execute_cpu(None, &cancel).unwrap();
+    assert_eq!(regularized_step.loss_value, control_step.loss_value);
+    assert_ne!(
+        regularized.lifecycle().optimizer().first(),
+        control.lifecycle().optimizer().first()
+    );
+}
+
+#[test]
+fn random_background_overexposure_gpu_matches_cpu_color_moments() {
+    let Some(mut ctx) = open() else { return };
+    let (_temp, dataset) = data();
+    let active = TrainConfig {
+        background_mode: "random".into(),
+        background_match_luminance: true,
+        overexposure_reg: 4.0,
+        ..config()
+    };
+    let cancel = CancelToken::new();
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let mut cpu_owner = owner(
+        dataset.clone(),
+        active.clone(),
+        GpuCapabilitySnapshot::host_test(),
+    );
+    let mut gpu_owner = owner(dataset, active, gpu);
+    install_diagnostic_seed(&mut cpu_owner, true);
+    install_diagnostic_seed(&mut gpu_owner, true);
+    let cpu = cpu_owner.execute_cpu(None, &cancel).unwrap();
+    let gpu = gpu_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+    assert_eq!(cpu.frame_index, gpu.frame_index);
+    assert!((cpu.loss_value - gpu.loss_value).abs() < 2e-5);
+    let stride = 14 + cpu_owner.model.layout().basis().row_floats();
+    let cpu_moments = cpu_owner.lifecycle().optimizer().first();
+    let gpu_moments = gpu_owner.lifecycle().optimizer().first();
+    for (cpu, gpu) in cpu_moments
+        .chunks_exact(stride)
+        .zip(gpu_moments.chunks_exact(stride))
+    {
+        for (&cpu, &gpu) in cpu[11..14].iter().zip(&gpu[11..14]) {
+            assert!(
+                (cpu - gpu).abs() <= 2e-5 + 3e-5 * cpu.abs(),
+                "{cpu} vs {gpu}"
+            );
+        }
+    }
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
+fn first_cpu_step_scales_rgb_and_ssim_by_sampled_reference_luma() {
+    let (temp, mut dataset) = data();
+    let train_image = temp.child("train-luminance.png").unwrap();
+    std::fs::copy(&dataset.frames[1].path, &train_image).unwrap();
+    dataset.frames[0].name = "train-luminance.png".into();
+    dataset.frames[0].path = train_image;
+    let cancel = CancelToken::new();
+    let gpu = GpuCapabilitySnapshot::host_test();
+    let mut base = owner(dataset.clone(), config(), gpu.clone());
+    let mut normalized = owner(
+        dataset,
+        TrainConfig {
+            loss_luminance_normalization: 1.0,
+            ..config()
+        },
+        gpu,
+    );
+    let base = base.execute_cpu(None, &cancel).unwrap().loss_value;
+    let normalized = normalized.execute_cpu(None, &cancel).unwrap().loss_value;
+    let luminance = 60.0_f32 * (1.0 / 255.0);
+    let expected = base * f64::from(0.5 / luminance);
+    assert!(base > 0.0);
+    assert!((normalized - expected).abs() < 2e-6);
+}
+
+#[test]
+fn constant_color_gpu_matches_cpu_for_visible_splats() {
+    let Some(mut ctx) = open() else { return };
+    let (_temp, dataset) = data();
+    let config = TrainConfig {
+        background_color: [0.15, 0.3, 0.55],
+        ..config()
+    };
+    let cancel = CancelToken::new();
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let mut cpu_owner = owner(
+        dataset.clone(),
+        config.clone(),
+        GpuCapabilitySnapshot::host_test(),
+    );
+    let mut gpu_owner = owner(dataset, config, gpu);
+    nondegenerate_diagnostic_seed(&mut cpu_owner);
+    nondegenerate_diagnostic_seed(&mut gpu_owner);
+
+    let cpu = cpu_owner
+        .evaluate_fixed_view_cpu(1, Default::default(), &cancel)
+        .unwrap();
+    let gpu = gpu_owner
+        .evaluate_fixed_view_gpu(&mut ctx, 1, Default::default(), &cancel)
+        .unwrap();
+    assert_eq!(cpu.model_identity, gpu.model_identity);
+    assert!((cpu.metrics.scene_psnr.as_f64() - gpu.metrics.scene_psnr.as_f64()).abs() <= 2e-5);
+    let cpu = cpu_owner.execute_cpu(None, &cancel).unwrap();
+    let gpu = gpu_owner.execute_gpu(&mut ctx, &cancel).unwrap();
+    assert_eq!(cpu.frame_index, gpu.frame_index);
+    assert!((cpu.loss_value - gpu.loss_value).abs() <= 2e-5);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
 }
 
 #[test]
@@ -260,6 +767,31 @@ fn fixed_view_bounds_include_prepared_input() {
         meta,
         owner.model().retained_host_bytes()
     );
+}
+
+#[test]
+fn common_gpu_eval_elides_coverage_and_matches_diagnostic_psnr() {
+    let Some(mut ctx) = open() else { return };
+    let (_tmp, dataset) = data();
+    let gpu = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+    let owner = owner(dataset, config(), gpu);
+    let cancel = CancelToken::new();
+    let before = fingerprint(&owner);
+    let start = ctx.work_counters();
+    let diagnostic = owner
+        .evaluate_fixed_view_gpu(&mut ctx, 1, Default::default(), &cancel)
+        .unwrap();
+    let diagnostic_work = ctx.work_counters().since(start);
+    let start = ctx.work_counters();
+    let common = owner
+        .evaluate_common_view(Some(&mut ctx), 1, Default::default(), &cancel)
+        .unwrap();
+    let common_work = ctx.work_counters().since(start);
+    assert_eq!(common.psnr, diagnostic.metrics.scene_psnr);
+    assert_eq!(common_work.submissions + 1, diagnostic_work.submissions);
+    assert_eq!(common_work.readback_maps + 1, diagnostic_work.readback_maps);
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    assert_eq!(fingerprint(&owner), before);
 }
 
 #[test]
@@ -455,22 +987,24 @@ fn full_sh_eval_is_not_training_warmup_and_source_color_rejection_is_explicit() 
             ErrorCode::ValueOutOfRange
         );
     }
-    let mut bad = owner.config.clone();
-    bad.use_ppisp = true;
-    assert_eq!(
-        admit_fixed_view_config(&bad).unwrap_err().code(),
-        ErrorCode::UnimplementedOption
-    );
-    for change in 0..8 {
+    let mut appearance_ok = owner.config.clone();
+    appearance_ok.use_ppisp = true;
+    appearance_ok.use_bilateral_grid = true;
+    admit_fixed_view_config(&appearance_ok).unwrap();
+    for mode in ["noise", "pseudorandom"] {
+        let mut background = owner.config.clone();
+        background.background_mode = mode.into();
+        admit_fixed_view_config(&background).unwrap();
+    }
+    for change in 0..7 {
         let mut bad = owner.config.clone();
         match change {
             0 => bad.image_color_is_linear = None,
             1 => bad.image_color_gamut.clear(),
-            2 => bad.load_masks = true,
+            2 => bad.deblur_training_images = true,
             3 => bad.exif_orientation = "orient".into(),
-            4 => bad.background_mode = "noise".into(),
-            5 => bad.background_color = [1.0; 3],
-            6 => bad.warp_to_pinhole = true,
+            4 => bad.background_mode = "sh".into(),
+            5 => bad.warp_to_pinhole = true,
             _ => bad.train_resolution_divisor = 2.0,
         }
         assert_eq!(
@@ -478,7 +1012,7 @@ fn full_sh_eval_is_not_training_warmup_and_source_color_rejection_is_explicit() 
             ErrorCode::UnimplementedOption
         );
     }
-    bad = owner.config.clone();
+    let mut bad = owner.config.clone();
     bad.splat_color_is_linear = Some(true);
     assert_eq!(
         admit_fixed_view_config(&bad).unwrap_err().code(),
@@ -515,31 +1049,49 @@ fn evaluation_pixel_conversion_checks_cancellation_at_every_chunk_and_rejects_sh
     ];
     let rgb = vec![128; 4096 * 3];
     let mut total = 0;
-    fixed_view_pixels(&pixels, &rgb, 4096, &mut || {
-        total += 1;
-        Ok(())
-    })
+    fixed_view_pixels(
+        &pixels,
+        &rgb,
+        4096,
+        NativeRgb8Target::Display,
+        None,
+        &mut || {
+            total += 1;
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(total >= 6);
     for at in 1..=total {
         let mut calls = 0;
         let cancel = CancelToken::new();
-        let e = fixed_view_pixels(&pixels, &rgb, 4096, &mut || {
-            calls += 1;
-            if calls == at {
-                cancel.request(spirula_core::CancelReason::User);
-            }
-            cancel.check()
-        })
+        let e = fixed_view_pixels(
+            &pixels,
+            &rgb,
+            4096,
+            NativeRgb8Target::Display,
+            None,
+            &mut || {
+                calls += 1;
+                if calls == at {
+                    cancel.request(spirula_core::CancelReason::User);
+                }
+                cancel.check()
+            },
+        )
         .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Canceled);
     }
-    assert_eq!(
-        fixed_view_pixels(&pixels, &rgb, 4095, &mut || Ok(()))
-            .unwrap_err()
-            .code(),
-        ErrorCode::IntegrityMismatch
-    );
+    let error = fixed_view_pixels(
+        &pixels,
+        &rgb,
+        4095,
+        NativeRgb8Target::Display,
+        None,
+        &mut || Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
 }
 
 #[test]

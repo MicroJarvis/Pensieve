@@ -9,6 +9,7 @@ use crate::compositing::{
     bins_payload_bytes, collect_scene_sh0_colors, composite_gpu_peak_bytes, composite_pack_bytes,
     host_peak_bound, host_peak_bound_with_bins, pack_f32, preflight_scene_colors_f32,
 };
+use crate::sort_raster::TileOrder;
 use crate::tiles::error;
 use crate::{CpuSortRaster, GpuSortRaster, GpuTileBuilder, RenderRequest, SortedRaster, TileBins};
 use spirula_core::{CancelToken, DomainError, ErrorCode};
@@ -18,7 +19,125 @@ use spirula_gpu::{
 };
 use std::time::{Duration, Instant};
 
-const WGSL: &str = include_str!("../shaders/compositing.wgsl");
+pub(crate) const WGSL: &str = concat!(
+    include_str!("../shaders/compositing.wgsl"),
+    include_str!("../shaders/ellipse-binning.inc.wgsl")
+);
+pub(crate) const RASTER_BACKWARD_STATE_BYTES_PER_PIXEL: u64 = 16;
+pub(crate) const RASTER_TILE_SIZE: u32 = 8;
+pub(crate) const MACRO_BIN_SIZE: u32 = 16;
+
+pub(crate) fn raster_tile_groups((width, height): (u32, u32)) -> u32 {
+    width.div_ceil(RASTER_TILE_SIZE) * height.div_ceil(RASTER_TILE_SIZE)
+}
+
+pub(crate) struct RetainedRasterInput {
+    buffer: BufferHandle,
+    prefix_bytes: u64,
+    allocation_bytes: u64,
+    backward: Option<RasterBackwardState>,
+    pub(crate) compact_raster: Option<crate::gpu_tiles::CompactRasterLayout>,
+}
+
+struct RasterBackwardState {
+    buffer: BufferHandle,
+    extent: (u32, u32),
+    bytes: u64,
+}
+
+impl std::fmt::Debug for RetainedRasterInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RetainedRasterInput")
+            .field("prefix_bytes", &self.prefix_bytes)
+            .field("allocation_bytes", &self.allocation_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RetainedRasterInput {
+    pub(crate) fn allocation_bytes(&self) -> u64 {
+        self.allocation_bytes
+            + self.backward.as_ref().map_or(0, |state| state.bytes)
+            + self
+                .compact_raster
+                .as_ref()
+                .map_or(0, |layout| layout.binding().1)
+    }
+
+    pub(crate) fn is_on(&self, ctx: &GpuContext) -> bool {
+        self.buffer.context_id() == ctx.id() && self.buffer.generation() == ctx.generation()
+    }
+
+    pub(crate) fn backward_input(
+        &self,
+        extent: (u32, u32),
+    ) -> Result<Option<(&BufferHandle, u64)>, DomainError> {
+        self.backward
+            .as_ref()
+            .map(|state| {
+                if state.extent != extent {
+                    return Err(range("raster_backward_extent"));
+                }
+                Ok((&state.buffer, state.bytes))
+            })
+            .transpose()
+    }
+}
+
+pub(crate) enum RasterInput<'a> {
+    Packed(&'a [u8]),
+    DeviceTail {
+        input: &'a RetainedRasterInput,
+        tail: &'a BufferHandle,
+        tail_bytes: u64,
+    },
+    Retained {
+        input: &'a RetainedRasterInput,
+        tail: &'a [u8],
+        track_max_weight: Option<bool>,
+    },
+}
+
+impl RasterInput<'_> {
+    pub(crate) fn upload(
+        self,
+        ctx: &mut GpuContext,
+        label: &str,
+    ) -> Result<(BufferHandle, u64), DomainError> {
+        match self {
+            Self::Packed(data) => {
+                let bytes = data.len() as u64;
+                let buffer = make_buffer(ctx, label, bytes, BufferUsage::STORAGE_COPY)?;
+                ctx.upload_buffer(&buffer, 0, data)?;
+                Ok((buffer, bytes))
+            }
+            Self::DeviceTail {
+                input,
+                tail,
+                tail_bytes,
+            } => {
+                let bytes = input.prefix_bytes + tail_bytes;
+                if bytes > input.allocation_bytes {
+                    return Err(range("raster_gradient_tail"));
+                }
+                ctx.copy_buffer(tail, 0, &input.buffer, input.prefix_bytes, tail_bytes)?;
+                Ok((input.buffer.clone(), bytes))
+            }
+            Self::Retained {
+                input,
+                tail,
+                track_max_weight,
+            } => {
+                if let Some(track) = track_max_weight {
+                    ctx.upload_buffer(&input.buffer, 13 * 4, &u32::from(track).to_le_bytes())?;
+                }
+                ctx.upload_buffer(&input.buffer, input.prefix_bytes, tail)?;
+                Ok((input.buffer.clone(), input.prefix_bytes + tail.len() as u64))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CompositeMetrics {
@@ -125,7 +244,7 @@ impl GpuCompositor {
             dispatch_composite(
                 ctx,
                 &bins,
-                &sorted,
+                sorted.order(),
                 &[],
                 alpha_cutoff,
                 early_out_transmittance,
@@ -134,6 +253,7 @@ impl GpuCompositor {
                 0,
                 tile_metrics.dispatch_count,
                 peak,
+                false,
                 cancel,
             )
         })();
@@ -306,9 +426,16 @@ fn make_buffer(
 }
 
 fn pipe(ctx: &mut GpuContext) -> Result<ComputePipelineHandle, DomainError> {
+    composite_pipeline(ctx, "composite")
+}
+
+fn composite_pipeline(
+    ctx: &mut GpuContext,
+    entry: &str,
+) -> Result<ComputePipelineHandle, DomainError> {
     ctx.obtain_compute_pipeline(ComputePipelineDesc {
         source: WGSL.to_owned(),
-        entry_point: "composite".to_owned(),
+        entry_point: entry.to_owned(),
         spec: SpecConstants::empty(),
         bind_layout_version: 1,
         label: ResourceLabel::parse("spirula:render:pipeline:compositing").expect("pipeline label"),
@@ -317,15 +444,70 @@ fn pipe(ctx: &mut GpuContext) -> Result<ComputePipelineHandle, DomainError> {
 
 pub(crate) fn pack_input(
     bins: &TileBins,
-    sorted: &SortedRaster,
+    sorted: TileOrder<'_>,
     colors: &[[f64; 3]],
     cutoff: f64,
     early_out: f64,
     background: [f64; 3],
 ) -> Result<Vec<u32>, DomainError> {
+    let capacity = 16 + 16 * bins.projected.len() + 4 * sorted.pairs.len() + 2 * bins.tile_count();
+    let mut words = Vec::with_capacity(capacity);
+    write_input_words(
+        bins,
+        sorted,
+        colors,
+        cutoff,
+        early_out,
+        background,
+        [0; 4],
+        |chunk| words.extend_from_slice(chunk),
+    )?;
+    Ok(words)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_composite_input(
+    bins: &TileBins,
+    sorted: TileOrder<'_>,
+    colors: &[[f64; 3]],
+    cutoff: f64,
+    early_out: f64,
+    background: [f64; 3],
+    input_bytes: u64,
+    controls: [u32; 4],
+) -> Result<Vec<u8>, DomainError> {
+    let mut data = Vec::with_capacity(input_bytes as usize);
+    write_input_words(
+        bins,
+        sorted,
+        colors,
+        cutoff,
+        early_out,
+        background,
+        controls,
+        |chunk| {
+            for word in chunk {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+        },
+    )?;
+    debug_assert_eq!(data.len() as u64, input_bytes);
+    Ok(data)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_input_words(
+    bins: &TileBins,
+    sorted: TileOrder<'_>,
+    colors: &[[f64; 3]],
+    cutoff: f64,
+    early_out: f64,
+    background: [f64; 3],
+    controls: [u32; 4],
+    mut write: impl FnMut(&[u32]),
+) -> Result<(), DomainError> {
     let n = bins.projected.len() as u32;
     let p = sorted.pairs.len() as u32;
-    let t = bins.tile_count() as u32;
     if colors.len() != bins.projected.len() && !(colors.is_empty() && n == 0) {
         return Err(error(
             ErrorCode::InvalidArgument,
@@ -333,9 +515,7 @@ pub(crate) fn pack_input(
             "color count must match projected source slots",
         ));
     }
-    let mut words =
-        Vec::with_capacity((16 + 16 * n as usize + 4 * p as usize + 2 * t as usize).max(16));
-    words.extend([
+    write(&[
         bins.width,
         bins.height,
         bins.tile_size,
@@ -344,12 +524,12 @@ pub(crate) fn pack_input(
         pack_f32(early_out)?,
         n,
         p,
+        bins.tiles_y,
+        pack_f32(background[0])?,
+        pack_f32(background[1])?,
+        pack_f32(background[2])?,
     ]);
-    words.push(bins.tiles_y);
-    words.push(pack_f32(background[0])?);
-    words.push(pack_f32(background[1])?);
-    words.push(pack_f32(background[2])?);
-    words.extend([0u32; 4]);
+    write(&controls);
 
     for (idx, item) in bins.projected.iter().enumerate() {
         if let Some(proj) = item {
@@ -360,37 +540,41 @@ pub(crate) fn pack_input(
             if !det.is_finite() || det <= 0.0 {
                 return Err(range("f32_covariance"));
             }
-            words.push(pack_f32(proj.pixel[0])?);
-            words.push(pack_f32(proj.pixel[1])?);
-            words.push(pack_f32(proj.depth)?);
-            words.push(pack_f32(proj.ray_depth)?);
-            words.push(pack_f32(proj.radius_px[0])?);
-            words.push(pack_f32(proj.radius_px[1])?);
-            words.push(pack_f32(proj.covariance[0])?);
-            words.push(pack_f32(proj.covariance[1])?);
-            words.push(pack_f32(proj.covariance[2])?);
-            words.push(pack_f32(proj.opacity)?);
-            let c = colors[idx];
-            words.push(pack_f32(c[0])?);
-            words.push(pack_f32(c[1])?);
-            words.push(pack_f32(c[2])?);
-            words.extend([0u32; 3]);
+            let color = colors[idx];
+            write(&[
+                pack_f32(proj.pixel[0])?,
+                pack_f32(proj.pixel[1])?,
+                pack_f32(proj.depth)?,
+                pack_f32(proj.ray_depth)?,
+                pack_f32(proj.radius_px[0])?,
+                pack_f32(proj.radius_px[1])?,
+                pack_f32(proj.covariance[0])?,
+                pack_f32(proj.covariance[1])?,
+                pack_f32(proj.covariance[2])?,
+                pack_f32(proj.opacity)?,
+                pack_f32(color[0])?,
+                pack_f32(color[1])?,
+                pack_f32(color[2])?,
+                0,
+                0,
+                0,
+            ]);
         } else {
-            words.extend([0u32; 16]);
+            write(&[0; 16]);
         }
     }
-    for pair in &sorted.pairs {
-        words.extend([
+    for pair in sorted.pairs {
+        write(&[
             pair.tile_id,
             pair.depth_key,
             pair.source_index,
             pair.input_index,
         ]);
     }
-    for tr in &sorted.tile_ranges {
-        words.extend([tr.start, tr.count]);
+    for tr in sorted.tile_ranges {
+        write(&[tr.start, tr.count]);
     }
-    Ok(words)
+    Ok(())
 }
 
 fn wait_map(
@@ -404,12 +588,12 @@ fn wait_map(
 
 fn decode_image(
     bytes: &[u8],
-    sorted: &SortedRaster,
+    (width, height): (u32, u32),
     cutoff: f64,
     early_out: f64,
     background: BackgroundPolicy,
 ) -> Result<CompositeImage, DomainError> {
-    let m = (sorted.width * sorted.height) as usize;
+    let m = (width * height) as usize;
     if bytes.len() < m * 32 {
         return Err(range("readback"));
     }
@@ -444,8 +628,8 @@ fn decode_image(
     }
     Ok(CompositeImage {
         contract_version: COMPOSITE_CONTRACT_VERSION,
-        width: sorted.width,
-        height: sorted.height,
+        width,
+        height,
         alpha_cutoff: cutoff,
         effective_alpha_cutoff: cutoff as f32,
         early_out_transmittance: early_out,
@@ -455,11 +639,270 @@ fn decode_image(
     })
 }
 
+pub struct DeviceCompositeImage {
+    pub(crate) buffer: BufferHandle,
+    extent: (u32, u32),
+    cutoff: f64,
+    early_out: f64,
+    background: BackgroundPolicy,
+}
+
+impl std::fmt::Debug for DeviceCompositeImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceCompositeImage")
+            .field("extent", &self.extent)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceCompositeImage {
+    pub fn extent(&self) -> (u32, u32) {
+        self.extent
+    }
+
+    pub fn buffer(&self) -> &BufferHandle {
+        &self.buffer
+    }
+
+    pub(crate) fn read(
+        &self,
+        ctx: &mut GpuContext,
+        cancel: &CancelToken,
+    ) -> Result<CompositeImage, DomainError> {
+        cancel.check()?;
+        let (width, height) = self.extent;
+        let ticket =
+            ctx.readback_buffer(&self.buffer, 0, u64::from(width) * u64::from(height) * 32)?;
+        let bytes = wait_map(ctx, &ticket)?;
+        cancel.check()?;
+        decode_image(
+            &bytes,
+            self.extent,
+            self.cutoff,
+            self.early_out,
+            self.background,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_device(
+    ctx: &mut GpuContext,
+    tiles: &crate::gpu_tiles::DeviceTiles,
+    sorted: &BufferHandle,
+    colors: &BufferHandle,
+    request: &crate::scene::ResidentRenderFrame,
+    options: CompositeOptions,
+    gpu_limit: u64,
+    backward_gpu_limit: u64,
+    cancel: &CancelToken,
+) -> Result<(DeviceCompositeImage, RetainedRasterInput), DomainError> {
+    cancel.check()?;
+    let width = request.camera.width();
+    let height = request.camera.height();
+    let sources = tiles.source_count;
+    let pairs = tiles.pair_count;
+    let tile_count = tiles.tiles_x * tiles.tiles_y;
+    let pixels = width.checked_mul(height).ok_or_else(|| range("pixels"))?;
+    let macro_bins = request.device_radii && tiles.bin_size == MACRO_BIN_SIZE;
+    let composite_groups = if macro_bins {
+        raster_tile_groups((width, height))
+    } else {
+        pixels.div_ceil(64)
+    };
+    let prefix_bytes = composite_pack_bytes(sources.into(), pairs.into(), tile_count.into())?;
+    let output_bytes = u64::from(pixels) * 32;
+    let backward_bytes = u64::from(pixels) * RASTER_BACKWARD_STATE_BYTES_PER_PIXEL;
+    let allocation_bytes = prefix_bytes + output_bytes;
+    let peak = allocation_bytes + 2 * output_bytes + 512;
+    let account = ctx.resource_accounting();
+    let limits = ctx.report().expect("live device").device_limits;
+    let available_gpu = gpu_limit
+        .min(account.budget_limit.unwrap_or(u64::MAX))
+        .saturating_sub(account.current_bytes)
+        .min(options.max_gpu_bytes);
+    if peak > available_gpu {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "gpu_budget",
+            "resident raster peak exceeds operation/context budget",
+        ));
+    }
+    if allocation_bytes
+        > limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size)
+        || allocation_bytes / 4 > u64::from(u32::MAX)
+        || composite_groups.max(sources.div_ceil(64)) > limits.max_compute_workgroups_per_dimension
+        || !ctx.supports_sort_raster_dispatch(sources.max(pairs).max(tile_count))
+    {
+        return Err(error(
+            ErrorCode::NoAdapter,
+            "gpu_limits",
+            "resident raster exceeds enabled limits",
+        ));
+    }
+    let cutoff = request.thresholds.alpha_cutoff;
+    let early_out = request.thresholds.early_out_transmittance;
+    validate_cutoff(cutoff)?;
+    validate_early_out(early_out)?;
+    let background = options.background.rgb();
+    let header = [
+        width,
+        height,
+        tiles.bin_size,
+        tiles.tiles_x,
+        pack_f32(cutoff)?,
+        pack_f32(early_out)?,
+        sources,
+        pairs,
+        tiles.tiles_y,
+        pack_f32(background[0])?,
+        pack_f32(background[1])?,
+        pack_f32(background[2])?,
+        (prefix_bytes / 4) as u32,
+        0,
+        1,
+        u32::from(macro_bins),
+    ];
+    let input = make_buffer(
+        ctx,
+        "composite-input",
+        allocation_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    let output = make_buffer(
+        ctx,
+        "composite-output",
+        output_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    let vjp = crate::gpu_raster_vjp::raster_byte_bounds(
+        sources.into(),
+        pairs.into(),
+        tile_count.into(),
+        pixels.into(),
+    )?;
+    let backward = (peak.max(vjp.gpu_peak) + backward_bytes <= available_gpu
+        && allocation_bytes
+            + output_bytes
+            + 2 * vjp.output
+            + 4096
+            + backward_bytes
+            + tiles.projection.gpu_bytes()
+            + tiles
+                .compact_raster
+                .as_ref()
+                .map_or(0, |layout| layout.binding().1)
+            <= gpu_limit.min(backward_gpu_limit)
+        && backward_bytes
+            <= limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size))
+    .then(|| {
+        make_buffer(
+            ctx,
+            "composite-backward",
+            backward_bytes,
+            BufferUsage::STORAGE_COPY,
+        )
+        .map(|buffer| RasterBackwardState {
+            buffer,
+            extent: (width, height),
+            bytes: backward_bytes,
+        })
+    })
+    .transpose()?;
+    let params = make_buffer(ctx, "composite-params", 16, BufferUsage::UNIFORM_UPLOAD)?;
+    let data: Vec<_> = [pixels, sources, pairs, tile_count]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    ctx.upload_buffer(&params, 0, &data)?;
+    let data: Vec<_> = header.into_iter().flat_map(u32::to_le_bytes).collect();
+    ctx.upload_buffer(&input, 0, &data)?;
+    let pack = composite_pipeline(ctx, "pack_resident")?;
+    let sorted_bytes =
+        crate::sort_raster::sort_buffer_bounds(0, u64::from(pairs), u64::from(tile_count), 0)?
+            .state;
+    ctx.dispatch_resident_render(
+        &pack,
+        &params,
+        (sorted, sorted_bytes),
+        (&input, prefix_bytes),
+        (&tiles.records, u64::from(sources) * 68),
+        sources.max(pairs).max(tile_count),
+    )?;
+    let pack_colors = composite_pipeline(ctx, "pack_resident_colors")?;
+    ctx.dispatch_compositing(
+        &pack_colors,
+        &params,
+        colors,
+        &input,
+        u64::from(sources) * 12,
+        prefix_bytes,
+        sources,
+    )?;
+    if let Some(state) = &backward {
+        let composite = composite_pipeline(
+            ctx,
+            if macro_bins {
+                "composite_saved_macro"
+            } else {
+                "composite_saved"
+            },
+        )?;
+        ctx.dispatch_resident_render(
+            &composite,
+            &params,
+            (&input, prefix_bytes),
+            (&output, output_bytes),
+            (&state.buffer, state.bytes),
+            if macro_bins {
+                composite_groups
+                    .checked_mul(64)
+                    .ok_or_else(|| range("pixels"))?
+            } else {
+                pixels
+            },
+        )?;
+    } else {
+        let composite = pipe(ctx)?;
+        ctx.dispatch_compositing(
+            &composite,
+            &params,
+            &input,
+            &output,
+            prefix_bytes,
+            output_bytes,
+            pixels,
+        )?;
+    }
+    cancel.check()?;
+    Ok((
+        DeviceCompositeImage {
+            buffer: output,
+            extent: (width, height),
+            cutoff,
+            early_out,
+            background: options.background,
+        },
+        RetainedRasterInput {
+            buffer: input,
+            prefix_bytes,
+            allocation_bytes,
+            compact_raster: backward.as_ref().and(tiles.compact_raster.clone()),
+            backward,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_composite(
     ctx: &mut GpuContext,
     bins: &TileBins,
-    sorted: &SortedRaster,
+    sorted: TileOrder<'_>,
     colors: &[[f64; 3]],
     cutoff: f64,
     early_out: f64,
@@ -468,8 +911,52 @@ pub(crate) fn dispatch_composite(
     sort_peak: u64,
     prior_dispatches: u32,
     host_peak: u64,
+    validate_coverage_tail: bool,
     cancel: &CancelToken,
 ) -> Result<(CompositeImage, CompositeMetrics), DomainError> {
+    let (image, metrics, _) = dispatch_composite_retaining(
+        ctx,
+        bins,
+        sorted,
+        colors,
+        cutoff,
+        early_out,
+        options,
+        tile_peak,
+        sort_peak,
+        prior_dispatches,
+        host_peak,
+        validate_coverage_tail,
+        None,
+        cancel,
+    )?;
+    Ok((image, metrics))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_composite_retaining(
+    ctx: &mut GpuContext,
+    bins: &TileBins,
+    sorted: TileOrder<'_>,
+    colors: &[[f64; 3]],
+    cutoff: f64,
+    early_out: f64,
+    options: CompositeOptions,
+    tile_peak: u64,
+    sort_peak: u64,
+    prior_dispatches: u32,
+    host_peak: u64,
+    validate_coverage_tail: bool,
+    retain_gpu_limit: Option<u64>,
+    cancel: &CancelToken,
+) -> Result<
+    (
+        CompositeImage,
+        CompositeMetrics,
+        Option<RetainedRasterInput>,
+    ),
+    DomainError,
+> {
     let report = ctx.report().expect("live report");
     let adapter = format!("{:?}/{}", report.backend, report.adapter.identity.name);
     let n = bins.projected.len() as u64;
@@ -497,10 +984,24 @@ pub(crate) fn dispatch_composite(
     let input_bytes = composite_pack_bytes(n, p, t)?;
     let output_bytes = m.checked_mul(32).ok_or_else(|| range("pixels"))?;
     let composite_peak = preflight_composite_gpu(ctx, n, p, t, m, options.max_gpu_bytes)?;
-    metrics.composite_accounted_peak_bytes = composite_peak;
-    metrics.accounted_peak_bound_bytes = metrics.accounted_peak_bound_bytes.max(composite_peak);
-
     let limits = report.device_limits;
+    let retained_bytes = retain_gpu_limit.and_then(|limit| {
+        let allocation_bytes = input_bytes.checked_add(output_bytes)?;
+        let peak = composite_peak.checked_add(output_bytes)?;
+        let account = ctx.resource_accounting();
+        let total = account.current_bytes.checked_add(peak)?;
+        (allocation_bytes <= limits.max_buffer_size
+            && allocation_bytes <= limits.max_storage_buffer_binding_size
+            && allocation_bytes / 4 <= u64::from(u32::MAX)
+            && peak <= options.max_gpu_bytes
+            && total <= limit
+            && account.budget_limit.is_none_or(|cap| total <= cap))
+        .then_some(allocation_bytes)
+    });
+    let peak = composite_peak + retained_bytes.map_or(0, |_| output_bytes);
+    metrics.composite_accounted_peak_bytes = peak;
+    metrics.accounted_peak_bound_bytes = metrics.accounted_peak_bound_bytes.max(peak);
+
     let invocations = m.max(1) as u32;
     if invocations.div_ceil(64) > limits.max_compute_workgroups_per_dimension
         || input_bytes > limits.max_storage_buffer_binding_size
@@ -514,15 +1015,17 @@ pub(crate) fn dispatch_composite(
         ));
     }
 
-    let words = pack_input(
+    let tail_word_offset = retained_bytes.map_or(0, |_| (input_bytes / 4) as u32);
+    let data = pack_composite_input(
         bins,
         sorted,
         colors,
         cutoff,
         early_out,
         options.background.rgb(),
+        input_bytes,
+        [tail_word_offset, 0, u32::from(validate_coverage_tail), 0],
     )?;
-    debug_assert_eq!(input_bytes, (words.len() * 4) as u64);
 
     let encode_start = Instant::now();
     let pipeline = pipe(ctx)?;
@@ -536,10 +1039,9 @@ pub(crate) fn dispatch_composite(
     let input = make_buffer(
         ctx,
         "composite-input",
-        input_bytes,
+        retained_bytes.unwrap_or(input_bytes),
         BufferUsage::STORAGE_COPY,
     )?;
-    let data: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
     ctx.upload_buffer(&input, 0, &data)?;
 
     let output = make_buffer(
@@ -567,12 +1069,24 @@ pub(crate) fn dispatch_composite(
 
     drop(ticket);
     drop(output);
-    drop(input);
+    let retained = retained_bytes.map(|allocation_bytes| RetainedRasterInput {
+        buffer: input,
+        prefix_bytes: input_bytes,
+        allocation_bytes,
+        backward: None,
+        compact_raster: None,
+    });
     drop(params);
     drop(data);
 
-    let image = decode_image(&bytes, sorted, cutoff, early_out, options.background)?;
-    Ok((image, metrics))
+    let image = decode_image(
+        &bytes,
+        (sorted.width, sorted.height),
+        cutoff,
+        early_out,
+        options.background,
+    )?;
+    Ok((image, metrics, retained))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,7 +1134,7 @@ fn execute(
     let (image, metrics) = dispatch_composite(
         ctx,
         &bins,
-        &sorted,
+        sorted.order(),
         &colors,
         cutoff,
         early_out,
@@ -629,7 +1143,333 @@ fn execute(
         sort_metrics.accounted_peak_bound_bytes,
         tile_metrics.dispatch_count + sort_metrics.dispatch_count,
         entry_peak.max(mid_peak),
+        false,
         cancel,
     )?;
     Ok((image, metrics, bins, sorted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sort_raster::SortedTiles;
+    use crate::{ProjectedTileSplat, TILE_CONTRACT_VERSION, TileCoverage, TilePair};
+    use crate::{SortedTilePair, TileRange};
+
+    #[test]
+    fn composite_input_direct_bytes_match_raster_layout() {
+        let mut bins = TileBins::empty(9, 2, CompositeOptions::default().tile).unwrap();
+        bins.projected = vec![
+            None,
+            Some(ProjectedTileSplat {
+                source_index: 1,
+                pixel: [8.25, 1.25],
+                depth: 2.0,
+                ray_depth: 3.0,
+                radius_px: [4.0, 5.0],
+                normalized_radius: 0.0,
+                covariance: [1.0, -0.25, 2.0],
+                opacity: 0.75,
+                tile_bounds: [1, 0, 2, 1],
+            }),
+        ];
+        let sorted = SortedTiles {
+            alpha_cutoff: 0.125,
+            pairs: vec![SortedTilePair {
+                tile_id: 1,
+                depth_key: 0x1234_5678,
+                source_index: 1,
+                input_index: 0,
+            }],
+            tile_ranges: vec![
+                TileRange { start: 0, count: 0 },
+                TileRange { start: 0, count: 1 },
+            ],
+        };
+        let colors = [[0.0; 3], [0.25, 0.5, 0.75]];
+        let background = [0.0, 0.25, 0.5];
+        let input_bytes = composite_pack_bytes(2, 1, 2).unwrap();
+        let legacy =
+            pack_input(&bins, sorted.order(&bins), &colors, 0.125, 0.25, background).unwrap();
+        for controls in [[0; 4], [0, 0, 1, 0], [(input_bytes / 4) as u32, 0, 1, 0]] {
+            let data = pack_composite_input(
+                &bins,
+                sorted.order(&bins),
+                &colors,
+                0.125,
+                0.25,
+                background,
+                input_bytes,
+                controls,
+            )
+            .unwrap();
+            let mut expected = legacy.clone();
+            expected[12..16].copy_from_slice(&controls);
+            assert_eq!(data.len() as u64, input_bytes);
+            assert!(
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .eq(expected)
+            );
+            assert_eq!(&data[64..128], &[0; 64]);
+            assert_eq!(&data[196..200], &[0x78, 0x56, 0x34, 0x12]);
+            assert_eq!(
+                &data[208..224],
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+            );
+        }
+        bins.projected[1].as_mut().unwrap().covariance = [1.0, 1.0, 1.0];
+        assert_eq!(
+            pack_composite_input(
+                &bins,
+                sorted.order(&bins),
+                &colors,
+                0.125,
+                0.25,
+                background,
+                input_bytes,
+                [0; 4],
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::ValueOutOfRange
+        );
+    }
+
+    #[test]
+    fn macro_batch_preserves_pixels_backward_state_and_tail_validation() {
+        let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let (width, height, sources, pairs, tiles) = (17u32, 17u32, 2u32, 67u32, 4u32);
+        let pixels = width * height;
+        let mut words = vec![
+            width,
+            height,
+            16,
+            2,
+            0.1_f32.to_bits(),
+            0.001_f32.to_bits(),
+            sources,
+            pairs,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+        ];
+        let mut record = [0; 16];
+        record[0] = 7.5_f32.to_bits();
+        record[1] = 7.5_f32.to_bits();
+        record[3] = 2.0_f32.to_bits();
+        record[6] = 1000.0_f32.to_bits();
+        record[8] = 1000.0_f32.to_bits();
+        record[9] = 0.8_f32.to_bits();
+        record[10] = 0.2_f32.to_bits();
+        words.extend(record);
+        record[10] = f32::INFINITY.to_bits();
+        words.extend(record);
+        for index in 0..65 {
+            let mask = if index % 2 == 0 { 0b1111 } else { 0b0101 };
+            words.extend([mask, 0, 0, 0]);
+        }
+        words.extend([0b0010, 0, 1, 1]);
+        words.extend([0b0001, 0, 0, 0]);
+        words.extend([0, 66, 66, 1, 67, 0, 67, 0]);
+        let packed = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let input_bytes = packed.len() as u64;
+        let image_bytes = u64::from(pixels) * 32;
+        let state_bytes = u64::from(pixels) * 16;
+        let input = make_buffer(
+            &mut ctx,
+            "composite-test-input",
+            input_bytes,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let image = make_buffer(
+            &mut ctx,
+            "composite-test-image",
+            image_bytes,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let state = make_buffer(
+            &mut ctx,
+            "composite-test-state",
+            state_bytes,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let params = make_buffer(
+            &mut ctx,
+            "composite-test-params",
+            16,
+            BufferUsage::UNIFORM_UPLOAD,
+        )
+        .unwrap();
+        ctx.upload_buffer(&input, 0, &packed).unwrap();
+        let param_words: Vec<_> = [pixels, sources, pairs, tiles]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        ctx.upload_buffer(&params, 0, &param_words).unwrap();
+
+        let run = |ctx: &mut GpuContext, entry, invocations| {
+            ctx.upload_buffer(&image, 0, &vec![0xff; image_bytes as usize])
+                .unwrap();
+            ctx.upload_buffer(&state, 0, &vec![0xff; state_bytes as usize])
+                .unwrap();
+            let pipe = composite_pipeline(ctx, entry).unwrap();
+            ctx.dispatch_resident_render(
+                &pipe,
+                &params,
+                (&input, input_bytes),
+                (&image, image_bytes),
+                (&state, state_bytes),
+                invocations,
+            )
+            .unwrap();
+            let image_read = ctx.readback_buffer(&image, 0, image_bytes).unwrap();
+            let state_read = ctx.readback_buffer(&state, 0, state_bytes).unwrap();
+            let submission = ctx.submit().unwrap();
+            ctx.wait(submission, None).unwrap();
+            (
+                ctx.map_readback(&image_read).unwrap(),
+                ctx.map_readback(&state_read).unwrap(),
+            )
+        };
+        let direct = run(&mut ctx, "composite_saved", pixels);
+        let batch = run(
+            &mut ctx,
+            "composite_saved_macro",
+            64 * raster_tile_groups((width, height)),
+        );
+        assert_eq!(batch, direct);
+        let word = |bytes: &[u8], index: usize| {
+            u32::from_le_bytes(bytes[4 * index..4 * index + 4].try_into().unwrap())
+        };
+        assert_eq!(word(&batch.0, 6), 0);
+        assert_eq!(word(&batch.0, 8 * 8 + 6), 1);
+        assert_eq!(word(&batch.1, 4 * 8 + 2) >> 31, 1);
+        assert_eq!(word(&batch.1, 4 * 16 + 2), 67);
+        assert_eq!(word(&batch.0, 8 * 288 + 3), 1.0_f32.to_bits());
+    }
+
+    #[test]
+    fn gpu_training_coverage_checks_numeric_tail_after_early_out() {
+        let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let options = CompositeOptions::default();
+        let cutoff = 1e-4;
+        let make = |source_index, depth, covariance| {
+            Some(ProjectedTileSplat {
+                source_index,
+                pixel: [0.5, 0.5],
+                depth,
+                ray_depth: depth,
+                radius_px: [64.0, 64.0],
+                normalized_radius: 0.0,
+                covariance,
+                opacity: 0.99,
+                tile_bounds: [0, 0, 1, 1],
+            })
+        };
+        let bins = TileBins {
+            contract_version: TILE_CONTRACT_VERSION,
+            projection_alpha_cutoff: cutoff,
+            width: 8,
+            height: 1,
+            tile_size: 8,
+            tiles_x: 1,
+            tiles_y: 1,
+            projected: vec![
+                make(0, 1.0, [1000.0, 0.0, 1000.0]),
+                make(1, 2.0, [2e-38, 0.0, 1.0]),
+            ],
+            pairs: (0..2)
+                .map(|source_index| TilePair {
+                    source_index,
+                    tile_id: 0,
+                })
+                .collect(),
+            coverage: (0..2)
+                .map(|source_index| TileCoverage {
+                    source_index,
+                    pair_offset: source_index,
+                    pair_count: 1,
+                })
+                .collect(),
+            inclusive_offsets: vec![1, 2],
+            training_tile_mask: None,
+        };
+        let full_error =
+            GpuSortRaster::build_cancellable(&mut ctx, &bins, cutoff, options.sort, &cancel)
+                .unwrap_err();
+        assert_eq!(full_error.code(), ErrorCode::ValueOutOfRange);
+        let sorted = GpuSortRaster::build_with_coverage(
+            &mut ctx,
+            &bins,
+            cutoff,
+            options.sort,
+            false,
+            &cancel,
+        )
+        .unwrap();
+        let composite = |ctx: &mut GpuContext, validate_tail| {
+            dispatch_composite(
+                ctx,
+                &bins,
+                sorted.tiles.order(&bins),
+                &[[0.5; 3]; 2],
+                cutoff,
+                0.1,
+                options,
+                0,
+                0,
+                0,
+                0,
+                validate_tail,
+                &cancel,
+            )
+        };
+        let (accepted_prefix, _) = composite(&mut ctx, false).unwrap();
+        assert!(
+            accepted_prefix
+                .pixels
+                .iter()
+                .all(|pixel| pixel.transmittance == 1.0)
+        );
+        assert_eq!(
+            composite(&mut ctx, true).unwrap_err().code(),
+            full_error.code()
+        );
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        assert_eq!(ctx.retained_submission_count(), 0);
+    }
 }

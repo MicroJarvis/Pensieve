@@ -1,16 +1,17 @@
 //! S09.1/S09.2: GPU-resident optimizer state across repeated update steps.
 //!
 //! Owns model parameters, gradients, Adam moments, and per-splat counters in
-//! validated [`BufferHandle`]s (ping-pong). Moments are not host-roundtripped
-//! between steps. Explicit snapshot/publish is the only full readback path.
+//! validated [`BufferHandle`]s (ping-pong). A warm update can consume dense
+//! GPU-produced gradients directly. Explicit snapshot/publish is the only
+//! full readback path.
 //!
 //! This slice does **not** switch the default [`crate::TrainingWorker`], does
 //! not claim device-resident forward/VJP (still host-tensor render), and does
 //! not touch conditioning/appearance/quantization/UI.
 use crate::native_update::{WGSL, error};
 use crate::{
-    NativeFp32Optimizer, NativeFp32UpdateConfig, NativeUpdateBounds, NativeUpdateBudget,
-    ReferenceSplatModel,
+    NativeFp32Optimizer, NativeFp32UpdateConfig, NativePlainColorExtent, NativeUpdateBounds,
+    NativeUpdateBudget, ReferenceSplatModel,
 };
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use spirula_gpu::{
@@ -18,10 +19,36 @@ use spirula_gpu::{
     DeviceHandle, GpuContext, ResourceLabel, SpecConstants,
 };
 use spirula_render::{NativeModelGradients, NativeModelIdentity};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Contract label for this opt-in resident loop (not a TrainPlan schema).
 pub const NATIVE_RESIDENT_LOOP_CONTRACT: &str = "native-resident-loop-v1";
+
+static NEXT_MODEL_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+const GRADIENT_PATCH_WGSL: &str = r"// spirula-shader: native-update version: 1
+struct Params { words: array<vec4<u32>, 8> }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> gradients: array<u32>;
+@group(0) @binding(2) var<storage, read_write> state: array<u32>;
+override RESIDENT_GRADIENT_PATCH: u32;
+
+@compute @workgroup_size(64)
+fn native_update(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let row = invocation.x;
+    let count = params.words[0].x;
+    let capacity = params.words[0].y;
+    let width = params.words[0].z;
+    if row >= capacity || RESIDENT_GRADIENT_PATCH != 1u { return; }
+    let gradient_start = row * (4u * width + 4u) + width;
+    for (var column = 0u; column < width; column++) {
+        var value = 0u;
+        if row < count { value = gradients[row * width + column]; }
+        state[gradient_start + column] = value;
+    }
+}
+";
 
 fn label(kind: &str, name: &str) -> ResourceLabel {
     ResourceLabel::parse(&format!("spirula:train:{kind}:{name}")).expect("label")
@@ -100,9 +127,13 @@ pub struct NativeResidentLoop {
     context_id: ContextId,
     generation: ContextGeneration,
     identity: NativeModelIdentity,
+    model_generation: u64,
     capacity: usize,
     count: usize,
     row_floats: usize,
+    sh_color_floats: usize,
+    allocated_color_extent_valid: bool,
+    bounds: NativeUpdateBounds,
     packed_bytes: u64,
     /// Ping-pong slots; `current` indexes the buffer holding the latest GPU state.
     slots: [BufferHandle; 2],
@@ -144,11 +175,17 @@ impl NativeResidentLoop {
         self.packed_bytes
     }
 
-    /// Peak GPU bytes while both ping-pong slots + uniform + staging coexist.
+    /// Capture before producing gradients from the current device model.
+    /// Updates, restores and publication invalidate previously captured values.
+    pub fn device_model_generation(&self) -> u64 {
+        self.model_generation
+    }
+
+    /// GPU budget for two state slots, one full-size staging buffer and overhead.
     pub fn resident_gpu_peak_bytes(model: &ReferenceSplatModel) -> Result<u64, DomainError> {
         let b = NativeUpdateBounds::for_model(model)?;
         b.packed_bytes
-            .checked_mul(2)
+            .checked_mul(3)
             .and_then(|v| v.checked_add(128 + 4096))
             .ok_or_else(|| error("resident GPU peak overflow"))
     }
@@ -257,8 +294,6 @@ impl NativeResidentLoop {
                 usage: BufferUsage::STORAGE_COPY,
             })?;
             ctx.upload_buffer(&a, 0, &packed)?;
-            // Seed the alternate slot so a failed first swap still has valid bytes.
-            ctx.upload_buffer(&b, 0, &packed)?;
             let submission = ctx.submit()?;
             ctx.wait(submission, Some(Duration::from_secs(30)))?;
             Ok((a, b))
@@ -277,9 +312,19 @@ impl NativeResidentLoop {
             context_id: device.context_id(),
             generation: device.generation(),
             identity,
+            model_generation: NEXT_MODEL_GENERATION.fetch_add(1, Ordering::Relaxed),
             capacity: model.layout().capacity(),
             count: model.layout().count(),
             row_floats: 14 + model.layout().basis().row_floats(),
+            sh_color_floats: 3 * model.layout().basis().sh_cells(),
+            allocated_color_extent_valid: NativeFp32UpdateConfig {
+                color_trust: false,
+                plain_color_extent: NativePlainColorExtent::AllocatedRows,
+                ..config
+            }
+            .validate_color_extent(model)
+            .is_ok(),
+            bounds,
             packed_bytes,
             slots: [slot_a, slot_b],
             current: 0,
@@ -287,13 +332,13 @@ impl NativeResidentLoop {
             continuable: true,
             device_state_dirty: false,
             stats: NativeResidentTransferStats {
-                uploads: 2,
-                upload_bytes: packed_bytes * 2,
+                uploads: 1,
+                upload_bytes: packed_bytes,
                 readbacks: 0,
                 readback_bytes: 0,
                 submits: 1,
                 waits: 1,
-                full_state_uploads: 2,
+                full_state_uploads: 1,
                 gradient_uploads: 0,
             },
             cold_bind_ms: Some(cold_ms),
@@ -373,8 +418,83 @@ impl NativeResidentLoop {
         if bounds.packed_bytes != self.packed_bytes {
             return Err(error("resident packed_bytes drift"));
         }
+        let _ = optimizer; // bind/write already established identity
+        self.update_packed(ctx, None, bounds, config, budget, cancel)
+    }
+
+    /// Update with GPU-produced, finite FP32 data gradients in active-row order.
+    /// Each row contains mean XYZ, quaternion WXYZ, log-scale XYZ, opacity
+    /// logit, DC RGB, then the model's SH/SB row. The dense data starts at byte
+    /// zero of a storage buffer. Inactive gradient lanes are cleared on device.
+    /// The producer must submit its writes on this context before calling and
+    /// pass the generation it captured for the model used to compute them.
+    pub fn update_from_device_gradients(
+        &mut self,
+        ctx: &mut GpuContext,
+        model_generation: u64,
+        gradients: &BufferHandle,
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+    ) -> Result<NativeResidentStepReport, DomainError> {
+        self.ensure_device(ctx)?;
+        cancel.check()?;
+        if model_generation != self.model_generation {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "generation",
+                "resident gradients belong to a different model generation",
+            ));
+        }
+        if gradients.context_id() != self.context_id || gradients.generation() != self.generation {
+            return Err(err(
+                ErrorCode::DeviceLost,
+                "gradients",
+                "resident gradient buffer is stale or cross-context",
+            ));
+        }
+        if self.slots.iter().any(|slot| slot.id() == gradients.id()) {
+            return Err(error("resident gradient buffer aliases optimizer state"));
+        }
+        let pending = ctx.pending_resource_counts();
+        if pending.commands != 0
+            || pending.buffers != 0
+            || pending.textures != 0
+            || pending.stagings != 0
+        {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "queue",
+                "resident device gradient update requires empty unsubmitted queue",
+            ));
+        }
+        config.validate()?;
+        if !config.color_trust
+            && config.plain_color_extent == NativePlainColorExtent::AllocatedRows
+            && !self.allocated_color_extent_valid
+        {
+            return Err(error(
+                "plain color allocated extent does not contain whole SB lobes",
+            ));
+        }
+        self.update_packed(ctx, Some(gradients), self.bounds, config, budget, cancel)
+    }
+
+    fn update_packed(
+        &mut self,
+        ctx: &mut GpuContext,
+        device_gradients: Option<&BufferHandle>,
+        bounds: NativeUpdateBounds,
+        config: NativeFp32UpdateConfig,
+        budget: NativeUpdateBudget,
+        cancel: &CancelToken,
+    ) -> Result<NativeResidentStepReport, DomainError> {
         let account = ctx.resource_accounting();
-        let step_peak = self.packed_bytes.saturating_add(128 + 2048);
+        let step_peak = if device_gradients.is_some() {
+            128 + 2048
+        } else {
+            self.packed_bytes.saturating_add(128 + 2048)
+        };
         if account
             .current_bytes
             .checked_add(step_peak)
@@ -388,7 +508,6 @@ impl NativeResidentLoop {
                 "resident update exceeds GPU budget",
             ));
         }
-        let _ = optimizer; // bind/write already established identity
         let t0 = Instant::now();
         let input = self.slots[self.current].clone();
         let output_idx = 1 - self.current;
@@ -415,15 +534,14 @@ impl NativeResidentLoop {
                 | u32::from(config.per_splat_steps) << 3
                 | u32::from(config.zero_grad) << 4
                 | u32::from(config.reg_rendered_only) << 5
-                | u32::from(
-                    config.plain_color_extent == crate::NativePlainColorExtent::AllocatedRows,
-                ) << 6;
+                | u32::from(config.plain_color_extent == NativePlainColorExtent::AllocatedRows)
+                    << 6;
             let cap = self.capacity as u32;
             for (i, v) in [
                 self.count as u32,
                 cap,
                 self.row_floats as u32,
-                3 * model.layout().basis().sh_cells() as u32,
+                self.sh_color_floats as u32,
                 flags,
                 config.scalar_step as u32,
                 0,
@@ -440,6 +558,25 @@ impl NativeResidentLoop {
             ctx.upload_buffer(&params, 0, &bytes)?;
             self.stats.uploads += 1;
             self.stats.upload_bytes += 128;
+            cancel.check()?;
+            if let Some(gradients) = device_gradients {
+                let patch = ctx.obtain_compute_pipeline(ComputePipelineDesc {
+                    source: GRADIENT_PATCH_WGSL.to_owned(),
+                    entry_point: "native_update".to_owned(),
+                    spec: SpecConstants::single("RESIDENT_GRADIENT_PATCH", 1),
+                    bind_layout_version: 1,
+                    label: label("pipeline", "native-update-resident-gradient-patch"),
+                })?;
+                ctx.dispatch_native_update(
+                    &patch,
+                    &params,
+                    gradients,
+                    &input,
+                    (self.count * self.row_floats * 4) as u64,
+                    self.packed_bytes,
+                    cap,
+                )?;
+            }
             cancel.check()?;
             ctx.dispatch_native_update(
                 &pipeline,
@@ -460,6 +597,7 @@ impl NativeResidentLoop {
         match result {
             Ok(()) => {
                 self.current = output_idx;
+                self.model_generation = NEXT_MODEL_GENERATION.fetch_add(1, Ordering::Relaxed);
                 self.device_state_dirty = true;
                 Ok(NativeResidentStepReport {
                     bounds,
@@ -507,7 +645,7 @@ impl NativeResidentLoop {
         })
     }
 
-    /// Restore GPU slots from a snapshot after a non-continuable fault.
+    /// Restore the initial current slot from a snapshot after a non-continuable fault.
     pub fn restore(
         &mut self,
         ctx: &mut GpuContext,
@@ -537,22 +675,22 @@ impl NativeResidentLoop {
         cancel.check()?;
         let result = (|| {
             ctx.upload_buffer(&self.slots[0], 0, &snap.packed)?;
-            ctx.upload_buffer(&self.slots[1], 0, &snap.packed)?;
+            self.stats.uploads += 1;
+            self.stats.upload_bytes += self.packed_bytes;
+            self.stats.full_state_uploads += 1;
             let submission = ctx.submit()?;
+            self.stats.submits += 1;
             ctx.wait(submission, Some(Duration::from_secs(30)))?;
+            self.stats.waits += 1;
             Ok(())
         })();
         match result {
             Ok(()) => {
                 self.current = 0;
+                self.model_generation = NEXT_MODEL_GENERATION.fetch_add(1, Ordering::Relaxed);
                 self.radii = snap.radii.clone();
                 self.continuable = true;
                 self.device_state_dirty = false;
-                self.stats.uploads += 2;
-                self.stats.upload_bytes += self.packed_bytes * 2;
-                self.stats.full_state_uploads += 2;
-                self.stats.submits += 1;
-                self.stats.waits += 1;
                 Ok(())
             }
             Err(e) => {
@@ -577,6 +715,7 @@ impl NativeResidentLoop {
         cancel.check()?;
         let snap = self.snapshot(ctx, cancel)?;
         optimizer.commit_resident(model, grad, &snap.packed, &snap.radii, config, cancel)?;
+        self.model_generation = NEXT_MODEL_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.device_state_dirty = false;
         Ok(())
     }

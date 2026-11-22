@@ -78,7 +78,9 @@ Vulkan runtime dependency is introduced into Rust.
   record is 17 little-endian words: pixel xy, axial depth, ray depth, radii xy,
   covariance xx/xy/yy, opacity, tile bounds xmin/ymin/xmax/ymax, inclusive count,
   status (0 culled, 1 visible, 2 invalid), normalized view radius. Float values use f32 bit patterns.
-  Nonfinite covariance/determinant/depth is rejected, not published.
+  Nonfinite covariance or depth is rejected. Finite bounds wholly outside the
+  image are culled before determinant evaluation. A potentially visible row
+  with a nonfinite determinant is rejected.
   GPU ray length is clamped up to axial depth against downward f32 roundoff.
 - Camera header is 32 f32 words (view rotation 9, world camera translation 3,
   intrinsics 4, width/height/tile/cutoff, padding); splats follow in P4-F02's

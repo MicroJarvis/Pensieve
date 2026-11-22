@@ -19,6 +19,7 @@ pub mod pipeline;
 pub mod present;
 pub mod resource;
 pub mod smoke;
+mod timing;
 
 pub use adapter::{
     AdapterCapabilities, AdapterClass, AdapterIdentity, AdapterLimits, AdapterSelection,
@@ -40,15 +41,15 @@ pub use pipeline::{
     AFFINE_U32_BIND_LAYOUT_VERSION, AFFINE_U32_BIND_LAYOUT_VERSION_V2, AFFINE_U32_ENTRY,
     AFFINE_U32_NAME, AFFINE_U32_PARAMS_BYTES, AFFINE_U32_VERSION, AFFINE_U32_WGSL,
     AFFINE_U32_WORKGROUP_SIZE, AffineU32Params, ComputePipelineDesc, ComputePipelineHandle,
-    PipelineCacheStats, PipelineKey, ShaderHeader, SpecConstants, affine_bind_layout_supported,
-    cpu_affine_u32, parse_shader_header,
+    PipelineCacheStats, PipelineKey, ShaderHeader, SortRadixDispatch, SpecConstants,
+    affine_bind_layout_supported, cpu_affine_u32, parse_shader_header,
 };
 pub use present::{assert_presentation_cleanup, produce_probe_rgba_frame};
 pub use resource::{
     BufferDesc, BufferHandle, BufferUsage, COPY_BUFFER_ALIGNMENT, COPY_BYTES_PER_ROW_ALIGNMENT,
-    PendingResourceCounts, RESOURCE_ACCOUNT_SOURCE, ReadbackTicket, ResourceAccountingSnapshot,
-    ResourceLabel, SubmissionHandle, Texture2dDesc, TextureFormat, TextureHandle, TextureUsage,
-    rgba8_bytes_per_row, rgba8_logical_bytes, rgba8_padded_bytes,
+    GpuWorkCounters, PendingResourceCounts, RESOURCE_ACCOUNT_SOURCE, ReadbackTicket,
+    ResourceAccountingSnapshot, ResourceLabel, SubmissionHandle, Texture2dDesc, TextureFormat,
+    TextureHandle, TextureUsage, rgba8_bytes_per_row, rgba8_logical_bytes, rgba8_padded_bytes,
 };
 pub use smoke::{
     SURFACE_SMOKE_ENV, SmokeKind, SmokeReport, SmokeStatus, format_smoke_report,
@@ -56,3 +57,4 @@ pub use smoke::{
     run_compute_smoke, run_compute_smoke_on_context, run_compute_smoke_repeat, run_surface_smoke,
     run_surface_smoke_gated, smoke_exit_code,
 };
+pub use timing::{GpuStageTiming, GpuStageTimingReport};

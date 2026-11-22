@@ -201,15 +201,24 @@ pub fn run_action(action: CliAction) -> CliExit {
                 eval_mode,
                 eval_interval,
                 diagnostic_eval_index,
-            } => run_train_configured_native(
-                dataset,
-                steps,
-                seed,
-                config,
-                eval_mode,
-                eval_interval,
-                diagnostic_eval_index,
-            ),
+                memory_budget_bytes,
+            } => {
+                let mut request = ConfiguredNativeTrainRequest {
+                    dataset,
+                    config_path: config,
+                    steps,
+                    seed,
+                    eval_mode,
+                    eval_interval,
+                    diagnostic_eval_index,
+                    budgets: Default::default(),
+                };
+                if let Some(bytes) = memory_budget_bytes {
+                    request.budgets.max_host_bytes = bytes;
+                    request.budgets.max_gpu_bytes = bytes;
+                }
+                run_train_configured_native(request)
+            }
         },
         CliAction::TrainNativeOwner {
             dataset,
@@ -222,15 +231,7 @@ pub fn run_action(action: CliAction) -> CliExit {
     }
 }
 
-fn run_train_configured_native(
-    dataset: PathBuf,
-    steps: Option<u64>,
-    seed: Option<u64>,
-    config: Option<PathBuf>,
-    eval_mode: Option<String>,
-    eval_interval: Option<i32>,
-    diagnostic_eval_index: Option<usize>,
-) -> CliExit {
+fn run_train_configured_native(request: ConfiguredNativeTrainRequest) -> CliExit {
     signals::install();
     let cancel = CancelToken::new();
     let watch = cancel.clone();
@@ -249,16 +250,6 @@ fn run_train_configured_native(
 
     let out = OutputSink::start(OUTPUT_QUEUE_CAPACITY);
     let output_failed = std::sync::atomic::AtomicBool::new(false);
-    let request = ConfiguredNativeTrainRequest {
-        dataset,
-        config_path: config,
-        steps,
-        seed,
-        eval_mode,
-        eval_interval,
-        diagnostic_eval_index,
-        budgets: Default::default(),
-    };
     let result = run_configured_native_train(request, &cancel, |event| {
         if !out.try_write_line(event.json_line()) {
             output_failed.store(true, std::sync::atomic::Ordering::Relaxed);

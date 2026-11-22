@@ -101,7 +101,8 @@ fn pinned_native_projection_normalizes_stored_wxyz_forward_and_vjp() {
         &token,
     )
     .unwrap();
-    let request = source.snapshot(&token).unwrap();
+    let identity = source.model_identity(&token).unwrap();
+    let request = source.snapshot(identity, &token).unwrap();
     let bins = CpuTileBuilder::build(&request, Default::default()).unwrap();
     let native = values(&c["screen"]);
     let upstream = values(&c["screen_gradient"]);

@@ -1,18 +1,73 @@
 //! Bounded native training worker stepping (train-owned loop semantics).
 
 use spirula_core::{CancelReason, CancelToken, ErrorCode, TrainConfig};
-use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_colmap_dataset};
+use spirula_io::{
+    BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, TempHarness, load_colmap_dataset,
+};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, NativeTrainingWorker,
     NativeTrainingWorkerBackend, TrainPlanRequest, preflight_native_training_worker,
     resolve_train_plan,
 };
+use std::fs;
 use std::path::PathBuf;
 
 fn dataset() -> spirula_io::ParsedDataset {
     let root =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
     load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap()
+}
+
+fn geometry_fixture_depth() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/images/ft4_geometry_depth_64x48.png")
+}
+
+fn geometry_fixture_normal() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/images/ft4_geometry_normal_64x48.png")
+}
+
+fn prepared_tiny_with_aux(with_depth: bool, with_normal: bool) -> (PreparedDataset, TempHarness) {
+    let tiny =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
+    let temp = TempHarness::new().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("images")).unwrap();
+    for name in ["cameras.txt", "images.txt", "points3D.txt"] {
+        fs::copy(tiny.join(name), root.join(name)).unwrap();
+    }
+    fs::copy(tiny.join("images/tiny.png"), root.join("images/tiny.png")).unwrap();
+    if with_depth {
+        fs::create_dir_all(root.join("depths")).unwrap();
+        fs::copy(geometry_fixture_depth(), root.join("depths/tiny.png")).unwrap();
+    }
+    if with_normal {
+        fs::create_dir_all(root.join("normals")).unwrap();
+        fs::copy(geometry_fixture_normal(), root.join("normals/tiny.png")).unwrap();
+    }
+    let parsed = load_colmap_dataset(root, &ColmapLoadConfig::default(), None).unwrap();
+    let prepared = PreparedDataset::prepare(parsed, &CancelToken::new()).unwrap();
+    (prepared, temp)
+}
+
+fn geometry_owner_config() -> TrainConfig {
+    let mut config = owner_config();
+    config.use_ppisp = true;
+    config.use_bilateral_grid = true;
+    config.use_bilateral_grid_for_geometry = true;
+    config.use_adagrad_bilagrid_optim = true;
+    config.bilagrid_shape_geometry = [8, 8, 4];
+    config.bilagrid_tv_loss_weight_geometry = 10.0;
+    config.num_loss_scales = 0;
+    config.warp_to_pinhole = false;
+    config.warp_spherical_to_pinhole = false;
+    config.image_color_gamut = "Rec.709".into();
+    config.image_color_is_linear = Some(false);
+    config.splat_color_gamut = "Rec.709".into();
+    config.splat_color_is_linear = Some(false);
+    config.exif_orientation = "none".into();
+    config
 }
 
 fn owner_config() -> TrainConfig {
@@ -31,6 +86,9 @@ fn owner_config() -> TrainConfig {
         progressive_resolution: false,
         progressive_splat_budget: false,
         scale_init: Some(0.3),
+        use_ppisp: false,
+        use_bilateral_grid: false,
+        use_bilateral_grid_for_geometry: false,
         ..Default::default()
     }
 }
@@ -122,23 +180,260 @@ fn cancel_before_step_leaves_committed_zero() {
 }
 
 #[test]
-fn fused_config_fails_construction_without_commits() {
+fn fused_config_constructs_without_rewriting_effective_flag() {
     let cancel = CancelToken::new();
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
     let mut config = owner_config();
     config.use_fused_proj_bwd_optim = true;
-    let plan = plan_for(&prepared, owner_config());
+    let plan = plan_for(&prepared, config.clone());
     config.primitive = plan.resolved.primitive.clone();
-    match NativeTrainingWorker::try_new(
+    let worker = NativeTrainingWorker::try_new(
         plan,
-        config,
+        config.clone(),
         prepared,
-        BoundedLoaderConfig::default(),
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
         NativeModelOwnerBudgets::default(),
         1,
         &cancel,
-    ) {
-        Ok(_) => panic!("fused owner config must fail construction"),
-        Err(error) => assert_ne!(error.code(), ErrorCode::Canceled),
+    )
+    .expect("FT6 admits fused=true");
+    assert!(config.use_fused_proj_bwd_optim);
+    assert_eq!(worker.committed_steps(), 0);
+}
+
+#[test]
+fn default_rgb_appearance_cpu_step_commits() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let mut config = owner_config();
+    config.use_ppisp = true;
+    config.use_bilateral_grid = true;
+    config.depth_supervision_weight = 0.0;
+    config.normal_supervision_weight = 0.0;
+    let plan = plan_for(&prepared, config.clone());
+    preflight_native_training_worker(
+        &plan,
+        &prepared,
+        &config,
+        &NativeModelOwnerBudgets::default(),
+        1,
+        &cancel,
+    )
+    .unwrap();
+    let mut worker = NativeTrainingWorker::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        NativeModelOwnerBudgets::default(),
+        1,
+        &cancel,
+    )
+    .unwrap();
+    worker
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    assert_eq!(worker.committed_steps(), 1);
+    assert!(worker.owner().appearance().is_some());
+}
+
+#[test]
+fn depth_geometry_grid_cpu_step_commits_and_updates() {
+    let cancel = CancelToken::new();
+    let (prepared, _tmp) = prepared_tiny_with_aux(true, false);
+    let mut config = geometry_owner_config();
+    config.load_depths = true;
+    config.load_normals = true;
+    config.depth_supervision_weight = 0.1;
+    config.normal_supervision_weight = 0.0;
+    config.bilagrid_adagrad_depth_lr = 0.04;
+    config.input_depth_is_ray_depth = Some(false);
+    let plan = plan_for(&prepared, config.clone());
+    preflight_native_training_worker(
+        &plan,
+        &prepared,
+        &config,
+        &NativeModelOwnerBudgets::default(),
+        4,
+        &cancel,
+    )
+    .unwrap();
+    let mut worker = NativeTrainingWorker::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        NativeModelOwnerBudgets::default(),
+        4,
+        &cancel,
+    )
+    .unwrap();
+    assert!(worker.owner().depth_geometry().is_some());
+    assert!(worker.owner().depth_geometry().unwrap().grid_enabled());
+    worker
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    assert_eq!(worker.committed_steps(), 1);
+    {
+        let depth = worker.owner().depth_geometry().unwrap();
+        // C++ first step: supervision_warmup keeps weight 0 → grid/accum stay zero;
+        // scalar still latches inverse-median of ray-converted GT.
+        assert!(depth.grid().iter().all(|&v| v == 0.0));
+        assert!(depth.grid_accum().iter().all(|&v| v == 0.0));
+        let expected_scalar = f32::from_bits(0x3b987ca2);
+        assert!(
+            depth
+                .scalars()
+                .iter()
+                .any(|s| (*s - expected_scalar).abs() < 1e-6),
+            "depth scalars should latch C++ inverse-median; got {:?}",
+            depth.scalars()
+        );
     }
+    for _ in 0..3 {
+        worker
+            .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+            .unwrap();
+    }
+    assert_eq!(worker.committed_steps(), 4);
+    let depth = worker.owner().depth_geometry().unwrap();
+    assert_eq!(depth.grid().len(), 512);
+    assert_eq!(depth.grid().len(), depth.grid_accum().len());
+    assert!(depth.grid().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn normal_geometry_grid_on_and_off_cpu_steps() {
+    let cancel = CancelToken::new();
+    for grid_on in [true, false] {
+        let (prepared, _tmp) = prepared_tiny_with_aux(false, true);
+        let mut config = geometry_owner_config();
+        config.load_normals = true;
+        config.normal_supervision_weight = 0.01;
+        config.median_normal_supervision_weight = 0.0;
+        config.use_bilateral_grid_for_geometry = grid_on;
+        config.bilagrid_adagrad_normal_lr = 0.01;
+        let plan = plan_for(&prepared, config.clone());
+        preflight_native_training_worker(
+            &plan,
+            &prepared,
+            &config,
+            &NativeModelOwnerBudgets::default(),
+            4,
+            &cancel,
+        )
+        .unwrap();
+        let mut worker = NativeTrainingWorker::try_new(
+            plan,
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            4,
+            &cancel,
+        )
+        .unwrap();
+        assert!(worker.owner().normal_geometry().is_some());
+        assert_eq!(
+            worker.owner().normal_geometry().unwrap().grid_enabled(),
+            grid_on
+        );
+        for _ in 0..4 {
+            worker
+                .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+                .unwrap();
+        }
+        assert_eq!(worker.committed_steps(), 4);
+        let normal = worker.owner().normal_geometry().unwrap();
+        if grid_on {
+            assert_eq!(normal.grid().len(), 768);
+            assert_eq!(normal.grid().len(), normal.grid_accum().len());
+            assert!(normal.grid().iter().all(|v| v.is_finite()));
+        } else {
+            assert!(normal.grid().is_empty());
+        }
+    }
+}
+
+#[test]
+fn depth_and_normal_geometry_together_cpu_steps() {
+    let cancel = CancelToken::new();
+    let (prepared, _tmp) = prepared_tiny_with_aux(true, true);
+    let mut config = geometry_owner_config();
+    config.load_depths = true;
+    config.load_normals = true;
+    config.depth_supervision_weight = 0.1;
+    config.normal_supervision_weight = 0.01;
+    config.bilagrid_adagrad_depth_lr = 0.04;
+    config.bilagrid_adagrad_normal_lr = 0.01;
+    config.input_depth_is_ray_depth = Some(false);
+    let plan = plan_for(&prepared, config.clone());
+    preflight_native_training_worker(
+        &plan,
+        &prepared,
+        &config,
+        &NativeModelOwnerBudgets::default(),
+        4,
+        &cancel,
+    )
+    .unwrap();
+    let mut worker = NativeTrainingWorker::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        NativeModelOwnerBudgets::default(),
+        4,
+        &cancel,
+    )
+    .unwrap();
+    assert!(worker.owner().depth_geometry().is_some());
+    assert!(worker.owner().normal_geometry().is_some());
+    for _ in 0..4 {
+        worker
+            .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+            .unwrap();
+    }
+    assert_eq!(worker.committed_steps(), 4);
+    assert_eq!(worker.owner().depth_geometry().unwrap().grid().len(), 512);
+    assert_eq!(worker.owner().normal_geometry().unwrap().grid().len(), 768);
+}
+
+#[test]
+fn missing_normal_sidecar_stays_inert_with_default_weight() {
+    let cancel = CancelToken::new();
+    let (prepared, _tmp) = prepared_tiny_with_aux(false, false);
+    let mut config = geometry_owner_config();
+    config.load_normals = true;
+    config.normal_supervision_weight = 0.01;
+    let plan = plan_for(&prepared, config.clone());
+    let worker = NativeTrainingWorker::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        NativeModelOwnerBudgets::default(),
+        1,
+        &cancel,
+    )
+    .unwrap();
+    assert!(worker.owner().normal_geometry().is_none());
 }

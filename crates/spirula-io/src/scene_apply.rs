@@ -4,9 +4,9 @@
 //! `ColmapParser.cpp` centering; `DatasetCommon.cpp` `compute_normalized_transform`.
 
 use spirula_core::{
-    CenterMode, ContextKey, DomainError, ErrorCode, ResolvedCenter, SceneTransform, mat3_row_major,
-    resolve_scene_center, try_inverse, try_mat_vec, try_mat3_row_major, try_vec_scale, try_vec3,
-    vec3_array,
+    CancelToken, CenterMode, ContextKey, DomainError, ErrorCode, ResolvedCenter, SceneTransform,
+    mat3_row_major, resolve_scene_center, try_inverse, try_mat_vec, try_mat3_row_major,
+    try_vec_scale, try_vec3, vec3_array,
 };
 
 use crate::colmap::types::{ColmapPoints3D, LoadedFrame, ParsedDataset};
@@ -230,6 +230,54 @@ pub fn apply_scene_transform_to_dataset(
         point.xyz = vec3_array(&transform.apply(p)?);
     }
     Ok(())
+}
+
+impl ParsedDataset {
+    pub fn with_training_relative_scale(
+        mut self,
+        scale: f32,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        cancel.check()?;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(err(
+                ErrorCode::ValueOutOfRange,
+                "relative_scale",
+                "relative_scale must be finite and positive",
+            ));
+        }
+        for frame in &mut self.frames {
+            cancel.check()?;
+            for index in [3, 7, 11] {
+                let scaled = frame.c2w[index] as f32 * scale;
+                if !scaled.is_finite() {
+                    return Err(err(
+                        ErrorCode::ValueOutOfRange,
+                        "relative_scale",
+                        "relative_scale overflows camera translation",
+                    ));
+                }
+                frame.c2w[index] = f64::from(scaled);
+            }
+        }
+        for chunk in self.points.points.chunks_mut(256) {
+            cancel.check()?;
+            for point in chunk {
+                for coord in &mut point.xyz {
+                    *coord *= f64::from(scale);
+                    if !(*coord as f32).is_finite() {
+                        return Err(err(
+                            ErrorCode::ValueOutOfRange,
+                            "relative_scale",
+                            "relative_scale overflows optimizer input coordinates",
+                        ));
+                    }
+                }
+            }
+        }
+        cancel.check()?;
+        Ok(self)
+    }
 }
 
 fn parse_center(

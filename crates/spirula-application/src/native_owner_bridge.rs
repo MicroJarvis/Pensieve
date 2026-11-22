@@ -6,20 +6,56 @@
 //! machine — callers (CLI/UI) feed terminal outcomes into the existing
 //! application owner. Path-based entry
 //! [`run_native_owner_bridge_from_dataset`] keeps IO/GPU behind this crate.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
-use spirula_gpu::{CapabilityRequest, GpuContext};
+use spirula_gpu::{CapabilityRequest, GpuContext, GpuWorkCounters};
 use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_dataset_budgeted};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeFixedViewEval, NativeModelOwnerBudgets,
-    NativeModelOwnerStepResult, NativeTrainingWorker, NativeTrainingWorkerBackend, TrainPlan,
-    TrainPlanRequest, preflight_native_training_worker, resolve_train_plan,
+    NativeModelOwnerStepResult, NativeTrainingWorker, NativeTrainingWorkerBackend,
+    ProjBwdOptimExecutionReport, TrainPlan, TrainPlanRequest, preflight_native_training_worker,
+    resolve_proj_bwd_optim_execution, resolve_train_plan,
+};
+
+use crate::native_train_artifacts::{
+    HeldOutEvaluation, HeldOutViewMetrics, NativeTrainArtifacts, eval_storage_error, model_hex,
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
-pub const NATIVE_OWNER_BRIDGE_CONTRACT: &str = "native-owner-session-bridge-v4";
+///
+/// v5 adds truthful fused requested vs executed projection-bwd+optim fields on
+/// [`NativeOwnerBridgeEvent::Started`] (FT6 / S11.2).
+pub const NATIVE_OWNER_BRIDGE_CONTRACT: &str = "native-owner-session-bridge-v5";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeGpuStepWork {
+    pub transfers: GpuWorkCounters,
+    pub pipeline_hits: u64,
+    pub pipeline_misses: u64,
+    pub pipeline_build_ns: u64,
+    pub retained_optimizer_device_bytes: u64,
+}
+
+impl NativeGpuStepWork {
+    fn json(self) -> String {
+        let GpuWorkCounters {
+            upload_bytes,
+            readback_bytes,
+            submissions,
+            waits,
+            readback_maps,
+        } = self.transfers;
+        format!(
+            "{{\"upload_bytes\":{upload_bytes},\"readback_bytes\":{readback_bytes},\"submissions\":{submissions},\"waits\":{waits},\"readback_maps\":{readback_maps},\"pipeline_hits\":{},\"pipeline_misses\":{},\"pipeline_build_ns\":{},\"retained_optimizer_device_bytes\":{}}}",
+            self.pipeline_hits,
+            self.pipeline_misses,
+            self.pipeline_build_ns,
+            self.retained_optimizer_device_bytes
+        )
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -28,7 +64,7 @@ thread_local! {
     static EVAL_PENDING_AFTER_SETTLE: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
 }
 
-fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
+pub(crate) fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
         .expect("native owner bridge error")
         .with_context(ContextKey::Field, field)
@@ -69,6 +105,12 @@ pub enum NativeOwnerBridgeEvent {
         prepared_digest: String,
         max_steps: u64,
         mode: NativeOwnerBridgeMode,
+        /// Effective `use_fused_proj_bwd_optim` label (`fused` / `split`).
+        proj_bwd_optim_requested: &'static str,
+        /// Implementation actually run (explicit split path for FT6 FP32).
+        proj_bwd_optim_executed: &'static str,
+        /// Short difference note when requested fused uses split execution.
+        proj_bwd_optim_note: &'static str,
     },
     StepCommitted {
         step_index: u64,
@@ -80,6 +122,7 @@ pub enum NativeOwnerBridgeEvent {
         splats: u64,
         active_sh: i32,
         elapsed_ms: u64,
+        gpu_work: Option<NativeGpuStepWork>,
     },
     /// One requested held-out view at the actual final committed endpoint.
     /// No image payload is retained. This remains a restricted diagnostic.
@@ -87,6 +130,15 @@ pub enum NativeOwnerBridgeEvent {
         result: NativeFixedViewEval,
         training_elapsed_ms: u64,
         eval_elapsed_ms: u64,
+    },
+    HeldOutEvaluated {
+        evaluation: HeldOutEvaluation,
+    },
+    ArtifactSaved {
+        steps_committed: u64,
+        model_identity: spirula_render::NativeModelIdentity,
+        path: PathBuf,
+        save_elapsed_ms: u64,
     },
     Failed {
         after_steps: u64,
@@ -116,6 +168,20 @@ pub enum NativeOwnerBridgeEvent {
         lifecycle_retained_bytes: u64,
         sampler_peak_bytes: u64,
         trace_sink_bytes: u64,
+        /// Level-1 packed retained between steps (0 for quantization_level=0).
+        level1_packed_retained_bytes: u64,
+        /// Candidate packed allocation staged beside live packed (0 for q0).
+        level1_packed_candidate_bytes: u64,
+        /// Peak for live packed + candidate + tile staging (excludes FP32 owners).
+        level1_packed_peak_bytes: u64,
+        /// Physical-capacity FP32 model/optimizer buffers still retained for split update.
+        fp32_full_capacity_buffers_retained: bool,
+        /// User `cap_max` retained in the effective config / digest.
+        logical_cap_max: u64,
+        /// Physical model/optimizer/packed row count after growth-disabled q1 fit.
+        allocated_capacity: u64,
+        /// True when q1 + refine_every=0 sized physical rows to initialized count.
+        growth_disabled_q1_physical_fit: bool,
     },
 }
 
@@ -137,8 +203,11 @@ impl NativeOwnerBridgeEvent {
                 prepared_digest,
                 max_steps,
                 mode,
+                proj_bwd_optim_requested,
+                proj_bwd_optim_executed,
+                proj_bwd_optim_note,
             } => format!(
-                "{{\"event\":\"Started\",\"contract\":\"{}\",\"plan_digest\":\"{}\",\"prepared_digest\":\"{}\",\"max_steps\":{},\"mode\":\"{}\"}}\n",
+                "{{\"event\":\"Started\",\"contract\":\"{}\",\"plan_digest\":\"{}\",\"prepared_digest\":\"{}\",\"max_steps\":{},\"mode\":\"{}\",\"proj_bwd_optim_requested\":\"{}\",\"proj_bwd_optim_executed\":\"{}\",\"proj_bwd_optim_note\":\"{}\"}}\n",
                 json_escape(contract),
                 json_escape(plan_digest),
                 json_escape(prepared_digest),
@@ -146,7 +215,10 @@ impl NativeOwnerBridgeEvent {
                 match mode {
                     NativeOwnerBridgeMode::Gpu => "Gpu",
                     NativeOwnerBridgeMode::Cpu => "Cpu",
-                }
+                },
+                json_escape(proj_bwd_optim_requested),
+                json_escape(proj_bwd_optim_executed),
+                json_escape(proj_bwd_optim_note),
             ),
             Self::StepCommitted {
                 step_index,
@@ -158,14 +230,27 @@ impl NativeOwnerBridgeEvent {
                 splats,
                 active_sh,
                 elapsed_ms,
+                gpu_work,
             } => format!(
-                "{{\"event\":\"StepCommitted\",\"step_index\":{step_index},\"frame_index\":{frame_index},\"frame_indices\":{frame_indices:?},\"epoch\":{epoch},\"cursor\":{cursor},\"loss\":{},\"splats\":{splats},\"active_sh\":{active_sh},\"elapsed_ms\":{elapsed_ms}}}\n",
-                json_number(*loss)
+                "{{\"event\":\"StepCommitted\",\"step_index\":{step_index},\"frame_index\":{frame_index},\"frame_indices\":{frame_indices:?},\"epoch\":{epoch},\"cursor\":{cursor},\"loss\":{},\"splats\":{splats},\"active_sh\":{active_sh},\"elapsed_ms\":{elapsed_ms},\"gpu_work\":{}}}\n",
+                json_number(*loss),
+                gpu_work.map_or_else(|| "null".into(), NativeGpuStepWork::json),
             ),
             Self::Failed { after_steps, error } => format!(
                 "{{\"event\":\"Failed\",\"after_steps\":{after_steps},\"code\":\"{}\",\"message\":\"{}\"}}\n",
                 json_escape(error.code().as_str()),
                 json_escape(error.message())
+            ),
+            Self::HeldOutEvaluated { evaluation } => evaluation.json_line(),
+            Self::ArtifactSaved {
+                steps_committed,
+                model_identity,
+                path,
+                save_elapsed_ms,
+            } => format!(
+                "{{\"event\":\"ArtifactSaved\",\"kind\":\"model-ply\",\"steps_committed\":{steps_committed},\"model_digest\":\"{}\",\"path\":\"{}\",\"save_elapsed_ms\":{save_elapsed_ms}}}\n",
+                model_hex(*model_identity),
+                json_escape(&path.to_string_lossy())
             ),
             Self::Evaluated {
                 result,
@@ -231,8 +316,15 @@ impl NativeOwnerBridgeEvent {
                 lifecycle_retained_bytes,
                 sampler_peak_bytes,
                 trace_sink_bytes,
+                level1_packed_retained_bytes,
+                level1_packed_candidate_bytes,
+                level1_packed_peak_bytes,
+                fp32_full_capacity_buffers_retained,
+                logical_cap_max,
+                allocated_capacity,
+                growth_disabled_q1_physical_fit,
             } => format!(
-                "{{\"event\":\"SetupAdmitted\",\"setup_peak_bytes\":{setup_peak_bytes},\"allowed_host_bytes\":{allowed_host_bytes},\"allowed_device_bytes\":{allowed_device_bytes},\"prepared_input_bytes\":{prepared_input_bytes},\"plan_config_bytes\":{plan_config_bytes},\"outer_config_bytes\":{outer_config_bytes},\"model_initialization_peak_bytes\":{model_initialization_peak_bytes},\"model_retained_bytes\":{model_retained_bytes},\"optimizer_retained_bytes\":{optimizer_retained_bytes},\"lifecycle_retained_bytes\":{lifecycle_retained_bytes},\"sampler_peak_bytes\":{sampler_peak_bytes},\"trace_sink_bytes\":{trace_sink_bytes}}}\n"
+                "{{\"event\":\"SetupAdmitted\",\"setup_peak_bytes\":{setup_peak_bytes},\"allowed_host_bytes\":{allowed_host_bytes},\"allowed_device_bytes\":{allowed_device_bytes},\"prepared_input_bytes\":{prepared_input_bytes},\"plan_config_bytes\":{plan_config_bytes},\"outer_config_bytes\":{outer_config_bytes},\"model_initialization_peak_bytes\":{model_initialization_peak_bytes},\"model_retained_bytes\":{model_retained_bytes},\"optimizer_retained_bytes\":{optimizer_retained_bytes},\"lifecycle_retained_bytes\":{lifecycle_retained_bytes},\"sampler_peak_bytes\":{sampler_peak_bytes},\"trace_sink_bytes\":{trace_sink_bytes},\"level1_packed_retained_bytes\":{level1_packed_retained_bytes},\"level1_packed_candidate_bytes\":{level1_packed_candidate_bytes},\"level1_packed_peak_bytes\":{level1_packed_peak_bytes},\"fp32_full_capacity_buffers_retained\":{fp32_full_capacity_buffers_retained},\"logical_cap_max\":{logical_cap_max},\"allocated_capacity\":{allocated_capacity},\"growth_disabled_q1_physical_fit\":{growth_disabled_q1_physical_fit}}}\n"
             ),
         }
     }
@@ -283,7 +375,7 @@ pub fn run_native_owner_bridge(
     cancel: &CancelToken,
     on_event: impl FnMut(&NativeOwnerBridgeEvent),
 ) -> Result<NativeOwnerBridgeReport, DomainError> {
-    run_bridge_inner(request, mode, None, cancel, on_event)
+    run_bridge_inner(request, mode, None, None, cancel, on_event)
 }
 
 /// Same owner loop, with one explicit held-out diagnostic before Finished.
@@ -295,24 +387,85 @@ pub fn run_native_owner_bridge_with_eval(
     cancel: &CancelToken,
     on_event: impl FnMut(&NativeOwnerBridgeEvent),
 ) -> Result<NativeOwnerBridgeReport, DomainError> {
-    run_bridge_inner(request, mode, Some(eval_index), cancel, on_event)
+    run_bridge_inner(request, mode, Some(eval_index), None, cancel, on_event)
+}
+
+pub(crate) fn run_native_owner_bridge_with_artifacts(
+    request: NativeOwnerBridgeRequest,
+    mode: NativeOwnerBridgeMode,
+    diagnostic_eval_index: Option<usize>,
+    output_directory: &Path,
+    cancel: &CancelToken,
+    on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<NativeOwnerBridgeReport, DomainError> {
+    run_bridge_inner(
+        request,
+        mode,
+        diagnostic_eval_index,
+        Some(output_directory),
+        cancel,
+        on_event,
+    )
 }
 
 fn run_bridge_inner(
     mut request: NativeOwnerBridgeRequest,
     mode: NativeOwnerBridgeMode,
     eval_index: Option<usize>,
+    output_directory: Option<&Path>,
     cancel: &CancelToken,
     mut on_event: impl FnMut(&NativeOwnerBridgeEvent),
 ) -> Result<NativeOwnerBridgeReport, DomainError> {
     preflight_native_owner_bridge(&request, cancel)?;
     let started = Instant::now();
+    let mut artifacts =
+        output_directory.map(|directory| NativeTrainArtifacts::new(directory, &request.config));
+    let dataset = request.prepared.dataset();
+    let common_eval = artifacts.is_some() && eval_index.is_none() && !dataset.split.eval.is_empty();
+    let saves = artifacts
+        .as_ref()
+        .map_or(0, |artifacts| artifacts.save_count(request.max_steps));
+    let refinement_configured = request.config.refine_every > 0;
+    let artifact_bytes = if let Some(artifacts) = artifacts.as_ref() {
+        let paths = artifacts
+            .retained_path_bound()
+            .checked_mul(saves + u64::from(common_eval) + 1)
+            .ok_or_else(eval_storage_error)?;
+        let paths_and_workspace = paths
+            .checked_add(if saves > 0 { 16 * 1024 } else { 0 })
+            .ok_or_else(eval_storage_error)?;
+        if common_eval {
+            dataset
+                .split
+                .eval
+                .iter()
+                .try_fold(paths_and_workspace, |bytes, &index| {
+                    cancel.check()?;
+                    let frame = dataset.frames.get(index).ok_or_else(|| {
+                        err(
+                            ErrorCode::IntegrityMismatch,
+                            "eval_index",
+                            "held-out index is out of range",
+                        )
+                    })?;
+                    bytes
+                        .checked_add(size_of::<HeldOutViewMetrics>() as u64)
+                        .and_then(|n| n.checked_add(frame.name.len() as u64))
+                        .ok_or_else(eval_storage_error)
+                })?
+        } else {
+            paths_and_workspace
+        }
+    } else {
+        0
+    };
     // Bound transcript retention before starting, rather than growing a Vec
     // throughout an arbitrarily long run. Borrowed dataset and callbacks/JSON
     // have their existing separate ownership boundaries.
     let count = usize::try_from(request.max_steps)
         .ok()
         .and_then(|n| n.checked_add(3))
+        .and_then(|n| n.checked_add(usize::try_from(saves).ok()?))
         .ok_or_else(|| {
             err(
                 ErrorCode::AllocationFailed,
@@ -380,6 +533,9 @@ fn run_bridge_inner(
                 "event payload overflow",
             )
         })? as u64;
+    let event_bytes = event_bytes
+        .checked_add(artifact_bytes)
+        .ok_or_else(eval_storage_error)?;
     request.budgets.max_host_bytes = request
         .budgets
         .max_host_bytes
@@ -430,13 +586,14 @@ fn run_bridge_inner(
         out.push_str(value);
         Ok(out)
     };
-    emit(NativeOwnerBridgeEvent::Started {
-        contract: NATIVE_OWNER_BRIDGE_CONTRACT,
-        plan_digest: copy_identity(&request.plan.digest)?,
-        prepared_digest: copy_identity(&request.prepared.identity().digest)?,
-        max_steps: request.max_steps,
+    let proj_bwd = resolve_proj_bwd_optim_execution(&request.config);
+    emit(started_event(
+        copy_identity(&request.plan.digest)?,
+        copy_identity(&request.prepared.identity().digest)?,
+        request.max_steps,
         mode,
-    });
+        proj_bwd,
+    ));
 
     let mut worker = match NativeTrainingWorker::try_new(
         request.plan,
@@ -472,44 +629,83 @@ fn run_bridge_inner(
         }
     };
 
-    if let Some(index) = eval_index {
-        let admission = worker
-            .owner()
-            .fixed_view_bounds(index, cancel)
-            .and_then(|bounds| {
-                if bounds.host_peak_bytes > request.budgets.max_host_bytes
-                    || (mode == NativeOwnerBridgeMode::Gpu
-                        && bounds.gpu_peak_bytes > request.budgets.max_gpu_bytes)
-                {
-                    Err(err(
-                        ErrorCode::AllocationFailed,
-                        "eval_bytes",
-                        "initial owner eval bound exceeds run budget",
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
-        if let Err(error) = admission {
-            let terminal = if error.code() == ErrorCode::Canceled {
-                emit(NativeOwnerBridgeEvent::Cancelled { after_steps: 0 });
-                NativeOwnerBridgeTerminal::Cancelled { steps_committed: 0 }
+    if output_directory.is_some() {
+        worker.enable_configured_refinement()?;
+    }
+
+    let eval_indices: &[usize] = if common_eval {
+        &worker.owner().dataset().split.eval
+    } else {
+        eval_index.as_slice()
+    };
+    let admission = eval_indices
+        .iter()
+        .try_for_each(|&index| {
+            let owner = worker.owner();
+            let bounds = if common_eval {
+                owner.common_view_bounds(index, cancel)
             } else {
-                emit(NativeOwnerBridgeEvent::Failed {
-                    after_steps: 0,
-                    error: error.without_source(),
-                });
-                NativeOwnerBridgeTerminal::Failed {
-                    steps_committed: 0,
-                    error,
-                }
-            };
-            return Ok(NativeOwnerBridgeReport {
-                contract: NATIVE_OWNER_BRIDGE_CONTRACT,
-                terminal,
-                events,
+                owner.fixed_view_bounds(index, cancel)
+            }?;
+            if bounds.host_peak_bytes > request.budgets.max_host_bytes
+                || (mode == NativeOwnerBridgeMode::Gpu
+                    && bounds.gpu_peak_bytes > request.budgets.max_gpu_bytes)
+            {
+                Err(err(
+                    ErrorCode::AllocationFailed,
+                    "eval_bytes",
+                    format!(
+                        "initial owner eval bound exceeds run budget \
+                         (host_peak={} gpu_peak={} max_host={} max_gpu={} \
+                         loader_payload={} operation_host={})",
+                        bounds.host_peak_bytes,
+                        bounds.gpu_peak_bytes,
+                        request.budgets.max_host_bytes,
+                        request.budgets.max_gpu_bytes,
+                        bounds.loader_payload_bytes,
+                        bounds.operation_host_bytes,
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| {
+            if saves > 0 {
+                let layout = worker.owner().model().layout();
+                let max_saved_rows = if refinement_configured {
+                    layout.capacity()
+                } else {
+                    layout.count()
+                };
+                spirula_io::native_splat_ply_file_bytes(max_saved_rows, layout.basis())?;
+            }
+            if (saves > 0 || common_eval)
+                && let Some(artifacts) = artifacts.as_mut()
+            {
+                artifacts.ensure_directory(cancel)?;
+            }
+            Ok(())
+        });
+    if let Err(error) = admission {
+        let terminal = if error.code() == ErrorCode::Canceled {
+            emit(NativeOwnerBridgeEvent::Cancelled { after_steps: 0 });
+            NativeOwnerBridgeTerminal::Cancelled { steps_committed: 0 }
+        } else {
+            emit(NativeOwnerBridgeEvent::Failed {
+                after_steps: 0,
+                error: error.without_source(),
             });
-        }
+            NativeOwnerBridgeTerminal::Failed {
+                steps_committed: 0,
+                error,
+            }
+        };
+        return Ok(NativeOwnerBridgeReport {
+            contract: NATIVE_OWNER_BRIDGE_CONTRACT,
+            terminal,
+            events,
+        });
     }
 
     let mut ctx = match mode {
@@ -561,15 +757,56 @@ fn run_bridge_inner(
         NativeOwnerBridgeMode::Cpu => None,
     };
 
+    if artifacts.is_some() && mode == NativeOwnerBridgeMode::Gpu {
+        worker.enable_gpu_optimizer_residency();
+        if std::env::var_os("SPIRULA_RESIDENT_DENSE_PUBLICATION").is_none_or(|value| value != "1") {
+            worker.enable_deferred_optimizer_publication();
+        }
+    }
     let worker_backend = match mode {
         NativeOwnerBridgeMode::Gpu => NativeTrainingWorkerBackend::Gpu,
         NativeOwnerBridgeMode::Cpu => NativeTrainingWorkerBackend::Cpu,
     };
+    let diagnostic_timing = artifacts.is_some()
+        && std::env::var("SPIRULA_GPU_STAGE_TIMING").is_ok_and(|value| value == "1");
+    let mut periodic_save_ms = 0_u64;
     let terminal = loop {
         if worker.run_complete() {
             let steps_committed = worker.committed_steps();
+            let training_elapsed_ms = elapsed_ms(started).saturating_sub(periodic_save_ms);
+            let save_final = artifacts
+                .as_ref()
+                .is_some_and(|artifacts| artifacts.save_due(steps_committed, true));
+            if (save_final || common_eval || eval_index.is_some())
+                && worker.retained_optimizer_device_bytes() != 0
+                && let Some(ctx) = ctx.as_mut()
+                && let Err(error) = worker.materialize_gpu_optimizer(ctx, cancel)
+            {
+                break artifact_error_terminal(error, steps_committed, &mut emit);
+            }
+            if let Some(artifacts) = artifacts.as_mut() {
+                let endpoint = (|| {
+                    cancel.check()?;
+                    if save_final {
+                        emit(artifacts.save(worker.owner(), cancel)?);
+                    }
+                    cancel.check()?;
+                    if common_eval {
+                        emit(artifacts.evaluate(
+                            worker.owner(),
+                            ctx.as_mut(),
+                            request.budgets,
+                            training_elapsed_ms,
+                            cancel,
+                        )?);
+                    }
+                    cancel.check()
+                })();
+                if let Err(error) = endpoint {
+                    break artifact_error_terminal(error, steps_committed, &mut emit);
+                }
+            }
             if let Some(index) = eval_index {
-                let training_elapsed_ms = elapsed_ms(started);
                 let eval_started = Instant::now();
                 #[cfg(test)]
                 if let Some(ctx) = ctx.as_mut() {
@@ -646,25 +883,55 @@ fn run_bridge_inner(
         }
 
         let step_started = Instant::now();
+        let before = ctx
+            .as_ref()
+            .map(|ctx| (ctx.work_counters(), ctx.pipeline_cache_stats()));
+        let capture_started = diagnostic_timing
+            && ctx
+                .as_mut()
+                .is_some_and(|ctx| match ctx.start_stage_timing() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("gpu-stage-timing unavailable: {}", error.message());
+                        false
+                    }
+                });
         let result = worker.execute_step(worker_backend, ctx.as_mut(), None, cancel);
 
         match result {
             Ok(step) => {
                 let steps_committed = worker.committed_steps();
                 let splats = worker.owner().model().layout().count() as u64;
+                let gpu_work = ctx.as_ref().zip(before).map(|(ctx, (work, pipeline))| {
+                    let after = ctx.pipeline_cache_stats();
+                    NativeGpuStepWork {
+                        transfers: ctx.work_counters().since(work),
+                        pipeline_hits: after.hits.saturating_sub(pipeline.hits),
+                        pipeline_misses: after.misses.saturating_sub(pipeline.misses),
+                        pipeline_build_ns: after
+                            .successful_build_ns
+                            .saturating_sub(pipeline.successful_build_ns),
+                        retained_optimizer_device_bytes: worker.retained_optimizer_device_bytes(),
+                    }
+                });
                 emit(step_committed_event(
                     steps_committed,
                     step,
                     splats,
                     step_started,
+                    gpu_work,
                 ));
+                if capture_started && let Some(ctx) = ctx.as_mut() {
+                    emit_gpu_stage_timing(ctx, steps_committed);
+                }
                 if let Some(ctx) = ctx.as_ref()
-                    && ctx.resource_accounting().current_bytes != 0
+                    && ctx.resource_accounting().current_bytes
+                        != worker.retained_optimizer_device_bytes()
                 {
                     let error = err(
                         ErrorCode::Internal,
                         "device_bytes",
-                        "GPU resources retained after committed owner step",
+                        "unexpected GPU resources retained after committed owner step",
                     );
                     emit(NativeOwnerBridgeEvent::Failed {
                         after_steps: steps_committed,
@@ -674,6 +941,25 @@ fn run_bridge_inner(
                         steps_committed,
                         error,
                     };
+                }
+                if !worker.run_complete()
+                    && let Some(artifacts) = artifacts.as_mut()
+                    && artifacts.save_due(steps_committed, false)
+                {
+                    let save_started = Instant::now();
+                    let saved = (|| {
+                        if let Some(ctx) = ctx.as_mut() {
+                            worker.materialize_gpu_optimizer(ctx, cancel)?;
+                        }
+                        artifacts.save(worker.owner(), cancel)
+                    })();
+                    match saved {
+                        Ok(event) => emit(event),
+                        Err(error) => {
+                            break artifact_error_terminal(error, steps_committed, &mut emit);
+                        }
+                    }
+                    periodic_save_ms = periodic_save_ms.saturating_add(elapsed_ms(save_started));
                 }
             }
             Err(error) if error.code() == ErrorCode::Canceled => {
@@ -697,6 +983,7 @@ fn run_bridge_inner(
         }
     };
 
+    drop(worker);
     if let Some(ctx) = ctx.as_mut() {
         // Accepted timeout/cancel may retain submitted resources. They must be
         // settled before dropping this owned context; preserve the original
@@ -710,7 +997,6 @@ fn run_bridge_inner(
         EVAL_PENDING_AFTER_SETTLE.with(|cell| cell.set(ctx.resource_accounting().current_bytes));
     }
     drop(ctx);
-    drop(worker);
 
     debug_assert_eq!(
         events.iter().filter(|e| e.is_terminal()).count(),
@@ -725,11 +1011,60 @@ fn run_bridge_inner(
     })
 }
 
+fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64) {
+    match ctx.finish_stage_timing() {
+        Ok(report) => {
+            eprintln!(
+                "gpu-stage-timing step={step} gpu_timestamps={} dropped_passes={} context_peak_bytes={}",
+                report.gpu_timestamps,
+                report.dropped_passes,
+                ctx.resource_accounting().peak_bytes,
+            );
+            for (stage, timing) in report.stages {
+                let gpu_ns = timing
+                    .gpu_ns
+                    .map_or_else(|| "unavailable".to_owned(), |ns| format!("{ns:.0}"));
+                eprintln!(
+                    "gpu-stage-timing step={step} stage={stage} calls={} gpu_ns={gpu_ns} host_ns={}",
+                    timing.calls, timing.host_ns,
+                );
+            }
+            for (counter, count) in report.work_counts {
+                eprintln!("gpu-stage-timing step={step} counter={counter} count={count}");
+            }
+        }
+        Err(error) => eprintln!(
+            "gpu-stage-timing step={step} unavailable: {}",
+            error.message()
+        ),
+    }
+}
+
+fn started_event(
+    plan_digest: String,
+    prepared_digest: String,
+    max_steps: u64,
+    mode: NativeOwnerBridgeMode,
+    proj_bwd: ProjBwdOptimExecutionReport,
+) -> NativeOwnerBridgeEvent {
+    NativeOwnerBridgeEvent::Started {
+        contract: NATIVE_OWNER_BRIDGE_CONTRACT,
+        plan_digest,
+        prepared_digest,
+        max_steps,
+        mode,
+        proj_bwd_optim_requested: proj_bwd.requested_label(),
+        proj_bwd_optim_executed: proj_bwd.executed,
+        proj_bwd_optim_note: proj_bwd.difference_note(),
+    }
+}
+
 fn step_committed_event(
     step_index: u64,
     step: NativeModelOwnerStepResult,
     splats: u64,
     step_started: Instant,
+    gpu_work: Option<NativeGpuStepWork>,
 ) -> NativeOwnerBridgeEvent {
     NativeOwnerBridgeEvent::StepCommitted {
         step_index,
@@ -741,14 +1076,37 @@ fn step_committed_event(
         splats,
         active_sh: step.active_sh,
         elapsed_ms: elapsed_ms(step_started),
+        gpu_work,
     }
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+fn artifact_error_terminal(
+    error: DomainError,
+    steps_committed: u64,
+    emit: &mut impl FnMut(NativeOwnerBridgeEvent),
+) -> NativeOwnerBridgeTerminal {
+    if error.code() == ErrorCode::Canceled {
+        emit(NativeOwnerBridgeEvent::Cancelled {
+            after_steps: steps_committed,
+        });
+        NativeOwnerBridgeTerminal::Cancelled { steps_committed }
+    } else {
+        emit(NativeOwnerBridgeEvent::Failed {
+            after_steps: steps_committed,
+            error: error.without_source(),
+        });
+        NativeOwnerBridgeTerminal::Failed {
+            steps_committed,
+            error,
+        }
+    }
+}
+
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn json_escape(raw: &str) -> String {
+pub(crate) fn json_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -909,6 +1267,7 @@ pub(crate) fn prepare_native_owner_dataset_with_load(
         dataset_path,
         load_cfg,
         eval_index,
+        None,
         cancel,
         u64::MAX,
     )
@@ -920,6 +1279,7 @@ pub(crate) fn prepare_native_owner_dataset_with_load_budgeted(
     dataset_path: &Path,
     load_cfg: ColmapLoadConfig,
     eval_index: Option<usize>,
+    training_config: Option<&TrainConfig>,
     cancel: &CancelToken,
     memory_budget_bytes: u64,
 ) -> Result<(PreparedDataset, Option<usize>), DomainError> {
@@ -945,6 +1305,47 @@ pub(crate) fn prepare_native_owner_dataset_with_load_budgeted(
                 "eval_index",
                 "holding out this frame leaves no training frames",
             ));
+        }
+    }
+    if let Some(config) = training_config {
+        if let Some(scale) = config.relative_scale {
+            loaded = loaded.with_training_relative_scale(scale, cancel)?;
+        }
+        if !config.auto_scale_poses {
+            loaded.reset_pose_normalization();
+        }
+        let point_count = loaded.points.num();
+        let needs_random_cloud = match config.random_init.as_str() {
+            "always" => true,
+            "auto" => point_count == 0,
+            "never" if point_count == 0 => {
+                return Err(err(
+                    ErrorCode::InvalidArgument,
+                    "random_init",
+                    "random_init=never requires an input point cloud",
+                ));
+            }
+            "never" => false,
+            other => {
+                return Err(err(
+                    ErrorCode::InvalidArgument,
+                    "random_init",
+                    format!("unknown random_init '{other}'"),
+                ));
+            }
+        };
+        if needs_random_cloud {
+            let live_input = loaded.retained_owned_payload_bytes(cancel)?;
+            let cloud_allowance = memory_budget_bytes.checked_sub(live_input).ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "random_seed_bytes",
+                    "no host budget remains after parsed input",
+                )
+            })?;
+            loaded.points =
+                spirula_io::random_seed_cloud(&loaded, config, cloud_allowance, cancel)?;
+            loaded.summary.num_points = loaded.points.num() as u64;
         }
     }
     cancel.check()?;
@@ -1030,6 +1431,7 @@ pub fn run_native_owner_bridge_from_dataset_with_options(
         request,
         NativeOwnerBridgeMode::Gpu,
         eval_index,
+        None,
         cancel,
         on_event,
     )
@@ -1064,7 +1466,7 @@ pub(crate) fn dataset_summary_from_prepared(prepared: &PreparedDataset) -> Datas
         train_images: dataset.split.train.len() as u64,
         eval_images: dataset.split.eval.len() as u64,
         validation_images: dataset.split.validation.len() as u64,
-        point_count: dataset.points.num() as u64,
+        point_count: prepared.seed_source_count() as u64,
         max_width: dataset.frames.iter().map(|f| f.width).max().unwrap_or(0),
         max_height: dataset.frames.iter().map(|f| f.height).max().unwrap_or(0),
     }

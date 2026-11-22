@@ -253,7 +253,7 @@ pub(crate) fn cpu_resize_u8_cancelable(
     }
     let down = dst_h <= src_h && dst_w <= src_w && (dst_h < src_h || dst_w < src_w);
     if down {
-        cpu_area_resize_u8(src, src_w, src_h, dst_w, dst_h, dst, cancel)
+        cpu_area_resize_u8::<1>(src, src_w, src_h, dst_w, dst_h, dst, cancel)
     } else {
         cpu_bilinear_resize_u8(src, src_w, src_h, dst_w, dst_h, dst, cancel)
     }
@@ -301,7 +301,7 @@ fn cpu_bilinear_resize_u8(
     Ok(())
 }
 
-fn cpu_area_resize_u8(
+pub(crate) fn cpu_area_resize_u8<const CHANNELS: usize>(
     src: &[u8],
     sw: u32,
     sh: u32,
@@ -323,7 +323,7 @@ fn cpu_area_resize_u8(
             let u1 = f64::from(x + 1) * sx;
             let x0 = u0 as i32;
             let x1 = ((u1.ceil() as i32).max(x0 + 1)).min(sw as i32);
-            let mut acc = 0.0f64;
+            let mut acc = [0.0_f64; CHANNELS];
             let mut wsum = 0.0f64;
             for yy in y0..y1 {
                 let wy = ((f64::from(yy) + 1.0).min(v1)) - (f64::from(yy).max(v0));
@@ -331,13 +331,18 @@ fn cpu_area_resize_u8(
                     cp.tick(1)?;
                     let wx = ((f64::from(xx) + 1.0).min(u1)) - (f64::from(xx).max(u0));
                     let w = wy * wx;
-                    let p = src[(yy as u32 * sw + xx as u32) as usize] as f64;
-                    acc += w * p;
+                    let start = (yy as u32 * sw + xx as u32) as usize * CHANNELS;
+                    for (total, &value) in acc.iter_mut().zip(&src[start..start + CHANNELS]) {
+                        *total += w * f64::from(value);
+                    }
                     wsum += w;
                 }
             }
-            let r = if wsum > 0.0 { acc / wsum } else { 0.0 };
-            dst[(y * dw + x) as usize] = r.round().clamp(0.0, 255.0) as u8;
+            let start = (y * dw + x) as usize * CHANNELS;
+            for (output, total) in dst[start..start + CHANNELS].iter_mut().zip(acc) {
+                let value = if wsum > 0.0 { total / wsum } else { 0.0 };
+                *output = value.round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     Ok(())
