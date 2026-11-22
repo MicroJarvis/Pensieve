@@ -256,6 +256,49 @@ fn host_endpoint_metric_matches_independent_lower_api_at_exact_committed_state()
 }
 
 #[test]
+fn host_endpoint_rejects_same_length_heldout_change_after_final_commit() {
+    let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
+    let path = req.prepared.dataset().frames[1].path.clone();
+    let mut replacement = std::fs::read(&path).unwrap();
+    let middle = replacement.len() / 2;
+    replacement[middle] ^= 1;
+    let report = run_native_owner_bridge_with_eval(
+        req,
+        NativeOwnerBridgeMode::Cpu,
+        1,
+        &CancelToken::new(),
+        |event| {
+            if matches!(
+                event,
+                NativeOwnerBridgeEvent::StepCommitted { step_index: 2, .. }
+            ) {
+                std::fs::write(&path, &replacement).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert_terminal(&report);
+    assert!(matches!(
+        report.events.as_slice(),
+        [
+            NativeOwnerBridgeEvent::Started { .. },
+            NativeOwnerBridgeEvent::StepCommitted { step_index: 1, .. },
+            NativeOwnerBridgeEvent::StepCommitted { step_index: 2, .. },
+            NativeOwnerBridgeEvent::Failed { after_steps: 2, .. },
+        ]
+    ));
+    let NativeOwnerBridgeTerminal::Failed {
+        steps_committed: 2,
+        error,
+    } = &report.terminal
+    else {
+        panic!("{:?}", report.terminal)
+    };
+    assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+    assert_eq!(error.message(), "prepared image content changed");
+}
+
+#[test]
 fn bad_eval_admission_and_cancellation_never_train_or_publish_success() {
     for index in [0, 2, usize::MAX] {
         let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
