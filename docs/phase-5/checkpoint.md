@@ -7,7 +7,8 @@ resolved TrainPlan digest、完整 sampler JSON、full-source 参数和 Adam ste
 失败不会替换旧快照；加载先验证 schema、digest、数组长度、有限参数和可构造
 的 Gaussian，再发布恢复对象。
 manifest 的 JSON 数值规范化会迭代到稳定表示，避免浮点序列化往返改变恢复摘要；
-读取仍接受旧 schema-1 的既有摘要形式。
+读取仍接受旧 schema-1 的既有摘要形式。发布元数据允许三字段齐备、仅省略
+`completion_marker`，或三字段均省略的旧记录。其余字段缺失组合返回 `MalformedRecord`。
 
 当前 API 由 `spirula-train` 持有，不改变 application session 状态，也不把
 checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB）限制文件

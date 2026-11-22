@@ -298,6 +298,16 @@ impl TrainingCheckpoint {
                 )
             })?),
         };
+        if !matches!(
+            (generation, manifest_digest, completion_marker),
+            (None, None, None) | (Some(_), Some(_), _)
+        ) {
+            return Err(err(
+                ErrorCode::MalformedRecord,
+                "publication_metadata",
+                "checkpoint publication requires generation and manifest digest together, with an optional completion marker",
+            ));
+        }
         let mut raw_payload = object.clone();
         raw_payload.remove("generation");
         raw_payload.remove("manifest_digest");
@@ -712,14 +722,40 @@ mod tests {
             value["completion_marker"].as_str(),
             Some(checkpoint.completion_marker.as_str())
         );
-        let restored = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap();
-        assert_eq!(restored, checkpoint);
-
-        let mut legacy = value.clone();
-        legacy.as_object_mut().unwrap().remove("completion_marker");
-        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        let restored_legacy = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap();
-        assert_eq!(restored_legacy, checkpoint);
+        let cases: [(&[&str], bool); 8] = [
+            (&[], true),
+            (&["completion_marker"], true),
+            (
+                &["generation", "manifest_digest", "completion_marker"],
+                true,
+            ),
+            (&["generation"], false),
+            (&["manifest_digest"], false),
+            (&["generation", "manifest_digest"], false),
+            (&["generation", "completion_marker"], false),
+            (&["manifest_digest", "completion_marker"], false),
+        ];
+        for (omitted, supported) in cases {
+            let mut candidate = value.clone();
+            for field in omitted {
+                candidate.as_object_mut().unwrap().remove(*field);
+            }
+            std::fs::write(&path, serde_json::to_vec(&candidate).unwrap()).unwrap();
+            match TrainingCheckpoint::load(&path, &plan, &CancelToken::new()) {
+                Ok(restored) => {
+                    assert!(supported, "accepted omitted fields {omitted:?}");
+                    assert_eq!(restored, checkpoint);
+                }
+                Err(error) => {
+                    assert!(!supported, "rejected omitted fields {omitted:?}: {error}");
+                    assert_eq!(error.code(), ErrorCode::MalformedRecord);
+                    assert_eq!(
+                        error.context_value(ContextKey::Field),
+                        Some("publication_metadata")
+                    );
+                }
+            }
+        }
 
         let mut tampered = value.clone();
         tampered["manifest_digest"] = serde_json::Value::String("wrong".into());
