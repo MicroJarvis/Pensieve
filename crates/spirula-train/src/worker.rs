@@ -294,11 +294,16 @@ impl TrainingWorker {
         let mut sorted_expected = expected;
         actual.sort_unstable();
         sorted_expected.sort_unstable();
-        if actual != sorted_expected || sampler.cursor > sampler.frame_indices.len() {
+        let mut canonical = SamplerState::new(sampler.seed, &sorted_expected)?;
+        canonical.set_epoch(sampler.epoch);
+        if actual != sorted_expected
+            || sampler.cursor > sampler.frame_indices.len()
+            || sampler.frame_indices != canonical.frame_indices
+        {
             return Err(error(
                 ErrorCode::IntegrityMismatch,
                 "sampler",
-                "checkpoint sampler does not match dataset train split",
+                "checkpoint sampler does not match the dataset split or canonical epoch order",
             ));
         }
         self.sampler = sampler;

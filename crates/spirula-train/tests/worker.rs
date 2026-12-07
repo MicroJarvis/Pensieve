@@ -321,6 +321,18 @@ fn resume_restores_sampler_and_step_boundary_before_next_update() {
     assert_eq!(restored.completed_steps(), 1);
     assert_eq!(restored.sampler(), &sampler);
     assert_eq!(restored.latest().snapshot.step, 1);
+    let mut wrong_order = sampler.clone();
+    wrong_order.frame_indices.swap(0, 1);
+    let error = TrainingWorker::new(34, plan(&dataset(), 4), dataset(), options())
+        .unwrap()
+        .resume_from_state(wrong_order, 1)
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+    assert_eq!(
+        error.context_value(spirula_core::ContextKey::Field),
+        Some("sampler")
+    );
     let mut restored = restored;
     restored.advance(&mut fake, &CancelToken::new()).unwrap();
     assert_eq!(restored.completed_steps(), 2);

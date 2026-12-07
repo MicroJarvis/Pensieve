@@ -20,7 +20,9 @@ checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB�
 规模一致；超限或身份不一致在恢复状态发布前返回稳定错误，避免由不可信快照驱动
 无界内存增长或错配帧序。保存也执行相同的参数上限和最终序列化大小检查。
 `TrainingWorker::resume_from_state` 已验证 sampler cursor
-和 committed step 恢复，并拒绝与数据集 train split 不匹配的快照；旧 schema-1
+和 committed step 恢复，并拒绝与数据集 train split 不匹配或与 seed/epoch
+推导出的 canonical frame order 不一致的快照；这避免相同帧集合的篡改顺序在恢复后
+改变训练轨迹。校验使用快照自己的 seed/epoch，因此旧 schema-1
 读取时会从 payload 计算内存中的 manifest，generation/completion marker 已接入单文件发布（旧 schema-1 缺失 marker 时保持兼容读取），
 多文件 durability、完整共享会话恢复验收和旧格式前向写入映射仍待补齐。
 保存入口会在构造序列化 payload 和重新计算 manifest 前检查取消，已取消的快照不会
@@ -37,6 +39,6 @@ counter、refinement、CPU/GPU RNG、渐进/采样和内容身份等缺项。保
 
 测试覆盖 atomic round-trip、generation/manifest round-trip 与篡改、state contract
 身份拒绝及失败后的快照保留、plan digest 绑定、
-sampler 训练集规模绑定、参数/moment 长度校验、参数数量/文件大小上限和 semantic
-tampering rejection。完整训练恢复和
+sampler 训练集规模与 canonical epoch order 绑定、参数/moment 长度校验、参数数量/文件大小上限和 semantic
+tampering rejection；worker focused resume 测试同时保留旧 schema-1 的恢复路径。完整训练恢复和
 新进程 `N+M` 对照属于 P5-F07。
