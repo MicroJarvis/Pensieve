@@ -6,6 +6,9 @@ resolved TrainPlan digest、完整 sampler JSON、full-source 参数和 Adam ste
 `manifest_digest`，以及覆盖 plan/generation/manifest 的 `completion_marker`；保存通过 `spirula-io::atomic::publish_bytes`，取消或写入
 失败不会替换旧快照；加载先验证 schema、digest、数组长度、有限参数和可构造
 的 Gaussian，再发布恢复对象。
+新写入快照还带 `state_contract=spirula-training-state-v1`。新进程在构造
+worker 前拒绝未知状态契约，避免仅凭相同 schema 数字解释不同的训练状态；缺少
+该字段的旧 schema-1 快照继续走兼容读取。
 manifest 的 JSON 数值规范化会迭代到稳定表示，避免浮点序列化往返改变恢复摘要；
 读取仍接受旧 schema-1 的既有摘要形式。发布元数据允许三字段齐备、仅省略
 `completion_marker`，或三字段均省略的旧记录。其余字段缺失组合返回 `MalformedRecord`。
@@ -32,7 +35,8 @@ checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB�
 counter、refinement、CPU/GPU RNG、渐进/采样和内容身份等缺项。保留 schema1
 读取，但不能把其加载成功提升为完整策略恢复；严格恢复缺关键状态须拒绝。
 
-测试覆盖 atomic round-trip、generation/manifest round-trip 与篡改、plan digest 绑定、
+测试覆盖 atomic round-trip、generation/manifest round-trip 与篡改、state contract
+身份拒绝及失败后的快照保留、plan digest 绑定、
 sampler 训练集规模绑定、参数/moment 长度校验、参数数量/文件大小上限和 semantic
 tampering rejection。完整训练恢复和
 新进程 `N+M` 对照属于 P5-F07。

@@ -10,6 +10,13 @@ use spirula_io::{
 use std::{io::Read, path::Path};
 
 const VERSION: u64 = 1;
+/// Identity of the serialized training-state contract used by new writers.
+///
+/// The schema number alone is not enough to tell a new process whether it
+/// understands every field in the payload. New snapshots carry this marker so
+/// a process with a different state contract rejects them before constructing
+/// a worker. Older schema-1 snapshots may omit it and remain readable.
+pub const TRAINING_CHECKPOINT_STATE_CONTRACT: &str = "spirula-training-state-v1";
 /// Hard upper bound for a serialized training snapshot.
 pub const MAX_CHECKPOINT_BYTES: usize = 512 * 1024 * 1024;
 /// Independent bound; the effective limit is also constrained by `max_splats`.
@@ -269,6 +276,15 @@ impl TrainingCheckpoint {
                 "unsupported checkpoint version",
             ));
         }
+        if let Some(contract) = object.get("state_contract")
+            && contract.as_str() != Some(TRAINING_CHECKPOINT_STATE_CONTRACT)
+        {
+            return Err(err(
+                ErrorCode::UnsupportedVersion,
+                "state_contract",
+                "checkpoint training-state contract is unsupported",
+            ));
+        }
         if object
             .get("plan_digest")
             .and_then(serde_json::Value::as_str)
@@ -396,6 +412,7 @@ impl TrainingCheckpoint {
     fn payload_value(&self) -> serde_json::Value {
         serde_json::json!({
             "schema_version": self.schema_version,
+            "state_contract": TRAINING_CHECKPOINT_STATE_CONTRACT,
             "plan_digest": self.plan_digest,
             "sampler": self.sampler.to_json(),
             "parameters": self.parameters.iter().map(|p| serde_json::json!({"mean":p.mean,"rotation_wxyz":p.rotation_wxyz,"scale_log":p.scale_log,"opacity_logit":p.opacity_logit,"dc":p.dc})).collect::<Vec<_>>(),
@@ -817,6 +834,60 @@ mod tests {
                 .code(),
             ErrorCode::IntegrityMismatch
         );
+    }
+
+    #[test]
+    fn state_contract_rejects_incompatible_new_process_and_keeps_snapshot_intact() {
+        let plan = plan();
+        let checkpoint = TrainingCheckpoint::new(
+            &plan,
+            SamplerState::new(7, &[0]).unwrap(),
+            vec![TrainableSplat {
+                mean: [0.0, 0.0, 1.0],
+                rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+                scale_log: [-1.0; 3],
+                opacity_logit: -1.0,
+                dc: [0.0; 3],
+            }],
+            AdamState::new(1),
+        )
+        .unwrap();
+        let harness = spirula_io::TempHarness::new().unwrap();
+        let path = harness.path().join("state-contract.json");
+        checkpoint.save(&path, &plan, &CancelToken::new()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        let mut incompatible: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        incompatible["state_contract"] =
+            serde_json::Value::String("spirula-training-state-v2".into());
+        let incompatible_bytes = serde_json::to_vec(&incompatible).unwrap();
+        std::fs::write(&path, &incompatible_bytes).unwrap();
+        let error = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::UnsupportedVersion);
+        assert_eq!(
+            error.context_value(ContextKey::Field),
+            Some("state_contract")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), incompatible_bytes);
+
+        // A schema-1 snapshot with the old payload digest and marker remains
+        // readable for the compatibility path after the failed attempt.
+        let mut legacy = serde_json::from_slice::<serde_json::Value>(&original).unwrap();
+        legacy.as_object_mut().unwrap().remove("state_contract");
+        legacy.as_object_mut().unwrap().remove("generation");
+        legacy.as_object_mut().unwrap().remove("manifest_digest");
+        legacy.as_object_mut().unwrap().remove("completion_marker");
+        let legacy_manifest = stable_payload_digest(&legacy).unwrap();
+        legacy["generation"] = serde_json::json!(checkpoint.generation);
+        legacy["manifest_digest"] = serde_json::Value::String(legacy_manifest.clone());
+        legacy["completion_marker"] = serde_json::Value::String(completion_marker_for_parts(
+            &plan.digest,
+            checkpoint.generation,
+            &legacy_manifest,
+        ));
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let restored = TrainingCheckpoint::load(&path, &plan, &CancelToken::new()).unwrap();
+        assert_eq!(restored, checkpoint);
     }
 
     #[test]
