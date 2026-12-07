@@ -11,6 +11,10 @@ RGB8 读入、渲染与像素准备、L1/PSNR/SSIM 计算三个 host 墙钟分�
 三场景归档，也没有改变 P5-F04 或 P5-F07 的状态。`*_peak_bound_bytes` 的字段名
 明确表示准入上界。
 
+当前设备上可执行的最小同 split/model 配对和边界记录见
+[受控配对证据](p5-f04-controlled-pair.md)。该配对只把已有 Rust PLY 交给 C++
+做 0 步 eval，平均 raw 指标用于来源核对，不能替代正式质量门禁。
+
 ## 代码与输出
 
 - `spirula-train::NativeEvalTelemetry` 在 owner 内按阶段采集纳秒级 host 时长，并
