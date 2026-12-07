@@ -4,12 +4,12 @@ use std::sync::mpsc::sync_channel;
 use spirula_core::{CancelReason, CancelToken, DomainError, ErrorCode, TrainConfig};
 use spirula_io::{
     BoundedLoaderConfig, ColmapLoadConfig, LoadedRgbFrame, ParsedDataset, SamplerState,
-    load_colmap_dataset,
+    TempHarness, load_colmap_dataset,
 };
 use spirula_train::{
     AdamOptions, CpuTrainingStep, DatasetSummary, GpuCapabilitySnapshot, GpuTrainingStep,
-    LossOptions, StepSchedule, TrainPlan, TrainingStep, TrainingStepResult, TrainingWorker,
-    TrainingWorkerOptions, resolve_train_plan_from_config,
+    LossOptions, StepSchedule, TrainPlan, TrainingCheckpoint, TrainingStep, TrainingStepResult,
+    TrainingWorker, TrainingWorkerOptions, resolve_train_plan_from_config,
 };
 
 fn dataset() -> ParsedDataset {
@@ -342,6 +342,95 @@ fn resume_restores_sampler_and_step_boundary_before_next_update() {
             .resume_from_state(SamplerState::new(9, &[0, 99]).unwrap(), 1)
             .is_err()
     );
+}
+
+#[test]
+fn checkpoint_n_plus_m_resume_matches_uninterrupted_cpu_worker() {
+    use spirula_core::{GaussianSplat, Vec3, try_quat_wxyz};
+
+    let ds = dataset();
+    let train_plan = plan(&ds, 4);
+    let point = ds.points.points[0].xyz;
+    let initial = GaussianSplat::try_new(
+        Vec3::new(point[0], point[1], point[2]),
+        try_quat_wxyz(1.0, 0.0, 0.0, 0.0).unwrap(),
+        Vec3::new(-1.0, -1.0, -1.0),
+        -1.0,
+        Vec3::new(0.0, 0.0, 0.0),
+    )
+    .unwrap();
+
+    let mut uninterrupted_worker =
+        TrainingWorker::new(41, train_plan.clone(), ds.clone(), options()).unwrap();
+    let mut uninterrupted_step = CpuTrainingStep::new(
+        vec![initial],
+        LossOptions::default(),
+        AdamOptions {
+            means_lr: 0.01,
+            ..AdamOptions::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..4 {
+        uninterrupted_worker
+            .advance(&mut uninterrupted_step, &CancelToken::new())
+            .unwrap();
+    }
+
+    let mut partial_worker =
+        TrainingWorker::new(42, train_plan.clone(), ds.clone(), options()).unwrap();
+    let mut partial_step = CpuTrainingStep::new(
+        vec![initial],
+        LossOptions::default(),
+        AdamOptions {
+            means_lr: 0.01,
+            ..AdamOptions::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        partial_worker
+            .advance(&mut partial_step, &CancelToken::new())
+            .unwrap();
+    }
+
+    let harness = TempHarness::new().unwrap();
+    let path = harness.path().join("n-plus-m.checkpoint.json");
+    TrainingCheckpoint::new(
+        &train_plan,
+        partial_worker.sampler().clone(),
+        partial_step.parameters.clone(),
+        partial_step.adam.clone(),
+    )
+    .unwrap()
+    .save(&path, &train_plan, &CancelToken::new())
+    .unwrap();
+
+    let checkpoint = TrainingCheckpoint::load(&path, &train_plan, &CancelToken::new()).unwrap();
+    let mut resumed_worker = TrainingWorker::new(43, train_plan, ds, options())
+        .unwrap()
+        .resume_from_state(checkpoint.sampler.clone(), checkpoint.adam.step)
+        .unwrap();
+    let mut resumed_step = CpuTrainingStep {
+        parameters: checkpoint.parameters,
+        adam: checkpoint.adam,
+        loss: LossOptions::default(),
+        adam_options: AdamOptions {
+            means_lr: 0.01,
+            ..AdamOptions::default()
+        },
+        thresholds: Default::default(),
+    };
+    for _ in 0..2 {
+        resumed_worker
+            .advance(&mut resumed_step, &CancelToken::new())
+            .unwrap();
+    }
+
+    assert_eq!(resumed_step.parameters, uninterrupted_step.parameters);
+    assert_eq!(resumed_step.adam, uninterrupted_step.adam);
+    assert_eq!(resumed_worker.sampler(), uninterrupted_worker.sampler());
+    assert_eq!(resumed_worker.completed_steps(), 4);
 }
 
 #[test]

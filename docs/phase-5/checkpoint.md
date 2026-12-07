@@ -40,5 +40,7 @@ counter、refinement、CPU/GPU RNG、渐进/采样和内容身份等缺项。保
 测试覆盖 atomic round-trip、generation/manifest round-trip 与篡改、state contract
 身份拒绝及失败后的快照保留、plan digest 绑定、
 sampler 训练集规模与 canonical epoch order 绑定、参数/moment 长度校验、参数数量/文件大小上限和 semantic
-tampering rejection；worker focused resume 测试同时保留旧 schema-1 的恢复路径。完整训练恢复和
-新进程 `N+M` 对照属于 P5-F07。
+tampering rejection；worker focused resume 测试同时保留旧 schema-1 的恢复路径。
+最小状态契约测试以 CPU worker 执行 N=2 步、写入并重新加载单文件 checkpoint，
+在新 worker 继续 M=2 步，并逐项核对 uninterrupted N+M 的参数、Adam moments/step
+和 sampler。完整参考策略恢复、GPU/多进程和跨增长 N+M 对照仍属于 P5-F07。
