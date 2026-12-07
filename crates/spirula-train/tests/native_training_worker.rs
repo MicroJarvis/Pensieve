@@ -180,6 +180,34 @@ fn cancel_before_step_leaves_committed_zero() {
 }
 
 #[test]
+fn try_new_rejects_unadmitted_budget_before_owner_allocation() {
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let config = owner_config();
+    let plan = plan_for(&prepared, config.clone());
+    let mut budgets = NativeModelOwnerBudgets::default();
+    budgets.max_host_bytes = 127;
+    let result = NativeTrainingWorker::try_new(
+        plan,
+        config,
+        prepared,
+        BoundedLoaderConfig {
+            seed: 42,
+            ..Default::default()
+        },
+        budgets,
+        1,
+        &cancel,
+    );
+    let error = match result {
+        Ok(_) => panic!("unadmitted budget must reject before owner allocation"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), ErrorCode::AllocationFailed);
+    assert!(error.message().contains("prepared input"));
+}
+
+#[test]
 fn fused_config_constructs_without_rewriting_effective_flag() {
     let cancel = CancelToken::new();
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();

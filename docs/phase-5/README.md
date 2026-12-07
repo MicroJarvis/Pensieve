@@ -8,6 +8,14 @@
 **2026-11-22 开发优先级**。首先完成默认 medium Q1 packed 状态与 Adam 常驻，其次减少 Q0 评分读回与同步，
 再优化 Q0 光栅反向。固定输入的 Release 性能与质量复测串行执行，详见[优先开发任务](cpp-training-implementation-parity.md#优先开发任务)。
 
+**2026-12-07 默认入口核对**。`spirula train --dataset` 在未指定历史 `--out`、`--checkpoint`
+或 `--resume` 时进入 `run_configured_native_train`。该入口以实际 `GpuContext` 能力快照解析
+带生产 GPU guard 的 `TrainPlan`，再由 `NativeTrainingWorker` 持有模型 owner、sampler 和
+FP32/Q1 状态执行提交。历史参数仍保留在显式 `--out` 路径；`train-native-owner` 仅用于
+受限诊断。CPU 与真实 GPU focused tests 均覆盖入口的计划/owner/提交边界。
+`NativeTrainingWorker::try_new` 也在 owner 分配前重复执行同一计划、输入身份和预算预检，
+因此直接调用 owner 构造器不会绕过默认入口的准入边界。
+
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。
 **2026-11-15 调整**：不再开发 Python 评测工具；直接编译、运行正常 Spirula
@@ -237,9 +245,11 @@ raw score-map 于 2026-11-03 required-GPU verify **8/8（261.3 s）**，fixtures
 
 S04/S08 的[原生步调度](native-step-schedule.md)把有效优化器字段 + frame_scale
 + logical step 解析为 `NativeFp32UpdateConfig`/active SH，并在真实 GPU
-forward→RGB→backward→update 上消费；默认量化/fused 被稳定拒绝。无 lifecycle
+forward→RGB→backward→update 上消费；默认配置允许已接入的 Q1/fused 请求并记录显式
+split 执行。无 lifecycle
 时仍拒绝 per-splat；[pre-step 计数事务](native-step-counters.md)提供真实
-full-capacity 年龄 owner 与调度准入，生产 worker 仍历史路径，P5-F02 不提升。
+full-capacity 年龄 owner 与调度准入。历史 `TrainingWorker` 只由显式旧参数路径消费，
+P5-F02 的默认 medium 质量与完整策略门禁仍未关闭。
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
@@ -289,15 +299,17 @@ DISK ready-queue，不切换默认 worker，不关闭完整采样/progressive �
 
 受限原生模型 owner 训练步适配器见
 [native-model-owner-step.md](native-model-owner-step.md)；prepared 帧一步原生
-forward/RGB/backward/lifecycle，默认 `TrainingWorker`/`GpuTrainingStep` 不变。
+forward/RGB/backward/lifecycle。默认配置化 `spirula train` 由
+`NativeTrainingWorker` 消费该 owner；`TrainingWorker`/`GpuTrainingStep` 保留给显式历史
+`--out` 与兼容 checkpoint 路径。
 同一 owner 的 B1/B2 Metal 回归已确认 effective regularizer 配置和 full-capacity
-max-radius 统计进入 optimizer；这仍是 opt-in 证据，不切换默认 worker。
-[native-resident-loop.md](native-resident-loop.md)进一步提供 opt-in 的 GPU-owned
+max-radius 统计进入 optimizer；配置化默认入口消费该 owner，正式 medium 质量门禁仍开放。
+[native-resident-loop.md](native-resident-loop.md)进一步提供 GPU-owned
 FP32 参数/moments/counter ping-pong、warm 多步更新、显式 snapshot/restore 和
-post-write failure 语义；forward/loss/VJP 常驻与默认 worker 仍开放。
-应用侧有界多步 opt-in 桥接见
+post-write failure 语义；forward/loss/VJP 常驻与默认 worker 的完整常驻门禁仍开放。
+应用侧有界多步桥接见
 [../phase-6/native-owner-session-bridge.md](../phase-6/native-owner-session-bridge.md)
-（S21 先行；不新建 session SM、不切换默认 worker）。
+（S21 先行；不新建 session SM）。
 
 本次文档修改的验证记录统一见
 [详细计划的验证记录](spirula-3dgs-parity-plan.md#9-本次文档变更的验证记录)。

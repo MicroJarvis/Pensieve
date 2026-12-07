@@ -115,6 +115,11 @@ impl NativeTrainingWorker {
                 "max_steps exceeds admitted plan iterations",
             ));
         }
+        // Keep the owner constructor safe when called outside the application
+        // bridge. The bridge still preflights earlier so failures there emit no
+        // Started event, while this boundary prevents direct callers from
+        // allocating a model against an unadmitted plan or budget.
+        preflight_native_training_worker(&plan, &prepared, &config, &budgets, max_steps, cancel)?;
         let owner = NativeModelOwnerStep::try_new(plan, config, prepared, loader, budgets, cancel)?;
         Ok(Self {
             owner,
