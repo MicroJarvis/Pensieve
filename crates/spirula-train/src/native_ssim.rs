@@ -690,7 +690,13 @@ pub fn native_ssim_cpu(
                 if !kept(input, px, py) {
                     d_l = 0.;
                 }
-                grads[(py * w + px) as usize].rgb[c] += f64::from(d_l);
+                let delta = f64::from(d_l);
+                match c {
+                    0 => grads[(py * w + px) as usize].rgb[0] += delta,
+                    1 => grads[(py * w + px) as usize].rgb[1] += delta,
+                    2 => grads[(py * w + px) as usize].rgb[2] += delta,
+                    _ => unreachable!("SSIM channel is limited to RGB"),
+                }
             }
         }
     }

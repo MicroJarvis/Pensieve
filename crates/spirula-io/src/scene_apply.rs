@@ -105,10 +105,10 @@ impl AppliedTransform {
     }
 
     pub fn is_identity(self) -> bool {
-        for r in 0..3 {
-            for c in 0..3 {
+        for (r, row) in self.a.iter().enumerate() {
+            for (c, value) in row.iter().enumerate() {
                 let expect = if r == c { 1.0 } else { 0.0 };
-                if self.a[r][c] != expect {
+                if *value != expect {
                     return false;
                 }
             }

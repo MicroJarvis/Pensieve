@@ -481,8 +481,8 @@ impl ReferenceSplatModel {
                 self.tensors.scales_log[i][j] = get(i, 7 + j);
                 self.tensors.features_dc[i][j] = get(i, 11 + j);
             }
-            for j in 0..4 {
-                self.tensors.quats_wxyz[i][j] = get(i, 3 + j);
+            for (j, value) in self.tensors.quats_wxyz[i].iter_mut().enumerate() {
+                *value = get(i, 3 + j);
             }
             self.tensors.opacities_logit[i] = get(i, 10);
             for j in 0..stride {

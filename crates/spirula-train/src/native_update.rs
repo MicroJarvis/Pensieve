@@ -1000,8 +1000,8 @@ impl NativeFp32Optimizer {
                 get_f32(packed, base + 4),
                 get_f32(packed, base + 8),
             );
-            for j in 0..4 {
-                grad.quats_wxyz[i][j] = get_f32(packed, base + 4 * (3 + j));
+            for (j, value) in grad.quats_wxyz[i].iter_mut().enumerate() {
+                *value = get_f32(packed, base + 4 * (3 + j));
             }
             for j in 0..3 {
                 grad.scales_log[i][j] = get_f32(packed, base + 4 * (7 + j));

@@ -149,8 +149,8 @@ fn check_finite_difference(clamp_sign: f64) {
     output.validate(3).unwrap();
     let eps = 1e-5;
     let mut max_error = 0.0_f64;
-    for source in 0..3 {
-        for (parameter, analytic) in values(output.gradients[source]).into_iter().enumerate() {
+    for (source, gradient) in output.gradients.iter().take(3).enumerate() {
+        for (parameter, analytic) in values(*gradient).into_iter().enumerate() {
             let finite = (objective(&perturb(&request, source, parameter, eps))
                 - objective(&perturb(&request, source, parameter, -eps)))
                 / (2.0 * eps);
@@ -164,7 +164,7 @@ fn check_finite_difference(clamp_sign: f64) {
         let q = quat_wxyz(&request.scene.splats()[source].rotation());
         let radial = q
             .iter()
-            .zip(output.gradients[source].rotation_wxyz)
+            .zip(gradient.rotation_wxyz)
             .map(|(q, g)| q * g)
             .sum::<f64>();
         assert!(
@@ -371,8 +371,8 @@ fn gpu_parameter_vjp_matches_full_cpu_finite_difference_and_releases() {
                 .unwrap();
         let eps = 1e-5;
         let mut max_error = 0.0_f64;
-        for source in 0..3 {
-            for (parameter, analytic) in values(gpu.gradients[source]).into_iter().enumerate() {
+        for (source, gradient) in gpu.gradients.iter().take(3).enumerate() {
+            for (parameter, analytic) in values(*gradient).into_iter().enumerate() {
                 let finite = (objective(&perturb(&req, source, parameter, eps))
                     - objective(&perturb(&req, source, parameter, -eps)))
                     / (2.0 * eps);

@@ -185,8 +185,10 @@ fn try_new_rejects_unadmitted_budget_before_owner_allocation() {
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
     let config = owner_config();
     let plan = plan_for(&prepared, config.clone());
-    let mut budgets = NativeModelOwnerBudgets::default();
-    budgets.max_host_bytes = 127;
+    let budgets = NativeModelOwnerBudgets {
+        max_host_bytes: 127,
+        ..Default::default()
+    };
     let result = NativeTrainingWorker::try_new(
         plan,
         config,
