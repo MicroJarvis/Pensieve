@@ -4,7 +4,7 @@ use crate::{AdamState, TrainPlan, TrainableSplat};
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
 use spirula_io::{
     SamplerState,
-    atomic::{PublishOptions, publish_bytes},
+    atomic::{PublishOptions, acquire_publish_lease},
     sha256_hex,
 };
 use std::{io::Read, path::Path};
@@ -156,7 +156,48 @@ impl TrainingCheckpoint {
                 "serialized checkpoint exceeds the admitted size limit",
             ));
         }
-        publish_bytes(path, &bytes, PublishOptions::default().with_cancel(cancel)).map(|_| ())
+        // Hold the same destination lease as atomic publication while checking
+        // the committed generation. Without this check, two independent
+        // processes can publish step N+1 and then overwrite it with an older
+        // step N snapshot after both have built their payloads.
+        let lease = acquire_publish_lease(path)?;
+        cancel.check()?;
+        let current = match std::fs::metadata(lease.destination()) {
+            Ok(_) => Some(Self::load(lease.destination(), plan, cancel)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(err(
+                    ErrorCode::ReadFailed,
+                    "checkpoint",
+                    format!("published checkpoint metadata read failed: {error}"),
+                ));
+            }
+        };
+        if let Some(current) = current {
+            if current.generation > self.generation {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "generation",
+                    "checkpoint generation is older than the published snapshot",
+                ));
+            }
+            if current.generation == self.generation
+                && current.manifest_digest != self.manifest_digest
+            {
+                return Err(err(
+                    ErrorCode::IntegrityMismatch,
+                    "manifest_digest",
+                    "checkpoint generation is already published with different state",
+                ));
+            }
+        }
+        lease
+            .publish_bytes_validated(
+                &bytes,
+                PublishOptions::default().with_cancel(cancel),
+                |_| Ok(()),
+            )
+            .map(|_| ())
     }
 
     pub fn load(path: &Path, plan: &TrainPlan, cancel: &CancelToken) -> Result<Self, DomainError> {
@@ -775,6 +816,86 @@ mod tests {
                 .unwrap_err()
                 .code(),
             ErrorCode::IntegrityMismatch
+        );
+    }
+
+    #[test]
+    fn publication_rejects_stale_and_conflicting_same_generation_snapshots() {
+        let plan = plan();
+        let harness = spirula_io::TempHarness::new().unwrap();
+        let path = harness.path().join("monotonic.json");
+        let parameter = || TrainableSplat {
+            mean: [0.0, 0.0, 1.0],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            scale_log: [-1.0; 3],
+            opacity_logit: -1.0,
+            dc: [0.0; 3],
+        };
+        let checkpoint = |step: u64, mean_x: f64| {
+            let mut adam = AdamState::new(1);
+            adam.step = step;
+            let mut value = parameter();
+            value.mean[0] = mean_x;
+            TrainingCheckpoint::new(
+                &plan,
+                SamplerState::new(7, &[0]).unwrap(),
+                vec![value],
+                adam,
+            )
+            .unwrap()
+        };
+
+        checkpoint(2, 0.0)
+            .save(&path, &plan, &CancelToken::new())
+            .unwrap();
+        let stale = checkpoint(1, 0.0);
+        let error = stale.save(&path, &plan, &CancelToken::new()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+        assert_eq!(error.context_value(ContextKey::Field), Some("generation"));
+        assert_eq!(
+            TrainingCheckpoint::load(&path, &plan, &CancelToken::new())
+                .unwrap()
+                .generation,
+            2
+        );
+
+        let conflicting = checkpoint(2, 4.0);
+        let error = conflicting
+            .save(&path, &plan, &CancelToken::new())
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::IntegrityMismatch);
+        assert_eq!(
+            error.context_value(ContextKey::Field),
+            Some("manifest_digest")
+        );
+        assert_eq!(
+            TrainingCheckpoint::load(&path, &plan, &CancelToken::new())
+                .unwrap()
+                .parameters[0]
+                .mean[0],
+            0.0
+        );
+
+        // A schema-1 destination without publication metadata remains
+        // writable. Its Adam step supplies the legacy generation identity.
+        let legacy_path = harness.path().join("legacy.json");
+        checkpoint(0, 0.0)
+            .save(&legacy_path, &plan, &CancelToken::new())
+            .unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&legacy_path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("generation");
+        legacy.as_object_mut().unwrap().remove("manifest_digest");
+        legacy.as_object_mut().unwrap().remove("completion_marker");
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        checkpoint(1, 0.0)
+            .save(&legacy_path, &plan, &CancelToken::new())
+            .unwrap();
+        assert_eq!(
+            TrainingCheckpoint::load(&legacy_path, &plan, &CancelToken::new())
+                .unwrap()
+                .generation,
+            1
         );
     }
 

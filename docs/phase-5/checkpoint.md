@@ -21,10 +21,13 @@ checkpoint 写入 GPU。读取在解析前以 `MAX_CHECKPOINT_BYTES`（512 MiB�
 读取时会从 payload 计算内存中的 manifest，generation/completion marker 已接入单文件发布（旧 schema-1 缺失 marker 时保持兼容读取），
 多文件 durability、完整共享会话恢复验收和旧格式前向写入映射仍待补齐。
 保存入口会在构造序列化 payload 和重新计算 manifest 前检查取消，已取消的快照不会
-进入原子发布路径。
+进入原子发布路径。发布时会持有与原子写入相同的 destination lease，在替换前读取
+现有快照的 generation。新进程不能用更旧 generation 覆盖已提交快照，同一 generation
+若 manifest 不同也会拒绝，失败保留原文件。旧 schema-1 文件没有 generation 时使用
+其中 Adam 的 committed step 作为兼容保护依据；无效的现有发布记录会拒绝覆盖。
 
 早期 application/CLI/UI resume 入口已经存在，尚未完成完整参考策略状态恢复、
-跨格式映射、新进程全策略对照和 generation 发布。
+跨格式映射和新进程全策略对照；单文件 generation 的单调发布保护已补齐。
 [复刻计划 S18–S20](spirula-3dgs-parity-plan.md) 列出 appearance/量化、per-splat
 counter、refinement、CPU/GPU RNG、渐进/采样和内容身份等缺项。保留 schema1
 读取，但不能把其加载成功提升为完整策略恢复；严格恢复缺关键状态须拒绝。
