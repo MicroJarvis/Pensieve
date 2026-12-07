@@ -721,6 +721,22 @@ impl NativeModelOwnerStep {
 
     pub fn evaluate_common_views(
         &self,
+        ctx: Option<&mut GpuContext>,
+        budget: NativeModelOwnerBudgets,
+        cancel: &CancelToken,
+        mut visit: impl FnMut(
+            usize,
+            crate::NativeCommonMetrics,
+            NativeEvalTelemetry,
+        ) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError> {
+        self.evaluate_common_views_with_telemetry(ctx, budget, cancel, |frame_index, metrics, _| {
+            visit(frame_index, metrics)
+        })
+    }
+
+    pub fn evaluate_common_views_with_telemetry(
+        &self,
         mut ctx: Option<&mut GpuContext>,
         budget: NativeModelOwnerBudgets,
         cancel: &CancelToken,

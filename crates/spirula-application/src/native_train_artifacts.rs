@@ -260,25 +260,30 @@ impl<'a> NativeTrainArtifacts<'a> {
         if per_view.capacity() != indices.len() {
             return Err(eval_storage_error());
         }
-        owner.evaluate_common_views(ctx, budgets, cancel, |frame_index, metrics, telemetry| {
-            let frame = &dataset.frames[frame_index];
-            let mut frame_id = String::new();
-            frame_id
-                .try_reserve_exact(frame.name.len())
-                .map_err(|_| eval_storage_error())?;
-            if frame_id.capacity() != frame.name.len() {
-                return Err(eval_storage_error());
-            }
-            frame_id.push_str(&frame.name);
-            per_view.push(HeldOutViewMetrics {
-                frame_index,
-                image_id: frame.image_id,
-                frame_id,
-                metrics,
-                telemetry,
-            });
-            Ok(())
-        })?;
+        owner.evaluate_common_views_with_telemetry(
+            ctx,
+            budgets,
+            cancel,
+            |frame_index, metrics, telemetry| {
+                let frame = &dataset.frames[frame_index];
+                let mut frame_id = String::new();
+                frame_id
+                    .try_reserve_exact(frame.name.len())
+                    .map_err(|_| eval_storage_error())?;
+                if frame_id.capacity() != frame.name.len() {
+                    return Err(eval_storage_error());
+                }
+                frame_id.push_str(&frame.name);
+                per_view.push(HeldOutViewMetrics {
+                    frame_index,
+                    image_id: frame.image_id,
+                    frame_id,
+                    metrics,
+                    telemetry,
+                });
+                Ok(())
+            },
+        )?;
         let io_elapsed_ns = per_view
             .iter()
             .map(|view| view.telemetry.io_elapsed_ns)
