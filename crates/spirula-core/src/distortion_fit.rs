@@ -484,7 +484,7 @@ fn scan_domain_cancelable(
         cu = u;
         cv = v;
     }
-    for a in 0..Domain::AZ {
+    for (a, theta) in dom.theta.iter_mut().enumerate() {
         if let Some(c) = cancel {
             c.check()?;
         }
@@ -542,7 +542,7 @@ fn scan_domain_cancelable(
                 }
             }
         }
-        dom.theta[a] = lo.max(0.0);
+        *theta = lo.max(0.0);
     }
     Ok(dom)
 }
@@ -655,9 +655,9 @@ fn fit_one(
     let mut res = FitResult::blank(model);
 
     let mut box4 = [0.0_f64; 4];
-    for a in 0..Domain::AZ {
+    for (a, &theta) in dom.theta.iter().enumerate() {
         let phi = 2.0 * PI * a as f64 / Domain::AZ as f64;
-        let rho = rho_of_theta(model, dom.theta[a]);
+        let rho = rho_of_theta(model, theta);
         let x = rho * phi.cos();
         let y = rho * phi.sin();
         box4[0] = box4[0].min(x);
