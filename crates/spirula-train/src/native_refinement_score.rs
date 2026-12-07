@@ -70,16 +70,42 @@ impl NativeRefinementScoreState {
         old_opacity: f32,
         new_opacity: f32,
     ) -> Result<(), DomainError> {
-        if dst == self.accum.len() {
+        let len = self.accum.len();
+        if self.oversize.len() != len
+            || self.max_weights.len() != len
+            || src >= len
+            || dst > len
+            || src == dst
+            || !old_opacity.is_finite()
+            || !new_opacity.is_finite()
+        {
+            return Err(error("split score row shape"));
+        }
+        // Reserve every lane before changing logical lengths. This keeps a
+        // direct seam call atomic even when growth needs a fresh allocation.
+        if dst == len {
+            self.accum
+                .try_reserve_exact(1)
+                .map_err(|_| error("split score allocation"))?;
+            self.oversize
+                .try_reserve_exact(1)
+                .map_err(|_| error("split oversize allocation"))?;
+            self.max_weights
+                .try_reserve_exact(1)
+                .map_err(|_| error("split weight allocation"))?;
+        }
+        let source_accum = self.accum[src];
+        let source_weight = self.max_weights[src];
+        let weight = source_weight * sigmoid(new_opacity) / sigmoid(old_opacity).max(1e-12);
+        if !weight.is_finite() {
+            return Err(error("split weight is nonfinite"));
+        }
+        if dst == len {
             self.accum.push([0.0; 2]);
             self.oversize.push(0.0);
             self.max_weights.push(0.0);
         }
-        self.accum[dst] = self.accum[src];
-        let weight = self.max_weights[src] * sigmoid(new_opacity) / sigmoid(old_opacity).max(1e-12);
-        if !weight.is_finite() {
-            return Err(error("split weight is nonfinite"));
-        }
+        self.accum[dst] = source_accum;
         self.max_weights[src] = weight;
         self.max_weights[dst] = weight;
         self.retained_host_bytes = (self.accum.len() * 16 + 128) as u64;

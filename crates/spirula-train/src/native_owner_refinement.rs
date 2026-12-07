@@ -824,6 +824,51 @@ mod tests {
     }
 
     #[test]
+    fn score_split_rejects_noncontiguous_destination_without_mutation() {
+        let cancel = CancelToken::new();
+        let inputs = [RefinementScoreInput {
+            radius: 1.0,
+            score: 2.0,
+            score2: None,
+            blend_weight: 0.0,
+            opacity_logit: 0.0,
+            max_weight: 0.5,
+            visits: 0,
+        }];
+        let mut state = NativeRefinementScoreState::new(&inputs, 0, &cancel).unwrap();
+        let before = state.clone();
+        assert!(state.migrate_split(0, 2, 0.0, 0.0).is_err());
+        assert_eq!(state, before);
+        assert!(state.migrate_split(0, 0, 0.0, 0.0).is_err());
+        assert_eq!(state, before);
+        assert!(state.migrate_split(0, 1, f32::NAN, 0.0).is_err());
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn score_split_tail_reserves_and_publishes_all_lanes_together() {
+        let cancel = CancelToken::new();
+        let inputs = [RefinementScoreInput {
+            radius: 1.0,
+            score: 2.0,
+            score2: None,
+            blend_weight: 0.0,
+            opacity_logit: 0.0,
+            max_weight: 0.5,
+            visits: 0,
+        }];
+        let mut state = NativeRefinementScoreState::new(&inputs, 0, &cancel).unwrap();
+        let source = state.accum()[0];
+        let source_weight = state.max_weights()[0];
+        state.migrate_split(0, 1, 0.0, 0.0).unwrap();
+        assert_eq!(state.accum(), &[source, source]);
+        assert_eq!(state.oversize(), &[0.0, 0.0]);
+        assert_eq!(state.max_weights().len(), 2);
+        assert_eq!(state.max_weights()[0], source_weight);
+        assert_eq!(state.max_weights()[1], source_weight);
+    }
+
+    #[test]
     #[ignore = "open: fixed Metal reference differs from CPU powf at absolute 2e-5"]
     fn configured_refinement_power_holdout_strict_abs_2e5() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
