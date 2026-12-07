@@ -518,3 +518,8 @@ full-capacity moments、bias step、visit 和 score 规则已 staged 验证；�
 S13.2 新增[long-axis model split rows](native-model-split.md)：参数行的 longest-axis
 几何、opacity、DC/SH 复制已按 pinned 公式 staged 验证；generation、量化 codec、
 增长回滚和默认 worker 接入仍开放，P5-F03保持未开始。
+
+2026-12-07，默认 owner bridge 在 formal admission 通过后启用 refinement，配置化
+CPU bridge 新增一次增长固定测试，核对提交后的 splat 数量从
+初始值增长到 2 倍。该测试仅覆盖默认 owner 的一次真实闭环，量化、appearance、
+counter 约束及多轮增长验收继续沿用 FT5 边界，P5-F03保持未开始。

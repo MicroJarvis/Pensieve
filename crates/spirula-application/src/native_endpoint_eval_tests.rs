@@ -238,6 +238,68 @@ fn ft7_cpu_evaluates_all_held_out_views_and_saves_the_committed_model() {
 }
 
 #[test]
+fn default_owner_commits_one_configured_growth_with_artifacts() {
+    let (temp, mut req) = request(GpuCapabilitySnapshot::host_test());
+    req.config.refine_every = 1;
+    req.config.refine_start_iter = 0;
+    req.config.refine_stop_iter = 3;
+    req.config.refine_stop_num_iter = 4;
+    req.config.growth_factor = 2.0;
+    req.config.max_split_fraction = 1.0;
+    req.config.dead_after_epochs = 0.0;
+    req.config.dead_criterion = "either".into();
+    req.config.min_opacity = 0.0;
+    req.config.use_revised_densification = true;
+    req.config.use_long_axis_split = true;
+    req.config.densify_oversize_split_fraction = 0.5;
+    req.config.densify_loss_map_mode = "auto".into();
+    req.config.densify_loss_map_normalize = false;
+    req.config.densify_loss_map_clip_quantile = 1.0;
+    req.config.densify_score_mode = "mean".into();
+    req.config.densify_accum_mode = "sum".into();
+    req.config.densify_score_power = 1.0;
+    req.config.densify_final_score_power = 1.0;
+    req.config.densify_oversize_score_blend = 0.0;
+    req.config.densify_score_blend_world_grad = 0.0;
+    req.config.densify_score_clip_quantile = 1.0;
+    req.config.densify_learned_score = false;
+    req.config.split_weight_by_renders = false;
+    req.plan = resolve_train_plan(&TrainPlanRequest::new(
+        req.config.clone(),
+        dataset_summary_from_prepared(&req.prepared),
+        Some(GpuCapabilitySnapshot::host_test()),
+    ))
+    .unwrap();
+    req.max_steps = 2;
+
+    let initial = req.prepared.dataset().points.num() as u64;
+    let output = temp.child("growth-artifacts").unwrap();
+    let report = run_native_owner_bridge_with_artifacts(
+        req,
+        NativeOwnerBridgeMode::Cpu,
+        None,
+        &output,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_terminal(&report);
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    let splats: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            NativeOwnerBridgeEvent::StepCommitted { splats, .. } => Some(*splats),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(splats, vec![initial, initial * 2]);
+}
+
+#[test]
 fn host_endpoint_metric_matches_independent_lower_api_at_exact_committed_state() {
     let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
     let cancel = CancelToken::new();

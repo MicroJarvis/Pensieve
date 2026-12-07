@@ -70,3 +70,16 @@ FP32 档关闭 appearance，q1 档打开 RGB appearance，Rust 显式 split。
 
 完整 FT8 的 30000 步质量和资源记录分别验收。上述短跑的 RSS 由
 `/usr/bin/time -l` 报告，与受管主机、设备分项上限口径不同。
+
+## 默认 owner 一次增长闭环
+
+2026-12-07 起，默认 owner bridge 在产物路径完成配置化 refinement 的 formal admission
+后启用 owner refinement。CPU 路径因此消费同一 score、relocation、long-axis split、
+optimizer/score 状态迁移和最终取消门。`StepCommitted.splats` 记录固定 tiny-colmap 输入的
+`初始 → 2×初始` 一次增长，新增测试为
+`default_owner_commits_one_configured_growth_with_artifacts`。
+
+该闭环覆盖一次增长的 donor/destination 配对、状态迁移和事务失败后重试所依赖的
+owner 提交流程，同时保留 Q1 packed、appearance 与 per-splat counter 的既有约束。
+它不代表多轮 donor/RNG 配对、设备 refinement 或完整 P5-F03 验收，P5-F03 仍保持
+未开始。
