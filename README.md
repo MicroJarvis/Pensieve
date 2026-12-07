@@ -98,6 +98,8 @@ frame probes are partial implementations, not full strategy parity. P5-F02 is
 split into seven internal milestones (M1–M7) with acceptance criteria in
 [docs/phase-5/p5-f02-milestones.md](docs/phase-5/p5-f02-milestones.md); the
 75 global feature IDs are unchanged. A fresh
+p5-f02 parallel work and review plan is recorded in
+[docs/phase-5/parallel-development-plan.md](docs/phase-5/parallel-development-plan.md).
 pinned reference build has been identified locally; strict provenance validation,
 consumer coverage and replayable tensor goldens remain the first implementation
 gate. Section 5.2 of the plan gives the initial A–H implementation tasks, and

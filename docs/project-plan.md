@@ -280,6 +280,8 @@ P4-F10 已补齐 GPU raster VJP、梯度聚合和完整数值验证。Phase 4 �
 
 ### Phase 5：训练核心
 
+并行开发和收敛安排见 [P5-F02 并行开发与收敛计划](phase-5/parallel-development-plan.md)。代理工作只从独立 worktree 合并，统一由完整 GPU verify 和主线文档一致性门禁收口。
+
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |
 |---|---|---|---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | `spirula-train` | P1-F07, P4-F06, P5-F08, P3-F08 | 消费 TrainPlan 和有界 batch；step/schedule、工作状态和安全边界；向唯一应用 owner 报告事件 | 不复制应用状态机；fake/真实 worker 接口一致；step 边界、取消与迟到事件有测试 | 已完成 |
