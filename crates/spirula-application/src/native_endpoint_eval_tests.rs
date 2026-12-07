@@ -2,7 +2,7 @@ use super::*;
 use spirula_core::CancelReason;
 use spirula_io::load_colmap_dataset;
 use spirula_io::temp_harness::TempHarness;
-use spirula_train::NativeModelOwnerStep;
+use spirula_train::{NativeTrainingWorker, NativeTrainingWorkerBackend};
 
 fn request(gpu: GpuCapabilitySnapshot) -> (TempHarness, NativeOwnerBridgeRequest) {
     request_with_views(gpu, 1)
@@ -303,18 +303,25 @@ fn default_owner_commits_one_configured_growth_with_artifacts() {
 fn host_endpoint_metric_matches_independent_lower_api_at_exact_committed_state() {
     let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
     let cancel = CancelToken::new();
-    let mut control = NativeModelOwnerStep::try_new(
+    let mut control = NativeTrainingWorker::try_new(
         req.plan.clone(),
         req.config.clone(),
         req.prepared.clone(),
         req.loader.clone(),
         req.budgets,
+        req.max_steps,
         &cancel,
     )
     .unwrap();
-    control.execute_cpu(None, &cancel).unwrap();
-    control.execute_cpu(None, &cancel).unwrap();
+    control.enable_configured_refinement().unwrap();
+    control
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    control
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
     let independent = control
+        .owner()
         .evaluate_fixed_view_cpu(1, req.budgets, &cancel)
         .unwrap();
     let mut labels = Vec::new();

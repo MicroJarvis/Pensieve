@@ -629,9 +629,10 @@ fn run_bridge_inner(
         }
     };
 
-    if output_directory.is_some() {
-        worker.enable_configured_refinement()?;
-    }
+    // Refinement is part of the default worker lifecycle. Keep it enabled
+    // for artifact and diagnostic bridge routes alike so growth cannot be
+    // silently skipped when the output sink is absent.
+    worker.enable_configured_refinement()?;
 
     let eval_indices: &[usize] = if common_eval {
         &worker.owner().dataset().split.eval

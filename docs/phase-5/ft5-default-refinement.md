@@ -73,8 +73,8 @@ FP32 档关闭 appearance，q1 档打开 RGB appearance，Rust 显式 split。
 
 ## 默认 owner 一次增长闭环
 
-2026-12-07 起，默认 owner bridge 在产物路径完成配置化 refinement 的 formal admission
-后启用 owner refinement。CPU 路径因此消费同一 score、relocation、long-axis split、
+2026-12-07 起，默认 owner bridge 在完成配置化 refinement 的 formal admission
+后启用 owner refinement，涵盖产物和诊断路径。CPU 路径因此消费同一 score、relocation、long-axis split、
 optimizer/score 状态迁移和最终取消门。`StepCommitted.splats` 记录固定 tiny-colmap 输入的
 `初始 → 2×初始` 一次增长，新增测试为
 `default_owner_commits_one_configured_growth_with_artifacts`。
