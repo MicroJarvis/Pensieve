@@ -6,7 +6,9 @@ use spirula_core::{CancelToken, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::GpuContext;
 use spirula_io::atomic::{PublishOptions, publish_bytes};
 use spirula_render::NativeModelIdentity;
-use spirula_train::{NativeCommonMetrics, NativeModelOwnerBudgets, NativeModelOwnerStep};
+use spirula_train::{
+    NativeCommonMetrics, NativeEvalTelemetry, NativeModelOwnerBudgets, NativeModelOwnerStep,
+};
 
 use crate::native_owner_bridge::{NativeOwnerBridgeEvent, elapsed_ms, err, json_escape};
 
@@ -16,6 +18,7 @@ pub struct HeldOutViewMetrics {
     pub image_id: i32,
     pub frame_id: String,
     pub metrics: NativeCommonMetrics,
+    pub telemetry: NativeEvalTelemetry,
 }
 
 #[derive(Debug)]
@@ -26,6 +29,11 @@ pub struct HeldOutEvaluation {
     pub metrics_path: PathBuf,
     pub training_elapsed_ms: u64,
     pub eval_elapsed_ms: u64,
+    pub io_elapsed_ns: u64,
+    pub render_elapsed_ns: u64,
+    pub metric_elapsed_ns: u64,
+    pub host_peak_bound_bytes: u64,
+    pub gpu_peak_bound_bytes: u64,
 }
 
 impl HeldOutEvaluation {
@@ -40,7 +48,7 @@ impl HeldOutEvaluation {
                 / count as f64) as f32
         };
         let mut json = format!(
-            "{{\"event\":\"HeldOutEvaluated\",\"steps_committed\":{},\"model_digest\":\"{}\",\"num_eval_images\":{count},\"avg_l1\":{},\"avg_psnr\":{},\"avg_ssim\":{},\"training_elapsed_ms\":{},\"eval_elapsed_ms\":{},\"path\":\"{}\",\"per_view\":[",
+            "{{\"event\":\"HeldOutEvaluated\",\"steps_committed\":{},\"model_digest\":\"{}\",\"num_eval_images\":{count},\"avg_l1\":{},\"avg_psnr\":{},\"avg_ssim\":{},\"training_elapsed_ms\":{},\"eval_elapsed_ms\":{},\"io_elapsed_ns\":{},\"render_elapsed_ns\":{},\"metric_elapsed_ns\":{},\"host_peak_bound_bytes\":{},\"gpu_peak_bound_bytes\":{},\"path\":\"{}\",\"per_view\":[",
             self.steps_committed,
             model_hex(self.model_identity),
             average(|metrics| f64::from(metrics.l1)),
@@ -48,6 +56,11 @@ impl HeldOutEvaluation {
             average(|metrics| f64::from(metrics.ssim)),
             self.training_elapsed_ms,
             self.eval_elapsed_ms,
+            self.io_elapsed_ns,
+            self.render_elapsed_ns,
+            self.metric_elapsed_ns,
+            self.host_peak_bound_bytes,
+            self.gpu_peak_bound_bytes,
             json_escape(&self.metrics_path.to_string_lossy()),
         );
         for (position, view) in self.per_view.iter().enumerate() {
@@ -56,13 +69,18 @@ impl HeldOutEvaluation {
             }
             write!(
                 json,
-                "{{\"frame_index\":{},\"image_id\":{},\"frame_id\":\"{}\",\"l1\":{},\"psnr\":{},\"ssim\":{}}}",
+                "{{\"frame_index\":{},\"image_id\":{},\"frame_id\":\"{}\",\"l1\":{},\"psnr\":{},\"ssim\":{},\"io_elapsed_ns\":{},\"render_elapsed_ns\":{},\"metric_elapsed_ns\":{},\"host_peak_bound_bytes\":{},\"gpu_peak_bound_bytes\":{}}}",
                 view.frame_index,
                 view.image_id,
                 json_escape(&view.frame_id),
                 view.metrics.l1,
                 psnr_json(view.metrics.psnr.as_f32()),
                 view.metrics.ssim,
+                view.telemetry.io_elapsed_ns,
+                view.telemetry.render_elapsed_ns,
+                view.telemetry.metric_elapsed_ns,
+                view.telemetry.host_peak_bound_bytes,
+                view.telemetry.gpu_peak_bound_bytes,
             )
             .expect("string write");
         }
@@ -242,7 +260,7 @@ impl<'a> NativeTrainArtifacts<'a> {
         if per_view.capacity() != indices.len() {
             return Err(eval_storage_error());
         }
-        owner.evaluate_common_views(ctx, budgets, cancel, |frame_index, metrics| {
+        owner.evaluate_common_views(ctx, budgets, cancel, |frame_index, metrics, telemetry| {
             let frame = &dataset.frames[frame_index];
             let mut frame_id = String::new();
             frame_id
@@ -257,9 +275,32 @@ impl<'a> NativeTrainArtifacts<'a> {
                 image_id: frame.image_id,
                 frame_id,
                 metrics,
+                telemetry,
             });
             Ok(())
         })?;
+        let io_elapsed_ns = per_view
+            .iter()
+            .map(|view| view.telemetry.io_elapsed_ns)
+            .sum();
+        let render_elapsed_ns = per_view
+            .iter()
+            .map(|view| view.telemetry.render_elapsed_ns)
+            .sum();
+        let metric_elapsed_ns = per_view
+            .iter()
+            .map(|view| view.telemetry.metric_elapsed_ns)
+            .sum();
+        let host_peak_bound_bytes = per_view
+            .iter()
+            .map(|view| view.telemetry.host_peak_bound_bytes)
+            .max()
+            .unwrap_or(0);
+        let gpu_peak_bound_bytes = per_view
+            .iter()
+            .map(|view| view.telemetry.gpu_peak_bound_bytes)
+            .max()
+            .unwrap_or(0);
         let evaluation = HeldOutEvaluation {
             steps_committed: owner.committed_trace_steps(),
             model_identity: model_identity(owner, cancel)?,
@@ -267,6 +308,11 @@ impl<'a> NativeTrainArtifacts<'a> {
             metrics_path: self.artifact_path("metrics.json"),
             training_elapsed_ms,
             eval_elapsed_ms: elapsed_ms(started),
+            io_elapsed_ns,
+            render_elapsed_ns,
+            metric_elapsed_ns,
+            host_peak_bound_bytes,
+            gpu_peak_bound_bytes,
         };
         self.ensure_directory(cancel)?;
         publish_bytes(

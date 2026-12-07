@@ -91,6 +91,12 @@ PSNR 上升。完整真实 GPU verify 9/9 通过（395.7 s）。命令、指标�
 FT7 的[留出评估和 PLY 产物切片](ft7-evaluation-artifacts.md)记录共同指标、
 末步模型身份和周期产物契约。完整 Truck 质量验收与正式耗时对照仍待完成。
 
+P5-F04 的[held-out 分段 telemetry 窄切片](p5-f04-eval-telemetry.md)已将 common
+评估的 RGB8 读入、渲染/像素准备、指标计算 host 时长以及评估 host/GPU payload
+bound 同步写入 `HeldOutEvaluated` 与 `metrics.json`。字段来自真实 owner endpoint，
+bound 是准入上界，不是 RSS/VRAM 采样。颜色校正、C++ 配对质量、三场景归档和
+完整 P5-F04 门禁仍待后续切片。
+
 2026-11-18 在 `main` 上使用固定参考源码、原尺寸 Truck 和真实 GPU 复跑完整
 `cargo run --offline -p spirula-xtask -- verify`，**9/9** 项通过，用时 **618.1 秒**。
 日志 `artifacts/ft0-ft3-main-verify.log` 的 SHA-256 为

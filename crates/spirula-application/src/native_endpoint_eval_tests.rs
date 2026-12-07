@@ -205,6 +205,32 @@ fn ft7_cpu_evaluates_all_held_out_views_and_saves_the_committed_model() {
         let mean = json[format!("avg_{metric}")].as_f64().unwrap();
         assert!((mean - (first + second) / 2.0).abs() < 0.000_01);
     }
+    for field in [
+        "io_elapsed_ns",
+        "render_elapsed_ns",
+        "metric_elapsed_ns",
+        "host_peak_bound_bytes",
+        "gpu_peak_bound_bytes",
+    ] {
+        assert!(
+            json[field].as_u64().is_some_and(|value| value > 0),
+            "{field}"
+        );
+    }
+    for view in json["per_view"].as_array().unwrap() {
+        for field in [
+            "io_elapsed_ns",
+            "render_elapsed_ns",
+            "metric_elapsed_ns",
+            "host_peak_bound_bytes",
+            "gpu_peak_bound_bytes",
+        ] {
+            assert!(
+                view[field].as_u64().is_some_and(|value| value > 0),
+                "per_view.{field}"
+            );
+        }
+    }
     assert_eq!(
         std::fs::read_to_string(&evaluation.metrics_path).unwrap(),
         event.json_line()

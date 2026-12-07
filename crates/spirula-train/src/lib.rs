@@ -51,6 +51,7 @@ mod native_common_metrics;
 mod native_eval_metrics;
 mod native_image16;
 pub use native_common_metrics::NativeCommonMetrics;
+pub use native_model_owner_step::NativeEvalTelemetry;
 mod native_rgb_loss;
 pub use native_eval_metrics::{
     MetricFloat, NativeEvalBudget, NativeEvalImage, NativeEvalImageMetric, NativeEvalMetrics,

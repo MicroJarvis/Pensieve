@@ -52,6 +52,13 @@ image ID/name、相机尺寸/内参/列主序旋转/平移、PSNR、两段耗时
 不含预测或 GT 像素。正无穷 PSNR 编码为 JSON 字符串 `"+Infinity"`；其它指标为
 有限 JSON 数值。digest 是来源身份，不把模型参数复制进事件。
 
+common held-out 产物的 `HeldOutEvaluated` 和 `metrics.json` 现在附带每视图及聚合
+的 `io_elapsed_ns`、`render_elapsed_ns`、`metric_elapsed_ns`，并附带
+`host_peak_bound_bytes` 与 `gpu_peak_bound_bytes`。三个 elapsed 字段是 owner 侧
+的墙钟分段，分别覆盖 RGB8 读取、渲染/像素准备和 L1/PSNR/SSIM 计算。bound
+字段来自评估前置准入，表达允许的 host/GPU payload 上界，不等同于 allocator RSS
+或驱动 VRAM 峰值。聚合 elapsed 对留出帧求和，资源 bound 取最大值。
+
 请求评估失败或取消时只发一个 Failed/Cancelled，不先发 Finished，不发布失败的
 metric；首步前的不支持/索引/预算拒绝没有 StepCommitted。metric callback 中请求
 取消时允许先有 Evaluated，随后 Cancelled。预启动错误可直接返回 DomainError。
@@ -79,12 +86,14 @@ bridge 结束时在自有 context 上尝试最多30s settle，再 teardown，保
 
 ## 验证
 
-- application endpoint 专项 5/5：CPU 同 committed state 独立下层复算，指标/模型
+- application endpoint 专项 7/7：CPU 同 committed state 独立下层复算，指标/模型
   digest 完全相同；真实 GPU source binding；尚未 cache 的 held-out 文件变化；
   invalid/train/out-of-range index、取消和 transcript budget；eval 阶段真实 GPU
   submit/OOM/accepted timeout，无成功 metric/Finished，settle 后 current=0。
 - 原桥接兼容 7/7；CLI 专项 5/5：正常 opt-in 两步、留出/来源字段、非法参数/单帧
   拒绝、帮助和旧 unavailable 声明。成功输出全部用 JSON parser 检查。
+- common held-out 事件和 `metrics.json` 的分段计时、host/GPU bound 字段由 endpoint
+  测试检查为正值，并验证聚合结果与每视图字段同时发布。
 - 曾发现 fixture 的 `held.png` 排在 `train.png` 前，导致测试误以为 index1 是 held；
   改为显式 `a-train.png`/`z-held.png`，并检查 image ID/name，未改生产排序规则。
 - application/CLI all-target/all-feature clippy 通过。

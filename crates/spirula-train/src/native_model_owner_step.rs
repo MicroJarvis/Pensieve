@@ -68,6 +68,23 @@ pub struct NativeFixedViewEval {
     pub retained_host_bytes: u64,
 }
 
+/// Host-side timing and admitted resource bounds for one common held-out view.
+///
+/// The elapsed fields measure the application-visible evaluation stages. The
+/// resource fields are preflight bounds, not allocator or driver peak samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeEvalTelemetry {
+    pub io_elapsed_ns: u64,
+    pub render_elapsed_ns: u64,
+    pub metric_elapsed_ns: u64,
+    pub host_peak_bound_bytes: u64,
+    pub gpu_peak_bound_bytes: u64,
+}
+
+fn elapsed_ns(start: std::time::Instant) -> u64 {
+    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NativeFixedViewBounds {
     pub host_peak_bytes: u64,
@@ -437,14 +454,17 @@ impl OwnerDeficitStats {
 #[allow(clippy::large_enum_variant)]
 enum ViewEvaluation {
     Diagnostic(NativeFixedViewEval),
-    Common(crate::NativeCommonMetrics),
+    Common {
+        metrics: crate::NativeCommonMetrics,
+        telemetry: NativeEvalTelemetry,
+    },
 }
 
 impl ViewEvaluation {
     fn diagnostic(self) -> NativeFixedViewEval {
         match self {
             Self::Diagnostic(evaluation) => evaluation,
-            Self::Common(_) => unreachable!("diagnostic evaluation requested"),
+            Self::Common { .. } => unreachable!("diagnostic evaluation requested"),
         }
     }
 }
@@ -694,7 +714,7 @@ impl NativeModelOwnerStep {
     ) -> Result<crate::NativeCommonMetrics, DomainError> {
         self.evaluate_fixed_view(ctx, frame_index, budget, true, &mut None, cancel)
             .map(|evaluation| match evaluation {
-                ViewEvaluation::Common(metrics) => metrics,
+                ViewEvaluation::Common { metrics, .. } => metrics,
                 ViewEvaluation::Diagnostic(_) => unreachable!("common evaluation requested"),
             })
     }
@@ -704,11 +724,15 @@ impl NativeModelOwnerStep {
         mut ctx: Option<&mut GpuContext>,
         budget: NativeModelOwnerBudgets,
         cancel: &CancelToken,
-        mut visit: impl FnMut(usize, crate::NativeCommonMetrics) -> Result<(), DomainError>,
+        mut visit: impl FnMut(
+            usize,
+            crate::NativeCommonMetrics,
+            NativeEvalTelemetry,
+        ) -> Result<(), DomainError>,
     ) -> Result<(), DomainError> {
         let mut cached_request = None;
         for &frame_index in &self.dataset().split.eval {
-            let ViewEvaluation::Common(metrics) = self.evaluate_fixed_view(
+            let ViewEvaluation::Common { metrics, telemetry } = self.evaluate_fixed_view(
                 ctx.as_deref_mut(),
                 frame_index,
                 budget,
@@ -719,7 +743,7 @@ impl NativeModelOwnerStep {
             else {
                 unreachable!("common evaluation requested");
             };
-            visit(frame_index, metrics)?;
+            visit(frame_index, metrics, telemetry)?;
         }
         Ok(())
     }
@@ -770,9 +794,11 @@ impl NativeModelOwnerStep {
             ));
         }
         let meta = &self.dataset().frames[frame_index];
+        let io_started = std::time::Instant::now();
         let frame = self
             .loader
             .read_indexed(frame_index, bounds.max_pixels * 3, Some(cancel))?;
+        let io_elapsed_ns = elapsed_ns(io_started);
         if !frame.is_native_rgb8() {
             return Err(err(
                 ErrorCode::UnimplementedOption,
@@ -828,6 +854,7 @@ impl NativeModelOwnerStep {
                 &mut || cancel.check(),
             )
         };
+        let render_started = std::time::Instant::now();
         let (FixedViewPixels { prediction, target }, forward_bytes) = match ctx {
             Some(ctx) if common => {
                 let forward = NativeRenderer::forward_gpu_for_training_with_retained_input(
@@ -849,6 +876,7 @@ impl NativeModelOwnerStep {
                 )
             }
         };
+        let render_elapsed_ns = elapsed_ns(render_started);
         let pixels_bytes = ((prediction.capacity() + target.capacity()) * 12) as u64;
         let metric_budget = bounds
             .operation_host_bytes
@@ -872,6 +900,7 @@ impl NativeModelOwnerStep {
             prediction: &prediction,
             target: &target,
         };
+        let metric_started = std::time::Instant::now();
         let metrics = crate::evaluate_native_psnr(
             &[image],
             crate::NativeEvalBudget {
@@ -882,8 +911,17 @@ impl NativeModelOwnerStep {
             cancel,
         )?;
         if common {
-            return crate::native_common_metrics::score(&image, metrics.scene_psnr, cancel)
-                .map(ViewEvaluation::Common);
+            let metrics = crate::native_common_metrics::score(&image, metrics.scene_psnr, cancel)?;
+            return Ok(ViewEvaluation::Common {
+                metrics,
+                telemetry: NativeEvalTelemetry {
+                    io_elapsed_ns,
+                    render_elapsed_ns,
+                    metric_elapsed_ns: elapsed_ns(metric_started),
+                    host_peak_bound_bytes: bounds.host_peak_bytes,
+                    gpu_peak_bound_bytes: bounds.gpu_peak_bytes,
+                },
+            });
         }
         let model_identity = spirula_render::NativeModelIdentity::for_model(
             self.model.tensors(),
