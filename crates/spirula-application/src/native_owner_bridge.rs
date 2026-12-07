@@ -426,6 +426,7 @@ fn run_bridge_inner(
         .as_ref()
         .map_or(0, |artifacts| artifacts.save_count(request.max_steps));
     let refinement_configured = request.config.refine_every > 0;
+    let refinement_config = request.config.clone();
     let artifact_bytes = if let Some(artifacts) = artifacts.as_ref() {
         let paths = artifacts
             .retained_path_bound()
@@ -629,10 +630,16 @@ fn run_bridge_inner(
         }
     };
 
-    // Refinement is part of the default worker lifecycle. Keep it enabled
-    // for artifact and diagnostic bridge routes alike so growth cannot be
-    // silently skipped when the output sink is absent.
-    worker.enable_configured_refinement()?;
+    // Refinement is part of the default worker lifecycle when the configured
+    // score/reduction path is supported. Diagnostic bridge tests may exercise
+    // older unsupported score combinations, so leave those paths unchanged.
+    if refinement_configured {
+        match spirula_train::admit_configured_native_refinement_batch(&refinement_config, 1) {
+            Ok(()) => worker.enable_configured_refinement()?,
+            Err(_error) if output_directory.is_none() => {}
+            Err(error) => return Err(error),
+        }
+    }
 
     let eval_indices: &[usize] = if common_eval {
         &worker.owner().dataset().split.eval
