@@ -1092,8 +1092,12 @@ impl NativeFp32Optimizer {
     }
 
     pub(crate) fn commit_resident_identity(&mut self, identity: NativeModelIdentity, ages: &[i32]) {
-        self.identity = identity;
+        self.bind_resident_identity(identity);
         self.steps.copy_from_slice(ages);
+    }
+
+    pub(crate) fn bind_resident_identity(&mut self, identity: NativeModelIdentity) {
+        self.identity = identity;
     }
 
     pub(crate) fn commit_resident_metadata(

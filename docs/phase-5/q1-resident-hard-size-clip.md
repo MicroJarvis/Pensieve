@@ -27,7 +27,7 @@ again after restore and clip. The owner advances the FP32 and packed slots
 together after validation and the final cancellation gate. A failed or
 cancelled step retains the previous slots for render, export, and retry.
 The staged Q1 path uses the same cadence and limits when resident execution
-is unavailable or growth, score accumulation, or noise needs the host.
+is unavailable or the schedule enables noise.
 Configured Q1 admits positive finite world limits. The owner computes the
 scaled bound in f32 and passes its logarithm to the GPU. A scale factor
 that rounds the bound to zero is rejected during owner setup. A scaled
@@ -58,5 +58,61 @@ disabled, and both variants executed split projection backward and Adam.
 
 The run logs, configurations, binary hashes, and metrics are in
 `artifacts/ft8-q0-q1-clipping-loss-6H6byA/`. Default Medium's growth
-statistics and noise still require staged execution. The reference fused
-projection backward and Adam path remains open.
+steps still use staged execution while their schedules enable noise. The
+reference fused projection backward and Adam path remains open.
+
+## Refinement in a resident Q1 window
+
+With noise disabled, a B1 Q1 resident step conditions the loss map on the
+host and reduces it with the existing GPU raster score path. The warm Adam
+submission reads 12 extra bytes per active row for previous opacity, next
+opacity, and visits. The owner uses the same score fold as staged refinement
+and publishes it with the validated Adam slot.
+
+On scheduled growth, the owner reads the post-Adam, post-clip candidate and
+its packed Q1 state. The existing LAS and sampler migrate model, score,
+moments, and counters. A changed topology gets two new FP32 slots and two
+new packed Q1 slots. The budget includes the existing window, the new
+window, and the uploads and validation. The seed upload preserves the
+canonical packed bytes. The GPU restores and validates the new rows before
+the owner publishes them. Cancellation preserves the old window and the
+sampler position.
+
+In the pinned C++ source, `src/engine/EngineForward.cpp:214` clears radii
+across capacity. The LAS split leaves them in source-index order.
+`src/engine/EngineDensify.cpp:611` dispatches noise over the grown count, and
+`src/shaders/densify.slang:65` skips nonpositive radii. Appended rows keep
+positive zero, and relocated destinations keep their pre-update radius.
+The staged noise loop continues to use the pre-growth count.
+
+The Metal test exercises growth from 255 to 262 to 269 active rows, one
+relocated destination, a separate relocation-only event, and a scheduled
+event at capacity that clears both draw accumulators and retains maximum
+weights. It compares the committed sampler, refinement report, ages, and
+score sample counts with a staged Metal owner. Once the model inputs
+diverge across optimizer paths, the test reports the maximum score delta.
+The pinned C++ sampling fixture supplies exact draw order and donor
+indices. Its existing finite key tolerance applies to that fixture.
+
+The growth preflight charges the staged model, lifecycle, and score
+workspace throughout three phases. Readback covers one FP32 payload plus
+the packed payload and its reconstructed host storage. Re-encoding
+covers the old reconstruction, a new packed candidate, and its encode
+tiles. Rebinding covers the live new storage, its serialized packed copy,
+and the FP32 rows used to seed the new slot. The maximum of these phase
+peaks is added to the Adam and publication workspace. Explicit
+precommit budget refusals allow the worker to materialize the prior
+window and try the staged step once. Active noise uses the staged path.
+
+The warm fixture checks equal published device rows and packed bytes
+after a budget refusal, a rejected rebind validation status, and
+cancellation after rebind verification. It checks sampler rollback and
+single publication on retry. The worker exercises the overlap with the
+same 280 KiB optimizer-phase limit on both paths. The resident preflight
+refuses the allocation and the staged retry grows to 262 active rows.
+
+```sh
+RUSTUP_TOOLCHAIN=1.100.0-aarch64-apple-darwin SPIRULA_REQUIRE_RENDER_GPU=1 \
+  SPIRULA_RESIDENT_LEVEL1=1 cargo test --locked -p spirula-train --lib \
+  gpu_resident_refinement_rebinds_twice_across_q1_blocks -- --nocapture
+```

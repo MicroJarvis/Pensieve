@@ -1,12 +1,13 @@
 use crate::gpu_pixel_adjoint::DeferredPixelLoss;
-use crate::native_owner_refinement::HardSizeClip;
+use crate::native_owner_refinement::{HardSizeClip, accumulate_frame, refine_candidate};
 use crate::native_update::{WGSL, error, get_f32};
 use crate::{
-    DeviceLevel1Codec, DeviceLevel1State, Level1QuantStorage, Level1StorageLayout,
-    NativeFp32Optimizer, NativeFp32StepLifecycle, NativeFp32UpdateConfig, NativeUpdateBudget,
+    DeviceLevel1Codec, DeviceLevel1State, Level1QuantStorage, Level1StorageBounds,
+    Level1StorageLayout, NativeFp32Optimizer, NativeFp32StepLifecycle, NativeFp32UpdateConfig,
+    NativeRefinementReport, NativeRefinementScoreState, NativeTrainingSchedule, NativeUpdateBudget,
     ReferenceSplatModel,
 };
-use spirula_core::{CancelToken, DomainError, ErrorCode};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{
     BufferDesc, BufferHandle, BufferUsage, ComputePipelineDesc, DeviceHandle, GpuContext,
     ResourceLabel, SpecConstants,
@@ -23,6 +24,34 @@ const STEP_METADATA_BYTES: u64 = 2 * 4;
 pub(crate) const WARM_PUBLICATION_WORDS: usize = 2;
 pub(crate) const WARM_PUBLICATION_BYTES: u64 = WARM_PUBLICATION_WORDS as u64 * 4;
 const SCATTER_PARAMS_BYTES: u64 = 128;
+const REFINEMENT_ROW_BYTES: u64 = 12;
+const REFINEMENT_BUDGET_FIELD: &str = "resident_refinement_precommit_budget";
+
+fn refinement_budget_error(message: impl Into<String>) -> DomainError {
+    DomainError::try_new(ErrorCode::AllocationFailed, message)
+        .expect("message")
+        .with_context(ContextKey::Field, REFINEMENT_BUDGET_FIELD)
+        .expect("field")
+}
+
+pub(crate) fn is_refinement_budget_error(error: &DomainError) -> bool {
+    error.code() == ErrorCode::AllocationFailed
+        && error.context_value(ContextKey::Field) == Some(REFINEMENT_BUDGET_FIELD)
+}
+
+pub(crate) struct ResidentRefinement<'a> {
+    pub config: &'a TrainConfig,
+    pub schedule: NativeTrainingSchedule,
+    pub steps_per_epoch: usize,
+    pub raster: Option<&'a spirula_render::RasterScoreOutput>,
+    pub score: &'a mut Option<NativeRefinementScoreState>,
+    pub quant: &'a mut Level1QuantStorage,
+    pub report: &'a mut NativeRefinementReport,
+    #[cfg(test)]
+    pub cancel_growth: bool,
+    #[cfg(test)]
+    pub fail_rebind: bool,
+}
 
 #[derive(PartialEq, Eq)]
 struct Layout {
@@ -244,6 +273,7 @@ impl ResidentState {
         allow_deferred_publication: bool,
         raster_scores: Option<&mut [f32]>,
         quant: Option<(Level1StorageLayout, Option<HardSizeClip>)>,
+        refinement: Option<ResidentRefinement<'_>>,
         config: NativeFp32UpdateConfig,
         budget: NativeUpdateBudget,
         deferred_loss: Option<(&DeferredPixelLoss, &mut f64)>,
@@ -269,6 +299,11 @@ impl ResidentState {
         let optimizer = lifecycle.optimizer();
         let cold = state.is_none();
         let layout = Layout::for_model(model)?;
+        let refinement_bytes = if !cold && refinement.is_some() {
+            layout.count as u64 * REFINEMENT_ROW_BYTES
+        } else {
+            0
+        };
         if state.as_ref().is_some_and(|state| {
             state.layout != layout
                 || state.device != device
@@ -357,10 +392,69 @@ impl ResidentState {
         } else {
             step_input.max(layout.output_bytes(false))
         };
-        if host_payload.max(4 + raster_status_bytes) + age_bytes + 2 * WGSL.len() as u64 + 16384
-            > budget.max_host_bytes
-        {
-            return Err(error("resident window update or exit exceeds host budget"));
+        let refinement_scratch = if let Some(refinement) = &refinement {
+            if quant != Some(refinement.quant.layout())
+                || (!cold && !compact_publication)
+                || refinement.schedule.noise.enabled
+                || device_radii.is_some()
+            {
+                return Err(error(
+                    "resident refinement requires level-1 publication and host radii",
+                ));
+            }
+            let grows = refinement.schedule.refinement.grows;
+            let scratch = (model.layout().capacity() as u64) * if grows { 128 } else { 64 } + 128;
+            if grows {
+                let old_quant = refinement.quant.layout();
+                let old_packed = Level1StorageBounds::for_layout(old_quant)?.retained_bytes;
+                let growth_count = ((refinement.config.growth_factor * layout.count as f32)
+                    as usize)
+                    .min(model.layout().capacity())
+                    .min(refinement.schedule.growth_cap as usize)
+                    .max(layout.count);
+                let refined_bounds =
+                    Level1StorageBounds::for_layout(Level1StorageLayout::try_new(
+                        old_quant.capacity,
+                        growth_count,
+                        old_quant.num_sh_buffer,
+                    )?)?;
+                let seed_rows = growth_count as u64 * (4 * layout.dimension + 4) as u64 * 4;
+                let decode_peak = layout.packed + 2 * old_packed;
+                let encode_peak = old_packed + refined_bounds.post_update_candidate_peak_bytes()?;
+                let seed_peak = seed_rows + 2 * refined_bounds.retained_bytes;
+                scratch
+                    + model.retained_host_bytes()
+                    + lifecycle.retained_host_bytes()?
+                    + decode_peak.max(encode_peak).max(seed_peak)
+            } else {
+                scratch
+            }
+        } else {
+            0
+        };
+        let host_peak = host_payload
+            .max(status_bytes)
+            .max(layout.output_bytes(cold) * u64::from(cold))
+            + age_bytes
+            + refinement_scratch
+            + refinement_bytes
+            + 2 * WGSL.len() as u64
+            + 16384;
+        if host_peak > budget.max_host_bytes {
+            if refinement.is_some() {
+                return Err(refinement_budget_error(format!(
+                    "resident refinement requires {host_peak} host bytes, available {}",
+                    budget.max_host_bytes
+                )));
+            }
+            return Err(DomainError::try_new(
+                ErrorCode::AllocationFailed,
+                format!(
+                    "resident window update or exit requires {host_peak} host bytes, available {}",
+                    budget.max_host_bytes
+                ),
+            )
+            .expect("message"));
         }
         optimizer.validate_pre_step_inputs(
             model,
@@ -391,6 +485,7 @@ impl ResidentState {
         if let Some(start) = prepare_started {
             ctx.record_host_stage_timing("adam_prepare", start);
         }
+        let mut rebound = None;
         let result = (|| {
             let encode_started = timing.then(Instant::now);
             let mut first_step = None;
@@ -429,7 +524,7 @@ impl ResidentState {
             let current = &resident.slots[resident.current];
             let next_slot = 1 - resident.current;
             let candidate = &resident.slots[next_slot];
-            let output_bytes = layout.output_bytes(cold);
+            let output_bytes = layout.output_bytes(cold) + refinement_bytes;
             let params = buffer(
                 ctx,
                 "resident-window-params",
@@ -444,6 +539,7 @@ impl ResidentState {
                 pose.is_some(),
                 metadata_words,
                 compact_publication,
+                refinement_bytes != 0,
             );
             if !input.is_empty() {
                 ctx.upload_buffer(current, if cold { 0 } else { layout.packed }, &input)?;
@@ -587,6 +683,11 @@ impl ResidentState {
                                 .max_gpu_bytes
                                 .min(accounting.budget_limit.unwrap_or(u64::MAX))
                     {
+                        if refinement.is_some() {
+                            return Err(refinement_budget_error(
+                                "resident refinement publication exceeds device budget",
+                            ));
+                        }
                         return Err(error("deferred publication readback exceeds device budget"));
                     }
                     buffer(
@@ -637,6 +738,27 @@ impl ResidentState {
             }
             let copy_started = timing.then(Instant::now);
             let ticket = ctx.readback_buffer(publication, publication_offset, publication_bytes)?;
+            if refinement_bytes > 0 {
+                let accounting = ctx.resource_accounting();
+                if accounting.current_bytes + refinement_bytes
+                    > budget
+                        .max_gpu_bytes
+                        .min(accounting.budget_limit.unwrap_or(u64::MAX))
+                {
+                    return Err(refinement_budget_error(
+                        "resident refinement metadata exceeds device budget",
+                    ));
+                }
+            }
+            let refinement_ticket = (refinement_bytes > 0)
+                .then(|| {
+                    ctx.readback_buffer(
+                        candidate,
+                        layout.packed + layout.output_bytes(false),
+                        refinement_bytes,
+                    )
+                })
+                .transpose()?;
             if let Some(start) = copy_started {
                 ctx.record_host_stage_timing("adam_copy_encode", start);
             }
@@ -663,7 +785,6 @@ impl ResidentState {
             let publish_started = timing.then(Instant::now);
             let identity = (!cold)
                 .then(|| NativeModelIdentity::for_device_step(device, candidate, next as u64));
-            let optimizer = lifecycle.optimizer_mut();
             if compact_publication {
                 if let Some((loss, value)) = deferred_loss {
                     *value = loss.validate(
@@ -695,6 +816,140 @@ impl ResidentState {
                     )));
                 }
                 cancel.check()?;
+            }
+            let pending_score = if let Some(refinement) = refinement {
+                let warm_metadata = refinement_ticket
+                    .as_ref()
+                    .map(|ticket| ctx.map_readback(ticket))
+                    .transpose()?;
+                let metadata = |row: usize| {
+                    if let Some(bytes) = &warm_metadata {
+                        let base = row * REFINEMENT_ROW_BYTES as usize;
+                        (
+                            get_f32(bytes, base),
+                            get_f32(bytes, base + 4),
+                            get_f32(bytes, base + 8).to_bits(),
+                        )
+                    } else {
+                        let base = row * (layout.dimension + 5) * 4;
+                        (
+                            model.tensors().opacities_logit[row],
+                            get_f32(&bytes, base + 40),
+                            get_f32(&bytes, base + 4 * (layout.dimension + 2)).to_bits(),
+                        )
+                    }
+                };
+                let expected_bytes = if warm_metadata.is_some() {
+                    refinement_bytes
+                } else {
+                    layout.output_bytes(true)
+                };
+                if warm_metadata.as_ref().unwrap_or(&bytes).len() as u64 != expected_bytes {
+                    return Err(error("resident refinement metadata length mismatch"));
+                }
+                let mut score = refinement
+                    .score
+                    .as_ref()
+                    .map(|state| state.stage(cancel))
+                    .transpose()?;
+                if refinement.schedule.refinement.grows {
+                    let mut staged_model = model.stage_refinement(cancel)?;
+                    let mut staged_lifecycle = lifecycle.stage_refinement(cancel)?;
+                    staged_lifecycle.optimizer_mut().commit_resident_identity(
+                        NativeModelIdentity::for_device_step(device, candidate, next as u64),
+                        &ages,
+                    );
+                    let packed = level1_candidate
+                        .as_ref()
+                        .expect("validated level-1 candidate")
+                        .packed();
+                    let mut quant = Self::read_rows(
+                        ctx,
+                        layout,
+                        candidate,
+                        Some((packed, refinement.quant.layout())),
+                        &mut staged_model,
+                        &mut staged_lifecycle,
+                        budget.max_gpu_bytes,
+                        cancel,
+                    )?
+                    .expect("level-1 candidate was provided");
+                    let report = refine_candidate(
+                        &mut staged_model,
+                        &mut staged_lifecycle,
+                        &mut score,
+                        refinement.config,
+                        refinement.schedule,
+                        None,
+                        refinement.steps_per_epoch,
+                        |row| metadata(row).0,
+                        radii,
+                        refinement.raster,
+                        (model.layout().capacity() as u64) * 128 + 128,
+                        cancel,
+                    )?;
+                    if report.added > 0 || report.relocated > 0 {
+                        quant = Level1QuantStorage::from_model_and_moments(
+                            Level1StorageLayout::for_model_layout(staged_model.layout())?,
+                            staged_model.tensors().features_sh,
+                            staged_lifecycle.optimizer().first(),
+                            staged_lifecycle.optimizer().second(),
+                            cancel,
+                        )?;
+                        quant.hydrate_sh_values(staged_model.features_sh_mut(), cancel)?;
+                        staged_lifecycle.rebind_optimizer_identity(&staged_model, cancel)?;
+                        rebound = Some(Self::bind_refined(
+                            ctx,
+                            &staged_model,
+                            &staged_lifecycle,
+                            &quant,
+                            radii,
+                            layout.count,
+                            budget.max_gpu_bytes,
+                            cancel,
+                            #[cfg(test)]
+                            refinement.fail_rebind,
+                        )?);
+                    }
+                    #[cfg(test)]
+                    if refinement.cancel_growth {
+                        cancel.request(spirula_core::CancelReason::User);
+                    }
+                    cancel.check()?;
+                    if let Some(next_state) = &rebound {
+                        staged_lifecycle
+                            .optimizer_mut()
+                            .bind_resident_identity(next_state.model_identity);
+                        staged_lifecycle.publish_resident_step(next);
+                        *model = staged_model;
+                        *lifecycle = staged_lifecycle;
+                        *refinement.quant = quant;
+                        *refinement.score = score;
+                        *refinement.report = report;
+                        return Ok(());
+                    }
+                    *refinement.report = report;
+                    Some((refinement.score, score))
+                } else {
+                    accumulate_frame(
+                        &mut score,
+                        refinement.config,
+                        refinement.schedule.step.logical_step,
+                        refinement.steps_per_epoch,
+                        radii,
+                        refinement.raster,
+                        layout.count,
+                        metadata,
+                        cancel,
+                    )?;
+                    Some((refinement.score, score))
+                }
+            } else {
+                None
+            };
+            let optimizer = lifecycle.optimizer_mut();
+            if compact_publication {
+                cancel.check()?;
                 optimizer.commit_resident_identity(identity.expect("warm optimizer slot"), &ages);
             } else {
                 optimizer.commit_window_step(
@@ -706,6 +961,9 @@ impl ResidentState {
                     identity,
                     cancel,
                 )?;
+            }
+            if let Some((current_score, score)) = pending_score {
+                *current_score = score;
             }
             if let Some(candidate) = level1_candidate {
                 candidate.publish();
@@ -721,11 +979,169 @@ impl ResidentState {
             }
             Ok(())
         })();
-        if result.is_err() {
+        if result.is_ok() {
+            if let Some(rebound) = rebound {
+                *state = Some(rebound);
+            }
+        } else {
             ctx.abandon_unsubmitted_pending();
             let _ = ctx.wait_retained_submissions(Some(WAIT));
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_refined(
+        ctx: &mut GpuContext,
+        model: &ReferenceSplatModel,
+        lifecycle: &NativeFp32StepLifecycle,
+        quant: &Level1QuantStorage,
+        radii: &[f32],
+        previous_count: usize,
+        max_gpu_bytes: u64,
+        cancel: &CancelToken,
+        #[cfg(test)] fail_rebind: bool,
+    ) -> Result<Self, DomainError> {
+        let device = ctx.device_handle()?;
+        if !Self::fits_device_level1(ctx, model, quant.layout(), max_gpu_bytes, false) {
+            return Err(refinement_budget_error(
+                "resident refined layout exceeds device budget or limits",
+            ));
+        }
+        let layout = Layout::for_model(model)?;
+        let codec = DeviceLevel1Codec::try_new(quant.layout())?;
+        let accounting = ctx.resource_accounting();
+        let gpu_limit = max_gpu_bytes.min(accounting.budget_limit.unwrap_or(u64::MAX));
+        let retained = 2 * (layout.slot_bytes() + codec.packed_bytes());
+        let scratch =
+            layout.packed + codec.packed_bytes() + DeviceLevel1State::candidate_scratch_bytes();
+        if accounting.current_bytes + retained + scratch > gpu_limit {
+            return Err(refinement_budget_error(
+                "resident refined slots exceed device budget or limits",
+            ));
+        }
+        let optimizer = lifecycle.optimizer();
+        let mut rows = crate::native_owner_refinement::zero_rows(layout.packed as usize, 0_u8)?;
+        let tensors = model.tensors();
+        let sh_width = layout.dimension - 14;
+        let indexed_radii = radii[..previous_count]
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(0.0));
+        for (row, radius) in indexed_radii.take(layout.count).enumerate() {
+            if row.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            for (column, value) in tensors.means[row]
+                .iter()
+                .chain(&tensors.quats_wxyz[row])
+                .chain(tensors.scales_log[row].iter())
+                .chain(std::iter::once(&tensors.opacities_logit[row]))
+                .chain(&tensors.features_dc[row])
+                .chain(&tensors.features_sh[row * sh_width..(row + 1) * sh_width])
+                .enumerate()
+            {
+                let start = 4 * layout.model_word(row, 0, column);
+                rows[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let metadata = 4 * (48 * row + 44);
+            for (column, bits) in [
+                radius.to_bits(),
+                optimizer.steps()[row] as u32,
+                optimizer.visits()[row],
+                optimizer.scores()[row].to_bits(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let start = metadata + 4 * column;
+                rows[start..start + 4].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let packed = quant.to_device_packed(cancel)?;
+        let slots = [
+            buffer(
+                ctx,
+                "resident-refined-a",
+                layout.slot_bytes(),
+                BufferUsage::STORAGE_COPY,
+            )?,
+            buffer(
+                ctx,
+                "resident-refined-b",
+                layout.slot_bytes(),
+                BufferUsage::STORAGE_COPY,
+            )?,
+        ];
+        let mut level1 = DeviceLevel1State::new(ctx, codec)?;
+        let identity = NativeModelIdentity::for_device_step(
+            device,
+            &slots[0],
+            lifecycle.next_logical_step()? as u64,
+        );
+        ctx.upload_buffer(&slots[0], 0, &rows)?;
+        let pending = level1.seed_refined(
+            ctx,
+            &slots[0],
+            &packed,
+            #[cfg(test)]
+            fail_rebind,
+        )?;
+        DeviceModelRows::adam_slot_split_color(
+            &slots[0],
+            layout.count,
+            model.layout().basis(),
+            identity,
+        )?;
+        cancel.check()?;
+        let submission = ctx.submit()?;
+        ctx.wait(submission, Some(WAIT))?;
+        pending.verify(ctx, cancel)?.publish();
+        Ok(Self {
+            device,
+            slots,
+            layout,
+            current: 0,
+            model_identity: identity,
+            compact_publication: true,
+            level1: Some(level1),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_radii(&self, ctx: &mut GpuContext) -> Vec<f32> {
+        let ticket = ctx
+            .readback_buffer(&self.slots[self.current], 0, self.layout.packed)
+            .unwrap();
+        let submission = ctx.submit().unwrap();
+        ctx.wait(submission, Some(WAIT)).unwrap();
+        let bytes = ctx.map_readback(&ticket).unwrap();
+        (0..self.layout.count)
+            .map(|row| get_f32(&bytes, 4 * self.layout.model_word(row, 4, 0)))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_packed(&self, ctx: &mut GpuContext) -> Vec<u8> {
+        let codec = self.level1.as_ref().unwrap();
+        let (_, packed) = codec.published().unwrap();
+        let ticket = ctx
+            .readback_buffer(packed, 0, codec.retained_gpu_bytes() / 2)
+            .unwrap();
+        let submission = ctx.submit().unwrap();
+        ctx.wait(submission, Some(WAIT)).unwrap();
+        ctx.map_readback(&ticket).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_device_state(&self, ctx: &mut GpuContext) -> (Vec<u8>, Vec<u8>) {
+        let ticket = ctx
+            .readback_buffer(&self.slots[self.current], 0, self.layout.packed)
+            .unwrap();
+        let submission = ctx.submit().unwrap();
+        ctx.wait(submission, Some(WAIT)).unwrap();
+        let rows = ctx.map_readback(&ticket).unwrap();
+        (rows, self.test_packed(ctx))
     }
 
     pub(crate) fn materialize(
@@ -768,22 +1184,60 @@ impl ResidentState {
         {
             return Err(error("resident model materialization exceeds budget"));
         }
+        let next_quant = Self::read_rows(
+            ctx,
+            layout,
+            &self.slots[self.current],
+            level1.zip(quant.as_ref().map(|storage| storage.layout())),
+            model,
+            lifecycle,
+            budget.max_gpu_bytes,
+            cancel,
+        )?;
+        if let (Some(quant), Some(next)) = (quant, next_quant) {
+            *quant = next;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_rows(
+        ctx: &mut GpuContext,
+        layout: &Layout,
+        rows: &BufferHandle,
+        level1: Option<(&BufferHandle, Level1StorageLayout)>,
+        model: &mut ReferenceSplatModel,
+        lifecycle: &mut NativeFp32StepLifecycle,
+        max_gpu_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Option<Level1QuantStorage>, DomainError> {
+        cancel.check()?;
+        let quant_bytes = level1
+            .map(|(_, layout)| Level1StorageBounds::for_layout(layout))
+            .transpose()?
+            .map_or(0, |bounds| bounds.retained_bytes);
+        let accounting = ctx.resource_accounting();
+        if accounting.current_bytes + layout.packed + quant_bytes
+            > max_gpu_bytes.min(accounting.budget_limit.unwrap_or(u64::MAX))
+        {
+            return Err(refinement_budget_error(
+                "resident row readback exceeds device budget",
+            ));
+        }
         let result = (|| {
-            let ticket = ctx.readback_buffer(&self.slots[self.current], 0, layout.packed)?;
+            let ticket = ctx.readback_buffer(rows, 0, layout.packed)?;
             let quant_ticket = level1
-                .map(|packed| ctx.readback_buffer(packed, 0, quant_bytes))
+                .map(|(packed, _)| ctx.readback_buffer(packed, 0, quant_bytes))
                 .transpose()?;
             cancel.check()?;
             let submission = ctx.submit()?;
             ctx.wait(submission, Some(WAIT))?;
             cancel.check()?;
             let bytes = ctx.map_readback(&ticket)?;
-            let next_quant = if let (Some(ticket), Some(quant)) = (&quant_ticket, quant.as_ref()) {
+            let next_quant = if let (Some(ticket), Some((_, quant))) = (&quant_ticket, level1) {
                 let bytes = ctx.map_readback(ticket)?;
                 Some(Level1QuantStorage::from_device_packed(
-                    quant.layout(),
-                    &bytes,
-                    cancel,
+                    quant, &bytes, cancel,
                 )?)
             } else {
                 None
@@ -846,10 +1300,7 @@ impl ResidentState {
             optimizer
                 .rebind_identity(model, &CancelToken::new())
                 .expect("validated resident model rows");
-            if let (Some(quant), Some(next)) = (quant, next_quant) {
-                *quant = next;
-            }
-            Ok(())
+            Ok(next_quant)
         })();
         if result.is_err() {
             ctx.abandon_unsubmitted_pending();
@@ -952,6 +1403,7 @@ fn scatter_colors(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn uniform(
     model: &ReferenceSplatModel,
     config: NativeFp32UpdateConfig,
@@ -960,6 +1412,7 @@ fn uniform(
     device_pose: bool,
     metadata_words: u32,
     compact_publication: bool,
+    refinement_metadata: bool,
 ) -> [u8; 128] {
     let layout = model.layout();
     let flags = u32::from(config.scale_agnostic)
@@ -976,7 +1429,8 @@ fn uniform(
         | u32::from(metadata_words == 1) << 11
         | 1 << 12
         | u32::from(compact_publication) << 13
-        | u32::from(metadata_words == 0) << 14;
+        | u32::from(metadata_words == 0) << 14
+        | u32::from(refinement_metadata) << 15;
     let mut bytes = [0_u8; 128];
     for (destination, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
         layout.count() as u32,

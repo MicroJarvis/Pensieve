@@ -424,6 +424,42 @@ impl Level1QuantStorage {
         Ok(storage)
     }
 
+    pub(crate) fn to_device_packed(&self, cancel: &CancelToken) -> Result<Vec<u8>, DomainError> {
+        let mut bytes =
+            crate::native_owner_refinement::reserve_rows(self.retained_host_bytes() as usize)?;
+        let attributes = [
+            &self.means,
+            &self.quats,
+            &self.scales,
+            &self.opacities,
+            &self.features_dc,
+        ];
+        for packed in [&self.sh_value_packed, &self.sh_adam_packed]
+            .into_iter()
+            .chain(attributes.map(|attr| &attr.packed))
+        {
+            for chunk in packed.chunks(65536) {
+                cancel.check()?;
+                bytes.extend_from_slice(chunk);
+            }
+        }
+        for bounds in [
+            self.sh_value_bounds.as_flattened(),
+            self.sh_adam_bounds.as_flattened(),
+        ]
+        .into_iter()
+        .chain(attributes.map(|attr| attr.bounds.as_flattened()))
+        {
+            for chunk in bounds.chunks(4096) {
+                cancel.check()?;
+                for value in chunk {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
     pub fn layout(&self) -> Level1StorageLayout {
         self.layout
     }

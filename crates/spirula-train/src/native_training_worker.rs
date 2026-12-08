@@ -8,7 +8,7 @@ use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig}
 use spirula_gpu::GpuContext;
 use spirula_io::{BoundedLoaderConfig, PreparedDataset};
 
-use crate::native_resident_window::ResidentState;
+use crate::native_resident_window::{ResidentState, is_refinement_budget_error};
 use crate::{
     NativeDeviceBias, NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
     ResidentFallbackReason, TrainPlan, admit_plan_digest_verify,
@@ -40,6 +40,20 @@ pub struct NativeTrainingWorker {
 }
 
 impl NativeTrainingWorker {
+    #[cfg(test)]
+    pub(crate) fn with_test_resident(
+        owner: NativeModelOwnerStep,
+        resident: Option<ResidentState>,
+    ) -> Self {
+        Self {
+            owner,
+            max_steps: 12,
+            resident,
+            resident_enabled: true,
+            resident_fallback_reason: None,
+        }
+    }
+
     pub fn contract(&self) -> &'static str {
         NATIVE_TRAINING_WORKER_CONTRACT
     }
@@ -174,8 +188,18 @@ impl NativeTrainingWorker {
                         .owner
                         .can_execute_resident_gpu(gpu, self.resident.is_none(), cancel)?
                 {
-                    self.owner
-                        .execute_resident_gpu(&mut self.resident, gpu, cancel)?
+                    match self
+                        .owner
+                        .execute_resident_gpu(&mut self.resident, gpu, cancel)
+                    {
+                        Err(error) if is_refinement_budget_error(&error) => {
+                            self.resident_fallback_reason =
+                                Some(ResidentFallbackReason::RequiresStagedRefinement);
+                            self.materialize_gpu_optimizer(gpu, cancel)?;
+                            self.owner.execute_gpu(gpu, cancel)?
+                        }
+                        result => result?,
+                    }
                 } else {
                     if self.resident_enabled {
                         self.resident_fallback_reason =

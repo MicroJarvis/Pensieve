@@ -169,6 +169,12 @@ fn publish_window_row(row: u32, radius: u32, age: u32, columns: u32, color_valid
     let destination = window_publication_row(row);
     output[destination] = visits;
     output[destination + 1u] = select(0x7fc00000u, bitcast<u32>(score), valid);
+    if flag(32768u) {
+        let refinement = window_publication_row(word(0u)) + 3u * row;
+        output[refinement] = input[model_word(row, 10u, dim)];
+        output[refinement + 1u] = bitcast<u32>(r[10u]);
+        output[refinement + 2u] = visits;
+    }
 }
 
 @compute @workgroup_size(64)

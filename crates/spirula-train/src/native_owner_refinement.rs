@@ -317,6 +317,78 @@ pub struct NativeRefinementReport {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn accumulate_frame(
+    state: &mut Option<NativeRefinementScoreState>,
+    config: &TrainConfig,
+    step: i32,
+    steps_per_epoch: usize,
+    radii: &[f32],
+    raster: Option<&RasterScoreOutput>,
+    count: usize,
+    metadata: impl Fn(usize) -> (f32, f32, u32),
+    cancel: &CancelToken,
+) -> Result<(Vec<RefinementScoreInput>, RefinementScoreConfig), DomainError> {
+    let raster = raster.ok_or_else(|| {
+        err(
+            ErrorCode::InvalidState,
+            "densify_score",
+            "missing conditioned raster score",
+        )
+    })?;
+    raster.validate(count)?;
+    let score_config = RefinementScoreConfig {
+        mode: match config.densify_score_mode.as_str() {
+            "max" => crate::RefinementScoreMode::Max,
+            "geom" => crate::RefinementScoreMode::Geom,
+            _ => crate::RefinementScoreMode::Mean,
+        },
+        score_power: config.densify_score_power,
+        max_screen_size: config.max_screen_size,
+        max_weight_half_life: config.max_batch_per_epoch.max(1) as f32,
+        min_opacity: config.min_opacity,
+        dead_after_steps: if config.dead_after_epochs > 0.0 {
+            (f64::from(config.dead_after_epochs) * steps_per_epoch as f64)
+                .round()
+                .clamp(1.0, 65535.0) as u32
+        } else {
+            0
+        },
+        dead_criterion: match config.dead_criterion.as_str() {
+            "opacity" => RefinementDeadCriterion::Opacity,
+            "max_weight" => RefinementDeadCriterion::MaxWeight,
+            _ => RefinementDeadCriterion::Either,
+        },
+    };
+    let mut inputs = reserve_rows(count)?;
+    for (index, score) in raster.scores.iter().enumerate() {
+        if index.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        let (before, after, visits) = metadata(index);
+        inputs.push(RefinementScoreInput {
+            radius: radii[index],
+            score: score.accum_weight as f32,
+            score2: None,
+            blend_weight: 0.0,
+            opacity_logit: if state.is_none() { before } else { after },
+            max_weight: score.max_weight as f32,
+            visits,
+        });
+    }
+    if state.is_none() {
+        *state = Some(NativeRefinementScoreState::new(&inputs, step, cancel)?);
+        for (index, input) in inputs.iter_mut().enumerate() {
+            input.opacity_logit = metadata(index).1;
+        }
+    }
+    state
+        .as_mut()
+        .expect("score state initialized")
+        .accumulate(step, &inputs, score_config, false, cancel)?;
+    Ok((inputs, score_config))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn refine_candidate(
     model: &mut ReferenceSplatModel,
     lifecycle: &mut NativeFp32StepLifecycle,
@@ -325,7 +397,7 @@ pub(crate) fn refine_candidate(
     schedule: NativeTrainingSchedule,
     hard_clip: Option<HardSizeClip>,
     steps_per_epoch: usize,
-    initial_opacity: &[f32],
+    initial_opacity: impl Fn(usize) -> f32,
     radii: &[f32],
     raster: Option<&RasterScoreOutput>,
     scratch_bytes: u64,
@@ -344,65 +416,25 @@ pub(crate) fn refine_candidate(
         }
     }
     let report = if track_score {
-        let raster = raster.ok_or_else(|| {
-            err(
-                ErrorCode::InvalidState,
-                "densify_score",
-                "missing conditioned raster score",
-            )
-        })?;
-        raster.validate(count)?;
-        let score_config = RefinementScoreConfig {
-            mode: match config.densify_score_mode.as_str() {
-                "max" => crate::RefinementScoreMode::Max,
-                "geom" => crate::RefinementScoreMode::Geom,
-                _ => crate::RefinementScoreMode::Mean,
-            },
-            score_power: config.densify_score_power,
-            max_screen_size: config.max_screen_size,
-            max_weight_half_life: config.max_batch_per_epoch.max(1) as f32,
-            min_opacity: config.min_opacity,
-            dead_after_steps: if config.dead_after_epochs > 0.0 {
-                (f64::from(config.dead_after_epochs) * steps_per_epoch as f64)
-                    .round()
-                    .clamp(1.0, 65535.0) as u32
-            } else {
-                0
-            },
-            dead_criterion: match config.dead_criterion.as_str() {
-                "opacity" => RefinementDeadCriterion::Opacity,
-                "max_weight" => RefinementDeadCriterion::MaxWeight,
-                _ => RefinementDeadCriterion::Either,
-            },
-        };
-        let mut inputs = reserve_rows(count)?;
         let opacity = model.tensors().opacities_logit;
-        for (index, score) in raster.scores.iter().enumerate() {
-            if index.is_multiple_of(256) {
-                cancel.check()?;
-            }
-            inputs.push(RefinementScoreInput {
-                radius: radii[index],
-                score: score.accum_weight as f32,
-                score2: None,
-                blend_weight: 0.0,
-                opacity_logit: if state.is_none() {
-                    initial_opacity[index]
-                } else {
-                    opacity[index]
-                },
-                max_weight: score.max_weight as f32,
-                visits: lifecycle.optimizer().visits()[index],
-            });
-        }
-        if state.is_none() {
-            *state = Some(NativeRefinementScoreState::new(&inputs, step, cancel)?);
-            for (input, &opacity) in inputs.iter_mut().zip(opacity) {
-                input.opacity_logit = opacity;
-            }
-        }
+        let (inputs, score_config) = accumulate_frame(
+            state,
+            config,
+            step,
+            steps_per_epoch,
+            radii,
+            raster,
+            count,
+            |index| {
+                (
+                    initial_opacity(index),
+                    opacity[index],
+                    lifecycle.optimizer().visits()[index],
+                )
+            },
+            cancel,
+        )?;
         let state = state.as_mut().expect("score state initialized");
-        state.accumulate(step, &inputs, score_config, false, cancel)?;
         if schedule.refinement.grows {
             let draws = state.draw_state(&inputs, score_config, false, cancel)?;
             let mut relocation_inputs = reserve_rows(count)?;

@@ -267,6 +267,57 @@ impl DeviceLevel1State {
             readback,
         })
     }
+
+    pub(crate) fn seed_refined(
+        &mut self,
+        ctx: &mut GpuContext,
+        rows: &BufferHandle,
+        packed: &[u8],
+        #[cfg(test)] fail_validation: bool,
+    ) -> Result<PendingLevel1Candidate<'_>, DomainError> {
+        if self.published.is_some() || packed.len() as u64 != self.codec.packed_bytes {
+            return Err(error("invalid level-1 refined seed"));
+        }
+        let params = self.codec.upload_params(ctx)?;
+        let status = ctx.create_buffer(BufferDesc {
+            label: ResourceLabel::parse("spirula:train:buffer:level1-refined-status")?,
+            size: STATUS_BYTES,
+            usage: BufferUsage::STORAGE_COPY,
+        })?;
+        let count = self.codec.layout.count as u32;
+        let row_binding = (rows, self.codec.row_bytes);
+        let packed_binding = (&self.packed[0], self.codec.packed_bytes);
+        ctx.upload_buffer(packed_binding.0, 0, packed)?;
+        dispatch_bound(
+            ctx,
+            "unpack",
+            &params,
+            packed_binding,
+            row_binding,
+            count,
+            None,
+        )?;
+        dispatch_bound(
+            ctx,
+            "validate",
+            &params,
+            row_binding,
+            (&status, STATUS_BYTES),
+            count,
+            None,
+        )?;
+        #[cfg(test)]
+        if fail_validation {
+            ctx.upload_buffer(&status, 0, &1_u32.to_le_bytes())?;
+        }
+        let readback = ctx.readback_buffer(&status, 0, STATUS_BYTES)?;
+        Ok(PendingLevel1Candidate {
+            state: self,
+            slot: 0,
+            rows: rows.clone(),
+            readback,
+        })
+    }
 }
 
 #[must_use]
@@ -319,6 +370,10 @@ pub struct ValidatedLevel1Candidate<'a> {
 }
 
 impl ValidatedLevel1Candidate<'_> {
+    pub(crate) fn packed(&self) -> &BufferHandle {
+        &self.state.packed[self.slot]
+    }
+
     /// Commit at the caller's publication boundary after all validation.
     pub fn publish(self) {
         self.state.published = Some((self.slot, self.rows));
