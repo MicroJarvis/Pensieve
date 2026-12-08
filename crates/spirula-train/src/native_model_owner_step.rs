@@ -574,6 +574,19 @@ impl NativeModelOwnerStep {
         self.eval_view_bounds(frame_index, true, self.budgets.render_options(), cancel)
     }
 
+    /// Accounted owner and quiescent loader payload alive between evaluation views.
+    pub fn common_eval_retained_host_bound_bytes(&self) -> Result<u64, DomainError> {
+        self.retained_step_owner_bytes()?
+            .checked_add(self.loader.quiescent_retained_payload_bytes()?)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::AllocationFailed,
+                    "host_bytes",
+                    "retained evaluation owner and loader bytes overflow",
+                )
+            })
+    }
+
     fn eval_view_bounds(
         &self,
         frame_index: usize,

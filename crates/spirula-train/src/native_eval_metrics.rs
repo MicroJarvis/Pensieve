@@ -197,7 +197,7 @@ impl NativeEvalMetrics {
     }
 }
 
-fn image_psnr_f32(
+pub(crate) fn image_psnr_f32(
     prediction: &[[f32; 3]],
     target: &[[f32; 3]],
     check: &mut impl FnMut() -> Result<(), DomainError>,

@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -10,13 +10,15 @@ use spirula_train::{
     NativeCommonMetrics, NativeEvalTelemetry, NativeModelOwnerBudgets, NativeModelOwnerStep,
 };
 
-use crate::native_owner_bridge::{NativeOwnerBridgeEvent, elapsed_ms, err, json_escape};
+use crate::native_owner_bridge::{NativeOwnerBridgeEvent, elapsed_ms, err};
 
 #[derive(Debug)]
 pub struct HeldOutViewMetrics {
     pub frame_index: usize,
     pub image_id: i32,
     pub frame_id: String,
+    pub width: u32,
+    pub height: u32,
     pub metrics: NativeCommonMetrics,
     pub telemetry: NativeEvalTelemetry,
 }
@@ -24,6 +26,9 @@ pub struct HeldOutViewMetrics {
 #[derive(Debug)]
 pub struct HeldOutEvaluation {
     pub steps_committed: u64,
+    pub logical_step: i32,
+    prepared_digest: [u8; 64],
+    plan_digest: [u8; 64],
     pub model_identity: NativeModelIdentity,
     pub per_view: Vec<HeldOutViewMetrics>,
     pub metrics_path: PathBuf,
@@ -32,12 +37,52 @@ pub struct HeldOutEvaluation {
     pub io_elapsed_ns: u64,
     pub render_elapsed_ns: u64,
     pub metric_elapsed_ns: u64,
+    /// Peak accounted payload across view evaluation and metrics publication.
     pub host_peak_bound_bytes: u64,
+    /// Maximum lower-level owner/view bound before adding endpoint results.
+    pub host_view_peak_bound_bytes: u64,
+    /// Accounted owner, result storage, and serialized metrics payload.
+    pub host_publish_peak_bound_bytes: u64,
+    pub host_result_bound_bytes: u64,
+    json_bound_bytes: usize,
     pub gpu_peak_bound_bytes: u64,
+    pub gpu: Option<HeldOutGpuTelemetry>,
+}
+
+#[derive(Debug)]
+pub struct HeldOutGpuTelemetry {
+    pub accounting_source: &'static str,
+    pub context_peak_before_bytes: u64,
+    pub context_peak_after_bytes: u64,
+    pub eval_accounted_peak_bytes: Option<u64>,
+    pub allocated_bytes: u64,
+    pub work: spirula_gpu::GpuWorkCounters,
+}
+
+impl HeldOutViewMetrics {
+    fn rgb_payload_bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 3
+    }
 }
 
 impl HeldOutEvaluation {
     pub(crate) fn json_line(&self) -> String {
+        self.try_json_line().expect("admitted held-out event JSON")
+    }
+
+    fn try_json_line(&self) -> Result<String, DomainError> {
+        let mut json = String::new();
+        json.try_reserve_exact(self.json_bound_bytes)
+            .map_err(|_| eval_storage_error())?;
+        if json.capacity() > self.json_bound_bytes {
+            return Err(eval_storage_error());
+        }
+        self.write_json(&mut JsonBuffer(&mut json))
+            .map_err(|_| eval_storage_error())?;
+        Ok(json)
+    }
+
+    fn write_json(&self, writer: &mut impl fmt::Write) -> fmt::Result {
         let count = self.per_view.len();
         let average = |metric: fn(&NativeCommonMetrics) -> f64| {
             (self
@@ -47,13 +92,40 @@ impl HeldOutEvaluation {
                 .sum::<f64>()
                 / count as f64) as f32
         };
-        let mut json = format!(
-            "{{\"event\":\"HeldOutEvaluated\",\"steps_committed\":{},\"model_digest\":\"{}\",\"num_eval_images\":{count},\"avg_l1\":{},\"avg_psnr\":{},\"avg_ssim\":{},\"training_elapsed_ms\":{},\"eval_elapsed_ms\":{},\"io_elapsed_ns\":{},\"render_elapsed_ns\":{},\"metric_elapsed_ns\":{},\"host_peak_bound_bytes\":{},\"gpu_peak_bound_bytes\":{},\"path\":\"{}\",\"per_view\":[",
+        let metric_heap_peak_bytes = self
+            .per_view
+            .iter()
+            .map(|view| view.metrics.metric_heap_peak_bytes)
+            .max()
+            .unwrap_or(0);
+        let decoded_rgb_payload_bytes: u64 = self
+            .per_view
+            .iter()
+            .map(HeldOutViewMetrics::rgb_payload_bytes)
+            .sum();
+        write!(
+            writer,
+            concat!(
+                "{{\"event\":\"HeldOutEvaluated\",\"steps_committed\":{},\"logical_step\":{},",
+                "\"model_digest\":\"{}\",\"prepared_digest\":\"{}\",\"plan_digest\":\"{}\",\"num_eval_images\":{},",
+                "\"avg_l1\":{},\"avg_psnr\":{},\"avg_ssim\":{},\"avg_cc_l1\":{},\"avg_cc_psnr\":{},\"avg_cc_ssim\":{},",
+                "\"training_elapsed_ms\":{},\"eval_elapsed_ms\":{},\"io_elapsed_ns\":{},\"render_elapsed_ns\":{},\"metric_elapsed_ns\":{},",
+                "\"host_peak_bound_bytes\":{},\"gpu_peak_bound_bytes\":{},\"metric_heap_peak_bytes\":{},\"decoded_rgb_payload_bytes\":{},",
+                "\"host_view_peak_bound_bytes\":{},\"host_publish_peak_bound_bytes\":{},\"host_result_bound_bytes\":{},",
+                "\"path\":\"{}\",\"gpu_accounted\":"
+            ),
             self.steps_committed,
-            model_hex(self.model_identity),
+            self.logical_step,
+            JsonModelHex(self.model_identity),
+            std::str::from_utf8(&self.prepared_digest).expect("validated prepared digest"),
+            std::str::from_utf8(&self.plan_digest).expect("validated plan digest"),
+            count,
             average(|metrics| f64::from(metrics.l1)),
-            psnr_json(average(|metrics| metrics.psnr.as_f64())),
+            JsonPsnr(average(|metrics| metrics.psnr.as_f64())),
             average(|metrics| f64::from(metrics.ssim)),
+            average(|metrics| f64::from(metrics.cc_l1)),
+            JsonPsnr(average(|metrics| metrics.cc_psnr.as_f64())),
+            average(|metrics| f64::from(metrics.cc_ssim)),
             self.training_elapsed_ms,
             self.eval_elapsed_ms,
             self.io_elapsed_ns,
@@ -61,48 +133,155 @@ impl HeldOutEvaluation {
             self.metric_elapsed_ns,
             self.host_peak_bound_bytes,
             self.gpu_peak_bound_bytes,
-            json_escape(&self.metrics_path.to_string_lossy()),
-        );
+            metric_heap_peak_bytes,
+            decoded_rgb_payload_bytes,
+            self.host_view_peak_bound_bytes,
+            self.host_publish_peak_bound_bytes,
+            self.host_result_bound_bytes,
+            JsonEscaped(self.metrics_path.display()),
+        )?;
+        if let Some(gpu) = &self.gpu {
+            write!(
+                writer,
+                concat!(
+                    "{{\"accounting_source\":\"{}\",\"context_peak_before_bytes\":{},\"context_peak_after_bytes\":{},",
+                    "\"eval_accounted_peak_bytes\":{},\"allocated_bytes\":{},\"upload_bytes\":{},\"readback_bytes\":{},",
+                    "\"submissions\":{},\"waits\":{},\"readback_maps\":{}}}"
+                ),
+                gpu.accounting_source,
+                gpu.context_peak_before_bytes,
+                gpu.context_peak_after_bytes,
+                JsonOption(gpu.eval_accounted_peak_bytes),
+                gpu.allocated_bytes,
+                gpu.work.upload_bytes,
+                gpu.work.readback_bytes,
+                gpu.work.submissions,
+                gpu.work.waits,
+                gpu.work.readback_maps
+            )?;
+        } else {
+            writer.write_str("null")?;
+        }
+        writer.write_str(",\"per_view\":[")?;
         for (position, view) in self.per_view.iter().enumerate() {
             if position > 0 {
-                json.push(',');
+                writer.write_char(',')?;
             }
             write!(
-                json,
-                "{{\"frame_index\":{},\"image_id\":{},\"frame_id\":\"{}\",\"l1\":{},\"psnr\":{},\"ssim\":{},\"io_elapsed_ns\":{},\"render_elapsed_ns\":{},\"metric_elapsed_ns\":{},\"host_peak_bound_bytes\":{},\"gpu_peak_bound_bytes\":{}}}",
+                writer,
+                concat!(
+                    "{{\"frame_index\":{},\"image_id\":{},\"frame_id\":\"{}\",\"width\":{},\"height\":{},",
+                    "\"l1\":{},\"psnr\":{},\"ssim\":{},\"cc_l1\":{},\"cc_psnr\":{},\"cc_ssim\":{},",
+                    "\"io_elapsed_ns\":{},\"render_elapsed_ns\":{},\"metric_elapsed_ns\":{},",
+                    "\"host_peak_bound_bytes\":{},\"gpu_peak_bound_bytes\":{},\"metric_heap_peak_bytes\":{},\"decoded_rgb_payload_bytes\":{}}}"
+                ),
                 view.frame_index,
                 view.image_id,
-                json_escape(&view.frame_id),
+                JsonEscaped(&view.frame_id),
+                view.width,
+                view.height,
                 view.metrics.l1,
-                psnr_json(view.metrics.psnr.as_f32()),
+                JsonPsnr(view.metrics.psnr.as_f32()),
                 view.metrics.ssim,
+                view.metrics.cc_l1,
+                JsonPsnr(view.metrics.cc_psnr.as_f32()),
+                view.metrics.cc_ssim,
                 view.telemetry.io_elapsed_ns,
                 view.telemetry.render_elapsed_ns,
                 view.telemetry.metric_elapsed_ns,
                 view.telemetry.host_peak_bound_bytes,
                 view.telemetry.gpu_peak_bound_bytes,
-            )
-            .expect("string write");
+                view.metrics.metric_heap_peak_bytes,
+                view.rgb_payload_bytes()
+            )?;
         }
-        json.push_str("]}\n");
-        json
+        writer.write_str("]}\n")
     }
 }
 
-fn psnr_json(value: f32) -> String {
-    if value == f32::INFINITY {
-        "\"+Infinity\"".into()
-    } else {
-        value.to_string()
+struct JsonCount(usize);
+
+impl fmt::Write for JsonCount {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
+        Ok(())
+    }
+}
+
+struct JsonBuffer<'a>(&'a mut String);
+
+impl fmt::Write for JsonBuffer<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() > self.0.capacity() - self.0.len() {
+            return Err(fmt::Error);
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
+struct JsonOption(Option<u64>);
+
+impl fmt::Display for JsonOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(value) => value.fmt(formatter),
+            None => formatter.write_str("null"),
+        }
+    }
+}
+
+struct JsonEscaped<T>(T);
+struct JsonEscapeWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+impl<T: fmt::Display> fmt::Display for JsonEscaped<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(JsonEscapeWriter(formatter), "{}", self.0)
+    }
+}
+
+impl fmt::Write for JsonEscapeWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for character in text.chars() {
+            match character {
+                '"' => self.0.write_str("\\\"")?,
+                '\\' => self.0.write_str("\\\\")?,
+                '\n' => self.0.write_str("\\n")?,
+                '\r' => self.0.write_str("\\r")?,
+                '\t' => self.0.write_str("\\t")?,
+                value if value.is_control() => write!(self.0, "\\u{:04x}", value as u32)?,
+                value => self.0.write_char(value)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+struct JsonPsnr(f32);
+
+impl fmt::Display for JsonPsnr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == f32::INFINITY {
+            formatter.write_str("\"+Infinity\"")
+        } else {
+            self.0.fmt(formatter)
+        }
+    }
+}
+
+struct JsonModelHex(NativeModelIdentity);
+
+impl fmt::Display for JsonModelHex {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0.as_bytes() {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
     }
 }
 
 pub(crate) fn model_hex(identity: NativeModelIdentity) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in identity.as_bytes() {
-        write!(hex, "{byte:02x}").expect("string write");
-    }
-    hex
+    JsonModelHex(identity).to_string()
 }
 
 fn model_identity(
@@ -118,6 +297,23 @@ fn model_identity(
         layout.color_space(),
         cancel,
     )
+}
+
+fn digest_bytes(digest: &str) -> Result<[u8; 64], DomainError> {
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(err(
+            ErrorCode::IntegrityMismatch,
+            "eval_digest",
+            "held-out evaluation requires a 64-digit source digest",
+        ));
+    }
+    Ok(digest.as_bytes().try_into().expect("checked digest length"))
+}
+
+pub(crate) struct EvalResultAdmission {
+    pub(crate) view_budget: NativeModelOwnerBudgets,
+    result_bytes: u64,
+    path_bytes: usize,
 }
 
 pub(crate) struct NativeTrainArtifacts<'a> {
@@ -242,17 +438,85 @@ impl<'a> NativeTrainArtifacts<'a> {
         })
     }
 
+    pub(crate) fn admit_eval_result(
+        &self,
+        owner: &NativeModelOwnerStep,
+        budgets: NativeModelOwnerBudgets,
+        cancel: &CancelToken,
+    ) -> Result<EvalResultAdmission, DomainError> {
+        let dataset = owner.dataset();
+        let indices = &dataset.split.eval;
+        let path_bytes = self
+            .directory
+            .as_os_str()
+            .len()
+            .checked_add(32)
+            .ok_or_else(eval_storage_error)?;
+        let result_bytes = indices.iter().try_fold(
+            indices
+                .len()
+                .checked_mul(size_of::<HeldOutViewMetrics>())
+                .and_then(|bytes| bytes.checked_add(path_bytes))
+                .ok_or_else(eval_storage_error)?,
+            |bytes, &frame_index| {
+                cancel.check()?;
+                let frame = dataset.frames.get(frame_index).ok_or_else(|| {
+                    err(
+                        ErrorCode::IntegrityMismatch,
+                        "eval_index",
+                        "held-out index is out of range",
+                    )
+                })?;
+                bytes
+                    .checked_add(frame.name.len())
+                    .ok_or_else(eval_storage_error)
+            },
+        )? as u64;
+        let view_budget = NativeModelOwnerBudgets {
+            max_host_bytes: budgets
+                .max_host_bytes
+                .checked_sub(result_bytes)
+                .ok_or_else(eval_storage_error)?,
+            ..budgets
+        };
+        Ok(EvalResultAdmission {
+            view_budget,
+            result_bytes,
+            path_bytes,
+        })
+    }
+
     pub(crate) fn evaluate(
         &mut self,
         owner: &NativeModelOwnerStep,
-        ctx: Option<&mut GpuContext>,
+        mut ctx: Option<&mut GpuContext>,
         budgets: NativeModelOwnerBudgets,
         training_elapsed_ms: u64,
         cancel: &CancelToken,
     ) -> Result<NativeOwnerBridgeEvent, DomainError> {
         let started = Instant::now();
+        let EvalResultAdmission {
+            view_budget,
+            result_bytes,
+            path_bytes,
+        } = self.admit_eval_result(owner, budgets, cancel)?;
         let dataset = owner.dataset();
         let indices = &dataset.split.eval;
+        let mut metrics_path = PathBuf::new();
+        metrics_path
+            .try_reserve_exact(path_bytes)
+            .map_err(|_| eval_storage_error())?;
+        if metrics_path.capacity() > path_bytes {
+            return Err(eval_storage_error());
+        }
+        metrics_path.push(self.directory);
+        metrics_path.push("metrics.json");
+        if metrics_path.capacity() > path_bytes {
+            return Err(eval_storage_error());
+        }
+        let gpu_before = ctx
+            .as_ref()
+            .map(|context| (context.resource_accounting(), context.work_counters()));
         let mut per_view = Vec::new();
         per_view
             .try_reserve_exact(indices.len())
@@ -261,8 +525,8 @@ impl<'a> NativeTrainArtifacts<'a> {
             return Err(eval_storage_error());
         }
         owner.evaluate_common_views_with_telemetry(
-            ctx,
-            budgets,
+            ctx.as_deref_mut(),
+            view_budget,
             cancel,
             |frame_index, metrics, telemetry| {
                 let frame = &dataset.frames[frame_index];
@@ -278,12 +542,26 @@ impl<'a> NativeTrainArtifacts<'a> {
                     frame_index,
                     image_id: frame.image_id,
                     frame_id,
+                    width: frame.width,
+                    height: frame.height,
                     metrics,
                     telemetry,
                 });
                 Ok(())
             },
         )?;
+        let gpu = ctx.zip(gpu_before).map(|(context, (before, work))| {
+            let after = context.resource_accounting();
+            HeldOutGpuTelemetry {
+                accounting_source: after.source,
+                context_peak_before_bytes: before.peak_bytes,
+                context_peak_after_bytes: after.peak_bytes,
+                eval_accounted_peak_bytes: (after.peak_bytes > before.peak_bytes)
+                    .then_some(after.peak_bytes),
+                allocated_bytes: after.allocated_bytes.saturating_sub(before.allocated_bytes),
+                work: context.work_counters().since(work),
+            }
+        });
         let io_elapsed_ns = per_view
             .iter()
             .map(|view| view.telemetry.io_elapsed_ns)
@@ -296,7 +574,7 @@ impl<'a> NativeTrainArtifacts<'a> {
             .iter()
             .map(|view| view.telemetry.metric_elapsed_ns)
             .sum();
-        let host_peak_bound_bytes = per_view
+        let host_view_peak_bound_bytes = per_view
             .iter()
             .map(|view| view.telemetry.host_peak_bound_bytes)
             .max()
@@ -306,23 +584,56 @@ impl<'a> NativeTrainArtifacts<'a> {
             .map(|view| view.telemetry.gpu_peak_bound_bytes)
             .max()
             .unwrap_or(0);
-        let evaluation = HeldOutEvaluation {
+        let view_phase_bytes = host_view_peak_bound_bytes
+            .checked_add(result_bytes)
+            .ok_or_else(eval_storage_error)?;
+        let mut evaluation = HeldOutEvaluation {
             steps_committed: owner.committed_trace_steps(),
+            logical_step: owner.lifecycle().logical_step(),
+            prepared_digest: digest_bytes(owner.prepared_digest())?,
+            plan_digest: digest_bytes(&owner.plan().digest)?,
             model_identity: model_identity(owner, cancel)?,
             per_view,
-            metrics_path: self.artifact_path("metrics.json"),
+            metrics_path,
             training_elapsed_ms,
             eval_elapsed_ms: elapsed_ms(started),
             io_elapsed_ns,
             render_elapsed_ns,
             metric_elapsed_ns,
-            host_peak_bound_bytes,
+            host_peak_bound_bytes: u64::MAX,
+            host_view_peak_bound_bytes,
+            host_publish_peak_bound_bytes: u64::MAX,
+            host_result_bound_bytes: result_bytes,
+            json_bound_bytes: 0,
             gpu_peak_bound_bytes,
+            gpu,
         };
+        let mut json_bytes = JsonCount(0);
+        evaluation
+            .write_json(&mut json_bytes)
+            .map_err(|_| eval_storage_error())?;
+        let publish_phase_bytes = owner
+            .common_eval_retained_host_bound_bytes()?
+            .checked_add(result_bytes)
+            .and_then(|bytes| bytes.checked_add(json_bytes.0 as u64))
+            .ok_or_else(eval_storage_error)?;
+        let host_peak_bound_bytes = view_phase_bytes.max(publish_phase_bytes);
+        if host_peak_bound_bytes > budgets.max_host_bytes {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "eval_publish_bytes",
+                "held-out metrics publication exceeds host budget",
+            ));
+        }
+        evaluation.host_peak_bound_bytes = host_peak_bound_bytes;
+        evaluation.host_publish_peak_bound_bytes = publish_phase_bytes;
+        evaluation.json_bound_bytes = json_bytes.0;
+        cancel.check()?;
+        let json = evaluation.try_json_line()?;
         self.ensure_directory(cancel)?;
         publish_bytes(
             &evaluation.metrics_path,
-            evaluation.json_line().as_bytes(),
+            json.as_bytes(),
             PublishOptions::default().with_cancel(cancel),
         )?;
         Ok(NativeOwnerBridgeEvent::HeldOutEvaluated { evaluation })

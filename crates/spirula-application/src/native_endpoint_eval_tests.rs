@@ -196,10 +196,14 @@ fn ft7_cpu_evaluates_all_held_out_views_and_saves_the_committed_model() {
     assert_eq!(evaluation.steps_committed, 2);
     assert_eq!(evaluation.model_identity, step_two_model);
     let json: serde_json::Value = serde_json::from_str(&event.json_line()).unwrap();
+    assert_eq!(json["logical_step"], 2);
+    assert_eq!(json["prepared_digest"], control.owner().prepared_digest());
+    assert_eq!(json["plan_digest"], control.owner().plan().digest);
+    assert!(json["gpu_accounted"].is_null());
     assert_eq!(json["num_eval_images"], 2);
     assert_eq!(json["per_view"][0]["image_id"], 2);
     assert_eq!(json["per_view"][1]["image_id"], 3);
-    for metric in ["psnr", "ssim", "l1"] {
+    for metric in ["psnr", "ssim", "l1", "cc_psnr", "cc_ssim", "cc_l1"] {
         let first = json["per_view"][0][metric].as_f64().unwrap();
         let second = json["per_view"][1][metric].as_f64().unwrap();
         let mean = json[format!("avg_{metric}")].as_f64().unwrap();
@@ -218,6 +222,13 @@ fn ft7_cpu_evaluates_all_held_out_views_and_saves_the_committed_model() {
         );
     }
     for view in json["per_view"].as_array().unwrap() {
+        let width = view["width"].as_u64().unwrap();
+        let height = view["height"].as_u64().unwrap();
+        assert_eq!(view["decoded_rgb_payload_bytes"], width * height * 3);
+        assert_eq!(
+            view["metric_heap_peak_bytes"],
+            width * (height * 12 + 11 * 5 * 8)
+        );
         for field in [
             "io_elapsed_ns",
             "render_elapsed_ns",
@@ -234,6 +245,132 @@ fn ft7_cpu_evaluates_all_held_out_views_and_saves_the_committed_model() {
     assert_eq!(
         std::fs::read_to_string(&evaluation.metrics_path).unwrap(),
         event.json_line()
+    );
+}
+
+#[test]
+fn common_eval_fresh_gpu_context_measures_live_accounted_peak() {
+    let mut context = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        Ok(context) => context,
+        Err(error) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "{error:?}"
+            );
+            return;
+        }
+    };
+    let (temp, req) = request_with_views(GpuCapabilitySnapshot::host_test(), 2);
+    let cancel = CancelToken::new();
+    let output = temp.child("common-eval").unwrap();
+    let mut worker = NativeTrainingWorker::try_new(
+        req.plan,
+        req.config.clone(),
+        req.prepared,
+        req.loader,
+        req.budgets,
+        req.max_steps,
+        &cancel,
+    )
+    .unwrap();
+    worker
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    let event = NativeTrainArtifacts::new(&output, &req.config)
+        .evaluate(worker.owner(), Some(&mut context), req.budgets, 0, &cancel)
+        .unwrap();
+    let NativeOwnerBridgeEvent::HeldOutEvaluated { evaluation } = event else {
+        panic!("missing held-out evaluation");
+    };
+    let accounting = context.resource_accounting();
+    let actual = evaluation.gpu.unwrap();
+    assert_eq!(evaluation.steps_committed, 1);
+    assert_eq!(actual.context_peak_before_bytes, 0);
+    assert_eq!(
+        actual.eval_accounted_peak_bytes,
+        Some(accounting.peak_bytes)
+    );
+    assert!(accounting.peak_bytes > 0 && accounting.peak_bytes <= evaluation.gpu_peak_bound_bytes);
+    assert_eq!(actual.allocated_bytes, accounting.allocated_bytes);
+    assert_eq!(actual.work, context.work_counters());
+    assert!(actual.work.upload_bytes > 0 && actual.work.readback_bytes > 0);
+    assert_eq!(accounting.current_bytes, 0);
+}
+
+#[test]
+fn common_eval_admits_results_and_publication_as_live_phases() {
+    let (temp, req) = request_with_views(GpuCapabilitySnapshot::host_test(), 48);
+    let cancel = CancelToken::new();
+    let output = temp.child("budgeted-eval").unwrap();
+    let mut worker = NativeTrainingWorker::try_new(
+        req.plan,
+        req.config.clone(),
+        req.prepared,
+        req.loader,
+        req.budgets,
+        req.max_steps,
+        &cancel,
+    )
+    .unwrap();
+    worker
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    let owner = worker.owner();
+    let view = owner.common_view_bounds(1, &cancel).unwrap();
+    let with_host_budget = |max_host_bytes| NativeModelOwnerBudgets {
+        max_host_bytes,
+        ..req.budgets
+    };
+    let view_only = with_host_budget(view.host_peak_bytes);
+    owner
+        .evaluate_common_view(None, 1, view_only, &cancel)
+        .unwrap();
+    let mut artifacts = NativeTrainArtifacts::new(&output, &req.config);
+    let error = artifacts
+        .evaluate(owner, None, view_only, 0, &cancel)
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AllocationFailed);
+    assert_eq!(
+        error.context_value(spirula_core::ContextKey::Field),
+        Some("eval_bytes")
+    );
+    assert!(!output.exists());
+
+    let event = artifacts
+        .evaluate(owner, None, req.budgets, 0, &cancel)
+        .unwrap();
+    let NativeOwnerBridgeEvent::HeldOutEvaluated { evaluation } = &event else {
+        panic!("missing held-out evaluation");
+    };
+    let view_with_results =
+        evaluation.host_view_peak_bound_bytes + evaluation.host_result_bound_bytes;
+    assert!(evaluation.host_publish_peak_bound_bytes > view_with_results);
+    assert_eq!(
+        evaluation.host_peak_bound_bytes,
+        evaluation.host_publish_peak_bound_bytes
+    );
+    let published = std::fs::read(&evaluation.metrics_path).unwrap();
+    assert_eq!(published, event.json_line().as_bytes());
+    let error = artifacts
+        .evaluate(owner, None, with_host_budget(view_with_results), 0, &cancel)
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AllocationFailed);
+    assert_eq!(
+        error.context_value(spirula_core::ContextKey::Field),
+        Some("eval_publish_bytes")
+    );
+    assert_eq!(std::fs::read(&evaluation.metrics_path).unwrap(), published);
+    assert!(std::fs::read_dir(&output).unwrap().all(|entry| {
+        !spirula_io::atomic::is_publish_temp(&evaluation.metrics_path, &entry.unwrap().path())
+    }));
+
+    let tight_complete = with_host_budget(evaluation.host_peak_bound_bytes + 1024);
+    let retry = artifacts
+        .evaluate(owner, None, tight_complete, 0, &cancel)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&evaluation.metrics_path).unwrap(),
+        retry.json_line().as_bytes()
     );
 }
 

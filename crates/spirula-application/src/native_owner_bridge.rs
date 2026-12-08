@@ -21,7 +21,7 @@ use spirula_train::{
 };
 
 use crate::native_train_artifacts::{
-    HeldOutEvaluation, HeldOutViewMetrics, NativeTrainArtifacts, eval_storage_error, model_hex,
+    HeldOutEvaluation, NativeTrainArtifacts, eval_storage_error, model_hex,
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
@@ -436,35 +436,11 @@ fn run_bridge_inner(
     let refinement_configured = configured_native_refinement_active(&request.config);
     let refinement_config = request.config.clone();
     let artifact_bytes = if let Some(artifacts) = artifacts.as_ref() {
-        let paths = artifacts
+        artifacts
             .retained_path_bound()
-            .checked_mul(saves + u64::from(common_eval) + 1)
-            .ok_or_else(eval_storage_error)?;
-        let paths_and_workspace = paths
-            .checked_add(if saves > 0 { 16 * 1024 } else { 0 })
-            .ok_or_else(eval_storage_error)?;
-        if common_eval {
-            dataset
-                .split
-                .eval
-                .iter()
-                .try_fold(paths_and_workspace, |bytes, &index| {
-                    cancel.check()?;
-                    let frame = dataset.frames.get(index).ok_or_else(|| {
-                        err(
-                            ErrorCode::IntegrityMismatch,
-                            "eval_index",
-                            "held-out index is out of range",
-                        )
-                    })?;
-                    bytes
-                        .checked_add(size_of::<HeldOutViewMetrics>() as u64)
-                        .and_then(|n| n.checked_add(frame.name.len() as u64))
-                        .ok_or_else(eval_storage_error)
-                })?
-        } else {
-            paths_and_workspace
-        }
+            .checked_mul(saves.checked_add(1).ok_or_else(eval_storage_error)?)
+            .and_then(|paths| paths.checked_add(if saves > 0 { 16 * 1024 } else { 0 }))
+            .ok_or_else(eval_storage_error)?
     } else {
         0
     };
@@ -656,18 +632,25 @@ fn run_bridge_inner(
     } else {
         eval_index.as_slice()
     };
-    let admission = eval_indices
-        .iter()
-        .try_for_each(|&index| {
+    let admission = (|| {
+        let budget = match artifacts.as_ref().filter(|_| common_eval) {
+            Some(artifacts) => {
+                artifacts
+                    .admit_eval_result(worker.owner(), request.budgets, cancel)?
+                    .view_budget
+            }
+            None => request.budgets,
+        };
+        eval_indices.iter().try_for_each(|&index| {
             let owner = worker.owner();
             let bounds = if common_eval {
                 owner.common_view_bounds(index, cancel)
             } else {
                 owner.fixed_view_bounds(index, cancel)
             }?;
-            if bounds.host_peak_bytes > request.budgets.max_host_bytes
+            if bounds.host_peak_bytes > budget.max_host_bytes
                 || (mode == NativeOwnerBridgeMode::Gpu
-                    && bounds.gpu_peak_bytes > request.budgets.max_gpu_bytes)
+                    && bounds.gpu_peak_bytes > budget.max_gpu_bytes)
             {
                 Err(err(
                     ErrorCode::AllocationFailed,
@@ -678,8 +661,8 @@ fn run_bridge_inner(
                          loader_payload={} operation_host={})",
                         bounds.host_peak_bytes,
                         bounds.gpu_peak_bytes,
-                        request.budgets.max_host_bytes,
-                        request.budgets.max_gpu_bytes,
+                        budget.max_host_bytes,
+                        budget.max_gpu_bytes,
                         bounds.loader_payload_bytes,
                         bounds.operation_host_bytes,
                     ),
@@ -688,25 +671,26 @@ fn run_bridge_inner(
                 Ok(())
             }
         })
-        .and_then(|()| {
-            if saves > 0 {
-                let layout = worker.owner().model().layout();
-                // Capacity is an upper bound when staged refinement is active;
-                // noise-only runs do not grow merely because this bound is used.
-                let max_saved_rows = if refinement_configured {
-                    layout.capacity()
-                } else {
-                    layout.count()
-                };
-                spirula_io::native_splat_ply_file_bytes(max_saved_rows, layout.basis())?;
-            }
-            if (saves > 0 || common_eval)
-                && let Some(artifacts) = artifacts.as_mut()
-            {
-                artifacts.ensure_directory(cancel)?;
-            }
-            Ok(())
-        });
+    })()
+    .and_then(|()| {
+        if saves > 0 {
+            let layout = worker.owner().model().layout();
+            // Capacity is an upper bound when staged refinement is active;
+            // noise-only runs do not grow merely because this bound is used.
+            let max_saved_rows = if refinement_configured {
+                layout.capacity()
+            } else {
+                layout.count()
+            };
+            spirula_io::native_splat_ply_file_bytes(max_saved_rows, layout.basis())?;
+        }
+        if (saves > 0 || common_eval)
+            && let Some(artifacts) = artifacts.as_mut()
+        {
+            artifacts.ensure_directory(cancel)?;
+        }
+        Ok(())
+    });
     if let Err(error) = admission {
         let terminal = if error.code() == ErrorCode::Canceled {
             emit(NativeOwnerBridgeEvent::Cancelled { after_steps: 0 });
