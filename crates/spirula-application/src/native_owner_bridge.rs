@@ -15,7 +15,8 @@ use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_da
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeFixedViewEval, NativeModelOwnerBudgets,
     NativeModelOwnerStepResult, NativeTrainingWorker, NativeTrainingWorkerBackend,
-    ProjBwdOptimExecutionReport, TrainPlan, TrainPlanRequest, preflight_native_training_worker,
+    ProjBwdOptimExecutionReport, ResidentFallbackReason, TrainPlan, TrainPlanRequest,
+    configured_native_refinement_active, preflight_native_training_worker,
     resolve_proj_bwd_optim_execution, resolve_train_plan,
 };
 
@@ -123,6 +124,8 @@ pub enum NativeOwnerBridgeEvent {
         active_sh: i32,
         elapsed_ms: u64,
         gpu_work: Option<NativeGpuStepWork>,
+        /// Additive reason why a GPU step used the staged owner path.
+        resident_fallback_reason: Option<ResidentFallbackReason>,
     },
     /// One requested held-out view at the actual final committed endpoint.
     /// No image payload is retained. This remains a restricted diagnostic.
@@ -231,10 +234,15 @@ impl NativeOwnerBridgeEvent {
                 active_sh,
                 elapsed_ms,
                 gpu_work,
+                resident_fallback_reason,
             } => format!(
-                "{{\"event\":\"StepCommitted\",\"step_index\":{step_index},\"frame_index\":{frame_index},\"frame_indices\":{frame_indices:?},\"epoch\":{epoch},\"cursor\":{cursor},\"loss\":{},\"splats\":{splats},\"active_sh\":{active_sh},\"elapsed_ms\":{elapsed_ms},\"gpu_work\":{}}}\n",
+                "{{\"event\":\"StepCommitted\",\"step_index\":{step_index},\"frame_index\":{frame_index},\"frame_indices\":{frame_indices:?},\"epoch\":{epoch},\"cursor\":{cursor},\"loss\":{},\"splats\":{splats},\"active_sh\":{active_sh},\"elapsed_ms\":{elapsed_ms},\"gpu_work\":{},\"resident_fallback_reason\":{}}}\n",
                 json_number(*loss),
                 gpu_work.map_or_else(|| "null".into(), NativeGpuStepWork::json),
+                resident_fallback_reason.map_or_else(
+                    || "null".into(),
+                    |reason| format!("\"{}\"", reason.as_str())
+                ),
             ),
             Self::Failed { after_steps, error } => format!(
                 "{{\"event\":\"Failed\",\"after_steps\":{after_steps},\"code\":\"{}\",\"message\":\"{}\"}}\n",
@@ -425,7 +433,7 @@ fn run_bridge_inner(
     let saves = artifacts
         .as_ref()
         .map_or(0, |artifacts| artifacts.save_count(request.max_steps));
-    let refinement_configured = request.config.refine_every > 0;
+    let refinement_configured = configured_native_refinement_active(&request.config);
     let refinement_config = request.config.clone();
     let artifact_bytes = if let Some(artifacts) = artifacts.as_ref() {
         let paths = artifacts
@@ -928,6 +936,7 @@ fn run_bridge_inner(
                     splats,
                     step_started,
                     gpu_work,
+                    worker.resident_fallback_reason(),
                 ));
                 if capture_started && let Some(ctx) = ctx.as_mut() {
                     emit_gpu_stage_timing(ctx, steps_committed);
@@ -1073,6 +1082,7 @@ fn step_committed_event(
     splats: u64,
     step_started: Instant,
     gpu_work: Option<NativeGpuStepWork>,
+    resident_fallback_reason: Option<ResidentFallbackReason>,
 ) -> NativeOwnerBridgeEvent {
     NativeOwnerBridgeEvent::StepCommitted {
         step_index,
@@ -1085,6 +1095,7 @@ fn step_committed_event(
         active_sh: step.active_sh,
         elapsed_ms: elapsed_ms(step_started),
         gpu_work,
+        resident_fallback_reason,
     }
 }
 

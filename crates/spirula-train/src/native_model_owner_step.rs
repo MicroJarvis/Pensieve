@@ -471,6 +471,22 @@ impl ViewEvaluation {
 
 use crate::{native_owner_refinement::HardSizeClip, native_resident_window::ResidentState};
 
+/// Why a GPU step used the staged owner path instead of the resident window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentFallbackReason {
+    RequiresMcmcNoise,
+    RequiresStagedRefinement,
+}
+
+impl ResidentFallbackReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RequiresMcmcNoise => "requires_mcmc_noise",
+            Self::RequiresStagedRefinement => "requires_staged_refinement",
+        }
+    }
+}
+
 impl NativeModelOwnerStep {
     pub(crate) fn execute_resident_gpu(
         &mut self,
@@ -1988,6 +2004,31 @@ impl NativeModelOwnerStep {
         self.configured_refinement
             && ((self.config.refine_every > 0 && schedule.refinement.ongoing)
                 || schedule.noise.enabled)
+    }
+
+    pub(crate) fn resident_fallback_reason(
+        &self,
+        ctx: &GpuContext,
+        cancel: &CancelToken,
+    ) -> Result<Option<ResidentFallbackReason>, DomainError> {
+        let schedule = self.peek_next_training_schedule(cancel)?;
+        if !self.configured_refinement {
+            return Ok(None);
+        }
+        if schedule.noise.enabled {
+            return Ok(Some(ResidentFallbackReason::RequiresMcmcNoise));
+        }
+        if self.config.refine_every > 0 && schedule.refinement.ongoing {
+            return Ok(Some(ResidentFallbackReason::RequiresStagedRefinement));
+        }
+        let level1_resident = self.quant_storage.is_some()
+            && self.deferred_optimizer_publication
+            && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1");
+        if self.hard_size_clip(schedule).is_some() && !level1_resident {
+            return Ok(Some(ResidentFallbackReason::RequiresStagedRefinement));
+        }
+        let _ = ctx;
+        Ok(None)
     }
 
     fn hard_size_clip(&self, schedule: NativeTrainingSchedule) -> Option<HardSizeClip> {

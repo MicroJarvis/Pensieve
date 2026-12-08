@@ -11,7 +11,8 @@ use spirula_io::{BoundedLoaderConfig, PreparedDataset};
 use crate::native_resident_window::ResidentState;
 use crate::{
     NativeDeviceBias, NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
-    TrainPlan, admit_plan_digest_verify, native_owner_plan_config_payload_bytes,
+    ResidentFallbackReason, TrainPlan, admit_plan_digest_verify,
+    native_owner_plan_config_payload_bytes,
 };
 
 /// Versioned worker contract (not a TrainPlan schema).
@@ -35,6 +36,7 @@ pub struct NativeTrainingWorker {
     max_steps: u64,
     resident: Option<ResidentState>,
     resident_enabled: bool,
+    resident_fallback_reason: Option<ResidentFallbackReason>,
 }
 
 impl NativeTrainingWorker {
@@ -63,6 +65,11 @@ impl NativeTrainingWorker {
 
     pub fn enable_gpu_optimizer_residency(&mut self) {
         self.resident_enabled = true;
+    }
+
+    /// Why the latest GPU step bypassed residency, when residency was enabled.
+    pub fn resident_fallback_reason(&self) -> Option<ResidentFallbackReason> {
+        self.resident_fallback_reason
     }
 
     /// Defer GPU visit counters and optimizer scores until materialization on
@@ -126,6 +133,7 @@ impl NativeTrainingWorker {
             max_steps,
             resident: None,
             resident_enabled: false,
+            resident_fallback_reason: None,
         })
     }
 
@@ -143,6 +151,7 @@ impl NativeTrainingWorker {
                 "native training worker run already reached max_steps",
             ));
         }
+        self.resident_fallback_reason = None;
         let result = match backend {
             NativeTrainingWorkerBackend::Gpu => {
                 let gpu = ctx.as_mut().ok_or_else(|| {
@@ -168,6 +177,13 @@ impl NativeTrainingWorker {
                     self.owner
                         .execute_resident_gpu(&mut self.resident, gpu, cancel)?
                 } else {
+                    if self.resident_enabled {
+                        self.resident_fallback_reason = Some(
+                            self.owner
+                                .resident_fallback_reason(gpu, cancel)?
+                                .unwrap_or(ResidentFallbackReason::RequiresStagedRefinement),
+                        );
+                    }
                     self.materialize_gpu_optimizer(gpu, cancel)?;
                     self.owner.execute_gpu(gpu, cancel)?
                 }

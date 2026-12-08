@@ -300,6 +300,100 @@ fn default_owner_commits_one_configured_growth_with_artifacts() {
 }
 
 #[test]
+fn positive_noise_only_config_activates_configured_refinement_owner() {
+    let (_temp, mut req) = request(GpuCapabilitySnapshot::host_test());
+    req.config.refine_every = 0;
+    req.config.noise_lr = 160.0;
+    req.config.noise_lr_final = 1.6;
+    req.config.use_revised_densification = true;
+    req.config.max_screen_size = 0.3;
+    req.config.max_screen_size_clip_hardness = 1.5;
+    req.config.densify_loss_map_mode = "auto".into();
+    req.config.densify_loss_map_normalize = false;
+    req.config.densify_loss_map_clip_quantile = 1.0;
+    req.config.densify_loss_map_power = 2.0;
+    req.config.densify_accum_mode = "sum".into();
+    req.config.densify_score_mode = "mean".into();
+    req.config.densify_score_power = 0.2;
+    req.config.densify_score_clip_quantile = 1.0;
+    req.config.densify_final_score_power = 1.0;
+    req.config.densify_score_blend_world_grad = 0.0;
+    req.config.densify_learned_score = false;
+    req.config.densify_oversize_split_fraction = 0.15;
+    req.config.densify_oversize_score_blend = 1.0;
+    req.config.use_long_axis_split = true;
+    req.config.max_split_fraction = 0.1;
+    req.config.split_weight_by_renders = false;
+    req.config.dead_after_epochs = 2.0;
+    req.config.dead_criterion = "either".into();
+    req.config.min_opacity = 0.005;
+    req.config.max_world_size = f32::INFINITY;
+    req.plan = resolve_train_plan(&TrainPlanRequest::new(
+        req.config.clone(),
+        dataset_summary_from_prepared(&req.prepared),
+        Some(GpuCapabilitySnapshot::host_test()),
+    ))
+    .unwrap();
+
+    let cancel = CancelToken::new();
+    let mut control = NativeTrainingWorker::try_new(
+        req.plan.clone(),
+        req.config.clone(),
+        req.prepared.clone(),
+        req.loader.clone(),
+        req.budgets,
+        req.max_steps,
+        &cancel,
+    )
+    .unwrap();
+    control.enable_configured_refinement().unwrap();
+    control
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+    control
+        .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+        .unwrap();
+
+    let report =
+        run_native_owner_bridge_with_eval(req, NativeOwnerBridgeMode::Cpu, 1, &cancel, |_| {})
+            .unwrap();
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+
+    let bridge_state = report
+        .events
+        .iter()
+        .find_map(|event| match event {
+            NativeOwnerBridgeEvent::Evaluated { result, .. } => Some((
+                result.model_identity,
+                result.logical_step,
+                result.committed_trace_steps,
+            )),
+            _ => None,
+        })
+        .expect("bridge evaluation");
+    let control_state = (
+        control
+            .owner()
+            .evaluate_fixed_view_cpu(1, NativeModelOwnerBudgets::default(), &cancel)
+            .unwrap()
+            .model_identity,
+        2,
+        2,
+    );
+    assert_eq!(
+        bridge_state, control_state,
+        "noise-only bridge run must activate the same staged owner path"
+    );
+    assert!(!report.events.iter().any(|event| matches!(
+        event,
+        NativeOwnerBridgeEvent::Failed { .. } | NativeOwnerBridgeEvent::Cancelled { .. }
+    )));
+}
+
+#[test]
 fn host_endpoint_metric_matches_independent_lower_api_at_exact_committed_state() {
     let (_temp, req) = request(GpuCapabilitySnapshot::host_test());
     let cancel = CancelToken::new();

@@ -224,11 +224,13 @@ mod native_split_batch;
 mod native_training_worker;
 pub use formal_native_admission::{
     admit_configured_native_refinement_batch, admit_formal_configured_native_train,
+    configured_native_refinement_active,
 };
 pub use native_model_owner_step::{
     NATIVE_MODEL_OWNER_STEP_CONTRACT, NativeFixedViewBounds, NativeFixedViewEval,
     NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
-    NativeOwnerDeficitSnapshot, NativeRawRasterScore, admit_native_model_owner_config,
+    NativeOwnerDeficitSnapshot, NativeRawRasterScore, ResidentFallbackReason,
+    admit_native_model_owner_config,
 };
 pub use native_proj_bwd_optim::{
     EXPLICIT_SPLIT_PROJ_BWD_OPTIM, ProjBwdOptimExecutionReport, resolve_proj_bwd_optim_execution,

@@ -70,6 +70,14 @@ pub fn admit_configured_native_refinement_batch(
     Ok(())
 }
 
+/// Same formal admission predicate used by an owner after
+/// `enable_configured_refinement`: the bridge must activate the owner for
+/// positive-noise-only configs as well as growth configs, otherwise MCMC
+/// noise is silently skipped.
+pub fn configured_native_refinement_active(config: &TrainConfig) -> bool {
+    crate::native_owner_refinement::active(config)
+}
+
 fn admit_formal_color_and_appearance(config: &TrainConfig) -> Result<(), DomainError> {
     let spaces = TrainingColorSpaces::resolve(config)?;
     let rgb = spirula_core::WorkingColorSpace {

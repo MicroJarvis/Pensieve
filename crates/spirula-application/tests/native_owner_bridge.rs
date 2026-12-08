@@ -230,6 +230,7 @@ fn cpu_lifecycle_emits_started_commits_and_single_finished() {
             active_sh,
             elapsed_ms: _,
             gpu_work,
+            resident_fallback_reason: _,
         } = event
         {
             assert!(gpu_work.is_none());

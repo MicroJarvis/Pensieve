@@ -196,6 +196,7 @@ mod tests {
                 active_sh: 1,
                 elapsed_ms: 3,
                 gpu_work: None,
+                resident_fallback_reason: None,
             },
         );
         let mid = vm.view_state();
@@ -228,6 +229,7 @@ mod tests {
                 active_sh: 1,
                 elapsed_ms: 1,
                 gpu_work: None,
+                resident_fallback_reason: None,
             },
         );
         assert!(presentation.snapshot().progress_after_terminal);

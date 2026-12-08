@@ -140,6 +140,7 @@ fn apply_event_transitions_and_blocks_progress_after_terminal() {
             active_sh: 1,
             elapsed_ms: 10,
             gpu_work: None,
+            resident_fallback_reason: None,
         },
     );
     assert_eq!(p.snapshot().step, 1);
@@ -168,6 +169,7 @@ fn apply_event_transitions_and_blocks_progress_after_terminal() {
             active_sh: 1,
             elapsed_ms: 1,
             gpu_work: None,
+            resident_fallback_reason: None,
         },
     );
     let s = p.snapshot();
