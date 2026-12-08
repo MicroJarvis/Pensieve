@@ -302,32 +302,7 @@ fn default_owner_commits_one_configured_growth_with_artifacts() {
 #[test]
 fn positive_noise_only_config_activates_configured_refinement_owner() {
     let (_temp, mut req) = request(GpuCapabilitySnapshot::host_test());
-    req.config.refine_every = 0;
-    req.config.noise_lr = 160.0;
-    req.config.noise_lr_final = 1.6;
-    req.config.use_revised_densification = true;
-    req.config.max_screen_size = 0.3;
-    req.config.max_screen_size_clip_hardness = 1.5;
-    req.config.densify_loss_map_mode = "auto".into();
-    req.config.densify_loss_map_normalize = false;
-    req.config.densify_loss_map_clip_quantile = 1.0;
-    req.config.densify_loss_map_power = 2.0;
-    req.config.densify_accum_mode = "sum".into();
-    req.config.densify_score_mode = "mean".into();
-    req.config.densify_score_power = 0.2;
-    req.config.densify_score_clip_quantile = 1.0;
-    req.config.densify_final_score_power = 1.0;
-    req.config.densify_score_blend_world_grad = 0.0;
-    req.config.densify_learned_score = false;
-    req.config.densify_oversize_split_fraction = 0.15;
-    req.config.densify_oversize_score_blend = 1.0;
-    req.config.use_long_axis_split = true;
-    req.config.max_split_fraction = 0.1;
-    req.config.split_weight_by_renders = false;
-    req.config.dead_after_epochs = 2.0;
-    req.config.dead_criterion = "either".into();
-    req.config.min_opacity = 0.005;
-    req.config.max_world_size = f32::INFINITY;
+    set_positive_noise_only(&mut req.config);
     req.plan = resolve_train_plan(&TrainPlanRequest::new(
         req.config.clone(),
         dataset_summary_from_prepared(&req.prepared),
@@ -393,33 +368,36 @@ fn positive_noise_only_config_activates_configured_refinement_owner() {
     )));
 }
 
+fn set_positive_noise_only(config: &mut TrainConfig) {
+    config.refine_every = 0;
+    config.noise_lr = 160.0;
+    config.noise_lr_final = 1.6;
+    config.use_revised_densification = true;
+    config.max_screen_size = 0.3;
+    config.max_screen_size_clip_hardness = 1.5;
+    config.densify_loss_map_mode = "auto".into();
+    config.densify_loss_map_normalize = false;
+    config.densify_loss_map_clip_quantile = 1.0;
+    config.densify_loss_map_power = 2.0;
+    config.densify_accum_mode = "sum".into();
+    config.densify_score_mode = "mean".into();
+    config.densify_score_power = 0.2;
+    config.densify_score_clip_quantile = 1.0;
+    config.densify_final_score_power = 1.0;
+    config.densify_score_blend_world_grad = 0.0;
+    config.densify_learned_score = false;
+    config.densify_oversize_split_fraction = 0.15;
+    config.densify_oversize_score_blend = 1.0;
+    config.use_long_axis_split = true;
+    config.max_split_fraction = 0.1;
+    config.split_weight_by_renders = false;
+    config.dead_after_epochs = 2.0;
+    config.dead_criterion = "either".into();
+    config.min_opacity = 0.005;
+    config.max_world_size = f32::INFINITY;
+}
+
 fn positive_noise_only_config(req: &mut NativeOwnerBridgeRequest) {
-    req.config.refine_every = 0;
-    req.config.noise_lr = 160.0;
-    req.config.noise_lr_final = 1.6;
-    req.config.use_revised_densification = true;
-    req.config.max_screen_size = 0.3;
-    req.config.max_screen_size_clip_hardness = 1.5;
-    req.config.densify_loss_map_mode = "auto".into();
-    req.config.densify_loss_map_normalize = false;
-    req.config.densify_loss_map_clip_quantile = 1.0;
-    req.config.densify_loss_map_power = 2.0;
-    req.config.densify_accum_mode = "sum".into();
-    req.config.densify_score_mode = "mean".into();
-    req.config.densify_score_power = 0.2;
-    req.config.densify_score_clip_quantile = 1.0;
-    req.config.densify_final_score_power = 1.0;
-    req.config.densify_score_blend_world_grad = 0.0;
-    req.config.densify_learned_score = false;
-    req.config.densify_oversize_split_fraction = 0.15;
-    req.config.densify_oversize_score_blend = 1.0;
-    req.config.use_long_axis_split = true;
-    req.config.max_split_fraction = 0.1;
-    req.config.split_weight_by_renders = false;
-    req.config.dead_after_epochs = 2.0;
-    req.config.dead_criterion = "either".into();
-    req.config.min_opacity = 0.005;
-    req.config.max_world_size = f32::INFINITY;
     let gpu = gpu();
     req.plan = resolve_train_plan(&TrainPlanRequest::new(
         req.config.clone(),
@@ -432,12 +410,15 @@ fn positive_noise_only_config(req: &mut NativeOwnerBridgeRequest) {
 #[test]
 fn gpu_noise_only_falls_back_from_resident_for_mcmc_noise() {
     let Some(gpu) = gpu() else { return };
-    let (_temp, mut req) = request(gpu);
+    let (temp, mut req) = request(gpu);
+    set_positive_noise_only(&mut req.config);
     positive_noise_only_config(&mut req);
-    let report = run_native_owner_bridge_with_eval(
+    let output = temp.child("noise-only-gpu-artifacts").unwrap();
+    let report = run_native_owner_bridge_with_artifacts(
         req,
         NativeOwnerBridgeMode::Gpu,
-        1,
+        Some(1),
+        &output,
         &CancelToken::new(),
         |_| {},
     )
@@ -479,7 +460,7 @@ fn gpu_noise_only_falls_back_from_resident_for_mcmc_noise() {
 #[test]
 fn gpu_appearance_staged_fallback_does_not_report_refinement() {
     let Some(gpu) = gpu() else { return };
-    let (_temp, mut req) = request(gpu.clone());
+    let (temp, mut req) = request(gpu.clone());
     req.config.use_ppisp = true;
     req.config.use_bilateral_grid = true;
     req.config.noise_lr = 0.0;
@@ -492,10 +473,12 @@ fn gpu_appearance_staged_fallback_does_not_report_refinement() {
         Some(gpu),
     ))
     .unwrap();
-    let report = run_native_owner_bridge_with_eval(
+    let output = temp.child("appearance-gpu-artifacts").unwrap();
+    let report = run_native_owner_bridge_with_artifacts(
         req,
         NativeOwnerBridgeMode::Gpu,
-        1,
+        Some(1),
+        &output,
         &CancelToken::new(),
         |_| {},
     )

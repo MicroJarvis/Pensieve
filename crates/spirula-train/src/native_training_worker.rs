@@ -67,11 +67,6 @@ impl NativeTrainingWorker {
         self.resident_enabled = true;
     }
 
-    #[doc(hidden)]
-    pub fn resident_enabled(&self) -> bool {
-        self.resident_enabled
-    }
-
     /// Why the latest GPU step bypassed residency, when residency was enabled.
     pub fn resident_fallback_reason(&self) -> Option<ResidentFallbackReason> {
         self.resident_fallback_reason

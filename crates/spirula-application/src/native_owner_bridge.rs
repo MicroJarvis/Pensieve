@@ -783,11 +783,6 @@ fn run_bridge_inner(
             worker.enable_deferred_optimizer_publication();
         }
     }
-    #[cfg(test)]
-    if mode == NativeOwnerBridgeMode::Gpu && !worker.resident_enabled() {
-        worker.enable_gpu_optimizer_residency();
-        worker.enable_deferred_optimizer_publication();
-    }
     let worker_backend = match mode {
         NativeOwnerBridgeMode::Gpu => NativeTrainingWorkerBackend::Gpu,
         NativeOwnerBridgeMode::Cpu => NativeTrainingWorkerBackend::Cpu,
