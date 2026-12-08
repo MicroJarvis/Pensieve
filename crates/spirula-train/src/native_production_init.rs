@@ -4,7 +4,7 @@
 //! and signed [`TrainPlan`] before publishing a [`ReferenceSplatModel`]. This is
 //! an opt-in seam for the native owner path; it does **not** migrate
 //! `run_gpu_dataset` or the default [`crate::TrainingWorker`].
-use crate::TrainPlan;
+use crate::{SeedLayout, TrainPlan};
 use crate::model::{REFERENCE_MODEL_CONTRACT, ReferenceModelLayout, ReferenceSplatModel};
 use spirula_core::{
     CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, LoadedTrainConfig, TrainConfig,
@@ -145,14 +145,7 @@ pub fn admit_native_production_layout(
     }
     let layout = ReferenceModelLayout::for_prepared(prepared, config)?;
     let source_count = layout.source_count();
-    let seed = SeedLayout::for_points(source_count, config)?;
-    if layout.source_count() != seed.source_count
-        || layout.count() != seed.count
-        || layout.capacity() != seed.capacity
-        || layout.basis() != seed.color_basis
-        || layout.color_space() != seed.splat_color_space
-        || plan.dataset.point_count != source_count as u64
-    {
+    if plan.dataset.point_count != source_count as u64 {
         return Err(err(
             ErrorCode::IntegrityMismatch,
             "point_count",
@@ -161,6 +154,21 @@ pub fn admit_native_production_layout(
                 plan.dataset.point_count
             ),
         ));
+    }
+    if config.init_ply.is_empty() {
+        let seed = SeedLayout::for_points(source_count, config)?;
+        if layout.source_count() != seed.source_count
+            || layout.count() != seed.count
+            || layout.capacity() != seed.capacity
+            || layout.basis() != seed.color_basis
+            || layout.color_space() != seed.splat_color_space
+        {
+            return Err(err(
+                ErrorCode::IntegrityMismatch,
+                "native_init",
+                "prepared layout and seed layout facts differ",
+            ));
+        }
     }
     // Equal coefficient-count bases (e.g. SH2/SB0 vs SH0/SB4) must not collapse.
     let plan_basis = ColorBasis::try_new(
@@ -176,7 +184,9 @@ pub fn admit_native_production_layout(
     }
     // Schema 6 plans sign the same layout facts used here; mismatch means the
     // plan was not admitted for this prepared source/config identity.
-    if let Some(signed) = plan.native_init_facts() {
+    if config.init_ply.is_empty()
+        && let Some(signed) = plan.native_init_facts()
+    {
         if !signed.matches_layout(layout) {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
