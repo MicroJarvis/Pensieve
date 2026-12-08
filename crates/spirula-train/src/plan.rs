@@ -2649,6 +2649,25 @@ pub(crate) fn write_canonical_digest_payload<W: Write + ?Sized>(
         write_raw(w, b",\"memory_contract\":")?;
         write_json_part!(w, contract);
     }
+    if let Some(native) = plan.native_init {
+        write_raw(w, b",\"native_init\":{\"capacity\":")?;
+        write_json_part!(w, native.capacity);
+        write_raw(w, b",\"count\":")?;
+        write_json_part!(w, native.count);
+        write_raw(w, b",\"distinct_count\":")?;
+        write_json_part!(w, native.distinct_count);
+        write_raw(w, b",\"initialization_peak_bytes\":")?;
+        write_json_part!(w, native.initialization_peak_bytes);
+        write_raw(w, b",\"retained_payload_bytes\":")?;
+        write_json_part!(w, native.retained_payload_bytes);
+        write_raw(w, b",\"sb_lobes\":")?;
+        write_json_part!(w, native.sb_lobes);
+        write_raw(w, b",\"sh_degree\":")?;
+        write_json_part!(w, native.sh_degree);
+        write_raw(w, b",\"source_count\":")?;
+        write_json_part!(w, native.source_count);
+        write_raw(w, b"}")?;
+    }
     write_raw(w, b",\"required_device_bytes\":")?;
     write_json_part!(w, plan.required_device_bytes);
     write_raw(w, b",\"resolved\":")?;

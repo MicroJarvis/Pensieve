@@ -4,8 +4,8 @@
 //! and signed [`TrainPlan`] before publishing a [`ReferenceSplatModel`]. This is
 //! an opt-in seam for the native owner path; it does **not** migrate
 //! `run_gpu_dataset` or the default [`crate::TrainingWorker`].
-use crate::{SeedLayout, TrainPlan};
 use crate::model::{REFERENCE_MODEL_CONTRACT, ReferenceModelLayout, ReferenceSplatModel};
+use crate::{SeedLayout, TrainPlan};
 use spirula_core::{
     CancelToken, ColorBasis, ContextKey, DomainError, ErrorCode, LoadedTrainConfig, TrainConfig,
     WorkingColorSpace,
