@@ -393,6 +393,147 @@ fn positive_noise_only_config_activates_configured_refinement_owner() {
     )));
 }
 
+fn positive_noise_only_config(req: &mut NativeOwnerBridgeRequest) {
+    req.config.refine_every = 0;
+    req.config.noise_lr = 160.0;
+    req.config.noise_lr_final = 1.6;
+    req.config.use_revised_densification = true;
+    req.config.max_screen_size = 0.3;
+    req.config.max_screen_size_clip_hardness = 1.5;
+    req.config.densify_loss_map_mode = "auto".into();
+    req.config.densify_loss_map_normalize = false;
+    req.config.densify_loss_map_clip_quantile = 1.0;
+    req.config.densify_loss_map_power = 2.0;
+    req.config.densify_accum_mode = "sum".into();
+    req.config.densify_score_mode = "mean".into();
+    req.config.densify_score_power = 0.2;
+    req.config.densify_score_clip_quantile = 1.0;
+    req.config.densify_final_score_power = 1.0;
+    req.config.densify_score_blend_world_grad = 0.0;
+    req.config.densify_learned_score = false;
+    req.config.densify_oversize_split_fraction = 0.15;
+    req.config.densify_oversize_score_blend = 1.0;
+    req.config.use_long_axis_split = true;
+    req.config.max_split_fraction = 0.1;
+    req.config.split_weight_by_renders = false;
+    req.config.dead_after_epochs = 2.0;
+    req.config.dead_criterion = "either".into();
+    req.config.min_opacity = 0.005;
+    req.config.max_world_size = f32::INFINITY;
+    let gpu = gpu();
+    req.plan = resolve_train_plan(&TrainPlanRequest::new(
+        req.config.clone(),
+        dataset_summary_from_prepared(&req.prepared),
+        gpu,
+    ))
+    .unwrap();
+}
+
+#[test]
+fn gpu_noise_only_falls_back_from_resident_for_mcmc_noise() {
+    let Some(gpu) = gpu() else { return };
+    let (_temp, mut req) = request(gpu);
+    positive_noise_only_config(&mut req);
+    let report = run_native_owner_bridge_with_eval(
+        req,
+        NativeOwnerBridgeMode::Gpu,
+        1,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    let reasons: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            NativeOwnerBridgeEvent::StepCommitted {
+                resident_fallback_reason,
+                ..
+            } => Some(*resident_fallback_reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![Some(ResidentFallbackReason::RequiresMcmcNoise); 2],
+        "noise-only GPU steps must report the staged refinement fallback"
+    );
+    let lines: Vec<_> = report
+        .events
+        .iter()
+        .filter(|event| matches!(event, NativeOwnerBridgeEvent::StepCommitted { .. }))
+        .map(|event| event.json_line())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("\"resident_fallback_reason\":\"requires_mcmc_noise\""))
+    );
+}
+
+#[test]
+fn gpu_appearance_staged_fallback_does_not_report_refinement() {
+    let Some(gpu) = gpu() else { return };
+    let (_temp, mut req) = request(gpu.clone());
+    req.config.use_ppisp = true;
+    req.config.use_bilateral_grid = true;
+    req.config.noise_lr = 0.0;
+    req.config.noise_lr_final = 0.0;
+    req.config.refine_every = 0;
+    req.config.max_screen_size_clip_hardness = 1.0;
+    req.plan = resolve_train_plan(&TrainPlanRequest::new(
+        req.config.clone(),
+        dataset_summary_from_prepared(&req.prepared),
+        Some(gpu),
+    ))
+    .unwrap();
+    let report = run_native_owner_bridge_with_eval(
+        req,
+        NativeOwnerBridgeMode::Gpu,
+        1,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(matches!(
+        report.terminal,
+        NativeOwnerBridgeTerminal::Finished { steps_committed: 2 }
+    ));
+    let reasons: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            NativeOwnerBridgeEvent::StepCommitted {
+                resident_fallback_reason,
+                ..
+            } => Some(*resident_fallback_reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![None; 2],
+        "non-refinement staged fallback must remain unknown"
+    );
+    let lines: Vec<_> = report
+        .events
+        .iter()
+        .filter(|event| matches!(event, NativeOwnerBridgeEvent::StepCommitted { .. }))
+        .map(|event| event.json_line())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("\"resident_fallback_reason\":null"))
+    );
+}
+
 #[test]
 fn host_endpoint_metric_matches_independent_lower_api_at_exact_committed_state() {
     let (_temp, req) = request(GpuCapabilitySnapshot::host_test());

@@ -2008,7 +2008,6 @@ impl NativeModelOwnerStep {
 
     pub(crate) fn resident_fallback_reason(
         &self,
-        ctx: &GpuContext,
         cancel: &CancelToken,
     ) -> Result<Option<ResidentFallbackReason>, DomainError> {
         let schedule = self.peek_next_training_schedule(cancel)?;
@@ -2027,7 +2026,6 @@ impl NativeModelOwnerStep {
         if self.hard_size_clip(schedule).is_some() && !level1_resident {
             return Ok(Some(ResidentFallbackReason::RequiresStagedRefinement));
         }
-        let _ = ctx;
         Ok(None)
     }
 

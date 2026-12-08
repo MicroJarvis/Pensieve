@@ -67,6 +67,11 @@ impl NativeTrainingWorker {
         self.resident_enabled = true;
     }
 
+    #[doc(hidden)]
+    pub fn resident_enabled(&self) -> bool {
+        self.resident_enabled
+    }
+
     /// Why the latest GPU step bypassed residency, when residency was enabled.
     pub fn resident_fallback_reason(&self) -> Option<ResidentFallbackReason> {
         self.resident_fallback_reason
@@ -178,11 +183,8 @@ impl NativeTrainingWorker {
                         .execute_resident_gpu(&mut self.resident, gpu, cancel)?
                 } else {
                     if self.resident_enabled {
-                        self.resident_fallback_reason = Some(
-                            self.owner
-                                .resident_fallback_reason(gpu, cancel)?
-                                .unwrap_or(ResidentFallbackReason::RequiresStagedRefinement),
-                        );
+                        self.resident_fallback_reason =
+                            self.owner.resident_fallback_reason(cancel)?;
                     }
                     self.materialize_gpu_optimizer(gpu, cancel)?;
                     self.owner.execute_gpu(gpu, cancel)?

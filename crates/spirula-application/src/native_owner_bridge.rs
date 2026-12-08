@@ -641,6 +641,8 @@ fn run_bridge_inner(
     // Refinement is part of the default worker lifecycle when the configured
     // score/reduction path is supported. Diagnostic bridge tests may exercise
     // older unsupported score combinations, so leave those paths unchanged.
+    // Active refinement includes positive MCMC noise even with refine_every=0;
+    // the same owner admission must apply so noise is not silently dropped.
     if refinement_configured {
         match spirula_train::admit_configured_native_refinement_batch(&refinement_config, 1) {
             Ok(()) => worker.enable_configured_refinement()?,
@@ -689,6 +691,8 @@ fn run_bridge_inner(
         .and_then(|()| {
             if saves > 0 {
                 let layout = worker.owner().model().layout();
+                // Capacity is an upper bound when staged refinement is active;
+                // noise-only runs do not grow merely because this bound is used.
                 let max_saved_rows = if refinement_configured {
                     layout.capacity()
                 } else {
@@ -778,6 +782,11 @@ fn run_bridge_inner(
         if std::env::var_os("SPIRULA_RESIDENT_DENSE_PUBLICATION").is_none_or(|value| value != "1") {
             worker.enable_deferred_optimizer_publication();
         }
+    }
+    #[cfg(test)]
+    if mode == NativeOwnerBridgeMode::Gpu && !worker.resident_enabled() {
+        worker.enable_gpu_optimizer_residency();
+        worker.enable_deferred_optimizer_publication();
     }
     let worker_backend = match mode {
         NativeOwnerBridgeMode::Gpu => NativeTrainingWorkerBackend::Gpu,
