@@ -762,9 +762,11 @@ fn run_bridge_inner(
     };
 
     if artifacts.is_some() && mode == NativeOwnerBridgeMode::Gpu {
-        worker.enable_gpu_optimizer_residency();
-        if std::env::var_os("SPIRULA_RESIDENT_DENSE_PUBLICATION").is_none_or(|value| value != "1") {
-            worker.enable_deferred_optimizer_publication();
+        if std::env::var_os("SPIRULA_RESIDENT_DENSE_PUBLICATION").is_some_and(|value| value == "1")
+        {
+            worker.enable_gpu_optimizer_residency();
+        } else {
+            worker.enable_device_only_optimizer_residency();
         }
     }
     let worker_backend = match mode {
@@ -928,6 +930,11 @@ fn run_bridge_inner(
                 ));
                 if capture_started && let Some(ctx) = ctx.as_mut() {
                     emit_gpu_stage_timing(ctx, steps_committed);
+                    eprintln!(
+                        "gpu-stage-timing step={steps_committed} host_model_bytes={} host_optimizer_bytes={}",
+                        worker.owner().model().retained_host_bytes(),
+                        worker.owner().lifecycle().optimizer().retained_host_bytes(),
+                    );
                 }
                 if let Some(ctx) = ctx.as_ref()
                     && ctx.resource_accounting().current_bytes

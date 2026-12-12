@@ -8,7 +8,9 @@ use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig}
 use spirula_gpu::GpuContext;
 use spirula_io::{BoundedLoaderConfig, PreparedDataset};
 
-use crate::native_resident_window::{ResidentState, is_refinement_budget_error};
+use crate::native_resident_window::{
+    ResidentState, is_device_only_render_fallback, is_refinement_budget_error,
+};
 use crate::{
     NativeDeviceBias, NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
     ResidentFallbackReason, TrainPlan, admit_plan_digest_verify,
@@ -36,6 +38,7 @@ pub struct NativeTrainingWorker {
     max_steps: u64,
     resident: Option<ResidentState>,
     resident_enabled: bool,
+    device_only_enabled: bool,
     resident_fallback_reason: Option<ResidentFallbackReason>,
 }
 
@@ -50,6 +53,7 @@ impl NativeTrainingWorker {
             max_steps: 12,
             resident,
             resident_enabled: true,
+            device_only_enabled: false,
             resident_fallback_reason: None,
         }
     }
@@ -91,6 +95,14 @@ impl NativeTrainingWorker {
     #[doc(hidden)]
     pub fn enable_deferred_optimizer_publication(&mut self) {
         self.owner.enable_deferred_optimizer_publication();
+    }
+
+    /// Allow committed Q1 windows to release dense host parameters and moments.
+    /// Materialize the optimizer before borrowing the model or moment tensors.
+    pub fn enable_device_only_optimizer_residency(&mut self) {
+        self.enable_gpu_optimizer_residency();
+        self.enable_deferred_optimizer_publication();
+        self.device_only_enabled = true;
     }
 
     pub fn retained_optimizer_device_bytes(&self) -> u64 {
@@ -147,6 +159,7 @@ impl NativeTrainingWorker {
             max_steps,
             resident: None,
             resident_enabled: false,
+            device_only_enabled: false,
             resident_fallback_reason: None,
         })
     }
@@ -198,6 +211,10 @@ impl NativeTrainingWorker {
                             self.materialize_gpu_optimizer(gpu, cancel)?;
                             self.owner.execute_gpu(gpu, cancel)?
                         }
+                        Err(error) if is_device_only_render_fallback(&error) => {
+                            self.materialize_gpu_optimizer(gpu, cancel)?;
+                            self.owner.execute_gpu(gpu, cancel)?
+                        }
                         result => result?,
                     }
                 } else {
@@ -217,6 +234,14 @@ impl NativeTrainingWorker {
                 self.owner.execute_cpu(device_bias, cancel)?
             }
         };
+        if self.device_only_enabled
+            && self
+                .resident
+                .as_ref()
+                .is_some_and(ResidentState::can_discard_host_mirror)
+        {
+            self.owner.discard_resident_host_mirror();
+        }
         debug_assert_eq!(
             result.committed_trace_steps,
             self.owner.committed_trace_steps(),

@@ -89,8 +89,9 @@ fn tensor_hash_chunks_preserve_original_little_endian_digest() {
 #[derive(Clone, Copy, Debug)]
 pub struct NativeRenderRequest<'a> {
     camera: PinholeCamera,
-    tensors: ReferenceModelTensors<'a>,
+    tensors: Option<ReferenceModelTensors<'a>>,
     count: usize,
+    capacity: usize,
     basis: ActiveColorBasis,
     color_space: WorkingColorSpace,
     thresholds: RenderThresholds,
@@ -167,8 +168,9 @@ impl<'a> NativeRenderRequest<'a> {
     ) -> Result<Self, DomainError> {
         let request = Self {
             camera,
-            tensors,
+            tensors: Some(tensors),
             count,
+            capacity: tensors.means.len(),
             basis,
             color_space,
             thresholds,
@@ -182,7 +184,7 @@ impl<'a> NativeRenderRequest<'a> {
         self.count
     }
     pub fn capacity(&self) -> usize {
-        self.tensors.means.len()
+        self.capacity
     }
     /// Share one source identity across operations on this immutable request.
     pub fn with_cached_source_digest(mut self, cancel: &CancelToken) -> Result<Self, DomainError> {
@@ -218,8 +220,9 @@ impl<'a> NativeRenderRequest<'a> {
         }
         let request = Self {
             camera,
-            tensors,
+            tensors: Some(tensors),
             count: rows.count,
+            capacity: tensors.means.len(),
             basis,
             color_space,
             thresholds,
@@ -229,10 +232,47 @@ impl<'a> NativeRenderRequest<'a> {
         request.validate_shape()?;
         Ok(request)
     }
+
+    /// Training request backed solely by the committed GPU model slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_device_resident(
+        camera: PinholeCamera,
+        capacity: usize,
+        basis: ActiveColorBasis,
+        color_space: WorkingColorSpace,
+        thresholds: RenderThresholds,
+        rows: DeviceModelRows<'a>,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        cancel.check()?;
+        thresholds.validate()?;
+        if rows.basis != basis.stored() || rows.count > capacity || capacity > i32::MAX as usize {
+            return Err(color_error(
+                "resident rows differ from the render model layout",
+            ));
+        }
+        Ok(Self {
+            camera,
+            tensors: None,
+            count: rows.count,
+            capacity,
+            basis,
+            color_space,
+            thresholds,
+            cached_model_identity: Some(rows.identity),
+            device_rows: Some(rows),
+        })
+    }
+
+    fn host_tensors(&self) -> Result<ReferenceModelTensors<'a>, DomainError> {
+        self.tensors
+            .ok_or_else(|| color_error("render requires materialized model parameters"))
+    }
+
     fn validate_shape(&self) -> Result<(), DomainError> {
         self.thresholds.validate()?;
         let cap = self.capacity();
-        let t = self.tensors;
+        let t = self.host_tensors()?;
         if self.count == 0
             || self.count > cap
             || self.count > i32::MAX as usize
@@ -252,7 +292,7 @@ impl<'a> NativeRenderRequest<'a> {
         cancel.check()?;
         self.validate_shape()?;
         let cap = self.capacity();
-        let t = self.tensors;
+        let t = self.host_tensors()?;
         for i in 0..cap {
             if i.is_multiple_of(1024) {
                 cancel.check()?;
@@ -285,7 +325,7 @@ impl<'a> NativeRenderRequest<'a> {
             return Ok(identity);
         }
         NativeModelIdentity::for_model(
-            self.tensors,
+            self.host_tensors()?,
             self.count,
             self.basis.stored(),
             self.color_space,
@@ -324,17 +364,18 @@ impl<'a> NativeRenderRequest<'a> {
         model_identity: NativeModelIdentity,
         cancel: &CancelToken,
     ) -> Result<RenderRequest, DomainError> {
+        let tensors = self.host_tensors()?;
         let mut splats = Vec::with_capacity(self.count);
         for i in 0..self.count {
             if i.is_multiple_of(1024) {
                 cancel.check()?;
             }
             splats.push(GaussianSplat::try_new(
-                self.tensors.means[i].cast(),
+                tensors.means[i].cast(),
                 Quat::identity(),
-                self.tensors.scales_log[i].cast(),
-                f64::from(self.tensors.opacities_logit[i]),
-                self.tensors.features_dc[i].cast(),
+                tensors.scales_log[i].cast(),
+                f64::from(tensors.opacities_logit[i]),
+                tensors.features_dc[i].cast(),
             )?);
         }
         let mut request = RenderRequest::try_new(
@@ -346,7 +387,7 @@ impl<'a> NativeRenderRequest<'a> {
             self.thresholds,
         )?;
         request.native = Some(NativeSnapshot {
-            raw_quats: self.tensors.quats_wxyz[..self.count].to_vec(),
+            raw_quats: tensors.quats_wxyz[..self.count].to_vec(),
             colors: vec![[0.0; 3]; self.count],
             source_digest: self.digest(model_identity),
         });
@@ -372,6 +413,7 @@ impl<'a> NativeRenderRequest<'a> {
         if end < start || end > self.count {
             return Err(color_error("native color input range exceeds count"));
         }
+        let tensors = self.host_tensors()?;
         let mut inputs = Vec::with_capacity(end - start);
         let direction_offset = self.direction_offset();
         let stride = self.basis.stored().row_floats();
@@ -381,9 +423,9 @@ impl<'a> NativeRenderRequest<'a> {
             }
             inputs.push(bins.projected[i].map(|_| ViewColorInput {
                 basis: self.basis,
-                direction: self.tensors.means[i] + direction_offset,
-                dc: self.tensors.features_dc[i],
-                row: &self.tensors.features_sh[i * stride..(i + 1) * stride],
+                direction: tensors.means[i] + direction_offset,
+                dc: tensors.features_dc[i],
+                row: &tensors.features_sh[i * stride..(i + 1) * stride],
                 upstream: upstream.map_or(Vector3::zeros(), |g| {
                     Vector3::from_row_slice(&g.gradients[i].color).cast()
                 }),
@@ -1278,11 +1320,13 @@ impl NativeRenderer {
                 Ok(state) => Ok(state),
                 Err(error) => {
                     ctx.abandon_unsubmitted_pending();
-                    if matches!(
-                        error.code(),
-                        spirula_core::ErrorCode::AllocationFailed
-                            | spirula_core::ErrorCode::NoAdapter
-                    ) {
+                    if source.tensors.is_some()
+                        && matches!(
+                            error.code(),
+                            spirula_core::ErrorCode::AllocationFailed
+                                | spirula_core::ErrorCode::NoAdapter
+                        )
+                    {
                         Self::finish_host_training_frame(
                             ctx,
                             source,

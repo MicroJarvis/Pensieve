@@ -473,7 +473,10 @@ impl ViewEvaluation {
     }
 }
 
-use crate::{native_owner_refinement::HardSizeClip, native_resident_window::ResidentState};
+use crate::{
+    native_owner_refinement::HardSizeClip,
+    native_resident_window::{ResidentState, device_only_render_fallback},
+};
 
 /// Why a GPU step used the staged owner path instead of the resident window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,7 +536,7 @@ impl NativeModelOwnerStep {
             let host_left = self.admit_host_phase_budget(
                 "resident_materialization",
                 0,
-                state.materialization_host_bytes(),
+                state.materialization_host_bytes(&self.model),
                 true,
                 &mut host_left,
                 cancel,
@@ -552,6 +555,13 @@ impl NativeModelOwnerStep {
         }
         *resident = None;
         Ok(())
+    }
+
+    pub(crate) fn discard_resident_host_mirror(&mut self) {
+        if self.model.has_host_rows() {
+            self.model.discard_host_rows();
+            self.lifecycle.optimizer_mut().discard_host_moments();
+        }
     }
 }
 
@@ -3773,19 +3783,36 @@ impl NativeModelOwnerStep {
             }
             device_remainder(ctx, self.budgets.max_gpu_bytes)?;
             let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
+                let device_only = !self.model.has_host_rows();
                 let request = if let Some(resident) = resident {
-                    NativeRenderRequest::try_new_resident(
-                        camera,
-                        self.model.tensors(),
-                        active_basis,
-                        color_space,
-                        self.thresholds,
-                        resident.render_rows(
-                            &self.model,
-                            self.lifecycle.optimizer().model_identity(),
-                        )?,
-                        cancel,
-                    )?
+                    let rows = resident
+                        .render_rows(&self.model, self.lifecycle.optimizer().model_identity())?;
+                    if device_only {
+                        if training_tile_mask.is_some() {
+                            return Err(device_only_render_fallback(
+                                "masked view requires materialized model rows",
+                            ));
+                        }
+                        NativeRenderRequest::try_new_device_resident(
+                            camera,
+                            capacity,
+                            active_basis,
+                            color_space,
+                            self.thresholds,
+                            rows,
+                            cancel,
+                        )?
+                    } else {
+                        NativeRenderRequest::try_new_resident(
+                            camera,
+                            self.model.tensors(),
+                            active_basis,
+                            color_space,
+                            self.thresholds,
+                            rows,
+                            cancel,
+                        )?
+                    }
                 } else {
                     NativeRenderRequest::try_new(
                         camera,
@@ -3813,7 +3840,7 @@ impl NativeModelOwnerStep {
                     && training_tile_mask.is_none()
                     && crate::gpu_pixel_adjoint::supports_device_pixel_loss(extent, weights);
                 let mut forward = if defer_image {
-                    NativeRenderer::forward_gpu_for_device_loss(ctx, &request, options, cancel)?
+                    NativeRenderer::forward_gpu_for_device_loss(ctx, &request, options, cancel)
                 } else {
                     NativeRenderer::forward_gpu_for_training_with_tile_mask(
                         ctx,
@@ -3821,8 +3848,20 @@ impl NativeModelOwnerStep {
                         options,
                         training_tile_mask,
                         cancel,
-                    )?
-                };
+                    )
+                }
+                .map_err(|error| {
+                    if device_only
+                        && matches!(
+                            error.code(),
+                            ErrorCode::AllocationFailed | ErrorCode::NoAdapter
+                        )
+                    {
+                        device_only_render_fallback(error.message())
+                    } else {
+                        error
+                    }
+                })?;
                 self.ensure_loss_fingerprint()?;
                 #[cfg(test)]
                 let weights =
@@ -7563,6 +7602,15 @@ mod ablation_tests {
 
     #[test]
     fn gpu_resident_refinement_rebinds_twice_across_q1_blocks() {
+        assert_gpu_resident_refinement_rebinds_twice(false);
+    }
+
+    #[test]
+    fn gpu_device_only_refinement_rebinds_twice_and_materializes() {
+        assert_gpu_resident_refinement_rebinds_twice(true);
+    }
+
+    fn assert_gpu_resident_refinement_rebinds_twice(discard_host_mirror: bool) {
         let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
             Ok(ctx) => ctx,
             Err(error) => {
@@ -7662,6 +7710,23 @@ mod ablation_tests {
                 let resources = ctx.resource_accounting().current_bytes;
                 let sampler = (owner.sampler().epoch, owner.sampler().cursor);
                 let device_state = state.as_ref().unwrap().test_device_state(&mut ctx);
+                if discard_host_mirror {
+                    owner.next_update_fault = Some(TestLossFault::GpuSubmit);
+                    assert!(
+                        owner
+                            .execute_resident_gpu(&mut state, &mut ctx, &cancel)
+                            .is_err()
+                    );
+                    assert_eq!(owner.lifecycle.owner_fingerprint(), previous);
+                    assert_eq!(owner.refinement_score, score);
+                    assert_eq!((owner.sampler().epoch, owner.sampler().cursor), sampler);
+                    assert_eq!(owner.committed_trace_steps(), step);
+                    assert_eq!(ctx.resource_accounting().current_bytes, resources);
+                    assert_eq!(
+                        state.as_ref().unwrap().test_device_state(&mut ctx),
+                        device_state
+                    );
+                }
                 owner.next_refinement_host_budget = Some(200 << 10);
                 let shortage = owner
                     .execute_resident_gpu(&mut state, &mut ctx, &cancel)
@@ -7780,7 +7845,7 @@ mod ablation_tests {
                 state.retained_gpu_bytes()
             );
             assert_eq!(result.refinement.added, count - prior_count);
-            if step == 4 {
+            if step == 4 || (discard_host_mirror && step == 2) {
                 assert_eq!(
                     state.test_packed(&mut ctx),
                     owner
@@ -7834,12 +7899,56 @@ mod ablation_tests {
                 assert_eq!(owner.lifecycle.optimizer().visits()[0], 0);
             }
             prior_count = count;
+            if discard_host_mirror {
+                owner.discard_resident_host_mirror();
+                assert_eq!(owner.model.retained_host_bytes(), 0);
+                assert!(owner.lifecycle.optimizer().first().is_empty());
+                assert!(owner.lifecycle.optimizer().second().is_empty());
+            }
         }
+        let packed_before_exit = discard_host_mirror.then(|| {
+            let host_budget = owner.budgets.max_host_bytes;
+            let resident = state.as_ref().unwrap();
+            let bytes = resident.test_packed(&mut ctx);
+            let retained = resident.retained_gpu_bytes();
+            owner.budgets.max_host_bytes = 1;
+            assert!(
+                owner
+                    .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
+                    .is_err()
+            );
+            assert_eq!(ctx.resource_accounting().current_bytes, retained);
+            assert_eq!(owner.model.retained_host_bytes(), 0);
+            assert_eq!(owner.lifecycle.logical_step(), 7);
+            owner.budgets.max_host_bytes = host_budget;
+            bytes
+        });
         owner
             .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
             .unwrap();
         assert_eq!(ctx.resource_accounting().current_bytes, 0);
         assert_eq!(owner.lifecycle.logical_step(), 7);
+        if let Some(packed) = packed_before_exit {
+            assert_eq!(
+                owner.model.tensors().means.len(),
+                owner.model.layout().capacity()
+            );
+            assert_eq!(
+                owner.lifecycle.optimizer().first().len(),
+                owner.model.layout().capacity() * (owner.model.layout().basis().row_floats() + 14)
+            );
+            assert_eq!(owner.model.layout().count(), 269);
+            assert_eq!(
+                owner
+                    .quant_storage
+                    .as_ref()
+                    .unwrap()
+                    .to_device_packed(&cancel)
+                    .unwrap(),
+                packed
+            );
+            return;
+        }
         eprintln!("Resident vs staged Metal accumulated score max delta {max_score_delta}");
 
         let same_count = TrainConfig {

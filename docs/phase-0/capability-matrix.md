@@ -95,6 +95,8 @@ C-TRN-12/14 的 [T01 Q1 常驻准入](../phase-5/t01-q1-resident-admission.md)�
 配置化入口的常驻与 staged 对照、预算拒绝和默认噪声调度回退。完整训练轨迹按 FT8 验收。
 [T02](../phase-5/t02-q1-resident-schedule.md)覆盖裁剪后的常驻 revised MCMC
 噪声、含噪增长的 staged 提交和下一步重新准入。
+[T03](../phase-5/t03-q1-growth-and-host-memory.md)覆盖跨量化块增长、设备发布
+回滚和主机 FP32 镜像按需物化，并记录百万活跃高斯的分步内存与传输。
 
 C-TRN-09 的 [FT1 准入证据](../phase-5/ft1-input-split.md)补齐受限正式原生入口的
 配置读取/展开、COLMAP/prepare、plan 输出/完整性检查、loader 与步内阶段的

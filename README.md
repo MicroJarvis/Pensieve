@@ -45,6 +45,8 @@ training continue to report their scheduling fallback.
 [T02](docs/phase-5/t02-q1-resident-schedule.md) keeps regular medium Q1 steps
 resident with revised MCMC noise and hard clipping enabled. The Metal Truck
 diagnostic commits 72 resident steps and evaluates all 32 held-out views.
+[T03](docs/phase-5/t03-q1-growth-and-host-memory.md) releases the dense host
+parameters and moments during Q1 residency and materializes them on demand.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

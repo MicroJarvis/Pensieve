@@ -368,6 +368,9 @@ C++ 42.485 s。任务详情和验收见[优先开发任务](phase-5/cpp-training
 refinement 的调度衔接见 [T02](phase-5/t02-q1-resident-schedule.md)。
 默认 medium Truck 短跑 72 步常驻，完成 32 张留出评估。含噪增长步通过
 staged 事务提交，随后可重新进入常驻窗口。
+[T03](phase-5/t03-q1-growth-and-host-memory.md)覆盖 Q1 两次增长重绑定、
+失败回滚与百万活跃高斯。常驻设备入口允许释放全容量主机参数和 Adam moments，
+按预算在增长、回退和导出时物化。
 
 ### Phase 6：CLI 与 Slint 应用壳
 

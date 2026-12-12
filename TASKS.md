@@ -67,7 +67,7 @@ cargo run -p spirula-xtask -- verify
   - C++ 参考　`src/engine/EngineTrainStep.cpp`、`src/engine/EngineDensify.cpp` 的调度与更新顺序。
   - 验收　不关闭默认功能。覆盖噪声切换、硬裁剪与首次 refinement 前后，核对模型、评分、RNG、步龄和恢复常驻的时点。按 `docs/phase-5/default-medium-diagnostic-20261207.md` 复跑 72 步和 32 张评估，逐步核对常驻字节、`resident_fallback_reason`、提交、等待和映射。全程 staged 或逐步全量往返不通过。R + `cargo test -p spirula-train --test native_training_schedule --test native_training_worker` + G。
 
-- [ ] **T03: 验证 Q1 跨增长重绑定与回滚**
+- [x] **T03: 验证 Q1 跨增长重绑定与回滚**
   - 目标与路径　`crates/spirula-train/src/{native_model_owner_step,native_resident_window,gpu_level1_codec,gpu_native_update}.rs`、`crates/spirula-gpu/src/resource.rs`。
   - C++ 参考　`src/core/Tensor.h`、`src/engine/EngineDensify.cpp`、`src/engine/EngineOptim.cpp` 的槽迁移与分块更新。
   - 验收　复用 255→262→269 回归，在真实 GPU 上至少跨两次增长并验证扩容重绑。相同 f32 输入的 packed 字节、bounds、尾块和空槽精确一致，步龄随槽迁移。注入预检、提交与发布失败。补百万高斯短诊断、峰值和传输记录，稳态不保留多余全量 host FP32 镜像。R + `cargo test -p spirula-train --lib` + G。
