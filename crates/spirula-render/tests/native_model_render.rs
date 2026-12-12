@@ -753,6 +753,111 @@ fn native_training_gpu_coverage_elision_matches_full_forward_and_reduces_work() 
 }
 
 #[test]
+fn saved_tile_backward_preserves_equal_depth_order_and_partial_groups() {
+    let Some(mut ctx) = host() else { return };
+    let cancel = CancelToken::new();
+    let width = 33;
+    let height = 17;
+    let camera = PinholeCamera::try_new(
+        width,
+        height,
+        12.0,
+        12.0,
+        16.5,
+        8.5,
+        OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0).unwrap(),
+        CameraPose::identity(),
+    )
+    .unwrap();
+    let count = 35;
+    let model = Model {
+        means: vec![Vector3::new(0.0, 0.0, -2.0); count],
+        q: vec![[1.0, 0.0, 0.0, 0.0]; count],
+        scales: vec![Vector3::repeat(-3.9); count],
+        opacity: vec![-2.75; count],
+        dc: (0..count)
+            .map(|source| Vector3::new(0.1 + source as f32 * 0.02, 0.2, 0.3))
+            .collect(),
+        row: Vec::new(),
+        count,
+        sh: 0,
+        sb: 0,
+    };
+    let center = (8 * width + 16) as usize;
+    let mut gradients = vec![PixelGradient::ZERO; (width * height) as usize];
+    gradients[center].rgb = [0.01, -0.005, 0.002];
+    let map = vec![0.75; gradients.len()];
+    for tile_size in [8, 16] {
+        let mut options = NativeRenderOptions::default();
+        options.forward.composite.tile.tile_size = tile_size;
+        for early_out in [1e-4, 0.27] {
+            let request = NativeRenderRequest::try_new(
+                camera,
+                model.tensors(),
+                count,
+                ColorBasis::try_new(0, 0).unwrap().activate_sh(0),
+                WorkingColorSpace {
+                    gamut: ColorGamut::Rec709,
+                    linear: true,
+                    transfer: ColorTransfer::Srgb,
+                },
+                RenderThresholds {
+                    early_out_transmittance: early_out,
+                    ..RenderThresholds::default()
+                },
+                &cancel,
+            )
+            .unwrap();
+            let mut run = |retain| {
+                let state = NativeRenderer::forward_gpu_for_training_with_retained_input(
+                    &mut ctx, &request, options, retain, &cancel,
+                )
+                .unwrap();
+                assert_eq!(state.image().pixels[0].alpha, 0.0);
+                assert!(state.image().pixels[center].alpha > 0.5);
+                if retain {
+                    assert!(state.retains_gpu_raster_input(&ctx));
+                }
+                let gradient = NativeRenderer::backward_gpu_for_training(
+                    &mut ctx,
+                    &request,
+                    &state,
+                    &gradients,
+                    options,
+                    &cancel,
+                    |_| Ok(()),
+                )
+                .unwrap();
+                let score = NativeRenderer::raster_score_gpu_for_training(
+                    &mut ctx,
+                    &request,
+                    &state,
+                    &map,
+                    DensifyAccumMode::Max,
+                    ScoreMapIdentity::PublishedRaw,
+                    options,
+                    &cancel,
+                )
+                .unwrap();
+                (gradient, score)
+            };
+            let (expected, expected_score) = run(false);
+            let (actual, actual_score) = run(true);
+            assert!(actual.features_dc[0].x > actual.features_dc[1].x);
+            assert_eq!(actual.features_dc[count - 1].x > 0.0, early_out == 1e-4);
+            assert_eq!(actual_score.scores, expected_score.scores);
+            for (expected, actual) in all_gradients(&expected)
+                .into_iter()
+                .zip(all_gradients(&actual))
+            {
+                assert!((actual - expected).abs() < 3e-5 + 3e-4 * expected.abs());
+            }
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+}
+
+#[test]
 fn native_training_gpu_retained_input_matches_compact_and_reduces_uploads() {
     let Some(mut ctx) = host() else { return };
     let model = Model::new(4, 8);

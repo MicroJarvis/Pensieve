@@ -50,6 +50,8 @@ parameters and moments during Q1 residency and materializes them on demand.
 [T04](docs/phase-5/t04-q0-device-score-sync.md) keeps Q0 scores on the device
 when the configured entry has no host score consumer and merges raster
 validation into Adam publication.
+[T05](docs/phase-5/t05-q0-raster-backward.md) retains the default raster
+backward kernel after testing ballot and shuffle variants on Metal.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

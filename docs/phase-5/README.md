@@ -25,6 +25,8 @@ MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常�
 高斯。设备常驻时只在需要主机消费者的边界物化完整参数与 Adam moments。
 [T04](t04-q0-device-score-sync.md)将 Q0 设备评分和反向校验合并纳入
 配置化入口的默认常驻路径，保留 refinement、deficit 和多帧的宿主评分。
+[T05](t05-q0-raster-backward.md)复验 ballot、shuffle 和原光栅反向，
+保留默认实现与两个候选诊断开关。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

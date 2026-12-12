@@ -77,7 +77,7 @@ cargo run -p spirula-xtask -- verify
   - C++ 参考　`src/engine/EngineLoss.cpp`、`src/engine/EngineTrainStep.cpp`、`src/backend/vulkan/kernels/PerPixelLoss.cpp`。
   - 验收　复用 `SPIRULA_DEVICE_ONLY_SCORES` 和 `SPIRULA_DEFER_RASTER_VALIDATION` 候选，验证默认准入。无主机消费者的基线热步以提交、等待、映射各 4→3 次和少读回约 6.14 MB 为目标。覆盖 refinement、deficit、多帧评分及取消，核对评分、梯度与一步更新。执行 Q0 A/B。R + `cargo test -p spirula-train --test native_batch_score --test native_score_map` + G。
 
-- [ ] **T05: 按整步收益选择 Q0 光栅反向实现**
+- [x] **T05: 按整步收益选择 Q0 光栅反向实现**
   - 目标与路径　`crates/spirula-render/src/{gpu_raster_vjp,gpu_projection_vjp}.rs`、`crates/spirula-render/shaders/{raster-vjp.wgsl,raster-vjp-subgroup.inc.wgsl}`。
   - C++ 参考　`src/kernels/raster/RasterizationEval3DBwd_kernel.cuh`、`src/backend/vulkan/kernels/IntersectTile.cpp`。
   - 验收　复测已有 ballot、shuffle 与基线，核对设备能力、候选顺序、梯度和评分。覆盖 8/16 px、空 tile、同深度、早停和尾组。执行 Q0 A/B，若无稳定整步收益，保留原实现并归档结果。R + `cargo test -p spirula-render --test p4_f10_gpu_backward` + G。

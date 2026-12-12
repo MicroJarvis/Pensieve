@@ -99,6 +99,8 @@ C-TRN-12/14 的 [T01 Q1 常驻准入](../phase-5/t01-q1-resident-admission.md)�
 回滚和主机 FP32 镜像按需物化，并记录百万活跃高斯的分步内存与传输。
 [T04](../phase-5/t04-q0-device-score-sync.md)覆盖 Q0 设备评分、反向
 校验合并，以及保留主机评分消费者的回归。
+[T05](../phase-5/t05-q0-raster-backward.md)补录 8/16 px 光栅反向梯度、
+同深度顺序和评分回归，按整步正反序结果保留原实现。
 
 C-TRN-09 的 [FT1 准入证据](../phase-5/ft1-input-split.md)补齐受限正式原生入口的
 配置读取/展开、COLMAP/prepare、plan 输出/完整性检查、loader 与步内阶段的

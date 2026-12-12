@@ -373,6 +373,8 @@ staged 事务提交，随后可重新进入常驻窗口。
 按预算在增长、回退和导出时物化。
 [T04](phase-5/t04-q0-device-score-sync.md)验证无主机消费者的 Q0 常驻热步
 默认使用设备评分和合并反向校验，固定 Truck 正反序均减少一次提交、等待与映射。
+[T05](phase-5/t05-q0-raster-backward.md)复测 8/16 px 分箱、ballot 和
+shuffle。16 px 正反序整步收益方向不一致，保留原光栅反向。
 
 ### Phase 6：CLI 与 Slint 应用壳
 
