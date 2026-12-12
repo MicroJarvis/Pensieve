@@ -45,7 +45,8 @@ mod unix {
             // First: cooperative cancel only.
             return;
         }
-        // Second: restore default and deliver the current signal again.
+        // SAFETY: SIGINT and SIG_DFL are valid libc constants. POSIX permits
+        // signal and raise in a handler. No pointer, allocation or lock is used.
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             let _ = libc::raise(libc::SIGINT);
@@ -54,6 +55,8 @@ mod unix {
 
     #[allow(unsafe_code)] // install SIGINT handler once
     pub fn install() {
+        // SAFETY: handle_sigint is a process-lifetime extern "C" callback with
+        // the signature expected by libc::signal for SIGINT.
         unsafe {
             libc::signal(libc::SIGINT, handle_sigint as *const () as usize);
         }

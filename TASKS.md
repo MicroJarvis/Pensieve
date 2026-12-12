@@ -82,7 +82,7 @@ cargo run -p spirula-xtask -- verify
   - C++ 参考　`src/kernels/raster/RasterizationEval3DBwd_kernel.cuh`、`src/backend/vulkan/kernels/IntersectTile.cpp`。
   - 验收　复测已有 ballot、shuffle 与基线，核对设备能力、候选顺序、梯度和评分。覆盖 8/16 px、空 tile、同深度、早停和尾组。执行 Q0 A/B，若无稳定整步收益，保留原实现并归档结果。R + `cargo test -p spirula-render --test p4_f10_gpu_backward` + G。
 
-- [ ] **T06: 审计生产与测试中的 unsafe**
+- [x] **T06: 审计生产与测试中的 unsafe**
   - 目标与路径　`crates/spirula-io/src/atomic.rs`、`crates/spirula-cli/src/{signals,present}.rs`、`crates/spirula-cli/tests/{cli_subprocess,p4_f06_review}.rs`、`crates/spirula-application/src/disk_log.rs`、`tools/xtask/src/policy.rs`。
   - C++ 参考　无直接对照。以 Rust 平台 API 契约及已有 Windows、SIGINT、fd/poll、子进程测试为准。
   - 验收　扫描全 workspace，隔离 FFI 与非 FFI unsafe，每块紧邻 `// SAFETY:` 说明指针、句柄、生命周期或线程不变量。限定生产和测试白名单并覆盖 policy 负例。`cargo run -p spirula-xtask -- policy`、`cargo test -p spirula-xtask -p spirula-io -p spirula-cli -p spirula-application` + G。

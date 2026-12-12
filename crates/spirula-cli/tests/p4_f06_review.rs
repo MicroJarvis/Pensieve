@@ -170,7 +170,6 @@ fn cli_preview_failure_has_one_error_preserves_destination_and_can_retry() {
 
 #[cfg(unix)]
 #[test]
-#[allow(unsafe_code)] // Deliver SIGINT only to the child process owned by this test.
 fn cli_committed_preview_keeps_success_when_sigint_arrives_before_terminal_observation() {
     let fixture = Fixture::new();
     fixture.request(0.5, 1);
@@ -206,8 +205,13 @@ fn cli_committed_preview_keeps_success_when_sigint_arrives_before_terminal_obser
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if output.exists() {
-            // This process belongs to the test; the file proves commit happened.
-            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+            let pid = i32::try_from(child.id()).expect("positive child pid");
+            assert!(pid > 0);
+            #[allow(unsafe_code)]
+            // SAFETY: pid is the positive ID of the unreaped child owned by
+            // this test, and SIGINT is a valid signal number.
+            let status = unsafe { libc::kill(pid, libc::SIGINT) };
+            assert_eq!(status, 0);
             break;
         }
         assert!(

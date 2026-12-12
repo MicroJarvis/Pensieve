@@ -375,6 +375,8 @@ staged 事务提交，随后可重新进入常驻窗口。
 默认使用设备评分和合并反向校验，固定 Truck 正反序均减少一次提交、等待与映射。
 [T05](phase-5/t05-q0-raster-backward.md)复测 8/16 px 分箱、ballot 和
 shuffle。16 px 正反序整步收益方向不一致，保留原光栅反向。
+[T06](phase-1/t06-unsafe-audit.md)为工作区 `unsafe_code` 增加生产与测试
+例外门禁，保留原子发布、信号和输出路径的原有契约。
 
 ### Phase 6：CLI 与 Slint 应用壳
 

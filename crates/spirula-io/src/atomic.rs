@@ -481,26 +481,15 @@ fn publish_lock_name(file_name: &OsStr) -> OsString {
     name
 }
 
-#[allow(unsafe_code)] // remainder is a suffix of a valid encoded OsStr after a whole-OsStr prefix
-fn strip_os_prefix<'a>(value: &'a OsStr, prefix: &OsStr) -> Option<&'a OsStr> {
-    let value_bytes = value.as_encoded_bytes();
-    let prefix_bytes = prefix.as_encoded_bytes();
-    if !value_bytes.starts_with(prefix_bytes) {
-        return None;
-    }
-    // Prefixes are whole `OsStr` values we concatenated, so the remainder is a
-    // valid encoded `OsStr` on every supported platform.
-    Some(unsafe { OsStr::from_encoded_bytes_unchecked(&value_bytes[prefix_bytes.len()..]) })
-}
-
 fn is_strict_publish_temp_name(destination_file_name: &OsStr, candidate: &OsStr) -> bool {
-    let Some(rest) = strip_os_prefix(candidate, destination_file_name) else {
+    let Some(rest) = candidate
+        .as_encoded_bytes()
+        .strip_prefix(destination_file_name.as_encoded_bytes())
+        .and_then(|rest| rest.strip_prefix(TEMP_MARKER.as_bytes()))
+    else {
         return false;
     };
-    let Some(rest) = strip_os_prefix(rest, OsStr::new(TEMP_MARKER)) else {
-        return false;
-    };
-    let Some(rest) = rest.to_str() else {
+    let Ok(rest) = std::str::from_utf8(rest) else {
         return false;
     };
     let mut parts = rest.split('.');
@@ -601,18 +590,19 @@ fn replace_file_platform(temporary: &Path, destination: &Path) -> io::Result<()>
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)] // Windows MoveFileExW FFI; matches AtomicFile.h replace flags
 fn replace_file_platform(temporary: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
+    #[allow(unsafe_code)]
+    // SAFETY: The Windows SDK declaration uses the system calling convention,
+    // two LPCWSTR input pointers, a DWORD flag word and a BOOL result.
     unsafe extern "system" {
         fn MoveFileExW(
             existing_file_name: *const u16,
             new_file_name: *const u16,
             flags: u32,
         ) -> i32;
-        fn GetLastError() -> u32;
     }
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -628,7 +618,9 @@ fn replace_file_platform(temporary: &Path, destination: &Path) -> io::Result<()>
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // Matches AtomicFile.h: replace in place without a delete window.
+    #[allow(unsafe_code)]
+    // SAFETY: Both pointers refer to initialized UTF-16 buffers with terminal
+    // NULs. The buffers remain alive for the synchronous call and are read-only.
     let ok = unsafe {
         MoveFileExW(
             from.as_ptr(),
@@ -637,9 +629,7 @@ fn replace_file_platform(temporary: &Path, destination: &Path) -> io::Result<()>
         )
     };
     if ok == 0 {
-        Err(io::Error::from_raw_os_error(
-            unsafe { GetLastError() } as i32
-        ))
+        Err(io::Error::last_os_error())
     } else {
         Ok(())
     }

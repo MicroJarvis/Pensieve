@@ -4,8 +4,6 @@
 //! readiness. Reader/wait helpers use absolute deadlines and always kill/reap
 //! on timeout.
 
-#![allow(unsafe_code)] // libc::kill / wait status for SIGINT delivery
-
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -15,6 +13,16 @@ use std::time::{Duration, Instant};
 
 fn spirula_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_spirula"))
+}
+
+fn send_sigint(child: &Child) {
+    let pid = i32::try_from(child.id()).expect("positive child pid");
+    assert!(pid > 0);
+    #[allow(unsafe_code)]
+    // SAFETY: The tests keep the child unreaped while sending SIGINT.
+    // pid is positive, so the call addresses this child rather than a group.
+    let result = unsafe { libc::kill(pid, libc::SIGINT) };
+    assert_eq!(result, 0);
 }
 
 struct ChildSession {
@@ -367,10 +375,7 @@ fn sigint_at_load_run_gap_skips_probe_run_exit_130() {
         .wait_stdout_contains("spirula:ready ready", Duration::from_secs(10))
         .expect("load ready");
     #[cfg(unix)]
-    {
-        let pid = session.child.id() as i32;
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
-    }
+    send_sigint(&session.child);
     let status = session.wait_exit(Duration::from_secs(10));
     assert_eq!(
         status.code(),
@@ -456,8 +461,7 @@ fn sigint_while_stdout_blocked_still_cancels_before_long_run() {
         thread::sleep(Duration::from_millis(10));
     }
 
-    let pid = child.id() as i32;
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    send_sigint(&child);
     // Keep stdout blocked briefly so cancel must not depend on draining.
     thread::sleep(Duration::from_millis(200));
     release.store(true, Ordering::SeqCst);
@@ -505,10 +509,7 @@ fn probe_run_sigint_exits_130() {
         .wait_stdout_contains("spirula:ready training", Duration::from_secs(10))
         .expect("ready");
     #[cfg(unix)]
-    {
-        let pid = session.child.id() as i32;
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
-    }
+    send_sigint(&session.child);
     let status = session.wait_exit(Duration::from_secs(10));
     assert_eq!(status.code(), Some(130), "status={status:?}");
 }
@@ -536,12 +537,11 @@ fn probe_run_second_sigint_terminates_with_exactly_two_signals() {
         .expect("ready");
     #[cfg(unix)]
     {
-        let pid = session.child.id() as i32;
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        send_sigint(&session.child);
         session
             .wait_stdout_contains("spirula:test cancel-held", Duration::from_secs(10))
             .expect("cancel-held barrier");
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        send_sigint(&session.child);
     }
     let status = session.wait_exit(Duration::from_secs(10));
     // Must be SIGINT termination — not a clean exit 130 from cooperative stop.
@@ -691,7 +691,7 @@ fn adapter_recovers_failure_under_slow_consumer_pressure() {
 struct StdoutFlagWatch {
     child: Child,
     captured: std::sync::Arc<std::sync::Mutex<String>>,
-    watch_fd: i32,
+    watch_fd: Option<std::io::PipeWriter>,
     before: i32,
     drain_done: mpsc::Receiver<()>,
     /// Kept so we can join after a bounded wait; abandoned on timeout.
@@ -701,19 +701,13 @@ struct StdoutFlagWatch {
 #[cfg(unix)]
 impl StdoutFlagWatch {
     fn spawn(args: &[&str], envs: &[(&str, &str)]) -> Self {
-        use std::os::fd::FromRawFd;
-
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let watch_fd = unsafe { libc::dup(write_fd) };
-        assert!(watch_fd >= 0);
-        let before = unsafe { libc::fcntl(watch_fd, libc::F_GETFL) };
+        let (mut reader, writer) = std::io::pipe().expect("create stdout pipe");
+        let watch_fd = writer.try_clone().expect("duplicate stdout writer");
+        let before = Self::status_flags(&watch_fd);
         assert!(before >= 0);
 
         let mut cmd = Command::new(spirula_bin());
-        cmd.args(args)
-            .stdout(unsafe { Stdio::from_raw_fd(write_fd) });
+        cmd.args(args).stdout(Stdio::from(writer));
         cmd.stderr(Stdio::null());
         for (k, v) in envs {
             cmd.env(k, v);
@@ -727,7 +721,6 @@ impl StdoutFlagWatch {
         let captured_w = std::sync::Arc::clone(&captured);
         let (done_tx, drain_done) = mpsc::channel();
         let drain = thread::spawn(move || {
-            let mut reader = unsafe { std::fs::File::from_raw_fd(read_fd) };
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
@@ -746,15 +739,19 @@ impl StdoutFlagWatch {
         Self {
             child,
             captured,
-            watch_fd,
+            watch_fd: Some(watch_fd),
             before,
             drain_done,
             drain: Some(drain),
         }
     }
 
-    fn pid(&self) -> i32 {
-        self.child.id() as i32
+    #[allow(unsafe_code)]
+    fn status_flags(writer: &std::io::PipeWriter) -> i32 {
+        use std::os::fd::AsRawFd;
+        // SAFETY: The live PipeWriter owns the descriptor for the duration of
+        // fcntl. F_GETFL only reads flags and takes no variadic argument.
+        unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) }
     }
 
     fn wait_stdout_contains(&self, needle: &str, budget: Duration) -> Result<(), String> {
@@ -791,11 +788,9 @@ impl StdoutFlagWatch {
     /// Sample OFD flags, close the last parent write end, bounded-drain join.
     fn finish(mut self) -> (i32, i32, std::process::ExitStatus) {
         let status = self.wait_exit(Duration::from_secs(12));
-        let after = unsafe { libc::fcntl(self.watch_fd, libc::F_GETFL) };
-        unsafe {
-            libc::close(self.watch_fd);
-        }
-        self.watch_fd = -1;
+        let writer = self.watch_fd.take().expect("flag probe pipe writer");
+        let after = Self::status_flags(&writer);
+        drop(writer);
         // Child exited + cmd dropped + watch_fd closed ⇒ all write ends gone.
         match self.drain_done.recv_timeout(Duration::from_secs(2)) {
             Ok(()) => {
@@ -817,12 +812,7 @@ impl Drop for StdoutFlagWatch {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if self.watch_fd >= 0 {
-            unsafe {
-                libc::close(self.watch_fd);
-            }
-            self.watch_fd = -1;
-        }
+        drop(self.watch_fd.take());
         // Best-effort bounded drain wake; ignore timeout.
         let _ = self.drain_done.recv_timeout(Duration::from_millis(200));
         self.drain.take();
@@ -895,7 +885,7 @@ fn stdout_ofd_flags_unchanged_after_first_sigint_exit_130() {
     watch
         .wait_stdout_contains("spirula:ready training", Duration::from_secs(15))
         .expect("ready");
-    assert_eq!(unsafe { libc::kill(watch.pid(), libc::SIGINT) }, 0);
+    send_sigint(&watch.child);
     let (before, after, status) = watch.finish();
     assert_eq!(status.code(), Some(130), "{status:?}");
     assert_eq!(
@@ -924,11 +914,11 @@ fn stdout_ofd_flags_unchanged_after_second_sigint_dfl_death() {
     watch
         .wait_stdout_contains("spirula:ready training", Duration::from_secs(15))
         .expect("ready");
-    assert_eq!(unsafe { libc::kill(watch.pid(), libc::SIGINT) }, 0);
+    send_sigint(&watch.child);
     watch
         .wait_stdout_contains("spirula:test cancel-held", Duration::from_secs(10))
         .expect("cancel-held barrier");
-    assert_eq!(unsafe { libc::kill(watch.pid(), libc::SIGINT) }, 0);
+    send_sigint(&watch.child);
     let (before, after, status) = watch.finish();
     assert_eq!(
         status.signal(),

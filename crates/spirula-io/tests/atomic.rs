@@ -35,6 +35,29 @@ fn publish_creates_and_replaces_without_delete_window() {
 }
 
 #[test]
+fn strict_temp_suffix_preserves_non_utf8_destination_prefix() {
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![b'a', 0xff, b'z'])
+    };
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[u16::from(b'a'), 0xd800, u16::from(b'z')])
+    };
+    #[cfg(not(any(unix, windows)))]
+    let name = std::ffi::OsString::from("aéz");
+
+    let destination = Path::new(&name);
+    let mut temp = name.clone();
+    temp.push(".spirula-tmp.99.1");
+    assert!(is_publish_temp(destination, Path::new(&temp)));
+    temp.push(".copy");
+    assert!(!is_publish_temp(destination, Path::new(&temp)));
+}
+
+#[test]
 fn bare_relative_destination_normalizes_empty_parent_to_dot() {
     let harness = TempHarness::new().unwrap();
     let previous = std::env::current_dir().unwrap();

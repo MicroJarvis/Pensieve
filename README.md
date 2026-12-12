@@ -52,6 +52,8 @@ when the configured entry has no host score consumer and merges raster
 validation into Adam publication.
 [T05](docs/phase-5/t05-q0-raster-backward.md) retains the default raster
 backward kernel after testing ballot and shuffle variants on Metal.
+[T06](docs/phase-1/t06-unsafe-audit.md) limits workspace unsafe exceptions to
+the audited platform calls in production and tests.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

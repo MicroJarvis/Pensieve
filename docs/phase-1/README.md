@@ -16,6 +16,9 @@ Phase 1 已完成，目标是建立不依赖真实 GPU 的领域、持久化、s
 | P1-F08 | 记录配置/fixture hash、环境、字节数、耗时和预算 | CPU 微型样本结果可生成、回读和解释 | 已完成 |
 | P1-F09 | CLI 只做 command/event 展示，支持 help、capability、SIGINT 和退出码 | 子进程覆盖拒绝、取消、终态；未接入能力显式不可用 | 已完成 |
 
+[T06 unsafe 审计](t06-unsafe-audit.md)将 `unsafe_code` 例外限制在已审计的
+生产和测试 FFI，管道测试采用带所有权的标准库句柄。
+
 ## 出口条件
 
 所有功能均有独立契约和测试；host-only workspace 检查通过；共享 session 和 CLI

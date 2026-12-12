@@ -102,6 +102,9 @@ C-TRN-12/14 的 [T01 Q1 常驻准入](../phase-5/t01-q1-resident-admission.md)�
 [T05](../phase-5/t05-q0-raster-backward.md)补录 8/16 px 光栅反向梯度、
 同深度顺序和评分回归，按整步正反序结果保留原实现。
 
+[T06 unsafe 审计](../phase-1/t06-unsafe-audit.md)为 C-DATA-23 的 Windows
+原子发布和 CLI 信号、输出测试记录平台边界，并为例外增加 policy 负例。
+
 C-TRN-09 的 [FT1 准入证据](../phase-5/ft1-input-split.md)补齐受限正式原生入口的
 配置读取/展开、COLMAP/prepare、plan 输出/完整性检查、loader 与步内阶段的
 受管 typed payload；保留历史 schema、canonical 字节和 digest。真实设备能力
