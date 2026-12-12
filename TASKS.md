@@ -62,7 +62,7 @@ cargo run -p spirula-xtask -- verify
   - C++ 参考　`src/core/Tensor.h` 的量化布局、`src/engine/EngineOptim.cpp` 的设备更新。
   - 验收　复用 packed SH、moments 和设备梯度。未设置 `SPIRULA_RESIDENT_LEVEL1` 时，正式入口中满足 B1、预算、发布和调度条件的步骤实际常驻，`gpu_work.retained_optimizer_device_bytes > 0`。用受控样例验证准入、预算拒绝和 staged 对照，记录默认调度每步回退原因。R + `cargo test -p spirula-train --test native_level1_codec --test native_resident_loop`、`cargo test -p spirula-cli --test train_configured_native` + G。
 
-- [ ] **T02: 衔接 Q1 常驻和默认噪声、裁剪与 refinement**
+- [x] **T02: 衔接 Q1 常驻和默认噪声、裁剪与 refinement**
   - 目标与路径　`crates/spirula-train/src/{native_training_schedule,native_model_owner_step,native_owner_refinement,native_resident_window,native_training_worker}.rs`。
   - C++ 参考　`src/engine/EngineTrainStep.cpp`、`src/engine/EngineDensify.cpp` 的调度与更新顺序。
   - 验收　不关闭默认功能。覆盖噪声切换、硬裁剪与首次 refinement 前后，核对模型、评分、RNG、步龄和恢复常驻的时点。按 `docs/phase-5/default-medium-diagnostic-20261207.md` 复跑 72 步和 32 张评估，逐步核对常驻字节、`resident_fallback_reason`、提交、等待和映射。全程 staged 或逐步全量往返不通过。R + `cargo test -p spirula-train --test native_training_schedule --test native_training_worker` + G。

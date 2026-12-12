@@ -272,7 +272,7 @@ impl ResidentState {
         device_radii: Option<&EncodedProjectionRadii>,
         allow_deferred_publication: bool,
         raster_scores: Option<&mut [f32]>,
-        quant: Option<(Level1StorageLayout, Option<HardSizeClip>)>,
+        quant: Option<(Level1StorageLayout, Option<HardSizeClip>, f32)>,
         refinement: Option<ResidentRefinement<'_>>,
         config: NativeFp32UpdateConfig,
         budget: NativeUpdateBudget,
@@ -281,8 +281,9 @@ impl ResidentState {
     ) -> Result<(), DomainError> {
         let timing = ctx.stage_timing_active();
         let prepare_started = timing.then(Instant::now);
-        let hard_clip = quant.and_then(|(_, clip)| clip);
-        let quant = quant.map(|(layout, _)| layout);
+        let hard_clip = quant.and_then(|(_, clip, _)| clip);
+        let noise_amplitude = quant.map_or(0.0, |(_, _, noise)| noise);
+        let quant = quant.map(|(layout, _, _)| layout);
         cancel.check()?;
         let device = if colors.is_some() {
             ctx.poll_host_lost();
@@ -395,7 +396,7 @@ impl ResidentState {
         let refinement_scratch = if let Some(refinement) = &refinement {
             if quant != Some(refinement.quant.layout())
                 || (!cold && !compact_publication)
-                || refinement.schedule.noise.enabled
+                || (refinement.schedule.refinement.grows && noise_amplitude > 0.0)
                 || device_radii.is_some()
             {
                 return Err(error(
@@ -672,7 +673,9 @@ impl ResidentState {
             let level1_candidate = resident
                 .level1
                 .as_mut()
-                .map(|state| state.stage_with_hard_clip(ctx, candidate, hard_clip, cancel))
+                .map(|state| {
+                    state.stage_candidate(ctx, candidate, hard_clip, noise_amplitude, cancel)
+                })
                 .transpose()?;
             let status = compact_publication
                 .then(|| {

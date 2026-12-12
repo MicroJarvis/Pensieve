@@ -654,7 +654,7 @@ fn apply_pairs(
     Ok(())
 }
 
-fn noise_mean(
+pub(crate) fn noise_mean(
     mean: Vector3<f32>,
     log_scale: Vector3<f32>,
     quat: [f32; 4],

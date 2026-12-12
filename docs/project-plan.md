@@ -365,7 +365,9 @@ C++ 42.485 s。任务详情和验收见[优先开发任务](phase-5/cpp-training
 
 [T01 Q1 常驻准入](phase-5/t01-q1-resident-admission.md)为符合 B1、预算、
 延迟发布及调度条件的配置化 GPU 步骤启用默认常驻。默认噪声、裁剪与
-refinement 的调度衔接由 T02 验收。
+refinement 的调度衔接见 [T02](phase-5/t02-q1-resident-schedule.md)。
+默认 medium Truck 短跑 72 步常驻，完成 32 张留出评估。含噪增长步通过
+staged 事务提交，随后可重新进入常驻窗口。
 
 ### Phase 6：CLI 与 Slint 应用壳
 

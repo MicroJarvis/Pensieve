@@ -18,6 +18,9 @@ FP32/Q1 状态执行提交。历史参数仍保留在显式 `--out` 路径；`tr
 
 [T01 Q1 常驻准入](t01-q1-resident-admission.md)默认启用符合条件的 Q1 B1
 步骤，保留显式 staged 对照。验收覆盖正式 CLI 提交、预算拒绝和调度回退。
+[T02](t02-q1-resident-schedule.md)在常驻设备候选槽依次裁剪、添加 revised
+MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常驻，Truck
+默认 medium 验证 72 步常驻和 32 张留出评估。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

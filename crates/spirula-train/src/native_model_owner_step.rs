@@ -2015,7 +2015,7 @@ impl NativeModelOwnerStep {
             && self.normal_geometry.is_none()
             && {
                 let schedule = self.peek_next_training_schedule(cancel)?;
-                !schedule.noise.enabled
+                !self.needs_staged_noise(schedule)
                     && (self.quant_storage.is_some() || !self.needs_staged_refinement(schedule))
                     && (self.quant_storage.is_some() || self.hard_size_clip(schedule).is_none())
             })
@@ -2032,6 +2032,10 @@ impl NativeModelOwnerStep {
             && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_none_or(|value| value == "1")
     }
 
+    fn needs_staged_noise(&self, schedule: NativeTrainingSchedule) -> bool {
+        schedule.noise.enabled && (self.quant_storage.is_none() || schedule.refinement.grows)
+    }
+
     pub(crate) fn resident_fallback_reason(
         &self,
         cancel: &CancelToken,
@@ -2040,7 +2044,9 @@ impl NativeModelOwnerStep {
         if !self.configured_refinement {
             return Ok(None);
         }
-        if schedule.noise.enabled {
+        if schedule.noise.enabled
+            && (self.needs_staged_noise(schedule) || !self.allows_level1_resident_publication())
+        {
             return Ok(Some(ResidentFallbackReason::RequiresMcmcNoise));
         }
         let level1_resident =
@@ -2944,7 +2950,11 @@ impl NativeModelOwnerStep {
                 && schedule.refinement.ongoing;
             let hard_clip = self.hard_size_clip(schedule);
             let level1_resident = resident.is_some() && self.quant_storage.is_some();
-            let post_update = schedule.noise.enabled && self.configured_refinement
+            let post_update = (if level1_resident {
+                self.needs_staged_noise(schedule)
+            } else {
+                schedule.noise.enabled
+            }) && self.configured_refinement
                 || (!level1_resident
                     && (self.needs_staged_refinement(schedule) || hard_clip.is_some()));
             if post_update && resident.is_some() {
@@ -3090,10 +3100,17 @@ impl NativeModelOwnerStep {
                     self.hydrate_quant_for_update(cancel)?;
                 }
                 if let Some(resident) = resident {
-                    let quant = self
-                        .quant_storage
-                        .as_ref()
-                        .map(|storage| (storage.layout(), hard_clip));
+                    let quant = self.quant_storage.as_ref().map(|storage| {
+                        (
+                            storage.layout(),
+                            hard_clip,
+                            if self.configured_refinement {
+                                schedule.noise.amplitude
+                            } else {
+                                0.0
+                            },
+                        )
+                    });
                     let steps_per_epoch = self.dataset().split.train.len();
                     let resident_refinement = if track_scores {
                         Some(crate::native_resident_window::ResidentRefinement {
@@ -7849,6 +7866,55 @@ mod ablation_tests {
             .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
             .unwrap();
         if owner.allows_level1_resident_publication() {
+            let noisy_config = TrainConfig {
+                noise_lr: 160.0,
+                noise_lr_final: 1.6,
+                ..config.clone()
+            };
+            let mut staged = make_owner(&noisy_config);
+            let mut worker =
+                crate::NativeTrainingWorker::with_test_resident(make_owner(&noisy_config), None);
+            worker.enable_deferred_optimizer_publication();
+            for logical_step in 0..4 {
+                let actual = worker
+                    .execute_step(
+                        crate::NativeTrainingWorkerBackend::Gpu,
+                        Some(&mut ctx),
+                        None,
+                        &cancel,
+                    )
+                    .unwrap();
+                let expected = staged.execute_gpu(&mut staged_ctx, &cancel).unwrap();
+                assert_eq!(actual.frame_indices, expected.frame_indices);
+                assert_eq!(actual.refinement, expected.refinement);
+                assert_eq!(worker.owner().lifecycle.steps(), staged.lifecycle.steps());
+                assert_eq!(worker.owner().sampler().cursor, staged.sampler().cursor);
+                assert_eq!(worker.owner().sampler().epoch, staged.sampler().epoch);
+                assert_eq!(
+                    worker.owner().native_sampler.rng_draws(),
+                    staged.native_sampler.rng_draws()
+                );
+                let growing = logical_step == 2;
+                assert_eq!(
+                    worker.resident_fallback_reason(),
+                    growing.then_some(ResidentFallbackReason::RequiresMcmcNoise)
+                );
+                assert_eq!(worker.retained_optimizer_device_bytes() > 0, !growing);
+                let score = worker.owner().refinement_score.as_ref().unwrap();
+                assert_eq!(
+                    score.accum().len(),
+                    staged.refinement_score.as_ref().unwrap().accum().len()
+                );
+                if growing {
+                    assert_eq!(actual.refinement.added, 7);
+                    assert!(score.accum().iter().all(|&row| row == [0.0; 2]));
+                }
+            }
+            worker.materialize_gpu_optimizer(&mut ctx, &cancel).unwrap();
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            assert_eq!(worker.owner().model.layout().count(), 262);
+            drop(worker);
+
             let mut owner = make_owner(&config);
             owner.enable_deferred_optimizer_publication();
             let gpu_budget = owner.budgets.max_gpu_bytes;

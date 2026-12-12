@@ -3,7 +3,7 @@ struct Params {
     count: u32,
     capacity: u32,
     sh_cells: u32,
-    blocks: u32,
+    noise_amplitude: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -64,12 +64,54 @@ fn clip_candidate_scales(row: u32) {
     }
 }
 
+fn candidate_value(row: u32, field: u32) -> f32 {
+    return bitcast<f32>(output[row_word(row, 0u, field)]);
+}
+
+fn rotate_noise(quat: vec4<f32>, value: vec3<f32>) -> vec3<f32> {
+    let doubled_cross = 2.0 * cross(quat.yzw, value);
+    return value + quat.x * doubled_cross + cross(quat.yzw, doubled_cross);
+}
+
+fn add_candidate_noise(row: u32) {
+    if params.noise_amplitude <= 0.0 || bitcast<f32>(output[candidate_radius_word(row)]) <= 0.0 {
+        return;
+    }
+    let opacity = 1.0 / (1.0 + exp(-candidate_value(row, 10u)));
+    let extent = sqrt(2.0 * log(max(255.0 * opacity, 1.0)));
+    let strength = min(0.05 * params.noise_amplitude * extent * pow(1.0 - opacity, 150.0), 1.0);
+    if strength == 0.0 {
+        return;
+    }
+    let mean = vec3(candidate_value(row, 0u), candidate_value(row, 1u), candidate_value(row, 2u));
+    let scale = vec3(candidate_value(row, 7u), candidate_value(row, 8u), candidate_value(row, 9u));
+    let quat = vec4(candidate_value(row, 3u), candidate_value(row, 4u),
+                    candidate_value(row, 5u), candidate_value(row, 6u));
+    var seed = fract(vec4(dot(mean, mean), dot(mean, scale), dot(scale, scale), dot(quat, vec4(opacity)))
+        * vec4(0.1031, 0.1030, 0.0973, 0.1099));
+    seed += dot(seed, seed.wzxy + vec4(33.33));
+    let sample = fract((seed.xxyz + seed.yzzw) * seed.zywx);
+    let radial = sqrt(-2.0 * log(vec2(1.0) - sample.xy));
+    let angle = 6.28318530718 * sample.zw;
+    let normal = vec3(radial.x * cos(angle.x), radial.x * sin(angle.x), radial.y * cos(angle.y));
+    let rotation = normalize(quat);
+    let local = rotate_noise(vec4(rotation.x, -rotation.yzw), strength * normal);
+    let moved = mean + rotate_noise(rotation, exp(scale) * local);
+    for (var axis = 0u; axis < 3u; axis++) {
+        output[row_word(row, 0u, axis)] = bitcast<u32>(moved[axis]);
+    }
+}
+
+fn blocks() -> u32 {
+    return (params.capacity + BLOCK - 1u) / BLOCK;
+}
+
 fn sh_words_per_row() -> u32 {
     return (params.sh_cells + 1u) / 2u;
 }
 
 fn sh_words() -> u32 {
-    return params.blocks * BLOCK * sh_words_per_row();
+    return blocks() * BLOCK * sh_words_per_row();
 }
 
 fn sh_word(row: u32, cell: u32, family: u32) -> u32 {
@@ -88,7 +130,7 @@ fn bounds_word(block: u32, family: u32) -> u32 {
     if family == 0u {
         return base + 2u * block;
     }
-    return base + 2u * params.blocks + 4u * ((family - 1u) * params.blocks + block);
+    return base + 2u * blocks() + 4u * ((family - 1u) * blocks() + block);
 }
 
 fn refined_division(numerator: f32, denominator: f32) -> f32 {
@@ -263,6 +305,7 @@ fn unpack(@builtin(global_invocation_id) invocation: vec3<u32>) {
         }
     }
     clip_candidate_scales(row);
+    add_candidate_noise(row);
 }
 
 @compute @workgroup_size(64)
@@ -272,6 +315,11 @@ fn validate(@builtin(global_invocation_id) invocation: vec3<u32>) {
         return;
     }
     var valid = true;
+    if params.noise_amplitude > 0.0 {
+        for (var axis = 0u; axis < 3u; axis++) {
+            valid = valid && finite(bitcast<f32>(input[row_word(row, 0u, axis)]));
+        }
+    }
     if SCREEN_LIMIT_BITS != NO_SIZE_LIMIT {
         let radius = bitcast<f32>(input[candidate_radius_word(row)]);
         valid = finite(radius) && radius >= 0.0 && radius <= 1.0;
