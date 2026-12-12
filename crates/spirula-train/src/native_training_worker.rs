@@ -105,6 +105,12 @@ impl NativeTrainingWorker {
         self.device_only_enabled = true;
     }
 
+    /// Use device-only scores on eligible resident steps when the caller
+    /// does not consume host score diagnostics.
+    pub fn enable_device_only_scores(&mut self) {
+        self.owner.enable_device_only_scores();
+    }
+
     pub fn retained_optimizer_device_bytes(&self) -> u64 {
         self.resident
             .as_ref()

@@ -1170,13 +1170,17 @@ impl ResidentState {
 
     #[cfg(test)]
     pub(crate) fn test_device_state(&self, ctx: &mut GpuContext) -> (Vec<u8>, Vec<u8>) {
+        (self.test_rows(ctx), self.test_packed(ctx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_rows(&self, ctx: &mut GpuContext) -> Vec<u8> {
         let ticket = ctx
             .readback_buffer(&self.slots[self.current], 0, self.layout.packed)
             .unwrap();
         let submission = ctx.submit().unwrap();
         ctx.wait(submission, Some(WAIT)).unwrap();
-        let rows = ctx.map_readback(&ticket).unwrap();
-        (rows, self.test_packed(ctx))
+        ctx.map_readback(&ticket).unwrap()
     }
 
     pub(crate) fn materialize(

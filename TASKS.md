@@ -72,7 +72,7 @@ cargo run -p spirula-xtask -- verify
   - C++ 参考　`src/core/Tensor.h`、`src/engine/EngineDensify.cpp`、`src/engine/EngineOptim.cpp` 的槽迁移与分块更新。
   - 验收　复用 255→262→269 回归，在真实 GPU 上至少跨两次增长并验证扩容重绑。相同 f32 输入的 packed 字节、bounds、尾块和空槽精确一致，步龄随槽迁移。注入预检、提交与发布失败。补百万高斯短诊断、峰值和传输记录，稳态不保留多余全量 host FP32 镜像。R + `cargo test -p spirula-train --lib` + G。
 
-- [ ] **T04: 验证 Q0 设备评分和反向同步合并**
+- [x] **T04: 验证 Q0 设备评分和反向同步合并**
   - 目标与路径　`crates/spirula-train/src/{native_model_owner_step,native_resident_window,gpu_rgb_loss,gpu_ssim_loss}.rs`、`crates/spirula-render/src/{gpu_raster_score,gpu_raster_vjp}.rs`。
   - C++ 参考　`src/engine/EngineLoss.cpp`、`src/engine/EngineTrainStep.cpp`、`src/backend/vulkan/kernels/PerPixelLoss.cpp`。
   - 验收　复用 `SPIRULA_DEVICE_ONLY_SCORES` 和 `SPIRULA_DEFER_RASTER_VALIDATION` 候选，验证默认准入。无主机消费者的基线热步以提交、等待、映射各 4→3 次和少读回约 6.14 MB 为目标。覆盖 refinement、deficit、多帧评分及取消，核对评分、梯度与一步更新。执行 Q0 A/B。R + `cargo test -p spirula-train --test native_batch_score --test native_score_map` + G。

@@ -371,6 +371,8 @@ staged 事务提交，随后可重新进入常驻窗口。
 [T03](phase-5/t03-q1-growth-and-host-memory.md)覆盖 Q1 两次增长重绑定、
 失败回滚与百万活跃高斯。常驻设备入口允许释放全容量主机参数和 Adam moments，
 按预算在增长、回退和导出时物化。
+[T04](phase-5/t04-q0-device-score-sync.md)验证无主机消费者的 Q0 常驻热步
+默认使用设备评分和合并反向校验，固定 Truck 正反序均减少一次提交、等待与映射。
 
 ### Phase 6：CLI 与 Slint 应用壳
 

@@ -767,6 +767,7 @@ fn run_bridge_inner(
             worker.enable_gpu_optimizer_residency();
         } else {
             worker.enable_device_only_optimizer_residency();
+            worker.enable_device_only_scores();
         }
     }
     let worker_backend = match mode {
