@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C02（P2，实现 GPU Appearance 前向）。** 依次执行 C02–C11 → T07 → T08–T32。
+**下一项为 C03（P2，验证设备重放和 Appearance VJP）。** 依次执行 C03–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -131,9 +131,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　合法像素循环无字符串分配，无重复全帧创建或收缩。核对首个非法通道、原值、错误码和 FP16 边界，比较分配次数与 CPU 耗时。`cargo test -p spirula-train --test native_default_appearance`。
   - 结果　[RGB 缓冲复用](docs/phase-5/c01-rgb-buffers.md)归档三项评审修订、固定回放、最终 Release 4/48/300 步和 owner 分段计时。R、专项测试和 G 均通过。
 
-- [ ] **C02 · P2 实现 GPU Appearance 前向**
+- [x] **C02 · P2 实现 GPU Appearance 前向**
   - 与 C03–C04 一起定义内部数据交接和最后消费者。对照 `appearance_chain.slang` 和 train `native_default_appearance.rs`，按参考顺序处理背景、颜色空间、PPISP、Bilagrid 和舍入。
   - 验收　Raw RGB16 每两像素三个 `u32`，奇数尾部补零，设备报告首个非法索引、类别和原值。逐阶段对齐参数索引及输出，比较保存 pre-grid 与设备局部重放的峰值。`cargo test -p spirula-train --test native_default_appearance`。
+  - 结果　[GPU Appearance 前向](docs/phase-5/c02-gpu-appearance.md)归档整改、两种 pre-grid 策略、五项生命周期故障和真实 Metal 配对。R、专项、G 与 Elon 复审均通过。
 
 - [ ] **C03 · P2 验证设备重放和 Appearance VJP**
   - 对照 `EngineAppearance.cpp`、`appearance_chain.slang` 与 train `fixed_appearance_vjp.rs`。PPISP 分组再全局归约，比较 Bilagrid 分块与受控原子累加。

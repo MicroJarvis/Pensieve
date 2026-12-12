@@ -33,6 +33,8 @@ MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常�
 [C01](c01-rgb-buffers.md)让 host RGB 投影、校正和重放复用像素存储。
 固定回放核对错误顺序、梯度、一步更新和摘要。最终构建通过三组 300 步
 诊断与完整门禁，记录了投影分配计数和 owner 前后向耗时。
+[C02](c02-gpu-appearance.md)验证 GPU 前向、Raw RGB16、pre-grid 保存与重放、
+正式入口和五项生命周期故障。Elon 复审通过，完整门禁为 9/9。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

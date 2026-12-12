@@ -74,6 +74,7 @@ mod gpu_level1_codec;
 pub use gpu_level1_codec::{
     DeviceLevel1Codec, DeviceLevel1State, PendingLevel1Candidate, ValidatedLevel1Candidate,
 };
+mod gpu_appearance_forward;
 mod gpu_pixel_adjoint;
 mod gpu_rgb_loss;
 pub use gpu_rgb_loss::native_rgb_loss_gpu;

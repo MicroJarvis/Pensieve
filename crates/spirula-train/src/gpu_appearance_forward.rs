@@ -1,0 +1,928 @@
+use crate::formal_native_admission::NativeBackgroundPattern;
+use crate::{NativeDefaultAppearance, NativeImageStorageKind};
+use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode};
+use spirula_gpu::{
+    BufferDesc, BufferHandle, BufferUsage, ComputePipelineDesc, GpuContext, ResourceLabel,
+    SpecConstants,
+};
+use std::time::Duration;
+
+const SHADER: &str = include_str!("../shaders/native-appearance-forward.wgsl");
+const PARAM_BYTES: u64 = 112;
+const STATUS_BYTES: u64 = 16;
+const FLAGS_RAW16: u32 = 1;
+const FLAGS_PPISP: u32 = 2;
+const FLAGS_GRID: u32 = 4;
+const FLAGS_BLEND: u32 = 8;
+const FLAGS_ENCODE: u32 = 16;
+const FLAGS_LINEAR: u32 = 32;
+const FLAGS_PPISP_AFTER_ENCODE: u32 = 64;
+const FLAGS_ROUND_PRE_GRID: u32 = 128;
+const FLAGS_PIXEL_BACKGROUND: u32 = 256;
+
+fn error(code: ErrorCode, message: impl Into<String>) -> DomainError {
+    DomainError::try_new(code, message)
+        .expect("appearance error")
+        .with_context(ContextKey::Field, "appearance_gpu")
+        .expect("appearance field")
+}
+
+fn label(kind: &str, name: &str) -> ResourceLabel {
+    ResourceLabel::parse(&format!("spirula:train:{kind}:appearance-{name}"))
+        .expect("appearance resource label")
+}
+
+struct DisplayEncode {
+    matrix: [[f32; 3]; 3],
+    linear_input: bool,
+    ppisp_after_encode: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AppearanceBackground {
+    Clear,
+    Constant([f32; 3]),
+    Pattern(NativeBackgroundPattern),
+}
+
+impl AppearanceBackground {
+    pub(crate) fn rgb_at(self, index: usize) -> [f32; 3] {
+        match self {
+            Self::Clear => [0.0; 3],
+            Self::Constant(rgb) => rgb,
+            Self::Pattern(pattern) => pattern.rgb_at(index),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FrameSource<'a> {
+    Composite(&'a spirula_render::CompositeImage, AppearanceBackground),
+    #[cfg(test)]
+    Rgb(&'a [[f32; 3]], Option<([f32; 3], &'a [f32])>),
+}
+
+impl FrameSource<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Composite(image, _) => image.pixels.len(),
+            #[cfg(test)]
+            Self::Rgb(rgb, _) => rgb.len(),
+        }
+    }
+
+    fn background(self) -> AppearanceBackground {
+        match self {
+            Self::Composite(_, background) => background,
+            #[cfg(test)]
+            Self::Rgb(_, background) => background
+                .map_or(AppearanceBackground::Clear, |(rgb, _)| {
+                    AppearanceBackground::Constant(rgb)
+                }),
+        }
+    }
+
+    fn pixel_at(self, index: usize) -> ([f32; 3], f32) {
+        match self {
+            Self::Composite(image, _) => {
+                let pixel = &image.pixels[index];
+                (
+                    pixel.rgb.map(|value| value as f32),
+                    pixel.transmittance as f32,
+                )
+            }
+            #[cfg(test)]
+            Self::Rgb(rgb, background) => (
+                rgb[index],
+                background.map_or(0.0, |(_, values)| values[index]),
+            ),
+        }
+    }
+}
+
+struct ForwardInput<'a> {
+    extent: (u32, u32),
+    source: FrameSource<'a>,
+    display: Option<DisplayEncode>,
+    appearance: &'a NativeDefaultAppearance,
+    ppisp_slot: usize,
+    grid_slot: usize,
+    raw16: bool,
+    round_pre_grid: bool,
+    save_pre_grid: bool,
+}
+
+struct ForwardLayout {
+    count: u32,
+    source_bytes: u64,
+    table_bytes: u64,
+    rgb_bytes: u64,
+    pre_offset: u64,
+    corrected_offset: u64,
+    output_bytes: u64,
+    grid_base: u32,
+    stride: u32,
+}
+
+impl ForwardLayout {
+    fn new(input: &ForwardInput<'_>) -> Result<Self, DomainError> {
+        let (width, height) = input.extent;
+        let count = width
+            .checked_mul(height)
+            .filter(|count| *count > 0 && *count <= u32::MAX / 12)
+            .ok_or_else(|| error(ErrorCode::InvalidArgument, "appearance extent exceeds ABI"))?;
+        let layout = input.appearance.layout();
+        if input.source.len() != count as usize
+            || input.ppisp_slot >= layout.ncam
+            || input.grid_slot >= layout.ncam
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "appearance input extent or camera slot mismatch",
+            ));
+        }
+        let stride = match input.source.background() {
+            AppearanceBackground::Clear => 3,
+            AppearanceBackground::Constant(_) => 4,
+            AppearanceBackground::Pattern(_) => 7,
+        };
+        let source_bytes = u64::from(count) * u64::from(stride) * 4;
+        let raw_bytes = u64::from(count.div_ceil(2)) * 12 * u64::from(input.raw16);
+        let rgb_bytes = u64::from(count) * 12;
+        let pre_offset = STATUS_BYTES + raw_bytes;
+        let corrected_offset = pre_offset + rgb_bytes * u64::from(input.save_pre_grid);
+        let is_grid = input.appearance.rgb_grid_enabled();
+        let is_ppisp = input.appearance.ppisp_enabled();
+        let grid_values = if is_grid {
+            layout.layers * layout.grid_h * layout.grid_w * 9
+        } else {
+            0
+        };
+        let grid_base = if is_ppisp { 9 } else { 0 };
+        let table_bytes = (grid_values + grid_base as usize).max(1) as u64 * 4;
+        Ok(Self {
+            count,
+            source_bytes,
+            table_bytes,
+            rgb_bytes,
+            pre_offset,
+            corrected_offset,
+            output_bytes: corrected_offset + rgb_bytes,
+            grid_base,
+            stride,
+        })
+    }
+
+    fn peak_bytes(&self, read_bytes: u64) -> u64 {
+        2 * (PARAM_BYTES + self.source_bytes + self.table_bytes + STATUS_BYTES)
+            + self.output_bytes
+            + read_bytes
+    }
+}
+
+struct ForwardBuffers {
+    params: BufferHandle,
+    source: BufferHandle,
+    output: BufferHandle,
+    table: BufferHandle,
+}
+
+impl ForwardBuffers {
+    fn dispatch(
+        &self,
+        ctx: &mut GpuContext,
+        layout: &ForwardLayout,
+        entry: &str,
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        let pipeline = ctx.obtain_compute_pipeline(ComputePipelineDesc {
+            source: SHADER.to_owned(),
+            entry_point: entry.to_owned(),
+            spec: SpecConstants::empty(),
+            bind_layout_version: 1,
+            label: label("pipeline", entry),
+        })?;
+        ctx.dispatch_resident_render(
+            &pipeline,
+            &self.params,
+            (&self.source, layout.source_bytes),
+            (&self.output, layout.output_bytes),
+            (&self.table, layout.table_bytes),
+            invocations,
+        )
+    }
+}
+
+fn allocate(
+    ctx: &mut GpuContext,
+    name: &str,
+    size: u64,
+    usage: BufferUsage,
+) -> Result<BufferHandle, DomainError> {
+    ctx.create_buffer(BufferDesc {
+        label: label("buffer", name),
+        size,
+        usage,
+    })
+}
+
+fn stage(
+    ctx: &mut GpuContext,
+    input: &ForwardInput<'_>,
+    layout: &ForwardLayout,
+    cancel: &CancelToken,
+) -> Result<ForwardBuffers, DomainError> {
+    let flags = [
+        (input.raw16, FLAGS_RAW16),
+        (input.appearance.ppisp_enabled(), FLAGS_PPISP),
+        (input.appearance.rgb_grid_enabled(), FLAGS_GRID),
+        (layout.stride > 3, FLAGS_BLEND),
+        (layout.stride == 7, FLAGS_PIXEL_BACKGROUND),
+        (input.display.is_some(), FLAGS_ENCODE),
+        (
+            input
+                .display
+                .as_ref()
+                .is_some_and(|display| display.linear_input),
+            FLAGS_LINEAR,
+        ),
+        (
+            input
+                .display
+                .as_ref()
+                .is_some_and(|display| display.ppisp_after_encode),
+            FLAGS_PPISP_AFTER_ENCODE,
+        ),
+        (input.round_pre_grid, FLAGS_ROUND_PRE_GRID),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, flag)| enabled.then_some(flag))
+    .sum();
+    let app_layout = input.appearance.layout();
+    let mut uniforms = [0; PARAM_BYTES as usize];
+    let words = [
+        input.extent.0,
+        input.extent.1,
+        layout.count,
+        flags,
+        app_layout.grid_w as u32,
+        app_layout.grid_h as u32,
+        app_layout.layers as u32,
+        0,
+        (layout.corrected_offset / 4) as u32,
+        if input.save_pre_grid {
+            (layout.pre_offset / 4) as u32
+        } else {
+            0
+        },
+        layout.grid_base,
+        layout.stride,
+    ]
+    .map(u32::to_le_bytes);
+    uniforms[..48].copy_from_slice(words.as_flattened());
+    let background = input.source.background();
+    if let AppearanceBackground::Constant(color) = background {
+        uniforms[48..60].copy_from_slice(color.map(f32::to_le_bytes).as_flattened());
+    }
+    if let Some(display) = &input.display {
+        for (index, row) in display.matrix.iter().enumerate() {
+            uniforms[64 + index * 16..76 + index * 16]
+                .copy_from_slice(row.map(f32::to_le_bytes).as_flattened());
+        }
+    }
+    let params = allocate(ctx, "params", PARAM_BYTES, BufferUsage::UNIFORM_UPLOAD)?;
+    let source = allocate(
+        ctx,
+        "source",
+        layout.source_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    let output = allocate(
+        ctx,
+        "output",
+        layout.output_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    let table = allocate(ctx, "table", layout.table_bytes, BufferUsage::STORAGE_COPY)?;
+    ctx.upload_buffer(&params, 0, &uniforms)?;
+    ctx.upload_buffer(
+        &output,
+        0,
+        [u32::MAX, u32::MAX, 0, 0]
+            .map(u32::to_le_bytes)
+            .as_flattened(),
+    )?;
+    let mut source_data = bytes(layout.source_bytes)?;
+    for index in 0..layout.count as usize {
+        if index.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        let (rgb, transmittance) = input.source.pixel_at(index);
+        source_data.extend_from_slice(rgb.map(f32::to_le_bytes).as_flattened());
+        if layout.stride > 3 {
+            source_data.extend_from_slice(&transmittance.to_le_bytes());
+        }
+        if layout.stride == 7 {
+            source_data.extend_from_slice(
+                background
+                    .rgb_at(index)
+                    .map(f32::to_le_bytes)
+                    .as_flattened(),
+            );
+        }
+    }
+    ctx.upload_buffer(&source, 0, &source_data)?;
+    drop(source_data);
+    let mut table_data = bytes(layout.table_bytes)?;
+    if input.appearance.ppisp_enabled() {
+        let base = input.ppisp_slot * 9;
+        for value in &input.appearance.ppisp_params[base..base + 9] {
+            table_data.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    if input.appearance.rgb_grid_enabled() {
+        let size = app_layout.layers * app_layout.grid_h * app_layout.grid_w * 9;
+        let base = input.grid_slot * size;
+        for value in &input.appearance.grid[base..base + size] {
+            table_data.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    if table_data.is_empty() {
+        table_data.extend_from_slice(&[0; 4]);
+    }
+    ctx.upload_buffer(&table, 0, &table_data)?;
+    Ok(ForwardBuffers {
+        params,
+        source,
+        output,
+        table,
+    })
+}
+
+fn bytes(size: u64) -> Result<Vec<u8>, DomainError> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize).map_err(|_| {
+        error(
+            ErrorCode::AllocationFailed,
+            "appearance byte allocation failed",
+        )
+    })?;
+    Ok(data)
+}
+
+#[cfg(test)]
+fn committed_readback(
+    ctx: &mut GpuContext,
+    buffer: &BufferHandle,
+    offset: u64,
+    size: u64,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, DomainError> {
+    let ticket = ctx.readback_buffer(buffer, offset, size)?;
+    cancel.check()?;
+    let submission = ctx.submit()?;
+    ctx.wait(submission, Some(Duration::from_secs(30)))?;
+    cancel.check()?;
+    ctx.map_readback(&ticket)
+}
+
+fn word(data: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(data.as_chunks::<4>().0[index])
+}
+
+fn validate_status(data: &[u8]) -> Result<(), DomainError> {
+    let first = word(data, 0);
+    if first != u32::MAX {
+        let kind = match word(data, 2) {
+            1 => "NaN",
+            2 => "infinity",
+            3 => "exceeds finite binary16 range",
+            _ => {
+                return Err(error(
+                    ErrorCode::IntegrityMismatch,
+                    "invalid GPU appearance status",
+                ));
+            }
+        };
+        let bits = word(data, 3);
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            format!(
+                "appearance render[{}].{} {kind} (bits {bits:#010x})",
+                first / 3,
+                first % 3
+            ),
+        )
+        .with_context(ContextKey::Actual, f32::from_bits(bits).to_string())
+        .expect("appearance input value"));
+    }
+    let output_error = word(data, 1);
+    if output_error != u32::MAX {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            format!(
+                "appearance output[{}].{} out of range",
+                output_error / 3,
+                output_error % 3
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_rgb(data: &[u8], cancel: &CancelToken) -> Result<Vec<[f32; 3]>, DomainError> {
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(data.len() / 12).map_err(|_| {
+        error(
+            ErrorCode::AllocationFailed,
+            "appearance RGB allocation failed",
+        )
+    })?;
+    for (index, pixel) in data.as_chunks::<12>().0.iter().enumerate() {
+        if index.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        rgb.push(std::array::from_fn(|channel| {
+            f32::from_bits(word(pixel, channel))
+        }));
+    }
+    Ok(rgb)
+}
+
+pub(crate) struct AppearanceBridge<'a> {
+    pub(crate) appearance: &'a NativeDefaultAppearance,
+    pub(crate) image: &'a spirula_render::CompositeImage,
+    pub(crate) background: AppearanceBackground,
+    pub(crate) frame_index: usize,
+    pub(crate) extent: (u32, u32),
+    pub(crate) storage: NativeImageStorageKind,
+    pub(crate) host_budget: u64,
+    pub(crate) gpu_budget: u64,
+    #[cfg(test)]
+    pub(crate) fault: Option<TestAppearanceFault>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TestAppearanceFault {
+    Observe,
+    Budget,
+    Cancel,
+    Lost,
+    Submit,
+    Timeout,
+}
+
+pub(crate) fn try_appearance_bridge(
+    ctx: &mut GpuContext,
+    bridge: AppearanceBridge<'_>,
+    cancel: &CancelToken,
+) -> Result<Option<Vec<[f32; 3]>>, DomainError> {
+    cancel.check()?;
+    let slot = bridge.appearance.slot_for_frame_index(bridge.frame_index)?;
+    let input = ForwardInput {
+        extent: bridge.extent,
+        source: FrameSource::Composite(bridge.image, bridge.background),
+        display: None,
+        appearance: bridge.appearance,
+        ppisp_slot: slot,
+        grid_slot: slot,
+        raw16: bridge.storage == NativeImageStorageKind::Fp16Packed,
+        round_pre_grid: bridge.storage == NativeImageStorageKind::Fp16Packed,
+        save_pre_grid: false,
+    };
+    run_bridge(
+        ctx,
+        &input,
+        bridge.host_budget,
+        bridge.gpu_budget,
+        cancel,
+        #[cfg(test)]
+        bridge.fault,
+    )
+}
+
+fn run_bridge(
+    ctx: &mut GpuContext,
+    input: &ForwardInput<'_>,
+    host_budget: u64,
+    gpu_budget: u64,
+    cancel: &CancelToken,
+    #[cfg(test)] fault: Option<TestAppearanceFault>,
+) -> Result<Option<Vec<[f32; 3]>>, DomainError> {
+    cancel.check()?;
+    let layout = ForwardLayout::new(input)?;
+    let pending = ctx.pending_resource_counts();
+    if pending.commands != 0
+        || pending.buffers != 0
+        || pending.textures != 0
+        || pending.stagings != 0
+    {
+        return Ok(None);
+    }
+    ctx.poll_host_lost();
+    ctx.device_handle()?;
+    let Some(report) = ctx.report().filter(|_| ctx.backend_is_host()) else {
+        return Ok(None);
+    };
+    let limits = report.device_limits;
+    let largest = layout
+        .source_bytes
+        .max(layout.output_bytes)
+        .max(layout.table_bytes);
+    let read_bytes = STATUS_BYTES + layout.rgb_bytes;
+    let accounting = ctx.resource_accounting();
+    #[cfg(test)]
+    let gpu_budget = if matches!(fault, Some(TestAppearanceFault::Budget)) {
+        1
+    } else {
+        gpu_budget
+    };
+    if largest
+        > limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+        || layout.count.div_ceil(128) > limits.max_compute_workgroups_per_dimension
+        || layout
+            .source_bytes
+            .max(layout.table_bytes)
+            .max(read_bytes + layout.rgb_bytes)
+            > host_budget
+    {
+        return Ok(None);
+    }
+    if accounting
+        .current_bytes
+        .saturating_add(layout.peak_bytes(read_bytes))
+        > accounting.budget_limit.unwrap_or(u64::MAX).min(gpu_budget)
+    {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "appearance GPU peak exceeds budget",
+        ));
+    }
+    let result = (|| {
+        let buffers = stage(ctx, input, &layout, cancel)?;
+        buffers.dispatch(ctx, &layout, "forward", layout.count.div_ceil(2))?;
+        buffers.dispatch(ctx, &layout, "diagnose", 1)?;
+        let status_ticket = ctx.readback_buffer(&buffers.output, 0, STATUS_BYTES)?;
+        let rgb_ticket =
+            ctx.readback_buffer(&buffers.output, layout.corrected_offset, layout.rgb_bytes)?;
+        #[cfg(test)]
+        match fault {
+            Some(TestAppearanceFault::Cancel) => {
+                cancel.request(spirula_core::CancelReason::User);
+            }
+            Some(TestAppearanceFault::Lost) => ctx.inject_lost("appearance before submit"),
+            Some(TestAppearanceFault::Submit) => ctx.inject_next_submit_error(),
+            Some(TestAppearanceFault::Timeout) => ctx.inject_next_wait_timeout(),
+            _ => {}
+        }
+        cancel.check()?;
+        let submission = ctx.submit()?;
+        ctx.wait(submission, Some(Duration::from_secs(30)))?;
+        cancel.check()?;
+        let status = ctx.map_readback(&status_ticket)?;
+        validate_status(&status)?;
+        let rgb = ctx.map_readback(&rgb_ticket)?;
+        decode_rgb(&rgb, cancel).map(Some)
+    })();
+    if result.is_err() {
+        ctx.abandon_unsubmitted_pending();
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixed_appearance_vjp::{
+        apply_ppisp_no_crf_no_vig_pixel, rgb_bilagrid_ppisp_forward,
+    };
+    use crate::native_image16::{binary16_bits_to_f32, f32_to_binary16_bits_rte, pack_rgb_image16};
+    use spirula_core::{ColorTransfer, TrainConfig, srgb_to_linear};
+    use spirula_gpu::CapabilityRequest;
+    use std::path::Path;
+
+    fn gpu() -> Option<GpuContext> {
+        match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => Some(ctx),
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                None
+            }
+        }
+    }
+
+    fn appearance(ppisp: bool, grid: bool, cancel: &CancelToken) -> NativeDefaultAppearance {
+        let mut dataset = spirula_io::load_colmap_dataset(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap"),
+            &spirula_io::ColmapLoadConfig::default(),
+            None,
+        )
+        .unwrap();
+        let second_view = dataset.frames[0].clone();
+        dataset.frames.push(second_view);
+        dataset.split.train = (0..dataset.frames.len()).collect();
+        dataset.split.eval.clear();
+        dataset.split.validation.clear();
+        let config = TrainConfig {
+            quantization_level: 0,
+            use_ppisp: ppisp,
+            use_bilateral_grid: grid,
+            depth_supervision_weight: 0.0,
+            normal_supervision_weight: 0.0,
+            ..Default::default()
+        };
+        let mut appearance = NativeDefaultAppearance::try_new(&config, &dataset, cancel).unwrap();
+        assert!(appearance.layout().ncam > 1);
+        for (index, weight) in appearance.ppisp_params.iter_mut().enumerate() {
+            *weight = (index as f32 - 18.0) * 0.007;
+        }
+        for (index, weight) in appearance.grid.iter_mut().enumerate() {
+            *weight = (index % 67) as f32 * 0.002 - 0.05;
+        }
+        appearance
+    }
+
+    fn half_round(value: f32) -> f32 {
+        binary16_bits_to_f32(f32_to_binary16_bits_rte(value).unwrap())
+    }
+
+    fn compare(actual: &[[f32; 3]], expected: &[[f32; 3]]) {
+        compare_channels(actual.as_flattened(), expected.as_flattened());
+    }
+
+    fn compare_channels(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 2e-5 + 3e-5 * expected.abs(),
+                "channel {index}: {actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_appearance_packs_mixed_camera_slots_and_replays_pre_grid() {
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        let appearance = appearance(true, true, &cancel);
+        let rgb = [
+            [0.09, 0.31, 0.73],
+            [0.31, 0.04, 0.17],
+            [0.8, 0.03, 0.42],
+            [0.33, 0.36, 0.41],
+            [0.18, 0.52, 0.05],
+            [0.75, 0.61, 0.2],
+            [0.000000029802322, -0.0, 0.00000008940697],
+            [0.83, 0.74, 0.56],
+            [0.39074707, 0.12506104, 0.9934082],
+        ];
+        let transmittance = [0.3, 0.1, 0.8, 0.2, 0.0, 0.1, 0.6, 0.1, 0.4];
+        let background = [0.12, 0.05, 0.3];
+        let matrix = [[0.91, 0.08, 0.01], [0.06, 0.9, 0.04], [0.03, 0.02, 0.95]];
+        let expected_words = pack_rgb_image16(&rgb, &cancel).unwrap();
+        let app_layout = appearance.layout();
+        for after in [false, true] {
+            let mut input = ForwardInput {
+                extent: (3, 3),
+                source: FrameSource::Rgb(&rgb, Some((background, &transmittance))),
+                display: Some(DisplayEncode {
+                    matrix,
+                    linear_input: after,
+                    ppisp_after_encode: after,
+                }),
+                appearance: &appearance,
+                ppisp_slot: 1,
+                grid_slot: 0,
+                raw16: true,
+                round_pre_grid: true,
+                save_pre_grid: true,
+            };
+            let params = appearance.ppisp_params[9..18].first_chunk::<9>().unwrap();
+            let mut expected_pre = [[0.0; 3]; 9];
+            for (index, pixel) in rgb.iter().enumerate() {
+                let mut value = std::array::from_fn(|channel| {
+                    half_round(pixel[channel]) + transmittance[index] * background[channel]
+                });
+                if !after {
+                    value = apply_ppisp_no_crf_no_vig_pixel(value, params).map(srgb_to_linear);
+                }
+                value = matrix.map(|row| {
+                    ColorTransfer::Srgb
+                        .encode(row[0] * value[0] + row[1] * value[1] + row[2] * value[2])
+                });
+                if after {
+                    value = apply_ppisp_no_crf_no_vig_pixel(value, params);
+                }
+                expected_pre[index] = value.map(half_round);
+            }
+            let mut expected_corrected = [[0.0; 3]; 9];
+            rgb_bilagrid_ppisp_forward(
+                expected_pre.as_flattened(),
+                &appearance.grid,
+                0,
+                3,
+                3,
+                app_layout.ncam,
+                app_layout.layers,
+                app_layout.grid_h,
+                app_layout.grid_w,
+                expected_corrected.as_flattened_mut(),
+            );
+            for value in expected_corrected.as_flattened_mut() {
+                *value = half_round(*value);
+            }
+            let saved = ForwardLayout::new(&input).unwrap();
+            let mut saved_pre = Vec::new();
+            let mut saved_live = 0;
+            for save in [true, false] {
+                input.save_pre_grid = save;
+                let layout = ForwardLayout::new(&input).unwrap();
+                let buffers = stage(&mut ctx, &input, &layout, &cancel).unwrap();
+                buffers
+                    .dispatch(&mut ctx, &layout, "forward", layout.count.div_ceil(2))
+                    .unwrap();
+                buffers.dispatch(&mut ctx, &layout, "diagnose", 1).unwrap();
+                let live_before_readback = ctx.resource_accounting().current_bytes;
+                let captured =
+                    committed_readback(&mut ctx, &buffers.output, 0, layout.output_bytes, &cancel)
+                        .unwrap();
+                validate_status(&captured).unwrap();
+                let raw_size = (layout.pre_offset - STATUS_BYTES) as usize;
+                assert_eq!(expected_words.len() * 4, raw_size);
+                for (index, &expected) in expected_words.iter().enumerate() {
+                    assert_eq!(word(&captured[STATUS_BYTES as usize..], index), expected);
+                }
+                compare(
+                    &decode_rgb(&captured[layout.corrected_offset as usize..], &cancel).unwrap(),
+                    &expected_corrected,
+                );
+                if save {
+                    saved_live = live_before_readback;
+                    saved_pre = decode_rgb(
+                        &captured[layout.pre_offset as usize..layout.corrected_offset as usize],
+                        &cancel,
+                    )
+                    .unwrap();
+                    compare(&saved_pre, &expected_pre);
+                } else {
+                    assert_eq!(saved.peak_bytes(0) - layout.peak_bytes(0), layout.rgb_bytes);
+                    assert_eq!(saved_live - live_before_readback, layout.rgb_bytes);
+                    eprintln!(
+                        "appearance live before submission: saved={saved_live}, replay={live_before_readback}, elided={}",
+                        layout.rgb_bytes
+                    );
+                    buffers
+                        .dispatch(&mut ctx, &layout, "replay", layout.count)
+                        .unwrap();
+                    let replay = committed_readback(
+                        &mut ctx,
+                        &buffers.output,
+                        layout.corrected_offset,
+                        layout.rgb_bytes,
+                        &cancel,
+                    )
+                    .unwrap();
+                    assert_eq!(saved_pre, decode_rgb(&replay, &cancel).unwrap());
+                }
+            }
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn device_appearance_reports_first_channel_with_original_bits() {
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        let appearance = appearance(true, true, &cancel);
+        let nan = f32::from_bits(0x7fc12345);
+        let mut rgb = vec![[0.1; 3]; 135];
+        rgb[1][2] = -65505.0;
+        rgb[128][0] = nan;
+        rgb[134][1] = f32::INFINITY;
+        for (raw16, index, kind, value) in [(true, 5, 3, -65505.0f32), (false, 384, 1, nan)] {
+            let input = ForwardInput {
+                extent: (135, 1),
+                source: FrameSource::Rgb(&rgb, None),
+                display: None,
+                appearance: &appearance,
+                ppisp_slot: 0,
+                grid_slot: 0,
+                raw16,
+                round_pre_grid: false,
+                save_pre_grid: false,
+            };
+            let layout = ForwardLayout::new(&input).unwrap();
+            let buffers = stage(&mut ctx, &input, &layout, &cancel).unwrap();
+            buffers
+                .dispatch(&mut ctx, &layout, "forward", layout.count.div_ceil(2))
+                .unwrap();
+            buffers.dispatch(&mut ctx, &layout, "diagnose", 1).unwrap();
+            let status =
+                committed_readback(&mut ctx, &buffers.output, 0, STATUS_BYTES, &cancel).unwrap();
+            assert_eq!(word(&status, 0), index);
+            assert_eq!(word(&status, 2), kind);
+            assert_eq!(word(&status, 3), value.to_bits());
+            assert_eq!(
+                validate_status(&status).unwrap_err().code(),
+                ErrorCode::ValueOutOfRange
+            );
+        }
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+
+    #[test]
+    fn device_appearance_bridge_matches_cpu_loss_cotangent_and_update() {
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        let raw = [[0.12, 0.3, 0.21], [0.62, 0.4, 0.32], [0.22, 0.43, 0.7]];
+        let target = [[0.14, 0.22, 0.16], [0.51, 0.31, 0.23], [0.31, 0.24, 0.51]];
+        let raw = raw.map(|rgb| rgb.map(half_round));
+        let extent = (3, 1);
+        let frame = 1;
+        for (ppisp, grid) in [(true, false), (false, true), (true, true)] {
+            let mut cpu = appearance(ppisp, grid, &cancel);
+            let mut gpu = appearance(ppisp, grid, &cancel);
+            let input = ForwardInput {
+                appearance: &gpu,
+                source: FrameSource::Rgb(&raw, None),
+                display: None,
+                ppisp_slot: 1,
+                grid_slot: 1,
+                extent,
+                raw16: true,
+                round_pre_grid: false,
+                save_pre_grid: false,
+            };
+            assert!(
+                run_bridge(&mut ctx, &input, 1, 64 << 20, &cancel, None)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(ctx.pending_resource_counts().commands, 0);
+            let corrected = run_bridge(&mut ctx, &input, 64 << 20, 64 << 20, &cancel, None)
+                .unwrap()
+                .expect("appearance bridge must run on this fixture");
+            let expected = cpu
+                .forward_training_rgb(raw.as_flattened(), frame, 1, 3)
+                .unwrap();
+            compare_channels(corrected.as_flattened(), &expected);
+            let slot = cpu.slot_for_frame_index(frame).unwrap();
+            let pre = if ppisp {
+                let base = slot * 9;
+                let params = cpu.ppisp_params[base..base + 9].first_chunk::<9>().unwrap();
+                raw.map(|rgb| apply_ppisp_no_crf_no_vig_pixel(rgb, params))
+            } else {
+                raw
+            };
+            let upstream = |pixels: &[f32]| {
+                pixels
+                    .iter()
+                    .zip(target.as_flattened())
+                    .map(|(value, target)| value - target)
+                    .collect::<Vec<_>>()
+            };
+            let cpu_raw_grad = cpu
+                .backward_training_rgb(
+                    &upstream(&expected),
+                    raw.as_flattened(),
+                    pre.as_flattened(),
+                    frame,
+                    1,
+                    3,
+                    &cancel,
+                )
+                .unwrap();
+            let gpu_raw_grad = gpu
+                .backward_training_rgb(
+                    &upstream(corrected.as_flattened()),
+                    raw.as_flattened(),
+                    pre.as_flattened(),
+                    frame,
+                    1,
+                    3,
+                    &cancel,
+                )
+                .unwrap();
+            compare_channels(&gpu_raw_grad, &cpu_raw_grad);
+            let (cpu_ppisp_grad, cpu_grid_grad) = cpu.staged_rgb_gradients();
+            let (gpu_ppisp_grad, gpu_grid_grad) = gpu.staged_rgb_gradients();
+            compare_channels(gpu_ppisp_grad, cpu_ppisp_grad);
+            compare_channels(gpu_grid_grad, cpu_grid_grad);
+            cpu.prepare_optim_step(&cancel).unwrap();
+            gpu.prepare_optim_step(&cancel).unwrap();
+            cpu.publish_optim_step();
+            gpu.publish_optim_step();
+            compare_channels(&gpu.ppisp_params, &cpu.ppisp_params);
+            compare_channels(&gpu.grid, &cpu.grid);
+            compare_channels(&gpu.ppisp_accum, &cpu.ppisp_accum);
+            compare_channels(&gpu.grid_accum, &cpu.grid_accum);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+}

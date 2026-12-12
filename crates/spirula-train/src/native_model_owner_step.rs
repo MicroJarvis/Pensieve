@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::formal_native_admission::NativeBackgroundPattern;
+use crate::gpu_appearance_forward::{AppearanceBackground, AppearanceBridge};
 use crate::native_alpha_loss::{AlphaLossWeights, AlphaPyramidInput};
 use crate::native_default_loss::{
     native_default_loss_cpu_with_alpha, native_default_loss_gpu_with_alpha,
@@ -343,6 +344,8 @@ pub struct NativeModelOwnerStep {
     loss_ablation_active: bool,
     #[cfg(test)]
     next_loss_fault: Option<TestLossFault>,
+    #[cfg(test)]
+    next_appearance_fault: Option<crate::gpu_appearance_forward::TestAppearanceFault>,
     #[cfg(test)]
     next_score_fault: Option<TestLossFault>,
     #[cfg(test)]
@@ -1588,6 +1591,8 @@ impl NativeModelOwnerStep {
             loss_ablation_active: false,
             #[cfg(test)]
             next_loss_fault: None,
+            #[cfg(test)]
+            next_appearance_fault: None,
             #[cfg(test)]
             next_score_fault: None,
             #[cfg(test)]
@@ -3832,6 +3837,25 @@ impl NativeModelOwnerStep {
                     .with_cached_model_identity(self.lifecycle.optimizer().model_identity())
                 };
                 let has_appearance = self.appearance.is_some();
+                #[cfg(test)]
+                let appearance_fault = self.next_appearance_fault.take();
+                let use_gpu_appearance = has_appearance
+                    && std::env::var_os("SPIRULA_GPU_APPEARANCE_FORWARD")
+                        .is_some_and(|value| value == "1");
+                #[cfg(test)]
+                let use_gpu_appearance =
+                    use_gpu_appearance || (has_appearance && appearance_fault.is_some());
+                let mut appearance_background = background_pattern
+                    .map_or(AppearanceBackground::Clear, AppearanceBackground::Pattern);
+                let mut options = options;
+                if use_gpu_appearance
+                    && let spirula_render::BackgroundPolicy::Constant(rgb) =
+                        options.forward.composite.background
+                {
+                    appearance_background =
+                        AppearanceBackground::Constant(rgb.map(|value| value as f32));
+                    options.forward.composite.background = spirula_render::BackgroundPolicy::Clear;
+                }
                 let can_use_device_loss = resident.is_some()
                     && !has_mask
                     && !alpha_weights.active()
@@ -3923,15 +3947,12 @@ impl NativeModelOwnerStep {
                 }
                 let appearance_started =
                     (has_appearance && ctx.stage_timing_active()).then(Instant::now);
-                let mut raw_rgb = if device_loss.is_some() {
-                    Vec::new()
-                } else {
-                    let image = forward.materialize_image(ctx, cancel)?;
-                    let mut rgb = frame_render_rgb(image, background_pattern, Vec::new(), cancel)?;
-                    prepare_owner_render_rgb_for_loss(&self.config, &mut rgb, host_left, cancel)?;
-                    rgb
-                };
-                if has_appearance {
+                if device_loss.is_none() {
+                    forward.materialize_image(ctx, cancel)?;
+                }
+                let mut raw_rgb = Vec::new();
+                let mut appearance_bridge_host = 0;
+                if use_gpu_appearance {
                     let peak = self
                         .appearance
                         .as_ref()
@@ -3944,10 +3965,10 @@ impl NativeModelOwnerStep {
                         )?;
                     let forward_live = Self::appearance_co_resident_rgb_live_bytes(
                         forward.retained_host_bytes(),
-                        raw_rgb.capacity(),
+                        0,
                         target.len(),
                     )?;
-                    self.admit_host_phase_budget(
+                    appearance_bridge_host = self.admit_host_phase_budget(
                         "appearance_forward_staging",
                         forward_live,
                         peak,
@@ -3956,13 +3977,87 @@ impl NativeModelOwnerStep {
                         cancel,
                     )?;
                 }
-                let raw_capacity = raw_rgb.capacity();
-                let loss_hold = appearance_training_forward(
-                    self.appearance.as_ref(),
-                    &mut raw_rgb,
-                    frame,
-                    cancel,
+                let storage = resolve_native_image_storage_from_config(
+                    self.config.quantization_level,
+                    self.config.color_shift_reg_weight,
                 )?;
+                let gpu_corrected = if use_gpu_appearance {
+                    crate::gpu_appearance_forward::try_appearance_bridge(
+                        ctx,
+                        AppearanceBridge {
+                            appearance: self.appearance.as_ref().expect("appearance"),
+                            image: forward.image(),
+                            background: appearance_background,
+                            frame_index: frame.frame_index,
+                            extent,
+                            storage,
+                            host_budget: appearance_bridge_host,
+                            gpu_budget: self.budgets.max_gpu_bytes,
+                            #[cfg(test)]
+                            fault: appearance_fault,
+                        },
+                        cancel,
+                    )?
+                } else {
+                    None
+                };
+                let ran_gpu_appearance = gpu_corrected.is_some();
+                if !ran_gpu_appearance && device_loss.is_none() {
+                    raw_rgb =
+                        frame_render_rgb(forward.image(), background_pattern, Vec::new(), cancel)?;
+                    if use_gpu_appearance
+                        && matches!(appearance_background, AppearanceBackground::Constant(_))
+                    {
+                        blend_appearance_background(
+                            forward.image(),
+                            &mut raw_rgb,
+                            appearance_background,
+                            cancel,
+                        )?;
+                    }
+                    prepare_owner_render_rgb_for_loss(
+                        &self.config,
+                        &mut raw_rgb,
+                        host_left,
+                        cancel,
+                    )?;
+                }
+                if has_appearance && !ran_gpu_appearance {
+                    let live = Self::appearance_co_resident_rgb_live_bytes(
+                        forward.retained_host_bytes(),
+                        raw_rgb.capacity(),
+                        target.len(),
+                    )?;
+                    let peak = self
+                        .appearance
+                        .as_ref()
+                        .expect("appearance")
+                        .layout()
+                        .runtime_forward_transient_peak_bytes(
+                            &self.config,
+                            frame.width,
+                            frame.height,
+                        )?;
+                    self.admit_host_phase_budget(
+                        "appearance_forward_staging",
+                        live,
+                        peak,
+                        allow_loader_cache_reclaim,
+                        &mut host_left,
+                        cancel,
+                    )?;
+                }
+                let raw_capacity = raw_rgb.capacity();
+                let loss_hold = if let Some(corrected) = gpu_corrected {
+                    Cow::Owned(corrected)
+                } else {
+                    appearance_training_forward(
+                        self.appearance.as_ref(),
+                        &mut raw_rgb,
+                        frame,
+                        cancel,
+                    )?
+                };
                 if let Some(started) = appearance_started {
                     ctx.record_host_stage_timing("owner_appearance_forward", started);
                 }
@@ -4170,22 +4265,43 @@ impl NativeModelOwnerStep {
                     )?;
                     raw_rgb = frame_render_rgb(
                         forward.image(),
-                        background_pattern,
+                        if ran_gpu_appearance {
+                            None
+                        } else {
+                            background_pattern
+                        },
                         replay_pixels,
                         cancel,
                     )?;
+                    if use_gpu_appearance
+                        && !ran_gpu_appearance
+                        && matches!(appearance_background, AppearanceBackground::Constant(_))
+                    {
+                        blend_appearance_background(
+                            forward.image(),
+                            &mut raw_rgb,
+                            appearance_background,
+                            cancel,
+                        )?;
+                    }
                     prepare_owner_render_rgb_for_loss(
                         &self.config,
                         &mut raw_rgb,
                         host_left,
                         cancel,
                     )?;
-                    appearance_training_replay(
-                        self.appearance.as_ref().expect("appearance"),
-                        &raw_rgb,
-                        frame,
-                        target,
-                    )?
+                    let app = self.appearance.as_ref().expect("appearance");
+                    if ran_gpu_appearance {
+                        blend_appearance_background(
+                            forward.image(),
+                            &mut raw_rgb,
+                            appearance_background,
+                            cancel,
+                        )?;
+                        appearance_gpu_bridge_replay(app, &raw_rgb, frame, target, storage, cancel)?
+                    } else {
+                        appearance_training_replay(app, &raw_rgb, frame, target)?
+                    }
                 } else {
                     drop(target);
                     Vec::new()
@@ -4207,7 +4323,11 @@ impl NativeModelOwnerStep {
                     self.config.overexposure_reg,
                     cancel,
                 )?;
-                apply_background_pattern_vjp(background_pattern, &mut loss.gradients, cancel)?;
+                apply_appearance_background_vjp(
+                    appearance_background,
+                    &mut loss.gradients,
+                    cancel,
+                )?;
                 drop(appearance_pre);
                 drop(raw_rgb);
                 let queue_color = resident.is_some()
@@ -5723,6 +5843,32 @@ fn appearance_training_replay(
     Ok(pre.into_flattened())
 }
 
+fn appearance_gpu_bridge_replay(
+    app: &crate::NativeDefaultAppearance,
+    raw_rgb: &[[f32; 3]],
+    frame: &LoadedRgbFrame,
+    mut pre: Vec<[f32; 3]>,
+    storage: crate::NativeImageStorageKind,
+    cancel: &CancelToken,
+) -> Result<Vec<f32>, DomainError> {
+    if !app.rgb_grid_enabled() {
+        return Ok(Vec::new());
+    }
+    pre.copy_from_slice(raw_rgb);
+    if app.ppisp_enabled() {
+        appearance_ppisp_in_place(app, app.slot_for_frame_index(frame.frame_index)?, &mut pre);
+    }
+    crate::native_image16::project_render_rgb_in_place(
+        storage,
+        &mut pre,
+        NativeImage16Budget {
+            max_host_bytes: u64::MAX,
+        },
+        cancel,
+    )?;
+    Ok(pre.into_flattened())
+}
+
 fn appearance_ppisp_in_place(
     app: &crate::NativeDefaultAppearance,
     slot: usize,
@@ -5796,7 +5942,8 @@ fn appearance_training_backward(
         return Ok(());
     }
     let raw_flat = raw_rgb.as_flattened();
-    let pre_bilagrid = if app.rgb_grid_enabled() && !app.ppisp_enabled() {
+    let pre_bilagrid = if app.rgb_grid_enabled() && !app.ppisp_enabled() && pre_bilagrid.is_empty()
+    {
         raw_flat
     } else {
         pre_bilagrid
@@ -6237,14 +6384,48 @@ fn apply_background_pattern_vjp(
     gradients: &mut [spirula_render::PixelGradient],
     cancel: &CancelToken,
 ) -> Result<(), DomainError> {
-    let Some(pattern) = pattern else {
+    apply_appearance_background_vjp(
+        pattern.map_or(AppearanceBackground::Clear, AppearanceBackground::Pattern),
+        gradients,
+        cancel,
+    )
+}
+
+fn blend_appearance_background(
+    image: &spirula_render::CompositeImage,
+    rgb: &mut [[f32; 3]],
+    background: AppearanceBackground,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    if matches!(background, AppearanceBackground::Clear) {
         return Ok(());
-    };
+    }
+    for (index, (pixel, source)) in rgb.iter_mut().zip(&image.pixels).enumerate() {
+        if index.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        let color = background.rgb_at(index);
+        let transmittance = source.transmittance as f32;
+        for (lane, bg) in pixel.iter_mut().zip(color) {
+            *lane += transmittance * bg;
+        }
+    }
+    cancel.check()
+}
+
+fn apply_appearance_background_vjp(
+    background: AppearanceBackground,
+    gradients: &mut [spirula_render::PixelGradient],
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    if matches!(background, AppearanceBackground::Clear) {
+        return Ok(());
+    }
     for (index, gradient) in gradients.iter_mut().enumerate() {
         if index.is_multiple_of(1024) {
             cancel.check()?;
         }
-        let bg = pattern.rgb_at(index);
+        let bg = background.rgb_at(index);
         let grad = gradient.rgb.map(|value| value as f32);
         let alpha = gradient.alpha as f32 - (grad[0] * bg[0] + grad[1] * bg[1] + grad[2] * bg[2]);
         if !alpha.is_finite() {
@@ -6464,6 +6645,259 @@ mod ablation_tests {
                     ..Default::default()
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn owner_c02_gpu_background_uses_unblended_half_and_replays_adjoint() {
+        use crate::gpu_appearance_forward::{TestAppearanceFault, try_appearance_bridge};
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let dataset = dataset();
+        let frame_index = dataset.split.train[0];
+        let frame = LoadedRgbFrame {
+            frame_index,
+            image_id: dataset.frames[frame_index].image_id,
+            width: 1,
+            height: 1,
+            path: Default::default(),
+            rgb: Vec::new(),
+        };
+        let config = TrainConfig {
+            quantization_level: 1,
+            use_fused_proj_bwd_optim: true,
+            use_ppisp: true,
+            use_bilateral_grid: true,
+            depth_supervision_weight: 0.0,
+            normal_supervision_weight: 0.0,
+            ..owner_config()
+        };
+        let mut app = crate::NativeDefaultAppearance::try_new(&config, &dataset, &cancel).unwrap();
+        let mut reference =
+            crate::NativeDefaultAppearance::try_new(&config, &dataset, &cancel).unwrap();
+        let mut image = test_rgb_image(&[[0.5002; 3]], 1, 1);
+        image.pixels[0].transmittance = 0.5;
+        let background = AppearanceBackground::Constant([0.0004; 3]);
+        let storage = crate::NativeImageStorageKind::Fp16Packed;
+        let run = |ctx: &mut GpuContext, image| {
+            try_appearance_bridge(
+                ctx,
+                AppearanceBridge {
+                    appearance: &app,
+                    image,
+                    background,
+                    frame_index,
+                    extent: (1, 1),
+                    storage,
+                    host_budget: 64 << 20,
+                    gpu_budget: 64 << 20,
+                    fault: None,
+                },
+                &cancel,
+            )
+        };
+        ctx.start_stage_timing().unwrap();
+        assert_eq!(run(&mut ctx, &image).unwrap().unwrap(), [[0.5; 3]]);
+        assert_eq!(
+            ctx.finish_stage_timing().unwrap().stages["appearance_forward"].calls,
+            2
+        );
+        let mut blended = frame_render_rgb(&image, None, Vec::new(), &cancel).unwrap();
+        crate::native_image16::project_render_rgb_in_place(
+            storage,
+            &mut blended,
+            NativeImage16Budget::default(),
+            &cancel,
+        )
+        .unwrap();
+        blend_appearance_background(&image, &mut blended, background, &cancel).unwrap();
+        assert_eq!(blended, [[0.5002; 3]]);
+        let pre =
+            appearance_gpu_bridge_replay(&app, &blended, &frame, vec![[0.0; 3]], storage, &cancel)
+                .unwrap();
+        assert_eq!(pre, [0.5; 3]);
+        let invalid = test_rgb_image(&[[65505.0, f32::NAN, 0.0]], 1, 1);
+        let error = run(&mut ctx, &invalid).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+        assert!(error.message().contains("render[0].0"));
+        assert!(error.message().contains("0x477fe100"));
+        let upstream = [0.1f32, -0.05, 0.025];
+        let mut gradients = [spirula_render::PixelGradient {
+            rgb: upstream.map(f64::from),
+            ..spirula_render::PixelGradient::ZERO
+        }];
+        appearance_training_backward(
+            Some(&mut app),
+            &mut gradients,
+            &blended,
+            &pre,
+            &frame,
+            &cancel,
+        )
+        .unwrap();
+        apply_appearance_background_vjp(background, &mut gradients, &cancel).unwrap();
+        let expected = reference
+            .backward_training_rgb(
+                &upstream,
+                &[0.5002; 3],
+                &[0.5; 3],
+                frame_index,
+                1,
+                1,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(
+            gradients[0].rgb,
+            expected
+                .as_slice()
+                .first_chunk::<3>()
+                .unwrap()
+                .map(f64::from)
+        );
+        let expected_alpha = -expected.iter().map(|value| value * 0.0004).sum::<f32>();
+        assert_eq!(gradients[0].alpha, f64::from(expected_alpha));
+        assert_eq!(app.staged_rgb_gradients(), reference.staged_rgb_gradients());
+        app.prepare_optim_step(&cancel).unwrap();
+        reference.prepare_optim_step(&cancel).unwrap();
+        app.publish_optim_step();
+        reference.publish_optim_step();
+        assert_eq!(app.ppisp_params, reference.ppisp_params);
+        assert_eq!(app.grid, reference.grid);
+        assert_eq!(app.ppisp_accum, reference.ppisp_accum);
+        assert_eq!(app.grid_accum, reference.grid_accum);
+
+        let prepared = PreparedDataset::prepare(dataset, &cancel).unwrap();
+        let capability = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(&prepared, config.clone(), capability),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            &cancel,
+        )
+        .unwrap();
+        owner.background = crate::formal_native_admission::NativeTrainingBackground::Constant(
+            spirula_render::BackgroundPolicy::Constant([0.2; 3]),
+        );
+        owner.next_appearance_fault = Some(TestAppearanceFault::Observe);
+        ctx.start_stage_timing().unwrap();
+        assert_eq!(
+            owner
+                .execute_gpu(&mut ctx, &cancel)
+                .unwrap()
+                .committed_trace_steps,
+            1
+        );
+        assert_eq!(
+            ctx.finish_stage_timing().unwrap().stages["appearance_forward"].calls,
+            2
+        );
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+
+    #[test]
+    fn owner_c02_gpu_faults_preserve_publication_and_reclaim_resources() {
+        use crate::gpu_appearance_forward::TestAppearanceFault;
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        for (fault, expected) in [
+            (TestAppearanceFault::Budget, ErrorCode::AllocationFailed),
+            (TestAppearanceFault::Cancel, ErrorCode::Canceled),
+            (TestAppearanceFault::Submit, ErrorCode::SubmitFailed),
+            (TestAppearanceFault::Timeout, ErrorCode::SubmitFailed),
+            (TestAppearanceFault::Lost, ErrorCode::DeviceLost),
+        ] {
+            let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    assert!(
+                        std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                        "{error:?}"
+                    );
+                    return;
+                }
+            };
+            let config = TrainConfig {
+                use_ppisp: true,
+                use_bilateral_grid: true,
+                depth_supervision_weight: 0.0,
+                normal_supervision_weight: 0.0,
+                ..owner_config()
+            };
+            let capability = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+            let mut owner = NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), capability),
+                config,
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                Default::default(),
+                &cancel,
+            )
+            .unwrap();
+            let model = format!("{:?}", owner.model());
+            let lifecycle = owner.lifecycle().owner_fingerprint();
+            let sampler = owner.sampler().clone();
+            let committed = owner.committed_trace_steps();
+            owner.next_appearance_fault = Some(fault);
+            assert_eq!(
+                owner
+                    .execute_gpu(&mut ctx, &CancelToken::new())
+                    .unwrap_err()
+                    .code(),
+                expected,
+                "{fault:?}"
+            );
+            assert!(owner.next_appearance_fault.is_none());
+            assert_eq!(format!("{:?}", owner.model()), model);
+            assert_eq!(owner.lifecycle().owner_fingerprint(), lifecycle);
+            assert_eq!(owner.sampler(), &sampler);
+            assert_eq!(owner.committed_trace_steps(), committed);
+            let pending = ctx.pending_resource_counts();
+            assert_eq!(
+                (
+                    pending.commands,
+                    pending.stagings,
+                    pending.buffers,
+                    pending.textures
+                ),
+                (0, 0, 0, 0)
+            );
+            if matches!(fault, TestAppearanceFault::Timeout) {
+                assert!(ctx.retained_submission_count() > 0);
+                assert!(ctx.resource_accounting().current_bytes > 0);
+                ctx.wait_retained_submissions(Some(std::time::Duration::from_secs(30)))
+                    .unwrap();
+            }
+            assert_eq!(ctx.retained_submission_count(), 0);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            if matches!(fault, TestAppearanceFault::Lost) {
+                ctx = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();
+            }
+            owner.next_appearance_fault = Some(TestAppearanceFault::Observe);
+            assert_eq!(
+                owner
+                    .execute_gpu(&mut ctx, &cancel)
+                    .unwrap()
+                    .committed_trace_steps,
+                committed + 1
+            );
         }
     }
 

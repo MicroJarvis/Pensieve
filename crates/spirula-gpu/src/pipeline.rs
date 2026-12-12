@@ -52,7 +52,24 @@ fn uses_resident_render_input(family: &str, entry: &str) -> bool {
             | ("raster-vjp", "raster_vjp_saved" | "raster_vjp_tile")
             | ("native-pixel-adjoint", "rgb" | "ssim")
             | ("native-loss-images", "pack")
+            | (
+                "native-appearance-forward",
+                "forward" | "diagnose" | "replay"
+            )
     )
+}
+
+fn render_uniform_bytes(family: &str, entry: &str) -> u64 {
+    match (family, entry) {
+        ("native-update", _) => 128,
+        ("native-appearance-forward", _) => 112,
+        ("native-ssim-bt" | "native-multiscale", _) => 64,
+        (
+            "view-color",
+            "view_color_projected" | "view_color_projected_raster" | "view_color_compact_raster",
+        ) => 48,
+        _ => AFFINE_U32_PARAMS_BYTES,
+    }
 }
 
 static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -534,18 +551,7 @@ impl GpuContext {
                                         ty: wgpu::BufferBindingType::Uniform,
                                         has_dynamic_offset: false,
                                         min_binding_size: std::num::NonZeroU64::new(
-                                            match (header.name.as_str(), desc.entry_point.as_str())
-                                            {
-                                                ("native-update", _) => 128,
-                                                ("native-ssim-bt" | "native-multiscale", _) => 64,
-                                                (
-                                                    "view-color",
-                                                    "view_color_projected"
-                                                    | "view_color_projected_raster"
-                                                    | "view_color_compact_raster",
-                                                ) => 48,
-                                                _ => 16,
-                                            },
+                                            render_uniform_bytes(&header.name, &desc.entry_point),
                                         ),
                                     },
                                     count: None,
@@ -1844,6 +1850,7 @@ impl GpuContext {
                     | ("compositing", 1, 1)
                     | ("raster-vjp", 1, 1)
                     | ("native-loss-images", 1, 1)
+                    | ("native-appearance-forward", 1, 1)
                     | ("native-update", 1, 1)
             )
         {
@@ -2127,20 +2134,8 @@ impl GpuContext {
             .wgpu_buffer(&output.id())
             .ok_or_else(|| gpu_lost("output gpu missing"))?;
 
-        let params_bytes = match (
-            pipeline.key().shader_name.as_str(),
-            pipeline.key().entry_point.as_str(),
-        ) {
-            ("native-update", _) => 128,
-            ("native-ssim-bt" | "native-multiscale", _) => 64,
-            (
-                "view-color",
-                "view_color_projected"
-                | "view_color_projected_raster"
-                | "view_color_compact_raster",
-            ) => 48,
-            _ => AFFINE_U32_PARAMS_BYTES,
-        };
+        let params_bytes =
+            render_uniform_bytes(&pipeline.key().shader_name, &pipeline.key().entry_point);
         if led.buffers[&params_buf.id()].size < params_bytes {
             return Err(range_err("compute params buffer smaller than family ABI"));
         }
