@@ -202,7 +202,8 @@ impl NativeTrainingWorker {
                         "GPU context must be settled before a worker step",
                     ));
                 }
-                if self.resident_enabled
+                let started = gpu.stage_timing_active().then(std::time::Instant::now);
+                let result = if self.resident_enabled
                     && self
                         .owner
                         .can_execute_resident_gpu(gpu, self.resident.is_none(), cancel)?
@@ -230,7 +231,11 @@ impl NativeTrainingWorker {
                     }
                     self.materialize_gpu_optimizer(gpu, cancel)?;
                     self.owner.execute_gpu(gpu, cancel)?
+                };
+                if let Some(started) = started {
+                    gpu.record_host_stage_timing("training_worker_step_host", started);
                 }
+                result
             }
             NativeTrainingWorkerBackend::Cpu => {
                 if self.resident.is_some() {

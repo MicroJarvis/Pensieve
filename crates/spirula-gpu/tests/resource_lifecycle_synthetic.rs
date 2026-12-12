@@ -67,6 +67,47 @@ fn stage_timing_without_gpu_timestamps_reports_host_measurements() {
 }
 
 #[test]
+fn stage_timing_reconciles_transfers_and_live_bytes_on_a_reused_context() {
+    let mut ctx = open_ctx();
+    let buffer = ctx
+        .create_buffer(BufferDesc {
+            label: ResourceLabel::parse("spirula:gpu:buffer:step-accounting").unwrap(),
+            size: 16,
+            usage: BufferUsage::COPY_SRC_DST,
+        })
+        .unwrap();
+
+    for _ in 0..2 {
+        let earlier = ctx.work_counters();
+        ctx.start_stage_timing().unwrap();
+        ctx.upload_buffer(&buffer, 0, &[42; 16]).unwrap();
+        let ticket = ctx.readback_buffer(&buffer, 0, 16).unwrap();
+        let submission = ctx.submit().unwrap();
+        ctx.wait(submission, None).unwrap();
+        assert_eq!(ctx.map_readback(&ticket).unwrap(), vec![42; 16]);
+        let report = ctx.finish_stage_timing().unwrap();
+        let delta = ctx.work_counters().since(earlier);
+        assert_eq!(report.work_counts["step_upload_bytes"], delta.upload_bytes);
+        assert_eq!(
+            report.work_counts["step_readback_bytes"],
+            delta.readback_bytes
+        );
+        assert_eq!(report.work_counts["step_submissions"], delta.submissions);
+        assert_eq!(report.work_counts["step_waits"], delta.waits);
+        assert_eq!(
+            report.work_counts["step_readback_maps"],
+            delta.readback_maps
+        );
+        assert_eq!(report.work_counts["ledger_allocations"], 2);
+        assert_eq!(report.work_counts["ledger_releases"], 2);
+        assert_eq!(report.work_counts["ledger_allocated_bytes"], 32);
+        assert_eq!(report.work_counts["ledger_released_bytes"], 32);
+        assert_eq!(report.work_counts["ledger_peak_live_bytes"], 48);
+        assert_eq!(report.work_counts["ledger_live_bytes_at_end"], 16);
+    }
+}
+
+#[test]
 fn synthetic_work_counters_track_resource_api_outcomes() {
     let mut ctx = open_ctx();
     let start = ctx.work_counters();

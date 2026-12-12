@@ -306,6 +306,19 @@ fn resident_codec_matches_cpu_packed_bytes_and_restores_rows() {
     }
 }
 
+#[test]
+fn resident_codec_timing_preserves_packed_bytes_and_bounds() {
+    let Some(mut ctx) = gpu() else { return };
+    ctx.start_stage_timing().unwrap();
+    check_codec(
+        &mut ctx,
+        Level1StorageLayout::try_new(521, 259, 15).unwrap(),
+    );
+    let report = ctx.finish_stage_timing().unwrap();
+    assert!(report.stages.contains_key("level1_codec"));
+    assert_eq!(report.dropped_passes, 0);
+}
+
 fn submit(ctx: &mut GpuContext) {
     let submission = ctx.submit().unwrap();
     ctx.wait(submission, Some(Duration::from_secs(30))).unwrap();

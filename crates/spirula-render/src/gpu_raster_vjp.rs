@@ -1544,15 +1544,29 @@ mod tests {
             DensifyAccumMode::None,
             None,
         ));
-        ctx.start_stage_timing().unwrap();
-        let tile = decode_rows(run(
+        let uncaptured = run(
             &mut ctx,
             Some((&state, state_bytes)),
             Some(tiles),
             false,
             DensifyAccumMode::None,
             None,
-        ));
+        );
+        ctx.start_stage_timing().unwrap();
+        let tile = run(
+            &mut ctx,
+            Some((&state, state_bytes)),
+            Some(tiles),
+            false,
+            DensifyAccumMode::None,
+            None,
+        );
+        let ordinary_counters = uncaptured.counters.unwrap();
+        let diagnostic_counters = tile.counters.unwrap();
+        assert_eq!(ordinary_counters[..4], diagnostic_counters[..4]);
+        assert_eq!(ordinary_counters[5..8], [0, 0, 0]);
+        let uncaptured = decode_rows(uncaptured);
+        let tile = decode_rows(tile);
         let timing = ctx.finish_stage_timing().unwrap();
         let visible_pixels = width * 8;
         for result in [&replay.raster, &saved.raster, &tile.raster] {
@@ -1585,7 +1599,7 @@ mod tests {
                 "{actual} != {expected}"
             );
         };
-        for result in [&saved, &tile] {
+        for result in [&saved, &uncaptured, &tile] {
             assert_eq!(result.refinement[0].contributing_pixels, visible_pixels);
             for (actual, expected) in result.raster.gradients.iter().zip(&replay.raster.gradients) {
                 for (actual, expected) in actual

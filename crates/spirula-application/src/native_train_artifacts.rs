@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use spirula_core::{CancelToken, DomainError, ErrorCode, TrainConfig};
-use spirula_gpu::GpuContext;
+use spirula_gpu::{DiagnosticKind, GpuContext};
 use spirula_io::atomic::{PublishOptions, publish_bytes};
 use spirula_render::NativeModelIdentity;
 use spirula_train::{
@@ -11,6 +11,47 @@ use spirula_train::{
 };
 
 use crate::native_owner_bridge::{NativeOwnerBridgeEvent, elapsed_ms, err};
+
+pub(crate) fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64) {
+    let since = ctx.diagnostic_stats().next_seq.saturating_sub(1);
+    match ctx.finish_stage_timing() {
+        Ok(report) => {
+            for event in ctx.filter_diagnostics(
+                since,
+                Some(DiagnosticKind::Info),
+                Some("spirula:gpu:timing:submission"),
+            ) {
+                if event.truncated {
+                    eprintln!("gpu-stage-timing step={step} truncated_submission_detail=true");
+                } else {
+                    eprintln!("gpu-stage-detail step={step} {}", event.message);
+                }
+            }
+            eprintln!(
+                "gpu-stage-timing step={step} gpu_timestamps={} dropped_passes={} context_peak_bytes={}",
+                report.gpu_timestamps,
+                report.dropped_passes,
+                ctx.resource_accounting().peak_bytes,
+            );
+            for (stage, timing) in report.stages {
+                let gpu_ns = timing
+                    .gpu_ns
+                    .map_or_else(|| "unavailable".to_owned(), |ns| format!("{ns:.0}"));
+                eprintln!(
+                    "gpu-stage-timing step={step} stage={stage} calls={} gpu_ns={gpu_ns} host_ns={}",
+                    timing.calls, timing.host_ns,
+                );
+            }
+            for (counter, count) in report.work_counts {
+                eprintln!("gpu-stage-timing step={step} counter={counter} count={count}");
+            }
+        }
+        Err(error) => eprintln!(
+            "gpu-stage-timing step={step} unavailable: {}",
+            error.message()
+        ),
+    }
+}
 
 #[derive(Debug)]
 pub struct HeldOutViewMetrics {

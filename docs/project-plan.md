@@ -37,6 +37,11 @@ C++/Rust 4 步与 48 步对照显示末步 loss 下降，同一留出帧 PSNR �
 FT4–FT7 在后续集成候选中通过短训和相关门禁。正式默认 medium 的 30,000 步运行停在第 6,529 步，
 FT8 仍待完成。执行顺序见[优先开发任务](phase-5/cpp-training-implementation-parity.md#优先开发任务)。
 
+2026-12-12，计算任务 [C00 分阶段计时与传输基线](phase-5/c00-step-baseline.md)已完成。
+冻结 Release 在 Apple M5 Max Metal 上通过默认 Truck 三组 300 步及百万普通与噪声短跑。
+逐提交对账和独立设备时间线已归档，真实 GPU 完整 verify 9/9 通过。
+下一项为任务队列中的 C01，P5-F02 继续收敛默认训练路径。
+
 FT4 的 FP32 RGB appearance 已通过 18 条固定 C++ 捕获回放与真实 GPU Truck
 4/48 步对照。同尺寸深度和法线监督在正式 Metal 训练中通过各自运行与
 共同运行的网格开关检查。FT4/FT6 集成候选保留默认 q1 和 fused 请求，

@@ -157,9 +157,9 @@ fn check(actual: &[f32], expected: &[f32], case: usize, name: &str) -> f32 {
     max
 }
 fn replay(gpu: bool, steps: u32) {
-    replay_mode(gpu, steps, false);
+    replay_mode(gpu, steps, false, false);
 }
-fn replay_mode(gpu: bool, steps: u32, device_bias: bool) {
+fn replay_mode(gpu: bool, steps: u32, device_bias: bool, timing: bool) {
     let fixture: Value = serde_json::from_str(match steps {
         0 => include_str!("../../../fixtures/train-optim/native-fp32.json"),
         29 => include_str!("../../../fixtures/train-optim/native-fp32-29.json"),
@@ -234,9 +234,13 @@ fn replay_mode(gpu: bool, steps: u32, device_bias: bool) {
             }
             config.scalar_step = c["step"].as_i64().unwrap() as i32 + round as i32;
             if gpu {
+                let ctx = ctx.as_mut().unwrap();
+                if timing {
+                    ctx.start_stage_timing().unwrap();
+                }
                 state
                     .update_gpu(
-                        ctx.as_mut().unwrap(),
+                        ctx,
                         &mut model,
                         &mut grad,
                         &radii,
@@ -245,6 +249,11 @@ fn replay_mode(gpu: bool, steps: u32, device_bias: bool) {
                         &cancel,
                     )
                     .unwrap();
+                if timing {
+                    let report = ctx.finish_stage_timing().unwrap();
+                    assert!(report.stages.contains_key("adam_update"));
+                    assert_eq!(report.dropped_passes, 0);
+                }
             } else if device_bias {
                 let steps = if config.per_splat_steps {
                     state.steps()[..layout.count].to_vec()
@@ -345,6 +354,11 @@ fn cpu_all_native_fp32_parameters_moments_colors_scores_and_visits() {
 fn gpu_all_native_fp32_parameters_moments_colors_scores_and_visits() {
     replay(true, 0);
 }
+
+#[test]
+fn gpu_timing_preserves_frozen_native_update_replay() {
+    replay_mode(true, 0, false, true);
+}
 #[test]
 fn cpu_native_100_update_trajectories() {
     replay(false, 100);
@@ -360,11 +374,11 @@ fn gpu_native_100_update_trajectories() {
 // boundary visible. This is GPU-assisted CPU validation, not a host-only claim.
 #[test]
 fn cpu_native_29_update_intermediate_trajectory() {
-    replay_mode(false, 29, true);
+    replay_mode(false, 29, true, false);
 }
 #[test]
 fn cpu_with_device_bias_100_update_trajectories() {
-    replay_mode(false, 100, true);
+    replay_mode(false, 100, true, false);
 }
 #[test]
 fn gpu_native_29_update_intermediate_trajectory() {

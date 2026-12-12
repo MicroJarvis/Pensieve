@@ -21,7 +21,7 @@ use spirula_train::{
 };
 
 use crate::native_train_artifacts::{
-    HeldOutEvaluation, NativeTrainArtifacts, eval_storage_error, model_hex,
+    HeldOutEvaluation, NativeTrainArtifacts, emit_gpu_stage_timing, eval_storage_error, model_hex,
 };
 
 /// Versioned bridge contract (not a TrainPlan schema).
@@ -776,6 +776,9 @@ fn run_bridge_inner(
     };
     let diagnostic_timing = artifacts.is_some()
         && std::env::var("SPIRULA_GPU_STAGE_TIMING").is_ok_and(|value| value == "1");
+    if diagnostic_timing && let Some(ctx) = ctx.as_mut() {
+        ctx.set_diagnostic_capacity(1024);
+    }
     let mut periodic_save_ms = 0_u64;
     let terminal = loop {
         if worker.run_complete() {
@@ -890,6 +893,10 @@ fn run_bridge_inner(
         }
 
         let step_started = Instant::now();
+        let step_offset_ns = diagnostic_timing.then(|| (step_started - started).as_nanos());
+        let schedule = diagnostic_timing
+            .then(|| worker.owner().peek_next_training_schedule(cancel).ok())
+            .flatten();
         let before = ctx
             .as_ref()
             .map(|ctx| (ctx.work_counters(), ctx.pipeline_cache_stats()));
@@ -921,6 +928,7 @@ fn run_bridge_inner(
                         retained_optimizer_device_bytes: worker.retained_optimizer_device_bytes(),
                     }
                 });
+                let growth = step.refinement.added != 0 || step.refinement.relocated != 0;
                 emit(step_committed_event(
                     steps_committed,
                     step,
@@ -930,6 +938,17 @@ fn run_bridge_inner(
                     worker.resident_fallback_reason(),
                 ));
                 if capture_started && let Some(ctx) = ctx.as_mut() {
+                    let (noise, refine_due) =
+                        schedule.map_or(("unavailable", "unavailable"), |s| {
+                            (
+                                if s.noise.enabled { "true" } else { "false" },
+                                if s.refinement.grows { "true" } else { "false" },
+                            )
+                        });
+                    let offset = step_offset_ns.expect("timing enabled");
+                    eprintln!(
+                        "gpu-stage-timing step={steps_committed} start_offset_ns={offset} noise={noise} refine_due={refine_due} growth={growth} splats={splats}"
+                    );
                     emit_gpu_stage_timing(ctx, steps_committed);
                     eprintln!(
                         "gpu-stage-timing step={steps_committed} host_model_bytes={} host_optimizer_bytes={}",
@@ -1022,35 +1041,6 @@ fn run_bridge_inner(
         terminal,
         events,
     })
-}
-
-fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64) {
-    match ctx.finish_stage_timing() {
-        Ok(report) => {
-            eprintln!(
-                "gpu-stage-timing step={step} gpu_timestamps={} dropped_passes={} context_peak_bytes={}",
-                report.gpu_timestamps,
-                report.dropped_passes,
-                ctx.resource_accounting().peak_bytes,
-            );
-            for (stage, timing) in report.stages {
-                let gpu_ns = timing
-                    .gpu_ns
-                    .map_or_else(|| "unavailable".to_owned(), |ns| format!("{ns:.0}"));
-                eprintln!(
-                    "gpu-stage-timing step={step} stage={stage} calls={} gpu_ns={gpu_ns} host_ns={}",
-                    timing.calls, timing.host_ns,
-                );
-            }
-            for (counter, count) in report.work_counts {
-                eprintln!("gpu-stage-timing step={step} counter={counter} count={count}");
-            }
-        }
-        Err(error) => eprintln!(
-            "gpu-stage-timing step={step} unavailable: {}",
-            error.message()
-        ),
-    }
 }
 
 fn started_event(

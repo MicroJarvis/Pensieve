@@ -27,6 +27,9 @@ MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常�
 配置化入口的默认常驻路径，保留 refinement、deficit 和多帧的宿主评分。
 [T05](t05-q0-raster-backward.md)复验 ballot、shuffle 和原光栅反向，
 保留默认实现与两个候选诊断开关。
+[C00](c00-step-baseline.md)归档默认 Truck 300 步计时、逐提交传输对账、
+百万普通与噪声复跑和独立 Metal 时间线。Elon 的四项评审意见已修订并复验，
+冻结构建的完整门禁为 9/9。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

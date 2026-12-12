@@ -753,26 +753,36 @@ mod tests {
                 tiles_y: 1,
                 raster_tests: 0,
             };
-            ctx.start_stage_timing().unwrap();
-            let sorted = GpuSortRaster::encode_device_with_radix_pass(
-                &mut ctx,
-                &tiles,
-                SortRasterOptions::default(),
-                &cancel,
-                batch_radix,
-            )
-            .unwrap();
             let key_bytes = 16 * u64::from(count);
-            let ranges = ctx
-                .readback_buffer(
-                    &sorted,
-                    32 + key_bytes + 64 * u64::from(count.div_ceil(64)),
-                    8 * u64::from(tiles_x),
+            let replay = |ctx: &mut GpuContext| {
+                let sorted = GpuSortRaster::encode_device_with_radix_pass(
+                    ctx,
+                    &tiles,
+                    SortRasterOptions::default(),
+                    &cancel,
+                    batch_radix,
                 )
                 .unwrap();
-            let keys = (count > 0).then(|| ctx.readback_buffer(&sorted, 32, key_bytes).unwrap());
-            let ranges = wait_map(&mut ctx, &ranges).unwrap();
+                let ranges = ctx
+                    .readback_buffer(
+                        &sorted,
+                        32 + key_bytes + 64 * u64::from(count.div_ceil(64)),
+                        8 * u64::from(tiles_x),
+                    )
+                    .unwrap();
+                let keys =
+                    (count > 0).then(|| ctx.readback_buffer(&sorted, 32, key_bytes).unwrap());
+                let ranges = wait_map(ctx, &ranges).unwrap();
+                let keys = keys.map(|ticket| ctx.map_readback(&ticket).unwrap());
+                (ranges, keys)
+            };
+            let uninstrumented = replay(&mut ctx);
+            ctx.start_stage_timing().unwrap();
+            let instrumented = replay(&mut ctx);
             let timing = ctx.finish_stage_timing().unwrap();
+            assert_eq!(instrumented, uninstrumented);
+            let (ranges, keys) = instrumented;
+            assert_eq!(timing.work_counts["sort_pairs"], u64::from(count));
             let rounds = if count == 0 {
                 0
             } else {
@@ -797,8 +807,7 @@ mod tests {
                 timing.work_counts.get("sort_subgroup_pairs").copied(),
                 (supports_candidate && count > 0).then_some(u64::from(count)),
             );
-            if let Some(keys) = keys {
-                let bytes = ctx.map_readback(&keys).unwrap();
+            if let Some(bytes) = keys {
                 for (expected, actual) in expected.iter().zip(bytes.as_chunks::<16>().0) {
                     let actual = actual.as_chunks::<4>().0;
                     assert!(

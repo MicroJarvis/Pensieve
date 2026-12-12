@@ -269,6 +269,7 @@ fn resident_training_uses_device_rows_for_masked_forward_and_sync_backward() {
     assert!(NativeRenderer::forward_cpu(&resident_request, options, &cancel).is_err());
 
     let resident_request = make_request(1, true);
+    let (uncaptured, uncaptured_gradients) = run(&mut ctx, &resident_request, None);
     let before = ctx.work_counters();
     let live_before = ctx.resource_accounting().current_bytes;
     ctx.start_stage_timing().unwrap();
@@ -279,6 +280,8 @@ fn resident_training_uses_device_rows_for_masked_forward_and_sync_backward() {
     let after = ctx.work_counters();
     assert_eq!(after.submissions - before.submissions, 2);
     assert_eq!(direct.image(), expected.image());
+    assert_eq!(direct.image(), uncaptured.image());
+    assert!(direct.normalized_radii().eq(uncaptured.normalized_radii()));
     assert!(direct.normalized_radii().eq(expected.normalized_radii()));
     direct
         .validate_for_source(&resident_request, &cancel)
@@ -299,6 +302,12 @@ fn resident_training_uses_device_rows_for_masked_forward_and_sync_backward() {
     )
     .unwrap();
     for (expected, actual) in all_gradients(&expected_gradients)
+        .into_iter()
+        .zip(all_gradients(&direct_gradients))
+    {
+        assert!((actual - expected).abs() < 3e-5 + 3e-4 * expected.abs());
+    }
+    for (expected, actual) in all_gradients(&uncaptured_gradients)
         .into_iter()
         .zip(all_gradients(&direct_gradients))
     {

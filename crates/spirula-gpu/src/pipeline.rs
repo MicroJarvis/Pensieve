@@ -1326,13 +1326,20 @@ impl GpuContext {
         let second_gpu = led
             .wgpu_buffer(&second.id())
             .ok_or_else(|| gpu_lost("radix state gpu missing"))?;
+        let encoder_label =
+            self.stage_encoder_label("spirula:gpu:encoder:sort-radix", "sort_radix_pass");
+        let pass_label = if self.stage_timing_active() {
+            encoder_label.as_ref()
+        } else {
+            "spirula:gpu:compute:sort-radix"
+        };
         let encode = || {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("spirula:gpu:encoder:sort-radix"),
+                label: Some(&encoder_label),
             });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("spirula:gpu:compute:sort-radix"),
+                    label: Some(pass_label),
                     timestamp_writes: self
                         .stage_timing
                         .as_ref()
@@ -2191,12 +2198,21 @@ impl GpuContext {
                     layout: &bind_layout,
                     entries: &entries,
                 });
+                let encoder_label = self.stage_encoder_label(
+                    "spirula:gpu:encoder:render-three-buffer",
+                    timing.map_or("unclassified-compute", |(stage, _)| stage),
+                );
+                let pass_label = if self.stage_timing_active() {
+                    encoder_label.as_ref()
+                } else {
+                    "spirula:gpu:compute:render-three-buffer"
+                };
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("spirula:gpu:encoder:render-three-buffer"),
+                    label: Some(&encoder_label),
                 });
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("spirula:gpu:compute:render-three-buffer"),
+                        label: Some(pass_label),
                         timestamp_writes: timing.and_then(|_| {
                             self.stage_timing
                                 .as_ref()

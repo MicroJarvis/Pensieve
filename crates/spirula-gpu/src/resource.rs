@@ -538,6 +538,7 @@ struct SubmissionEntry {
 
 pub(crate) struct ResourceLedger {
     pub tracker: AccountedBytesTracker,
+    timing: Option<crate::timing::ResourceTiming>,
     pub budget_limit: Option<u64>,
     context_id: ContextId,
     generation: ContextGeneration,
@@ -561,6 +562,7 @@ impl ResourceLedger {
     pub(crate) fn new(context_id: ContextId, generation: ContextGeneration) -> Self {
         Self {
             tracker: AccountedBytesTracker::new(),
+            timing: None,
             budget_limit: None,
             context_id,
             generation,
@@ -593,6 +595,7 @@ impl ResourceLedger {
     }
 
     pub(crate) fn invalidate_all(&mut self) {
+        self.timing = None;
         self.invalidated = true;
         self.pending_commands.clear();
         self.pending_staging.clear();
@@ -650,7 +653,29 @@ impl ResourceLedger {
 
     fn reserve(&mut self, bytes: u64) -> Result<(), DomainError> {
         self.preflight_or_err(bytes)?;
-        self.tracker.allocate(bytes)
+        self.tracker.allocate(bytes)?;
+        if let Some(timing) = &mut self.timing {
+            timing.allocate(bytes, self.tracker.current_bytes());
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: u64) {
+        if self.tracker.free(bytes).is_ok()
+            && let Some(timing) = &mut self.timing
+        {
+            timing.release(bytes, self.tracker.current_bytes());
+        }
+    }
+
+    pub(crate) fn start_resource_timing(&mut self) {
+        self.timing = Some(crate::timing::ResourceTiming::new(
+            self.tracker.current_bytes(),
+        ));
+    }
+
+    pub(crate) fn take_resource_timing(&mut self) -> Option<crate::timing::ResourceTiming> {
+        self.timing.take()
     }
 
     fn on_buffer_handle_dropped(&mut self, id: u64) {
@@ -682,14 +707,14 @@ impl ResourceLedger {
     fn reclaim_buffer(&mut self, id: u64) {
         if let Some(mut entry) = self.buffers.remove(&id) {
             entry.gpu = None;
-            let _ = self.tracker.free(entry.accounted);
+            self.release(entry.accounted);
         }
     }
 
     fn reclaim_texture(&mut self, id: u64) {
         if let Some(mut entry) = self.textures.remove(&id) {
             entry.gpu = None;
-            let _ = self.tracker.free(entry.accounted);
+            self.release(entry.accounted);
         }
     }
 
@@ -712,7 +737,7 @@ impl ResourceLedger {
     fn free_staging(&mut self, staging_id: u64) {
         if let Some(mut st) = self.stagings.remove(&staging_id) {
             st.gpu = None;
-            let _ = self.tracker.free(st.accounted);
+            self.release(st.accounted);
         }
     }
 
@@ -1101,7 +1126,7 @@ impl GpuContext {
                     Err(e) => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(desc.size);
+                        led.release(desc.size);
                         drop(led);
                         return Err(self.fail_gpu(
                             e,
@@ -1230,7 +1255,7 @@ impl GpuContext {
                     Err(e) => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(accounted);
+                        led.release(accounted);
                         drop(led);
                         return Err(self.fail_gpu(
                             e,
@@ -1339,7 +1364,7 @@ impl GpuContext {
                     Err(e) => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(size);
+                        led.release(size);
                         drop(led);
                         return Err(self.fail_gpu(
                             e,
@@ -1357,7 +1382,7 @@ impl GpuContext {
                         Err(e) => {
                             let current = led.tracker.current_bytes();
                             let budget = led.budget_limit;
-                            let _ = led.tracker.free(size);
+                            led.release(size);
                             drop(led);
                             return Err(self.fail_gpu(
                                 submit_err(format!("map upload staging failed: {e}")),
@@ -1378,7 +1403,7 @@ impl GpuContext {
                     _ => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(size);
+                        led.release(size);
                         drop(led);
                         return Err(self.fail_gpu(
                             gpu_lost("buffer gpu storage missing"),
@@ -1390,8 +1415,10 @@ impl GpuContext {
                         ));
                     }
                 };
+                let encoder_label =
+                    self.stage_encoder_label("spirula:gpu:encoder:upload-buffer", "upload-buffer");
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("spirula:gpu:encoder:upload-buffer"),
+                    label: Some(&encoder_label),
                 });
                 encoder.copy_buffer_to_buffer(&staging, 0, dst, offset, size);
                 led.pending_commands.push(PendingGpuCommand {
@@ -1490,8 +1517,10 @@ impl GpuContext {
             crate::diagnostics::ScopeClass::Resource,
             None,
             || {
+                let encoder_label =
+                    self.stage_encoder_label("spirula:gpu:encoder:copy-buffer", "copy-buffer");
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("spirula:gpu:encoder:copy-buffer"),
+                    label: Some(&encoder_label),
                 });
                 encoder.copy_buffer_to_buffer(&src, source_offset, &dst, destination_offset, size);
                 encoder.finish()
@@ -1580,7 +1609,7 @@ impl GpuContext {
                     Err(e) => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(padded);
+                        led.release(padded);
                         drop(led);
                         return Err(self.fail_gpu(
                             e,
@@ -1598,7 +1627,7 @@ impl GpuContext {
                         Err(e) => {
                             let current = led.tracker.current_bytes();
                             let budget = led.budget_limit;
-                            let _ = led.tracker.free(padded);
+                            led.release(padded);
                             drop(led);
                             return Err(self.fail_gpu(
                                 submit_err(format!("map texture upload staging failed: {e}")),
@@ -1619,7 +1648,7 @@ impl GpuContext {
                     _ => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(padded);
+                        led.release(padded);
                         drop(led);
                         return Err(self.fail_gpu(
                             gpu_lost("texture gpu storage missing"),
@@ -1631,8 +1660,10 @@ impl GpuContext {
                         ));
                     }
                 };
+                let encoder_label = self
+                    .stage_encoder_label("spirula:gpu:encoder:upload-texture", "upload-texture");
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("spirula:gpu:encoder:upload-texture"),
+                    label: Some(&encoder_label),
                 });
                 encoder.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
@@ -1769,7 +1800,7 @@ impl GpuContext {
                     Err(e) => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(size);
+                        led.release(size);
                         drop(led);
                         return Err(self.fail_gpu(
                             e,
@@ -1786,7 +1817,7 @@ impl GpuContext {
                     _ => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(size);
+                        led.release(size);
                         drop(led);
                         return Err(self.fail_gpu(
                             gpu_lost("buffer gpu storage missing"),
@@ -1798,8 +1829,10 @@ impl GpuContext {
                         ));
                     }
                 };
+                let encoder_label = self
+                    .stage_encoder_label("spirula:gpu:encoder:readback-buffer", "readback-buffer");
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("spirula:gpu:encoder:readback-buffer"),
+                    label: Some(&encoder_label),
                 });
                 encoder.copy_buffer_to_buffer(src, offset, &staging, 0, size);
                 led.pending_commands.push(PendingGpuCommand {
@@ -1829,7 +1862,7 @@ impl GpuContext {
                     _ => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(size);
+                        led.release(size);
                         drop(led);
                         return Err(self.fail_gpu(
                             gpu_lost("buffer gpu storage missing"),
@@ -1927,7 +1960,7 @@ impl GpuContext {
                     Err(e) => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(padded);
+                        led.release(padded);
                         drop(led);
                         return Err(self.fail_gpu(
                             e,
@@ -1944,7 +1977,7 @@ impl GpuContext {
                     _ => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(padded);
+                        led.release(padded);
                         drop(led);
                         return Err(self.fail_gpu(
                             gpu_lost("texture gpu storage missing"),
@@ -1956,8 +1989,12 @@ impl GpuContext {
                         ));
                     }
                 };
+                let encoder_label = self.stage_encoder_label(
+                    "spirula:gpu:encoder:readback-texture",
+                    "readback-texture",
+                );
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("spirula:gpu:encoder:readback-texture"),
+                    label: Some(&encoder_label),
                 });
                 encoder.copy_texture_to_buffer(
                     wgpu::TexelCopyTextureInfo {
@@ -2005,7 +2042,7 @@ impl GpuContext {
                     _ => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        let _ = led.tracker.free(padded);
+                        led.release(padded);
                         drop(led);
                         return Err(self.fail_gpu(
                             gpu_lost("texture gpu storage missing"),
@@ -2050,6 +2087,7 @@ impl GpuContext {
 
     /// Submit all pending encoded copies. Does not wait.
     pub fn submit(&mut self) -> Result<SubmissionHandle, DomainError> {
+        let timing = self.stage_timing_active().then(std::time::Instant::now);
         self.require_live()?;
         // Synthetic probes fail *before* mutating pending→inflight ownership.
         if self.take_submit_inject() {
@@ -2153,6 +2191,16 @@ impl GpuContext {
             )
         });
 
+        if let (Some(started), Some(capture)) = (timing, &mut self.stage_timing)
+            && latched_failure.is_none()
+        {
+            let readbacks = staging_ids.iter().copied().filter(|id| {
+                led.stagings
+                    .get(id)
+                    .is_some_and(|staging| matches!(staging.kind, StagingKind::Readback { .. }))
+            });
+            capture.mark_submitted(sub_id, self.work_counters.upload_bytes, readbacks, started);
+        }
         led.submissions.insert(
             sub_id,
             SubmissionEntry {
@@ -2166,12 +2214,11 @@ impl GpuContext {
         );
         drop(led);
 
-        if let Some(capture) = &mut self.stage_timing {
-            if latched_failure.is_some() {
-                self.stage_timing = None;
-            } else {
-                capture.mark_submitted();
-            }
+        if latched_failure.is_some() && self.stage_timing.take().is_some() {
+            self.ledger_arc()
+                .lock()
+                .expect("ledger")
+                .take_resource_timing();
         }
         let handle = SubmissionHandle {
             context_id: self.id(),
@@ -2212,8 +2259,14 @@ impl GpuContext {
         submission: SubmissionHandle,
         timeout: Option<Duration>,
     ) -> Result<(), DomainError> {
+        let timing = self
+            .stage_timing_active()
+            .then(|| (submission.id, Instant::now()));
         self.wait_submission(submission, timeout)?;
         self.work_counters.waits = self.work_counters.waits.saturating_add(1);
+        if let (Some((id, started)), Some(capture)) = (timing, &mut self.stage_timing) {
+            capture.record_wait(id, started);
+        }
         Ok(())
     }
 
@@ -2358,7 +2411,7 @@ impl GpuContext {
                         // drop after wait
                         let accounted = st.accounted;
                         st.gpu = None;
-                        let _ = led.tracker.free(accounted);
+                        led.release(accounted);
                         led.stagings.remove(&sid);
                     }
                     StagingKind::Readback { .. } => {
@@ -2366,7 +2419,7 @@ impl GpuContext {
                         if submission_failed || st.abandon_when_complete {
                             let accounted = st.accounted;
                             st.gpu = None;
-                            let _ = led.tracker.free(accounted);
+                            led.release(accounted);
                             led.stagings.remove(&sid);
                         } else {
                             st.mapped_ready = true;
@@ -2424,6 +2477,7 @@ impl GpuContext {
     /// abandon (Drop), definitive post-GPU map failure that retires the staging,
     /// or context teardown.
     pub fn map_readback(&mut self, ticket: &ReadbackTicket) -> Result<Vec<u8>, DomainError> {
+        let timing = self.stage_timing_active().then(std::time::Instant::now);
         self.require_live()?;
         if ticket.inner.consumed.load(Ordering::SeqCst) {
             return Err(inp(
@@ -2527,7 +2581,7 @@ impl GpuContext {
                         buf.unmap();
                         let mut led = self.resource_ledger.lock().expect("ledger");
                         if let Some(st) = led.stagings.remove(&staging_id) {
-                            let _ = led.tracker.free(st.accounted);
+                            led.release(st.accounted);
                         }
                         ticket.inner.consumed.store(true, Ordering::SeqCst);
                         data
@@ -2584,7 +2638,7 @@ impl GpuContext {
                         // Definitive map failure after GPU copy complete: retire staging.
                         let mut led = self.resource_ledger.lock().expect("ledger");
                         if let Some(st) = led.stagings.remove(&staging_id) {
-                            let _ = led.tracker.free(st.accounted);
+                            led.release(st.accounted);
                         }
                         ticket.inner.consumed.store(true, Ordering::SeqCst);
                         // buf drops without unmap if never mapped — ok for failed map_async
@@ -2617,7 +2671,7 @@ impl GpuContext {
                 }
                 let accounted = st.accounted;
                 led.stagings.remove(&staging_id);
-                let _ = led.tracker.free(accounted);
+                led.release(accounted);
                 ticket.inner.consumed.store(true, Ordering::SeqCst);
                 data
             }
@@ -2641,6 +2695,9 @@ impl GpuContext {
             .readback_bytes
             .saturating_add(payload.len() as u64);
         self.work_counters.readback_maps = self.work_counters.readback_maps.saturating_add(1);
+        if let (Some(start), Some(capture)) = (timing, &mut self.stage_timing) {
+            capture.record_map(staging_id, payload.len() as u64, start);
+        }
         Ok(payload)
     }
 

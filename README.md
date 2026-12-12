@@ -54,6 +54,9 @@ validation into Adam publication.
 backward kernel after testing ballot and shuffle variants on Metal.
 [T06](docs/phase-1/t06-unsafe-audit.md) limits workspace unsafe exceptions to
 the audited platform calls in production and tests.
+[C00](docs/phase-5/c00-step-baseline.md) records the default-medium Truck
+300-step baseline, per-submission transfer and synchronization counts,
+and an independent Metal timeline. The next compute task is C01.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.
