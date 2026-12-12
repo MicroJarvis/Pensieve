@@ -363,6 +363,10 @@ Q0 光栅反向优化。Truck 固定视角 Q0 的 3,000 步正常训练耗时为
 C++ 42.485 s。任务详情和验收见[优先开发任务](phase-5/cpp-training-implementation-parity.md#优先开发任务)。
 真实 GPU 验证串行，FT8 继续使用首次训练质量门槛。正式 refinement、恢复及整程配对仍待验收。
 
+[T01 Q1 常驻准入](phase-5/t01-q1-resident-admission.md)为符合 B1、预算、
+延迟发布及调度条件的配置化 GPU 步骤启用默认常驻。默认噪声、裁剪与
+refinement 的调度衔接由 T02 验收。
+
 ### Phase 6：CLI 与 Slint 应用壳
 
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |

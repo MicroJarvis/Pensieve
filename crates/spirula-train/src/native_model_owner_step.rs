@@ -1997,8 +1997,7 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<bool, DomainError> {
         let fits_device = if let Some(quant) = &self.quant_storage {
-            self.deferred_optimizer_publication
-                && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1")
+            self.allows_level1_resident_publication()
                 && ResidentState::fits_device_level1(
                     ctx,
                     &self.model,
@@ -2028,6 +2027,11 @@ impl NativeModelOwnerStep {
                 || schedule.noise.enabled)
     }
 
+    fn allows_level1_resident_publication(&self) -> bool {
+        self.deferred_optimizer_publication
+            && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_none_or(|value| value == "1")
+    }
+
     pub(crate) fn resident_fallback_reason(
         &self,
         cancel: &CancelToken,
@@ -2039,9 +2043,8 @@ impl NativeModelOwnerStep {
         if schedule.noise.enabled {
             return Ok(Some(ResidentFallbackReason::RequiresMcmcNoise));
         }
-        let level1_resident = self.quant_storage.is_some()
-            && self.deferred_optimizer_publication
-            && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1");
+        let level1_resident =
+            self.quant_storage.is_some() && self.allows_level1_resident_publication();
         if !level1_resident
             && ((self.config.refine_every > 0 && schedule.refinement.ongoing)
                 || self.hard_size_clip(schedule).is_some())
@@ -7845,9 +7848,16 @@ mod ablation_tests {
         owner
             .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
             .unwrap();
-        if std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1") {
+        if owner.allows_level1_resident_publication() {
             let mut owner = make_owner(&config);
             owner.enable_deferred_optimizer_publication();
+            let gpu_budget = owner.budgets.max_gpu_bytes;
+            assert!(owner.can_execute_resident_gpu(&ctx, true, &cancel).unwrap());
+            owner.budgets.max_gpu_bytes = 1;
+            assert!(!owner.can_execute_resident_gpu(&ctx, true, &cancel).unwrap());
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            assert_eq!(owner.lifecycle.logical_step(), 0);
+            owner.budgets.max_gpu_bytes = gpu_budget;
             for _ in 0..2 {
                 owner
                     .execute_resident_gpu(&mut state, &mut ctx, &cancel)

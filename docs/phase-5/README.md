@@ -16,6 +16,9 @@ FP32/Q1 状态执行提交。历史参数仍保留在显式 `--out` 路径；`tr
 `NativeTrainingWorker::try_new` 也在 owner 分配前重复执行同一计划、输入身份和预算预检，
 因此直接调用 owner 构造器不会绕过默认入口的准入边界。
 
+[T01 Q1 常驻准入](t01-q1-resident-admission.md)默认启用符合条件的 Q1 B1
+步骤，保留显式 staged 对照。验收覆盖正式 CLI 提交、预算拒绝和调度回退。
+
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。
 **2026-11-15 调整**：不再开发 Python 评测工具；直接编译、运行正常 Spirula

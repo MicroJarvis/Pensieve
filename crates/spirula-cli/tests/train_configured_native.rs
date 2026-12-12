@@ -17,8 +17,11 @@ fn tiny_colmap() -> PathBuf {
 }
 
 fn run(args: &[&str], budget: Duration) -> Output {
-    let mut child = Command::new(spirula_bin())
-        .args(args)
+    run_command(Command::new(spirula_bin()).args(args), budget)
+}
+
+fn run_command(command: &mut Command, budget: Duration) -> Output {
+    let mut child = command
         .env("SPIRULA_ERROR_CODES", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -37,6 +40,73 @@ fn run(args: &[&str], budget: Duration) -> Output {
             }
         }
     }
+}
+
+#[test]
+fn configured_medium_q1_defaults_to_resident_and_can_run_staged() {
+    let dataset = tiny_colmap();
+    let dir = temp_dir("medium-q1");
+    let config = dir.join("medium.json");
+    write_supported_config(&config);
+    let body = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"quantization_level\": 0", "\"quantization_level\": 1")
+        .replace(
+            "\"use_fused_proj_bwd_optim\": false",
+            "\"use_fused_proj_bwd_optim\": true",
+        )
+        .replace(
+            "\"cap_max\": 64,",
+            &format!(
+                "\"cap_max\": 64, \"max_train_batch_size\": 1, \"view_sampling\": \"uniform\",\
+                 \"output_dir_prefix\": {dir:?}, \"output_dir_name\": \"output\","
+            ),
+        );
+    fs::write(&config, body).unwrap();
+
+    for expected_resident in [true, false] {
+        let mut command = Command::new(spirula_bin());
+        command
+            .args([
+                "train",
+                "--dataset",
+                dataset.to_str().unwrap(),
+                "--config",
+                config.to_str().unwrap(),
+                "--steps",
+                "2",
+                "--seed",
+                "42",
+            ])
+            .env_remove("SPIRULA_RESIDENT_DENSE_PUBLICATION");
+        if expected_resident {
+            command.env_remove("SPIRULA_RESIDENT_LEVEL1");
+        } else {
+            command.env("SPIRULA_RESIDENT_LEVEL1", "0");
+        }
+        let out = run_command(&mut command, Duration::from_secs(180));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(1)
+            && stderr.contains("SP-GPU-001")
+            && std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none()
+        {
+            break;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+        eprintln!("{stdout}");
+        let steps: Vec<_> = stdout
+            .lines()
+            .filter(|line| json_event_name(line) == Some("StepCommitted"))
+            .collect();
+        assert_eq!(steps.len(), 2, "{stdout}");
+        for step in steps {
+            let retained = json_f64_field(step, "retained_optimizer_device_bytes").unwrap();
+            assert_eq!(retained > 0.0, expected_resident, "{step}");
+            assert!(step.contains("\"resident_fallback_reason\":null"), "{step}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 fn json_event_name(line: &str) -> Option<&str> {

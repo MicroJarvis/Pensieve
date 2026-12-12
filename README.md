@@ -39,6 +39,9 @@ per-stage parity follows.
 
 FT0 is frozen at `bf62618` and integrated by `82b1546` with three complete C++ runs and the
 [quality gate](docs/phase-5/ft0-quality-gate.md).
+[T01](docs/phase-5/t01-q1-resident-admission.md) enables Q1 optimizer residency
+by default for eligible configured GPU steps. Steps that require staged
+training continue to report their scheduling fallback.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.
