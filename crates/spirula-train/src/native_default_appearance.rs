@@ -9,8 +9,8 @@ use spirula_io::colmap::ParsedDataset;
 use std::collections::BTreeMap;
 
 use crate::fixed_appearance_vjp::{
-    FixedAppearanceVjpOutput, apply_ppisp_no_crf_no_vig_pixel, fixed_appearance_forward_cpu,
-    fixed_appearance_vjp_cpu, rgb_bilagrid_ppisp_forward, rgb_bilagrid_ppisp_vjp,
+    appearance_ppisp_no_crf_no_vig_vjp, apply_ppisp_no_crf_no_vig_pixel,
+    fixed_appearance_forward_cpu, rgb_bilagrid_ppisp_forward, rgb_bilagrid_ppisp_vjp_from,
 };
 use crate::native_appearance_optim::{
     adagrad_step, bilagrid_ppisp_tv_grads_slot, ppisp_no_crf_no_vig_mean_reg_grads,
@@ -622,10 +622,9 @@ impl NativeDefaultAppearance {
             return Ok(corrected);
         }
         if self.enabled_rgb_grid && !self.enabled_ppisp {
-            let pre = raw_rgb.to_vec();
             let mut corrected = vec![0.0f32; n];
             rgb_bilagrid_ppisp_forward(
-                &pre,
+                raw_rgb,
                 &self.grid,
                 slot_i,
                 height,
@@ -636,7 +635,6 @@ impl NativeDefaultAppearance {
                 self.layout.grid_w,
                 &mut corrected,
             );
-            let _ = pre;
             return Ok(corrected);
         }
         let (_, corrected) = fixed_appearance_forward_cpu(
@@ -671,6 +669,57 @@ impl NativeDefaultAppearance {
             return Ok(loss_grad.to_vec());
         }
         let slot = self.slot_for_frame_index(frame_index)?;
+        if self.enabled_rgb_grid {
+            assert_eq!(loss_grad.len(), height * width * 3);
+        }
+        let loss_pixels = loss_grad.as_chunks::<3>().0;
+        self.backward_training_rgb_from(
+            |index| loss_pixels[index],
+            raw_rgb,
+            pre_bilagrid,
+            slot,
+            height,
+            width,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backward_training_pixel_gradients(
+        &mut self,
+        loss_grad: &[PixelGradient],
+        raw_rgb: &[f32],
+        pre_bilagrid: &[f32],
+        frame_index: usize,
+        height: usize,
+        width: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f32>, DomainError> {
+        cancel.check()?;
+        let slot = self.slot_for_frame_index(frame_index)?;
+        assert_eq!(loss_grad.len(), height * width);
+        self.backward_training_rgb_from(
+            |index| loss_grad[index].rgb.map(|value| value as f32),
+            raw_rgb,
+            pre_bilagrid,
+            slot,
+            height,
+            width,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backward_training_rgb_from(
+        &mut self,
+        read_cotangent: impl Fn(usize) -> [f32; 3],
+        raw_rgb: &[f32],
+        pre_bilagrid: &[f32],
+        slot: usize,
+        height: usize,
+        width: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f32>, DomainError> {
         let slot_i = slot as i32;
         let raw_rgb_cotan = if self.enabled_ppisp && !self.enabled_rgb_grid {
             let base = slot * 9;
@@ -684,7 +733,7 @@ impl NativeDefaultAppearance {
                 }
                 let b = pix * 3;
                 let rgb = [raw_rgb[b], raw_rgb[b + 1], raw_rgb[b + 2]];
-                let gout = [loss_grad[b], loss_grad[b + 1], loss_grad[b + 2]];
+                let gout = read_cotangent(pix);
                 let (gin, gparams) =
                     crate::fixed_appearance_vjp::apply_ppisp_no_crf_no_vig_vjp(rgb, &params, gout);
                 cotan[b..b + 3].copy_from_slice(&gin);
@@ -694,34 +743,11 @@ impl NativeDefaultAppearance {
             }
             self.accumulate_ppisp_delta(&delta)?;
             cotan
-        } else if self.enabled_rgb_grid && !self.enabled_ppisp {
-            let (intermediate, image_grad) = rgb_bilagrid_ppisp_vjp(
-                loss_grad,
-                pre_bilagrid,
-                &self.grid,
-                slot_i,
-                height,
-                width,
-                self.layout.ncam,
-                self.layout.layers,
-                self.layout.grid_h,
-                self.layout.grid_w,
-            );
-            self.scatter_grid_grad_for_slot(slot, &image_grad, cancel)?;
-            intermediate
         } else {
-            let FixedAppearanceVjpOutput {
-                raw_rgb_cotan,
-                image_grad,
-                ppisp_grads_delta,
-                ..
-            } = fixed_appearance_vjp_cpu(
-                loss_grad,
+            let (intermediate, image_grad) = rgb_bilagrid_ppisp_vjp_from(
+                read_cotangent,
                 pre_bilagrid,
                 &self.grid,
-                slot_i,
-                raw_rgb,
-                &self.ppisp_params,
                 slot_i,
                 height,
                 width,
@@ -730,11 +756,30 @@ impl NativeDefaultAppearance {
                 self.layout.grid_h,
                 self.layout.grid_w,
             );
-            self.accumulate_ppisp_delta(&ppisp_grads_delta)?;
+            let raw_rgb_cotan = if self.enabled_ppisp {
+                let (cotangent, delta) = appearance_ppisp_no_crf_no_vig_vjp(
+                    raw_rgb,
+                    &intermediate,
+                    &self.ppisp_params,
+                    slot_i,
+                    height,
+                    width,
+                    self.layout.ncam,
+                );
+                self.accumulate_ppisp_delta(&delta)?;
+                cotangent
+            } else {
+                intermediate
+            };
             self.scatter_grid_grad_for_slot(slot, &image_grad, cancel)?;
             raw_rgb_cotan
         };
         Ok(raw_rgb_cotan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staged_rgb_gradients(&self) -> (&[f32], &[f32]) {
+        (&self.ppisp_grads_staging, &self.grid_grads_staging)
     }
 
     fn accumulate_ppisp_delta(&mut self, delta: &[f32]) -> Result<(), DomainError> {

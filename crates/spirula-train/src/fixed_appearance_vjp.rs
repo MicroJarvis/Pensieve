@@ -535,6 +535,33 @@ pub fn rgb_bilagrid_ppisp_vjp(
     grid_w: usize,
 ) -> (Vec<f32>, Vec<f32>) {
     assert_eq!(q_rgb.len(), height * width * 3);
+    let q_pixels = q_rgb.as_chunks::<3>().0;
+    rgb_bilagrid_ppisp_vjp_from(
+        |index| q_pixels[index],
+        fwd_pre_rgb,
+        grid_full,
+        cam_index,
+        height,
+        width,
+        ncam,
+        layers,
+        grid_h,
+        grid_w,
+    )
+}
+
+pub(crate) fn rgb_bilagrid_ppisp_vjp_from(
+    read_cotangent: impl Fn(usize) -> [f32; 3],
+    fwd_pre_rgb: &[f32],
+    grid_full: &[f32],
+    cam_index: i32,
+    height: usize,
+    width: usize,
+    ncam: usize,
+    layers: usize,
+    grid_h: usize,
+    grid_w: usize,
+) -> (Vec<f32>, Vec<f32>) {
     assert_eq!(fwd_pre_rgb.len(), height * width * 3);
     assert_eq!(grid_full.len(), ncam * layers * grid_h * grid_w * 9);
     let cam = cam_index.clamp(0, (ncam as i32) - 1) as usize;
@@ -553,9 +580,7 @@ pub fn rgb_bilagrid_ppisp_vjp(
             let sr = fwd_pre_rgb[base];
             let sg = fwd_pre_rgb[base + 1];
             let sb = fwd_pre_rgb[base + 2];
-            let dr = q_rgb[base];
-            let dg = q_rgb[base + 1];
-            let db = q_rgb[base + 2];
+            let [dr, dg, db] = read_cotangent(pix);
             if dr == 0.0 && dg == 0.0 && db == 0.0 {
                 continue;
             }
@@ -748,42 +773,122 @@ pub fn rgb_bilagrid_ppisp_forward(
     out: &mut [f32],
 ) {
     assert_eq!(fwd_pre_rgb.len(), height * width * 3);
-    assert_eq!(grid_full.len(), ncam * layers * grid_h * grid_w * 9);
     assert_eq!(out.len(), height * width * 3);
-    let cam = cam_index.clamp(0, (ncam as i32) - 1) as usize;
-    let l_m1 = (layers - 1) as f32;
-    let w_m1 = (width - 1).max(1) as f32;
-    let h_m1 = (height - 1).max(1) as f32;
-    let gw_m1 = (grid_w - 1).max(1) as f32;
-    let gh_m1 = (grid_h - 1).max(1) as f32;
-    for hi in 0..height {
-        for wi in 0..width {
-            let pix = hi * width + wi;
-            let base = pix * 3;
-            let sr = fwd_pre_rgb[base];
-            let sg = fwd_pre_rgb[base + 1];
-            let sb = fwd_pre_rgb[base + 2];
-            let x = (wi as f32) / w_m1 * gw_m1;
-            let y = (hi as f32) / h_m1 * gh_m1;
-            let gz_raw = K_C2G[0] * sr + K_C2G[1] * sg + K_C2G[2] * sb;
-            let gz = gz_raw.clamp(0.0, 1.0);
-            let z = gz * l_m1;
-            let x0 = x.floor() as i32;
-            let y0 = y.floor() as i32;
-            let z0 = z.floor() as i32;
-            let x1 = (x0 + 1).min(grid_w as i32 - 1);
-            let y1 = (y0 + 1).min(grid_h as i32 - 1);
-            let z1 = (z0 + 1).min(layers as i32 - 1);
-            let fx = x - x0 as f32;
-            let fy = y - y0 as f32;
-            let fz = z - z0 as f32;
-            let params = sample_ppisp_params(
-                grid_full, ncam, layers, grid_h, grid_w, cam, x0, y0, z0, x1, y1, z1, fx, fy, fz,
+    let input = fwd_pre_rgb.as_chunks::<3>().0;
+    let output = out.as_chunks_mut::<3>().0;
+    visit_rgb_bilagrid_forward(
+        grid_full,
+        cam_index,
+        height,
+        width,
+        ncam,
+        layers,
+        grid_h,
+        grid_w,
+        |index, sample| output[index] = sample.apply(input[index]),
+    );
+}
+
+pub(crate) fn rgb_bilagrid_ppisp_forward_in_place(
+    pixels: &mut [[f32; 3]],
+    grid_full: &[f32],
+    cam_index: i32,
+    height: usize,
+    width: usize,
+    ncam: usize,
+    layers: usize,
+    grid_h: usize,
+    grid_w: usize,
+) {
+    assert_eq!(pixels.len(), height * width);
+    visit_rgb_bilagrid_forward(
+        grid_full,
+        cam_index,
+        height,
+        width,
+        ncam,
+        layers,
+        grid_h,
+        grid_w,
+        |index, sample| pixels[index] = sample.apply(pixels[index]),
+    );
+}
+
+struct RgbBilagridForwardSample<'a> {
+    grid: &'a [f32],
+    cameras: usize,
+    layers: usize,
+    grid_height: usize,
+    grid_width: usize,
+    camera: usize,
+    x: f32,
+    y: f32,
+}
+
+impl RgbBilagridForwardSample<'_> {
+    fn apply(self, rgb: [f32; 3]) -> [f32; 3] {
+        let [red, green, blue] = rgb;
+        let gz = (K_C2G[0] * red + K_C2G[1] * green + K_C2G[2] * blue).clamp(0.0, 1.0);
+        let z = gz * (self.layers - 1) as f32;
+        let x0 = self.x.floor() as i32;
+        let y0 = self.y.floor() as i32;
+        let z0 = z.floor() as i32;
+        let x1 = (x0 + 1).min(self.grid_width as i32 - 1);
+        let y1 = (y0 + 1).min(self.grid_height as i32 - 1);
+        let z1 = (z0 + 1).min(self.layers as i32 - 1);
+        let params = sample_ppisp_params(
+            self.grid,
+            self.cameras,
+            self.layers,
+            self.grid_height,
+            self.grid_width,
+            self.camera,
+            x0,
+            y0,
+            z0,
+            x1,
+            y1,
+            z1,
+            self.x - x0 as f32,
+            self.y - y0 as f32,
+            z - z0 as f32,
+        );
+        apply_ppisp_no_crf_no_vig_pixel(rgb, &params)
+    }
+}
+
+fn visit_rgb_bilagrid_forward(
+    grid: &[f32],
+    cam_index: i32,
+    height: usize,
+    width: usize,
+    cameras: usize,
+    layers: usize,
+    grid_height: usize,
+    grid_width: usize,
+    mut visit: impl FnMut(usize, RgbBilagridForwardSample<'_>),
+) {
+    assert_eq!(grid.len(), cameras * layers * grid_height * grid_width * 9);
+    let camera = cam_index.clamp(0, (cameras as i32) - 1) as usize;
+    let width_scale = (width - 1).max(1) as f32;
+    let height_scale = (height - 1).max(1) as f32;
+    let grid_width_scale = (grid_width - 1).max(1) as f32;
+    let grid_height_scale = (grid_height - 1).max(1) as f32;
+    for row in 0..height {
+        for column in 0..width {
+            visit(
+                row * width + column,
+                RgbBilagridForwardSample {
+                    grid,
+                    cameras,
+                    layers,
+                    grid_height,
+                    grid_width,
+                    camera,
+                    x: column as f32 / width_scale * grid_width_scale,
+                    y: row as f32 / height_scale * grid_height_scale,
+                },
             );
-            let corrected = apply_ppisp_no_crf_no_vig_pixel([sr, sg, sb], &params);
-            out[base] = corrected[0];
-            out[base + 1] = corrected[1];
-            out[base + 2] = corrected[2];
         }
     }
 }

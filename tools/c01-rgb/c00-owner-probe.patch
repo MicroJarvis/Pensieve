@@ -1,0 +1,42 @@
+diff --git a/crates/spirula-train/src/native_model_owner_step.rs b/crates/spirula-train/src/native_model_owner_step.rs
+index 3e4182d..9c2ae19 100644
+--- a/crates/spirula-train/src/native_model_owner_step.rs
++++ b/crates/spirula-train/src/native_model_owner_step.rs
+@@ -3921,6 +3921,8 @@ impl NativeModelOwnerStep {
+                     )?;
+                     device_only_scores = keep_scores_on_device && device_loss.is_some();
+                 }
++                let appearance_started =
++                    (has_appearance && ctx.stage_timing_active()).then(std::time::Instant::now);
+                 let mut raw_rgb = if device_loss.is_some() {
+                     Vec::new()
+                 } else {
+@@ -3971,6 +3973,9 @@ impl NativeModelOwnerStep {
+                 } else {
+                     cow_loss
+                 };
++                if let Some(started) = appearance_started {
++                    ctx.record_host_stage_timing("owner_appearance_forward", started);
++                }
+                 let loss_live = Self::appearance_loss_stage_live_bytes(
+                     forward.retained_host_bytes(),
+                     loss_rgb_cap,
+@@ -4145,6 +4150,8 @@ impl NativeModelOwnerStep {
+                             "loss map release underflow",
+                         )
+                     })?;
++                let appearance_started =
++                    (has_appearance && ctx.stage_timing_active()).then(std::time::Instant::now);
+                 target.clear();
+                 target.shrink_to_fit();
+                 if has_appearance {
+@@ -4190,6 +4197,9 @@ impl NativeModelOwnerStep {
+                     frame,
+                     cancel,
+                 )?;
++                if let Some(started) = appearance_started {
++                    ctx.record_host_stage_timing("owner_appearance_backward", started);
++                }
+                 add_overexposure_gradient(
+                     &raw_rgb,
+                     &mut loss.gradients,

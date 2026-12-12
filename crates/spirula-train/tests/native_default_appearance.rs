@@ -49,7 +49,7 @@ fn forward_vjp_roundtrip_slot_finite() {
     );
     assert!(corrected.iter().all(|v| v.is_finite()));
     let grad = vec![0.01f32; h * w * 3];
-    let (_, pre) = fixed_appearance_forward_cpu(
+    let (pre, _) = fixed_appearance_forward_cpu(
         &raw,
         &app.ppisp_params,
         &app.grid,

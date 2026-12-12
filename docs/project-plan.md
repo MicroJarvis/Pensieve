@@ -40,7 +40,11 @@ FT8 仍待完成。执行顺序见[优先开发任务](phase-5/cpp-training-impl
 2026-12-12，计算任务 [C00 分阶段计时与传输基线](phase-5/c00-step-baseline.md)已完成。
 冻结 Release 在 Apple M5 Max Metal 上通过默认 Truck 三组 300 步及百万普通与噪声短跑。
 逐提交对账和独立设备时间线已归档，真实 GPU 完整 verify 9/9 通过。
-下一项为任务队列中的 C01，P5-F02 继续收敛默认训练路径。
+
+2026-12-12，[C01 RGB 缓冲复用](phase-5/c01-rgb-buffers.md)已完成。
+固定输入验证三种 appearance 模式的原始 RGB 梯度、参数梯度、一步更新和摘要。
+最终 Release 归档了 Truck 4/48/300 步和 owner 分阶段对照，真实 GPU verify 9/9 通过。
+下一项为 C02，P5-F02 继续收敛默认训练路径。
 
 FT4 的 FP32 RGB appearance 已通过 18 条固定 C++ 捕获回放与真实 GPU Truck
 4/48 步对照。同尺寸深度和法线监督在正式 Metal 训练中通过各自运行与

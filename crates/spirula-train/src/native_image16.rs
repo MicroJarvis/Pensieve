@@ -200,13 +200,96 @@ pub fn image16_storage_bound(before: f32) -> f32 {
 }
 
 pub fn admit_image16_pack_domain_scalar(value: f32, field: &str) -> Result<(), DomainError> {
-    if !value.is_finite() {
-        return Err(range(format!("image16 {field} must be finite")));
+    if let Some(reason) = image16_domain_error(value) {
+        return Err(range(format!("image16 {field} {reason}")));
     }
-    if value.abs() > IMAGE16_NORMAL_MAX {
-        return Err(range(format!(
-            "image16 {field} exceeds finite binary16 range"
-        )));
+    Ok(())
+}
+
+fn image16_domain_error(value: f32) -> Option<&'static str> {
+    if !value.is_finite() {
+        Some("must be finite")
+    } else if value.abs() > IMAGE16_NORMAL_MAX {
+        Some("exceeds finite binary16 range")
+    } else {
+        None
+    }
+}
+
+fn admit_render_image16(
+    rgb: &[[f32; 3]],
+    budget: NativeImage16Budget,
+    cancel: &CancelToken,
+) -> Result<NativeImage16Bounds, DomainError> {
+    let bounds = NativeImage16Bounds::for_pixel_count(rgb.len() as u64)?;
+    if bounds.host_peak_bytes > budget.max_host_bytes {
+        return Err(alloc(
+            "image16 pack/decode host peak exceeds budget before domain scan",
+        ));
+    }
+    for (index, pixel) in rgb.iter().enumerate() {
+        if index.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        for (channel, &value) in pixel.iter().enumerate() {
+            if let Some(reason) = image16_domain_error(value) {
+                return Err(range(format!("image16 render[{index}].{channel} {reason}"))
+                    .with_context(ContextKey::Actual, value.to_string())
+                    .expect("image16 channel value"));
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+fn admit_render_fp32(capacity: usize, budget: NativeImage16Budget) -> Result<u64, DomainError> {
+    let retained = (capacity as u64)
+        .checked_mul(12)
+        .ok_or_else(|| range("fp32 render rgb retained overflow"))?;
+    if retained > budget.max_host_bytes {
+        return Err(alloc("fp32 render rgb exceeds host budget"));
+    }
+    Ok(retained)
+}
+
+pub(crate) fn project_render_rgb_in_place(
+    storage: NativeImageStorageKind,
+    rgb: &mut Vec<[f32; 3]>,
+    budget: NativeImage16Budget,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    cancel.check()?;
+    match storage {
+        NativeImageStorageKind::Fp32 => {
+            admit_render_fp32(rgb.capacity(), budget)?;
+            for (index, pixel) in rgb.iter().enumerate() {
+                if index.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                for (channel, &value) in pixel.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err(DomainError::try_new(
+                            ErrorCode::ValueOutOfRange,
+                            format!("nonfinite f32 rendered RGB at render[{index}].{channel}"),
+                        )
+                        .expect("render RGB error")
+                        .with_context(ContextKey::Field, "render_rgb")
+                        .expect("render RGB field")
+                        .with_context(ContextKey::Actual, value.to_string())
+                        .expect("render RGB value"));
+                    }
+                }
+            }
+        }
+        NativeImageStorageKind::Fp16Packed => {
+            admit_render_image16(rgb, budget, cancel)?;
+            for (index, pixel) in rgb.iter_mut().enumerate() {
+                if index.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                *pixel = pixel.map(|value| f16::from_f32(value).to_f32());
+            }
+        }
     }
     Ok(())
 }
@@ -328,12 +411,7 @@ pub fn prepare_render_rgb_for_native_loss(
     cancel.check()?;
     match storage {
         NativeImageStorageKind::Fp32 => {
-            let retained = (rgb.capacity() as u64)
-                .checked_mul(12)
-                .ok_or_else(|| range("fp32 render rgb retained overflow"))?;
-            if retained > budget.max_host_bytes {
-                return Err(alloc("fp32 render rgb exceeds host budget"));
-            }
+            let retained = admit_render_fp32(rgb.capacity(), budget)?;
             Ok(PreparedNativeRenderRgb {
                 storage,
                 decoded: rgb,
@@ -344,20 +422,7 @@ pub fn prepare_render_rgb_for_native_loss(
             })
         }
         NativeImageStorageKind::Fp16Packed => {
-            let bounds = NativeImage16Bounds::for_pixel_count(rgb.len() as u64)?;
-            if bounds.host_peak_bytes > budget.max_host_bytes {
-                return Err(alloc(
-                    "image16 pack/decode host peak exceeds budget before domain scan",
-                ));
-            }
-            for (i, pixel) in rgb.iter().enumerate() {
-                if i.is_multiple_of(256) {
-                    cancel.check()?;
-                }
-                for (channel, value) in pixel.iter().enumerate() {
-                    admit_image16_pack_domain_scalar(*value, &format!("render[{i}].{channel}"))?;
-                }
-            }
+            let bounds = admit_render_image16(&rgb, budget, cancel)?;
             let packed = pack_rgb_image16(&rgb, cancel)?;
             let decoded = unpack_rgb_image16(&packed, rgb.len(), cancel)?;
             let retained = bounds
@@ -377,6 +442,85 @@ pub fn prepare_render_rgb_for_native_loss(
                 retained_host_bytes: retained,
                 host_peak_bytes: bounds.host_peak_bytes,
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_projection_matches_packed_round_trip_without_reallocating() {
+        let cancel = CancelToken::new();
+        let source = vec![
+            [-0.0, IMAGE16_NORMAL_MAX, -IMAGE16_NORMAL_MAX],
+            [
+                IMAGE16_NORMAL_MIN,
+                f32::from_bits(0x3380_0000),
+                2.0_f32.powi(-25),
+            ],
+            [
+                1.0 + 2.0_f32.powi(-11),
+                1.0 + 3.0 * 2.0_f32.powi(-11),
+                -0.01789,
+            ],
+        ];
+        let budget = NativeImage16Budget::default();
+        let packed = prepare_render_rgb_for_native_loss(
+            NativeImageStorageKind::Fp16Packed,
+            source.clone(),
+            budget,
+            &cancel,
+        )
+        .unwrap();
+        for (storage, expected) in [
+            (NativeImageStorageKind::Fp32, source.as_slice()),
+            (
+                NativeImageStorageKind::Fp16Packed,
+                packed.decoded.as_slice(),
+            ),
+        ] {
+            let mut rgb = source.clone();
+            let pointer = rgb.as_ptr();
+            let capacity = rgb.capacity();
+            project_render_rgb_in_place(storage, &mut rgb, budget, &cancel).unwrap();
+            assert_eq!(rgb.as_ptr(), pointer);
+            assert_eq!(rgb.capacity(), capacity);
+            assert!(
+                rgb.as_flattened()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(expected.as_flattened().iter().map(|value| value.to_bits()))
+            );
+        }
+    }
+
+    #[test]
+    fn owner_projection_reports_first_invalid_channel_without_rounding_input() {
+        let cancel = CancelToken::new();
+        let budget = NativeImage16Budget::default();
+        for (value, reason) in [
+            (65505.0, "exceeds finite binary16 range"),
+            (f32::NEG_INFINITY, "must be finite"),
+            (f32::NAN, "must be finite"),
+        ] {
+            let mut rgb = vec![[0.1, 0.2, 0.3], [0.4, value, f32::INFINITY], [65505.0; 3]];
+            let error = project_render_rgb_in_place(
+                NativeImageStorageKind::Fp16Packed,
+                &mut rgb,
+                budget,
+                &cancel,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+            assert_eq!(error.message(), format!("image16 render[1].1 {reason}"));
+            assert_eq!(
+                error.context_value(ContextKey::Actual),
+                Some(value.to_string().as_str())
+            );
+            assert_eq!(rgb[0], [0.1, 0.2, 0.3]);
+            assert_eq!(rgb[1][1].to_bits(), value.to_bits());
         }
     }
 }

@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C01（P1，消除 RGB 热路径重复分配）。** 依次执行 C01–C11 → T07 → T08–T32。
+**下一项为 C02（P2，实现 GPU Appearance 前向）。** 依次执行 C02–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -126,9 +126,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　按投影至更新逐段记录 GPU timestamp、CPU 编码、队列空闲、上传/回读、提交/等待/映射、分配、峰值与存活期。对账整步计数，时间戳不可用时标明并补独立设备时间线。归档 300 步基线和百万普通/噪声步复现命令，核对观测开销。`cargo test -p spirula-gpu -p spirula-core`。
   - 结果　[计时与传输基线](docs/phase-5/c00-step-baseline.md)归档冻结构建、三组 300 步、百万普通与噪声复跑、Metal 阶段和提交时间线及评审处理。R、专项测试和 G 均通过。
 
-- [ ] **C01 · P1 消除 RGB 热路径重复分配**
+- [x] **C01 · P1 消除 RGB 热路径重复分配**
   - 对照 `EngineAppearance.cpp`，检查 train `native_model_owner_step.rs` 的 RGB 检查、展平和重建。复用缓冲，仅出错时格式化，保留 digest。
   - 验收　合法像素循环无字符串分配，无重复全帧创建或收缩。核对首个非法通道、原值、错误码和 FP16 边界，比较分配次数与 CPU 耗时。`cargo test -p spirula-train --test native_default_appearance`。
+  - 结果　[RGB 缓冲复用](docs/phase-5/c01-rgb-buffers.md)归档三项评审修订、固定回放、最终 Release 4/48/300 步和 owner 分段计时。R、专项测试和 G 均通过。
 
 - [ ] **C02 · P2 实现 GPU Appearance 前向**
   - 与 C03–C04 一起定义内部数据交接和最后消费者。对照 `appearance_chain.slang` 和 train `native_default_appearance.rs`，按参考顺序处理背景、颜色空间、PPISP、Bilagrid 和舍入。

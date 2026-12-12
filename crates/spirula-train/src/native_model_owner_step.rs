@@ -6,6 +6,7 @@
 //! consume/commit; the default [`crate::TrainingWorker`] path is unchanged.
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::formal_native_admission::NativeBackgroundPattern;
 use crate::native_alpha_loss::{AlphaLossWeights, AlphaPyramidInput};
@@ -17,10 +18,9 @@ use crate::{
     Level1StorageLayout, NATIVE_OWNER_SETUP_TRACE_SINK_CAPACITY, NativeDefaultLossFingerprint,
     NativeDefaultLossWeights, NativeDeviceBias, NativeFp32Optimizer, NativeFp32StepLifecycle,
     NativeImage16Budget, NativeOwnerSetupBounds, NativeTrainingSchedule, NativeUpdateBudget,
-    PreparedNativeRenderRgb, ReferenceModelLayout, ReferenceSplatModel, SamplerScheduleAdmit,
-    SamplerTraceBoundary, TrainPlan, admit_native_progressive_splat_budget,
-    native_default_loss_host_peak, native_owner_plan_config_payload_bytes,
-    prepare_render_rgb_for_native_loss, resolve_admitted_native_fp32_update_with_lifecycle,
+    ReferenceModelLayout, ReferenceSplatModel, SamplerScheduleAdmit, SamplerTraceBoundary,
+    TrainPlan, admit_native_progressive_splat_budget, native_default_loss_host_peak,
+    native_owner_plan_config_payload_bytes, resolve_admitted_native_fp32_update_with_lifecycle,
     resolve_admitted_native_split_batch_update, resolve_native_default_loss_weights,
     resolve_native_image_storage_from_config,
 };
@@ -3769,7 +3769,7 @@ impl NativeModelOwnerStep {
         options.max_host_bytes = options.max_host_bytes.min(render_host);
         options.forward.composite.max_host_bytes =
             options.forward.composite.max_host_bytes.min(render_host);
-        let mut target = rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?;
+        let target = rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?;
         let mut queued_colors = None;
         let mut queued_projection = None;
         let mut fused_raw_score = None;
@@ -3921,12 +3921,15 @@ impl NativeModelOwnerStep {
                     )?;
                     device_only_scores = keep_scores_on_device && device_loss.is_some();
                 }
+                let appearance_started =
+                    (has_appearance && ctx.stage_timing_active()).then(Instant::now);
                 let mut raw_rgb = if device_loss.is_some() {
                     Vec::new()
                 } else {
                     let image = forward.materialize_image(ctx, cancel)?;
-                    let rgb = frame_render_rgb(image, background_pattern, cancel)?;
-                    prepare_owner_render_rgb_for_loss(&self.config, rgb, host_left, cancel)?.decoded
+                    let mut rgb = frame_render_rgb(image, background_pattern, Vec::new(), cancel)?;
+                    prepare_owner_render_rgb_for_loss(&self.config, &mut rgb, host_left, cancel)?;
+                    rgb
                 };
                 if has_appearance {
                     let peak = self
@@ -3953,23 +3956,19 @@ impl NativeModelOwnerStep {
                         cancel,
                     )?;
                 }
-                let (cow_loss, mut appearance_pre) =
-                    appearance_training_forward(self.appearance.as_ref(), &raw_rgb, frame, cancel)?;
-                let loss_rgb_cap = match &cow_loss {
-                    Cow::Borrowed(slice) => slice.len().max(raw_rgb.capacity()),
+                let raw_capacity = raw_rgb.capacity();
+                let loss_hold = appearance_training_forward(
+                    self.appearance.as_ref(),
+                    &mut raw_rgb,
+                    frame,
+                    cancel,
+                )?;
+                if let Some(started) = appearance_started {
+                    ctx.record_host_stage_timing("owner_appearance_forward", started);
+                }
+                let loss_rgb_cap = match &loss_hold {
+                    Cow::Borrowed(_) => raw_capacity,
                     Cow::Owned(vec) => vec.capacity(),
-                };
-                // Appearance: own corrected RGB, release raw + pre-grid through SSIM peak.
-                // No appearance: keep the borrowed render RGB (no extra frame copy).
-                let mut loss_hold: Cow<'_, [[f32; 3]]> = if has_appearance {
-                    let owned = cow_loss.into_owned();
-                    appearance_pre.clear();
-                    appearance_pre.shrink_to_fit();
-                    raw_rgb.clear();
-                    raw_rgb.shrink_to_fit();
-                    Cow::Owned(owned)
-                } else {
-                    cow_loss
                 };
                 let loss_live = Self::appearance_loss_stage_live_bytes(
                     forward.retained_host_bytes(),
@@ -4127,11 +4126,10 @@ impl NativeModelOwnerStep {
                 }
                 drop(mask);
                 host_left += mask_bytes;
-                if let Cow::Owned(ref mut owned) = loss_hold {
-                    owned.clear();
-                    owned.shrink_to_fit();
-                }
-                drop(loss_hold);
+                let replay_pixels = match loss_hold {
+                    Cow::Owned(pixels) => pixels,
+                    Cow::Borrowed(_) => Vec::new(),
+                };
                 // Diagnostic composition map is not an adjoint input.
                 let loss_map_bytes = (loss.loss_map.capacity() * 4) as u64;
                 drop(std::mem::take(&mut loss.loss_map));
@@ -4145,9 +4143,9 @@ impl NativeModelOwnerStep {
                             "loss map release underflow",
                         )
                     })?;
-                target.clear();
-                target.shrink_to_fit();
-                if has_appearance {
+                let appearance_started =
+                    (has_appearance && ctx.stage_timing_active()).then(Instant::now);
+                let appearance_pre = if has_appearance {
                     let peak = self
                         .appearance
                         .as_ref()
@@ -4170,18 +4168,28 @@ impl NativeModelOwnerStep {
                         &mut host_left,
                         cancel,
                     )?;
-                    let remat = rematerialize_appearance_vjp_inputs(
-                        self.appearance.as_ref(),
-                        &self.config,
+                    raw_rgb = frame_render_rgb(
                         forward.image(),
                         background_pattern,
-                        frame,
+                        replay_pixels,
+                        cancel,
+                    )?;
+                    prepare_owner_render_rgb_for_loss(
+                        &self.config,
+                        &mut raw_rgb,
                         host_left,
                         cancel,
                     )?;
-                    raw_rgb = remat.0;
-                    appearance_pre = remat.1;
-                }
+                    appearance_training_replay(
+                        self.appearance.as_ref().expect("appearance"),
+                        &raw_rgb,
+                        frame,
+                        target,
+                    )?
+                } else {
+                    drop(target);
+                    Vec::new()
+                };
                 appearance_training_backward(
                     self.appearance.as_mut(),
                     &mut loss.gradients,
@@ -4190,6 +4198,9 @@ impl NativeModelOwnerStep {
                     frame,
                     cancel,
                 )?;
+                if let Some(started) = appearance_started {
+                    ctx.record_host_stage_timing("owner_appearance_backward", started);
+                }
                 add_overexposure_gradient(
                     &raw_rgb,
                     &mut loss.gradients,
@@ -4198,8 +4209,7 @@ impl NativeModelOwnerStep {
                 )?;
                 apply_background_pattern_vjp(background_pattern, &mut loss.gradients, cancel)?;
                 drop(appearance_pre);
-                raw_rgb.clear();
-                raw_rgb.shrink_to_fit();
+                drop(raw_rgb);
                 let queue_color = resident.is_some()
                     && ResidentState::color_batch_fits(
                         ctx,
@@ -4505,13 +4515,9 @@ impl NativeModelOwnerStep {
                     training_tile_mask,
                     cancel,
                 )?;
-                let rgb = frame_render_rgb(forward.image(), background_pattern, cancel)?;
-                let prepared =
-                    prepare_owner_render_rgb_for_loss(&self.config, rgb, host_left, cancel)?;
-                // Consume decoded RGB and drop the prepared wrapper (including any
-                // packed FP16 words) before appearance so the seam does not
-                // co-retain pack staging with the forward workspace.
-                let mut raw_rgb = prepared.decoded;
+                let mut raw_rgb =
+                    frame_render_rgb(forward.image(), background_pattern, Vec::new(), cancel)?;
+                prepare_owner_render_rgb_for_loss(&self.config, &mut raw_rgb, host_left, cancel)?;
                 let has_appearance = self.appearance.is_some();
                 if has_appearance {
                     let peak = self
@@ -4538,23 +4544,16 @@ impl NativeModelOwnerStep {
                         cancel,
                     )?;
                 }
-                let (cow_loss, mut appearance_pre) =
-                    appearance_training_forward(self.appearance.as_ref(), &raw_rgb, frame, cancel)?;
-                let loss_rgb_cap = match &cow_loss {
-                    Cow::Borrowed(slice) => slice.len().max(raw_rgb.capacity()),
+                let raw_capacity = raw_rgb.capacity();
+                let loss_hold = appearance_training_forward(
+                    self.appearance.as_ref(),
+                    &mut raw_rgb,
+                    frame,
+                    cancel,
+                )?;
+                let loss_rgb_cap = match &loss_hold {
+                    Cow::Borrowed(_) => raw_capacity,
                     Cow::Owned(vec) => vec.capacity(),
-                };
-                // Appearance: own corrected RGB, release raw + pre-grid through SSIM peak.
-                // No appearance: keep the borrowed render RGB (no extra frame copy).
-                let mut loss_hold: Cow<'_, [[f32; 3]]> = if has_appearance {
-                    let owned = cow_loss.into_owned();
-                    appearance_pre.clear();
-                    appearance_pre.shrink_to_fit();
-                    raw_rgb.clear();
-                    raw_rgb.shrink_to_fit();
-                    Cow::Owned(owned)
-                } else {
-                    cow_loss
                 };
                 let loss_live = Self::appearance_loss_stage_live_bytes(
                     forward.retained_host_bytes(),
@@ -4685,11 +4684,10 @@ impl NativeModelOwnerStep {
                 }
                 drop(mask);
                 host_left += mask_bytes;
-                if let Cow::Owned(ref mut owned) = loss_hold {
-                    owned.clear();
-                    owned.shrink_to_fit();
-                }
-                drop(loss_hold);
+                let replay_pixels = match loss_hold {
+                    Cow::Owned(pixels) => pixels,
+                    Cow::Borrowed(_) => Vec::new(),
+                };
                 // Diagnostic composition map is not an adjoint input.
                 let loss_map_bytes = (loss.loss_map.capacity() * 4) as u64;
                 drop(std::mem::take(&mut loss.loss_map));
@@ -4703,9 +4701,7 @@ impl NativeModelOwnerStep {
                             "loss map release underflow",
                         )
                     })?;
-                target.clear();
-                target.shrink_to_fit();
-                if has_appearance {
+                let appearance_pre = if has_appearance {
                     let peak = self
                         .appearance
                         .as_ref()
@@ -4728,18 +4724,28 @@ impl NativeModelOwnerStep {
                         &mut host_left,
                         cancel,
                     )?;
-                    let remat = rematerialize_appearance_vjp_inputs(
-                        self.appearance.as_ref(),
-                        &self.config,
+                    raw_rgb = frame_render_rgb(
                         forward.image(),
                         background_pattern,
-                        frame,
+                        replay_pixels,
+                        cancel,
+                    )?;
+                    prepare_owner_render_rgb_for_loss(
+                        &self.config,
+                        &mut raw_rgb,
                         host_left,
                         cancel,
                     )?;
-                    raw_rgb = remat.0;
-                    appearance_pre = remat.1;
-                }
+                    appearance_training_replay(
+                        self.appearance.as_ref().expect("appearance"),
+                        &raw_rgb,
+                        frame,
+                        target,
+                    )?
+                } else {
+                    drop(target);
+                    Vec::new()
+                };
                 appearance_training_backward(
                     self.appearance.as_mut(),
                     &mut loss.gradients,
@@ -4756,8 +4762,7 @@ impl NativeModelOwnerStep {
                 )?;
                 apply_background_pattern_vjp(background_pattern, &mut loss.gradients, cancel)?;
                 drop(appearance_pre);
-                raw_rgb.clear();
-                raw_rgb.shrink_to_fit();
+                drop(raw_rgb);
                 // FT3 total including saved forward; debit loss peers only.
                 let splat_backward_live =
                     Self::appearance_splat_backward_live_bytes(loss.retained_host_bytes)?;
@@ -5703,68 +5708,71 @@ fn camera_from_meta(meta: &spirula_io::colmap::LoadedFrame) -> Result<PinholeCam
     )
 }
 
-type AppearanceTrainingRgb<'a> = (Cow<'a, [[f32; 3]]>, Vec<f32>);
-
-/// Rebuild raw render RGB and pre-grid for appearance VJP after they were
-/// released through the loss/SSIM peak. Applies the same FP16 raw projection
-/// as the forward→loss seam, then drops temporary corrected RGB.
-fn rematerialize_appearance_vjp_inputs(
-    appearance: Option<&crate::NativeDefaultAppearance>,
-    config: &TrainConfig,
-    image: &spirula_render::CompositeImage,
-    pattern: Option<NativeBackgroundPattern>,
+fn appearance_training_replay(
+    app: &crate::NativeDefaultAppearance,
+    raw_rgb: &[[f32; 3]],
     frame: &LoadedRgbFrame,
-    max_host_bytes: u64,
-    cancel: &CancelToken,
-) -> Result<(Vec<[f32; 3]>, Vec<f32>), DomainError> {
-    let rgb = frame_render_rgb(image, pattern, cancel)?;
-    let prepared = prepare_owner_render_rgb_for_loss(config, rgb, max_host_bytes, cancel)?;
-    let raw_rgb = prepared.decoded;
-    let (corrected, pre) = appearance_training_forward(appearance, &raw_rgb, frame, cancel)?;
-    drop(corrected);
-    Ok((raw_rgb, pre))
+    mut pre: Vec<[f32; 3]>,
+) -> Result<Vec<f32>, DomainError> {
+    if !(app.ppisp_enabled() && app.rgb_grid_enabled()) {
+        return Ok(Vec::new());
+    }
+    let slot = app.slot_for_frame_index(frame.frame_index)?;
+    pre.copy_from_slice(raw_rgb);
+    appearance_ppisp_in_place(app, slot, &mut pre);
+    Ok(pre.into_flattened())
+}
+
+fn appearance_ppisp_in_place(
+    app: &crate::NativeDefaultAppearance,
+    slot: usize,
+    rgb: &mut [[f32; 3]],
+) {
+    let base = slot * 9;
+    let params = app.ppisp_params[base..base + 9]
+        .first_chunk::<9>()
+        .expect("PPISP parameters");
+    for pixel in rgb {
+        *pixel = crate::fixed_appearance_vjp::apply_ppisp_no_crf_no_vig_pixel(*pixel, params);
+    }
 }
 
 fn appearance_training_forward<'a>(
     appearance: Option<&crate::NativeDefaultAppearance>,
-    raw_rgb: &'a [[f32; 3]],
+    raw_rgb: &'a mut Vec<[f32; 3]>,
     frame: &LoadedRgbFrame,
     cancel: &CancelToken,
-) -> Result<AppearanceTrainingRgb<'a>, DomainError> {
+) -> Result<Cow<'a, [[f32; 3]]>, DomainError> {
     cancel.check()?;
     let Some(app) = appearance else {
-        return Ok((Cow::Borrowed(raw_rgb), Vec::new()));
+        return Ok(Cow::Borrowed(raw_rgb));
     };
+    let mut pixels = std::mem::take(raw_rgb);
+    if !app.ppisp_enabled() && !app.rgb_grid_enabled() {
+        return Ok(Cow::Owned(pixels));
+    }
+    let slot = app.slot_for_frame_index(frame.frame_index)?;
+    if app.ppisp_enabled() {
+        appearance_ppisp_in_place(app, slot, &mut pixels);
+    }
+    if !app.rgb_grid_enabled() {
+        return Ok(Cow::Owned(pixels));
+    }
     let h = frame.height as usize;
     let w = frame.width as usize;
-    let flat = rgb_pixels_to_flat(raw_rgb);
-    if app.ppisp_enabled() && app.rgb_grid_enabled() {
-        let slot = app.slot_for_frame_index(frame.frame_index)? as i32;
-        let layout = app.layout();
-        let (pre, corrected) = crate::fixed_appearance_forward_cpu(
-            &flat,
-            &app.ppisp_params,
-            &app.grid,
-            slot,
-            slot,
-            h,
-            w,
-            layout.ncam,
-            layout.layers,
-            layout.grid_h,
-            layout.grid_w,
-        );
-        let loss_rgb = rgb_flat_to_pixels(&corrected)?;
-        return Ok((Cow::Owned(loss_rgb), pre));
-    }
-    let corrected = app.forward_training_rgb(&flat, frame.frame_index, h, w)?;
-    let loss_rgb = rgb_flat_to_pixels(&corrected)?;
-    let pre = if app.rgb_grid_enabled() {
-        flat
-    } else {
-        Vec::new()
-    };
-    Ok((Cow::Owned(loss_rgb), pre))
+    let layout = app.layout();
+    crate::fixed_appearance_vjp::rgb_bilagrid_ppisp_forward_in_place(
+        &mut pixels,
+        &app.grid,
+        slot as i32,
+        h,
+        w,
+        layout.ncam,
+        layout.layers,
+        layout.grid_h,
+        layout.grid_w,
+    );
+    Ok(Cow::Owned(pixels))
 }
 
 fn appearance_training_backward(
@@ -5781,11 +5789,21 @@ fn appearance_training_backward(
     };
     let h = frame.height as usize;
     let w = frame.width as usize;
-    let loss_flat = loss_gradients_rgb_flat(loss_gradients);
-    let raw_flat = rgb_pixels_to_flat(raw_rgb);
-    let render_cotan = app.backward_training_rgb(
-        &loss_flat,
-        &raw_flat,
+    if !app.ppisp_enabled() && !app.rgb_grid_enabled() {
+        for gradient in loss_gradients {
+            gradient.rgb = gradient.rgb.map(|value| f64::from(value as f32));
+        }
+        return Ok(());
+    }
+    let raw_flat = raw_rgb.as_flattened();
+    let pre_bilagrid = if app.rgb_grid_enabled() && !app.ppisp_enabled() {
+        raw_flat
+    } else {
+        pre_bilagrid
+    };
+    let render_cotan = app.backward_training_pixel_gradients(
+        loss_gradients,
+        raw_flat,
         pre_bilagrid,
         frame.frame_index,
         h,
@@ -6084,33 +6102,6 @@ fn finish_owner_normal_grid_vjp(
     )
 }
 
-fn rgb_pixels_to_flat(rgb: &[[f32; 3]]) -> Vec<f32> {
-    rgb.iter().flat_map(|p| p.iter().copied()).collect()
-}
-
-fn rgb_flat_to_pixels(flat: &[f32]) -> Result<Vec<[f32; 3]>, DomainError> {
-    if !flat.len().is_multiple_of(3) {
-        return Err(err(
-            ErrorCode::InvalidArgument,
-            "appearance_rgb",
-            "flattened RGB length must be a multiple of 3",
-        ));
-    }
-    Ok(flat
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|c| [c[0], c[1], c[2]])
-        .collect())
-}
-
-fn loss_gradients_rgb_flat(gradients: &[spirula_render::PixelGradient]) -> Vec<f32> {
-    gradients
-        .iter()
-        .flat_map(|g| g.rgb.map(|v| v as f32))
-        .collect()
-}
-
 fn write_loss_gradients_rgb_in_place(
     gradients: &mut [spirula_render::PixelGradient],
     flat: &[f32],
@@ -6209,10 +6200,14 @@ fn rgb8_to_f32(
 fn frame_render_rgb(
     image: &spirula_render::CompositeImage,
     pattern: Option<NativeBackgroundPattern>,
+    mut rgb: Vec<[f32; 3]>,
     cancel: &CancelToken,
 ) -> Result<Vec<[f32; 3]>, DomainError> {
     cancel.check()?;
-    let mut rgb = fallible_rgb_vec(image.pixels.len())?;
+    if rgb.capacity() != image.pixels.len() {
+        rgb = fallible_rgb_vec(image.pixels.len())?;
+    }
+    rgb.clear();
     for (i, pixel) in image.pixels.iter().enumerate() {
         if i.is_multiple_of(1024) {
             cancel.check()?;
@@ -6221,13 +6216,6 @@ fn frame_render_rgb(
             Some(pattern) => blend_background_pattern(pixel, pattern, i),
             None => pixel.rgb.map(|value| value as f32),
         };
-        if value.iter().any(|v| !v.is_finite()) {
-            return Err(err(
-                ErrorCode::ValueOutOfRange,
-                "render_rgb",
-                "nonfinite f32 rendered RGB",
-            ));
-        }
         rgb.push(value);
     }
     cancel.check()?;
@@ -6331,15 +6319,20 @@ fn normalize_frame_loss_luminance(
 /// when appearance allows; q0 stays FP32. Projection peak is caller-accounted.
 fn prepare_owner_render_rgb_for_loss(
     config: &TrainConfig,
-    rgb: Vec<[f32; 3]>,
+    rgb: &mut Vec<[f32; 3]>,
     max_host_bytes: u64,
     cancel: &CancelToken,
-) -> Result<PreparedNativeRenderRgb, DomainError> {
+) -> Result<(), DomainError> {
     let storage = resolve_native_image_storage_from_config(
         config.quantization_level,
         config.color_shift_reg_weight,
     )?;
-    prepare_render_rgb_for_native_loss(storage, rgb, NativeImage16Budget { max_host_bytes }, cancel)
+    crate::native_image16::project_render_rgb_in_place(
+        storage,
+        rgb,
+        NativeImage16Budget { max_host_bytes },
+        cancel,
+    )
 }
 
 fn device_remainder(context: &GpuContext, budget: u64) -> Result<u64, DomainError> {
@@ -6452,6 +6445,255 @@ mod ablation_tests {
         let root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
         load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap()
+    }
+
+    fn test_rgb_image(raw: &[[f32; 3]], width: u32, height: u32) -> spirula_render::CompositeImage {
+        spirula_render::CompositeImage {
+            contract_version: spirula_render::COMPOSITE_CONTRACT_VERSION,
+            width,
+            height,
+            alpha_cutoff: 0.0,
+            effective_alpha_cutoff: 0.0,
+            early_out_transmittance: 0.0,
+            effective_early_out: 0.0,
+            background: spirula_render::BackgroundPolicy::Clear,
+            pixels: raw
+                .iter()
+                .map(|rgb| spirula_render::CompositePixel {
+                    rgb: rgb.map(f64::from),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn owner_rgb_seam_preserves_storage_error_order_and_budget_priority() {
+        let cancel = CancelToken::new();
+        let image = test_rgb_image(
+            &[[0.25, 65505.0, 0.125], [f32::NAN, 0.0, f32::INFINITY]],
+            2,
+            1,
+        );
+        for (level, index, value) in [(0, "render[1].0", f32::NAN), (1, "render[0].1", 65505.0)] {
+            let config = TrainConfig {
+                quantization_level: level,
+                color_shift_reg_weight: 0.0,
+                ..owner_config()
+            };
+            let mut raw = frame_render_rgb(&image, None, Vec::new(), &cancel).unwrap();
+            let error =
+                prepare_owner_render_rgb_for_loss(&config, &mut raw, 0, &cancel).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::AllocationFailed);
+            let error = prepare_owner_render_rgb_for_loss(&config, &mut raw, u64::MAX, &cancel)
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+            assert!(error.message().contains(index));
+            assert_eq!(
+                error.context_value(ContextKey::Actual),
+                Some(value.to_string().as_str())
+            );
+            assert_eq!(raw[0], [0.25, 65505.0, 0.125]);
+        }
+    }
+
+    #[test]
+    fn owner_rgb_appearance_replays_fixed_inputs_and_reuses_pixel_storage() {
+        let dataset = dataset();
+        let frame_index = dataset.split.train[0];
+        let frame = LoadedRgbFrame {
+            frame_index,
+            image_id: dataset.frames[frame_index].image_id,
+            width: 3,
+            height: 2,
+            path: Default::default(),
+            rgb: Vec::new(),
+        };
+        let expected_raw = [
+            [0.103, 0.205, 0.309],
+            [0.406, 0.506, 0.602],
+            [0.701, 0.801, 0.902],
+            [0.245, 0.365, 0.512],
+            [0.370, 0.390, 0.620],
+            [0.658, 0.748, 0.841],
+        ];
+        let upstream = [
+            [0.20, -0.07, 0.15],
+            [-0.12, 0.26, 0.08],
+            [0.11, 0.02, -0.17],
+            [0.04, -0.09, 0.02],
+            [-0.13, 0.15, 0.04],
+            [0.07, 0.12, -0.20],
+        ];
+        let cancel = CancelToken::new();
+        let image = test_rgb_image(&expected_raw, frame.width, frame.height);
+        for (ppisp, grid) in [(true, false), (false, true), (true, true)] {
+            let config = TrainConfig {
+                use_ppisp: ppisp,
+                use_bilateral_grid: grid,
+                use_bilateral_grid_for_geometry: false,
+                ..owner_config()
+            };
+            let mut app =
+                crate::NativeDefaultAppearance::try_new(&config, &dataset, &cancel).unwrap();
+            let slot = app.slot_for_frame_index(frame_index).unwrap();
+            if ppisp {
+                app.ppisp_params[slot * 9] = 0.07;
+            }
+            if grid {
+                for (index, cell) in app.grid.as_chunks_mut::<9>().0.iter_mut().enumerate() {
+                    cell[0] = 0.02 + (index % 7) as f32 * 0.003;
+                    cell[1] = -0.01;
+                }
+            }
+            let mut reference =
+                crate::NativeDefaultAppearance::try_new(&config, &dataset, &cancel).unwrap();
+            reference.ppisp_params.copy_from_slice(&app.ppisp_params);
+            reference.grid.copy_from_slice(&app.grid);
+            let expected = app
+                .forward_training_rgb(expected_raw.as_flattened(), frame_index, 2, 3)
+                .unwrap();
+            let mut raw = expected_raw.to_vec();
+            let raw_pointer = raw.as_ptr();
+            let output =
+                appearance_training_forward(Some(&app), &mut raw, &frame, &cancel).unwrap();
+            assert_eq!(output.as_flattened(), expected);
+            assert_eq!(output.as_ptr(), raw_pointer);
+            let recycled = output.into_owned();
+            let output_pointer = recycled.as_ptr();
+            let replay = frame_render_rgb(&image, None, recycled, &cancel).unwrap();
+            assert_eq!(replay.as_ptr(), output_pointer);
+            assert_eq!(replay, expected_raw);
+            let replay_target = vec![[0.0; 3]; replay.len()];
+            let target_pointer = replay_target.as_ptr().cast::<f32>();
+            let pre = appearance_training_replay(&app, &replay, &frame, replay_target).unwrap();
+            let reference_pre = if ppisp && grid {
+                assert_eq!(pre.as_ptr(), target_pointer);
+                let layout = app.layout();
+                let (expected_pre, _) = crate::fixed_appearance_forward_cpu(
+                    expected_raw.as_flattened(),
+                    &app.ppisp_params,
+                    &app.grid,
+                    slot as i32,
+                    slot as i32,
+                    2,
+                    3,
+                    layout.ncam,
+                    layout.layers,
+                    layout.grid_h,
+                    layout.grid_w,
+                );
+                assert_eq!(pre, expected_pre);
+                expected_pre
+            } else {
+                assert!(pre.is_empty());
+                expected_raw.as_flattened().to_vec()
+            };
+            let expected_cotangent = reference
+                .backward_training_rgb(
+                    upstream.as_flattened(),
+                    expected_raw.as_flattened(),
+                    &reference_pre,
+                    frame_index,
+                    2,
+                    3,
+                    &cancel,
+                )
+                .unwrap();
+            let mut gradients = upstream.map(|rgb| spirula_render::PixelGradient {
+                rgb: rgb.map(f64::from),
+                ..spirula_render::PixelGradient::ZERO
+            });
+            appearance_training_backward(
+                Some(&mut app),
+                &mut gradients,
+                &replay,
+                &pre,
+                &frame,
+                &cancel,
+            )
+            .unwrap();
+            assert!(
+                gradients
+                    .iter()
+                    .flat_map(|gradient| gradient.rgb)
+                    .eq(expected_cotangent.iter().copied().map(f64::from))
+            );
+            let (ppisp_grad, grid_grad) = app.staged_rgb_gradients();
+            assert_eq!((ppisp_grad, grid_grad), reference.staged_rgb_gradients());
+            assert_eq!(ppisp_grad.iter().any(|value| *value != 0.0), ppisp);
+            assert_eq!(grid_grad.iter().any(|value| *value != 0.0), grid);
+            app.prepare_optim_step(&cancel).unwrap();
+            reference.prepare_optim_step(&cancel).unwrap();
+            app.publish_optim_step();
+            reference.publish_optim_step();
+            let digest = |state: &crate::NativeDefaultAppearance| {
+                let mut hash = Sha256::new();
+                for value in state
+                    .ppisp_params
+                    .iter()
+                    .chain(&state.grid)
+                    .chain(&state.ppisp_accum)
+                    .chain(&state.grid_accum)
+                {
+                    hash.update(value.to_bits().to_le_bytes());
+                }
+                hash.finalize()
+            };
+            assert_eq!(app.ppisp_params, reference.ppisp_params);
+            assert_eq!(app.grid, reference.grid);
+            assert_eq!(digest(&app), digest(&reference));
+        }
+    }
+
+    #[test]
+    fn owner_rgb_appearance_modes_commit_on_cpu_and_gpu() {
+        let mut context = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(context) => context,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let gpu = GpuCapabilitySnapshot::from_device_report(context.report().unwrap());
+        for (ppisp, grid) in [(true, false), (false, true), (true, true)] {
+            let config = TrainConfig {
+                use_ppisp: ppisp,
+                use_bilateral_grid: grid,
+                use_bilateral_grid_for_geometry: false,
+                depth_supervision_weight: 0.0,
+                normal_supervision_weight: 0.0,
+                ..owner_config()
+            };
+            let make_owner = |capability| {
+                NativeModelOwnerStep::try_new(
+                    plan_for(&prepared, config.clone(), capability),
+                    config.clone(),
+                    prepared.clone(),
+                    BoundedLoaderConfig {
+                        seed: 42,
+                        ..Default::default()
+                    },
+                    NativeModelOwnerBudgets::default(),
+                    &cancel,
+                )
+                .unwrap()
+            };
+            let mut cpu_owner = make_owner(GpuCapabilitySnapshot::host_test());
+            let mut gpu_owner = make_owner(gpu.clone());
+            let cpu = cpu_owner.execute_cpu(None, &cancel).unwrap();
+            let device = gpu_owner.execute_gpu(&mut context, &cancel).unwrap();
+            assert_eq!(cpu.frame_indices, device.frame_indices);
+            assert_eq!(cpu.committed_trace_steps, 1);
+            assert_eq!(device.committed_trace_steps, 1);
+            assert!(cpu.loss_value.is_finite() && device.loss_value.is_finite());
+            assert_eq!(context.resource_accounting().current_bytes, 0);
+        }
     }
 
     fn plan_for(
