@@ -315,6 +315,15 @@ impl NativeFp32Optimizer {
     pub(crate) fn moments_mut(&mut self) -> (&mut [f32], &mut [f32]) {
         (&mut self.first, &mut self.second)
     }
+    pub(crate) fn discard_host_moments(&mut self) {
+        self.first = Vec::new();
+        self.second = Vec::new();
+    }
+
+    pub(crate) fn install_host_moments(&mut self, first: Vec<f32>, second: Vec<f32>) {
+        self.first = first;
+        self.second = second;
+    }
     pub fn steps(&self) -> &[i32] {
         &self.steps
     }

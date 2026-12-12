@@ -862,11 +862,23 @@ pub fn unwritable_nested_path(parent_file: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)] // mkfifo for stalled-open join tests
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    fn create_test_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(path.as_os_str().as_bytes()).expect("FIFO path");
+        #[allow(unsafe_code)]
+        // SAFETY: path is a live, NUL-terminated pathname read synchronously
+        // by mkfifo, and the mode is a valid POSIX permission mask.
+        let status = unsafe { libc::mkfifo(path.as_ptr(), 0o644) };
+        assert_eq!(status, 0);
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
@@ -924,13 +936,7 @@ mod tests {
         let fifo = dir.join("spirula-diagnostics.log");
         // Create a FIFO so the sink blocks in open/write.
         #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            let c = CString::new(fifo.to_str().unwrap()).unwrap();
-            unsafe {
-                assert_eq!(libc::mkfifo(c.as_ptr(), 0o644), 0);
-            }
-        }
+        create_test_fifo(&fifo);
         let mut limits = DiskLogLimits::for_test();
         limits.queue_capacity = 1;
         limits.line_max_bytes = 32;
@@ -972,13 +978,7 @@ mod tests {
         let dir = temp_dir("conc-join");
         let fifo = dir.join("spirula-diagnostics.log");
         #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            let c = CString::new(fifo.to_str().unwrap()).unwrap();
-            unsafe {
-                assert_eq!(libc::mkfifo(c.as_ptr(), 0o644), 0);
-            }
-        }
+        create_test_fifo(&fifo);
         let handle = DiskLogHandle::start(DiskLogConfig::new(&dir).with_limits(DiskLogLimits {
             queue_capacity: 1,
             ..DiskLogLimits::for_test()
@@ -1034,13 +1034,7 @@ mod tests {
         let dir = temp_dir("join-alive");
         let fifo = dir.join("spirula-diagnostics.log");
         #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            let c = CString::new(fifo.to_str().unwrap()).unwrap();
-            unsafe {
-                assert_eq!(libc::mkfifo(c.as_ptr(), 0o644), 0);
-            }
-        }
+        create_test_fifo(&fifo);
         let handle = DiskLogHandle::start(DiskLogConfig::new(&dir).with_limits(DiskLogLimits {
             queue_capacity: 1,
             ..DiskLogLimits::for_test()
@@ -1358,13 +1352,7 @@ mod tests {
         let dir = temp_dir("flush-full");
         let fifo = dir.join("spirula-diagnostics.log");
         #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            let c = CString::new(fifo.to_str().unwrap()).unwrap();
-            unsafe {
-                assert_eq!(libc::mkfifo(c.as_ptr(), 0o644), 0);
-            }
-        }
+        create_test_fifo(&fifo);
         let handle = DiskLogHandle::start(DiskLogConfig::new(&dir).with_limits(DiskLogLimits {
             queue_capacity: 1,
             ..DiskLogLimits::for_test()

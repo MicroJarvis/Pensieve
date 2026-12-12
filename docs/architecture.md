@@ -131,6 +131,11 @@ Only committed model generations are exposed to eval/checkpoint/viewport
 readers, with bounded snapshots and explicit in-flight failure semantics.
 These are design requirements, not implemented GPU residency claims.
 
+[T03](phase-5/t03-q1-growth-and-host-memory.md) adds a device-only native render
+request bound to the committed slot and logical capacity. Configured Q1 training
+can release dense host parameters and moments between commits. Train admits
+readback and host allocation before materializing for growth, fallback, or export.
+
 ### `spirula-application`
 
 Unique logical session owner: command admission, Stop/Shutdown control, cancel

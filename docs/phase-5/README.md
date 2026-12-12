@@ -16,6 +16,18 @@ FP32/Q1 状态执行提交。历史参数仍保留在显式 `--out` 路径；`tr
 `NativeTrainingWorker::try_new` 也在 owner 分配前重复执行同一计划、输入身份和预算预检，
 因此直接调用 owner 构造器不会绕过默认入口的准入边界。
 
+[T01 Q1 常驻准入](t01-q1-resident-admission.md)默认启用符合条件的 Q1 B1
+步骤，保留显式 staged 对照。验收覆盖正式 CLI 提交、预算拒绝和调度回退。
+[T02](t02-q1-resident-schedule.md)在常驻设备候选槽依次裁剪、添加 revised
+MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常驻，Truck
+默认 medium 验证 72 步常驻和 32 张留出评估。
+[T03](t03-q1-growth-and-host-memory.md)验证 Q1 增长重绑定、约束失败和百万活跃
+高斯。设备常驻时只在需要主机消费者的边界物化完整参数与 Adam moments。
+[T04](t04-q0-device-score-sync.md)将 Q0 设备评分和反向校验合并纳入
+配置化入口的默认常驻路径，保留 refinement、deficit 和多帧的宿主评分。
+[T05](t05-q0-raster-backward.md)复验 ballot、shuffle 和原光栅反向，
+保留默认实现与两个候选诊断开关。
+
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。
 **2026-11-15 调整**：不再开发 Python 评测工具；直接编译、运行正常 Spirula

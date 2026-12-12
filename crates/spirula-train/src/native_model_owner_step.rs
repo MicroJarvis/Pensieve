@@ -315,6 +315,7 @@ pub struct NativeModelOwnerStep {
     native_sampler: NativeUniformSchedule,
     deficit: Option<OwnerDeficitStats>,
     deferred_optimizer_publication: bool,
+    prefer_device_only_scores: bool,
     sampler_host_peak: u64,
     trace: SamplerTraceBoundary,
     sink: BoundedSamplerTraceSink,
@@ -473,7 +474,10 @@ impl ViewEvaluation {
     }
 }
 
-use crate::{native_owner_refinement::HardSizeClip, native_resident_window::ResidentState};
+use crate::{
+    native_owner_refinement::HardSizeClip,
+    native_resident_window::{ResidentState, device_only_render_fallback},
+};
 
 /// Why a GPU step used the staged owner path instead of the resident window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,7 +537,7 @@ impl NativeModelOwnerStep {
             let host_left = self.admit_host_phase_budget(
                 "resident_materialization",
                 0,
-                state.materialization_host_bytes(),
+                state.materialization_host_bytes(&self.model),
                 true,
                 &mut host_left,
                 cancel,
@@ -552,6 +556,13 @@ impl NativeModelOwnerStep {
         }
         *resident = None;
         Ok(())
+    }
+
+    pub(crate) fn discard_resident_host_mirror(&mut self) {
+        if self.model.has_host_rows() {
+            self.model.discard_host_rows();
+            self.lifecycle.optimizer_mut().discard_host_moments();
+        }
     }
 }
 
@@ -1553,6 +1564,7 @@ impl NativeModelOwnerStep {
             native_sampler,
             deficit,
             deferred_optimizer_publication: false,
+            prefer_device_only_scores: false,
             sampler_host_peak: sampler_bound,
             trace,
             sink,
@@ -1625,6 +1637,10 @@ impl NativeModelOwnerStep {
 
     pub(crate) fn enable_deferred_optimizer_publication(&mut self) {
         self.deferred_optimizer_publication = true;
+    }
+
+    pub(crate) fn enable_device_only_scores(&mut self) {
+        self.prefer_device_only_scores = true;
     }
 
     /// Immutable prepared dataset/content payload retained for this owner run.
@@ -1997,8 +2013,7 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<bool, DomainError> {
         let fits_device = if let Some(quant) = &self.quant_storage {
-            self.deferred_optimizer_publication
-                && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1")
+            self.allows_level1_resident_publication()
                 && ResidentState::fits_device_level1(
                     ctx,
                     &self.model,
@@ -2016,7 +2031,7 @@ impl NativeModelOwnerStep {
             && self.normal_geometry.is_none()
             && {
                 let schedule = self.peek_next_training_schedule(cancel)?;
-                !schedule.noise.enabled
+                !self.needs_staged_noise(schedule)
                     && (self.quant_storage.is_some() || !self.needs_staged_refinement(schedule))
                     && (self.quant_storage.is_some() || self.hard_size_clip(schedule).is_none())
             })
@@ -2028,6 +2043,15 @@ impl NativeModelOwnerStep {
                 || schedule.noise.enabled)
     }
 
+    fn allows_level1_resident_publication(&self) -> bool {
+        self.deferred_optimizer_publication
+            && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_none_or(|value| value == "1")
+    }
+
+    fn needs_staged_noise(&self, schedule: NativeTrainingSchedule) -> bool {
+        schedule.noise.enabled && (self.quant_storage.is_none() || schedule.refinement.grows)
+    }
+
     pub(crate) fn resident_fallback_reason(
         &self,
         cancel: &CancelToken,
@@ -2036,12 +2060,13 @@ impl NativeModelOwnerStep {
         if !self.configured_refinement {
             return Ok(None);
         }
-        if schedule.noise.enabled {
+        if schedule.noise.enabled
+            && (self.needs_staged_noise(schedule) || !self.allows_level1_resident_publication())
+        {
             return Ok(Some(ResidentFallbackReason::RequiresMcmcNoise));
         }
-        let level1_resident = self.quant_storage.is_some()
-            && self.deferred_optimizer_publication
-            && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1");
+        let level1_resident =
+            self.quant_storage.is_some() && self.allows_level1_resident_publication();
         if !level1_resident
             && ((self.config.refine_every > 0 && schedule.refinement.ongoing)
                 || self.hard_size_clip(schedule).is_some())
@@ -2941,7 +2966,11 @@ impl NativeModelOwnerStep {
                 && schedule.refinement.ongoing;
             let hard_clip = self.hard_size_clip(schedule);
             let level1_resident = resident.is_some() && self.quant_storage.is_some();
-            let post_update = schedule.noise.enabled && self.configured_refinement
+            let post_update = (if level1_resident {
+                self.needs_staged_noise(schedule)
+            } else {
+                schedule.noise.enabled
+            }) && self.configured_refinement
                 || (!level1_resident
                     && (self.needs_staged_refinement(schedule) || hard_clip.is_some()));
             if post_update && resident.is_some() {
@@ -3087,10 +3116,17 @@ impl NativeModelOwnerStep {
                     self.hydrate_quant_for_update(cancel)?;
                 }
                 if let Some(resident) = resident {
-                    let quant = self
-                        .quant_storage
-                        .as_ref()
-                        .map(|storage| (storage.layout(), hard_clip));
+                    let quant = self.quant_storage.as_ref().map(|storage| {
+                        (
+                            storage.layout(),
+                            hard_clip,
+                            if self.configured_refinement {
+                                schedule.noise.amplitude
+                            } else {
+                                0.0
+                            },
+                        )
+                    });
                     let steps_per_epoch = self.dataset().split.train.len();
                     let resident_refinement = if track_scores {
                         Some(crate::native_resident_window::ResidentRefinement {
@@ -3753,19 +3789,36 @@ impl NativeModelOwnerStep {
             }
             device_remainder(ctx, self.budgets.max_gpu_bytes)?;
             let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
+                let device_only = !self.model.has_host_rows();
                 let request = if let Some(resident) = resident {
-                    NativeRenderRequest::try_new_resident(
-                        camera,
-                        self.model.tensors(),
-                        active_basis,
-                        color_space,
-                        self.thresholds,
-                        resident.render_rows(
-                            &self.model,
-                            self.lifecycle.optimizer().model_identity(),
-                        )?,
-                        cancel,
-                    )?
+                    let rows = resident
+                        .render_rows(&self.model, self.lifecycle.optimizer().model_identity())?;
+                    if device_only {
+                        if training_tile_mask.is_some() {
+                            return Err(device_only_render_fallback(
+                                "masked view requires materialized model rows",
+                            ));
+                        }
+                        NativeRenderRequest::try_new_device_resident(
+                            camera,
+                            capacity,
+                            active_basis,
+                            color_space,
+                            self.thresholds,
+                            rows,
+                            cancel,
+                        )?
+                    } else {
+                        NativeRenderRequest::try_new_resident(
+                            camera,
+                            self.model.tensors(),
+                            active_basis,
+                            color_space,
+                            self.thresholds,
+                            rows,
+                            cancel,
+                        )?
+                    }
                 } else {
                     NativeRenderRequest::try_new(
                         camera,
@@ -3793,7 +3846,7 @@ impl NativeModelOwnerStep {
                     && training_tile_mask.is_none()
                     && crate::gpu_pixel_adjoint::supports_device_pixel_loss(extent, weights);
                 let mut forward = if defer_image {
-                    NativeRenderer::forward_gpu_for_device_loss(ctx, &request, options, cancel)?
+                    NativeRenderer::forward_gpu_for_device_loss(ctx, &request, options, cancel)
                 } else {
                     NativeRenderer::forward_gpu_for_training_with_tile_mask(
                         ctx,
@@ -3801,8 +3854,20 @@ impl NativeModelOwnerStep {
                         options,
                         training_tile_mask,
                         cancel,
-                    )?
-                };
+                    )
+                }
+                .map_err(|error| {
+                    if device_only
+                        && matches!(
+                            error.code(),
+                            ErrorCode::AllocationFailed | ErrorCode::NoAdapter
+                        )
+                    {
+                        device_only_render_fallback(error.message())
+                    } else {
+                        error
+                    }
+                })?;
                 self.ensure_loss_fingerprint()?;
                 #[cfg(test)]
                 let weights =
@@ -3810,17 +3875,21 @@ impl NativeModelOwnerStep {
                 #[cfg(test)]
                 apply_loss_gpu_fault(&mut self.next_loss_fault, ctx);
                 let mut device_loss = None;
+                let default_device_scores = self.prefer_device_only_scores
+                    && self.config.quantization_level == 0
+                    && !self.configured_refinement
+                    && self.deficit.is_none();
                 let defer_raster_validation = resident
                     .is_some_and(ResidentState::supports_deferred_raster_validation)
                     && std::env::var_os("SPIRULA_DEFER_RASTER_VALIDATION")
-                        .is_some_and(|value| value == "1");
+                        .map_or(default_device_scores, |value| value == "1");
                 let mut device_only_scores = false;
                 if let Some(image) = forward.device_image() {
                     let keep_scores_on_device = defer_raster_validation
                         && !self.configured_refinement
                         && self.deficit.is_none()
                         && std::env::var_os("SPIRULA_DEVICE_ONLY_SCORES")
-                            .is_some_and(|value| value == "1");
+                            .map_or(default_device_scores, |value| value == "1");
                     let loss_live = Self::appearance_loss_stage_live_bytes(
                         forward.retained_host_bytes(),
                         0,
@@ -7543,6 +7612,15 @@ mod ablation_tests {
 
     #[test]
     fn gpu_resident_refinement_rebinds_twice_across_q1_blocks() {
+        assert_gpu_resident_refinement_rebinds_twice(false);
+    }
+
+    #[test]
+    fn gpu_device_only_refinement_rebinds_twice_and_materializes() {
+        assert_gpu_resident_refinement_rebinds_twice(true);
+    }
+
+    fn assert_gpu_resident_refinement_rebinds_twice(discard_host_mirror: bool) {
         let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
             Ok(ctx) => ctx,
             Err(error) => {
@@ -7642,6 +7720,23 @@ mod ablation_tests {
                 let resources = ctx.resource_accounting().current_bytes;
                 let sampler = (owner.sampler().epoch, owner.sampler().cursor);
                 let device_state = state.as_ref().unwrap().test_device_state(&mut ctx);
+                if discard_host_mirror {
+                    owner.next_update_fault = Some(TestLossFault::GpuSubmit);
+                    assert!(
+                        owner
+                            .execute_resident_gpu(&mut state, &mut ctx, &cancel)
+                            .is_err()
+                    );
+                    assert_eq!(owner.lifecycle.owner_fingerprint(), previous);
+                    assert_eq!(owner.refinement_score, score);
+                    assert_eq!((owner.sampler().epoch, owner.sampler().cursor), sampler);
+                    assert_eq!(owner.committed_trace_steps(), step);
+                    assert_eq!(ctx.resource_accounting().current_bytes, resources);
+                    assert_eq!(
+                        state.as_ref().unwrap().test_device_state(&mut ctx),
+                        device_state
+                    );
+                }
                 owner.next_refinement_host_budget = Some(200 << 10);
                 let shortage = owner
                     .execute_resident_gpu(&mut state, &mut ctx, &cancel)
@@ -7760,7 +7855,7 @@ mod ablation_tests {
                 state.retained_gpu_bytes()
             );
             assert_eq!(result.refinement.added, count - prior_count);
-            if step == 4 {
+            if step == 4 || (discard_host_mirror && step == 2) {
                 assert_eq!(
                     state.test_packed(&mut ctx),
                     owner
@@ -7814,12 +7909,56 @@ mod ablation_tests {
                 assert_eq!(owner.lifecycle.optimizer().visits()[0], 0);
             }
             prior_count = count;
+            if discard_host_mirror {
+                owner.discard_resident_host_mirror();
+                assert_eq!(owner.model.retained_host_bytes(), 0);
+                assert!(owner.lifecycle.optimizer().first().is_empty());
+                assert!(owner.lifecycle.optimizer().second().is_empty());
+            }
         }
+        let packed_before_exit = discard_host_mirror.then(|| {
+            let host_budget = owner.budgets.max_host_bytes;
+            let resident = state.as_ref().unwrap();
+            let bytes = resident.test_packed(&mut ctx);
+            let retained = resident.retained_gpu_bytes();
+            owner.budgets.max_host_bytes = 1;
+            assert!(
+                owner
+                    .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
+                    .is_err()
+            );
+            assert_eq!(ctx.resource_accounting().current_bytes, retained);
+            assert_eq!(owner.model.retained_host_bytes(), 0);
+            assert_eq!(owner.lifecycle.logical_step(), 7);
+            owner.budgets.max_host_bytes = host_budget;
+            bytes
+        });
         owner
             .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
             .unwrap();
         assert_eq!(ctx.resource_accounting().current_bytes, 0);
         assert_eq!(owner.lifecycle.logical_step(), 7);
+        if let Some(packed) = packed_before_exit {
+            assert_eq!(
+                owner.model.tensors().means.len(),
+                owner.model.layout().capacity()
+            );
+            assert_eq!(
+                owner.lifecycle.optimizer().first().len(),
+                owner.model.layout().capacity() * (owner.model.layout().basis().row_floats() + 14)
+            );
+            assert_eq!(owner.model.layout().count(), 269);
+            assert_eq!(
+                owner
+                    .quant_storage
+                    .as_ref()
+                    .unwrap()
+                    .to_device_packed(&cancel)
+                    .unwrap(),
+                packed
+            );
+            return;
+        }
         eprintln!("Resident vs staged Metal accumulated score max delta {max_score_delta}");
 
         let same_count = TrainConfig {
@@ -7845,9 +7984,65 @@ mod ablation_tests {
         owner
             .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
             .unwrap();
-        if std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|value| value == "1") {
+        if owner.allows_level1_resident_publication() {
+            let noisy_config = TrainConfig {
+                noise_lr: 160.0,
+                noise_lr_final: 1.6,
+                ..config.clone()
+            };
+            let mut staged = make_owner(&noisy_config);
+            let mut worker =
+                crate::NativeTrainingWorker::with_test_resident(make_owner(&noisy_config), None);
+            worker.enable_deferred_optimizer_publication();
+            for logical_step in 0..4 {
+                let actual = worker
+                    .execute_step(
+                        crate::NativeTrainingWorkerBackend::Gpu,
+                        Some(&mut ctx),
+                        None,
+                        &cancel,
+                    )
+                    .unwrap();
+                let expected = staged.execute_gpu(&mut staged_ctx, &cancel).unwrap();
+                assert_eq!(actual.frame_indices, expected.frame_indices);
+                assert_eq!(actual.refinement, expected.refinement);
+                assert_eq!(worker.owner().lifecycle.steps(), staged.lifecycle.steps());
+                assert_eq!(worker.owner().sampler().cursor, staged.sampler().cursor);
+                assert_eq!(worker.owner().sampler().epoch, staged.sampler().epoch);
+                assert_eq!(
+                    worker.owner().native_sampler.rng_draws(),
+                    staged.native_sampler.rng_draws()
+                );
+                let growing = logical_step == 2;
+                assert_eq!(
+                    worker.resident_fallback_reason(),
+                    growing.then_some(ResidentFallbackReason::RequiresMcmcNoise)
+                );
+                assert_eq!(worker.retained_optimizer_device_bytes() > 0, !growing);
+                let score = worker.owner().refinement_score.as_ref().unwrap();
+                assert_eq!(
+                    score.accum().len(),
+                    staged.refinement_score.as_ref().unwrap().accum().len()
+                );
+                if growing {
+                    assert_eq!(actual.refinement.added, 7);
+                    assert!(score.accum().iter().all(|&row| row == [0.0; 2]));
+                }
+            }
+            worker.materialize_gpu_optimizer(&mut ctx, &cancel).unwrap();
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            assert_eq!(worker.owner().model.layout().count(), 262);
+            drop(worker);
+
             let mut owner = make_owner(&config);
             owner.enable_deferred_optimizer_publication();
+            let gpu_budget = owner.budgets.max_gpu_bytes;
+            assert!(owner.can_execute_resident_gpu(&ctx, true, &cancel).unwrap());
+            owner.budgets.max_gpu_bytes = 1;
+            assert!(!owner.can_execute_resident_gpu(&ctx, true, &cancel).unwrap());
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            assert_eq!(owner.lifecycle.logical_step(), 0);
+            owner.budgets.max_gpu_bytes = gpu_budget;
             for _ in 0..2 {
                 owner
                     .execute_resident_gpu(&mut state, &mut ctx, &cancel)
@@ -8245,6 +8440,114 @@ mod ablation_tests {
             for (&actual, &expected) in actual.iter().zip(expected.iter()) {
                 assert!(actual <= world_cap && (actual - expected).abs() <= 1e-4);
             }
+        }
+    }
+
+    #[test]
+    fn gpu_device_only_scores_match_host_score_update() {
+        let mut host_ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let mut device_ctx = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let gpu = GpuCapabilitySnapshot::from_device_report(host_ctx.report().unwrap());
+        let config = TrainConfig {
+            use_ppisp: false,
+            use_bilateral_grid: false,
+            use_bilateral_grid_for_geometry: false,
+            refine_every: 0,
+            ..owner_config()
+        };
+        let make_owner = || {
+            let mut owner = NativeModelOwnerStep::try_new(
+                plan_for(&prepared, config.clone(), gpu.clone()),
+                config.clone(),
+                prepared.clone(),
+                BoundedLoaderConfig {
+                    seed: 42,
+                    ..Default::default()
+                },
+                NativeModelOwnerBudgets::default(),
+                &cancel,
+            )
+            .unwrap();
+            let count = owner.model.layout().count();
+            let (_, scales, _, _) = owner.model.refinement_geometry();
+            for scale in &mut scales[..count] {
+                scale.x += 0.3;
+                scale.y -= 0.2;
+            }
+            owner
+                .lifecycle
+                .rebind_optimizer_identity(&owner.model, &cancel)
+                .unwrap();
+            owner.enable_deferred_optimizer_publication();
+            owner
+        };
+        let mut host = make_owner();
+        let mut device = make_owner();
+        let mut host_state = None;
+        let mut device_state = None;
+        host.execute_resident_gpu(&mut host_state, &mut host_ctx, &cancel)
+            .unwrap();
+        device
+            .execute_resident_gpu(&mut device_state, &mut device_ctx, &cancel)
+            .unwrap();
+        device.enable_device_only_scores();
+        let prior = device_state.as_ref().unwrap().test_rows(&mut device_ctx);
+        let prior_score = device.published_raw_score_map().unwrap().to_vec();
+        device.next_update_fault = Some(TestLossFault::Cancel);
+        let error = device
+            .execute_resident_gpu(&mut device_state, &mut device_ctx, &CancelToken::new())
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Canceled);
+        assert_eq!(device.committed_trace_steps(), 1);
+        assert_eq!(device.published_raw_score_map().unwrap(), prior_score);
+        assert_eq!(
+            device_state.as_ref().unwrap().test_rows(&mut device_ctx),
+            prior
+        );
+
+        let host_before = host_ctx.work_counters();
+        let device_before = device_ctx.work_counters();
+        let expected = host
+            .execute_resident_gpu(&mut host_state, &mut host_ctx, &cancel)
+            .unwrap();
+        let actual = device
+            .execute_resident_gpu(&mut device_state, &mut device_ctx, &cancel)
+            .unwrap();
+        let host_work = host_ctx.work_counters().since(host_before);
+        let device_work = device_ctx.work_counters().since(device_before);
+        assert_eq!(actual.frame_indices, expected.frame_indices);
+        assert!((actual.loss_value - expected.loss_value).abs() < 1e-5);
+        assert!(host.published_raster_score().is_some());
+        assert!(device.published_raw_score_map().is_none());
+        assert!(device.published_raster_score().is_none());
+        assert_eq!(device_work.submissions + 1, host_work.submissions);
+        assert_eq!(device_work.waits + 1, host_work.waits);
+        assert_eq!(device_work.readback_maps + 1, host_work.readback_maps);
+        assert!(device_work.readback_bytes < host_work.readback_bytes);
+        let host_rows = host_state.as_ref().unwrap().test_rows(&mut host_ctx);
+        let device_rows = device_state.as_ref().unwrap().test_rows(&mut device_ctx);
+        let (host_words, host_remainder) = host_rows.as_chunks::<4>();
+        let (device_words, device_remainder) = device_rows.as_chunks::<4>();
+        assert!(host_remainder.is_empty() && device_remainder.is_empty());
+        assert_eq!(host_words.len(), device_words.len());
+        for (index, (&expected, &actual)) in host_words.iter().zip(device_words).enumerate() {
+            let expected = f32::from_le_bytes(expected);
+            let actual = f32::from_le_bytes(actual);
+            assert!(
+                expected.to_bits() == actual.to_bits() || (expected - actual).abs() <= 2e-5,
+                "word {index}: {expected} != {actual}"
+            );
         }
     }
 

@@ -132,8 +132,12 @@ fn ui_forbidden_workspace(name: &str) -> bool {
 
 /// Fixed host gate steps plus policy conclusions about feature coverage.
 pub fn check_workspace_policy(root: &Path) -> Result<PolicyReport, String> {
-    let metadata = cargo_metadata(root)?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", root.display()))?;
+    let metadata = cargo_metadata(&root)?;
     let packages = workspace_packages(&metadata)?;
+    check_unsafe_default(&root)?;
     let package_names: BTreeSet<String> = packages.iter().map(|(name, _)| name.clone()).collect();
 
     let mut path_edges = 0;
@@ -145,6 +149,12 @@ pub fn check_workspace_policy(root: &Path) -> Result<PolicyReport, String> {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("{name}: missing manifest_path in cargo metadata"))?;
         ensure_workspace_lints(Path::new(manifest_path), name)?;
+        let member_root = Path::new(manifest_path)
+            .parent()
+            .ok_or_else(|| format!("{name}: manifest has no parent directory"))?
+            .canonicalize()
+            .map_err(|error| format!("{name}: could not resolve member directory: {error}"))?;
+        check_unsafe_tree(&root, &member_root)?;
 
         let deps = collect_deps(pkg);
         path_edges += deps.iter().filter(|dep| dep.is_path).count();
@@ -171,6 +181,243 @@ pub fn check_workspace_policy(root: &Path) -> Result<PolicyReport, String> {
         targets_checked: vec![rustc_host.clone()],
         rustc_host,
     })
+}
+
+fn check_unsafe_default(root: &Path) -> Result<(), String> {
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|error| format!("could not read workspace manifest: {error}"))?;
+    let denied = manifest
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[workspace.lints.rust]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .any(|line| {
+            line.split_once('=').is_some_and(|(key, value)| {
+                key.trim() == "unsafe_code" && value.trim() == "\"deny\""
+            })
+        });
+    if !denied {
+        return Err("workspace.lints.rust must deny unsafe_code".to_owned());
+    }
+    Ok(())
+}
+
+fn check_unsafe_tree(root: &Path, directory: &Path) -> Result<(), String> {
+    let entries =
+        fs::read_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", directory.display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+        let path = entry.path();
+        if kind.is_dir()
+            && !matches!(
+                entry.file_name().to_str(),
+                Some("target" | ".git" | "artifacts")
+            )
+        {
+            check_unsafe_tree(root, &path)?;
+        } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let source = fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            check_unsafe_source(&relative.to_string_lossy().replace('\\', "/"), &source)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_unsafe_source(path: &str, source: &str) -> Result<(), String> {
+    let (production_limit, test_limit) = match path {
+        "crates/spirula-io/src/atomic.rs" | "crates/spirula-cli/src/signals.rs" => (2, 0),
+        "crates/spirula-cli/src/present.rs" => (2, 1),
+        "crates/spirula-application/src/disk_log.rs" => (0, 1),
+        "crates/spirula-cli/tests/cli_subprocess.rs" => (0, 2),
+        "crates/spirula-cli/tests/p4_f06_review.rs" => (0, 1),
+        _ => (0, 0),
+    };
+    let lines: Vec<_> = source.lines().collect();
+    let tokens = rust_policy_tokens(source);
+    let unit_tests = unit_test_range(&lines, &tokens);
+    let mut blocks = [0, 0];
+    let mut exemptions = [0, 0];
+    for (line, token) in tokens
+        .into_iter()
+        .filter(|(_, token)| matches!(*token, "unsafe" | "unsafe_code"))
+    {
+        let test_only = path.contains("/tests/")
+            || unit_tests
+                .as_ref()
+                .is_some_and(|range| range.contains(&line));
+        let scope = usize::from(test_only);
+        let allowed = [production_limit, test_limit][scope];
+        if token == "unsafe" {
+            blocks[scope] += 1;
+            if blocks[scope] > allowed {
+                return Err(format!(
+                    "{path}:{}: unsafe exceeds its audited scope",
+                    line + 1
+                ));
+            }
+            let documented = lines[..line]
+                .iter()
+                .rev()
+                .map(|line| line.trim())
+                .take_while(|line| line.starts_with("//"))
+                .any(|line| {
+                    line.strip_prefix("// SAFETY:")
+                        .is_some_and(|note| !note.trim().is_empty())
+                });
+            if !documented {
+                return Err(format!(
+                    "{path}:{}: unsafe needs an adjacent // SAFETY: explanation",
+                    line + 1
+                ));
+            }
+        } else {
+            let attribute = lines[line].trim();
+            let attribute = attribute
+                .split_once("//")
+                .map_or(attribute, |(code, _)| code.trim_end());
+            match attribute {
+                "#![forbid(unsafe_code)]" => continue,
+                "#[allow(unsafe_code)]" if exemptions[scope] < allowed => exemptions[scope] += 1,
+                _ => {
+                    return Err(format!(
+                        "{path}:{}: unapproved unsafe_code attribute",
+                        line + 1
+                    ));
+                }
+            }
+        }
+    }
+    if blocks != exemptions {
+        return Err(format!(
+            "{path}: each unsafe site needs one scoped lint exemption"
+        ));
+    }
+    Ok(())
+}
+
+fn unit_test_range(lines: &[&str], tokens: &[(usize, &str)]) -> Option<std::ops::Range<usize>> {
+    let start = tokens.windows(4).find_map(|window| {
+        let [
+            (cfg, "cfg"),
+            (test, "test"),
+            (module, "mod"),
+            (name, "tests"),
+        ] = window
+        else {
+            return None;
+        };
+        (*test == *cfg
+            && *module == *cfg + 1
+            && *name == *module
+            && lines[*cfg] == "#[cfg(test)]"
+            && lines[*module] == "mod tests {")
+            .then_some(*module + 1)
+    })?;
+    let end = lines[start..].iter().position(|line| *line == "}")?;
+    Some(start..start + end)
+}
+
+fn rust_policy_tokens(mut source: &str) -> Vec<(usize, &str)> {
+    let mut line = 0;
+    let mut sites = Vec::new();
+    while let Some(first) = source.chars().next() {
+        let bytes = if source.starts_with("//") {
+            source.find('\n').unwrap_or(source.len())
+        } else if source.starts_with("/*") {
+            block_comment_bytes(source)
+        } else if let Some(bytes) = raw_literal_bytes(source) {
+            bytes
+        } else if first == '"' {
+            quoted_bytes(source)
+        } else if let Some(bytes) = char_literal_bytes(source) {
+            bytes
+        } else if first == '_' || first.is_alphabetic() {
+            let end = source
+                .find(|ch: char| ch != '_' && !ch.is_alphanumeric())
+                .unwrap_or(source.len());
+            let token = &source[..end];
+            if matches!(
+                token,
+                "unsafe" | "unsafe_code" | "cfg" | "test" | "mod" | "tests"
+            ) {
+                sites.push((line, token));
+            }
+            end
+        } else {
+            first.len_utf8()
+        };
+        line += source.as_bytes()[..bytes]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        source = &source[bytes..];
+    }
+    sites
+}
+
+fn block_comment_bytes(source: &str) -> usize {
+    let mut nesting = 1;
+    let mut offset = 2;
+    while let Some(marker) = source[offset..].find(['/', '*']) {
+        offset += marker;
+        if source[offset..].starts_with("/*") {
+            nesting += 1;
+            offset += 2;
+        } else if source[offset..].starts_with("*/") {
+            nesting -= 1;
+            offset += 2;
+            if nesting == 0 {
+                return offset;
+            }
+        } else {
+            offset += 1;
+        }
+    }
+    source.len()
+}
+
+fn raw_literal_bytes(source: &str) -> Option<usize> {
+    let body = source
+        .strip_prefix('r')
+        .or_else(|| source.strip_prefix("br"))
+        .or_else(|| source.strip_prefix("cr"))?;
+    let hashes = body.bytes().take_while(|&byte| byte == b'#').count();
+    let content = body[hashes..].strip_prefix('"')?;
+    let delimiter = format!("\"{}", &body[..hashes]);
+    Some(content.find(&delimiter).map_or(source.len(), |end| {
+        source.len() - content.len() + end + delimiter.len()
+    }))
+}
+
+fn quoted_bytes(source: &str) -> usize {
+    let mut escaped = false;
+    for (offset, ch) in source.char_indices().skip(1) {
+        if !escaped && ch == '"' {
+            return offset + 1;
+        }
+        escaped = !escaped && ch == '\\';
+    }
+    source.len()
+}
+
+fn char_literal_bytes(source: &str) -> Option<usize> {
+    let body = source.strip_prefix('\'')?;
+    let first = body.chars().next()?;
+    if first == '\\' {
+        let escaped = body[1..].chars().next()?.len_utf8();
+        return body[1 + escaped..].find('\'').map(|end| 3 + escaped + end);
+    }
+    body[first.len_utf8()..]
+        .starts_with('\'')
+        .then_some(first.len_utf8() + 2)
 }
 
 fn validate_member_dependencies(
@@ -466,6 +713,66 @@ pub fn allowed_edge_table() -> BTreeMap<&'static str, &'static [&'static str]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_policy_enforces_scope_and_adjacent_explanation() {
+        let test_site = r#"
+    #[allow(unsafe_code)]
+    fn fifo() {
+        // SAFETY: The pathname is a live CString.
+        unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    }
+"#;
+        let production = "crates/spirula-cli/src/signals.rs";
+        let unit_tests = "crates/spirula-application/src/disk_log.rs";
+        assert!(check_unsafe_source(production, test_site).is_ok());
+        assert!(
+            check_unsafe_source(unit_tests, test_site)
+                .unwrap_err()
+                .contains("unapproved unsafe_code")
+        );
+        let wrapped = format!("#[cfg(test)]\nmod tests {{{test_site}}}\n");
+        assert!(check_unsafe_source(unit_tests, &wrapped).is_ok());
+        let escaped = format!("{wrapped}{test_site}");
+        assert!(
+            check_unsafe_source(unit_tests, &escaped)
+                .unwrap_err()
+                .contains("unapproved unsafe_code")
+        );
+        let undocumented = test_site.replace("// SAFETY:", "//");
+        assert!(
+            check_unsafe_source(production, &undocumented)
+                .unwrap_err()
+                .contains("adjacent // SAFETY:")
+        );
+        let broad = test_site.replace("#[allow(unsafe_code)]", "#![allow(unsafe_code)]");
+        assert!(
+            check_unsafe_source(production, &broad)
+                .unwrap_err()
+                .contains("unapproved unsafe_code")
+        );
+        let relocated = test_site.replace("#[allow(unsafe_code)]\n", "");
+        assert!(
+            check_unsafe_source("crates/spirula-train/src/unreviewed.rs", &relocated)
+                .unwrap_err()
+                .contains("unsafe exceeds its audited scope")
+        );
+    }
+
+    #[test]
+    fn unsafe_policy_ignores_text_and_nested_comments() {
+        let source = r##"
+        /* outer /* unsafe {} */ allow(unsafe_code) */
+        const RAW: &str = r#" unsafe rust "quoted" #[allow(unsafe_code)] "#;
+        const BYTES: &[u8] = br#" unsafe "#;
+        const TEXT: &str = "literal \"unsafe\"";
+        const QUOTE: char = '"';
+        const APOSTROPHE: char = '\'';
+        fn choose<'a>(input: &'a str) -> &'a str { input }
+        // unsafe extern "C" {}
+        "##;
+        assert!(check_unsafe_source("crates/spirula-core/src/example.rs", source).is_ok());
+    }
 
     fn members(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()

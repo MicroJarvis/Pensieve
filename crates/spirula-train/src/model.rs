@@ -332,6 +332,34 @@ impl ReferenceSplatModel {
         }
     }
 
+    pub(crate) fn has_host_rows(&self) -> bool {
+        !self.tensors.means.is_empty()
+    }
+
+    pub(crate) fn discard_host_rows(&mut self) {
+        self.tensors.means = Vec::new();
+        self.tensors.quats_wxyz = Vec::new();
+        self.tensors.scales_log = Vec::new();
+        self.tensors.opacities_logit = Vec::new();
+        self.tensors.features_dc = Vec::new();
+        self.tensors.features_sh = Vec::new();
+        self.retained_host_bytes = 0;
+    }
+
+    pub(crate) fn allocate_host_rows(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<SeedInitialization, DomainError> {
+        let mut tensors = SeedInitialization::zeroed(self.tensors.layout, cancel)?;
+        tensors.rng_draws = self.tensors.rng_draws;
+        Ok(tensors)
+    }
+
+    pub(crate) fn install_host_rows(&mut self, tensors: SeedInitialization) {
+        self.tensors = tensors;
+        self.retained_host_bytes = self.layout.storage_payload_bytes();
+    }
+
     /// Mutable higher-SH row storage for level-1 packed hydrate/encode.
     pub(crate) fn features_sh_mut(&mut self) -> &mut [f32] {
         &mut self.tensors.features_sh

@@ -363,6 +363,21 @@ Q0 光栅反向优化。Truck 固定视角 Q0 的 3,000 步正常训练耗时为
 C++ 42.485 s。任务详情和验收见[优先开发任务](phase-5/cpp-training-implementation-parity.md#优先开发任务)。
 真实 GPU 验证串行，FT8 继续使用首次训练质量门槛。正式 refinement、恢复及整程配对仍待验收。
 
+[T01 Q1 常驻准入](phase-5/t01-q1-resident-admission.md)为符合 B1、预算、
+延迟发布及调度条件的配置化 GPU 步骤启用默认常驻。默认噪声、裁剪与
+refinement 的调度衔接见 [T02](phase-5/t02-q1-resident-schedule.md)。
+默认 medium Truck 短跑 72 步常驻，完成 32 张留出评估。含噪增长步通过
+staged 事务提交，随后可重新进入常驻窗口。
+[T03](phase-5/t03-q1-growth-and-host-memory.md)覆盖 Q1 两次增长重绑定、
+失败回滚与百万活跃高斯。常驻设备入口允许释放全容量主机参数和 Adam moments，
+按预算在增长、回退和导出时物化。
+[T04](phase-5/t04-q0-device-score-sync.md)验证无主机消费者的 Q0 常驻热步
+默认使用设备评分和合并反向校验，固定 Truck 正反序均减少一次提交、等待与映射。
+[T05](phase-5/t05-q0-raster-backward.md)复测 8/16 px 分箱、ballot 和
+shuffle。16 px 正反序整步收益方向不一致，保留原光栅反向。
+[T06](phase-1/t06-unsafe-audit.md)为工作区 `unsafe_code` 增加生产与测试
+例外门禁，保留原子发布、信号和输出路径的原有契约。
+
 ### Phase 6：CLI 与 Slint 应用壳
 
 | 编号 | 功能点 | 归属 | 前置 | 细分范围 | 交付与验收 | 状态 |

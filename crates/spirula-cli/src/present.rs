@@ -403,8 +403,9 @@ pub fn write_stdout(text: &str) {
 fn write_stdout_raw_blocking(line: &str) -> bool {
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        let fd = io::stdout().as_raw_fd();
+        use std::os::fd::{AsFd, AsRawFd};
+        let stdout = io::stdout();
+        let fd = stdout.as_fd();
         let mut bytes = line.as_bytes();
         let deadline = Instant::now() + WRITE_LINE_DEADLINE;
         while !bytes.is_empty() {
@@ -416,8 +417,10 @@ fn write_stdout_raw_blocking(line: &str) -> bool {
             if !poll_stdout_writable(fd, Duration::from_millis(5)) {
                 continue;
             }
-            #[allow(unsafe_code)] // raw write(2) on stdout; no fcntl flag changes
-            let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            #[allow(unsafe_code)]
+            // SAFETY: stdout's descriptor is borrowed for the call, and the
+            // byte slice stays readable for exactly bytes.len() bytes.
+            let n = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -446,10 +449,6 @@ fn write_stdout_raw_blocking(line: &str) -> bool {
 fn flush_stdout_raw() -> bool {
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        let fd = io::stdout().as_raw_fd();
-        #[allow(unsafe_code)] // fsync/fdatasync not required; fcntl no-op flush via write of 0
-        let _ = fd;
         // Stdout pipes have no portable flush; success is best-effort.
         true
     }
@@ -460,41 +459,53 @@ fn flush_stdout_raw() -> bool {
 }
 
 #[cfg(unix)]
-fn poll_stdout_writable(fd: i32, timeout: Duration) -> bool {
+fn poll_stdout_writable(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> bool {
+    use std::os::fd::AsRawFd;
     let mut pfd = libc::pollfd {
-        fd,
+        fd: fd.as_raw_fd(),
         events: libc::POLLOUT,
         revents: 0,
     };
     let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-    #[allow(unsafe_code)] // poll(2) readiness only; does not change fd flags
+    #[allow(unsafe_code)]
+    // SAFETY: pfd is an initialized writable array of one record for the
+    // duration of poll, and the descriptor remains borrowed.
     let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
     rc > 0 && (pfd.revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR)) != 0
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)] // fcntl flags probe; pipe/subprocess isolation for shutdown
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn descriptor_status(fd: std::os::fd::BorrowedFd<'_>) -> i32 {
+        use std::os::fd::AsRawFd;
+        // SAFETY: fd is borrowed for this call. F_GETFL takes no variadic
+        // argument and only reads the file status flags.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) }
+    }
 
     #[test]
     #[cfg(unix)]
     fn sink_does_not_set_stdout_nonblock() {
-        use std::os::fd::AsRawFd;
-        let fd = io::stdout().as_raw_fd();
-        let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        use std::os::fd::AsFd;
+        let stdout = io::stdout();
+        let fd = stdout.as_fd();
+        let before = descriptor_status(fd);
         assert!(before >= 0);
         let sink = OutputSink::start(4);
         let _ = sink.try_write_line("flag-probe\n");
         let _ = sink.flush(Duration::from_millis(200));
-        let mid = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let mid = descriptor_status(fd);
         assert_eq!(
             mid & libc::O_NONBLOCK,
             before & libc::O_NONBLOCK,
             "writer must not arm O_NONBLOCK on inherited stdout"
         );
         assert!(sink.shutdown(Duration::from_secs(1)));
-        let after = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let after = descriptor_status(fd);
         assert_eq!(after & libc::O_NONBLOCK, before & libc::O_NONBLOCK);
     }
 
@@ -552,13 +563,10 @@ mod tests {
         }
 
         use std::io::Read;
-        use std::os::fd::FromRawFd;
         use std::process::{Command, Stdio};
         use std::sync::mpsc;
 
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let (read_pipe, write_pipe) = io::pipe().expect("create stalled stdout pipe");
 
         let mut cmd = Command::new(std::env::current_exe().expect("test exe"));
         cmd.env(CHILD_ENV, "1")
@@ -567,7 +575,7 @@ mod tests {
                 "present::tests::concurrent_shutdown_deadline_includes_mutex_wait",
                 "--nocapture",
             ])
-            .stdout(unsafe { Stdio::from_raw_fd(write_fd) })
+            .stdout(Stdio::from(write_pipe))
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().expect("spawn shutdown child");
         // Release any parent-owned write end still held by `Command`.
@@ -595,9 +603,7 @@ mod tests {
                 }
             }
         };
-        unsafe {
-            libc::close(read_fd);
-        }
+        drop(read_pipe);
         let err = err_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_default();

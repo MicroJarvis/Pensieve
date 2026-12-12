@@ -108,11 +108,15 @@ impl DeviceLevel1Codec {
         output: (&BufferHandle, u64),
         work_items: u32,
     ) -> Result<(), DomainError> {
-        let params = self.upload_params(ctx)?;
+        let params = self.upload_params(ctx, 0.0)?;
         dispatch_bound(ctx, entry, &params, input, output, work_items, None)
     }
 
-    fn upload_params(self, ctx: &mut GpuContext) -> Result<BufferHandle, DomainError> {
+    fn upload_params(
+        self,
+        ctx: &mut GpuContext,
+        noise_amplitude: f32,
+    ) -> Result<BufferHandle, DomainError> {
         let params = ctx.create_buffer(BufferDesc {
             label: ResourceLabel::parse("spirula:train:buffer:level1-codec-params")?,
             size: PARAMS_BYTES,
@@ -122,7 +126,7 @@ impl DeviceLevel1Codec {
             self.layout.count as u32,
             self.layout.capacity as u32,
             self.layout.cells_per_splat as u32,
-            self.layout.splat_blocks as u32,
+            noise_amplitude.to_bits(),
         ];
         ctx.upload_buffer(&params, 0, words.map(u32::to_le_bytes).as_flattened())?;
         Ok(params)
@@ -215,14 +219,15 @@ impl DeviceLevel1State {
         updated_rows: &BufferHandle,
         cancel: &CancelToken,
     ) -> Result<PendingLevel1Candidate<'_>, DomainError> {
-        self.stage_with_hard_clip(ctx, updated_rows, None, cancel)
+        self.stage_candidate(ctx, updated_rows, None, 0.0, cancel)
     }
 
-    pub(crate) fn stage_with_hard_clip(
+    pub(crate) fn stage_candidate(
         &mut self,
         ctx: &mut GpuContext,
         updated_rows: &BufferHandle,
         hard_clip: Option<HardSizeClip>,
+        noise_amplitude: f32,
         cancel: &CancelToken,
     ) -> Result<PendingLevel1Candidate<'_>, DomainError> {
         cancel.check()?;
@@ -245,7 +250,7 @@ impl DeviceLevel1State {
         }
         let codec = self.codec;
         let slot = self.published.as_ref().map_or(0, |(slot, _)| 1 - slot);
-        let params = codec.upload_params(ctx)?;
+        let params = codec.upload_params(ctx, noise_amplitude)?;
         let status = ctx.create_buffer(BufferDesc {
             label: ResourceLabel::parse("spirula:train:buffer:level1-candidate-status")?,
             size: STATUS_BYTES,
@@ -278,7 +283,7 @@ impl DeviceLevel1State {
         if self.published.is_some() || packed.len() as u64 != self.codec.packed_bytes {
             return Err(error("invalid level-1 refined seed"));
         }
-        let params = self.codec.upload_params(ctx)?;
+        let params = self.codec.upload_params(ctx, 0.0)?;
         let status = ctx.create_buffer(BufferDesc {
             label: ResourceLabel::parse("spirula:train:buffer:level1-refined-status")?,
             size: STATUS_BYTES,
@@ -444,7 +449,7 @@ mod tests {
         ctx.upload_buffer(&second, 7 * 4, &f32::INFINITY.to_le_bytes())
             .unwrap();
         let pending = state
-            .stage_with_hard_clip(&mut ctx, &second, clip, &cancel)
+            .stage_candidate(&mut ctx, &second, clip, 0.0, &cancel)
             .unwrap();
         settle(&mut ctx);
         assert!(
@@ -455,7 +460,7 @@ mod tests {
 
         ctx.upload_buffer(&second, 0, rows.as_flattened()).unwrap();
         let pending = state
-            .stage_with_hard_clip(&mut ctx, &second, clip, &cancel)
+            .stage_candidate(&mut ctx, &second, clip, 0.0, &cancel)
             .unwrap();
         settle(&mut ctx);
         pending.verify(&mut ctx, &cancel).unwrap().publish();
@@ -488,5 +493,44 @@ mod tests {
             }
         }
         assert_eq!(baseline, clipped);
+
+        let mean = nalgebra::Vector3::new(0.125, -0.25, 0.75);
+        let quat = [0.75_f32, 0.25, -0.125, 0.5];
+        let opacity = -5.0_f32;
+        let amplitude = 80.0;
+        for row in 0..radii.len() {
+            let offset = row * 48;
+            rows[offset..offset + 3]
+                .copy_from_slice(&[mean.x, mean.y, mean.z].map(f32::to_le_bytes));
+            rows[offset + 3..offset + 7].copy_from_slice(&quat.map(f32::to_le_bytes));
+            rows[offset + 10] = opacity.to_le_bytes();
+        }
+        ctx.upload_buffer(&first, 0, rows.as_flattened()).unwrap();
+        let pending = state
+            .stage_candidate(&mut ctx, &first, clip, amplitude, &cancel)
+            .unwrap();
+        settle(&mut ctx);
+        pending.verify(&mut ctx, &cancel).unwrap().publish();
+        let noisy = ctx.readback_buffer(&first, 0, row_bytes).unwrap();
+        settle(&mut ctx);
+        let noisy = ctx.map_readback(&noisy).unwrap();
+        for (row, radius) in radii.into_iter().enumerate() {
+            let shrink = (radius / 0.3).clamp(1.0, 1.5).ln();
+            let scale =
+                nalgebra::Vector3::from(scales.map(|value| (value - shrink).min(0.5_f32.ln())));
+            let expected = if radius > 0.0 {
+                crate::native_owner_refinement::noise_mean(mean, scale, quat, opacity, amplitude)
+            } else {
+                mean
+            };
+            for (axis, expected) in expected.iter().enumerate() {
+                let offset = (48 * row + axis) * 4;
+                let actual = f32::from_le_bytes(noisy[offset..offset + 4].try_into().unwrap());
+                assert!(
+                    (actual - expected).abs() <= 2e-4,
+                    "row {row}, axis {axis}: {actual} vs {expected}"
+                );
+            }
+        }
     }
 }

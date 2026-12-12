@@ -91,6 +91,20 @@ refer to [fixtures.md](fixtures.md).
 | C-TRN-13 | appearance training state | `EngineColorSpace.cpp`, `EngineBilagrid.cpp`, `EnginePpisp.cpp`, `TrainerCore.cpp` | photo slots/color config/EXIF | trained background/grid/PPISP + gradients | full init/forward/backward/optim/eval/resume chain | [P5-F02 S10](../phase-5/spirula-3dgs-parity-plan.md); rendering facet C-REN-08; [reference appearance checkpoint observation](../phase-5/production-stage-oracle.md) retains all grid/PPISP parameters and accumulators with finite checks and raw repeat differences; Rust implementation remains unstarted | `spirula-train`/`spirula-render` | 未开始 |
 | C-TRN-14 | quantized/fused optimizer variants | `backend/vulkan/shaders/optim_quant.slang`, `optim_geometry.slang`, `optimizer.slang`, `TrainerCore.cpp:622-627`, `EngineTrainStep.cpp:106-111`, `core/PixelFormat.h`, `rgb_format.slang` | state/gradients/layout/plan/images | updated encoded state / packed RGB | reference rounding, block bounds, counters and relocation copy/reset semantics; image_bits=16 pair layout | [P5-F02 S11 / P5-F03 S13](../phase-5/spirula-3dgs-parity-plan.md): [FP16 image storage boundary](../phase-5/native-image16.md); [FT6 fused accept/report](../phase-5/ft6-quantization-fused.md) + [level-1 packed storage](../phase-5/native-quantization-storage.md) with growth-disabled q1 physical rows = initialized actives (logical `cap_max` unchanged; Truck 136029 under 512 MiB setup); default-medium Metal step/verify and densify packed migrate still open | `spirula-train`/`spirula-gpu` | 进行中 |
 
+C-TRN-12/14 的 [T01 Q1 常驻准入](../phase-5/t01-q1-resident-admission.md)覆盖
+配置化入口的常驻与 staged 对照、预算拒绝和默认噪声调度回退。完整训练轨迹按 FT8 验收。
+[T02](../phase-5/t02-q1-resident-schedule.md)覆盖裁剪后的常驻 revised MCMC
+噪声、含噪增长的 staged 提交和下一步重新准入。
+[T03](../phase-5/t03-q1-growth-and-host-memory.md)覆盖跨量化块增长、设备发布
+回滚和主机 FP32 镜像按需物化，并记录百万活跃高斯的分步内存与传输。
+[T04](../phase-5/t04-q0-device-score-sync.md)覆盖 Q0 设备评分、反向
+校验合并，以及保留主机评分消费者的回归。
+[T05](../phase-5/t05-q0-raster-backward.md)补录 8/16 px 光栅反向梯度、
+同深度顺序和评分回归，按整步正反序结果保留原实现。
+
+[T06 unsafe 审计](../phase-1/t06-unsafe-audit.md)为 C-DATA-23 的 Windows
+原子发布和 CLI 信号、输出测试记录平台边界，并为例外增加 policy 负例。
+
 C-TRN-09 的 [FT1 准入证据](../phase-5/ft1-input-split.md)补齐受限正式原生入口的
 配置读取/展开、COLMAP/prepare、plan 输出/完整性检查、loader 与步内阶段的
 受管 typed payload；保留历史 schema、canonical 字节和 digest。真实设备能力

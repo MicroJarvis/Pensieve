@@ -1,11 +1,11 @@
 use crate::gpu_pixel_adjoint::DeferredPixelLoss;
 use crate::native_owner_refinement::{HardSizeClip, accumulate_frame, refine_candidate};
-use crate::native_update::{WGSL, error, get_f32};
+use crate::native_update::{WGSL, error, get_f32, zeroed};
 use crate::{
     DeviceLevel1Codec, DeviceLevel1State, Level1QuantStorage, Level1StorageBounds,
     Level1StorageLayout, NativeFp32Optimizer, NativeFp32StepLifecycle, NativeFp32UpdateConfig,
-    NativeRefinementReport, NativeRefinementScoreState, NativeTrainingSchedule, NativeUpdateBudget,
-    ReferenceSplatModel,
+    NativeRefinementReport, NativeRefinementScoreState, NativeTrainingSchedule, NativeUpdateBounds,
+    NativeUpdateBudget, ReferenceSplatModel,
 };
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{
@@ -26,6 +26,19 @@ pub(crate) const WARM_PUBLICATION_BYTES: u64 = WARM_PUBLICATION_WORDS as u64 * 4
 const SCATTER_PARAMS_BYTES: u64 = 128;
 const REFINEMENT_ROW_BYTES: u64 = 12;
 const REFINEMENT_BUDGET_FIELD: &str = "resident_refinement_precommit_budget";
+const DEVICE_ONLY_RENDER_FIELD: &str = "resident_device_only_render";
+
+pub(crate) fn device_only_render_fallback(message: impl Into<String>) -> DomainError {
+    DomainError::try_new(ErrorCode::InvalidState, message)
+        .expect("message")
+        .with_context(ContextKey::Field, DEVICE_ONLY_RENDER_FIELD)
+        .expect("field")
+}
+
+pub(crate) fn is_device_only_render_fallback(error: &DomainError) -> bool {
+    error.code() == ErrorCode::InvalidState
+        && error.context_value(ContextKey::Field) == Some(DEVICE_ONLY_RENDER_FIELD)
+}
 
 fn refinement_budget_error(message: impl Into<String>) -> DomainError {
     DomainError::try_new(ErrorCode::AllocationFailed, message)
@@ -152,12 +165,22 @@ impl ResidentState {
         self.compact_publication
     }
 
-    pub(crate) fn materialization_host_bytes(&self) -> u64 {
+    pub(crate) fn materialization_host_bytes(&self, model: &ReferenceSplatModel) -> u64 {
         self.layout.packed
             + self
                 .level1
                 .as_ref()
                 .map_or(0, DeviceLevel1State::retained_gpu_bytes)
+            + if model.has_host_rows() {
+                0
+            } else {
+                model.layout().storage_payload_bytes()
+                    + (model.layout().capacity() as u64) * (8 * self.layout.dimension) as u64
+            }
+    }
+
+    pub(crate) fn can_discard_host_mirror(&self) -> bool {
+        self.level1.is_some() && self.compact_publication
     }
 
     pub(crate) fn fits_device_level1(
@@ -272,7 +295,7 @@ impl ResidentState {
         device_radii: Option<&EncodedProjectionRadii>,
         allow_deferred_publication: bool,
         raster_scores: Option<&mut [f32]>,
-        quant: Option<(Level1StorageLayout, Option<HardSizeClip>)>,
+        quant: Option<(Level1StorageLayout, Option<HardSizeClip>, f32)>,
         refinement: Option<ResidentRefinement<'_>>,
         config: NativeFp32UpdateConfig,
         budget: NativeUpdateBudget,
@@ -281,8 +304,9 @@ impl ResidentState {
     ) -> Result<(), DomainError> {
         let timing = ctx.stage_timing_active();
         let prepare_started = timing.then(Instant::now);
-        let hard_clip = quant.and_then(|(_, clip)| clip);
-        let quant = quant.map(|(layout, _)| layout);
+        let hard_clip = quant.and_then(|(_, clip, _)| clip);
+        let noise_amplitude = quant.map_or(0.0, |(_, _, noise)| noise);
+        let quant = quant.map(|(layout, _, _)| layout);
         cancel.check()?;
         let device = if colors.is_some() {
             ctx.poll_host_lost();
@@ -395,7 +419,7 @@ impl ResidentState {
         let refinement_scratch = if let Some(refinement) = &refinement {
             if quant != Some(refinement.quant.layout())
                 || (!cold && !compact_publication)
-                || refinement.schedule.noise.enabled
+                || (refinement.schedule.refinement.grows && noise_amplitude > 0.0)
                 || device_radii.is_some()
             {
                 return Err(error(
@@ -423,8 +447,17 @@ impl ResidentState {
                 let encode_peak = old_packed + refined_bounds.post_update_candidate_peak_bytes()?;
                 let seed_peak = seed_rows + 2 * refined_bounds.retained_bytes;
                 scratch
-                    + model.retained_host_bytes()
+                    + model
+                        .layout()
+                        .storage_payload_bytes()
+                        .max(model.retained_host_bytes())
                     + lifecycle.retained_host_bytes()?
+                    + if model.has_host_rows() {
+                        0
+                    } else {
+                        NativeUpdateBounds::for_layout(model.layout())?.retained_state_bytes
+                            - optimizer.retained_host_bytes()
+                    }
                     + decode_peak.max(encode_peak).max(seed_peak)
             } else {
                 scratch
@@ -672,7 +705,9 @@ impl ResidentState {
             let level1_candidate = resident
                 .level1
                 .as_mut()
-                .map(|state| state.stage_with_hard_clip(ctx, candidate, hard_clip, cancel))
+                .map(|state| {
+                    state.stage_candidate(ctx, candidate, hard_clip, noise_amplitude, cancel)
+                })
                 .transpose()?;
             let status = compact_publication
                 .then(|| {
@@ -1135,13 +1170,17 @@ impl ResidentState {
 
     #[cfg(test)]
     pub(crate) fn test_device_state(&self, ctx: &mut GpuContext) -> (Vec<u8>, Vec<u8>) {
+        (self.test_rows(ctx), self.test_packed(ctx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_rows(&self, ctx: &mut GpuContext) -> Vec<u8> {
         let ticket = ctx
             .readback_buffer(&self.slots[self.current], 0, self.layout.packed)
             .unwrap();
         let submission = ctx.submit().unwrap();
         ctx.wait(submission, Some(WAIT)).unwrap();
-        let rows = ctx.map_readback(&ticket).unwrap();
-        (rows, self.test_packed(ctx))
+        ctx.map_readback(&ticket).unwrap()
     }
 
     pub(crate) fn materialize(
@@ -1179,7 +1218,7 @@ impl ResidentState {
             .as_ref()
             .map_or(0, |state| state.retained_gpu_bytes() / 2);
         if level1.is_some() != quant.is_some()
-            || self.materialization_host_bytes() > budget.max_host_bytes
+            || self.materialization_host_bytes(model) > budget.max_host_bytes
             || self.retained_gpu_bytes() + layout.packed + quant_bytes > budget.max_gpu_bytes
         {
             return Err(error("resident model materialization exceeds budget"));
@@ -1278,7 +1317,21 @@ impl ResidentState {
                     ));
                 }
             }
+            let host_mirror = if model.has_host_rows() {
+                None
+            } else {
+                let cells = model.layout().capacity() * layout.dimension;
+                Some((
+                    model.allocate_host_rows(cancel)?,
+                    zeroed(cells, 0.0)?,
+                    zeroed(cells, 0.0)?,
+                ))
+            };
             cancel.check()?;
+            if let Some((rows, first, second)) = host_mirror {
+                model.install_host_rows(rows);
+                optimizer.install_host_moments(first, second);
+            }
             model.commit_native_values(layout.dimension, layout.count, |row, column| {
                 get_f32(&bytes, 4 * layout.model_word(row, 0, column))
             });
