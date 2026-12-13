@@ -214,6 +214,7 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
             Some("projection_scan")
         }
         ("projection-tiles", "emit" | "emit_tile_offsets") => Some("tile_emit"),
+        ("projection-tiles", "validate_tile_emission") => Some("tile_emit_validation"),
         (
             "projection-tiles",
             "projection_metadata"

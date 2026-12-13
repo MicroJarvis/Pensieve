@@ -39,6 +39,8 @@ MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常�
 Bilagrid 分块归约、二维派发边界和正式 owner 故障矩阵。Elon 复审通过。
 [C04](c04-q1-device-chain.md)在默认 medium 的常驻入口接通 Save/Replay 设备梯度和增长评分。
 工作树归档数值、传输和配对轨迹，Elon 独立复审通过。
+[C05](c05-recording-contract.md)完成批量录制契约，覆盖容量准入、实际发射计数核验、
+代际和布局拒绝、取消、提交与等待生命周期。Elon 在 #317 复审通过，下一项为 C06。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

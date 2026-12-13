@@ -49,7 +49,11 @@ FT8 仍待完成。执行顺序见[优先开发任务](phase-5/cpp-training-impl
 完整门禁已通过，Elon 复审放行。[C03 设备重放与 Appearance VJP](phase-5/c03-gpu-appearance-vjp.md)
 已通过复审并在 `958a81b` 完成。[C04 常驻 Q1 设备链](phase-5/c04-q1-device-chain.md)
 已通过 Elon 独立复审和完整门禁，默认 Truck 的 Save/Replay 稳态执行
-设备梯度与增长评分路径。回读仍高于阶段目标，下一项为 C05。
+设备梯度与增长评分路径。回读仍高于阶段目标。
+
+2026-12-13，[C05 批量录制契约](phase-5/c05-recording-contract.md)已完成。
+独占录制作用域、容量准入、代际和布局校验、实际发射计数核验及未完成
+提交生命周期已通过 Elon 独立复审。下一项为 C06。
 
 FT4 的 FP32 RGB appearance 已通过 18 条固定 C++ 捕获回放与真实 GPU Truck
 4/48 步对照。同尺寸深度和法线监督在正式 Metal 训练中通过各自运行与

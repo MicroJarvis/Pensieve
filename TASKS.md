@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C05（P4，审查批量录制契约）。** 依次执行 C05–C11 → T07 → T08–T32。
+**下一项为 C06（P4，整步批量编码与统一回读）。** 依次执行 C06–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -146,9 +146,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　正式入口同时启用 Q1 和 appearance。核对窗口边界、权重、mask、正则、已准入监督、评分图、SH、moments 和步龄。梯度与评分直接交给设备消费者，普通步只读标量和必要状态。`cargo test -p spirula-train --test native_default_loss --test native_resident_loop --test native_level1_codec`。
   - 结果　[C04 验收证据](docs/phase-5/c04-q1-device-chain.md)记录常驻 Save/Replay 专项、回读量、Truck 配对和 Elon 独立复审结论。
 
-- [ ] **C05 · P4 审查批量录制契约**
+- [x] **C05 · P4 审查批量录制契约**
   - 对照 `VulkanRuntime.cpp`，在 gpu 与 render `native.rs` 核对 encoder owner、窄句柄、family/version/layout、context/generation 和失败传播。先取得新入口正式批准，保留旧入口 pending queue 必须为空的检查。
   - 验收　验证跨代、错布局、非空队列、容量不足和未完成提交的拒绝路径。容量失败必须同时阻止 emission 和后续模型写入，无法安全设备准入时保留必要同步。`cargo test -p spirula-gpu -p spirula-render --lib`。
+  - 结果　[C05 批量录制契约](docs/phase-5/c05-recording-contract.md)完成两轮整改，Elon 在 #317 复审通过。补丁和完整门禁证据归档于 `artifacts/c05-review-fix/`。
 
 - [ ] **C06 · P4 整步批量编码与统一回读**
   - 按 `EngineTrainStep.cpp` 在 train `native_training_worker.rs` 串行编码单步，合并状态、错误与指标回读。投影、scan、稳定排序、光栅及反向按依赖消费设备缓冲。

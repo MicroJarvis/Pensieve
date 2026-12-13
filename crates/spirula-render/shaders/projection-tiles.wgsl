@@ -362,22 +362,65 @@ fn emit(@builtin(global_invocation_id) gid:vec3<u32>){
  emit_intersections(i,at);
 }
 
+fn emission_ellipse(offset:u32)->vec4<f32> {
+ if p.masked == 0u { return vec4<f32>(0.0); }
+ let cov = vec3<f32>(f(offset+6u), f(offset+7u), f(offset+8u));
+ return ellipse_support(cov, f(offset+9u), bitcast<f32>(p.masked));
+}
+
+fn emission_columns(offset:u32, row_index:u32, ellipse:vec4<f32>)->vec2<u32> {
+ let columns = vec2<u32>(src[offset+10u], src[offset+12u]);
+ if ellipse.w <= 0.0 { return columns; }
+ let mean = vec2<f32>(f(offset), f(offset+1u));
+ return ellipse_columns(ellipse, mean, row_index, columns, f32(p.stride));
+}
+
+@compute @workgroup_size(64)
+fn validate_tile_emission(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i = gid.x;
+ if i >= p.count { return; }
+ let offset = i * 17u;
+ let expected = src[offset+14u];
+ let status = src[offset+15u];
+ dst[i] = 0xffffffffu;
+ if status == 0u && expected == 0u { dst[i] = 0u; return; }
+ if status != 1u || expected >= 0x80000000u { return; }
+ let left = src[offset+10u];
+ let top = src[offset+11u];
+ let right = src[offset+12u];
+ let bottom = src[offset+13u];
+ if left > right || top > bottom || right > p.tiles_x { return; }
+ if left == right || top == bottom {
+  if expected == 0u { dst[i] = 0u; }
+  return;
+ }
+ if bottom-1u > (0xffffffffu-(right-1u))/p.tiles_x { return; }
+ let ellipse = emission_ellipse(offset);
+ if ellipse.w <= 0.0 {
+  let width = right-left;
+  let height = bottom-top;
+  if expected / width == height && expected % width == 0u { dst[i] = expected; }
+  return;
+ }
+ var count = 0u;
+ for (var row_index = top; row_index < bottom; row_index++) {
+  let span = emission_columns(offset, row_index, ellipse);
+  let width = span.y-span.x;
+  if width > expected-count { return; }
+  count += width;
+ }
+ if count == expected { dst[i] = count; }
+}
+
 @compute @workgroup_size(64)
 fn emit_tile_offsets(@builtin(global_invocation_id) gid:vec3<u32>){
  let i=gid.x;if i>=p.count||src[i*17u+15u]!=1u{return;}
  var at=tile_offsets[i];
  if p.count>TILE_SCAN_BLOCK_SIZE{at+=tile_offsets[p.count+i/TILE_SCAN_BLOCK_SIZE];}
  let offset = i * 17u;
- let mean = vec2<f32>(f(offset), f(offset+1u));
- var ellipse = vec4<f32>(0.0);
- if p.masked != 0u {
-  let cov = vec3<f32>(f(offset+6u), f(offset+7u), f(offset+8u));
-  ellipse = ellipse_support(cov, f(offset+9u), bitcast<f32>(p.masked));
- }
- let columns = vec2<u32>(src[offset+10u], src[offset+12u]);
+ let ellipse = emission_ellipse(offset);
  for (var row_index = src[offset+11u]; row_index < src[offset+13u]; row_index++) {
-  var span = columns;
-  if ellipse.w > 0.0 { span = ellipse_columns(ellipse, mean, row_index, columns, f32(p.stride)); }
+  let span = emission_columns(offset, row_index, ellipse);
   for (var column = span.x; column < span.y; column++) {
    dst[at*2u] = row_index * p.tiles_x + column;
    dst[at*2u+1u] = i;

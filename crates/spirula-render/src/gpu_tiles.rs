@@ -58,6 +58,12 @@ pub struct TileBuildMetrics {
 }
 pub struct GpuTileBuilder;
 
+#[derive(Clone, Copy)]
+pub(crate) struct RecordedRasterLimits {
+    pub forward_tests: u64,
+    pub macro_backward_visits: Option<u64>,
+}
+
 pub(crate) struct DeviceTiles {
     pub projection: ResidentProjection,
     pub compact_raster: Option<CompactRasterLayout>,
@@ -231,7 +237,7 @@ impl GpuTileBuilder {
             RenderInput::Host(request),
             options,
             mask,
-            device_rows,
+            (device_rows, None),
             cancel,
         )? {
             TileOutput::Host(bins, metrics) => Ok((*bins, metrics)),
@@ -244,6 +250,7 @@ impl GpuTileBuilder {
         request: &ResidentRenderFrame,
         options: TileBuildOptions,
         rows: DeviceModelRows<'_>,
+        recorded_raster_limits: Option<RecordedRasterLimits>,
         cancel: &CancelToken,
     ) -> Result<DeviceTiles, DomainError> {
         match Self::build_impl(
@@ -251,7 +258,7 @@ impl GpuTileBuilder {
             RenderInput::Resident(request),
             options,
             None,
-            Some(rows),
+            (Some(rows), recorded_raster_limits),
             cancel,
         )? {
             TileOutput::Device(tiles) => Ok(tiles),
@@ -264,7 +271,7 @@ impl GpuTileBuilder {
         request: RenderInput<'_>,
         options: TileBuildOptions,
         mask: Option<TrainingTileMask>,
-        device_rows: Option<DeviceModelRows<'_>>,
+        device: (Option<DeviceModelRows<'_>>, Option<RecordedRasterLimits>),
         cancel: &CancelToken,
     ) -> Result<TileOutput, DomainError> {
         validate_input(request)?;
@@ -298,7 +305,7 @@ impl GpuTileBuilder {
                 "projection tiles need a real GPU",
             ));
         }
-        let result = execute(context, request, options, grid, mask, device_rows, cancel);
+        let result = execute(context, request, options, grid, mask, device, cancel);
         // Admission above and exclusive &mut guarantee that this removes only
         // this operation's unsubmitted commands. Accepted work stays context-owned.
         if result.is_err() {
@@ -398,9 +405,10 @@ fn execute(
     options: TileBuildOptions,
     (tx, ty): (u32, u32),
     mask: Option<TrainingTileMask>,
-    device_rows: Option<DeviceModelRows<'_>>,
+    device: (Option<DeviceModelRows<'_>>, Option<RecordedRasterLimits>),
     cancel: &CancelToken,
 ) -> Result<TileOutput, DomainError> {
+    let (device_rows, recorded_raster_limits) = device;
     let n = request.count() as u32;
     let device_scan = matches!(request, RenderInput::Resident(frame) if frame.device_radii);
     let compact_raster = device_scan
@@ -605,7 +613,15 @@ fn execute(
         drop(source);
         drop(uniform);
         drop(input);
-        return finish_device(ctx, frame, options, a, (tx, ty), compact_raster, cancel);
+        return finish_device(
+            ctx,
+            frame,
+            options,
+            a,
+            (tx, ty),
+            (compact_raster, recorded_raster_limits),
+            cancel,
+        );
     }
     let (scan_pipe, emit_pipe, mut b) =
         legacy_scan.expect("materialized projection scan resources");
@@ -625,7 +641,7 @@ fn execute(
         drop(source);
         drop(uniforms);
         drop(input);
-        return finish_device(ctx, frame, options, a, (tx, ty), false, cancel);
+        return finish_device(ctx, frame, options, a, (tx, ty), (false, None), cancel);
     }
     let request = request.host()?;
     let sync = Instant::now();
@@ -794,7 +810,7 @@ fn finish_device(
     options: TileBuildOptions,
     records: BufferHandle,
     (tiles_x, tiles_y): (u32, u32),
-    compact_raster: bool,
+    (compact_raster, recorded_raster_limits): (bool, Option<RecordedRasterLimits>),
     cancel: &CancelToken,
 ) -> Result<TileOutput, DomainError> {
     let count = request.count as u32;
@@ -808,6 +824,24 @@ fn finish_device(
         compact_raster,
         cancel,
     )?;
+    if let Some(limits) = recorded_raster_limits
+        && raster_tests > limits.forward_tests
+    {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "raster_budget",
+            "recorded raster work exceeds capacity",
+        ));
+    }
+    if let Some(limit) = recorded_raster_limits.and_then(|limits| limits.macro_backward_visits)
+        && u64::from(pair_count) * u64::from(options.tile_size).pow(2) > limit
+    {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "candidate_visits",
+            "recorded macro bins exceed the backward visit budget",
+        ));
+    }
     let projection_bytes = projection.gpu_bytes()
         + compact_raster
             .as_ref()
@@ -821,7 +855,24 @@ fn finish_device(
     } else {
         0
     };
-    let emission_bytes = pair_bytes + scan_bytes + 64;
+    let recorded_layout = (recorded_raster_limits.is_some() && pair_count > 0).then_some(
+        spirula_gpu::TileEmissionLayout {
+            sources: count,
+            checked_pairs: pair_count,
+            pair_capacity: pair_count,
+            tile_size: options.tile_size,
+            tiles_x,
+            cutoff: if matches!(options.tile_size, 8 | 16) {
+                request.thresholds.alpha_cutoff as f32
+            } else {
+                0.0
+            },
+        },
+    );
+    let emission_bytes = recorded_layout.as_ref().map_or(
+        pair_bytes + scan_bytes + 64,
+        spirula_gpu::TileEmissionLayout::peak_bytes,
+    );
     preflight(ctx, options, emission_bytes)?;
     if record_bytes + projection_bytes + emission_bytes > options.max_gpu_bytes {
         return Err(error(
@@ -842,65 +893,88 @@ fn finish_device(
             "resident intersections exceed enabled limits",
         ));
     }
-    let intersections = buffer(ctx, "tile-pairs", pair_bytes, BufferUsage::STORAGE_COPY)?;
-    if pair_count > 0 && request.device_radii {
-        let cutoff = if matches!(options.tile_size, 8 | 16) {
-            (request.thresholds.alpha_cutoff as f32).to_bits()
-        } else {
-            0
-        };
-        let parameters = upload_params(ctx, [count, scan_blocks, 0, 0])?;
-        let offsets = buffer(ctx, "tile-offsets", offset_bytes, BufferUsage::STORAGE_COPY)?;
-        let totals = buffer(
-            ctx,
-            "tile-block-totals",
-            block_bytes,
-            BufferUsage::STORAGE_COPY,
-        )?;
+    let intersections = if let Some(layout) = recorded_layout {
         let local = pipeline(ctx, "scan_tile_counts")?;
-        ctx.dispatch_resident_render(
-            &local,
-            &parameters,
-            (&records, record_bytes),
-            (&offsets, offset_bytes),
-            (&totals, block_bytes),
-            scan_blocks * 64,
+        let bases = pipeline(ctx, "scan_tile_blocks")?;
+        let emit = pipeline(ctx, "emit_tile_offsets")?;
+        let mut recording = ctx.begin_training_recording(emission_bytes, cancel)?;
+        recording.record_tile_emission(
+            spirula_gpu::TileEmissionPipelines {
+                scan_counts: &local,
+                scan_blocks: &bases,
+                emit: &emit,
+            },
+            &records,
+            layout,
+            cancel,
         )?;
-        if scan_blocks > 1 {
-            let bases = pipeline(ctx, "scan_tile_blocks")?;
-            ctx.dispatch_projection_tiles(
-                &bases,
-                &parameters,
-                &totals,
-                &offsets,
+        let result = recording
+            .submit(cancel)?
+            .wait(ctx, Some(Duration::from_secs(30)))?;
+        cancel.check()?;
+        result
+    } else {
+        let intersections = buffer(ctx, "tile-pairs", pair_bytes, BufferUsage::STORAGE_COPY)?;
+        if pair_count > 0 && request.device_radii {
+            let cutoff = if matches!(options.tile_size, 8 | 16) {
+                (request.thresholds.alpha_cutoff as f32).to_bits()
+            } else {
+                0
+            };
+            let parameters = upload_params(ctx, [count, scan_blocks, 0, 0])?;
+            let offsets = buffer(ctx, "tile-offsets", offset_bytes, BufferUsage::STORAGE_COPY)?;
+            let totals = buffer(
+                ctx,
+                "tile-block-totals",
                 block_bytes,
-                offset_bytes,
-                64,
+                BufferUsage::STORAGE_COPY,
+            )?;
+            let local = pipeline(ctx, "scan_tile_counts")?;
+            ctx.dispatch_resident_render(
+                &local,
+                &parameters,
+                (&records, record_bytes),
+                (&offsets, offset_bytes),
+                (&totals, block_bytes),
+                scan_blocks * 64,
+            )?;
+            if scan_blocks > 1 {
+                let bases = pipeline(ctx, "scan_tile_blocks")?;
+                ctx.dispatch_projection_tiles(
+                    &bases,
+                    &parameters,
+                    &totals,
+                    &offsets,
+                    block_bytes,
+                    offset_bytes,
+                    64,
+                )?;
+            }
+            let emit = pipeline(ctx, "emit_tile_offsets")?;
+            let parameters = upload_params(ctx, [count, options.tile_size, tiles_x, cutoff])?;
+            ctx.dispatch_resident_render(
+                &emit,
+                &parameters,
+                (&records, record_bytes),
+                (&intersections, pair_bytes),
+                (&offsets, offset_bytes),
+                count,
+            )?;
+        } else if pair_count > 0 {
+            let emit = pipeline(ctx, "emit")?;
+            let parameters = params(ctx, count, 0, tiles_x, false)?;
+            ctx.dispatch_projection_tiles(
+                &emit,
+                &parameters,
+                &records,
+                &intersections,
+                record_bytes,
+                pair_bytes,
+                count,
             )?;
         }
-        let emit = pipeline(ctx, "emit_tile_offsets")?;
-        let parameters = upload_params(ctx, [count, options.tile_size, tiles_x, cutoff])?;
-        ctx.dispatch_resident_render(
-            &emit,
-            &parameters,
-            (&records, record_bytes),
-            (&intersections, pair_bytes),
-            (&offsets, offset_bytes),
-            count,
-        )?;
-    } else if pair_count > 0 {
-        let emit = pipeline(ctx, "emit")?;
-        let parameters = params(ctx, count, 0, tiles_x, false)?;
-        ctx.dispatch_projection_tiles(
-            &emit,
-            &parameters,
-            &records,
-            &intersections,
-            record_bytes,
-            pair_bytes,
-            count,
-        )?;
-    }
+        intersections
+    };
     Ok(TileOutput::Device(DeviceTiles {
         projection,
         compact_raster,
@@ -1324,47 +1398,275 @@ mod tests {
                 .flatten()
                 .flat_map(|word| word.to_le_bytes())
                 .collect();
-            ctx.upload_buffer(&records, 0, &data).unwrap();
-            let TileOutput::Device(tiles) = finish_device(
-                &mut ctx,
-                &request,
-                options,
-                records,
-                (3, 2),
-                true,
-                &CancelToken::new(),
-            )
-            .unwrap() else {
-                panic!("resident tiles");
-            };
-            assert_eq!(tiles.pair_count as usize, expected.len() / 2);
-            if expected.is_empty() {
-                assert_eq!(tiles.compact_raster.as_ref().unwrap().visible, 0);
-            }
-            assert_eq!(
-                tiles.raster_tests,
-                u64::from(tiles.pair_count) * u64::from(tile).pow(2)
-            );
-            if expected.is_empty() {
-                assert_eq!(ctx.pending_resource_counts().commands, 0);
-            } else {
-                let pairs = ctx
-                    .readback_buffer(&tiles.intersections, 0, u64::from(tiles.pair_count) * 8)
-                    .unwrap();
-                let original = ctx.readback_buffer(&tiles.records, 0, bytes).unwrap();
-                let actual = wait_map(&mut ctx, &pairs).unwrap();
-                assert!(
-                    actual
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(u32::from_le_bytes)
-                        .eq(expected)
+            for recorded in [false, true] {
+                ctx.upload_buffer(&records, 0, &data).unwrap();
+                let TileOutput::Device(tiles) = finish_device(
+                    &mut ctx,
+                    &request,
+                    options,
+                    records.clone(),
+                    (3, 2),
+                    (
+                        true,
+                        recorded.then_some(RecordedRasterLimits {
+                            forward_tests: options.max_pairs * u64::from(tile).pow(2),
+                            macro_backward_visits: None,
+                        }),
+                    ),
+                    &CancelToken::new(),
+                )
+                .unwrap() else {
+                    panic!("resident tiles");
+                };
+                assert_eq!(tiles.pair_count as usize, expected.len() / 2);
+                if expected.is_empty() {
+                    assert_eq!(tiles.compact_raster.as_ref().unwrap().visible, 0);
+                }
+                assert_eq!(
+                    tiles.raster_tests,
+                    u64::from(tiles.pair_count) * u64::from(tile).pow(2)
                 );
-                assert_eq!(ctx.map_readback(&original).unwrap(), data);
+                if expected.is_empty() {
+                    assert_eq!(ctx.pending_resource_counts().commands, 0);
+                } else {
+                    let pairs = ctx
+                        .readback_buffer(&tiles.intersections, 0, u64::from(tiles.pair_count) * 8)
+                        .unwrap();
+                    let original = ctx.readback_buffer(&tiles.records, 0, bytes).unwrap();
+                    let actual = wait_map(&mut ctx, &pairs).unwrap();
+                    assert!(
+                        actual
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u32::from_le_bytes)
+                            .eq(expected.iter().copied())
+                    );
+                    assert_eq!(ctx.map_readback(&original).unwrap(), data);
+                }
             }
         }
+    }
+
+    #[test]
+    fn recorded_tile_emission_validates_admission_and_submission_lifetime() {
+        use spirula_gpu::{CapabilityRequest, TileEmissionLayout, TileEmissionPipelines};
+        let request = CapabilityRequest::diagnose_default();
+        let mut ctx = match GpuContext::open(&request) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let records = buffer(
+            &mut ctx,
+            "recording-test-records",
+            68,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let candidate = buffer(
+            &mut ctx,
+            "recording-test-model",
+            4,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let counts = pipeline(&mut ctx, "scan_tile_counts").unwrap();
+        let blocks = pipeline(&mut ctx, "scan_tile_blocks").unwrap();
+        let emit = pipeline(&mut ctx, "emit_tile_offsets").unwrap();
+        let wrong = ctx
+            .obtain_compute_pipeline(ComputePipelineDesc {
+                source: spirula_gpu::AFFINE_U32_WGSL.to_owned(),
+                entry_point: spirula_gpu::AFFINE_U32_ENTRY.to_owned(),
+                spec: SpecConstants::empty(),
+                bind_layout_version: spirula_gpu::AFFINE_U32_BIND_LAYOUT_VERSION,
+                label: label("recording-test-wrong-layout"),
+            })
+            .unwrap();
+        let pipelines = |first| TileEmissionPipelines {
+            scan_counts: first,
+            scan_blocks: &blocks,
+            emit: &emit,
+        };
+        let layout = |capacity| TileEmissionLayout {
+            sources: 1,
+            checked_pairs: 1,
+            pair_capacity: capacity,
+            tile_size: 16,
+            tiles_x: 1,
+            cutoff: 0.0,
+        };
+        let mut words = [0u32; RECORD_WORDS];
+        words[10..17].copy_from_slice(&[0, 0, 1, 1, 1, 1, 0]);
+        let data = words.map(u32::to_le_bytes);
+        ctx.upload_buffer(&records, 0, data.as_flattened()).unwrap();
+        ctx.upload_buffer(&candidate, 0, &[9; 4]).unwrap();
+        let pending = ctx.pending_resource_counts();
+        assert!(ctx.begin_training_recording(1024, &cancel).is_err());
+        assert_eq!(ctx.pending_resource_counts(), pending);
+        let initial = ctx.submit().unwrap();
+        assert!(ctx.begin_training_recording(1024, &cancel).is_err());
+        ctx.wait(initial, Some(Duration::from_secs(30))).unwrap();
+        let clean = ctx.pending_resource_counts();
+        let queued = ctx.work_counters();
+
+        for (first, capacity, budget, code) in [
+            (&wrong, 1, 1024, ErrorCode::InvalidArgument),
+            (&counts, 0, 1024, ErrorCode::AllocationFailed),
+            (&counts, 1, 1, ErrorCode::AllocationFailed),
+        ] {
+            let mut recording = ctx.begin_training_recording(budget, &cancel).unwrap();
+            assert_eq!(
+                recording
+                    .record_tile_emission(pipelines(first), &records, layout(capacity), &cancel)
+                    .unwrap_err()
+                    .code(),
+                code
+            );
+            assert!(recording.submit(&cancel).is_err());
+            assert_eq!(ctx.pending_resource_counts(), clean);
+            assert_eq!(ctx.work_counters(), queued);
+        }
+        let model_readback = ctx.readback_buffer(&candidate, 0, 4).unwrap();
+        assert_eq!(wait_map(&mut ctx, &model_readback).unwrap(), [9; 4]);
+
+        for (declared_row_count, tiles_x, code) in [
+            (1, 2, ErrorCode::IntegrityMismatch),
+            (2, 2, ErrorCode::AllocationFailed),
+            (2, 1, ErrorCode::IntegrityMismatch),
+        ] {
+            let mut two_columns = words;
+            two_columns[12] = 2;
+            two_columns[14] = declared_row_count;
+            ctx.upload_buffer(
+                &records,
+                0,
+                two_columns.map(u32::to_le_bytes).as_flattened(),
+            )
+            .unwrap();
+            let initialized = ctx.submit().unwrap();
+            ctx.wait(initialized, Some(Duration::from_secs(30)))
+                .unwrap();
+            ctx.start_stage_timing().unwrap();
+            let mut recording = ctx.begin_training_recording(1024, &cancel).unwrap();
+            assert_eq!(
+                recording
+                    .record_tile_emission(
+                        pipelines(&counts),
+                        &records,
+                        TileEmissionLayout {
+                            tiles_x,
+                            ..layout(1)
+                        },
+                        &cancel,
+                    )
+                    .unwrap_err()
+                    .code(),
+                code,
+            );
+            assert!(recording.submit(&cancel).is_err());
+            let timing = ctx.finish_stage_timing().unwrap();
+            assert!(timing.stages.contains_key("tile_emit_validation"));
+            assert!(!timing.stages.contains_key("tile_emit"));
+            assert_eq!(ctx.pending_resource_counts(), clean);
+            assert_eq!(ctx.retained_submission_count(), 0);
+        }
+        ctx.upload_buffer(&records, 0, data.as_flattened()).unwrap();
+        let restored = ctx.submit().unwrap();
+        ctx.wait(restored, Some(Duration::from_secs(30))).unwrap();
+
+        let mut foreign = GpuContext::open(&request).unwrap();
+        let foreign_records = buffer(
+            &mut foreign,
+            "foreign-records",
+            68,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let mut recording = ctx.begin_training_recording(1024, &cancel).unwrap();
+        assert_eq!(
+            recording
+                .record_tile_emission(pipelines(&counts), &foreign_records, layout(1), &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        drop(recording);
+        drop(foreign);
+
+        ctx.inject_next_submit_error();
+        let mut recording = ctx.begin_training_recording(1024, &cancel).unwrap();
+        assert!(
+            recording
+                .record_tile_emission(pipelines(&counts), &records, layout(1), &cancel)
+                .is_err()
+        );
+        assert!(recording.submit(&cancel).is_err());
+        assert_eq!(ctx.pending_resource_counts(), clean);
+
+        let cancelled = CancelToken::new();
+        let mut recording = ctx.begin_training_recording(1024, &cancelled).unwrap();
+        recording
+            .record_tile_emission(pipelines(&counts), &records, layout(1), &cancelled)
+            .unwrap();
+        cancelled.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            recording.submit(&cancelled).err().unwrap().code(),
+            ErrorCode::Canceled
+        );
+        assert_eq!(ctx.pending_resource_counts(), clean);
+
+        ctx.inject_next_post_submit_scope_error(spirula_gpu::ScopeErrorInject::Validation);
+        let mut recording = ctx.begin_training_recording(1024, &cancel).unwrap();
+        assert!(
+            recording
+                .record_tile_emission(pipelines(&counts), &records, layout(1), &cancel)
+                .is_err()
+        );
+        assert!(recording.submit(&cancel).is_err());
+        assert_eq!(ctx.retained_submission_count(), 0);
+        assert_eq!(ctx.pending_resource_counts(), clean);
+
+        let mut recording = ctx.begin_training_recording(1024, &cancel).unwrap();
+        recording
+            .record_tile_emission(pipelines(&counts), &records, layout(1), &cancel)
+            .unwrap();
+        let mut submitted = recording.submit(&cancel).unwrap();
+        assert!(ctx.begin_training_recording(1024, &cancel).is_err());
+        ctx.inject_next_wait_timeout();
+        assert!(
+            submitted
+                .wait(&mut ctx, Some(Duration::from_secs(30)))
+                .is_err()
+        );
+        assert!(ctx.begin_training_recording(1024, &cancel).is_err());
+        let pairs = submitted
+            .wait(&mut ctx, Some(Duration::from_secs(30)))
+            .unwrap();
+        let ticket = ctx.readback_buffer(&pairs, 0, 8).unwrap();
+        assert_eq!(wait_map(&mut ctx, &ticket).unwrap(), [0; 8]);
+        assert!(submitted.wait(&mut ctx, None).is_err());
+        drop(ticket);
+        drop(pairs);
+
+        ctx.reopen(&request).unwrap();
+        let mut recording = ctx.begin_training_recording(1024, &cancel).unwrap();
+        assert_eq!(
+            recording
+                .record_tile_emission(pipelines(&counts), &records, layout(1), &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::DeviceLost
+        );
+        assert!(recording.submit(&cancel).is_err());
+        assert_eq!(ctx.pending_resource_counts().current_bytes, 0);
     }
 
     #[test]
@@ -1456,6 +1758,154 @@ mod tests {
         ctx.upload_buffer(&colors, 0, &color_data).unwrap();
         let submitted = ctx.submit().unwrap();
         ctx.wait(submitted, None).unwrap();
+        let native = crate::NativeRenderRequest::try_new_device_resident(
+            camera,
+            count,
+            basis.activate_sh(0),
+            spirula_core::WorkingColorSpace {
+                gamut: spirula_core::ColorGamut::Rec709,
+                linear: false,
+                transfer: spirula_core::ColorTransfer::Srgb,
+            },
+            request.thresholds,
+            rows,
+            &cancel,
+        )
+        .unwrap();
+        let single_pixel = crate::NativeRenderRequest::try_new_device_resident(
+            PinholeCamera::try_new(
+                1,
+                1,
+                1.0,
+                1.0,
+                0.5,
+                0.5,
+                OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0).unwrap(),
+                CameraPose::identity(),
+            )
+            .unwrap(),
+            1,
+            basis.activate_sh(0),
+            spirula_core::WorkingColorSpace {
+                gamut: spirula_core::ColorGamut::Rec709,
+                linear: false,
+                transfer: spirula_core::ColorTransfer::Srgb,
+            },
+            request.thresholds,
+            DeviceModelRows::adam_slot(&storage, 1, basis, identity).unwrap(),
+            &cancel,
+        )
+        .unwrap();
+        let mut macro_options = crate::NativeRenderOptions::default();
+        macro_options.forward.composite.tile.tile_size = crate::gpu_compositing::MACRO_BIN_SIZE;
+        macro_options.forward.composite.sort.max_raster_tests = 1;
+        macro_options.backward.max_candidate_visits = 1;
+        let clean = ctx.pending_resource_counts();
+        ctx.start_stage_timing().unwrap();
+        let error = crate::NativeRenderer::forward_gpu_with_recorded_tile_emission(
+            &mut ctx,
+            &single_pixel,
+            macro_options,
+            &cancel,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code(), ErrorCode::AllocationFailed);
+        assert_eq!(
+            error.context_value(spirula_core::ContextKey::Field),
+            Some("candidate_visits")
+        );
+        let timing = ctx.finish_stage_timing().unwrap();
+        assert!(!timing.stages.contains_key("tile_emit"));
+        assert!(!timing.stages.contains_key("tile_emit_validation"));
+        assert_eq!(ctx.pending_resource_counts(), clean);
+        assert_eq!(ctx.retained_submission_count(), 0);
+        let model = ctx.readback_buffer(&storage, 0, data.len() as u64).unwrap();
+        assert_eq!(wait_map(&mut ctx, &model).unwrap(), data);
+        macro_options.backward.max_candidate_visits = 256;
+        ctx.start_stage_timing().unwrap();
+        let mut accepted = crate::NativeRenderer::forward_gpu_with_recorded_tile_emission(
+            &mut ctx,
+            &single_pixel,
+            macro_options,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            accepted
+                .materialize_image(&mut ctx, &cancel)
+                .unwrap()
+                .pixels
+                .len(),
+            1
+        );
+        assert!(
+            ctx.finish_stage_timing()
+                .unwrap()
+                .stages
+                .contains_key("tile_emit")
+        );
+        drop(accepted);
+
+        let mut limited = crate::NativeRenderOptions::default();
+        limited.forward.composite.tile.max_pairs = 1;
+        ctx.start_stage_timing().unwrap();
+        assert!(
+            crate::NativeRenderer::forward_gpu_with_recorded_tile_emission(
+                &mut ctx, &native, limited, &cancel,
+            )
+            .is_err()
+        );
+        let timing = ctx.finish_stage_timing().unwrap();
+        assert!(!timing.stages.contains_key("tile_emit"));
+        assert_eq!(ctx.pending_resource_counts().commands, 0);
+        let model_ticket = ctx.readback_buffer(&storage, 0, data.len() as u64).unwrap();
+        assert_eq!(wait_map(&mut ctx, &model_ticket).unwrap(), data);
+        let render_options = crate::NativeRenderOptions::default();
+        ctx.upload_buffer(&storage, 0, &data).unwrap();
+        let pending = ctx.pending_resource_counts();
+        assert!(
+            crate::NativeRenderer::forward_gpu_for_device_loss(
+                &mut ctx,
+                &native,
+                render_options,
+                &cancel,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::NativeRenderer::forward_gpu_with_recorded_tile_emission(
+                &mut ctx,
+                &native,
+                render_options,
+                &cancel,
+            )
+            .is_err()
+        );
+        assert_eq!(ctx.pending_resource_counts(), pending);
+        let queued = ctx.submit().unwrap();
+        ctx.wait(queued, Some(Duration::from_secs(30))).unwrap();
+        let mut legacy = crate::NativeRenderer::forward_gpu_for_device_loss(
+            &mut ctx,
+            &native,
+            render_options,
+            &cancel,
+        )
+        .unwrap();
+        let expected = legacy.materialize_image(&mut ctx, &cancel).unwrap().clone();
+        drop(legacy);
+        let mut recorded = crate::NativeRenderer::forward_gpu_with_recorded_tile_emission(
+            &mut ctx,
+            &native,
+            render_options,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            recorded.materialize_image(&mut ctx, &cancel).unwrap(),
+            &expected
+        );
+        drop(recorded);
         let pixel_gradients = vec![
             crate::PixelGradient {
                 rgb: [0.2, -0.3, 0.5],
@@ -1471,8 +1921,9 @@ mod tests {
                     tile_size: tile,
                     ..options
                 };
-                let bins = GpuTileBuilder::build_device(&mut ctx, &request, options, rows, &cancel)
-                    .unwrap();
+                let bins =
+                    GpuTileBuilder::build_device(&mut ctx, &request, options, rows, None, &cancel)
+                        .unwrap();
                 let pair_ticket = ctx
                     .readback_buffer(&bins.intersections, 0, u64::from(bins.pair_count) * 8)
                     .unwrap();

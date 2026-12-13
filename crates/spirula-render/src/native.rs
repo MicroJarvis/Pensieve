@@ -1237,6 +1237,29 @@ impl NativeRenderer {
         Self::forward_gpu_training(ctx, source, options, true, None, true, cancel)
     }
 
+    #[doc(hidden)]
+    pub fn forward_gpu_with_recorded_tile_emission(
+        ctx: &mut GpuContext,
+        source: &NativeRenderRequest<'_>,
+        options: NativeRenderOptions,
+        cancel: &CancelToken,
+    ) -> Result<NativeTrainingForwardState, DomainError> {
+        let rows = source.device_rows.ok_or_else(|| {
+            crate::tiles::error(
+                spirula_core::ErrorCode::InvalidArgument,
+                "model_rows",
+                "recorded tile emission requires resident model rows",
+            )
+        })?;
+        drop(ctx.begin_training_recording(0, cancel)?);
+        let result =
+            Self::build_device_training_frame(ctx, source, rows, options, (true, true), cancel);
+        if result.is_err() {
+            ctx.abandon_unsubmitted_pending();
+        }
+        result
+    }
+
     fn forward_gpu_training(
         ctx: &mut GpuContext,
         source: &NativeRenderRequest<'_>,
@@ -1285,7 +1308,7 @@ impl NativeRenderer {
                     source,
                     rows,
                     macro_options,
-                    defer_image,
+                    (defer_image, false),
                     cancel,
                 ) {
                     Err(error)
@@ -1301,14 +1324,21 @@ impl NativeRenderer {
                             source,
                             rows,
                             options,
-                            defer_image,
+                            (defer_image, false),
                             cancel,
                         )
                     }
                     result => result,
                 }
             } else {
-                Self::build_device_training_frame(ctx, source, rows, options, defer_image, cancel)
+                Self::build_device_training_frame(
+                    ctx,
+                    source,
+                    rows,
+                    options,
+                    (defer_image, false),
+                    cancel,
+                )
             }
             .and_then(|mut state| {
                 if !defer_image {
@@ -1381,7 +1411,7 @@ impl NativeRenderer {
         source: &NativeRenderRequest<'_>,
         rows: DeviceModelRows<'_>,
         options: NativeRenderOptions,
-        device_radii: bool,
+        (device_radii, recorded_emission): (bool, bool),
         cancel: &CancelToken,
     ) -> Result<NativeTrainingForwardState, DomainError> {
         cancel.check()?;
@@ -1406,7 +1436,38 @@ impl NativeRenderer {
             0,
         )?;
         composite.tile.max_pairs = composite.tile.max_pairs.min(composite.sort.max_pairs);
-        let tiles = GpuTileBuilder::build_device(ctx, &request, composite.tile, rows, cancel)?;
+        let recorded_raster_limits = if recorded_emission {
+            let (width, height) = (source.camera.width(), source.camera.height());
+            let (tiles_x, tiles_y) = composite.tile.dimensions(width, height, source.count)?;
+            if u64::from(tiles_x) * u64::from(tiles_y)
+                > composite.sort.max_tiles.min(u64::from(u32::MAX))
+                || u64::from(width) * u64::from(height)
+                    > composite.sort.max_pixels.min(u64::from(u32::MAX))
+            {
+                return Err(crate::sort_raster::range("extent"));
+            }
+            Some(crate::gpu_tiles::RecordedRasterLimits {
+                forward_tests: composite.sort.max_raster_tests,
+                macro_backward_visits: (composite.tile.tile_size
+                    == crate::gpu_compositing::MACRO_BIN_SIZE)
+                    .then_some(
+                        options
+                            .backward
+                            .max_candidate_visits
+                            .min(u64::from(u32::MAX)),
+                    ),
+            })
+        } else {
+            None
+        };
+        let tiles = GpuTileBuilder::build_device(
+            ctx,
+            &request,
+            composite.tile,
+            rows,
+            recorded_raster_limits,
+            cancel,
+        )?;
         if device_radii && tiles.bin_size == crate::gpu_compositing::MACRO_BIN_SIZE {
             let visits = u64::from(tiles.pair_count) * u64::from(tiles.bin_size).pow(2);
             if tiles.raster_tests > composite.sort.max_raster_tests

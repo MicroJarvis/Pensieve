@@ -293,6 +293,8 @@ struct PipelineInner {
     generation: ContextGeneration,
     id: u64,
     key: PipelineKey,
+    source_digest: u64,
+    tile_emission_source: Option<Box<str>>,
     #[allow(dead_code)]
     cache: Arc<Mutex<PipelineCache>>,
 }
@@ -309,6 +311,14 @@ impl ComputePipelineHandle {
     }
     pub fn key(&self) -> &PipelineKey {
         &self.inner.key
+    }
+
+    pub(crate) fn source_identity(&self) -> u64 {
+        self.inner.source_digest
+    }
+
+    pub(crate) fn tile_emission_source(&self) -> Option<&str> {
+        self.inner.tile_emission_source.as_deref()
     }
 }
 
@@ -462,6 +472,10 @@ impl GpuContext {
             spec: desc.spec.clone().sorted(),
             bind_layout_version: desc.bind_layout_version,
         };
+        let tile_emission = key.shader_name == "projection-tiles"
+            && key.shader_version == 4
+            && key.bind_layout_version == 2
+            && key.entry_point == "emit_tile_offsets";
 
         let mut scope_inject = self.take_scope_inject();
         let inject_oom_meta = scope_inject
@@ -492,6 +506,8 @@ impl GpuContext {
                         generation: self.generation(),
                         id,
                         key,
+                        source_digest: digest,
+                        tile_emission_source: tile_emission.then(|| desc.source.into_boxed_str()),
                         cache: self.pipeline_cache_arc(),
                     }),
                 });
@@ -785,6 +801,8 @@ impl GpuContext {
                 generation: self.generation(),
                 id,
                 key,
+                source_digest: digest,
+                tile_emission_source: tile_emission.then(|| desc.source.into_boxed_str()),
                 cache: self.pipeline_cache_arc(),
             }),
         })
@@ -1027,6 +1045,7 @@ impl GpuContext {
                     | "projection_metadata"
                     | "projection_reduce_metadata"
                     | "scan_tile_blocks"
+                    | "validate_tile_emission"
             )
         {
             return Err(inp(

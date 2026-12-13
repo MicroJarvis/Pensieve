@@ -20,6 +20,7 @@ pub mod present;
 pub mod resource;
 pub mod smoke;
 mod timing;
+mod training_recording;
 
 pub use adapter::{
     AdapterCapabilities, AdapterClass, AdapterIdentity, AdapterLimits, AdapterSelection,
@@ -58,3 +59,6 @@ pub use smoke::{
     run_surface_smoke_gated, smoke_exit_code,
 };
 pub use timing::{GpuStageTiming, GpuStageTimingReport};
+pub use training_recording::{
+    SubmittedTileEmission, TileEmissionLayout, TileEmissionPipelines, TrainingRecording,
+};
