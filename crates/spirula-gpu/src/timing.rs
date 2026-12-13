@@ -51,6 +51,7 @@ pub(crate) struct ResourceTiming {
     peak_bytes: u64,
     allocated_bytes: u64,
     allocation_count: u64,
+    largest_allocation_bytes: u64,
     released_bytes: u64,
     release_count: u64,
     live_byte_ns: u128,
@@ -64,6 +65,7 @@ impl ResourceTiming {
             peak_bytes: live_bytes,
             allocated_bytes: 0,
             allocation_count: 0,
+            largest_allocation_bytes: 0,
             released_bytes: 0,
             release_count: 0,
             live_byte_ns: 0,
@@ -82,6 +84,7 @@ impl ResourceTiming {
         self.sample(live_bytes);
         self.allocated_bytes = self.allocated_bytes.saturating_add(bytes);
         self.allocation_count += 1;
+        self.largest_allocation_bytes = self.largest_allocation_bytes.max(bytes);
     }
 
     pub(crate) fn release(&mut self, bytes: u64, live_bytes: u64) {
@@ -95,6 +98,10 @@ impl ResourceTiming {
         counts.extend([
             ("ledger_allocations", self.allocation_count),
             ("ledger_allocated_bytes", self.allocated_bytes),
+            (
+                "ledger_largest_allocation_bytes",
+                self.largest_allocation_bytes,
+            ),
             ("ledger_releases", self.release_count),
             ("ledger_released_bytes", self.released_bytes),
             ("ledger_live_bytes_at_end", self.live_bytes),

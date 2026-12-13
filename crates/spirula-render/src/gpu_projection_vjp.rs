@@ -106,7 +106,7 @@ impl GpuProjectionVjp {
         let accounting = ctx.resource_accounting();
         if host_peak > options.projection.max_host_bytes
             || gpu_peak + binding.1 > options.max_gpu_bytes
-            || accounting.current_bytes.saturating_add(gpu_peak)
+            || accounting.active_bytes().saturating_add(gpu_peak)
                 > accounting.budget_limit.unwrap_or(u64::MAX)
         {
             return Err(error(
@@ -187,7 +187,7 @@ impl GpuProjectionVjp {
         let current = ctx.resource_accounting();
         if gpu_peak > options.max_gpu_bytes
             || current
-                .current_bytes
+                .active_bytes()
                 .checked_add(gpu_peak)
                 .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
         {
@@ -388,7 +388,7 @@ fn buffer(
     size: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: ResourceLabel::parse(&format!("spirula:render:buffer:{name}")).expect("VJP label"),
         size,
         usage,

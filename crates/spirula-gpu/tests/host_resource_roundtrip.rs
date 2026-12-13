@@ -232,6 +232,64 @@ fn host_map_deadline_cancel_unmap_then_retry_or_unavailable() {
 }
 
 #[test]
+fn host_training_reuses_transfer_only_after_wait_unmap_or_abandon() {
+    let request = CapabilityRequest::diagnose_default();
+    let Ok(mut ctx) = GpuContext::open(&request) else {
+        assert!(
+            std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+            "host GPU required"
+        );
+        return;
+    };
+    ctx.with_training_buffer_reuse(256, |ctx| {
+        let desc = || BufferDesc {
+            label: ResourceLabel::parse("spirula:gpu:buffer:training-transfer").unwrap(),
+            size: 16,
+            usage: BufferUsage::STORAGE_COPY,
+        };
+        let buffer = ctx.create_training_buffer(desc())?;
+        ctx.upload_buffer(&buffer, 0, &[5; 16])?;
+        let first = ctx.readback_buffer(&buffer, 0, 16)?;
+        let submission = ctx.submit()?;
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 0);
+        ctx.wait(submission, None)?;
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 16);
+        ctx.inject_next_map_deadline();
+        assert!(ctx.map_readback(&first).is_err());
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 16);
+        let second = ctx.readback_buffer(&buffer, 0, 16)?;
+        assert_ne!(first.staging_id(), second.staging_id());
+        assert_eq!(ctx.resource_accounting().allocated_bytes, 64);
+        let submission = ctx.submit()?;
+        drop(second);
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 16);
+        ctx.wait(submission, None)?;
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 32);
+        assert_eq!(ctx.map_readback(&first)?, [5; 16]);
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 48);
+        drop(buffer);
+
+        let reused = ctx.create_training_buffer(desc())?;
+        let cleared = ctx.readback_buffer(&reused, 0, 16)?;
+        let submission = ctx.submit()?;
+        ctx.wait(submission, None)?;
+        assert_eq!(ctx.map_readback(&cleared)?, [0; 16]);
+        ctx.upload_buffer(&reused, 0, &[8; 16])?;
+        let ticket = ctx.readback_buffer(&reused, 0, 16)?;
+        let submission = ctx.submit()?;
+        ctx.wait(submission, None)?;
+        assert_eq!(ctx.map_readback(&ticket)?, [8; 16]);
+        assert_eq!(ctx.resource_accounting().allocated_bytes, 64);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ctx.resource_accounting().active_bytes(), 0);
+    assert_eq!(ctx.resource_accounting().idle_training_bytes, 64);
+    ctx.trim_training_buffers();
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
 fn host_wait_observes_loss_delivered_during_poll_or_unavailable() {
     let request = CapabilityRequest::diagnose_default();
     match GpuContext::open(&request) {

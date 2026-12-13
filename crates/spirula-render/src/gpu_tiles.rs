@@ -23,6 +23,58 @@ fn projection_partial_bytes(count: u32) -> u64 {
     u64::from(count.div_ceil(64)) * PROJECTION_SUMMARY_BYTES
 }
 
+fn projection_record_bytes(count: u32) -> u64 {
+    u64::from(count) * (RECORD_WORDS * 4) as u64
+}
+
+fn projection_span_bytes(count: u32, tile_rows: u32) -> u64 {
+    u64::from(count) * u64::from(tile_rows) * 4
+}
+
+fn resident_projection_buffer(bytes: u64) -> BufferDesc {
+    BufferDesc {
+        label: label("tile-scan-a"),
+        size: bytes,
+        usage: BufferUsage::STORAGE_COPY,
+    }
+}
+
+pub(crate) fn resident_growth_projection(
+    ctx: &GpuContext,
+    options: TileBuildOptions,
+    (width, height): (u32, u32),
+    count: u32,
+) -> Result<BufferDesc, DomainError> {
+    let (tx, ty) = options.dimensions(width, height, count as usize)?;
+    let records = projection_record_bytes(count);
+    let spans = projection_span_bytes(count, ty);
+    let limits = ctx
+        .report()
+        .ok_or_else(|| error(ErrorCode::DeviceLost, "context", "missing device"))?
+        .device_limits;
+    let bytes = if matches!(options.tile_size, 8 | 16)
+        && tx <= u32::from(u16::MAX)
+        && ty <= 1 << 24
+        && records + spans
+            <= limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size)
+        && preflight(ctx, options, records + spans).is_ok()
+    {
+        records + spans
+    } else {
+        records
+    };
+    if ctx.training_buffer_capacity(bytes, BufferUsage::STORAGE_COPY) > options.max_gpu_bytes {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "gpu_budget",
+            "migration projection capacity exceeds operation budget",
+        ));
+    }
+    Ok(resident_projection_buffer(bytes))
+}
+
 pub(crate) fn tile_gpu_peaks(n: u32, pairs: u64) -> Result<(u64, u64), DomainError> {
     let steps = if n <= 1 {
         0
@@ -356,7 +408,7 @@ fn buffer(
     bytes: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: label(name),
         size: bytes,
         usage,
@@ -399,7 +451,7 @@ fn preflight(
     let snapshot = ctx.resource_accounting();
     if additional > options.max_gpu_bytes
         || snapshot
-            .current_bytes
+            .active_bytes()
             .checked_add(additional)
             .is_none_or(|v| snapshot.budget_limit.is_some_and(|b| v > b))
     {
@@ -459,7 +511,7 @@ fn execute(
     } else {
         32 - (n - 1).leading_zeros()
     };
-    let record_bytes = u64::from(n) * (RECORD_WORDS * 4) as u64;
+    let record_bytes = projection_record_bytes(n);
     let mask_bytes = mask
         .as_ref()
         .map_or(0, |mask| mask.words().len() as u64 * 4);
@@ -502,25 +554,30 @@ fn execute(
         0
     };
     let ellipse_binning = device_scan && matches!(options.tile_size, 8 | 16);
-    let potential_spans = u64::from(n) * u64::from(ty) * 4;
+    let potential_spans = projection_span_bytes(n, ty);
+    let projection_capacity = |bytes| {
+        if batched {
+            ctx.migration_prepared_buffer_capacity(&resident_projection_buffer(bytes))
+        } else {
+            ctx.training_buffer_capacity(bytes, BufferUsage::STORAGE_COPY)
+        }
+    };
+    let first_with_spans = |spans| {
+        first_peak + verification_bytes + projection_capacity(record_bytes + spans) - record_bytes
+    };
     let span_bytes = if batched
         && ellipse_binning
         && tx <= u32::from(u16::MAX)
         && ty <= 1 << 24
         && record_bytes + potential_spans <= max_storage.min(report.device_limits.max_buffer_size)
         && (record_bytes + potential_spans) / 4 <= u64::from(u32::MAX)
-        && preflight(
-            ctx,
-            options,
-            first_peak + verification_bytes + potential_spans,
-        )
-        .is_ok()
+        && preflight(ctx, options, first_with_spans(potential_spans)).is_ok()
     {
         potential_spans
     } else {
         0
     };
-    preflight(ctx, options, first_peak + verification_bytes + span_bytes)?;
+    preflight(ctx, options, first_with_spans(span_bytes))?;
     if (record_bytes + 128).max(input_bytes).max(emit_input_bytes) > max_storage
         || input_bytes.max(emit_input_bytes) > report.device_limits.max_buffer_size
         || (mask.is_some() && input_bytes.max(emit_input_bytes) / 4 > u64::from(u32::MAX))
@@ -631,12 +688,12 @@ fn execute(
     } else {
         (record_bytes, emit_input_bytes)
     };
-    let mut a = buffer(
-        ctx,
-        "tile-scan-a",
-        a_bytes + span_bytes,
-        BufferUsage::STORAGE_COPY,
-    )?;
+    let projection_desc = resident_projection_buffer(a_bytes + span_bytes);
+    let mut a = if batched {
+        ctx.create_migration_prepared_buffer(projection_desc)?
+    } else {
+        ctx.create_training_buffer(projection_desc)?
+    };
     let legacy_scan = if device_scan {
         None
     } else {
@@ -905,13 +962,14 @@ fn finish_device(
         let local = pipeline(ctx, "scan_tile_counts")?;
         let bases = pipeline(ctx, "scan_tile_blocks")?;
         let emit = pipeline(ctx, "emit_tile_offsets")?;
-        let additional = options.max_gpu_bytes.saturating_sub(
-            record_bytes
-                + span_bytes
-                + u64::from(count) * 4
-                + CompactRasterLayout::bytes_for(count) * u64::from(compact_raster)
-                + projection.bytes,
-        );
+        let retained = ctx.training_work_buffer_capacity(&records)?
+            + ctx.training_buffer_capacity(u64::from(count) * 4, BufferUsage::STORAGE_COPY)
+            + ctx.training_buffer_capacity(
+                CompactRasterLayout::bytes_for(count) * u64::from(compact_raster),
+                BufferUsage::STORAGE_COPY,
+            )
+            + ctx.training_buffer_capacity(projection.bytes, BufferUsage::STORAGE_COPY);
+        let additional = options.max_gpu_bytes.saturating_sub(retained);
         let ((projection, compact_raster, pair_count, raster_tests), intersections) = recording
             .encode_verified_tile_emission(
                 spirula_gpu::TileEmissionPipelines {
@@ -998,10 +1056,11 @@ fn finish_device(
             },
         },
     );
-    let emission_bytes = recorded_layout.as_ref().map_or(
-        pair_bytes + scan_bytes + 64,
-        spirula_gpu::TileEmissionLayout::peak_bytes,
-    );
+    let emission_bytes = recorded_layout
+        .as_ref()
+        .map_or(pair_bytes + scan_bytes + 64, |layout| {
+            layout.accounted_peak_bytes(ctx)
+        });
     preflight(ctx, options, emission_bytes)?;
     if record_bytes + projection_bytes + emission_bytes > options.max_gpu_bytes {
         return Err(error(
@@ -1900,6 +1959,52 @@ mod tests {
         ctx.wait(initial, Some(Duration::from_secs(30))).unwrap();
         assert_eq!(verify(&mut ctx).code(), ErrorCode::AllocationFailed);
         assert_eq!(ctx.retained_submission_count(), 0);
+        let clean = ctx.pending_resource_counts();
+        let queued = ctx.work_counters();
+
+        ctx.with_training_buffer_reuse(32 << 20, |ctx| {
+            let pairs = (5 << 20) / 8;
+            let rounded_budget = (8 << 20) + 76;
+            assert_eq!(layout(pairs).accounted_peak_bytes(ctx), rounded_budget);
+            let before = ctx.resource_accounting();
+            for (operation_budget, context_budget) in [
+                (rounded_budget - 1, None),
+                (
+                    rounded_budget,
+                    Some(before.active_bytes() + rounded_budget - 1),
+                ),
+            ] {
+                ctx.set_resource_budget(context_budget);
+                let mut recording = ctx.begin_training_recording(operation_budget, &cancel)?;
+                assert_eq!(
+                    recording
+                        .record_tile_emission(pipelines(&counts), &records, layout(pairs), &cancel)
+                        .unwrap_err()
+                        .code(),
+                    ErrorCode::AllocationFailed
+                );
+                drop(recording);
+                assert_eq!(ctx.pending_resource_counts(), clean);
+                assert_eq!(ctx.work_counters(), queued);
+                assert_eq!(
+                    ctx.resource_accounting().allocated_bytes,
+                    before.allocated_bytes
+                );
+            }
+            ctx.set_resource_budget(Some(before.active_bytes() + rounded_budget));
+            let mut recording = ctx.begin_training_recording(rounded_budget, &cancel)?;
+            recording.record_tile_emission(pipelines(&counts), &records, layout(pairs), &cancel)?;
+            let intersections = recording
+                .submit(&cancel)?
+                .wait(ctx, Some(Duration::from_secs(30)))?;
+            assert_eq!(ctx.training_work_buffer_capacity(&intersections)?, 8 << 20);
+            assert!(ctx.resource_accounting().peak_bytes <= before.active_bytes() + rounded_budget);
+            drop(intersections);
+            ctx.trim_training_buffers();
+            ctx.set_resource_budget(None);
+            Ok(())
+        })
+        .unwrap();
         let clean = ctx.pending_resource_counts();
         let queued = ctx.work_counters();
 

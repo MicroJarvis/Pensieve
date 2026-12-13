@@ -1278,12 +1278,15 @@ pub(crate) fn native_multiscale_loss_gpu_with_alpha(
     // Preserve typed device/context failure (do not remap to AllocationFailed).
     ctx.device_handle()?;
     let account = ctx.resource_accounting();
-    let needed = account.current_bytes.checked_add(gpu_peak).ok_or_else(|| {
-        err(
-            ErrorCode::AllocationFailed,
-            "multiscale GPU budget overflow",
-        )
-    })?;
+    let needed = account
+        .active_bytes()
+        .checked_add(gpu_peak)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::AllocationFailed,
+                "multiscale GPU budget overflow",
+            )
+        })?;
     if needed > budget_gpu || account.budget_limit.is_some_and(|v| needed > v) {
         return Err(err(
             ErrorCode::AllocationFailed,
@@ -1306,7 +1309,7 @@ pub(crate) fn native_multiscale_loss_gpu_with_alpha(
         // Re-check GPU headroom including any retained timeout resources.
         let account = ctx.resource_accounting();
         let level_need = account
-            .current_bytes
+            .active_bytes()
             .checked_add(gpu_peak)
             .ok_or_else(|| err(ErrorCode::AllocationFailed, "level GPU budget overflow"))?;
         if level_need > budget_gpu || account.budget_limit.is_some_and(|v| level_need > v) {

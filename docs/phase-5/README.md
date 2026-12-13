@@ -48,7 +48,11 @@ Bilagrid 分块归约、二维派发边界和正式 owner 故障矩阵。Elon �
 通过跨 Q1 块迁移、回滚与百万固定拓扑诊断。Elon 在 #560 复审放行，
 完整门禁 9/9。收尾门禁见验收记录中的 `c07-closeout-verify.log`。
 变更归入 `feat(train): complete C07`，其上游基线为 `a3eb30c`，放行 Git 树为
-`a12361b8c52c73244c2a73cedf585066b702f1db`。计算队列下一项为 C08。
+`a12361b8c52c73244c2a73cedf585066b702f1db`。
+[C08 显存生命周期](c08-gpu-memory-lifetimes.md)实现跨步缓冲复用、取整容量准入和增长迁移准备。
+Elon 在 #640 独立复审放行，39 项专项通过。变更归入 `feat(train): complete C08`，
+基线为 `05eb056`，放行 Git 树为 `56bbb2d6a7a5b326fc1a386c3675c6fbe334936e`。
+收尾门禁见验收记录中的 `c08-closeout-verify.log`。计算任务队列下一项为 C09。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

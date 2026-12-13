@@ -412,6 +412,14 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
   live resources in debug builds;
 - dropping a handle releases the resource after outstanding submissions
   complete; no use-after-free is possible by construction;
+- C08 training can lease whole working buffers inside a bounded reuse scope.
+  The ledger issues a fresh handle and checks the requested range independently
+  of allocation capacity. It may retain an allocation in the same generation
+  once the last handle and pending or submitted work release it. The recording
+  budget admits rounded work capacity and exact transfer staging. Resident
+  growth can prepare work capacity by role before publishing the new model.
+  Idle capacity counts toward current and peak bytes and can be evicted before admission;
+  see [C08](../phase-5/c08-gpu-memory-lifetimes.md);
 - `engine reset` semantics become "drop the scene GPU resources and keep the
   device", with an explicit `close` for the context;
 - a device-lost error does not allow further use of existing handles;
@@ -427,7 +435,10 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
 - `submit` returns a `SubmissionHandle`; `wait` is explicit. No implicit
   device-wide synchronization on every operation;
 - upload uses staging buffers and a recorded copy; readback uses a staging
-  buffer with an explicit wait and map;
+  buffer with an explicit wait and map. In the C08 scope, buffer upload staging
+  can be reused after completion, and buffer readback staging can be reused
+  after completion and unmap or ticket abandonment. A map deadline preserves
+  the ticket and its staging buffer for retry;
 - buffer usage flags, alignment and size are part of the public request, not
   inferred silently;
 - errors are wrapped in an error scope for the duration of a submission and

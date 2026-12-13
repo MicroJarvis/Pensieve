@@ -117,7 +117,7 @@ impl DeviceLevel1Codec {
         ctx: &mut GpuContext,
         noise_amplitude: f32,
     ) -> Result<BufferHandle, DomainError> {
-        let params = ctx.create_buffer(BufferDesc {
+        let params = ctx.create_training_buffer(BufferDesc {
             label: ResourceLabel::parse("spirula:train:buffer:level1-codec-params")?,
             size: PARAMS_BYTES,
             usage: BufferUsage::UNIFORM_UPLOAD,
@@ -276,7 +276,7 @@ impl DeviceLevel1State {
         let codec = self.codec;
         let slot = self.published.as_ref().map_or(0, |(slot, _)| 1 - slot);
         let params = codec.upload_params(ctx, noise_amplitude)?;
-        let status = ctx.create_buffer(BufferDesc {
+        let status = ctx.create_training_buffer(BufferDesc {
             label: ResourceLabel::parse("spirula:train:buffer:level1-candidate-status")?,
             size: STATUS_BYTES,
             usage: BufferUsage::STORAGE_COPY,

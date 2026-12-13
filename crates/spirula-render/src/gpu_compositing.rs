@@ -403,7 +403,7 @@ fn preflight_composite_gpu(
     }
     let current = ctx.resource_accounting();
     if current
-        .current_bytes
+        .active_bytes()
         .checked_add(peak)
         .is_none_or(|total| current.budget_limit.is_some_and(|cap| total > cap))
     {
@@ -422,12 +422,49 @@ fn make_buffer(
     bytes: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: ResourceLabel::parse(&format!("spirula:render:buffer:{name}"))
             .expect("static compositing label"),
         size: bytes,
         usage,
     })
+}
+
+fn resident_composite_input(bytes: u64) -> BufferDesc {
+    BufferDesc {
+        label: ResourceLabel::parse("spirula:render:buffer:composite-input").expect("static label"),
+        size: bytes,
+        usage: BufferUsage::STORAGE_COPY,
+    }
+}
+
+pub(crate) fn resident_growth_composite(
+    ctx: &GpuContext,
+    (width, height): (u32, u32),
+    tiles: u64,
+    count: u32,
+    pairs: u64,
+    budget: u64,
+) -> Result<BufferDesc, DomainError> {
+    let bytes = composite_pack_bytes(u64::from(count), pairs, tiles)?
+        + u64::from(width) * u64::from(height) * 32;
+    let limits = ctx
+        .report()
+        .ok_or_else(|| error(ErrorCode::DeviceLost, "context", "missing device"))?
+        .device_limits;
+    if bytes
+        > limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+        || ctx.training_buffer_capacity(bytes, BufferUsage::STORAGE_COPY) > budget
+    {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "gpu_budget",
+            "migration raster capacity exceeds operation budget",
+        ));
+    }
+    Ok(resident_composite_input(bytes))
 }
 
 fn pipe(ctx: &mut GpuContext) -> Result<ComputePipelineHandle, DomainError> {
@@ -720,12 +757,17 @@ pub(crate) fn compose_device(
     let output_bytes = u64::from(pixels) * 32;
     let backward_bytes = u64::from(pixels) * RASTER_BACKWARD_STATE_BYTES_PER_PIXEL;
     let allocation_bytes = prefix_bytes + output_bytes;
-    let peak = allocation_bytes + 2 * output_bytes + 512;
+    let input_desc = resident_composite_input(allocation_bytes);
+    let input_capacity = ctx.migration_prepared_buffer_capacity(&input_desc);
+    let peak = input_capacity
+        + ctx.training_buffer_capacity(output_bytes, BufferUsage::STORAGE_COPY)
+        + output_bytes
+        + 512;
     let account = ctx.resource_accounting();
     let limits = ctx.report().expect("live device").device_limits;
     let available_gpu = gpu_limit
         .min(account.budget_limit.unwrap_or(u64::MAX))
-        .saturating_sub(account.current_bytes)
+        .saturating_sub(account.active_bytes())
         .min(options.max_gpu_bytes);
     if peak > available_gpu {
         return Err(error(
@@ -771,12 +813,7 @@ pub(crate) fn compose_device(
         1,
         u32::from(macro_bins),
     ];
-    let input = make_buffer(
-        ctx,
-        "composite-input",
-        allocation_bytes,
-        BufferUsage::STORAGE_COPY,
-    )?;
+    let input = ctx.create_migration_prepared_buffer(input_desc)?;
     let output = make_buffer(
         ctx,
         "composite-output",
@@ -994,7 +1031,7 @@ pub(crate) fn dispatch_composite_retaining(
         let allocation_bytes = input_bytes.checked_add(output_bytes)?;
         let peak = composite_peak.checked_add(output_bytes)?;
         let account = ctx.resource_accounting();
-        let total = account.current_bytes.checked_add(peak)?;
+        let total = account.active_bytes().checked_add(peak)?;
         (allocation_bytes <= limits.max_buffer_size
             && allocation_bytes <= limits.max_storage_buffer_binding_size
             && allocation_bytes / 4 <= u64::from(u32::MAX)

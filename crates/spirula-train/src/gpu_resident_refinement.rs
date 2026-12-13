@@ -572,7 +572,7 @@ fn allocation_bytes(capacity: u32) -> u64 {
 
 fn admit(ctx: &GpuContext, bytes: u64, limit: u64) -> Result<(), DomainError> {
     let accounting = ctx.resource_accounting();
-    if accounting.current_bytes.saturating_add(bytes)
+    if accounting.active_bytes().saturating_add(bytes)
         > limit.min(accounting.budget_limit.unwrap_or(u64::MAX))
     {
         return Err(crate::native_resident_window::refinement_budget_error(
@@ -616,7 +616,11 @@ fn buffer(
 fn params(ctx: &mut GpuContext, words: &[u32]) -> Result<BufferHandle, DomainError> {
     let mut packed = [0u32; 16];
     packed[..words.len()].copy_from_slice(words);
-    let handle = buffer(ctx, "refinement-uniform", 64, BufferUsage::UNIFORM_UPLOAD)?;
+    let handle = ctx.create_training_buffer(BufferDesc {
+        label: ResourceLabel::parse("spirula:train:buffer:refinement-uniform")?,
+        size: 64,
+        usage: BufferUsage::UNIFORM_UPLOAD,
+    })?;
     ctx.upload_buffer(&handle, 0, packed.map(u32::to_le_bytes).as_flattened())?;
     Ok(handle)
 }

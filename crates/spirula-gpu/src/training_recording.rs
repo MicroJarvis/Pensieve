@@ -26,11 +26,22 @@ pub struct TileEmissionLayout {
 }
 
 impl TileEmissionLayout {
+    /// Logical peak for callers outside a training reuse scope.
     pub fn peak_bytes(&self) -> u64 {
+        self.peak_with(|bytes| bytes)
+    }
+
+    /// Accounted peak for the active training reuse scope.
+    pub fn accounted_peak_bytes(&self, ctx: &GpuContext) -> u64 {
+        self.peak_with(|bytes| ctx.training_buffer_capacity(bytes, BufferUsage::STORAGE_COPY))
+    }
+
+    fn peak_with(&self, work: impl Fn(u64) -> u64) -> u64 {
         let counts = u64::from(self.sources) * 4;
         let blocks = u64::from(self.sources.div_ceil(TILE_SCAN_BLOCK_SIZE)) * 4;
-        let verification = 2 * counts + 32;
-        let emission = u64::from(self.pair_capacity) * 8 + counts + 2 * blocks + 64;
+        let verification = work(counts) + counts + 32;
+        let emission =
+            work(u64::from(self.pair_capacity) * 8) + work(counts + blocks) + work(blocks) + 64;
         verification.max(emission)
     }
 }
@@ -165,13 +176,16 @@ impl TrainingRecording<'_> {
         let ctx = &mut *self.ctx;
         let count_bytes = u64::from(sources) * 4;
         let packet_bytes = metadata.1 + 8;
-        let verification_bytes = count_bytes + 2 * packet_bytes + 40;
-        if verification_bytes > max_additional_bytes {
-            return Err(error(
-                ErrorCode::AllocationFailed,
-                "projected tile verification exceeds recording budget",
-            ));
-        }
+        let verification_bytes = ctx
+            .training_buffer_capacity(count_bytes, BufferUsage::STORAGE_COPY)
+            + 2 * packet_bytes
+            + 40;
+        admit_peak(
+            ctx,
+            verification_bytes,
+            max_additional_bytes,
+            "projected tile verification exceeds recording budget",
+        )?;
         let verifier = verification_pipeline(ctx, pipelines.emit, "validate_tile_emission")?;
         let reduce = verification_pipeline(ctx, pipelines.emit, "reduce_tile_verification")?;
         let uniform = params(ctx, geometry)?;
@@ -244,6 +258,12 @@ impl TrainingRecording<'_> {
             cutoff: f32::from_bits(cutoff),
         };
         let intersections = if pairs == 0 {
+            admit_peak(
+                self.ctx,
+                8,
+                max_additional_bytes,
+                "empty tile emission exceeds recording budget",
+            )?;
             buffer(self.ctx, "intersections", 8, BufferUsage::STORAGE_COPY)?
         } else {
             self.encode_tile_emission(pipelines, records, layout, Some(record_bytes), cancel)?
@@ -308,19 +328,12 @@ impl TrainingRecording<'_> {
         let block_bytes = u64::from(blocks) * 4;
         let offset_bytes = u64::from(layout.sources) * 4 + block_bytes;
         let pair_bytes = u64::from(layout.pair_capacity) * 8;
-        let additional = layout.peak_bytes();
-        let accounting = ctx.resource_accounting();
-        if additional > self.max_additional_bytes
-            || accounting
-                .current_bytes
-                .checked_add(additional)
-                .is_none_or(|peak| peak > accounting.budget_limit.unwrap_or(u64::MAX))
-        {
-            return Err(error(
-                ErrorCode::AllocationFailed,
-                "tile emission exceeds recording budget",
-            ));
-        }
+        admit_peak(
+            ctx,
+            layout.accounted_peak_bytes(ctx),
+            self.max_additional_bytes,
+            "tile emission exceeds recording budget",
+        )?;
         let limits = ctx
             .report()
             .ok_or_else(|| error(ErrorCode::DeviceLost, "missing device report"))?
@@ -444,6 +457,24 @@ impl TrainingRecording<'_> {
     }
 }
 
+fn admit_peak(
+    ctx: &GpuContext,
+    additional: u64,
+    limit: u64,
+    message: &str,
+) -> Result<(), DomainError> {
+    let accounting = ctx.resource_accounting();
+    if additional > limit
+        || accounting
+            .active_bytes()
+            .checked_add(additional)
+            .is_none_or(|peak| peak > accounting.budget_limit.unwrap_or(u64::MAX))
+    {
+        return Err(error(ErrorCode::AllocationFailed, message));
+    }
+    Ok(())
+}
+
 fn verification_pipeline(
     ctx: &mut GpuContext,
     emit: &ComputePipelineHandle,
@@ -562,7 +593,7 @@ fn buffer(
     bytes: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: ResourceLabel::parse(&format!("spirula:gpu:buffer:recorded-{name}"))?,
         size: bytes,
         usage,

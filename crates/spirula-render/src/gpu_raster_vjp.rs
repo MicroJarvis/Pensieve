@@ -397,7 +397,7 @@ impl GpuRasterVjp {
         bounds.host_peak - unstaged - bounds.retained + score_bytes <= options.max_host_bytes
             && bounds.gpu_peak - unstaged + extra_peak <= options.max_gpu_bytes
             && input.allocation_bytes() + incremental <= options.max_gpu_bytes
-            && account.current_bytes.saturating_add(incremental)
+            && account.active_bytes().saturating_add(incremental)
                 <= account.budget_limit.unwrap_or(u64::MAX)
             && bounds.output + score_bytes <= limits.max_storage_buffer_binding_size
     }
@@ -604,7 +604,7 @@ impl GpuRasterVjp {
         if gpu_peak > options.max_gpu_bytes
             || retained_bytes + incremental_gpu_peak > options.max_gpu_bytes
             || current
-                .current_bytes
+                .active_bytes()
                 .checked_add(incremental_gpu_peak)
                 .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
         {
@@ -760,7 +760,7 @@ fn buffer(
     bytes: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: ResourceLabel::parse(&format!("spirula:render:buffer:{name}"))
             .expect("raster VJP label"),
         size: bytes,
@@ -1310,7 +1310,7 @@ impl GpuBackward {
         let current = ctx.resource_accounting();
         if parameter_gpu > options.max_gpu_bytes
             || current
-                .current_bytes
+                .active_bytes()
                 .checked_add(parameter_gpu)
                 .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
         {

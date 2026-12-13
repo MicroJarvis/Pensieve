@@ -262,12 +262,11 @@ impl GpuViewColor {
             }
         };
         let params_size = if device_projection.is_some() { 48 } else { 16 };
-        let output_bytes = count
-            * if raster.is_some() {
-                (9 + coefficients) as u64 * 4
-            } else {
-                12
-            };
+        let output_bytes = if raster.is_some() {
+            resident_view_gradient_bytes(count, coefficients)
+        } else {
+            resident_view_rgb_bytes(count)
+        };
         let decode_bytes = if raster.is_some() {
             count * std::mem::size_of::<ViewColorOutput>() as u64
         } else {
@@ -276,12 +275,17 @@ impl GpuViewColor {
         let host_need = metadata_bytes.max((output_bytes + decode_bytes) * u64::from(readback))
             + 2 * WGSL.len() as u64
             + 8192;
-        let gpu_need =
-            2 * (metadata_bytes + params_size) + output_bytes * (1 + u64::from(readback));
+        let output_desc = resident_view_output(output_bytes, raster.is_some());
+        let output_capacity = ctx.migration_prepared_buffer_capacity(&output_desc);
+        let gpu_need = 2 * params_size
+            + metadata_bytes
+            + ctx.training_buffer_capacity(metadata_bytes, BufferUsage::STORAGE_COPY)
+            + output_capacity
+            + output_bytes * u64::from(readback);
         let accounting = ctx.resource_accounting();
         if host_need > options.max_host_bytes
             || gpu_need > options.max_gpu_bytes
-            || accounting.current_bytes.saturating_add(gpu_need)
+            || accounting.active_bytes().saturating_add(gpu_need)
                 > accounting.budget_limit.unwrap_or(u64::MAX)
         {
             return Err(DomainError::try_new(
@@ -366,25 +370,21 @@ impl GpuViewColor {
             bind_layout_version: 1,
             label: label("pipeline", "view-color-resident"),
         })?;
-        let params = ctx.create_buffer(BufferDesc {
+        let params = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "view-color-resident-params"),
             size: params_size,
             usage: BufferUsage::UNIFORM_UPLOAD,
         })?;
         let metadata = (metadata_bytes != 0)
             .then(|| {
-                ctx.create_buffer(BufferDesc {
+                ctx.create_training_buffer(BufferDesc {
                     label: label("buffer", "view-color-resident-metadata"),
                     size: metadata_bytes,
                     usage: BufferUsage::STORAGE_COPY,
                 })
             })
             .transpose()?;
-        let output = ctx.create_buffer(BufferDesc {
-            label: label("buffer", "view-color-resident-output"),
-            size: output_bytes,
-            usage: BufferUsage::STORAGE_COPY,
-        })?;
+        let output = ctx.create_migration_prepared_buffer(output_desc)?;
         let params_bytes = [
             count as u32,
             coefficients as u32,
@@ -552,7 +552,7 @@ impl GpuViewColor {
         let accounting = ctx.resource_accounting();
         if gpu_peak > options.max_gpu_bytes
             || accounting
-                .current_bytes
+                .active_bytes()
                 .checked_add(gpu_peak)
                 .is_none_or(|v| accounting.budget_limit.is_some_and(|limit| v > limit))
         {
@@ -608,17 +608,17 @@ impl GpuViewColor {
             bind_layout_version: 1,
             label: label("pipeline", "view-color"),
         })?;
-        let params = ctx.create_buffer(BufferDesc {
+        let params = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "view-color-params"),
             size: 16,
             usage: BufferUsage::UNIFORM_UPLOAD,
         })?;
-        let input = ctx.create_buffer(BufferDesc {
+        let input = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "view-color-input"),
             size: input_bytes,
             usage: BufferUsage::STORAGE_COPY,
         })?;
-        let output = ctx.create_buffer(BufferDesc {
+        let output = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "view-color-output"),
             size: output_bytes,
             usage: BufferUsage::STORAGE_COPY,
@@ -679,6 +679,49 @@ fn decode_chunk(
     cancel.check()?;
     Ok(results)
 }
+fn resident_view_rgb_bytes(rows: u64) -> u64 {
+    rows * 12
+}
+
+pub(crate) fn resident_view_gradient_bytes(rows: u64, coefficients: usize) -> u64 {
+    rows * (9 + coefficients) as u64 * 4
+}
+
+fn resident_view_output(bytes: u64, gradients: bool) -> BufferDesc {
+    BufferDesc {
+        label: label(
+            "buffer",
+            if gradients {
+                "view-color-resident-gradient"
+            } else {
+                "view-color-resident-output"
+            },
+        ),
+        size: bytes,
+        usage: BufferUsage::STORAGE_COPY,
+    }
+}
+
+pub(crate) fn resident_growth_view_colors(
+    ctx: &GpuContext,
+    count: u32,
+    coefficients: usize,
+) -> Result<[Option<BufferDesc>; 2], DomainError> {
+    let count = u64::from(count);
+    let rgb = resident_view_output(resident_view_rgb_bytes(count), false);
+    let gradients = resident_view_output(resident_view_gradient_bytes(count, coefficients), true);
+    let limits = ctx
+        .report()
+        .ok_or_else(|| color_error("missing resident device report"))?
+        .device_limits;
+    let full_gradient_fits = gradients.size
+        <= limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size)
+        && count.div_ceil(64) <= u64::from(limits.max_compute_workgroups_per_dimension);
+    Ok([Some(rgb), full_gradient_fits.then_some(gradients)])
+}
+
 fn label(kind: &str, name: &str) -> ResourceLabel {
     ResourceLabel::parse(&format!("spirula:render:{kind}:{name}")).expect("label")
 }

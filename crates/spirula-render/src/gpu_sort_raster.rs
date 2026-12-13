@@ -236,7 +236,7 @@ fn make_buffer(
     bytes: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: ResourceLabel::parse(&format!("spirula:render:buffer:{name}"))
             .expect("static sort-raster label"),
         size: bytes,
@@ -281,7 +281,7 @@ fn budget(
     let current = ctx.resource_accounting();
     if operation_peak > options.max_gpu_bytes
         || current
-            .current_bytes
+            .active_bytes()
             .checked_add(additional)
             .is_none_or(|n| current.budget_limit.is_some_and(|cap| n > cap))
     {

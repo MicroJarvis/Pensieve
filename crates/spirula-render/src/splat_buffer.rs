@@ -220,7 +220,7 @@ impl GpuSplatBuffer {
         let peak = packed.upload_peak_bytes()?;
         let accounting = context.resource_accounting();
         if let Some(limit) = accounting.budget_limit {
-            let required = accounting.current_bytes.checked_add(peak).ok_or_else(|| {
+            let required = accounting.active_bytes().checked_add(peak).ok_or_else(|| {
                 error(
                     ErrorCode::ValueOutOfRange,
                     "upload_bytes",

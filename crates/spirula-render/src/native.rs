@@ -691,6 +691,13 @@ impl NativeForwardState {
 }
 
 impl NativeTrainingForwardState {
+    pub fn device_pair_count(&self) -> Option<u32> {
+        match &self.forward {
+            NativeTrainingStorage::Device(state) => Some(state.pair_count),
+            _ => None,
+        }
+    }
+
     pub fn device_image(&self) -> Option<&crate::DeviceCompositeImage> {
         match &self.forward {
             NativeTrainingStorage::Device(state) => state.device_image.as_ref(),
@@ -2060,6 +2067,49 @@ impl NativeRenderer {
                 * (4096 + consumer_bytes_per_chunk)
     }
 
+    /// Reserve count-dependent forward scratch alongside the new resident model.
+    pub fn prepare_resident_growth_buffers(
+        ctx: &mut GpuContext,
+        options: NativeRenderOptions,
+        extent: (u32, u32),
+        source_count: u32,
+        basis: spirula_core::ColorBasis,
+        pair_capacity: Option<u64>,
+    ) -> Result<(), DomainError> {
+        if !ctx.training_buffer_reuse_enabled() {
+            return Ok(());
+        }
+        // The smaller tile size bounds span storage for the macro-bin path too.
+        let tile = options.forward.composite.tile;
+        let projection =
+            crate::gpu_tiles::resident_growth_projection(ctx, tile, extent, source_count)?;
+        let colors = crate::gpu_view_color::resident_growth_view_colors(
+            ctx,
+            source_count,
+            basis.row_floats(),
+        )?;
+        let composite = pair_capacity
+            .map(|pairs| {
+                let (tx, ty) = tile.dimensions(extent.0, extent.1, source_count as usize)?;
+                crate::gpu_compositing::resident_growth_composite(
+                    ctx,
+                    extent,
+                    u64::from(tx) * u64::from(ty),
+                    source_count,
+                    pairs
+                        .min(tile.max_pairs)
+                        .min(options.forward.composite.sort.max_pairs),
+                    options.max_gpu_bytes,
+                )
+            })
+            .transpose()?;
+        let descriptors: Vec<_> = std::iter::once(projection)
+            .chain(colors.into_iter().flatten())
+            .chain(composite)
+            .collect();
+        ctx.prepare_training_buffers(&descriptors)
+    }
+
     pub fn retained_raster_gradients_gpu_bytes(source_count: usize) -> u64 {
         GpuRasterVjp::device_rows_bytes(source_count)
     }
@@ -2374,7 +2424,8 @@ impl NativeRenderer {
         };
         if let Some(queued) = queued {
             let stride = source.basis.stored().row_floats();
-            let full_color_bytes = source.count as u64 * (9 + stride) as u64 * 4;
+            let full_color_bytes =
+                crate::gpu_view_color::resident_view_gradient_bytes(source.count as u64, stride);
             let full_device_output = matches!(&raster, TrainingRasterAdjoints::Device(_))
                 && matches!(projected, ProjectionRows::Resident(..))
                 && ctx.report().is_some_and(|report| {

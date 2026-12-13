@@ -63,7 +63,10 @@ FT8 仍待完成。执行顺序见[优先开发任务](phase-5/cpp-training-impl
 2026-12-13，[C07 常驻增长与 MCMC 噪声](phase-5/c07-resident-refinement.md)已完成。
 评分累计、供体选择与含噪增长保持设备常驻，Truck 三次增长零整模回退。
 Elon 复审批准确切候选，核对设备评分回滚及跨 Q1 块的独立迁移对照。
-计算任务队列下一项为 C08，项目阶段仍为 P5-F02。
+
+2026-12-13，[C08 显存生命周期规划](phase-5/c08-gpu-memory-lifetimes.md)已完成。
+Metal Truck 固定拓扑暖步零分配。三次增长后的首个普通步最大单笔分配小于 1 MiB。
+Elon 在 #640 放行，收尾门禁见 Phase 5 验收记录。计算任务队列下一项为 C09，项目阶段仍为 P5-F02。
 
 FT4 的 FP32 RGB appearance 已通过 18 条固定 C++ 捕获回放与真实 GPU Truck
 4/48 步对照。同尺寸深度和法线监督在正式 Metal 训练中通过各自运行与

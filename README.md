@@ -66,8 +66,10 @@ refinement scores and split update. [C05](docs/phase-5/c05-recording-contract.md
 adds the recording contract. [C06](docs/phase-5/c06-batched-step.md) batches the
 resident Q1 training step and validates unified readback before publication.
 [C07](docs/phase-5/c07-resident-refinement.md) keeps Q1 scoring, donor selection,
-growth and MCMC noise on the GPU. C08, GPU memory planning by resource
-lifetime, is next in the compute queue.
+growth and MCMC noise on the GPU. [C08](docs/phase-5/c08-gpu-memory-lifetimes.md)
+reuses training buffers across completed submissions and admits migration scratch
+with the old and new resident slots. C09, bounded input caching, is next in the
+compute queue.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

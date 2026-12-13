@@ -170,7 +170,7 @@ pub fn native_weighted_sample_gpu(
     }
     let account = ctx.resource_accounting();
     if account
-        .current_bytes
+        .active_bytes()
         .checked_add(bounds.gpu_peak_bytes)
         .is_none_or(|v| account.budget_limit.is_some_and(|cap| v > cap))
     {

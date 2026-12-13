@@ -352,6 +352,15 @@ pub struct ResourceAccountingSnapshot {
     pub current_bytes: u64,
     pub peak_bytes: u64,
     pub budget_limit: Option<u64>,
+    /// Reclaimable training buffers, already included in current and peak bytes.
+    pub idle_training_bytes: u64,
+}
+
+impl ResourceAccountingSnapshot {
+    /// Bytes that cannot be evicted to admit a new allocation.
+    pub fn active_bytes(&self) -> u64 {
+        self.current_bytes - self.idle_training_bytes
+    }
 }
 
 /// Saturating totals for resource API work over a single context's lifetime.
@@ -477,7 +486,31 @@ pub(crate) struct BufferEntry {
     pending_hold: u32,
     inflight: u32,
     destroy_pending: bool,
+    reuse_kind: Option<TrainingBufferKind>,
+    needs_clear: bool,
     pub(crate) gpu: Option<GpuBuffer>,
+}
+
+#[derive(PartialEq, Eq)]
+enum TrainingBufferKind {
+    Work(BufferUsage),
+    PreparedWork(BufferUsage, ResourceLabel),
+    Upload,
+    Readback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferLease {
+    Ordinary,
+    Training,
+    Prepared,
+    Prepare,
+}
+
+struct IdleTrainingBuffer {
+    kind: TrainingBufferKind,
+    capacity: u64,
+    gpu: GpuBuffer,
 }
 
 struct TextureEntry {
@@ -504,6 +537,7 @@ enum PendingHoldTarget {
 
 struct StagingEntry {
     accounted: u64,
+    reusable: bool,
     kind: StagingKind,
     gpu: Option<GpuBuffer>,
     /// Set after wait completes; map consumes.
@@ -544,6 +578,9 @@ pub(crate) struct ResourceLedger {
     generation: ContextGeneration,
     invalidated: bool,
     pub(crate) buffers: HashMap<u64, BufferEntry>,
+    training_reuse_limit: u64,
+    idle_training_bytes: u64,
+    idle_training: Vec<IdleTrainingBuffer>,
     textures: HashMap<u64, TextureEntry>,
     stagings: HashMap<u64, StagingEntry>,
     submissions: HashMap<u64, SubmissionEntry>,
@@ -568,6 +605,9 @@ impl ResourceLedger {
             generation,
             invalidated: false,
             buffers: HashMap::new(),
+            training_reuse_limit: 0,
+            idle_training_bytes: 0,
+            idle_training: Vec::new(),
             textures: HashMap::new(),
             stagings: HashMap::new(),
             submissions: HashMap::new(),
@@ -587,16 +627,100 @@ impl ResourceLedger {
             current_bytes: self.tracker.current_bytes(),
             peak_bytes: self.tracker.peak_bytes(),
             budget_limit: self.budget_limit,
+            idle_training_bytes: self.idle_training_bytes,
         }
     }
 
     pub(crate) fn set_budget_limit(&mut self, limit: Option<u64>) {
         self.budget_limit = limit;
+        self.evict_training_until(0);
+    }
+
+    fn take_training_buffer(
+        &mut self,
+        kind: TrainingBufferKind,
+        capacity: u64,
+    ) -> Option<GpuBuffer> {
+        let index = self
+            .idle_training
+            .iter()
+            .rposition(|entry| entry.kind == kind && entry.capacity == capacity)?;
+        let entry = self.idle_training.remove(index);
+        self.idle_training_bytes -= entry.capacity;
+        Some(entry.gpu)
+    }
+
+    fn prepared_work_index(&self, kind: &TrainingBufferKind, capacity: u64) -> Option<usize> {
+        let available = self
+            .budget_limit
+            .unwrap_or(u64::MAX)
+            .saturating_sub(self.snapshot().active_bytes());
+        self.idle_training
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.kind == *kind && (capacity..=available).contains(&entry.capacity)
+            })
+            .min_by_key(|(_, entry)| entry.capacity)
+            .map(|(i, _)| i)
+    }
+
+    fn take_prepared_work(
+        &mut self,
+        kind: &TrainingBufferKind,
+        capacity: u64,
+    ) -> Option<IdleTrainingBuffer> {
+        let index = self.prepared_work_index(kind, capacity)?;
+        let entry = self.idle_training.remove(index);
+        self.idle_training_bytes -= entry.capacity;
+        Some(entry)
+    }
+
+    fn return_training_buffer(&mut self, kind: TrainingBufferKind, capacity: u64, gpu: GpuBuffer) {
+        let limit = self.training_reuse_limit;
+        if capacity <= limit {
+            self.trim_training_to(limit - capacity);
+            self.idle_training.push(IdleTrainingBuffer {
+                kind,
+                capacity,
+                gpu,
+            });
+            self.idle_training_bytes += capacity;
+        } else {
+            drop(gpu);
+            self.release(capacity);
+        }
+    }
+
+    fn trim_training_to(&mut self, limit: u64) {
+        while self.idle_training_bytes > limit {
+            self.evict_training_buffer();
+        }
+    }
+
+    fn evict_training_until(&mut self, bytes: u64) {
+        while !self.idle_training.is_empty() && self.preflight_or_err(bytes).is_err() {
+            self.evict_training_buffer();
+        }
+    }
+
+    fn evict_training_buffer(&mut self) {
+        let index = self
+            .idle_training
+            .iter()
+            .position(|entry| !matches!(entry.kind, TrainingBufferKind::PreparedWork(..)))
+            .unwrap_or(0);
+        let entry = self.idle_training.remove(index);
+        self.idle_training_bytes -= entry.capacity;
+        drop(entry.gpu);
+        self.release(entry.capacity);
     }
 
     pub(crate) fn invalidate_all(&mut self) {
         self.timing = None;
         self.invalidated = true;
+        self.training_reuse_limit = 0;
+        self.trim_training_to(0);
         self.pending_commands.clear();
         self.pending_staging.clear();
         self.pending_buffers.clear();
@@ -652,6 +776,7 @@ impl ResourceLedger {
     }
 
     fn reserve(&mut self, bytes: u64) -> Result<(), DomainError> {
+        self.evict_training_until(bytes);
         self.preflight_or_err(bytes)?;
         self.tracker.allocate(bytes)?;
         if let Some(timing) = &mut self.timing {
@@ -705,9 +830,12 @@ impl ResourceLedger {
     }
 
     fn reclaim_buffer(&mut self, id: u64) {
-        if let Some(mut entry) = self.buffers.remove(&id) {
-            entry.gpu = None;
-            self.release(entry.accounted);
+        if let Some(entry) = self.buffers.remove(&id) {
+            if let (Some(kind), Some(gpu)) = (entry.reuse_kind, entry.gpu) {
+                self.return_training_buffer(kind, entry.accounted, gpu);
+            } else {
+                self.release(entry.accounted);
+            }
         }
     }
 
@@ -735,9 +863,18 @@ impl ResourceLedger {
     }
 
     fn free_staging(&mut self, staging_id: u64) {
-        if let Some(mut st) = self.stagings.remove(&staging_id) {
-            st.gpu = None;
-            self.release(st.accounted);
+        if let Some(st) = self.stagings.remove(&staging_id) {
+            if st.reusable
+                && let Some(gpu @ GpuBuffer::Wgpu(_)) = st.gpu
+            {
+                let kind = match st.kind {
+                    StagingKind::Upload => TrainingBufferKind::Upload,
+                    StagingKind::Readback { .. } => TrainingBufferKind::Readback,
+                };
+                self.return_training_buffer(kind, st.accounted, gpu);
+            } else {
+                self.release(st.accounted);
+            }
         }
     }
 
@@ -936,6 +1073,7 @@ impl GpuContext {
                 current_bytes: 0,
                 peak_bytes: 0,
                 budget_limit: None,
+                idle_training_bytes: 0,
             })
     }
 
@@ -1038,7 +1176,153 @@ impl GpuContext {
         Ok(())
     }
 
+    /// Enable reusable working buffers for this training step. The context may
+    /// retain idle capacity between steps. Failed steps discard idle capacity.
+    pub fn with_training_buffer_reuse<T>(
+        &mut self,
+        idle_limit: u64,
+        step: impl FnOnce(&mut Self) -> Result<T, DomainError>,
+    ) -> Result<T, DomainError> {
+        let previous = {
+            let mut led = self.resource_ledger.lock().expect("ledger");
+            let previous = led.training_reuse_limit;
+            led.training_reuse_limit = idle_limit;
+            led.trim_training_to(idle_limit);
+            previous
+        };
+        let result = step(self);
+        let mut led = self.resource_ledger.lock().expect("ledger");
+        led.training_reuse_limit = previous;
+        if result.is_err() {
+            led.trim_training_to(0);
+        }
+        result
+    }
+
+    /// Release only idle training buffers, leaving submitted work and tickets intact.
+    pub fn trim_training_buffers(&mut self) {
+        self.resource_ledger
+            .lock()
+            .expect("ledger")
+            .trim_training_to(0);
+    }
+
+    /// Lease a zero-initialized training buffer with an independent handle.
+    /// Outside a reuse scope this behaves like [`Self::create_buffer`].
+    pub fn create_training_buffer(
+        &mut self,
+        desc: BufferDesc,
+    ) -> Result<BufferHandle, DomainError> {
+        self.create_buffer_impl(desc, BufferLease::Training)
+    }
+
+    /// Lease current-generation migration capacity for a variable-size render buffer.
+    pub fn create_migration_prepared_buffer(
+        &mut self,
+        desc: BufferDesc,
+    ) -> Result<BufferHandle, DomainError> {
+        self.create_buffer_impl(desc, BufferLease::Prepared)
+    }
+
+    /// Admission bound for a variable-size lease, including available migration capacity.
+    pub fn migration_prepared_buffer_capacity(&self, desc: &BufferDesc) -> u64 {
+        let led = self.resource_ledger.lock().expect("ledger");
+        let capacity = training_buffer_capacity(
+            desc.size,
+            desc.usage,
+            led.training_reuse_limit,
+            self.device_max_buffer_size(),
+        );
+        if reusable_training_buffer(desc.size, desc.usage, led.training_reuse_limit)
+            && let Some(index) = led.prepared_work_index(
+                &TrainingBufferKind::PreparedWork(desc.usage, desc.label.clone()),
+                capacity,
+            )
+        {
+            return led.idle_training[index].capacity;
+        }
+        capacity
+    }
+
+    /// Upper bound for a training work allocation in the current reuse scope.
+    /// Transfer staging uses the exact transfer size.
+    pub fn training_buffer_capacity(&self, size: u64, usage: BufferUsage) -> u64 {
+        let ledger = self.resource_ledger.lock().expect("ledger");
+        training_buffer_capacity(
+            size,
+            usage,
+            ledger.training_reuse_limit,
+            self.device_max_buffer_size(),
+        )
+    }
+
+    /// Physical capacity charged for a live buffer lease.
+    pub fn training_work_buffer_capacity(&self, handle: &BufferHandle) -> Result<u64, DomainError> {
+        let led = self.resource_ledger.lock().expect("ledger");
+        led.ensure_live(handle.context_id(), handle.generation())?;
+        led.buffers
+            .get(&handle.id())
+            .map(|entry| entry.accounted)
+            .ok_or_else(|| inp("unknown buffer handle", "buffer"))
+    }
+
+    /// Whether training work allocations can be retained in the current scope.
+    pub fn training_buffer_reuse_enabled(&self) -> bool {
+        self.resource_ledger
+            .lock()
+            .expect("ledger")
+            .training_reuse_limit
+            != 0
+    }
+
+    /// Prewarm simultaneous work allocations during training capacity migration.
+    /// Dropping the leases returns their capacity to the same generation's pool.
+    pub fn prepare_training_buffers(
+        &mut self,
+        descriptors: &[BufferDesc],
+    ) -> Result<(), DomainError> {
+        if !self.training_buffer_reuse_enabled() {
+            return Ok(());
+        }
+        let snapshot = self.resource_accounting();
+        let capacity = descriptors
+            .iter()
+            .map(|desc| self.migration_prepared_buffer_capacity(desc))
+            .try_fold(0_u64, u64::checked_add);
+        let allowed = self
+            .resource_ledger
+            .lock()
+            .expect("ledger")
+            .training_reuse_limit
+            .min(
+                snapshot
+                    .budget_limit
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(snapshot.active_bytes()),
+            );
+        if capacity.is_none_or(|bytes| bytes > allowed) {
+            return Err(DomainError::try_new(
+                ErrorCode::AllocationFailed,
+                "migration work capacity exceeds device or reuse budget",
+            )
+            .expect("static error"));
+        }
+        let mut buffers = Vec::with_capacity(descriptors.len());
+        for desc in descriptors {
+            buffers.push(self.create_buffer_impl(desc.clone(), BufferLease::Prepare)?);
+        }
+        Ok(())
+    }
+
     pub fn create_buffer(&mut self, desc: BufferDesc) -> Result<BufferHandle, DomainError> {
+        self.create_buffer_impl(desc, BufferLease::Ordinary)
+    }
+
+    fn create_buffer_impl(
+        &mut self,
+        desc: BufferDesc,
+        lease: BufferLease,
+    ) -> Result<BufferHandle, DomainError> {
         self.require_live()?;
         if desc.size == 0 {
             return Err(range_err("buffer size must be > 0"));
@@ -1093,7 +1377,52 @@ impl GpuContext {
                 budget,
             ));
         }
-        if let Err(e) = led.reserve(desc.size) {
+        let reusable = lease != BufferLease::Ordinary
+            && reusable_training_buffer(desc.size, desc.usage, led.training_reuse_limit);
+        let capacity = if reusable {
+            let rounded =
+                training_buffer_capacity(desc.size, desc.usage, led.training_reuse_limit, max);
+            if rounded
+                <= led
+                    .budget_limit
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(led.snapshot().active_bytes())
+            {
+                rounded
+            } else {
+                desc.size
+            }
+        } else {
+            desc.size
+        };
+        let key = TrainingBufferKind::Work(desc.usage);
+        let prepared_key = matches!(lease, BufferLease::Prepared | BufferLease::Prepare)
+            .then(|| TrainingBufferKind::PreparedWork(desc.usage, desc.label.clone()));
+        let prepared = if reusable {
+            prepared_key
+                .as_ref()
+                .and_then(|key| led.take_prepared_work(key, capacity))
+        } else {
+            None
+        };
+        let (capacity, reused, reuse_kind) = if let Some(entry) = prepared {
+            (entry.capacity, Some(entry.gpu), Some(entry.kind))
+        } else {
+            let reused = reusable
+                .then(|| led.take_training_buffer(key, capacity))
+                .flatten();
+            let kind = reusable.then(|| {
+                if lease == BufferLease::Prepare {
+                    prepared_key.expect("migration lease label")
+                } else {
+                    TrainingBufferKind::Work(desc.usage)
+                }
+            });
+            (capacity, reused, kind)
+        };
+        if reused.is_none()
+            && let Err(e) = led.reserve(capacity)
+        {
             let current = led.tracker.current_bytes();
             let budget = led.budget_limit;
             drop(led);
@@ -1101,14 +1430,20 @@ impl GpuContext {
                 e,
                 crate::diagnostics::GpuOperation::Create,
                 Some(&desc.label),
-                Some(desc.size),
+                Some(capacity),
                 Some(current),
                 budget,
             ));
         }
         let id = NEXT_RESOURCE_ID.fetch_add(1, Ordering::SeqCst);
-        let gpu = match self.backend_device_queue() {
-            Some((device, _)) => {
+        let needs_clear = matches!(reused, Some(GpuBuffer::Wgpu(_)));
+        let gpu = match (reused, self.backend_device_queue()) {
+            (Some(GpuBuffer::Synthetic(mut data)), _) => {
+                data[..desc.size as usize].fill(0);
+                GpuBuffer::Synthetic(data)
+            }
+            (Some(gpu), _) => gpu,
+            (None, Some((device, _))) => {
                 match wgpu_scoped(
                     &device,
                     crate::diagnostics::ScopeClass::Resource,
@@ -1116,7 +1451,7 @@ impl GpuContext {
                     || {
                         device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some(desc.label.as_str()),
-                            size: desc.size,
+                            size: capacity,
                             usage: desc.usage.to_wgpu(),
                             mapped_at_creation: false,
                         })
@@ -1126,20 +1461,20 @@ impl GpuContext {
                     Err(e) => {
                         let current = led.tracker.current_bytes();
                         let budget = led.budget_limit;
-                        led.release(desc.size);
+                        led.release(capacity);
                         drop(led);
                         return Err(self.fail_gpu(
                             e,
                             crate::diagnostics::GpuOperation::Create,
                             Some(&desc.label),
-                            Some(desc.size),
+                            Some(capacity),
                             Some(current),
                             budget,
                         ));
                     }
                 }
             }
-            None => GpuBuffer::Synthetic(vec![0u8; desc.size as usize]),
+            (None, None) => GpuBuffer::Synthetic(vec![0u8; capacity as usize]),
         };
         led.buffers.insert(
             id,
@@ -1147,11 +1482,13 @@ impl GpuContext {
                 label: desc.label.clone(),
                 size: desc.size,
                 usage: desc.usage,
-                accounted: desc.size,
+                accounted: capacity,
                 handle_refs: 1,
                 pending_hold: 0,
                 inflight: 0,
                 destroy_pending: false,
+                reuse_kind,
+                needs_clear,
                 gpu: Some(gpu),
             },
         );
@@ -1330,7 +1667,15 @@ impl GpuContext {
         if end > entry.size {
             return Err(range_err("upload range exceeds buffer size"));
         }
-        if let Err(e) = led.reserve(size) {
+        let reusable = size <= led.training_reuse_limit;
+        let reused = if reusable {
+            led.take_training_buffer(TrainingBufferKind::Upload, size)
+        } else {
+            None
+        };
+        if reused.is_none()
+            && let Err(e) = led.reserve(size)
+        {
             let current = led.tracker.current_bytes();
             let budget = led.budget_limit;
             drop(led);
@@ -1347,19 +1692,28 @@ impl GpuContext {
 
         match self.backend_device_queue() {
             Some((device, queue)) => {
-                let staging = match wgpu_scoped(
-                    &device,
-                    crate::diagnostics::ScopeClass::Resource,
-                    None,
-                    || {
-                        device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("spirula:gpu:buffer:upload-staging"),
-                            size,
-                            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-                            mapped_at_creation: true,
-                        })
-                    },
-                ) {
+                let staging = match reused {
+                    Some(GpuBuffer::Wgpu(buffer)) => {
+                        map_upload_staging(&device, &buffer).map(|()| buffer)
+                    }
+                    Some(GpuBuffer::Synthetic(_)) => {
+                        unreachable!("upload cache holds device buffers")
+                    }
+                    None => wgpu_scoped(
+                        &device,
+                        crate::diagnostics::ScopeClass::Resource,
+                        None,
+                        || {
+                            device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("spirula:gpu:buffer:upload-staging"),
+                                size,
+                                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
+                                mapped_at_creation: true,
+                            })
+                        },
+                    ),
+                };
+                let staging = match staging {
                     Ok(b) => b,
                     Err(e) => {
                         let current = led.tracker.current_bytes();
@@ -1430,6 +1784,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: size,
+                        reusable,
                         kind: StagingKind::Upload,
                         gpu: Some(GpuBuffer::Wgpu(staging)),
                         mapped_ready: false,
@@ -1456,6 +1811,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: size,
+                        reusable: false,
                         kind: StagingKind::Upload,
                         gpu: Some(GpuBuffer::Synthetic(vec![])),
                         mapped_ready: false,
@@ -1694,6 +2050,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: padded,
+                        reusable: false,
                         kind: StagingKind::Upload,
                         gpu: Some(GpuBuffer::Wgpu(staging)),
                         mapped_ready: false,
@@ -1725,6 +2082,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: padded,
+                        reusable: false,
                         kind: StagingKind::Upload,
                         gpu: Some(GpuBuffer::Synthetic(vec![])),
                         mapped_ready: false,
@@ -1766,7 +2124,15 @@ impl GpuContext {
         if end > entry.size {
             return Err(range_err("readback range exceeds buffer size"));
         }
-        if let Err(e) = led.reserve(size) {
+        let reusable = size <= led.training_reuse_limit;
+        let reused = if reusable {
+            led.take_training_buffer(TrainingBufferKind::Readback, size)
+        } else {
+            None
+        };
+        if reused.is_none()
+            && let Err(e) = led.reserve(size)
+        {
             let current = led.tracker.current_bytes();
             let budget = led.budget_limit;
             drop(led);
@@ -1783,19 +2149,26 @@ impl GpuContext {
 
         match self.backend_device_queue() {
             Some((device, _)) => {
-                let staging = match wgpu_scoped(
-                    &device,
-                    crate::diagnostics::ScopeClass::Resource,
-                    None,
-                    || {
-                        device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("spirula:gpu:buffer:readback-staging"),
-                            size,
-                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                            mapped_at_creation: false,
-                        })
-                    },
-                ) {
+                let staging = match reused {
+                    Some(GpuBuffer::Wgpu(buffer)) => Ok(buffer),
+                    Some(GpuBuffer::Synthetic(_)) => {
+                        unreachable!("readback cache holds device buffers")
+                    }
+                    None => wgpu_scoped(
+                        &device,
+                        crate::diagnostics::ScopeClass::Resource,
+                        None,
+                        || {
+                            device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("spirula:gpu:buffer:readback-staging"),
+                                size,
+                                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                                mapped_at_creation: false,
+                            })
+                        },
+                    ),
+                };
+                let staging = match staging {
                     Ok(b) => b,
                     Err(e) => {
                         let current = led.tracker.current_bytes();
@@ -1843,6 +2216,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: size,
+                        reusable,
                         kind: StagingKind::Readback {
                             logical_len: size,
                             texture_pitch: None,
@@ -1878,6 +2252,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: size,
+                        reusable: false,
                         kind: StagingKind::Readback {
                             logical_len: size,
                             texture_pitch: None,
@@ -2025,6 +2400,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: padded,
+                        reusable: false,
                         kind: StagingKind::Readback {
                             logical_len: logical,
                             texture_pitch: Some((bpr, height)),
@@ -2058,6 +2434,7 @@ impl GpuContext {
                     staging_id,
                     StagingEntry {
                         accounted: padded,
+                        reusable: false,
                         kind: StagingKind::Readback {
                             logical_len: logical,
                             texture_pitch: Some((bpr, height)),
@@ -2146,8 +2523,25 @@ impl GpuContext {
                 if cmds.is_empty() && staging_ids.is_empty() {
                     // Allow empty submit as no-op token for symmetry.
                 }
-                let buffers: Vec<wgpu::CommandBuffer> =
-                    cmds.into_iter().map(|c| c.command).collect();
+                // Clear recycled allocations before the first submitted command that uses them.
+                let mut clear = None;
+                for id in &buffer_ids {
+                    let Some(buffer) = led.buffers.get_mut(id).filter(|b| b.needs_clear) else {
+                        continue;
+                    };
+                    if let Some(GpuBuffer::Wgpu(gpu)) = &buffer.gpu {
+                        let encoder = clear.get_or_insert_with(|| {
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("spirula:gpu:encoder:training-buffer-clear"),
+                            })
+                        });
+                        encoder.clear_buffer(gpu, 0, Some(buffer.size));
+                    }
+                }
+                let buffers = clear
+                    .into_iter()
+                    .map(wgpu::CommandEncoder::finish)
+                    .chain(cmds.into_iter().map(|c| c.command));
                 // Host error scopes around submit (runtime-contracts §6.3).
                 // queue.submit accepts work before scope pop — keep the index so
                 // the returned handle can wait/reap even when scopes report.
@@ -2162,6 +2556,13 @@ impl GpuContext {
                         crate::diagnostics::ScopeClass::Submit,
                     )
                 });
+                if err.is_none() && post_inject.is_none() {
+                    for id in &buffer_ids {
+                        if let Some(buffer) = led.buffers.get_mut(id) {
+                            buffer.needs_clear = false;
+                        }
+                    }
+                }
                 if err.is_none()
                     && let Some(inj) = post_inject
                 {
@@ -2408,19 +2809,14 @@ impl GpuContext {
             if let Some(st) = led.stagings.get_mut(&sid) {
                 match st.kind {
                     StagingKind::Upload => {
-                        // drop after wait
-                        let accounted = st.accounted;
-                        st.gpu = None;
-                        led.release(accounted);
-                        led.stagings.remove(&sid);
+                        st.reusable &= !submission_failed;
+                        led.free_staging(sid);
                     }
                     StagingKind::Readback { .. } => {
                         // Failed submissions must not become successful maps.
                         if submission_failed || st.abandon_when_complete {
-                            let accounted = st.accounted;
-                            st.gpu = None;
-                            led.release(accounted);
-                            led.stagings.remove(&sid);
+                            st.reusable &= !submission_failed;
+                            led.free_staging(sid);
                         } else {
                             st.mapped_ready = true;
                         }
@@ -2580,9 +2976,10 @@ impl GpuContext {
                         };
                         buf.unmap();
                         let mut led = self.resource_ledger.lock().expect("ledger");
-                        if let Some(st) = led.stagings.remove(&staging_id) {
-                            led.release(st.accounted);
+                        if let Some(st) = led.stagings.get_mut(&staging_id) {
+                            st.gpu = Some(GpuBuffer::Wgpu(buf));
                         }
+                        led.free_staging(staging_id);
                         ticket.inner.consumed.store(true, Ordering::SeqCst);
                         data
                     }
@@ -2707,6 +3104,54 @@ impl GpuContext {
             return Err(handle_unavailable(self.status()));
         }
         Ok(())
+    }
+}
+
+fn reusable_training_buffer(size: u64, usage: BufferUsage, reuse_limit: u64) -> bool {
+    usage.copy_dst && size.is_multiple_of(COPY_BUFFER_ALIGNMENT) && size <= reuse_limit
+}
+
+fn training_buffer_capacity(
+    size: u64,
+    usage: BufferUsage,
+    reuse_limit: u64,
+    device_limit: u64,
+) -> u64 {
+    const GRANULARITY: u64 = 4 << 20;
+    if size < GRANULARITY || !reusable_training_buffer(size, usage, reuse_limit) {
+        return size;
+    }
+    size.div_ceil(GRANULARITY)
+        .checked_mul(GRANULARITY)
+        .filter(|&bytes| bytes <= device_limit.min(reuse_limit))
+        .unwrap_or(size)
+}
+
+fn map_upload_staging(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<(), DomainError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Write, move |result| {
+            let _ = tx.send(result);
+        });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = device.poll(wgpu::PollType::Poll);
+        match rx.try_recv() {
+            Ok(result) => {
+                return result
+                    .map_err(|err| submit_err(format!("map upload staging failed: {err}")));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            Err(err) => {
+                buffer.unmap();
+                return Err(submit_err(format!(
+                    "map upload staging did not complete: {err}"
+                )));
+            }
+        }
     }
 }
 

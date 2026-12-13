@@ -130,7 +130,7 @@ impl DeviceLossImages<'_> {
             bind_layout_version: 1,
             label: label("pipeline", "loss-images-pack"),
         })?;
-        let params = ctx.create_buffer(BufferDesc {
+        let params = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "loss-images-params"),
             size: 16,
             usage: BufferUsage::UNIFORM_UPLOAD,
@@ -262,7 +262,7 @@ pub(crate) fn try_device_pixel_loss(
         .device_limits;
     let fits = |peak: u64, summary: u64| {
         accounting
-            .current_bytes
+            .active_bytes()
             .checked_add(peak + gradient_bytes + 2 * summary + 2 * device_input_bytes + 64)
             .is_some_and(|total| {
                 total <= gpu_budget.min(accounting.budget_limit.unwrap_or(u64::MAX))
@@ -314,7 +314,7 @@ pub(crate) fn try_device_pixel_loss(
                 }
                 packed.extend_from_slice(rgb.map(f32::to_le_bytes).as_flattened());
             }
-            let target = ctx.create_buffer(BufferDesc {
+            let target = ctx.create_training_buffer(BufferDesc {
                 label: label("buffer", "loss-images-target"),
                 size: device_input_bytes,
                 usage: BufferUsage::STORAGE_COPY,
@@ -335,17 +335,17 @@ pub(crate) fn try_device_pixel_loss(
         } else {
             unreachable!("device render is admitted above")
         };
-    let gradients = ctx.create_buffer(BufferDesc {
+    let gradients = ctx.create_training_buffer(BufferDesc {
         label: label("buffer", "pixel-adjoint"),
         size: gradient_bytes,
         usage: BufferUsage::STORAGE_COPY,
     })?;
-    let summary = ctx.create_buffer(BufferDesc {
+    let summary = ctx.create_training_buffer(BufferDesc {
         label: label("buffer", "pixel-adjoint-summary"),
         size: summary_bytes,
         usage: BufferUsage::STORAGE_COPY,
     })?;
-    let uniform = ctx.create_buffer(BufferDesc {
+    let uniform = ctx.create_training_buffer(BufferDesc {
         label: label("buffer", "pixel-adjoint-params"),
         size: 16,
         usage: BufferUsage::UNIFORM_UPLOAD,

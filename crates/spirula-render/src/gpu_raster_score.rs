@@ -403,7 +403,7 @@ impl GpuRasterScore {
         if (!device_scores && gpu_peak > options.max_gpu_bytes)
             || retained_bytes + incremental_gpu_peak > options.max_gpu_bytes
             || current
-                .current_bytes
+                .active_bytes()
                 .checked_add(incremental_gpu_peak)
                 .is_none_or(|v| {
                     v > current.budget_limit.unwrap_or(u64::MAX)
@@ -546,7 +546,7 @@ fn buffer(
     bytes: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: ResourceLabel::parse(&format!("spirula:render:buffer:{name}"))
             .expect("raster score label"),
         size: bytes,

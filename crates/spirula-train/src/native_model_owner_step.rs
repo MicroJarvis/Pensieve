@@ -507,6 +507,16 @@ impl ResidentFallbackReason {
 }
 
 impl NativeModelOwnerStep {
+    pub(crate) fn execute_resident_gpu_reusing_buffers(
+        &mut self,
+        state: &mut Option<ResidentState>,
+        ctx: &mut GpuContext,
+        cancel: &CancelToken,
+    ) -> Result<NativeModelOwnerStepResult, DomainError> {
+        let limit = crate::plan_transient::training_idle_gpu_limit(self.budgets.max_gpu_bytes);
+        ctx.with_training_buffer_reuse(limit, |ctx| self.execute_resident_gpu(state, ctx, cancel))
+    }
+
     pub(crate) fn execute_resident_gpu(
         &mut self,
         state: &mut Option<ResidentState>,
@@ -2385,7 +2395,7 @@ impl NativeModelOwnerStep {
         );
         debug_assert!(
             ctx.as_ref()
-                .is_none_or(|c| c.resource_accounting().current_bytes == retained_gpu)
+                .is_none_or(|c| c.resource_accounting().active_bytes() == retained_gpu)
         );
         Ok(NativeModelOwnerStepResult {
             contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
@@ -3161,6 +3171,12 @@ impl NativeModelOwnerStep {
                             config: &self.config,
                             schedule,
                             steps_per_epoch,
+                            render_extent: (
+                                self.plan.dataset.max_width,
+                                self.plan.dataset.max_height,
+                            ),
+                            render_options: self.budgets.render_options(),
+                            observed_pairs: stage.device_pair_count,
                             raster: stage.raster_score_frame.as_ref(),
                             encoded_raster: stage.encoded_refinement_score.take(),
                             score: &mut self.refinement_score,
@@ -3809,10 +3825,11 @@ impl NativeModelOwnerStep {
         let mut deferred_loss = None;
         let mut pending_appearance = None;
         let mut encoded_refinement_score = None;
+        let mut device_pair_count = None;
         let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = if let Some(ctx) =
             ctx
         {
-            if ctx.resource_accounting().current_bytes
+            if ctx.resource_accounting().active_bytes()
                 != resident.map_or(0, ResidentState::retained_gpu_bytes)
             {
                 return Err(err(
@@ -3973,6 +3990,7 @@ impl NativeModelOwnerStep {
                         error
                     }
                 })?;
+                device_pair_count = forward.device_pair_count();
                 self.ensure_loss_fingerprint()?;
                 #[cfg(test)]
                 let weights =
@@ -5256,6 +5274,7 @@ impl NativeModelOwnerStep {
             deferred_loss,
             pending_appearance,
             encoded_refinement_score,
+            device_pair_count,
             active_sh: step_schedule.active_sh,
             raw_score_map: raw_map,
             raw_score,
@@ -5480,6 +5499,7 @@ struct FrameAdjoints {
     deferred_loss: Option<crate::gpu_pixel_adjoint::DeferredPixelLoss>,
     pending_appearance: Option<crate::gpu_appearance_forward::PendingAppearance>,
     encoded_refinement_score: Option<spirula_render::EncodedRasterScore>,
+    device_pair_count: Option<u32>,
     active_sh: i32,
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,
@@ -6753,7 +6773,7 @@ fn prepare_owner_render_rgb_for_loss(
 
 fn device_remainder(context: &GpuContext, budget: u64) -> Result<u64, DomainError> {
     budget
-        .checked_sub(context.resource_accounting().current_bytes)
+        .checked_sub(context.resource_accounting().active_bytes())
         .ok_or_else(|| {
             err(
                 ErrorCode::AllocationFailed,
@@ -9142,13 +9162,13 @@ mod ablation_tests {
                     .unwrap()
                     .to_device_packed(&cancel)
                     .unwrap();
-                let resources = ctx.resource_accounting().current_bytes;
+                let resources = ctx.resource_accounting().active_bytes();
                 let sampler = (owner.sampler().epoch, owner.sampler().cursor);
                 let device_state = state.as_ref().unwrap().test_device_state(&mut ctx);
                 if discard_host_mirror {
                     owner.next_update_fault = Some(TestLossFault::GpuSubmit);
                     let failure = owner
-                        .execute_resident_gpu(&mut state, &mut ctx, &cancel)
+                        .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
                         .unwrap_err();
                     assert_eq!(failure.code(), ErrorCode::SubmitFailed);
                     assert_eq!(owner.lifecycle.owner_fingerprint(), previous);
@@ -9163,7 +9183,7 @@ mod ablation_tests {
                 }
                 owner.next_refinement_host_budget = Some(8 << 10);
                 let shortage = owner
-                    .execute_resident_gpu(&mut state, &mut ctx, &cancel)
+                    .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
                     .unwrap_err();
                 assert_eq!(shortage.code(), ErrorCode::AllocationFailed);
                 assert!(
@@ -9184,7 +9204,7 @@ mod ablation_tests {
                 owner.next_refinement_host_budget = None;
                 owner.fail_next_refinement_rebind = true;
                 let validation = owner
-                    .execute_resident_gpu(&mut state, &mut ctx, &cancel)
+                    .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
                     .unwrap_err();
                 assert_eq!(validation.code(), ErrorCode::IntegrityMismatch);
                 assert_eq!(
@@ -9197,7 +9217,7 @@ mod ablation_tests {
                 assert_eq!(owner.committed_trace_steps(), step);
                 owner.cancel_next_refinement = true;
                 let failure = owner
-                    .execute_resident_gpu(&mut state, &mut ctx, &CancelToken::new())
+                    .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &CancelToken::new())
                     .unwrap_err();
                 assert_eq!(failure.code(), ErrorCode::Canceled);
                 assert_eq!(
@@ -9259,7 +9279,7 @@ mod ablation_tests {
                 ctx.start_stage_timing().unwrap();
             }
             let result = owner
-                .execute_resident_gpu(&mut state, &mut ctx, &cancel)
+                .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
                 .unwrap();
             if appearance_vjp.is_some() {
                 let timing = ctx.finish_stage_timing().unwrap();
@@ -9304,9 +9324,10 @@ mod ablation_tests {
             );
             let state = state.as_ref().unwrap();
             assert_eq!(
-                ctx.resource_accounting().current_bytes,
+                ctx.resource_accounting().active_bytes(),
                 state.retained_gpu_bytes()
             );
+            assert!(ctx.resource_accounting().idle_training_bytes > 0);
             assert_eq!(result.refinement.added, count - prior_count);
             if step == 4 || (discard_host_mirror && step == 2) {
                 assert_eq!(owner.quant_storage.as_ref().unwrap().layout().count, count);
@@ -9364,6 +9385,7 @@ mod ablation_tests {
             }
         }
         let packed_before_exit = discard_host_mirror.then(|| {
+            ctx.trim_training_buffers();
             let host_budget = owner.budgets.max_host_bytes;
             let resident = state.as_ref().unwrap();
             let bytes = resident.test_packed(&mut ctx);
@@ -9380,6 +9402,7 @@ mod ablation_tests {
             owner.budgets.max_host_bytes = host_budget;
             bytes
         });
+        ctx.trim_training_buffers();
         owner
             .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
             .unwrap();

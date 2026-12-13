@@ -56,6 +56,9 @@ pub(crate) struct ResidentRefinement<'a> {
     pub config: &'a TrainConfig,
     pub schedule: NativeTrainingSchedule,
     pub steps_per_epoch: usize,
+    pub render_extent: (u32, u32),
+    pub render_options: spirula_render::NativeRenderOptions,
+    pub observed_pairs: Option<u32>,
     pub raster: Option<&'a spirula_render::RasterScoreOutput>,
     pub encoded_raster: Option<spirula_render::EncodedRasterScore>,
     pub score: &'a mut Option<NativeRefinementScoreState>,
@@ -260,7 +263,7 @@ impl ResidentState {
         ) + adjoint_bytes
             + layout.output_bytes(false)
             + 256;
-        accounting.current_bytes.saturating_add(additional)
+        accounting.active_bytes().saturating_add(additional)
             <= max_gpu_bytes.min(accounting.budget_limit.unwrap_or(u64::MAX))
     }
 
@@ -282,7 +285,7 @@ impl ResidentState {
             || pending.buffers != 0
             || pending.textures != 0
             || pending.stagings != 0
-            || ctx.resource_accounting().current_bytes != state.map_or(0, Self::retained_gpu_bytes)
+            || ctx.resource_accounting().active_bytes() != state.map_or(0, Self::retained_gpu_bytes)
         {
             return Err(error(
                 "resident window requires an idle, dedicated GPU context",
@@ -563,7 +566,7 @@ impl ResidentState {
             let next_slot = 1 - resident.current;
             let candidate = &resident.slots[next_slot];
             let output_bytes = layout.output_bytes(cold);
-            let params = buffer(
+            let params = training_buffer(
                 ctx,
                 "resident-window-params",
                 128,
@@ -590,7 +593,7 @@ impl ResidentState {
             }
             let compact = cold
                 .then(|| {
-                    buffer(
+                    training_buffer(
                         ctx,
                         "resident-window-output",
                         output_bytes,
@@ -620,7 +623,7 @@ impl ResidentState {
                     let chunk_params = if start == 0 {
                         params.clone()
                     } else {
-                        buffer(
+                        training_buffer(
                             ctx,
                             "resident-gradient-params",
                             128,
@@ -751,7 +754,7 @@ impl ResidentState {
                 .then(|| {
                     let accounting = ctx.resource_accounting();
                     if status_bytes > 4
-                        && accounting.current_bytes.saturating_add(2 * status_bytes)
+                        && accounting.active_bytes().saturating_add(2 * status_bytes)
                             > budget
                                 .max_gpu_bytes
                                 .min(accounting.budget_limit.unwrap_or(u64::MAX))
@@ -763,7 +766,7 @@ impl ResidentState {
                         }
                         return Err(error("deferred publication readback exceeds device budget"));
                     }
-                    buffer(
+                    training_buffer(
                         ctx,
                         "resident-publication-status",
                         status_bytes,
@@ -952,6 +955,29 @@ impl ResidentState {
                             #[cfg(test)]
                             refinement.fail_rebind,
                         )?;
+                        if new_count != layout.count {
+                            NativeRenderer::prepare_resident_growth_buffers(
+                                ctx,
+                                refinement.render_options,
+                                refinement.render_extent,
+                                new_count as u32,
+                                model.layout().basis(),
+                                refinement.observed_pairs.map(|pairs| {
+                                    // Match prior pair density at the new count, with room for the next view.
+                                    (u64::from(pairs) * new_count as u64 * 5)
+                                        .div_ceil(layout.count as u64 * 4)
+                                }),
+                            )
+                            .map_err(|cause| {
+                                if cause.code() == ErrorCode::AllocationFailed {
+                                    refinement_budget_error(format!(
+                                        "resident growth working capacity: {cause}"
+                                    ))
+                                } else {
+                                    cause
+                                }
+                            })?;
+                        }
                         #[cfg(test)]
                         if refinement.cancel_growth {
                             cancel.request(spirula_core::CancelReason::User);
@@ -1072,7 +1098,7 @@ impl ResidentState {
                 > limits
                     .max_buffer_size
                     .min(limits.max_storage_buffer_binding_size)
-            || accounting.current_bytes + retained + scratch > gpu_limit
+            || accounting.active_bytes() + retained + scratch > gpu_limit
         {
             return Err(refinement_budget_error(
                 "resident refined slots exceed device budget or limits",
@@ -1323,7 +1349,7 @@ impl ResidentState {
             .transpose()?
             .map_or(0, |bounds| bounds.retained_bytes);
         let accounting = ctx.resource_accounting();
-        if accounting.current_bytes + layout.packed + quant_bytes
+        if accounting.active_bytes() + layout.packed + quant_bytes
             > max_gpu_bytes.min(accounting.budget_limit.unwrap_or(u64::MAX))
         {
             return Err(refinement_budget_error(
@@ -1594,6 +1620,19 @@ fn uniform(
         *destination = value.to_le_bytes();
     }
     bytes
+}
+
+fn training_buffer(
+    ctx: &mut GpuContext,
+    name: &str,
+    size: u64,
+    usage: BufferUsage,
+) -> Result<BufferHandle, DomainError> {
+    ctx.create_training_buffer(BufferDesc {
+        label: ResourceLabel::parse(&format!("spirula:train:buffer:{name}"))?,
+        size,
+        usage,
+    })
 }
 
 fn buffer(

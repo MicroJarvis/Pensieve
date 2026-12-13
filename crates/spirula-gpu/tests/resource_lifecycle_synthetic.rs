@@ -52,6 +52,133 @@ fn open_ctx_with_max_buffer(max_buffer_size: u64) -> GpuContext {
 }
 
 #[test]
+fn training_lease_waits_for_last_handle_and_submission_then_uses_active_range() {
+    let mut ctx = open_ctx();
+    let desc = |size| BufferDesc {
+        label: ResourceLabel::parse("spirula:gpu:buffer:training-lease").unwrap(),
+        size,
+        usage: BufferUsage::STORAGE_COPY,
+    };
+    const MIB: u64 = 1 << 20;
+    ctx.with_training_buffer_reuse(16 * MIB, |ctx| {
+        let original = ctx.create_training_buffer(desc(5 * MIB))?;
+        let previous_id = original.id();
+        let clone = original.clone();
+        drop(original);
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 0);
+        ctx.upload_buffer(&clone, 0, &[7; 4])?;
+        drop(clone);
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 0);
+        let submission = ctx.submit()?;
+        ctx.inject_next_wait_timeout();
+        assert!(ctx.wait(submission, None).is_err());
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 0);
+        ctx.wait(submission, None)?;
+        let settled = ctx.resource_accounting();
+        assert_eq!(settled.idle_training_bytes, 8 * MIB);
+        assert_eq!(settled.active_bytes(), 0);
+        let next = ctx.create_training_buffer(desc(6 * MIB))?;
+        assert_ne!(next.id(), previous_id);
+        assert_eq!(
+            ctx.resource_accounting().allocated_bytes,
+            settled.allocated_bytes
+        );
+        assert!(ctx.readback_buffer(&next, 6 * MIB, 4).is_err());
+        let zero = ctx.readback_buffer(&next, 0, 4)?;
+        let submission = ctx.submit()?;
+        ctx.wait(submission, None)?;
+        assert_eq!(ctx.map_readback(&zero)?, [0; 4]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ctx.resource_accounting().idle_training_bytes, 8 * MIB);
+    ctx.inject_lost("training generation changed");
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    ctx.reopen_synthetic(
+        &CapabilityRequest::diagnose_default(),
+        sample_adapter(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ctx.resource_accounting().idle_training_bytes, 0);
+}
+
+#[test]
+fn training_growth_prepares_capacity_before_publication_and_reuses_by_role() {
+    let mut ctx = open_ctx();
+    let desc = |name, size| BufferDesc {
+        label: ResourceLabel::parse(name).unwrap(),
+        size,
+        usage: BufferUsage::STORAGE_COPY,
+    };
+    const MIB: u64 = 1 << 20;
+    let projection = "spirula:render:buffer:growth-projection";
+    let color = "spirula:render:buffer:growth-color";
+    let old = ctx.create_buffer(desc(projection, 4 * MIB)).unwrap();
+    let new = ctx.create_buffer(desc(projection, 8 * MIB)).unwrap();
+    let prepare = [desc(projection, 9 * MIB), desc(color, 2 * MIB)];
+    ctx.set_resource_budget(Some(26 * MIB - 1));
+    ctx.with_training_buffer_reuse(16 * MIB, |ctx| {
+        let before = ctx.resource_accounting();
+        assert_eq!(
+            ctx.prepare_training_buffers(&prepare).unwrap_err().code(),
+            ErrorCode::AllocationFailed
+        );
+        assert_eq!(
+            ctx.resource_accounting().allocated_bytes,
+            before.allocated_bytes
+        );
+        ctx.set_resource_budget(Some(26 * MIB));
+        ctx.prepare_training_buffers(&prepare)?;
+        assert_eq!(ctx.resource_accounting().current_bytes, 26 * MIB);
+        assert_eq!(ctx.resource_accounting().peak_bytes, 26 * MIB);
+        let previous = ctx.resource_accounting().allocated_bytes;
+        let logical = desc(projection, 6 * MIB);
+        assert_eq!(ctx.migration_prepared_buffer_capacity(&logical), 12 * MIB);
+        let lease = ctx.create_migration_prepared_buffer(logical)?;
+        assert_eq!(ctx.training_work_buffer_capacity(&lease)?, 12 * MIB);
+        assert!(ctx.readback_buffer(&lease, 6 * MIB, 4).is_err());
+        let next = ctx.create_migration_prepared_buffer(desc(color, 2 * MIB))?;
+        assert_eq!(ctx.training_work_buffer_capacity(&next)?, 2 * MIB);
+        assert_eq!(ctx.resource_accounting().allocated_bytes, previous);
+        Ok(())
+    })
+    .unwrap();
+    drop((old, new));
+    assert_eq!(ctx.resource_accounting().active_bytes(), 0);
+}
+
+#[test]
+fn training_idle_capacity_is_evicted_before_rejecting_coexistence() {
+    let mut ctx = open_ctx();
+    let desc = |size| BufferDesc {
+        label: ResourceLabel::parse("spirula:gpu:buffer:training-budget").unwrap(),
+        size,
+        usage: BufferUsage::STORAGE_COPY,
+    };
+    ctx.set_resource_budget(Some(64));
+    ctx.with_training_buffer_reuse(64, |ctx| {
+        let old = ctx.create_buffer(desc(24))?;
+        drop(ctx.create_training_buffer(desc(32))?);
+        let new = ctx.create_buffer(desc(40))?;
+        let accounting = ctx.resource_accounting();
+        assert_eq!(accounting.active_bytes(), 64);
+        assert_eq!(accounting.peak_bytes, 64);
+        assert_eq!(accounting.idle_training_bytes, 0);
+        let pending = ctx.pending_resource_counts();
+        assert!(matches!(
+            ctx.create_training_buffer(desc(4)),
+            Err(error) if error.code() == ErrorCode::AllocationFailed
+        ));
+        assert_eq!(ctx.pending_resource_counts(), pending);
+        drop((old, new));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+}
+
+#[test]
 fn stage_timing_without_gpu_timestamps_reports_host_measurements() {
     let mut ctx = open_ctx();
     let work = ctx.work_counters();

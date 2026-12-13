@@ -106,7 +106,7 @@ pub(crate) fn with_pixel_output<Output>(
     }
     let account = ctx.resource_accounting();
     if account
-        .current_bytes
+        .active_bytes()
         .checked_add(bounds.gpu_peak_bytes)
         .is_none_or(|b| b > budget.max_gpu_bytes || account.budget_limit.is_some_and(|v| b > v))
     {
@@ -160,7 +160,7 @@ pub(crate) fn with_pixel_output<Output>(
             bind_layout_version: 1,
             label: label("pipeline", pipeline_label),
         })?;
-        let uniform = ctx.create_buffer(BufferDesc {
+        let uniform = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "rgb-loss-params"),
             size: 16,
             usage: BufferUsage::UNIFORM_UPLOAD,
@@ -168,7 +168,7 @@ pub(crate) fn with_pixel_output<Output>(
         let mut params = [0u8; 16];
         params[..4].copy_from_slice(&n.to_le_bytes());
         ctx.upload_buffer(&uniform, 0, &params)?;
-        let source = ctx.create_buffer(BufferDesc {
+        let source = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "rgb-loss-input"),
             size: bounds.input_bytes,
             usage: BufferUsage::STORAGE_COPY,
@@ -178,7 +178,7 @@ pub(crate) fn with_pixel_output<Output>(
         } else {
             ctx.upload_buffer(&source, 0, &packed)?;
         }
-        let output = ctx.create_buffer(BufferDesc {
+        let output = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "rgb-loss-output"),
             size: bounds.output_bytes,
             usage: BufferUsage::STORAGE_COPY,

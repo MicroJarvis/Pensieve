@@ -149,7 +149,7 @@ pub(crate) fn with_pixel_output<Output>(
     }
     let account = ctx.resource_accounting();
     if account
-        .current_bytes
+        .active_bytes()
         .checked_add(bounds.gpu_peak_bytes)
         .is_none_or(|b| b > budget.max_gpu_bytes || account.budget_limit.is_some_and(|v| b > v))
     {
@@ -217,7 +217,7 @@ pub(crate) fn with_pixel_output<Output>(
             bind_layout_version: 1,
             label: label("pipeline", "ssim-gather"),
         })?;
-        let uniform = ctx.create_buffer(BufferDesc {
+        let uniform = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-params"),
             size: 16,
             usage: BufferUsage::UNIFORM_UPLOAD,
@@ -228,7 +228,7 @@ pub(crate) fn with_pixel_output<Output>(
         params[8..12].copy_from_slice(&input.height.to_le_bytes());
         params[12..16].copy_from_slice(&(input.map_mode as u32).to_le_bytes());
         ctx.upload_buffer(&uniform, 0, &params)?;
-        let source = ctx.create_buffer(BufferDesc {
+        let source = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-input"),
             size: bounds.input_bytes,
             usage: BufferUsage::STORAGE_COPY,
@@ -238,12 +238,12 @@ pub(crate) fn with_pixel_output<Output>(
         } else {
             ctx.upload_buffer(&source, 0, &packed)?;
         }
-        let scratch = ctx.create_buffer(BufferDesc {
+        let scratch = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-scratch"),
             size: bounds.gpu_scratch_bytes,
             usage: BufferUsage::STORAGE_COPY,
         })?;
-        let output = ctx.create_buffer(BufferDesc {
+        let output = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-output"),
             size: bounds.output_bytes,
             usage: BufferUsage::STORAGE_COPY,
@@ -378,7 +378,7 @@ fn native_ssim_bt_gpu<Output>(
     }
     let account = ctx.resource_accounting();
     if account
-        .current_bytes
+        .active_bytes()
         .checked_add(bounds.gpu_peak_bytes)
         .is_none_or(|b| b > budget.max_gpu_bytes || account.budget_limit.is_some_and(|v| b > v))
     {
@@ -464,14 +464,14 @@ fn native_ssim_bt_gpu<Output>(
         let blur_adj_h = pipe(ctx, "blur_adj_h", false)?;
         let blur_adj_v = pipe(ctx, "blur_adj_v", false)?;
 
-        let uniform = ctx.create_buffer(BufferDesc {
+        let uniform = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-bt-params"),
             size: 64,
             usage: BufferUsage::UNIFORM_UPLOAD,
         })?;
         ctx.upload_buffer(&uniform, 0, &params)?;
 
-        let ws = ctx.create_buffer(BufferDesc {
+        let ws = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-bt-workspace"),
             size: workspace_bytes,
             usage: BufferUsage::STORAGE_COPY,
@@ -481,27 +481,27 @@ fn native_ssim_bt_gpu<Output>(
         } else {
             ctx.upload_buffer(&ws, 0, &workspace)?;
         }
-        let hor = ctx.create_buffer(BufferDesc {
+        let hor = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-bt-hor"),
             size: hor_bytes,
             usage: BufferUsage::STORAGE_COPY,
         })?;
-        let scratch = ctx.create_buffer(BufferDesc {
+        let scratch = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-bt-scratch"),
             size: scratch_bytes,
             usage: BufferUsage::STORAGE_COPY,
         })?;
-        let output = ctx.create_buffer(BufferDesc {
+        let output = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-bt-output"),
             size: bounds.output_bytes,
             usage: BufferUsage::STORAGE_COPY,
         })?;
-        let gblur = ctx.create_buffer(BufferDesc {
+        let gblur = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-bt-gblur"),
             size: gblur_bytes,
             usage: BufferUsage::STORAGE_COPY,
         })?;
-        let hor_adj = ctx.create_buffer(BufferDesc {
+        let hor_adj = ctx.create_training_buffer(BufferDesc {
             label: label("buffer", "ssim-bt-hor-adj"),
             size: hor_bytes,
             usage: BufferUsage::STORAGE_COPY,

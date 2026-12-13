@@ -957,7 +957,7 @@ fn run_bridge_inner(
                     );
                 }
                 if let Some(ctx) = ctx.as_ref()
-                    && ctx.resource_accounting().current_bytes
+                    && ctx.resource_accounting().active_bytes()
                         != worker.retained_optimizer_device_bytes()
                 {
                     let error = err(
@@ -1017,6 +1017,7 @@ fn run_bridge_inner(
 
     drop(worker);
     if let Some(ctx) = ctx.as_mut() {
+        ctx.trim_training_buffers();
         // Accepted timeout/cancel may retain submitted resources. They must be
         // settled before dropping this owned context; preserve the original
         // terminal error instead of panicking on an expected failure path.

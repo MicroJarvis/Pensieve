@@ -123,6 +123,7 @@ impl NativeTrainingWorker {
         ctx: &mut GpuContext,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
+        ctx.trim_training_buffers();
         self.owner
             .materialize_resident_gpu(&mut self.resident, ctx, cancel)
     }
@@ -195,7 +196,8 @@ impl NativeTrainingWorker {
                         "GPU backend requires an open GpuContext",
                     )
                 })?;
-                if gpu.resource_accounting().current_bytes != self.retained_optimizer_device_bytes()
+                if gpu.resource_accounting().active_bytes()
+                    != self.retained_optimizer_device_bytes()
                 {
                     return Err(err(
                         ErrorCode::InvalidState,
@@ -209,10 +211,11 @@ impl NativeTrainingWorker {
                         .owner
                         .can_execute_resident_gpu(gpu, self.resident.is_none(), cancel)?
                 {
-                    match self
-                        .owner
-                        .execute_resident_gpu(&mut self.resident, gpu, cancel)
-                    {
+                    match self.owner.execute_resident_gpu_reusing_buffers(
+                        &mut self.resident,
+                        gpu,
+                        cancel,
+                    ) {
                         Err(error) if is_refinement_budget_error(&error) => {
                             self.resident_fallback_reason =
                                 Some(ResidentFallbackReason::RequiresStagedRefinement);

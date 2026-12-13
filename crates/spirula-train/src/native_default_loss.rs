@@ -402,7 +402,7 @@ fn preflight_one_scale(
     }
     if let Some(ctx) = ctx {
         let account = ctx.resource_accounting();
-        let total = account.current_bytes.checked_add(gpu).ok_or_else(|| {
+        let total = account.active_bytes().checked_add(gpu).ok_or_else(|| {
             err(
                 ErrorCode::AllocationFailed,
                 "whole loss graph GPU peak overflow",
@@ -414,7 +414,7 @@ fn preflight_one_scale(
                 format!(
                     "whole loss graph GPU peak {gpu} plus caller {} exceeds budget {budget_gpu} \
                      ({width}x{height})",
-                    account.current_bytes
+                    account.active_bytes()
                 ),
             ));
         }

@@ -401,7 +401,7 @@ fn allocate(
     size: u64,
     usage: BufferUsage,
 ) -> Result<BufferHandle, DomainError> {
-    ctx.create_buffer(BufferDesc {
+    ctx.create_training_buffer(BufferDesc {
         label: label("buffer", name),
         size,
         usage,
@@ -916,7 +916,7 @@ fn run_frame_inner(
         return Ok(None);
     }
     if accounting
-        .current_bytes
+        .active_bytes()
         .saturating_add(layout.peak_bytes(read_bytes))
         > accounting.budget_limit.unwrap_or(u64::MAX).min(gpu_budget)
     {
@@ -1034,7 +1034,7 @@ impl AppearanceVjpFrame {
             gpu_budget
         };
         if host_budget < output_read + self.adjoint.grid_bytes
-            || accounting.current_bytes.saturating_add(gpu_extra)
+            || accounting.active_bytes().saturating_add(gpu_extra)
                 > gpu_budget.min(accounting.budget_limit.unwrap_or(u64::MAX))
         {
             return Err(error(
