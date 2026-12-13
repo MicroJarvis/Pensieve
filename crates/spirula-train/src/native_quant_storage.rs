@@ -424,6 +424,7 @@ impl Level1QuantStorage {
         Ok(storage)
     }
 
+    #[cfg(test)]
     pub(crate) fn to_device_packed(&self, cancel: &CancelToken) -> Result<Vec<u8>, DomainError> {
         let mut bytes =
             crate::native_owner_refinement::reserve_rows(self.retained_host_bytes() as usize)?;
@@ -458,6 +459,13 @@ impl Level1QuantStorage {
             }
         }
         Ok(bytes)
+    }
+
+    // While resident, packed bytes belong to the GPU. They are imported by
+    // materialization before any host decode. Growth changes only active rows.
+    pub(crate) fn set_resident_count(&mut self, count: usize) {
+        debug_assert!((self.layout.count..=self.layout.capacity).contains(&count));
+        self.layout.count = count;
     }
 
     pub fn layout(&self) -> Level1StorageLayout {

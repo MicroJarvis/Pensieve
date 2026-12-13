@@ -1,0 +1,866 @@
+use crate::gpu_weighted_sample::encode_device_draw;
+use crate::native_owner_refinement::{
+    RefinementDraws, refinement_score_config, reserve_rows, zero_rows,
+};
+use crate::native_update::get_f32;
+use crate::{
+    NativeRefinementReport, NativeRefinementScoreState, NativeTrainingSchedule,
+    NativeWeightedSampleGpuBounds, RefinementDeadCriterion, RefinementScoreMode,
+};
+use spirula_core::{CancelToken, DomainError, ErrorCode, TrainConfig};
+use spirula_gpu::{
+    BufferDesc, BufferHandle, BufferUsage, ComputePipelineDesc, GpuContext, ResourceLabel,
+    SpecConstants,
+};
+use spirula_render::{EncodedRasterScore, RasterScoreOutput};
+use std::time::Duration;
+
+const SHADER: &str = include_str!("../shaders/native-refinement.wgsl");
+const WAIT: Duration = Duration::from_secs(30);
+pub(crate) const ROW_BYTES: u64 = 24;
+const PAIR_BYTES: u64 = 12;
+const DEAD_BLOCK: u32 = 256;
+type Binding<'a> = (&'a BufferHandle, u64);
+
+#[derive(Clone)]
+pub(crate) struct ResidentScore {
+    handle: BufferHandle,
+    capacity: u32,
+    count: u32,
+    step: i32,
+}
+
+impl ResidentScore {
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        allocation_bytes(self.capacity)
+    }
+
+    pub(crate) fn materialization_host_bytes(&self) -> u64 {
+        u64::from(self.count) * (ROW_BYTES + 16) + 128
+    }
+
+    pub(crate) fn read(
+        &self,
+        ctx: &mut GpuContext,
+        max_gpu_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<NativeRefinementScoreState, DomainError> {
+        let bytes = readback(
+            ctx,
+            &self.handle,
+            0,
+            u64::from(self.count) * ROW_BYTES,
+            max_gpu_bytes,
+            cancel,
+        )?;
+        NativeRefinementScoreState::from_resident_rows(&bytes, self.step, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_snapshot(&self, ctx: &mut GpuContext) -> (u64, u32, i32, Vec<u8>) {
+        let bytes = readback(
+            ctx,
+            &self.handle,
+            0,
+            self.retained_bytes(),
+            u64::MAX,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        (self.handle.id(), self.count, self.step, bytes)
+    }
+
+    fn status_offset(&self) -> u64 {
+        u64::from(self.capacity) * ROW_BYTES
+    }
+
+    pub(crate) fn append_status(
+        &self,
+        ctx: &mut GpuContext,
+        publication: &BufferHandle,
+        offset: u64,
+    ) -> Result<(), DomainError> {
+        ctx.copy_buffer(&self.handle, self.status_offset(), publication, offset, 4)
+    }
+
+    pub(crate) fn read_status(
+        &self,
+        ctx: &mut GpuContext,
+    ) -> Result<spirula_gpu::ReadbackTicket, DomainError> {
+        ctx.readback_buffer(&self.handle, self.status_offset(), 4)
+    }
+
+    pub(crate) fn finish_reset(
+        &self,
+        ctx: &mut GpuContext,
+        max_gpu_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        Self::check_status(&readback(
+            ctx,
+            &self.handle,
+            self.status_offset(),
+            4,
+            max_gpu_bytes,
+            cancel,
+        )?)
+    }
+
+    pub(crate) fn check_status(bytes: &[u8]) -> Result<(), DomainError> {
+        if bytes != [0; 4] {
+            return Err(invalid("invalid device refinement score accumulation"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        ctx: &mut GpuContext,
+        previous: Option<&Self>,
+        spare: Option<&BufferHandle>,
+        host: Option<&NativeRefinementScoreState>,
+        raster: Option<&RasterScoreOutput>,
+        encoded: Option<&EncodedRasterScore>,
+        before: Binding<'_>,
+        updated: Binding<'_>,
+        cold: bool,
+        dimension: usize,
+        count: usize,
+        capacity: usize,
+        step: i32,
+        config: &TrainConfig,
+        steps_per_epoch: usize,
+        max_gpu_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        let count = count as u32;
+        let capacity = capacity as u32;
+        let host = host.filter(|_| previous.is_none());
+        let base_step = previous
+            .map(|state| state.step)
+            .or_else(|| host.map(NativeRefinementScoreState::base_step));
+        if previous.is_some_and(|state| state.count != count)
+            || host.is_some_and(|state| state.accum().len() != count as usize)
+            || base_step.is_some_and(|base| base > step)
+            || count == 0
+            || count > capacity
+        {
+            return Err(invalid(
+                "resident refinement score identity or shape changed",
+            ));
+        }
+        let score_bytes = u64::from(count) * 8;
+        let state_bytes = u64::from(count) * ROW_BYTES;
+        let staging = if host.is_some() {
+            2 * state_bytes
+        } else {
+            4 * u64::from(previous.is_none())
+        };
+        let required = allocation_bytes(capacity) * u64::from(spare.is_none())
+            + staging
+            + 2 * score_bytes * u64::from(encoded.is_none())
+            + 132;
+        admit(ctx, required, max_gpu_bytes)?;
+        let handle = if let Some(handle) = spare {
+            handle.clone()
+        } else {
+            buffer(
+                ctx,
+                "refinement-score-candidate",
+                allocation_bytes(capacity),
+                BufferUsage::STORAGE_COPY,
+            )?
+        };
+        ctx.upload_buffer(&handle, u64::from(capacity) * ROW_BYTES, &[0; 4])?;
+        let uploaded;
+        let prior = if let Some(previous) = previous {
+            previous.binding()
+        } else if let Some(host) = host {
+            let mut data = reserve_rows(state_bytes as usize)?;
+            for (row, (&[weight, observations], (&oversize, &max_weight))) in host
+                .accum()
+                .iter()
+                .zip(host.oversize().iter().zip(host.max_weights()))
+                .enumerate()
+            {
+                if row.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                data.extend_from_slice(
+                    [weight, observations, oversize, max_weight, 0.0, 0.0]
+                        .map(f32::to_le_bytes)
+                        .as_flattened(),
+                );
+            }
+            uploaded = buffer(
+                ctx,
+                "refinement-score-prior",
+                state_bytes,
+                BufferUsage::STORAGE_COPY,
+            )?;
+            ctx.upload_buffer(&uploaded, 0, &data)?;
+            (&uploaded, state_bytes)
+        } else {
+            uploaded = buffer(ctx, "refinement-score-empty", 4, BufferUsage::STORAGE_COPY)?;
+            (&uploaded, 4)
+        };
+        let packed;
+        let raster = if let Some(encoded) = encoded {
+            encoded.resident_sum_binding(ctx, count as usize)?
+        } else {
+            let raster =
+                raster.ok_or_else(|| invalid("resident refinement requires raster scores"))?;
+            raster.validate_cancellable(count as usize, cancel)?;
+            let mut data = reserve_rows(score_bytes as usize)?;
+            for (row, score) in raster.scores.iter().enumerate() {
+                if row.is_multiple_of(256) {
+                    cancel.check()?;
+                }
+                data.extend_from_slice(&(score.accum_weight as f32).to_le_bytes());
+                data.extend_from_slice(&(score.max_weight as f32).to_le_bytes());
+            }
+            packed = buffer(
+                ctx,
+                "refinement-raster-input",
+                score_bytes,
+                BufferUsage::STORAGE_COPY,
+            )?;
+            ctx.upload_buffer(&packed, 0, &data)?;
+            (&packed, score_bytes)
+        };
+        let score_config = refinement_score_config(config, steps_per_epoch);
+        crate::native_refinement_score::validate_config(score_config)?;
+        let decay = 2.0_f32
+            .powf(-((step - base_step.unwrap_or(step)) as f32) / score_config.max_weight_half_life);
+        let flags = u32::from(base_step.is_some())
+            | (u32::from(cold) << 1)
+            | (u32::from(encoded.is_some()) << 2)
+            | (match score_config.dead_criterion {
+                RefinementDeadCriterion::Opacity => 8,
+                RefinementDeadCriterion::MaxWeight => 16,
+                RefinementDeadCriterion::Either => 24,
+            });
+        let mode = match score_config.mode {
+            RefinementScoreMode::Mean => 0,
+            RefinementScoreMode::Max => 1,
+            RefinementScoreMode::Geom => 2,
+        };
+        let uniform = params(
+            ctx,
+            &[
+                count,
+                capacity,
+                flags,
+                score_config.dead_after_steps,
+                decay.to_bits(),
+                score_config.min_opacity.to_bits(),
+                score_config.max_screen_size.to_bits(),
+                score_config.score_power.to_bits(),
+                0,
+                mode,
+                0,
+                0,
+                dimension as u32,
+            ],
+        )?;
+        let candidate = Self {
+            handle,
+            capacity,
+            count,
+            step,
+        };
+        dispatch(
+            ctx,
+            "accumulate",
+            &uniform,
+            prior,
+            candidate.binding(),
+            &[updated, before, raster],
+            count,
+        )?;
+        Ok(candidate)
+    }
+
+    pub(crate) fn grow(
+        &mut self,
+        ctx: &mut GpuContext,
+        config: &TrainConfig,
+        schedule: NativeTrainingSchedule,
+        max_gpu_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<(NativeRefinementReport, Vec<ResidentSplit>), DomainError> {
+        let draws = RefinementDraws::new(
+            config,
+            schedule,
+            self.count as usize,
+            self.capacity as usize,
+        );
+        let mut passes = reserve_rows(3)?;
+        let blocks = self.count.div_ceil(DEAD_BLOCK);
+        let prefix_bytes = u64::from(blocks + 1) * 4;
+        admit(ctx, 2 * prefix_bytes + 132, max_gpu_bytes)?;
+        let counts = buffer(
+            ctx,
+            "refinement-dead-counts",
+            u64::from(blocks) * 4,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        let prefix = buffer(
+            ctx,
+            "refinement-dead-prefix",
+            prefix_bytes,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        let uniform = params(ctx, &[self.count, self.capacity])?;
+        dispatch(
+            ctx,
+            "count_dead",
+            &uniform,
+            self.binding(),
+            (&counts, u64::from(blocks) * 4),
+            &[],
+            blocks,
+        )?;
+        dispatch(
+            ctx,
+            "prefix_dead",
+            &uniform,
+            (&counts, u64::from(blocks) * 4),
+            (&prefix, prefix_bytes),
+            &[],
+            1,
+        )?;
+        let dead = word(
+            &readback(ctx, &prefix, prefix_bytes - 4, 4, max_gpu_bytes, cancel)?,
+            0,
+        ) as usize;
+        if dead > self.count as usize {
+            return Err(invalid("invalid dead source count"));
+        }
+        drop(counts);
+        let seed = (self.step as u32).wrapping_mul(2);
+        let wanted = draws.split_limit.min(dead) as u32;
+        let relocated = if wanted > 0 {
+            let split = self.draw(
+                ctx,
+                wanted,
+                seed,
+                draws.opacity_k,
+                DrawKind::Relocate((&prefix, prefix_bytes)),
+                max_gpu_bytes,
+                cancel,
+            )?;
+            let relocated = split.as_ref().map_or(0, |pass| pass.pairs.len());
+            passes.extend(split);
+            relocated
+        } else {
+            0
+        };
+        drop(prefix);
+        let added = draws.added(relocated);
+        for (amount, blend, seed) in draws.append_draws(config, added, seed.wrapping_add(1)) {
+            if amount > 0 {
+                let split = self.draw(
+                    ctx,
+                    amount as u32,
+                    seed,
+                    draws.opacity_k,
+                    DrawKind::Append(blend),
+                    max_gpu_bytes,
+                    cancel,
+                )?;
+                passes.extend(split);
+            }
+        }
+        admit(ctx, 132, max_gpu_bytes)?;
+        let reset = buffer(ctx, "refinement-reset", 4, BufferUsage::STORAGE_COPY)?;
+        let uniform = params(ctx, &[self.count, self.capacity])?;
+        dispatch(
+            ctx,
+            "reset",
+            &uniform,
+            (&reset, 4),
+            self.binding(),
+            &[],
+            self.count,
+        )?;
+        Ok((
+            NativeRefinementReport {
+                added,
+                relocated,
+                dead,
+            },
+            passes,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        ctx: &mut GpuContext,
+        requested: u32,
+        seed: u32,
+        factor: f32,
+        kind: DrawKind<'_>,
+        max_gpu_bytes: u64,
+        cancel: &CancelToken,
+    ) -> Result<Option<ResidentSplit>, DomainError> {
+        let bounds = NativeWeightedSampleGpuBounds::for_shape(self.count, requested)?;
+        let pair_bytes = u64::from(requested) * PAIR_BYTES;
+        admit(
+            ctx,
+            bounds.input_bytes + 2 * bounds.state_bytes + 9 * 32 + 3 * 128 + 16 + 2 * pair_bytes,
+            max_gpu_bytes,
+        )?;
+        let relocate = matches!(kind, DrawKind::Relocate(_));
+        let (mode, blend) = match kind {
+            DrawKind::Relocate(_) => (0, 0.0),
+            DrawKind::Append(None) => (1, 0.0),
+            DrawKind::Append(Some(blend)) => (2, blend),
+        };
+        let mut words = [
+            self.count,
+            self.capacity,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            requested,
+            mode,
+            factor.to_bits(),
+            blend.to_bits(),
+        ];
+        let uniform = params(ctx, &words)?;
+        let weights = buffer(
+            ctx,
+            "refinement-weights",
+            bounds.input_bytes,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        dispatch(
+            ctx,
+            "weights",
+            &uniform,
+            self.binding(),
+            (&weights, bounds.input_bytes),
+            &[],
+            self.count,
+        )?;
+        let order = encode_device_draw(ctx, &weights, self.count, seed, relocate, cancel)?;
+        let status = buffer(ctx, "refinement-draw-status", 8, BufferUsage::STORAGE_COPY)?;
+        dispatch(
+            ctx,
+            "draw_status",
+            &uniform,
+            (&order, bounds.state_bytes),
+            (&status, 8),
+            &[],
+            self.count,
+        )?;
+        let status_bytes = readback(ctx, &status, 0, 8, max_gpu_bytes, cancel)?;
+        if word(&status_bytes, 0) != 0 || word(&status_bytes, 4) > self.count {
+            return Err(invalid("invalid resident weighted sample key"));
+        }
+        let amount = if relocate {
+            requested.min(word(&status_bytes, 4))
+        } else {
+            requested
+        };
+        if amount == 0 {
+            return Ok(None);
+        }
+        let pair_bytes = u64::from(amount) * PAIR_BYTES;
+        words[8] = amount;
+        let uniform = params(ctx, &words)?;
+        let handle = buffer(
+            ctx,
+            "refinement-pairs",
+            pair_bytes,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        match kind {
+            DrawKind::Relocate(prefix) => dispatch(
+                ctx,
+                "pair_relocate",
+                &uniform,
+                (&order, bounds.state_bytes),
+                (&handle, pair_bytes),
+                &[self.binding(), prefix],
+                self.count.div_ceil(DEAD_BLOCK),
+            )?,
+            DrawKind::Append(_) => dispatch(
+                ctx,
+                "pair_growth",
+                &uniform,
+                (&order, bounds.state_bytes),
+                (&handle, pair_bytes),
+                &[self.binding()],
+                amount,
+            )?,
+        }
+        let bytes = readback(ctx, &handle, 0, pair_bytes, max_gpu_bytes, cancel)?;
+        let next_count = self.count + if relocate { 0 } else { amount };
+        let mut seen = zero_rows(next_count as usize, false)?;
+        let mut pairs: Vec<[u32; 2]> = reserve_rows(amount as usize)?;
+        for (index, pair) in bytes.as_chunks::<12>().0.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let src = word(pair, 0);
+            let dst = word(pair, 4);
+            let invalid_target = if relocate {
+                dst >= self.count || pairs.last().is_some_and(|&[_, preceding]| preceding >= dst)
+            } else {
+                dst != self.count + index as u32
+            };
+            if src >= self.count
+                || invalid_target
+                || src == dst
+                || seen[src as usize]
+                || seen[dst as usize]
+                || !get_f32(pair, 8).is_finite()
+            {
+                return Err(invalid("invalid or overlapping device refinement pairs"));
+            }
+            seen[src as usize] = true;
+            seen[dst as usize] = true;
+            pairs.push([src, dst]);
+        }
+        dispatch(
+            ctx,
+            "migrate",
+            &uniform,
+            (&handle, pair_bytes),
+            self.binding(),
+            &[],
+            amount,
+        )?;
+        self.count = next_count;
+        Ok(Some(ResidentSplit { handle, pairs }))
+    }
+
+    pub(crate) fn into_buffer(self) -> BufferHandle {
+        self.handle
+    }
+
+    fn binding(&self) -> Binding<'_> {
+        (&self.handle, self.retained_bytes())
+    }
+}
+
+pub(crate) struct ResidentSplit {
+    pub(crate) handle: BufferHandle,
+    pub(crate) pairs: Vec<[u32; 2]>,
+}
+
+impl ResidentSplit {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.pairs.len() as u64 * PAIR_BYTES
+    }
+}
+
+enum DrawKind<'a> {
+    Relocate(Binding<'a>),
+    Append(Option<f32>),
+}
+
+fn allocation_bytes(capacity: u32) -> u64 {
+    u64::from(capacity) * ROW_BYTES + 4
+}
+
+fn admit(ctx: &GpuContext, bytes: u64, limit: u64) -> Result<(), DomainError> {
+    let accounting = ctx.resource_accounting();
+    if accounting.current_bytes.saturating_add(bytes)
+        > limit.min(accounting.budget_limit.unwrap_or(u64::MAX))
+    {
+        return Err(crate::native_resident_window::refinement_budget_error(
+            "resident refinement scratch exceeds device budget",
+        ));
+    }
+    Ok(())
+}
+
+fn readback(
+    ctx: &mut GpuContext,
+    handle: &BufferHandle,
+    offset: u64,
+    bytes: u64,
+    max_gpu_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, DomainError> {
+    cancel.check()?;
+    admit(ctx, bytes, max_gpu_bytes)?;
+    let ticket = ctx.readback_buffer(handle, offset, bytes)?;
+    let submission = ctx.submit()?;
+    ctx.wait(submission, Some(WAIT))?;
+    let bytes = ctx.map_readback(&ticket)?;
+    cancel.check()?;
+    Ok(bytes)
+}
+
+fn buffer(
+    ctx: &mut GpuContext,
+    name: &str,
+    size: u64,
+    usage: BufferUsage,
+) -> Result<BufferHandle, DomainError> {
+    ctx.create_buffer(BufferDesc {
+        label: ResourceLabel::parse(&format!("spirula:train:buffer:{name}"))?,
+        size,
+        usage,
+    })
+}
+
+fn params(ctx: &mut GpuContext, words: &[u32]) -> Result<BufferHandle, DomainError> {
+    let mut packed = [0u32; 16];
+    packed[..words.len()].copy_from_slice(words);
+    let handle = buffer(ctx, "refinement-uniform", 64, BufferUsage::UNIFORM_UPLOAD)?;
+    ctx.upload_buffer(&handle, 0, packed.map(u32::to_le_bytes).as_flattened())?;
+    Ok(handle)
+}
+
+fn dispatch(
+    ctx: &mut GpuContext,
+    entry: &str,
+    params: &BufferHandle,
+    input: Binding<'_>,
+    output: Binding<'_>,
+    operands: &[Binding<'_>],
+    invocations: u32,
+) -> Result<(), DomainError> {
+    let pipeline = ctx.obtain_compute_pipeline(ComputePipelineDesc {
+        label: ResourceLabel::parse("spirula:train:pipeline:resident-refinement")?,
+        source: SHADER.to_owned(),
+        entry_point: entry.to_owned(),
+        spec: SpecConstants::empty(),
+        bind_layout_version: 1,
+    })?;
+    ctx.dispatch_native_refinement(&pipeline, params, input, output, operands, invocations)
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("complete refinement word"),
+    )
+}
+
+fn invalid(message: &str) -> DomainError {
+    DomainError::try_new(ErrorCode::IntegrityMismatch, message).expect("refinement error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        NativeTrainingScheduleInput, RefinementScoreInput, resolve_native_training_schedule,
+    };
+
+    #[test]
+    fn fixed_refinement_inputs_match_all_three_cpu_draws() {
+        let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) if std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none() => {
+                eprintln!("GPU unavailable: {error:?}");
+                return;
+            }
+            Err(error) => panic!("GPU unavailable: {error:?}"),
+        };
+        let cancel = CancelToken::new();
+        let config = TrainConfig {
+            num_iterations: 12,
+            refine_every: 2,
+            refine_start_iter: 0,
+            refine_stop_iter: 8,
+            cap_max: 600,
+            growth_factor: 1.1,
+            max_split_fraction: 0.3,
+            densify_oversize_split_fraction: 0.5,
+            densify_oversize_score_blend: 0.5,
+            densify_score_power: 1.0,
+            dead_criterion: "either".into(),
+            min_opacity: 0.1,
+            max_screen_size: 0.25,
+            ..Default::default()
+        };
+        let count = 520;
+        let mut schedule = resolve_native_training_schedule(
+            NativeTrainingScheduleInput {
+                config: &config,
+                train_frame_scale: 1.0,
+                splat_linear: false,
+                logical_step: 2,
+                stored_sh_degree: 0,
+                run_iterations: 12,
+            },
+            &cancel,
+        )
+        .unwrap();
+        schedule.growth_cap = 600;
+        let inputs: Vec<_> = (0..count)
+            .map(|row| RefinementScoreInput {
+                radius: if row % 3 == 0 { 0.5 } else { 0.125 },
+                score: if row % 17 == 0 {
+                    0.0
+                } else {
+                    (row % 37 + 1) as f32 / 37.0
+                },
+                score2: None,
+                blend_weight: 0.0,
+                opacity_logit: if row % 13 == 0 { -6.0 } else { 0.25 },
+                max_weight: if row % 13 == 0 { 0.01 } else { 0.6 },
+                visits: 0,
+            })
+            .collect();
+        let score_config = refinement_score_config(&config, 1);
+        let mut cpu = NativeRefinementScoreState::new(&inputs, 2, &cancel).unwrap();
+        cpu.accumulate(2, &inputs, score_config, false, &cancel)
+            .unwrap();
+        let mut opacities: Vec<_> = inputs.iter().map(|input| input.opacity_logit).collect();
+        let mut expected_pairs = Vec::new();
+        let expected = crate::native_owner_refinement::refine_population(
+            &mut cpu,
+            &inputs,
+            score_config,
+            &config,
+            schedule,
+            600,
+            |row| row == 256,
+            |state, donors, destinations, factor| {
+                let pairs: Vec<_> = donors
+                    .iter()
+                    .zip(destinations)
+                    .map(|(&a, &b)| [a, b])
+                    .collect();
+                if !pairs.is_empty() {
+                    expected_pairs.push(pairs);
+                }
+                for (&donor, &destination) in donors.iter().zip(destinations) {
+                    let src = donor as usize;
+                    let dst = destination as usize;
+                    let old = opacities[src];
+                    let new = crate::native_owner_refinement::split_opacity(old, factor);
+                    state.migrate_split(src, dst, old, new)?;
+                    opacities[src] = new;
+                    if dst == opacities.len() {
+                        opacities.push(new);
+                    } else {
+                        opacities[dst] = new;
+                    }
+                }
+                Ok(())
+            },
+            u64::MAX,
+            &cancel,
+        )
+        .unwrap();
+        let mut rows = vec![0u32; 48 * count];
+        let mut raster_rows = vec![0u32; 8 * (count + 1)];
+        for (row, input) in inputs.iter().enumerate() {
+            rows[48 * row + 10] = input.opacity_logit.to_bits();
+            rows[48 * row + 44] = input.radius.to_bits();
+            if row == 256 {
+                rows[48 * row + 7..48 * row + 10].fill((-42.0f32).to_bits());
+            }
+            raster_rows[8 * row] = input.score.to_bits();
+            raster_rows[8 * row + 2] = input.max_weight.to_bits();
+        }
+        let bytes = rows.len() as u64 * 4;
+        let raster_bytes = raster_rows.len() as u64 * 4;
+        let before = buffer(
+            &mut ctx,
+            "refinement-test-before",
+            bytes,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let candidate = buffer(
+            &mut ctx,
+            "refinement-test-candidate",
+            bytes,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let raster = buffer(
+            &mut ctx,
+            "refinement-test-raster",
+            raster_bytes,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let prior = buffer(
+            &mut ctx,
+            "refinement-test-prior",
+            4,
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let handle = buffer(
+            &mut ctx,
+            "refinement-test-scores",
+            allocation_bytes(600),
+            BufferUsage::STORAGE_COPY,
+        )
+        .unwrap();
+        let pack = |values: &[u32]| {
+            values
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let packed = pack(&rows);
+        ctx.upload_buffer(&before, 0, &packed).unwrap();
+        ctx.upload_buffer(&candidate, 0, &packed).unwrap();
+        ctx.upload_buffer(&raster, 0, &pack(&raster_rows)).unwrap();
+        let mut gpu = ResidentScore {
+            handle,
+            capacity: 600,
+            count: count as u32,
+            step: 2,
+        };
+        let uniform = params(
+            &mut ctx,
+            &[
+                count as u32,
+                600,
+                4 | 8 | 16,
+                0,
+                1.0f32.to_bits(),
+                config.min_opacity.to_bits(),
+                config.max_screen_size.to_bits(),
+                1.0f32.to_bits(),
+            ],
+        )
+        .unwrap();
+        dispatch(
+            &mut ctx,
+            "accumulate",
+            &uniform,
+            (&prior, 4),
+            gpu.binding(),
+            &[
+                (&candidate, bytes),
+                (&before, bytes),
+                (&raster, raster_bytes),
+            ],
+            count as u32,
+        )
+        .unwrap();
+        gpu.finish_reset(&mut ctx, u64::MAX, &cancel).unwrap();
+        let (report, passes) = gpu
+            .grow(&mut ctx, &config, schedule, u64::MAX, &cancel)
+            .unwrap();
+        assert_eq!(report, expected);
+        assert_eq!(passes.len(), 3);
+        for (pass, expected) in passes.iter().zip(expected_pairs) {
+            assert_eq!(pass.pairs, expected);
+        }
+        gpu.finish_reset(&mut ctx, u64::MAX, &cancel).unwrap();
+        gpu.read(&mut ctx, u64::MAX, &cancel)
+            .unwrap()
+            .test_compare(&cpu);
+    }
+}

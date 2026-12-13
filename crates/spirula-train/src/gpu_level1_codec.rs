@@ -156,7 +156,10 @@ fn dispatch_bound(
         entry_point: entry.to_owned(),
         spec,
         bind_layout_version: 1,
-        label: ResourceLabel::parse(&format!("spirula:train:pipeline:level1-{entry}"))?,
+        label: ResourceLabel::parse(&format!(
+            "spirula:train:pipeline:level1-{}",
+            entry.replace('_', "-")
+        ))?,
     })?;
     ctx.dispatch_native_level1_codec(&pipeline, params, input, output, work_items)
 }
@@ -296,57 +299,34 @@ impl DeviceLevel1State {
         })
     }
 
-    pub(crate) fn seed_refined(
+    pub(crate) fn stage_refined(
         &mut self,
         ctx: &mut GpuContext,
         rows: &BufferHandle,
-        packed: &[u8],
+        noise_amplitude: f32,
+        cancel: &CancelToken,
         #[cfg(test)] fail_validation: bool,
     ) -> Result<PendingLevel1Candidate<'_>, DomainError> {
-        if self.published.is_some() || packed.len() as u64 != self.codec.packed_bytes {
-            return Err(error("invalid level-1 refined seed"));
+        if self.published.is_some() {
+            return Err(error("refined level-1 slots already published"));
         }
-        let params = self.codec.upload_params(ctx, 0.0)?;
-        let status = ctx.create_buffer(BufferDesc {
-            label: ResourceLabel::parse("spirula:train:buffer:level1-refined-status")?,
-            size: STATUS_BYTES,
-            usage: BufferUsage::STORAGE_COPY,
-        })?;
-        let count = self.codec.layout.count as u32;
-        let row_binding = (rows, self.codec.row_bytes);
-        let packed_binding = (&self.packed[0], self.codec.packed_bytes);
-        ctx.upload_buffer(packed_binding.0, 0, packed)?;
+        let codec = self.codec;
+        let candidate = self.encode_candidate(ctx, rows, None, noise_amplitude, cancel)?;
+        let params = codec.upload_params(ctx, 0.0)?;
         dispatch_bound(
             ctx,
-            "unpack",
+            "validate_refined",
             &params,
-            packed_binding,
-            row_binding,
-            count,
-            None,
-        )?;
-        dispatch_bound(
-            ctx,
-            "validate",
-            &params,
-            row_binding,
-            (&status, STATUS_BYTES),
-            count,
+            (rows, codec.row_bytes),
+            (&candidate.status, STATUS_BYTES),
+            codec.layout.count as u32,
             None,
         )?;
         #[cfg(test)]
         if fail_validation {
-            ctx.upload_buffer(&status, 0, &1_u32.to_le_bytes())?;
+            ctx.upload_buffer(&candidate.status, 0, &1_u32.to_le_bytes())?;
         }
-        let readback = ctx.readback_buffer(&status, 0, STATUS_BYTES)?;
-        Ok(PendingLevel1Candidate {
-            candidate: ValidatedLevel1Candidate {
-                state: self,
-                slot: 0,
-                rows: rows.clone(),
-            },
-            readback,
-        })
+        candidate.readback(ctx)
     }
 }
 
@@ -435,10 +415,6 @@ pub struct ValidatedLevel1Candidate<'a> {
 }
 
 impl ValidatedLevel1Candidate<'_> {
-    pub(crate) fn packed(&self) -> &BufferHandle {
-        &self.state.packed[self.slot]
-    }
-
     /// Commit at the caller's publication boundary after all validation.
     pub fn publish(self) {
         self.state.published = Some((self.slot, self.rows));

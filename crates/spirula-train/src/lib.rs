@@ -149,6 +149,7 @@ pub use native_training_schedule::{
 mod native_step_counters;
 pub use native_step_counters::{NativeFp32LifecycleFingerprint, NativeFp32StepLifecycle};
 
+mod gpu_resident_refinement;
 mod gpu_weighted_sample;
 mod native_owner_refinement;
 mod native_refinement_score;

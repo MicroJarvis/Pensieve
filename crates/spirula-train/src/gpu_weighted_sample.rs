@@ -202,60 +202,9 @@ pub fn native_weighted_sample_gpu(
                 packed.extend_from_slice(&value.to_le_bytes());
             }
         }
-        let mut pipelines = Vec::with_capacity(4);
-        for entry in ["keys", "histogram", "prefix", "scatter"] {
-            cancel.check()?;
-            pipelines.push(ctx.obtain_compute_pipeline(ComputePipelineDesc {
-                source: SHADER.to_owned(),
-                entry_point: entry.into(),
-                spec: SpecConstants::empty(),
-                bind_layout_version: 1,
-                label: label("pipeline", entry),
-            })?);
-        }
         let input = buffer(ctx, "input", bounds.input_bytes, BufferUsage::STORAGE_COPY)?;
-        let mut a = buffer(
-            ctx,
-            "state-a",
-            bounds.state_bytes,
-            BufferUsage::STORAGE_COPY,
-        )?;
-        let mut b = buffer(
-            ctx,
-            "state-b",
-            bounds.state_bytes,
-            BufferUsage::STORAGE_COPY,
-        )?;
         ctx.upload_buffer(&input, 0, &packed)?;
-        let mut uniforms = Vec::with_capacity(9);
-        uniforms.push(params(ctx, n, seed, 0, mask.is_some())?);
-        cancel.check()?;
-        ctx.dispatch_native_weighted_sample(
-            &pipelines[0],
-            &uniforms[0],
-            &input,
-            &a,
-            bounds.input_bytes,
-            bounds.state_bytes,
-            n,
-        )?;
-        for shift in (0..32).step_by(4) {
-            uniforms.push(params(ctx, n, seed, shift, mask.is_some())?);
-            let uniform = uniforms.last().expect("radix params");
-            for pipeline in &pipelines[1..] {
-                cancel.check()?;
-                ctx.dispatch_native_weighted_sample(
-                    pipeline,
-                    uniform,
-                    &a,
-                    &b,
-                    bounds.state_bytes,
-                    bounds.state_bytes,
-                    n.max(16),
-                )?;
-                std::mem::swap(&mut a, &mut b);
-            }
-        }
+        let a = encode_device_draw(ctx, &input, n, seed, mask.is_some(), cancel)?;
         let ticket = ctx.readback_buffer(&a, 0, bounds.readback_bytes)?;
         cancel.check()?;
         let submission = ctx.submit()?;
@@ -275,6 +224,69 @@ pub fn native_weighted_sample_gpu(
         ctx.abandon_unsubmitted_pending();
     }
     result
+}
+
+/// Record the existing stable draw with device-generated or uploaded inputs.
+/// The caller owns admission, submission, and cleanup of the recording.
+pub(crate) fn encode_device_draw(
+    ctx: &mut GpuContext,
+    input: &BufferHandle,
+    n: u32,
+    seed: u32,
+    masked: bool,
+    cancel: &CancelToken,
+) -> Result<BufferHandle, DomainError> {
+    let bounds = NativeWeightedSampleGpuBounds::for_shape(n, 1)?;
+    let mut pipelines = Vec::with_capacity(4);
+    for entry in ["keys", "histogram", "prefix", "scatter"] {
+        cancel.check()?;
+        pipelines.push(ctx.obtain_compute_pipeline(ComputePipelineDesc {
+            source: SHADER.to_owned(),
+            entry_point: entry.into(),
+            spec: SpecConstants::empty(),
+            bind_layout_version: 1,
+            label: label("pipeline", entry),
+        })?);
+    }
+    let mut a = buffer(
+        ctx,
+        "state-a",
+        bounds.state_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    let mut b = buffer(
+        ctx,
+        "state-b",
+        bounds.state_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
+    let uniform = params(ctx, n, seed, 0, masked)?;
+    ctx.dispatch_native_weighted_sample(
+        &pipelines[0],
+        &uniform,
+        input,
+        &a,
+        bounds.input_bytes,
+        bounds.state_bytes,
+        n,
+    )?;
+    for shift in (0..32).step_by(4) {
+        let uniform = params(ctx, n, seed, shift, masked)?;
+        for pipeline in &pipelines[1..] {
+            cancel.check()?;
+            ctx.dispatch_native_weighted_sample(
+                pipeline,
+                &uniform,
+                &a,
+                &b,
+                bounds.state_bytes,
+                bounds.state_bytes,
+                n,
+            )?;
+            std::mem::swap(&mut a, &mut b);
+        }
+    }
+    Ok(a)
 }
 
 fn decode(

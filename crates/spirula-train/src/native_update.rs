@@ -1105,6 +1105,18 @@ impl NativeFp32Optimizer {
         self.steps.copy_from_slice(ages);
     }
 
+    pub(crate) fn reset_resident_ages(&mut self, rows: impl Iterator<Item = usize>) {
+        for row in rows {
+            self.steps[row] = 0;
+        }
+    }
+
+    pub(crate) fn clear_resident_visits(&mut self, rows: impl Iterator<Item = usize>) {
+        for row in rows {
+            self.visits[row] = 0;
+        }
+    }
+
     pub(crate) fn bind_resident_identity(&mut self, identity: NativeModelIdentity) {
         self.identity = identity;
     }

@@ -452,12 +452,7 @@ impl ReferenceSplatModel {
             let delta = uq.transform_vector(&delta);
             let mean = self.tensors.means[src];
             let opacity = self.tensors.opacities_logit[src];
-            let new_opacity = opacity_k.ln()
-                - if opacity < -80.0 {
-                    -opacity
-                } else {
-                    (1.0 + (-opacity).exp() - opacity_k).ln()
-                };
+            let new_opacity = crate::native_owner_refinement::split_opacity(opacity, opacity_k);
             if !(mean - delta)
                 .iter()
                 .chain((mean + delta).iter())

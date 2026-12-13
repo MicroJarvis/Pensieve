@@ -43,7 +43,12 @@ Bilagrid 分块归约、二维派发边界和正式 owner 故障矩阵。Elon �
 代际和布局拒绝、取消、提交与等待生命周期。Elon 在 #317 复审通过。
 [C06](c06-batched-step.md)将常驻 Q1 步的提交、等待和映射从 7/7/10 降至
 2/2/2，并在统一回读校验后发布。Elon 在 #451 复审通过，完整门禁 9/9。
-代码见本切片的 `feat(train): complete C06` 提交，下一项为 C07。
+代码见本切片的 `feat(train): complete C06` 提交。
+[C07](c07-resident-refinement.md)将评分累计、供体抽样、增长和 MCMC 噪声留在设备，
+通过跨 Q1 块迁移、回滚与百万固定拓扑诊断。Elon 在 #560 复审放行，
+完整门禁 9/9。收尾门禁见验收记录中的 `c07-closeout-verify.log`。
+变更归入 `feat(train): complete C07`，其上游基线为 `a3eb30c`，放行 Git 树为
+`a12361b8c52c73244c2a73cedf585066b702f1db`。计算队列下一项为 C08。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

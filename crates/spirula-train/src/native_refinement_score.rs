@@ -186,6 +186,50 @@ impl NativeRefinementScoreState {
     pub fn retained_host_bytes(&self) -> u64 {
         self.retained_host_bytes
     }
+
+    pub(crate) fn base_step(&self) -> i32 {
+        self.base_step
+    }
+
+    pub(crate) fn from_resident_rows(
+        bytes: &[u8],
+        base_step: i32,
+        cancel: &CancelToken,
+    ) -> Result<Self, DomainError> {
+        use crate::native_owner_refinement::reserve_rows;
+        const ROW_BYTES: usize = crate::gpu_resident_refinement::ROW_BYTES as usize;
+        if bytes.is_empty() || !bytes.len().is_multiple_of(ROW_BYTES) || base_step < 0 {
+            return Err(error("invalid resident score shape/step"));
+        }
+        let count = bytes.len() / ROW_BYTES;
+        let mut accum = reserve_rows(count)?;
+        let mut oversize = reserve_rows(count)?;
+        let mut max_weights = reserve_rows(count)?;
+        for (index, row) in bytes.as_chunks::<24>().0.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let [weight, samples, large, maximum] =
+                [0, 4, 8, 12].map(|offset| crate::native_update::get_f32(row, offset));
+            if [weight, samples, large, maximum]
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0)
+            {
+                return Err(error("invalid resident score row"));
+            }
+            accum.push([weight, samples]);
+            oversize.push(large);
+            max_weights.push(maximum);
+        }
+        cancel.check()?;
+        Ok(Self {
+            accum,
+            oversize,
+            max_weights,
+            base_step,
+            retained_host_bytes: (count * 16 + 128) as u64,
+        })
+    }
     pub fn update(
         &mut self,
         step: i32,
@@ -324,7 +368,7 @@ fn validate_input(x: &RefinementScoreInput) -> Result<(), DomainError> {
     }
     Ok(())
 }
-fn validate_config(c: RefinementScoreConfig) -> Result<(), DomainError> {
+pub(crate) fn validate_config(c: RefinementScoreConfig) -> Result<(), DomainError> {
     if !c.score_power.is_finite()
         || c.score_power < 0.
         || !c.max_screen_size.is_finite()

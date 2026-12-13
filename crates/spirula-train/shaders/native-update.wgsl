@@ -169,12 +169,77 @@ fn publish_window_row(row: u32, radius: u32, age: u32, columns: u32, color_valid
     let destination = window_publication_row(row);
     output[destination] = visits;
     output[destination + 1u] = select(0x7fc00000u, bitcast<u32>(score), valid);
-    if flag(32768u) {
-        let refinement = window_publication_row(word(0u)) + 3u * row;
-        output[refinement] = input[model_word(row, 10u, dim)];
-        output[refinement + 1u] = bitcast<u32>(r[10u]);
-        output[refinement + 2u] = visits;
+}
+
+// Growth kernels use count/dimension from the normal update uniform. The
+// second word is the source row count for resize and the pair count for split.
+@compute @workgroup_size(64)
+fn native_refinement_resize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let previous = word(1u);
+    if row >= previous { return; }
+    let count = word(0u);
+    let width = word(2u) - 11u;
+    for (var column = 0u; column < 48u; column++) {
+        let at = 48u * row + column;
+        output[at] = input[at];
     }
+    for (var plane = 0u; plane < 4u; plane++) {
+        let source_offset = 48u * previous + width * (plane * previous + row);
+        let dest_offset = 48u * count + width * (plane * count + row);
+        for (var column = 0u; column < width; column++) {
+            output[dest_offset + column] = input[source_offset + column];
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn native_refinement_split(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pair = gid.x;
+    if pair >= word(1u) { return; }
+    // The resident owner validates the compact device-generated pair pass before dispatch.
+    let src = input[3u * pair];
+    let dst = input[3u * pair + 1u];
+    let opacity = input[3u * pair + 2u];
+    let dimension = word(2u);
+    let source_offset = 48u * src;
+    let dest_offset = 48u * dst;
+    let scale = vec3(bitcast<f32>(output[source_offset + 7u]), bitcast<f32>(output[source_offset + 8u]),
+                     bitcast<f32>(output[source_offset + 9u]));
+    let q = normalize(vec4(bitcast<f32>(output[source_offset + 3u]), bitcast<f32>(output[source_offset + 4u]),
+                           bitcast<f32>(output[source_offset + 5u]), bitcast<f32>(output[source_offset + 6u])));
+    var axis = 2u;
+    if scale.x > scale.y && scale.x > scale.z {
+        axis = 0u;
+    } else if scale.y > scale.z {
+        axis = 1u;
+    }
+    let delta = rotation(q)[axis] * (0.5 * exp(max(max(scale.x, scale.y), scale.z)));
+    for (var i = 0u; i < 3u; i++) {
+        let mean = bitcast<f32>(output[source_offset + i]);
+        let next_scale = scale[i] + select(-0.1625189, -0.69314718, i == axis);
+        output[source_offset + i] = bitcast<u32>(mean - delta[i]);
+        output[dest_offset + i] = bitcast<u32>(mean + delta[i]);
+        output[source_offset + 7u + i] = bitcast<u32>(next_scale);
+        output[dest_offset + 7u + i] = bitcast<u32>(next_scale);
+    }
+    for (var i = 3u; i < 7u; i++) {
+        output[dest_offset + i] = output[source_offset + i];
+    }
+    output[source_offset + 10u] = opacity;
+    output[dest_offset + 10u] = opacity;
+    for (var field = 0u; field < dimension; field++) {
+        if field >= 11u {
+            output[model_word(dst, field, dimension)] = output[model_word(src, field, dimension)];
+        }
+        for (var plane = 1u; plane < 4u; plane++) {
+            output[model_word(dst, plane * dimension + field, dimension)] = 0u;
+        }
+    }
+    output[dest_offset + 45u] = 0u;
+    output[source_offset + 46u] = 0u;
+    output[dest_offset + 46u] = 0u;
+    output[dest_offset + 47u] = output[source_offset + 47u];
 }
 
 @compute @workgroup_size(64)

@@ -32,7 +32,9 @@ fn keys(@builtin(global_invocation_id) gid:vec3<u32>) {
     let u=f32(h)*(1.0/4294967296.0);
     let weight_bits=src[3u*i];let weight=bitcast<f32>(weight_bits);
     var bits=0u;var flags=0u;
-    if p.use_mask!=0u && src[3u*i+2u]==0u {
+    if (weight_bits & 0x7fffffffu) >= 0x7f800000u || weight < 0.0 {
+        flags = 2u;
+    } else if p.use_mask!=0u && src[3u*i+2u]==0u {
         bits=0u; // Native assignment is +0; do not preserve division's -0.
     } else {
         let denominator=log(max(1.0-u,1e-30));

@@ -322,7 +322,7 @@ fn validate(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     if SCREEN_LIMIT_BITS != NO_SIZE_LIMIT {
         let radius = bitcast<f32>(input[candidate_radius_word(row)]);
-        valid = finite(radius) && radius >= 0.0 && radius <= 1.0;
+        valid = valid && finite(radius) && radius >= 0.0 && radius <= 1.0;
     }
     if SCREEN_LIMIT_BITS != NO_SIZE_LIMIT || WORLD_LOG_LIMIT_BITS != NO_SIZE_LIMIT {
         for (var field = 7u; field < 10u; field++) {
@@ -341,4 +341,21 @@ fn validate(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if !valid {
         atomicMax(&validation, row + 1u);
     }
+}
+
+@compute @workgroup_size(64)
+fn validate_refined(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let row = invocation.x;
+    if row >= params.count { return; }
+    let radius = bitcast<f32>(input[candidate_radius_word(row)]);
+    let quat = vec4(bitcast<f32>(input[row_word(row, 0u, 3u)]),
+                    bitcast<f32>(input[row_word(row, 0u, 4u)]),
+                    bitcast<f32>(input[row_word(row, 0u, 5u)]),
+                    bitcast<f32>(input[row_word(row, 0u, 6u)]));
+    let norm = dot(quat, quat);
+    var valid = finite(radius) && radius >= 0.0 && radius <= 1.0 && finite(norm) && norm > 0.0;
+    for (var field = 0u; field < NON_SH; field++) {
+        valid = valid && finite(bitcast<f32>(input[row_word(row, 0u, field)]));
+    }
+    if !valid { atomicMax(&validation, row + 1u); }
 }

@@ -71,6 +71,26 @@ impl EncodedRasterScore {
         self.retained
     }
 
+    /// Borrow the source-indexed sum records for resident refinement.
+    pub fn resident_sum_binding(
+        &self,
+        ctx: &GpuContext,
+        count: usize,
+    ) -> Result<(&BufferHandle, u64), DomainError> {
+        if self.mode != DensifyAccumMode::Sum
+            || self.count as usize != count
+            || self.output.context_id() != ctx.id()
+            || self.output.generation() != ctx.generation()
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "raster_score",
+                "resident sum score does not match the device and source count",
+            ));
+        }
+        Ok((&self.output, self.bytes()))
+    }
+
     pub fn append(
         &self,
         ctx: &mut GpuContext,

@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C07（P5，消除 MCMC 与增长的整模回退）。** 依次执行 C07–C11 → T07 → T08–T32。
+**下一项为 C08（P6，按生命周期规划显存）。** 依次执行 C08–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -156,9 +156,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　逐项对账同步目标。GPU 完成后校验通过才提交状态并发布 `StepCommitted`。保存、评估、取消和故障不得观察半步，禁止多步并发写模型。`cargo test -p spirula-train --test native_training_worker`。
   - 结果　[C06 验收证据](docs/phase-5/c06-batched-step.md)记录 Elon #451 独立复审、Truck 固定输入、合批故障回滚和完整门禁 9/9。
 
-- [ ] **C07 · P5 消除 MCMC 与增长的整模回退**
+- [x] **C07 · P5 消除 MCMC 与增长的整模回退**
   - 对照 `EngineDensify.cpp`、`EngineOptim.cpp`，在 train `native_owner_refinement.rs`、`native_resident_window.rs` 常驻评分、权重、供体、重定位、噪声和优化器。必要时 CPU 只提供已验证的随机输入或小型采样结果。
   - 验收　复用 T02/T03，覆盖两次增长、百万高斯与第 10,001 步同类噪声。核对 RNG、槽位、Q1、moments、计数器和换代回滚，`requires_mcmc_noise` 整模回退为零。`cargo test -p spirula-train --lib --test refinement_sampling --test native_training_schedule`。
+  - 结果　[C07 验收证据](docs/phase-5/c07-resident-refinement.md)记录设备评分回滚、独立 Q1 迁移对照、Truck 三次增长零回退、百万固定拓扑噪声和 Elon #560 复审放行。
 
 - [ ] **C08 · P6 按生命周期规划显存**
   - 对照 `Tensor.h`、`EngineForward.cpp`，在 train `plan_transient.rs`、gpu `resource.rs` 分开常驻、前向保留、临时和传输资源。比较内部 SoA 紧凑与对齐布局，分离有效数量与容量，保持公开布局和 checkpoint 不变。

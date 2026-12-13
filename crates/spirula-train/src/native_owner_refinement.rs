@@ -335,30 +335,8 @@ pub(crate) fn accumulate_frame(
             "missing conditioned raster score",
         )
     })?;
-    raster.validate(count)?;
-    let score_config = RefinementScoreConfig {
-        mode: match config.densify_score_mode.as_str() {
-            "max" => crate::RefinementScoreMode::Max,
-            "geom" => crate::RefinementScoreMode::Geom,
-            _ => crate::RefinementScoreMode::Mean,
-        },
-        score_power: config.densify_score_power,
-        max_screen_size: config.max_screen_size,
-        max_weight_half_life: config.max_batch_per_epoch.max(1) as f32,
-        min_opacity: config.min_opacity,
-        dead_after_steps: if config.dead_after_epochs > 0.0 {
-            (f64::from(config.dead_after_epochs) * steps_per_epoch as f64)
-                .round()
-                .clamp(1.0, 65535.0) as u32
-        } else {
-            0
-        },
-        dead_criterion: match config.dead_criterion.as_str() {
-            "opacity" => RefinementDeadCriterion::Opacity,
-            "max_weight" => RefinementDeadCriterion::MaxWeight,
-            _ => RefinementDeadCriterion::Either,
-        },
-    };
+    raster.validate_cancellable(count, cancel)?;
+    let score_config = refinement_score_config(config, steps_per_epoch);
     let mut inputs = reserve_rows(count)?;
     for (index, score) in raster.scores.iter().enumerate() {
         if index.is_multiple_of(256) {
@@ -386,6 +364,35 @@ pub(crate) fn accumulate_frame(
         .expect("score state initialized")
         .accumulate(step, &inputs, score_config, false, cancel)?;
     Ok((inputs, score_config))
+}
+
+pub(crate) fn refinement_score_config(
+    config: &TrainConfig,
+    steps_per_epoch: usize,
+) -> RefinementScoreConfig {
+    RefinementScoreConfig {
+        mode: match config.densify_score_mode.as_str() {
+            "max" => crate::RefinementScoreMode::Max,
+            "geom" => crate::RefinementScoreMode::Geom,
+            _ => crate::RefinementScoreMode::Mean,
+        },
+        score_power: config.densify_score_power,
+        max_screen_size: config.max_screen_size,
+        max_weight_half_life: config.max_batch_per_epoch.max(1) as f32,
+        min_opacity: config.min_opacity,
+        dead_after_steps: if config.dead_after_epochs > 0.0 {
+            (f64::from(config.dead_after_epochs) * steps_per_epoch as f64)
+                .round()
+                .clamp(1.0, 65535.0) as u32
+        } else {
+            0
+        },
+        dead_criterion: match config.dead_criterion.as_str() {
+            "opacity" => RefinementDeadCriterion::Opacity,
+            "max_weight" => RefinementDeadCriterion::MaxWeight,
+            _ => RefinementDeadCriterion::Either,
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,97 +443,29 @@ pub(crate) fn refine_candidate(
         )?;
         let state = state.as_mut().expect("score state initialized");
         if schedule.refinement.grows {
-            let draws = state.draw_state(&inputs, score_config, false, cancel)?;
-            let mut relocation_inputs = reserve_rows(count)?;
-            for (index, scale) in model.tensors().scales_log[..count].iter().enumerate() {
-                if index.is_multiple_of(256) {
-                    cancel.check()?;
-                }
-                relocation_inputs.push(RelocationPlanInput {
-                    score: draws.sample_scores[index],
-                    dead: draws.dead[index] || scale.max() <= -40.0,
-                    oversize: draws.oversize[index],
-                });
-            }
-            let count_u32 = count as u32;
-            let cap = model
-                .layout()
-                .capacity()
-                .min(schedule.growth_cap as usize)
-                .max(count);
-            let split_limit = if config.max_split_fraction < 1.0 {
-                ((config.max_split_fraction * count as f32) as u32).max(1)
-            } else {
-                count_u32
-            };
-            let seed = (step as u32).wrapping_mul(2);
-            let relocation = plan_relocation(
-                &relocation_inputs,
-                count_u32,
-                cap as u32,
-                seed,
-                split_limit,
-                config.max_split_fraction,
-                RelocationPlanBudget {
-                    max_sources: count_u32,
-                    max_host_bytes: scratch_bytes,
+            let scale_dead = copy_scale_dead(model, cancel)?;
+            refine_population(
+                state,
+                &inputs,
+                score_config,
+                config,
+                schedule,
+                model.layout().capacity(),
+                |index| scale_dead[index],
+                |state, donors, destinations, opacity_k| {
+                    apply_pairs(
+                        model,
+                        lifecycle,
+                        state,
+                        donors,
+                        destinations,
+                        opacity_k,
+                        cancel,
+                    )
                 },
-                cancel,
-            )?;
-            let [initial, final_value, warmup] = config.long_axis_split_opacity_k;
-            let warmup = warmup as i32;
-            let opacity_k = if warmup > 0 {
-                initial + (step as f32 / warmup as f32).clamp(0.0, 1.0) * (final_value - initial)
-            } else {
-                final_value
-            };
-            apply_pairs(
-                model,
-                lifecycle,
-                state,
-                &relocation.donors,
-                &relocation.destinations,
-                opacity_k,
-                cancel,
-            )?;
-            let wanted = ((config.growth_factor * count as f32) as usize)
-                .min(cap)
-                .saturating_sub(count);
-            let added = if config.max_split_fraction < 1.0 {
-                wanted.min(split_limit as usize - relocation.donors.len())
-            } else {
-                wanted
-            };
-            let oversize = (config.densify_oversize_split_fraction * added as f32).round() as usize;
-            let seed = seed.wrapping_add(1);
-            add_rows(
-                model,
-                lifecycle,
-                state,
-                oversize,
-                Some(config.densify_oversize_score_blend),
-                seed.wrapping_add(0x5bf03635),
-                opacity_k,
                 scratch_bytes,
                 cancel,
-            )?;
-            add_rows(
-                model,
-                lifecycle,
-                state,
-                added - oversize,
-                None,
-                seed,
-                opacity_k,
-                scratch_bytes,
-                cancel,
-            )?;
-            state.reset_draw_accumulators();
-            NativeRefinementReport {
-                added,
-                relocated: relocation.donors.len(),
-                dead: relocation.num_dead as usize,
-            }
+            )?
         } else {
             NativeRefinementReport::default()
         }
@@ -564,22 +503,171 @@ pub(crate) fn refine_candidate(
     Ok(report)
 }
 
+fn copy_scale_dead(
+    model: &ReferenceSplatModel,
+    cancel: &CancelToken,
+) -> Result<Vec<bool>, DomainError> {
+    let count = model.layout().count();
+    let mut dead = reserve_rows(count)?;
+    for (index, scale) in model.tensors().scales_log[..count].iter().enumerate() {
+        if index.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        dead.push(scale.max() <= -40.0);
+    }
+    Ok(dead)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn add_rows(
-    model: &mut ReferenceSplatModel,
-    lifecycle: &mut NativeFp32StepLifecycle,
+pub(crate) fn refine_population(
     state: &mut NativeRefinementScoreState,
+    inputs: &[RefinementScoreInput],
+    score_config: RefinementScoreConfig,
+    config: &TrainConfig,
+    schedule: NativeTrainingSchedule,
+    capacity: usize,
+    scale_is_dead: impl Fn(usize) -> bool,
+    mut apply: impl FnMut(
+        &mut NativeRefinementScoreState,
+        &[u32],
+        &[u32],
+        f32,
+    ) -> Result<(), DomainError>,
+    scratch_bytes: u64,
+    cancel: &CancelToken,
+) -> Result<NativeRefinementReport, DomainError> {
+    let step = schedule.step.logical_step;
+    let count = inputs.len();
+    let draws = state.draw_state(inputs, score_config, false, cancel)?;
+    let mut relocation_inputs = reserve_rows(count)?;
+    for index in 0..count {
+        if index.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        relocation_inputs.push(RelocationPlanInput {
+            score: draws.sample_scores[index],
+            dead: draws.dead[index] || scale_is_dead(index),
+            oversize: draws.oversize[index],
+        });
+    }
+    let count_u32 = count as u32;
+    let growth = RefinementDraws::new(config, schedule, count, capacity);
+    let seed = (step as u32).wrapping_mul(2);
+    let relocation = plan_relocation(
+        &relocation_inputs,
+        count_u32,
+        growth.cap as u32,
+        seed,
+        growth.split_limit as u32,
+        config.max_split_fraction,
+        RelocationPlanBudget {
+            max_sources: count_u32,
+            max_host_bytes: scratch_bytes,
+        },
+        cancel,
+    )?;
+    apply(
+        state,
+        &relocation.donors,
+        &relocation.destinations,
+        growth.opacity_k,
+    )?;
+    let added = growth.added(relocation.donors.len());
+    for (draw_count, blend, seed) in growth.append_draws(config, added, seed.wrapping_add(1)) {
+        if draw_count == 0 {
+            continue;
+        }
+        let count = state.accum().len();
+        let donors = draw_growth_rows(state, draw_count, blend, seed, scratch_bytes, cancel)?;
+        let mut destinations = reserve_rows(draw_count)?;
+        destinations.extend((count..count + draw_count).map(|index| index as u32));
+        apply(state, &donors, &destinations, growth.opacity_k)?;
+    }
+    state.reset_draw_accumulators();
+    Ok(NativeRefinementReport {
+        added,
+        relocated: relocation.donors.len(),
+        dead: relocation.num_dead as usize,
+    })
+}
+
+pub(crate) struct RefinementDraws {
+    pub cap: usize,
+    pub split_limit: usize,
+    pub opacity_k: f32,
+    wanted: usize,
+    shared_limit: bool,
+}
+
+impl RefinementDraws {
+    pub fn new(
+        config: &TrainConfig,
+        schedule: NativeTrainingSchedule,
+        count: usize,
+        capacity: usize,
+    ) -> Self {
+        let cap = capacity.min(schedule.growth_cap as usize).max(count);
+        let shared_limit = config.max_split_fraction < 1.0;
+        let split_limit = if shared_limit {
+            ((config.max_split_fraction * count as f32) as usize).max(1)
+        } else {
+            count
+        };
+        let [initial, final_value, warmup] = config.long_axis_split_opacity_k;
+        let warmup = warmup as i32;
+        let opacity_k = if warmup > 0 {
+            let step = schedule.step.logical_step as f32;
+            initial + (step / warmup as f32).clamp(0.0, 1.0) * (final_value - initial)
+        } else {
+            final_value
+        };
+        Self {
+            cap,
+            split_limit,
+            opacity_k,
+            wanted: ((config.growth_factor * count as f32) as usize)
+                .min(cap)
+                .saturating_sub(count),
+            shared_limit,
+        }
+    }
+
+    pub fn added(&self, relocated: usize) -> usize {
+        if self.shared_limit {
+            self.wanted.min(self.split_limit - relocated)
+        } else {
+            self.wanted
+        }
+    }
+
+    pub fn append_draws(
+        &self,
+        config: &TrainConfig,
+        added: usize,
+        seed: u32,
+    ) -> [(usize, Option<f32>, u32); 2] {
+        let oversize = (config.densify_oversize_split_fraction * added as f32).round() as usize;
+        [
+            (
+                oversize,
+                Some(config.densify_oversize_score_blend),
+                seed.wrapping_add(0x5bf03635),
+            ),
+            (added - oversize, None, seed),
+        ]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_growth_rows(
+    state: &NativeRefinementScoreState,
     added: usize,
     oversize_blend: Option<f32>,
     seed: u32,
-    opacity_k: f32,
     scratch_bytes: u64,
     cancel: &CancelToken,
-) -> Result<(), DomainError> {
-    if added == 0 {
-        return Ok(());
-    }
-    let count = model.layout().count();
+) -> Result<Vec<u32>, DomainError> {
+    let count = state.accum().len();
     let mut weights = reserve_rows(count)?;
     for (index, score) in state.accum().iter().enumerate() {
         if index.is_multiple_of(256) {
@@ -603,19 +691,7 @@ fn add_rows(
         },
         cancel,
     )?;
-    let mut destinations = reserve_rows(added)?;
-    destinations.extend((count..count + added).map(|index| index as u32));
-    apply_pairs(
-        model,
-        lifecycle,
-        state,
-        &draw.selected,
-        &destinations,
-        opacity_k,
-        cancel,
-    )?;
-    model.finish_growth(count + added);
-    Ok(())
+    Ok(draw.selected)
 }
 
 fn apply_pairs(
@@ -641,7 +717,8 @@ fn apply_pairs(
         destinations,
         cancel,
     )?;
-    state.reserve_growth(destinations.last().map_or(0, |&index| index as usize + 1))?;
+    let end = destinations.last().map_or(0, |&index| index as usize + 1);
+    state.reserve_growth(end)?;
     for ((&source, &destination), old) in donors.iter().zip(destinations).zip(old_opacity) {
         let source = source as usize;
         state.migrate_split(
@@ -651,7 +728,19 @@ fn apply_pairs(
             model.tensors().opacities_logit[source],
         )?;
     }
+    if end > model.layout().count() {
+        model.finish_growth(end);
+    }
     Ok(())
+}
+
+pub(crate) fn split_opacity(opacity: f32, factor: f32) -> f32 {
+    factor.ln()
+        - if opacity < -80.0 {
+            -opacity
+        } else {
+            (1.0 + (-opacity).exp() - factor).ln()
+        }
 }
 
 pub(crate) fn noise_mean(

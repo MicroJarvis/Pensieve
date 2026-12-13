@@ -62,6 +62,7 @@ fn uses_resident_render_input(family: &str, entry: &str) -> bool {
 fn render_uniform_bytes(family: &str, entry: &str) -> u64 {
     match (family, entry) {
         ("native-update", _) => 128,
+        ("native-refinement", _) => 64,
         ("native-appearance-forward", _) => 112,
         ("native-ssim-bt" | "native-multiscale", _) => 64,
         (
@@ -659,7 +660,8 @@ impl GpuContext {
                                 )
                             ) || matches!(
                                 (header.name.as_str(), desc.entry_point.as_str()),
-                                ("projection-vjp", "parameter_vjp_compact_raster")
+                                ("native-refinement", "accumulate")
+                                    | ("projection-vjp", "parameter_vjp_compact_raster")
                                     | ("view-color", "view_color_compact_raster")
                             ) {
                                 6
@@ -679,9 +681,18 @@ impl GpuContext {
                                 ("projection-tiles", "projection_compact_metadata", 2)
                                     | ("raster-vjp", "raster_vjp_tile", 2)
                             ) || native_grid_vjp(&header.name, &desc.entry_point)
+                                || matches!(
+                                    (header.name.as_str(), desc.entry_point.as_str()),
+                                    ("native-refinement", "pair_relocate")
+                                )
                             {
                                 5
-                            } else if uses_resident_render_input(&header.name, &desc.entry_point) {
+                            } else if uses_resident_render_input(&header.name, &desc.entry_point)
+                                || matches!(
+                                    (header.name.as_str(), desc.entry_point.as_str()),
+                                    ("native-refinement", "pair_growth")
+                                )
+                            {
                                 4
                             } else {
                                 3
@@ -1135,6 +1146,49 @@ impl GpuContext {
             input_bytes,
             output_bytes,
             invocations,
+        )
+    }
+
+    /// C07 resident refinement. Storage order is input, output, then read-only
+    /// operands specific to the entry. Each operand retains GPU range and
+    /// generation checks through the existing narrow buffer dispatcher.
+    pub fn dispatch_native_refinement(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        input: (&BufferHandle, u64),
+        output: (&BufferHandle, u64),
+        operands: &[(&BufferHandle, u64)],
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        let expected = match key.entry_point.as_str() {
+            "accumulate" => 3,
+            "pair_relocate" => 2,
+            "pair_growth" => 1,
+            "weights" | "count_dead" | "prefix_dead" | "draw_status" | "migrate" | "reset" => 0,
+            _ => return Err(inp("unsupported native-refinement entry", "pipeline")),
+        };
+        if key.shader_name != "native-refinement"
+            || key.shader_version != 1
+            || key.bind_layout_version != 1
+            || operands.len() != expected
+        {
+            return Err(inp(
+                "not a native-refinement v1/layout1 dispatch",
+                "pipeline",
+            ));
+        }
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            input.0,
+            output.0,
+            input.1,
+            output.1,
+            invocations,
+            operands,
         )
     }
 
@@ -1703,6 +1757,8 @@ impl GpuContext {
                     | "native_validate_publication"
                     | "native_scatter_color"
                     | "native_scatter_projection"
+                    | "native_refinement_resize"
+                    | "native_refinement_split"
             )
         {
             return Err(inp("not a native-update v1 pipeline", "pipeline"));
@@ -1777,7 +1833,10 @@ impl GpuContext {
         if key.shader_name != "native-level1-codec"
             || key.shader_version != 1
             || key.bind_layout_version != 1
-            || !matches!(key.entry_point.as_str(), "pack" | "unpack" | "validate")
+            || !matches!(
+                key.entry_point.as_str(),
+                "pack" | "unpack" | "validate" | "validate_refined"
+            )
         {
             return Err(inp(
                 "not a native-level1-codec v1/layout1 pipeline",
