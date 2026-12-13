@@ -829,7 +829,37 @@ impl AppearanceVjpFrame {
                 "appearance VJP peak exceeds budget",
             ));
         }
-        let result = self.apply_admitted(ctx, appearance, gradients, grid_scratch, cancel);
+        let result = self.apply_admitted(ctx, appearance, gradients, grid_scratch, None, cancel);
+        if result.is_err() {
+            ctx.abandon_unsubmitted_pending();
+        }
+        result
+    }
+
+    pub(crate) fn apply_device(
+        self,
+        ctx: &mut GpuContext,
+        appearance: &mut NativeDefaultAppearance,
+        device_gradients: &BufferHandle,
+        host_budget: u64,
+        gpu_budget: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if host_budget == 0 || gpu_budget == 0 {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "appearance device VJP budget is empty",
+            ));
+        }
+        let grid_scratch = self.adjoint.grid_bytes * u64::from(self.forward.grid_shards);
+        let result = self.apply_admitted(
+            ctx,
+            appearance,
+            &mut [],
+            grid_scratch,
+            Some(device_gradients),
+            cancel,
+        );
         if result.is_err() {
             ctx.abandon_unsubmitted_pending();
         }
@@ -842,28 +872,39 @@ impl AppearanceVjpFrame {
         appearance: &mut NativeDefaultAppearance,
         gradients: &mut [spirula_render::PixelGradient],
         grid_scratch: u64,
+        device_gradients: Option<&BufferHandle>,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
-        let mut upstream = bytes(self.forward.rgb_bytes)?;
-        for (index, gradient) in gradients.iter().enumerate() {
-            if index.is_multiple_of(1024) {
-                cancel.check()?;
+        if let Some(device_gradients) = device_gradients {
+            ctx.copy_buffer(
+                device_gradients,
+                0,
+                &self.buffers.output,
+                self.forward.corrected_offset,
+                self.forward.rgb_bytes,
+            )?;
+        } else {
+            let mut upstream = bytes(self.forward.rgb_bytes)?;
+            for (index, gradient) in gradients.iter().enumerate() {
+                if index.is_multiple_of(1024) {
+                    cancel.check()?;
+                }
+                let rgb = gradient.rgb.map(|value| value as f32);
+                if rgb.iter().any(|value| !value.is_finite()) {
+                    return Err(error(
+                        ErrorCode::ValueOutOfRange,
+                        "appearance VJP has a nonfinite upstream gradient",
+                    ));
+                }
+                upstream.extend_from_slice(rgb.map(f32::to_le_bytes).as_flattened());
             }
-            let rgb = gradient.rgb.map(|value| value as f32);
-            if rgb.iter().any(|value| !value.is_finite()) {
-                return Err(error(
-                    ErrorCode::ValueOutOfRange,
-                    "appearance VJP has a nonfinite upstream gradient",
-                ));
-            }
-            upstream.extend_from_slice(rgb.map(f32::to_le_bytes).as_flattened());
+            ctx.upload_buffer(
+                &self.buffers.output,
+                self.forward.corrected_offset,
+                &upstream,
+            )?;
+            drop(upstream);
         }
-        ctx.upload_buffer(
-            &self.buffers.output,
-            self.forward.corrected_offset,
-            &upstream,
-        )?;
-        drop(upstream);
         let grid = if grid_scratch > 0 {
             let grid = allocate(ctx, "grid-vjp", grid_scratch, BufferUsage::STORAGE_COPY)?;
             self.buffers.dispatch_grid(

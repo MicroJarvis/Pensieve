@@ -46,7 +46,7 @@ FT8 仍待完成。执行顺序见[优先开发任务](phase-5/cpp-training-impl
 最终 Release 归档了 Truck 4/48/300 步和 owner 分阶段对照，真实 GPU verify 9/9 通过。
 2026-12-12，[C02 GPU Appearance 前向](phase-5/c02-gpu-appearance.md)完成。
 正式入口支持显式启用 GPU 前向，固定重放、全部故障测试和真实 Metal
-完整门禁已通过，Elon 复审放行。下一项为 C04，P5-F02 继续收敛默认训练路径。
+完整门禁已通过，Elon 复审放行。下一项为 C05，P5-F02 继续收敛默认训练路径。
 
 FT4 的 FP32 RGB appearance 已通过 18 条固定 C++ 捕获回放与真实 GPU Truck
 4/48 步对照。同尺寸深度和法线监督在正式 Metal 训练中通过各自运行与

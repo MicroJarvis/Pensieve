@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C04（P3，贯通默认 Q1 设备链）。** 依次执行 C04–C11 → T07 → T08–T32。
+**下一项为 C05（P4，审查批量录制契约）。** 依次执行 C05–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -141,9 +141,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　两种预算策略都从设备 Raw RGB16 获取所需状态，无 CPU 全帧重建。分别差分输入、参数梯度与 appearance 更新，单列归约顺序误差。`cargo test -p spirula-train --lib --test native_default_appearance`。
   - 结果　[设备重放与 Appearance VJP](docs/phase-5/c03-gpu-appearance-vjp.md)归档 Save/Replay、二维折叠派发、65,535/65,536 组边界、故障矩阵和三组 Truck 配对。完整 verify 9/9，Elon 复审通过。
 
-- [ ] **C04 · P3 贯通默认 Q1 设备链**
+- [x] **C04 · P3 贯通默认 Q1 设备链**
   - 对照 `EngineLoss.cpp`、`EngineOptim.cpp`，在 train `native_model_owner_step.rs`、`gpu_ssim_loss.rs` 和 render `gpu_raster_vjp.rs` 串起 Raster → Appearance → Loss/SSIM → Appearance VJP → Raster/Projection VJP → split 更新与量化。
   - 验收　正式入口同时启用 Q1 和 appearance。核对窗口边界、权重、mask、正则、已准入监督、评分图、SH、moments 和步龄。梯度与评分直接交给设备消费者，普通步只读标量和必要状态。`cargo test -p spirula-train --test native_default_loss --test native_resident_loop --test native_level1_codec`。
+  - 结果　[C04 默认 Q1 设备链](docs/phase-5/c04-q1-device-chain.md)接入设备 Raster → appearance → RGB/SSIM loss → appearance VJP → Raster/Projection VJP → split update，正式入口阶段时间线和 owner 单步回归通过。
 
 - [ ] **C05 · P4 审查批量录制契约**
   - 对照 `VulkanRuntime.cpp`，在 gpu 与 render `native.rs` 核对 encoder owner、窄句柄、family/version/layout、context/generation 和失败传播。先取得新入口正式批准，保留旧入口 pending queue 必须为空的检查。

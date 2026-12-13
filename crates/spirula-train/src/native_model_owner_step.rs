@@ -3879,7 +3879,10 @@ impl NativeModelOwnerStep {
                 let can_use_device_loss = resident.is_some()
                     && !has_mask
                     && !alpha_weights.active()
-                    && !has_appearance
+                    && (!has_appearance
+                        || (std::env::var_os("SPIRULA_GPU_Q1_CHAIN")
+                            .is_some_and(|value| value == "1")
+                            && appearance_vjp_policy.is_some()))
                     && self.depth_geometry.is_none()
                     && self.normal_geometry.is_none()
                     && self.config.overexposure_reg == 0.0
@@ -3928,7 +3931,7 @@ impl NativeModelOwnerStep {
                     && std::env::var_os("SPIRULA_DEFER_RASTER_VALIDATION")
                         .map_or(default_device_scores, |value| value == "1");
                 let mut device_only_scores = false;
-                if let Some(image) = forward.device_image() {
+                if !has_appearance && let Some(image) = forward.device_image() {
                     let keep_scores_on_device = defer_raster_validation
                         && !self.configured_refinement
                         && self.deficit.is_none()
@@ -4284,14 +4287,25 @@ impl NativeModelOwnerStep {
                         &mut host_left,
                         cancel,
                     )?;
-                    adjoint.apply(
-                        ctx,
-                        self.appearance.as_mut().expect("appearance"),
-                        &mut loss.gradients,
-                        workspace,
-                        self.budgets.max_gpu_bytes,
-                        cancel,
-                    )?;
+                    if let Some(device_gradients) = device_pixels.as_ref() {
+                        adjoint.apply_device(
+                            ctx,
+                            self.appearance.as_mut().expect("appearance"),
+                            device_gradients,
+                            workspace,
+                            self.budgets.max_gpu_bytes,
+                            cancel,
+                        )?;
+                    } else {
+                        adjoint.apply(
+                            ctx,
+                            self.appearance.as_mut().expect("appearance"),
+                            &mut loss.gradients,
+                            workspace,
+                            self.budgets.max_gpu_bytes,
+                            cancel,
+                        )?;
+                    }
                 } else {
                     let appearance_pre = if has_appearance {
                         let peak = self
@@ -6882,6 +6896,62 @@ mod ablation_tests {
         appearance_faults_preserve_publication_and_reclaim_resources(Some(
             AppearanceVjpPolicy::Save,
         ));
+    }
+
+    #[test]
+    fn owner_c04_q1_device_chain_consumes_device_loss_gradients() {
+        if std::env::var_os("SPIRULA_GPU_Q1_CHAIN").is_none()
+            || std::env::var_os("SPIRULA_GPU_APPEARANCE_VJP").is_none()
+        {
+            return;
+        }
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = TrainConfig {
+            quantization_level: 1,
+            use_fused_proj_bwd_optim: true,
+            use_ppisp: true,
+            use_bilateral_grid: true,
+            depth_supervision_weight: 0.0,
+            normal_supervision_weight: 0.0,
+            ..owner_config()
+        };
+        let capability = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(&prepared, config.clone(), capability),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        ctx.start_stage_timing().unwrap();
+        let result = owner.execute_gpu(&mut ctx, &cancel);
+        let result = result.unwrap();
+        assert_eq!(result.committed_trace_steps, 1);
+        assert!(result.loss_value.is_finite());
+        let timing = ctx.finish_stage_timing().unwrap();
+        eprintln!(
+            "C04 device stages: {:?}",
+            timing.stages.keys().collect::<Vec<_>>()
+        );
+        assert!(timing.stages.contains_key("appearance_forward"));
+        assert!(timing.stages.contains_key("appearance_backward"));
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
     }
 
     fn appearance_faults_preserve_publication_and_reclaim_resources(
