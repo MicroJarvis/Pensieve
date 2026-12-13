@@ -257,6 +257,7 @@ impl VjpLayout {
 }
 
 pub(crate) struct AppearanceVjpFrame {
+    append_to_step: bool,
     buffers: ForwardBuffers,
     forward: ForwardLayout,
     adjoint: VjpLayout,
@@ -272,6 +273,57 @@ pub(crate) struct AppearanceForwardFrame {
     pub(crate) adjoint: Option<AppearanceVjpFrame>,
 }
 
+pub(crate) struct PendingAppearance {
+    publication: BufferHandle,
+    bytes: u64,
+    ppisp_bytes: u64,
+    slot: usize,
+    grid_slot: usize,
+    #[cfg(test)]
+    pub(crate) invalid_q1_status: bool,
+}
+
+impl PendingAppearance {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn append(
+        &self,
+        ctx: &mut GpuContext,
+        publication: &BufferHandle,
+        offset: u64,
+    ) -> Result<(), DomainError> {
+        ctx.copy_buffer(&self.publication, 0, publication, offset, self.bytes)
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        data: &[u8],
+        appearance: &mut NativeDefaultAppearance,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        if data.len() as u64 != self.bytes {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "appearance publication size differs",
+            ));
+        }
+        let (status, data) = data.split_at(STATUS_BYTES as usize);
+        validate_status(status)?;
+        let (ppisp, grid) = data.split_at(self.ppisp_bytes as usize);
+        stage_parameter_gradients(
+            appearance,
+            self.slot,
+            self.grid_slot,
+            (!ppisp.is_empty()).then_some(ppisp),
+            (!grid.is_empty()).then_some(grid),
+            cancel,
+        )?;
+        appearance.prepare_optim_step(cancel)
+    }
+}
+
 impl AppearanceVjpFrame {
     pub(crate) fn loss_render(
         &self,
@@ -282,6 +334,7 @@ impl AppearanceVjpFrame {
             extent,
             size: self.forward.output_bytes,
             offset_words: (self.forward.corrected_offset / 4) as u32,
+            defer_validation: self.append_to_step,
         }
     }
 }
@@ -611,6 +664,7 @@ pub(crate) enum TestAppearanceFault {
     Timeout,
     Map,
     Pending,
+    InvalidPublication,
 }
 
 #[cfg(test)]
@@ -684,6 +738,7 @@ pub(crate) fn try_appearance_frame(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn device_appearance_frame(
     ctx: &mut GpuContext,
     raster: (&spirula_render::DeviceCompositeImage, AppearanceBackground),
@@ -691,6 +746,7 @@ pub(crate) fn device_appearance_frame(
     frame_index: usize,
     policy: (AppearanceVjpPolicy, f32),
     budgets: (u64, u64),
+    append_to_step: bool,
     cancel: &CancelToken,
 ) -> Result<AppearanceVjpFrame, DomainError> {
     let (image, background) = raster;
@@ -707,7 +763,7 @@ pub(crate) fn device_appearance_frame(
         round_pre_grid: true,
         save_pre_grid: appearance.rgb_grid_enabled() && matches!(policy, AppearanceVjpPolicy::Save),
     };
-    run_frame(
+    run_frame_inner(
         ctx,
         &input,
         budgets.0,
@@ -718,6 +774,7 @@ pub(crate) fn device_appearance_frame(
             overexposure_weight,
             grid_shards: 8,
         }),
+        append_to_step,
         #[cfg(test)]
         None,
     )?
@@ -752,14 +809,39 @@ fn run_frame(
     vjp: Option<VjpOptions>,
     #[cfg(test)] fault: Option<TestAppearanceFault>,
 ) -> Result<Option<AppearanceForwardFrame>, DomainError> {
+    run_frame_inner(
+        ctx,
+        input,
+        host_budget,
+        gpu_budget,
+        cancel,
+        vjp,
+        false,
+        #[cfg(test)]
+        fault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_frame_inner(
+    ctx: &mut GpuContext,
+    input: &ForwardInput<'_>,
+    host_budget: u64,
+    gpu_budget: u64,
+    cancel: &CancelToken,
+    vjp: Option<VjpOptions>,
+    append_to_step: bool,
+    #[cfg(test)] fault: Option<TestAppearanceFault>,
+) -> Result<Option<AppearanceForwardFrame>, DomainError> {
     cancel.check()?;
     let mut layout = ForwardLayout::new(input)?;
     let adjoint = vjp.map(|options| VjpLayout::extend(&mut layout, input, options));
     let pending = ctx.pending_resource_counts();
-    if pending.commands != 0
-        || pending.buffers != 0
-        || pending.textures != 0
-        || pending.stagings != 0
+    if !append_to_step
+        && (pending.commands != 0
+            || pending.buffers != 0
+            || pending.textures != 0
+            || pending.stagings != 0)
     {
         if adjoint.is_some() {
             return Err(error(
@@ -847,7 +929,11 @@ fn run_frame(
         let buffers = stage(ctx, input, &layout, cancel)?;
         buffers.dispatch(ctx, &layout, "forward", layout.count.div_ceil(2))?;
         buffers.dispatch(ctx, &layout, "diagnose", 1)?;
-        let status_ticket = ctx.readback_buffer(&buffers.output, 0, STATUS_BYTES)?;
+        let status_ticket = if append_to_step {
+            None
+        } else {
+            Some(ctx.readback_buffer(&buffers.output, 0, STATUS_BYTES)?)
+        };
         let rgb_ticket = if device_source {
             None
         } else {
@@ -856,17 +942,20 @@ fn run_frame(
         #[cfg(test)]
         inject_appearance_fault(ctx, cancel, fault);
         cancel.check()?;
-        let submission = ctx.submit()?;
-        ctx.wait(submission, Some(Duration::from_secs(30)))?;
-        cancel.check()?;
-        let status = ctx.map_readback(&status_ticket)?;
-        validate_status(&status)?;
+        if let Some(ticket) = status_ticket {
+            let submission = ctx.submit()?;
+            ctx.wait(submission, Some(Duration::from_secs(30)))?;
+            cancel.check()?;
+            let status = ctx.map_readback(&ticket)?;
+            validate_status(&status)?;
+        }
         let corrected = if let Some(ticket) = rgb_ticket {
             decode_rgb(&ctx.map_readback(&ticket)?, cancel)?
         } else {
             Vec::new()
         };
         let adjoint = adjoint.map(|adjoint| AppearanceVjpFrame {
+            append_to_step,
             buffers,
             forward: layout,
             adjoint,
@@ -905,7 +994,7 @@ impl AppearanceVjpFrame {
         if result.is_err() {
             ctx.abandon_unsubmitted_pending();
         }
-        result
+        result.map(|_| ())
     }
 
     fn admit(
@@ -918,10 +1007,11 @@ impl AppearanceVjpFrame {
     ) -> Result<u64, DomainError> {
         cancel.check()?;
         let pending = ctx.pending_resource_counts();
-        if pending.commands != 0
-            || pending.buffers != 0
-            || pending.textures != 0
-            || pending.stagings != 0
+        if !self.append_to_step
+            && (pending.commands != 0
+                || pending.buffers != 0
+                || pending.textures != 0
+                || pending.stagings != 0)
         {
             return Err(error(
                 ErrorCode::InvalidState,
@@ -933,7 +1023,9 @@ impl AppearanceVjpFrame {
             + self.adjoint.grid_bytes
             + 36 * u64::from(self.ppisp);
         let grid_scratch = self.adjoint.grid_bytes * u64::from(self.forward.grid_shards);
-        let gpu_extra = output_read + grid_scratch + self.forward.rgb_bytes * u64::from(!device);
+        let gpu_extra = output_read * (1 + u64::from(self.append_to_step))
+            + grid_scratch
+            + self.forward.rgb_bytes * u64::from(!device);
         let accounting = ctx.resource_accounting();
         #[cfg(test)]
         let gpu_budget = if matches!(self.fault, Some(TestAppearanceFault::Budget)) {
@@ -961,7 +1053,7 @@ impl AppearanceVjpFrame {
         host_budget: u64,
         gpu_budget: u64,
         cancel: &CancelToken,
-    ) -> Result<(), DomainError> {
+    ) -> Result<Option<PendingAppearance>, DomainError> {
         #[cfg(test)]
         if matches!(self.fault, Some(TestAppearanceFault::Pending)) {
             let pending = allocate(ctx, "test-pending", 4, BufferUsage::STORAGE_COPY)?;
@@ -990,7 +1082,7 @@ impl AppearanceVjpFrame {
         grid_scratch: u64,
         device_gradients: Option<&BufferHandle>,
         cancel: &CancelToken,
-    ) -> Result<(), DomainError> {
+    ) -> Result<Option<PendingAppearance>, DomainError> {
         if let Some(device_gradients) = device_gradients {
             self.buffers.dispatch_grid(
                 ctx,
@@ -1054,17 +1146,59 @@ impl AppearanceVjpFrame {
                 self.forward.count,
             )?;
         }
-        let ppisp_ticket = if self.ppisp {
+        if self.ppisp {
             self.buffers
                 .dispatch(ctx, &self.forward, "ppisp_vjp_reduce", 10)?;
+        }
+        let ppisp_ticket = if self.ppisp && !self.append_to_step {
             Some(ctx.readback_buffer(&self.buffers.output, self.adjoint.ppisp_offset, 36)?)
         } else {
             None
         };
         let grid_ticket = grid
             .as_ref()
+            .filter(|_| !self.append_to_step)
             .map(|grid| ctx.readback_buffer(grid, 0, self.adjoint.grid_bytes))
             .transpose()?;
+        let ppisp_bytes = 36 * u64::from(self.ppisp);
+        let grid_offset = STATUS_BYTES + ppisp_bytes;
+        let publication_bytes = grid_offset + self.adjoint.grid_bytes;
+        if self.append_to_step {
+            let publication = allocate(
+                ctx,
+                "appearance-step-publication",
+                publication_bytes,
+                BufferUsage::STORAGE_COPY,
+            )?;
+            ctx.copy_buffer(&self.buffers.output, 0, &publication, 0, STATUS_BYTES)?;
+            if self.ppisp {
+                ctx.copy_buffer(
+                    &self.buffers.output,
+                    self.adjoint.ppisp_offset,
+                    &publication,
+                    STATUS_BYTES,
+                    ppisp_bytes,
+                )?;
+            }
+            if let Some(grid) = &grid {
+                ctx.copy_buffer(grid, 0, &publication, grid_offset, self.adjoint.grid_bytes)?;
+            }
+            #[cfg(test)]
+            inject_appearance_fault(ctx, cancel, self.fault);
+            cancel.check()?;
+            return Ok(Some(PendingAppearance {
+                publication,
+                bytes: publication_bytes,
+                ppisp_bytes,
+                slot: self.slot,
+                grid_slot: self.grid_slot,
+                #[cfg(test)]
+                invalid_q1_status: matches!(
+                    self.fault,
+                    Some(TestAppearanceFault::InvalidPublication)
+                ),
+            }));
+        }
         let status = ctx.readback_buffer(&self.buffers.output, 0, STATUS_BYTES)?;
         let pixels = if device_gradients.is_some() {
             None
@@ -1081,7 +1215,8 @@ impl AppearanceVjpFrame {
         let submission = ctx.submit()?;
         ctx.wait(submission, Some(Duration::from_secs(30)))?;
         cancel.check()?;
-        validate_status(&ctx.map_readback(&status)?)?;
+        let publication = ctx.map_readback(&status)?;
+        validate_status(&publication[..STATUS_BYTES as usize])?;
         let data = pixels
             .map(|ticket| ctx.map_readback(&ticket))
             .transpose()?
@@ -1096,8 +1231,6 @@ impl AppearanceVjpFrame {
             .as_chunks::<4>()
             .0
             .iter()
-            .chain(ppisp.as_deref().unwrap_or_default().as_chunks::<4>().0)
-            .chain(grid.as_deref().unwrap_or_default().as_chunks::<4>().0)
             .any(|word| !f32::from_le_bytes(*word).is_finite())
         {
             return Err(error(
@@ -1105,24 +1238,14 @@ impl AppearanceVjpFrame {
                 "appearance VJP produced a nonfinite gradient",
             ));
         }
-        if let Some(ppisp) = ppisp {
-            let delta = std::array::from_fn(|index| f32::from_bits(word(&ppisp, index)));
-            appearance.accumulate_ppisp_slot_delta(self.slot, &delta)?;
-        }
-        if let Some(grid) = grid {
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(grid.len() / 4)
-                .map_err(|_| error(ErrorCode::AllocationFailed, "grid gradient reserve failed"))?;
-            values.extend(
-                grid.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(f32::from_le_bytes),
-            );
-            appearance.scatter_grid_grad_for_slot(self.grid_slot, &values, cancel)?;
-        }
+        stage_parameter_gradients(
+            appearance,
+            self.slot,
+            self.grid_slot,
+            ppisp.as_deref(),
+            grid.as_deref(),
+            cancel,
+        )?;
         let ts_offset = self.forward.count as usize * 3;
         for (index, gradient) in gradients.iter_mut().enumerate() {
             if index.is_multiple_of(1024) {
@@ -1143,8 +1266,50 @@ impl AppearanceVjpFrame {
                 gradient.alpha = f64::from(alpha);
             }
         }
-        Ok(())
+        Ok(None)
     }
+}
+
+fn stage_parameter_gradients(
+    appearance: &mut NativeDefaultAppearance,
+    slot: usize,
+    grid_slot: usize,
+    ppisp: Option<&[u8]>,
+    grid: Option<&[u8]>,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    if ppisp
+        .unwrap_or_default()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .chain(grid.unwrap_or_default().as_chunks::<4>().0)
+        .any(|word| !f32::from_le_bytes(*word).is_finite())
+    {
+        return Err(error(
+            ErrorCode::ValueOutOfRange,
+            "appearance VJP produced a nonfinite gradient",
+        ));
+    }
+    if let Some(ppisp) = ppisp {
+        let delta = std::array::from_fn(|index| f32::from_bits(word(ppisp, index)));
+        appearance.accumulate_ppisp_slot_delta(slot, &delta)?;
+    }
+    if let Some(grid) = grid {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(grid.len() / 4)
+            .map_err(|_| error(ErrorCode::AllocationFailed, "grid gradient reserve failed"))?;
+        values.extend(
+            grid.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes),
+        );
+        appearance.scatter_grid_grad_for_slot(grid_slot, &values, cancel)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

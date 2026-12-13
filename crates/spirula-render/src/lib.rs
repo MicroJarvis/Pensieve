@@ -48,7 +48,9 @@ pub use forward::{
 };
 pub use gpu_compositing::{CompositeMetrics, DeviceCompositeImage, GpuCompositor};
 pub use gpu_projection_vjp::{GpuProjectionVjp, GpuProjectionVjpOptions, ProjectionVjpMetrics};
-pub use gpu_raster_score::{GpuRasterScore, GpuRasterScoreOptions, RasterScoreMetrics};
+pub use gpu_raster_score::{
+    EncodedRasterScore, GpuRasterScore, GpuRasterScoreOptions, RasterScoreMetrics,
+};
 pub use gpu_raster_vjp::{
     GPU_GRADIENT_STRATEGY, GpuBackward, GpuBackwardOutput, GpuRasterVjp, GpuRasterVjpOptions,
     GpuRasterVjpOutput, RasterPixelGradients, RasterVjpMetrics, RefinementStat,

@@ -52,6 +52,56 @@ pub struct RasterScoreMetrics {
 
 pub struct GpuRasterScore;
 
+pub struct EncodedRasterScore {
+    output: BufferHandle,
+    count: u32,
+    mode: DensifyAccumMode,
+    identity: ScoreMapIdentity,
+    extent: (u32, u32),
+    peak: u64,
+    retained: u64,
+}
+
+impl EncodedRasterScore {
+    pub fn bytes(&self) -> u64 {
+        (u64::from(self.count) + 1) * 32
+    }
+
+    pub fn decode_host_bytes(&self) -> u64 {
+        self.retained
+    }
+
+    pub fn append(
+        &self,
+        ctx: &mut GpuContext,
+        publication: &BufferHandle,
+        offset: u64,
+    ) -> Result<(), DomainError> {
+        ctx.copy_buffer(&self.output, 0, publication, offset, self.bytes())
+    }
+
+    pub fn decode(
+        self,
+        bytes: &[u8],
+        cancel: &CancelToken,
+    ) -> Result<RasterScoreOutput, DomainError> {
+        let output = decode(
+            bytes,
+            self.count,
+            self.mode,
+            self.identity,
+            self.extent.0,
+            self.extent.1,
+            self.peak,
+            self.retained,
+            cancel,
+        )?;
+        output.validate(self.count as usize)?;
+        cancel.check()?;
+        Ok(output)
+    }
+}
+
 pub(crate) enum RasterScoreInput<'a> {
     Host(&'a [f32]),
     DeviceAdjoints {
@@ -97,6 +147,52 @@ impl GpuRasterScore {
         options: GpuRasterScoreOptions,
         cancel: &CancelToken,
     ) -> Result<(RasterScoreOutput, RasterScoreMetrics), DomainError> {
+        let pending = ctx.pending_resource_counts();
+        let result = (|| {
+            let (score, mut metrics) = Self::encode_saved(
+                ctx,
+                request,
+                state,
+                retained_input,
+                score_map,
+                mode,
+                identity,
+                options,
+                false,
+                cancel,
+            )?;
+            let ticket = ctx.readback_buffer(&score.output, 0, score.bytes())?;
+            let sync = Instant::now();
+            let submission = ctx.submit()?;
+            ctx.wait(submission, Some(Duration::from_secs(30)))?;
+            let bytes = ctx.map_readback(&ticket)?;
+            metrics.sync_ns = sync.elapsed().as_nanos();
+            Ok((score.decode(&bytes, cancel)?, metrics))
+        })();
+        if result.is_err()
+            && pending.commands == 0
+            && pending.buffers == 0
+            && pending.stagings == 0
+            && pending.textures == 0
+        {
+            ctx.abandon_unsubmitted_pending();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_saved(
+        ctx: &mut GpuContext,
+        request: RenderInput<'_>,
+        state: SavedForward<'_>,
+        retained_input: Option<&RetainedRasterInput>,
+        score_map: RasterScoreInput<'_>,
+        mode: DensifyAccumMode,
+        identity: ScoreMapIdentity,
+        options: GpuRasterScoreOptions,
+        append_to_step: bool,
+        cancel: &CancelToken,
+    ) -> Result<(EncodedRasterScore, RasterScoreMetrics), DomainError> {
         cancel.check()?;
         identity.validate()?;
         request.validate()?;
@@ -267,10 +363,11 @@ impl GpuRasterScore {
             ));
         }
         let pending = ctx.pending_resource_counts();
-        if pending.commands != 0
-            || pending.buffers != 0
-            || pending.stagings != 0
-            || pending.textures != 0
+        if !append_to_step
+            && (pending.commands != 0
+                || pending.buffers != 0
+                || pending.stagings != 0
+                || pending.textures != 0)
         {
             return Err(error(
                 ErrorCode::InvalidArgument,
@@ -390,7 +487,8 @@ impl GpuRasterScore {
             encode_ns: 0,
             sync_ns: 0,
         };
-        let result = execute(
+        let start = Instant::now();
+        let output = encode(
             ctx,
             n as u32,
             m as u32,
@@ -399,23 +497,26 @@ impl GpuRasterScore {
             mode as u32,
             input,
             output_bytes,
-            mode,
-            identity,
-            width,
-            height,
-            host_peak,
-            retained,
-            metrics,
             cancel,
-        );
-        if result.is_err() {
-            ctx.abandon_unsubmitted_pending();
-        }
-        let (output, metrics) = result?;
-        output.validate(request.count())?;
+        )?;
+        let metrics = RasterScoreMetrics {
+            encode_ns: start.elapsed().as_nanos(),
+            ..metrics
+        };
         let _ = tiles;
         cancel.check()?;
-        Ok((output, metrics))
+        Ok((
+            EncodedRasterScore {
+                output,
+                count: n as u32,
+                mode,
+                identity,
+                extent: (width, height),
+                peak: host_peak,
+                retained,
+            },
+            metrics,
+        ))
     }
 }
 
@@ -434,7 +535,7 @@ fn buffer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute(
+fn encode(
     ctx: &mut GpuContext,
     n: u32,
     m: u32,
@@ -443,16 +544,8 @@ fn execute(
     mode: u32,
     input: RasterInput<'_>,
     output_bytes: u64,
-    accum_mode: DensifyAccumMode,
-    identity: ScoreMapIdentity,
-    width: u32,
-    height: u32,
-    peak: u64,
-    retained: u64,
-    mut metrics: RasterScoreMetrics,
     cancel: &CancelToken,
-) -> Result<(RasterScoreOutput, RasterScoreMetrics), DomainError> {
-    let start = Instant::now();
+) -> Result<BufferHandle, DomainError> {
     cancel.check()?;
     let mut pipelines = Vec::with_capacity(2);
     for entry in ["clear", "raster_score"] {
@@ -502,18 +595,7 @@ fn execute(
         output_bytes,
         invocations,
     )?;
-    let ticket = ctx.readback_buffer(&output, 0, output_bytes)?;
-    metrics.encode_ns = start.elapsed().as_nanos();
-    let sync = Instant::now();
-    let submission = ctx.submit()?;
-    ctx.wait(submission, Some(Duration::from_secs(30)))?;
-    let bytes = ctx.map_readback(&ticket)?;
-    metrics.sync_ns = sync.elapsed().as_nanos();
-    cancel.check()?;
-    let decoded = decode(
-        &bytes, n, accum_mode, identity, width, height, peak, retained, cancel,
-    )?;
-    Ok((decoded, metrics))
+    Ok(output)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -82,9 +82,175 @@ impl GpuContext {
             submitted: false,
         })
     }
+
+    /// Admit an idle queue before recording projection and its consumers.
+    /// On success, unsubmitted consumers remain queued for the step owner.
+    /// On error, only commands from this recording are discarded. Submitted
+    /// resources remain owned by the context until completion or device loss.
+    #[doc(hidden)]
+    pub fn encode_training_commands<T>(
+        &mut self,
+        cancel: &CancelToken,
+        encode: impl FnOnce(&mut TrainingRecording<'_>) -> Result<T, DomainError>,
+    ) -> Result<T, DomainError> {
+        let mut recording = self.begin_training_recording(0, cancel)?;
+        let result = encode(&mut recording)?;
+        cancel.check()?;
+        recording.submitted = true;
+        Ok(result)
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_verified_tile_emission<T>(
+        &mut self,
+        pipelines: TileEmissionPipelines<'_>,
+        records: (&BufferHandle, u64),
+        geometry: [u32; 4],
+        metadata: (&BufferHandle, u64),
+        max_additional_bytes: u64,
+        admit: impl FnOnce(&[u8], u32) -> Result<T, DomainError>,
+        cancel: &CancelToken,
+    ) -> Result<(T, BufferHandle), DomainError> {
+        self.encode_training_commands(cancel, |recording| {
+            recording.encode_verified_tile_emission(
+                pipelines,
+                records,
+                geometry,
+                metadata,
+                max_additional_bytes,
+                admit,
+                cancel,
+            )
+        })
+    }
 }
 
 impl TrainingRecording<'_> {
+    #[doc(hidden)]
+    pub fn context(&mut self) -> &mut GpuContext {
+        self.ctx
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_verified_tile_emission<T>(
+        &mut self,
+        pipelines: TileEmissionPipelines<'_>,
+        records: (&BufferHandle, u64),
+        geometry: [u32; 4],
+        metadata: (&BufferHandle, u64),
+        max_additional_bytes: u64,
+        admit: impl FnOnce(&[u8], u32) -> Result<T, DomainError>,
+        cancel: &CancelToken,
+    ) -> Result<(T, BufferHandle), DomainError> {
+        let [sources, tile_size, tiles_x, cutoff] = geometry;
+        let (records, record_bytes) = records;
+        if sources == 0
+            || tile_size == 0
+            || tiles_x == 0
+            || !(0.0..=1.0).contains(&f32::from_bits(cutoff))
+            || !matches!(metadata.1, 20 | 24)
+            || record_bytes < u64::from(sources) * PROJECTED_ROW_BYTES
+            || !(record_bytes - u64::from(sources) * PROJECTED_ROW_BYTES)
+                .is_multiple_of(u64::from(sources) * 4)
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "invalid projected tile geometry",
+            ));
+        }
+        cancel.check()?;
+        self.max_additional_bytes = max_additional_bytes;
+        let ctx = &mut *self.ctx;
+        let count_bytes = u64::from(sources) * 4;
+        let packet_bytes = metadata.1 + 8;
+        let verification_bytes = count_bytes + 2 * packet_bytes + 40;
+        if verification_bytes > max_additional_bytes {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "projected tile verification exceeds recording budget",
+            ));
+        }
+        let verifier = verification_pipeline(ctx, pipelines.emit, "validate_tile_emission")?;
+        let reduce = verification_pipeline(ctx, pipelines.emit, "reduce_tile_verification")?;
+        let uniform = params(ctx, geometry)?;
+        let counts = buffer(
+            ctx,
+            "verified-tile-counts",
+            count_bytes,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        let status = buffer(
+            ctx,
+            "tile-verification-status",
+            8,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        ctx.dispatch_projection_tiles(
+            &verifier,
+            &uniform,
+            records,
+            &counts,
+            record_bytes,
+            count_bytes,
+            sources,
+        )?;
+        ctx.dispatch_projection_tiles(&reduce, &uniform, &counts, &status, count_bytes, 8, 64)?;
+        let packet = buffer(
+            ctx,
+            "verified-projection",
+            packet_bytes,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        ctx.copy_buffer(metadata.0, 0, &packet, 0, metadata.1)?;
+        ctx.copy_buffer(&status, 0, &packet, metadata.1, 8)?;
+        let ticket = ctx.readback_buffer(&packet, 0, packet_bytes)?;
+        cancel.check()?;
+        let submission = ctx.submit()?;
+        ctx.wait(submission, Some(Duration::from_secs(30)))?;
+        cancel.check()?;
+        let data = ctx.map_readback(&ticket)?;
+        let (data, status_words) = data.split_at(metadata.1 as usize);
+        let word = |offset| {
+            u32::from_le_bytes(
+                status_words[offset..offset + 4]
+                    .try_into()
+                    .expect("status word"),
+            )
+        };
+        let bad_source = word(0);
+        if bad_source != u32::MAX {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                &format!(
+                    "projected tile count does not match emission geometry at source {bad_source}"
+                ),
+            ));
+        }
+        let pairs = word(4);
+        let admitted = admit(data, pairs)?;
+        drop(ticket);
+        drop(packet);
+        drop(status);
+        drop(counts);
+        drop(uniform);
+        let layout = TileEmissionLayout {
+            sources,
+            checked_pairs: pairs,
+            pair_capacity: pairs,
+            tile_size,
+            tiles_x,
+            cutoff: f32::from_bits(cutoff),
+        };
+        let intersections = if pairs == 0 {
+            buffer(self.ctx, "intersections", 8, BufferUsage::STORAGE_COPY)?
+        } else {
+            self.encode_tile_emission(pipelines, records, layout, Some(record_bytes), cancel)?
+        };
+        Ok((admitted, intersections))
+    }
+
     pub fn record_tile_emission(
         &mut self,
         pipelines: TileEmissionPipelines<'_>,
@@ -98,7 +264,7 @@ impl TrainingRecording<'_> {
                 "training recording accepts one tile emission",
             ))
         } else {
-            self.encode_tile_emission(pipelines, records, layout, cancel)
+            self.encode_tile_emission(pipelines, records, layout, None, cancel)
                 .map(|intersections| self.intersections = Some(intersections))
         };
         if result.is_err() {
@@ -114,6 +280,7 @@ impl TrainingRecording<'_> {
         pipelines: TileEmissionPipelines<'_>,
         records: &BufferHandle,
         layout: TileEmissionLayout,
+        verified_record_bytes: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<BufferHandle, DomainError> {
         cancel.check()?;
@@ -158,7 +325,8 @@ impl TrainingRecording<'_> {
             .report()
             .ok_or_else(|| error(ErrorCode::DeviceLost, "missing device report"))?
             .device_limits;
-        if record_bytes.max(pair_bytes).max(offset_bytes)
+        let emission_input_bytes = verified_record_bytes.unwrap_or(record_bytes);
+        if emission_input_bytes.max(pair_bytes).max(offset_bytes)
             > limits
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size)
@@ -176,7 +344,7 @@ impl TrainingRecording<'_> {
             if !ledger
                 .buffers
                 .get(&records.id())
-                .is_some_and(|entry| entry.usage.storage && entry.size == record_bytes)
+                .is_some_and(|entry| entry.usage.storage && entry.size == emission_input_bytes)
             {
                 return Err(error(
                     ErrorCode::InvalidArgument,
@@ -213,15 +381,17 @@ impl TrainingRecording<'_> {
                 layout.cutoff.to_bits(),
             ],
         )?;
-        verify_emission_records(
-            ctx,
-            pipelines.emit,
-            records,
-            record_bytes,
-            &emit_params,
-            &layout,
-            cancel,
-        )?;
+        if verified_record_bytes.is_none() {
+            verify_emission_records(
+                ctx,
+                pipelines.emit,
+                records,
+                record_bytes,
+                &emit_params,
+                &layout,
+                cancel,
+            )?;
+        }
         let intersections = buffer(ctx, "intersections", pair_bytes, BufferUsage::STORAGE_COPY)?;
         let offsets = buffer(ctx, "offsets", offset_bytes, BufferUsage::STORAGE_COPY)?;
         let totals = buffer(ctx, "block-totals", block_bytes, BufferUsage::STORAGE_COPY)?;
@@ -249,7 +419,7 @@ impl TrainingRecording<'_> {
         ctx.dispatch_resident_render(
             pipelines.emit,
             &emit_params,
-            (records, record_bytes),
+            (records, emission_input_bytes),
             (&intersections, pair_bytes),
             (&offsets, offset_bytes),
             layout.sources,
@@ -274,6 +444,26 @@ impl TrainingRecording<'_> {
     }
 }
 
+fn verification_pipeline(
+    ctx: &mut GpuContext,
+    emit: &ComputePipelineHandle,
+    entry: &str,
+) -> Result<ComputePipelineHandle, DomainError> {
+    let source = emit.tile_emission_source().ok_or_else(|| {
+        error(
+            ErrorCode::InvalidArgument,
+            "missing tile emission shader source",
+        )
+    })?;
+    ctx.obtain_compute_pipeline(ComputePipelineDesc {
+        source: source.to_owned(),
+        entry_point: entry.into(),
+        spec: emit.key().spec.clone(),
+        bind_layout_version: emit.key().bind_layout_version,
+        label: ResourceLabel::parse("spirula:gpu:pipeline:validate-tile-emission")?,
+    })
+}
+
 fn verify_emission_records(
     ctx: &mut GpuContext,
     emit: &ComputePipelineHandle,
@@ -283,19 +473,7 @@ fn verify_emission_records(
     layout: &TileEmissionLayout,
     cancel: &CancelToken,
 ) -> Result<(), DomainError> {
-    let source = emit.tile_emission_source().ok_or_else(|| {
-        error(
-            ErrorCode::InvalidArgument,
-            "missing tile emission shader source",
-        )
-    })?;
-    let verifier = ctx.obtain_compute_pipeline(ComputePipelineDesc {
-        source: source.to_owned(),
-        entry_point: "validate_tile_emission".into(),
-        spec: emit.key().spec.clone(),
-        bind_layout_version: emit.key().bind_layout_version,
-        label: ResourceLabel::parse("spirula:gpu:pipeline:validate-tile-emission")?,
-    })?;
+    let verifier = verification_pipeline(ctx, emit, "validate_tile_emission")?;
     let count_bytes = u64::from(layout.sources) * 4;
     let counts = buffer(
         ctx,

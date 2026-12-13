@@ -8,7 +8,7 @@ use crate::{
 use spirula_core::{CancelToken, DomainError, ErrorCode, mat3_row_major, quat_wxyz, vec3_array};
 use spirula_gpu::{
     BufferDesc, BufferHandle, BufferUsage, ComputePipelineDesc, ComputePipelineHandle, GpuContext,
-    ResourceLabel, SpecConstants,
+    ResourceLabel, SpecConstants, TrainingRecording,
 };
 use std::time::{Duration, Instant};
 const SOURCE: &str = concat!(
@@ -60,6 +60,7 @@ pub struct GpuTileBuilder;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RecordedRasterLimits {
+    pub append_consumers: bool,
     pub forward_tests: u64,
     pub macro_backward_visits: Option<u64>,
 }
@@ -305,7 +306,28 @@ impl GpuTileBuilder {
                 "projection tiles need a real GPU",
             ));
         }
-        let result = execute(context, request, options, grid, mask, device, cancel);
+        if device.1.is_some_and(|limits| limits.append_consumers) {
+            return context.encode_training_commands(cancel, |recording| {
+                execute(
+                    TileQueue::Recording(recording),
+                    request,
+                    options,
+                    grid,
+                    mask,
+                    device,
+                    cancel,
+                )
+            });
+        }
+        let result = execute(
+            TileQueue::Context(context),
+            request,
+            options,
+            grid,
+            mask,
+            device,
+            cancel,
+        );
         // Admission above and exclusive &mut guarantee that this removes only
         // this operation's unsubmitted commands. Accepted work stays context-owned.
         if result.is_err() {
@@ -399,8 +421,22 @@ fn wait_map(
     ctx.wait(submission, Some(Duration::from_secs(30)))?;
     ctx.map_readback(ticket)
 }
+enum TileQueue<'a, 'ctx> {
+    Context(&'a mut GpuContext),
+    Recording(&'a mut TrainingRecording<'ctx>),
+}
+
+impl TileQueue<'_, '_> {
+    fn context(&mut self) -> &mut GpuContext {
+        match self {
+            Self::Context(ctx) => ctx,
+            Self::Recording(recording) => recording.context(),
+        }
+    }
+}
+
 fn execute(
-    ctx: &mut GpuContext,
+    mut queue: TileQueue<'_, '_>,
     request: RenderInput<'_>,
     options: TileBuildOptions,
     (tx, ty): (u32, u32),
@@ -408,6 +444,7 @@ fn execute(
     device: (Option<DeviceModelRows<'_>>, Option<RecordedRasterLimits>),
     cancel: &CancelToken,
 ) -> Result<TileOutput, DomainError> {
+    let ctx = queue.context();
     let (device_rows, recorded_raster_limits) = device;
     let n = request.count() as u32;
     let device_scan = matches!(request, RenderInput::Resident(frame) if frame.device_radii);
@@ -454,11 +491,36 @@ fn execute(
                 0
             }
     };
-    preflight(ctx, options, first_peak)?;
     let report = ctx
         .report()
         .ok_or_else(|| error(ErrorCode::DeviceLost, "context", "missing device"))?;
     let max_storage = report.device_limits.max_storage_buffer_binding_size;
+    let batched = recorded_raster_limits.is_some_and(|limits| limits.append_consumers);
+    let verification_bytes = if batched {
+        u64::from(n) * 4 + COMPACT_SUMMARY_BYTES + 56
+    } else {
+        0
+    };
+    let ellipse_binning = device_scan && matches!(options.tile_size, 8 | 16);
+    let potential_spans = u64::from(n) * u64::from(ty) * 4;
+    let span_bytes = if batched
+        && ellipse_binning
+        && tx <= u32::from(u16::MAX)
+        && ty <= 1 << 24
+        && record_bytes + potential_spans <= max_storage.min(report.device_limits.max_buffer_size)
+        && (record_bytes + potential_spans) / 4 <= u64::from(u32::MAX)
+        && preflight(
+            ctx,
+            options,
+            first_peak + verification_bytes + potential_spans,
+        )
+        .is_ok()
+    {
+        potential_spans
+    } else {
+        0
+    };
+    preflight(ctx, options, first_peak + verification_bytes + span_bytes)?;
     if (record_bytes + 128).max(input_bytes).max(emit_input_bytes) > max_storage
         || input_bytes.max(emit_input_bytes) > report.device_limits.max_buffer_size
         || (mask.is_some() && input_bytes.max(emit_input_bytes) / 4 > u64::from(u32::MAX))
@@ -482,7 +544,8 @@ fn execute(
     header[17] = f64::from(camera.height());
     header[18] = f64::from(options.tile_size);
     header[19] = thresholds.alpha_cutoff;
-    header[20] = f64::from(u8::from(device_scan && matches!(options.tile_size, 8 | 16)));
+    header[20] = f64::from(u8::from(ellipse_binning && (!batched || span_bytes > 0)));
+    header[21] = if span_bytes > 0 { f64::from(ty) } else { 0.0 };
     for value in header {
         if value != 0.0 && (value as f32) == 0.0 {
             return Err(error(
@@ -568,7 +631,12 @@ fn execute(
     } else {
         (record_bytes, emit_input_bytes)
     };
-    let mut a = buffer(ctx, "tile-scan-a", a_bytes, BufferUsage::STORAGE_COPY)?;
+    let mut a = buffer(
+        ctx,
+        "tile-scan-a",
+        a_bytes + span_bytes,
+        BufferUsage::STORAGE_COPY,
+    )?;
     let legacy_scan = if device_scan {
         None
     } else {
@@ -592,7 +660,7 @@ fn execute(
             &project_pipe,
             &uniform,
             (rows.buffer, rows.bytes),
-            (&a, record_bytes),
+            (&a, record_bytes + span_bytes),
             (&source, input_bytes),
             n,
         )?;
@@ -614,12 +682,12 @@ fn execute(
         drop(uniform);
         drop(input);
         return finish_device(
-            ctx,
+            queue,
             frame,
             options,
             a,
             (tx, ty),
-            (compact_raster, recorded_raster_limits),
+            (compact_raster, recorded_raster_limits, span_bytes),
             cancel,
         );
     }
@@ -641,7 +709,15 @@ fn execute(
         drop(source);
         drop(uniforms);
         drop(input);
-        return finish_device(ctx, frame, options, a, (tx, ty), (false, None), cancel);
+        return finish_device(
+            TileQueue::Context(ctx),
+            frame,
+            options,
+            a,
+            (tx, ty),
+            (false, None, 0),
+            cancel,
+        );
     }
     let request = request.host()?;
     let sync = Instant::now();
@@ -805,16 +881,84 @@ fn execute(
 }
 
 fn finish_device(
-    ctx: &mut GpuContext,
+    mut queue: TileQueue<'_, '_>,
     request: &ResidentRenderFrame,
     options: TileBuildOptions,
     records: BufferHandle,
     (tiles_x, tiles_y): (u32, u32),
-    (compact_raster, recorded_raster_limits): (bool, Option<RecordedRasterLimits>),
+    (compact_raster, recorded_raster_limits, span_bytes): (bool, Option<RecordedRasterLimits>, u64),
     cancel: &CancelToken,
 ) -> Result<TileOutput, DomainError> {
     let count = request.count as u32;
     let record_bytes = u64::from(count) * (RECORD_WORDS * 4) as u64;
+    if let TileQueue::Recording(recording) = queue {
+        let limits = recorded_raster_limits.expect("batch raster limits");
+        let ctx = recording.context();
+        let projection = encode_projection_metadata(
+            ctx,
+            request,
+            options,
+            &records,
+            record_bytes,
+            compact_raster,
+        )?;
+        let local = pipeline(ctx, "scan_tile_counts")?;
+        let bases = pipeline(ctx, "scan_tile_blocks")?;
+        let emit = pipeline(ctx, "emit_tile_offsets")?;
+        let additional = options.max_gpu_bytes.saturating_sub(
+            record_bytes
+                + span_bytes
+                + u64::from(count) * 4
+                + CompactRasterLayout::bytes_for(count) * u64::from(compact_raster)
+                + projection.bytes,
+        );
+        let ((projection, compact_raster, pair_count, raster_tests), intersections) = recording
+            .encode_verified_tile_emission(
+                spirula_gpu::TileEmissionPipelines {
+                    scan_counts: &local,
+                    scan_blocks: &bases,
+                    emit: &emit,
+                },
+                (&records, record_bytes + span_bytes),
+                [count, options.tile_size, tiles_x, 0],
+                (&projection.metadata, projection.bytes),
+                additional,
+                |bytes, verified_pairs| {
+                    let metadata = decode_projection_metadata(
+                        count,
+                        options,
+                        compact_raster,
+                        (projection.radii, projection.slots),
+                        bytes,
+                        cancel,
+                    )?;
+                    admit_recorded_raster(limits, options.tile_size, metadata.2, metadata.3)?;
+                    if metadata.2 != verified_pairs {
+                        return Err(error(
+                            ErrorCode::IntegrityMismatch,
+                            "pair_count",
+                            "verified tile count differs from the projection summary",
+                        ));
+                    }
+                    Ok(metadata)
+                },
+                cancel,
+            )?;
+        record_projection_counts(recording.context(), compact_raster.as_ref(), count);
+        return Ok(TileOutput::Device(DeviceTiles {
+            projection,
+            compact_raster,
+            source_count: count,
+            records,
+            intersections,
+            pair_count,
+            bin_size: options.tile_size,
+            tiles_x,
+            tiles_y,
+            raster_tests,
+        }));
+    }
+    let ctx = queue.context();
     let (projection, compact_raster, pair_count, raster_tests) = read_projection_metadata(
         ctx,
         request,
@@ -824,23 +968,8 @@ fn finish_device(
         compact_raster,
         cancel,
     )?;
-    if let Some(limits) = recorded_raster_limits
-        && raster_tests > limits.forward_tests
-    {
-        return Err(error(
-            ErrorCode::AllocationFailed,
-            "raster_budget",
-            "recorded raster work exceeds capacity",
-        ));
-    }
-    if let Some(limit) = recorded_raster_limits.and_then(|limits| limits.macro_backward_visits)
-        && u64::from(pair_count) * u64::from(options.tile_size).pow(2) > limit
-    {
-        return Err(error(
-            ErrorCode::AllocationFailed,
-            "candidate_visits",
-            "recorded macro bins exceed the backward visit budget",
-        ));
+    if let Some(limits) = recorded_raster_limits {
+        admit_recorded_raster(limits, options.tile_size, pair_count, raster_tests)?;
     }
     let projection_bytes = projection.gpu_bytes()
         + compact_raster
@@ -991,15 +1120,46 @@ fn finish_device(
 
 type ProjectionMetadata = (ResidentProjection, Option<CompactRasterLayout>, u32, u64);
 
-fn read_projection_metadata(
+fn admit_recorded_raster(
+    limits: RecordedRasterLimits,
+    tile_size: u32,
+    pairs: u32,
+    raster_tests: u64,
+) -> Result<(), DomainError> {
+    if raster_tests > limits.forward_tests {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "raster_budget",
+            "recorded raster work exceeds capacity",
+        ));
+    }
+    if let Some(limit) = limits.macro_backward_visits
+        && u64::from(pairs) * u64::from(tile_size).pow(2) > limit
+    {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "candidate_visits",
+            "recorded macro bins exceed the backward visit budget",
+        ));
+    }
+    Ok(())
+}
+
+struct EncodedProjectionMetadata {
+    metadata: BufferHandle,
+    bytes: u64,
+    slots: Option<BufferHandle>,
+    radii: Option<BufferHandle>,
+}
+
+fn encode_projection_metadata(
     ctx: &mut GpuContext,
     request: &ResidentRenderFrame,
     options: TileBuildOptions,
     records: &BufferHandle,
     record_bytes: u64,
     compact_raster: bool,
-    cancel: &CancelToken,
-) -> Result<ProjectionMetadata, DomainError> {
+) -> Result<EncodedProjectionMetadata, DomainError> {
     let count = request.count as u32;
     let metadata_bytes = if compact_raster {
         COMPACT_SUMMARY_BYTES
@@ -1117,6 +1277,29 @@ fn read_projection_metadata(
         )?;
         None
     };
+    Ok(EncodedProjectionMetadata {
+        metadata,
+        bytes: metadata_bytes,
+        slots,
+        radii,
+    })
+}
+
+fn read_projection_metadata(
+    ctx: &mut GpuContext,
+    request: &ResidentRenderFrame,
+    options: TileBuildOptions,
+    records: &BufferHandle,
+    record_bytes: u64,
+    compact_raster: bool,
+    cancel: &CancelToken,
+) -> Result<ProjectionMetadata, DomainError> {
+    let EncodedProjectionMetadata {
+        metadata,
+        bytes: metadata_bytes,
+        slots,
+        radii,
+    } = encode_projection_metadata(ctx, request, options, records, record_bytes, compact_raster)?;
     let timing = ctx.stage_timing_active();
     let copy_started = timing.then(Instant::now);
     let ticket = ctx.readback_buffer(&metadata, 0, metadata_bytes)?;
@@ -1140,9 +1323,43 @@ fn read_projection_metadata(
     }
     drop(ticket);
     drop(metadata);
-    drop(parameters);
     let decode_started = timing.then(Instant::now);
-    let summary = if compact_raster { &bytes[..20] } else { &bytes };
+    let count = request.count as u32;
+    let result = decode_projection_metadata(
+        count,
+        options,
+        compact_raster,
+        (radii, slots),
+        &bytes,
+        cancel,
+    )?;
+    record_projection_counts(ctx, result.1.as_ref(), count);
+    if let Some(start) = decode_started {
+        ctx.record_host_stage_timing("projection_metadata_decode", start);
+    }
+    Ok(result)
+}
+
+fn record_projection_counts(
+    ctx: &mut GpuContext,
+    layout: Option<&CompactRasterLayout>,
+    count: u32,
+) {
+    if let Some(layout) = layout {
+        ctx.record_stage_work_count("raster_gradient_visible_rows", layout.visible);
+        ctx.record_stage_work_count("raster_gradient_source_rows", count);
+    }
+}
+
+fn decode_projection_metadata(
+    count: u32,
+    options: TileBuildOptions,
+    compact_raster: bool,
+    (radii, slots): (Option<BufferHandle>, Option<BufferHandle>),
+    bytes: &[u8],
+    cancel: &CancelToken,
+) -> Result<ProjectionMetadata, DomainError> {
+    let summary = if compact_raster { &bytes[..20] } else { bytes };
     let (rows, total) = summary.split_at(summary.len() - 4);
     let pair_count = u32::from_le_bytes(total.try_into().expect("pair count word"));
     options.pair_preflight(pair_count.into(), count as usize)?;
@@ -1166,15 +1383,10 @@ fn read_projection_metadata(
                         "visible count exceeds source count",
                     ));
                 }
-                ctx.record_stage_work_count("raster_gradient_visible_rows", visible);
-                ctx.record_stage_work_count("raster_gradient_source_rows", count);
                 Ok(CompactRasterLayout::new(slots, count, visible))
             })
             .transpose()?;
         cancel.check()?;
-        if let Some(start) = decode_started {
-            ctx.record_host_stage_timing("projection_metadata_decode", start);
-        }
         return Ok((
             ResidentProjection::Gpu(radii, count as usize),
             compact_raster,
@@ -1198,9 +1410,6 @@ fn read_projection_metadata(
         }
         raster_tests += u64::from(u32::from_le_bytes(words[2]));
     }
-    if let Some(start) = decode_started {
-        ctx.record_host_stage_timing("projection_metadata_decode", start);
-    }
     Ok((
         ResidentProjection::Host(radii),
         None,
@@ -1216,6 +1425,10 @@ fn invalid_projection(index: usize, status: u32) -> DomainError {
         format!("GPU projection rejected resident source {index} with status {status}"),
     )
 }
+
+#[cfg(test)]
+#[path = "c06_projection_replay.rs"]
+mod c06_projection_replay;
 
 #[cfg(test)]
 mod tests {
@@ -1398,26 +1611,89 @@ mod tests {
                 .flatten()
                 .flat_map(|word| word.to_le_bytes())
                 .collect();
-            for recorded in [false, true] {
-                ctx.upload_buffer(&records, 0, &data).unwrap();
-                let TileOutput::Device(tiles) = finish_device(
-                    &mut ctx,
-                    &request,
-                    options,
-                    records.clone(),
-                    (3, 2),
-                    (
-                        true,
-                        recorded.then_some(RecordedRasterLimits {
-                            forward_tests: options.max_pairs * u64::from(tile).pow(2),
-                            macro_backward_visits: None,
-                        }),
-                    ),
-                    &CancelToken::new(),
-                )
-                .unwrap() else {
+            let span_data: Vec<_> = rows
+                .iter()
+                .flat_map(|row| [row[10] | row[12] << 16; 2])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let span_bytes = span_data.len() as u64;
+            let stored = buffer(
+                &mut ctx,
+                "scan-test-with-spans",
+                bytes + span_bytes,
+                BufferUsage::STORAGE_COPY,
+            )
+            .unwrap();
+            for recorded in [None, Some(false), Some(true)] {
+                let (records, span_bytes) = if recorded == Some(true) {
+                    ctx.upload_buffer(&stored, bytes, &span_data).unwrap();
+                    (&stored, span_bytes)
+                } else {
+                    (&records, 0)
+                };
+                ctx.upload_buffer(records, 0, &data).unwrap();
+                let limits = recorded.map(|append_consumers| RecordedRasterLimits {
+                    append_consumers,
+                    forward_tests: options.max_pairs * u64::from(tile).pow(2),
+                    macro_backward_visits: None,
+                });
+                let cancel = CancelToken::new();
+                fn finish(
+                    queue: TileQueue<'_, '_>,
+                    request: &ResidentRenderFrame,
+                    options: TileBuildOptions,
+                    records: &BufferHandle,
+                    layout: (Option<RecordedRasterLimits>, u64),
+                    cancel: &CancelToken,
+                ) -> Result<TileOutput, DomainError> {
+                    let (limits, span_bytes) = layout;
+                    finish_device(
+                        queue,
+                        request,
+                        options,
+                        records.clone(),
+                        (3, 2),
+                        (true, limits, span_bytes),
+                        cancel,
+                    )
+                }
+                let before;
+                let result = if recorded == Some(true) {
+                    let submission = ctx.submit().unwrap();
+                    ctx.wait(submission, Some(Duration::from_secs(30))).unwrap();
+                    before = ctx.work_counters();
+                    ctx.encode_training_commands(&cancel, |recording| {
+                        finish(
+                            TileQueue::Recording(recording),
+                            &request,
+                            options,
+                            records,
+                            (limits, span_bytes),
+                            &cancel,
+                        )
+                    })
+                } else {
+                    before = ctx.work_counters();
+                    finish(
+                        TileQueue::Context(&mut ctx),
+                        &request,
+                        options,
+                        records,
+                        (limits, span_bytes),
+                        &cancel,
+                    )
+                };
+                let TileOutput::Device(tiles) = result.unwrap() else {
                     panic!("resident tiles");
                 };
+                if recorded == Some(true) {
+                    let work = ctx.work_counters().since(before);
+                    assert_eq!(
+                        (work.submissions, work.waits, work.readback_maps),
+                        (1, 1, 1)
+                    );
+                    assert_eq!(work.readback_bytes, COMPACT_SUMMARY_BYTES + 8);
+                }
                 assert_eq!(tiles.pair_count as usize, expected.len() / 2);
                 if expected.is_empty() {
                     assert_eq!(tiles.compact_raster.as_ref().unwrap().visible, 0);
@@ -1444,6 +1720,84 @@ mod tests {
                             .eq(expected.iter().copied())
                     );
                     assert_eq!(ctx.map_readback(&original).unwrap(), data);
+                }
+            }
+            if let Some(&source) = sources.first() {
+                ctx.upload_buffer(&stored, 0, &data).unwrap();
+                ctx.upload_buffer(&stored, bytes, &span_data).unwrap();
+                ctx.upload_buffer(
+                    &stored,
+                    bytes + source as u64 * 8,
+                    &(4_u32 << 16).to_le_bytes(),
+                )
+                .unwrap();
+                let cancel = CancelToken::new();
+                let submission = ctx.submit().unwrap();
+                ctx.wait(submission, Some(Duration::from_secs(30))).unwrap();
+                let failure = ctx
+                    .encode_training_commands(&cancel, |recording| {
+                        finish_device(
+                            TileQueue::Recording(recording),
+                            &request,
+                            options,
+                            stored.clone(),
+                            (3, 2),
+                            (
+                                true,
+                                Some(RecordedRasterLimits {
+                                    append_consumers: true,
+                                    forward_tests: u64::MAX,
+                                    macro_backward_visits: None,
+                                }),
+                                span_bytes,
+                            ),
+                            &cancel,
+                        )
+                    })
+                    .err()
+                    .expect("a stored span outside its projected row must be rejected");
+                assert_eq!(failure.code(), ErrorCode::IntegrityMismatch);
+                assert_eq!(ctx.pending_resource_counts().commands, 0);
+            }
+            if let Some(&source) = sources.first() {
+                let limits = |forward_tests| RecordedRasterLimits {
+                    append_consumers: true,
+                    forward_tests,
+                    macro_backward_visits: None,
+                };
+                for (changed, budget, code) in [
+                    (false, 1, ErrorCode::AllocationFailed),
+                    (true, u64::MAX, ErrorCode::IntegrityMismatch),
+                ] {
+                    ctx.upload_buffer(&records, 0, &data).unwrap();
+                    if changed {
+                        ctx.upload_buffer(
+                            &records,
+                            ((source * RECORD_WORDS + 14) * 4) as u64,
+                            &1_u32.to_le_bytes(),
+                        )
+                        .unwrap();
+                    }
+                    let cancel = CancelToken::new();
+                    let submission = ctx.submit().unwrap();
+                    ctx.wait(submission, Some(Duration::from_secs(30))).unwrap();
+                    let failure = ctx
+                        .encode_training_commands(&cancel, |recording| {
+                            finish_device(
+                                TileQueue::Recording(recording),
+                                &request,
+                                options,
+                                records.clone(),
+                                (3, 2),
+                                (true, Some(limits(budget)), 0),
+                                &cancel,
+                            )
+                        })
+                        .err()
+                        .expect("tile admission must fail");
+                    assert_eq!(failure.code(), code);
+                    assert_eq!(ctx.pending_resource_counts().commands, 0);
+                    assert_eq!(ctx.retained_submission_count(), 0);
                 }
             }
         }
@@ -1508,12 +1862,44 @@ mod tests {
         let data = words.map(u32::to_le_bytes);
         ctx.upload_buffer(&records, 0, data.as_flattened()).unwrap();
         ctx.upload_buffer(&candidate, 0, &[9; 4]).unwrap();
+        let verify = |ctx: &mut GpuContext| {
+            ctx.encode_verified_tile_emission(
+                pipelines(&counts),
+                (&records, 68),
+                [1, 16, 1, 0],
+                (&records, 20),
+                0,
+                |_, _| -> Result<(), DomainError> {
+                    panic!("rejected recording must not reach admission")
+                },
+                &cancel,
+            )
+            .err()
+            .expect("recording must be rejected")
+        };
         let pending = ctx.pending_resource_counts();
+        let work = ctx.work_counters();
         assert!(ctx.begin_training_recording(1024, &cancel).is_err());
+        assert_eq!(verify(&mut ctx).code(), ErrorCode::InvalidState);
         assert_eq!(ctx.pending_resource_counts(), pending);
+        assert_eq!(ctx.work_counters(), work);
         let initial = ctx.submit().unwrap();
         assert!(ctx.begin_training_recording(1024, &cancel).is_err());
+        let retained = ctx.pending_resource_counts();
+        assert_eq!(ctx.retained_submission_count(), 1);
+        ctx.inject_next_wait_timeout();
+        assert_eq!(
+            ctx.wait(initial, Some(Duration::from_secs(30)))
+                .unwrap_err()
+                .code(),
+            ErrorCode::SubmitFailed
+        );
+        assert_eq!(verify(&mut ctx).code(), ErrorCode::InvalidState);
+        assert_eq!(ctx.pending_resource_counts(), retained);
+        assert_eq!(ctx.retained_submission_count(), 1);
         ctx.wait(initial, Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(verify(&mut ctx).code(), ErrorCode::AllocationFailed);
+        assert_eq!(ctx.retained_submission_count(), 0);
         let clean = ctx.pending_resource_counts();
         let queued = ctx.work_counters();
 

@@ -61,7 +61,11 @@ and an independent Metal timeline.
 appearance forward and replay and reads loss gradients directly during VJP.
 [C02](docs/phase-5/c02-gpu-appearance.md) adds opt-in GPU appearance forward
 with packed Raw RGB16 and C03 covers device replay and Appearance VJP.
-[C04](docs/phase-5/c04-q1-device-chain.md) connects the resident Q1 loss, appearance, refinement scores and split update. C05 adds the approved batch recording contract. C06 is next in the compute queue.
+[C04](docs/phase-5/c04-q1-device-chain.md) connects resident Q1 loss, appearance,
+refinement scores and split update. [C05](docs/phase-5/c05-recording-contract.md)
+adds the recording contract. [C06](docs/phase-5/c06-batched-step.md) batches the
+resident Q1 training step and validates unified readback before publication. C07
+is next in the compute queue.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

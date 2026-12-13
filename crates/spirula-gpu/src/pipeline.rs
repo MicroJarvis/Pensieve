@@ -1046,6 +1046,7 @@ impl GpuContext {
                     | "projection_reduce_metadata"
                     | "scan_tile_blocks"
                     | "validate_tile_emission"
+                    | "reduce_tile_verification"
             )
         {
             return Err(inp(

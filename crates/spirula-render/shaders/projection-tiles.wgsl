@@ -58,11 +58,18 @@ fn project_resident(@builtin(global_invocation_id) gid:vec3<u32>){
   let mean = vec2<f32>(bitcast<f32>(dst[o]), bitcast<f32>(dst[o+1u]));
   let cov = vec3<f32>(bitcast<f32>(dst[o+6u]), bitcast<f32>(dst[o+7u]), bitcast<f32>(dst[o+8u]));
   let ellipse = ellipse_support(cov, bitcast<f32>(dst[o+9u]), camera_words[19u]);
-  if ellipse.w > 0.0 {
+  let span_rows = u32(bitcast<f32>(camera[21u]));
+  if ellipse.w > 0.0 || span_rows > 0u {
    var count = 0u;
    let columns = vec2<u32>(dst[o+10u], dst[o+12u]);
    for (var row_index = dst[o+11u]; row_index < dst[o+13u]; row_index++) {
-    let span = ellipse_columns(ellipse, mean, row_index, columns, camera_words[18u]);
+    var span = columns;
+    if ellipse.w > 0.0 {
+     span = ellipse_columns(ellipse, mean, row_index, columns, camera_words[18u]);
+    }
+    if span_rows > 0u {
+     dst[p.count*17u+i*span_rows+row_index] = span.x | (span.y << 16u);
+    }
     count += span.y - span.x;
    }
    dst[o+14u] = min(count, 0x80000000u);
@@ -363,12 +370,21 @@ fn emit(@builtin(global_invocation_id) gid:vec3<u32>){
 }
 
 fn emission_ellipse(offset:u32)->vec4<f32> {
- if p.masked == 0u { return vec4<f32>(0.0); }
+ if p.masked == 0u || stored_span_rows() > 0u { return vec4<f32>(0.0); }
  let cov = vec3<f32>(f(offset+6u), f(offset+7u), f(offset+8u));
  return ellipse_support(cov, f(offset+9u), bitcast<f32>(p.masked));
 }
 
+fn stored_span_rows()->u32 {
+ return (arrayLength(&src) - p.count*17u) / p.count;
+}
+
 fn emission_columns(offset:u32, row_index:u32, ellipse:vec4<f32>)->vec2<u32> {
+ let span_rows = stored_span_rows();
+ if span_rows > 0u {
+  let packed = src[p.count*17u+(offset/17u)*span_rows+row_index];
+  return vec2<u32>(packed & 0xffffu, packed >> 16u);
+ }
  let columns = vec2<u32>(src[offset+10u], src[offset+12u]);
  if ellipse.w <= 0.0 { return columns; }
  let mean = vec2<f32>(f(offset), f(offset+1u));
@@ -395,8 +411,10 @@ fn validate_tile_emission(@builtin(global_invocation_id) gid:vec3<u32>){
   return;
  }
  if bottom-1u > (0xffffffffu-(right-1u))/p.tiles_x { return; }
+ let span_rows = stored_span_rows();
+ if span_rows > 0u && bottom > span_rows { return; }
  let ellipse = emission_ellipse(offset);
- if ellipse.w <= 0.0 {
+ if span_rows == 0u && ellipse.w <= 0.0 {
   let width = right-left;
   let height = bottom-top;
   if expected / width == height && expected % width == 0u { dst[i] = expected; }
@@ -405,11 +423,30 @@ fn validate_tile_emission(@builtin(global_invocation_id) gid:vec3<u32>){
  var count = 0u;
  for (var row_index = top; row_index < bottom; row_index++) {
   let span = emission_columns(offset, row_index, ellipse);
+  if span.x < left || span.y > right || span.x > span.y { return; }
   let width = span.y-span.x;
   if width > expected-count { return; }
   count += width;
  }
  if count == expected { dst[i] = count; }
+}
+
+@compute @workgroup_size(64)
+fn reduce_tile_verification(@builtin(local_invocation_index) lane:u32){
+ var summary=ProjectionSummary(0u,0u,0xffffffffu,0u,0u);
+ for(var index=lane;index<p.count;index+=64u){
+  let count=src[index];
+  if count==0xffffffffu{
+   summary.bad_row=min(summary.bad_row,index);
+  }else{
+   summary.pairs+=min(count,0x80000000u-summary.pairs);
+  }
+ }
+ let total=reduce_summary(lane,summary,false,false);
+ if lane==0u{
+  dst[0]=total.bad_row;
+  dst[1]=total.pairs;
+ }
 }
 
 @compute @workgroup_size(64)

@@ -57,6 +57,7 @@ pub(crate) struct ResidentRefinement<'a> {
     pub schedule: NativeTrainingSchedule,
     pub steps_per_epoch: usize,
     pub raster: Option<&'a spirula_render::RasterScoreOutput>,
+    pub encoded_raster: Option<spirula_render::EncodedRasterScore>,
     pub score: &'a mut Option<NativeRefinementScoreState>,
     pub quant: &'a mut Level1QuantStorage,
     pub report: &'a mut NativeRefinementReport,
@@ -300,6 +301,10 @@ impl ResidentState {
         config: NativeFp32UpdateConfig,
         budget: NativeUpdateBudget,
         deferred_loss: Option<(&DeferredPixelLoss, &mut f64)>,
+        pending_appearance: Option<(
+            &crate::gpu_appearance_forward::PendingAppearance,
+            &mut crate::NativeDefaultAppearance,
+        )>,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
         let timing = ctx.stage_timing_active();
@@ -375,7 +380,9 @@ impl ResidentState {
             .as_ref()
             .is_some_and(|resident| resident.compact_publication);
         let raster_validation = projection.and_then(EncodedProjectionGradients::raster_validation);
-        if (raster_validation.is_some() || deferred_loss.is_some()) && !compact_publication {
+        if (raster_validation.is_some() || deferred_loss.is_some() || pending_appearance.is_some())
+            && !compact_publication
+        {
             return Err(error("deferred validation requires compact publication"));
         }
         let raster_status_bytes = raster_validation.map_or(0, |validation| validation.bytes());
@@ -384,7 +391,20 @@ impl ResidentState {
             loss_offset + deferred_loss.as_ref().map_or(0, |(loss, _)| loss.bytes());
         let refinement_radius_input = device_radii.filter(|_| refinement.is_some());
         let refinement_radius_bytes = refinement_radius_input.map_or(0, |(_, bytes)| bytes);
-        let status_bytes = radius_offset + refinement_radius_bytes;
+        let appearance_offset = radius_offset + refinement_radius_bytes;
+        let codec_offset = appearance_offset
+            + pending_appearance
+                .as_ref()
+                .map_or(0, |(pending, _)| pending.bytes());
+        let combined = pending_appearance.is_some();
+        let refinement_offset = codec_offset
+            + crate::gpu_level1_codec::EncodedLevel1Candidate::STATUS_BYTES * u64::from(combined);
+        let score_offset = refinement_offset + refinement_bytes * u64::from(combined);
+        let (score_bytes, score_host_bytes) = refinement
+            .as_ref()
+            .and_then(|refinement| refinement.encoded_raster.as_ref())
+            .map_or((0, 0), |score| (score.bytes(), score.decode_host_bytes()));
+        let status_bytes = score_offset + score_bytes;
         let device_ages = compact_publication && direct_gradients.is_some();
         let metadata_words = if device_ages {
             0
@@ -469,12 +489,15 @@ impl ResidentState {
             0
         };
         let host_peak = host_payload
-            .max(status_bytes)
+            .max(if combined { codec_offset } else { status_bytes })
             .max(layout.output_bytes(cold) * u64::from(cold))
             + age_bytes
             + refinement_scratch
             + refinement_bytes
             + refinement_radius_bytes
+            + score_bytes
+            + score_host_bytes
+            + (codec_offset - appearance_offset)
             + 2 * WGSL.len() as u64
             + 16384;
         if host_peak > budget.max_host_bytes {
@@ -710,9 +733,19 @@ impl ResidentState {
                 .level1
                 .as_mut()
                 .map(|state| {
-                    state.stage_candidate(ctx, candidate, hard_clip, noise_amplitude, cancel)
+                    state.encode_candidate(ctx, candidate, hard_clip, noise_amplitude, cancel)
                 })
                 .transpose()?;
+            let (combined_codec, codec_ticket) = if combined {
+                (level1_candidate, None)
+            } else {
+                (
+                    None,
+                    level1_candidate
+                        .map(|candidate| candidate.readback(ctx))
+                        .transpose()?,
+                )
+            };
             let status = compact_publication
                 .then(|| {
                     let accounting = ctx.resource_accounting();
@@ -759,6 +792,34 @@ impl ResidentState {
                 if let Some((radii_buffer, bytes)) = refinement_radius_input {
                     ctx.copy_buffer(radii_buffer, 0, status, radius_offset, bytes)?;
                 }
+                if let Some((pending, _)) = &pending_appearance {
+                    pending.append(ctx, status, appearance_offset)?;
+                }
+                if let Some(codec) = &combined_codec {
+                    codec.append(ctx, status, codec_offset)?;
+                    #[cfg(test)]
+                    if pending_appearance
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending.invalid_q1_status)
+                    {
+                        ctx.upload_buffer(status, codec_offset, &1_u32.to_le_bytes())?;
+                    }
+                }
+                if combined && refinement_bytes > 0 {
+                    ctx.copy_buffer(
+                        candidate,
+                        layout.packed + layout.output_bytes(false),
+                        status,
+                        refinement_offset,
+                        refinement_bytes,
+                    )?;
+                }
+                if let Some(score) = refinement
+                    .as_ref()
+                    .and_then(|refinement| refinement.encoded_raster.as_ref())
+                {
+                    score.append(ctx, status, score_offset)?;
+                }
                 (status, 0, status_bytes)
             } else if let Some(compact) = &compact {
                 let read = pipeline(ctx, "native_read_step")?;
@@ -780,7 +841,7 @@ impl ResidentState {
             }
             let copy_started = timing.then(Instant::now);
             let ticket = ctx.readback_buffer(publication, publication_offset, publication_bytes)?;
-            if refinement_bytes > 0 {
+            if !combined && refinement_bytes > 0 {
                 let accounting = ctx.resource_accounting();
                 if accounting.current_bytes + refinement_bytes
                     > budget
@@ -792,7 +853,7 @@ impl ResidentState {
                     ));
                 }
             }
-            let refinement_ticket = (refinement_bytes > 0)
+            let refinement_ticket = (!combined && refinement_bytes > 0)
                 .then(|| {
                     ctx.readback_buffer(
                         candidate,
@@ -818,7 +879,7 @@ impl ResidentState {
             cancel.check()?;
             let map_started = timing.then(Instant::now);
             let bytes = ctx.map_readback(&ticket)?;
-            let level1_candidate = level1_candidate
+            let level1_candidate = codec_ticket
                 .map(|pending| pending.verify(ctx, cancel))
                 .transpose()?;
             if let Some(start) = map_started {
@@ -828,6 +889,15 @@ impl ResidentState {
             let identity = (!cold)
                 .then(|| NativeModelIdentity::for_device_step(device, candidate, next as u64));
             if compact_publication {
+                if let Some((pending, appearance)) = pending_appearance {
+                    pending.prepare(
+                        bytes
+                            .get(appearance_offset as usize..codec_offset as usize)
+                            .ok_or_else(|| error("missing appearance publication"))?,
+                        appearance,
+                        cancel,
+                    )?;
+                }
                 if let Some((loss, value)) = deferred_loss {
                     *value = loss.validate(
                         bytes
@@ -859,10 +929,32 @@ impl ResidentState {
                 }
                 cancel.check()?;
             }
+            let level1_candidate = if let Some(codec) = combined_codec {
+                Some(
+                    codec.validate(
+                        bytes
+                            .get(codec_offset as usize..refinement_offset as usize)
+                            .ok_or_else(|| error("missing level-1 publication"))?,
+                        cancel,
+                    )?,
+                )
+            } else {
+                level1_candidate
+            };
             let pending_score = if let Some(refinement) = refinement {
+                let decoded_score = refinement
+                    .encoded_raster
+                    .map(|score| {
+                        let data = bytes
+                            .get(score_offset as usize..status_bytes as usize)
+                            .ok_or_else(|| error("missing refinement score publication"))?;
+                        score.decode(data, cancel)
+                    })
+                    .transpose()?;
+                let raster = decoded_score.as_ref().or(refinement.raster);
                 let device_radius_values = if refinement_radius_bytes > 0 {
                     let data = bytes
-                        .get(radius_offset as usize..status_bytes as usize)
+                        .get(radius_offset as usize..appearance_offset as usize)
                         .ok_or_else(|| error("missing resident refinement radii"))?;
                     let mut values = crate::native_owner_refinement::reserve_rows(layout.count)?;
                     for (index, word) in data.as_chunks::<4>().0.iter().enumerate() {
@@ -885,10 +977,19 @@ impl ResidentState {
                     None
                 };
                 let radii = device_radius_values.as_deref().unwrap_or(radii);
-                let warm_metadata = refinement_ticket
+                let mapped_refinement = refinement_ticket
                     .as_ref()
                     .map(|ticket| ctx.map_readback(ticket))
                     .transpose()?;
+                let warm_metadata = if combined {
+                    Some(
+                        bytes
+                            .get(refinement_offset as usize..score_offset as usize)
+                            .ok_or_else(|| error("missing refinement publication"))?,
+                    )
+                } else {
+                    mapped_refinement.as_deref()
+                };
                 let metadata = |row: usize| {
                     if let Some(bytes) = &warm_metadata {
                         let base = row * REFINEMENT_ROW_BYTES as usize;
@@ -911,7 +1012,7 @@ impl ResidentState {
                 } else {
                     layout.output_bytes(true)
                 };
-                if warm_metadata.as_ref().unwrap_or(&bytes).len() as u64 != expected_bytes {
+                if warm_metadata.unwrap_or(&bytes).len() as u64 != expected_bytes {
                     return Err(error("resident refinement metadata length mismatch"));
                 }
                 let mut score = refinement
@@ -951,7 +1052,7 @@ impl ResidentState {
                         refinement.steps_per_epoch,
                         |row| metadata(row).0,
                         radii,
-                        refinement.raster,
+                        raster,
                         (model.layout().capacity() as u64) * 128 + 128,
                         cancel,
                     )?;
@@ -1004,7 +1105,7 @@ impl ResidentState {
                         refinement.schedule.step.logical_step,
                         refinement.steps_per_epoch,
                         radii,
-                        refinement.raster,
+                        raster,
                         layout.count,
                         metadata,
                         cancel,
@@ -1198,6 +1299,12 @@ impl ResidentState {
         let submission = ctx.submit().unwrap();
         ctx.wait(submission, Some(WAIT)).unwrap();
         ctx.map_readback(&ticket).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_published_slots(&self) -> (usize, u64, u64) {
+        let (rows, packed) = self.level1.as_ref().unwrap().published().unwrap();
+        (self.current, rows.id(), packed.id())
     }
 
     #[cfg(test)]

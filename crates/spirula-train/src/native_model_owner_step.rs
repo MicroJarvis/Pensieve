@@ -317,6 +317,7 @@ pub struct NativeModelOwnerStep {
     deficit: Option<OwnerDeficitStats>,
     deferred_optimizer_publication: bool,
     prefer_device_only_scores: bool,
+    batch_device_steps: bool,
     sampler_host_peak: u64,
     trace: SamplerTraceBoundary,
     sink: BoundedSamplerTraceSink,
@@ -1575,6 +1576,7 @@ impl NativeModelOwnerStep {
             deficit,
             deferred_optimizer_publication: false,
             prefer_device_only_scores: false,
+            batch_device_steps: false,
             sampler_host_peak: sampler_bound,
             trace,
             sink,
@@ -1657,6 +1659,10 @@ impl NativeModelOwnerStep {
 
     pub(crate) fn enable_device_only_scores(&mut self) {
         self.prefer_device_only_scores = true;
+    }
+
+    pub(crate) fn enable_batched_device_steps(&mut self) {
+        self.batch_device_steps = true;
     }
 
     /// Immutable prepared dataset/content payload retained for this owner run.
@@ -2964,7 +2970,9 @@ impl NativeModelOwnerStep {
                         max_host_bytes: budget.max_host_bytes.min(limit),
                         ..budget
                     });
-            self.prepare_aux_optim_step(cancel)?;
+            if stage.pending_appearance.is_none() {
+                self.prepare_aux_optim_step(cancel)?;
+            }
             #[cfg(test)]
             {
                 let _ = loss_weights_with_test_fault(
@@ -3150,6 +3158,7 @@ impl NativeModelOwnerStep {
                             schedule,
                             steps_per_epoch,
                             raster: stage.raster_score_frame.as_ref(),
+                            encoded_raster: stage.encoded_refinement_score.take(),
                             score: &mut self.refinement_score,
                             quant: self
                                 .quant_storage
@@ -3199,6 +3208,9 @@ impl NativeModelOwnerStep {
                             .deferred_loss
                             .as_ref()
                             .map(|loss| (loss, &mut stage.loss)),
+                        stage.pending_appearance.as_ref().map(|pending| {
+                            (pending, self.appearance.as_mut().expect("appearance"))
+                        }),
                         cancel,
                     )?;
                 } else if let Some(ctx) = ctx.as_deref_mut() {
@@ -3791,6 +3803,8 @@ impl NativeModelOwnerStep {
         let mut fused_raw_score = None;
         let mut device_radii = None;
         let mut deferred_loss = None;
+        let mut pending_appearance = None;
+        let mut encoded_refinement_score = None;
         let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = if let Some(ctx) =
             ctx
         {
@@ -3929,7 +3943,10 @@ impl NativeModelOwnerStep {
                         && self.config.quantization_level == 0
                         && training_tile_mask.is_none()
                         && crate::gpu_pixel_adjoint::supports_device_pixel_loss(extent, weights));
-                let mut forward = if defer_image {
+                let batch_device_step = self.batch_device_steps && device_appearance_loss;
+                let mut forward = if batch_device_step {
+                    NativeRenderer::encode_gpu_training_forward(ctx, &request, options, cancel)
+                } else if defer_image {
                     NativeRenderer::forward_gpu_for_device_loss(ctx, &request, options, cancel)
                 } else {
                     NativeRenderer::forward_gpu_for_training_with_tile_mask(
@@ -3994,8 +4011,10 @@ impl NativeModelOwnerStep {
                     )?;
                     let render = if device_appearance_loss {
                         cancel.check()?;
-                        let raster_submission = ctx.submit()?;
-                        ctx.wait(raster_submission, Some(std::time::Duration::from_secs(30)))?;
+                        if !batch_device_step {
+                            let raster_submission = ctx.submit()?;
+                            ctx.wait(raster_submission, Some(std::time::Duration::from_secs(30)))?;
+                        }
                         let adjoint = crate::gpu_appearance_forward::device_appearance_frame(
                             ctx,
                             (image, appearance_background),
@@ -4006,6 +4025,7 @@ impl NativeModelOwnerStep {
                                 self.config.overexposure_reg,
                             ),
                             (loss_host, self.budgets.max_gpu_bytes),
+                            batch_device_step,
                             cancel,
                         )?;
                         device_appearance_adjoint = Some(adjoint);
@@ -4023,11 +4043,12 @@ impl NativeModelOwnerStep {
                         &target,
                         weights,
                         !keep_scores_on_device,
-                        !device_appearance_loss
-                            && keep_scores_on_device
-                            && forward.supports_device_raster_backward(ctx)
-                            && std::env::var_os("SPIRULA_DEFER_LOSS_SUMMARY")
-                                .is_some_and(|value| value == "1"),
+                        batch_device_step
+                            || (!device_appearance_loss
+                                && keep_scores_on_device
+                                && forward.supports_device_raster_backward(ctx)
+                                && std::env::var_os("SPIRULA_DEFER_LOSS_SUMMARY")
+                                    .is_some_and(|value| value == "1")),
                         loss_host,
                         self.budgets.max_gpu_bytes,
                         cancel,
@@ -4035,6 +4056,11 @@ impl NativeModelOwnerStep {
                     device_only_scores = keep_scores_on_device && device_loss.is_some();
                 }
                 if device_appearance_loss && device_loss.is_none() {
+                    if batch_device_step {
+                        return Err(device_only_render_fallback(
+                            "batched appearance loss exceeds the step budget",
+                        ));
+                    }
                     return Err(err(
                         ErrorCode::AllocationFailed,
                         "appearance_device_loss",
@@ -4362,7 +4388,7 @@ impl NativeModelOwnerStep {
                         cancel,
                     )?;
                     if let Some(device_gradients) = device_pixels.as_ref() {
-                        adjoint.apply_device(
+                        pending_appearance = adjoint.apply_device(
                             ctx,
                             self.appearance.as_mut().expect("appearance"),
                             device_gradients,
@@ -4613,25 +4639,30 @@ impl NativeModelOwnerStep {
                         &mut host_left,
                         cancel,
                     )?;
-                    let output = NativeRenderer::raster_score_device_adjoint_for_training(
-                        ctx,
-                        &request,
-                        &forward,
-                        (
-                            device_pixels.as_ref().expect("device pixel adjoints"),
-                            score_power == 2.0,
-                        ),
-                        native_raw_accum_mode(&self.config)?,
-                        spirula_render::ScoreMapIdentity::DiagnosticProcessed {
-                            label: "configured-refinement".into(),
-                        },
-                        NativeRenderOptions {
-                            max_host_bytes: score_host,
-                            ..options
-                        },
-                        cancel,
-                    )?;
-                    Some((None, output))
+                    let adjoints = (
+                        device_pixels.as_ref().expect("device pixel adjoints"),
+                        score_power == 2.0,
+                    );
+                    let mode = native_raw_accum_mode(&self.config)?;
+                    let identity = spirula_render::ScoreMapIdentity::DiagnosticProcessed {
+                        label: "configured-refinement".into(),
+                    };
+                    let options = NativeRenderOptions {
+                        max_host_bytes: score_host,
+                        ..options
+                    };
+                    if batch_device_step {
+                        encoded_refinement_score =
+                            Some(NativeRenderer::encode_raster_score_device_adjoint(
+                                ctx, &request, &forward, adjoints, mode, identity, options, cancel,
+                            )?);
+                        None
+                    } else {
+                        let output = NativeRenderer::raster_score_device_adjoint_for_training(
+                            ctx, &request, &forward, adjoints, mode, identity, options, cancel,
+                        )?;
+                        Some((None, output))
+                    }
                 } else if queue_color && fused_mode.is_none() {
                     let live = Self::appearance_splat_backward_scratch_peak(
                         forward.retained_host_bytes(),
@@ -5226,6 +5257,8 @@ impl NativeModelOwnerStep {
             update_host,
             loss: loss_value,
             deferred_loss,
+            pending_appearance,
+            encoded_refinement_score,
             active_sh: step_schedule.active_sh,
             raw_score_map: raw_map,
             raw_score,
@@ -5448,6 +5481,8 @@ struct FrameAdjoints {
     update_host: u64,
     loss: f64,
     deferred_loss: Option<crate::gpu_pixel_adjoint::DeferredPixelLoss>,
+    pending_appearance: Option<crate::gpu_appearance_forward::PendingAppearance>,
+    encoded_refinement_score: Option<spirula_render::EncodedRasterScore>,
     active_sh: i32,
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,
@@ -6756,6 +6791,9 @@ fn require_full_capacity_radii(len: usize, capacity: usize) -> Result<(), Domain
 }
 
 #[cfg(test)]
+mod c06_replay_tests;
+
+#[cfg(test)]
 mod ablation_tests {
     use super::*;
     use crate::{
@@ -7033,8 +7071,18 @@ mod ablation_tests {
 
     #[test]
     fn owner_c04_q1_device_chain_consumes_device_loss_gradients() {
+        assert_q1_device_chain(false);
+    }
+
+    #[test]
+    fn owner_c06_batches_q1_and_keeps_failed_candidates_private() {
+        assert_q1_device_chain(true);
+    }
+
+    fn assert_q1_device_chain(batched: bool) {
         use crate::gpu_appearance_forward::TestAppearanceFault;
-        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+        let request = CapabilityRequest::diagnose_default();
+        let mut ctx = match GpuContext::open(&request) {
             Ok(ctx) => ctx,
             Err(error) => {
                 assert!(
@@ -7065,11 +7113,11 @@ mod ablation_tests {
             noise_lr_final: 0.0,
             ..owner_config()
         };
-        let capability = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
         for (name, policy) in [
             ("Save", AppearanceVjpPolicy::Save),
             ("Replay", AppearanceVjpPolicy::Replay),
         ] {
+            let capability = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
             let make_owner = || {
                 let mut owner = NativeModelOwnerStep::try_new(
                     plan_for(&prepared, config.clone(), capability.clone()),
@@ -7089,6 +7137,9 @@ mod ablation_tests {
                 owner
             };
             let mut device = make_owner();
+            if batched {
+                device.enable_batched_device_steps();
+            }
             let mut device_resident = None;
             device.next_appearance_vjp = Some((policy, TestAppearanceFault::Observe));
             device
@@ -7138,27 +7189,80 @@ mod ablation_tests {
                     let prior = resident.as_ref().unwrap().test_device_state(ctx);
                     let retained = ctx.resource_accounting().current_bytes;
                     let sampler = owner.sampler.clone();
+                    let rng = owner.native_sampler.rng_draws();
+                    let budget = ctx.resource_accounting().budget_limit;
                     let lifecycle = owner.lifecycle.owner_fingerprint();
                     let appearance = owner.appearance().unwrap();
                     let ppisp = appearance.ppisp_params.clone();
                     let grid = appearance.grid.clone();
                     let ppisp_accum = appearance.ppisp_accum.clone();
                     let grid_accum = appearance.grid_accum.clone();
-                    for (fault, code) in [
+                    let slots = resident.as_ref().unwrap().test_published_slots();
+                    let model = format!("{:?}", owner.model());
+                    let mut faults = vec![
                         (TestAppearanceFault::Budget, ErrorCode::AllocationFailed),
                         (TestAppearanceFault::Cancel, ErrorCode::Canceled),
                         (TestAppearanceFault::Submit, ErrorCode::SubmitFailed),
                         (TestAppearanceFault::Timeout, ErrorCode::SubmitFailed),
                         (TestAppearanceFault::Map, ErrorCode::SubmitFailed),
                         (TestAppearanceFault::Pending, ErrorCode::InvalidState),
-                    ] {
-                        owner.next_appearance_vjp = Some((policy, fault));
+                    ];
+                    if batched {
+                        faults.push((
+                            TestAppearanceFault::InvalidPublication,
+                            ErrorCode::IntegrityMismatch,
+                        ));
+                    }
+                    for (fault, code) in faults {
+                        let external = if batched && matches!(fault, TestAppearanceFault::Pending) {
+                            use spirula_gpu::{BufferDesc, BufferUsage, ResourceLabel};
+                            let buffer = ctx
+                                .create_buffer(BufferDesc {
+                                    label: ResourceLabel::parse(
+                                        "spirula:train:buffer:c06-external-upload",
+                                    )
+                                    .unwrap(),
+                                    size: 4,
+                                    usage: BufferUsage::STORAGE_COPY,
+                                })
+                                .unwrap();
+                            ctx.upload_buffer(&buffer, 0, &[42, 17, 3, 9]).unwrap();
+                            Some((buffer, ctx.pending_resource_counts(), ctx.work_counters()))
+                        } else {
+                            owner.next_appearance_vjp = Some((policy, fault));
+                            None
+                        };
+                        let before = ctx.work_counters();
                         let error = owner
                             .execute_resident_gpu(resident, ctx, &CancelToken::new())
                             .unwrap_err();
+                        let code = if external.is_some() {
+                            ErrorCode::ValueOutOfRange
+                        } else {
+                            code
+                        };
                         assert_eq!(error.code(), code, "{name} {fault:?}: {error:?}");
+                        if matches!(fault, TestAppearanceFault::InvalidPublication) {
+                            assert!(error.message().contains("invalid quantized fields"));
+                            let work = ctx.work_counters().since(before);
+                            assert_eq!(
+                                (work.submissions, work.waits, work.readback_maps),
+                                (2, 2, 2)
+                            );
+                        }
+                        if let Some((buffer, counts, work)) = external {
+                            assert_eq!(ctx.pending_resource_counts(), counts);
+                            assert_eq!(ctx.work_counters(), work);
+                            let ticket = ctx.readback_buffer(&buffer, 0, 4).unwrap();
+                            let submission = ctx.submit().unwrap();
+                            ctx.wait(submission, None).unwrap();
+                            assert_eq!(ctx.map_readback(&ticket).unwrap(), [42, 17, 3, 9]);
+                        }
+                        assert_eq!(format!("{:?}", owner.model()), model);
+                        assert_eq!(resident.as_ref().unwrap().test_published_slots(), slots);
                         assert_eq!(owner.committed_trace_steps(), 1);
                         assert_eq!(owner.sampler, sampler);
+                        assert_eq!(owner.native_sampler.rng_draws(), rng);
                         assert_eq!(owner.lifecycle.owner_fingerprint(), lifecycle);
                         let appearance = owner.appearance().unwrap();
                         assert_eq!(appearance.ppisp_params, ppisp);
@@ -7177,7 +7281,9 @@ mod ablation_tests {
                         );
                         assert_eq!(ctx.retained_submission_count(), 0);
                         assert_eq!(ctx.resource_accounting().current_bytes, retained);
+                        assert_eq!(ctx.resource_accounting().budget_limit, budget);
                         assert_eq!(resident.as_ref().unwrap().test_device_state(ctx), prior);
+                        eprintln!("{name} {fault:?}: {code:?}, publication preserved");
                     }
                 }
                 owner.next_appearance_vjp = Some((policy, TestAppearanceFault::Observe));
@@ -7243,6 +7349,88 @@ mod ablation_tests {
                 host_work.readback_bytes, device_work.readback_bytes
             );
             assert!(device_work.readback_bytes < host_work.readback_bytes);
+            if batched {
+                eprintln!(
+                    "{name}: submissions {} waits {} maps {}",
+                    device_work.submissions, device_work.waits, device_work.readback_maps
+                );
+                assert_eq!(
+                    (
+                        device_work.submissions,
+                        device_work.waits,
+                        device_work.readback_maps
+                    ),
+                    (2, 2, 2)
+                );
+            }
+            if batched {
+                let mut owner = make_owner();
+                owner.enable_batched_device_steps();
+                owner.next_appearance_vjp = Some((policy, TestAppearanceFault::Observe));
+                let mut resident = None;
+                owner
+                    .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+                    .unwrap();
+                owner.q1_chain_override = Some(true);
+                let prior = resident.as_ref().unwrap().test_published_slots();
+                let model = format!("{:?}", owner.model());
+                let lifecycle = owner.lifecycle.owner_fingerprint();
+                let sampler = owner.sampler.clone();
+                let rng = owner.native_sampler.rng_draws();
+                let appearance = owner.appearance().unwrap();
+                let params = (
+                    appearance.ppisp_params.clone(),
+                    appearance.ppisp_accum.clone(),
+                );
+                let grid = (appearance.grid.clone(), appearance.grid_accum.clone());
+                let budget = ctx.resource_accounting().budget_limit;
+                let before = ctx.work_counters();
+                owner.next_appearance_vjp = Some((policy, TestAppearanceFault::Lost));
+                let error = owner
+                    .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+                    .unwrap_err();
+                assert_eq!(error.code(), ErrorCode::DeviceLost);
+                assert_eq!(ctx.work_counters().since(before).submissions, 1);
+                assert_eq!(resident.as_ref().unwrap().test_published_slots(), prior);
+                assert_eq!(format!("{:?}", owner.model()), model);
+                assert_eq!(owner.lifecycle.owner_fingerprint(), lifecycle);
+                assert_eq!(owner.committed_trace_steps(), 1);
+                assert_eq!(owner.sampler, sampler);
+                assert_eq!(owner.native_sampler.rng_draws(), rng);
+                let appearance = owner.appearance().unwrap();
+                assert_eq!(
+                    (&appearance.ppisp_params, &appearance.ppisp_accum),
+                    (&params.0, &params.1)
+                );
+                assert_eq!(
+                    (&appearance.grid, &appearance.grid_accum),
+                    (&grid.0, &grid.1)
+                );
+                let counts = ctx.pending_resource_counts();
+                assert_eq!(
+                    (
+                        counts.commands,
+                        counts.stagings,
+                        counts.buffers,
+                        counts.textures
+                    ),
+                    (0, 0, 0, 0)
+                );
+                assert_eq!(ctx.retained_submission_count(), 0);
+                assert_eq!(ctx.resource_accounting().current_bytes, 0);
+                assert_eq!(ctx.resource_accounting().budget_limit, budget);
+                ctx.reopen(&request).unwrap();
+                assert_eq!(
+                    owner
+                        .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+                        .unwrap_err()
+                        .code(),
+                    ErrorCode::DeviceLost
+                );
+                eprintln!(
+                    "{name} Lost: no publication; lost generation reclaimed and stale slots rejected"
+                );
+            }
             assert_eq!(device_rows.len(), host_rows.len());
             for (index, (actual, expected)) in device_rows
                 .as_chunks::<4>()
@@ -7599,7 +7787,7 @@ mod ablation_tests {
         }
     }
 
-    fn plan_for(
+    pub(super) fn plan_for(
         prepared: &PreparedDataset,
         config: TrainConfig,
         gpu: GpuCapabilitySnapshot,
@@ -9855,6 +10043,7 @@ mod ablation_tests {
                     max_gpu_bytes: resumed.budgets.max_gpu_bytes,
                 },
                 None,
+                None,
                 &cancel,
             )
             .unwrap_err();
@@ -10126,6 +10315,7 @@ mod ablation_tests {
                         config,
                         budget,
                         None,
+                        None,
                         &cancel,
                     )
                     .is_err()
@@ -10165,6 +10355,7 @@ mod ablation_tests {
                     None,
                     config,
                     budget,
+                    None,
                     None,
                     &cancel,
                 )

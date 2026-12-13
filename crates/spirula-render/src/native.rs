@@ -1244,6 +1244,45 @@ impl NativeRenderer {
         options: NativeRenderOptions,
         cancel: &CancelToken,
     ) -> Result<NativeTrainingForwardState, DomainError> {
+        Self::forward_gpu_recorded(ctx, source, options, false, cancel)
+    }
+
+    #[doc(hidden)]
+    pub fn encode_gpu_training_forward(
+        ctx: &mut GpuContext,
+        source: &NativeRenderRequest<'_>,
+        mut options: NativeRenderOptions,
+        cancel: &CancelToken,
+    ) -> Result<NativeTrainingForwardState, DomainError> {
+        let macro_bins = options.forward.composite.tile.tile_size
+            == crate::gpu_compositing::RASTER_TILE_SIZE
+            && std::env::var_os("SPIRULA_RESIDENT_MACRO_BINS").is_some_and(|value| value == "1");
+        if macro_bins {
+            let tile_size = options.forward.composite.tile.tile_size;
+            options.forward.composite.tile.tile_size = crate::gpu_compositing::MACRO_BIN_SIZE;
+            match Self::forward_gpu_recorded(ctx, source, options, true, cancel) {
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        spirula_core::ErrorCode::AllocationFailed
+                            | spirula_core::ErrorCode::NoAdapter
+                    ) =>
+                {
+                    options.forward.composite.tile.tile_size = tile_size;
+                }
+                result => return result,
+            }
+        }
+        Self::forward_gpu_recorded(ctx, source, options, true, cancel)
+    }
+
+    fn forward_gpu_recorded(
+        ctx: &mut GpuContext,
+        source: &NativeRenderRequest<'_>,
+        options: NativeRenderOptions,
+        append_consumers: bool,
+        cancel: &CancelToken,
+    ) -> Result<NativeTrainingForwardState, DomainError> {
         let rows = source.device_rows.ok_or_else(|| {
             crate::tiles::error(
                 spirula_core::ErrorCode::InvalidArgument,
@@ -1252,8 +1291,14 @@ impl NativeRenderer {
             )
         })?;
         drop(ctx.begin_training_recording(0, cancel)?);
-        let result =
-            Self::build_device_training_frame(ctx, source, rows, options, (true, true), cancel);
+        let result = Self::build_device_training_frame(
+            ctx,
+            source,
+            rows,
+            options,
+            (true, Some(append_consumers)),
+            cancel,
+        );
         if result.is_err() {
             ctx.abandon_unsubmitted_pending();
         }
@@ -1308,7 +1353,7 @@ impl NativeRenderer {
                     source,
                     rows,
                     macro_options,
-                    (defer_image, false),
+                    (defer_image, None),
                     cancel,
                 ) {
                     Err(error)
@@ -1324,7 +1369,7 @@ impl NativeRenderer {
                             source,
                             rows,
                             options,
-                            (defer_image, false),
+                            (defer_image, None),
                             cancel,
                         )
                     }
@@ -1336,7 +1381,7 @@ impl NativeRenderer {
                     source,
                     rows,
                     options,
-                    (defer_image, false),
+                    (defer_image, None),
                     cancel,
                 )
             }
@@ -1411,7 +1456,7 @@ impl NativeRenderer {
         source: &NativeRenderRequest<'_>,
         rows: DeviceModelRows<'_>,
         options: NativeRenderOptions,
-        (device_radii, recorded_emission): (bool, bool),
+        (device_radii, recorded_emission): (bool, Option<bool>),
         cancel: &CancelToken,
     ) -> Result<NativeTrainingForwardState, DomainError> {
         cancel.check()?;
@@ -1436,7 +1481,7 @@ impl NativeRenderer {
             0,
         )?;
         composite.tile.max_pairs = composite.tile.max_pairs.min(composite.sort.max_pairs);
-        let recorded_raster_limits = if recorded_emission {
+        let recorded_raster_limits = if let Some(append_consumers) = recorded_emission {
             let (width, height) = (source.camera.width(), source.camera.height());
             let (tiles_x, tiles_y) = composite.tile.dimensions(width, height, source.count)?;
             if u64::from(tiles_x) * u64::from(tiles_y)
@@ -1447,6 +1492,7 @@ impl NativeRenderer {
                 return Err(crate::sort_raster::range("extent"));
             }
             Some(crate::gpu_tiles::RecordedRasterLimits {
+                append_consumers,
                 forward_tests: composite.sort.max_raster_tests,
                 macro_backward_visits: (composite.tile.tile_size
                     == crate::gpu_compositing::MACRO_BIN_SIZE)
@@ -1849,6 +1895,39 @@ impl NativeRenderer {
         )
     }
 
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_raster_score_device_adjoint(
+        ctx: &mut GpuContext,
+        source: &NativeRenderRequest<'_>,
+        state: &NativeTrainingForwardState,
+        adjoints: (&spirula_gpu::BufferHandle, bool),
+        mode: DensifyAccumMode,
+        identity: ScoreMapIdentity,
+        options: NativeRenderOptions,
+        cancel: &CancelToken,
+    ) -> Result<crate::EncodedRasterScore, DomainError> {
+        cancel.check()?;
+        state.frame.validate_source(source, cancel)?;
+        let retained = state.raster_input.as_ref().filter(|input| input.is_on(ctx));
+        let (score, _) = GpuRasterScore::encode_saved(
+            ctx,
+            state.frame.request.input(),
+            state.saved(),
+            retained,
+            crate::gpu_raster_score::RasterScoreInput::DeviceAdjoints {
+                buffer: adjoints.0,
+                square: adjoints.1,
+            },
+            mode,
+            identity,
+            Self::raster_score_options(options),
+            true,
+            cancel,
+        )?;
+        Ok(score)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn raster_score_gpu_saved(
         ctx: &mut GpuContext,
@@ -1875,17 +1954,21 @@ impl NativeRenderer {
             score_map,
             mode,
             identity,
-            GpuRasterScoreOptions {
-                cpu: RasterScoreOptions {
-                    max_host_bytes: options.max_host_bytes,
-                    max_tile_area_visits: options.backward.max_candidate_visits,
-                    ..RasterScoreOptions::default()
-                },
-                max_gpu_bytes: options.max_gpu_bytes,
-            },
+            Self::raster_score_options(options),
             cancel,
         )?;
         Ok(out)
+    }
+
+    fn raster_score_options(options: NativeRenderOptions) -> GpuRasterScoreOptions {
+        GpuRasterScoreOptions {
+            cpu: RasterScoreOptions {
+                max_host_bytes: options.max_host_bytes,
+                max_tile_area_visits: options.backward.max_candidate_visits,
+                ..RasterScoreOptions::default()
+            },
+            max_gpu_bytes: options.max_gpu_bytes,
+        }
     }
 
     pub fn backward_gpu(

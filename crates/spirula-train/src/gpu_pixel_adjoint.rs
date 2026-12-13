@@ -33,6 +33,7 @@ pub(crate) enum LossRender<'a> {
         extent: (u32, u32),
         size: u64,
         offset_words: u32,
+        defer_validation: bool,
     },
 }
 
@@ -211,6 +212,7 @@ pub(crate) fn try_device_pixel_loss(
             extent,
             size,
             offset_words,
+            ..
         } => {
             if *offset_words == 0 || u64::from(*offset_words) * 4 + u64::from(count) * 12 > *size {
                 return Err(error(
@@ -279,6 +281,16 @@ pub(crate) fn try_device_pixel_loss(
     let summary_bytes = single_summary_bytes + u64::from(batch) * metric_bytes;
     let read_score = publish_score_map && score_mode != 0;
     let defer_metrics = defer_metrics && !read_score && (batch || !use_ssim);
+    if matches!(
+        render,
+        LossRender::Appearance {
+            defer_validation: true,
+            ..
+        }
+    ) && !defer_metrics
+    {
+        return Ok(None);
+    }
     let mapped_metric_bytes = if compact_metrics { 16 } else { metric_bytes };
     let readback_bytes = if read_score {
         summary_bytes

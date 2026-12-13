@@ -240,6 +240,18 @@ impl DeviceLevel1State {
         noise_amplitude: f32,
         cancel: &CancelToken,
     ) -> Result<PendingLevel1Candidate<'_>, DomainError> {
+        self.encode_candidate(ctx, updated_rows, hard_clip, noise_amplitude, cancel)?
+            .readback(ctx)
+    }
+
+    pub(crate) fn encode_candidate(
+        &mut self,
+        ctx: &mut GpuContext,
+        updated_rows: &BufferHandle,
+        hard_clip: Option<HardSizeClip>,
+        noise_amplitude: f32,
+        cancel: &CancelToken,
+    ) -> Result<EncodedLevel1Candidate<'_>, DomainError> {
         cancel.check()?;
         ctx.poll_host_lost();
         if ctx.device_handle()? != self.device
@@ -274,12 +286,13 @@ impl DeviceLevel1State {
         dispatch_bound(ctx, "pack", &params, rows, packed, codec.pack_groups, None)?;
         dispatch_bound(ctx, "unpack", &params, packed, rows, count, hard_clip)?;
         dispatch_bound(ctx, "validate", &params, rows, validation, count, hard_clip)?;
-        let readback = ctx.readback_buffer(&status, 0, STATUS_BYTES)?;
-        Ok(PendingLevel1Candidate {
-            state: self,
-            slot,
-            rows: updated_rows.clone(),
-            readback,
+        Ok(EncodedLevel1Candidate {
+            candidate: ValidatedLevel1Candidate {
+                state: self,
+                slot,
+                rows: updated_rows.clone(),
+            },
+            status,
         })
     }
 
@@ -327,19 +340,57 @@ impl DeviceLevel1State {
         }
         let readback = ctx.readback_buffer(&status, 0, STATUS_BYTES)?;
         Ok(PendingLevel1Candidate {
-            state: self,
-            slot: 0,
-            rows: rows.clone(),
+            candidate: ValidatedLevel1Candidate {
+                state: self,
+                slot: 0,
+                rows: rows.clone(),
+            },
             readback,
         })
     }
 }
 
+pub(crate) struct EncodedLevel1Candidate<'a> {
+    candidate: ValidatedLevel1Candidate<'a>,
+    status: BufferHandle,
+}
+
+impl<'a> EncodedLevel1Candidate<'a> {
+    pub(crate) const STATUS_BYTES: u64 = STATUS_BYTES;
+
+    pub(crate) fn append(
+        &self,
+        ctx: &mut GpuContext,
+        publication: &BufferHandle,
+        offset: u64,
+    ) -> Result<(), DomainError> {
+        ctx.copy_buffer(&self.status, 0, publication, offset, STATUS_BYTES)
+    }
+
+    pub(crate) fn readback(
+        self,
+        ctx: &mut GpuContext,
+    ) -> Result<PendingLevel1Candidate<'a>, DomainError> {
+        let readback = ctx.readback_buffer(&self.status, 0, STATUS_BYTES)?;
+        Ok(PendingLevel1Candidate {
+            candidate: self.candidate,
+            readback,
+        })
+    }
+
+    pub(crate) fn validate(
+        self,
+        bytes: &[u8],
+        cancel: &CancelToken,
+    ) -> Result<ValidatedLevel1Candidate<'a>, DomainError> {
+        validate_candidate_status(bytes, cancel)?;
+        Ok(self.candidate)
+    }
+}
+
 #[must_use]
 pub struct PendingLevel1Candidate<'a> {
-    state: &'a mut DeviceLevel1State,
-    slot: usize,
-    rows: BufferHandle,
+    candidate: ValidatedLevel1Candidate<'a>,
     readback: ReadbackTicket,
 }
 
@@ -352,29 +403,28 @@ impl<'a> PendingLevel1Candidate<'a> {
     ) -> Result<ValidatedLevel1Candidate<'a>, DomainError> {
         cancel.check()?;
         let bytes = ctx.map_readback(&self.readback)?;
-        let status = u32::from_le_bytes(
-            bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| error("level-1 validation returned an invalid status size"))?,
-        );
-        if status != 0 {
-            return Err(DomainError::try_new(
-                ErrorCode::IntegrityMismatch,
-                format!(
-                    "level-1 candidate contains invalid quantized fields at row {}",
-                    status - 1
-                ),
-            )
-            .expect("message"));
-        }
-        cancel.check()?;
-        Ok(ValidatedLevel1Candidate {
-            state: self.state,
-            slot: self.slot,
-            rows: self.rows,
-        })
+        validate_candidate_status(&bytes, cancel)?;
+        Ok(self.candidate)
     }
+}
+
+fn validate_candidate_status(bytes: &[u8], cancel: &CancelToken) -> Result<(), DomainError> {
+    let status = u32::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| error("level-1 validation returned an invalid status size"))?,
+    );
+    if status != 0 {
+        return Err(DomainError::try_new(
+            ErrorCode::IntegrityMismatch,
+            format!(
+                "level-1 candidate contains invalid quantized fields at row {}",
+                status - 1
+            ),
+        )
+        .expect("message"));
+    }
+    cancel.check()
 }
 
 #[must_use]

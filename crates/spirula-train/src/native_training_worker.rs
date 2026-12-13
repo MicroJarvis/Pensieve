@@ -103,6 +103,7 @@ impl NativeTrainingWorker {
         self.enable_gpu_optimizer_residency();
         self.enable_deferred_optimizer_publication();
         self.device_only_enabled = true;
+        self.owner.enable_batched_device_steps();
     }
 
     /// Use device-only scores on eligible resident steps when the caller

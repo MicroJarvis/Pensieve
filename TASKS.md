@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C06（P4，整步批量编码与统一回读）。** 依次执行 C06–C11 → T07 → T08–T32。
+**下一项为 C07（P5，消除 MCMC 与增长的整模回退）。** 依次执行 C07–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -151,9 +151,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　验证跨代、错布局、非空队列、容量不足和未完成提交的拒绝路径。容量失败必须同时阻止 emission 和后续模型写入，无法安全设备准入时保留必要同步。`cargo test -p spirula-gpu -p spirula-render --lib`。
   - 结果　[C05 批量录制契约](docs/phase-5/c05-recording-contract.md)完成两轮整改，Elon 在 #317 复审通过。补丁和完整门禁证据归档于 `artifacts/c05-review-fix/`。
 
-- [ ] **C06 · P4 整步批量编码与统一回读**
+- [x] **C06 · P4 整步批量编码与统一回读**
   - 按 `EngineTrainStep.cpp` 在 train `native_training_worker.rs` 串行编码单步，合并状态、错误与指标回读。投影、scan、稳定排序、光栅及反向按依赖消费设备缓冲。
   - 验收　逐项对账同步目标。GPU 完成后校验通过才提交状态并发布 `StepCommitted`。保存、评估、取消和故障不得观察半步，禁止多步并发写模型。`cargo test -p spirula-train --test native_training_worker`。
+  - 结果　[C06 验收证据](docs/phase-5/c06-batched-step.md)记录 Elon #451 独立复审、Truck 固定输入、合批故障回滚和完整门禁 9/9。
 
 - [ ] **C07 · P5 消除 MCMC 与增长的整模回退**
   - 对照 `EngineDensify.cpp`、`EngineOptim.cpp`，在 train `native_owner_refinement.rs`、`native_resident_window.rs` 常驻评分、权重、供体、重定位、噪声和优化器。必要时 CPU 只提供已验证的随机输入或小型采样结果。
