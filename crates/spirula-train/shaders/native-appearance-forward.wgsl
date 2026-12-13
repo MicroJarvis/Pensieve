@@ -18,6 +18,7 @@ struct ResultBuffer {
 @group(0) @binding(1) var<storage, read> source: array<u32>;
 @group(0) @binding(2) var<storage, read_write> output: ResultBuffer;
 @group(0) @binding(3) var<storage, read> table: array<f32>;
+@group(0) @binding(4) var<storage, read_write> grid_gradients: array<atomic<u32>>;
 
 const RAW16 = 1u;
 const PPISP = 2u;
@@ -81,23 +82,81 @@ fn validated_raw(pixel: u32) -> vec3<u32> {
     return stored;
 }
 
-fn apply_ppisp(rgb: vec3<f32>, coefficients: array<f32, 9>) -> vec3<f32> {
-    let blue = vec3<f32>(0.0480542*coefficients[1] - 0.0043631*coefficients[2], -0.0043631*coefficients[1] + 0.0481283*coefficients[2], 1.0);
-    let red = vec3<f32>(1.0 + (0.0580570*coefficients[3] - 0.0179872*coefficients[4]), -0.0179872*coefficients[3] + 0.0431061*coefficients[4], 1.0);
-    let green = vec3<f32>(0.0433336*coefficients[5] - 0.0180537*coefficients[6], 1.0 + (-0.0180537*coefficients[5] + 0.0580500*coefficients[6]), 1.0);
-    let gray = vec3<f32>(1.0/3.0 + (0.0128369*coefficients[7] - 0.0034654*coefficients[8]),
-                         1.0/3.0 + (-0.0034654*coefficients[7] + 0.0128158*coefficients[8]), 1.0);
+const PPISP_BLUE = mat2x2<f32>(0.0480542, -0.0043631, -0.0043631, 0.0481283);
+const PPISP_RED = mat2x2<f32>(0.0580570, -0.0179872, -0.0179872, 0.0431061);
+const PPISP_GREEN = mat2x2<f32>(0.0433336, -0.0180537, -0.0180537, 0.0580500);
+const PPISP_GRAY = mat2x2<f32>(0.0128369, -0.0034654, -0.0034654, 0.0128158);
+
+struct HomographyState {
+    targets: mat3x3<f32>,
+    gray: vec3<f32>,
+    nullspace: mat3x3<f32>,
+    cross_rows: vec2<u32>,
+    weights: vec3<f32>,
+    unnormalized: mat3x3<f32>,
+}
+
+fn ppisp_homography_state(coefficients: array<f32, 9>) -> HomographyState {
+    let blue = vec3<f32>(PPISP_BLUE * vec2<f32>(coefficients[1], coefficients[2]), 1.0);
+    let red = vec3<f32>(vec2<f32>(1.0, 0.0) + PPISP_RED * vec2<f32>(coefficients[3], coefficients[4]), 1.0);
+    let green = vec3<f32>(vec2<f32>(0.0, 1.0) + PPISP_GREEN * vec2<f32>(coefficients[5], coefficients[6]), 1.0);
+    let gray = vec3<f32>(vec2<f32>(1.0/3.0) + PPISP_GRAY * vec2<f32>(coefficients[7], coefficients[8]), 1.0);
     let nullspace = transpose(mat3x3<f32>(cross(gray, blue), cross(gray, red), cross(gray, green)));
-    var weights = cross(nullspace[0], nullspace[1]);
+    var rows = vec2<u32>(0u, 1u);
+    var weights = cross(nullspace[rows.x], nullspace[rows.y]);
     if dot(weights, weights) < 1.0e-20 {
+        rows.y = 2u;
         weights = cross(nullspace[0], nullspace[2]);
         if dot(weights, weights) < 1.0e-20 {
+            rows.x = 1u;
             weights = cross(nullspace[1], nullspace[2]);
         }
     }
     let base = blue * weights.x;
-    var homography = mat3x3<f32>(red * weights.y - base, green * weights.z - base, base);
-    if abs(base.z) > 1.0e-20 { homography *= 1.0 / base.z; }
+    return HomographyState(mat3x3<f32>(blue, red, green), gray, nullspace, rows, weights,
+        mat3x3<f32>(red * weights.y - base, green * weights.z - base, base));
+}
+
+fn ppisp_homography(coefficients: array<f32, 9>) -> mat3x3<f32> {
+    var homography = ppisp_homography_state(coefficients).unnormalized;
+    if abs(homography[2].z) > 1.0e-20 { homography *= 1.0 / homography[2].z; }
+    return homography;
+}
+
+fn ppisp_parameter_vjp(coefficients: array<f32, 9>, exposure_grad: f32,
+    homography_grad: mat3x3<f32>) -> array<f32, 9> {
+    let state = ppisp_homography_state(coefficients);
+    let norm = state.unnormalized[2].z;
+    var grad = homography_grad;
+    if abs(norm) > 1.0e-20 {
+        let inverse_norm = 1.0 / norm;
+        grad *= inverse_norm;
+        let norm_grad = dot(grad[0], state.unnormalized[0]) + dot(grad[1], state.unnormalized[1])
+            + dot(grad[2], state.unnormalized[2]);
+        grad[2].z -= norm_grad * inverse_norm;
+    }
+    let weighted_grad = mat3x3<f32>(grad[2] - grad[0] - grad[1], grad[0], grad[1]);
+    let weight_grad = vec3<f32>(dot(weighted_grad[0], state.targets[0]),
+        dot(weighted_grad[1], state.targets[1]), dot(weighted_grad[2], state.targets[2]));
+    let rows = state.cross_rows;
+    var row_grad = mat3x3<f32>();
+    row_grad[rows.x] = cross(state.nullspace[rows.y], weight_grad);
+    row_grad[rows.y] = cross(weight_grad, state.nullspace[rows.x]);
+    let cross_grad = transpose(row_grad);
+    let blue_grad = weighted_grad[0] * state.weights.x + cross(cross_grad[0], state.gray);
+    let red_grad = weighted_grad[1] * state.weights.y + cross(cross_grad[1], state.gray);
+    let green_grad = weighted_grad[2] * state.weights.z + cross(cross_grad[2], state.gray);
+    let gray_grad = cross(state.targets[0], cross_grad[0])
+        + cross(state.targets[1], cross_grad[1]) + cross(state.targets[2], cross_grad[2]);
+    let blue = transpose(PPISP_BLUE) * blue_grad.xy;
+    let red = transpose(PPISP_RED) * red_grad.xy;
+    let green = transpose(PPISP_GREEN) * green_grad.xy;
+    let gray = transpose(PPISP_GRAY) * gray_grad.xy;
+    return array<f32, 9>(exposure_grad, blue.x, blue.y, red.x, red.y, green.x, green.y, gray.x, gray.y);
+}
+
+fn apply_ppisp(rgb: vec3<f32>, coefficients: array<f32, 9>) -> vec3<f32> {
+    let homography = ppisp_homography(coefficients);
     let exposed = rgb * exp2(coefficients[0]);
     let intensity = exposed.x + exposed.y + exposed.z;
     let rgi = homography * vec3<f32>(exposed.xy, intensity);
@@ -122,23 +181,33 @@ fn encode(value: vec3<f32>) -> vec3<f32> {
         dot(params.matrix_y.xyz, linear), dot(params.matrix_z.xyz, linear)));
 }
 
+fn background_at(pixel: u32) -> vec3<f32> {
+    if enabled(PIXEL_BACKGROUND) {
+        let offset = pixel * params.offsets.w + 4u;
+        return bitcast<vec3<f32>>(vec3<u32>(source[offset], source[offset + 1u], source[offset + 2u]));
+    }
+    return params.background.xyz;
+}
+
+fn transmittance_at(pixel: u32) -> f32 {
+    if enabled(BLEND) { return bitcast<f32>(source[pixel * params.offsets.w + 3u]); }
+    return 0.0;
+}
+
+fn ppisp_coefficients() -> array<f32, 9> {
+    var coefficients: array<f32, 9>;
+    for (var channel = 0u; channel < 9u; channel++) {
+        coefficients[channel] = table[channel];
+    }
+    return coefficients;
+}
+
 fn pre_grid(raw: vec3<f32>, transmittance: f32, pixel: u32) -> vec3<f32> {
     var rgb = raw;
-    if enabled(BLEND) {
-        var background = params.background.xyz;
-        if enabled(PIXEL_BACKGROUND) {
-            let offset = pixel * params.offsets.w + 4u;
-            background = bitcast<vec3<f32>>(vec3<u32>(source[offset], source[offset + 1u], source[offset + 2u]));
-        }
-        rgb += transmittance * background;
-    }
+    if enabled(BLEND) { rgb += transmittance * background_at(pixel); }
     var coefficients: array<f32, 9>;
-    if enabled(PPISP) {
-        for (var channel = 0u; channel < 9u; channel++) {
-            coefficients[channel] = table[params.grid.w + channel];
-        }
-        if !enabled(PPISP_AFTER_ENCODE) { rgb = apply_ppisp(rgb, coefficients); }
-    }
+    if enabled(PPISP) { coefficients = ppisp_coefficients(); }
+    if enabled(PPISP) && !enabled(PPISP_AFTER_ENCODE) { rgb = apply_ppisp(rgb, coefficients); }
     if enabled(ENCODE) { rgb = encode(rgb); }
     if enabled(PPISP) && enabled(PPISP_AFTER_ENCODE) { rgb = apply_ppisp(rgb, coefficients); }
     for (var channel = 0u; channel < 3u; channel++) {
@@ -162,32 +231,46 @@ fn grid_offset(position: vec3<u32>) -> u32 {
         * params.grid.x + position.x) * 9u;
 }
 
-fn apply_grid(pixel: u32, rgb: vec3<f32>) -> vec3<f32> {
+struct GridSample {
+    corners: array<u32, 8>,
+    fraction: vec3<f32>,
+    gray_raw: f32,
+}
+
+fn grid_sample(pixel: u32, rgb: vec3<f32>) -> GridSample {
     let extent = params.image.xy;
     let position = vec2<u32>(pixel % extent.x, pixel / extent.x);
-    let gray = clamp(dot(rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+    let gray_raw = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let gray = clamp(gray_raw, 0.0, 1.0);
     let point = vec3<f32>(vec2<f32>(position) / vec2<f32>(max(extent - 1u, vec2<u32>(1u))), gray)
         * vec3<f32>(params.grid.xyz - 1u);
     let low = vec3<u32>(point);
     let high = min(low + 1u, params.grid.xyz - 1u);
     let fraction = point - vec3<f32>(low);
-    let corner000 = grid_offset(low);
-    let corner100 = grid_offset(vec3<u32>(high.x, low.yz));
-    let corner010 = grid_offset(vec3<u32>(low.x, high.y, low.z));
-    let corner110 = grid_offset(vec3<u32>(high.xy, low.z));
-    let corner001 = grid_offset(vec3<u32>(low.xy, high.z));
-    let corner101 = grid_offset(vec3<u32>(high.x, low.y, high.z));
-    let corner011 = grid_offset(vec3<u32>(low.x, high.yz));
-    let corner111 = grid_offset(high);
+    let corners = array<u32, 8>(
+        grid_offset(low), grid_offset(vec3<u32>(high.x, low.yz)),
+        grid_offset(vec3<u32>(low.x, high.y, low.z)), grid_offset(vec3<u32>(high.xy, low.z)),
+        grid_offset(vec3<u32>(low.xy, high.z)), grid_offset(vec3<u32>(high.x, low.y, high.z)),
+        grid_offset(vec3<u32>(low.x, high.yz)), grid_offset(high));
+    return GridSample(corners, fraction, gray_raw);
+}
+
+fn grid_coefficients(sample: GridSample) -> array<f32, 9> {
+    let corners = sample.corners;
+    let fraction = sample.fraction;
     var sampled: array<f32, 9>;
     for (var channel = 0u; channel < 9u; channel++) {
-        let near = lerp_scalar(lerp_scalar(table[corner000 + channel], table[corner100 + channel], fraction.x),
-            lerp_scalar(table[corner010 + channel], table[corner110 + channel], fraction.x), fraction.y);
-        let far = lerp_scalar(lerp_scalar(table[corner001 + channel], table[corner101 + channel], fraction.x),
-            lerp_scalar(table[corner011 + channel], table[corner111 + channel], fraction.x), fraction.y);
+        let near = lerp_scalar(lerp_scalar(table[corners[0] + channel], table[corners[1] + channel], fraction.x),
+            lerp_scalar(table[corners[2] + channel], table[corners[3] + channel], fraction.x), fraction.y);
+        let far = lerp_scalar(lerp_scalar(table[corners[4] + channel], table[corners[5] + channel], fraction.x),
+            lerp_scalar(table[corners[6] + channel], table[corners[7] + channel], fraction.x), fraction.y);
         sampled[channel] = lerp_scalar(near, far, fraction.z);
     }
-    return apply_ppisp(rgb, sampled);
+    return sampled;
+}
+
+fn apply_grid(pixel: u32, rgb: vec3<f32>) -> vec3<f32> {
+    return apply_ppisp(rgb, grid_coefficients(grid_sample(pixel, rgb)));
 }
 
 fn store_rgb(offset: u32, value: vec3<f32>) {
@@ -197,9 +280,7 @@ fn store_rgb(offset: u32, value: vec3<f32>) {
 }
 
 fn finish_pixel(pixel: u32, raw: vec3<f32>) {
-    var transmittance = 0.0;
-    if enabled(BLEND) { transmittance = bitcast<f32>(source[pixel * params.offsets.w + 3u]); }
-    let pre = pre_grid(raw, transmittance, pixel);
+    let pre = pre_grid(raw, transmittance_at(pixel), pixel);
     if params.offsets.y != 0u { store_rgb(params.offsets.y + 3u * pixel, pre); }
     var corrected = pre;
     if enabled(GRID) { corrected = apply_grid(pixel, pre); }
@@ -215,15 +296,17 @@ fn finish_pixel(pixel: u32, raw: vec3<f32>) {
 }
 
 @compute @workgroup_size(64)
-fn forward(@builtin(global_invocation_id) id: vec3<u32>) {
-    let pixel = id.x * 2u;
+fn forward(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let pair = linear_group(group, dimensions) * 64u + lane;
+    let pixel = pair * 2u;
     if pixel >= params.image.z { return; }
     let first = validated_raw(pixel);
     let has_second = pixel + 1u < params.image.z;
     var second = vec3<u32>(0u);
     if has_second { second = validated_raw(pixel + 1u); }
     if enabled(RAW16) {
-        let base = 3u * id.x;
+        let base = 3u * pair;
         output.words[base] = first.x | (first.y << 16u);
         output.words[base + 1u] = first.z | (second.x << 16u);
         output.words[base + 2u] = second.y | (second.z << 16u);
@@ -250,10 +333,7 @@ fn diagnose(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-@compute @workgroup_size(64)
-fn replay(@builtin(global_invocation_id) id: vec3<u32>) {
-    let pixel = id.x;
-    if pixel >= params.image.z { return; }
+fn load_raw16(pixel: u32) -> vec3<f32> {
     let base = (pixel / 2u) * 3u;
     let offset = (pixel & 1u) * 3u;
     var raw: vec3<f32>;
@@ -261,7 +341,231 @@ fn replay(@builtin(global_invocation_id) id: vec3<u32>) {
         let lane = offset + channel;
         raw[channel] = from_half(output.words[base + lane / 2u] >> ((lane & 1u) * 16u));
     }
-    var transmittance = 0.0;
-    if enabled(BLEND) { transmittance = bitcast<f32>(source[pixel * params.offsets.w + 3u]); }
-    store_rgb(params.offsets.x + 3u * pixel, pre_grid(raw, transmittance, pixel));
+    return raw;
+}
+
+@compute @workgroup_size(64)
+fn replay(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let pixel = linear_group(group, dimensions) * 64u + lane;
+    if pixel >= params.image.z { return; }
+    store_rgb(params.offsets.x + 3u * pixel, pre_grid(load_raw16(pixel), transmittance_at(pixel), pixel));
+}
+
+fn linear_group(group: vec3<u32>, dimensions: vec3<u32>) -> u32 {
+    return group.y * dimensions.x + group.x;
+}
+
+struct PpispAdjoint {
+    rgb: vec3<f32>,
+    exposure: f32,
+    homography: mat3x3<f32>,
+}
+
+fn ppisp_vjp(rgb: vec3<f32>, coefficients: array<f32, 9>, gradient: vec3<f32>) -> PpispAdjoint {
+    let homography = ppisp_homography(coefficients);
+    let scale = exp2(coefficients[0]);
+    let exposed = rgb * scale;
+    let intensity = exposed.x + exposed.y + exposed.z;
+    let rgi_in = vec3<f32>(exposed.xy, intensity);
+    let rgi_out = homography * rgi_in;
+    let floor_z = 0.0001 * abs(intensity) + 1.0e-8;
+    let z = max(rgi_out.z, floor_z);
+    let norm = intensity / z;
+    let grad_xy = gradient.xy - gradient.z;
+    let grad_norm = dot(rgi_out.xy, grad_xy);
+    let grad_z = -grad_norm * norm / z;
+    let weight_z = select(select(0.5, 1.0, rgi_out.z > floor_z), 0.0, rgi_out.z < floor_z);
+    let grad_rgi_out = vec3<f32>(norm * grad_xy, weight_z * grad_z);
+    let grad_rgi_in = transpose(homography) * grad_rgi_out;
+    let grad_intensity = gradient.z + grad_norm / z
+        + (1.0 - weight_z) * grad_z * 0.0001 * sign(intensity) + grad_rgi_in.z;
+    let grad_exposed = vec3<f32>(grad_rgi_in.xy, 0.0) + grad_intensity;
+    let grad_homography = mat3x3<f32>(grad_rgi_out * rgi_in.x,
+        grad_rgi_out * rgi_in.y, grad_rgi_out * rgi_in.z);
+    return PpispAdjoint(grad_exposed * scale, dot(grad_exposed, exposed) * 0.69314718056, grad_homography);
+}
+
+fn encode_vjp(value: vec3<f32>, gradient: vec3<f32>) -> vec3<f32> {
+    let linear = select(srgb_decode(value), value, enabled(LINEAR));
+    let matrix = mat3x3<f32>(params.matrix_x.xyz, params.matrix_y.xyz, params.matrix_z.xyz);
+    let converted = transpose(matrix) * linear;
+    let encode_derivative = select((1.055 / 2.4) *
+        pow(max(converted, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4 - 1.0)),
+        vec3<f32>(12.92), converted < vec3<f32>(0.0031308));
+    let grad_linear = matrix * select(gradient * encode_derivative, vec3<f32>(0.0), converted < vec3<f32>(0.0));
+    let decode_derivative = select((2.4 / 1.055) *
+        pow(max((value + 0.055) / 1.055, vec3<f32>(0.0)), vec3<f32>(1.4)),
+        vec3<f32>(1.0 / 12.92), value < vec3<f32>(0.04045));
+    return select(grad_linear * decode_derivative, grad_linear, enabled(LINEAR));
+}
+
+fn load_output_rgb(offset: u32) -> vec3<f32> {
+    return bitcast<vec3<f32>>(vec3<u32>(output.words[offset - 4u],
+        output.words[offset - 3u], output.words[offset - 2u]));
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    return select(value, 0.0, classify(bitcast<u32>(value), false) != 0u);
+}
+
+fn grid_channels() -> u32 {
+    return params.grid.x * params.grid.y * params.grid.z * 9u;
+}
+
+fn add_grid_gradient(index: u32, delta: f32, pixel: u32) {
+    if delta == 0.0 || classify(bitcast<u32>(delta), false) != 0u { return; }
+    var previous = atomicLoad(&grid_gradients[index]);
+    for (var attempt = 0u; attempt < 1024u; attempt++) {
+        let next = bitcast<u32>(bitcast<f32>(previous) + delta);
+        if classify(next, false) != 0u { break; }
+        let exchange = atomicCompareExchangeWeak(&grid_gradients[index], previous, next);
+        if exchange.exchanged { return; }
+        previous = exchange.old_value;
+    }
+    atomicMin(&output.status[1], 3u * pixel);
+}
+
+@compute @workgroup_size(64)
+fn grid_vjp_pixels(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let group_index = linear_group(group, dimensions);
+    let pixel = group_index * 64u + lane;
+    if pixel >= params.image.z { return; }
+    let offset = params.offsets.x + 3u * pixel;
+    let gradient = load_output_rgb(offset);
+    if all(gradient == vec3<f32>(0.0)) { return; }
+    var rgb: vec3<f32>;
+    if params.offsets.y != 0u {
+        rgb = load_output_rgb(params.offsets.y + 3u * pixel);
+    } else {
+        rgb = pre_grid(load_raw16(pixel), transmittance_at(pixel), pixel);
+    }
+    let sample = grid_sample(pixel, rgb);
+    let coefficients = grid_coefficients(sample);
+    let adjoint = ppisp_vjp(rgb, coefficients, gradient);
+    let parameter_grad = ppisp_parameter_vjp(coefficients, adjoint.exposure, adjoint.homography);
+    let shard_base = (group_index % params.grid.w) * grid_channels();
+    var gray_grad = 0.0;
+    for (var corner = 0u; corner < 8u; corner++) {
+        let high = vec3<bool>((corner & 1u) != 0u, (corner & 2u) != 0u, (corner & 4u) != 0u);
+        let weights = select(vec3<f32>(1.0) - sample.fraction, sample.fraction, high);
+        let xy_weight = weights.x * weights.y;
+        let weight = xy_weight * weights.z;
+        let table_base = sample.corners[corner];
+        let grad_base = shard_base + table_base - params.offsets.z;
+        var gray_partial = 0.0;
+        for (var channel = 0u; channel < 9u; channel++) {
+            let delta = parameter_grad[channel];
+            add_grid_gradient(grad_base + channel, weight * delta, pixel);
+            gray_partial += table[table_base + channel] * delta;
+        }
+        gray_grad += select(-xy_weight, xy_weight, high.z) * f32(params.grid.z - 1u) * gray_partial;
+    }
+    if sample.gray_raw < 0.0 || sample.gray_raw > 1.0 { gray_grad = 0.0; }
+    let grad = adjoint.rgb + vec3<f32>(0.299, 0.587, 0.114) * gray_grad;
+    store_rgb(offset, vec3<f32>(finite_or_zero(grad.x), finite_or_zero(grad.y), finite_or_zero(grad.z)));
+}
+
+@compute @workgroup_size(64)
+fn grid_vjp_reduce(@builtin(global_invocation_id) id: vec3<u32>) {
+    let channel = id.x;
+    if channel >= grid_channels() { return; }
+    var sum = 0.0;
+    for (var shard = 0u; shard < params.grid.w; shard++) {
+        sum += bitcast<f32>(atomicLoad(&grid_gradients[shard * grid_channels() + channel]));
+    }
+    if classify(bitcast<u32>(sum), false) != 0u {
+        atomicMin(&output.status[1], 0u);
+    }
+    atomicStore(&grid_gradients[channel], bitcast<u32>(sum));
+}
+
+const PPISP_ADJOINT_WORDS = 10u;
+var<workgroup> ppisp_partial: array<array<f32, PPISP_ADJOINT_WORDS>, 64>;
+var<workgroup> ppisp_global: array<f32, PPISP_ADJOINT_WORDS>;
+
+@compute @workgroup_size(64)
+fn ppisp_vjp_pixels(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let group_index = linear_group(group, dimensions);
+    let pixel = group_index * 64u + lane;
+    var partial: array<f32, PPISP_ADJOINT_WORDS>;
+    if pixel < params.image.z {
+        let offset = params.offsets.x + 3u * pixel;
+        let background = background_at(pixel);
+        let rgb = load_raw16(pixel) + transmittance_at(pixel) * background;
+        var grad = load_output_rgb(offset);
+        if any(grad != vec3<f32>(0.0)) {
+            var adjoint: PpispAdjoint;
+            if enabled(PPISP) && enabled(PPISP_AFTER_ENCODE) {
+                adjoint = ppisp_vjp(select(rgb, encode(rgb), enabled(ENCODE)), ppisp_coefficients(), grad);
+                grad = adjoint.rgb;
+            }
+            if enabled(ENCODE) {
+                var pre_encode = rgb;
+                if enabled(PPISP) && !enabled(PPISP_AFTER_ENCODE) {
+                    pre_encode = apply_ppisp(rgb, ppisp_coefficients());
+                }
+                grad = encode_vjp(pre_encode, grad);
+            }
+            if enabled(PPISP) && !enabled(PPISP_AFTER_ENCODE) {
+                adjoint = ppisp_vjp(rgb, ppisp_coefficients(), grad);
+                grad = adjoint.rgb;
+            }
+            if enabled(PPISP) {
+                partial[0] = finite_or_zero(adjoint.exposure);
+                for (var component = 0u; component < 9u; component++) {
+                    partial[1u + component] = finite_or_zero(adjoint.homography[component / 3u][component % 3u]);
+                }
+            }
+        }
+        if params.background.w != 0.0 {
+            grad += params.background.w * (min(rgb, vec3<f32>(0.0)) + max(rgb - 1.0, vec3<f32>(0.0)));
+        }
+        store_rgb(offset, grad);
+        output.words[params.offsets.x + 3u * params.image.z + pixel - 4u] = bitcast<u32>(dot(grad, background));
+    }
+    ppisp_partial[lane] = partial;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+        if lane < stride {
+            for (var component = 0u; component < PPISP_ADJOINT_WORDS; component++) {
+                ppisp_partial[lane][component] += ppisp_partial[lane + stride][component];
+            }
+        }
+        workgroupBarrier();
+    }
+    if lane == 0u && group_index < (params.image.z + 63u) / 64u {
+        let partial_base = params.offsets.x + 4u * params.image.z + group_index * PPISP_ADJOINT_WORDS - 4u;
+        for (var component = 0u; component < PPISP_ADJOINT_WORDS; component++) {
+            output.words[partial_base + component] = bitcast<u32>(ppisp_partial[0][component]);
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn ppisp_vjp_reduce(@builtin(global_invocation_id) id: vec3<u32>) {
+    let component = id.x;
+    let groups = (params.image.z + 63u) / 64u;
+    let partial_base = params.offsets.x + 4u * params.image.z - 4u;
+    let reduced_base = partial_base + groups * PPISP_ADJOINT_WORDS;
+    if component < PPISP_ADJOINT_WORDS {
+        var sum = 0.0;
+        for (var group = 0u; group < groups; group++) {
+            sum += bitcast<f32>(output.words[partial_base + group * PPISP_ADJOINT_WORDS + component]);
+        }
+        ppisp_global[component] = sum;
+        output.words[reduced_base + component] = bitcast<u32>(sum);
+    }
+    workgroupBarrier();
+    if component == 0u {
+        let grad_h = mat3x3<f32>(vec3<f32>(ppisp_global[1], ppisp_global[2], ppisp_global[3]),
+            vec3<f32>(ppisp_global[4], ppisp_global[5], ppisp_global[6]),
+            vec3<f32>(ppisp_global[7], ppisp_global[8], ppisp_global[9]));
+        let grad = ppisp_parameter_vjp(ppisp_coefficients(), ppisp_global[0], grad_h);
+        for (var channel = 0u; channel < 9u; channel++) {
+            output.words[reduced_base + PPISP_ADJOINT_WORDS + channel] = bitcast<u32>(grad[channel]);
+        }
+    }
 }

@@ -782,7 +782,7 @@ impl NativeDefaultAppearance {
         (&self.ppisp_grads_staging, &self.grid_grads_staging)
     }
 
-    fn accumulate_ppisp_delta(&mut self, delta: &[f32]) -> Result<(), DomainError> {
+    pub(crate) fn accumulate_ppisp_delta(&mut self, delta: &[f32]) -> Result<(), DomainError> {
         if delta.len() != self.ppisp_grads_staging.len() {
             return Err(err(
                 ErrorCode::IntegrityMismatch,
@@ -798,7 +798,30 @@ impl NativeDefaultAppearance {
         Ok(())
     }
 
-    fn scatter_grid_grad_for_slot(
+    pub(crate) fn accumulate_ppisp_slot_delta(
+        &mut self,
+        slot: usize,
+        delta: &[f32; 9],
+    ) -> Result<(), DomainError> {
+        let staging = self
+            .ppisp_grads_staging
+            .as_chunks_mut::<9>()
+            .0
+            .get_mut(slot)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::IntegrityMismatch,
+                    "ppisp_grad",
+                    "PPISP gradient slot differs",
+                )
+            })?;
+        for (value, delta) in staging.iter_mut().zip(delta) {
+            *value += *delta;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scatter_grid_grad_for_slot(
         &mut self,
         slot: usize,
         image_grad: &[f32],

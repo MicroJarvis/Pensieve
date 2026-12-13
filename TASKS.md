@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C03（P2，验证设备重放和 Appearance VJP）。** 依次执行 C03–C11 → T07 → T08–T32。
+**下一项为 C04（P3，贯通默认 Q1 设备链）。** 依次执行 C04–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -136,9 +136,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　Raw RGB16 每两像素三个 `u32`，奇数尾部补零，设备报告首个非法索引、类别和原值。逐阶段对齐参数索引及输出，比较保存 pre-grid 与设备局部重放的峰值。`cargo test -p spirula-train --test native_default_appearance`。
   - 结果　[GPU Appearance 前向](docs/phase-5/c02-gpu-appearance.md)归档整改、两种 pre-grid 策略、五项生命周期故障和真实 Metal 配对。R、专项、G 与 Elon 复审均通过。
 
-- [ ] **C03 · P2 验证设备重放和 Appearance VJP**
+- [x] **C03 · P2 验证设备重放和 Appearance VJP**
   - 对照 `EngineAppearance.cpp`、`appearance_chain.slang` 与 train `fixed_appearance_vjp.rs`。PPISP 分组再全局归约，比较 Bilagrid 分块与受控原子累加。
   - 验收　两种预算策略都从设备 Raw RGB16 获取所需状态，无 CPU 全帧重建。分别差分输入、参数梯度与 appearance 更新，单列归约顺序误差。`cargo test -p spirula-train --lib --test native_default_appearance`。
+  - 结果　[设备重放与 Appearance VJP](docs/phase-5/c03-gpu-appearance-vjp.md)归档 Save/Replay、二维折叠派发、65,535/65,536 组边界、故障矩阵和三组 Truck 配对。完整 verify 9/9，Elon 复审通过。
 
 - [ ] **C04 · P3 贯通默认 Q1 设备链**
   - 对照 `EngineLoss.cpp`、`EngineOptim.cpp`，在 train `native_model_owner_step.rs`、`gpu_ssim_loss.rs` 和 render `gpu_raster_vjp.rs` 串起 Raster → Appearance → Loss/SSIM → Appearance VJP → Raster/Projection VJP → split 更新与量化。

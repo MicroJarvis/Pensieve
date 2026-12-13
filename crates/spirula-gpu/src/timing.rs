@@ -261,6 +261,10 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
         ("projection-vjp", _) => Some("projection_backward"),
         ("native-rgb-loss", "pixels") => Some("rgb_loss"),
         ("native-loss-images", "pack") => Some("loss_image_pack"),
+        (
+            "native-appearance-forward",
+            "ppisp_vjp_pixels" | "ppisp_vjp_reduce" | "grid_vjp_pixels" | "grid_vjp_reduce",
+        ) => Some("appearance_backward"),
         ("native-appearance-forward", _) => Some("appearance_forward"),
         ("native-ssim" | "native-ssim-bt", _) => Some("ssim_loss"),
         ("native-pixel-adjoint", "rgb" | "ssim") => Some("pixel_adjoint"),

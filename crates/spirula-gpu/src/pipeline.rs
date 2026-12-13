@@ -54,7 +54,7 @@ fn uses_resident_render_input(family: &str, entry: &str) -> bool {
             | ("native-loss-images", "pack")
             | (
                 "native-appearance-forward",
-                "forward" | "diagnose" | "replay"
+                "forward" | "diagnose" | "replay" | "ppisp_vjp_pixels" | "ppisp_vjp_reduce"
             )
     )
 }
@@ -70,6 +70,10 @@ fn render_uniform_bytes(family: &str, entry: &str) -> u64 {
         ) => 48,
         _ => AFFINE_U32_PARAMS_BYTES,
     }
+}
+
+fn native_grid_vjp(family: &str, entry: &str) -> bool {
+    family == "native-appearance-forward" && matches!(entry, "grid_vjp_pixels" | "grid_vjp_reduce")
 }
 
 static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -604,7 +608,11 @@ impl GpuContext {
                                     ty: wgpu::BindingType::Buffer {
                                         ty: wgpu::BufferBindingType::Storage {
                                             read_only: desc.entry_point
-                                                != "projection_compact_metadata",
+                                                != "projection_compact_metadata"
+                                                && !native_grid_vjp(
+                                                    &header.name,
+                                                    &desc.entry_point,
+                                                ),
                                         },
                                         has_dynamic_offset: false,
                                         min_binding_size: None,
@@ -650,7 +658,8 @@ impl GpuContext {
                                 ),
                                 ("projection-tiles", "projection_compact_metadata", 2)
                                     | ("raster-vjp", "raster_vjp_tile", 2)
-                            ) {
+                            ) || native_grid_vjp(&header.name, &desc.entry_point)
+                            {
                                 5
                             } else if uses_resident_render_input(&header.name, &desc.entry_point) {
                                 4
@@ -1868,6 +1877,44 @@ impl GpuContext {
         )
     }
 
+    pub fn dispatch_native_appearance_grid_vjp(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        buffers: [(&BufferHandle, u64); 4],
+        invocations: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if !native_grid_vjp(&key.shader_name, &key.entry_point)
+            || key.shader_version != 1
+            || key.bind_layout_version != 1
+        {
+            return Err(inp("not a native appearance grid VJP pipeline", "pipeline"));
+        }
+        let [source, output, table, gradients] = buffers;
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            source.0,
+            output.0,
+            source.1,
+            output.1,
+            invocations,
+            &[table, gradients],
+        )
+    }
+
+    pub fn supports_native_appearance_dispatch(&self, invocations: u32) -> bool {
+        self.report().is_some_and(|report| {
+            folded_sort_workgroups(
+                invocations.div_ceil(64),
+                report.device_limits.max_compute_workgroups_per_dimension,
+            )
+            .is_some()
+        })
+    }
+
     pub fn supports_native_update_device_color(&self, rows: u32) -> bool {
         self.backend_device_queue().is_some_and(|(device, _)| {
             let limits = device.limits();
@@ -2037,7 +2084,12 @@ impl GpuContext {
             ("sort-raster", 2 | 3) | ("sort-radix-scatter", 1)
         ) || (pipeline.key().shader_name == "compositing"
             && pipeline.key().entry_point == "pack_resident");
-        let (groups_x, groups_y) = if sort_fold || color_dispatch {
+        let appearance_fold = pipeline.key().shader_name == "native-appearance-forward"
+            && matches!(
+                pipeline.key().entry_point.as_str(),
+                "forward" | "replay" | "grid_vjp_pixels" | "ppisp_vjp_pixels"
+            );
+        let (groups_x, groups_y) = if sort_fold || color_dispatch || appearance_fold {
             folded_sort_workgroups(groups, dimension_limit)
         } else {
             (groups != 0 && groups <= dimension_limit).then_some((groups, 1))

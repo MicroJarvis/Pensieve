@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::formal_native_admission::NativeBackgroundPattern;
-use crate::gpu_appearance_forward::{AppearanceBackground, AppearanceBridge};
+use crate::gpu_appearance_forward::{AppearanceBackground, AppearanceBridge, AppearanceVjpPolicy};
 use crate::native_alpha_loss::{AlphaLossWeights, AlphaPyramidInput};
 use crate::native_default_loss::{
     native_default_loss_cpu_with_alpha, native_default_loss_gpu_with_alpha,
@@ -346,6 +346,11 @@ pub struct NativeModelOwnerStep {
     next_loss_fault: Option<TestLossFault>,
     #[cfg(test)]
     next_appearance_fault: Option<crate::gpu_appearance_forward::TestAppearanceFault>,
+    #[cfg(test)]
+    next_appearance_vjp: Option<(
+        AppearanceVjpPolicy,
+        crate::gpu_appearance_forward::TestAppearanceFault,
+    )>,
     #[cfg(test)]
     next_score_fault: Option<TestLossFault>,
     #[cfg(test)]
@@ -1593,6 +1598,8 @@ impl NativeModelOwnerStep {
             next_loss_fault: None,
             #[cfg(test)]
             next_appearance_fault: None,
+            #[cfg(test)]
+            next_appearance_vjp: None,
             #[cfg(test)]
             next_score_fault: None,
             #[cfg(test)]
@@ -3837,11 +3844,24 @@ impl NativeModelOwnerStep {
                     .with_cached_model_identity(self.lifecycle.optimizer().model_identity())
                 };
                 let has_appearance = self.appearance.is_some();
+                let appearance_vjp_policy =
+                    match std::env::var("SPIRULA_GPU_APPEARANCE_VJP").as_deref() {
+                        Ok("save") => Some(AppearanceVjpPolicy::Save),
+                        Ok("replay") => Some(AppearanceVjpPolicy::Replay),
+                        _ => None,
+                    };
                 #[cfg(test)]
                 let appearance_fault = self.next_appearance_fault.take();
+                #[cfg(test)]
+                let requested_vjp = self.next_appearance_vjp.take();
+                #[cfg(test)]
+                let appearance_vjp_policy = requested_vjp
+                    .map(|(policy, _)| policy)
+                    .or(appearance_vjp_policy);
                 let use_gpu_appearance = has_appearance
-                    && std::env::var_os("SPIRULA_GPU_APPEARANCE_FORWARD")
-                        .is_some_and(|value| value == "1");
+                    && (appearance_vjp_policy.is_some()
+                        || std::env::var_os("SPIRULA_GPU_APPEARANCE_FORWARD")
+                            .is_some_and(|value| value == "1"));
                 #[cfg(test)]
                 let use_gpu_appearance =
                     use_gpu_appearance || (has_appearance && appearance_fault.is_some());
@@ -3982,7 +4002,7 @@ impl NativeModelOwnerStep {
                     self.config.color_shift_reg_weight,
                 )?;
                 let gpu_corrected = if use_gpu_appearance {
-                    crate::gpu_appearance_forward::try_appearance_bridge(
+                    crate::gpu_appearance_forward::try_appearance_frame(
                         ctx,
                         AppearanceBridge {
                             appearance: self.appearance.as_ref().expect("appearance"),
@@ -3996,6 +4016,7 @@ impl NativeModelOwnerStep {
                             #[cfg(test)]
                             fault: appearance_fault,
                         },
+                        appearance_vjp_policy.map(|policy| (policy, self.config.overexposure_reg)),
                         cancel,
                     )?
                 } else {
@@ -4048,8 +4069,10 @@ impl NativeModelOwnerStep {
                     )?;
                 }
                 let raw_capacity = raw_rgb.capacity();
-                let loss_hold = if let Some(corrected) = gpu_corrected {
-                    Cow::Owned(corrected)
+                let mut device_appearance_adjoint = None;
+                let loss_hold = if let Some(frame) = gpu_corrected {
+                    device_appearance_adjoint = frame.adjoint;
+                    Cow::Owned(frame.corrected)
                 } else {
                     appearance_training_forward(
                         self.appearance.as_ref(),
@@ -4240,95 +4263,128 @@ impl NativeModelOwnerStep {
                     })?;
                 let appearance_started =
                     (has_appearance && ctx.stage_timing_active()).then(Instant::now);
-                let appearance_pre = if has_appearance {
-                    let peak = self
-                        .appearance
-                        .as_ref()
-                        .expect("appearance")
-                        .layout()
-                        .runtime_vjp_transient_peak_bytes(
-                            &self.config,
-                            frame.width,
-                            frame.height,
-                        )?;
+                if let Some(adjoint) = device_appearance_adjoint {
+                    #[cfg(test)]
+                    let adjoint = {
+                        let mut adjoint = adjoint;
+                        adjoint.fault = requested_vjp.map(|(_, fault)| fault);
+                        adjoint
+                    };
+                    drop(target);
+                    drop(replay_pixels);
                     let vjp_live = Self::appearance_vjp_stage_live_bytes(
                         forward.retained_host_bytes(),
                         loss.retained_host_bytes,
                     )?;
-                    self.admit_host_phase_budget(
-                        "appearance_vjp_staging",
+                    let workspace = self.admit_host_phase_budget(
+                        "appearance_device_vjp_staging",
                         vjp_live,
-                        peak,
+                        0,
                         allow_loader_cache_reclaim,
                         &mut host_left,
                         cancel,
                     )?;
-                    raw_rgb = frame_render_rgb(
-                        forward.image(),
-                        if ran_gpu_appearance {
-                            None
-                        } else {
-                            background_pattern
-                        },
-                        replay_pixels,
+                    adjoint.apply(
+                        ctx,
+                        self.appearance.as_mut().expect("appearance"),
+                        &mut loss.gradients,
+                        workspace,
+                        self.budgets.max_gpu_bytes,
                         cancel,
                     )?;
-                    if use_gpu_appearance
-                        && !ran_gpu_appearance
-                        && matches!(appearance_background, AppearanceBackground::Constant(_))
-                    {
-                        blend_appearance_background(
-                            forward.image(),
-                            &mut raw_rgb,
-                            appearance_background,
-                            cancel,
-                        )?;
-                    }
-                    prepare_owner_render_rgb_for_loss(
-                        &self.config,
-                        &mut raw_rgb,
-                        host_left,
-                        cancel,
-                    )?;
-                    let app = self.appearance.as_ref().expect("appearance");
-                    if ran_gpu_appearance {
-                        blend_appearance_background(
-                            forward.image(),
-                            &mut raw_rgb,
-                            appearance_background,
-                            cancel,
-                        )?;
-                        appearance_gpu_bridge_replay(app, &raw_rgb, frame, target, storage, cancel)?
-                    } else {
-                        appearance_training_replay(app, &raw_rgb, frame, target)?
-                    }
                 } else {
-                    drop(target);
-                    Vec::new()
-                };
-                appearance_training_backward(
-                    self.appearance.as_mut(),
-                    &mut loss.gradients,
-                    &raw_rgb,
-                    &appearance_pre,
-                    frame,
-                    cancel,
-                )?;
+                    let appearance_pre = if has_appearance {
+                        let peak = self
+                            .appearance
+                            .as_ref()
+                            .expect("appearance")
+                            .layout()
+                            .runtime_vjp_transient_peak_bytes(
+                                &self.config,
+                                frame.width,
+                                frame.height,
+                            )?;
+                        let vjp_live = Self::appearance_vjp_stage_live_bytes(
+                            forward.retained_host_bytes(),
+                            loss.retained_host_bytes,
+                        )?;
+                        self.admit_host_phase_budget(
+                            "appearance_vjp_staging",
+                            vjp_live,
+                            peak,
+                            allow_loader_cache_reclaim,
+                            &mut host_left,
+                            cancel,
+                        )?;
+                        raw_rgb = frame_render_rgb(
+                            forward.image(),
+                            if ran_gpu_appearance {
+                                None
+                            } else {
+                                background_pattern
+                            },
+                            replay_pixels,
+                            cancel,
+                        )?;
+                        if use_gpu_appearance
+                            && !ran_gpu_appearance
+                            && matches!(appearance_background, AppearanceBackground::Constant(_))
+                        {
+                            blend_appearance_background(
+                                forward.image(),
+                                &mut raw_rgb,
+                                appearance_background,
+                                cancel,
+                            )?;
+                        }
+                        prepare_owner_render_rgb_for_loss(
+                            &self.config,
+                            &mut raw_rgb,
+                            host_left,
+                            cancel,
+                        )?;
+                        let app = self.appearance.as_ref().expect("appearance");
+                        if ran_gpu_appearance {
+                            blend_appearance_background(
+                                forward.image(),
+                                &mut raw_rgb,
+                                appearance_background,
+                                cancel,
+                            )?;
+                            appearance_gpu_bridge_replay(
+                                app, &raw_rgb, frame, target, storage, cancel,
+                            )?
+                        } else {
+                            appearance_training_replay(app, &raw_rgb, frame, target)?
+                        }
+                    } else {
+                        drop(target);
+                        Vec::new()
+                    };
+                    appearance_training_backward(
+                        self.appearance.as_mut(),
+                        &mut loss.gradients,
+                        &raw_rgb,
+                        &appearance_pre,
+                        frame,
+                        cancel,
+                    )?;
+                    add_overexposure_gradient(
+                        &raw_rgb,
+                        &mut loss.gradients,
+                        self.config.overexposure_reg,
+                        cancel,
+                    )?;
+                    apply_appearance_background_vjp(
+                        appearance_background,
+                        &mut loss.gradients,
+                        cancel,
+                    )?;
+                    drop(appearance_pre);
+                }
                 if let Some(started) = appearance_started {
                     ctx.record_host_stage_timing("owner_appearance_backward", started);
                 }
-                add_overexposure_gradient(
-                    &raw_rgb,
-                    &mut loss.gradients,
-                    self.config.overexposure_reg,
-                    cancel,
-                )?;
-                apply_appearance_background_vjp(
-                    appearance_background,
-                    &mut loss.gradients,
-                    cancel,
-                )?;
-                drop(appearance_pre);
                 drop(raw_rgb);
                 let queue_color = resident.is_some()
                     && ResidentState::color_batch_fits(
@@ -6811,6 +6867,26 @@ mod ablation_tests {
 
     #[test]
     fn owner_c02_gpu_faults_preserve_publication_and_reclaim_resources() {
+        appearance_faults_preserve_publication_and_reclaim_resources(None);
+    }
+
+    #[test]
+    fn owner_c03_replay_faults_preserve_publication_and_reclaim_resources() {
+        appearance_faults_preserve_publication_and_reclaim_resources(Some(
+            AppearanceVjpPolicy::Replay,
+        ));
+    }
+
+    #[test]
+    fn owner_c03_save_faults_preserve_publication_and_reclaim_resources() {
+        appearance_faults_preserve_publication_and_reclaim_resources(Some(
+            AppearanceVjpPolicy::Save,
+        ));
+    }
+
+    fn appearance_faults_preserve_publication_and_reclaim_resources(
+        policy: Option<AppearanceVjpPolicy>,
+    ) {
         use crate::gpu_appearance_forward::TestAppearanceFault;
         let cancel = CancelToken::new();
         let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
@@ -6832,6 +6908,8 @@ mod ablation_tests {
                 }
             };
             let config = TrainConfig {
+                quantization_level: i32::from(policy.is_some()),
+                use_fused_proj_bwd_optim: policy.is_some(),
                 use_ppisp: true,
                 use_bilateral_grid: true,
                 depth_supervision_weight: 0.0,
@@ -6855,7 +6933,11 @@ mod ablation_tests {
             let lifecycle = owner.lifecycle().owner_fingerprint();
             let sampler = owner.sampler().clone();
             let committed = owner.committed_trace_steps();
-            owner.next_appearance_fault = Some(fault);
+            if let Some(policy) = policy {
+                owner.next_appearance_vjp = Some((policy, fault));
+            } else {
+                owner.next_appearance_fault = Some(fault);
+            }
             assert_eq!(
                 owner
                     .execute_gpu(&mut ctx, &CancelToken::new())
@@ -6865,6 +6947,7 @@ mod ablation_tests {
                 "{fault:?}"
             );
             assert!(owner.next_appearance_fault.is_none());
+            assert!(owner.next_appearance_vjp.is_none());
             assert_eq!(format!("{:?}", owner.model()), model);
             assert_eq!(owner.lifecycle().owner_fingerprint(), lifecycle);
             assert_eq!(owner.sampler(), &sampler);
@@ -6890,7 +6973,12 @@ mod ablation_tests {
             if matches!(fault, TestAppearanceFault::Lost) {
                 ctx = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();
             }
-            owner.next_appearance_fault = Some(TestAppearanceFault::Observe);
+            if let Some(policy) = policy {
+                owner.next_appearance_vjp = Some((policy, TestAppearanceFault::Observe));
+            } else {
+                owner.next_appearance_fault = Some(TestAppearanceFault::Observe);
+            }
+            ctx.start_stage_timing().unwrap();
             assert_eq!(
                 owner
                     .execute_gpu(&mut ctx, &cancel)
@@ -6898,6 +6986,10 @@ mod ablation_tests {
                     .committed_trace_steps,
                 committed + 1
             );
+            let stages = ctx.finish_stage_timing().unwrap().stages;
+            if policy.is_some() {
+                assert_eq!(stages["appearance_backward"].calls, 4);
+            }
         }
     }
 

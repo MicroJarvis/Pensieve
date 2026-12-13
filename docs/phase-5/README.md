@@ -35,6 +35,8 @@ MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常�
 诊断与完整门禁，记录了投影分配计数和 owner 前后向耗时。
 [C02](c02-gpu-appearance.md)验证 GPU 前向、Raw RGB16、pre-grid 保存与重放、
 正式入口和五项生命周期故障。Elon 复审通过，完整门禁为 9/9。
+[C03](c03-gpu-appearance-vjp.md)接入设备重放和 Appearance VJP，覆盖 Save/Replay、
+Bilagrid 分块归约、二维派发边界和正式 owner 故障矩阵。Elon 复审通过。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

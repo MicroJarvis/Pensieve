@@ -60,8 +60,8 @@ and an independent Metal timeline.
 [C01](docs/phase-5/c01-rgb-buffers.md) reuses the RGB pixel buffers for host
 appearance forward and replay and reads loss gradients directly during VJP.
 [C02](docs/phase-5/c02-gpu-appearance.md) adds opt-in GPU appearance forward
-with packed Raw RGB16 and a verified CPU backward bridge. C03 covers device
-replay and appearance VJP.
+with packed Raw RGB16 and C03 covers device replay and Appearance VJP. C04
+connects the default Q1 device training chain.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

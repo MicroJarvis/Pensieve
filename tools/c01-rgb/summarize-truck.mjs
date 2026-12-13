@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 const root = process.argv[2];
 assert.ok(root, 'supply the evidence directory');
+const includeSaveSmoke = process.argv[3] === '--include-save-smoke';
+assert.ok(process.argv.length === 3 || (process.argv.length === 4 && includeSaveSmoke), 'unknown option');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
 const identity = (name) => read(`${name}.binary.sha256`).split(/\s+/)[0];
 const candidate = identity('candidate');
@@ -78,11 +80,23 @@ for (let repeat = 1; repeat <= 3; repeat++) {
             run.evals[0].eval_elapsed_ms, run.saves[0].save_elapsed_ms, run.wall]);
     }
 }
-differences.push(compare(initial, readRun('smoke/after-smoke', 4, candidate)));
-differences.push(compare(initial, readRun('smoke/after-48', 48, candidate)));
+const smokeRuns = [];
+for (const directory of includeSaveSmoke ? ['smoke', 'smoke-save'] : ['smoke']) {
+    for (const [name, steps] of [['after-smoke', 4], ['after-48', 48]]) {
+        const run = readRun(`${directory}/${name}`, steps, candidate);
+        differences.push(compare(initial, run));
+        smokeRuns.push([run.name, ...stats(run.committed.map((event) => event.elapsed_ms)),
+            run.evals[0].eval_elapsed_ms, run.saves[0].save_elapsed_ms, run.wall]);
+    }
+}
 table('truck-timing.tsv',
     ['run', 'hot_samples', 'hot_mean_ms', 'hot_p50_ms', 'hot_p95_ms', 'hot_p99_ms',
         'steps', 'mean_ms', 'p50_ms', 'p95_ms', 'p99_ms', 'eval_ms', 'save_ms', 'wall_s'], summaries);
 table('truck-trajectory.tsv',
     ['run', 'against', 'sample_count', 'first_loss_diff_step', 'max_abs_loss_diff',
         'steps_with_api_counter_diff', 'classification'], differences);
+if (includeSaveSmoke) {
+    table('truck-smoke.tsv',
+        ['run', 'steps', 'mean_ms', 'p50_ms', 'p95_ms', 'p99_ms', 'eval_ms', 'save_ms', 'wall_s'],
+        smokeRuns);
+}

@@ -122,6 +122,8 @@ struct ForwardLayout {
     output_bytes: u64,
     grid_base: u32,
     stride: u32,
+    grid_shards: u32,
+    overexposure_scale: f32,
 }
 
 impl ForwardLayout {
@@ -170,6 +172,8 @@ impl ForwardLayout {
             output_bytes: corrected_offset + rgb_bytes,
             grid_base,
             stride,
+            grid_shards: 0,
+            overexposure_scale: 0.0,
         })
     }
 
@@ -187,7 +191,78 @@ struct ForwardBuffers {
     table: BufferHandle,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AppearanceVjpPolicy {
+    Save,
+    Replay,
+}
+
+#[derive(Clone, Copy)]
+struct VjpOptions {
+    policy: AppearanceVjpPolicy,
+    grid_shards: u32,
+    overexposure_weight: f32,
+}
+
+struct VjpLayout {
+    grid_bytes: u64,
+    pixel_bytes: u64,
+    ppisp_offset: u64,
+}
+
+impl VjpLayout {
+    fn extend(layout: &mut ForwardLayout, input: &ForwardInput<'_>, options: VjpOptions) -> Self {
+        let grid_bytes = if input.appearance.rgb_grid_enabled() {
+            layout.table_bytes - u64::from(layout.grid_base) * 4
+        } else {
+            0
+        };
+        let pixel_bytes = u64::from(layout.count) * 16;
+        let ppisp_offset =
+            layout.corrected_offset + pixel_bytes + u64::from(layout.count.div_ceil(64)) * 40 + 40;
+        layout.output_bytes = ppisp_offset + 36;
+        layout.grid_shards = options.grid_shards;
+        layout.overexposure_scale =
+            (2.0 * f64::from(options.overexposure_weight) / (3.0 * f64::from(layout.count))) as f32;
+        Self {
+            grid_bytes,
+            pixel_bytes,
+            ppisp_offset,
+        }
+    }
+}
+
+pub(crate) struct AppearanceVjpFrame {
+    buffers: ForwardBuffers,
+    forward: ForwardLayout,
+    adjoint: VjpLayout,
+    slot: usize,
+    grid_slot: usize,
+    ppisp: bool,
+    #[cfg(test)]
+    pub(crate) fault: Option<TestAppearanceFault>,
+}
+
+pub(crate) struct AppearanceForwardFrame {
+    pub(crate) corrected: Vec<[f32; 3]>,
+    pub(crate) adjoint: Option<AppearanceVjpFrame>,
+}
+
 impl ForwardBuffers {
+    fn pipeline(
+        ctx: &mut GpuContext,
+        entry: &str,
+    ) -> Result<spirula_gpu::ComputePipelineHandle, DomainError> {
+        let pipeline_label = entry.replace('_', "-");
+        ctx.obtain_compute_pipeline(ComputePipelineDesc {
+            source: SHADER.to_owned(),
+            entry_point: entry.to_owned(),
+            spec: SpecConstants::empty(),
+            bind_layout_version: 1,
+            label: label("pipeline", &pipeline_label),
+        })
+    }
+
     fn dispatch(
         &self,
         ctx: &mut GpuContext,
@@ -195,13 +270,7 @@ impl ForwardBuffers {
         entry: &str,
         invocations: u32,
     ) -> Result<(), DomainError> {
-        let pipeline = ctx.obtain_compute_pipeline(ComputePipelineDesc {
-            source: SHADER.to_owned(),
-            entry_point: entry.to_owned(),
-            spec: SpecConstants::empty(),
-            bind_layout_version: 1,
-            label: label("pipeline", entry),
-        })?;
+        let pipeline = Self::pipeline(ctx, entry)?;
         ctx.dispatch_resident_render(
             &pipeline,
             &self.params,
@@ -209,6 +278,28 @@ impl ForwardBuffers {
             (&self.output, layout.output_bytes),
             (&self.table, layout.table_bytes),
             invocations,
+        )
+    }
+
+    fn dispatch_grid(
+        &self,
+        ctx: &mut GpuContext,
+        layout: &ForwardLayout,
+        grid: (&BufferHandle, u64),
+        entry: &str,
+        count: u32,
+    ) -> Result<(), DomainError> {
+        let pipeline = Self::pipeline(ctx, entry)?;
+        ctx.dispatch_native_appearance_grid_vjp(
+            &pipeline,
+            &self.params,
+            [
+                (&self.source, layout.source_bytes),
+                (&self.output, layout.output_bytes),
+                (&self.table, layout.table_bytes),
+                grid,
+            ],
+            count,
         )
     }
 }
@@ -268,7 +359,7 @@ fn stage(
         app_layout.grid_w as u32,
         app_layout.grid_h as u32,
         app_layout.layers as u32,
-        0,
+        layout.grid_shards,
         (layout.corrected_offset / 4) as u32,
         if input.save_pre_grid {
             (layout.pre_offset / 4) as u32
@@ -284,6 +375,7 @@ fn stage(
     if let AppearanceBackground::Constant(color) = background {
         uniforms[48..60].copy_from_slice(color.map(f32::to_le_bytes).as_flattened());
     }
+    uniforms[60..64].copy_from_slice(&layout.overexposure_scale.to_le_bytes());
     if let Some(display) = &input.display {
         for (index, row) in display.matrix.iter().enumerate() {
             uniforms[64 + index * 16..76 + index * 16]
@@ -473,12 +565,51 @@ pub(crate) enum TestAppearanceFault {
     Timeout,
 }
 
+#[cfg(test)]
+fn inject_appearance_fault(
+    ctx: &mut GpuContext,
+    cancel: &CancelToken,
+    fault: Option<TestAppearanceFault>,
+) {
+    match fault {
+        Some(TestAppearanceFault::Cancel) => {
+            cancel.request(spirula_core::CancelReason::User);
+        }
+        Some(TestAppearanceFault::Lost) => ctx.inject_lost("appearance before submit"),
+        Some(TestAppearanceFault::Submit) => ctx.inject_next_submit_error(),
+        Some(TestAppearanceFault::Timeout) => ctx.inject_next_wait_timeout(),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn try_appearance_bridge(
     ctx: &mut GpuContext,
     bridge: AppearanceBridge<'_>,
     cancel: &CancelToken,
 ) -> Result<Option<Vec<[f32; 3]>>, DomainError> {
+    try_appearance_frame(ctx, bridge, None, cancel)
+        .map(|result| result.map(|frame| frame.corrected))
+}
+
+pub(crate) fn try_appearance_frame(
+    ctx: &mut GpuContext,
+    bridge: AppearanceBridge<'_>,
+    vjp: Option<(AppearanceVjpPolicy, f32)>,
+    cancel: &CancelToken,
+) -> Result<Option<AppearanceForwardFrame>, DomainError> {
     cancel.check()?;
+    if vjp.is_some() && bridge.storage != NativeImageStorageKind::Fp16Packed {
+        return Err(error(
+            ErrorCode::UnimplementedOption,
+            "appearance device VJP requires packed FP16 storage",
+        ));
+    }
+    let vjp = vjp.map(|(policy, overexposure_weight)| VjpOptions {
+        policy,
+        overexposure_weight,
+        grid_shards: 8,
+    });
     let slot = bridge.appearance.slot_for_frame_index(bridge.frame_index)?;
     let input = ForwardInput {
         extent: bridge.extent,
@@ -489,19 +620,22 @@ pub(crate) fn try_appearance_bridge(
         grid_slot: slot,
         raw16: bridge.storage == NativeImageStorageKind::Fp16Packed,
         round_pre_grid: bridge.storage == NativeImageStorageKind::Fp16Packed,
-        save_pre_grid: false,
+        save_pre_grid: bridge.appearance.rgb_grid_enabled()
+            && vjp.is_some_and(|options| matches!(options.policy, AppearanceVjpPolicy::Save)),
     };
-    run_bridge(
+    run_frame(
         ctx,
         &input,
         bridge.host_budget,
         bridge.gpu_budget,
         cancel,
+        vjp,
         #[cfg(test)]
         bridge.fault,
     )
 }
 
+#[cfg(test)]
 fn run_bridge(
     ctx: &mut GpuContext,
     input: &ForwardInput<'_>,
@@ -510,26 +644,57 @@ fn run_bridge(
     cancel: &CancelToken,
     #[cfg(test)] fault: Option<TestAppearanceFault>,
 ) -> Result<Option<Vec<[f32; 3]>>, DomainError> {
+    run_frame(ctx, input, host_budget, gpu_budget, cancel, None, fault)
+        .map(|result| result.map(|frame| frame.corrected))
+}
+
+fn run_frame(
+    ctx: &mut GpuContext,
+    input: &ForwardInput<'_>,
+    host_budget: u64,
+    gpu_budget: u64,
+    cancel: &CancelToken,
+    vjp: Option<VjpOptions>,
+    #[cfg(test)] fault: Option<TestAppearanceFault>,
+) -> Result<Option<AppearanceForwardFrame>, DomainError> {
     cancel.check()?;
-    let layout = ForwardLayout::new(input)?;
+    let mut layout = ForwardLayout::new(input)?;
+    let adjoint = vjp.map(|options| VjpLayout::extend(&mut layout, input, options));
     let pending = ctx.pending_resource_counts();
     if pending.commands != 0
         || pending.buffers != 0
         || pending.textures != 0
         || pending.stagings != 0
     {
+        if adjoint.is_some() {
+            return Err(error(
+                ErrorCode::InvalidState,
+                "appearance device VJP requires an empty recording queue before forward",
+            ));
+        }
         return Ok(None);
     }
     ctx.poll_host_lost();
     ctx.device_handle()?;
     let Some(report) = ctx.report().filter(|_| ctx.backend_is_host()) else {
+        if adjoint.is_some() {
+            return Err(error(
+                ErrorCode::NoAdapter,
+                "appearance device VJP requires a GPU",
+            ));
+        }
         return Ok(None);
     };
     let limits = report.device_limits;
     let largest = layout
         .source_bytes
         .max(layout.output_bytes)
-        .max(layout.table_bytes);
+        .max(layout.table_bytes)
+        .max(
+            adjoint
+                .as_ref()
+                .map_or(0, |vjp| vjp.grid_bytes * u64::from(layout.grid_shards)),
+        );
     let read_bytes = STATUS_BYTES + layout.rgb_bytes;
     let accounting = ctx.resource_accounting();
     #[cfg(test)]
@@ -542,13 +707,34 @@ fn run_bridge(
         > limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size)
-        || layout.count.div_ceil(128) > limits.max_compute_workgroups_per_dimension
-        || layout
-            .source_bytes
-            .max(layout.table_bytes)
-            .max(read_bytes + layout.rgb_bytes)
-            > host_budget
+        || (adjoint.as_ref().is_some_and(|vjp| vjp.grid_bytes > 0)
+            && limits.max_storage_buffers_per_shader_stage < 4)
+        || !ctx.supports_native_appearance_dispatch(if adjoint.is_some() {
+            layout.count
+        } else {
+            layout.count.div_ceil(2)
+        })
     {
+        if adjoint.is_some() {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "appearance device VJP exceeds GPU binding or dispatch limits",
+            ));
+        }
+        return Ok(None);
+    }
+    if layout
+        .source_bytes
+        .max(layout.table_bytes)
+        .max(read_bytes + layout.rgb_bytes)
+        > host_budget
+    {
+        if adjoint.is_some() {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "appearance device VJP forward exceeds host budget",
+            ));
+        }
         return Ok(None);
     }
     if accounting
@@ -569,15 +755,7 @@ fn run_bridge(
         let rgb_ticket =
             ctx.readback_buffer(&buffers.output, layout.corrected_offset, layout.rgb_bytes)?;
         #[cfg(test)]
-        match fault {
-            Some(TestAppearanceFault::Cancel) => {
-                cancel.request(spirula_core::CancelReason::User);
-            }
-            Some(TestAppearanceFault::Lost) => ctx.inject_lost("appearance before submit"),
-            Some(TestAppearanceFault::Submit) => ctx.inject_next_submit_error(),
-            Some(TestAppearanceFault::Timeout) => ctx.inject_next_wait_timeout(),
-            _ => {}
-        }
+        inject_appearance_fault(ctx, cancel, fault);
         cancel.check()?;
         let submission = ctx.submit()?;
         ctx.wait(submission, Some(Duration::from_secs(30)))?;
@@ -585,7 +763,18 @@ fn run_bridge(
         let status = ctx.map_readback(&status_ticket)?;
         validate_status(&status)?;
         let rgb = ctx.map_readback(&rgb_ticket)?;
-        decode_rgb(&rgb, cancel).map(Some)
+        let corrected = decode_rgb(&rgb, cancel)?;
+        let adjoint = adjoint.map(|adjoint| AppearanceVjpFrame {
+            buffers,
+            forward: layout,
+            adjoint,
+            slot: input.ppisp_slot,
+            grid_slot: input.grid_slot,
+            ppisp: input.appearance.ppisp_enabled(),
+            #[cfg(test)]
+            fault: None,
+        });
+        Ok(Some(AppearanceForwardFrame { corrected, adjoint }))
     })();
     if result.is_err() {
         ctx.abandon_unsubmitted_pending();
@@ -593,11 +782,204 @@ fn run_bridge(
     result
 }
 
+impl AppearanceVjpFrame {
+    pub(crate) fn apply(
+        self,
+        ctx: &mut GpuContext,
+        appearance: &mut NativeDefaultAppearance,
+        gradients: &mut [spirula_render::PixelGradient],
+        host_budget: u64,
+        gpu_budget: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        cancel.check()?;
+        let pending = ctx.pending_resource_counts();
+        if pending.commands != 0
+            || pending.buffers != 0
+            || pending.textures != 0
+            || pending.stagings != 0
+        {
+            return Err(error(
+                ErrorCode::InvalidState,
+                "appearance VJP expects an empty recording queue",
+            ));
+        }
+        if gradients.len() != self.forward.count as usize {
+            return Err(error(
+                ErrorCode::IntegrityMismatch,
+                "appearance VJP gradient shape differs",
+            ));
+        }
+        let output_read = STATUS_BYTES + self.adjoint.pixel_bytes + self.adjoint.grid_bytes + 36;
+        let grid_scratch = self.adjoint.grid_bytes * u64::from(self.forward.grid_shards);
+        let gpu_extra = output_read + grid_scratch + self.forward.rgb_bytes;
+        let accounting = ctx.resource_accounting();
+        #[cfg(test)]
+        let gpu_budget = if matches!(self.fault, Some(TestAppearanceFault::Budget)) {
+            1
+        } else {
+            gpu_budget
+        };
+        if host_budget < output_read + self.adjoint.grid_bytes
+            || accounting.current_bytes.saturating_add(gpu_extra)
+                > gpu_budget.min(accounting.budget_limit.unwrap_or(u64::MAX))
+        {
+            return Err(error(
+                ErrorCode::AllocationFailed,
+                "appearance VJP peak exceeds budget",
+            ));
+        }
+        let result = self.apply_admitted(ctx, appearance, gradients, grid_scratch, cancel);
+        if result.is_err() {
+            ctx.abandon_unsubmitted_pending();
+        }
+        result
+    }
+
+    fn apply_admitted(
+        self,
+        ctx: &mut GpuContext,
+        appearance: &mut NativeDefaultAppearance,
+        gradients: &mut [spirula_render::PixelGradient],
+        grid_scratch: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        let mut upstream = bytes(self.forward.rgb_bytes)?;
+        for (index, gradient) in gradients.iter().enumerate() {
+            if index.is_multiple_of(1024) {
+                cancel.check()?;
+            }
+            let rgb = gradient.rgb.map(|value| value as f32);
+            if rgb.iter().any(|value| !value.is_finite()) {
+                return Err(error(
+                    ErrorCode::ValueOutOfRange,
+                    "appearance VJP has a nonfinite upstream gradient",
+                ));
+            }
+            upstream.extend_from_slice(rgb.map(f32::to_le_bytes).as_flattened());
+        }
+        ctx.upload_buffer(
+            &self.buffers.output,
+            self.forward.corrected_offset,
+            &upstream,
+        )?;
+        drop(upstream);
+        let grid = if grid_scratch > 0 {
+            let grid = allocate(ctx, "grid-vjp", grid_scratch, BufferUsage::STORAGE_COPY)?;
+            self.buffers.dispatch_grid(
+                ctx,
+                &self.forward,
+                (&grid, grid_scratch),
+                "grid_vjp_pixels",
+                self.forward.count,
+            )?;
+            if self.forward.grid_shards > 1 {
+                self.buffers.dispatch_grid(
+                    ctx,
+                    &self.forward,
+                    (&grid, grid_scratch),
+                    "grid_vjp_reduce",
+                    (self.adjoint.grid_bytes / 4) as u32,
+                )?;
+            }
+            Some(grid)
+        } else {
+            None
+        };
+        self.buffers
+            .dispatch(ctx, &self.forward, "ppisp_vjp_pixels", self.forward.count)?;
+        let ppisp_ticket = if self.ppisp {
+            self.buffers
+                .dispatch(ctx, &self.forward, "ppisp_vjp_reduce", 10)?;
+            Some(ctx.readback_buffer(&self.buffers.output, self.adjoint.ppisp_offset, 36)?)
+        } else {
+            None
+        };
+        let grid_ticket = grid
+            .as_ref()
+            .map(|grid| ctx.readback_buffer(grid, 0, self.adjoint.grid_bytes))
+            .transpose()?;
+        let status = ctx.readback_buffer(&self.buffers.output, 0, STATUS_BYTES)?;
+        let pixels = ctx.readback_buffer(
+            &self.buffers.output,
+            self.forward.corrected_offset,
+            self.adjoint.pixel_bytes,
+        )?;
+        #[cfg(test)]
+        inject_appearance_fault(ctx, cancel, self.fault);
+        cancel.check()?;
+        let submission = ctx.submit()?;
+        ctx.wait(submission, Some(Duration::from_secs(30)))?;
+        cancel.check()?;
+        validate_status(&ctx.map_readback(&status)?)?;
+        let data = ctx.map_readback(&pixels)?;
+        let ppisp = ppisp_ticket
+            .map(|ticket| ctx.map_readback(&ticket))
+            .transpose()?;
+        let grid = grid_ticket
+            .map(|ticket| ctx.map_readback(&ticket))
+            .transpose()?;
+        if data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .chain(ppisp.as_deref().unwrap_or_default().as_chunks::<4>().0)
+            .chain(grid.as_deref().unwrap_or_default().as_chunks::<4>().0)
+            .any(|word| !f32::from_le_bytes(*word).is_finite())
+        {
+            return Err(error(
+                ErrorCode::ValueOutOfRange,
+                "appearance VJP produced a nonfinite gradient",
+            ));
+        }
+        if let Some(ppisp) = ppisp {
+            let delta = std::array::from_fn(|index| f32::from_bits(word(&ppisp, index)));
+            appearance.accumulate_ppisp_slot_delta(self.slot, &delta)?;
+        }
+        if let Some(grid) = grid {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(grid.len() / 4)
+                .map_err(|_| error(ErrorCode::AllocationFailed, "grid gradient reserve failed"))?;
+            values.extend(
+                grid.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes),
+            );
+            appearance.scatter_grid_grad_for_slot(self.grid_slot, &values, cancel)?;
+        }
+        let ts_offset = self.forward.count as usize * 3;
+        for (index, gradient) in gradients.iter_mut().enumerate() {
+            if index.is_multiple_of(1024) {
+                cancel.check()?;
+            }
+            gradient.rgb = std::array::from_fn(|channel| {
+                f64::from(f32::from_bits(word(&data, 3 * index + channel)))
+            });
+            let transmittance = f32::from_bits(word(&data, ts_offset + index));
+            if transmittance != 0.0 {
+                let alpha = gradient.alpha as f32 - transmittance;
+                if !alpha.is_finite() {
+                    return Err(error(
+                        ErrorCode::ValueOutOfRange,
+                        "appearance VJP produced a nonfinite alpha gradient",
+                    ));
+                }
+                gradient.alpha = f64::from(alpha);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixed_appearance_vjp::{
-        apply_ppisp_no_crf_no_vig_pixel, rgb_bilagrid_ppisp_forward,
+        appearance_ppisp_no_crf_no_vig_vjp, apply_ppisp_no_crf_no_vig_pixel,
+        rgb_bilagrid_ppisp_forward,
     };
     use crate::native_image16::{binary16_bits_to_f32, f32_to_binary16_bits_rte, pack_rgb_image16};
     use spirula_core::{ColorTransfer, TrainConfig, srgb_to_linear};
@@ -663,6 +1045,589 @@ mod tests {
                 (actual - expected).abs() <= 2e-5 + 3e-5 * expected.abs(),
                 "channel {index}: {actual} != {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn device_appearance_ppisp_vjp_reduces_raw16_replay_across_workgroups() {
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        let mut cpu_appearance = appearance(true, false, &cancel);
+        let mut gpu_appearance = appearance(true, false, &cancel);
+        let rgb: Vec<[f32; 3]> = (0..135)
+            .map(|index| [0.5002, 0.09 + (index % 17) as f32 * 0.033, 0.36])
+            .collect();
+        let transmittance: Vec<f32> = (0..rgb.len())
+            .map(|index| (index % 5) as f32 * 0.125)
+            .collect();
+        let background = [0.0016, 0.07, 0.3];
+        let upstream: Vec<[f32; 3]> = (0..rgb.len())
+            .map(|index| match index % 4 {
+                0 => [0.0; 3],
+                1 => [0.23, -0.08, 0.05],
+                2 => [-0.11, 0.025, -0.13],
+                _ => [0.001, 0.16, -0.06],
+            })
+            .collect();
+        let input = ForwardInput {
+            extent: (15, 9),
+            source: FrameSource::Rgb(&rgb, Some((background, &transmittance))),
+            display: None,
+            appearance: &gpu_appearance,
+            ppisp_slot: 1,
+            grid_slot: 0,
+            raw16: true,
+            round_pre_grid: true,
+            save_pre_grid: false,
+        };
+        let mut layout = ForwardLayout::new(&input).unwrap();
+        let ts_offset = layout.output_bytes;
+        let ts_bytes = u64::from(layout.count) * 4;
+        let partial_bytes = u64::from(layout.count.div_ceil(64)) * 40;
+        let parameter_offset = ts_offset + ts_bytes + partial_bytes;
+        layout.output_bytes = parameter_offset + 40 + 36;
+        let buffers = stage(&mut ctx, &input, &layout, &cancel).unwrap();
+        buffers
+            .dispatch(&mut ctx, &layout, "forward", layout.count.div_ceil(2))
+            .unwrap();
+        buffers.dispatch(&mut ctx, &layout, "diagnose", 1).unwrap();
+        validate_status(
+            &committed_readback(&mut ctx, &buffers.output, 0, STATUS_BYTES, &cancel).unwrap(),
+        )
+        .unwrap();
+        let upstream_bytes: Vec<u8> = upstream
+            .as_flattened()
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        ctx.upload_buffer(&buffers.output, layout.corrected_offset, &upstream_bytes)
+            .unwrap();
+        buffers
+            .dispatch(&mut ctx, &layout, "ppisp_vjp_pixels", layout.count)
+            .unwrap();
+        buffers
+            .dispatch(&mut ctx, &layout, "ppisp_vjp_reduce", 10)
+            .unwrap();
+        let result = committed_readback(
+            &mut ctx,
+            &buffers.output,
+            layout.corrected_offset,
+            layout.output_bytes - layout.corrected_offset,
+            &cancel,
+        )
+        .unwrap();
+        let cpu_blended: Vec<[f32; 3]> = rgb
+            .iter()
+            .zip(&transmittance)
+            .map(|(rgb, &ts)| {
+                std::array::from_fn(|channel| half_round(rgb[channel]) + ts * background[channel])
+            })
+            .collect();
+        let (cpu_rgb, cpu_params) = appearance_ppisp_no_crf_no_vig_vjp(
+            cpu_blended.as_flattened(),
+            upstream.as_flattened(),
+            &cpu_appearance.ppisp_params,
+            1,
+            9,
+            15,
+            cpu_appearance.layout().ncam,
+        );
+        let gpu_rgb = decode_rgb(&result[..layout.rgb_bytes as usize], &cancel).unwrap();
+        compare_channels(gpu_rgb.as_flattened(), &cpu_rgb);
+        let cpu_ts: Vec<_> = cpu_rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|rgb| rgb.iter().zip(background).map(|(rgb, bg)| rgb * bg).sum())
+            .collect();
+        let gpu_ts: Vec<_> = (0..layout.count as usize)
+            .map(|index| f32::from_bits(word(&result[layout.rgb_bytes as usize..], index)))
+            .collect();
+        compare_channels(&gpu_ts, &cpu_ts);
+        let parameter_data = &result[(parameter_offset - layout.corrected_offset) as usize..];
+        let reduced: [f32; 10] =
+            std::array::from_fn(|index| f32::from_bits(word(parameter_data, index)));
+        let gpu_params: [f32; 9] =
+            std::array::from_fn(|index| f32::from_bits(word(parameter_data, 10 + index)));
+        compare_channels(&gpu_params, &cpu_params[9..18]);
+        let max_parameter_delta = gpu_params
+            .iter()
+            .zip(&cpu_params[9..18])
+            .map(|(gpu, cpu)| (gpu - cpu).abs())
+            .fold(0.0f32, f32::max);
+        let partial_offset = (ts_offset + ts_bytes - layout.corrected_offset) as usize;
+        let partial_data = &result[partial_offset..];
+        let global_sum_error = (0..10)
+            .map(|component| {
+                let precise_sum: f64 = (0..layout.count.div_ceil(64) as usize)
+                    .map(|group| {
+                        f64::from(f32::from_bits(word(partial_data, group * 10 + component)))
+                    })
+                    .sum();
+                (f64::from(reduced[component]) - precise_sum).abs()
+            })
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "PPISP max CPU/GPU parameter gradient delta: {max_parameter_delta:e}, \
+            max device global sum error vs f64 sum of identical partials: {global_sum_error:e}"
+        );
+        let mut gpu_delta = vec![0.0; cpu_params.len()];
+        gpu_delta[9..18].copy_from_slice(&gpu_params);
+        cpu_appearance.accumulate_ppisp_delta(&cpu_params).unwrap();
+        gpu_appearance.accumulate_ppisp_delta(&gpu_delta).unwrap();
+        cpu_appearance.prepare_optim_step(&cancel).unwrap();
+        gpu_appearance.prepare_optim_step(&cancel).unwrap();
+        cpu_appearance.publish_optim_step();
+        gpu_appearance.publish_optim_step();
+        compare_channels(&gpu_appearance.ppisp_params, &cpu_appearance.ppisp_params);
+        compare_channels(&gpu_appearance.ppisp_accum, &cpu_appearance.ppisp_accum);
+        drop(buffers);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    }
+
+    #[test]
+    fn device_appearance_vjp_matches_cpu_on_both_sides_of_display_encoding() {
+        use crate::fixed_appearance_vjp::apply_ppisp_no_crf_no_vig_vjp;
+        use nalgebra::{Matrix3, Vector3};
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        let rgb = [[0.18, 0.31, 0.74], [0.33, 0.69, 0.27], [0.47, 0.16, 0.31]];
+        let matrix = [[0.94, 0.09, -0.03], [0.03, 0.91, 0.06], [0.04, 0.02, 0.94]];
+        let transform = Matrix3::from_fn(|row, column| matrix[row][column]);
+        let upstream = [0.23, -0.08, 0.05];
+        for after in [false, true] {
+            let mut app = appearance(true, false, &cancel);
+            let params = *app.ppisp_params.first_chunk::<9>().unwrap();
+            let input = ForwardInput {
+                extent: (3, 1),
+                source: FrameSource::Rgb(&rgb, None),
+                display: Some(DisplayEncode {
+                    matrix,
+                    linear_input: after,
+                    ppisp_after_encode: after,
+                }),
+                appearance: &app,
+                ppisp_slot: 0,
+                grid_slot: 0,
+                raw16: true,
+                round_pre_grid: true,
+                save_pre_grid: false,
+            };
+            let vjp = VjpOptions {
+                policy: AppearanceVjpPolicy::Replay,
+                grid_shards: 1,
+                overexposure_weight: 0.0,
+            };
+            let result = run_frame(
+                &mut ctx,
+                &input,
+                64 << 20,
+                64 << 20,
+                &cancel,
+                Some(vjp),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let mut gradients = [spirula_render::PixelGradient {
+                rgb: upstream.map(f64::from),
+                ..spirula_render::PixelGradient::ZERO
+            }; 3];
+            result
+                .adjoint
+                .unwrap()
+                .apply(
+                    &mut ctx,
+                    &mut app,
+                    &mut gradients,
+                    64 << 20,
+                    64 << 20,
+                    &cancel,
+                )
+                .unwrap();
+            let mut cpu_delta = [0.0; 9];
+            for (&pixel, device) in rgb.iter().zip(gradients) {
+                let pixel = pixel.map(half_round);
+                let pre_encode = if after {
+                    pixel
+                } else {
+                    apply_ppisp_no_crf_no_vig_pixel(pixel, &params)
+                };
+                let linear =
+                    pre_encode.map(|value| if after { value } else { srgb_to_linear(value) });
+                let converted = transform * Vector3::from(linear);
+                let encoded: [f32; 3] = converted
+                    .map(|value| ColorTransfer::Srgb.encode(value))
+                    .into();
+                let (encode_upstream, mut delta) = if after {
+                    apply_ppisp_no_crf_no_vig_vjp(encoded, &params, upstream)
+                } else {
+                    (upstream, [0.0; 9])
+                };
+                let grad_converted =
+                    converted.zip_map(&Vector3::from(encode_upstream), |value, gradient| {
+                        if value < 0.0 {
+                            0.0
+                        } else if value < 0.0031308 {
+                            12.92 * gradient
+                        } else {
+                            (1.055 / 2.4) * value.powf(1.0 / 2.4 - 1.0) * gradient
+                        }
+                    });
+                let grad_linear = transform.transpose() * grad_converted;
+                let grad: [f32; 3] = if after {
+                    grad_linear.into()
+                } else {
+                    let grad_encoded = std::array::from_fn(|channel| {
+                        let value = pre_encode[channel];
+                        let slope = if value < 0.04045 {
+                            1.0 / 12.92
+                        } else {
+                            2.4 / 1.055 * ((value + 0.055) / 1.055).powf(1.4)
+                        };
+                        grad_linear[channel] * slope
+                    });
+                    let (grad, delta_pre) =
+                        apply_ppisp_no_crf_no_vig_vjp(pixel, &params, grad_encoded);
+                    delta = delta_pre;
+                    grad
+                };
+                compare_channels(&device.rgb.map(|value| value as f32), &grad);
+                for (sum, add) in cpu_delta.iter_mut().zip(delta) {
+                    *sum += add;
+                }
+            }
+            compare_channels(&app.staged_rgb_gradients().0[..9], &cpu_delta);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn device_appearance_vjp_dispatches_across_65535_and_65536_groups() {
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        let background = [0.0004; 3];
+        let device_limit = ctx
+            .report()
+            .unwrap()
+            .device_limits
+            .max_compute_workgroups_per_dimension;
+        for (extent, groups) in [((4080, 1028), 65_535), ((2048, 2048), 65_536)] {
+            let count = (extent.0 * extent.1) as usize;
+            assert_eq!(count.div_ceil(64), groups);
+            let sentinels = [
+                (0, [0.07, 0.03, -0.02]),
+                (32_768 * 64 - 1, [-0.02, 0.03, 0.09]),
+                (32_768 * 64, [0.11, -0.03, 0.07]),
+                (count - 1, [0.05, 0.07, 0.12]),
+            ];
+            let mut cpu = appearance(true, true, &cancel);
+            cpu.ppisp_params.fill(0.0);
+            cpu.grid.fill(0.0);
+            cpu.ppisp_accum.fill(0.125);
+            cpu.grid_accum.fill(0.125);
+            let frame_index = 1;
+            let slot = cpu.slot_for_frame_index(frame_index).unwrap();
+            let mut loss = vec![[0.0; 3]; count];
+            for (index, gradient) in sentinels {
+                loss[index] = gradient;
+            }
+            let cpu_rgb = cpu
+                .backward_training_rgb(
+                    loss.as_flattened(),
+                    vec![[0.5002; 3]; count].as_flattened(),
+                    vec![[0.5; 3]; count].as_flattened(),
+                    frame_index,
+                    extent.1 as usize,
+                    extent.0 as usize,
+                    &cancel,
+                )
+                .unwrap();
+            drop(loss);
+            let (cpu_ppisp, cpu_grid) = cpu.staged_rgb_gradients();
+            let cpu_ppisp = cpu_ppisp.to_vec();
+            let cpu_grid = cpu_grid.to_vec();
+            assert!(cpu_ppisp.iter().any(|value| *value != 0.0));
+            assert!(cpu_grid.iter().any(|value| *value != 0.0));
+            cpu.prepare_optim_step(&cancel).unwrap();
+            cpu.publish_optim_step();
+
+            let raw = vec![[0.5002; 3]; count];
+            let transmittance = vec![0.5; count];
+            for (policy, policy_name) in [
+                (AppearanceVjpPolicy::Save, "save"),
+                (AppearanceVjpPolicy::Replay, "replay"),
+            ] {
+                let mut device = appearance(true, true, &cancel);
+                device.ppisp_params.fill(0.0);
+                device.grid.fill(0.0);
+                device.ppisp_accum.fill(0.125);
+                device.grid_accum.fill(0.125);
+                let input = ForwardInput {
+                    extent,
+                    source: FrameSource::Rgb(&raw, Some((background, &transmittance))),
+                    display: None,
+                    appearance: &device,
+                    ppisp_slot: slot,
+                    grid_slot: slot,
+                    raw16: true,
+                    round_pre_grid: true,
+                    save_pre_grid: matches!(policy, AppearanceVjpPolicy::Save),
+                };
+                let options = VjpOptions {
+                    policy,
+                    grid_shards: 8,
+                    overexposure_weight: 0.0,
+                };
+                let result = run_frame(&mut ctx, &input, 1, 1 << 30, &cancel, Some(options), None);
+                assert!(
+                    matches!(result, Err(error) if error.code() == ErrorCode::AllocationFailed)
+                );
+                assert_eq!(ctx.pending_resource_counts().commands, 0);
+                assert_eq!(ctx.resource_accounting().current_bytes, 0);
+
+                ctx.start_stage_timing().unwrap();
+                let frame = run_frame(
+                    &mut ctx,
+                    &input,
+                    1 << 30,
+                    1 << 30,
+                    &cancel,
+                    Some(options),
+                    None,
+                )
+                .unwrap()
+                .expect("explicit device VJP must not fall back");
+                assert!(frame.corrected.iter().all(|pixel| *pixel == [0.5; 3]));
+                drop(frame.corrected);
+                let mut gradients = vec![spirula_render::PixelGradient::ZERO; count];
+                for (index, gradient) in sentinels {
+                    gradients[index].rgb = gradient.map(f64::from);
+                }
+                frame
+                    .adjoint
+                    .unwrap()
+                    .apply(
+                        &mut ctx,
+                        &mut device,
+                        &mut gradients,
+                        1 << 30,
+                        1 << 30,
+                        &cancel,
+                    )
+                    .unwrap();
+                let stages = ctx.finish_stage_timing().unwrap().stages;
+                assert_eq!(stages["appearance_forward"].calls, 2);
+                assert_eq!(stages["appearance_backward"].calls, 4);
+                for (device, reference) in gradients.iter().zip(cpu_rgb.as_chunks::<3>().0) {
+                    let expected_alpha = -reference.iter().map(|value| value * 0.0004).sum::<f32>();
+                    compare_channels(&device.rgb.map(|value| value as f32), reference);
+                    assert!((device.alpha as f32 - expected_alpha).abs() <= 2e-5);
+                }
+                let (device_ppisp, device_grid) = device.staged_rgb_gradients();
+                compare_channels(device_ppisp, &cpu_ppisp);
+                compare_channels(device_grid, &cpu_grid);
+                device.prepare_optim_step(&cancel).unwrap();
+                device.publish_optim_step();
+                compare_channels(&device.ppisp_params, &cpu.ppisp_params);
+                compare_channels(&device.grid, &cpu.grid);
+                compare_channels(&device.ppisp_accum, &cpu.ppisp_accum);
+                compare_channels(&device.grid_accum, &cpu.grid_accum);
+                assert_eq!(ctx.resource_accounting().current_bytes, 0);
+                eprintln!(
+                    "{policy_name}: {groups} workgroups, device axis limit {device_limit}, forward=2 backward=4"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_appearance_grid_vjp_save_replay_and_reduction_match_cpu() {
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        let extent = (17, 13);
+        let count = (extent.0 * extent.1) as usize;
+        let rgb: Vec<_> = (0..count)
+            .map(|index| [0.19 + (index % 19) as f32 * 0.022, 0.41, 0.8])
+            .collect();
+        let transmittance: Vec<_> = (0..count).map(|index| (index % 11) as f32 * 0.08).collect();
+        let background = [0.023, 0.31, 0.13];
+        let blended: Vec<[f32; 3]> = rgb
+            .iter()
+            .zip(&transmittance)
+            .map(|(pixel, ts)| {
+                std::array::from_fn(|channel| half_round(pixel[channel]) + ts * background[channel])
+            })
+            .collect();
+        let upstream: Vec<_> = (0..count)
+            .map(|index| {
+                if index % 5 == 0 {
+                    [0.0; 3]
+                } else {
+                    [0.23, -0.08, 0.05]
+                }
+            })
+            .collect();
+        for ppisp in [false, true] {
+            let mut cpu = appearance(ppisp, true, &cancel);
+            let frame = 1;
+            let slot = cpu.slot_for_frame_index(frame).unwrap();
+            let params = cpu.ppisp_params[9..18].first_chunk::<9>().unwrap();
+            let pre: Vec<_> = blended
+                .iter()
+                .map(|&rgb| {
+                    let pixel = if ppisp {
+                        apply_ppisp_no_crf_no_vig_pixel(rgb, params)
+                    } else {
+                        rgb
+                    };
+                    pixel.map(half_round)
+                })
+                .collect();
+            let mut expected_corrected = vec![[0.0; 3]; count];
+            let layout = cpu.layout();
+            rgb_bilagrid_ppisp_forward(
+                pre.as_flattened(),
+                &cpu.grid,
+                slot as i32,
+                extent.1 as usize,
+                extent.0 as usize,
+                layout.ncam,
+                layout.layers,
+                layout.grid_h,
+                layout.grid_w,
+                expected_corrected.as_flattened_mut(),
+            );
+            for pixel in &mut expected_corrected {
+                *pixel = pixel.map(half_round);
+            }
+            let cpu_rgb = cpu
+                .backward_training_rgb(
+                    upstream.as_flattened(),
+                    blended.as_flattened(),
+                    pre.as_flattened(),
+                    frame,
+                    extent.1 as usize,
+                    extent.0 as usize,
+                    &cancel,
+                )
+                .unwrap();
+            let cpu_alpha: Vec<_> = cpu_rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|rgb| {
+                    -rgb.iter()
+                        .zip(background)
+                        .map(|(value, bg)| value * bg)
+                        .sum::<f32>()
+                })
+                .collect();
+            let (cpu_ppisp, cpu_grid) = cpu.staged_rgb_gradients();
+            let cpu_ppisp = cpu_ppisp.to_vec();
+            let cpu_grid = cpu_grid.to_vec();
+            cpu.prepare_optim_step(&cancel).unwrap();
+            cpu.publish_optim_step();
+            let mut direct_grid = Vec::new();
+            let mut saved_output_bytes = 0;
+            for (policy, shards) in [
+                (AppearanceVjpPolicy::Save, 1),
+                (AppearanceVjpPolicy::Save, 8),
+                (AppearanceVjpPolicy::Replay, 8),
+            ] {
+                let mut device = appearance(ppisp, true, &cancel);
+                let input = ForwardInput {
+                    extent,
+                    source: FrameSource::Rgb(&rgb, Some((background, &transmittance))),
+                    display: None,
+                    appearance: &device,
+                    ppisp_slot: slot,
+                    grid_slot: slot,
+                    raw16: true,
+                    round_pre_grid: true,
+                    save_pre_grid: matches!(policy, AppearanceVjpPolicy::Save),
+                };
+                let options = VjpOptions {
+                    policy,
+                    grid_shards: shards,
+                    overexposure_weight: 0.0,
+                };
+                let result = run_frame(
+                    &mut ctx,
+                    &input,
+                    64 << 20,
+                    64 << 20,
+                    &cancel,
+                    Some(options),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                for (actual, expected) in result
+                    .corrected
+                    .as_flattened()
+                    .iter()
+                    .zip(expected_corrected.as_flattened())
+                {
+                    let limit = crate::native_image16::IMAGE16_STORAGE_ABS_FLOOR
+                        + crate::native_image16::IMAGE16_STORAGE_REL * expected.abs();
+                    assert!((actual - expected).abs() <= limit, "{actual} != {expected}");
+                }
+                let adjoint = result.adjoint.unwrap();
+                if input.save_pre_grid {
+                    saved_output_bytes = adjoint.forward.output_bytes;
+                } else {
+                    assert_eq!(
+                        saved_output_bytes - adjoint.forward.output_bytes,
+                        count as u64 * 12
+                    );
+                }
+                let mut grad: Vec<_> = upstream
+                    .iter()
+                    .map(|rgb| spirula_render::PixelGradient {
+                        rgb: rgb.map(f64::from),
+                        ..spirula_render::PixelGradient::ZERO
+                    })
+                    .collect();
+                adjoint
+                    .apply(
+                        &mut ctx,
+                        &mut device,
+                        &mut grad,
+                        64 << 20,
+                        64 << 20,
+                        &cancel,
+                    )
+                    .unwrap();
+                let rgb: Vec<_> = grad
+                    .iter()
+                    .flat_map(|pixel| pixel.rgb.map(|value| value as f32))
+                    .collect();
+                let alpha: Vec<_> = grad.iter().map(|pixel| pixel.alpha as f32).collect();
+                compare_channels(&rgb, &cpu_rgb);
+                compare_channels(&alpha, &cpu_alpha);
+                let (device_ppisp, device_grid) = device.staged_rgb_gradients();
+                compare_channels(device_ppisp, &cpu_ppisp);
+                compare_channels(device_grid, &cpu_grid);
+                if shards == 1 {
+                    direct_grid = device_grid.to_vec();
+                } else {
+                    let max_delta = device_grid
+                        .iter()
+                        .zip(&direct_grid)
+                        .map(|(sharded, direct)| (sharded - direct).abs())
+                        .fold(0.0f32, f32::max);
+                    eprintln!("Bilagrid sharded vs direct accumulation max: {max_delta:e}");
+                    compare_channels(device_grid, &direct_grid);
+                }
+                device.prepare_optim_step(&cancel).unwrap();
+                device.publish_optim_step();
+                compare_channels(&device.ppisp_params, &cpu.ppisp_params);
+                compare_channels(&device.grid, &cpu.grid);
+                compare_channels(&device.ppisp_accum, &cpu.ppisp_accum);
+                compare_channels(&device.grid_accum, &cpu.grid_accum);
+                assert_eq!(ctx.resource_accounting().current_bytes, 0);
+            }
         }
     }
 
