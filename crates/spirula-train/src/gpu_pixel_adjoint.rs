@@ -28,6 +28,12 @@ fn label(kind: &str, name: &str) -> ResourceLabel {
 pub(crate) enum LossRender<'a> {
     Host(&'a [[f32; 3]]),
     Device(&'a spirula_render::DeviceCompositeImage),
+    Appearance {
+        buffer: &'a BufferHandle,
+        extent: (u32, u32),
+        size: u64,
+        offset_words: u32,
+    },
 }
 
 pub(crate) struct DevicePixelLoss {
@@ -102,6 +108,8 @@ impl DeferredPixelLoss {
 
 pub(crate) struct DeviceLossImages<'a> {
     render: &'a BufferHandle,
+    render_bytes: u64,
+    render_offset_words: u32,
     target: BufferHandle,
     pub(crate) count: u32,
 }
@@ -126,7 +134,13 @@ impl DeviceLossImages<'_> {
             size: 16,
             usage: BufferUsage::UNIFORM_UPLOAD,
         })?;
-        let data = [self.count, header.len() as u32 / 4, stride_words, 0].map(u32::to_le_bytes);
+        let data = [
+            self.count,
+            header.len() as u32 / 4,
+            stride_words,
+            self.render_offset_words,
+        ]
+        .map(u32::to_le_bytes);
         ctx.upload_buffer(&params, 0, data.as_flattened())?;
         if !header.is_empty() {
             ctx.upload_buffer(output, 0, header)?;
@@ -135,7 +149,7 @@ impl DeviceLossImages<'_> {
         ctx.dispatch_resident_render(
             &pipeline,
             &params,
-            (self.render, count * 32),
+            (self.render, self.render_bytes),
             (
                 output,
                 header.len() as u64 + count * u64::from(stride_words) * 4,
@@ -176,6 +190,7 @@ pub(crate) fn try_device_pixel_loss(
 ) -> Result<Option<DevicePixelLoss>, DomainError> {
     cancel.check()?;
     let (width, height) = extent;
+    let compact_metrics = matches!(render, LossRender::Appearance { .. }) && !publish_score_map;
     if !supports_device_pixel_loss(extent, weights) {
         return Ok(None);
     }
@@ -186,18 +201,35 @@ pub(crate) fn try_device_pixel_loss(
             "device loss pixel count overflow",
         )
     })?;
-    let device_input_bytes = match &render {
-        LossRender::Host(_) => 0,
+    let device_render = match &render {
+        LossRender::Host(_) => None,
         LossRender::Device(image) => {
-            if image.extent() != extent || target.len() != count as usize {
+            Some((image.buffer(), image.extent(), u64::from(count) * 32, 0))
+        }
+        LossRender::Appearance {
+            buffer,
+            extent,
+            size,
+            offset_words,
+        } => {
+            if *offset_words == 0 || u64::from(*offset_words) * 4 + u64::from(count) * 12 > *size {
                 return Err(error(
                     ErrorCode::IntegrityMismatch,
-                    "device loss image extent differs",
+                    "appearance loss RGB range differs",
                 ));
             }
-            u64::from(count) * 12
+            Some((*buffer, *extent, *size, *offset_words))
         }
     };
+    if device_render.is_some_and(|(_, input_extent, _, _)| input_extent != extent)
+        || target.len() != count as usize
+    {
+        return Err(error(
+            ErrorCode::IntegrityMismatch,
+            "device loss image extent differs",
+        ));
+    }
+    let device_input_bytes = u64::from(count) * 12 * u64::from(device_render.is_some());
     let use_ssim = needs_ssim_pass(weights);
     let score_mode = if !weights.raw_score.enabled {
         0
@@ -208,8 +240,13 @@ pub(crate) fn try_device_pixel_loss(
     };
     let summary_words = 4 * count.div_ceil(64);
     let metric_bytes = 4 * u64::from(summary_words);
-    let single_summary_bytes =
-        metric_bytes + u64::from(count) * if score_mode == 0 { 0 } else { 4 };
+    let single_summary_bytes = metric_bytes
+        + u64::from(count)
+            * if score_mode == 0 || compact_metrics {
+                0
+            } else {
+                4
+            };
     let gradient_bytes = u64::from(count) * 32;
     let accounting = ctx.resource_accounting();
     let limits = ctx
@@ -242,14 +279,14 @@ pub(crate) fn try_device_pixel_loss(
     let summary_bytes = single_summary_bytes + u64::from(batch) * metric_bytes;
     let read_score = publish_score_map && score_mode != 0;
     let defer_metrics = defer_metrics && !read_score && (batch || !use_ssim);
+    let mapped_metric_bytes = if compact_metrics { 16 } else { metric_bytes };
     let readback_bytes = if read_score {
         summary_bytes
     } else {
-        (1 + u64::from(batch)) * metric_bytes
+        (1 + u64::from(batch)) * mapped_metric_bytes
     };
-    let (render, device_images) = match render {
-        LossRender::Host(render) => (render, None),
-        LossRender::Device(image) => {
+    let (render, device_images) =
+        if let Some((buffer, _, render_bytes, render_offset_words)) = device_render {
             let mut packed = Vec::new();
             packed
                 .try_reserve_exact(device_input_bytes as usize)
@@ -274,13 +311,18 @@ pub(crate) fn try_device_pixel_loss(
             (
                 &[][..],
                 Some(DeviceLossImages {
-                    render: image.buffer(),
+                    render: buffer,
+                    render_bytes,
+                    render_offset_words,
                     target,
                     count,
                 }),
             )
-        }
-    };
+        } else if let LossRender::Host(render) = render {
+            (render, None)
+        } else {
+            unreachable!("device render is admitted above")
+        };
     let gradients = ctx.create_buffer(BufferDesc {
         label: label("buffer", "pixel-adjoint"),
         size: gradient_bytes,
@@ -296,8 +338,10 @@ pub(crate) fn try_device_pixel_loss(
         size: 16,
         usage: BufferUsage::UNIFORM_UPLOAD,
     })?;
-    let flags =
-        u32::from(use_ssim) | (u32::from(weights.ssim_lambda > 0.0) << 1) | (u32::from(batch) << 2);
+    let flags = u32::from(use_ssim)
+        | (u32::from(weights.ssim_lambda > 0.0) << 1)
+        | (u32::from(batch) << 2)
+        | (u32::from(compact_metrics) << 3);
     let params = [count, summary_words, score_mode, flags].map(u32::to_le_bytes);
     let encode_stage =
         |ctx: &mut GpuContext, entry: &str, output: &BufferHandle, output_bytes: u64| {
@@ -306,7 +350,10 @@ pub(crate) fn try_device_pixel_loss(
                 entry_point: entry.to_owned(),
                 spec: SpecConstants::empty(),
                 bind_layout_version: 1,
-                label: label("pipeline", &format!("pixel-adjoint-{entry}")),
+                label: label(
+                    "pipeline",
+                    &format!("pixel-adjoint-{}", entry.replace('_', "-")),
+                ),
             })?;
             ctx.dispatch_native_pixel_adjoint(
                 &pipeline,
@@ -314,7 +361,11 @@ pub(crate) fn try_device_pixel_loss(
                 (output, output_bytes),
                 (&summary, summary_bytes),
                 (&gradients, gradient_bytes),
-                count,
+                if entry == "compact_metrics" {
+                    64
+                } else {
+                    count
+                },
             )
         };
     let read_summary = |ctx: &mut GpuContext, bytes| {
@@ -342,7 +393,10 @@ pub(crate) fn try_device_pixel_loss(
         }
         Ok(Some(result))
     };
-    let finish_summary = |ctx: &mut GpuContext, bytes| {
+    let finish_summary = |ctx: &mut GpuContext, bytes, output: &BufferHandle, output_bytes| {
+        if compact_metrics {
+            encode_stage(ctx, "compact_metrics", output, output_bytes)?;
+        }
         if defer_metrics {
             Ok(None)
         } else {
@@ -375,7 +429,7 @@ pub(crate) fn try_device_pixel_loss(
             cancel,
             |ctx, output, bounds| {
                 encode_stage(ctx, "ssim", output, bounds.output_bytes)?;
-                finish_summary(ctx, readback_bytes)
+                finish_summary(ctx, readback_bytes, output, bounds.output_bytes)
             },
         )
     };
@@ -407,10 +461,12 @@ pub(crate) fn try_device_pixel_loss(
                 finish_summary(
                     ctx,
                     if use_ssim {
-                        metric_bytes
+                        mapped_metric_bytes
                     } else {
                         readback_bytes
                     },
+                    &output.buffer,
+                    output.bounds.output_bytes,
                 )
             }
         },
@@ -431,7 +487,7 @@ pub(crate) fn try_device_pixel_loss(
             gradients,
             deferred: Some(DeferredPixelLoss {
                 summary,
-                metric_bytes,
+                metric_bytes: mapped_metric_bytes,
                 count,
                 ssim_lambda: weights.ssim_lambda,
                 use_ssim,
@@ -439,13 +495,13 @@ pub(crate) fn try_device_pixel_loss(
         }));
     };
     let (rgb_data, ssim_data) = if batch {
-        summary_data.split_at(metric_bytes as usize)
+        summary_data.split_at(mapped_metric_bytes as usize)
     } else {
         (summary_data.as_slice(), &[][..])
     };
     let (rgb_sum, mse, mut raw_score_map) = decode_summary(
         rgb_data,
-        metric_bytes as usize,
+        mapped_metric_bytes as usize,
         !use_ssim && read_score,
         cancel,
     )?;
@@ -460,7 +516,8 @@ pub(crate) fn try_device_pixel_loss(
             sequential_data = run_ssim(ctx)?.expect("sequential SSIM uses immediate metrics");
             &sequential_data
         };
-        let (sum, _, score) = decode_summary(ssim_data, metric_bytes as usize, read_score, cancel)?;
+        let (sum, _, score) =
+            decode_summary(ssim_data, mapped_metric_bytes as usize, read_score, cancel)?;
         if weights.ssim_lambda > 0.0 {
             mean_ssim = sum / f64::from(count);
         }

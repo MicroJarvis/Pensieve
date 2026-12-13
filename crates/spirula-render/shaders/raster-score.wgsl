@@ -13,6 +13,13 @@ fn roff()->u32 {return soff()+4u*p.pairs;}
 fn micro_bit(x: u32, y: u32) -> u32 { return 1u << (2u * (y / 8u % 2u) + x / 8u % 2u); }
 fn moff()->u32 {return src[12];}
 fn counters()->u32 {return 8u*p.sources;}
+fn score_at(pixel:u32)->f32 {
+    if (src[13] & 2u) == 0u { return f(moff()+pixel); }
+    let value = f(moff()+8u*pixel+5u);
+    if (src[13] & 4u) == 0u || !finite(value) { return value; }
+    let positive = select(0.0, value, value >= 1.17549435e-38);
+    return positive * positive;
+}
 fn invalid(){atomicOr(&dst[counters()+7u],1u);}
 fn add_float(at:u32,value:f32) {
     if value==0.0 {return;}
@@ -70,7 +77,7 @@ fn raster_max(pixel:u32) {
     let begin=src[roff()+2u*tile];let count=src[roff()+2u*tile+1u];
     let cutoff=f(4u);let early=f(5u);
     let px=vec2<f32>(f32(x)+0.5,f32(y)+0.5);
-    let map_v=f(moff()+pixel);
+    let map_v=score_at(pixel);
     if !finite(map_v) {invalid();return;}
     var T=1.0;
     let micro = micro_bit(x, y);
@@ -84,7 +91,7 @@ fn raster_max(pixel:u32) {
         if next_T<=early {atomicAdd(&dst[counters()+2u],1u);break;}
         let vis=a*T;let out=8u*source;
         max_float(out,map_v*vis);
-        if src[13]!=0u {atomicMax(&dst[out+2u],bitcast<u32>(vis));}
+        if (src[13]&1u)!=0u {atomicMax(&dst[out+2u],bitcast<u32>(vis));}
         atomicAdd(&dst[out+3u],1u);atomicAdd(&dst[counters()],1u);
         T=next_T;
     }
@@ -111,7 +118,7 @@ fn raster_score(@builtin(workgroup_id) group:vec3<u32>,
     var map_v=0.0;var live=in_image;
     if in_image {
         atomicAdd(&dst[counters()+3u],1u);
-        map_v=f(moff()+y*w+x);
+        map_v=score_at(y*w+x);
         if !finite(map_v) {invalid();live=false;}
     }
     var T=1.0;
@@ -145,7 +152,7 @@ fn raster_score(@builtin(workgroup_id) group:vec3<u32>,
             let out=8u*source;
             if p.mode==1u {max_float(out,num);}
             else {add_float(out,num);if p.mode==3u {add_float(out+1u,den);}}
-            if src[13]!=0u {atomicMax(&dst[out+2u],bitcast<u32>(peak));}
+            if (src[13]&1u)!=0u {atomicMax(&dst[out+2u],bitcast<u32>(peak));}
             atomicAdd(&dst[out+3u],contributors);
             atomicAdd(&dst[counters()],contributors);
         }

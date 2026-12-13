@@ -144,7 +144,7 @@ cargo run -p spirula-xtask -- verify
 - [x] **C04 · P3 贯通默认 Q1 设备链**
   - 对照 `EngineLoss.cpp`、`EngineOptim.cpp`，在 train `native_model_owner_step.rs`、`gpu_ssim_loss.rs` 和 render `gpu_raster_vjp.rs` 串起 Raster → Appearance → Loss/SSIM → Appearance VJP → Raster/Projection VJP → split 更新与量化。
   - 验收　正式入口同时启用 Q1 和 appearance。核对窗口边界、权重、mask、正则、已准入监督、评分图、SH、moments 和步龄。梯度与评分直接交给设备消费者，普通步只读标量和必要状态。`cargo test -p spirula-train --test native_default_loss --test native_resident_loop --test native_level1_codec`。
-  - 结果　[C04 默认 Q1 设备链](docs/phase-5/c04-q1-device-chain.md)接入设备 Raster → appearance → RGB/SSIM loss → appearance VJP → Raster/Projection VJP → split update，正式入口阶段时间线和 owner 单步回归通过。
+  - 结果　[C04 验收证据](docs/phase-5/c04-q1-device-chain.md)记录常驻 Save/Replay 专项、回读量、Truck 配对和 Elon 独立复审结论。
 
 - [ ] **C05 · P4 审查批量录制契约**
   - 对照 `VulkanRuntime.cpp`，在 gpu 与 render `native.rs` 核对 encoder owner、窄句柄、family/version/layout、context/generation 和失败传播。先取得新入口正式批准，保留旧入口 pending queue 必须为空的检查。

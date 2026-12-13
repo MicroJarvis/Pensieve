@@ -1726,7 +1726,7 @@ impl NativeRenderer {
             &state.frame,
             SavedForward::Full(&state.forward),
             None,
-            score_map,
+            crate::gpu_raster_score::RasterScoreInput::Host(score_map),
             mode,
             identity,
             options,
@@ -1751,7 +1751,36 @@ impl NativeRenderer {
             &state.frame,
             state.saved(),
             state.raster_input.as_ref(),
-            score_map,
+            crate::gpu_raster_score::RasterScoreInput::Host(score_map),
+            mode,
+            identity,
+            options,
+            cancel,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn raster_score_device_adjoint_for_training(
+        ctx: &mut GpuContext,
+        source: &NativeRenderRequest<'_>,
+        state: &NativeTrainingForwardState,
+        adjoints: (&spirula_gpu::BufferHandle, bool),
+        mode: DensifyAccumMode,
+        identity: ScoreMapIdentity,
+        options: NativeRenderOptions,
+        cancel: &CancelToken,
+    ) -> Result<RasterScoreOutput, DomainError> {
+        Self::raster_score_gpu_saved(
+            ctx,
+            source,
+            &state.frame,
+            state.saved(),
+            state.raster_input.as_ref(),
+            crate::gpu_raster_score::RasterScoreInput::DeviceAdjoints {
+                buffer: adjoints.0,
+                square: adjoints.1,
+            },
             mode,
             identity,
             options,
@@ -1766,7 +1795,7 @@ impl NativeRenderer {
         frame: &NativeFrame,
         forward: SavedForward<'_>,
         retained_input: Option<&RetainedRasterInput>,
-        score_map: &[f32],
+        score_map: crate::gpu_raster_score::RasterScoreInput<'_>,
         mode: DensifyAccumMode,
         identity: ScoreMapIdentity,
         options: NativeRenderOptions,

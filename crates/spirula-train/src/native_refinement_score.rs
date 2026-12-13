@@ -52,6 +52,24 @@ pub struct NativeRefinementScoreState {
     retained_host_bytes: u64,
 }
 impl NativeRefinementScoreState {
+    #[cfg(test)]
+    pub(crate) fn test_compare(&self, other: &Self) {
+        assert_eq!(self.base_step, other.base_step);
+        for (actual, expected) in [
+            (self.accum.as_flattened(), other.accum.as_flattened()),
+            (self.oversize.as_slice(), other.oversize.as_slice()),
+            (self.max_weights.as_slice(), other.max_weights.as_slice()),
+        ] {
+            assert_eq!(actual.len(), expected.len());
+            for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (actual - expected).abs() <= 2e-5,
+                    "score row {index}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
     pub(crate) fn stage(&self, cancel: &CancelToken) -> Result<Self, DomainError> {
         use crate::native_owner_refinement::copy_rows;
         Ok(Self {

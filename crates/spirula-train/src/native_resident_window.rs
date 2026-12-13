@@ -380,7 +380,11 @@ impl ResidentState {
         }
         let raster_status_bytes = raster_validation.map_or(0, |validation| validation.bytes());
         let loss_offset = 4 + raster_status_bytes;
-        let status_bytes = loss_offset + deferred_loss.as_ref().map_or(0, |(loss, _)| loss.bytes());
+        let radius_offset =
+            loss_offset + deferred_loss.as_ref().map_or(0, |(loss, _)| loss.bytes());
+        let refinement_radius_input = device_radii.filter(|_| refinement.is_some());
+        let refinement_radius_bytes = refinement_radius_input.map_or(0, |(_, bytes)| bytes);
+        let status_bytes = radius_offset + refinement_radius_bytes;
         let device_ages = compact_publication && direct_gradients.is_some();
         let metadata_words = if device_ages {
             0
@@ -420,10 +424,9 @@ impl ResidentState {
             if quant != Some(refinement.quant.layout())
                 || (!cold && !compact_publication)
                 || (refinement.schedule.refinement.grows && noise_amplitude > 0.0)
-                || device_radii.is_some()
             {
                 return Err(error(
-                    "resident refinement requires level-1 publication and host radii",
+                    "resident refinement requires level-1 publication and compatible noise",
                 ));
             }
             let grows = refinement.schedule.refinement.grows;
@@ -471,6 +474,7 @@ impl ResidentState {
             + age_bytes
             + refinement_scratch
             + refinement_bytes
+            + refinement_radius_bytes
             + 2 * WGSL.len() as u64
             + 16384;
         if host_peak > budget.max_host_bytes {
@@ -752,6 +756,9 @@ impl ResidentState {
                 if let Some((loss, _)) = &deferred_loss {
                     loss.append(ctx, status, loss_offset)?;
                 }
+                if let Some((radii_buffer, bytes)) = refinement_radius_input {
+                    ctx.copy_buffer(radii_buffer, 0, status, radius_offset, bytes)?;
+                }
                 (status, 0, status_bytes)
             } else if let Some(compact) = &compact {
                 let read = pipeline(ctx, "native_read_step")?;
@@ -824,7 +831,7 @@ impl ResidentState {
                 if let Some((loss, value)) = deferred_loss {
                     *value = loss.validate(
                         bytes
-                            .get(loss_offset as usize..)
+                            .get(loss_offset as usize..radius_offset as usize)
                             .ok_or_else(|| error("missing deferred pixel loss"))?,
                         cancel,
                     )?;
@@ -853,6 +860,31 @@ impl ResidentState {
                 cancel.check()?;
             }
             let pending_score = if let Some(refinement) = refinement {
+                let device_radius_values = if refinement_radius_bytes > 0 {
+                    let data = bytes
+                        .get(radius_offset as usize..status_bytes as usize)
+                        .ok_or_else(|| error("missing resident refinement radii"))?;
+                    let mut values = crate::native_owner_refinement::reserve_rows(layout.count)?;
+                    for (index, word) in data.as_chunks::<4>().0.iter().enumerate() {
+                        if index.is_multiple_of(256) {
+                            cancel.check()?;
+                        }
+                        let bits = u32::from_le_bytes(*word);
+                        let radius = if bits == u32::MAX {
+                            0.0
+                        } else {
+                            f32::from_bits(bits)
+                        };
+                        if !radius.is_finite() || radius < 0.0 {
+                            return Err(error("invalid resident refinement radius"));
+                        }
+                        values.push(radius);
+                    }
+                    Some(values)
+                } else {
+                    None
+                };
+                let radii = device_radius_values.as_deref().unwrap_or(radii);
                 let warm_metadata = refinement_ticket
                     .as_ref()
                     .map(|ticket| ctx.map_readback(ticket))
@@ -1171,6 +1203,28 @@ impl ResidentState {
     #[cfg(test)]
     pub(crate) fn test_device_state(&self, ctx: &mut GpuContext) -> (Vec<u8>, Vec<u8>) {
         (self.test_rows(ctx), self.test_packed(ctx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_replay_slot(&self) -> Self {
+        Self {
+            device: self.device,
+            slots: self.slots.clone(),
+            layout: Layout {
+                count: self.layout.count,
+                dimension: self.layout.dimension,
+                packed: self.layout.packed,
+                step_input: self.layout.step_input,
+                step_output: self.layout.step_output,
+            },
+            current: self.current,
+            model_identity: self.model_identity,
+            compact_publication: self.compact_publication,
+            level1: self
+                .level1
+                .as_ref()
+                .map(DeviceLevel1State::test_replay_slot),
+        }
     }
 
     #[cfg(test)]

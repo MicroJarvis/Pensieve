@@ -716,6 +716,7 @@ impl GpuRasterVjp {
                 input: retained_input.expect("validated retained input"),
                 tail: buffer,
                 tail_bytes,
+                score_flags: None,
             },
         };
         let metrics = RasterVjpMetrics {

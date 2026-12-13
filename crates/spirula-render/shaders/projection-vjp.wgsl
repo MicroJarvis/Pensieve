@@ -140,7 +140,12 @@ fn parameter_row(i: u32, row: ModelRow, upstream: Adjoint) {
     let gb=(gcov*b)*2.0;
     let gj=gb*transpose(k);
     let gk=transpose(jac)*gb;
-    let gr=transpose(view)*gk*diag;
+    let scale_square_delta=(scales-vec3<f32>(scales.z))*(scales+vec3<f32>(scales.z));
+    let rotation_covariance_gradient=transpose(view)*transpose(jac)*(gcov*(jac*axes))*2.0;
+    let gr=mat3x3<f32>(
+        rotation_covariance_gradient[0]*scale_square_delta.x,
+        rotation_covariance_gradient[1]*scale_square_delta.y,
+        rotation_covariance_gradient[2]*scale_square_delta.z);
     let scale_g=vec3<f32>(dot(gk[0],axes[0]),dot(gk[1],axes[1]),dot(gk[2],axes[2]))*scales;
     let d2=d*d;
     let gcam=vec3<f32>(

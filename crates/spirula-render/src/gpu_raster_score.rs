@@ -52,6 +52,14 @@ pub struct RasterScoreMetrics {
 
 pub struct GpuRasterScore;
 
+pub(crate) enum RasterScoreInput<'a> {
+    Host(&'a [f32]),
+    DeviceAdjoints {
+        buffer: &'a BufferHandle,
+        square: bool,
+    },
+}
+
 impl GpuRasterScore {
     #[allow(clippy::too_many_arguments)]
     pub fn run_cancellable(
@@ -69,7 +77,7 @@ impl GpuRasterScore {
             RenderInput::Host(request),
             SavedForward::Full(state),
             None,
-            score_map,
+            RasterScoreInput::Host(score_map),
             mode,
             identity,
             options,
@@ -83,7 +91,7 @@ impl GpuRasterScore {
         request: RenderInput<'_>,
         state: SavedForward<'_>,
         retained_input: Option<&RetainedRasterInput>,
-        score_map: &[f32],
+        score_map: RasterScoreInput<'_>,
         mode: DensifyAccumMode,
         identity: ScoreMapIdentity,
         options: GpuRasterScoreOptions,
@@ -110,19 +118,32 @@ impl GpuRasterScore {
         let n = request.count() as u64;
         let (width, height) = request.extent();
         let m = u64::from(width) * u64::from(height);
-        if score_map.len() as u64 != m {
-            return Err(error(
-                ErrorCode::InvalidArgument,
-                "score_map",
-                "score map length must equal width*height",
-            ));
-        }
-        if score_map.iter().any(|v| !v.is_finite()) {
-            return Err(error(
-                ErrorCode::ValueOutOfRange,
-                "score_map",
-                "score map must be finite",
-            ));
+        let device_scores = matches!(score_map, RasterScoreInput::DeviceAdjoints { .. });
+        match &score_map {
+            RasterScoreInput::Host(map) => {
+                if map.len() as u64 != m {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "score_map",
+                        "score map length must equal width*height",
+                    ));
+                }
+                if map.iter().any(|v| !v.is_finite()) {
+                    return Err(error(
+                        ErrorCode::ValueOutOfRange,
+                        "score_map",
+                        "score map must be finite",
+                    ));
+                }
+            }
+            RasterScoreInput::DeviceAdjoints { .. } if retained_input.is_none() => {
+                return Err(error(
+                    ErrorCode::InvalidArgument,
+                    "score_map",
+                    "device scores require retained raster input",
+                ));
+            }
+            RasterScoreInput::DeviceAdjoints { .. } => {}
         }
         let visits = match state.raster() {
             Some((_, sorted)) => tile_order_visit_bound(sorted)?,
@@ -172,11 +193,12 @@ impl GpuRasterScore {
                 "score dispatch exceeds u32",
             )
         })?;
+        let tail_bytes = m * if device_scores { 32 } else { 4 };
         let input_bytes = 64_u64
             .checked_add(64 * n)
             .and_then(|v| v.checked_add(16 * pairs))
             .and_then(|v| v.checked_add(8 * tiles))
-            .and_then(|v| v.checked_add(4 * m))
+            .and_then(|v| v.checked_add(tail_bytes))
             .ok_or_else(|| error(ErrorCode::ValueOutOfRange, "input", "score pack overflow"))?;
         if input_bytes / 4 > u64::from(u32::MAX) {
             return Err(error(
@@ -204,7 +226,8 @@ impl GpuRasterScore {
                     "raster score retained overflow",
                 )
             })?;
-        let host_peak = input_bytes
+        let host_input_bytes = if device_scores { 0 } else { input_bytes };
+        let host_peak = host_input_bytes
             .checked_mul(2)
             .and_then(|v| v.checked_add(output_bytes))
             .and_then(|v| v.checked_add(24 * n)) // borrowed scene -> temporary packed colors
@@ -256,16 +279,19 @@ impl GpuRasterScore {
             ));
         }
         let current = ctx.resource_accounting();
-        let tail_bytes = 4 * m;
-        let incremental_gpu_peak =
-            retained_input.map_or(gpu_peak, |_| tail_bytes + 4 + 2 * output_bytes + 4096);
+        let incremental_gpu_peak = retained_input.map_or(gpu_peak, |_| {
+            tail_bytes * u64::from(!device_scores) + 4 + 2 * output_bytes + 4096
+        });
         let retained_bytes = retained_input.map_or(0, RetainedRasterInput::allocation_bytes);
-        if gpu_peak > options.max_gpu_bytes
+        if (!device_scores && gpu_peak > options.max_gpu_bytes)
             || retained_bytes + incremental_gpu_peak > options.max_gpu_bytes
             || current
                 .current_bytes
                 .checked_add(incremental_gpu_peak)
-                .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
+                .is_none_or(|v| {
+                    v > current.budget_limit.unwrap_or(u64::MAX)
+                        || (device_scores && v > options.max_gpu_bytes)
+                })
         {
             return Err(error(
                 ErrorCode::AllocationFailed,
@@ -317,41 +343,45 @@ impl GpuRasterScore {
             words[13] = u32::from(options.cpu.track_max_weight);
             words
         };
-        words.try_reserve_exact(score_map.len()).map_err(|_| {
-            error(
-                ErrorCode::AllocationFailed,
-                "input",
-                "score map packing reserve failed",
-            )
-        })?;
-        for &v in score_map {
-            cancel.check()?;
-            words.push(pack_f32(f64::from(v))?);
-        }
-        let packed_bytes = if retained_input.is_some() {
-            tail_bytes
-        } else {
-            input_bytes
-        };
-        debug_assert_eq!((words.len() * 4) as u64, packed_bytes);
         let mut data = Vec::new();
-        data.try_reserve_exact(packed_bytes as usize).map_err(|_| {
-            error(
-                ErrorCode::AllocationFailed,
-                "input",
-                "score byte packing reserve failed",
-            )
-        })?;
-        for word in words {
-            data.extend_from_slice(&word.to_le_bytes());
-        }
-        debug_assert_eq!(data.len() as u64, packed_bytes);
-        let input =
-            retained_input.map_or(RasterInput::Packed(&data), |input| RasterInput::Retained {
-                input,
-                tail: &data,
-                track_max_weight: Some(options.cpu.track_max_weight),
-            });
+        let input = match score_map {
+            RasterScoreInput::Host(map) => {
+                words.try_reserve_exact(map.len()).map_err(|_| {
+                    error(
+                        ErrorCode::AllocationFailed,
+                        "input",
+                        "score map packing reserve failed",
+                    )
+                })?;
+                for &value in map {
+                    cancel.check()?;
+                    words.push(pack_f32(f64::from(value))?);
+                }
+                data.try_reserve_exact(words.len() * 4).map_err(|_| {
+                    error(
+                        ErrorCode::AllocationFailed,
+                        "input",
+                        "score byte packing reserve failed",
+                    )
+                })?;
+                for word in words {
+                    data.extend_from_slice(&word.to_le_bytes());
+                }
+                retained_input.map_or(RasterInput::Packed(&data), |input| RasterInput::Retained {
+                    input,
+                    tail: &data,
+                    track_max_weight: Some(options.cpu.track_max_weight),
+                })
+            }
+            RasterScoreInput::DeviceAdjoints { buffer, square } => RasterInput::DeviceTail {
+                input: retained_input.expect("validated retained input"),
+                tail: buffer,
+                tail_bytes,
+                score_flags: Some(
+                    u32::from(options.cpu.track_max_weight) | 2 | (u32::from(square) << 2),
+                ),
+            },
+        };
         let metrics = RasterScoreMetrics {
             adapter,
             host_peak_bound_bytes: host_peak,

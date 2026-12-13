@@ -3,7 +3,7 @@ struct Params {
     count: u32,
     header_words: u32,
     stride_words: u32,
-    padding: u32,
+    appearance_offset: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -21,10 +21,11 @@ fn pack(@builtin(global_invocation_id) id: vec3<u32>) {
     if pixel >= params.count {
         return;
     }
-    let source = 8u * pixel;
+    let appearance = params.appearance_offset != 0u;
+    let source = select(8u * pixel, params.appearance_offset + 3u * pixel, appearance);
     let target_offset = 3u * pixel;
     let row = params.header_words + params.stride_words * pixel;
-    var valid = render[source + 6u] == 0u;
+    var valid = true;
     for (var channel = 0u; channel < 3u; channel++) {
         let prediction = render[source + channel];
         let target_word = reference[target_offset + channel];
@@ -32,12 +33,14 @@ fn pack(@builtin(global_invocation_id) id: vec3<u32>) {
         packed[row + channel] = prediction;
         packed[row + 3u + channel] = target_word;
     }
-    let transmittance = bitcast<f32>(render[source + 3u]);
-    let expected = render[source + 4u];
-    let median = render[source + 5u];
-    valid = valid && transmittance >= 0.0 && transmittance <= 1.0
-        && finite(expected) && bitcast<f32>(expected) >= 0.0
-        && finite(median) && bitcast<f32>(median) >= 0.0;
+    if !appearance {
+        let transmittance = bitcast<f32>(render[source + 3u]);
+        let expected = render[source + 4u];
+        let median = render[source + 5u];
+        valid = valid && render[source + 6u] == 0u && transmittance >= 0.0 && transmittance <= 1.0
+            && finite(expected) && bitcast<f32>(expected) >= 0.0
+            && finite(median) && bitcast<f32>(median) >= 0.0;
+    }
     packed[row + 6u] = select(0u, 1u, valid);
     for (var word = 7u; word < params.stride_words; word++) {
         packed[row + word] = 0u;

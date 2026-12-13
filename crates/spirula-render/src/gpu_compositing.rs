@@ -91,6 +91,7 @@ pub(crate) enum RasterInput<'a> {
         input: &'a RetainedRasterInput,
         tail: &'a BufferHandle,
         tail_bytes: u64,
+        score_flags: Option<u32>,
     },
     Retained {
         input: &'a RetainedRasterInput,
@@ -116,10 +117,14 @@ impl RasterInput<'_> {
                 input,
                 tail,
                 tail_bytes,
+                score_flags,
             } => {
                 let bytes = input.prefix_bytes + tail_bytes;
                 if bytes > input.allocation_bytes {
                     return Err(range("raster_gradient_tail"));
+                }
+                if let Some(flags) = score_flags {
+                    ctx.upload_buffer(&input.buffer, 13 * 4, &flags.to_le_bytes())?;
                 }
                 ctx.copy_buffer(tail, 0, &input.buffer, input.prefix_bytes, tail_bytes)?;
                 Ok((input.buffer.clone(), bytes))

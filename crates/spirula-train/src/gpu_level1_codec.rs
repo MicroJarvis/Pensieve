@@ -172,6 +172,16 @@ pub struct DeviceLevel1State {
 }
 
 impl DeviceLevel1State {
+    #[cfg(test)]
+    pub(crate) fn test_replay_slot(&self) -> Self {
+        Self {
+            codec: self.codec,
+            device: self.device,
+            packed: self.packed.clone(),
+            published: self.published.clone(),
+        }
+    }
+
     pub fn new(ctx: &mut GpuContext, codec: DeviceLevel1Codec) -> Result<Self, DomainError> {
         ctx.poll_host_lost();
         let device = ctx.device_handle()?;

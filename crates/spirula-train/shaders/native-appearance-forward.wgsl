@@ -29,6 +29,7 @@ const LINEAR = 32u;
 const PPISP_AFTER_ENCODE = 64u;
 const ROUND_PRE_GRID = 128u;
 const PIXEL_BACKGROUND = 256u;
+const DEVICE_RASTER = 512u;
 const NO_ERROR = 0xffffffffu;
 
 fn enabled(flag: u32) -> bool {
@@ -70,6 +71,17 @@ fn raw_words(pixel: u32) -> vec3<u32> {
 fn validated_raw(pixel: u32) -> vec3<u32> {
     let raw = raw_words(pixel);
     var stored = raw;
+    if enabled(DEVICE_RASTER) {
+        let base = pixel * 8u;
+        let coverage = bitcast<f32>(source[base + 3u]);
+        let expected = source[base + 4u];
+        let median = source[base + 5u];
+        if source[base + 6u] != 0u || !(coverage >= 0.0 && coverage <= 1.0)
+            || classify(expected, false) != 0u || bitcast<f32>(expected) < 0.0
+            || classify(median, false) != 0u || bitcast<f32>(median) < 0.0 {
+            atomicMin(&output.status[1], pixel * 3u);
+        }
+    }
     for (var channel = 0u; channel < 3u; channel++) {
         let word = raw[channel];
         if classify(word, enabled(RAW16)) != 0u {
@@ -403,6 +415,43 @@ fn encode_vjp(value: vec3<f32>, gradient: vec3<f32>) -> vec3<f32> {
 fn load_output_rgb(offset: u32) -> vec3<f32> {
     return bitcast<vec3<f32>>(vec3<u32>(output.words[offset - 4u],
         output.words[offset - 3u], output.words[offset - 2u]));
+}
+
+@compute @workgroup_size(64)
+fn import_loss_adjoint(@builtin(local_invocation_index) lane: u32,
+    @builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let pixel = linear_group(group, dimensions) * 64u + lane;
+    if pixel >= params.image.z { return; }
+    let base = 8u * pixel;
+    for (var channel = 0u; channel < 3u; channel++) {
+        let value = atomicLoad(&grid_gradients[base + channel]);
+        if classify(value, false) != 0u {
+            atomicMin(&output.status[1], pixel * 3u + channel);
+        }
+        output.words[params.offsets.x + pixel * 3u + channel - 4u] = value;
+    }
+}
+
+@compute @workgroup_size(64)
+fn export_raster_adjoint(@builtin(local_invocation_index) lane: u32,
+    @builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let pixel = linear_group(group, dimensions) * 64u + lane;
+    if pixel >= params.image.z { return; }
+    let base = 8u * pixel;
+    let packed_rgb = params.offsets.x + 3u * pixel - 4u;
+    for (var channel = 0u; channel < 3u; channel++) {
+        let value = output.words[packed_rgb + channel];
+        if classify(value, false) != 0u {
+            atomicMin(&output.status[1], pixel * 3u + channel);
+        }
+        atomicStore(&grid_gradients[base + channel], value);
+    }
+    let transmittance = bitcast<f32>(output.words[params.offsets.x + 3u * params.image.z + pixel - 4u]);
+    let alpha = bitcast<f32>(atomicLoad(&grid_gradients[base + 3u])) - transmittance;
+    if classify(bitcast<u32>(alpha), false) != 0u {
+        atomicMin(&output.status[1], pixel * 3u);
+    }
+    atomicStore(&grid_gradients[base + 3u], bitcast<u32>(alpha));
 }
 
 fn finite_or_zero(value: f32) -> f32 {

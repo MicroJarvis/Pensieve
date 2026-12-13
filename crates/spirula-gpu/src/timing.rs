@@ -265,9 +265,12 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
             "native-appearance-forward",
             "ppisp_vjp_pixels" | "ppisp_vjp_reduce" | "grid_vjp_pixels" | "grid_vjp_reduce",
         ) => Some("appearance_backward"),
+        ("native-appearance-forward", "import_loss_adjoint") => Some("appearance_import_loss"),
+        ("native-appearance-forward", "export_raster_adjoint") => Some("appearance_export_raster"),
         ("native-appearance-forward", _) => Some("appearance_forward"),
         ("native-ssim" | "native-ssim-bt", _) => Some("ssim_loss"),
         ("native-pixel-adjoint", "rgb" | "ssim") => Some("pixel_adjoint"),
+        ("native-pixel-adjoint", "compact_metrics") => Some("pixel_loss_compact_metrics"),
         ("raster-vjp", "clear") => Some("raster_backward_clear"),
         ("raster-vjp", "raster_vjp" | "raster_vjp_saved" | "raster_vjp_tile") => {
             Some("raster_backward")

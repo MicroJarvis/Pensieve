@@ -11,6 +11,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> summary: array<u32>;
 @group(0) @binding(3) var<storage, read_write> gradients: array<f32>;
 var<workgroup> sums: array<vec4<f32>, 64>;
+var<workgroup> ssim_sums: array<vec4<f32>, 64>;
 
 fn value(word: u32) -> f32 {
     return bitcast<f32>(source[word]);
@@ -26,6 +27,10 @@ fn finite_rgb(rgb: vec3<f32>) -> bool {
 
 fn ssim_summary_base() -> u32 {
     return select(0u, params.summary_words, (params.flags & 4u) != 0u);
+}
+
+fn stores_score_map() -> bool {
+    return (params.flags & 8u) == 0u;
 }
 
 fn reduce(lane: u32, group: u32, base: u32, contribution: vec4<f32>) {
@@ -73,7 +78,7 @@ fn rgb(
         }
         if params.score_mode == 1u {
             let score_base = params.summary_words + ssim_summary_base();
-            summary[score_base + pixel] = source[row];
+            if stores_score_map() { summary[score_base + pixel] = source[row]; }
             gradients[output + 5u] = loss;
         }
     }
@@ -105,14 +110,48 @@ fn ssim(
         gradients[output + 2u] = gradient.z;
         let score_word = params.summary_words + ssim_summary_base() + pixel;
         if params.score_mode == 1u {
-            let score = bitcast<f32>(summary[score_word]) + select(0.0, full, (params.flags & 2u) != 0u);
+            let score = gradients[output + 5u] + select(0.0, full, (params.flags & 2u) != 0u);
             if !finite(score) { contribution.w = 1.0; }
-            summary[score_word] = bitcast<u32>(score);
+            if stores_score_map() { summary[score_word] = bitcast<u32>(score); }
             gradients[output + 5u] = score;
         } else if params.score_mode == 2u {
-            summary[score_word] = source[row + 1u];
+            if stores_score_map() { summary[score_word] = source[row + 1u]; }
             gradients[output + 5u] = map;
         }
     }
     reduce(lane, group.x, ssim_summary_base(), contribution);
+}
+
+fn metric_row(offset: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(vec4<u32>(
+        summary[offset], summary[offset + 1u], summary[offset + 2u], summary[offset + 3u]));
+}
+
+@compute @workgroup_size(64)
+fn compact_metrics(@builtin(local_invocation_index) lane: u32) {
+    let batch = (params.flags & 4u) != 0u;
+    var rgb = vec4<f32>(0.0);
+    var ssim = vec4<f32>(0.0);
+    for (var offset = 4u * lane; offset < params.summary_words; offset += 256u) {
+        rgb += metric_row(offset);
+        if batch { ssim += metric_row(params.summary_words + offset); }
+    }
+    sums[lane] = rgb;
+    ssim_sums[lane] = ssim;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride /= 2u) {
+        if lane < stride {
+            sums[lane] += sums[lane + stride];
+            ssim_sums[lane] += ssim_sums[lane + stride];
+        }
+        workgroupBarrier();
+    }
+    if lane == 0u {
+        let rgb_words = bitcast<vec4<u32>>(sums[0]);
+        let ssim_words = bitcast<vec4<u32>>(ssim_sums[0]);
+        for (var word = 0u; word < 4u; word++) {
+            summary[word] = rgb_words[word];
+            if batch { summary[4u + word] = ssim_words[word]; }
+        }
+    }
 }

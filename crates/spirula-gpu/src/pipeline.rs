@@ -50,7 +50,7 @@ fn uses_resident_render_input(family: &str, entry: &str) -> bool {
             | ("compositing", "pack_resident")
             | ("compositing", "composite_saved" | "composite_saved_macro")
             | ("raster-vjp", "raster_vjp_saved" | "raster_vjp_tile")
-            | ("native-pixel-adjoint", "rgb" | "ssim")
+            | ("native-pixel-adjoint", "rgb" | "ssim" | "compact_metrics")
             | ("native-loss-images", "pack")
             | (
                 "native-appearance-forward",
@@ -73,7 +73,11 @@ fn render_uniform_bytes(family: &str, entry: &str) -> u64 {
 }
 
 fn native_grid_vjp(family: &str, entry: &str) -> bool {
-    family == "native-appearance-forward" && matches!(entry, "grid_vjp_pixels" | "grid_vjp_reduce")
+    family == "native-appearance-forward"
+        && matches!(
+            entry,
+            "grid_vjp_pixels" | "grid_vjp_reduce" | "import_loss_adjoint" | "export_raster_adjoint"
+        )
 }
 
 static NEXT_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1813,7 +1817,7 @@ impl GpuContext {
         if key.shader_name != "native-pixel-adjoint"
             || key.shader_version != 1
             || key.bind_layout_version != 1
-            || !matches!(key.entry_point.as_str(), "rgb" | "ssim")
+            || !matches!(key.entry_point.as_str(), "rgb" | "ssim" | "compact_metrics")
         {
             return Err(inp(
                 "not a native-pixel-adjoint v1/layout1 pipeline",
@@ -2087,7 +2091,12 @@ impl GpuContext {
         let appearance_fold = pipeline.key().shader_name == "native-appearance-forward"
             && matches!(
                 pipeline.key().entry_point.as_str(),
-                "forward" | "replay" | "grid_vjp_pixels" | "ppisp_vjp_pixels"
+                "forward"
+                    | "replay"
+                    | "grid_vjp_pixels"
+                    | "ppisp_vjp_pixels"
+                    | "import_loss_adjoint"
+                    | "export_raster_adjoint"
             );
         let (groups_x, groups_y) = if sort_fold || color_dispatch || appearance_fold {
             folded_sort_workgroups(groups, dimension_limit)

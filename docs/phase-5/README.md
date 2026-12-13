@@ -37,8 +37,8 @@ MCMC 噪声并验证。含噪增长用例验证 staged 提交与随后恢复常�
 正式入口和五项生命周期故障。Elon 复审通过，完整门禁为 9/9。
 [C03](c03-gpu-appearance-vjp.md)接入设备重放和 Appearance VJP，覆盖 Save/Replay、
 Bilagrid 分块归约、二维派发边界和正式 owner 故障矩阵。Elon 复审通过。
-[C04](c04-q1-device-chain.md)贯通默认 Q1 的设备 Raster、appearance、RGB/SSIM loss、
-VJP 和 split update，保留正式入口的窗口、mask、评分和步龄契约。
+[C04](c04-q1-device-chain.md)在默认 medium 的常驻入口接通 Save/Replay 设备梯度和增长评分。
+工作树归档数值、传输和配对轨迹，Elon 独立复审通过。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。
