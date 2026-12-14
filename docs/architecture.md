@@ -255,6 +255,116 @@ measurements are defined in P1-F08
 ([docs/phase-1/performance.md](phase-1/performance.md)) and continue in each
 slice, before P9 aggregation.
 
+## Training execution contract
+
+This section is an effective architecture contract for the native training
+path. It turns the principle of minimizing CPU/GPU transfers into observable
+requirements. The archived [compute architecture proposal](research/rust-training-compute-architecture.md)
+remains a proposal; it cannot introduce a crate, public type, or execution
+path by itself.
+
+### Diagnostic baseline and interpretation
+
+The 2026-12-14 first-3,000-step comparison found a large implementation-path
+gap: Rust's average step was about 637.68 ms and roughly 57.4 times the paired
+C++ diagnostic interval. The aligned Rust interval moved about 177 MB in both
+directions per ordinary step and accumulated about 507 GB of host/device
+traffic. The run also observed fragmented submission, wait, and map activity
+and a default path that executed split projection/backward/update rather than
+the requested fused path. These numbers are diagnostic, not a final
+cross-backend benchmark: the reference and Rust backends, random sources, and
+timing boundaries are not fully identical.
+
+The evidence therefore identifies an implementation path divergence, not an
+invalid GPU-resident design. Until C00 reconciles the counters, reports must
+keep submission/wait/map counts and their accounting version explicit (the
+historical records contain both 9- and 10-map readings).
+
+### CPU/GPU ownership and data flow
+
+The CPU control plane owns configuration resolution, capability and memory
+admission, sampling/IO prefetch, cancellation, save/evaluation scheduling,
+event publication, and explicit fallback decisions. The GPU training owner
+owns the model parameters, optimizer moments/counters, quantized state,
+appearance intermediates, raw RGB16 targets, forward state, pixel/splat
+scores, gradients, and resident refinement statistics for the lifetime of a
+committed model generation.
+
+For a normal warm step, the data flow is:
+
+```text
+CPU control + bounded input cache
+        │ small inputs / handles / control scalars
+        ▼
+GPU: projection → sort → raster → appearance → loss/SSIM
+    → appearance VJP → raster/projection VJP → update/quantize/refine
+        │ scalar metrics + required control state only
+        ▼
+CPU event publication / save / evaluation admission
+```
+
+Full-resolution rendered images, pixel gradients, full model gradients, and
+optimizer buffers must not cross the boundary in an ordinary warm step. A
+host copy is allowed only when it is the declared consumer for evaluation,
+checkpoint/export, bounded cache fill, or an explicitly recorded fallback.
+The default CLI path (`train --dataset` → configured native train →
+`NativeTrainingWorker`) must attempt this GPU appearance and resident chain;
+CPU appearance or staged full-model exchange may not be a silent fallback.
+
+### Residency, generations, and publication
+
+The training owner keeps device-resident state across warm steps and validates
+every handle against `context_id`, `context_generation`, and submission
+completion. Growth, relocation, quantization rebinds, and buffer replacement
+are two-generation operations: capacity and peak bytes are checked before
+emission, the old generation remains valid until the submission completes,
+and only the validated new generation can be published. A failed, cancelled,
+over-budget, or device-lost step publishes no model, optimizer, sampler, or
+refinement mutation; recovery starts a new owner generation according to the
+existing loss/reopen contract.
+
+Steady-state host mirrors of the full model, gradients, moments, or appearance
+images are not part of the resident design. Any diagnostic mirror must declare
+its owner, byte budget, lifetime, and consumer in telemetry. Materialization
+for save/evaluation/export is a committed-generation read, never an implicit
+per-stage synchronization.
+
+### Submission, synchronization, and fallback
+
+One training worker owns the encoder for one logical step. Dependent kernels
+are encoded as one batch where the resource contract permits; the worker does
+not submit/wait/map after every stage. GPU completion and validation precede
+`StepCommitted`, `Saved`, evaluation, and externally visible snapshots. Stop,
+cancel, and failure paths may wait for in-flight work but must not expose a
+partial step or reuse an arena, frame, readback, or budget before completion.
+
+The C00 warm-step target is at most 3 submits, 2 waits, and 2 maps; the final
+engineering target is 1–2 submits, at most 1 wait, and at most 1 map. These are
+measurement gates, not claims about the current implementation. A requested
+fused mode is counted as fused only when the fused kernel family actually
+executes; otherwise telemetry must report `split` and the reason. Every CPU,
+staged, full-materialization, capability, budget, validation, or device-loss
+fallback is recorded per step with a stable reason and remains visible in the
+performance artifact.
+
+### Stage timing and evidence
+
+Every performance run records the same step interval and separates cold/warm
+steps. At minimum, each stage reports step id, execution mode, CPU encode time,
+GPU timestamp (or an explicit unavailable reason), queue idle time, H2D/D2H
+bytes, submit/wait/map counts and time, allocations, resident bytes, peak
+bytes, and fallback reason. Overlapping GPU work and host waits are annotated
+instead of summed twice. C++ and Rust comparisons use the same input identity,
+resolution/frame order, seed semantics, build identity, device/backend and
+timing endpoints; profiler runs are separate from wall-clock runs. C00 owns
+the first reconciled 300-step and million-splat baseline, while C02–C11 must
+repeat the same report after each path change.
+
+The absence of a timestamp, memory query, or device capability is an explicit
+`unavailable` field with command, environment, and reason. Missing telemetry is
+not evidence of zero transfer, zero synchronization, residency, or fused
+execution.
+
 ## Frozen runtime contracts
 
 Phase 0 freezes the contracts every later crate implements: typed errors and
