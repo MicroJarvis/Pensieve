@@ -970,7 +970,8 @@ impl ResidentState {
                     )?;
                 }
                 if let Some(validation) = raster_validation {
-                    validation.validate(
+                    validation.validate_with_timing(
+                        ctx,
                         bytes
                             .get(4..loss_offset as usize)
                             .ok_or_else(|| error("missing raster status"))?,

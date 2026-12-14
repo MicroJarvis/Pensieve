@@ -32,6 +32,13 @@ fn gradient_slot(source: u32) -> u32 {
 }
 ";
 const TILE_SCRATCH_BYTES: u32 = 2_464;
+
+fn tile_mode(subgroup: bool, scratch: u32, ballot: bool, shuffle: bool) -> u32 {
+    if !subgroup || scratch < TILE_SCRATCH_BYTES {
+        return 0;
+    }
+    u32::from(ballot) | (u32::from(shuffle && scratch >= TILE_SCRATCH_BYTES + 64 * 8) << 1)
+}
 const RASTER_ROW_BYTES: u64 = 64;
 pub const GPU_GRADIENT_STRATEGY: &str = "u32-cas-f32-v1";
 
@@ -808,6 +815,27 @@ impl DeferredRasterValidation {
         scores: Option<&mut [f32]>,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
+        self.validate_inner(None, bytes, scores, cancel)
+    }
+
+    /// Also report the saved tile workload to the active step capture.
+    pub fn validate_with_timing(
+        &self,
+        ctx: &mut GpuContext,
+        bytes: &[u8],
+        scores: Option<&mut [f32]>,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
+        self.validate_inner(Some(ctx), bytes, scores, cancel)
+    }
+
+    fn validate_inner(
+        &self,
+        ctx: Option<&mut GpuContext>,
+        bytes: &[u8],
+        scores: Option<&mut [f32]>,
+        cancel: &CancelToken,
+    ) -> Result<(), DomainError> {
         let (footer, score_bytes) =
             bytes
                 .split_at_checked(Self::BYTES as usize)
@@ -820,6 +848,10 @@ impl DeferredRasterValidation {
                 })?;
         let counters = raster_counters(footer, Self::BYTES)?;
         validate_device_counters(&counters, self.pixels, self.visit_bound)?;
+        // Deferred device gradients require the saved tile backward path.
+        if let Some(ctx) = ctx {
+            record_raster_work(ctx, &counters, true);
+        }
         match (self.score_mode, scores) {
             (DensifyAccumMode::None, None) if score_bytes.is_empty() => Ok(()),
             (mode, Some(scores))
@@ -978,17 +1010,18 @@ fn execute(
     };
     for entry in ["clear", backward_entry] {
         let subgroup_mode = if entry == "raster_vjp_tile"
-            && let Some(report) = ctx
-                .report()
-                .filter(|report| report.enabled_features.subgroup)
+            && let Some(report) = ctx.report()
         {
             let ballot =
                 std::env::var_os("SPIRULA_RASTER_VJP_SUBGROUP").is_some_and(|value| value == "1");
-            let shuffle = std::env::var_os("SPIRULA_RASTER_VJP_SHUFFLE")
-                .is_some_and(|value| value == "1")
-                && report.device_limits.max_compute_workgroup_storage_size
-                    >= TILE_SCRATCH_BYTES + 64 * 8;
-            u32::from(ballot) | (u32::from(shuffle) << 1)
+            let shuffle =
+                std::env::var_os("SPIRULA_RASTER_VJP_SHUFFLE").is_some_and(|value| value == "1");
+            tile_mode(
+                report.enabled_features.subgroup,
+                report.device_limits.max_compute_workgroup_storage_size,
+                ballot,
+                shuffle,
+            )
         } else {
             0
         };
@@ -1151,19 +1184,7 @@ fn execute(
     }
     let counters = raster_counters(&bytes[..raster_bytes as usize], raster_bytes)?;
     metrics.max_cas_retries = counters[4];
-    if timing {
-        ctx.record_stage_work_count("raster_backward_contributing_layers", counters[0]);
-        let rows = if tile_groups.is_some() {
-            counters[5]
-        } else {
-            counters[0]
-        };
-        ctx.record_stage_work_count("raster_backward_source_writebacks", rows);
-        if tile_groups.is_some() {
-            ctx.record_stage_work_count("raster_backward_tile_candidates", counters[6]);
-            ctx.record_stage_work_count("raster_backward_tile_survivors", counters[7]);
-        }
-    }
+    record_raster_work(ctx, &counters, tile_groups.is_some());
     Ok((
         RasterReadback {
             output,
@@ -1175,6 +1196,18 @@ fn execute(
         },
         metrics,
     ))
+}
+
+fn record_raster_work(ctx: &mut GpuContext, counters: &[u32; 16], tiled: bool) {
+    if ctx.stage_timing_active() {
+        ctx.record_stage_work_count("raster_backward_contributing_layers", counters[0]);
+        let rows = if tiled { counters[5] } else { counters[0] };
+        ctx.record_stage_work_count("raster_backward_source_writebacks", rows);
+        if tiled {
+            ctx.record_stage_work_count("raster_backward_tile_candidates", counters[6]);
+            ctx.record_stage_work_count("raster_backward_tile_survivors", counters[7]);
+        }
+    }
 }
 
 fn raster_counters(bytes: &[u8], expected: u64) -> Result<[u32; 16], DomainError> {
@@ -1353,6 +1386,17 @@ impl GpuBackward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_mode_falls_back_at_subgroup_and_shared_memory_limits() {
+        let full = TILE_SCRATCH_BYTES + 512;
+        assert_eq!(tile_mode(false, full, true, true), 0);
+        assert_eq!(tile_mode(true, TILE_SCRATCH_BYTES - 1, true, true), 0);
+        assert_eq!(tile_mode(true, full - 1, false, true), 0);
+        assert_eq!(tile_mode(true, full - 1, true, true), 1);
+        assert_eq!(tile_mode(true, full, false, true), 2);
+        assert_eq!(tile_mode(true, full, true, true), 3);
+    }
 
     #[test]
     fn saved_raster_matches_replay_with_cutoff_early_out_and_partial_group() {
@@ -1567,8 +1611,38 @@ mod tests {
         assert_eq!(ordinary_counters[..4], diagnostic_counters[..4]);
         assert_eq!(ordinary_counters[5..8], [0, 0, 0]);
         let uncaptured = decode_rows(uncaptured);
-        let tile = decode_rows(tile);
         let timing = ctx.finish_stage_timing().unwrap();
+        let deferred = DeferredRasterValidation {
+            output: tile.output.clone(),
+            offset: tile.output_bytes - RASTER_ROW_BYTES,
+            pixels: u64::from(pixels),
+            visit_bound,
+            score_mode: DensifyAccumMode::None,
+            sources: u64::from(sources),
+        };
+        let footer = &tile.bytes[deferred.offset as usize..];
+        deferred.validate(footer, None, &cancel).unwrap();
+        assert_eq!(
+            deferred
+                .validate(&footer[..60], None, &cancel)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        ctx.start_stage_timing().unwrap();
+        deferred
+            .validate_with_timing(&mut ctx, footer, None, &cancel)
+            .unwrap();
+        let published = ctx.finish_stage_timing().unwrap();
+        for name in [
+            "raster_backward_contributing_layers",
+            "raster_backward_source_writebacks",
+            "raster_backward_tile_candidates",
+            "raster_backward_tile_survivors",
+        ] {
+            assert_eq!(published.work_counts[name], timing.work_counts[name]);
+        }
+        let tile = decode_rows(tile);
         let visible_pixels = width * 8;
         for result in [&replay.raster, &saved.raster, &tile.raster] {
             assert_eq!(result.processed_pixels, u64::from(pixels));

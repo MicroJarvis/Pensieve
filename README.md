@@ -73,7 +73,10 @@ adds bounded RGB8 target caching and ordered prefetch. Truck ordinary-step
 upload fell by 74.13% on Metal. [C10](docs/phase-5/c10-fusion.md) compares
 geometry and color fusion against split updates on Metal. Split remains the
 default. Diagnostic fusion requires a timed, single-view resident Q1 step
-with no pending readers of old parameters. C11 is next in the compute queue.
+with no pending readers of old parameters. [C11](docs/phase-5/c11-kernels.md) keeps the
+64-thread grid backward kernel by default. The 8×8 and 16×16 variants remain
+opt-in. Ordinary steps averaged 56.35 ms on M5 Max Metal, above the 50 ms
+target. T07 is next for a fresh full-length FT8 run at default medium quality.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

@@ -275,7 +275,8 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
         ("native-loss-images", "pack" | "pack_rgb8") => Some("loss_image_pack"),
         (
             "native-appearance-forward",
-            "ppisp_vjp_pixels" | "ppisp_vjp_reduce" | "grid_vjp_pixels" | "grid_vjp_reduce",
+            "ppisp_vjp_pixels" | "ppisp_vjp_reduce" | "grid_vjp_pixels" | "grid_vjp_8"
+            | "grid_vjp_16" | "grid_vjp_reduce",
         ) => Some("appearance_backward"),
         ("native-appearance-forward", "import_loss_adjoint") => Some("appearance_import_loss"),
         ("native-appearance-forward", "export_raster_adjoint") => Some("appearance_export_raster"),

@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C11（P8，按设备实测选择 kernel 并复核整链）。** 依次执行 C11 → T07 → T08–T32。
+**下一项为 T07（FT8 默认 medium 首次整程训练）。** 依次执行 T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -176,9 +176,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　仅在梯度聚合、多视图累积和正则就绪且旧参数无读者时准入。对照 C04 的 split 路径，记录实际执行模式、梯度、更新、带宽、占用率和整步收益。`cargo test -p spirula-train --test native_fp32_update --test native_level1_codec`。
   - 结果　[C10 验收证据](docs/phase-5/c10-fusion.md)记录四模式 Metal 对照、评分窗口回退和 Elon #797 复审放行。保留 split 默认。
 
-- [ ] **C11 · P8 按设备实测选择 kernel 并复核整链**
+- [x] **C11 · P8 按设备实测选择 kernel 并复核整链**
   - 沿用 T05 的 C++ 参考与 render 测试，按时间线选择瓶颈，比较 8×8/16×16、共享内存、归约和访存策略。能力不足时验证回退。
   - 验收　复核稳定排序、同深度、空 tile、尾组、早停及 VJP。以默认 medium 重测 C00 全表及故障矩阵，归档选型、残余差距和 T07 候选构建身份。`cargo test -p spirula-render --test p4_f10_gpu_backward`、`cargo test -p spirula-cli --test train_configured_native`。
+  - 结果　[C11 验收证据](docs/phase-5/c11-kernels.md)记录 Metal 选核、全表对账和 Elon #876 放行。默认保留 64 线程，普通步 56.35 ms，未达 50 ms。
 
 ### FT8 整程验收
 

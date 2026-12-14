@@ -10,6 +10,18 @@ use spirula_render::{
     TrainingForwardOptions,
 };
 
+#[test]
+fn deferred_raster_validation_accepts_external_call_without_context() {
+    // Compile the public call through the projection, as a downstream crate would.
+    let _validate = |projection: &spirula_render::EncodedProjectionGradients, footer: &[u8]| {
+        if let Some(validation) = projection.raster_validation() {
+            validation
+                .validate(footer, None, &CancelToken::new())
+                .unwrap();
+        }
+    };
+}
+
 fn host() -> Option<GpuContext> {
     match GpuContext::open(&CapabilityRequest::diagnose_default()) {
         Ok(ctx) => Some(ctx),

@@ -264,6 +264,7 @@ pub(crate) struct AppearanceVjpFrame {
     slot: usize,
     grid_slot: usize,
     ppisp: bool,
+    grid_kernel: &'static str,
     #[cfg(test)]
     pub(crate) fault: Option<TestAppearanceFault>,
 }
@@ -392,6 +393,22 @@ impl ForwardBuffers {
             ],
             count,
         )
+    }
+}
+
+// No device has passed the three matched-workload rounds required by C11.
+const GRID_VJP_16_DEFAULT_APPROVED: bool = false;
+
+fn grid_entry(
+    request: Option<&str>,
+    measured_metal: bool,
+    supports: impl Fn(u32) -> bool,
+) -> &'static str {
+    match request {
+        None if measured_metal && supports(16) => "grid_vjp_16",
+        Some("16") if supports(16) => "grid_vjp_16",
+        Some("8") if supports(8) => "grid_vjp_8",
+        _ => "grid_vjp_pixels",
     }
 }
 
@@ -962,6 +979,11 @@ fn run_frame_inner(
             slot: input.ppisp_slot,
             grid_slot: input.grid_slot,
             ppisp: input.appearance.ppisp_enabled(),
+            grid_kernel: grid_entry(
+                std::env::var("SPIRULA_GRID_VJP_SIDE").ok().as_deref(),
+                GRID_VJP_16_DEFAULT_APPROVED,
+                |side| ctx.supports_native_grid_square(side),
+            ),
             #[cfg(test)]
             fault: None,
         });
@@ -1119,7 +1141,7 @@ impl AppearanceVjpFrame {
                 ctx,
                 &self.forward,
                 (&grid, grid_scratch),
-                "grid_vjp_pixels",
+                self.grid_kernel,
                 self.forward.count,
             )?;
             if self.forward.grid_shards > 1 {
@@ -1882,6 +1904,29 @@ mod tests {
     }
 
     #[test]
+    fn grid_vjp_selects_only_supported_shapes() {
+        for request in [None, Some("invalid"), Some("8"), Some("16")] {
+            assert_eq!(grid_entry(request, true, |_| false), "grid_vjp_pixels");
+        }
+        assert_eq!(
+            grid_entry(None, GRID_VJP_16_DEFAULT_APPROVED, |_| true),
+            "grid_vjp_pixels"
+        );
+        assert_eq!(grid_entry(None, true, |_| true), "grid_vjp_16");
+        assert_eq!(grid_entry(None, false, |_| true), "grid_vjp_pixels");
+        assert_eq!(grid_entry(Some("base"), true, |_| true), "grid_vjp_pixels");
+        assert_eq!(
+            grid_entry(Some("16"), true, |side| side <= 8),
+            "grid_vjp_pixels"
+        );
+        assert_eq!(grid_entry(Some("8"), false, |side| side == 8), "grid_vjp_8");
+        assert_eq!(
+            grid_entry(Some("16"), false, |side| side == 16),
+            "grid_vjp_16"
+        );
+    }
+
+    #[test]
     fn device_appearance_grid_vjp_save_replay_and_reduction_match_cpu() {
         let Some(mut ctx) = gpu() else { return };
         let cancel = CancelToken::new();
@@ -1970,10 +2015,14 @@ mod tests {
             cpu.publish_optim_step();
             let mut direct_grid = Vec::new();
             let mut saved_output_bytes = 0;
-            for (policy, shards) in [
-                (AppearanceVjpPolicy::Save, 1),
-                (AppearanceVjpPolicy::Save, 8),
-                (AppearanceVjpPolicy::Replay, 8),
+            for (policy, shards, side) in [
+                (AppearanceVjpPolicy::Save, 1, None),
+                (AppearanceVjpPolicy::Save, 8, None),
+                (AppearanceVjpPolicy::Replay, 8, None),
+                (AppearanceVjpPolicy::Save, 8, Some("8")),
+                (AppearanceVjpPolicy::Replay, 8, Some("8")),
+                (AppearanceVjpPolicy::Save, 8, Some("16")),
+                (AppearanceVjpPolicy::Replay, 8, Some("16")),
             ] {
                 let mut device = appearance(ppisp, true, &cancel);
                 let input = ForwardInput {
@@ -2013,7 +2062,9 @@ mod tests {
                         + crate::native_image16::IMAGE16_STORAGE_REL * expected.abs();
                     assert!((actual - expected).abs() <= limit, "{actual} != {expected}");
                 }
-                let adjoint = result.adjoint.unwrap();
+                let mut adjoint = result.adjoint.unwrap();
+                adjoint.grid_kernel =
+                    grid_entry(side, false, |size| ctx.supports_native_grid_square(size));
                 if input.save_pre_grid {
                     saved_output_bytes = adjoint.forward.output_bytes;
                 } else {

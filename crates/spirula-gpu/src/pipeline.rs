@@ -77,7 +77,12 @@ fn native_grid_vjp(family: &str, entry: &str) -> bool {
     family == "native-appearance-forward"
         && matches!(
             entry,
-            "grid_vjp_pixels" | "grid_vjp_reduce" | "import_loss_adjoint" | "export_raster_adjoint"
+            "grid_vjp_pixels"
+                | "grid_vjp_8"
+                | "grid_vjp_16"
+                | "grid_vjp_reduce"
+                | "import_loss_adjoint"
+                | "export_raster_adjoint"
         )
 }
 
@@ -2022,6 +2027,17 @@ impl GpuContext {
         )
     }
 
+    /// Check the enabled device, not the adapter's advertised maximum.
+    pub fn supports_native_grid_square(&self, side: u32) -> bool {
+        matches!(side, 8 | 16)
+            && self.backend_device_queue().is_some_and(|(device, _)| {
+                let limits = device.limits();
+                limits.max_compute_invocations_per_workgroup >= side * side
+                    && limits.max_compute_workgroup_size_x >= side
+                    && limits.max_compute_workgroup_size_y >= side
+            })
+    }
+
     pub fn supports_native_appearance_dispatch(&self, invocations: u32) -> bool {
         self.report().is_some_and(|report| {
             folded_sort_workgroups(
@@ -2227,7 +2243,11 @@ impl GpuContext {
             )
             || (pipeline.key().shader_name == "native-update"
                 && pipeline.key().entry_point == "native_color_pack");
-        let groups = if color_dispatch {
+        let groups = if pipeline.key().shader_name == "native-appearance-forward"
+            && pipeline.key().entry_point == "grid_vjp_16"
+        {
+            invocations.div_ceil(256)
+        } else if color_dispatch {
             invocations.div_ceil(4)
         } else if tile_dispatch || level1_pack {
             invocations
@@ -2248,6 +2268,8 @@ impl GpuContext {
                 "forward"
                     | "replay"
                     | "grid_vjp_pixels"
+                    | "grid_vjp_8"
+                    | "grid_vjp_16"
                     | "ppisp_vjp_pixels"
                     | "import_loss_adjoint"
                     | "export_raster_adjoint"

@@ -478,8 +478,26 @@ fn add_grid_gradient(index: u32, delta: f32, pixel: u32) {
 @compute @workgroup_size(64)
 fn grid_vjp_pixels(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
     @builtin(num_workgroups) dimensions: vec3<u32>) {
-    let group_index = linear_group(group, dimensions);
-    let pixel = group_index * 64u + lane;
+    let index = linear_group(group, dimensions);
+    accumulate_grid(index * 64u + lane, index);
+}
+
+// Preserve contiguous RGB reads. Spread neighbouring CAS updates over existing shards.
+@compute @workgroup_size(8, 8)
+fn grid_vjp_8(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let pixel = linear_group(group, dimensions) * 64u + lane;
+    accumulate_grid(pixel, pixel);
+}
+
+@compute @workgroup_size(16, 16)
+fn grid_vjp_16(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let pixel = linear_group(group, dimensions) * 256u + lane;
+    accumulate_grid(pixel, pixel);
+}
+
+fn accumulate_grid(pixel: u32, shard_key: u32) {
     if pixel >= params.image.z { return; }
     let offset = params.offsets.x + 3u * pixel;
     let gradient = load_output_rgb(offset);
@@ -494,7 +512,7 @@ fn grid_vjp_pixels(@builtin(local_invocation_index) lane: u32, @builtin(workgrou
     let coefficients = grid_coefficients(sample);
     let adjoint = ppisp_vjp(rgb, coefficients, gradient);
     let parameter_grad = ppisp_parameter_vjp(coefficients, adjoint.exposure, adjoint.homography);
-    let shard_base = (group_index % params.grid.w) * grid_channels();
+    let shard_base = (shard_key % params.grid.w) * grid_channels();
     var gray_grad = 0.0;
     for (var corner = 0u; corner < 8u; corner++) {
         let high = vec3<bool>((corner & 1u) != 0u, (corner & 2u) != 0u, (corner & 4u) != 0u);
