@@ -1,69 +1,57 @@
-# Spirula Studio agent 入口
+# Spirula Studio Agent 规范
 
-这是仓库级入口。先读本页，再按任务从下表选择文档。不要为了开始一个局部任务而加载全部项目资料。
+这是仓库根目录的执行入口。启动先读本文件，再按任务读取
+`docs/project-plan.md`、`docs/architecture.md`、`docs/agent/architecture-rules.md` 和
+`docs/agent/feature-definition-of-done.md`。状态以 `docs/project-plan.md` 为准，版本以 `Cargo.toml` 为准。
+`docs/research/workspace-architecture-blueprint.md` 仍是提案，未同步到现行文档的接口和 crate 不得自行采用。
 
-## 事实来源
+## Workspace 与边界
 
-- 功能编号、依赖和状态以 `docs/project-plan.md` 为准。当前功能是该文件中唯一状态为 `当前` 的行。判断进度时，不要依据 README 或阶段文档里的描述。
-- 依赖版本以各 crate 的 `Cargo.toml` 和 workspace 依赖为准。本页只记录策略约束。
+当前 workspace 是 `spirula-core`、`spirula-io`、`spirula-gpu`、`spirula-render`、`spirula-train`、`spirula-application`、`spirula-cli`、`spirula-ui` 和 `spirula-xtask`。新增 crate 必须由任务要求并同步架构文档。
 
-## 按需索引
+- `spirula-core` 维护 `DomainError`、`TrainConfig`、相机、数学和取消原语，使用 `nalgebra`，不依赖 UI、GPU、IO 或 OS。
+- `spirula-io` 维护数据集、图像、PLY、checkpoint、fixture 和原子发布。`spirula-gpu` 独占 `wgpu`，维护 `GpuContext`、`ContextId`、`ContextGeneration`、资源和 readback。
+- `spirula-render` 维护投影、排序、光栅、合成、前向状态、VJP 和 CPU 参考。`spirula-train` 维护 worker、优化、采样、评估、保存和恢复。
+- `spirula-application` 的 `ApplicationService` 独占 session，负责命令、事件、快照和取消。CLI 与 Slint 只做适配。
 
-| 任务 | 读取 |
-|---|---|
-| 了解目标、阶段顺序和当前执行点 | [docs/project-plan.md](docs/project-plan.md) |
-| 选择代码模块、crate 边界或接口归属 | [docs/architecture.md](docs/architecture.md)、[docs/agent/architecture-rules.md](docs/agent/architecture-rules.md) |
-| 迁移一个子系统或组织垂直切片 | [docs/agent/migration-workflow.md](docs/agent/migration-workflow.md) |
-| 判断功能或性能是否可以完成 | [docs/agent/feature-definition-of-done.md](docs/agent/feature-definition-of-done.md) |
-| 运行检查、整理提交或确认变更边界 | [docs/agent/git-workflow.md](docs/agent/git-workflow.md) |
-| 查看跨任务的不可变约束 | [docs/agent/working-rules.md](docs/agent/working-rules.md) |
-| 拆分训练/渲染功能、资源预算、恢复与早期交付 | [docs/development-gates.md](docs/development-gates.md) |
-| 查看 OOOSplat / Brush 参考来源和采纳决策 | [docs/research/ooosplat-brush-review.md](docs/research/ooosplat-brush-review.md) |
-| 查看全部 agent 文档入口 | [docs/agent/README.md](docs/agent/README.md) |
-| 执行 Phase 0：参考基线、行为清单、能力矩阵、fixtures 与运行时契约 | [docs/phase-0/README.md](docs/phase-0/README.md) |
+依赖只能向下流动。`wgpu` 类型不得出现在其他 crate 的公开 API，也不引入直接 Vulkan/CUDA 路径。WGSL 与 kernel 按现行模块归属，GPU crate 只负责编译、缓存、资源和派发。GPU 资源必须按 context/generation 和 submission 完成状态管理。
 
-## 技术栈约束
+## 红线与阻断
 
-- 语言与构建：Rust 2024 workspace，使用 Cargo resolver 3。
-- 桌面 UI：Slint，集中在 `spirula-ui`。UI 只经 application 的 presentation 和 session 访问业务，不直接访问 GPU 或 IO。渲染后端的固定方式见 [docs/phase-6/presentation-path.md](docs/phase-6/presentation-path.md)。
-- GPU：`wgpu` 限定在 `spirula-gpu` 内，shader 使用 WGSL。`wgpu*` 类型不得暴露给 UI 或 core。application 只允许 AD-P6-F07-01 规定的窄边。
-- 线性代数：向量、矩阵、四元数和线性方程求解等常用概念统一使用 `nalgebra` 的数据结构与算法；只有 `nalgebra` 不提供的领域结构或边界适配才允许手写实现。
-- 不引入直接 Vulkan 或 CUDA 运行时路径。
-- C++ 仓库只作为行为参考，不是 Rust 运行时依赖。
-- 技术栈变化时，同步更新本节、根目录 README 和架构文档。
+- 已锁定的 `pub struct`、`pub enum`、`pub trait`、`pub fn` 签名、字段语义、错误码和布局不得擅改。接口或借用检查阻断时，把任务编号、文件行号、错误、尝试和待决策写入根目录 `BLOCKERS.md`，立即停止，不改签名绕过。
+- 不得删除、注释、跳过或放宽单元测试、fixture、C++ 差分断言和数值容差。C++ 只作固定行为 oracle，不进入 Rust 运行时或构建依赖。
+- owner 独占 session、模型、优化器和 GPU encoder。提交未完成前不得复用 arena、frame、readback 或预算。容量检查必须先于 emission、optimizer、densify 和 checkpoint 状态发布。
+- 热路径避免无必要的 `.clone()`、临时堆分配和锁竞争，优先复用缓冲区。`unsafe` 必须隔离并写明 `// SAFETY:` 不变量与依据。
 
-## 工作约定
+## 训练执行红线
 
-- 先记录 C++ 参考行为，再实现 Rust 行为。保留可核对的 fixture、golden 输出或验收条件。
-- 训练对比直接编译、运行固定版本的 Spirula C++ 程序，以其真实训练、评估和保存产物为参考；不再新增或扩展用于评测的 Python 工具，也不把 Python observer、打包、来源签发或重放工具的完善作为开发前置。具体边界见 [working-rules.md](docs/agent/working-rules.md)。
-- 每个功能都是完整垂直切片：契约、实现、入口、测试和文档。
-- 改动必须可回滚。兼容读取器、旧 fixture 和迁移路径在确认替代方案前保留。
-- 只修改当前功能涉及的 crate 和文档，不顺手改其他 phase 的内容。
-- 每个功能点使用独立 Git worktree。合并后清理该 worktree 和分支，删除前先征得用户确认。
-- 不执行破坏性操作（如 `git reset --hard`、强制推送、删除数据），除非用户明确要求。
+- 默认 `train --dataset` 必须按现行架构尝试 GPU Appearance、Loss/VJP 和设备常驻更新；
+  CPU appearance、全图/全模型回读或 staged 全量交换不得静默回退。无法准入时返回稳定错误，
+  或在逐步 telemetry 中记录明确的 `fallback_reason`。
+- 普通 warm step 只允许回读标量和必要控制状态。模型、梯度、moments、raw RGB16 和前向
+  中间状态由 GPU owner 按 context/generation 与 submission 完成状态管理；保存/评估/导出只读
+  已提交 generation。
+- 一个训练 worker 独占 step encoder，依赖工作应批量编码；容量预检先于 emission、更新、增长、
+  量化和发布。未完成、取消、失败、超预算或设备丢失不得发布半步或复用未完成资源。
+- 请求 fused 不等于实际 fused；必须报告真实 `split`/`fused` 执行模式及原因。C00 的计时必须
+  同时记录 CPU encode、GPU timestamp/不可用原因、队列空闲、H2D/D2H、submit/wait/map、分配、
+  常驻与峰值字节、fallback reason，且对齐固定 C++/Rust 输入、设备、backend 和计时端点。
+- 现行执行契约见 `docs/architecture.md` 的 “Training execution contract” 和
+  `docs/agent/architecture-rules.md` 的“训练数据流与默认路径/常驻、同步与计时”；研究提案
+  不得自行引入新 crate、公开接口或资源模型。
 
-## 功能完成的收尾清单
+## 任务与提交
 
-完成一个功能时，在同一次提交中同步以下文档：
+每次只做根目录 `TASKS.md` 中第一个 `- [ ]` 任务。缺少任务清单时不得猜测任务。先记录 C++ 行为和成功标准，再完成契约、实现、入口、测试、fixture 与文档。完成前运行：
 
-1. `docs/project-plan.md`：该功能状态改为 `已完成`，唯一的 `当前` 行移到下一个功能。
-2. 所属 phase 的 README（如 `docs/phase-3/README.md`）：补充契约链接、代码 tip 和合并提交。
-3. `docs/phase-0/capability-matrix.md`：更新受影响 C-* 行的状态和证据。
-4. 根目录 `README.md`：更新当前功能描述。
-5. 运行 `cargo run -p spirula-xtask -- verify`，把结果记入 phase 文档。
-6. 若文档状态与代码或 verify 结果不一致，以代码和 verify 结果为准修正文档。
+```text
+cargo run -p spirula-xtask -- verify
+```
 
-状态列只能使用 `当前`、`未开始`、`进行中`、`已完成`、`阻塞` 五个词。`READY`、`HOLD` 等审查结论只能写在证据描述里，不能作为状态值。
+门禁通过后才改为 `- [x]`，同步项目计划、phase README、能力矩阵和根 README，并独立执行 `git commit`：
 
-## 验证
+```text
+feat(<scope>): complete <TASK_ID>
+```
 
-- 本地唯一入口：`cargo run -p spirula-xtask -- verify`。它包含 fixture 检查、文档一致性检查、workspace 策略检查，以及 fmt、check、test、clippy。
-- 完成门禁的具体条款见 [docs/agent/feature-definition-of-done.md](docs/agent/feature-definition-of-done.md)。
-- 提交前检查 `git diff` 和 worktree 状态。
-
-## 开发准则
-
-- 先说明假设和取舍。遇到歧义时先问，不要猜。
-- 只写满足需求的最小实现，不加入无需求的功能或抽象。
-- 外科式修改：只改必须改的内容，只清理自己产生的残留。
-- 目标驱动：先定义可验证的成功标准，再循环执行直到验证通过。
+同一问题连续修复超过 5 次仍未通过，写入 `BLOCKERS.md` 并退出。每个功能使用独立 worktree。提交前检查 `git diff --check`、`git status` 和变更边界，不执行 reset、强制推送、删除数据或删除 worktree，除非用户明确要求。

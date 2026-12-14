@@ -38,6 +38,34 @@ GPU 功能按 kernel family 迁移。每个 GPU 算法都要有可测试的 CPU 
 时通过 `wgpu` feature/limit 探测，并提供清晰的不可用结果。GPU 测试应优先
 支持 headless 执行。
 
+## 训练数据流与默认路径
+
+- CPU 只负责配置/能力/预算准入、采样与有限输入缓存、取消、保存/评估调度、
+  事件发布和显式回退决策；GPU owner 负责模型、moments/counters、量化状态、
+  appearance、前向状态、梯度、评分和已准入 refinement 状态。
+- 默认 `train --dataset` 路径必须尝试 GPU Appearance → Loss/SSIM → VJP →
+  Update/Quantize 的设备链，并在满足准入条件时保持设备常驻。CPU appearance、
+  全图/全模型往返或 staged 全量更新不得静默发生；不能准入时必须返回稳定能力/预算
+  错误或记录逐步 fallback reason。
+- 普通 warm step 禁止回读完整渲染图、像素梯度、全量高斯梯度、moments 或完整模型。
+  只允许标量、控制状态和已声明消费者所需的小型状态；保存/评估/导出必须读取已提交
+  generation，而不是在阶段之间隐式同步。
+- 请求 fused 只有实际执行 fused kernel family 才能报告为 fused；执行 split 必须报告
+  `split` 和原因，不能以请求标志冒充执行模式。
+
+## 常驻、同步与计时
+
+- 一个训练 worker 独占一个逻辑 step 的 encoder；依赖 kernel 尽量批量编码，禁止按阶段
+  例行 submit/wait/map。GPU 完成和验证后才能发布 `StepCommitted`、快照、评估或保存结果。
+- 容量/预算预检先于 emission、optimizer、densify、quantization 和状态发布。增长或重绑
+  保留旧 generation 至 submission 完成，并用 context/generation/submission 校验句柄。
+  取消、失败、设备丢失和超预算不得发布半步或复用未完成资源。
+- C00 warm-step 目标为 ≤3 submit、≤2 wait、≤2 map；最终工程目标为 1–2/≤1/≤1。
+  目标未达成时不得在文档或日志中宣称常驻/整步编排已完成。
+- 每步记录 CPU encode、GPU timestamp（或 unavailable 原因）、queue idle、H2D/D2H、
+  submit/wait/map、分配、常驻/峰值字节、执行模式和 fallback reason。重叠等待不得重复计入；
+  profiler 与墙钟运行分开，C++/Rust 必须固定输入、设备、backend、身份和计时端点。
+
 ## 运行时规则
 
 session 使用有界命令通道、类型化事件、合作式取消和可观察状态转换。检查点
