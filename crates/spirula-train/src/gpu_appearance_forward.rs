@@ -1249,6 +1249,9 @@ impl AppearanceVjpFrame {
         let grid = grid_ticket
             .map(|ticket| ctx.map_readback(&ticket))
             .transpose()?;
+        if ppisp.is_some() || grid.is_some() {
+            ctx.record_stage_work_count("appearance_gradient_readback", 1);
+        }
         if data
             .as_chunks::<4>()
             .0

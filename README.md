@@ -76,7 +76,9 @@ default. Diagnostic fusion requires a timed, single-view resident Q1 step
 with no pending readers of old parameters. [C11](docs/phase-5/c11-kernels.md) keeps the
 64-thread grid backward kernel by default. The 8×8 and 16×16 variants remain
 opt-in. Ordinary steps averaged 56.35 ms on M5 Max Metal, above the 50 ms
-target. T07 is next for a fresh full-length FT8 run at default medium quality.
+target. [C12](docs/phase-5/c12-path.md) verified per-step execution and transfers
+on Metal. Default medium still runs appearance forward, VJP and updates on the CPU.
+C13 awaits review of the C12 handoff. Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

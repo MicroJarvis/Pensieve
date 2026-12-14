@@ -230,6 +230,17 @@ fn stage_timing_reconciles_transfers_and_live_bytes_on_a_reused_context() {
         assert_eq!(report.work_counts["ledger_allocated_bytes"], 32);
         assert_eq!(report.work_counts["ledger_released_bytes"], 32);
         assert_eq!(report.work_counts["ledger_peak_live_bytes"], 48);
+        assert_eq!(report.work_counts["ledger_live_bytes_at_start"], 16);
+        assert_eq!(report.work_counts["probe_submissions"], 0);
+        for stage in [
+            "upload_encode_host",
+            "readback_encode_host",
+            "queue_submit_host",
+            "queue_wait_host",
+            "readback_map_host",
+        ] {
+            assert_eq!(report.stages[stage].calls, 1);
+        }
         assert_eq!(report.work_counts["ledger_live_bytes_at_end"], 16);
     }
 }

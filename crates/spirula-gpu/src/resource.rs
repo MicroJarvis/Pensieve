@@ -1647,6 +1647,10 @@ impl GpuContext {
         offset: u64,
         data: &[u8],
     ) -> Result<(), DomainError> {
+        let trace_start = self
+            .stage_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         self.require_live()?;
         let size = data.len() as u64;
         check_copy_buffer_align(offset, size)?;
@@ -1824,6 +1828,9 @@ impl GpuContext {
         led.pending_staging.push(staging_id);
         led.note_pending_buffer(handle.id());
         self.work_counters.upload_bytes = self.work_counters.upload_bytes.saturating_add(size);
+        if let (Some(start), Some(capture)) = (trace_start, &mut self.stage_timing) {
+            capture.record_host_stage("upload_encode_host", start);
+        }
         Ok(())
     }
 
@@ -1898,6 +1905,10 @@ impl GpuContext {
         handle: &TextureHandle,
         pixels: &[u8],
     ) -> Result<(), DomainError> {
+        let trace_start = self
+            .stage_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         self.require_live()?;
         let mut led = self.resource_ledger.lock().expect("ledger");
         led.ensure_live(handle.context_id(), handle.generation())?;
@@ -2095,6 +2106,9 @@ impl GpuContext {
         led.pending_staging.push(staging_id);
         led.note_pending_texture(handle.id());
         self.work_counters.upload_bytes = self.work_counters.upload_bytes.saturating_add(logical);
+        if let (Some(start), Some(capture)) = (trace_start, &mut self.stage_timing) {
+            capture.record_host_stage("upload_encode_host", start);
+        }
         Ok(())
     }
 
@@ -2105,6 +2119,10 @@ impl GpuContext {
         offset: u64,
         size: u64,
     ) -> Result<ReadbackTicket, DomainError> {
+        let trace_start = self
+            .stage_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         self.require_live()?;
         check_copy_buffer_align(offset, size)?;
         self.ensure_staging_fits_device(size)?;
@@ -2267,6 +2285,9 @@ impl GpuContext {
         }
         led.pending_staging.push(staging_id);
         led.note_pending_buffer(handle.id());
+        if let (Some(start), Some(capture)) = (trace_start, &mut self.stage_timing) {
+            capture.record_host_stage("readback_encode_host", start);
+        }
         Ok(ReadbackTicket {
             inner: Arc::new(ReadbackTicketInner {
                 context_id: self.id(),
@@ -2284,6 +2305,10 @@ impl GpuContext {
         &mut self,
         handle: &TextureHandle,
     ) -> Result<ReadbackTicket, DomainError> {
+        let trace_start = self
+            .stage_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         self.require_live()?;
         let mut led = self.resource_ledger.lock().expect("ledger");
         led.ensure_live(handle.context_id(), handle.generation())?;
@@ -2449,6 +2474,9 @@ impl GpuContext {
         }
         led.pending_staging.push(staging_id);
         led.note_pending_texture(handle.id());
+        if let (Some(start), Some(capture)) = (trace_start, &mut self.stage_timing) {
+            capture.record_host_stage("readback_encode_host", start);
+        }
         Ok(ReadbackTicket {
             inner: Arc::new(ReadbackTicketInner {
                 context_id: self.id(),
@@ -2600,7 +2628,13 @@ impl GpuContext {
                     .get(id)
                     .is_some_and(|staging| matches!(staging.kind, StagingKind::Readback { .. }))
             });
-            capture.mark_submitted(sub_id, self.work_counters.upload_bytes, readbacks, started);
+            capture.mark_submitted(
+                sub_id,
+                self.work_counters.upload_bytes,
+                led.timing.as_ref(),
+                readbacks,
+                started,
+            );
         }
         led.submissions.insert(
             sub_id,

@@ -1072,7 +1072,13 @@ fn execute(
     let params = buffer(ctx, "raster-vjp-params", 16, BufferUsage::UNIFORM_UPLOAD)?;
     let mut params_data = [0u8; 16];
     let timing = ctx.stage_timing_active();
-    let flags = u32::from(timing) | ((score_mode as u32) << 1);
+    // Host-only tracing must not enable the diagnostic shader counters.
+    let flags = u32::from(
+        timing
+            && ctx
+                .report()
+                .is_some_and(|r| r.enabled_features.timestamp_query),
+    ) | ((score_mode as u32) << 1);
     let count = compact.map_or(m, |layout| layout.visible);
     for (slot, value) in [count, n, pairs, flags].into_iter().enumerate() {
         params_data[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());

@@ -12,10 +12,230 @@ use spirula_train::{
 
 use crate::native_owner_bridge::{NativeOwnerBridgeEvent, elapsed_ms, err};
 
-pub(crate) fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64) {
+pub(crate) struct StepPath {
+    pub probe: bool,
+    pub requested: &'static str,
+    pub quantization: i32,
+    pub optimizer: u64,
+    pub target: u64,
+    pub fallback: Option<&'static str>,
+}
+
+fn update_mode(report: &spirula_gpu::GpuStageTimingReport) -> &'static str {
+    let seen = |name: &str| report.stages.contains_key(name);
+    match (seen("projection_adam"), seen("color_adam_pack")) {
+        _ if report.dropped_passes != 0 => "unobserved",
+        (true, true) => "both",
+        (true, false) => "geometry",
+        (false, true) => "color",
+        _ if seen("adam_update") || seen("adam_update_geometry_publish") => "split",
+        _ => "unobserved",
+    }
+}
+
+#[test]
+fn update_mode_requires_dispatch_evidence() {
+    for (stages, expected) in [
+        (vec![], "unobserved"),
+        (vec!["adam_update"], "split"),
+        (vec!["projection_adam"], "geometry"),
+        (vec!["color_adam_pack"], "color"),
+        (vec!["projection_adam", "color_adam_pack"], "both"),
+    ] {
+        let mut report = spirula_gpu::GpuStageTimingReport::default();
+        for stage in stages {
+            report.stages.entry(stage).or_default().calls = 1;
+        }
+        assert_eq!(update_mode(&report), expected);
+        report.dropped_passes = 1;
+        assert_eq!(update_mode(&report), "unobserved");
+    }
+}
+
+impl StepPath {
+    fn emit(&self, step: u64, idle: u64, report: &spirula_gpu::GpuStageTimingReport) {
+        let has = |name: &str| report.stages.contains_key(name);
+        let count = |name: &str| report.work_counts.get(name).copied().unwrap_or_default();
+        let ns = |name: &str| report.stages.get(name).map_or(0, |s| s.host_ns);
+        let mode = update_mode(report);
+        let experiment = match std::env::var("SPIRULA_GPU_FUSION").as_deref() {
+            Ok("geometry") => "geometry",
+            Ok("color") => "color",
+            Ok("both") => "both",
+            _ => "split",
+        };
+        let fusion_reason = match mode {
+            "unobserved" => "missing_dispatch",
+            "split" if experiment != "split" && !self.probe => "probe_required",
+            "split" if experiment != "split" => "fusion_not_admitted",
+            "split" if self.requested == "fused" => "split_policy",
+            _ => "matched",
+        };
+        let mut reasons = String::new();
+        let mut note = |stage: &str, reason: &str| {
+            if !reasons.is_empty() {
+                reasons.push(',');
+            }
+            write!(reasons, "{stage}:{reason}").unwrap();
+        };
+        for (stage, key) in [
+            ("forward", "appearance_gpu_disabled"),
+            ("forward", "appearance_not_admitted"),
+            ("vjp", "vjp_gpu_disabled"),
+            ("vjp", "vjp_not_admitted"),
+            ("chain", "q1_chain_disabled"),
+            ("chain", "q1_cold_or_staged"),
+            ("chain", "q1_chain_not_admitted"),
+            ("render", "device_render_rejected"),
+        ] {
+            if count(key) > 0 {
+                note(stage, key);
+            }
+        }
+        if self.fallback.is_some()
+            && self.optimizer == 0
+            && self.quantization == 1
+            && std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|v| v != "1")
+        {
+            note("residency", "resident_level1_disabled");
+        }
+        if let Some(reason) = self.fallback {
+            note("optimizer", reason);
+        } else if self.optimizer == 0 {
+            note(
+                "optimizer",
+                if std::env::var_os("SPIRULA_RESIDENT_LEVEL1").is_some_and(|v| v != "1")
+                    && self.quantization == 1
+                {
+                    "resident_level1_disabled"
+                } else {
+                    "staged_update"
+                },
+            );
+        }
+        if fusion_reason != "matched" {
+            note("fusion", fusion_reason);
+        }
+        if has("loss_host_bridge") {
+            note("loss", "host_bridge");
+        }
+        if has("cpu_appearance_update") {
+            note(
+                "appearance_update",
+                if count("appearance_gradient_readback") > 0 {
+                    "gradient_readback"
+                } else {
+                    "host_optimizer"
+                },
+            );
+        }
+        if has("cpu_quant_commit") {
+            note("quantization", "host_commit");
+        }
+        let location = |gpu, cpu| match (gpu, cpu) {
+            (true, true) => "mixed",
+            (true, false) => "gpu",
+            (false, true) => "cpu",
+            _ => "unobserved",
+        };
+        let app_location = |gpu, cpu| {
+            if count("appearance_disabled") > 0 {
+                "disabled"
+            } else {
+                location(gpu, cpu)
+            }
+        };
+        let forward = app_location(
+            has("appearance_forward"),
+            count("appearance_gpu_disabled") + count("appearance_not_admitted") > 0,
+        );
+        let vjp = app_location(
+            has("appearance_backward"),
+            count("vjp_gpu_disabled") + count("vjp_not_admitted") > 0,
+        );
+        let loss = if has("rgb_loss") || has("pixel_adjoint") {
+            if has("loss_host_bridge") {
+                "gpu_host_bridge"
+            } else {
+                "gpu"
+            }
+        } else {
+            "unobserved"
+        };
+        let score = if count("score_fused_raster") > 0 && has("raster_backward") {
+            "gpu_fused"
+        } else if has("raster_score") {
+            "gpu"
+        } else {
+            "unobserved"
+        };
+        let quant = if self.quantization == 0 {
+            "disabled"
+        } else {
+            location(has("level1_codec"), has("cpu_quant_commit"))
+        };
+        let stamp = if !self.probe {
+            "probe_disabled"
+        } else if !report.gpu_timestamps {
+            "feature_unavailable"
+        } else if count("passes_without_gpu_timestamp") > 0 {
+            "incomplete_queries"
+        } else {
+            "available"
+        };
+        // A disabled appearance chain cannot demonstrate end-to-end Q1 residency.
+        let full = if count("appearance_disabled") > 0
+            || has("cpu_appearance_update")
+            || has("loss_host_bridge")
+            || self.optimizer == 0
+        {
+            "false"
+        } else {
+            "unobserved"
+        };
+        eprintln!(
+            "train-path step={step} capture={} probe={} timestamps={stamp} queue_idle=external_metal_trace forward={forward} vjp={vjp} loss={loss} score={score} update={} appearance_update={} quantization={quant} requested={} experiment={experiment} executed={mode} fusion_reason={fusion_reason} optimizer_resident={} q1_device_chain={} full_chain_resident={full} fallback_reason={} optimizer_bytes={} target_bytes={} idle_bytes={idle} start_bytes={} allocated_bytes={} released_bytes={} end_bytes={} peak_bytes={} forward_host_ns={} vjp_host_ns={} appearance_update_host_ns={} loss_bridge_host_ns={} submit_ns={} wait_ns={} map_ns={} probe_submissions={} probe_resolve_ns={} upload_encode_ns={} readback_encode_ns={} quant_commit_host_ns={} dropped_passes={}",
+            count("capture_sequence"),
+            self.probe,
+            location(mode != "unobserved", false),
+            app_location(false, has("cpu_appearance_update")),
+            self.requested,
+            self.optimizer > 0,
+            count("q1_device_chain") > 0,
+            if reasons.is_empty() { "none" } else { &reasons },
+            self.optimizer,
+            self.target,
+            count("ledger_live_bytes_at_start"),
+            count("ledger_allocated_bytes"),
+            count("ledger_released_bytes"),
+            count("ledger_live_bytes_at_end"),
+            count("ledger_peak_live_bytes"),
+            ns("owner_appearance_forward"),
+            ns("owner_appearance_backward"),
+            ns("cpu_appearance_update"),
+            ns("loss_host_bridge"),
+            ns("queue_submit_host"),
+            ns("queue_wait_host"),
+            ns("readback_map_host"),
+            count("probe_submissions"),
+            ns("timestamp_resolve"),
+            ns("upload_encode_host"),
+            ns("readback_encode_host"),
+            ns("cpu_quant_commit"),
+            report.dropped_passes
+        );
+    }
+}
+
+pub(crate) fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64, path: StepPath) {
+    let started = Instant::now();
     let since = ctx.diagnostic_stats().next_seq.saturating_sub(1);
     match ctx.finish_stage_timing() {
         Ok(report) => {
+            path.emit(step, ctx.resource_accounting().idle_training_bytes, &report);
+            if !path.probe {
+                return;
+            }
             for event in ctx.filter_diagnostics(
                 since,
                 Some(DiagnosticKind::Info),
@@ -33,22 +253,7 @@ pub(crate) fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64) {
                 report.dropped_passes,
                 ctx.resource_accounting().peak_bytes,
             );
-            // Report the observed dispatches, never infer execution from the request.
-            let geometry = report.stages.contains_key("projection_adam");
-            let color = report.stages.contains_key("color_adam_pack");
-            let mode = match (geometry, color) {
-                (true, true) => "both",
-                (true, false) => "geometry",
-                (false, true) => "color",
-                (false, false)
-                    if report.stages.keys().any(|key| {
-                        matches!(*key, "adam_update" | "adam_update_geometry_publish")
-                    }) =>
-                {
-                    "split"
-                }
-                _ => "unobserved",
-            };
+            let mode = update_mode(&report);
             eprintln!("gpu-update-mode step={step} executed={mode}");
             for (stage, timing) in report.stages {
                 let gpu_ns = timing
@@ -62,6 +267,10 @@ pub(crate) fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64) {
             for (counter, count) in report.work_counts {
                 eprintln!("gpu-stage-timing step={step} counter={counter} count={count}");
             }
+            eprintln!(
+                "gpu-stage-timing step={step} finish_and_emit_ns={}",
+                started.elapsed().as_nanos()
+            );
         }
         Err(error) => eprintln!(
             "gpu-stage-timing step={step} unavailable: {}",

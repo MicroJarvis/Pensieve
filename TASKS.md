@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C12（核对默认入口的实际执行路径）。** T07 暂停。依次执行 C12–C16 → T07 → T08–T32。
+**C12 已完成，下一项 C13 等待 Mira 复核。** T07 暂停。依次执行 C13–C16 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -199,7 +199,8 @@ cargo run -p spirula-xtask -- verify
 `SPIRULA_GPU_FUSION` 和常驻覆盖。关探针计墙钟，另开 `SPIRULA_GPU_STAGE_TIMING=1` 核对派发。
 显式 Save/Replay、CPU、staged 和关闭默认功能的组单列，不抵扣默认入口验收。
 
-- [ ] **C12 · 对账默认 CLI 的阶段、路径与回退**
+- [x] **C12 · 对账默认 CLI 的阶段、路径与回退**
+  - 结果　[C12 验收证据](docs/phase-5/c12-path.md)记录默认与显式设备链的逐步对账、环境隔离和 Elon #1036 放行。
   - 对照 `EngineStepTiming.cpp`、`EngineTrainStep.cpp`。复用 gpu `timing.rs`、application
     `native_owner_bridge.rs`、`native_train_artifacts.rs` 和 [C00 账本](docs/phase-5/c00-step-baseline.md)。
   - 验收　关探针仍能逐步核实外观前向及 VJP、Loss、评分、更新和量化的实际位置、常驻范围、融合请求与

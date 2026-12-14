@@ -552,6 +552,7 @@ impl NativeFp32Optimizer {
             ctx.wait(submission, Some(Duration::from_secs(30)))?;
             let mut bytes = ctx.map_readback(&ticket)?;
             if let Some(storage) = quant.as_mut() {
+                let started = std::time::Instant::now();
                 self.commit_with_steps_level1_quant(
                     model,
                     grad,
@@ -565,6 +566,7 @@ impl NativeFp32Optimizer {
                     storage,
                     cancel,
                 )?;
+                ctx.record_host_stage_timing("cpu_quant_commit", started);
             } else {
                 self.commit_with_steps(model, grad, &bytes, radii, config, &ages, true, cancel)?;
             }

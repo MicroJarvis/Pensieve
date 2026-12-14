@@ -239,6 +239,7 @@ impl NativeTrainingWorker {
                             self.owner.execute_gpu(gpu, cancel)?
                         }
                         Err(error) if is_device_only_render_fallback(&error) => {
+                            gpu.record_stage_work_count("device_render_rejected", 1);
                             self.materialize_gpu_optimizer(gpu, cancel)?;
                             self.owner.execute_gpu(gpu, cancel)?
                         }

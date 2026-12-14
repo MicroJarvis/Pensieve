@@ -3043,7 +3043,13 @@ impl NativeModelOwnerStep {
                 budget
             };
             if stage.pending_appearance.is_none() {
+                let started = Instant::now();
                 self.prepare_aux_optim_step(cancel)?;
+                if self.appearance.is_some()
+                    && let Some(gpu) = ctx.as_deref_mut()
+                {
+                    gpu.record_host_stage_timing("cpu_appearance_update", started);
+                }
             }
             #[cfg(test)]
             {
@@ -3944,6 +3950,9 @@ impl NativeModelOwnerStep {
                     .with_cached_model_identity(self.lifecycle.optimizer().model_identity())
                 };
                 let has_appearance = self.appearance.is_some();
+                if !has_appearance {
+                    ctx.record_stage_work_count("appearance_disabled", 1);
+                }
                 let appearance_vjp_policy =
                     match std::env::var("SPIRULA_GPU_APPEARANCE_VJP").as_deref() {
                         Ok("save") => Some(AppearanceVjpPolicy::Save),
@@ -4026,6 +4035,20 @@ impl NativeModelOwnerStep {
                         && training_tile_mask.is_none()
                         && crate::gpu_pixel_adjoint::supports_device_pixel_loss(extent, weights));
                 let batch_device_step = self.batch_device_steps && device_appearance_loss;
+                if has_appearance {
+                    ctx.record_stage_work_count(
+                        if device_appearance_loss {
+                            "q1_device_chain"
+                        } else if !q1_chain_enabled {
+                            "q1_chain_disabled"
+                        } else if resident.is_none() {
+                            "q1_cold_or_staged"
+                        } else {
+                            "q1_chain_not_admitted"
+                        },
+                        1,
+                    );
+                }
                 let use_rgb8 = defer_image
                     && resident.is_some()
                     && self.target_cache.is_some()
@@ -4256,6 +4279,14 @@ impl NativeModelOwnerStep {
                     )?;
                 }
                 if has_appearance && !ran_gpu_appearance {
+                    ctx.record_stage_work_count(
+                        if use_gpu_appearance {
+                            "appearance_not_admitted"
+                        } else {
+                            "appearance_gpu_disabled"
+                        },
+                        1,
+                    );
                     let live = Self::appearance_co_resident_rgb_live_bytes(
                         forward.retained_host_bytes(),
                         raw_rgb.capacity(),
@@ -4306,6 +4337,7 @@ impl NativeModelOwnerStep {
                     loss_rgb_cap,
                     target.len(),
                 )?;
+                let loss_start = Instant::now();
                 let (mut loss, device_pixels) = if let Some(device_loss) = device_loss {
                     deferred_loss = device_loss.deferred;
                     (device_loss.host, Some(device_loss.gradients))
@@ -4357,6 +4389,14 @@ impl NativeModelOwnerStep {
                         )
                     }
                 };
+                ctx.record_host_stage_timing(
+                    if device_pixels.is_some() {
+                        "loss_device_finish"
+                    } else {
+                        "loss_host_bridge"
+                    },
+                    loss_start,
+                );
                 if deferred_loss.is_none() {
                     require_finite_loss(loss.value)?;
                 }
@@ -4476,6 +4516,16 @@ impl NativeModelOwnerStep {
                     })?;
                 let appearance_started =
                     (has_appearance && ctx.stage_timing_active()).then(Instant::now);
+                if has_appearance && device_appearance_adjoint.is_none() {
+                    ctx.record_stage_work_count(
+                        if appearance_vjp_policy.is_some() {
+                            "vjp_not_admitted"
+                        } else {
+                            "vjp_gpu_disabled"
+                        },
+                        1,
+                    );
+                }
                 if let Some(adjoint) = device_appearance_adjoint {
                     #[cfg(test)]
                     let adjoint = {
@@ -4832,6 +4882,10 @@ impl NativeModelOwnerStep {
                         // including non-growth steps in the scoring window.
                         !tracks_refinement_scores
                             && ctx.stage_timing_active()
+                            && (ctx
+                                .report()
+                                .is_some_and(|r| r.enabled_features.timestamp_query)
+                                || std::env::var("SPIRULA_GPU_STAGE_TIMING").as_deref() == Ok("1"))
                             && pending_appearance.is_some()
                             && device_appearance_loss
                             && defer_raster_validation
@@ -4936,6 +4990,9 @@ impl NativeModelOwnerStep {
                 } else {
                     reduce_score(ctx, host_left, score_live, grad.model_identity())?
                 };
+                if fused_mode.is_some() {
+                    ctx.record_stage_work_count("score_fused_raster", 1);
+                }
                 // Forward ends before update; only surviving adjoints/scores remain.
                 let raw_map_bytes =
                     loss.raw_score_map.as_ref().map_or(0, |m| m.capacity() * 4) as u64;

@@ -953,6 +953,7 @@ impl ResidentState {
                 .then(|| NativeModelIdentity::for_device_step(device, candidate, next as u64));
             if compact_publication {
                 if let Some((pending, appearance)) = pending_appearance {
+                    let started = Instant::now();
                     pending.prepare(
                         bytes
                             .get(appearance_offset as usize..codec_offset as usize)
@@ -960,6 +961,8 @@ impl ResidentState {
                         appearance,
                         cancel,
                     )?;
+                    ctx.record_host_stage_timing("cpu_appearance_update", started);
+                    ctx.record_stage_work_count("appearance_gradient_readback", 1);
                 }
                 if let Some((loss, value)) = deferred_loss {
                     *value = loss.validate(

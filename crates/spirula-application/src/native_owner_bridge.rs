@@ -572,6 +572,9 @@ fn run_bridge_inner(
         Ok(out)
     };
     let proj_bwd = resolve_proj_bwd_optim_execution(&request.config);
+    let quantization = request.config.quantization_level;
+    let diagnostic_timing = artifacts.is_some()
+        && std::env::var("SPIRULA_GPU_STAGE_TIMING").is_ok_and(|value| value == "1");
     emit(started_event(
         copy_identity(&request.plan.digest)?,
         copy_identity(&request.prepared.identity().digest)?,
@@ -714,7 +717,13 @@ fn run_bridge_inner(
 
     let mut ctx = match mode {
         NativeOwnerBridgeMode::Gpu => {
-            match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            let mut capabilities = CapabilityRequest::diagnose_default();
+            if artifacts.is_some() && !diagnostic_timing {
+                capabilities
+                    .optional_features
+                    .retain(|id| *id != spirula_gpu::CapabilityId::TimestampQuery);
+            }
+            match GpuContext::open(&capabilities) {
                 Ok(ctx) => {
                     if ctx.resource_accounting().current_bytes != 0 {
                         let error = err(
@@ -774,8 +783,7 @@ fn run_bridge_inner(
         NativeOwnerBridgeMode::Gpu => NativeTrainingWorkerBackend::Gpu,
         NativeOwnerBridgeMode::Cpu => NativeTrainingWorkerBackend::Cpu,
     };
-    let diagnostic_timing = artifacts.is_some()
-        && std::env::var("SPIRULA_GPU_STAGE_TIMING").is_ok_and(|value| value == "1");
+
     if diagnostic_timing && let Some(ctx) = ctx.as_mut() {
         ctx.set_diagnostic_capacity(1024);
     }
@@ -900,7 +908,8 @@ fn run_bridge_inner(
         let before = ctx
             .as_ref()
             .map(|ctx| (ctx.work_counters(), ctx.pipeline_cache_stats()));
-        let capture_started = diagnostic_timing
+        let setup_start = Instant::now();
+        let capture_started = artifacts.is_some()
             && ctx
                 .as_mut()
                 .is_some_and(|ctx| match ctx.start_stage_timing() {
@@ -910,6 +919,7 @@ fn run_bridge_inner(
                         false
                     }
                 });
+        let setup_ns = setup_start.elapsed().as_nanos();
         let result = worker.execute_step(worker_backend, ctx.as_mut(), None, cancel);
 
         match result {
@@ -938,22 +948,36 @@ fn run_bridge_inner(
                     worker.resident_fallback_reason(),
                 ));
                 if capture_started && let Some(ctx) = ctx.as_mut() {
-                    let (noise, refine_due) =
-                        schedule.map_or(("unavailable", "unavailable"), |s| {
-                            (
-                                if s.noise.enabled { "true" } else { "false" },
-                                if s.refinement.grows { "true" } else { "false" },
-                            )
-                        });
-                    let offset = step_offset_ns.expect("timing enabled");
-                    eprintln!(
-                        "gpu-stage-timing step={steps_committed} start_offset_ns={offset} noise={noise} refine_due={refine_due} growth={growth} splats={splats}"
-                    );
-                    emit_gpu_stage_timing(ctx, steps_committed);
-                    eprintln!(
-                        "gpu-stage-timing step={steps_committed} host_model_bytes={} host_optimizer_bytes={}",
-                        worker.owner().model().retained_host_bytes(),
-                        worker.owner().lifecycle().optimizer().retained_host_bytes(),
+                    if diagnostic_timing {
+                        let (noise, refine_due) =
+                            schedule.map_or(("unavailable", "unavailable"), |s| {
+                                (
+                                    if s.noise.enabled { "true" } else { "false" },
+                                    if s.refinement.grows { "true" } else { "false" },
+                                )
+                            });
+                        let offset = step_offset_ns.expect("timing enabled");
+                        eprintln!(
+                            "gpu-stage-timing step={steps_committed} start_offset_ns={offset} capture_setup_ns={setup_ns} noise={noise} refine_due={refine_due} growth={growth} splats={splats}"
+                        );
+
+                        eprintln!(
+                            "gpu-stage-timing step={steps_committed} host_model_bytes={} host_optimizer_bytes={}",
+                            worker.owner().model().retained_host_bytes(),
+                            worker.owner().lifecycle().optimizer().retained_host_bytes(),
+                        );
+                    }
+                    emit_gpu_stage_timing(
+                        ctx,
+                        steps_committed,
+                        crate::native_train_artifacts::StepPath {
+                            probe: diagnostic_timing,
+                            requested: proj_bwd.requested_label(),
+                            quantization,
+                            optimizer: worker.retained_optimizer_device_bytes(),
+                            target: worker.retained_target_device_bytes(),
+                            fallback: worker.resident_fallback_reason().map(|r| r.as_str()),
+                        },
                     );
                 }
                 if let Some(ctx) = ctx.as_ref()

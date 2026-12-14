@@ -39,13 +39,27 @@ struct PassTiming {
 struct SubmissionTiming {
     id: u64,
     pass_end: usize,
+    resources: ResourceSnapshot,
     work: GpuWorkCounters,
+    upload_ns: u128,
+    readback_ns: u128,
     submit_ns: u128,
     wait_ns: u128,
     map_ns: u128,
 }
 
+#[derive(Default)]
+struct ResourceSnapshot {
+    allocations: u64,
+    allocated: u64,
+    releases: u64,
+    released: u64,
+    live: u64,
+    peak: u64,
+}
+
 pub(crate) struct ResourceTiming {
+    initial_bytes: u64,
     last_change: Instant,
     live_bytes: u64,
     peak_bytes: u64,
@@ -60,6 +74,7 @@ pub(crate) struct ResourceTiming {
 impl ResourceTiming {
     pub(crate) fn new(live_bytes: u64) -> Self {
         Self {
+            initial_bytes: live_bytes,
             last_change: Instant::now(),
             live_bytes,
             peak_bytes: live_bytes,
@@ -96,6 +111,7 @@ impl ResourceTiming {
     fn finish(mut self, counts: &mut BTreeMap<&'static str, u64>) {
         self.sample(self.live_bytes);
         counts.extend([
+            ("ledger_live_bytes_at_start", self.initial_bytes),
             ("ledger_allocations", self.allocation_count),
             ("ledger_allocated_bytes", self.allocated_bytes),
             (
@@ -120,6 +136,7 @@ pub(crate) struct StageTimingCapture {
     passes: Vec<PassTiming>,
     submissions: Vec<SubmissionTiming>,
     readback_submissions: BTreeMap<u64, usize>,
+    transfer_ns: [u128; 2],
     last_upload_total: u64,
     work_before: GpuWorkCounters,
     report: GpuStageTimingReport,
@@ -135,9 +152,12 @@ impl StageTimingCapture {
     }
 
     pub(crate) fn record_host_stage(&mut self, stage: &'static str, start: Instant) {
+        self.add_host_time(stage, start.elapsed().as_nanos());
+    }
+    fn add_host_time(&mut self, stage: &'static str, ns: u128) {
         let entry = self.report.stages.entry(stage).or_default();
         entry.calls += 1;
-        entry.host_ns += start.elapsed().as_nanos();
+        entry.host_ns += ns;
     }
 
     pub(crate) fn compute_writes(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
@@ -168,15 +188,35 @@ impl StageTimingCapture {
         &mut self,
         id: u64,
         upload_total: u64,
+        resources: Option<&ResourceTiming>,
         readbacks: impl Iterator<Item = u64>,
         started: Instant,
     ) {
+        let elapsed = started.elapsed().as_nanos();
         let index = self.submissions.len();
         self.readback_submissions
             .extend(readbacks.map(|readback| (readback, index)));
         let upload_bytes = upload_total.saturating_sub(self.last_upload_total);
         self.last_upload_total = upload_total;
+        let totals = ["upload_encode_host", "readback_encode_host"]
+            .map(|key| self.report.stages.get(key).map_or(0, |s| s.host_ns));
+        let previous = std::mem::replace(&mut self.transfer_ns, totals);
+        // Cumulative counters at the submit boundary. Post-wait releases are
+        // accounted at the next boundary or by the end-of-step snapshot.
+        let resources = resources
+            .map(|r| ResourceSnapshot {
+                allocations: r.allocation_count,
+                allocated: r.allocated_bytes,
+                releases: r.release_count,
+                released: r.released_bytes,
+                live: r.live_bytes,
+                peak: r.peak_bytes,
+            })
+            .unwrap_or_default();
         self.submissions.push(SubmissionTiming {
+            resources,
+            upload_ns: totals[0] - previous[0],
+            readback_ns: totals[1] - previous[1],
             id,
             pass_end: self.passes.len(),
             work: GpuWorkCounters {
@@ -184,28 +224,30 @@ impl StageTimingCapture {
                 submissions: 1,
                 ..GpuWorkCounters::default()
             },
-            submit_ns: started.elapsed().as_nanos(),
+            submit_ns: elapsed,
             ..SubmissionTiming::default()
         });
-        self.record_host_stage("queue_submit_host", started);
+        self.add_host_time("queue_submit_host", elapsed);
     }
 
     pub(crate) fn record_wait(&mut self, id: u64, started: Instant) {
+        let elapsed = started.elapsed().as_nanos();
         if let Some(submission) = self.submissions.iter_mut().find(|record| record.id == id) {
             submission.work.waits += 1;
-            submission.wait_ns += started.elapsed().as_nanos();
+            submission.wait_ns += elapsed;
         }
-        self.record_host_stage("queue_wait_host", started);
+        self.add_host_time("queue_wait_host", elapsed);
     }
 
     pub(crate) fn record_map(&mut self, id: u64, bytes: u64, started: Instant) {
+        let elapsed = started.elapsed().as_nanos();
         if let Some(index) = self.readback_submissions.remove(&id) {
             let submission = &mut self.submissions[index];
             submission.work.readback_maps += 1;
             submission.work.readback_bytes += bytes;
-            submission.map_ns += started.elapsed().as_nanos();
+            submission.map_ns += elapsed;
         }
-        self.record_host_stage("readback_map_host", started);
+        self.add_host_time("readback_map_host", elapsed);
     }
 
     pub(crate) fn discard_pending(&mut self) {
@@ -337,6 +379,7 @@ impl GpuContext {
             passes: Vec::new(),
             submissions: Vec::new(),
             readback_submissions: BTreeMap::new(),
+            transfer_ns: [0; 2],
             last_upload_total: self.work_counters().upload_bytes,
             work_before: self.work_counters(),
         });
@@ -394,7 +437,13 @@ impl GpuContext {
             }
             _ => None,
         };
-        self.record_submission_timings(&capture, raw.as_ref());
+        if capture.queries.is_some()
+            || self.report().is_none_or(|r| {
+                !r.adapter.features.timestamp_query || r.enabled_features.timestamp_query
+            })
+        {
+            self.record_submission_timings(&capture, raw.as_ref());
+        }
         let mut unavailable = BTreeSet::new();
         let mut missing_timestamps = 0;
         for (index, pass) in capture.passes.into_iter().enumerate() {
@@ -420,6 +469,23 @@ impl GpuContext {
             raw.record_submission_spans(&capture.submissions, &mut capture.report);
         }
         let work = self.work_counters().since(capture.work_before);
+        let resolved = capture.report.stages.contains_key("timestamp_resolve");
+        capture.report.work_counts.extend([
+            ("probe_submissions", u64::from(resolved)),
+            ("probe_waits", u64::from(resolved)),
+            ("probe_maps", u64::from(resolved)),
+            (
+                "probe_readback_bytes",
+                if resolved {
+                    capture
+                        .submissions
+                        .last()
+                        .map_or(0, |s| s.pass_end as u64 * 16)
+                } else {
+                    0
+                },
+            ),
+        ]);
         capture.report.work_counts.extend([
             ("step_upload_bytes", work.upload_bytes),
             ("step_readback_bytes", work.readback_bytes),
@@ -451,6 +517,7 @@ impl GpuContext {
         raw: Option<&TimestampData>,
     ) {
         let mut first = 0;
+        let mut previous_end = None;
         for (index, submission) in capture.submissions.iter().enumerate() {
             let ordinal = index + 1;
             let GpuWorkCounters {
@@ -467,13 +534,33 @@ impl GpuContext {
                 .into_iter()
                 .collect::<Vec<_>>()
                 .join(",");
+            let gap = raw
+                .and_then(|data| {
+                    if first == submission.pass_end
+                        || data.span_ns(first, submission.pass_end - 1).is_none()
+                    {
+                        previous_end = None;
+                        return None;
+                    }
+                    let last = previous_end.replace(data.ticks[submission.pass_end - 1].1);
+                    Some(data.ticks[first].0.checked_sub(last?)? as f64 * data.period)
+                })
+                .map_or_else(|| "unavailable".to_owned(), |ns| format!("{ns:.0}"));
             let message = format!(
-                "capture={} submit={ordinal} stages={} upload_bytes={upload_bytes} readback_bytes={readback_bytes} submissions={submissions} waits={waits} readback_maps={readback_maps} submit_host_ns={} wait_host_ns={} map_host_ns={}",
+                "capture={} submit={ordinal} compute_gap_ns={gap} stages={} upload_bytes={upload_bytes} readback_bytes={readback_bytes} submissions={submissions} waits={waits} readback_maps={readback_maps} submit_host_ns={} wait_host_ns={} map_host_ns={} upload_encode_ns={} readback_encode_ns={} alloc_count={} alloc_bytes={} free_count={} free_bytes={} live_bytes={} peak_bytes={}",
                 capture.id,
                 if stages.is_empty() { "none" } else { &stages },
                 submission.submit_ns,
                 submission.wait_ns,
                 submission.map_ns,
+                submission.upload_ns,
+                submission.readback_ns,
+                submission.resources.allocations,
+                submission.resources.allocated,
+                submission.resources.releases,
+                submission.resources.released,
+                submission.resources.live,
+                submission.resources.peak,
             );
             self.record_diagnostic(
                 DiagnosticKind::Info,

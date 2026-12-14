@@ -78,7 +78,9 @@ fn configured_medium_q1_defaults_to_resident_and_can_run_staged() {
                 "--seed",
                 "42",
             ])
-            .env_remove("SPIRULA_RESIDENT_DENSE_PUBLICATION");
+            .env_remove("SPIRULA_RESIDENT_DENSE_PUBLICATION")
+            .env_remove("SPIRULA_GPU_STAGE_TIMING")
+            .env("SPIRULA_GPU_FUSION", "both");
         if expected_resident {
             command.env_remove("SPIRULA_RESIDENT_LEVEL1");
         } else {
@@ -100,6 +102,34 @@ fn configured_medium_q1_defaults_to_resident_and_can_run_staged() {
             .filter(|line| json_event_name(line) == Some("StepCommitted"))
             .collect();
         assert_eq!(steps.len(), 2, "{stdout}");
+        let paths: Vec<_> = stderr
+            .lines()
+            .filter(|l| l.starts_with("train-path "))
+            .collect();
+        assert_eq!(paths.len(), steps.len(), "{stderr}");
+        for (i, path) in paths.iter().enumerate() {
+            for field in [
+                format!("step={}", i + 1),
+                format!("optimizer_resident={expected_resident}"),
+                "full_chain_resident=false".into(),
+                "timestamps=probe_disabled".into(),
+                "probe_submissions=0".into(),
+                "executed=split".into(),
+                "fusion_reason=probe_required".into(),
+                format!(
+                    "quantization={}",
+                    if expected_resident { "gpu" } else { "cpu" }
+                ),
+            ] {
+                assert!(
+                    path.split_whitespace().any(|v| v == field),
+                    "{field}: {path}"
+                );
+            }
+            if !expected_resident {
+                assert!(path.contains("optimizer:"), "{path}");
+            }
+        }
         for step in steps {
             let retained = json_f64_field(step, "retained_optimizer_device_bytes").unwrap();
             assert_eq!(retained > 0.0, expected_resident, "{step}");
