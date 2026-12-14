@@ -30,7 +30,8 @@ fn validate_ssim_gpu(
         .ok_or_else(|| error("ssim pixel count overflow"))?;
     let validate_input = |budget| {
         if let Some(images) = images {
-            crate::native_ssim::validate_shape(input, budget, images.count as usize, cancel)
+            let count = images.count as usize;
+            crate::native_ssim::validate_shape(input, budget, (count, count), cancel)
         } else {
             validate(input, budget, cancel)
         }

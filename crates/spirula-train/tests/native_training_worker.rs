@@ -167,6 +167,238 @@ fn cpu_two_steps_match_owner_committed_cursor() {
 }
 
 #[test]
+fn resident_rgb8_cache_is_released_on_loss_and_rebuilt_for_new_generation() {
+    let request = spirula_gpu::CapabilityRequest::diagnose_default();
+    let mut ctx = match spirula_gpu::GpuContext::open(&request) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "{error:?}"
+            );
+            return;
+        }
+    };
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let mut config = owner_config();
+    config.densify_loss_map_mode = "none".into();
+    config.ssim_lambda = 0.0;
+    config.densify_learned_score = false;
+    config.apply_loss_for_mask = Some(false);
+    config.noise_lr = 0.0;
+    config.noise_lr_final = 0.0;
+    let make_worker = || {
+        let mut worker = NativeTrainingWorker::try_new(
+            plan_for(&prepared, config.clone()),
+            config.clone(),
+            prepared.clone(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            4,
+            &cancel,
+        )
+        .unwrap();
+        worker.enable_gpu_optimizer_residency();
+        worker
+    };
+    let mut worker = make_worker();
+    let id = ctx.id();
+    let generation = ctx.generation();
+    let initial_work = ctx.work_counters();
+    let first = worker
+        .execute_step(
+            NativeTrainingWorkerBackend::Gpu,
+            Some(&mut ctx),
+            None,
+            &cancel,
+        )
+        .unwrap();
+    let cold_upload = ctx.work_counters().since(initial_work).upload_bytes;
+    let before = ctx.work_counters();
+    let second = worker
+        .execute_step(
+            NativeTrainingWorkerBackend::Gpu,
+            Some(&mut ctx),
+            None,
+            &cancel,
+        )
+        .unwrap();
+    let first_cache_upload = ctx.work_counters().since(before).upload_bytes;
+    let retained = worker.retained_target_device_bytes();
+    assert!(retained > 0);
+    assert!(worker.retained_optimizer_device_bytes() > 0);
+    let sampler = worker.owner().sampler().clone();
+    let before = ctx.work_counters();
+    ctx.inject_lost("resident RGB8 cache regression");
+    assert_eq!(ctx.generation(), generation);
+    assert_eq!(ctx.resource_accounting().active_bytes(), 0);
+    let loss = worker
+        .execute_step(
+            NativeTrainingWorkerBackend::Gpu,
+            Some(&mut ctx),
+            None,
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(
+        (loss.code(), worker.retained_target_device_bytes()),
+        (ErrorCode::DeviceLost, 0)
+    );
+    assert_eq!(ctx.work_counters(), before);
+    assert_eq!(worker.committed_steps(), 2);
+    assert_eq!(worker.owner().sampler(), &sampler);
+
+    ctx.reopen(&request).unwrap();
+    assert_eq!(ctx.id(), id);
+    assert_ne!(ctx.generation(), generation);
+    let before = ctx.work_counters();
+    let stale = worker
+        .execute_step(
+            NativeTrainingWorkerBackend::Gpu,
+            Some(&mut ctx),
+            None,
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(stale.code(), ErrorCode::DeviceLost);
+    assert_eq!(worker.retained_target_device_bytes(), 0);
+    assert_eq!(ctx.resource_accounting().active_bytes(), 0);
+    assert_eq!(ctx.work_counters(), before);
+    assert_eq!(worker.committed_steps(), 2);
+    assert_eq!(worker.owner().sampler(), &sampler);
+
+    // The committed optimizer belongs to the lost device. A fresh owner must
+    // upload and cache targets again in the rebuilt generation.
+    let mut rebuilt = make_worker();
+    for (expected, uploaded) in [(first, cold_upload), (second, first_cache_upload)] {
+        let before = ctx.work_counters();
+        let next = rebuilt
+            .execute_step(
+                NativeTrainingWorkerBackend::Gpu,
+                Some(&mut ctx),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(next.frame_indices, expected.frame_indices);
+        assert!((next.loss_value - expected.loss_value).abs() < 1e-6);
+        assert_eq!(ctx.work_counters().since(before).upload_bytes, uploaded);
+    }
+    assert_eq!(rebuilt.retained_target_device_bytes(), retained);
+    assert_eq!(
+        ctx.resource_accounting().active_bytes(),
+        rebuilt.retained_optimizer_device_bytes() + retained
+    );
+}
+
+#[test]
+fn resident_rgb8_cache_preserves_order_rng_and_retry() {
+    let mut ctx =
+        match spirula_gpu::GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+    let cancel = CancelToken::new();
+    let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+    let make_worker = || {
+        let mut config = owner_config();
+        config.densify_loss_map_mode = "none".into();
+        config.ssim_lambda = 0.0;
+        config.densify_learned_score = false;
+        config.apply_loss_for_mask = Some(false);
+        config.noise_lr = 0.0;
+        config.noise_lr_final = 0.0;
+        NativeTrainingWorker::try_new(
+            plan_for(&prepared, config.clone()),
+            config,
+            prepared.clone(),
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            NativeModelOwnerBudgets::default(),
+            4,
+            &cancel,
+        )
+        .unwrap()
+    };
+    let mut gpu = make_worker();
+    let mut cpu = make_worker();
+    gpu.enable_gpu_optimizer_residency();
+
+    let rng_draws = |worker: &NativeTrainingWorker| {
+        let (schedule, _, _) = worker
+            .owner()
+            .sampler_snapshot(u64::MAX, &cancel)
+            .unwrap()
+            .restore();
+        schedule.rng_draws()
+    };
+    let mut uploads = Vec::new();
+    for step in 0..4 {
+        if step == 2 {
+            let canceled = CancelToken::new();
+            canceled.request(CancelReason::User);
+            let draws = rng_draws(&gpu);
+            let sampler = gpu.owner().sampler().clone();
+            let work = ctx.work_counters();
+            assert_eq!(
+                gpu.execute_step(
+                    NativeTrainingWorkerBackend::Gpu,
+                    Some(&mut ctx),
+                    None,
+                    &canceled
+                )
+                .unwrap_err()
+                .code(),
+                ErrorCode::Canceled
+            );
+            assert_eq!(gpu.committed_steps(), 2);
+            assert_eq!(gpu.owner().sampler(), &sampler);
+            assert_eq!(rng_draws(&gpu), draws);
+            assert_eq!(ctx.work_counters(), work);
+        }
+        let before = ctx.work_counters();
+        let actual = gpu
+            .execute_step(
+                NativeTrainingWorkerBackend::Gpu,
+                Some(&mut ctx),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        uploads.push(ctx.work_counters().since(before).upload_bytes);
+        let expected = cpu
+            .execute_step(NativeTrainingWorkerBackend::Cpu, None, None, &cancel)
+            .unwrap();
+        assert_eq!(actual.frame_indices, expected.frame_indices);
+        assert_eq!(gpu.owner().sampler(), cpu.owner().sampler());
+        assert_eq!(rng_draws(&gpu), rng_draws(&cpu));
+        assert!((actual.loss_value - expected.loss_value).abs() < 1e-5);
+    }
+    let retained = gpu.retained_target_device_bytes();
+    assert!(retained > 0);
+    assert_eq!(
+        ctx.resource_accounting().active_bytes(),
+        gpu.retained_optimizer_device_bytes() + retained
+    );
+    assert_eq!(uploads[1] - uploads[2], retained / 4);
+    assert_eq!(uploads[2], uploads[3]);
+    gpu.materialize_gpu_optimizer(&mut ctx, &cancel).unwrap();
+    assert_eq!(ctx.resource_accounting().active_bytes(), 0);
+}
+
+#[test]
 fn cancel_before_step_leaves_committed_zero() {
     let cancel = CancelToken::new();
     let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();

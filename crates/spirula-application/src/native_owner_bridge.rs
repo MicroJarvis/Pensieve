@@ -959,6 +959,7 @@ fn run_bridge_inner(
                 if let Some(ctx) = ctx.as_ref()
                     && ctx.resource_accounting().active_bytes()
                         != worker.retained_optimizer_device_bytes()
+                            + worker.retained_target_device_bytes()
                 {
                     let error = err(
                         ErrorCode::Internal,

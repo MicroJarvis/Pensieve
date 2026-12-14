@@ -962,12 +962,10 @@ impl BoundedDatasetLoader {
     /// Retained packed cache capacity after exclusive synchronous decode, plus
     /// the constructor metadata bound (reserved containers stay live).
     ///
-    /// Requires no queued, pending, or in-flight decode work. Intended for the
-    /// native owner (and similar exclusive schedulers) that never call
-    /// [`Self::prefetch`] and only issue synchronous `next`/`next_batch` loads
-    /// so workers only drain this loader's own queue. Snapshot under the loader
-    /// mutex; not a process-RSS guarantee. Rejects rather than returning zero
-    /// when decode work is still outstanding.
+    /// Requires no queued, pending, or in-flight decode work. Exclusive
+    /// schedulers can use synchronous reads or wait for queued prefetch
+    /// before calling. This snapshots the loader ledger under its mutex.
+    /// It rejects while decode work is outstanding.
     pub fn quiescent_retained_payload_bytes(&self) -> Result<u64, DomainError> {
         let state = lock_state(&self.inner.state);
         if state.queue_count != 0 || state.in_flight_bytes != 0 || !state.pending.is_empty() {
@@ -1155,7 +1153,7 @@ impl BoundedDatasetLoader {
             else {
                 break;
             };
-            match self.schedule(index, cancel) {
+            match self.schedule(index, true, cancel) {
                 Ok(true) => accepted += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -1188,6 +1186,19 @@ impl BoundedDatasetLoader {
             }
             state = wait_state(&self.inner.changed, state);
             drop(state);
+        }
+    }
+
+    /// Wait for decode reservations to settle without consuming errors.
+    /// Prefetched errors are delivered when their index is requested.
+    pub fn wait_prefetch_idle(&self, cancel: Option<&CancelToken>) -> Result<(), DomainError> {
+        let mut state = lock_state(&self.inner.state);
+        loop {
+            canceled(cancel)?;
+            if state.queue_count == 0 && state.in_flight_bytes == 0 {
+                return Ok(());
+            }
+            state = wait_state_timeout(&self.inner.changed, state);
         }
     }
 
@@ -1260,7 +1271,12 @@ impl BoundedDatasetLoader {
         Ok(reported || before != state.failures.len())
     }
 
-    fn schedule(&self, index: usize, cancel: Option<&CancelToken>) -> Result<bool, DomainError> {
+    fn schedule(
+        &self,
+        index: usize,
+        speculative: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<bool, DomainError> {
         canceled(cancel)?;
         let frame = self.inner.dataset.frames.get(index).ok_or_else(|| {
             err(
@@ -1282,7 +1298,10 @@ impl BoundedDatasetLoader {
             self.inner.images.as_ref().map(|images| &images[index]),
         )?;
         let mut state = lock_state(&self.inner.state);
-        if state.cache.contains_key(&index) || state.pending.contains(&index) {
+        if state.cache.contains_key(&index)
+            || state.pending.contains(&index)
+            || (speculative && state.failures.iter().any(|(failed, _)| *failed == index))
+        {
             return Ok(false);
         }
         if state.queue_count >= self.inner.config.prefetch_queue_cap {
@@ -1409,7 +1428,7 @@ impl BoundedDatasetLoader {
                     ));
                 }
             }
-            match self.schedule(index, cancel) {
+            match self.schedule(index, false, cancel) {
                 Ok(_) => {}
                 Err(error) if is_backpressure(&error) => {}
                 Err(error) => return Err(error),
@@ -1894,6 +1913,35 @@ mod quiescent_unit_tests {
         .unwrap();
         let sampler = loader.new_sampler().unwrap();
         (loader, sampler)
+    }
+
+    #[test]
+    fn prefetch_idle_preserves_error_until_consumption() {
+        let (loader, mut sampler) = two_frame_loader();
+        let next = sampler.peek().unwrap();
+        let failure = err(
+            ErrorCode::IntegrityMismatch,
+            "frame",
+            "prefetched decode failed",
+        );
+        lock_state(&loader.inner.state)
+            .failures
+            .push_back((next, failure));
+        let cancel = CancelToken::new();
+        cancel.request(spirula_core::CancelReason::User);
+        assert_eq!(
+            loader.wait_prefetch_idle(Some(&cancel)).unwrap_err().code(),
+            ErrorCode::Canceled
+        );
+        loader.wait_prefetch_idle(None).unwrap();
+        assert_eq!(loader.prefetch(&sampler, 1, None).unwrap(), 0);
+        assert_eq!(
+            loader.next(&mut sampler, None).unwrap_err().code(),
+            ErrorCode::IntegrityMismatch
+        );
+        assert_eq!(sampler.peek(), Some(next));
+        assert!(loader.retry_failed(next).unwrap());
+        assert_eq!(loader.next(&mut sampler, None).unwrap().frame_index, next);
     }
 
     #[test]

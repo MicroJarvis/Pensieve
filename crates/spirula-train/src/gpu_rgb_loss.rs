@@ -86,7 +86,8 @@ pub(crate) fn with_pixel_output<Output>(
     consume: impl FnOnce(&mut GpuContext, &EncodedRgbLoss) -> Result<Output, DomainError>,
 ) -> Result<Output, DomainError> {
     let bounds = if let Some(images) = images {
-        validate_shape(input, budget, images.count as usize, cancel)?
+        let count = images.count as usize;
+        validate_shape(input, budget, (count, count), cancel)?
     } else {
         validate(input, budget, cancel)?
     };

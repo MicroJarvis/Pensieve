@@ -109,6 +109,11 @@ The existing RGB8 training/resume entries now consume IO-owned
 and decodes one owned byte buffer, while the worker binds the content digest
 to its plan. Parsed metadata is shared without a full-scene clone. This does
 not establish preprocessing/auxiliary-input parity or complete resume.
+[C09](phase-5/c09-bounded-input-cache.md) uses the same loader for bounded
+lookahead along the worker's issued epoch. Train owns the optional packed
+GPU target slots and RGB8 color conversion in the device loss pack. The
+context accounts their storage and submission lifetimes separately from
+the optimizer's reported resident bytes.
 
 The [native initialized model contract](phase-5/initialized-model.md) is owned
 by train: `ReferenceSplatModel` moves all f32 seed tensors, retaining raw WXYZ,

@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C09（P6，接入有界输入缓存）。** 依次执行 C09–C11 → T07 → T08–T32。
+**下一项为 C10（P7，对照 split 验证融合更新）。** 依次执行 C10–C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -166,9 +166,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　4 GiB 下核算新旧容量与迁移共存峰值，超限写前拒绝。仅复用已证明无冲突且契约允许的空间，跨提交等完成，映射另等释放。普通步无大块分配和 pipeline 重建。`cargo test -p spirula-gpu --test resource_lifecycle_synthetic`、`cargo test -p spirula-render --test training_resource_bounds`。
   - 结果　[C08 验收证据](docs/phase-5/c08-gpu-memory-lifetimes.md)记录固定拓扑暖步零分配、三次增长后的普通步最大单笔小于 1 MiB、临界预算拒绝和 Elon #640 复审放行。
 
-- [ ] **C09 · P6 接入有界输入缓存**
+- [x] **C09 · P6 接入有界输入缓存**
   - 对照 `TrainerCore.cpp`，由 io 解码紧凑像素，train worker 按预算预取、替换 GPU 目标图像并在设备转换颜色。
   - 验收　覆盖命中、未命中、驱逐、低预算及取消。核对消费顺序、RNG、目标像素和上传字节，按 C00 协议汇总阶段目标。`cargo test -p spirula-train --test native_training_worker`。
+  - 结果　[C09 验收证据](docs/phase-5/c09-bounded-input-cache.md)记录 Metal 颜色精度、设备丢失与重建、Truck 普通步上传减少 74.13% 和 Elon #729 复审放行。
 
 - [ ] **C10 · P7 对照 split 验证融合更新**
   - 对照 `FusedProjectionBwdOptim.cpp`，在 render `gpu_projection_vjp.rs`、train `gpu_native_update.rs` 比较投影反向与几何更新、颜色更新与量化融合。

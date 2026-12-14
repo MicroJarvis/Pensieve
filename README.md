@@ -68,8 +68,10 @@ resident Q1 training step and validates unified readback before publication.
 [C07](docs/phase-5/c07-resident-refinement.md) keeps Q1 scoring, donor selection,
 growth and MCMC noise on the GPU. [C08](docs/phase-5/c08-gpu-memory-lifetimes.md)
 reuses training buffers across completed submissions and admits migration scratch
-with the old and new resident slots. C09, bounded input caching, is next in the
-compute queue.
+with the old and new resident slots. [C09](docs/phase-5/c09-bounded-input-cache.md)
+adds bounded RGB8 target caching and ordered prefetch. Truck ordinary-step
+upload fell by 74.13% on Metal. C10, fused update against the split path,
+is next in the compute queue.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

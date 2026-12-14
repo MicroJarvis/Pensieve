@@ -268,7 +268,7 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
         ("view-color", _) => Some("sh_other"),
         ("projection-vjp", _) => Some("projection_backward"),
         ("native-rgb-loss", "pixels") => Some("rgb_loss"),
-        ("native-loss-images", "pack") => Some("loss_image_pack"),
+        ("native-loss-images", "pack" | "pack_rgb8") => Some("loss_image_pack"),
         (
             "native-appearance-forward",
             "ppisp_vjp_pixels" | "ppisp_vjp_reduce" | "grid_vjp_pixels" | "grid_vjp_reduce",

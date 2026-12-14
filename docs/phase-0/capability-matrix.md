@@ -43,7 +43,7 @@ refer to [fixtures.md](fixtures.md).
 | C-DATA-22 | config read/write | `config/TrainConfig.h`, `config/TrainConfigJson.h` | flat JSON | typed config | flat flag keys, unknown ignored, missing defaults, no version today | P1-F02 + `fixtures/config` | `spirula-core` | 已完成 |
 | C-DATA-23 | atomic persistence | `core/AtomicFile.h:15-23` | bytes | file replace | temp + rename; reference checkpoints are not atomic | P1-F05 (crash/corrupt tests) | `spirula-io` | 已完成 |
 | C-DATA-24 | mesh export formats | `mesh/MeshExport.h` | mesh | PLY/OBJ/glTF/GLB/STL | format set and color modes; no overwrite of input | P7-F04 round trip | `spirula-io` | 未开始 |
-| C-DATA-25 | bounded training batch loader | `data/DataManager.cpp`; Brush `brush-dataset/scene_loader.rs` as secondary design reference | images + sampling state | ordered batches/cache | no new runtime dependency; bounded decode/prefetch/cache bytes | P3-F08 `BoundedDatasetLoader` + `bounded_loader` tests; metrics and sampler JSON state; [prepared RGB8](../phase-5/prepared-dataset.md) verifies content before decoding the same buffer, with encoded/scratch reservation | `spirula-io` | 已完成 |
+| C-DATA-25 | bounded training batch loader | `data/DataManager.cpp`; Brush `brush-dataset/scene_loader.rs` as secondary design reference | images + sampling state | ordered batches/cache | no new runtime dependency; bounded decode/prefetch/cache bytes | P3-F08 `BoundedDatasetLoader` + `bounded_loader` tests; metrics and sampler JSON state; [prepared RGB8](../phase-5/prepared-dataset.md) verifies content before decoding the same buffer, with encoded/scratch reservation; [C09](../phase-5/c09-bounded-input-cache.md) verifies ordered B1 RGB8 lookahead, quiescent byte accounting and indexed preload failure | `spirula-io` | 已完成 |
 | C-DATA-26 | edited splat view and chunked export | `checkpoint/SplatPly.cpp`; OOOSplat export view as secondary design reference | selection/transform + model | PLY chunks | preserve reference coordinates/raw attributes; explicit compression memory limits | P7-F07 independent readback | `spirula-io` | 未开始 |
 
 ## Rendering and GPU
@@ -69,7 +69,7 @@ refer to [fixtures.md](fixtures.md).
 | C-GPU-02 | device/queue lifecycle | `backend/vulkan/VulkanContext.cpp`, `EngineState.cpp` | process | context | session-owned GpuContext (no global singleton); reset_scene≠close; lost latch→owner poll/reopen; app SessionState not updated from GPU | P2-F02 host+synthetic lifecycle | `spirula-gpu` | 已完成 |
 | C-GPU-03 | buffer/texture/readback | `backend/api/BackendRuntime.h:1-140` | bytes/images | GPU + back | staging+explicit wait; RGBA8 pitch; accounted scoped bytes (not VRAM); labels; pending/inflight hold; ticket RAII; submission reap | P2-F03 host+synthetic round trip / diagnose --resources; [C08](../phase-5/c08-gpu-memory-lifetimes.md) verifies bounded training leases, idle accounting, submission completion and readback release | `spirula-gpu` | 已完成 |
 | C-GPU-04 | shader pipeline contract | `backend/vulkan/VulkanPipelines.*` | WGSL/shader entry | pipeline | stable key (name+version+entry+spec+bind_layout_version); affine v1/v2 same-ABI epochs; SP-GPU-005 path=`shaders/<name>.wgsl`; diagnose `--compute` | P2-F04 | `spirula-gpu` | 已完成 |
-| C-GPU-05 | GPU errors and device loss | `VulkanContext.cpp:694-742`, `TrainerCore.cpp:1633-1636` | submit/wait | typed error + GPU-local diagnostics | error scopes→SP-GPU-001..005; Lost+reject; bounded ring; upload/readback/map metadata; post-submit waitable handle + latched wait Err; real OOM unsupported; no app session; stall watchdog deferred | P2-F05 | `spirula-gpu` | 已完成 |
+| C-GPU-05 | GPU errors and device loss | `VulkanContext.cpp:694-742`, `TrainerCore.cpp:1633-1636` | submit/wait | typed error + GPU-local diagnostics | error scopes→SP-GPU-001..005; Lost+reject; bounded ring; upload/readback/map metadata; post-submit waitable handle + latched wait Err; real OOM unsupported; no app session; stall watchdog deferred | P2-F05; [C09](../phase-5/c09-bounded-input-cache.md) verifies target-cache release on a lost Metal context and old-generation optimizer rejection after reopen | `spirula-gpu` | 已完成 |
 | C-GPU-06 | headless smoke test | `backend/vulkan/tests/vk_*` | device | pass/fail/skip/unsupported | affine compute smoke (reuse F04/F05) + Fail reclaim; honest surface unsupported gate (present not verified); device/backend/features/limits + cleanup current0; packaging P2-F07 | P2-F06 | `spirula-gpu` | 已完成 |
 | C-GPU-07 | window surface present | reference viewer/window swapchain path (behavior input only) | configured surface + frame | presented + visible frame | `Surface::get_capabilities(&adapter)` + format/present-mode negotiation; `CurrentSurfaceTexture` policy; Layer A pixel check ≠ Layer B `Queue::present` ≠ Layer C real-window visibility or supported compositor feedback (limits documented); readback alone cannot close; surface vs device loss distinct; software paint never counts as present | P2-F08 | `spirula-gpu` | 未开始 |
 
@@ -99,6 +99,9 @@ C-TRN-01/12/14 的 [C06 整步批量编码](../phase-5/c06-batched-step.md)覆�
 覆盖设备评分回滚及增长后继续常驻。Truck 三次增长的整模回退为零。
 [C08](../phase-5/c08-gpu-memory-lifetimes.md)为 C-TRN-12/14 验证新旧常驻容量与迁移缓冲共存。
 Metal Truck 固定拓扑暖步零分配，三次增长后的普通步最大单笔小于 1 MiB。
+[C09](../phase-5/c09-bounded-input-cache.md)为 C-TRN-01/02/11/12 验证 B1 发放顺序与
+RNG、四槽 RGB8 目标缓存、60 种颜色配置的 `1e-6` 容差及设备失效后的重建。Truck 普通步
+上传减少 74.13%，耗时与读回差距见验收记录。
 
 C-TRN-12/14 的 [T01 Q1 常驻准入](../phase-5/t01-q1-resident-admission.md)覆盖
 配置化入口的常驻与 staged 对照、预算拒绝和默认噪声调度回退。完整训练轨迹按 FT8 验收。

@@ -118,7 +118,12 @@ pub(crate) fn validate(
     budget: NativeRgbLossBudget,
     cancel: &CancelToken,
 ) -> Result<NativeRgbLossBounds, DomainError> {
-    let bounds = validate_shape(input, budget, input.render.len(), cancel)?;
+    let bounds = validate_shape(
+        input,
+        budget,
+        (input.render.len(), input.target.len()),
+        cancel,
+    )?;
     for (i, (a, b)) in input.render.iter().zip(input.target).enumerate() {
         if i % 256 == 0 {
             cancel.check()?;
@@ -133,7 +138,7 @@ pub(crate) fn validate(
 pub(crate) fn validate_shape(
     input: NativeRgbLossInput<'_>,
     budget: NativeRgbLossBudget,
-    render_len: usize,
+    (render_len, target_len): (usize, usize),
     cancel: &CancelToken,
 ) -> Result<NativeRgbLossBounds, DomainError> {
     cancel.check()?;
@@ -143,7 +148,7 @@ pub(crate) fn validate_shape(
         return Err(error("native RGB loss exceeds pixel/host budget"));
     }
     if render_len as u64 != n
-        || input.target.len() as u64 != n
+        || target_len as u64 != n
         || input.mask.is_some_and(|m| m.len() as u64 != n)
         || !input.saturation_threshold.is_finite()
         || input

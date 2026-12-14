@@ -267,25 +267,33 @@ impl ResidentState {
             <= max_gpu_bytes.min(accounting.budget_limit.unwrap_or(u64::MAX))
     }
 
-    pub(crate) fn check_boundary(
-        state: Option<&Self>,
-        ctx: &mut GpuContext,
-    ) -> Result<DeviceHandle, DomainError> {
-        ctx.poll_host_lost();
-        let device = ctx.device_handle()?;
-        if state.is_some_and(|state| state.device != device) {
+    pub(crate) fn check_device(&self, device: DeviceHandle) -> Result<(), DomainError> {
+        if self.device != device {
             return Err(DomainError::try_new(
                 ErrorCode::DeviceLost,
                 "resident window is bound to another device generation",
             )
             .expect("message"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn check_boundary(
+        state: Option<&Self>,
+        retained_target_bytes: u64,
+        ctx: &mut GpuContext,
+    ) -> Result<DeviceHandle, DomainError> {
+        let device = ctx.device_handle()?;
+        if let Some(state) = state {
+            state.check_device(device)?;
+        }
         let pending = ctx.pending_resource_counts();
         if pending.commands != 0
             || pending.buffers != 0
             || pending.textures != 0
             || pending.stagings != 0
-            || ctx.resource_accounting().active_bytes() != state.map_or(0, Self::retained_gpu_bytes)
+            || ctx.resource_accounting().active_bytes()
+                != state.map_or(0, Self::retained_gpu_bytes) + retained_target_bytes
         {
             return Err(error(
                 "resident window requires an idle, dedicated GPU context",
@@ -301,6 +309,7 @@ impl ResidentState {
     pub(crate) fn update(
         state: &mut Option<Self>,
         ctx: &mut GpuContext,
+        retained_target_bytes: u64,
         model: &mut ReferenceSplatModel,
         lifecycle: &mut NativeFp32StepLifecycle,
         grad: &mut NativeModelGradients,
@@ -335,7 +344,7 @@ impl ResidentState {
             ctx.poll_host_lost();
             ctx.device_handle()?
         } else {
-            Self::check_boundary(state.as_ref(), ctx)?
+            Self::check_boundary(state.as_ref(), retained_target_bytes, ctx)?
         };
         let next = lifecycle.next_logical_step()?;
         if !config.zero_grad || !config.per_splat_steps || config.scalar_step != next {
@@ -1266,7 +1275,7 @@ impl ResidentState {
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
         cancel.check()?;
-        Self::check_boundary(Some(self), ctx)?;
+        Self::check_boundary(Some(self), 0, ctx)?;
         let layout = &self.layout;
         if layout != &Layout::for_model(model)?
             || self.model_identity != lifecycle.optimizer().model_identity()

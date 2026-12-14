@@ -51,7 +51,7 @@ fn uses_resident_render_input(family: &str, entry: &str) -> bool {
             | ("compositing", "composite_saved" | "composite_saved_macro")
             | ("raster-vjp", "raster_vjp_saved" | "raster_vjp_tile")
             | ("native-pixel-adjoint", "rgb" | "ssim" | "compact_metrics")
-            | ("native-loss-images", "pack")
+            | ("native-loss-images", "pack" | "pack_rgb8")
             | (
                 "native-appearance-forward",
                 "forward" | "diagnose" | "replay" | "ppisp_vjp_pixels" | "ppisp_vjp_reduce"
@@ -1941,7 +1941,7 @@ impl GpuContext {
                     | ("sort-raster", 2 | 3, 1)
                     | ("compositing", 1, 1)
                     | ("raster-vjp", 1, 1)
-                    | ("native-loss-images", 1, 1)
+                    | ("native-loss-images", 1..=3, 1)
                     | ("native-appearance-forward", 1, 1)
                     | ("native-update", 1, 1)
             )

@@ -231,7 +231,12 @@ pub(crate) fn validate(
     budget: NativeSsimBudget,
     cancel: &CancelToken,
 ) -> Result<NativeSsimBounds, DomainError> {
-    let bounds = validate_shape(input, budget, input.render.len(), cancel)?;
+    let bounds = validate_shape(
+        input,
+        budget,
+        (input.render.len(), input.target.len()),
+        cancel,
+    )?;
     for (i, (a, b)) in input.render.iter().zip(input.target).enumerate() {
         if i % 256 == 0 {
             cancel.check()?;
@@ -246,7 +251,7 @@ pub(crate) fn validate(
 pub(crate) fn validate_shape(
     input: NativeSsimInput<'_>,
     budget: NativeSsimBudget,
-    render_len: usize,
+    (render_len, target_len): (usize, usize),
     cancel: &CancelToken,
 ) -> Result<NativeSsimBounds, DomainError> {
     cancel.check()?;
@@ -260,7 +265,7 @@ pub(crate) fn validate_shape(
         return Err(error("native SSIM exceeds pixel/host budget"));
     }
     if render_len as u64 != n
-        || input.target.len() as u64 != n
+        || target_len as u64 != n
         || input.mask.is_some_and(|m| m.len() as u64 != n)
         || !input.loss_weight.is_finite()
         || input.loss_weight < 0.

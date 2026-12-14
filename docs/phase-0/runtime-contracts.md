@@ -420,6 +420,14 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
   growth can prepare work capacity by role before publishing the new model.
   Idle capacity counts toward current and peak bytes and can be evicted before admission;
   see [C08](../phase-5/c08-gpu-memory-lifetimes.md);
+- C09 accounts packed training targets alongside the resident optimizer.
+  Only the worker that owns the session and prepared dataset can retain or
+  replace these targets. A target cache uses one context and generation.
+  A slot can be updated only at a settled step boundary. Device loss
+  releases target handles before the worker checks its resource ledger.
+  Materializing the optimizer also releases target handles. `retained_optimizer_device_bytes`
+  continues to report optimizer resources. See
+  [C09](../phase-5/c09-bounded-input-cache.md);
 - `engine reset` semantics become "drop the scene GPU resources and keep the
   device", with an explicit `close` for the context;
 - a device-lost error does not allow further use of existing handles;
@@ -460,6 +468,13 @@ errors include the label and operation (`create`, `upload`, `dispatch`,
   [sort/raster](../phase-4/sort-raster.md)); compilation, pipeline cache,
   opaque bindings and dispatch remain in `spirula-gpu`. Admitted render
   families reuse the private v1 three-buffer ABI without exposing `wgpu*`;
+- `native-loss-images` v3/layout1 provides `pack_rgb8` on the existing resident
+  render bindings. The reference buffer starts with a 64-byte color header,
+  followed by a 1,024-byte FP32 sRGB decode table when converting non-linear
+  inputs, then tightly packed RGB8 padded to four bytes. The table stores the
+  host decode for each possible byte. The GPU applies the gamut matrix and
+  output transfer into the existing loss layout. The `pack` entry retains
+  the FP32 input layout;
 - P5-F02 projection-tiles v2/layout2 retains the same three binding kinds but
   expands projected output records from 16 to 17 words for normalized view radius.
   Its source input remains 16 words. Only matching shader/layout pairs v1/1 and

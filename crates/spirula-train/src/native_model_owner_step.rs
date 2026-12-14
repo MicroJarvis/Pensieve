@@ -324,6 +324,7 @@ pub struct NativeModelOwnerStep {
     budgets: NativeModelOwnerBudgets,
     background: crate::formal_native_admission::NativeTrainingBackground,
     target_rgb: NativeRgb8Target,
+    target_cache: Option<crate::native_target_cache::NativeTargetCache>,
     thresholds: RenderThresholds,
     loss_weights: NativeDefaultLossWeights,
     loss_fingerprint: NativeDefaultLossFingerprint,
@@ -507,6 +508,33 @@ impl ResidentFallbackReason {
 }
 
 impl NativeModelOwnerStep {
+    pub(crate) fn enable_target_cache(&mut self) {
+        self.target_cache = Some(Default::default());
+    }
+
+    fn target_cache_host_budget(&self) -> u64 {
+        self.target_cache
+            .as_ref()
+            .map_or(0, |_| crate::native_target_cache::SLOT_METADATA_BYTES)
+    }
+
+    pub(crate) fn retained_target_device_bytes(&self) -> u64 {
+        self.target_cache.as_ref().map_or(0, |cache| cache.bytes())
+    }
+
+    pub(crate) fn clear_target_cache(&mut self) {
+        if let Some(cache) = &mut self.target_cache {
+            cache.clear();
+        }
+    }
+
+    pub(crate) fn discard_target_cache_on_other_device(&mut self, ctx: &GpuContext) {
+        if let Some(cache) = &mut self.target_cache {
+            cache.discard_other_device(ctx);
+            cache.trim_to_budget(ctx, self.budgets.max_gpu_bytes);
+        }
+    }
+
     pub(crate) fn execute_resident_gpu_reusing_buffers(
         &mut self,
         state: &mut Option<ResidentState>,
@@ -524,12 +552,24 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<NativeModelOwnerStepResult, DomainError> {
         cancel.check()?;
-        ResidentState::check_boundary(state.as_ref(), ctx)?;
+        ResidentState::check_boundary(state.as_ref(), self.retained_target_device_bytes(), ctx)
+            .inspect_err(|error| {
+                if error.code() == ErrorCode::DeviceLost {
+                    self.clear_target_cache();
+                }
+            })?;
         let previous = ctx.resource_accounting().budget_limit;
         ctx.set_resource_budget(Some(
             previous.unwrap_or(u64::MAX).min(self.budgets.max_gpu_bytes),
         ));
         let result = self.execute_inner(Some(ctx), None, Some(state), cancel);
+        if result.is_err() {
+            self.clear_target_cache();
+            // A canceled load may leave a bounded decode in progress. Keep
+            // its indexed error for a subsequent attempt and settle its bytes
+            // before the caller can switch to another execution path.
+            let _ = self.loader.wait_prefetch_idle(None);
+        }
         ctx.set_resource_budget(previous);
         result
     }
@@ -541,7 +581,9 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
         cancel.check()?;
+        self.clear_target_cache();
         if let Some(state) = resident.as_ref() {
+            self.loader.wait_prefetch_idle(Some(cancel))?;
             let loader_live = self.loader.quiescent_retained_payload_bytes()?;
             let mut host_left = self
                 .budgets
@@ -1594,6 +1636,7 @@ impl NativeModelOwnerStep {
             budgets,
             background,
             target_rgb,
+            target_cache: None,
             thresholds: RenderThresholds {
                 alpha_cutoff: 1.0 / 255.0,
                 ..Default::default()
@@ -2164,6 +2207,7 @@ impl NativeModelOwnerStep {
             .and_then(|v| v.checked_add(self.sink.retained_host_bytes()))
             .and_then(|v| v.checked_add(self.sampler_host_peak))
             .and_then(|v| v.checked_add(self.trace_workspace_bytes))
+            .and_then(|v| v.checked_add(self.target_cache_host_budget()))
             .and_then(|v| {
                 v.checked_add(
                     self.appearance
@@ -2295,27 +2339,36 @@ impl NativeModelOwnerStep {
         };
         let frame_id = issued[0];
 
-        let frame = match self
-            .load_issued_frame(frame_id, cancel)
-            .and_then(|mut frame| {
-                if divisor != 1 {
-                    let live = self.graph_stage_loader_live_bytes(&frame)?;
-                    let scratch = self
-                        .budgets
-                        .max_host_bytes
-                        .checked_sub(retained)
-                        .and_then(|remaining| remaining.checked_sub(live))
-                        .ok_or_else(|| {
-                            err(
-                                ErrorCode::AllocationFailed,
-                                "host_bytes",
-                                "no scaled RGB workspace remains",
-                            )
-                        })?;
-                    frame.downscale_training_rgb(divisor, scratch, cancel)?;
-                }
-                Ok(frame)
-            }) {
+        let use_prefetch = resident.is_some() && self.target_cache.is_some();
+        let frame = match (|| {
+            if use_prefetch {
+                // Current frame goes into the decode queue first. The next
+                // already determined index is speculative and owns no cursor.
+                let _ = self.loader.prefetch(&self.sampler, 2, Some(cancel));
+            }
+            let frame = self.load_issued_frame(frame_id, cancel);
+            if self.target_cache.is_some() {
+                self.loader.wait_prefetch_idle(Some(cancel))?;
+            }
+            let mut frame = frame?;
+            if divisor != 1 {
+                let live = self.graph_stage_loader_live_bytes(&frame)?;
+                let scratch = self
+                    .budgets
+                    .max_host_bytes
+                    .checked_sub(retained)
+                    .and_then(|remaining| remaining.checked_sub(live))
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::AllocationFailed,
+                            "host_bytes",
+                            "no scaled RGB workspace remains",
+                        )
+                    })?;
+                frame.downscale_training_rgb(divisor, scratch, cancel)?;
+            }
+            Ok(frame)
+        })() {
             Ok(frame) => frame,
             Err(e) => {
                 let _ = self.trace.abort(format!("load: {e}"), &mut self.sink);
@@ -2395,7 +2448,8 @@ impl NativeModelOwnerStep {
         );
         debug_assert!(
             ctx.as_ref()
-                .is_none_or(|c| c.resource_accounting().active_bytes() == retained_gpu)
+                .is_none_or(|c| c.resource_accounting().active_bytes()
+                    == retained_gpu + self.retained_target_device_bytes())
         );
         Ok(NativeModelOwnerStepResult {
             contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
@@ -2916,8 +2970,8 @@ impl NativeModelOwnerStep {
 
     /// Post-decode B1 graph live loader charge: quiescent cache + container
     /// metadata capacities plus the owned [`LoadedRgbFrame`] RGB and path
-    /// capacities. Requires exclusive sync load (no prefetch); rejects if
-    /// decode work is still outstanding.
+    /// capacities. The owner settles queued prefetch before entering this
+    /// phase or other paths that inspect and reclaim the quiescent cache.
     fn graph_stage_loader_live_bytes(&self, frame: &LoadedRgbFrame) -> Result<u64, DomainError> {
         let cache = self.loader.quiescent_retained_payload_bytes()?;
         let owned = frame.retained_owned_payload_bytes();
@@ -3166,6 +3220,7 @@ impl NativeModelOwnerStep {
                         )
                     });
                     let steps_per_epoch = self.dataset().split.train.len();
+                    let retained_target_bytes = self.retained_target_device_bytes();
                     let resident_refinement = if track_scores {
                         Some(crate::native_resident_window::ResidentRefinement {
                             config: &self.config,
@@ -3211,6 +3266,7 @@ impl NativeModelOwnerStep {
                     crate::native_resident_window::ResidentState::update(
                         resident,
                         ctx.as_deref_mut().expect("resident GPU context"),
+                        retained_target_bytes,
                         &mut self.model,
                         &mut self.lifecycle,
                         &mut stage.grad,
@@ -3817,7 +3873,6 @@ impl NativeModelOwnerStep {
         options.max_host_bytes = options.max_host_bytes.min(render_host);
         options.forward.composite.max_host_bytes =
             options.forward.composite.max_host_bytes.min(render_host);
-        let target = rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?;
         let mut queued_colors = None;
         let mut queued_projection = None;
         let mut fused_raw_score = None;
@@ -3831,6 +3886,7 @@ impl NativeModelOwnerStep {
         {
             if ctx.resource_accounting().active_bytes()
                 != resident.map_or(0, ResidentState::retained_gpu_bytes)
+                    + self.retained_target_device_bytes()
             {
                 return Err(err(
                     ErrorCode::InvalidState,
@@ -3965,6 +4021,18 @@ impl NativeModelOwnerStep {
                         && training_tile_mask.is_none()
                         && crate::gpu_pixel_adjoint::supports_device_pixel_loss(extent, weights));
                 let batch_device_step = self.batch_device_steps && device_appearance_loss;
+                let use_rgb8 = defer_image
+                    && resident.is_some()
+                    && self.target_cache.is_some()
+                    && crate::native_target_cache::NativeTargetCache::packed_bytes(
+                        frame.rgb.len(),
+                        self.target_rgb,
+                    ) <= host_left;
+                let mut target = if use_rgb8 {
+                    Vec::new()
+                } else {
+                    rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?
+                };
                 let mut forward = if batch_device_step {
                     NativeRenderer::encode_gpu_training_forward(ctx, &request, options, cancel)
                 } else if defer_image {
@@ -4058,11 +4126,23 @@ impl NativeModelOwnerStep {
                     } else {
                         crate::gpu_pixel_adjoint::LossRender::Device(image)
                     };
+                    use crate::gpu_pixel_adjoint::LossTarget;
+                    let divisor = self.resolution_divisor();
+                    let input = if use_rgb8 {
+                        LossTarget::Rgb8 {
+                            frame,
+                            divisor,
+                            color: self.target_rgb,
+                            cache: self.target_cache.as_mut().expect("admitted RGB8 cache"),
+                        }
+                    } else {
+                        LossTarget::Host(&target)
+                    };
                     device_loss = crate::gpu_pixel_adjoint::try_device_pixel_loss(
                         ctx,
                         extent,
                         render,
-                        &target,
+                        input,
                         weights,
                         !keep_scores_on_device,
                         batch_device_step
@@ -4092,6 +4172,9 @@ impl NativeModelOwnerStep {
                 let appearance_started =
                     (has_appearance && ctx.stage_timing_active()).then(Instant::now);
                 if device_loss.is_none() {
+                    if use_rgb8 {
+                        target = rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?;
+                    }
                     forward.materialize_image(ctx, cancel)?;
                 }
                 let mut raw_rgb = Vec::new();
@@ -4237,7 +4320,7 @@ impl NativeModelOwnerStep {
                                 ctx,
                                 extent,
                                 crate::gpu_pixel_adjoint::LossRender::Host(loss_hold.as_ref()),
-                                &target,
+                                crate::gpu_pixel_adjoint::LossTarget::Host(&target),
                                 weights,
                                 true,
                                 false,
@@ -4867,6 +4950,7 @@ impl NativeModelOwnerStep {
                 raster,
             )
         } else {
+            let target = rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?;
             let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = {
                 let request = NativeRenderRequest::try_new(
                     camera,
@@ -6522,7 +6606,7 @@ fn write_loss_gradients_rgb_in_place(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum NativeRgb8Target {
+pub(crate) enum NativeRgb8Target {
     Display,
     Convert {
         linear: bool,
@@ -6532,7 +6616,7 @@ enum NativeRgb8Target {
 }
 
 impl NativeRgb8Target {
-    fn new(space: WorkingColorSpace) -> Self {
+    pub(crate) fn new(space: WorkingColorSpace) -> Self {
         if !space.linear
             && space.gamut == ColorGamut::Rec709
             && space.transfer == ColorTransfer::Srgb
@@ -6547,7 +6631,32 @@ impl NativeRgb8Target {
         }
     }
 
-    fn decode(self, pixel: [u8; 3]) -> [f32; 3] {
+    pub(crate) fn device_header(self) -> [[u8; 4]; 16] {
+        let mut words = [0u32; 16];
+        if let Self::Convert {
+            linear,
+            transfer,
+            to_rec709,
+        } = self
+        {
+            words[0] = if linear { 2 } else { 1 };
+            words[1] = match transfer {
+                ColorTransfer::Srgb => 0,
+                ColorTransfer::SrgbClamped => 1,
+                ColorTransfer::Aces => 2,
+                ColorTransfer::Filmic => 3,
+                ColorTransfer::Uncharted2 => 4,
+            };
+            for row in 0..3 {
+                for column in 0..3 {
+                    words[4 + 4 * row + column] = to_rec709[(row, column)].to_bits();
+                }
+            }
+        }
+        words.map(u32::to_le_bytes)
+    }
+
+    pub(crate) fn decode(self, pixel: [u8; 3]) -> [f32; 3] {
         match self {
             Self::Display => pixel.map(|channel| f32::from(channel) / 255.0),
             conversion => conversion.apply(pixel.map(|channel| f32::from(channel) * (1.0 / 255.0))),
@@ -10131,6 +10240,7 @@ mod ablation_tests {
             let failure = ResidentState::update(
                 &mut resident,
                 &mut ctx,
+                0,
                 &mut resumed.model,
                 &mut resumed.lifecycle,
                 &mut stage.grad,
@@ -10406,6 +10516,7 @@ mod ablation_tests {
                     ResidentState::update(
                         &mut resident,
                         &mut ctx,
+                        0,
                         &mut resumed.model,
                         &mut resumed.lifecycle,
                         &mut resident_grad,
@@ -10447,6 +10558,7 @@ mod ablation_tests {
                 ResidentState::update(
                     &mut resident,
                     &mut ctx,
+                    0,
                     &mut resumed.model,
                     &mut resumed.lifecycle,
                     &mut resident_grad,

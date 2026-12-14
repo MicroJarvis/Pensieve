@@ -223,6 +223,7 @@ mod formal_native_admission;
 mod native_model_owner_step;
 mod native_proj_bwd_optim;
 mod native_split_batch;
+mod native_target_cache;
 mod native_training_worker;
 pub use formal_native_admission::{
     admit_configured_native_refinement_batch, admit_formal_configured_native_train,

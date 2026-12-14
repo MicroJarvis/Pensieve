@@ -118,6 +118,12 @@ impl NativeTrainingWorker {
             .map_or(0, ResidentState::retained_gpu_bytes)
     }
 
+    /// Accounted RGB8 slots retained after a settled worker step.
+    #[doc(hidden)]
+    pub fn retained_target_device_bytes(&self) -> u64 {
+        self.owner.retained_target_device_bytes()
+    }
+
     pub fn materialize_gpu_optimizer(
         &mut self,
         ctx: &mut GpuContext,
@@ -161,7 +167,9 @@ impl NativeTrainingWorker {
         // Started event, while this boundary prevents direct callers from
         // allocating a model against an unadmitted plan or budget.
         preflight_native_training_worker(&plan, &prepared, &config, &budgets, max_steps, cancel)?;
-        let owner = NativeModelOwnerStep::try_new(plan, config, prepared, loader, budgets, cancel)?;
+        let mut owner =
+            NativeModelOwnerStep::try_new(plan, config, prepared, loader, budgets, cancel)?;
+        owner.enable_target_cache();
         Ok(Self {
             owner,
             max_steps,
@@ -186,6 +194,7 @@ impl NativeTrainingWorker {
                 "native training worker run already reached max_steps",
             ));
         }
+        cancel.check()?;
         self.resident_fallback_reason = None;
         let result = match backend {
             NativeTrainingWorkerBackend::Gpu => {
@@ -196,8 +205,15 @@ impl NativeTrainingWorker {
                         "GPU backend requires an open GpuContext",
                     )
                 })?;
+                let device = gpu
+                    .device_handle()
+                    .inspect_err(|_| self.owner.clear_target_cache())?;
+                self.owner.discard_target_cache_on_other_device(gpu);
+                if let Some(resident) = &self.resident {
+                    resident.check_device(device)?;
+                }
                 if gpu.resource_accounting().active_bytes()
-                    != self.retained_optimizer_device_bytes()
+                    != self.retained_optimizer_device_bytes() + self.retained_target_device_bytes()
                 {
                     return Err(err(
                         ErrorCode::InvalidState,
@@ -246,6 +262,7 @@ impl NativeTrainingWorker {
                     let gpu = ctx.ok_or_else(|| err(ErrorCode::InvalidState, "gpu", "materialize the resident optimizer on its device before switching to CPU"))?;
                     self.materialize_gpu_optimizer(gpu, cancel)?;
                 }
+                self.owner.clear_target_cache();
                 self.owner.execute_cpu(device_bias, cancel)?
             }
         };

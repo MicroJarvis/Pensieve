@@ -37,6 +37,16 @@ pub(crate) enum LossRender<'a> {
     },
 }
 
+pub(crate) enum LossTarget<'a> {
+    Host(&'a [[f32; 3]]),
+    Rgb8 {
+        frame: &'a spirula_io::LoadedRgbFrame,
+        divisor: u32,
+        color: crate::native_model_owner_step::NativeRgb8Target,
+        cache: &'a mut crate::native_target_cache::NativeTargetCache,
+    },
+}
+
 pub(crate) struct DevicePixelLoss {
     pub(crate) host: NativeDefaultLossOutput,
     pub(crate) gradients: BufferHandle,
@@ -112,6 +122,8 @@ pub(crate) struct DeviceLossImages<'a> {
     render_bytes: u64,
     render_offset_words: u32,
     target: BufferHandle,
+    target_bytes: u64,
+    rgb8: bool,
     pub(crate) count: u32,
 }
 
@@ -125,7 +137,7 @@ impl DeviceLossImages<'_> {
     ) -> Result<(), DomainError> {
         let pipeline = ctx.obtain_compute_pipeline(ComputePipelineDesc {
             source: PACK_SHADER.to_owned(),
-            entry_point: "pack".to_owned(),
+            entry_point: if self.rgb8 { "pack_rgb8" } else { "pack" }.to_owned(),
             spec: SpecConstants::empty(),
             bind_layout_version: 1,
             label: label("pipeline", "loss-images-pack"),
@@ -146,16 +158,15 @@ impl DeviceLossImages<'_> {
         if !header.is_empty() {
             ctx.upload_buffer(output, 0, header)?;
         }
-        let count = u64::from(self.count);
         ctx.dispatch_resident_render(
             &pipeline,
             &params,
             (self.render, self.render_bytes),
             (
                 output,
-                header.len() as u64 + count * u64::from(stride_words) * 4,
+                header.len() as u64 + u64::from(self.count) * u64::from(stride_words) * 4,
             ),
-            (&self.target, count * 12),
+            (&self.target, self.target_bytes),
             self.count,
         )
     }
@@ -181,7 +192,7 @@ pub(crate) fn try_device_pixel_loss(
     ctx: &mut GpuContext,
     extent: (u32, u32),
     render: LossRender<'_>,
-    target: &[[f32; 3]],
+    target: LossTarget<'_>,
     weights: NativeDefaultLossWeights,
     publish_score_map: bool,
     defer_metrics: bool,
@@ -223,15 +234,46 @@ pub(crate) fn try_device_pixel_loss(
             Some((*buffer, *extent, *size, *offset_words))
         }
     };
+    let (target_len, rgb8) = match &target {
+        LossTarget::Host(target) => (target.len(), false),
+        LossTarget::Rgb8 { frame, .. } => {
+            if device_render.is_none()
+                || (frame.width, frame.height) != extent
+                || !frame.rgb.len().is_multiple_of(3)
+            {
+                return Err(error(
+                    ErrorCode::IntegrityMismatch,
+                    "invalid device RGB8 target",
+                ));
+            }
+            (frame.rgb.len() / 3, true)
+        }
+    };
     if device_render.is_some_and(|(_, input_extent, _, _)| input_extent != extent)
-        || target.len() != count as usize
+        || target_len != count as usize
     {
         return Err(error(
             ErrorCode::IntegrityMismatch,
             "device loss image extent differs",
         ));
     }
-    let device_input_bytes = u64::from(count) * 12 * u64::from(device_render.is_some());
+    use crate::native_target_cache::NativeTargetCache;
+    let target_bytes = match &target {
+        LossTarget::Rgb8 { frame, color, .. } => {
+            NativeTargetCache::packed_bytes(frame.rgb.len(), *color)
+        }
+        LossTarget::Host(_) => u64::from(count) * 12,
+    };
+    let target_peak = |slots| match &target {
+        LossTarget::Rgb8 {
+            frame,
+            divisor,
+            cache,
+            ..
+        } => cache.additional_peak_bytes(ctx, frame, *divisor, target_bytes, slots),
+        LossTarget::Host(_) if device_render.is_some() => 2 * target_bytes,
+        LossTarget::Host(_) => 0,
+    };
     let use_ssim = needs_ssim_pass(weights);
     let score_mode = if !weights.raw_score.enabled {
         0
@@ -260,24 +302,34 @@ pub(crate) fn try_device_pixel_loss(
             )
         })?
         .device_limits;
-    let fits = |peak: u64, summary: u64| {
+    let fits = |peak: u64, summary: u64, slots| {
         accounting
             .active_bytes()
-            .checked_add(peak + gradient_bytes + 2 * summary + 2 * device_input_bytes + 64)
+            .checked_add(peak + gradient_bytes + 2 * summary + target_peak(slots) + 64)
             .is_some_and(|total| {
                 total <= gpu_budget.min(accounting.budget_limit.unwrap_or(u64::MAX))
             })
             && gradient_bytes.max(summary) <= limits.max_storage_buffer_binding_size
             && gradient_bytes.max(summary) <= limits.max_buffer_size
     };
-    if !fits(loss_peak, single_summary_bytes) {
+    if !fits(loss_peak, single_summary_bytes, 0) {
         return Ok(None);
     }
-    let batch = use_ssim
-        && fits(
-            loss_peak + NativeRgbLossBounds::for_shape(width, height)?.gpu_peak_bytes,
-            single_summary_bytes + metric_bytes,
-        );
+    let batch_peak = loss_peak + NativeRgbLossBounds::for_shape(width, height)?.gpu_peak_bytes;
+    let batch = use_ssim && fits(batch_peak, single_summary_bytes + metric_bytes, 0);
+    let mut slots = match &target {
+        LossTarget::Rgb8 { cache, .. } => cache.planned_slots(target_bytes, ctx, gpu_budget),
+        LossTarget::Host(_) => 0,
+    };
+    if slots != 0
+        && !fits(
+            if batch { batch_peak } else { loss_peak },
+            single_summary_bytes + u64::from(batch) * metric_bytes,
+            slots,
+        )
+    {
+        slots = 0;
+    }
     let summary_bytes = single_summary_bytes + u64::from(batch) * metric_bytes;
     let read_score = publish_score_map && score_mode != 0;
     let defer_metrics = defer_metrics && !read_score && (batch || !use_ssim);
@@ -297,41 +349,32 @@ pub(crate) fn try_device_pixel_loss(
     } else {
         (1 + u64::from(batch)) * mapped_metric_bytes
     };
-    let (render, device_images) =
+    let (render, target, device_images) =
         if let Some((buffer, _, render_bytes, render_offset_words)) = device_render {
-            let mut packed = Vec::new();
-            packed
-                .try_reserve_exact(device_input_bytes as usize)
-                .map_err(|_| {
-                    error(
-                        ErrorCode::AllocationFailed,
-                        "device loss target reserve failed",
-                    )
-                })?;
-            for (index, rgb) in target.iter().enumerate() {
-                if index.is_multiple_of(1024) {
-                    cancel.check()?;
-                }
-                packed.extend_from_slice(rgb.map(f32::to_le_bytes).as_flattened());
-            }
-            let target = ctx.create_training_buffer(BufferDesc {
-                label: label("buffer", "loss-images-target"),
-                size: device_input_bytes,
-                usage: BufferUsage::STORAGE_COPY,
-            })?;
-            ctx.upload_buffer(&target, 0, &packed)?;
+            let (target, target_bytes) = match target {
+                LossTarget::Rgb8 {
+                    frame,
+                    divisor,
+                    color,
+                    cache,
+                } => cache.upload(ctx, frame, divisor, color, slots, cancel)?,
+                LossTarget::Host(target) => upload_float_target(ctx, target, cancel)?,
+            };
             (
+                &[][..],
                 &[][..],
                 Some(DeviceLossImages {
                     render: buffer,
                     render_bytes,
                     render_offset_words,
                     target,
+                    target_bytes,
+                    rgb8,
                     count,
                 }),
             )
-        } else if let LossRender::Host(render) = render {
-            (render, None)
+        } else if let (LossRender::Host(render), LossTarget::Host(target)) = (render, target) {
+            (render, target, None)
         } else {
             unreachable!("device render is admitted above")
         };
@@ -558,6 +601,34 @@ pub(crate) fn try_device_pixel_loss(
     }))
 }
 
+fn upload_float_target(
+    ctx: &mut GpuContext,
+    target: &[[f32; 3]],
+    cancel: &CancelToken,
+) -> Result<(BufferHandle, u64), DomainError> {
+    let size = target.len() as u64 * 12;
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(size as usize).map_err(|_| {
+        error(
+            ErrorCode::AllocationFailed,
+            "device loss target reserve failed",
+        )
+    })?;
+    for (index, rgb) in target.iter().enumerate() {
+        if index.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        packed.extend_from_slice(rgb.map(f32::to_le_bytes).as_flattened());
+    }
+    let target = ctx.create_training_buffer(BufferDesc {
+        label: label("buffer", "loss-images-target"),
+        size,
+        usage: BufferUsage::STORAGE_COPY,
+    })?;
+    ctx.upload_buffer(&target, 0, &packed)?;
+    Ok((target, size))
+}
+
 fn validate_mse(mse: f64, count: u32) -> Result<(), DomainError> {
     if fp32_reduced_rgb_mse(mse, u64::from(count)) <= 0.0 {
         return Err(crate::native_rgb_loss::error(
@@ -629,6 +700,282 @@ mod tests {
     use spirula_gpu::CapabilityRequest;
 
     #[test]
+    fn rgb8_pack_matches_host_for_all_color_configurations() {
+        use crate::native_model_owner_step::NativeRgb8Target;
+        use crate::native_target_cache::NativeTargetCache;
+        use spirula_core::{ColorGamut, ColorTransfer, WorkingColorSpace};
+        use spirula_io::LoadedRgbFrame;
+
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        eprintln!("RGB8 parity backend: {:?}", ctx.report().unwrap().backend);
+        let cancel = CancelToken::new();
+        let count = 256 * 256;
+        let mut seed = 42u32;
+        let mut frame = LoadedRgbFrame {
+            frame_index: 0,
+            image_id: 0,
+            width: 256,
+            height: 256,
+            path: Default::default(),
+            rgb: (0..count * 3)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect(),
+        };
+        // Keep Elon's fixed failing pixel in every configuration explicitly.
+        frame.rgb[..3].copy_from_slice(&[183, 228, 231]);
+        let mut buffer = |name, size| {
+            ctx.create_buffer(BufferDesc {
+                label: label("buffer", name),
+                size,
+                usage: BufferUsage::STORAGE_COPY,
+            })
+            .unwrap()
+        };
+        let source_bytes = u64::from(count) * 32;
+        let output_bytes = u64::from(count) * 28;
+        let source = buffer("rgb8-parity-source", source_bytes);
+        let output = buffer("rgb8-parity-packed", output_bytes);
+        let mut peak = 0.0f32;
+        for gamut in [
+            ColorGamut::Aces2065,
+            ColorGamut::AcesCg,
+            ColorGamut::Rec2020,
+            ColorGamut::AdobeRgb,
+            ColorGamut::DciP3,
+            ColorGamut::Rec709,
+        ] {
+            for linear in [false, true] {
+                for transfer in [
+                    ColorTransfer::Srgb,
+                    ColorTransfer::SrgbClamped,
+                    ColorTransfer::Aces,
+                    ColorTransfer::Filmic,
+                    ColorTransfer::Uncharted2,
+                ] {
+                    let space = WorkingColorSpace {
+                        gamut,
+                        linear,
+                        transfer,
+                    };
+                    let color = NativeRgb8Target::new(space);
+                    let (target, target_bytes) = NativeTargetCache::default()
+                        .upload(&mut ctx, &frame, 1, color, 0, &cancel)
+                        .unwrap();
+                    DeviceLossImages {
+                        render: &source,
+                        render_bytes: source_bytes,
+                        render_offset_words: 0,
+                        target,
+                        target_bytes,
+                        rgb8: true,
+                        count,
+                    }
+                    .pack(&mut ctx, &output, &[], 7)
+                    .unwrap();
+                    let ticket = ctx.readback_buffer(&output, 0, output_bytes).unwrap();
+                    let submission = ctx.submit().unwrap();
+                    ctx.wait(submission, Some(Duration::from_secs(30))).unwrap();
+                    let packed = ctx.map_readback(&ticket).unwrap();
+                    let rows = packed.as_chunks::<28>().0;
+                    assert_eq!(rows.len(), count as usize);
+                    for (row, &rgb) in rows.iter().zip(frame.rgb.as_chunks::<3>().0) {
+                        for (channel, (word, expected)) in row[12..24]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(color.decode(rgb))
+                            .enumerate()
+                        {
+                            let actual = f32::from_le_bytes(*word);
+                            let delta = (actual - expected).abs();
+                            assert!(
+                                delta < 1e-6,
+                                "{space:?} {rgb:?}[{channel}]: {actual} vs {expected}, delta {delta}"
+                            );
+                            peak = peak.max(delta);
+                        }
+                        assert_eq!(row[24..28], 1u32.to_le_bytes());
+                    }
+                }
+            }
+        }
+        eprintln!("60 RGB8 configurations x {count} pixels, max channel error {peak:e}");
+    }
+
+    #[test]
+    fn rgb8_targets_match_host_conversion_and_cache_uploads() {
+        use crate::native_model_owner_step::NativeRgb8Target;
+        use crate::native_target_cache::NativeTargetCache;
+        use spirula_core::{ColorGamut, ColorTransfer, WorkingColorSpace};
+        use spirula_io::LoadedRgbFrame;
+
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let count = 65;
+        let source_bytes = u64::from(count) * 32;
+        let source = ctx
+            .create_buffer(BufferDesc {
+                label: label("buffer", "rgb8-test-source"),
+                size: source_bytes,
+                usage: BufferUsage::STORAGE_COPY,
+            })
+            .unwrap();
+        let output_bytes = u64::from(count) * 28;
+        let output = ctx
+            .create_buffer(BufferDesc {
+                label: label("buffer", "rgb8-test-packed"),
+                size: output_bytes,
+                usage: BufferUsage::STORAGE_COPY,
+            })
+            .unwrap();
+        let mut frame = LoadedRgbFrame {
+            frame_index: 0,
+            image_id: 0,
+            width: 13,
+            height: 5,
+            path: Default::default(),
+            rgb: (0..count * 3).map(|i| (i * 13) as u8).collect(),
+        };
+        for (linear, gamut, transfer) in [
+            (false, ColorGamut::Rec709, ColorTransfer::Srgb),
+            (true, ColorGamut::DciP3, ColorTransfer::Srgb),
+            (false, ColorGamut::DciP3, ColorTransfer::SrgbClamped),
+            (false, ColorGamut::DciP3, ColorTransfer::Aces),
+            (false, ColorGamut::DciP3, ColorTransfer::Filmic),
+            (false, ColorGamut::DciP3, ColorTransfer::Uncharted2),
+        ] {
+            let color = NativeRgb8Target::new(WorkingColorSpace {
+                gamut,
+                linear,
+                transfer,
+            });
+            let packed_bytes = NativeTargetCache::packed_bytes(frame.rgb.len(), color);
+            let mut cache = NativeTargetCache::default();
+            for (index, expected_upload) in [
+                (0, true),
+                (0, false),
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, true),
+                (0, true),
+                (4, false),
+            ] {
+                frame.frame_index = index;
+                let before = ctx.work_counters();
+                let slots = cache.planned_slots(packed_bytes, &ctx, u64::MAX);
+                let (target, target_bytes) = cache
+                    .upload(&mut ctx, &frame, 1, color, slots, &cancel)
+                    .unwrap();
+                assert_eq!(target_bytes, packed_bytes);
+                assert_eq!(
+                    ctx.work_counters().since(before).upload_bytes,
+                    if expected_upload { packed_bytes } else { 0 }
+                );
+                let images = DeviceLossImages {
+                    render: &source,
+                    render_bytes: source_bytes,
+                    render_offset_words: 0,
+                    target,
+                    target_bytes,
+                    rgb8: true,
+                    count,
+                };
+                images.pack(&mut ctx, &output, &[], 7).unwrap();
+                let ticket = ctx.readback_buffer(&output, 0, output_bytes).unwrap();
+                let submission = ctx.submit().unwrap();
+                ctx.wait(submission, Some(Duration::from_secs(30))).unwrap();
+                let packed = ctx.map_readback(&ticket).unwrap();
+                let (rows, tail) = packed.as_chunks::<28>();
+                assert!(tail.is_empty());
+                for (row, &rgb8) in rows.iter().zip(frame.rgb.as_chunks::<3>().0) {
+                    let rgb = color.decode(rgb8);
+                    for (word, expected) in row[12..24].as_chunks::<4>().0.iter().zip(rgb) {
+                        let actual = f32::from_le_bytes(*word);
+                        assert!(
+                            (actual - expected).abs() < 1e-6,
+                            "{transfer:?}: {actual} vs {expected}"
+                        );
+                    }
+                    assert_eq!(row[24..28], 1u32.to_le_bytes());
+                }
+            }
+            assert_eq!(cache.bytes(), 4 * packed_bytes);
+        }
+        let packed_bytes =
+            NativeTargetCache::packed_bytes(frame.rgb.len(), NativeRgb8Target::Display);
+        let mut cache = NativeTargetCache::default();
+        let before = ctx.work_counters();
+        let canceled = CancelToken::new();
+        canceled.request(CancelReason::User);
+        let result = cache.upload(&mut ctx, &frame, 1, NativeRgb8Target::Display, 0, &canceled);
+        assert_eq!(result.err().unwrap().code(), ErrorCode::Canceled);
+        assert_eq!(ctx.work_counters(), before);
+        assert_eq!(cache.bytes(), 0);
+        let low = 32 * packed_bytes;
+        let slots = cache.planned_slots(packed_bytes, &ctx, low);
+        assert_eq!(slots, 0);
+        let (buffer, _) = cache
+            .upload(
+                &mut ctx,
+                &frame,
+                1,
+                NativeRgb8Target::Display,
+                slots,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(ctx.work_counters().since(before).upload_bytes, packed_bytes);
+        assert_eq!(cache.bytes(), 0);
+        drop(buffer);
+        ctx.abandon_unsubmitted_pending();
+
+        let budget = u64::MAX;
+        let slots = cache.planned_slots(packed_bytes, &ctx, budget);
+        let (buffer, _) = cache
+            .upload(
+                &mut ctx,
+                &frame,
+                1,
+                NativeRgb8Target::Display,
+                slots,
+                &cancel,
+            )
+            .unwrap();
+        drop(buffer);
+        let submission = ctx.submit().unwrap();
+        ctx.wait(submission, Some(Duration::from_secs(30))).unwrap();
+        let reopened = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();
+        cache.discard_other_device(&reopened);
+        assert_eq!(cache.bytes(), 0);
+        assert_eq!(
+            ctx.resource_accounting().active_bytes(),
+            source_bytes + output_bytes
+        );
+    }
+
+    #[test]
     fn gpu_pixel_adjoint_matches_staged_loss_maps_and_gradients() {
         let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
             Ok(ctx) => ctx,
@@ -651,7 +998,7 @@ mod tests {
                 ctx,
                 extent,
                 LossRender::Host(&render),
-                &target,
+                LossTarget::Host(&target),
                 weights,
                 true,
                 false,
@@ -741,7 +1088,7 @@ mod tests {
                     &mut ctx,
                     extent,
                     LossRender::Host(&render),
-                    &target,
+                    LossTarget::Host(&target),
                     weights,
                     false,
                     false,
@@ -765,7 +1112,7 @@ mod tests {
                 &mut ctx,
                 extent,
                 LossRender::Host(&render),
-                &target,
+                LossTarget::Host(&target),
                 weights,
                 false,
                 true,
@@ -826,7 +1173,7 @@ mod tests {
             &mut ctx,
             extent,
             LossRender::Host(&target),
-            &target,
+            LossTarget::Host(&target),
             weights,
             true,
             false,
@@ -841,7 +1188,7 @@ mod tests {
             &mut ctx,
             extent,
             LossRender::Host(&target),
-            &target,
+            LossTarget::Host(&target),
             weights,
             false,
             true,
