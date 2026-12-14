@@ -5,13 +5,15 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 T07（FT8 默认 medium 首次整程训练）。** 依次执行 T07 → T08–T32。
+**下一项为 C12（核对默认入口的实际执行路径）。** T07 暂停。依次执行 C12–C16 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
 T01–T06 的勾选来自训练分支的连续提交 `5973a89`、`46d4ddd`、`98f7aad`、`427ce3e`、`9756b22`、`235b7e3`。
-存档提案的 `34610d8` 未包含这六项实现。C00 开工前确认工作树同时具备本清单、提案和 T06 成果，
-用 `git merge-base --is-ancestor 235b7e3 HEAD` 核对历史，等价移植则逐项核对差异和验证记录。
+C00–C11 沿用训练分支 `da8149d` 的专项记录。主线 `5f03e1f` 包含训练执行契约和新版 `AGENTS.md`，
+该版本的队列仍从 C00 开始。执行 C12 前在独立工作树核对 `git merge-base --is-ancestor da8149d HEAD`
+和 `git merge-base --is-ancestor 5f03e1f HEAD`，确认本清单、两边的架构增补、C11 代码及证据共存。
+等价移植须逐项核对差异和验证记录。不要在缺少实现的分支补勾。
 
 ## 执行与门禁
 
@@ -28,11 +30,12 @@ T01–T06 的勾选来自训练分支的连续提交 `5973a89`、`46d4ddd`、`98
    门禁通过后才勾选，同步项目计划、phase README、能力矩阵和根 README。复核
    `cargo run -p spirula-xtask -- docs`、`git diff --check` 和 `git status`，独立提交 `feat(<scope>): complete <TASK_ID>`。
 
-**工作树环境**　部分测试将 `CARGO_MANIFEST_DIR` 编入二进制。使用本工作树专属构建目录，避免命中旧工作树的 fixture 路径。
+**工作树环境**　部分测试将 `CARGO_MANIFEST_DIR` 编入二进制。使用本工作树专属 `target`，避免命中旧工作树的 fixture 路径。
+`tools/xtask/tests/p4_f06_review.rs` 内部构建后固定从 `target/debug` 取包，另设子目录会使干净工作树缺少二进制。
 
 ```sh
 export SPIRULA_FIXTURES="$PWD/fixtures"
-export CARGO_TARGET_DIR="$PWD/target/worktree-verify"
+export CARGO_TARGET_DIR="$PWD/target"
 export RUST_TEST_THREADS=1
 ```
 
@@ -104,7 +107,7 @@ cargo run -p spirula-xtask -- verify
 - 数值按提案 §11.2 分层核对。每轮优化回放固定捕获，对照 CPU、GPU 的前向、VJP、参数梯度和一步更新，
   跑默认 medium 4、48、300 步轨迹，登记首个分歧。沿用现有容差，离散决策、索引、计数器及同输入打包字节精确一致。
   涉及增长时追加百万高斯、重定位和随机流；涉及所有权时注入取消、超预算、设备丢失及提交失败。
-  整程由 T07 验收，完整 checkpoint 新进程对照由 T18–T21 验收，最终在 T32 复核 C00–C11 全部证据。
+  整程由 T07 验收，完整 checkpoint 新进程对照由 T18–T21 验收，最终在 T32 复核 C00–C16 全部证据。
 - 测量按 §11.3 固定 Apple M5 Max、Truck、Release、默认 medium、seed 42、4 GiB、构建身份、输入、
   分辨率、帧序、区间与高斯规模。每组至少重复三次，串行交替，计时关闭 profiler，剖析另跑。
   分列普通、MCMC、增长、评估、保存步的样本数、均值、P50/P95/P99，另报包含全部成本的墙钟。
@@ -118,8 +121,9 @@ cargo run -p spirula-xtask -- verify
 | 提交 / 等待 / 映射 | 8 / 8 / 10 | ≤ 3 / ≤ 2 / ≤ 2 | 1–2 / ≤ 1 / ≤ 1 |
 
 另查普通步完整图像和梯度回读、模型物化、大块临时分配、热路径 pipeline 重建，以及 MCMC 触发的整模回退，目标均为零。
-这些是提案 §7、§11 的待测目标。C04 查数据往返，C06 查同步，C07 查百万规模，C09 和 C11 汇总逐项实测、
-差距与原因。缺测或存在未解释回归不能通过，未达目标不得宣称达标。FT8 仍按 FT-AC1–7 判定，正式性能配对留给 T30。
+上表沿用提案 §7、§11 的工程目标。普通热步同步按 `docs/architecture.md` 的 “Training execution contract”
+核验。传输分方向报告逻辑字节，核实内容和消费者，低于字节目标也不能回读梯度。缺测或未解释回归不通过。
+50 ms 和最终工程目标单列差距，不改变 FT-AC1–7。正式性能配对留给 T30。
 
 - [x] **C00 · P0 建立分阶段计时与传输基线**
   - 对照 `EngineStepTiming.cpp`、`EngineTrainStep.cpp`，在 gpu `timing.rs`、train `native_training_worker.rs` 与 application `native_train_artifacts.rs` 对齐步号、阶段和提交。
@@ -181,12 +185,80 @@ cargo run -p spirula-xtask -- verify
   - 验收　复核稳定排序、同深度、空 tile、尾组、早停及 VJP。以默认 medium 重测 C00 全表及故障矩阵，归档选型、残余差距和 T07 候选构建身份。`cargo test -p spirula-render --test p4_f10_gpu_backward`、`cargo test -p spirula-cli --test train_configured_native`。
   - 结果　[C11 验收证据](docs/phase-5/c11-kernels.md)记录 Metal 选核、全表对账和 Elon #876 放行。默认保留 64 线程，普通步 56.35 ms，未达 50 ms。
 
+### 默认入口整改与 T07 启动条件
+
+2026-12-14，`da8149d` 的 T07 在第 3,600 步受控取消，退出码 130。保留原工作树
+`artifacts/ft8/first3000.jsonl`、摘要及第 2,000 步 PLY。前 3,000 个提交步 `elapsed_ms` 均值 637.68 ms，
+优化器常驻字节均为正，`resident_fallback_reason` 全为 null，仍有 2,975 步提交/等待/映射为 8/8/9。
+第 2–2,901 步双向合计 507,405,677,536 B。旧表 8/8/10 属于另一轮。
+
+[C11 记录](docs/phase-5/c11-kernels.md)的 56.35 ms 来自显式设备链且关闭噪声和增长。
+默认 medium 前 300 步全为噪声步，本次 T07 第一次增长在第 601 步。下列各项沿用共同验收、R、专项和 G。
+默认组用下方 FT8 正式 CLI，保留学习率时域、噪声、增长、外观和 Q1。清除路径覆盖开关并归档实际环境，
+尤其是 `SPIRULA_GPU_Q1_CHAIN`、`SPIRULA_GPU_APPEARANCE_FORWARD`、`SPIRULA_GPU_APPEARANCE_VJP`、
+`SPIRULA_GPU_FUSION` 和常驻覆盖。关探针计墙钟，另开 `SPIRULA_GPU_STAGE_TIMING=1` 核对派发。
+显式 Save/Replay、CPU、staged 和关闭默认功能的组单列，不抵扣默认入口验收。
+
+- [ ] **C12 · 对账默认 CLI 的阶段、路径与回退**
+  - 对照 `EngineStepTiming.cpp`、`EngineTrainStep.cpp`。复用 gpu `timing.rs`、application
+    `native_owner_bridge.rs`、`native_train_artifacts.rs` 和 [C00 账本](docs/phase-5/c00-step-baseline.md)。
+  - 验收　关探针仍能逐步核实外观前向及 VJP、Loss、评分、更新和量化的实际位置、常驻范围、融合请求与
+    实际派发、回退阶段和稳定原因。区分 split、几何融合、颜色融合、双融合和未观测。按步号关联诊断，
+    保持锁定事件兼容。用旧日志和强制回退验证能识别
+    缺证或偏差。仅有 `Started`、优化器常驻字节或空回退原因不能通过路径检查。
+  - 逐提交核对整步 H2D/D2H、submit/wait/map 次数与耗时、CPU 编码、GPU 时间戳、队列空闲、分配和峰值。
+    共享等待只记一次，探针额外提交和开销单列，缺时间戳注明原因并附独立设备时间线。
+    保留 `tools/c00-baseline/summarize.mjs` 的旧配方断言，补可复现的设备链账本检查，
+    分列优化器、目标缓存和空闲池，核对期初加分配减释放等于期末。
+    `cargo test -p spirula-gpu -p spirula-application`、`cargo test -p spirula-cli --test train_configured_native`。
+
+- [ ] **C13 · 让默认 medium 自动选择 GPU 外观和 Q1 设备链**
+  - 对照 `EngineAppearance.cpp`、`EngineLoss.cpp`。核对 train `native_model_owner_step.rs` 的
+    `appearance_vjp_policy`、`q1_chain_enabled`、`device_appearance_loss` 和 worker 合批准入。
+  - 验收　新增开启 PPISP 和双边网格的无开关 CLI 回归，保留既有关闭外观的 Q1 用例。满足准入时热步实际执行
+    Raster → GPU Appearance → Loss/SSIM → Appearance VJP → Raster/Projection VJP → 更新和量化。
+    按预算验证 Save/Replay，与显式设备链对照数值、帧序和工作量。覆盖冷启动、能力缺失、低预算和不支持组合，
+    按契约拒绝或记录允许的回退。已准入默认热步 CPU 外观前反向次数为零。
+    `cargo test -p spirula-cli --test train_configured_native`、`cargo test -p spirula-train --lib --test native_default_appearance --test native_default_loss`。
+
+- [ ] **C14 · 消除外观更新的参数梯度回读**
+  - 对照 `EngineAppearance.cpp`、`EngineOptim.cpp`。从 train `gpu_appearance_forward.rs` 的
+    `PendingAppearance::prepare`、`native_resident_window.rs` 的合并回读追到 `native_default_appearance.rs`。
+  - 验收　拆解 C11 普通步 73,912 B 的每项用途。PPISP、双边网格的梯度、正则和优化器累积量由设备消费，
+    随模型共同验证和发布。普通热步仅回读标量与必要控制状态，完整图像、梯度、模型、moments 往返均为零。
+    逐相机对照梯度、一步更新和保存后再入，注入校验失败及取消，确认候选未发布。
+    `cargo test -p spirula-train --lib --test native_default_appearance --test native_resident_loop --test native_level1_codec`。
+
+- [ ] **C15 · 跨增长、噪声和百万规模验证常驻与同步**
+  - 对照 `EngineDensify.cpp`、`EngineTrainStep.cpp`、`Tensor.h`。复核 train `native_training_worker.rs`、
+    `native_owner_refinement.rs`、`native_resident_window.rs` 和 gpu `resource.rs`。
+  - 验收　单列普通、噪声、增长与保存后再入。覆盖至少两次增长、重定位、缓存命中与驱逐，新增保留默认外观
+    和 Q1 的百万活跃行样本，旧版无外观百万配方仅作对照。初始和百万普通热步逐步满足 ≤3 提交、≤2 等待、
+    ≤2 映射。无增长、无保存的默认噪声热步也要逐步查 CPU 外观、梯度回读和同步，禁止用普通步零样本放行。
+    按上表核对上传、回读和分配，追查排序容量高水位。噪声和增长不得导致整模回退。
+  - 先核对新旧代共存预算及发射容量，再更新。注入超预算、提交失败、取消和设备丢失，验证未完成资源不复用、
+    无半步可见、仅完整旧状态可重试。`cargo test -p spirula-train --lib --test native_training_worker --test native_training_schedule`、
+    `cargo test -p spirula-gpu --test resource_lifecycle_synthetic`。
+
+- [ ] **C16 · 用 T07 候选二进制复核正式入口**
+  - 对照 `TrainerCore.cpp`、`EngineTrainStep.cpp`。固定同一 Release SHA-256、FT0 输入和划分，按 C12
+    对账无开关 4/48/300 步与 C15 分组。短程只筛查路径和数值。通过后按下方 `--steps 30000` 从零独立预检，
+    收到第 3,000 个 `StepCommitted` 后受控取消并确认终态，只统计前 3,000 个连续提交步。
+    `native_training_schedule.rs` 和 `native_step_schedule.rs` 用运行长度计算噪声、增长边界和正则，
+    只保留 `max_steps` 而缩短 `--steps` 会改变调度。复核增长、SH 切换、第 2,000 步保存和下一步。
+    保留第 102–201 步和第 2–2,901 步统计，逐步耗时、周期保存和含取消排空的进程墙钟分报。
+  - 验收　C13–C15 的路径、回读、同步及发布断言均有非空样本。逐步查请求、真实派发和原因，
+    允许有等价证据的 split。缺证、静默回退、违规回读、普通热步同步超限或未解释数值回归时暂停长跑，
+    定位首个异常步并在当前项修复。构建、有效策略或输入变化后重验。后端、随机源、帧序、工作量或
+    计时边界未对齐时只报诊断。`cargo test -p spirula-cli --test train_configured_native`、`cargo test -p spirula-render --test p4_f10_gpu_backward`。
+
 ### FT8 整程验收
 
 2026-12-12，固定 C++ 已完成 30,000 步。Rust 在 11,139 步受控取消（退出码 130），其中 106 步发生 MCMC 回退。
 保留 `.worktrees/t07-ft8-default-medium/artifacts/t07-ft8-release/` 日志和采样。72 步预检、300 步采样和中断记录均不能抵扣整程。
 按当日已确认的身份规则，固定源码 C++ 与候选 Rust 分别构建 Release 并登记实际 SHA-256，保留 FT0 v1 输入、划分与阈值。
-C11 后从第 0 步独立重跑，禁止拼接旧轨迹。
+C16 通过后使用同一候选和无开关环境，从第 0 步独立重跑，禁止拼接预检或旧轨迹。
+沿用 C12 逐步记录和 C16 异常判据，保存、评估只读已提交状态。FT-AC6 保持耗时与峰值只记录。
 
 - [ ] **T07: 完成 FT8 默认 medium 首次整程训练**
   - 目标与路径　`crates/spirula-application/src/{configured_native_train,native_owner_bridge,native_train_artifacts}.rs`、`crates/spirula-train/src/{native_training_worker,native_eval_metrics}.rs`、`docs/phase-5/first-training-milestone.md`。
@@ -195,6 +267,7 @@ C11 后从第 0 步独立重跑，禁止拼接旧轨迹。
 
 按 `docs/phase-5/default-medium-diagnostic-20261207.md` 的完整协议准备独立输出目录和 `FT8_CONFIG`，
 保留默认 medium、`max_steps=30000`、`steps_per_save=2000`，`SPIRULA_TRUCK_DATASET` 指向已核验的原尺寸输入。
+整程启动前核对 C16 二进制摘要，摘要不一致先重验。预检与整程使用独立输出目录。
 
 ```sh
 cargo build --release -p spirula-cli --bin spirula
@@ -207,6 +280,8 @@ cargo build --release -p spirula-cli --bin spirula
 
 M1 沿用 FT0。T09–T14 按 `docs/phase-5/p5-f02-milestones.md` 的全部对应 AC 逐条登记证据。
 已有实现复验后沿用。仅在 M7 通过后关闭 P5-F02。
+T12 复核 C14–C15 的状态与故障矩阵，T13 用 C12–C13 的实际派发记录核验默认入口。
+两项保留完整 M5/M6 门禁，T07 的等价 split 不能替代 fused golden。
 
 - [ ] **T08: 保持契约拆分 Native 训练 owner**
   - 目标与路径　`crates/spirula-train/src/{lib,native_model_owner_step}.rs`。保留原模块门面和导出，按职责提取私有子模块。后续任务中的原路径包括其子模块。
@@ -328,6 +403,9 @@ T18–T21 依次确定状态、发布、入口和跨进程行为。保留历史 
   - 验收　同一 fixture、配置与操作序列对照命令、状态、指标、错误、恢复结果和输出。覆盖断开、慢消费者、事件合并后快照重同步与 session 失败。R + `cargo test -p spirula-application -p spirula-cli -p spirula-ui` + G。
 
 ## 第五阶段 · 正式配对与全量回归
+
+T30 按 C12 口径归档各场景实际路径、阶段耗时和回退，T31 复核 C15 资源边界。
+T32 同时核对 C00–C16 的证据与交付构建，保留无开关正式入口回归。
 
 **S25/S26 正式配对协议**　按 `docs/phase-5/cpp-training-implementation-parity.md` 第 4 节执行。
 Truck、bicycle、room 各至少 3 组同 seed 配对。固定数据 hash、划分、预处理、完整步数、配置及保存/评估工作量。
