@@ -33,6 +33,23 @@ pub(crate) fn emit_gpu_stage_timing(ctx: &mut GpuContext, step: u64) {
                 report.dropped_passes,
                 ctx.resource_accounting().peak_bytes,
             );
+            // Report the observed dispatches, never infer execution from the request.
+            let geometry = report.stages.contains_key("projection_adam");
+            let color = report.stages.contains_key("color_adam_pack");
+            let mode = match (geometry, color) {
+                (true, true) => "both",
+                (true, false) => "geometry",
+                (false, true) => "color",
+                (false, false)
+                    if report.stages.keys().any(|key| {
+                        matches!(*key, "adam_update" | "adam_update_geometry_publish")
+                    }) =>
+                {
+                    "split"
+                }
+                _ => "unobserved",
+            };
+            eprintln!("gpu-update-mode step={step} executed={mode}");
             for (stage, timing) in report.stages {
                 let gpu_ns = timing
                     .gpu_ns

@@ -57,7 +57,11 @@ Elon 在 #640 独立复审放行，39 项专项通过。变更归入 `feat(train
 RGB8 设备 loss。Elon 在 #729 放行，20 项独立专项通过。变更归入 `feat(train): complete C09`，
 基线为 `1ae3d5e`，放行 Git 树为 `4b0226f6ee65defa316de9381f34d1bb1c25b65f`。
 真实 Metal 收尾门禁 9/9，1,853 项通过、0 失败、1 项既有忽略，日志为
-`c09-closeout-verify.log`。合入待 Mira 核验。计算任务队列下一项为 C10。
+`c09-closeout-verify.log`。C09 已提交为 `21fcdc6`。
+
+[C10 融合更新对照](c10-fusion.md)已完成，Elon 在 #797 放行。冷步及评分窗口保持 split，
+无评分读者的常驻 Q1 热步可在计时诊断中比较几何、颜色和双融合。默认值仍为 split。
+整改版 Metal 门禁 9/9，1,858 项通过、0 失败、1 项既有忽略。计算任务队列下一项为 C11。
 
 [提交级执行任务书](spirula-3dgs-execution-tasks.md)将上述 28 个切片拆成 52 个
 子任务，明确实现落点、接口/状态迁移、参考 golden、失败/资源测试与合并条件。

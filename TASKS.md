@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**下一项为 C10（P7，对照 split 验证融合更新）。** 依次执行 C10–C11 → T07 → T08–T32。
+**下一项为 C11（P8，按设备实测选择 kernel 并复核整链）。** 依次执行 C11 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -171,9 +171,10 @@ cargo run -p spirula-xtask -- verify
   - 验收　覆盖命中、未命中、驱逐、低预算及取消。核对消费顺序、RNG、目标像素和上传字节，按 C00 协议汇总阶段目标。`cargo test -p spirula-train --test native_training_worker`。
   - 结果　[C09 验收证据](docs/phase-5/c09-bounded-input-cache.md)记录 Metal 颜色精度、设备丢失与重建、Truck 普通步上传减少 74.13% 和 Elon #729 复审放行。
 
-- [ ] **C10 · P7 对照 split 验证融合更新**
+- [x] **C10 · P7 对照 split 验证融合更新**
   - 对照 `FusedProjectionBwdOptim.cpp`，在 render `gpu_projection_vjp.rs`、train `gpu_native_update.rs` 比较投影反向与几何更新、颜色更新与量化融合。
   - 验收　仅在梯度聚合、多视图累积和正则就绪且旧参数无读者时准入。对照 C04 的 split 路径，记录实际执行模式、梯度、更新、带宽、占用率和整步收益。`cargo test -p spirula-train --test native_fp32_update --test native_level1_codec`。
+  - 结果　[C10 验收证据](docs/phase-5/c10-fusion.md)记录四模式 Metal 对照、评分窗口回退和 Elon #797 复审放行。保留 split 默认。
 
 - [ ] **C11 · P8 按设备实测选择 kernel 并复核整链**
   - 沿用 T05 的 C++ 参考与 render 测试，按时间线选择瓶颈，比较 8×8/16×16、共享内存、归约和访存策略。能力不足时验证回退。

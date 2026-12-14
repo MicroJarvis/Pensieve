@@ -314,7 +314,10 @@ impl ResidentState {
         lifecycle: &mut NativeFp32StepLifecycle,
         grad: &mut NativeModelGradients,
         colors: Option<&[EncodedViewColorChunk]>,
-        projection: Option<&EncodedProjectionGradients>,
+        projection: Option<(
+            &EncodedProjectionGradients,
+            crate::gpu_native_update::Fusion,
+        )>,
         radii: &[f32],
         device_radii: Option<&EncodedProjectionRadii>,
         allow_deferred_publication: bool,
@@ -377,8 +380,16 @@ impl ResidentState {
                 "queued color rows do not match the warm resident layout",
             ));
         }
+        let source = state.as_ref().map_or(0, |s| s.slots[s.current].id());
+        let fusion = projection.map(|(_, mode)| mode).unwrap_or_default();
+        let projection = projection.map(|(p, _)| p);
+        let mut deferred = projection.and_then(|p| p.deferred_inputs(source));
+        let raster = deferred.as_mut().and_then(Iterator::next);
+        let slots = deferred.as_mut().and_then(Iterator::next);
         let pose = projection
-            .map(|projection| projection.binding(ctx, layout.count, optimizer.model_identity()))
+            .map(|projection| {
+                projection.update_input(ctx, layout.count, optimizer.model_identity(), source)
+            })
             .transpose()?;
         let device_radii = device_radii
             .map(|radii| radii.binding(ctx, layout.count, optimizer.model_identity()))
@@ -420,6 +431,18 @@ impl ResidentState {
             + crate::gpu_level1_codec::EncodedLevel1Candidate::STATUS_BYTES * u64::from(combined);
         let status_bytes = score_offset + 4 * u64::from(refinement.is_some());
         let device_ages = compact_publication && direct_gradients.is_some();
+        if fusion.geometry() != raster.is_some()
+            || ((fusion.geometry() || fusion.color())
+                && (refinement.is_some()
+                    || !timing
+                    || !device_ages
+                    || quant.is_none()
+                    || !combined
+                    || layout.dimension > 75))
+        {
+            return Err(error("incomplete fusion update inputs"));
+        }
+        let color_packed = fusion.color() && colors.is_some_and(|chunks| chunks.len() == 1);
         let metadata_words = if device_ages {
             0
         } else if age_only_metadata {
@@ -485,6 +508,8 @@ impl ResidentState {
             + refinement_scratch
             + (codec_offset - appearance_offset)
             + 2 * WGSL.len() as u64
+            + u64::from(fusion.geometry() || color_packed)
+                * crate::gpu_native_update::FUSION_SCRATCH
             + 16384;
         if host_peak > budget.max_host_bytes {
             if refinement.is_some() {
@@ -616,11 +641,24 @@ impl ResidentState {
                         .iter()
                         .all(|chunk| ctx.supports_native_update_device_color(chunk.rows()));
                 let color = split_color
-                    .then(|| pipeline(ctx, "native_update_device_color"))
+                    .then(|| {
+                        pipeline(
+                            ctx,
+                            if color_packed {
+                                "native_color_pack"
+                            } else {
+                                "native_update_device_color"
+                            },
+                        )
+                    })
                     .transpose()?;
                 let update = pipeline(
                     ctx,
-                    if split_color {
+                    if slots.is_some() {
+                        "native_projection_compact_adam"
+                    } else if raster.is_some() {
+                        "native_projection_adam"
+                    } else if split_color {
                         "native_update_device_geometry"
                     } else {
                         "native_update_device_gradients"
@@ -643,13 +681,49 @@ impl ResidentState {
                     words[28..32].copy_from_slice(&chunk.rows().to_le_bytes());
                     words[124..128].copy_from_slice(&start.to_le_bytes());
                     ctx.upload_buffer(&chunk_params, 0, &words)?;
-                    for entry in color.iter().chain(std::iter::once(&update)) {
-                        ctx.dispatch_native_update_device_gradients(
-                            entry,
+                    let input = (current, layout.slot_bytes());
+                    let output = (candidate, layout.packed + output_bytes);
+                    let rgb = (chunk.output(), chunk.output_bytes());
+                    if let Some(color) = &color {
+                        if color_packed {
+                            let (packed, blocks) =
+                                resident.level1.as_ref().expect("Q1").color_destination();
+                            ctx.dispatch_native_fusion(
+                                color,
+                                &chunk_params,
+                                input,
+                                output,
+                                &[packed, rgb],
+                                blocks,
+                            )?;
+                        } else {
+                            ctx.dispatch_native_update_device_gradients(
+                                color,
+                                &chunk_params,
+                                input,
+                                output,
+                                [radii, pose, rgb],
+                                chunk.rows(),
+                            )?;
+                        }
+                    }
+                    if let Some(raster) = raster {
+                        let bindings = [radii, pose, rgb, raster, slots.unwrap_or(raster)];
+                        ctx.dispatch_native_fusion(
+                            &update,
                             &chunk_params,
-                            (current, layout.slot_bytes()),
-                            (candidate, layout.packed + output_bytes),
-                            [radii, pose, (chunk.output(), chunk.output_bytes())],
+                            input,
+                            output,
+                            &bindings[..4 + usize::from(slots.is_some())],
+                            chunk.rows(),
+                        )?;
+                    } else {
+                        ctx.dispatch_native_update_device_gradients(
+                            &update,
+                            &chunk_params,
+                            input,
+                            output,
+                            [radii, pose, rgb],
                             chunk.rows(),
                         )?;
                     }
@@ -722,7 +796,14 @@ impl ResidentState {
                 .level1
                 .as_mut()
                 .map(|state| {
-                    state.encode_candidate(ctx, candidate, hard_clip, update_noise, cancel)
+                    state.encode_update(
+                        ctx,
+                        candidate,
+                        hard_clip,
+                        update_noise,
+                        color_packed,
+                        cancel,
+                    )
                 })
                 .transpose()?;
             let mut score_candidate = refinement
@@ -1662,13 +1743,16 @@ fn pipeline(
     entry: &str,
 ) -> Result<spirula_gpu::ComputePipelineHandle, DomainError> {
     ctx.obtain_compute_pipeline(ComputePipelineDesc {
-        source: WGSL.to_owned(),
+        source: crate::gpu_native_update::update_shader(entry),
         entry_point: entry.to_owned(),
         spec: SpecConstants::empty(),
         bind_layout_version: 1,
         label: ResourceLabel::parse("spirula:train:pipeline:resident-window").expect("label"),
     })
 }
+
+#[cfg(test)]
+mod fusion_tests;
 
 #[cfg(test)]
 mod tests {

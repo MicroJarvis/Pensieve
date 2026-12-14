@@ -13,7 +13,19 @@ use spirula_gpu::{
 };
 use std::time::{Duration, Instant};
 
-const WGSL: &str = include_str!("../shaders/projection-vjp.wgsl");
+const WGSL: &str = concat!(
+    include_str!("../shaders/projection-vjp.wgsl"),
+    "
+",
+    include_str!("../shaders/projection-row.inc")
+);
+
+pub(crate) struct DeferredProjection {
+    pub camera: BufferHandle,
+    pub raster: (BufferHandle, u64),
+    pub slots: Option<(BufferHandle, u64)>,
+    pub source: u64,
+}
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -50,6 +62,44 @@ pub struct ProjectionVjpMetrics {
 pub struct GpuProjectionVjp;
 
 impl GpuProjectionVjp {
+    /// Complete split shader for device-side differential checks.
+    pub const DEVICE_WGSL: &'static str = WGSL;
+
+    /// Shared row arithmetic, composed with the consumer's storage accessors.
+    pub const ROW_WGSL: &'static str = include_str!("../shaders/projection-row.inc");
+
+    pub(crate) fn defer_projection(
+        ctx: &mut GpuContext,
+        raster: &DeviceRasterGradients<'_>,
+        rows: DeviceModelRows<'_>,
+        cancel: &CancelToken,
+    ) -> Result<DeferredProjection, DomainError> {
+        cancel.check()?;
+        let request = raster.request();
+        crate::tiles::validate_input(request)?;
+        let (gradient, bytes) = raster.binding(ctx)?;
+        if !rows.split_color
+            || rows.count != request.count()
+            || rows.buffer.context_id() != ctx.id()
+            || rows.buffer.generation() != ctx.generation()
+            || rows.buffer.id() == gradient.id()
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "device_model_rows",
+                "invalid deferred projection source",
+            ));
+        }
+        let data = pack(request, None, 128, true, cancel)?;
+        let camera = buffer(ctx, "parameter-vjp-camera", 128, BufferUsage::STORAGE_COPY)?;
+        ctx.upload_buffer(&camera, 0, &data)?;
+        Ok(DeferredProjection {
+            camera,
+            raster: (gradient.clone(), bytes),
+            slots: raster.slots().map(|(slot, len)| (slot.clone(), len)),
+            source: rows.buffer.id(),
+        })
+    }
     pub fn run(
         ctx: &mut GpuContext,
         request: &RenderRequest,

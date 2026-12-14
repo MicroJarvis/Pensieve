@@ -5,7 +5,10 @@ use spirula_gpu::{
     ReadbackTicket, ResourceLabel, SpecConstants,
 };
 
-const SHADER: &str = include_str!("../shaders/native-level1-codec.wgsl");
+const SHADER: &str = concat!(
+    include_str!("../shaders/native-level1-codec.wgsl"),
+    include_str!("../shaders/pack-family.inc")
+);
 const PACK_FAMILIES: u32 = 7;
 const PARAMS_BYTES: u64 = 16;
 const STATUS_BYTES: u64 = 4;
@@ -247,12 +250,32 @@ impl DeviceLevel1State {
             .readback(ctx)
     }
 
+    pub(crate) fn color_destination(&self) -> ((&BufferHandle, u64), u32) {
+        let slot = self.published.as_ref().map_or(0, |(slot, _)| 1 - slot);
+        (
+            (&self.packed[slot], self.codec.packed_bytes),
+            self.codec.pack_groups / PACK_FAMILIES,
+        )
+    }
+
     pub(crate) fn encode_candidate(
         &mut self,
         ctx: &mut GpuContext,
         updated_rows: &BufferHandle,
         hard_clip: Option<HardSizeClip>,
         noise_amplitude: f32,
+        cancel: &CancelToken,
+    ) -> Result<EncodedLevel1Candidate<'_>, DomainError> {
+        self.encode_update(ctx, updated_rows, hard_clip, noise_amplitude, false, cancel)
+    }
+
+    pub(crate) fn encode_update(
+        &mut self,
+        ctx: &mut GpuContext,
+        updated_rows: &BufferHandle,
+        hard_clip: Option<HardSizeClip>,
+        noise_amplitude: f32,
+        color_packed: bool,
         cancel: &CancelToken,
     ) -> Result<EncodedLevel1Candidate<'_>, DomainError> {
         cancel.check()?;
@@ -286,7 +309,12 @@ impl DeviceLevel1State {
         let validation = (&status, STATUS_BYTES);
         let count = codec.layout.count as u32;
         dispatch_bound(ctx, "validate", &params, rows, validation, count, hard_clip)?;
-        dispatch_bound(ctx, "pack", &params, rows, packed, codec.pack_groups, None)?;
+        let (entry, groups) = if color_packed {
+            ("pack_geometry", codec.pack_groups / PACK_FAMILIES * 4)
+        } else {
+            ("pack", codec.pack_groups)
+        };
+        dispatch_bound(ctx, entry, &params, rows, packed, groups, None)?;
         dispatch_bound(ctx, "unpack", &params, packed, rows, count, hard_clip)?;
         dispatch_bound(ctx, "validate", &params, rows, validation, count, hard_clip)?;
         Ok(EncodedLevel1Candidate {

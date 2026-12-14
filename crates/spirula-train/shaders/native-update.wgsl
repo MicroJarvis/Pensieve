@@ -373,6 +373,9 @@ fn update_device_color_coefficient(id: u32, chunk_row: u32, column: u32) -> bool
     let color_source = chunk_row * (dim - 5u);
     let index = select(column - 5u, column - 8u, column < 14u);
     let gradient = bitcast<f32>(color_gradients[color_source + index]);
+    return update_color_value(id, column, gradient);
+}
+fn update_color_value(id:u32, column:u32, gradient:f32) -> bool {
     let valid = store_plain_color_coefficient(id, column, word(0u), word(1u), word(3u), gradient);
     return finite(gradient) && valid;
 }
@@ -381,7 +384,11 @@ fn update_device_gradient_geometry(chunk_row: u32, color_precomputed: bool) {
     let id = word(31u) + chunk_row;
     dim = word(2u);
     let color_source = chunk_row * (dim - 5u);
-    if !load_device_gradients(id, color_source) {
+    let valid = load_device_gradients(id, color_source);
+    finish_geometry(id, chunk_row, color_precomputed, valid);
+}
+fn finish_geometry(id:u32, chunk_row:u32, color_precomputed:bool, gradients_valid:bool) {
+    if !gradients_valid {
         output[window_publication_row(id) + 1u] = 0x7fc00000u;
         return;
     }
@@ -412,14 +419,21 @@ fn load_device_gradients(id: u32, color_source: u32) -> bool {
     let pose_source = 16u * id;
     var valid = projection_gradients[pose_source + 15u] == 0u;
     for (var axis = 0u; axis < 3u; axis++) {
-        let rgb = bitcast<f32>(color_gradients[color_source + axis]);
-        let direction = bitcast<f32>(color_gradients[color_source + 6u + axis]);
-        let mean = bitcast<f32>(projection_gradients[pose_source + axis]) + direction;
-        valid = valid && finite(rgb) && finite(direction) && finite(mean);
-        r[dim + axis] = mean;
+        r[dim + axis] = bitcast<f32>(projection_gradients[pose_source + axis]);
     }
     for (var column = 3u; column < 11u; column++) {
         r[dim + column] = bitcast<f32>(projection_gradients[pose_source + column + 1u]);
+    }
+    return merge_color_direction(color_source, valid);
+}
+fn merge_color_direction(color_source:u32, pose_valid:bool) -> bool {
+    var valid = pose_valid;
+    for (var axis = 0u; axis < 3u; axis++) {
+        let rgb = bitcast<f32>(color_gradients[color_source + axis]);
+        let direction = bitcast<f32>(color_gradients[color_source + 6u + axis]);
+        let mean = r[dim + axis] + direction;
+        valid = valid && finite(rgb) && finite(direction) && finite(mean);
+        r[dim + axis] = mean;
     }
     return valid;
 }

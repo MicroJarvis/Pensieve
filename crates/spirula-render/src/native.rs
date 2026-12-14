@@ -859,8 +859,13 @@ pub struct NativeModelGradients {
     model_identity: NativeModelIdentity,
 }
 
+enum ProjectionOutput {
+    Dense(spirula_gpu::BufferHandle),
+    Deferred(crate::gpu_projection_vjp::DeferredProjection),
+}
+
 pub struct EncodedProjectionGradients {
-    output: spirula_gpu::BufferHandle,
+    output: ProjectionOutput,
     rows: usize,
     model_identity: NativeModelIdentity,
     raster_validation: Option<crate::gpu_raster_vjp::DeferredRasterValidation>,
@@ -897,6 +902,43 @@ impl EncodedProjectionGradients {
         self.raster_validation.as_ref()
     }
 
+    /// Retained inputs for a single consumer of the resident slot.
+    pub fn deferred_inputs(
+        &self,
+        source: u64,
+    ) -> Option<impl Iterator<Item = (&spirula_gpu::BufferHandle, u64)>> {
+        let ProjectionOutput::Deferred(data) = &self.output else {
+            return None;
+        };
+        (source == data.source).then(|| {
+            std::iter::once((&data.raster.0, data.raster.1))
+                .chain(data.slots.iter().map(|(handle, size)| (handle, *size)))
+        })
+    }
+
+    pub fn update_input(
+        &self,
+        ctx: &GpuContext,
+        rows: usize,
+        identity: NativeModelIdentity,
+        source: u64,
+    ) -> Result<(&spirula_gpu::BufferHandle, u64), DomainError> {
+        if let ProjectionOutput::Deferred(data) = &self.output {
+            if rows != self.rows
+                || identity != self.model_identity
+                || data.source != source
+                || data.camera.context_id() != ctx.id()
+                || data.camera.generation() != ctx.generation()
+            {
+                return Err(color_error(
+                    "deferred projection differs from resident slot",
+                ));
+            }
+            return Ok((&data.camera, 128));
+        }
+        self.binding(ctx, rows, identity)
+    }
+
     /// Dense source-indexed FP32 rows with shader validation status in word 15.
     pub fn binding(
         &self,
@@ -904,16 +946,19 @@ impl EncodedProjectionGradients {
         rows: usize,
         model_identity: NativeModelIdentity,
     ) -> Result<(&spirula_gpu::BufferHandle, u64), DomainError> {
+        let ProjectionOutput::Dense(output) = &self.output else {
+            return Err(color_error("projection is deferred"));
+        };
         if self.rows != rows
             || self.model_identity != model_identity
-            || self.output.context_id() != ctx.id()
-            || self.output.generation() != ctx.generation()
+            || output.context_id() != ctx.id()
+            || output.generation() != ctx.generation()
         {
             return Err(color_error(
                 "queued projection gradients differ from resident step",
             ));
         }
-        Ok((&self.output, self.rows as u64 * 64))
+        Ok((output, self.rows as u64 * 64))
     }
 }
 
@@ -2027,6 +2072,7 @@ impl NativeRenderer {
             None,
             None,
             false,
+            false,
         )
     }
 
@@ -2052,6 +2098,7 @@ impl NativeRenderer {
             Some(observe),
             None,
             None,
+            false,
             false,
         )
     }
@@ -2194,6 +2241,7 @@ impl NativeRenderer {
             Some(observe),
             None,
             false,
+            false,
         )
         .map(|(gradients, queued)| (gradients, queued.colors))
     }
@@ -2233,6 +2281,31 @@ impl NativeRenderer {
         raw_score: Option<(DensifyAccumMode, Option<&mut [f32]>)>,
         defer_raster_validation: bool,
     ) -> Result<(NativeModelGradients, QueuedTrainingGradients), DomainError> {
+        Self::encode_resident_update_inputs(
+            ctx,
+            source,
+            state,
+            pixels,
+            options,
+            cancel,
+            raw_score,
+            defer_raster_validation,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_resident_update_inputs(
+        ctx: &mut GpuContext,
+        source: &NativeRenderRequest<'_>,
+        state: &NativeTrainingForwardState,
+        pixels: RasterPixelGradients<'_>,
+        options: NativeRenderOptions,
+        cancel: &CancelToken,
+        raw_score: Option<(DensifyAccumMode, Option<&mut [f32]>)>,
+        defer_raster_validation: bool,
+        defer_projection: bool,
+    ) -> Result<(NativeModelGradients, QueuedTrainingGradients), DomainError> {
         Self::backward_gpu_training_pixels(
             ctx,
             source,
@@ -2244,6 +2317,7 @@ impl NativeRenderer {
             None::<fn(&[SourceGradient]) -> Result<(), DomainError>>,
             raw_score,
             defer_raster_validation,
+            defer_projection,
         )
     }
 
@@ -2259,6 +2333,7 @@ impl NativeRenderer {
         observe: Option<impl FnOnce(&[SourceGradient]) -> Result<(), DomainError>>,
         raw_score: Option<(DensifyAccumMode, Option<&mut [f32]>)>,
         defer_raster_validation: bool,
+        defer_projection: bool,
     ) -> Result<(NativeModelGradients, QueuedTrainingGradients), DomainError> {
         let mut queued = QueuedTrainingGradients::default();
         if queue_color {
@@ -2280,6 +2355,7 @@ impl NativeRenderer {
             queue_color.then_some(&mut queued),
             raw_score,
             defer_raster_validation,
+            defer_projection,
         )?;
         Ok((grads, queued))
     }
@@ -2299,6 +2375,7 @@ impl NativeRenderer {
         mut queued: Option<&mut QueuedTrainingGradients>,
         raw_score: Option<(DensifyAccumMode, Option<&mut [f32]>)>,
         defer_raster_validation: bool,
+        defer_projection: bool,
     ) -> Result<NativeModelGradients, DomainError> {
         cancel.check()?;
         let bounds = NativeRenderBounds::for_request(
@@ -2389,13 +2466,20 @@ impl NativeRenderer {
                 seed_pose_gradients(source, frame.model_identity, &geometry, bounds, cancel)?
             }
             TrainingRasterAdjoints::Device(raster) => {
-                let output = GpuProjectionVjp::encode_device_raster(
-                    ctx,
-                    raster,
-                    source.device_rows.expect("resident raster model rows"),
-                    projection_options,
-                    cancel,
-                )?;
+                let rows = source.device_rows.expect("resident raster model rows");
+                let output = if defer_projection {
+                    ProjectionOutput::Deferred(GpuProjectionVjp::defer_projection(
+                        ctx, raster, rows, cancel,
+                    )?)
+                } else {
+                    ProjectionOutput::Dense(GpuProjectionVjp::encode_device_raster(
+                        ctx,
+                        raster,
+                        rows,
+                        projection_options,
+                        cancel,
+                    )?)
+                };
                 queued
                     .as_mut()
                     .expect("resident raster gradient consumer")

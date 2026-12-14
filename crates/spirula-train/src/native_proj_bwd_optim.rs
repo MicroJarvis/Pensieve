@@ -14,7 +14,7 @@
 //!   time when both are on; Rust keeps the requested flags truthful and does
 //!   not silently flip them.
 //!
-//! FT policy (first-training-milestone): accept requested `fused=true` and
+//! By default accept requested `fused=true` and
 //! execute the explicit split path (projection VJP, then optimizer). For
 //! working FP32 3dgs that path is the mathematical equivalent of FPBO when
 //! world grads are materialized; it is not a silent config rewrite and does
@@ -57,8 +57,8 @@ impl ProjBwdOptimExecutionReport {
 pub fn resolve_proj_bwd_optim_execution(config: &TrainConfig) -> ProjBwdOptimExecutionReport {
     ProjBwdOptimExecutionReport {
         requested_fused: config.use_fused_proj_bwd_optim,
-        // Working FP32 owner always materializes world grads and runs the
-        // existing split projection-bwd + lifecycle Adam path.
+        // Admission and Started precede the first resident slot. A warm step
+        // can only select an experiment during a diagnostic capture.
         executed: EXPLICIT_SPLIT_PROJ_BWD_OPTIM,
     }
 }
@@ -66,6 +66,18 @@ pub fn resolve_proj_bwd_optim_execution(config: &TrainConfig) -> ProjBwdOptimExe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c10_q1_start_is_split_before_resident_admission() {
+        let report = resolve_proj_bwd_optim_execution(&TrainConfig {
+            quantization_level: 1,
+            use_fused_proj_bwd_optim: true,
+            ..Default::default()
+        });
+        assert!(report.requested_fused);
+        assert_eq!(report.executed, EXPLICIT_SPLIT_PROJ_BWD_OPTIM);
+        assert!(!report.difference_note().contains("timing"));
+    }
 
     #[test]
     fn fused_request_keeps_flag_and_reports_explicit_split() {

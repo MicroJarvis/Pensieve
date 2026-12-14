@@ -576,6 +576,68 @@ impl NativeFp32Optimizer {
         result
     }
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum Fusion {
+    #[default]
+    Split,
+    Geometry,
+    Color,
+    Both,
+}
+
+impl Fusion {
+    pub(crate) fn requested() -> Self {
+        match std::env::var("SPIRULA_GPU_FUSION").as_deref() {
+            Ok("geometry") => Self::Geometry,
+            Ok("color") => Self::Color,
+            Ok("both") => Self::Both,
+            _ => Self::Split,
+        }
+    }
+    pub(crate) fn admit(
+        self,
+        step: crate::NativeStepSchedule,
+        views: usize,
+        ready: bool,
+        bindings: u32,
+    ) -> Self {
+        if !ready
+            || views != 1
+            || !step.use_fused_proj_bwd_optim
+            || step.quantization_level != 1
+            || step.update.color_trust
+            || bindings < 7
+        {
+            Self::Split
+        } else {
+            self
+        }
+    }
+    pub(crate) fn geometry(self) -> bool {
+        matches!(self, Self::Geometry | Self::Both)
+    }
+    pub(crate) fn color(self) -> bool {
+        matches!(self, Self::Color | Self::Both)
+    }
+}
+
+const COLOR: &str = concat!(
+    include_str!("../shaders/color-pack.inc"),
+    include_str!("../shaders/pack-family.inc")
+);
+const POSE: &str = include_str!("../shaders/projection-adam.inc");
+pub(crate) const FUSION_SCRATCH: u64 =
+    2 * (COLOR.len() + POSE.len() + spirula_render::GpuProjectionVjp::ROW_WGSL.len()) as u64;
+pub(crate) fn update_shader(entry: &str) -> String {
+    match entry {
+        "native_color_pack" => [WGSL, COLOR].concat(),
+        "native_projection_adam" | "native_projection_compact_adam" => {
+            [WGSL, POSE, spirula_render::GpuProjectionVjp::ROW_WGSL].concat()
+        }
+        _ => WGSL.to_owned(),
+    }
+}
+
 fn label(kind: &str, name: &str) -> ResourceLabel {
     ResourceLabel::parse(&format!("spirula:train:{kind}:{name}")).expect("label")
 }

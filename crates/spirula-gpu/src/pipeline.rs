@@ -608,7 +608,9 @@ impl GpuContext {
                                         ty: wgpu::BufferBindingType::Storage {
                                             read_only: !matches!(
                                                 desc.entry_point.as_str(),
-                                                "composite_saved" | "composite_saved_macro"
+                                                "composite_saved"
+                                                    | "composite_saved_macro"
+                                                    | "native_color_pack"
                                             ) && desc.entry_point
                                                 != "projection_device_metadata"
                                                 && desc.entry_point
@@ -650,7 +652,39 @@ impl GpuContext {
                                     },
                                     count: None,
                                 },
-                            ][..if matches!(
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 6,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 7,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                            ][..if header.name == "native-update"
+                                && desc.entry_point == "native_projection_compact_adam"
+                            {
+                                8
+                            } else if header.name == "native-update"
+                                && desc.entry_point == "native_projection_adam"
+                            {
+                                7
+                            } else if header.name == "native-update"
+                                && desc.entry_point == "native_color_pack"
+                            {
+                                5
+                            } else if matches!(
                                 (header.name.as_str(), desc.entry_point.as_str()),
                                 (
                                     "native-update",
@@ -1835,7 +1869,7 @@ impl GpuContext {
             || key.bind_layout_version != 1
             || !matches!(
                 key.entry_point.as_str(),
-                "pack" | "unpack" | "validate" | "validate_refined"
+                "pack" | "pack_geometry" | "unpack" | "validate" | "validate_refined"
             )
         {
             return Err(inp(
@@ -2050,6 +2084,42 @@ impl GpuContext {
         )
     }
 
+    /// One workgroup per Q1 block, or one invocation per geometry row.
+    pub fn dispatch_native_fusion(
+        &mut self,
+        pipeline: &ComputePipelineHandle,
+        params: &BufferHandle,
+        current: (&BufferHandle, u64),
+        candidate: (&BufferHandle, u64),
+        inputs: &[(&BufferHandle, u64)],
+        items: u32,
+    ) -> Result<(), DomainError> {
+        self.require_live_for_pipeline()?;
+        let key = pipeline.key();
+        if key.shader_name != "native-update"
+            || key.shader_version != 1
+            || key.bind_layout_version != 1
+            || !matches!(
+                (key.entry_point.as_str(), inputs.len()),
+                ("native_color_pack", 2)
+                    | ("native_projection_adam", 4)
+                    | ("native_projection_compact_adam", 5)
+            )
+        {
+            return Err(inp("invalid fusion bindings", "pipeline"));
+        }
+        self.dispatch_render_buffers(
+            pipeline,
+            params,
+            current.0,
+            candidate.0,
+            current.1,
+            candidate.1,
+            items,
+            inputs,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_native_update_device_gradients(
         &mut self,
@@ -2151,7 +2221,12 @@ impl GpuContext {
         let color_dispatch = pipeline.key().shader_name == "native-update"
             && pipeline.key().entry_point == "native_update_device_color";
         let level1_pack = pipeline.key().shader_name == "native-level1-codec"
-            && pipeline.key().entry_point == "pack";
+            && matches!(
+                pipeline.key().entry_point.as_str(),
+                "pack" | "pack_geometry"
+            )
+            || (pipeline.key().shader_name == "native-update"
+                && pipeline.key().entry_point == "native_color_pack");
         let groups = if color_dispatch {
             invocations.div_ceil(4)
         } else if tile_dispatch || level1_pack {
@@ -2225,7 +2300,7 @@ impl GpuContext {
         led.ensure_live(output.context_id(), output.generation())?;
 
         validate_affine_buffers(&led, params_buf, input, output, 4)?;
-        let mut metadata_bindings = [const { None }; 3];
+        let mut metadata_bindings = [const { None }; 5];
         for (index, &(buffer, bytes)) in metadata.iter().enumerate() {
             led.ensure_live(buffer.context_id(), buffer.generation())?;
             if [params_buf.id(), input.id(), output.id()].contains(&buffer.id())

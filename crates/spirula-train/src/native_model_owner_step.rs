@@ -351,6 +351,8 @@ pub struct NativeModelOwnerStep {
     #[cfg(test)]
     q1_chain_override: Option<bool>,
     #[cfg(test)]
+    fusion_override: Option<crate::gpu_native_update::Fusion>,
+    #[cfg(test)]
     next_appearance_vjp: Option<(
         AppearanceVjpPolicy,
         crate::gpu_appearance_forward::TestAppearanceFault,
@@ -1658,6 +1660,8 @@ impl NativeModelOwnerStep {
             next_appearance_fault: None,
             #[cfg(test)]
             q1_chain_override: None,
+            #[cfg(test)]
+            fusion_override: None,
             #[cfg(test)]
             next_appearance_vjp: None,
             #[cfg(test)]
@@ -3271,7 +3275,7 @@ impl NativeModelOwnerStep {
                         &mut self.lifecycle,
                         &mut stage.grad,
                         stage.queued_colors.as_deref(),
-                        stage.queued_projection.as_ref(),
+                        stage.queued_projection.as_ref().map(|p| (p, stage.fusion)),
                         &stage.radii,
                         stage.device_radii.as_ref(),
                         self.deferred_optimizer_publication && self.deficit.is_none(),
@@ -3875,6 +3879,7 @@ impl NativeModelOwnerStep {
             options.forward.composite.max_host_bytes.min(render_host);
         let mut queued_colors = None;
         let mut queued_projection = None;
+        let mut fusion = crate::gpu_native_update::Fusion::Split;
         let mut fused_raw_score = None;
         let mut device_radii = None;
         let mut deferred_loss = None;
@@ -4815,7 +4820,28 @@ impl NativeModelOwnerStep {
                     None
                 };
                 let (grad, colors) = if device_raster {
-                    let (grad, queued) = NativeRenderer::encode_resident_training_backward(
+                    let requested = crate::gpu_native_update::Fusion::requested();
+                    #[cfg(test)]
+                    let requested = self.fusion_override.unwrap_or(requested);
+                    // Only a complete single-frame backward can be consumed by this update.
+                    // The resident slot remains immutable until the candidate is validated.
+                    fusion = requested.admit(
+                        step_schedule,
+                        self.native_sampler.batch_size(),
+                        // ResidentScore::encode consumes the old opacity after Adam,
+                        // including non-growth steps in the scoring window.
+                        !tracks_refinement_scores
+                            && ctx.stage_timing_active()
+                            && pending_appearance.is_some()
+                            && device_appearance_loss
+                            && defer_raster_validation
+                            && forward.device_radii().is_some()
+                            && ctx.supports_native_update_device_color(count as u32)
+                            && layout.basis().row_floats() <= 61,
+                        ctx.report()
+                            .map_or(0, |r| r.device_limits.max_storage_buffers_per_shader_stage),
+                    );
+                    let (grad, queued) = NativeRenderer::encode_resident_update_inputs(
                         ctx,
                         &request,
                         &forward,
@@ -4829,6 +4855,7 @@ impl NativeModelOwnerStep {
                             )
                         }),
                         defer_raster_validation,
+                        fusion.geometry(),
                     )?;
                     if device_appearance_loss && queued.projection.is_none() {
                         return Err(err(
@@ -5351,6 +5378,7 @@ impl NativeModelOwnerStep {
             grad,
             queued_colors,
             queued_projection,
+            fusion,
             radii,
             device_radii,
             update_host,
@@ -5576,6 +5604,7 @@ struct FrameAdjoints {
     grad: spirula_render::NativeModelGradients,
     queued_colors: Option<Vec<spirula_render::EncodedViewColorChunk>>,
     queued_projection: Option<spirula_render::EncodedProjectionGradients>,
+    fusion: crate::gpu_native_update::Fusion,
     radii: Vec<f32>,
     device_radii: Option<spirula_render::EncodedProjectionRadii>,
     update_host: u64,
@@ -7205,25 +7234,12 @@ mod ablation_tests {
         assert_q1_device_chain(true);
     }
 
-    fn assert_q1_device_chain(batched: bool) {
-        use crate::gpu_appearance_forward::TestAppearanceFault;
-        let request = CapabilityRequest::diagnose_default();
-        let mut ctx = match GpuContext::open(&request) {
-            Ok(ctx) => ctx,
-            Err(error) => {
-                assert!(
-                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
-                    "{error:?}"
-                );
-                return;
-            }
-        };
-        let cancel = CancelToken::new();
+    fn q1_fixture(cancel: &CancelToken) -> (PreparedDataset, TrainConfig) {
         let mut parsed = dataset();
         for point in &mut parsed.points.points {
             point.xyz[2] += 2.0;
         }
-        let prepared = PreparedDataset::prepare(parsed, &cancel).unwrap();
+        let prepared = PreparedDataset::prepare(parsed, cancel).unwrap();
         let config = TrainConfig {
             quantization_level: 1,
             use_fused_proj_bwd_optim: true,
@@ -7239,6 +7255,203 @@ mod ablation_tests {
             noise_lr_final: 0.0,
             ..owner_config()
         };
+        (prepared, config)
+    }
+
+    fn replay_q1_owner(
+        reference: &mut NativeModelOwnerStep,
+        device: &NativeModelOwnerStep,
+        packed: &[u8],
+        cancel: &CancelToken,
+    ) {
+        reference.model = device.model.stage_refinement(cancel).unwrap();
+        reference.lifecycle = device.lifecycle.stage_refinement(cancel).unwrap();
+        (reference.native_sampler, reference.sampler, reference.trace) =
+            device.sampler_snapshot(u64::MAX, cancel).unwrap().restore();
+        reference.quant_storage = Some(
+            Level1QuantStorage::from_device_packed(
+                device.quant_storage.as_ref().unwrap().layout(),
+                packed,
+                cancel,
+            )
+            .unwrap(),
+        );
+        reference
+            .refinement_score
+            .clone_from(&device.refinement_score);
+        assert!(device.published_raster_score.is_none());
+        reference
+            .published_raw_score_map
+            .clone_from(&device.published_raw_score_map);
+        reference.published_raw_score = device.published_raw_score;
+        let source = device.appearance.as_ref().unwrap();
+        let destination = reference.appearance.as_mut().unwrap();
+        destination.ppisp_params.clone_from(&source.ppisp_params);
+        destination.ppisp_accum.clone_from(&source.ppisp_accum);
+        destination.grid.clone_from(&source.grid);
+        destination.grid_accum.clone_from(&source.grid_accum);
+    }
+
+    #[test]
+    fn owner_c10_fusion_matches_split() {
+        use crate::gpu_appearance_forward::TestAppearanceFault;
+        use crate::gpu_native_update::Fusion;
+        let request = CapabilityRequest::diagnose_default();
+        let mut ctx = match GpuContext::open(&request) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let (prepared, mut config) = q1_fixture(&cancel);
+        // Exercise positive fusion with no pending old-slot score reader.
+        config.refine_every = 0;
+        for (name, policy) in [
+            ("Save", AppearanceVjpPolicy::Save),
+            ("Replay", AppearanceVjpPolicy::Replay),
+        ] {
+            let capability = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+            let make_owner = || {
+                let mut owner = NativeModelOwnerStep::try_new(
+                    plan_for(&prepared, config.clone(), capability.clone()),
+                    config.clone(),
+                    prepared.clone(),
+                    BoundedLoaderConfig {
+                        seed: 42,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    &cancel,
+                )
+                .unwrap();
+                owner.enable_configured_refinement().unwrap();
+                owner.enable_deferred_optimizer_publication();
+                owner.q1_chain_override = Some(false);
+                owner
+            };
+            let mut device = make_owner();
+            device.enable_batched_device_steps();
+            let mut device_resident = None;
+            device.next_appearance_vjp = Some((policy, TestAppearanceFault::Observe));
+            device
+                .execute_resident_gpu(&mut device_resident, &mut ctx, &cancel)
+                .unwrap();
+            let frozen = device_resident
+                .as_ref()
+                .unwrap()
+                .test_device_state(&mut ctx);
+            let mut split = None;
+            for mode in [Fusion::Split, Fusion::Color, Fusion::Geometry, Fusion::Both] {
+                let mut reference = make_owner();
+                reference.enable_batched_device_steps();
+                reference.q1_chain_override = Some(true);
+                reference.fusion_override = Some(mode);
+                replay_q1_owner(&mut reference, &device, &frozen.1, &cancel);
+                let mut reference_resident =
+                    Some(device_resident.as_ref().unwrap().test_replay_slot());
+                if mode == Fusion::Both {
+                    let sampler = reference.sampler.clone();
+                    let life = reference.lifecycle.owner_fingerprint();
+                    ctx.start_stage_timing().unwrap();
+                    reference.next_appearance_vjp = Some((policy, TestAppearanceFault::Submit));
+                    let failure = reference
+                        .execute_resident_gpu(&mut reference_resident, &mut ctx, &cancel)
+                        .unwrap_err();
+                    assert_eq!(failure.code(), ErrorCode::SubmitFailed);
+                    ctx.finish_stage_timing().unwrap();
+                    assert_eq!(reference.sampler, sampler);
+                    assert_eq!(reference.lifecycle.owner_fingerprint(), life);
+                    assert_eq!(
+                        reference_resident
+                            .as_ref()
+                            .unwrap()
+                            .test_device_state(&mut ctx),
+                        frozen
+                    );
+                }
+                reference.next_appearance_vjp = Some((policy, TestAppearanceFault::Observe));
+                ctx.start_stage_timing().unwrap();
+                let result = reference
+                    .execute_resident_gpu(&mut reference_resident, &mut ctx, &cancel)
+                    .unwrap();
+                let timing = ctx.finish_stage_timing().unwrap();
+                eprintln!("{name} {mode:?}: {:?}", timing.stages.keys());
+                assert_eq!(
+                    timing.stages.contains_key("projection_adam"),
+                    mode.geometry()
+                );
+                assert_eq!(
+                    timing
+                        .stages
+                        .contains_key("projection_backward_device_raster"),
+                    !mode.geometry()
+                );
+                assert_eq!(timing.stages.contains_key("color_adam_pack"), mode.color());
+                let (rows, packed) = reference_resident
+                    .as_ref()
+                    .unwrap()
+                    .test_device_state(&mut ctx);
+                assert_eq!(
+                    device_resident
+                        .as_ref()
+                        .unwrap()
+                        .test_device_state(&mut ctx),
+                    frozen
+                );
+                let expected =
+                    split.get_or_insert_with(|| (rows.clone(), packed.clone(), result.loss_value));
+                assert_eq!(result.loss_value, expected.2);
+                assert_eq!(
+                    (rows.len(), packed.len()),
+                    (expected.0.len(), expected.1.len())
+                );
+                let mut max_error = 0.0_f32;
+                for (i, (a, b)) in rows
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(expected.0.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    if i < 48 * reference.model.layout().count() && matches!(i % 48, 45 | 46) {
+                        assert_eq!(a, b);
+                    }
+                    let diff = (f32::from_le_bytes(*a) - f32::from_le_bytes(*b)).abs();
+                    assert!(a == b || diff <= 2e-5, "{mode:?} word {i} error={diff}");
+                    max_error = max_error.max(diff);
+                }
+                eprintln!(
+                    "{name} {mode:?} max row error={max_error:e} Q1 differing bytes={}",
+                    packed
+                        .iter()
+                        .zip(&expected.1)
+                        .filter(|(a, b)| a != b)
+                        .count()
+                );
+            }
+        }
+    }
+
+    fn assert_q1_device_chain(batched: bool) {
+        use crate::gpu_appearance_forward::TestAppearanceFault;
+        let request = CapabilityRequest::diagnose_default();
+        let mut ctx = match GpuContext::open(&request) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let (prepared, config) = q1_fixture(&cancel);
         for (name, policy) in [
             ("Save", AppearanceVjpPolicy::Save),
             ("Replay", AppearanceVjpPolicy::Replay),
@@ -7276,34 +7489,7 @@ mod ablation_tests {
                 .unwrap()
                 .test_device_state(&mut ctx);
             let mut reference = make_owner();
-            reference.model = device.model.stage_refinement(&cancel).unwrap();
-            reference.lifecycle = device.lifecycle.stage_refinement(&cancel).unwrap();
-            (reference.native_sampler, reference.sampler, reference.trace) = device
-                .sampler_snapshot(u64::MAX, &cancel)
-                .unwrap()
-                .restore();
-            reference.quant_storage = Some(
-                Level1QuantStorage::from_device_packed(
-                    device.quant_storage.as_ref().unwrap().layout(),
-                    &frozen.1,
-                    &cancel,
-                )
-                .unwrap(),
-            );
-            reference
-                .refinement_score
-                .clone_from(&device.refinement_score);
-            assert!(device.published_raster_score.is_none());
-            reference
-                .published_raw_score_map
-                .clone_from(&device.published_raw_score_map);
-            reference.published_raw_score = device.published_raw_score;
-            let source = device.appearance.as_ref().unwrap();
-            let destination = reference.appearance.as_mut().unwrap();
-            destination.ppisp_params.clone_from(&source.ppisp_params);
-            destination.ppisp_accum.clone_from(&source.ppisp_accum);
-            destination.grid.clone_from(&source.grid);
-            destination.grid_accum.clone_from(&source.grid_accum);
+            replay_q1_owner(&mut reference, &device, &frozen.1, &cancel);
             let mut reference_resident = Some(device_resident.as_ref().unwrap().test_replay_slot());
             let run = |ctx: &mut GpuContext,
                        owner: &mut NativeModelOwnerStep,
@@ -9174,6 +9360,21 @@ mod ablation_tests {
         discard_host_mirror: bool,
         appearance_vjp: Option<AppearanceVjpPolicy>,
     ) {
+        check_refinement_rebind(discard_host_mirror, appearance_vjp, false);
+    }
+
+    #[test]
+    fn c10_score_reader_keeps_batched_growth_on_split() {
+        for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+            check_refinement_rebind(true, Some(policy), true);
+        }
+    }
+
+    fn check_refinement_rebind(
+        discard_host_mirror: bool,
+        appearance_vjp: Option<AppearanceVjpPolicy>,
+        request_fusion: bool,
+    ) {
         let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
             Ok(ctx) => ctx,
             Err(error) => {
@@ -9256,6 +9457,10 @@ mod ablation_tests {
         let mut staged = make_owner(&config);
         let mut staged_ctx = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();
         owner.enable_deferred_optimizer_publication();
+        if request_fusion {
+            owner.enable_batched_device_steps();
+            owner.fusion_override = Some(crate::gpu_native_update::Fusion::Both);
+        }
         let mut state: Option<ResidentState> = None;
         let mut prior_count = 255;
         let mut max_score_delta = 0.0_f32;
@@ -9396,6 +9601,18 @@ mod ablation_tests {
                     timing.stages.contains_key("appearance_export_raster"),
                     step > 0
                 );
+                // Scoring is ongoing even between growth boundaries.
+                assert!(!timing.stages.contains_key("projection_adam"));
+                assert!(!timing.stages.contains_key("color_adam_pack"));
+                if step > 0 {
+                    assert!(
+                        timing
+                            .stages
+                            .contains_key("projection_backward_device_raster")
+                    );
+                    assert!(timing.stages.contains_key("adam_update_geometry_publish"));
+                    assert!(timing.stages.contains_key("adam_update_color"));
+                }
             }
             let expected = staged.execute_gpu(&mut staged_ctx, &cancel).unwrap();
             assert_eq!(result.refinement, expected.refinement, "step {step}");
@@ -10245,7 +10462,7 @@ mod ablation_tests {
                 &mut resumed.lifecycle,
                 &mut stage.grad,
                 stage.queued_colors.as_deref(),
-                stage.queued_projection.as_ref(),
+                stage.queued_projection.as_ref().map(|p| (p, stage.fusion)),
                 &stage.radii,
                 stage.device_radii.as_ref(),
                 true,

@@ -258,6 +258,10 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
             "native_update" | "native_update_device_radii" | "native_update_device_gradients",
         ) => Some("adam_update"),
         ("native-update", "native_update_device_color") => Some("adam_update_color"),
+        ("native-update", "native_projection_adam" | "native_projection_compact_adam") => {
+            Some("projection_adam")
+        }
+        ("native-update", "native_color_pack") => Some("color_adam_pack"),
         ("native-update", "native_update_device_geometry") => Some("adam_update_geometry_publish"),
         ("native-update", "native_read_step") => Some("adam_publish"),
         ("native-update", "native_validate_publication") => Some("adam_validate_publication"),
