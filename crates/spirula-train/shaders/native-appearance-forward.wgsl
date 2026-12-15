@@ -482,9 +482,8 @@ fn horner_step(x: f32, p: vec2f, c: vec2f) -> vec2f {
     return vec2f(high, fma(x, p.y, c.y + error));
 }
 
-// 2^x, |x| <= 1/2, coefficients ln(2)^k / k!.
+// (2^x - 1) / x, |x| <= 1/2, coefficients ln(2)^k / k! starting at k=1.
 const EXP2_SERIES = array(
-    vec2f(1.0, 0.0),
     vec2f(0.6931471825, -1.904654323e-9),
     vec2f(0.2402265072, -2.277889544e-10),
     vec2f(0.05550410971, -1.045633365e-9),
@@ -499,14 +498,48 @@ const EXP2_SERIES = array(
 
 fn linear_exposure(exposure: f32) -> f32 {
     if exposure == 0.0 { return 1.0; }
-    if exposure < -126.0 || exposure >= 128.0 { return exp2(exposure); }
+    if exposure <= -150.0 { return 0.0; }
+    if exposure >= 128.0 { return exp2(exposure); }
     let exponent = round(exposure);
     let x = rounded(exposure - exponent);
-    var p = EXP2_SERIES[11];
-    for (var k = 10; k >= 0; k--) {
+    var p = EXP2_SERIES[10];
+    for (var k = 9; k >= 0; k--) {
         p = horner_step(x, p, EXP2_SERIES[k]);
     }
-    return rounded(ldexp(rounded(p.x + p.y), i32(exponent)));
+
+    // Keep the exact residual of 1 + product separate from the product
+    // tail. Adding them in f32 can erase which side of a midpoint we are
+    // on, turning a nonzero exposure regularizer into zero or vice versa.
+    let product = rounded(x * p.x);
+    var high = rounded(1.0 + product);
+    let tail = rounded(fma(x, p.y, fma(x, p.x, -product)));
+    let half_normal = select(0x1p-24f, 0x1p-25f, x < 0.0);
+    var half_ulp = half_normal;
+    var bits = bitcast<u32>(high);
+    if exposure < -126.0 {
+        // Round directly to a multiple of 2^-149. First rounding to a
+        // normal mantissa would introduce a second midpoint decision.
+        let shift = 149 + i32(exponent);
+        bits = u32(round(ldexp(high, shift)));
+        high = ldexp(f32(bits), -shift);
+        half_ulp = ldexp(0.5, -shift);
+    }
+    let residual = rounded(product - rounded(high - 1.0));
+
+    // The spacing below 1 is half that above 1. Measure the distance to
+    // the nearer midpoint before applying the tail. The CPU rounds to f64
+    // first, so within half a double ulp of the midpoint the subsequent
+    // f32 conversion chooses the even significand.
+    let lower = residual + tail < 0.0;
+    let gap = rounded(half_ulp + select(-residual, residual, lower));
+    let beyond = rounded(select(tail, -tail, lower) - gap);
+    let half_double_ulp = half_normal * 0x1p-29;
+    let tie = abs(beyond) <= half_double_ulp;
+    let use_neighbor = beyond > half_double_ulp || (tie && (bits & 1u) != 0u);
+    let neighbor = select(bits + 1u, bits - 1u, lower);
+    let mantissa = bitcast<f32>(select(bits, neighbor, use_neighbor));
+    if exposure < -126.0 { return mantissa; }
+    return rounded(ldexp(mantissa, i32(exponent)));
 }
 
 fn smooth_grad(x: f32, beta: f32) -> f32 {
@@ -550,6 +583,50 @@ fn latent_grad(sum: f32, nf: f32) -> f32 {
     return quotient(rounded(params.matrix_x.x * grad), 8.0 * nf);
 }
 
+// Metal may flush subnormal inputs. Express small nonnegative values in
+// units of 2^-149 using their bits, since 2^149 itself overflows f32.
+fn tiny_units(bits: u32) -> f32 {
+    if bits < 0x800000u { return f32(bits); }
+    return bitcast<f32>(bits + (149u << 23u));
+}
+
+fn add_units(bits: u32, increment: f32) -> u32 {
+    let units = rounded(tiny_units(bits) + increment);
+    if units < 0x1p23 { return u32(units); }
+    return bitcast<u32>(units) - (149u << 23u);
+}
+
+// Round a product to integral subnormal units before adding or dividing.
+// Use the product residual when the f32 multiplication lands on a tie.
+fn unit_product(a: f32, b: f32) -> f32 {
+    let units = rounded(a * b);
+    if units >= 0x1p23 { return units; }
+    let nearest = round(units);
+    if abs(units - nearest) == 0.5 {
+        let residual = fma(a, b, -units);
+        if residual > 0.0 { return ceil(units); }
+        if residual < 0.0 { return floor(units); }
+    }
+    return nearest;
+}
+
+fn exposure_ratio(weighted: f32, linear: f32, denominator: f32) -> f32 {
+    let bits = bitcast<u32>(linear);
+    if bits < bitcast<u32>(0x1p-100f) {
+        // A subnormal numerator can give a normal gradient after division
+        // by the clamped mean. Preserve the CPU's multiplication rounding.
+        let units = tiny_units(bits);
+        if abs(weighted) >= 0x1p23 {
+            let scaled = bitcast<f32>(bitcast<u32>(weighted) - (149u << 23u));
+            return quotient(rounded(scaled * units), denominator);
+        }
+        let product = unit_product(abs(weighted), units);
+        let magnitude = quotient(rounded(product * 0x1p-74), denominator);
+        return rounded(select(magnitude, -magnitude, weighted < 0.0) * 0x1p-75);
+    }
+    return quotient(rounded(weighted * linear), denominator);
+}
+
 fn ppisp_regularizer(i: u32) -> f32 {
     let n = params.image.x;
     let nf = f32(n);
@@ -561,14 +638,19 @@ fn ppisp_regularizer(i: u32) -> f32 {
         var sum = 0.0;
         for (var slot = 0u; slot < n; slot++) {
             let x = table[4u + slot * 9u];
-            sum = rounded(sum + select(x, linear_exposure(x), arithmetic));
+            let value = select(x, linear_exposure(x), arithmetic);
+            if arithmetic && max(sum, value) < 0x1p-100 {
+                sum = bitcast<f32>(add_units(bitcast<u32>(sum), tiny_units(bitcast<u32>(value))));
+            } else {
+                sum = rounded(sum + value);
+            }
         }
         let mean = quotient(sum, nf);
         if !arithmetic { return quotient(rounded(weight * smooth_grad(mean, 0.1)), nf); }
         let m = max(mean, 1e-20);
         let weighted = rounded(weight * exposure_mean_grad(m));
-        let numerator = rounded(weighted * linear_exposure(table[4u+i]));
-        return finite_or_zero(quotient(numerator, rounded(nf * m)));
+        let linear = linear_exposure(table[4u+i]);
+        return finite_or_zero(exposure_ratio(weighted, linear, rounded(nf * m)));
     }
     if params.matrix_x.x <= 0.0 { return 0.0; }
     let pair = (ch - 1u) / 2u;
@@ -604,34 +686,13 @@ fn grid_regularizer(i: u32, cell: u32) -> f32 {
     return finite_or_zero(g);
 }
 
-// Metal can flush a subnormal g*g to zero. Near underflow, work in units
-// of the smallest FP32 value (2^-149), including the old sum read as bits.
-// A square smaller than 2^-126 must round to an integer number of units
-// before addition. Resolve halfway products with the unrounded residual.
-fn square_units(g: f32) -> f32 {
-    let scaled = rounded(g * 0x1p74);
-    let square = rounded(scaled * scaled);
-    let units = rounded(2.0 * square);
-    if units >= 0x1p23 { return units; }
-    let nearest = round(units);
-    if abs(units - nearest) == 0.5 {
-        let residual = fma(scaled, scaled, -square);
-        if residual > 0.0 { return ceil(units); }
-        if residual < 0.0 { return floor(units); }
-    }
-    return nearest;
-}
-
 fn adagrad_sum(a: f32, g: f32) -> u32 {
     let bits = bitcast<u32>(a);
     if g == 0.0 { return bits; }
     // Above 2^-100 a subnormal addend is smaller than half an ulp.
     if bits < bitcast<u32>(0x1p-100f) && abs(g) < 0x1p-50 {
-        // Shift the exponent directly: 2^149 itself overflows an FP32 factor.
-        let old = select(bitcast<f32>(bits + (149u << 23u)), f32(bits), bits < 0x800000u);
-        let units = rounded(old + square_units(g));
-        if units < 0x1p23 { return u32(units); }
-        return bitcast<u32>(units) - (149u << 23u);
+        let square = unit_product(rounded(g * 0x1p74), rounded(g * 0x1p75));
+        return add_units(bits, square);
     }
     return bitcast<u32>(rounded(a + rounded(g*g)));
 }

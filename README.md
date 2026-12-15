@@ -86,9 +86,10 @@ regularization and AdaGrad on the GPU. Eligible batched warm steps read back
 zero appearance gradients. Total readback fell from 73,916 to 152 bytes with
 scoring and from 73,912 to 148 bytes in the ordinary control. Both use two
 submissions, waits and maps. Cold steps, including reentry after a save, report
-the host bridge. The second local candidate fixes PPISP cancellation and
-subnormal AdaGrad history. All six review cases and nine verification checks
-passed on Metal. Independent re-review is pending. Full-length T07 training
+the host bridge. The third local candidate corrects PPISP exposure rounding
+near FP32 midpoints and preserves subnormal exposures. All six original review
+cases, 702 boundary cases and nine verification checks passed on Metal.
+Independent re-review is pending. Full-length T07 training
 remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
