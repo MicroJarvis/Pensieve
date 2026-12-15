@@ -613,6 +613,7 @@ impl NativeModelOwnerStep {
                 &mut self.lifecycle,
                 self.quant_storage.as_mut(),
                 &mut self.refinement_score,
+                self.appearance.as_mut(),
                 NativeUpdateBudget {
                     max_host_bytes: host_left,
                     max_gpu_bytes: self.budgets.max_gpu_bytes,
@@ -2997,7 +2998,12 @@ impl NativeModelOwnerStep {
         cancel: &CancelToken,
     ) -> Result<StepOutputs, DomainError> {
         cancel.check()?;
-        self.discard_aux_step_staging();
+        if !resident
+            .as_ref()
+            .is_some_and(|s| s.as_ref().is_some_and(|s| s.appearance.is_some()))
+        {
+            self.discard_aux_step_staging();
+        }
         let retained = self.retained_step_owner_bytes()?;
         let loader_live = self.graph_stage_loader_live_bytes(frame)?;
         let host_left = self
@@ -3017,6 +3023,7 @@ impl NativeModelOwnerStep {
                 )
             })?;
         let resident_warm = resident.as_ref().is_some_and(|state| state.is_some());
+        let mut device_update = false;
         let result = (|| {
             let mut stage = self.differentiate_native_frame(
                 ctx.as_deref_mut(),
@@ -3042,7 +3049,8 @@ impl NativeModelOwnerStep {
             } else {
                 budget
             };
-            if stage.pending_appearance.is_none() {
+            device_update = stage.pending_appearance.is_some();
+            if !device_update {
                 let started = Instant::now();
                 self.prepare_aux_optim_step(cancel)?;
                 if self.appearance.is_some()
@@ -3295,7 +3303,7 @@ impl NativeModelOwnerStep {
                             .as_ref()
                             .map(|loss| (loss, &mut stage.loss)),
                         stage.pending_appearance.as_ref().map(|pending| {
-                            (pending, self.appearance.as_mut().expect("appearance"))
+                            (pending, self.appearance.as_ref().expect("appearance"))
                         }),
                         cancel,
                     )?;
@@ -3333,7 +3341,9 @@ impl NativeModelOwnerStep {
             })
         })();
         if result.is_ok() {
-            self.publish_aux_optim_step();
+            if !device_update {
+                self.publish_aux_optim_step();
+            }
         } else {
             if resident_warm && let Some(ctx) = ctx {
                 ctx.abandon_unsubmitted_pending();
@@ -4044,7 +4054,13 @@ impl NativeModelOwnerStep {
                         && self.config.quantization_level == 0
                         && training_tile_mask.is_none()
                         && crate::gpu_pixel_adjoint::supports_device_pixel_loss(extent, weights));
-                let batch_device_step = self.batch_device_steps && device_appearance_loss;
+                let batch_device_step =
+                    self.batch_device_steps && device_appearance_loss && !luma_bg;
+                if !batch_device_step && resident.is_some_and(|r| r.appearance.is_some()) {
+                    return Err(device_only_render_fallback(
+                        "appearance exit requires materialization",
+                    ));
+                }
                 if has_appearance {
                     ctx.record_stage_work_count(
                         if device_appearance_loss {
@@ -4146,7 +4162,11 @@ impl NativeModelOwnerStep {
                         let started = ctx.stage_timing_active().then(Instant::now);
                         let adjoint = crate::gpu_appearance_forward::device_appearance_frame(
                             ctx,
-                            (image, appearance_background),
+                            (
+                                image,
+                                appearance_background,
+                                resident.and_then(|r| r.appearance.as_ref()),
+                            ),
                             self.appearance.as_ref().expect("appearance"),
                             frame.frame_index,
                             (
@@ -7302,6 +7322,117 @@ mod ablation_tests {
     #[test]
     fn owner_c06_batches_q1_and_keeps_failed_candidates_private() {
         assert_q1_device_chain(true);
+    }
+
+    #[test]
+    fn owner_c14_rollback_after_device_update_and_reenter() {
+        use crate::gpu_appearance_forward::TestAppearanceFault;
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{e:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let (prepared, config) = q1_fixture(&cancel);
+        let capability = GpuCapabilitySnapshot::from_device_report(ctx.report().unwrap());
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan_for(&prepared, config.clone(), capability),
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        owner.enable_deferred_optimizer_publication();
+        owner.enable_batched_device_steps();
+        let mut resident = None;
+        for _ in 0..2 {
+            owner
+                .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+                .unwrap();
+        }
+        let snapshot = |s: &Option<ResidentState>, ctx: &mut GpuContext| {
+            s.as_ref()
+                .unwrap()
+                .appearance
+                .as_ref()
+                .unwrap()
+                .snapshot(ctx, &cancel)
+                .unwrap()
+        };
+        let prior = snapshot(&resident, &mut ctx);
+        let frozen = resident.as_ref().unwrap().test_device_state(&mut ctx);
+        let sampler = owner.sampler.clone();
+        let draws = owner.native_sampler.rng_draws();
+        let lifecycle = owner.lifecycle.owner_fingerprint();
+        let retained = ctx.resource_accounting().current_bytes;
+        for (fault, code) in [
+            (TestAppearanceFault::Budget, ErrorCode::AllocationFailed),
+            (TestAppearanceFault::Submit, ErrorCode::SubmitFailed),
+            (TestAppearanceFault::Timeout, ErrorCode::SubmitFailed),
+            (TestAppearanceFault::Map, ErrorCode::SubmitFailed),
+            (
+                TestAppearanceFault::InvalidPublication,
+                ErrorCode::IntegrityMismatch,
+            ),
+            (
+                TestAppearanceFault::InvalidGradient,
+                ErrorCode::ValueOutOfRange,
+            ),
+            (TestAppearanceFault::CancelCandidate, ErrorCode::Canceled),
+            (TestAppearanceFault::Cancel, ErrorCode::Canceled),
+        ] {
+            owner.next_appearance_vjp = Some((AppearanceVjpPolicy::Save, fault));
+            let err = owner
+                .execute_resident_gpu(&mut resident, &mut ctx, &CancelToken::new())
+                .unwrap_err();
+            assert_eq!(err.code(), code);
+            assert_eq!(owner.committed_trace_steps(), 2);
+            assert_eq!(owner.sampler, sampler);
+            assert_eq!(owner.native_sampler.rng_draws(), draws);
+            assert_eq!(owner.lifecycle.owner_fingerprint(), lifecycle);
+            assert_eq!(ctx.retained_submission_count(), 0);
+            assert_eq!(ctx.resource_accounting().current_bytes, retained);
+            assert_eq!(snapshot(&resident, &mut ctx), prior);
+            assert_eq!(
+                resident.as_ref().unwrap().test_device_state(&mut ctx),
+                frozen
+            );
+        }
+        owner
+            .materialize_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        let app = owner.appearance().unwrap();
+        let packed: Vec<_> = [
+            &app.ppisp_params,
+            &app.grid,
+            &app.ppisp_accum,
+            &app.grid_accum,
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        assert_eq!(prior, packed);
+        for _ in 0..2 {
+            owner
+                .execute_resident_gpu(&mut resident, &mut ctx, &cancel)
+                .unwrap();
+        }
+        assert_ne!(snapshot(&resident, &mut ctx), prior);
+        owner
+            .materialize_resident_gpu(&mut resident, &mut ctx, &cancel)
+            .unwrap();
+        assert_eq!(owner.committed_trace_steps(), 4);
     }
 
     fn q1_fixture(cancel: &CancelToken) -> (PreparedDataset, TrainConfig) {

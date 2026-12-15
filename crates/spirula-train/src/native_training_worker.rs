@@ -76,7 +76,8 @@ impl NativeTrainingWorker {
 
     /// Layout and logical step track committed steps. When residency is enabled,
     /// call `materialize_gpu_optimizer` before reading host parameters, moments,
-    /// per-splat visit counters or optimizer scores.
+    /// per-splat visit counters or optimizer scores. This includes the PPISP
+    /// and grid parameters and their AdaGrad accumulators.
     pub fn owner(&self) -> &NativeModelOwnerStep {
         &self.owner
     }

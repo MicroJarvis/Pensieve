@@ -30,8 +30,10 @@ config() {
             "${C00_MILLION_CONFIG:?T03 configuration with a million-row initial PLY}"
     else
         jq -n --arg dir "$run_dir" --arg name "$name" \
+            --arg scenario "$scenario" \
             '{schema_version:1,preset:"3dgs",quality:"medium",output_dir_prefix:$dir,
-              output_dir_name:$name,max_steps:30000,disable_viewer:true}'
+              output_dir_name:$name,max_steps:30000,disable_viewer:true}
+             | if $scenario=="ordinary" then .noise_lr=0 | .noise_lr_final=0 | .refine_every=0 else . end'
     fi
 }
 

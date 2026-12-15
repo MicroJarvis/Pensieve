@@ -140,6 +140,7 @@ pub(crate) struct ResidentState {
     level1: Option<DeviceLevel1State>,
     score: Option<ResidentScore>,
     spare_score: Option<BufferHandle>,
+    pub(crate) appearance: Option<crate::gpu_appearance_forward::DeviceAppearance>,
 }
 
 impl ResidentState {
@@ -162,7 +163,10 @@ impl ResidentState {
     }
 
     pub(crate) fn retained_gpu_bytes(&self) -> u64 {
-        2 * self.layout.slot_bytes()
+        self.appearance
+            .as_ref()
+            .map_or(0, |app| app.retained_bytes())
+            + 2 * self.layout.slot_bytes()
             + self
                 .level1
                 .as_ref()
@@ -178,6 +182,10 @@ impl ResidentState {
 
     pub(crate) fn materialization_host_bytes(&self, model: &ReferenceSplatModel) -> u64 {
         self.layout.packed
+            + self
+                .appearance
+                .as_ref()
+                .map_or(0, |app| app.retained_bytes() / 2)
             + self
                 .score
                 .as_ref()
@@ -329,7 +337,7 @@ impl ResidentState {
         deferred_loss: Option<(&DeferredPixelLoss, &mut f64)>,
         pending_appearance: Option<(
             &crate::gpu_appearance_forward::PendingAppearance,
-            &mut crate::NativeDefaultAppearance,
+            &crate::NativeDefaultAppearance,
         )>,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
@@ -501,11 +509,17 @@ impl ResidentState {
         } else {
             0
         };
+        let bind_scratch = pending_appearance
+            .filter(|_| state.as_ref().is_none_or(|s| s.appearance.is_none()))
+            .map_or(0, |(_, app)| {
+                crate::gpu_appearance_forward::DeviceAppearance::bind_scratch(app)
+            });
         let host_peak = host_payload
             .max(if combined { codec_offset } else { status_bytes })
             .max(layout.output_bytes(cold) * u64::from(cold))
             + age_bytes
             + refinement_scratch
+            + bind_scratch
             + (codec_offset - appearance_offset)
             + 2 * WGSL.len() as u64
             + u64::from(fusion.geometry() || color_packed)
@@ -588,6 +602,7 @@ impl ResidentState {
                     compact_publication: allow_deferred_publication,
                     score: None,
                     spare_score: None,
+                    appearance: None,
                     level1: quant
                         .map(|layout| {
                             DeviceLevel1State::new(ctx, DeviceLevel1Codec::try_new(layout)?)
@@ -595,6 +610,11 @@ impl ResidentState {
                         .transpose()?,
                 })
             };
+            let next_appearance = pending_appearance
+                .map(|(pending, app)| {
+                    pending.encode(ctx, app, resident.appearance.as_ref(), cancel)
+                })
+                .transpose()?;
             let layout = &resident.layout;
             let current = &resident.slots[resident.current];
             let next_slot = 1 - resident.current;
@@ -883,7 +903,7 @@ impl ResidentState {
                 if let Some((loss, _)) = &deferred_loss {
                     loss.append(ctx, status, loss_offset)?;
                 }
-                if let Some((pending, _)) = &pending_appearance {
+                if let Some(pending) = &next_appearance {
                     pending.append(ctx, status, appearance_offset)?;
                 }
                 if let Some(codec) = &combined_codec {
@@ -952,17 +972,17 @@ impl ResidentState {
             let identity = (!cold)
                 .then(|| NativeModelIdentity::for_device_step(device, candidate, next as u64));
             if compact_publication {
-                if let Some((pending, appearance)) = pending_appearance {
-                    let started = Instant::now();
-                    pending.prepare(
+                if let Some((pending, _)) = pending_appearance {
+                    #[cfg(test)]
+                    if pending.cancel_candidate {
+                        cancel.request(spirula_core::CancelReason::User);
+                    }
+                    cancel.check()?;
+                    pending.validate(
                         bytes
                             .get(appearance_offset as usize..codec_offset as usize)
                             .ok_or_else(|| error("missing appearance publication"))?,
-                        appearance,
-                        cancel,
                     )?;
-                    ctx.record_host_stage_timing("cpu_appearance_update", started);
-                    ctx.record_stage_work_count("appearance_gradient_readback", 1);
                 }
                 if let Some((loss, value)) = deferred_loss {
                     *value = loss.validate(
@@ -1097,6 +1117,7 @@ impl ResidentState {
                             resident.score.take().map(ResidentScore::into_buffer);
                         resident.spare_score = None;
                         next_state.score = score_candidate.take();
+                        next_state.appearance = next_appearance;
                         rebound = Some(next_state);
                         if let Some(refinement) = refinement_mut.take() {
                             refinement.quant.set_resident_count(new_count);
@@ -1139,6 +1160,7 @@ impl ResidentState {
             if let Some(candidate) = level1_candidate {
                 candidate.publish();
             }
+            resident.appearance = next_appearance;
             resident.current = next_slot;
             resident.model_identity = lifecycle.optimizer().model_identity();
             lifecycle.publish_resident_step(next);
@@ -1267,6 +1289,7 @@ impl ResidentState {
             level1: Some(level1),
             score: None,
             spare_score: None,
+            appearance: None,
         })
     }
 
@@ -1331,6 +1354,7 @@ impl ResidentState {
             compact_publication: self.compact_publication,
             score: self.score.clone(),
             spare_score: self.spare_score.clone(),
+            appearance: self.appearance.clone(),
             level1: self
                 .level1
                 .as_ref()
@@ -1356,6 +1380,7 @@ impl ResidentState {
         lifecycle: &mut NativeFp32StepLifecycle,
         quant: Option<&mut Level1QuantStorage>,
         score: &mut Option<NativeRefinementScoreState>,
+        appearance: Option<&mut crate::NativeDefaultAppearance>,
         budget: NativeUpdateBudget,
         cancel: &CancelToken,
     ) -> Result<(), DomainError> {
@@ -1390,6 +1415,15 @@ impl ResidentState {
         {
             return Err(error("resident model materialization exceeds budget"));
         }
+        let snapshot = if let Some(state) = &self.appearance {
+            let app = appearance.ok_or_else(|| error("missing appearance owner"))?;
+            if self.retained_gpu_bytes() + state.retained_bytes() / 2 > budget.max_gpu_bytes {
+                return Err(error("appearance materialization exceeds device budget"));
+            }
+            Some((app, state.snapshot(ctx, cancel)?))
+        } else {
+            None
+        };
         let next_score = self.read_score(ctx, budget.max_gpu_bytes, cancel)?;
         let next_quant = Self::read_rows(
             ctx,
@@ -1403,6 +1437,9 @@ impl ResidentState {
         )?;
         if let (Some(quant), Some(next)) = (quant, next_quant) {
             *quant = next;
+        }
+        if let Some((app, data)) = snapshot {
+            crate::gpu_appearance_forward::DeviceAppearance::restore(app, &data);
         }
         *score = next_score;
         Ok(())

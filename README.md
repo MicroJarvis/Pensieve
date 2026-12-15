@@ -80,9 +80,14 @@ target. [C12](docs/phase-5/c12-path.md) verified per-step execution and transfer
 on Metal. [C13](docs/phase-5/c13-default-medium.md) enables GPU appearance,
 loss and VJP automatically on eligible resident Q1 medium steps. On M5 Max Metal,
 Truck steps 102–201 averaged 100.28 ms versus 285.83 ms at baseline. Workloads
-diverged, so these timings are diagnostic. Warm steps still read back 73,916 B.
-C14 will address appearance gradient readback and CPU updates after handoff review.
-Full-length T07 training remains paused.
+diverged, so these timings are diagnostic.
+[C14](docs/phase-5/c14-appearance.md) applies PPISP and bilateral grid
+regularization and AdaGrad on the GPU. Eligible batched warm steps read back
+zero appearance gradients. Total readback fell from 73,916 to 152 bytes with
+scoring and from 73,912 to 148 bytes in the ordinary control. Both use two
+submissions, waits and maps. Cold steps, including reentry after a save, report
+the host bridge. The local candidate passed all nine checks and awaits
+independent review. Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

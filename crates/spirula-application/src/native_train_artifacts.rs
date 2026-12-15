@@ -184,8 +184,10 @@ impl StepPath {
         } else {
             "available"
         };
-        // A disabled appearance chain cannot demonstrate end-to-end Q1 residency.
-        let full = if count("appearance_disabled") > 0
+        // The cold bridge still uses CPU appearance. Do not infer whole-run
+        // residency from an individual device update.
+        let full = if has("appearance_update")
+            || count("appearance_disabled") > 0
             || has("cpu_appearance_update")
             || has("loss_host_bridge")
             || self.optimizer == 0
@@ -200,7 +202,7 @@ impl StepPath {
             self.committed_loss,
             self.probe,
             location(mode != "unobserved", false),
-            app_location(false, has("cpu_appearance_update")),
+            app_location(has("appearance_update"), has("cpu_appearance_update")),
             self.requested,
             self.optimizer > 0,
             count("q1_device_chain") > 0,

@@ -458,6 +458,97 @@ fn finite_or_zero(value: f32) -> f32 {
     return select(value, 0.0, classify(bitcast<u32>(value), false) != 0u);
 }
 
+// Optimizer bindings: source = status + active-slot adjoints, table = committed
+// status + parameters + sums of squares. Output is the unpublished next slot.
+fn smooth_grad(x: f32, beta: f32) -> f32 {
+    return clamp(x / beta, -1.0, 1.0);
+}
+
+fn ppisp_regularizer(i: u32) -> f32 {
+    let n = params.image.x;
+    let nf = f32(n);
+    let ch = i % 9u;
+    if ch == 0u {
+        let weight = params.background.w;
+        if weight <= 0.0 { return 0.0; }
+        let arithmetic = params.matrix_x.y != 0.0;
+        var sum = 0.0;
+        for (var slot = 0u; slot < n; slot++) {
+            let x = table[4u + slot * 9u];
+            sum += select(x, exp2(x), arithmetic);
+        }
+        if !arithmetic { return weight * smooth_grad(sum / nf, 0.1) / nf; }
+        let m = max(sum / nf, 1e-20);
+        return finite_or_zero(weight * smooth_grad(log2(m), 0.1) * exp2(table[4u+i]) / (nf * m));
+    }
+    if params.matrix_x.x <= 0.0 { return 0.0; }
+    let pair = (ch - 1u) / 2u;
+    let block = array(PPISP_BLUE, PPISP_RED, PPISP_GREEN, PPISP_GRAY)[pair];
+    var sum = vec2<f32>(0.0);
+    for (var slot = 0u; slot < n; slot++) {
+        let base = 5u + slot * 9u + pair * 2u;
+        sum += block * vec2<f32>(table[base], table[base+1u]);
+    }
+    let mean = sum / nf;
+    let d = params.matrix_x.x * vec2<f32>(smooth_grad(mean.x, 0.005), smooth_grad(mean.y, 0.005)) / (8.0 * nf);
+    return (transpose(block) * d)[(ch - 1u) % 2u];
+}
+
+fn grid_regularizer(i: u32, cell: u32) -> f32 {
+    let shape = params.grid.xyz;
+    if params.background.z <= 0.0 { return 0.0; }
+    let x = table[4u+i];
+    var pos = cell;
+    var stride = 9u;
+    var g = 0.0;
+    for (var axis = 0u; axis < 3u; axis++) {
+        let width = shape[axis];
+        if width > 1u {
+            let scale = params.matrix_y[axis];
+            if pos % width > 0u { g += finite_or_zero((x - table[4u+i-stride]) * scale); }
+            if pos % width + 1u < width { g += finite_or_zero((x - table[4u+i+stride]) * scale); }
+        }
+        stride *= width;
+        pos /= width;
+    }
+    return finite_or_zero(g);
+}
+
+@compute @workgroup_size(64)
+fn appearance_adagrad(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) dimensions: vec3<u32>) {
+    let i = linear_group(group, dimensions) * 64u + lane;
+    let total = params.image.z;
+    if i >= total { return; }
+    let pp = params.image.y;
+    var g = 0.0;
+    var lr = params.background.x;
+    if i < pp {
+        if i / 9u == params.offsets.x { g = bitcast<f32>(source[4u+i%9u]); }
+        g += ppisp_regularizer(i);
+    } else {
+        let row = (i - pp) % params.grid.w;
+        if (i - pp) / params.grid.w == params.offsets.y {
+            g = bitcast<f32>(source[4u+params.offsets.z+row]);
+        }
+        g += grid_regularizer(i, row / 9u);
+        lr = params.background.y;
+    }
+    let x = table[4u+i];
+    let a = table[4u+total+i];
+    var next = x;
+    var accum = a;
+    if lr > 0.0 {
+        accum = a + g*g;
+        next = x - lr*g / (sqrt(accum) + 1e-15);
+    }
+    if (classify(bitcast<u32>(g), false) | classify(bitcast<u32>(next), false) | classify(bitcast<u32>(accum), false)) != 0u {
+        atomicMin(&output.status[1], i);
+    }
+    output.words[i] = bitcast<u32>(next);
+    output.words[total+i] = bitcast<u32>(accum);
+}
+
 fn grid_channels() -> u32 {
     return params.grid.x * params.grid.y * params.grid.z * 9u;
 }

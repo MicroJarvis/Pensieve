@@ -207,6 +207,11 @@ fn medium_q1_ppisp_grid_defaults_to_device_after_cold_start() {
                 "quantization=gpu",
                 "full_chain_resident=false",
                 if hot {
+                    "appearance_update=gpu"
+                } else {
+                    "appearance_update=cpu"
+                },
+                if hot {
                     "q1_device_chain=true"
                 } else {
                     "q1_device_chain=false"
@@ -245,6 +250,11 @@ fn medium_q1_ppisp_grid_defaults_to_device_after_cold_start() {
             ]
             .map(|key| json_f64_field(steps[i], key).unwrap());
             assert_eq!(row[0], (i + 1) as f64);
+            if hot {
+                assert!(!path.contains("gradient_readback"), "{path}");
+                assert!(row[4] <= 152.0, "{row:?}");
+                assert_eq!(row[5..8], [2.0; 3]);
+            }
             if policy == "default" {
                 baseline.push(row);
             } else if !unsupported {

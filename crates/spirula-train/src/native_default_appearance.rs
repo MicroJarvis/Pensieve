@@ -453,6 +453,17 @@ pub struct NativeDefaultAppearance {
 }
 
 impl NativeDefaultAppearance {
+    pub(crate) fn optimizer_weights(&self) -> [f32; 6] {
+        [
+            self.ppisp_lr,
+            self.bilagrid_lr,
+            self.tv_weight,
+            self.reg_exposure_mean,
+            self.reg_color_mean,
+            f32::from(self.exposure_arithmetic_mean),
+        ]
+    }
+
     pub fn layout(&self) -> &NativeDefaultAppearanceLayout {
         &self.layout
     }

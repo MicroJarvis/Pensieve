@@ -322,6 +322,7 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
         ) => Some("appearance_backward"),
         ("native-appearance-forward", "import_loss_adjoint") => Some("appearance_import_loss"),
         ("native-appearance-forward", "export_raster_adjoint") => Some("appearance_export_raster"),
+        ("native-appearance-forward", "appearance_adagrad") => Some("appearance_update"),
         ("native-appearance-forward", _) => Some("appearance_forward"),
         ("native-ssim" | "native-ssim-bt", _) => Some("ssim_loss"),
         ("native-pixel-adjoint", "rgb" | "ssim") => Some("pixel_adjoint"),

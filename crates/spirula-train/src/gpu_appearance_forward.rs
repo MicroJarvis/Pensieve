@@ -62,6 +62,7 @@ enum FrameSource<'a> {
     Device(
         &'a spirula_render::DeviceCompositeImage,
         AppearanceBackground,
+        Option<&'a DeviceAppearance>,
     ),
     #[cfg(test)]
     Rgb(&'a [[f32; 3]], Option<([f32; 3], &'a [f32])>),
@@ -71,7 +72,7 @@ impl FrameSource<'_> {
     fn len(self) -> usize {
         match self {
             Self::Composite(image, _) => image.pixels.len(),
-            Self::Device(image, _) => {
+            Self::Device(image, ..) => {
                 let (width, height) = image.extent();
                 width as usize * height as usize
             }
@@ -82,7 +83,7 @@ impl FrameSource<'_> {
 
     fn background(self) -> AppearanceBackground {
         match self {
-            Self::Composite(_, background) | Self::Device(_, background) => background,
+            Self::Composite(_, background) | Self::Device(_, background, _) => background,
             #[cfg(test)]
             Self::Rgb(_, background) => background
                 .map_or(AppearanceBackground::Clear, |(rgb, _)| {
@@ -100,7 +101,7 @@ impl FrameSource<'_> {
                     pixel.transmittance as f32,
                 )
             }
-            Self::Device(_, _) => unreachable!("device raster is already packed"),
+            Self::Device(..) => unreachable!("device raster is already packed"),
             #[cfg(test)]
             Self::Rgb(rgb, background) => (
                 rgb[index],
@@ -154,7 +155,7 @@ impl ForwardLayout {
             ));
         }
         let stride = match (input.source, input.source.background()) {
-            (FrameSource::Device(image, _), background) => {
+            (FrameSource::Device(image, ..), background) => {
                 if image.extent() != input.extent
                     || matches!(background, AppearanceBackground::Pattern(_))
                 {
@@ -294,55 +295,18 @@ pub(crate) struct AppearanceForwardFrame {
     pub(crate) adjoint: Option<AppearanceVjpFrame>,
 }
 
+mod optimizer;
+pub(crate) use optimizer::DeviceAppearance;
+
 pub(crate) struct PendingAppearance {
     publication: BufferHandle,
     bytes: u64,
-    ppisp_bytes: u64,
     slot: usize,
     grid_slot: usize,
     #[cfg(test)]
     pub(crate) invalid_q1_status: bool,
-}
-
-impl PendingAppearance {
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    pub(crate) fn append(
-        &self,
-        ctx: &mut GpuContext,
-        publication: &BufferHandle,
-        offset: u64,
-    ) -> Result<(), DomainError> {
-        ctx.copy_buffer(&self.publication, 0, publication, offset, self.bytes)
-    }
-
-    pub(crate) fn prepare(
-        &self,
-        data: &[u8],
-        appearance: &mut NativeDefaultAppearance,
-        cancel: &CancelToken,
-    ) -> Result<(), DomainError> {
-        if data.len() as u64 != self.bytes {
-            return Err(error(
-                ErrorCode::IntegrityMismatch,
-                "appearance publication size differs",
-            ));
-        }
-        let (status, data) = data.split_at(STATUS_BYTES as usize);
-        validate_status(status)?;
-        let (ppisp, grid) = data.split_at(self.ppisp_bytes as usize);
-        stage_parameter_gradients(
-            appearance,
-            self.slot,
-            self.grid_slot,
-            (!ppisp.is_empty()).then_some(ppisp),
-            (!grid.is_empty()).then_some(grid),
-            cancel,
-        )?;
-        appearance.prepare_optim_step(cancel)
-    }
+    #[cfg(test)]
+    pub(crate) cancel_candidate: bool,
 }
 
 impl AppearanceVjpFrame {
@@ -516,7 +480,7 @@ fn stage(
     }
     let params = allocate(ctx, "params", PARAM_BYTES, BufferUsage::UNIFORM_UPLOAD)?;
     let source = match input.source {
-        FrameSource::Device(image, _) => image.buffer().clone(),
+        FrameSource::Device(image, ..) => image.buffer().clone(),
         _ => allocate(
             ctx,
             "source",
@@ -539,7 +503,7 @@ fn stage(
             .map(u32::to_le_bytes)
             .as_flattened(),
     )?;
-    if !matches!(input.source, FrameSource::Device(_, _)) {
+    if !matches!(input.source, FrameSource::Device(..)) {
         let mut source_data = bytes(layout.source_bytes)?;
         for index in 0..layout.count as usize {
             if index.is_multiple_of(1024) {
@@ -560,6 +524,15 @@ fn stage(
             }
         }
         ctx.upload_buffer(&source, 0, &source_data)?;
+    }
+    if let FrameSource::Device(_, _, Some(state)) = input.source {
+        state.copy_table(ctx, &table, input)?;
+        return Ok(ForwardBuffers {
+            params,
+            source,
+            output,
+            table,
+        });
     }
     let mut table_data = bytes(layout.table_bytes)?;
     if input.appearance.ppisp_enabled() {
@@ -598,7 +571,6 @@ fn bytes(size: u64) -> Result<Vec<u8>, DomainError> {
     Ok(data)
 }
 
-#[cfg(test)]
 fn committed_readback(
     ctx: &mut GpuContext,
     buffer: &BufferHandle,
@@ -703,6 +675,8 @@ pub(crate) enum TestAppearanceFault {
     Map,
     Pending,
     InvalidPublication,
+    InvalidGradient,
+    CancelCandidate,
 }
 
 #[cfg(test)]
@@ -779,7 +753,11 @@ pub(crate) fn try_appearance_frame(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn device_appearance_frame(
     ctx: &mut GpuContext,
-    raster: (&spirula_render::DeviceCompositeImage, AppearanceBackground),
+    raster: (
+        &spirula_render::DeviceCompositeImage,
+        AppearanceBackground,
+        Option<&DeviceAppearance>,
+    ),
     appearance: &NativeDefaultAppearance,
     frame_index: usize,
     policy: (AppearanceVjpPolicy, f32),
@@ -787,12 +765,12 @@ pub(crate) fn device_appearance_frame(
     append_to_step: bool,
     cancel: &CancelToken,
 ) -> Result<AppearanceVjpFrame, DomainError> {
-    let (image, background) = raster;
+    let (image, background, state) = raster;
     let (policy, overexposure_weight) = policy;
     let slot = appearance.slot_for_frame_index(frame_index)?;
     let input = ForwardInput {
         extent: image.extent(),
-        source: FrameSource::Device(image, background),
+        source: FrameSource::Device(image, background, state),
         display: None,
         appearance,
         ppisp_slot: slot,
@@ -910,7 +888,7 @@ fn run_frame_inner(
     } else {
         limits
     };
-    let device_source = matches!(input.source, FrameSource::Device(_, _));
+    let device_source = matches!(input.source, FrameSource::Device(..));
     let host_rgb_bytes = if device_source { 0 } else { layout.rgb_bytes };
     let read_bytes = STATUS_BYTES + host_rgb_bytes;
     let accounting = ctx.resource_accounting();
@@ -1257,12 +1235,17 @@ impl AppearanceVjpFrame {
                 ctx.copy_buffer(grid, 0, &publication, grid_offset, self.adjoint.grid_bytes)?;
             }
             #[cfg(test)]
+            if matches!(self.fault, Some(TestAppearanceFault::InvalidGradient)) {
+                ctx.upload_buffer(&publication, STATUS_BYTES, &f32::NAN.to_le_bytes())?;
+            }
+            #[cfg(test)]
             inject_appearance_fault(ctx, cancel, self.fault);
             cancel.check()?;
             return Ok(Some(PendingAppearance {
+                #[cfg(test)]
+                cancel_candidate: matches!(self.fault, Some(TestAppearanceFault::CancelCandidate)),
                 publication,
                 bytes: publication_bytes,
-                ppisp_bytes,
                 slot: self.slot,
                 grid_slot: self.grid_slot,
                 #[cfg(test)]
@@ -1459,6 +1442,94 @@ mod tests {
                 (actual - expected).abs() <= 2e-5 + 3e-5 * expected.abs(),
                 "channel {index}: {actual} != {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn c14_camera_gradients_adagrad_snapshot_and_reentry() {
+        let Some(mut ctx) = gpu() else { return };
+        let cancel = CancelToken::new();
+        for (pp, grid) in [(true, true), (false, true), (true, false)] {
+            let n = appearance(pp, grid, &cancel).layout().ncam;
+            for first in 0..n {
+                let mut cpu = appearance(pp, grid, &cancel);
+                let mut host = appearance(pp, grid, &cancel);
+                let mut state = None;
+                for i in 0..=n {
+                    let slot = (first + i) % n;
+                    let grid_slot = (slot + 1) % n;
+                    let mut data = [u32::MAX, u32::MAX, 0, 0]
+                        .map(u32::to_le_bytes)
+                        .as_flattened()
+                        .to_vec();
+                    let delta = [0.037f32; 9];
+                    if pp {
+                        data.extend_from_slice(delta.map(f32::to_le_bytes).as_flattened());
+                        cpu.accumulate_ppisp_slot_delta(slot, &delta).unwrap();
+                    }
+                    if grid {
+                        let values: Vec<_> = (0..cpu.grid.len() / n)
+                            .map(|j| ((j % 13) as f32 - 6.) * 0.001)
+                            .collect();
+                        data.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                        cpu.scatter_grid_grad_for_slot(grid_slot, &values, &cancel)
+                            .unwrap();
+                    }
+                    cpu.prepare_optim_step(&cancel).unwrap();
+                    let bytes = data.len() as u64;
+                    let publication =
+                        allocate(&mut ctx, "test-adjoint", bytes, BufferUsage::STORAGE_COPY)
+                            .unwrap();
+                    ctx.upload_buffer(&publication, 0, &data).unwrap();
+                    let pending = PendingAppearance {
+                        publication,
+                        bytes,
+                        slot,
+                        grid_slot,
+                        invalid_q1_status: false,
+                        cancel_candidate: false,
+                    };
+                    let next = pending
+                        .encode(&mut ctx, &host, state.as_ref(), &cancel)
+                        .unwrap();
+                    let mut observed = appearance(pp, grid, &cancel);
+                    let snapshot = next.snapshot(&mut ctx, &cancel).unwrap();
+                    DeviceAppearance::restore(&mut observed, &snapshot);
+                    if i == 0 {
+                        // With zero initial sums, sqrt(a1) is |g|. The direction of
+                        // the published displacement recovers its sign independently.
+                        let (gp, gg) = cpu.staged_rgb_gradients();
+                        for (g, x, y, a) in [
+                            (
+                                gp,
+                                &cpu.ppisp_params,
+                                &observed.ppisp_params,
+                                &observed.ppisp_accum,
+                            ),
+                            (gg, &cpu.grid, &observed.grid, &observed.grid_accum),
+                        ] {
+                            let actual: Vec<_> = a
+                                .iter()
+                                .zip(x)
+                                .zip(y)
+                                .map(|((&a, &x), &y)| a.sqrt().copysign(x - y))
+                                .collect();
+                            compare_channels(&actual, g);
+                        }
+                    }
+                    cpu.publish_optim_step();
+                    compare_channels(&observed.ppisp_params, &cpu.ppisp_params);
+                    compare_channels(&observed.grid, &cpu.grid);
+                    compare_channels(&observed.ppisp_accum, &cpu.ppisp_accum);
+                    compare_channels(&observed.grid_accum, &cpu.grid_accum);
+                    if i + 1 == n {
+                        host = observed;
+                        state = None;
+                    } else {
+                        state = Some(next);
+                    }
+                }
+            }
         }
     }
 

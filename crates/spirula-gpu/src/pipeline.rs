@@ -54,7 +54,12 @@ fn uses_resident_render_input(family: &str, entry: &str) -> bool {
             | ("native-loss-images", "pack" | "pack_rgb8")
             | (
                 "native-appearance-forward",
-                "forward" | "diagnose" | "replay" | "ppisp_vjp_pixels" | "ppisp_vjp_reduce"
+                "forward"
+                    | "diagnose"
+                    | "replay"
+                    | "ppisp_vjp_pixels"
+                    | "ppisp_vjp_reduce"
+                    | "appearance_adagrad"
             )
     )
 }
@@ -2273,6 +2278,7 @@ impl GpuContext {
                     | "ppisp_vjp_pixels"
                     | "import_loss_adjoint"
                     | "export_raster_adjoint"
+                    | "appearance_adagrad"
             );
         let (groups_x, groups_y) = if sort_fold || color_dispatch || appearance_fold {
             folded_sort_workgroups(groups, dimension_limit)

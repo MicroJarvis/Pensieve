@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**C13 已完成，C14 等待 Mira 复核交接。** T07 暂停。依次执行 C14–C16 → T07 → T08–T32。
+**C14 本地候选已通过门禁，待独立审核。** T07 暂停。后续顺序为 C15–C16 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -223,7 +223,9 @@ cargo run -p spirula-xtask -- verify
     按契约拒绝或记录允许的回退。已准入默认热步 CPU 外观前反向次数为零。
     `cargo test -p spirula-cli --test train_configured_native`、`cargo test -p spirula-train --lib --test native_default_appearance --test native_default_loss`。
 
-- [ ] **C14 · 消除外观更新的参数梯度回读**
+- [x] **C14 · 消除外观更新的参数梯度回读**
+  - 结果　[C14 复核记录](docs/phase-5/c14-appearance.md)覆盖逐相机梯度、正则、AdaGrad、回滚和保存再入。
+    Metal 默认合批热步外观梯度回读 0 B，含评分总回读 73,916 → 152 B，普通对照 73,912 → 148 B，均为 2/2/2。verify 9/9。
   - 对照 `EngineAppearance.cpp`、`EngineOptim.cpp`。从 train `gpu_appearance_forward.rs` 的
     `PendingAppearance::prepare`、`native_resident_window.rs` 的合并回读追到 `native_default_appearance.rs`。
   - 验收　拆解 C11 普通步 73,912 B 的每项用途。PPISP、双边网格的梯度、正则和优化器累积量由设备消费，
