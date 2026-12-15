@@ -6,6 +6,17 @@ const CANCEL_BITS: [u32; 9] = [
     946143280,
 ];
 
+fn status_result(
+    ctx: &mut GpuContext,
+    pending: &PendingAppearance,
+    candidate: &DeviceAppearance,
+    cancel: &CancelToken,
+) -> Result<(), DomainError> {
+    let status = allocate(ctx, "test-status", STATUS_BYTES, BufferUsage::STORAGE_COPY).unwrap();
+    candidate.append(ctx, &status, 0).unwrap();
+    pending.validate(&committed_readback(ctx, &status, 0, STATUS_BYTES, cancel).unwrap())
+}
+
 fn check_step(
     ctx: &mut GpuContext,
     cpu: &mut NativeDefaultAppearance,
@@ -19,7 +30,7 @@ fn check_step(
         delta.map(f32::to_le_bytes).as_flattened(),
     )
     .unwrap();
-    check_device_step(ctx, cpu, pending, delta, cancel)
+    check_device_step(ctx, cpu, pending, Some(delta), cancel)
 }
 
 // The caller has already established the device adjoint. In particular, a
@@ -28,9 +39,28 @@ fn check_device_step(
     ctx: &mut GpuContext,
     cpu: &mut NativeDefaultAppearance,
     pending: &PendingAppearance,
-    delta: [f32; 9],
+    injected: Option<[f32; 9]>,
     cancel: &CancelToken,
 ) -> Vec<u8> {
+    // Consume the real device VJP before reading any gradients. The probe
+    // writes a separate slot which must never become the next step's input.
+    let next = pending.encode(ctx, cpu, None, cancel).unwrap();
+    status_result(ctx, pending, &next, cancel).unwrap();
+    let snapshot = next.snapshot(ctx, cancel).unwrap();
+    let delta = injected.unwrap_or_else(|| {
+        let raw = committed_readback(ctx, &pending.publication, 0, pending.bytes, cancel).unwrap();
+        pending.validate(&raw[..STATUS_BYTES as usize]).unwrap();
+        let gradients: Vec<_> = raw[STATUS_BYTES as usize..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        cpu.scatter_grid_grad_for_slot(pending.grid_slot, &gradients[9..], cancel)
+            .unwrap();
+        gradients[..9].try_into().unwrap()
+    });
     cpu.accumulate_ppisp_slot_delta(pending.slot, &delta)
         .unwrap();
     cpu.prepare_optim_step(cancel).unwrap();
@@ -43,6 +73,7 @@ fn check_device_step(
             SpecConstants::single("CAPTURE_APPEARANCE_GRADIENT", 1),
         )
         .unwrap();
+    status_result(ctx, pending, &probe, cancel).unwrap();
     let bytes = probe.snapshot(ctx, cancel).unwrap();
     let merged: Vec<_> = bytes[..bytes.len() / 2]
         .as_chunks::<4>()
@@ -56,15 +87,6 @@ fn check_device_step(
     assert_eq!(&merged[..gp.len()], gp, "adjoint {delta:?}");
     compare_channels(&merged[gp.len()..], &gg[..grid_len]);
 
-    // Exercise the production specialization separately. A diagnostic output
-    // can never be used as the next step's input.
-    let next = pending.encode(ctx, cpu, None, cancel).unwrap();
-    let status = allocate(ctx, "test-status", STATUS_BYTES, BufferUsage::STORAGE_COPY).unwrap();
-    next.append(ctx, &status, 0).unwrap();
-    pending
-        .validate(&committed_readback(ctx, &status, 0, STATUS_BYTES, cancel).unwrap())
-        .unwrap();
-    let snapshot = next.snapshot(ctx, cancel).unwrap();
     assert_eq!(&snapshot[snapshot.len() / 2..], &bytes[bytes.len() / 2..]);
     cpu.publish_optim_step();
     let expected = [
@@ -94,15 +116,17 @@ fn check_device_step(
     snapshot
 }
 
-fn zero_vjp(
+fn frame_vjp(
     ctx: &mut GpuContext,
     app: &mut NativeDefaultAppearance,
     policy: AppearanceVjpPolicy,
+    pixel: [f32; 3],
+    upstream: f32,
     cancel: &CancelToken,
 ) -> PendingAppearance {
     let input = ForwardInput {
         extent: (2, 1),
-        source: FrameSource::Rgb(&[[0.4, 0.3, 0.2]; 2], None),
+        source: FrameSource::Rgb(&[pixel; 2], None),
         display: None,
         appearance: app,
         ppisp_slot: 0,
@@ -122,12 +146,24 @@ fn zero_vjp(
         .adjoint
         .unwrap();
     adjoint.append_to_step = true;
-    let loss = allocate(ctx, "test-zero-adjoint", 64, BufferUsage::STORAGE_COPY).unwrap();
-    ctx.upload_buffer(&loss, 0, &[0; 64]).unwrap();
-    let pending = adjoint
+    let loss = allocate(ctx, "test-adjoint", 64, BufferUsage::STORAGE_COPY).unwrap();
+    let mut input = [0f32; 16];
+    input[..3].fill(upstream);
+    ctx.upload_buffer(&loss, 0, input.map(f32::to_le_bytes).as_flattened())
+        .unwrap();
+    adjoint
         .apply_device(ctx, app, &loss, 64 << 20, 64 << 20, cancel)
         .unwrap()
-        .unwrap();
+        .unwrap()
+}
+
+fn zero_vjp(
+    ctx: &mut GpuContext,
+    app: &mut NativeDefaultAppearance,
+    policy: AppearanceVjpPolicy,
+    cancel: &CancelToken,
+) -> PendingAppearance {
+    let pending = frame_vjp(ctx, app, policy, [0.4, 0.3, 0.2], 0.0, cancel);
     // Check the original VJP before any optional injection of PPISP words.
     let data = committed_readback(ctx, &pending.publication, 0, pending.bytes, cancel).unwrap();
     pending.validate(&data[..STATUS_BYTES as usize]).unwrap();
@@ -150,7 +186,217 @@ fn check_zero_reentry(
 ) {
     DeviceAppearance::restore(cpu, snapshot);
     let pending = zero_vjp(ctx, cpu, policy, cancel);
-    check_device_step(ctx, cpu, &pending, [0.0; 9], cancel);
+    check_device_step(ctx, cpu, &pending, Some([0.0; 9]), cancel);
+}
+
+fn exposure_cameras(
+    exposures: &[f32],
+    arithmetic: bool,
+    weight: f32,
+    cancel: &CancelToken,
+) -> NativeDefaultAppearance {
+    let config = TrainConfig {
+        quantization_level: 1,
+        use_fused_proj_bwd_optim: true,
+        depth_supervision_weight: 0.0,
+        normal_supervision_weight: 0.0,
+        ppisp_exposure_arithmetic_mean: arithmetic,
+        ppisp_reg_exposure_mean: weight,
+        ..Default::default()
+    };
+    let mut dataset = spirula_io::load_colmap_dataset(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap"),
+        &spirula_io::ColmapLoadConfig::default(),
+        None,
+    )
+    .unwrap();
+    dataset
+        .frames
+        .resize(exposures.len(), dataset.frames[0].clone());
+    dataset.split.train = (0..exposures.len()).collect();
+    dataset.split.eval.clear();
+    dataset.split.validation.clear();
+    let mut cpu = NativeDefaultAppearance::try_new(&config, &dataset, cancel).unwrap();
+    for (slot, &x) in cpu
+        .ppisp_params
+        .as_chunks_mut::<9>()
+        .0
+        .iter_mut()
+        .zip(exposures)
+    {
+        slot[0] = x;
+    }
+    cpu
+}
+
+#[test]
+fn c14_real_vjp_at_exposure_quotient_midpoint() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    let mut exposures = [f32::from_bits(0xbe4544cb); 9];
+    exposures[0] = 0.0;
+    // C13 at denominator 0x40ffffff. Two consecutive upstream values
+    // give exactly the adjoint that cancels the slot-zero regularizer.
+    let expected = [0x3dfffffe, 0x3e000000, 0x3e000001, 0x3e000001, 0x3e000002];
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        for (bits, vjp) in (0x3eb8aa3a..=0x3eb8aa3e).zip(expected) {
+            let mut cpu = exposure_cameras(&exposures, true, 1.0, &cancel);
+            for slot in cpu.ppisp_accum.as_chunks_mut::<9>().0.iter_mut().skip(1) {
+                slot[0] = 0.125;
+            }
+            let pending = frame_vjp(
+                &mut ctx,
+                &mut cpu,
+                policy,
+                [0.5, 0.0, 0.0],
+                f32::from_bits(bits),
+                &cancel,
+            );
+            let snapshot = check_device_step(&mut ctx, &mut cpu, &pending, None, &cancel);
+            let raw = committed_readback(&mut ctx, &pending.publication, STATUS_BYTES, 4, &cancel)
+                .unwrap();
+            assert_eq!(word(&raw, 0), vjp);
+            let g = f32::from_bits(vjp) + f32::from_bits(0xbe000001);
+            assert_eq!(cpu.ppisp_accum[0], g * g);
+            check_zero_reentry(&mut ctx, &mut cpu, &snapshot, policy, &cancel);
+        }
+    }
+}
+
+#[test]
+fn c14_signed_ratio_neighbors_and_histories() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    for (count, active, bits) in [
+        (2, 1.0, 0x3f7ffffd),
+        (3, 0.0, 0x3f7ffffd),
+        (9, 0.0, 0xbe4544cb),
+        (18, 0.0, 0xbe38e7ee),
+    ] {
+        let mut cpu = exposure_cameras(&vec![0.0; count], true, 1.0, &cancel);
+        let center = f32::from_bits(bits);
+        for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+            for x in [center.next_down(), center, center.next_up()] {
+                cpu.ppisp_params.fill(0.0);
+                cpu.ppisp_params[0] = active;
+                let first = if count == 3 { 2 } else { 1 };
+                for slot in cpu
+                    .ppisp_params
+                    .as_chunks_mut::<9>()
+                    .0
+                    .iter_mut()
+                    .skip(first)
+                {
+                    slot[0] = x;
+                }
+                let initial = cpu.ppisp_params.clone();
+                cpu.prepare_optim_step(&cancel).unwrap();
+                let target = -cpu.staged_rgb_gradients().0[0];
+                cpu.discard_step_staging();
+                for adjoint in [target.next_down(), target, target.next_up()] {
+                    for history in [0.0, 1e-20, 0.125] {
+                        cpu.ppisp_params.copy_from_slice(&initial);
+                        cpu.ppisp_accum.fill(history);
+                        let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+                        let mut delta = [0.0; 9];
+                        delta[0] = adjoint;
+                        check_step(&mut ctx, &mut cpu, &pending, delta, &cancel);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn c14_inactive_exposure_overflow_and_rebind() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        for center in [-150f32, -126.0, 126.0, 127.0, 128.0] {
+            for x in [center.next_down(), center, center.next_up()] {
+                let mut cpu = exposure_cameras(&[0.0, x], true, 1.0, &cancel);
+                let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+                let snapshot = check_device_step(&mut ctx, &mut cpu, &pending, None, &cancel);
+                check_zero_reentry(&mut ctx, &mut cpu, &snapshot, policy, &cancel);
+            }
+        }
+        // Two individually finite powers can overflow the ordered sum.
+        // Even then a finite active-slot image adjoint must be consumed.
+        let mut cpu = exposure_cameras(&[0.0, 127.0, 127.0], true, 1.0, &cancel);
+        let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+        let mut delta = [0.0; 9];
+        delta[0] = 0.125;
+        check_step(&mut ctx, &mut cpu, &pending, delta, &cancel);
+        assert_eq!(cpu.ppisp_accum[0], 0.125 * 0.125);
+    }
+}
+
+#[test]
+fn c14_signed_raw_mean_subnormal_rounding() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    let min = f32::MIN_POSITIVE;
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        for weight in [1.0, 1e19] {
+            for center in [min, 2.0 * min, f32::from_bits(3)] {
+                for x in [center.next_down(), center, center.next_up()] {
+                    for sign in [1.0, -1.0] {
+                        for active in [0.0, -sign * min] {
+                            let mut cpu =
+                                exposure_cameras(&[active, sign * x], false, weight, &cancel);
+                            let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+                            let snapshot =
+                                check_device_step(&mut ctx, &mut cpu, &pending, None, &cancel);
+                            check_zero_reentry(&mut ctx, &mut cpu, &snapshot, policy, &cancel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn c14_invalid_adjoint_or_parameter_rejects_candidate() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        let mut cpu = exposure_cameras(&[0.0, 128.0], true, 1.0, &cancel);
+        let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+        let committed = pending.encode(&mut ctx, &cpu, None, &cancel).unwrap();
+        status_result(&mut ctx, &pending, &committed, &cancel).unwrap();
+        let before = committed.snapshot(&mut ctx, &cancel).unwrap();
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for spec in [
+                SpecConstants::empty(),
+                SpecConstants::single("CAPTURE_APPEARANCE_GRADIENT", 1),
+            ] {
+                ctx.upload_buffer(&pending.publication, STATUS_BYTES, &bad.to_le_bytes())
+                    .unwrap();
+                let invalid = pending
+                    .encode_with_spec(&mut ctx, &cpu, Some(&committed), &cancel, spec.clone())
+                    .unwrap();
+                let error = status_result(&mut ctx, &pending, &invalid, &cancel).unwrap_err();
+                assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+                ctx.upload_buffer(&pending.publication, STATUS_BYTES, &[0; 4])
+                    .unwrap();
+                cpu.ppisp_params[9] = bad;
+                let invalid = pending
+                    .encode_with_spec(&mut ctx, &cpu, None, &cancel, spec)
+                    .unwrap();
+                let error = status_result(&mut ctx, &pending, &invalid, &cancel).unwrap_err();
+                assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+                assert_eq!(committed.snapshot(&mut ctx, &cancel).unwrap(), before);
+                DeviceAppearance::restore(&mut cpu, &before);
+            }
+        }
+        let retry = pending
+            .encode(&mut ctx, &cpu, Some(&committed), &cancel)
+            .unwrap();
+        status_result(&mut ctx, &pending, &retry, &cancel).unwrap();
+        assert_eq!(retry.snapshot(&mut ctx, &cancel).unwrap(), before);
+    }
 }
 
 #[test]
@@ -184,7 +430,7 @@ fn c14_exposure_midpoints_save_replay_and_reentry() {
                         cpu.ppisp_accum.fill(history);
                         let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
                         let snapshot = if adjoint == 0.0 {
-                            check_device_step(&mut ctx, &mut cpu, &pending, [0.0; 9], &cancel)
+                            check_device_step(&mut ctx, &mut cpu, &pending, Some([0.0; 9]), &cancel)
                         } else {
                             let mut delta = [0.0; 9];
                             delta[0] = adjoint;
@@ -243,7 +489,7 @@ fn c14_subnormal_exposures_before_mean_clamp() {
             cpu.ppisp_params[9] = -147.0;
             cpu.ppisp_accum.fill(0.0);
             let pending = zero_vjp(&mut ctx, &mut cpu, AppearanceVjpPolicy::Replay, &cancel);
-            check_device_step(&mut ctx, &mut cpu, &pending, [0.0; 9], &cancel);
+            check_device_step(&mut ctx, &mut cpu, &pending, Some([0.0; 9]), &cancel);
         }
     }
 }

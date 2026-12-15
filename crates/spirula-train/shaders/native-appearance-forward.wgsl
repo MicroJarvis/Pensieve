@@ -466,9 +466,57 @@ fn rounded(x: f32) -> f32 {
     return select(x, bitcast<f32>(0x7fc00000u), (bits & 0x7fffffffu) > 0x7f800000u);
 }
 
+// Decompose a finite nonzero magnitude without feeding a subnormal to
+// floating point hardware. The significand is in [1, 2).
+struct Magnitude {
+    significand: f32,
+    exponent: i32,
+}
+
+fn magnitude(bits: u32) -> Magnitude {
+    let shift = select(0u, countLeadingZeros(bits) - 8u, bits < 0x800000u);
+    let mantissa = ((bits << shift) & 0x7fffffu) | 0x3f800000u;
+    return Magnitude(bitcast<f32>(mantissa), i32(max(bits >> 23u, 1u)) - 127 - i32(shift));
+}
+
+// All optimizer divisors are positive. Normalize both operands first so
+// even a divisor near f32::MAX has a representable reciprocal on Metal.
 fn quotient(x: f32, y: f32) -> f32 {
-    let q = rounded(x / y);
-    return rounded(q + rounded(fma(-q, y, x) / y));
+    let sign = bitcast<u32>(x) & 0x80000000u;
+    let bits = bitcast<u32>(x) & 0x7fffffffu;
+    if bits == 0u || bits >= 0x7f800000u { return x; }
+    if bitcast<u32>(y) >= 0x7f800000u { return bitcast<f32>(sign); }
+    let numerator = magnitude(bits);
+    let divisor = magnitude(bitcast<u32>(y));
+    let a = numerator.significand;
+    let b = divisor.significand;
+    let exponent = numerator.exponent - divisor.exponent;
+    if exponent < -150 { return bitcast<f32>(sign); }
+    if exponent > 128 { return bitcast<f32>(sign | 0x7f800000u); }
+
+    let reciprocal = rounded(1.0 / b);
+    let estimate = rounded(a * reciprocal);
+    var q = rounded(fma(fma(-estimate, b, a), reciprocal, estimate));
+    var candidate = bitcast<u32>(q) + (u32(exponent) << 23u);
+    let tiny = exponent < -126 || (exponent == -126 && a < b);
+    if tiny {
+        // Quantize directly to 2^-149 units. Reconstruct the candidate
+        // on the normalized scale before deciding which neighbor wins.
+        candidate = u32(round(ldexp(q, exponent + 149)));
+        q = ldexp(f32(candidate), -149 - exponent);
+    }
+    // Compare the signed remainder with b times half the distance to the
+    // adjacent float. Dividing the remainder can round it onto a midpoint.
+    let residual = rounded(fma(-q, b, a));
+    let lower = residual < 0.0;
+    var half_spacing = select(0x1p-24f, 0x1p-25f, q < 1.0 || (q == 1.0 && lower));
+    if tiny { half_spacing = ldexp(1.0, -150 - exponent); }
+    let threshold = rounded(b * half_spacing);
+    let tie = abs(residual) == threshold && (candidate & 1u) != 0u;
+    if abs(residual) > threshold || tie {
+        candidate = select(candidate + 1u, candidate - 1u, lower);
+    }
+    return bitcast<f32>(sign | min(candidate, 0x7f800000u));
 }
 
 // The reference evaluates exp2/log2 in f64 before casting. Use compensated
@@ -499,7 +547,7 @@ const EXP2_SERIES = array(
 fn linear_exposure(exposure: f32) -> f32 {
     if exposure == 0.0 { return 1.0; }
     if exposure <= -150.0 { return 0.0; }
-    if exposure >= 128.0 { return exp2(exposure); }
+    if exposure >= 128.0 { return bitcast<f32>(0x7f800000u); }
     let exponent = round(exposure);
     let x = rounded(exposure - exponent);
     var p = EXP2_SERIES[10];
@@ -543,7 +591,8 @@ fn linear_exposure(exposure: f32) -> f32 {
 }
 
 fn smooth_grad(x: f32, beta: f32) -> f32 {
-    return clamp(quotient(x, beta), -1.0, 1.0);
+    if abs(x) < beta { return quotient(x, beta); }
+    return select(-1.0, 1.0, x > 0.0);
 }
 
 // log2(1+x)/x, coefficients (-1)^(k+1) / (k * ln(2)), starting at k=1.
@@ -596,6 +645,20 @@ fn add_units(bits: u32, increment: f32) -> u32 {
     return bitcast<u32>(units) - (149u << 23u);
 }
 
+// A raw exposure sum can be subnormal even when both summands are
+// normal. Their signed unit counts share one scale and round once per add.
+fn ppisp_add(a: f32, b: f32) -> f32 {
+    let x = bitcast<u32>(a) & 0x7fffffffu;
+    let y = bitcast<u32>(b) & 0x7fffffffu;
+    if max(x, y) >= bitcast<u32>(0x1p-100f) { return rounded(a + b); }
+    // Metal can fold +0 + (-0) to -0. Only two negative zeros sum to -0.
+    if (x | y) == 0u { return bitcast<f32>(bitcast<u32>(a) & bitcast<u32>(b)); }
+    let u = tiny_units(x);
+    let v = tiny_units(y);
+    let sum = rounded(select(u, -u, bitcast<i32>(a) < 0) + select(v, -v, bitcast<i32>(b) < 0));
+    return bitcast<f32>(add_units(0u, abs(sum)) | (bitcast<u32>(sum) & 0x80000000u));
+}
+
 // Round a product to integral subnormal units before adding or dividing.
 // Use the product residual when the f32 multiplication lands on a tie.
 fn unit_product(a: f32, b: f32) -> f32 {
@@ -610,21 +673,30 @@ fn unit_product(a: f32, b: f32) -> f32 {
     return nearest;
 }
 
-fn exposure_ratio(weighted: f32, linear: f32, denominator: f32) -> f32 {
-    let bits = bitcast<u32>(linear);
-    if bits < bitcast<u32>(0x1p-100f) {
-        // A subnormal numerator can give a normal gradient after division
-        // by the clamped mean. Preserve the CPU's multiplication rounding.
-        let units = tiny_units(bits);
-        if abs(weighted) >= 0x1p23 {
-            let scaled = bitcast<f32>(bitcast<u32>(weighted) - (149u << 23u));
-            return quotient(rounded(scaled * units), denominator);
-        }
-        let product = unit_product(abs(weighted), units);
-        let magnitude = quotient(rounded(product * 0x1p-74), denominator);
-        return rounded(select(magnitude, -magnitude, weighted < 0.0) * 0x1p-75);
+// A tiny product can be amplified by the weight or the next division.
+// Preserve each CPU rounding boundary, including a tie at MIN_POSITIVE.
+fn ppisp_product(a: f32, b: f32) -> f32 {
+    let x = bitcast<u32>(a) & 0x7fffffffu;
+    let y = bitcast<u32>(b) & 0x7fffffffu;
+    if max(x, y) >= 0x7f800000u || (min(x, y) >= 0x800000u && (x >> 23u) + (y >> 23u) >= 128u) {
+        return rounded(a * b);
     }
-    return quotient(rounded(weighted * linear), denominator);
+    let sign = (bitcast<u32>(a) ^ bitcast<u32>(b)) & 0x80000000u;
+    if min(x, y) == 0u { return bitcast<f32>(sign); }
+    let left = magnitude(x);
+    let right = magnitude(y);
+    let exponent = left.exponent + right.exponent;
+    if exponent < -151 { return bitcast<f32>(sign); }
+    if exponent < -126 {
+        let units = unit_product(ldexp(left.significand, exponent + 149), right.significand);
+        return bitcast<f32>(sign | u32(units));
+    }
+    let product = rounded(left.significand * right.significand);
+    return bitcast<f32>(sign | (bitcast<u32>(product) + (u32(exponent) << 23u)));
+}
+
+fn exposure_ratio(weighted: f32, linear: f32, denominator: f32) -> f32 {
+    return quotient(ppisp_product(weighted, linear), denominator);
 }
 
 fn ppisp_regularizer(i: u32) -> f32 {
@@ -633,22 +705,22 @@ fn ppisp_regularizer(i: u32) -> f32 {
     let ch = i % 9u;
     if ch == 0u {
         let weight = params.background.w;
-        if weight <= 0.0 { return 0.0; }
+        if bitcast<i32>(weight) <= 0 { return 0.0; }
         let arithmetic = params.matrix_x.y != 0.0;
         var sum = 0.0;
         for (var slot = 0u; slot < n; slot++) {
             let x = table[4u + slot * 9u];
             let value = select(x, linear_exposure(x), arithmetic);
-            if arithmetic && max(sum, value) < 0x1p-100 {
-                sum = bitcast<f32>(add_units(bitcast<u32>(sum), tiny_units(bitcast<u32>(value))));
-            } else {
-                sum = rounded(sum + value);
-            }
+            sum = ppisp_add(sum, value);
         }
+        // Finite exposures can overflow exp2 or its sum. With an infinite
+        // denominator the CPU adds zero or skips a non-finite regularizer.
+        // The optimizer still validates the actual input and adjoint.
+        if arithmetic && classify(bitcast<u32>(sum), false) != 0u { return 0.0; }
         let mean = quotient(sum, nf);
-        if !arithmetic { return quotient(rounded(weight * smooth_grad(mean, 0.1)), nf); }
+        if !arithmetic { return quotient(ppisp_product(weight, smooth_grad(mean, 0.1)), nf); }
         let m = max(mean, 1e-20);
-        let weighted = rounded(weight * exposure_mean_grad(m));
+        let weighted = ppisp_product(weight, exposure_mean_grad(m));
         let linear = linear_exposure(table[4u+i]);
         return finite_or_zero(exposure_ratio(weighted, linear, rounded(nf * m)));
     }
@@ -714,7 +786,7 @@ fn appearance_adagrad(@builtin(local_invocation_index) lane: u32, @builtin(workg
     var lr = params.background.x;
     if i < pp {
         if i / 9u == params.offsets.x { g = bitcast<f32>(source[4u+i%9u]); }
-        g = rounded(g + ppisp_regularizer(i));
+        g = ppisp_add(g, ppisp_regularizer(i));
     } else {
         let row = (i - pp) % params.grid.w;
         if (i - pp) / params.grid.w == params.offsets.y {
@@ -733,15 +805,16 @@ fn appearance_adagrad(@builtin(local_invocation_index) lane: u32, @builtin(workg
         if accum > 0u && accum < 0x800000u {
             norm = sqrt(0.5 * f32(accum)) * 0x1p-74;
         }
-        let numerator = rounded(lr*g);
         let denominator = rounded(norm + 1e-15);
         if i < pp {
-            next = x - quotient(numerator, denominator);
+            let step = quotient(ppisp_product(lr, g), denominator);
+            next = ppisp_add(x, bitcast<f32>(bitcast<u32>(step) ^ 0x80000000u));
         } else {
-            next = x - numerator / denominator;
+            next = x - rounded(lr*g) / denominator;
         }
     }
-    if (classify(bitcast<u32>(g), false) | classify(bitcast<u32>(next), false) | classify(accum, false)) != 0u {
+    if (classify(bitcast<u32>(x), false) | classify(bitcast<u32>(g), false)
+        | classify(bitcast<u32>(next), false) | classify(accum, false)) != 0u {
         atomicMin(&output.status[1], i);
     }
     output.words[i] = bitcast<u32>(select(next, g, CAPTURE_APPEARANCE_GRADIENT != 0u));
