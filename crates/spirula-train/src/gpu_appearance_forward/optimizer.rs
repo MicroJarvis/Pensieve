@@ -175,6 +175,17 @@ impl PendingAppearance {
         prior: Option<&DeviceAppearance>,
         cancel: &CancelToken,
     ) -> Result<DeviceAppearance, DomainError> {
+        self.encode_with_spec(ctx, app, prior, cancel, SpecConstants::empty())
+    }
+
+    pub(super) fn encode_with_spec(
+        &self,
+        ctx: &mut GpuContext,
+        app: &NativeDefaultAppearance,
+        prior: Option<&DeviceAppearance>,
+        cancel: &CancelToken,
+        spec: SpecConstants,
+    ) -> Result<DeviceAppearance, DomainError> {
         cancel.check()?;
         let layout = app.layout();
         let [pp, grid] = planes(app);
@@ -256,7 +267,7 @@ impl PendingAppearance {
         )?;
         ctx.upload_buffer(&params, 0, &uniforms)?;
         ctx.copy_buffer(&self.publication, 0, &state.spare, 0, STATUS_BYTES)?;
-        let kernel = ForwardBuffers::pipeline(ctx, "appearance_adagrad")?;
+        let kernel = ForwardBuffers::pipeline_with_spec(ctx, "appearance_adagrad", spec)?;
         ctx.dispatch_resident_render(
             &kernel,
             &params,

@@ -329,11 +329,19 @@ impl ForwardBuffers {
         ctx: &mut GpuContext,
         entry: &str,
     ) -> Result<spirula_gpu::ComputePipelineHandle, DomainError> {
+        Self::pipeline_with_spec(ctx, entry, SpecConstants::empty())
+    }
+
+    fn pipeline_with_spec(
+        ctx: &mut GpuContext,
+        entry: &str,
+        spec: SpecConstants,
+    ) -> Result<spirula_gpu::ComputePipelineHandle, DomainError> {
         let pipeline_label = entry.replace('_', "-");
         ctx.obtain_compute_pipeline(ComputePipelineDesc {
             source: SHADER.to_owned(),
             entry_point: entry.to_owned(),
-            spec: SpecConstants::empty(),
+            spec,
             bind_layout_version: 1,
             label: label("pipeline", &pipeline_label),
         })
@@ -1373,6 +1381,8 @@ fn stage_parameter_gradients(
 
 #[cfg(test)]
 mod tests {
+    mod cancellation;
+
     use super::*;
     use crate::fixed_appearance_vjp::{
         appearance_ppisp_no_crf_no_vig_vjp, apply_ppisp_no_crf_no_vig_pixel,

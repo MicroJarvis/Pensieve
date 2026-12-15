@@ -458,10 +458,96 @@ fn finite_or_zero(value: f32) -> f32 {
     return select(value, 0.0, classify(bitcast<u32>(value), false) != 0u);
 }
 
-// Optimizer bindings: source = status + active-slot adjoints, table = committed
-// status + parameters + sums of squares. Output is the unpublished next slot.
+// The CPU rounds each intermediate to FP32. In particular, contracting the
+// last matrix product with the image adjoint can turn exact cancellation into
+// an entire first AdaGrad step. Observe the bits at each rounding boundary.
+fn rounded(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    return select(x, bitcast<f32>(0x7fc00000u), (bits & 0x7fffffffu) > 0x7f800000u);
+}
+
+fn quotient(x: f32, y: f32) -> f32 {
+    let q = rounded(x / y);
+    return rounded(q + rounded(fma(-q, y, x) / y));
+}
+
+// The reference evaluates exp2/log2 in f64 before casting. Use compensated
+// Horner evaluation on the reduced interval. Each pair holds the nearest
+// float and the remaining low part. |c.x| >= |x * p.x| in both series, so
+// FastTwoSum recovers the addition residual and fma recovers the product's.
+fn horner_step(x: f32, p: vec2f, c: vec2f) -> vec2f {
+    let product = rounded(x * p.x);
+    let high = rounded(c.x + product);
+    let error = rounded(product - rounded(high - c.x)) + fma(x, p.x, -product);
+    return vec2f(high, fma(x, p.y, c.y + error));
+}
+
+// 2^x, |x| <= 1/2, coefficients ln(2)^k / k!.
+const EXP2_SERIES = array(
+    vec2f(1.0, 0.0),
+    vec2f(0.6931471825, -1.904654323e-9),
+    vec2f(0.2402265072, -2.277889544e-10),
+    vec2f(0.05550410971, -1.045633365e-9),
+    vec2f(0.00961812865, 4.577380541e-10),
+    vec2f(0.001333355787, 2.743267766e-11),
+    vec2f(0.0001540352969, 7.060626552e-12),
+    vec2f(1.525273365e-5, 1.572842419e-13),
+    vec2f(1.321548666e-6, 1.295882525e-14),
+    vec2f(1.017808628e-7, -2.756557752e-15),
+    vec2f(7.054911766e-9, -1.450902265e-16),
+    vec2f(4.445538382e-10, -1.099878724e-17));
+
+fn linear_exposure(exposure: f32) -> f32 {
+    if exposure == 0.0 { return 1.0; }
+    if exposure < -126.0 || exposure >= 128.0 { return exp2(exposure); }
+    let exponent = round(exposure);
+    let x = rounded(exposure - exponent);
+    var p = EXP2_SERIES[11];
+    for (var k = 10; k >= 0; k--) {
+        p = horner_step(x, p, EXP2_SERIES[k]);
+    }
+    return rounded(ldexp(rounded(p.x + p.y), i32(exponent)));
+}
+
 fn smooth_grad(x: f32, beta: f32) -> f32 {
-    return clamp(x / beta, -1.0, 1.0);
+    return clamp(quotient(x, beta), -1.0, 1.0);
+}
+
+// log2(1+x)/x, coefficients (-1)^(k+1) / (k * ln(2)), starting at k=1.
+const LOG2_SERIES = array(
+    vec2f(1.442695022, 1.925962989e-8),
+    vec2f(-0.7213475108, -9.629814945e-9),
+    vec2f(0.4808983505, -3.514230795e-9),
+    vec2f(-0.3606737554, -4.814907473e-9),
+    vec2f(0.2885390222, -1.402946748e-8),
+    vec2f(-0.2404491752, 1.757115398e-9),
+    vec2f(0.2060992867, 4.880113036e-9),
+    vec2f(-0.1803368777, -2.407453736e-9),
+    vec2f(0.1602994502, -1.171410274e-9),
+    vec2f(-0.1442695111, 7.014733738e-9),
+    vec2f(0.1311540902, 4.460177477e-9),
+    vec2f(-0.1202245876, 8.785576988e-10),
+    vec2f(0.1109765396, 2.05463159e-9));
+
+fn exposure_mean_grad(m: f32) -> f32 {
+    // Outside this interval |log2(m)| > 0.1 and smooth L1 is saturated.
+    if m < 0.92 { return -1.0; }
+    if m > 1.08 { return 1.0; }
+    let x = rounded(m - 1.0);
+    var p = LOG2_SERIES[12];
+    for (var k = 11; k >= 0; k--) {
+        p = horner_step(x, p, LOG2_SERIES[k]);
+    }
+    return smooth_grad(rounded(fma(x, p.x, x * p.y)), 0.1);
+}
+
+fn rounded_dot(a: vec2f, b: vec2f) -> f32 {
+    return rounded(rounded(a.x * b.x) + rounded(a.y * b.y));
+}
+
+fn latent_grad(sum: f32, nf: f32) -> f32 {
+    let grad = smooth_grad(quotient(sum, nf), 0.005);
+    return quotient(rounded(params.matrix_x.x * grad), 8.0 * nf);
 }
 
 fn ppisp_regularizer(i: u32) -> f32 {
@@ -475,11 +561,14 @@ fn ppisp_regularizer(i: u32) -> f32 {
         var sum = 0.0;
         for (var slot = 0u; slot < n; slot++) {
             let x = table[4u + slot * 9u];
-            sum += select(x, exp2(x), arithmetic);
+            sum = rounded(sum + select(x, linear_exposure(x), arithmetic));
         }
-        if !arithmetic { return weight * smooth_grad(sum / nf, 0.1) / nf; }
-        let m = max(sum / nf, 1e-20);
-        return finite_or_zero(weight * smooth_grad(log2(m), 0.1) * exp2(table[4u+i]) / (nf * m));
+        let mean = quotient(sum, nf);
+        if !arithmetic { return quotient(rounded(weight * smooth_grad(mean, 0.1)), nf); }
+        let m = max(mean, 1e-20);
+        let weighted = rounded(weight * exposure_mean_grad(m));
+        let numerator = rounded(weighted * linear_exposure(table[4u+i]));
+        return finite_or_zero(quotient(numerator, rounded(nf * m)));
     }
     if params.matrix_x.x <= 0.0 { return 0.0; }
     let pair = (ch - 1u) / 2u;
@@ -487,11 +576,12 @@ fn ppisp_regularizer(i: u32) -> f32 {
     var sum = vec2<f32>(0.0);
     for (var slot = 0u; slot < n; slot++) {
         let base = 5u + slot * 9u + pair * 2u;
-        sum += block * vec2<f32>(table[base], table[base+1u]);
+        let color = vec2f(table[base], table[base+1u]);
+        sum.x = rounded(sum.x + rounded_dot(transpose(block)[0], color));
+        sum.y = rounded(sum.y + rounded_dot(transpose(block)[1], color));
     }
-    let mean = sum / nf;
-    let d = params.matrix_x.x * vec2<f32>(smooth_grad(mean.x, 0.005), smooth_grad(mean.y, 0.005)) / (8.0 * nf);
-    return (transpose(block) * d)[(ch - 1u) % 2u];
+    let d = vec2f(latent_grad(sum.x, nf), latent_grad(sum.y, nf));
+    return rounded_dot(block[(ch - 1u) % 2u], d);
 }
 
 fn grid_regularizer(i: u32, cell: u32) -> f32 {
@@ -514,6 +604,44 @@ fn grid_regularizer(i: u32, cell: u32) -> f32 {
     return finite_or_zero(g);
 }
 
+// Metal can flush a subnormal g*g to zero. Near underflow, work in units
+// of the smallest FP32 value (2^-149), including the old sum read as bits.
+// A square smaller than 2^-126 must round to an integer number of units
+// before addition. Resolve halfway products with the unrounded residual.
+fn square_units(g: f32) -> f32 {
+    let scaled = rounded(g * 0x1p74);
+    let square = rounded(scaled * scaled);
+    let units = rounded(2.0 * square);
+    if units >= 0x1p23 { return units; }
+    let nearest = round(units);
+    if abs(units - nearest) == 0.5 {
+        let residual = fma(scaled, scaled, -square);
+        if residual > 0.0 { return ceil(units); }
+        if residual < 0.0 { return floor(units); }
+    }
+    return nearest;
+}
+
+fn adagrad_sum(a: f32, g: f32) -> u32 {
+    let bits = bitcast<u32>(a);
+    if g == 0.0 { return bits; }
+    // Above 2^-100 a subnormal addend is smaller than half an ulp.
+    if bits < bitcast<u32>(0x1p-100f) && abs(g) < 0x1p-50 {
+        // Shift the exponent directly: 2^149 itself overflows an FP32 factor.
+        let old = select(bitcast<f32>(bits + (149u << 23u)), f32(bits), bits < 0x800000u);
+        let units = rounded(old + square_units(g));
+        if units < 0x1p23 { return u32(units); }
+        return bitcast<u32>(units) - (149u << 23u);
+    }
+    return bitcast<u32>(rounded(a + rounded(g*g)));
+}
+
+// Tests specialize a separate dispatch to inspect the merged gradient even
+// when a nonzero AdaGrad history hides g*g below the accumulator's last bit.
+override CAPTURE_APPEARANCE_GRADIENT: u32 = 0u;
+
+// Optimizer bindings: source = status + active-slot adjoints, table = committed
+// status + parameters + sums of squares. Output is the unpublished next slot.
 @compute @workgroup_size(64)
 fn appearance_adagrad(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>,
     @builtin(num_workgroups) dimensions: vec3<u32>) {
@@ -525,7 +653,7 @@ fn appearance_adagrad(@builtin(local_invocation_index) lane: u32, @builtin(workg
     var lr = params.background.x;
     if i < pp {
         if i / 9u == params.offsets.x { g = bitcast<f32>(source[4u+i%9u]); }
-        g += ppisp_regularizer(i);
+        g = rounded(g + ppisp_regularizer(i));
     } else {
         let row = (i - pp) % params.grid.w;
         if (i - pp) / params.grid.w == params.offsets.y {
@@ -537,16 +665,26 @@ fn appearance_adagrad(@builtin(local_invocation_index) lane: u32, @builtin(workg
     let x = table[4u+i];
     let a = table[4u+total+i];
     var next = x;
-    var accum = a;
+    var accum = bitcast<u32>(a);
     if lr > 0.0 {
-        accum = a + g*g;
-        next = x - lr*g / (sqrt(accum) + 1e-15);
+        accum = adagrad_sum(a, g);
+        var norm = sqrt(bitcast<f32>(accum));
+        if accum > 0u && accum < 0x800000u {
+            norm = sqrt(0.5 * f32(accum)) * 0x1p-74;
+        }
+        let numerator = rounded(lr*g);
+        let denominator = rounded(norm + 1e-15);
+        if i < pp {
+            next = x - quotient(numerator, denominator);
+        } else {
+            next = x - numerator / denominator;
+        }
     }
-    if (classify(bitcast<u32>(g), false) | classify(bitcast<u32>(next), false) | classify(bitcast<u32>(accum), false)) != 0u {
+    if (classify(bitcast<u32>(g), false) | classify(bitcast<u32>(next), false) | classify(accum, false)) != 0u {
         atomicMin(&output.status[1], i);
     }
-    output.words[i] = bitcast<u32>(next);
-    output.words[total+i] = bitcast<u32>(accum);
+    output.words[i] = bitcast<u32>(select(next, g, CAPTURE_APPEARANCE_GRADIENT != 0u));
+    output.words[total+i] = accum;
 }
 
 fn grid_channels() -> u32 {
