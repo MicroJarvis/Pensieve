@@ -77,8 +77,12 @@ with no pending readers of old parameters. [C11](docs/phase-5/c11-kernels.md) ke
 64-thread grid backward kernel by default. The 8×8 and 16×16 variants remain
 opt-in. Ordinary steps averaged 56.35 ms on M5 Max Metal, above the 50 ms
 target. [C12](docs/phase-5/c12-path.md) verified per-step execution and transfers
-on Metal. Default medium still runs appearance forward, VJP and updates on the CPU.
-C13 awaits review of the C12 handoff. Full-length T07 training remains paused.
+on Metal. [C13](docs/phase-5/c13-default-medium.md) enables GPU appearance,
+loss and VJP automatically on eligible resident Q1 medium steps. On M5 Max Metal,
+Truck steps 102–201 averaged 100.28 ms versus 285.83 ms at baseline. Workloads
+diverged, so these timings are diagnostic. Warm steps still read back 73,916 B.
+C14 will address appearance gradient readback and CPU updates after handoff review.
+Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

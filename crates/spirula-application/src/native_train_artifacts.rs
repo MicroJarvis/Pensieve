@@ -13,6 +13,7 @@ use spirula_train::{
 use crate::native_owner_bridge::{NativeOwnerBridgeEvent, elapsed_ms, err};
 
 pub(crate) struct StepPath {
+    pub committed_loss: f64,
     pub probe: bool,
     pub requested: &'static str,
     pub quantization: i32,
@@ -194,8 +195,9 @@ impl StepPath {
             "unobserved"
         };
         eprintln!(
-            "train-path step={step} capture={} probe={} timestamps={stamp} queue_idle=external_metal_trace forward={forward} vjp={vjp} loss={loss} score={score} update={} appearance_update={} quantization={quant} requested={} experiment={experiment} executed={mode} fusion_reason={fusion_reason} optimizer_resident={} q1_device_chain={} full_chain_resident={full} fallback_reason={} optimizer_bytes={} target_bytes={} idle_bytes={idle} start_bytes={} allocated_bytes={} released_bytes={} end_bytes={} peak_bytes={} forward_host_ns={} vjp_host_ns={} appearance_update_host_ns={} loss_bridge_host_ns={} submit_ns={} wait_ns={} map_ns={} probe_submissions={} probe_resolve_ns={} upload_encode_ns={} readback_encode_ns={} quant_commit_host_ns={} dropped_passes={}",
+            "train-path step={step} capture={} committed_loss={} probe={} timestamps={stamp} queue_idle=external_metal_trace forward={forward} vjp={vjp} loss={loss} score={score} update={} appearance_update={} quantization={quant} requested={} experiment={experiment} executed={mode} fusion_reason={fusion_reason} optimizer_resident={} q1_device_chain={} full_chain_resident={full} fallback_reason={} optimizer_bytes={} target_bytes={} idle_bytes={idle} start_bytes={} allocated_bytes={} released_bytes={} end_bytes={} peak_bytes={} forward_host_ns={} vjp_host_ns={} appearance_update_host_ns={} loss_bridge_host_ns={} submit_ns={} wait_ns={} map_ns={} probe_submissions={} probe_resolve_ns={} upload_encode_ns={} readback_encode_ns={} quant_commit_host_ns={} dropped_passes={}",
             count("capture_sequence"),
+            self.committed_loss,
             self.probe,
             location(mode != "unobserved", false),
             app_location(false, has("cpu_appearance_update")),

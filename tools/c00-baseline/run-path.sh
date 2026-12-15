@@ -23,8 +23,10 @@ for timing in 0 1; do
     if [[ $timing == 1 ]]; then mode=on; fi
     run default-$mode "$timing" 8
     run device-$mode "$timing" 8 SPIRULA_GPU_Q1_CHAIN=1 SPIRULA_GPU_APPEARANCE_VJP=save
+    run replay-$mode "$timing" 8 SPIRULA_GPU_Q1_CHAIN=1 SPIRULA_GPU_APPEARANCE_VJP=replay
+    run legacy-$mode "$timing" 8 SPIRULA_GPU_Q1_CHAIN=0 SPIRULA_GPU_APPEARANCE_VJP=0
 done
 run staged-off 0 2 SPIRULA_RESIDENT_LEVEL1=0
 run metal-4 1 4
-node tools/c00-baseline/check-path.mjs "$C00_RUN_DIR"
+node tools/c00-baseline/check-path.mjs "$C00_RUN_DIR" --c13
 ruby tools/c00-baseline/metal.rb "$C00_RUN_DIR" | tee "$C00_RUN_DIR/metal-summary.tsv"

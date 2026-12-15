@@ -3953,10 +3953,24 @@ impl NativeModelOwnerStep {
                 if !has_appearance {
                     ctx.record_stage_work_count("appearance_disabled", 1);
                 }
+                // Only the device-only worker owns the batched step and publication fence.
+                let storage = resolve_native_image_storage_from_config(
+                    self.config.quantization_level,
+                    self.config.color_shift_reg_weight,
+                )?;
+                let packed_q1 = self.config.quantization_level == 1
+                    && storage == crate::NativeImageStorageKind::Fp16Packed;
+                let automatic_q1 = packed_q1
+                    && has_appearance
+                    && self.batch_device_steps
+                    && self.allows_level1_resident_publication();
                 let appearance_vjp_policy =
                     match std::env::var("SPIRULA_GPU_APPEARANCE_VJP").as_deref() {
                         Ok("save") => Some(AppearanceVjpPolicy::Save),
                         Ok("replay") => Some(AppearanceVjpPolicy::Replay),
+                        Err(std::env::VarError::NotPresent) if automatic_q1 => {
+                            Some(AppearanceVjpPolicy::Auto)
+                        }
                         _ => None,
                     };
                 #[cfg(test)]
@@ -3994,8 +4008,8 @@ impl NativeModelOwnerStep {
                     && self.config.overexposure_reg == 0.0
                     && background_pattern.is_none();
                 let extent = (frame.width, frame.height);
-                let q1_chain_enabled =
-                    std::env::var_os("SPIRULA_GPU_Q1_CHAIN").is_some_and(|value| value == "1");
+                let q1_chain_enabled = std::env::var_os("SPIRULA_GPU_Q1_CHAIN")
+                    .map_or(automatic_q1, |value| value == "1");
                 #[cfg(test)]
                 let q1_chain_enabled = self.q1_chain_override.unwrap_or(q1_chain_enabled);
                 let tracks_refinement_scores = self.configured_refinement
@@ -4012,11 +4026,7 @@ impl NativeModelOwnerStep {
                     .is_some_and(ResidentState::supports_deferred_raster_validation)
                     && std::env::var_os("SPIRULA_DEFER_RASTER_VALIDATION")
                         .is_none_or(|value| value == "1")
-                    && self.config.quantization_level == 1
-                    && resolve_native_image_storage_from_config(
-                        self.config.quantization_level,
-                        self.config.color_shift_reg_weight,
-                    )? == crate::NativeImageStorageKind::Fp16Packed
+                    && packed_q1
                     && has_appearance
                     && appearance_vjp_policy.is_some()
                     && q1_chain_enabled
@@ -4133,6 +4143,7 @@ impl NativeModelOwnerStep {
                             let raster_submission = ctx.submit()?;
                             ctx.wait(raster_submission, Some(std::time::Duration::from_secs(30)))?;
                         }
+                        let started = ctx.stage_timing_active().then(Instant::now);
                         let adjoint = crate::gpu_appearance_forward::device_appearance_frame(
                             ctx,
                             (image, appearance_background),
@@ -4146,6 +4157,9 @@ impl NativeModelOwnerStep {
                             batch_device_step,
                             cancel,
                         )?;
+                        if let Some(started) = started {
+                            ctx.record_host_stage_timing("owner_appearance_forward", started);
+                        }
                         device_appearance_adjoint = Some(adjoint);
                         device_appearance_adjoint
                             .as_ref()
@@ -4198,7 +4212,8 @@ impl NativeModelOwnerStep {
                     ));
                 }
                 let appearance_started =
-                    (has_appearance && ctx.stage_timing_active()).then(Instant::now);
+                    (has_appearance && !device_appearance_loss && ctx.stage_timing_active())
+                        .then(Instant::now);
                 if device_loss.is_none() {
                     if use_rgb8 {
                         target = rgb8_to_f32(&frame.rgb, self.target_rgb, cancel)?;
@@ -4232,10 +4247,6 @@ impl NativeModelOwnerStep {
                         cancel,
                     )?;
                 }
-                let storage = resolve_native_image_storage_from_config(
-                    self.config.quantization_level,
-                    self.config.color_shift_reg_weight,
-                )?;
                 let gpu_corrected = if use_gpu_appearance && !device_appearance_loss {
                     crate::gpu_appearance_forward::try_appearance_frame(
                         ctx,
@@ -4279,6 +4290,7 @@ impl NativeModelOwnerStep {
                     )?;
                 }
                 if has_appearance && !ran_gpu_appearance {
+                    ctx.record_stage_work_count("cpu_appearance_forward", 1);
                     ctx.record_stage_work_count(
                         if use_gpu_appearance {
                             "appearance_not_admitted"
@@ -4517,6 +4529,7 @@ impl NativeModelOwnerStep {
                 let appearance_started =
                     (has_appearance && ctx.stage_timing_active()).then(Instant::now);
                 if has_appearance && device_appearance_adjoint.is_none() {
+                    ctx.record_stage_work_count("cpu_appearance_backward", 1);
                     ctx.record_stage_work_count(
                         if appearance_vjp_policy.is_some() {
                             "vjp_not_admitted"

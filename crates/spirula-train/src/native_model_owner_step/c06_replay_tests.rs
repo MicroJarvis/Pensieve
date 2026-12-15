@@ -122,10 +122,25 @@ fn owner_c06_truck_fixed_input_replay() {
     eprintln!("Truck fixed input {camera_data}");
 
     let mut results = Vec::new();
-    for (mode, batched) in [("serial", false), ("serial-repeat", false), ("batch", true)] {
+    let mut batch_work = None;
+    for (mode, batched) in [
+        ("serial", false),
+        ("serial-repeat", false),
+        ("batch", true),
+        ("default", true),
+        ("replay", true),
+    ] {
+        let policy = match mode {
+            "default" => None,
+            "replay" => Some((AppearanceVjpPolicy::Replay, TestAppearanceFault::Observe)),
+            _ => Some((AppearanceVjpPolicy::Save, TestAppearanceFault::Observe)),
+        };
         let mut owner = make_owner();
         owner.batch_device_steps = batched;
         owner.prefer_device_only_scores = true;
+        if mode == "default" {
+            owner.q1_chain_override = None;
+        }
         owner.model = prior.model.stage_refinement(&cancel).unwrap();
         owner.lifecycle = prior.lifecycle.stage_refinement(&cancel).unwrap();
         (owner.native_sampler, owner.sampler, owner.trace) =
@@ -153,7 +168,7 @@ fn owner_c06_truck_fixed_input_replay() {
 
         // Capture the projection/color VJP from the real loss path in a separate
         // diagnostic pass. The subsequent update keeps its normal submit boundary.
-        owner.next_appearance_vjp = Some((AppearanceVjpPolicy::Save, TestAppearanceFault::Observe));
+        owner.next_appearance_vjp = policy;
         let adjoints = owner
             .differentiate_native_frame(
                 Some(&mut ctx),
@@ -190,7 +205,7 @@ fn owner_c06_truck_fixed_input_replay() {
         drop(adjoints);
         owner.discard_aux_step_staging();
 
-        owner.next_appearance_vjp = Some((AppearanceVjpPolicy::Save, TestAppearanceFault::Observe));
+        owner.next_appearance_vjp = policy;
         ctx.start_stage_timing().unwrap();
         let before = ctx.work_counters();
         let step = owner
@@ -215,6 +230,30 @@ fn owner_c06_truck_fixed_input_replay() {
             std::fs::write(output.join(format!("{mode}-{name}.bin")), data).unwrap();
         }
         let pairs = timing.work_counts["sort_pairs"];
+        if batched {
+            assert_eq!(timing.work_counts["q1_device_chain"], 1);
+            assert_eq!(
+                timing.work_counts[if mode == "replay" {
+                    "appearance_grid_replay"
+                } else {
+                    "appearance_grid_save"
+                }],
+                1
+            );
+            let measured = (
+                work.upload_bytes,
+                work.readback_bytes,
+                work.submissions,
+                work.waits,
+                work.readback_maps,
+                timing.work_counts["raster_backward_tile_candidates"],
+                timing.work_counts["raster_backward_tile_survivors"],
+                timing.work_counts["raster_backward_contributing_layers"],
+                timing.work_counts["raster_backward_source_writebacks"],
+            );
+            eprintln!("{mode} fixed work={measured:?}");
+            assert_eq!(*batch_work.get_or_insert(measured), measured);
+        }
         eprintln!(
             "{mode}: pairs={pairs} loss={} submissions={} waits={} maps={}",
             step.loss_value, work.submissions, work.waits, work.readback_maps
@@ -225,6 +264,33 @@ fn owner_c06_truck_fixed_input_replay() {
         assert_eq!(results[0].0, result.0, "fixed input pair count");
         assert!((results[0].1 - result.1).abs() <= 1e-5);
         assert_eq!(results[0].2, result.2);
+    }
+    // Read the post-Adam publication, not the separate diagnostic VJP pass.
+    // Only the geometry plane has 48-word rows. Words 45/46 are integer metadata.
+    let mut bounds = vec![([f32::INFINITY; 11], [f32::NEG_INFINITY; 11]); layout.count()];
+    let mut metadata = Vec::new();
+    for mode in ["serial", "serial-repeat", "batch", "default", "replay"] {
+        let bytes = std::fs::read(output.join(format!("{mode}-updated.bin"))).unwrap();
+        let geometry = &bytes[..layout.count() * 48 * 4];
+        for (index, row) in geometry.as_chunks::<{ 48 * 4 }>().0.iter().enumerate() {
+            let counters = &row[45 * 4..47 * 4];
+            if mode == "serial" {
+                metadata.push(<[u8; 8]>::try_from(counters).unwrap());
+            }
+            assert_eq!(metadata[index], counters, "{mode} counters row {index}");
+            let (min, max) = &mut bounds[index];
+            for (j, word) in row[..44].as_chunks::<4>().0.iter().enumerate() {
+                let x = f32::from_le_bytes(*word);
+                assert!(x.is_finite(), "{mode} row {index} parameter {j}");
+                min[j] = min[j].min(x);
+                max[j] = max[j].max(x);
+                let delta = f64::from(max[j]) - f64::from(min[j]);
+                assert!(
+                    delta <= 2e-5,
+                    "{mode} row {index} parameter {j} delta={delta:e}"
+                );
+            }
+        }
     }
     drop(resident);
     assert_eq!(ctx.resource_accounting().current_bytes, 0);

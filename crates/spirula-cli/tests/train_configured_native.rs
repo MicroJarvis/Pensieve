@@ -139,6 +139,126 @@ fn configured_medium_q1_defaults_to_resident_and_can_run_staged() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn medium_q1_ppisp_grid_defaults_to_device_after_cold_start() {
+    let dir = temp_dir("medium-q1-appearance");
+    let config = dir.join("medium.json");
+    write_supported_config(&config);
+    let body = fs::read_to_string(&config).unwrap()
+        .replace("\"quantization_level\": 0", "\"quantization_level\": 1")
+        .replace("\"use_fused_proj_bwd_optim\": false", "\"use_fused_proj_bwd_optim\": true")
+        .replace("\"use_ppisp\": false", "\"use_ppisp\": true")
+        .replace("\"use_bilateral_grid\": false", "\"use_bilateral_grid\": true")
+        .replace("\"cap_max\": 64,", &format!(r#""cap_max": 64, "max_train_batch_size": 1, "view_sampling": "uniform", "output_dir_prefix": {dir:?}, "output_dir_name": "output","#));
+    let mut baseline = Vec::new();
+    for policy in ["default", "save", "replay", "unsupported"] {
+        let unsupported = policy == "unsupported";
+        let cfg = if unsupported {
+            body.replacen('{', r#"{"loss_saturation_threshold": 0.8,"#, 1)
+        } else {
+            body.clone()
+        };
+        fs::write(&config, cfg).unwrap();
+        let mut command = Command::new(spirula_bin());
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("SPIRULA_") && key != "SPIRULA_REQUIRE_RENDER_GPU"
+            {
+                command.env_remove(key);
+            }
+        }
+        if matches!(policy, "save" | "replay") {
+            command
+                .env("SPIRULA_GPU_Q1_CHAIN", "1")
+                .env("SPIRULA_GPU_APPEARANCE_VJP", policy);
+        }
+        command
+            .args(["train", "--dataset"])
+            .arg(tiny_colmap())
+            .arg("--config")
+            .arg(&config)
+            .args(["--steps", "2", "--seed", "42"]);
+        let out = run_command(&mut command, Duration::from_secs(180));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if policy == "default"
+            && out.status.code() == Some(1)
+            && stderr.contains("SP-GPU-001")
+            && std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none()
+        {
+            break;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{policy}: {stderr} {stdout}");
+        let paths: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("train-path "))
+            .collect();
+        let steps: Vec<_> = stdout
+            .lines()
+            .filter(|line| json_event_name(line) == Some("StepCommitted"))
+            .collect();
+        assert_eq!(paths.len(), 2, "{stderr}");
+        assert_eq!(steps.len(), 2, "{stdout}");
+        for (i, path) in paths.iter().enumerate() {
+            let hot = i == 1 && !unsupported;
+            for field in [
+                "forward=gpu",
+                "vjp=gpu",
+                "update=gpu",
+                "quantization=gpu",
+                "full_chain_resident=false",
+                if hot {
+                    "q1_device_chain=true"
+                } else {
+                    "q1_device_chain=false"
+                },
+                if hot {
+                    "loss=gpu"
+                } else {
+                    "loss=gpu_host_bridge"
+                },
+            ] {
+                assert!(
+                    path.split_whitespace().any(|v| v == field),
+                    "{policy} {field}: {path}"
+                );
+            }
+            if !hot {
+                assert!(
+                    path.contains(if i == 0 {
+                        "chain:q1_cold_or_staged"
+                    } else {
+                        "chain:q1_chain_not_admitted"
+                    }),
+                    "{path}"
+                );
+            }
+            let row = [
+                "step_index",
+                "frame_index",
+                "splats",
+                "upload_bytes",
+                "readback_bytes",
+                "submissions",
+                "waits",
+                "readback_maps",
+                "loss",
+            ]
+            .map(|key| json_f64_field(steps[i], key).unwrap());
+            assert_eq!(row[0], (i + 1) as f64);
+            if policy == "default" {
+                baseline.push(row);
+            } else if !unsupported {
+                assert_eq!(row[..8], baseline[i][..8]);
+                assert!(
+                    (row[8] - baseline[i][8]).abs() <= 1e-6,
+                    "{row:?} {baseline:?}"
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn json_event_name(line: &str) -> Option<&str> {
     let key = "\"event\":\"";
     let start = line.find(key)? + key.len();

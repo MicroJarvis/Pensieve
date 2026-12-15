@@ -360,6 +360,205 @@ fn host() -> Option<GpuContext> {
     }
 }
 
+// Truck frame 233, row 89922. Adjacent FP32 covariance inputs previously
+// moved a post-Adam quaternion component by 2.91e-5 on Metal.
+#[test]
+fn near_isotropic_rotation_tracks_cpu_for_adjacent_covariances() {
+    let Some(mut ctx) = host() else { return };
+    let pose = CameraPose::try_new(
+        spirula_core::try_mat3_row_major([
+            -0.7817893532105941,
+            0.1956909892965862,
+            -0.5920392249798024,
+            0.07967680721524387,
+            -0.9103417065271019,
+            -0.40611523456933846,
+            -0.6184310904203852,
+            -0.3646683617555097,
+            0.6961034207185071,
+        ])
+        .unwrap(),
+        Vec3::new(-3.4000842147748105, -0.3531728722191132, 1.4274549376153172),
+    )
+    .unwrap();
+    let camera = PinholeCamera::try_new(
+        979,
+        546,
+        581.924560546875,
+        578.6701049804688,
+        489.5,
+        273.0,
+        OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0).unwrap(),
+        pose,
+    )
+    .unwrap();
+    let word = |bits| f64::from(f32::from_bits(bits));
+    let row = [
+        1022942730, 1070491291, 3218152730, 3200066742, 1030431452, 3209008770, 1057204689,
+        3229829757, 3229833534, 3229832621, 3221867626,
+    ]
+    .map(word);
+    let splat = GaussianSplat::try_new(
+        Vec3::from_row_slice(&row[..3]),
+        try_quat_wxyz(row[3], row[4], row[5], row[6]).unwrap(),
+        Vec3::from_row_slice(&row[7..10]),
+        row[10],
+        Vec3::zeros(),
+    )
+    .unwrap();
+    let req = RenderRequest::try_new(
+        camera,
+        SplatSet::try_from_splats(vec![splat]).unwrap(),
+        RenderPrimitive::Gaussian3d,
+        ColorSpace::LinearRgb,
+        0,
+        RenderThresholds::default(),
+    )
+    .unwrap();
+    for first in [3033545937, 3033545938] {
+        let gradients = vec![spirula_render::SourceGradient {
+            source_index: 0,
+            color: [0.0; 3],
+            opacity: 0.0,
+            pixel: [0.0; 2],
+            covariance: [first, 866170373, 3028943362].map(word),
+            ray_depth: 0.0,
+        }];
+        let bytes =
+            (gradients.capacity() * size_of::<spirula_render::SourceGradient>()) as u64 + 256;
+        let raster = spirula_render::RasterVjpOutput {
+            contract_version: spirula_render::RASTER_VJP_CONTRACT_VERSION,
+            width: 979,
+            height: 546,
+            gradients,
+            processed_pixels: 979 * 546,
+            processed_layers: 84,
+            cutoff_skipped_layers: 0,
+            early_out_pixels: 0,
+            retained_host_bytes: bytes,
+            host_peak_bound_bytes: bytes,
+        };
+        let cpu = CpuProjectionVjp::run(&req, &raster, ProjectionVjpOptions::default()).unwrap();
+        let (gpu, _) =
+            GpuProjectionVjp::run(&mut ctx, &req, &raster, GpuProjectionVjpOptions::default())
+                .unwrap();
+        let reference = cpu.gradients[0].rotation_wxyz;
+        let actual = gpu.gradients[0].rotation_wxyz;
+        eprintln!("cov={first} CPU {reference:?} GPU {actual:?}");
+        for j in 0..4 {
+            assert!(
+                (actual[j] - reference[j]).abs() < 1e-14,
+                "cov={first} component {j}"
+            );
+        }
+    }
+}
+
+#[test]
+fn large_finite_log_scales_preserve_rotation_vjp() {
+    use spirula_render::{GpuRasterVjp, GpuRasterVjpOptions, GpuTrainingForward};
+    let Some(mut ctx) = host() else { return };
+    let camera = PinholeCamera::try_new(
+        17,
+        9,
+        10.0,
+        11.0,
+        8.5,
+        4.5,
+        OpenCvDistortion::try_new(0.0, 0.0, 0.0, 0.0).unwrap(),
+        CameraPose::identity(),
+    )
+    .unwrap();
+    // Keep projected size fixed. Test both sides of the small-gap expansion
+    // with the adjacent representable log scales at 44.5.
+    let ulp = 2.0_f64.powi(-18);
+    for s in [
+        0.0_f64,
+        42.0 - ulp,
+        42.0,
+        42.0 + ulp,
+        44.0,
+        44.25,
+        44.375,
+        44.5,
+        45.0,
+    ] {
+        for gap in [
+            0.0,
+            1.0 / 4096.0,
+            1.0 / 64.0,
+            0.0625 - ulp,
+            0.0625,
+            0.0625 + ulp,
+            0.125,
+        ] {
+            let rotation = if gap == 0.0 {
+                Quat::identity()
+            } else {
+                try_quat_wxyz(0.8, 0.3, -0.2, 0.5).unwrap()
+            };
+            let splat = GaussianSplat::try_new(
+                Vec3::new(0.0, 0.0, -(s - 2.0).exp()),
+                rotation,
+                Vec3::new(s, s - gap, s - 2.0 * gap),
+                0.1,
+                Vec3::zeros(),
+            )
+            .unwrap();
+            let req = RenderRequest::try_new(
+                camera,
+                SplatSet::try_from_splats(vec![splat]).unwrap(),
+                RenderPrimitive::Gaussian3d,
+                ColorSpace::LinearRgb,
+                0,
+                RenderThresholds::default(),
+            )
+            .unwrap();
+            let (state, _) =
+                GpuTrainingForward::run(&mut ctx, &req, TrainingForwardOptions::default()).unwrap();
+            let pixels = [PixelGradient {
+                rgb: [1.0, -1.0, 0.0],
+                ..PixelGradient::ZERO
+            }; 153];
+            let (output, _) = GpuRasterVjp::run(
+                &mut ctx,
+                &req,
+                &state,
+                &pixels,
+                GpuRasterVjpOptions::default(),
+            )
+            .unwrap();
+            let mut raster = output.raster;
+            assert_eq!(raster.processed_layers, 153);
+            assert!(raster.gradients[0].color[0] > 0.0);
+            assert_eq!(raster.gradients[0].covariance, [0.0; 3]);
+            if gap != 0.0 {
+                raster.gradients[0].covariance = [0.125, 0.25, -0.125];
+            }
+            let cpu =
+                CpuProjectionVjp::run(&req, &raster, ProjectionVjpOptions::default()).unwrap();
+            let (gpu, _) =
+                GpuProjectionVjp::run(&mut ctx, &req, &raster, GpuProjectionVjpOptions::default())
+                    .unwrap_or_else(|err| panic!("s={s} gap={gap} {err:?}"));
+            if gap == 0.0 {
+                assert_eq!(gpu.gradients[0].rotation_wxyz, [0.0; 4]);
+            }
+            for (j, (expected, actual)) in values(cpu.gradients[0])
+                .into_iter()
+                .zip(values(gpu.gradients[0]))
+                .enumerate()
+            {
+                assert!(
+                    (expected - actual).abs() < 2e-4 + 2e-4 * expected.abs(),
+                    "s={s} gap={gap} component={j} CPU={expected} GPU={actual}"
+                );
+            }
+            drop(state);
+            assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        }
+    }
+}
+
 #[test]
 fn gpu_parameter_vjp_matches_full_cpu_finite_difference_and_releases() {
     let Some(mut ctx) = host() else { return };

@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**C12 已完成，下一项 C13 等待 Mira 复核。** T07 暂停。依次执行 C13–C16 → T07 → T08–T32。
+**C13 已完成，C14 等待 Mira 复核交接。** T07 暂停。依次执行 C14–C16 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -213,7 +213,8 @@ cargo run -p spirula-xtask -- verify
     分列优化器、目标缓存和空闲池，核对期初加分配减释放等于期末。
     `cargo test -p spirula-gpu -p spirula-application`、`cargo test -p spirula-cli --test train_configured_native`。
 
-- [ ] **C13 · 让默认 medium 自动选择 GPU 外观和 Q1 设备链**
+- [x] **C13 · 让默认 medium 自动选择 GPU 外观和 Q1 设备链**
+  - 结果　[C13 验收记录](docs/phase-5/c13-default-medium.md)见 #1133、#1134。第 102–201 步基线 285.83 ms、默认 100.28 ms，工作量分叉，仅作诊断。热步回读 73,916 B，外观梯度回读和 CPU 更新留给 C14。
   - 对照 `EngineAppearance.cpp`、`EngineLoss.cpp`。核对 train `native_model_owner_step.rs` 的
     `appearance_vjp_policy`、`q1_chain_enabled`、`device_appearance_loss` 和 worker 合批准入。
   - 验收　新增开启 PPISP 和双边网格的无开关 CLI 回归，保留既有关闭外观的 Q1 用例。满足准入时热步实际执行

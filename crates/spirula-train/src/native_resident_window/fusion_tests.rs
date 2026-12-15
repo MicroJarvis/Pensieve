@@ -53,6 +53,15 @@ fn upload(ctx: &mut GpuContext, words: &[u32], usage: BufferUsage) -> BufferHand
 // VJP lanes only in this test, before Adam clears the gradient plane.
 #[test]
 fn c10_fixed_raster_tail_gradients_updates_and_codes() {
+    compare_projection_paths(false);
+}
+
+#[test]
+fn c13_large_scale_split_and_fused_projection() {
+    compare_projection_paths(true);
+}
+
+fn compare_projection_paths(large: bool) {
     let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -97,6 +106,37 @@ fn c10_fixed_raster_tail_gradients_updates_and_codes() {
         if row % 7 != 0 {
             for j in 0..10 {
                 raster[row * 16 + j] = ((row + j) as f32 * 0.00001).to_bits();
+            }
+        }
+    }
+    if large {
+        let s = 44.5_f32;
+        let ulp = 2.0_f32.powi(-18);
+        for (row, gap) in [0.0, 0.015625, 0.0625 - ulp, 0.0625, 0.0625 + ulp, 0.125]
+            .into_iter()
+            .enumerate()
+        {
+            model[48 * row..48 * row + 11].copy_from_slice(
+                &[
+                    0.0,
+                    0.0,
+                    -(s - 2.0).exp(),
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    s,
+                    s - gap,
+                    s - 2.0 * gap,
+                    0.1,
+                ]
+                .map(f32::to_bits),
+            );
+            raster[16 * row..16 * row + 16].fill(0);
+            raster[16 * row] = 1.0_f32.to_bits();
+            if gap != 0.0 {
+                raster[16 * row + 6..16 * row + 9]
+                    .copy_from_slice(&[0.125, 0.25, -0.125].map(f32::to_bits));
             }
         }
     }
@@ -218,6 +258,23 @@ fn c10_fixed_raster_tail_gradients_updates_and_codes() {
         .iter()
         .map(|t| ctx.map_readback(t).unwrap())
         .collect();
+    if large {
+        // Equal invalid flags in split and fused must not count as a match.
+        for bytes in [&data[0], &data[3]] {
+            for row in 0..6 {
+                let words = &bytes[64 * row..64 * (row + 1)];
+                assert_eq!(&words[60..64], &[0; 4]);
+                let g = words[16..32]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| f32::from_le_bytes(*x))
+                    .collect::<Vec<_>>();
+                assert!(g.iter().all(|x| x.is_finite()));
+                assert_eq!(g.iter().any(|x| *x != 0.0), row != 0);
+            }
+        }
+    }
     for (i, label) in ["gradient", "update", "packed"].into_iter().enumerate() {
         let a = &data[i];
         let b = &data[i + 3];

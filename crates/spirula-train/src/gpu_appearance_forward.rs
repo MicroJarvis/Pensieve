@@ -198,6 +198,25 @@ impl ForwardLayout {
         })
     }
 
+    // Start with Replay. Save adds one RGB image before all adjoint outputs.
+    fn try_save_grid(
+        &mut self,
+        backward: &mut VjpLayout,
+        read_bytes: u64,
+        remaining: u64,
+        binding_limit: u64,
+    ) {
+        let extra = self.rgb_bytes;
+        let scratch = backward.grid_bytes * u64::from(self.grid_shards);
+        if self.output_bytes + extra <= binding_limit
+            && self.peak_bytes(read_bytes) + extra + scratch <= remaining
+        {
+            self.corrected_offset += extra;
+            self.output_bytes += extra;
+            backward.ppisp_offset += extra;
+        }
+    }
+
     fn peak_bytes(&self, read_bytes: u64) -> u64 {
         2 * (PARAM_BYTES
             + self.source_bytes * u64::from(self.stride != 8)
@@ -217,6 +236,7 @@ struct ForwardBuffers {
 
 #[derive(Clone, Copy)]
 pub(crate) enum AppearanceVjpPolicy {
+    Auto,
     Save,
     Replay,
 }
@@ -473,7 +493,7 @@ fn stage(
         app_layout.layers as u32,
         layout.grid_shards,
         (layout.corrected_offset / 4) as u32,
-        if input.save_pre_grid {
+        if layout.corrected_offset != layout.pre_offset {
             (layout.pre_offset / 4) as u32
         } else {
             0
@@ -674,6 +694,7 @@ pub(crate) struct AppearanceBridge<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TestAppearanceFault {
     Observe,
+    MissingGridBinding,
     Budget,
     Cancel,
     Lost,
@@ -852,7 +873,7 @@ fn run_frame_inner(
 ) -> Result<Option<AppearanceForwardFrame>, DomainError> {
     cancel.check()?;
     let mut layout = ForwardLayout::new(input)?;
-    let adjoint = vjp.map(|options| VjpLayout::extend(&mut layout, input, options));
+    let mut adjoint = vjp.map(|options| VjpLayout::extend(&mut layout, input, options));
     let pending = ctx.pending_resource_counts();
     if !append_to_step
         && (pending.commands != 0
@@ -880,6 +901,33 @@ fn run_frame_inner(
         return Ok(None);
     };
     let limits = report.device_limits;
+    #[cfg(test)]
+    let limits = if matches!(fault, Some(TestAppearanceFault::MissingGridBinding)) {
+        spirula_gpu::DeviceLimitsSnapshot {
+            max_storage_buffers_per_shader_stage: 3,
+            ..limits
+        }
+    } else {
+        limits
+    };
+    let device_source = matches!(input.source, FrameSource::Device(_, _));
+    let host_rgb_bytes = if device_source { 0 } else { layout.rgb_bytes };
+    let read_bytes = STATUS_BYTES + host_rgb_bytes;
+    let accounting = ctx.resource_accounting();
+    let binding_limit = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    if vjp.is_some_and(|options| matches!(options.policy, AppearanceVjpPolicy::Auto))
+        && let Some(backward) = adjoint.as_mut()
+        && backward.grid_bytes > 0
+    {
+        let remaining = accounting
+            .budget_limit
+            .unwrap_or(u64::MAX)
+            .min(gpu_budget)
+            .saturating_sub(accounting.active_bytes());
+        layout.try_save_grid(backward, read_bytes, remaining, binding_limit);
+    }
     let largest = layout
         .source_bytes
         .max(layout.output_bytes)
@@ -889,20 +937,13 @@ fn run_frame_inner(
                 .as_ref()
                 .map_or(0, |vjp| vjp.grid_bytes * u64::from(layout.grid_shards)),
         );
-    let device_source = matches!(input.source, FrameSource::Device(_, _));
-    let host_rgb_bytes = if device_source { 0 } else { layout.rgb_bytes };
-    let read_bytes = STATUS_BYTES + host_rgb_bytes;
-    let accounting = ctx.resource_accounting();
     #[cfg(test)]
     let gpu_budget = if matches!(fault, Some(TestAppearanceFault::Budget)) {
         1
     } else {
         gpu_budget
     };
-    if largest
-        > limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
+    if largest > binding_limit
         || ((device_source || adjoint.as_ref().is_some_and(|vjp| vjp.grid_bytes > 0))
             && limits.max_storage_buffers_per_shader_stage < 4)
         || !ctx.supports_native_appearance_dispatch(if adjoint.is_some() {
@@ -946,6 +987,16 @@ fn run_frame_inner(
         let buffers = stage(ctx, input, &layout, cancel)?;
         buffers.dispatch(ctx, &layout, "forward", layout.count.div_ceil(2))?;
         buffers.dispatch(ctx, &layout, "diagnose", 1)?;
+        if adjoint.is_some() && input.appearance.rgb_grid_enabled() {
+            ctx.record_stage_work_count(
+                if layout.corrected_offset == layout.pre_offset {
+                    "appearance_grid_replay"
+                } else {
+                    "appearance_grid_save"
+                },
+                1,
+            );
+        }
         let status_ticket = if append_to_step {
             None
         } else {
@@ -1409,6 +1460,82 @@ mod tests {
                 "channel {index}: {actual} != {expected}"
             );
         }
+    }
+
+    #[test]
+    fn automatic_grid_budget_and_binding_select_save_or_replay_before_dispatch() {
+        let cancel = CancelToken::new();
+        let app = appearance(true, true, &cancel);
+        let rgb = vec![[0.5, 0.27, 0.11]; 4096];
+        let input = ForwardInput {
+            extent: (64, 64),
+            source: FrameSource::Rgb(&rgb, None),
+            display: None,
+            appearance: &app,
+            ppisp_slot: 1,
+            grid_slot: 0,
+            raw16: true,
+            round_pre_grid: true,
+            save_pre_grid: false,
+        };
+        let options = VjpOptions {
+            policy: AppearanceVjpPolicy::Auto,
+            overexposure_weight: 0.0,
+            grid_shards: 1,
+        };
+        let mut layout = ForwardLayout::new(&input).unwrap();
+        let mut backward = VjpLayout::extend(&mut layout, &input, options);
+        let read = STATUS_BYTES + layout.rgb_bytes;
+        let replay = layout.peak_bytes(read);
+        let save = replay + layout.rgb_bytes + backward.grid_bytes;
+        let binding = layout.output_bytes + layout.rgb_bytes;
+        let offset = backward.ppisp_offset;
+        layout.try_save_grid(&mut backward, read, save, binding - 1);
+        assert_eq!(layout.corrected_offset, layout.pre_offset);
+        assert_eq!(backward.ppisp_offset, offset);
+        layout.try_save_grid(&mut backward, read, save, binding);
+        assert_eq!(layout.output_bytes, binding);
+        assert_eq!(backward.ppisp_offset, offset + layout.rgb_bytes);
+        let Some(mut ctx) = gpu() else { return };
+        let missing = run_frame(
+            &mut ctx,
+            &input,
+            u64::MAX,
+            u64::MAX,
+            &cancel,
+            Some(options),
+            Some(TestAppearanceFault::MissingGridBinding),
+        );
+        assert_eq!(
+            missing.err().expect("missing grid binding").code(),
+            ErrorCode::ValueOutOfRange
+        );
+        assert_eq!(ctx.pending_resource_counts().commands, 0);
+        let mut run = |budget| {
+            let active = ctx.resource_accounting().active_bytes();
+            run_frame(
+                &mut ctx,
+                &input,
+                u64::MAX,
+                active + budget,
+                &cancel,
+                Some(options),
+                None,
+            )
+        };
+        let err = run(replay - 1).err().expect("below Replay peak");
+        assert_eq!(err.code(), ErrorCode::AllocationFailed);
+        let low = run(save - 1).unwrap().unwrap();
+        let high = run(save).unwrap().unwrap();
+        assert_eq!(
+            low.adjoint.unwrap().forward.corrected_offset,
+            layout.pre_offset
+        );
+        assert_eq!(
+            high.adjoint.unwrap().forward.corrected_offset,
+            layout.corrected_offset
+        );
+        assert_eq!(low.corrected, high.corrected);
     }
 
     #[test]

@@ -939,6 +939,7 @@ fn run_bridge_inner(
                     }
                 });
                 let growth = step.refinement.added != 0 || step.refinement.relocated != 0;
+                let committed_loss = step.loss_value;
                 emit(step_committed_event(
                     steps_committed,
                     step,
@@ -971,6 +972,7 @@ fn run_bridge_inner(
                         ctx,
                         steps_committed,
                         crate::native_train_artifacts::StepPath {
+                            committed_loss,
                             probe: diagnostic_timing,
                             requested: proj_bwd.requested_label(),
                             quantization,
