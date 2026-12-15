@@ -1,11 +1,11 @@
 use crate::gpu_weighted_sample::encode_device_draw;
 use crate::native_owner_refinement::{
-    RefinementDraws, refinement_score_config, reserve_rows, zero_rows,
+    HardSizeClip, RefinementDraws, refinement_score_config, reserve_rows, zero_rows,
 };
 use crate::native_update::get_f32;
 use crate::{
-    NativeRefinementReport, NativeRefinementScoreState, NativeWeightedSampleGpuBounds,
-    RefinementDeadCriterion, RefinementScoreMode,
+    NativeFp32UpdateConfig, NativeRefinementReport, NativeRefinementScoreState,
+    NativeWeightedSampleGpuBounds, RefinementDeadCriterion, RefinementScoreMode,
 };
 use spirula_core::{CancelToken, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{
@@ -21,11 +21,22 @@ pub(crate) const ROW_BYTES: u64 = 24;
 pub(crate) const PAIR_BYTES: u64 = 12;
 const DEAD_BLOCK: u32 = 256;
 const UNIFORM_BYTES: u64 = 64;
-const RESET_BYTES: u64 = 2 * UNIFORM_BYTES + 4;
+pub(crate) const RESET_BYTES: u64 = 2 * UNIFORM_BYTES + 4;
 // The last migrate uses an already uploaded uniform, then reset is batched
 // with resize and split. Both commands retire at the rebind wait.
 pub(crate) const PENDING_SPLIT_BYTES: u64 = UNIFORM_BYTES + RESET_BYTES;
 type Binding<'a> = (&'a BufferHandle, u64);
+
+// Only a successful accumulation for this exact model can exclude relocation.
+// A weight-based death, an unknown bound or a rebind needs the full reservation.
+#[derive(Clone, Copy)]
+struct SurvivalBounds {
+    scale_lr: f32,
+    opacity_lr: f32,
+    hardness: f32,
+    min_opacity: f32,
+    dead_after: u32,
+}
 
 #[derive(Clone)]
 pub(crate) struct ResidentScore {
@@ -33,13 +44,40 @@ pub(crate) struct ResidentScore {
     capacity: u32,
     count: u32,
     step: i32,
+    survival: Option<SurvivalBounds>,
 }
 
 impl ResidentScore {
+    pub(crate) fn invalidate_survival(&mut self) {
+        self.survival = None;
+    }
+
+    pub(crate) fn excludes_relocation(
+        &self,
+        config: &TrainConfig,
+        steps_per_epoch: usize,
+        update: NativeFp32UpdateConfig,
+        clip: Option<HardSizeClip>,
+    ) -> bool {
+        let Some(bounds) = self.survival else {
+            return false;
+        };
+        let score = refinement_score_config(config, steps_per_epoch);
+        matches!(score.dead_criterion, RefinementDeadCriterion::Opacity)
+            && score.min_opacity <= bounds.min_opacity
+            && score.dead_after_steps == bounds.dead_after
+            && update.lr_scales.abs() <= bounds.scale_lr
+            && update.lr_opacities.abs() <= bounds.opacity_lr
+            && clip.is_none_or(|c| c.hardness <= bounds.hardness && c.world_log_limit > -40.0)
+    }
+
     /// Include earlier pairs while a later draw uses radix scratch. At most
     /// one draw is active and its source count cannot exceed the planned rows.
     pub(crate) fn growth_scratch_bytes(rows: u32, pairs: u64) -> Result<u64, DomainError> {
         let prefix = u64::from(rows.div_ceil(DEAD_BLOCK) + 1) * 4;
+        if pairs == 0 {
+            return Ok(2 * prefix + RESET_BYTES);
+        }
         let bounds = NativeWeightedSampleGpuBounds::for_shape(rows, 1)?;
         Ok(
             (2 * prefix + RESET_BYTES)
@@ -120,11 +158,20 @@ impl ResidentScore {
             max_gpu_bytes,
             cancel,
         )?)
+        .map(|_| ())
     }
 
-    pub(crate) fn check_status(bytes: &[u8]) -> Result<(), DomainError> {
-        if bytes != [0; 4] {
-            return Err(invalid("invalid device refinement score accumulation"));
+    fn check_status(bytes: &[u8]) -> Result<bool, DomainError> {
+        match bytes {
+            [0, 0, 0, 0] => Ok(true),
+            [4, 0, 0, 0] => Ok(false),
+            _ => Err(invalid("invalid device refinement score accumulation")),
+        }
+    }
+
+    pub(crate) fn validate_status(&mut self, bytes: &[u8]) -> Result<(), DomainError> {
+        if !Self::check_status(bytes)? {
+            self.survival = None;
         }
         Ok(())
     }
@@ -248,9 +295,28 @@ impl ResidentScore {
         crate::native_refinement_score::validate_config(score_config)?;
         let decay = 2.0_f32
             .powf(-((step - base_step.unwrap_or(step)) as f32) / score_config.max_weight_half_life);
+        // Inspect the committed Q1 geometry and moments only ahead of a possible
+        // refinement. The next step checks its actual rates and clipping limits.
+        let forecast = config.refine_every > 0
+            && step.saturating_add(1) % config.refine_every == 0
+            && matches!(
+                score_config.dead_criterion,
+                RefinementDeadCriterion::Opacity
+            );
+        let bounds = SurvivalBounds {
+            scale_lr: config
+                .scales_lr
+                .abs()
+                .max(config.scales_lr_final.unwrap_or_default().abs()),
+            opacity_lr: config.opacities_lr.abs(),
+            hardness: config.max_screen_size_clip_hardness.max(1.0),
+            min_opacity: score_config.min_opacity,
+            dead_after: score_config.dead_after_steps,
+        };
         let flags = u32::from(base_step.is_some())
             | (u32::from(cold) << 1)
             | (u32::from(encoded.is_some()) << 2)
+            | (u32::from(forecast) << 5)
             | (match score_config.dead_criterion {
                 RefinementDeadCriterion::Opacity => 8,
                 RefinementDeadCriterion::MaxWeight => 16,
@@ -277,6 +343,9 @@ impl ResidentScore {
                 0,
                 0,
                 dimension as u32,
+                bounds.scale_lr.to_bits(),
+                bounds.opacity_lr.to_bits(),
+                bounds.hardness.to_bits(),
             ],
         )?;
         let candidate = Self {
@@ -284,6 +353,7 @@ impl ResidentScore {
             capacity,
             count,
             step,
+            survival: forecast.then_some(bounds),
         };
         dispatch(
             ctx,
@@ -842,6 +912,7 @@ mod tests {
             capacity: 600,
             count: count as u32,
             step: 2,
+            survival: None,
         };
         let uniform = params(
             &mut ctx,

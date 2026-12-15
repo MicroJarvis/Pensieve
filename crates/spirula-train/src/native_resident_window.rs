@@ -1,6 +1,6 @@
 use crate::gpu_pixel_adjoint::DeferredPixelLoss;
 use crate::gpu_resident_refinement::{
-    PAIR_BYTES, PENDING_SPLIT_BYTES, ResidentScore, ResidentSplit,
+    PAIR_BYTES, PENDING_SPLIT_BYTES, RESET_BYTES, ResidentScore, ResidentSplit,
 };
 use crate::native_owner_refinement::{HardSizeClip, RefinementDraws};
 use crate::native_update::{WGSL, error, get_f32, zeroed};
@@ -252,6 +252,8 @@ impl ResidentState {
         ctx: &mut GpuContext,
         model: &ReferenceSplatModel,
         refinement: &ResidentRefinement<'_>,
+        update: NativeFp32UpdateConfig,
+        clip: Option<HardSizeClip>,
         noise_amplitude: f32,
         publication_bytes: u64,
         appearance: Option<&crate::NativeDefaultAppearance>,
@@ -262,27 +264,15 @@ impl ResidentState {
         };
         let old = self.layout.count;
         let added = draws.added(0);
-        if added == 0 && noise_amplitude == 0.0 {
-            // A relocation-only rebind depends on the as-yet unknown dead set.
-            return Ok(());
-        }
+        let may_relocate = self.score.as_ref().is_none_or(|score| {
+            !score.excludes_relocation(refinement.config, refinement.steps_per_epoch, update, clip)
+        });
         let count = old + added;
-        let quant = Level1StorageLayout::try_new(
-            model.layout().capacity(),
-            count,
-            refinement.quant.layout().num_sh_buffer,
-        )?;
-        let append_passes = draws
-            .append_draws(refinement.config, added, 0)
-            .into_iter()
-            .filter(|(n, _, _)| *n != 0)
-            .count();
-        let plan = RefinedCapacity::new(ctx, &self.layout, quant, 1 + append_passes)?;
         let limit = max_gpu_bytes.min(ctx.resource_accounting().budget_limit.unwrap_or(u64::MAX));
         // The current render batch is waited and mapped before drawing. Only
         // still-owned leases, update parameters and publication buffers survive.
         let score = if self.spare_score.is_none() {
-            crate::gpu_resident_refinement::allocation_bytes(quant.capacity as u32)
+            crate::gpu_resident_refinement::allocation_bytes(model.layout().capacity() as u32)
         } else {
             0
         };
@@ -298,14 +288,46 @@ impl ResidentState {
             + publication_bytes;
         // Pair buffers survive through split. The final migrate uniform and
         // reset (uniform, upload and status) retire with that submission.
-        let pairs = draws.pair_limit() as u64 * PAIR_BYTES;
+        let pair_limit = if may_relocate {
+            draws.pair_limit()
+        } else {
+            added
+        };
+        let pairs = pair_limit as u64 * PAIR_BYTES;
         let draw_peak = active + ResidentScore::growth_scratch_bytes(count as u32, pairs)?;
         if draw_peak > limit {
             return Err(refinement_budget_error(
                 "resident refinement scratch exceeds device budget",
             ));
         }
-        let rebind_active = active + pairs + PENDING_SPLIT_BYTES;
+        if ctx.stage_timing_active()
+            && let Ok(words) = u32::try_from(draw_peak / 4)
+        {
+            ctx.record_stage_work_count("growth_draw_peak_words", words);
+        }
+        // Even without a split, grow counts dead rows and resets the scores.
+        // Nonzero noise still binds a new generation at the same row count.
+        if pairs == 0 && noise_amplitude == 0.0 {
+            return Ok(());
+        }
+        let quant = Level1StorageLayout::try_new(
+            model.layout().capacity(),
+            count,
+            refinement.quant.layout().num_sh_buffer,
+        )?;
+        let append_passes = draws
+            .append_draws(refinement.config, added, 0)
+            .into_iter()
+            .filter(|(n, _, _)| *n != 0)
+            .count();
+        let passes = usize::from(may_relocate) + append_passes;
+        let plan = RefinedCapacity::new(ctx, &self.layout, quant, passes)?;
+        let pending = if pairs == 0 {
+            RESET_BYTES
+        } else {
+            PENDING_SPLIT_BYTES
+        };
+        let rebind_active = active + pairs + pending;
         plan.check(active + added as u64 * PAIR_BYTES, limit)?;
         let generations = active + plan.retained;
         let work = refinement.check_migration(ctx, model, count, generations, limit)?;
@@ -313,7 +335,6 @@ impl ResidentState {
         if ctx.stage_timing_active() {
             let rebind = rebind_active + plan.retained + plan.scratch;
             for (name, bytes) in [
-                ("growth_draw_peak_words", draw_peak),
                 ("growth_rebind_peak_words", rebind),
                 ("growth_migration_words", work),
                 ("growth_migration_peak_words", generations + work),
@@ -803,6 +824,8 @@ impl ResidentState {
                     ctx,
                     model,
                     refinement,
+                    config,
+                    hard_clip,
                     noise_amplitude,
                     publication_bytes,
                     pending_appearance.map(|(_, app)| app),
@@ -1230,9 +1253,9 @@ impl ResidentState {
             let mut report = NativeRefinementReport::default();
             if let (Some(refinement), Some(score)) = (&refinement_mut, &mut score_candidate) {
                 if let Some(ticket) = cold_score_status.as_ref() {
-                    ResidentScore::check_status(&ctx.map_readback(ticket)?)?;
+                    score.validate_status(&ctx.map_readback(ticket)?)?;
                 } else {
-                    ResidentScore::check_status(
+                    score.validate_status(
                         bytes
                             .get(score_offset as usize..status_bytes as usize)
                             .ok_or_else(|| error("missing resident refinement status"))?,
@@ -1309,6 +1332,7 @@ impl ResidentState {
                         next_state.spare_score =
                             resident.score.take().map(ResidentScore::into_buffer);
                         resident.spare_score = None;
+                        score.invalidate_survival();
                         next_state.score = score_candidate.take();
                         next_state.appearance = next_appearance;
                         rebound = Some(next_state);

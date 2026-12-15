@@ -9684,6 +9684,98 @@ mod ablation_tests {
     }
 
     #[test]
+    fn c15_zero_noise_at_capacity_checks_relocation_before_updates() {
+        use crate::{NativeTrainingWorker, NativeTrainingWorkerBackend};
+
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let (mut config, make_owner) = refinement_fixture(&ctx, Some(AppearanceVjpPolicy::Save));
+        config.cap_max = 255;
+        let cancel = CancelToken::new();
+        // Both cases use zero opacity cutoff. The fixture's -42 log scale
+        // alone makes one row dead. A healthy row needs only count and reset.
+        for force_dead in [true, false] {
+            let mut owner = make_owner(&config);
+            if !force_dead {
+                owner.model.refinement_geometry().1[0].fill(-3.0);
+                owner
+                    .lifecycle
+                    .rebind_optimizer_identity(&owner.model, &cancel)
+                    .unwrap();
+            }
+            owner.enable_deferred_optimizer_publication();
+            owner.enable_batched_device_steps();
+            owner.enable_device_only_scores();
+            owner.enable_target_cache();
+            let mut state = None;
+            for _ in 0..2 {
+                owner
+                    .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
+                    .unwrap();
+                owner.discard_resident_host_mirror();
+            }
+            let old = state.as_ref().unwrap().test_replay_slot();
+            let frozen = old.test_device_state(&mut ctx);
+            let score = old.test_score_snapshot(&mut ctx);
+            let appearance = old.appearance.as_ref().unwrap();
+            let planes = appearance.snapshot(&mut ctx, &cancel).unwrap();
+            let sampler = owner.sampler.clone();
+            let draws = owner.native_sampler.rng_draws();
+            let layout = owner.model.layout();
+            let dimension = 14 + layout.basis().row_floats();
+            // This injected post-wait limit isolates the early rejection. The
+            // tiny fixture's pending raster batch itself exceeds two slots.
+            owner.next_refinement_gpu_headroom =
+                force_dead.then_some((layout.count() * (5 * dimension + 6) * 4) as u64);
+            let mut worker = NativeTrainingWorker::with_test_resident(owner, state);
+            worker.enable_device_only_optimizer_residency();
+            let step = |worker: &mut NativeTrainingWorker, ctx: &mut GpuContext| {
+                worker.execute_step(NativeTrainingWorkerBackend::Gpu, Some(ctx), None, &cancel)
+            };
+            ctx.start_stage_timing().unwrap();
+            let attempt = step(&mut worker, &mut ctx);
+            let trace = ctx.finish_stage_timing().unwrap();
+            let result = if force_dead {
+                let error = attempt.unwrap_err();
+                assert!(crate::native_resident_window::is_refinement_budget_error(
+                    &error
+                ));
+                assert!(error.message().contains("resident refined slots"));
+                assert_eq!(trace.work_counts["step_submissions"], 1);
+                assert!(!trace.stages.contains_key("appearance_update"));
+                assert!(!trace.work_counts.contains_key("relocation_seed"));
+                assert_eq!(worker.committed_steps(), 2);
+                assert_eq!(worker.owner().sampler, sampler);
+                assert_eq!(worker.owner().native_sampler.rng_draws(), draws);
+                assert_eq!(ctx.retained_submission_count(), 0);
+                assert_eq!(ctx.pending_resource_counts().commands, 0);
+                assert_eq!(old.test_device_state(&mut ctx), frozen);
+                assert_eq!(old.test_score_snapshot(&mut ctx), score);
+                assert_eq!(appearance.snapshot(&mut ctx, &cancel).unwrap(), planes);
+                drop(old);
+                step(&mut worker, &mut ctx).unwrap()
+            } else {
+                assert!(trace.work_counts["growth_draw_peak_words"] > 0);
+                assert!(!trace.work_counts.contains_key("growth_rebind_peak_words"));
+                assert!(!trace.work_counts.contains_key("refinement_new_words"));
+                attempt.unwrap()
+            };
+            assert_eq!(result.refinement.added, 0);
+            assert_eq!(result.refinement.relocated, usize::from(force_dead));
+            assert_eq!(worker.committed_steps(), 3);
+            assert_eq!(worker.resident_fallback_reason(), None);
+        }
+    }
+
+    #[test]
     fn c15_device_only_growth_retries_only_the_complete_generation() {
         use crate::{NativeTrainingWorker, NativeTrainingWorkerBackend};
 

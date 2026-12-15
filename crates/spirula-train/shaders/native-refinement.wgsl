@@ -1,11 +1,11 @@
 // spirula-shader: native-refinement version: 1
 // State row: score, observations, oversize, max weight, opacity, dead flag.
-// A separate trailing word in the candidate records invalid accumulation.
+// The trailing word holds accumulation errors (bits 0,1) and next-step risk (bit 2).
 struct Params {
     rows: u32, capacity: u32, flags: u32, dead_after: u32,
     decay: f32, min_opacity: f32, max_screen_size: f32, power: f32,
     amount: u32, mode: u32, factor: f32, blend: f32,
-    dimension: u32, _pad0: u32, _pad1: u32, _pad2: u32,
+    dimension: u32, scale_lr: f32, opacity_lr: f32, hardness: f32,
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> source: array<u32>;
@@ -24,6 +24,31 @@ fn finite(value: f32) -> bool {
 
 fn sigmoid(value: f32) -> f32 {
     return 1.0 / (1.0 + exp(-value));
+}
+
+// Lower bound after one native-update Adam step for any finite gradient.
+// With positive age, 1/bc1 <= 10 and bc2 <= 1. The old moment contributes
+// at most (0.9/sqrt(0.999))*|m|/(sqrt(v)+eps), the gradient at most
+// 0.1/sqrt(0.001). Round both bounds outward, including FTZ near eps.
+fn next_lower_bound(field: u32, lr: f32) -> f32 {
+    let value = bitcast<f32>(extra[field]);
+    let m = bitcast<f32>(extra[field + 22u]);
+    let v = bitcast<f32>(extra[field + 33u]);
+    if !finite(value) || !finite(m) || !finite(v) || v < 0.0 { return -1e30; }
+    let change = 12.0 * lr * (abs(m) / (sqrt(v) + 1e-15) + 4.0);
+    if !finite(change) { return -1e30; }
+    return value - change - 0.01;
+}
+
+fn survives_next_step(model: u32, visits: u32) -> bool {
+    if p.dead_after != 0u && (visits >> 16u) + 1u >= p.dead_after { return false; }
+    let alpha = next_lower_bound(model + 10u, p.opacity_lr);
+    // Stay clear of exp overflow and sigmoid underflow even for a zero cutoff.
+    if alpha <= -70.0 || sigmoid(alpha) <= 1.01 * p.min_opacity { return false; }
+    let scale = max(max(next_lower_bound(model + 7u, p.scale_lr),
+                        next_lower_bound(model + 8u, p.scale_lr)),
+                        next_lower_bound(model + 9u, p.scale_lr));
+    return scale - log(p.hardness) > -40.0;
 }
 
 fn score_power(value: f32, exponent: f32) -> f32 {
@@ -96,6 +121,9 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if row == 0u && stride == 8u && raster[8u * p.rows + 7u] != 0u {
         atomicOr(&status[p.capacity * STATE_WORDS], 2u);
+    }
+    if (p.flags & 32u) != 0u && !survives_next_step(model, visits) {
+        atomicOr(&status[p.capacity * STATE_WORDS], 4u);
     }
 }
 
