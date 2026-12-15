@@ -143,6 +143,12 @@ pub(crate) struct StageTimingCapture {
 }
 
 impl StageTimingCapture {
+    pub(crate) fn record_training_clear(&mut self, bytes: u64) {
+        let counts = &mut self.report.work_counts;
+        *counts.entry("training_clear_calls").or_default() += 1;
+        *counts.entry("training_clear_bytes").or_default() += bytes;
+    }
+
     pub(crate) fn encoder_label(&self, stage: &str) -> String {
         format!(
             "spirula:c00:{}:{}:{stage}",

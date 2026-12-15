@@ -368,6 +368,8 @@ pub struct NativeModelOwnerStep {
     #[cfg(test)]
     next_refinement_host_budget: Option<u64>,
     #[cfg(test)]
+    next_refinement_gpu_headroom: Option<u64>,
+    #[cfg(test)]
     fail_next_refinement_rebind: bool,
     train_frame_scale: f32,
     resolution_stages: Vec<(i64, u32)>,
@@ -489,7 +491,7 @@ impl ViewEvaluation {
 }
 
 use crate::{
-    native_owner_refinement::HardSizeClip,
+    native_owner_refinement::{HardSizeClip, RefinementDraws},
     native_resident_window::{ResidentState, device_only_render_fallback},
 };
 
@@ -1675,6 +1677,8 @@ impl NativeModelOwnerStep {
             cancel_next_refinement: false,
             #[cfg(test)]
             next_refinement_host_budget: None,
+            #[cfg(test)]
+            next_refinement_gpu_headroom: None,
             #[cfg(test)]
             fail_next_refinement_rebind: false,
             train_frame_scale,
@@ -3059,15 +3063,20 @@ impl NativeModelOwnerStep {
                 max_gpu_bytes: self.budgets.max_gpu_bytes,
             };
             #[cfg(test)]
-            let budget = if resident.is_some() {
-                self.next_refinement_host_budget
-                    .take()
-                    .map_or(budget, |limit| NativeUpdateBudget {
-                        max_host_bytes: budget.max_host_bytes.min(limit),
-                        ..budget
-                    })
-            } else {
-                budget
+            let budget = {
+                let mut injected = budget;
+                if resident.is_some() {
+                    if let Some(limit) = self.next_refinement_host_budget.take() {
+                        injected.max_host_bytes = budget.max_host_bytes.min(limit);
+                    } else if let Some(extra) = self.next_refinement_gpu_headroom.take() {
+                        // Keep this frame's retained leases charged when isolating
+                        // a generation fault from the earlier draw scratch check.
+                        let gpu = ctx.as_deref().expect("resident GPU");
+                        let limit = gpu.training_bytes_after_pending_wait() + extra;
+                        injected.max_gpu_bytes = budget.max_gpu_bytes.min(limit);
+                    }
+                }
+                injected
             };
             device_update = stage.pending_appearance.is_some();
             if !device_update {
@@ -3262,7 +3271,8 @@ impl NativeModelOwnerStep {
                     let resident_refinement = if track_scores {
                         Some(crate::native_resident_window::ResidentRefinement {
                             config: &self.config,
-                            schedule,
+                            logical_step: schedule.step.logical_step,
+                            growth: stage.growth.take(),
                             steps_per_epoch,
                             render_extent: (
                                 self.plan.dataset.max_width,
@@ -3814,6 +3824,12 @@ impl NativeModelOwnerStep {
         };
         let camera = camera_from_frame(self.loader.dataset(), frame, self.resolution_divisor())?;
         let schedule = self.peek_next_training_schedule(cancel)?;
+        // The same cap and split allowance drive admission and the eventual
+        // device draws. Dead rows are only known after scoring the candidate.
+        let growth = (self.configured_refinement && schedule.refinement.grows).then(|| {
+            let layout = self.model.layout();
+            RefinementDraws::new(&self.config, schedule, layout.count(), layout.capacity())
+        });
         let step_schedule = schedule.step;
         let mask =
             self.read_training_mask(frame, &mut host_left, allow_loader_cache_reclaim, cancel)?;
@@ -5493,6 +5509,7 @@ impl NativeModelOwnerStep {
             pending_appearance,
             encoded_refinement_score,
             device_pair_count,
+            growth,
             active_sh: step_schedule.active_sh,
             raw_score_map: raw_map,
             raw_score,
@@ -5719,6 +5736,7 @@ struct FrameAdjoints {
     pending_appearance: Option<crate::gpu_appearance_forward::PendingAppearance>,
     encoded_refinement_score: Option<spirula_render::EncodedRasterScore>,
     device_pair_count: Option<u32>,
+    growth: Option<RefinementDraws>,
     active_sh: i32,
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,
@@ -9735,6 +9753,11 @@ mod ablation_tests {
         check(&owner, &mut ctx);
 
         owner.next_refinement_host_budget = Some(1);
+        // Give the next attempt room for the draws and just one new slot.
+        let layout = owner.model.layout();
+        let dimension = 14 + layout.basis().row_floats();
+        let one_slot = layout.count() * (5 * dimension + 6) * 4;
+        owner.next_refinement_gpu_headroom = Some(one_slot as u64);
         let mut worker = NativeTrainingWorker::with_test_resident(owner, state);
         worker.enable_device_only_optimizer_residency();
         let step = |worker: &mut NativeTrainingWorker, ctx: &mut GpuContext| {
@@ -9746,6 +9769,23 @@ mod ablation_tests {
         ));
         assert_eq!(worker.resident_fallback_reason(), None);
         check(worker.owner(), &mut ctx);
+        ctx.start_stage_timing().unwrap();
+        let denied = step(&mut worker, &mut ctx).unwrap_err();
+        let trace = ctx.finish_stage_timing().unwrap();
+        assert!(
+            crate::native_resident_window::is_refinement_budget_error(&denied),
+            "{denied:?}"
+        );
+        assert!(
+            denied.message().contains("resident refined slots"),
+            "{denied:?}"
+        );
+        assert_eq!(trace.work_counts["step_submissions"], 1);
+        assert!(!trace.stages.contains_key("appearance_update"));
+        assert!(!trace.work_counts.contains_key("q1_noise_rows"));
+        assert!(!trace.work_counts.contains_key("relocation_seed"));
+        assert_eq!(worker.resident_fallback_reason(), None);
+        check(worker.owner(), &mut ctx);
         drop(old);
 
         let mut history = Vec::new();
@@ -9754,6 +9794,18 @@ mod ablation_tests {
             let result = step(&mut worker, &mut ctx).unwrap();
             let timing = ctx.finish_stage_timing().unwrap();
             assert_eq!(timing.work_counts["q1_noise_rows"], count);
+            if result.refinement.added > 0 {
+                let exact = [
+                    "refinement_active_words",
+                    "refinement_new_words",
+                    "refinement_scratch_words",
+                ]
+                .iter()
+                .map(|k| timing.work_counts[k])
+                .sum::<u64>();
+                assert!(timing.work_counts["growth_rebind_peak_words"] >= exact);
+                assert!(timing.work_counts["growth_migration_words"] > 0);
+            }
             assert!(timing.stages.contains_key("appearance_update"));
             assert!(!timing.stages.contains_key("cpu_appearance_update"));
             assert!(

@@ -1,12 +1,13 @@
 use crate::gpu_pixel_adjoint::DeferredPixelLoss;
-use crate::gpu_resident_refinement::{ResidentScore, ResidentSplit};
-use crate::native_owner_refinement::HardSizeClip;
+use crate::gpu_resident_refinement::{
+    PAIR_BYTES, PENDING_SPLIT_BYTES, ResidentScore, ResidentSplit,
+};
+use crate::native_owner_refinement::{HardSizeClip, RefinementDraws};
 use crate::native_update::{WGSL, error, get_f32, zeroed};
 use crate::{
     DeviceLevel1Codec, DeviceLevel1State, Level1QuantStorage, Level1StorageBounds,
     Level1StorageLayout, NativeFp32Optimizer, NativeFp32StepLifecycle, NativeFp32UpdateConfig,
-    NativeRefinementReport, NativeRefinementScoreState, NativeTrainingSchedule, NativeUpdateBudget,
-    ReferenceSplatModel,
+    NativeRefinementReport, NativeRefinementScoreState, NativeUpdateBudget, ReferenceSplatModel,
 };
 use spirula_core::{CancelToken, ContextKey, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{
@@ -25,6 +26,7 @@ const STEP_METADATA_BYTES: u64 = 2 * 4;
 pub(crate) const WARM_PUBLICATION_WORDS: usize = 2;
 pub(crate) const WARM_PUBLICATION_BYTES: u64 = WARM_PUBLICATION_WORDS as u64 * 4;
 const SCATTER_PARAMS_BYTES: u64 = 128;
+const UPDATE_PARAMS_BYTES: u64 = 128;
 const REFINEMENT_BUDGET_FIELD: &str = "resident_refinement_precommit_budget";
 const DEVICE_ONLY_RENDER_FIELD: &str = "resident_device_only_render";
 
@@ -54,7 +56,8 @@ pub(crate) fn is_refinement_budget_error(error: &DomainError) -> bool {
 
 pub(crate) struct ResidentRefinement<'a> {
     pub config: &'a TrainConfig,
-    pub schedule: NativeTrainingSchedule,
+    pub logical_step: i32,
+    pub growth: Option<RefinementDraws>,
     pub steps_per_epoch: usize,
     pub render_extent: (u32, u32),
     pub render_options: spirula_render::NativeRenderOptions,
@@ -68,6 +71,105 @@ pub(crate) struct ResidentRefinement<'a> {
     pub cancel_growth: bool,
     #[cfg(test)]
     pub fail_rebind: bool,
+}
+
+impl ResidentRefinement<'_> {
+    fn pair_capacity(&self, old: usize, new: usize) -> Option<u64> {
+        // Reserve the observed density plus room for the next view.
+        self.observed_pairs
+            .map(|pairs| (u64::from(pairs) * new as u64 * 5).div_ceil(old as u64 * 4))
+    }
+
+    fn check_migration(
+        &self,
+        ctx: &GpuContext,
+        model: &ReferenceSplatModel,
+        count: usize,
+        generations: u64,
+        limit: u64,
+    ) -> Result<u64, DomainError> {
+        let old = model.layout().count();
+        if old == count {
+            return Ok(0);
+        }
+        let work = NativeRenderer::resident_growth_buffer_bytes(
+            ctx,
+            self.render_options,
+            self.render_extent,
+            count as u32,
+            model.layout().basis(),
+            self.pair_capacity(old, count),
+        )
+        .map_err(migration_error)?;
+        if generations.saturating_add(work) > limit {
+            return Err(refinement_budget_error(
+                "resident growth working capacity: migration work capacity exceeds device or reuse budget",
+            ));
+        }
+        Ok(work)
+    }
+}
+
+fn migration_error(cause: DomainError) -> DomainError {
+    if cause.code() == ErrorCode::AllocationFailed {
+        refinement_budget_error(format!("resident growth working capacity: {cause}"))
+    } else {
+        cause
+    }
+}
+
+struct RefinedCapacity {
+    layout: Layout,
+    codec: DeviceLevel1Codec,
+    retained: u64,
+    scratch: u64,
+}
+
+impl RefinedCapacity {
+    fn new(
+        ctx: &GpuContext,
+        previous: &Layout,
+        quant: Level1StorageLayout,
+        passes: usize,
+    ) -> Result<Self, DomainError> {
+        let layout = Layout::for_count(quant.count, previous.dimension)?;
+        let codec = DeviceLevel1Codec::try_new(quant)?;
+        let limits = ctx
+            .report()
+            .ok_or_else(|| error("missing refinement device limits"))?
+            .device_limits;
+        if !codec.fits_device(ctx)
+            || layout.slot_bytes()
+                > limits
+                    .max_buffer_size
+                    .min(limits.max_storage_buffer_binding_size)
+            || (layout.count as u32).div_ceil(64) > limits.max_compute_workgroups_per_dimension
+        {
+            return Err(refinement_budget_error(
+                "resident refined slots exceed device limits",
+            ));
+        }
+        let retained = 2 * (layout.slot_bytes() + codec.packed_bytes());
+        let scratch = 2 * (1 + passes as u64) * SCATTER_PARAMS_BYTES
+            + DeviceLevel1State::candidate_scratch_bytes()
+            + 2 * 16;
+        Ok(Self {
+            layout,
+            codec,
+            retained,
+            scratch,
+        })
+    }
+
+    fn check(&self, active: u64, limit: u64) -> Result<(), DomainError> {
+        let peak = active.saturating_add(self.retained + self.scratch);
+        if peak > limit {
+            return Err(refinement_budget_error(
+                "resident refined slots exceed device budget or limits",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -144,6 +246,86 @@ pub(crate) struct ResidentState {
 }
 
 impl ResidentState {
+    #[allow(clippy::too_many_arguments)]
+    fn preview_growth(
+        &self,
+        ctx: &mut GpuContext,
+        model: &ReferenceSplatModel,
+        refinement: &ResidentRefinement<'_>,
+        noise_amplitude: f32,
+        publication_bytes: u64,
+        appearance: Option<&crate::NativeDefaultAppearance>,
+        max_gpu_bytes: u64,
+    ) -> Result<(), DomainError> {
+        let Some(draws) = &refinement.growth else {
+            return Ok(());
+        };
+        let old = self.layout.count;
+        let added = draws.added(0);
+        if added == 0 && noise_amplitude == 0.0 {
+            // A relocation-only rebind depends on the as-yet unknown dead set.
+            return Ok(());
+        }
+        let count = old + added;
+        let quant = Level1StorageLayout::try_new(
+            model.layout().capacity(),
+            count,
+            refinement.quant.layout().num_sh_buffer,
+        )?;
+        let append_passes = draws
+            .append_draws(refinement.config, added, 0)
+            .into_iter()
+            .filter(|(n, _, _)| *n != 0)
+            .count();
+        let plan = RefinedCapacity::new(ctx, &self.layout, quant, 1 + append_passes)?;
+        let limit = max_gpu_bytes.min(ctx.resource_accounting().budget_limit.unwrap_or(u64::MAX));
+        // The current render batch is waited and mapped before drawing. Only
+        // still-owned leases, update parameters and publication buffers survive.
+        let score = if self.spare_score.is_none() {
+            crate::gpu_resident_refinement::allocation_bytes(quant.capacity as u32)
+        } else {
+            0
+        };
+        let appearance = appearance
+            .filter(|_| self.appearance.is_none())
+            .map_or(0, |app| {
+                2 * crate::gpu_appearance_forward::DeviceAppearance::slot_bytes(app)
+            });
+        let active = ctx.training_bytes_after_pending_wait()
+            + score
+            + appearance
+            + UPDATE_PARAMS_BYTES
+            + publication_bytes;
+        // Pair buffers survive through split. The final migrate uniform and
+        // reset (uniform, upload and status) retire with that submission.
+        let pairs = draws.pair_limit() as u64 * PAIR_BYTES;
+        let draw_peak = active + ResidentScore::growth_scratch_bytes(count as u32, pairs)?;
+        if draw_peak > limit {
+            return Err(refinement_budget_error(
+                "resident refinement scratch exceeds device budget",
+            ));
+        }
+        let rebind_active = active + pairs + PENDING_SPLIT_BYTES;
+        plan.check(active + added as u64 * PAIR_BYTES, limit)?;
+        let generations = active + plan.retained;
+        let work = refinement.check_migration(ctx, model, count, generations, limit)?;
+        plan.check(rebind_active, limit)?;
+        if ctx.stage_timing_active() {
+            let rebind = rebind_active + plan.retained + plan.scratch;
+            for (name, bytes) in [
+                ("growth_draw_peak_words", draw_peak),
+                ("growth_rebind_peak_words", rebind),
+                ("growth_migration_words", work),
+                ("growth_migration_peak_words", generations + work),
+            ] {
+                if let Ok(words) = u32::try_from(bytes / 4) {
+                    ctx.record_stage_work_count(name, words);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn fits_device(
         ctx: &GpuContext,
         model: &ReferenceSplatModel,
@@ -346,9 +528,7 @@ impl ResidentState {
         let hard_clip = quant.and_then(|(_, clip, _)| clip);
         let noise_amplitude = quant.map_or(0.0, |(_, _, noise)| noise);
         let quant = quant.map(|(layout, _, _)| layout);
-        let grows = refinement
-            .as_ref()
-            .is_some_and(|r| r.schedule.refinement.grows);
+        let grows = refinement.as_ref().is_some_and(|r| r.growth.is_some());
         let update_noise = if grows { 0.0 } else { noise_amplitude };
         cancel.check()?;
         let device = if colors.is_some() {
@@ -610,6 +790,25 @@ impl ResidentState {
                         .transpose()?,
                 })
             };
+            if let Some(refinement) = refinement.as_ref().filter(|_| grows) {
+                let publication_bytes = if cold {
+                    ctx.training_buffer_capacity(
+                        resident.layout.output_bytes(true),
+                        BufferUsage::STORAGE_COPY,
+                    )
+                } else {
+                    status_bytes
+                };
+                resident.preview_growth(
+                    ctx,
+                    model,
+                    refinement,
+                    noise_amplitude,
+                    publication_bytes,
+                    pending_appearance.map(|(_, app)| app),
+                    budget.max_gpu_bytes,
+                )?;
+            }
             let next_appearance = pending_appearance
                 .map(|(pending, app)| {
                     pending.encode(ctx, app, resident.appearance.as_ref(), cancel)
@@ -623,7 +822,7 @@ impl ResidentState {
             let params = training_buffer(
                 ctx,
                 "resident-window-params",
-                128,
+                UPDATE_PARAMS_BYTES,
                 BufferUsage::UNIFORM_UPLOAD,
             )?;
             let update_uniform = uniform(
@@ -842,7 +1041,7 @@ impl ResidentState {
                         layout.dimension,
                         layout.count,
                         model.layout().capacity(),
-                        refinement.schedule.step.logical_step,
+                        refinement.logical_step,
                         refinement.config,
                         refinement.steps_per_epoch,
                         budget.max_gpu_bytes,
@@ -1039,14 +1238,9 @@ impl ResidentState {
                             .ok_or_else(|| error("missing resident refinement status"))?,
                     )?;
                 }
-                if grows {
-                    let (growth_report, passes) = score.grow(
-                        ctx,
-                        refinement.config,
-                        refinement.schedule,
-                        budget.max_gpu_bytes,
-                        cancel,
-                    )?;
+                if let Some(draws) = &refinement.growth {
+                    let (growth_report, passes) =
+                        score.grow(ctx, refinement.config, draws, budget.max_gpu_bytes, cancel)?;
                     report = growth_report;
                     if !passes.is_empty() || noise_amplitude > 0.0 {
                         let capacity = model.layout().capacity();
@@ -1056,11 +1250,23 @@ impl ResidentState {
                             new_count,
                             refinement.quant.layout().num_sh_buffer,
                         )?;
+                        let plan = RefinedCapacity::new(ctx, layout, new_quant, passes.len())?;
+                        let retained = ctx.training_bytes_after_pending_wait()
+                            - passes.iter().map(ResidentSplit::bytes).sum::<u64>();
+                        refinement.check_migration(
+                            ctx,
+                            model,
+                            new_count,
+                            retained + plan.retained,
+                            budget
+                                .max_gpu_bytes
+                                .min(ctx.resource_accounting().budget_limit.unwrap_or(u64::MAX)),
+                        )?;
                         let mut next_state = Self::bind_refined(
                             ctx,
                             layout,
                             candidate,
-                            new_quant,
+                            plan,
                             &passes,
                             next,
                             noise_amplitude,
@@ -1069,6 +1275,9 @@ impl ResidentState {
                             #[cfg(test)]
                             refinement.fail_rebind,
                         )?;
+                        // Split is complete. Only the host indices are still
+                        // needed at commit, so migration never overlaps GPU pairs.
+                        let indices: Vec<_> = passes.into_iter().map(|pass| pass.pairs).collect();
                         if new_count != layout.count {
                             NativeRenderer::prepare_resident_growth_buffers(
                                 ctx,
@@ -1076,21 +1285,9 @@ impl ResidentState {
                                 refinement.render_extent,
                                 new_count as u32,
                                 model.layout().basis(),
-                                refinement.observed_pairs.map(|pairs| {
-                                    // Match prior pair density at the new count, with room for the next view.
-                                    (u64::from(pairs) * new_count as u64 * 5)
-                                        .div_ceil(layout.count as u64 * 4)
-                                }),
+                                refinement.pair_capacity(layout.count, new_count),
                             )
-                            .map_err(|cause| {
-                                if cause.code() == ErrorCode::AllocationFailed {
-                                    refinement_budget_error(format!(
-                                        "resident growth working capacity: {cause}"
-                                    ))
-                                } else {
-                                    cause
-                                }
-                            })?;
+                            .map_err(migration_error)?;
                         }
                         #[cfg(test)]
                         if refinement.cancel_growth {
@@ -1100,14 +1297,10 @@ impl ResidentState {
                         let optimizer = lifecycle.optimizer_mut();
                         optimizer.commit_resident_identity(next_state.model_identity, &ages);
                         optimizer.reset_resident_ages(
-                            passes
-                                .iter()
-                                .flat_map(|pass| pass.pairs.iter().map(|&[_, dst]| dst as usize)),
+                            indices.iter().flatten().map(|&[_, dst]| dst as usize),
                         );
                         optimizer.clear_resident_visits(
-                            passes.iter().flat_map(|pass| {
-                                pass.pairs.iter().flatten().map(|&row| row as usize)
-                            }),
+                            indices.iter().flatten().flatten().map(|&row| row as usize),
                         );
                         model.finish_growth(new_count);
                         model.discard_host_rows();
@@ -1188,7 +1381,7 @@ impl ResidentState {
         ctx: &mut GpuContext,
         previous: &Layout,
         candidate: &BufferHandle,
-        quant: Level1StorageLayout,
+        plan: RefinedCapacity,
         passes: &[ResidentSplit],
         next: i32,
         noise_amplitude: f32,
@@ -1197,40 +1390,21 @@ impl ResidentState {
         #[cfg(test)] fail_rebind: bool,
     ) -> Result<Self, DomainError> {
         let device = ctx.device_handle()?;
-        let layout = Layout::for_count(quant.count, previous.dimension)?;
-        let codec = DeviceLevel1Codec::try_new(quant)?;
-        let limits = ctx
-            .report()
-            .ok_or_else(|| error("missing refinement device limits"))?
-            .device_limits;
         let accounting = ctx.resource_accounting();
         let gpu_limit = max_gpu_bytes.min(accounting.budget_limit.unwrap_or(u64::MAX));
-        let retained = 2 * (layout.slot_bytes() + codec.packed_bytes());
-        let scratch = 2 * (1 + passes.len() as u64) * SCATTER_PARAMS_BYTES
-            + DeviceLevel1State::candidate_scratch_bytes()
-            + 2 * 16;
         if ctx.stage_timing_active() {
             for (name, bytes) in [
                 ("refinement_active_words", accounting.active_bytes()),
-                ("refinement_new_words", retained),
-                ("refinement_scratch_words", scratch),
+                ("refinement_new_words", plan.retained),
+                ("refinement_scratch_words", plan.scratch),
             ] {
                 if let Ok(words) = u32::try_from(bytes / 4) {
                     ctx.record_stage_work_count(name, words);
                 }
             }
         }
-        if !codec.fits_device(ctx)
-            || layout.slot_bytes()
-                > limits
-                    .max_buffer_size
-                    .min(limits.max_storage_buffer_binding_size)
-            || accounting.active_bytes() + retained + scratch > gpu_limit
-        {
-            return Err(refinement_budget_error(
-                "resident refined slots exceed device budget or limits",
-            ));
-        }
+        plan.check(accounting.active_bytes(), gpu_limit)?;
+        let RefinedCapacity { layout, codec, .. } = plan;
         let slots = [
             buffer(
                 ctx,
@@ -1973,11 +2147,12 @@ mod tests {
                 + DeviceLevel1State::candidate_scratch_bytes()
                 + 32;
             let pending = ctx.pending_resource_counts();
+            let denied_plan = RefinedCapacity::new(&ctx, &initial, layout, 1).unwrap();
             let denied = ResidentState::bind_refined(
                 &mut ctx,
                 &initial,
                 &seed,
-                layout,
+                denied_plan,
                 std::slice::from_ref(&pass),
                 stage as i32 + 1,
                 0.0,
@@ -1993,11 +2168,12 @@ mod tests {
                 ctx.resource_accounting().allocated_bytes,
                 before.allocated_bytes
             );
+            let admitted_plan = RefinedCapacity::new(&ctx, &initial, layout, 1).unwrap();
             let next = ResidentState::bind_refined(
                 &mut ctx,
                 &initial,
                 &seed,
-                layout,
+                admitted_plan,
                 std::slice::from_ref(&pass),
                 stage as i32 + 1,
                 0.0,

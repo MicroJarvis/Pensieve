@@ -2114,17 +2114,16 @@ impl NativeRenderer {
                 * (4096 + consumer_bytes_per_chunk)
     }
 
-    /// Reserve count-dependent forward scratch alongside the new resident model.
-    pub fn prepare_resident_growth_buffers(
-        ctx: &mut GpuContext,
+    fn resident_growth_buffers(
+        ctx: &GpuContext,
         options: NativeRenderOptions,
         extent: (u32, u32),
         source_count: u32,
         basis: spirula_core::ColorBasis,
         pair_capacity: Option<u64>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<Vec<spirula_gpu::BufferDesc>, DomainError> {
         if !ctx.training_buffer_reuse_enabled() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // The smaller tile size bounds span storage for the macro-bin path too.
         let tile = options.forward.composite.tile;
@@ -2150,10 +2149,49 @@ impl NativeRenderer {
                 )
             })
             .transpose()?;
-        let descriptors: Vec<_> = std::iter::once(projection)
+        Ok(std::iter::once(projection)
             .chain(colors.into_iter().flatten())
             .chain(composite)
-            .collect();
+            .collect())
+    }
+
+    /// Preview the same simultaneous, rounded leases used during migration.
+    pub fn resident_growth_buffer_bytes(
+        ctx: &GpuContext,
+        options: NativeRenderOptions,
+        extent: (u32, u32),
+        source_count: u32,
+        basis: spirula_core::ColorBasis,
+        pair_capacity: Option<u64>,
+    ) -> Result<u64, DomainError> {
+        let descriptors = Self::resident_growth_buffers(
+            ctx,
+            options,
+            extent,
+            source_count,
+            basis,
+            pair_capacity,
+        )?;
+        ctx.training_migration_capacity(&descriptors)
+    }
+
+    /// Reserve count-dependent forward scratch alongside the new resident model.
+    pub fn prepare_resident_growth_buffers(
+        ctx: &mut GpuContext,
+        options: NativeRenderOptions,
+        extent: (u32, u32),
+        source_count: u32,
+        basis: spirula_core::ColorBasis,
+        pair_capacity: Option<u64>,
+    ) -> Result<(), DomainError> {
+        let descriptors = Self::resident_growth_buffers(
+            ctx,
+            options,
+            extent,
+            source_count,
+            basis,
+            pair_capacity,
+        )?;
         ctx.prepare_training_buffers(&descriptors)
     }
 

@@ -97,9 +97,11 @@ nine verification gates.
 with default appearance and Q1 at 136,029 and one million active rows under
 4 GiB on Metal. Each used two submissions, two waits and two maps, with
 148 bytes of readback on ordinary steps and 152 bytes with scoring.
-Truck ordinary steps 102–201 averaged 44.22 ms. The million-row growth
-probe rejected the 4 GiB budget and completed two expansions at 8 GiB.
-The local candidate passed all nine gates and awaits independent review.
+Truck ordinary steps 102–201 averaged 38.13 ms. The revised worker checks
+both model generations and migration buffers before updating appearance or model state.
+The million-row growth probe rejected 4 GiB and 6,027 MiB at this check
+and completed two expansions at 8 GiB. Recycled GPU buffers are cleared
+once per lease. The local revision passed all nine gates and awaits independent review.
 Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared

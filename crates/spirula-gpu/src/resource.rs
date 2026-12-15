@@ -503,7 +503,7 @@ enum TrainingBufferKind {
 enum BufferLease {
     Ordinary,
     Training { reserve: u64 },
-    Prepared,
+    Prepared { max_capacity: u64 },
 }
 
 struct IdleTrainingBuffer {
@@ -668,8 +668,12 @@ impl ResourceLedger {
         &mut self,
         kind: &TrainingBufferKind,
         capacity: u64,
+        max_capacity: u64,
     ) -> Option<IdleTrainingBuffer> {
         let index = self.prepared_work_index(kind, capacity)?;
+        if self.idle_training[index].capacity > max_capacity {
+            return None;
+        }
         let entry = self.idle_training.remove(index);
         self.idle_training_bytes -= entry.capacity;
         Some(entry)
@@ -1228,7 +1232,12 @@ impl GpuContext {
         &mut self,
         desc: BufferDesc,
     ) -> Result<BufferHandle, DomainError> {
-        self.create_buffer_impl(desc, BufferLease::Prepared)
+        self.create_buffer_impl(
+            desc,
+            BufferLease::Prepared {
+                max_capacity: u64::MAX,
+            },
+        )
     }
 
     /// Admission bound for a variable-size lease, including available migration capacity.
@@ -1282,6 +1291,54 @@ impl GpuContext {
             != 0
     }
 
+    /// Forecast active bytes after the pending batch completes. Pending-only
+    /// buffers and uploads retire then. Keep earlier in-flight work and all
+    /// readback tickets charged. This does not change ownership or the budget.
+    pub fn training_bytes_after_pending_wait(&self) -> u64 {
+        let ledger = self.resource_ledger.lock().expect("ledger");
+        let retiring_buffers: u64 = ledger
+            .buffers
+            .values()
+            .filter(|b| b.destroy_pending && b.inflight == 0 && b.pending_hold != 0)
+            .map(|b| b.accounted)
+            .sum();
+        let uploads: u64 = ledger
+            .pending_staging
+            .iter()
+            .filter_map(|id| ledger.stagings.get(id))
+            .filter(|s| matches!(s.kind, StagingKind::Upload))
+            .map(|s| s.accounted)
+            .sum();
+        ledger.snapshot().active_bytes() - retiring_buffers - uploads
+    }
+
+    /// Minimum simultaneous rounded leases. A larger idle lease is optional
+    /// and may only consume slack left after reserving every other role.
+    pub fn training_migration_capacity(
+        &self,
+        descriptors: &[BufferDesc],
+    ) -> Result<u64, DomainError> {
+        if !self.training_buffer_reuse_enabled() {
+            return Ok(0);
+        }
+        let capacity = descriptors
+            .iter()
+            .map(|desc| self.training_buffer_capacity(desc.size, desc.usage))
+            .try_fold(0_u64, u64::checked_add);
+        let allowed = self
+            .resource_ledger
+            .lock()
+            .expect("ledger")
+            .training_reuse_limit;
+        capacity.filter(|&bytes| bytes <= allowed).ok_or_else(|| {
+            DomainError::try_new(
+                ErrorCode::AllocationFailed,
+                "migration work capacity exceeds device or reuse budget",
+            )
+            .expect("static error")
+        })
+    }
+
     /// Prewarm simultaneous work allocations during training capacity migration.
     /// Dropping the leases returns their capacity to the same generation's pool.
     pub fn prepare_training_buffers(
@@ -1292,31 +1349,34 @@ impl GpuContext {
             return Ok(());
         }
         let snapshot = self.resource_accounting();
-        let capacity = descriptors
-            .iter()
-            .map(|desc| self.migration_prepared_buffer_capacity(desc))
-            .try_fold(0_u64, u64::checked_add);
-        let allowed = self
+        let reuse_limit = self
             .resource_ledger
             .lock()
             .expect("ledger")
-            .training_reuse_limit
-            .min(
-                snapshot
-                    .budget_limit
-                    .unwrap_or(u64::MAX)
-                    .saturating_sub(snapshot.active_bytes()),
-            );
-        if capacity.is_none_or(|bytes| bytes > allowed) {
-            return Err(DomainError::try_new(
-                ErrorCode::AllocationFailed,
-                "migration work capacity exceeds device or reuse budget",
-            )
-            .expect("static error"));
-        }
+            .training_reuse_limit;
+        let allowed = snapshot
+            .budget_limit
+            .unwrap_or(u64::MAX)
+            .saturating_sub(snapshot.active_bytes())
+            .min(reuse_limit);
+        let mut slack = allowed
+            .checked_sub(self.training_migration_capacity(descriptors)?)
+            .ok_or_else(|| {
+                DomainError::try_new(
+                    ErrorCode::AllocationFailed,
+                    "migration work capacity exceeds device or reuse budget",
+                )
+                .expect("static error")
+            })?;
         let mut buffers = Vec::with_capacity(descriptors.len());
         for desc in descriptors {
-            buffers.push(self.create_migration_prepared_buffer(desc.clone())?);
+            let minimum = self.training_buffer_capacity(desc.size, desc.usage);
+            let lease = BufferLease::Prepared {
+                max_capacity: minimum + slack,
+            };
+            let buffer = self.create_buffer_impl(desc.clone(), lease)?;
+            slack -= self.training_work_buffer_capacity(&buffer)? - minimum;
+            buffers.push(buffer);
         }
         Ok(())
     }
@@ -1412,15 +1472,14 @@ impl GpuContext {
             desc.size
         };
         let key = TrainingBufferKind::Work(desc.usage);
-        let prepared_key = (lease == BufferLease::Prepared)
-            .then(|| TrainingBufferKind::PreparedWork(desc.usage, desc.label.clone()));
-        let prepared = if reusable {
-            prepared_key
-                .as_ref()
-                .and_then(|key| led.take_prepared_work(key, capacity))
-        } else {
-            None
-        };
+        let (prepared_key, prepared) =
+            if reusable && let BufferLease::Prepared { max_capacity } = lease {
+                let key = TrainingBufferKind::PreparedWork(desc.usage, desc.label.clone());
+                let prepared = led.take_prepared_work(&key, capacity, max_capacity);
+                (Some(key), prepared)
+            } else {
+                (None, None)
+            };
         let (capacity, reused, reuse_kind) = if let Some(entry) = prepared {
             (entry.capacity, Some(entry.gpu), Some(entry.kind))
         } else {
@@ -2545,11 +2604,31 @@ impl GpuContext {
                 st.pending_hold_on = None;
             }
         }
-        // Encoded → submitted: release pending_hold, take inflight.
+        let backend = self.backend_device_queue();
+        let mut clear = None;
+        // Each reference owns a hold. Only the last reference to a recycled
+        // lease encodes its clear, ahead of the entire batch. Keep needs_clear
+        // set until submission succeeds so a failed scope can be retried.
         for id in &buffer_ids {
-            if let Some(b) = led.buffers.get_mut(id) {
-                b.pending_hold = b.pending_hold.saturating_sub(1);
-                b.inflight = b.inflight.saturating_add(1);
+            let Some(buffer) = led.buffers.get_mut(id) else {
+                continue;
+            };
+            buffer.pending_hold = buffer.pending_hold.saturating_sub(1);
+            buffer.inflight = buffer.inflight.saturating_add(1);
+            if buffer.pending_hold == 0
+                && buffer.needs_clear
+                && let Some((device, _)) = &backend
+                && let Some(GpuBuffer::Wgpu(gpu)) = &buffer.gpu
+            {
+                let encoder = clear.get_or_insert_with(|| {
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("spirula:gpu:encoder:training-buffer-clear"),
+                    })
+                });
+                encoder.clear_buffer(gpu, 0, Some(buffer.size));
+                if let Some(capture) = &mut self.stage_timing {
+                    capture.record_training_clear(buffer.size);
+                }
             }
         }
         for id in &texture_ids {
@@ -2559,27 +2638,9 @@ impl GpuContext {
             }
         }
 
-        let (wgpu_index, scope_err) = match self.backend_device_queue() {
+        let (wgpu_index, scope_err) = match backend {
             Some((device, queue)) => {
                 let cmds = std::mem::take(&mut led.pending_commands);
-                if cmds.is_empty() && staging_ids.is_empty() {
-                    // Allow empty submit as no-op token for symmetry.
-                }
-                // Clear recycled allocations before the first submitted command that uses them.
-                let mut clear = None;
-                for id in &buffer_ids {
-                    let Some(buffer) = led.buffers.get_mut(id).filter(|b| b.needs_clear) else {
-                        continue;
-                    };
-                    if let Some(GpuBuffer::Wgpu(gpu)) = &buffer.gpu {
-                        let encoder = clear.get_or_insert_with(|| {
-                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("spirula:gpu:encoder:training-buffer-clear"),
-                            })
-                        });
-                        encoder.clear_buffer(gpu, 0, Some(buffer.size));
-                    }
-                }
                 let buffers = clear
                     .into_iter()
                     .map(wgpu::CommandEncoder::finish)

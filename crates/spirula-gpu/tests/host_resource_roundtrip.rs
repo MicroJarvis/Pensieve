@@ -290,6 +290,53 @@ fn host_training_reuses_transfer_only_after_wait_unmap_or_abandon() {
 }
 
 #[test]
+fn host_recycled_lease_clears_once_before_all_references_and_preserves_later_writes() {
+    let Ok(mut ctx) = GpuContext::open(&CapabilityRequest::diagnose_default()) else {
+        assert!(std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none());
+        return;
+    };
+    ctx.with_training_buffer_reuse(512, |ctx| {
+        let desc = || BufferDesc {
+            label: ResourceLabel::parse("spirula:gpu:buffer:reused-input").unwrap(),
+            size: 16,
+            usage: BufferUsage::STORAGE_COPY,
+        };
+        let first = ctx.create_training_buffer(desc())?;
+        ctx.upload_buffer(&first, 0, &[9; 16])?;
+        drop(first);
+        assert_eq!(ctx.training_bytes_after_pending_wait(), 0);
+        let submission = ctx.submit()?;
+        assert_eq!(ctx.training_bytes_after_pending_wait(), 32);
+        ctx.wait(submission, None)?;
+        for value in [3, 7] {
+            let lease = ctx.create_training_buffer(desc())?;
+            ctx.start_stage_timing()?;
+            let before = ctx.readback_buffer(&lease, 0, 16)?;
+            ctx.upload_buffer(&lease, 4, &[value; 4])?;
+            let after = ctx.readback_buffer(&lease, 0, 16)?;
+            assert_eq!(ctx.training_bytes_after_pending_wait(), 48);
+            ctx.inject_next_submit_error();
+            assert_eq!(ctx.submit().unwrap_err().code(), ErrorCode::SubmitFailed);
+            let submission = ctx.submit()?;
+            ctx.wait(submission, None)?;
+            assert_eq!(ctx.map_readback(&before)?, [0; 16]);
+            let mut expected = [0; 16];
+            expected[4..8].fill(value);
+            assert_eq!(ctx.map_readback(&after)?, expected);
+            let later = ctx.readback_buffer(&lease, 0, 16)?;
+            let submission = ctx.submit()?;
+            ctx.wait(submission, None)?;
+            assert_eq!(ctx.map_readback(&later)?, expected);
+            let report = ctx.finish_stage_timing()?;
+            assert_eq!(report.work_counts["training_clear_calls"], 1);
+            assert_eq!(report.work_counts["training_clear_bytes"], 16);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn host_wait_observes_loss_delivered_during_poll_or_unavailable() {
     let request = CapabilityRequest::diagnose_default();
     match GpuContext::open(&request) {

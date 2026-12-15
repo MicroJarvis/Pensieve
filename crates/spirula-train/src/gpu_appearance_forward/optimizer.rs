@@ -18,6 +18,11 @@ fn planes(app: &NativeDefaultAppearance) -> [usize; 2] {
 }
 
 impl DeviceAppearance {
+    pub(crate) fn slot_bytes(app: &NativeDefaultAppearance) -> u64 {
+        let [pp, grid] = planes(app);
+        STATUS_BYTES + (pp + grid) as u64 * 8
+    }
+
     pub(crate) fn retained_bytes(&self) -> u64 {
         2 * self.size
     }
@@ -190,7 +195,7 @@ impl PendingAppearance {
         let layout = app.layout();
         let [pp, grid] = planes(app);
         let total = pp + grid;
-        let size = STATUS_BYTES + total as u64 * 8;
+        let size = DeviceAppearance::slot_bytes(app);
         let limits = ctx
             .report()
             .ok_or_else(|| error(ErrorCode::InvalidState, "missing device limits"))?

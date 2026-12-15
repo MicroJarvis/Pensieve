@@ -149,6 +149,47 @@ fn training_growth_prepares_capacity_before_publication_and_reuses_by_role() {
 }
 
 #[test]
+fn migration_reserves_all_roles_before_reusing_a_larger_idle_lease() {
+    let mut ctx = open_ctx();
+    let desc = |name, size| BufferDesc {
+        label: ResourceLabel::parse(name).unwrap(),
+        size,
+        usage: BufferUsage::STORAGE_COPY,
+    };
+    let projection = "spirula:render:buffer:growth-projection";
+    let color = "spirula:render:buffer:growth-color";
+    ctx.with_training_buffer_reuse(128, |ctx| {
+        let scratch = ctx.create_migration_prepared_buffer(desc(projection, 96))?;
+        let ticket = ctx.readback_buffer(&scratch, 0, 4)?;
+        drop(scratch);
+        let roles = [desc(projection, 64), desc(color, 48)];
+        assert_eq!(ctx.training_migration_capacity(&roles)?, 112);
+        let submission = ctx.submit()?;
+        ctx.wait(submission, None)?;
+        ctx.map_readback(&ticket)?;
+        assert_eq!(ctx.migration_prepared_buffer_capacity(&roles[0]), 96);
+        ctx.set_resource_budget(Some(111));
+        let before = ctx.resource_accounting().allocated_bytes;
+        assert_eq!(
+            ctx.prepare_training_buffers(&roles).unwrap_err().code(),
+            ErrorCode::AllocationFailed
+        );
+        assert_eq!(ctx.resource_accounting().allocated_bytes, before);
+        ctx.set_resource_budget(Some(112));
+        ctx.prepare_training_buffers(&roles)?;
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 112);
+        let before = ctx.resource_accounting().allocated_bytes;
+        let projection = ctx.create_migration_prepared_buffer(roles[0].clone())?;
+        let color = ctx.create_migration_prepared_buffer(roles[1].clone())?;
+        assert_eq!(ctx.training_work_buffer_capacity(&projection)?, 64);
+        assert_eq!(ctx.training_work_buffer_capacity(&color)?, 48);
+        assert_eq!(ctx.resource_accounting().allocated_bytes, before);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn migration_capacity_keeps_its_role_and_waits_for_inflight_work() {
     let mut ctx = open_ctx();
     let desc = |size| BufferDesc {

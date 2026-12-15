@@ -188,6 +188,10 @@ def audit_step(label, step, data, *, case, probe, candidate, cold, bind, refine,
                         assert sum(packets[4:-1:2]) == 12 * (int(live['added']) + int(live['relocated'])), label
                         coexist = 4 * sum(counters['refinement_' + k + '_words'] for k in ('active', 'new', 'scratch'))
                         assert coexist <= limit, label
+                        assert coexist <= 4 * counters['growth_rebind_peak_words'] <= limit, label
+                        assert 0 < 4 * counters['growth_draw_peak_words'] <= limit, label
+                        assert 0 < 4 * counters['growth_migration_peak_words'] <= limit, label
+                        assert (counters['growth_migration_words'] > 0) == (int(live['added']) > 0), label
                         if int(live['relocated']):
                             assert counters['relocation_seed'] == 2 * (i-1) and 'refinement_relocate' in names, label
                         if int(live['added']):
@@ -201,6 +205,8 @@ def audit_step(label, step, data, *, case, probe, candidate, cold, bind, refine,
                 measured_passes=','.join(names),
                 measured_packets=','.join(p['readback_bytes'] for p in parts),
                 probe_bytes=counters.get('probe_readback_bytes', 0),
+                clear_calls=counters.get('training_clear_calls', ''),
+                clear_bytes=counters.get('training_clear_bytes', ''),
                 gpu_ns=sum(float(p['gpu_ns']) for p in passes) if passes else '',
                 encode_ns=sum(int(p['encode_host_ns']) for p in passes) if passes else '',
                 measured_pairs=counters.get('sort_pairs', ''),

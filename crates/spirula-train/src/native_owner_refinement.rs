@@ -640,6 +640,12 @@ impl RefinementDraws {
         }
     }
 
+    /// Relocations spend the shared allowance first. With an independent
+    /// allowance they can coexist with every scheduled append.
+    pub fn pair_limit(&self) -> usize {
+        self.split_limit + if self.shared_limit { 0 } else { self.wanted }
+    }
+
     pub fn append_draws(
         &self,
         config: &TrainConfig,

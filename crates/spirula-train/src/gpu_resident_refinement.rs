@@ -4,8 +4,8 @@ use crate::native_owner_refinement::{
 };
 use crate::native_update::get_f32;
 use crate::{
-    NativeRefinementReport, NativeRefinementScoreState, NativeTrainingSchedule,
-    NativeWeightedSampleGpuBounds, RefinementDeadCriterion, RefinementScoreMode,
+    NativeRefinementReport, NativeRefinementScoreState, NativeWeightedSampleGpuBounds,
+    RefinementDeadCriterion, RefinementScoreMode,
 };
 use spirula_core::{CancelToken, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{
@@ -18,8 +18,13 @@ use std::time::Duration;
 const SHADER: &str = include_str!("../shaders/native-refinement.wgsl");
 const WAIT: Duration = Duration::from_secs(30);
 pub(crate) const ROW_BYTES: u64 = 24;
-const PAIR_BYTES: u64 = 12;
+pub(crate) const PAIR_BYTES: u64 = 12;
 const DEAD_BLOCK: u32 = 256;
+const UNIFORM_BYTES: u64 = 64;
+const RESET_BYTES: u64 = 2 * UNIFORM_BYTES + 4;
+// The last migrate uses an already uploaded uniform, then reset is batched
+// with resize and split. Both commands retire at the rebind wait.
+pub(crate) const PENDING_SPLIT_BYTES: u64 = UNIFORM_BYTES + RESET_BYTES;
 type Binding<'a> = (&'a BufferHandle, u64);
 
 #[derive(Clone)]
@@ -31,6 +36,17 @@ pub(crate) struct ResidentScore {
 }
 
 impl ResidentScore {
+    /// Include earlier pairs while a later draw uses radix scratch. At most
+    /// one draw is active and its source count cannot exceed the planned rows.
+    pub(crate) fn growth_scratch_bytes(rows: u32, pairs: u64) -> Result<u64, DomainError> {
+        let prefix = u64::from(rows.div_ceil(DEAD_BLOCK) + 1) * 4;
+        let bounds = NativeWeightedSampleGpuBounds::for_shape(rows, 1)?;
+        Ok(
+            (2 * prefix + RESET_BYTES)
+                .max(prefix + 2 * UNIFORM_BYTES + draw_scratch(bounds, pairs)),
+        )
+    }
+
     pub(crate) fn retained_bytes(&self) -> u64 {
         allocation_bytes(self.capacity)
     }
@@ -285,20 +301,14 @@ impl ResidentScore {
         &mut self,
         ctx: &mut GpuContext,
         config: &TrainConfig,
-        schedule: NativeTrainingSchedule,
+        draws: &RefinementDraws,
         max_gpu_bytes: u64,
         cancel: &CancelToken,
     ) -> Result<(NativeRefinementReport, Vec<ResidentSplit>), DomainError> {
-        let draws = RefinementDraws::new(
-            config,
-            schedule,
-            self.count as usize,
-            self.capacity as usize,
-        );
         let mut passes = reserve_rows(3)?;
         let blocks = self.count.div_ceil(DEAD_BLOCK);
         let prefix_bytes = u64::from(blocks + 1) * 4;
-        admit(ctx, 2 * prefix_bytes + 132, max_gpu_bytes)?;
+        admit(ctx, 2 * prefix_bytes + RESET_BYTES, max_gpu_bytes)?;
         let counts = buffer(
             ctx,
             "refinement-dead-counts",
@@ -372,7 +382,7 @@ impl ResidentScore {
                 passes.extend(split);
             }
         }
-        admit(ctx, 132, max_gpu_bytes)?;
+        admit(ctx, RESET_BYTES, max_gpu_bytes)?;
         let reset = buffer(ctx, "refinement-reset", 4, BufferUsage::STORAGE_COPY)?;
         let uniform = params(ctx, &[self.count, self.capacity])?;
         dispatch(
@@ -407,11 +417,7 @@ impl ResidentScore {
     ) -> Result<Option<ResidentSplit>, DomainError> {
         let bounds = NativeWeightedSampleGpuBounds::for_shape(self.count, requested)?;
         let pair_bytes = u64::from(requested) * PAIR_BYTES;
-        admit(
-            ctx,
-            bounds.input_bytes + 2 * bounds.state_bytes + 9 * 32 + 3 * 128 + 16 + 2 * pair_bytes,
-            max_gpu_bytes,
-        )?;
+        admit(ctx, draw_scratch(bounds, pair_bytes), max_gpu_bytes)?;
         let relocate = matches!(kind, DrawKind::Relocate(_));
         let (mode, blend) = match kind {
             DrawKind::Relocate(_) => (0, 0.0),
@@ -574,8 +580,12 @@ enum DrawKind<'a> {
     Append(Option<f32>),
 }
 
-fn allocation_bytes(capacity: u32) -> u64 {
+pub(crate) fn allocation_bytes(capacity: u32) -> u64 {
     u64::from(capacity) * ROW_BYTES + 4
+}
+
+fn draw_scratch(bounds: NativeWeightedSampleGpuBounds, pair_bytes: u64) -> u64 {
+    bounds.input_bytes + 2 * bounds.state_bytes + 9 * 32 + 3 * 128 + 16 + 2 * pair_bytes
 }
 
 fn admit(ctx: &GpuContext, bytes: u64, limit: u64) -> Result<(), DomainError> {
@@ -626,7 +636,7 @@ fn params(ctx: &mut GpuContext, words: &[u32]) -> Result<BufferHandle, DomainErr
     packed[..words.len()].copy_from_slice(words);
     let handle = ctx.create_training_buffer(BufferDesc {
         label: ResourceLabel::parse("spirula:train:buffer:refinement-uniform")?,
-        size: 64,
+        size: UNIFORM_BYTES,
         usage: BufferUsage::UNIFORM_UPLOAD,
     })?;
     ctx.upload_buffer(&handle, 0, packed.map(u32::to_le_bytes).as_flattened())?;
@@ -862,8 +872,10 @@ mod tests {
         )
         .unwrap();
         gpu.finish_reset(&mut ctx, u64::MAX, &cancel).unwrap();
+        let draws =
+            RefinementDraws::new(&config, schedule, gpu.count as usize, gpu.capacity as usize);
         let (report, passes) = gpu
-            .grow(&mut ctx, &config, schedule, u64::MAX, &cancel)
+            .grow(&mut ctx, &config, &draws, u64::MAX, &cancel)
             .unwrap();
         assert_eq!(report, expected);
         assert_eq!(passes.len(), 3);
