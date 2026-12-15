@@ -449,6 +449,14 @@ impl ResidentScore {
             self.count,
         )?;
         let order = encode_device_draw(ctx, &weights, self.count, seed, relocate, cancel)?;
+        ctx.record_stage_work_count(
+            match mode {
+                0 => "relocation_seed",
+                1 => "append_seed",
+                _ => "oversize_seed",
+            },
+            seed,
+        );
         let status = buffer(ctx, "refinement-draw-status", 8, BufferUsage::STORAGE_COPY)?;
         dispatch(
             ctx,

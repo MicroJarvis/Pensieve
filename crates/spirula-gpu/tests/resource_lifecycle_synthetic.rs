@@ -149,6 +149,59 @@ fn training_growth_prepares_capacity_before_publication_and_reuses_by_role() {
 }
 
 #[test]
+fn migration_capacity_keeps_its_role_and_waits_for_inflight_work() {
+    let mut ctx = open_ctx();
+    let desc = |size| BufferDesc {
+        label: ResourceLabel::parse("spirula:render:buffer:migration").unwrap(),
+        size,
+        usage: BufferUsage::STORAGE_COPY,
+    };
+    ctx.with_training_buffer_reuse(128, |ctx| {
+        let lease = ctx.create_migration_prepared_buffer(desc(64))?;
+        let old_id = lease.id();
+        ctx.upload_buffer(&lease, 0, &[7; 4])?;
+        let submission = ctx.submit()?;
+        drop(lease);
+        ctx.inject_next_wait_timeout();
+        assert_eq!(
+            ctx.wait(submission, None).unwrap_err().code(),
+            ErrorCode::SubmitFailed
+        );
+        assert_eq!(ctx.resource_accounting().active_bytes(), 68);
+        ctx.set_resource_budget(Some(68));
+        assert!(matches!(ctx.create_migration_prepared_buffer(desc(32)),
+            Err(error) if error.code() == ErrorCode::AllocationFailed));
+        assert_eq!(ctx.resource_accounting().idle_training_bytes, 0);
+        ctx.wait(submission, None)?;
+        ctx.set_resource_budget(Some(128));
+        drop(ctx.create_training_buffer(desc(32))?);
+        let allocated = ctx.resource_accounting().allocated_bytes;
+        ctx.prepare_training_buffers(&[desc(32)])?;
+        let smaller = ctx.create_migration_prepared_buffer(desc(32))?;
+        assert_ne!(smaller.id(), old_id);
+        assert_eq!(ctx.training_work_buffer_capacity(&smaller)?, 64);
+        let generic = ctx.create_training_buffer(desc(32))?;
+        assert_eq!(ctx.training_work_buffer_capacity(&generic)?, 32);
+        assert_eq!(ctx.resource_accounting().allocated_bytes, allocated);
+        assert!(ctx.readback_buffer(&smaller, 32, 4).is_err());
+        let ticket = ctx.readback_buffer(&smaller, 0, 4)?;
+        let pending = ctx.submit()?;
+        ctx.inject_lost("C15 inflight migration");
+        assert_eq!(
+            ctx.wait(pending, None).unwrap_err().code(),
+            ErrorCode::DeviceLost
+        );
+        assert_eq!(
+            ctx.map_readback(&ticket).unwrap_err().code(),
+            ErrorCode::DeviceLost
+        );
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn training_idle_capacity_is_evicted_before_rejecting_coexistence() {
     let mut ctx = open_ctx();
     let desc = |size| BufferDesc {

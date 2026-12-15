@@ -9,6 +9,7 @@ use crate::{
 
 const PROJECTED_ROW_BYTES: u64 = 17 * 4;
 const TILE_SCAN_BLOCK_SIZE: u32 = 1024;
+const PAIRS_PER_BUCKET: u32 = (16 << 20) / 8;
 
 pub struct TileEmissionPipelines<'a> {
     pub scan_counts: &'a ComputePipelineHandle,
@@ -249,7 +250,7 @@ impl TrainingRecording<'_> {
         drop(status);
         drop(counts);
         drop(uniform);
-        let layout = TileEmissionLayout {
+        let mut layout = TileEmissionLayout {
             sources,
             checked_pairs: pairs,
             pair_capacity: pairs,
@@ -257,6 +258,34 @@ impl TrainingRecording<'_> {
             tiles_x,
             cutoff: f32::from_bits(cutoff),
         };
+        // Keep a bounded intersection bucket across views on large training
+        // contexts. The checked count remains the only work and emission length.
+        let account = self.ctx.resource_accounting();
+        let available = account
+            .budget_limit
+            .unwrap_or(u64::MAX)
+            .saturating_sub(account.active_bytes())
+            .min(max_additional_bytes);
+        // Restrict slack to large allocations and at most 1/32 of the
+        // remaining budget here. Smaller contexts keep exact admission.
+        if self.ctx.training_buffer_reuse_enabled()
+            && (PAIRS_PER_BUCKET / 8..0x8000_0000).contains(&pairs)
+            && available >= 32 * u64::from(PAIRS_PER_BUCKET) * 8
+        {
+            let reserved = TileEmissionLayout {
+                pair_capacity: pairs.next_multiple_of(PAIRS_PER_BUCKET),
+                ..layout
+            };
+            let limits = self.ctx.report().expect("live context").device_limits;
+            if u64::from(reserved.pair_capacity) * 8
+                <= limits
+                    .max_storage_buffer_binding_size
+                    .min(limits.max_buffer_size)
+                && reserved.accounted_peak_bytes(self.ctx) <= available
+            {
+                layout = reserved;
+            }
+        }
         let intersections = if pairs == 0 {
             admit_peak(
                 self.ctx,
@@ -405,7 +434,19 @@ impl TrainingRecording<'_> {
                 cancel,
             )?;
         }
-        let intersections = buffer(ctx, "intersections", pair_bytes, BufferUsage::STORAGE_COPY)?;
+        let emitted_bytes = if verified_record_bytes.is_some() {
+            u64::from(layout.checked_pairs) * 8
+        } else {
+            pair_bytes
+        };
+        let intersections = ctx.create_training_buffer_with_reserve(
+            BufferDesc {
+                label: ResourceLabel::parse("spirula:gpu:buffer:recorded-intersections")?,
+                size: emitted_bytes,
+                usage: BufferUsage::STORAGE_COPY,
+            },
+            pair_bytes,
+        )?;
         let offsets = buffer(ctx, "offsets", offset_bytes, BufferUsage::STORAGE_COPY)?;
         let totals = buffer(ctx, "block-totals", block_bytes, BufferUsage::STORAGE_COPY)?;
         let scan_params = params(ctx, [layout.sources, blocks, 0, 0])?;
@@ -433,7 +474,7 @@ impl TrainingRecording<'_> {
             pipelines.emit,
             &emit_params,
             (records, emission_input_bytes),
-            (&intersections, pair_bytes),
+            (&intersections, emitted_bytes),
             (&offsets, offset_bytes),
             layout.sources,
         )?;

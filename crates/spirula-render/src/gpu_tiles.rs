@@ -27,8 +27,22 @@ fn projection_record_bytes(count: u32) -> u64 {
     u64::from(count) * (RECORD_WORDS * 4) as u64
 }
 
-fn projection_span_bytes(count: u32, tile_rows: u32) -> u64 {
-    u64::from(count) * u64::from(tile_rows) * 4
+fn projection_span_bytes(count: u32, columns: u32, rows: u32) -> u64 {
+    // Both ends, including the exclusive right edge, must fit in a byte.
+    let words = if columns <= u32::from(u8::MAX) {
+        rows.div_ceil(2)
+    } else {
+        rows
+    };
+    u64::from(count) * u64::from(words) * 4
+}
+
+fn packed_span_rows(count: u32, tile_rows: u32, span_bytes: u64) -> u32 {
+    if span_bytes > 0 && span_bytes < u64::from(count) * u64::from(tile_rows) * 4 {
+        tile_rows
+    } else {
+        0
+    }
 }
 
 fn resident_projection_buffer(bytes: u64) -> BufferDesc {
@@ -47,7 +61,7 @@ pub(crate) fn resident_growth_projection(
 ) -> Result<BufferDesc, DomainError> {
     let (tx, ty) = options.dimensions(width, height, count as usize)?;
     let records = projection_record_bytes(count);
-    let spans = projection_span_bytes(count, ty);
+    let spans = projection_span_bytes(count, tx, ty);
     let limits = ctx
         .report()
         .ok_or_else(|| error(ErrorCode::DeviceLost, "context", "missing device"))?
@@ -415,10 +429,22 @@ fn buffer(
     })
 }
 fn pipeline(ctx: &mut GpuContext, entry: &str) -> Result<ComputePipelineHandle, DomainError> {
+    span_pipeline(ctx, entry, 0)
+}
+
+fn span_pipeline(
+    ctx: &mut GpuContext,
+    entry: &str,
+    packed_rows: u32,
+) -> Result<ComputePipelineHandle, DomainError> {
     ctx.obtain_compute_pipeline(ComputePipelineDesc {
         source: SOURCE.to_owned(),
         entry_point: entry.to_owned(),
-        spec: SpecConstants::empty(),
+        spec: if packed_rows > 0 {
+            SpecConstants::single("PACKED_SPAN_ROWS", packed_rows)
+        } else {
+            SpecConstants::empty()
+        },
         bind_layout_version: 2,
         label: ResourceLabel::parse(&format!(
             "spirula:render:pipeline:tiles-{}",
@@ -554,7 +580,7 @@ fn execute(
         0
     };
     let ellipse_binning = device_scan && matches!(options.tile_size, 8 | 16);
-    let potential_spans = projection_span_bytes(n, ty);
+    let potential_spans = projection_span_bytes(n, tx, ty);
     let projection_capacity = |bytes| {
         if batched {
             ctx.migration_prepared_buffer_capacity(&resident_projection_buffer(bytes))
@@ -669,13 +695,15 @@ fn execute(
             input.extend_from_slice(&word.to_le_bytes());
         }
     }
-    let project_pipe = pipeline(
+    let packed_rows = packed_span_rows(n, ty, span_bytes);
+    let project_pipe = span_pipeline(
         ctx,
         if device_rows.is_some() {
             "project_resident"
         } else {
             "project"
         },
+        packed_rows,
     )?;
     let source = buffer(
         ctx,
@@ -959,9 +987,12 @@ fn finish_device(
             record_bytes,
             compact_raster,
         )?;
-        let local = pipeline(ctx, "scan_tile_counts")?;
-        let bases = pipeline(ctx, "scan_tile_blocks")?;
-        let emit = pipeline(ctx, "emit_tile_offsets")?;
+        let packed_rows = packed_span_rows(count, tiles_y, span_bytes);
+        ctx.record_stage_work_count("projection_span_words", (span_bytes / 4) as u32);
+        ctx.record_stage_work_count("projection_packed_rows", packed_rows);
+        let local = span_pipeline(ctx, "scan_tile_counts", packed_rows)?;
+        let bases = span_pipeline(ctx, "scan_tile_blocks", packed_rows)?;
+        let emit = span_pipeline(ctx, "emit_tile_offsets", packed_rows)?;
         let retained = ctx.training_work_buffer_capacity(&records)?
             + ctx.training_buffer_capacity(u64::from(count) * 4, BufferUsage::STORAGE_COPY)
             + ctx.training_buffer_capacity(
@@ -1683,8 +1714,28 @@ mod tests {
                 BufferUsage::STORAGE_COPY,
             )
             .unwrap();
-            for recorded in [None, Some(false), Some(true)] {
-                let (records, span_bytes) = if recorded == Some(true) {
+            let narrow_bytes = projection_span_bytes(count as u32, 3, 2);
+            let narrow = buffer(
+                &mut ctx,
+                "scan-test-packed",
+                bytes + narrow_bytes,
+                BufferUsage::STORAGE_COPY,
+            )
+            .unwrap();
+            let narrow_data: Vec<_> = rows
+                .iter()
+                .flat_map(|row| [0, row[12] as u8, 0, row[12] as u8])
+                .collect();
+            for (recorded, packed) in [
+                (None, false),
+                (Some(false), false),
+                (Some(true), false),
+                (Some(true), true),
+            ] {
+                let (records, span_bytes) = if packed {
+                    ctx.upload_buffer(&narrow, bytes, &narrow_data).unwrap();
+                    (&narrow, narrow_bytes)
+                } else if recorded == Some(true) {
                     ctx.upload_buffer(&stored, bytes, &span_data).unwrap();
                     (&stored, span_bytes)
                 } else {
@@ -2158,6 +2209,22 @@ mod tests {
         );
         assert!(recording.submit(&cancel).is_err());
         assert_eq!(ctx.pending_resource_counts().current_bytes, 0);
+    }
+
+    #[test]
+    fn packed_spans_cover_odd_rows_and_the_exclusive_right_edge() {
+        for rows in [1, 2, 3, 69] {
+            let narrow = projection_span_bytes(17, 255, rows);
+            let wide = projection_span_bytes(17, 256, rows);
+            assert_eq!(narrow, 17 * 4 * u64::from(rows.div_ceil(2)));
+            assert_eq!(wide, 17 * 4 * u64::from(rows));
+            assert_eq!(packed_span_rows(17, rows, wide), 0);
+            assert_eq!(packed_span_rows(17, rows, 0), 0);
+            assert_eq!(
+                packed_span_rows(17, rows, narrow),
+                if rows > 1 { rows } else { 0 }
+            );
+        }
     }
 
     #[test]

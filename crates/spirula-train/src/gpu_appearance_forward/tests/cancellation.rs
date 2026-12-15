@@ -497,6 +497,42 @@ fn c14_signed_raw_mean_subnormal_rounding() {
 }
 
 #[test]
+fn c15_finite_square_overflows_only_the_persistent_accumulator() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    let gradient = 1e19_f32;
+    let prior = 3e38_f32;
+    assert!((gradient * gradient).is_finite());
+    assert!((prior + gradient * gradient).is_infinite());
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        let mut cpu = exposure_cameras(&[0.0, 0.0], true, 0.0, &cancel);
+        cpu.ppisp_accum[0] = prior;
+        cpu.grid_accum[0] = prior;
+        let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+        let committed = pending.encode(&mut ctx, &cpu, None, &cancel).unwrap();
+        status_result(&mut ctx, &pending, &committed, &cancel).unwrap();
+        let before = committed.snapshot(&mut ctx, &cancel).unwrap();
+        for offset in [STATUS_BYTES, STATUS_BYTES + 9 * 4] {
+            ctx.upload_buffer(&pending.publication, offset, &gradient.to_le_bytes())
+                .unwrap();
+            let candidate = pending
+                .encode(&mut ctx, &cpu, Some(&committed), &cancel)
+                .unwrap();
+            let error = status_result(&mut ctx, &pending, &candidate, &cancel).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+            assert_eq!(committed.snapshot(&mut ctx, &cancel).unwrap(), before);
+            ctx.upload_buffer(&pending.publication, offset, &[0; 4])
+                .unwrap();
+        }
+        let retry = pending
+            .encode(&mut ctx, &cpu, Some(&committed), &cancel)
+            .unwrap();
+        status_result(&mut ctx, &pending, &retry, &cancel).unwrap();
+        assert_eq!(retry.snapshot(&mut ctx, &cancel).unwrap(), before);
+    }
+}
+
+#[test]
 fn c14_invalid_adjoint_or_parameter_rejects_candidate() {
     let Some(mut ctx) = gpu() else { return };
     let cancel = CancelToken::new();

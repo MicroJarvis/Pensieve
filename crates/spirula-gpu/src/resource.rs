@@ -502,9 +502,8 @@ enum TrainingBufferKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BufferLease {
     Ordinary,
-    Training,
+    Training { reserve: u64 },
     Prepared,
-    Prepare,
 }
 
 struct IdleTrainingBuffer {
@@ -1213,7 +1212,15 @@ impl GpuContext {
         &mut self,
         desc: BufferDesc,
     ) -> Result<BufferHandle, DomainError> {
-        self.create_buffer_impl(desc, BufferLease::Training)
+        self.create_training_buffer_with_reserve(desc, 0)
+    }
+
+    pub(crate) fn create_training_buffer_with_reserve(
+        &mut self,
+        desc: BufferDesc,
+        reserve: u64,
+    ) -> Result<BufferHandle, DomainError> {
+        self.create_buffer_impl(desc, BufferLease::Training { reserve })
     }
 
     /// Lease current-generation migration capacity for a variable-size render buffer.
@@ -1309,7 +1316,7 @@ impl GpuContext {
         }
         let mut buffers = Vec::with_capacity(descriptors.len());
         for desc in descriptors {
-            buffers.push(self.create_buffer_impl(desc.clone(), BufferLease::Prepare)?);
+            buffers.push(self.create_migration_prepared_buffer(desc.clone())?);
         }
         Ok(())
     }
@@ -1380,8 +1387,17 @@ impl GpuContext {
         let reusable = lease != BufferLease::Ordinary
             && reusable_training_buffer(desc.size, desc.usage, led.training_reuse_limit);
         let capacity = if reusable {
+            // Keep the logical binding and the clear range at desc.size.
+            let requested = match lease {
+                BufferLease::Training { reserve }
+                    if reserve <= max.min(led.training_reuse_limit) =>
+                {
+                    desc.size.max(reserve)
+                }
+                _ => desc.size,
+            };
             let rounded =
-                training_buffer_capacity(desc.size, desc.usage, led.training_reuse_limit, max);
+                training_buffer_capacity(requested, desc.usage, led.training_reuse_limit, max);
             if rounded
                 <= led
                     .budget_limit
@@ -1396,7 +1412,7 @@ impl GpuContext {
             desc.size
         };
         let key = TrainingBufferKind::Work(desc.usage);
-        let prepared_key = matches!(lease, BufferLease::Prepared | BufferLease::Prepare)
+        let prepared_key = (lease == BufferLease::Prepared)
             .then(|| TrainingBufferKind::PreparedWork(desc.usage, desc.label.clone()));
         let prepared = if reusable {
             prepared_key
@@ -1408,16 +1424,14 @@ impl GpuContext {
         let (capacity, reused, reuse_kind) = if let Some(entry) = prepared {
             (entry.capacity, Some(entry.gpu), Some(entry.kind))
         } else {
-            let reused = reusable
+            // Migration buffers keep their own high-water capacity. Taking a
+            // generic lease here would consume an idle sort buffer of the
+            // same size during growth and force a new allocation next step.
+            let reused = (reusable && prepared_key.is_none())
                 .then(|| led.take_training_buffer(key, capacity))
                 .flatten();
-            let kind = reusable.then(|| {
-                if lease == BufferLease::Prepare {
-                    prepared_key.expect("migration lease label")
-                } else {
-                    TrainingBufferKind::Work(desc.usage)
-                }
-            });
+            let kind =
+                reusable.then(|| prepared_key.unwrap_or(TrainingBufferKind::Work(desc.usage)));
             (capacity, reused, kind)
         };
         if reused.is_none()

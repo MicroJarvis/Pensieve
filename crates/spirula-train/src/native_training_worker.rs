@@ -233,7 +233,12 @@ impl NativeTrainingWorker {
                         gpu,
                         cancel,
                     ) {
-                        Err(error) if is_refinement_budget_error(&error) => {
+                        // Only workers retaining a host mirror opted into the
+                        // staged retry. A device-only owner must keep its old
+                        // generation on a failed admission.
+                        Err(error)
+                            if !self.device_only_enabled && is_refinement_budget_error(&error) =>
+                        {
                             self.resident_fallback_reason =
                                 Some(ResidentFallbackReason::RequiresStagedRefinement);
                             self.materialize_gpu_optimizer(gpu, cancel)?;

@@ -1209,6 +1209,17 @@ impl ResidentState {
         let scratch = 2 * (1 + passes.len() as u64) * SCATTER_PARAMS_BYTES
             + DeviceLevel1State::candidate_scratch_bytes()
             + 2 * 16;
+        if ctx.stage_timing_active() {
+            for (name, bytes) in [
+                ("refinement_active_words", accounting.active_bytes()),
+                ("refinement_new_words", retained),
+                ("refinement_scratch_words", scratch),
+            ] {
+                if let Ok(words) = u32::try_from(bytes / 4) {
+                    ctx.record_stage_work_count(name, words);
+                }
+            }
+        }
         if !codec.fits_device(ctx)
             || layout.slot_bytes()
                 > limits
@@ -1951,6 +1962,37 @@ mod tests {
                 .hydrate_adam_moments(&mut first, &mut second, &cancel)
                 .unwrap();
             let pass = ResidentSplit { handle, pairs };
+            // The live seed and pair buffer must coexist with two new
+            // model/codec slots, the resize/split uniforms and validation.
+            let before = ctx.resource_accounting();
+            let codec = DeviceLevel1Codec::try_new(layout).unwrap();
+            let slots = Layout::for_count(count, d).unwrap().slot_bytes() + codec.packed_bytes();
+            let limit = before.active_bytes()
+                + 2 * slots
+                + 4 * SCATTER_PARAMS_BYTES
+                + DeviceLevel1State::candidate_scratch_bytes()
+                + 32;
+            let pending = ctx.pending_resource_counts();
+            let denied = ResidentState::bind_refined(
+                &mut ctx,
+                &initial,
+                &seed,
+                layout,
+                std::slice::from_ref(&pass),
+                stage as i32 + 1,
+                0.0,
+                limit - 1,
+                &cancel,
+                false,
+            )
+            .err()
+            .expect("one byte below coexistence peak");
+            assert!(is_refinement_budget_error(&denied));
+            assert_eq!(ctx.pending_resource_counts(), pending);
+            assert_eq!(
+                ctx.resource_accounting().allocated_bytes,
+                before.allocated_bytes
+            );
             let next = ResidentState::bind_refined(
                 &mut ctx,
                 &initial,
@@ -1959,7 +2001,7 @@ mod tests {
                 std::slice::from_ref(&pass),
                 stage as i32 + 1,
                 0.0,
-                u64::MAX,
+                limit,
                 &cancel,
                 false,
             )

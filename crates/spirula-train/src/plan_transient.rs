@@ -20,7 +20,7 @@ use crate::plan_payload::train_plan_owned_payload_bytes;
 /// Cap allocations that may stay idle between resident steps. The GPU ledger
 /// can evict them earlier to fit concurrent resident, transient and migration work.
 pub(crate) fn training_idle_gpu_limit(device_budget: u64) -> u64 {
-    device_budget / 4
+    device_budget / 3
 }
 
 fn err(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {

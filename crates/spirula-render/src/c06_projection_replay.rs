@@ -58,6 +58,19 @@ fn truck_fixed_input_projection_and_sort() {
             (count, basis, value("tile_size")),
             &cancel,
         ));
+        ctx.with_training_buffer_reuse(1 << 30, |ctx| {
+            let reserved = compare_projection(
+                ctx,
+                &model,
+                camera,
+                thresholds,
+                (count, basis, value("tile_size")),
+                &cancel,
+            );
+            assert_eq!(work.last().unwrap(), &reserved);
+            Ok(())
+        })
+        .unwrap();
     }
     let (a_pairs, a_spans) = &work[0];
     let (b_pairs, b_spans) = &work[1];
@@ -139,6 +152,20 @@ fn compare_projection(
             GpuTileBuilder::build_device(ctx, &request, tile, rows, limits, cancel).unwrap();
         let sorted = crate::GpuSortRaster::encode_device(ctx, &output, sort, cancel).unwrap();
         let pairs = u64::from(output.pair_count);
+        if batched && ctx.training_buffer_reuse_enabled() {
+            let capacity = ctx
+                .training_work_buffer_capacity(&output.intersections)
+                .unwrap();
+            assert!(capacity >= pairs * 8);
+            assert_eq!(
+                ctx.readback_buffer(&output.intersections, pairs * 8, 4)
+                    .err()
+                    .unwrap()
+                    .code(),
+                ErrorCode::ValueOutOfRange
+            );
+            eprintln!("checked pair bytes={} reserved={capacity}", pairs * 8);
+        }
         let projection = ctx
             .readback_buffer(&output.records, 0, u64::from(count) * 68)
             .unwrap();
@@ -191,11 +218,13 @@ fn compare_projection(
         }
         if batched {
             let rows = output.tiles_y;
+            let narrow = output.tiles_x <= 255 && rows > 1;
+            let stride = if narrow { rows.div_ceil(2) } else { rows };
             let ticket = ctx
                 .readback_buffer(
                     &output.records,
                     u64::from(count) * 68,
-                    u64::from(count) * u64::from(rows) * 4,
+                    u64::from(count) * u64::from(stride) * 4,
                 )
                 .unwrap();
             let stored = wait_map(ctx, &ticket).unwrap();
@@ -207,9 +236,16 @@ fn compare_projection(
                     continue;
                 }
                 for row in word(11)..word(13) {
-                    let packed = u32::from_le_bytes(words[source * rows as usize + row as usize]);
-                    let first = packed & 0xffff;
-                    let end = packed >> 16;
+                    let base = source * stride as usize;
+                    let (first, end) = if narrow {
+                        let bytes = words[base + row as usize / 2];
+                        let offset = 2 * (row as usize % 2);
+                        (u32::from(bytes[offset]), u32::from(bytes[offset + 1]))
+                    } else {
+                        let packed = u32::from_le_bytes(words[base + row as usize]);
+                        (packed & 0xffff, packed >> 16)
+                    };
+                    assert!(first <= end && end <= output.tiles_x);
                     if first < end {
                         expected_spans.push([source as u32, row, first, end]);
                     }

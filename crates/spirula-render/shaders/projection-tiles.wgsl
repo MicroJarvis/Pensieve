@@ -1,6 +1,9 @@
 // spirula-shader: projection-tiles version: 4
 // Three-buffer ABI v2. Every projected source occupies 17 u32 words.
 // Source input records remain the historical 16-word packed splats.
+// Zero keeps the original u16 endpoint layout. A narrow grid stores two
+// exact u8 endpoint pairs per word, owned by the same source invocation.
+override PACKED_SPAN_ROWS: u32 = 0u;
 struct Params { count:u32, stride:u32, tiles_x:u32, masked:u32 }
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var<storage,read> src:array<u32>;
@@ -62,12 +65,22 @@ fn project_resident(@builtin(global_invocation_id) gid:vec3<u32>){
   if ellipse.w > 0.0 || span_rows > 0u {
    var count = 0u;
    let columns = vec2<u32>(dst[o+10u], dst[o+12u]);
+   var low = 0u;
    for (var row_index = dst[o+11u]; row_index < dst[o+13u]; row_index++) {
     var span = columns;
     if ellipse.w > 0.0 {
      span = ellipse_columns(ellipse, mean, row_index, columns, camera_words[18u]);
     }
-    if span_rows > 0u {
+    if PACKED_SPAN_ROWS > 0u {
+     let base = p.count*17u+i*((PACKED_SPAN_ROWS+1u)/2u);
+     let endpoints = span.x | (span.y << 8u);
+     if row_index % 2u == 0u {
+      low = endpoints;
+      dst[base+row_index/2u] = low;
+     } else {
+      dst[base+row_index/2u] = low | (endpoints << 16u);
+     }
+    } else if span_rows > 0u {
      dst[p.count*17u+i*span_rows+row_index] = span.x | (span.y << 16u);
     }
     count += span.y - span.x;
@@ -376,10 +389,16 @@ fn emission_ellipse(offset:u32)->vec4<f32> {
 }
 
 fn stored_span_rows()->u32 {
+ if PACKED_SPAN_ROWS > 0u { return PACKED_SPAN_ROWS; }
  return (arrayLength(&src) - p.count*17u) / p.count;
 }
 
 fn emission_columns(offset:u32, row_index:u32, ellipse:vec4<f32>)->vec2<u32> {
+ if PACKED_SPAN_ROWS > 0u {
+  let base = p.count*17u+(offset/17u)*((PACKED_SPAN_ROWS+1u)/2u);
+  let ends = src[base+row_index/2u] >> ((row_index%2u)*16u);
+  return vec2<u32>(ends & 255u, (ends >> 8u) & 255u);
+ }
  let span_rows = stored_span_rows();
  if span_rows > 0u {
   let packed = src[p.count*17u+(offset/17u)*span_rows+row_index];

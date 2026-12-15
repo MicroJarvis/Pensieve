@@ -2105,6 +2105,17 @@ impl NativeModelOwnerStep {
         } else {
             ResidentState::fits_device(ctx, &self.model, self.budgets.max_gpu_bytes, cold)
         };
+        if !fits_device
+            && !cold
+            && !self.model.has_host_rows()
+            && self.allows_level1_resident_publication()
+        {
+            return Err(err(
+                ErrorCode::AllocationFailed,
+                "device_bytes",
+                "committed resident window exceeds the available device budget",
+            ));
+        }
         Ok(fits_device
             && self.native_sampler.batch_size() == 1
             && (self.appearance.is_none() || self.quant_storage.is_some())
@@ -2447,6 +2458,14 @@ impl NativeModelOwnerStep {
         // Every successful commit replaces the old derived publication, including
         // enabled->enabled and enabled->none. Failed steps never reach this point.
         self.published_raster_score = run.raster_score;
+        if let Some(gpu) = ctx.as_mut().filter(|gpu| gpu.stage_timing_active()) {
+            let draws = self.native_sampler.rng_draws();
+            gpu.record_stage_work_count("sampler_draws_low", draws as u32);
+            gpu.record_stage_work_count("sampler_draws_high", (draws >> 32) as u32);
+            gpu.record_stage_work_count("refinement_added", run.refinement.added as u32);
+            gpu.record_stage_work_count("refinement_relocated", run.refinement.relocated as u32);
+            gpu.record_stage_work_count("refinement_dead", run.refinement.dead as u32);
+        }
         let retained_gpu = resident.and_then(|state| state.as_ref()).map_or(
             0,
             crate::native_resident_window::ResidentState::retained_gpu_bytes,
@@ -3042,6 +3061,7 @@ impl NativeModelOwnerStep {
             #[cfg(test)]
             let budget = if resident.is_some() {
                 self.next_refinement_host_budget
+                    .take()
                     .map_or(budget, |limit| NativeUpdateBudget {
                         max_host_bytes: budget.max_host_bytes.min(limit),
                         ..budget
@@ -4102,6 +4122,7 @@ impl NativeModelOwnerStep {
                 }
                 .map_err(|error| {
                     if device_only
+                        && !batch_device_step
                         && matches!(
                             error.code(),
                             ErrorCode::AllocationFailed | ErrorCode::NoAdapter
@@ -4220,11 +4241,6 @@ impl NativeModelOwnerStep {
                     device_only_scores = keep_scores_on_device && device_loss.is_some();
                 }
                 if device_appearance_loss && device_loss.is_none() {
-                    if batch_device_step {
-                        return Err(device_only_render_fallback(
-                            "batched appearance loss exceeds the step budget",
-                        ));
-                    }
                     return Err(err(
                         ErrorCode::AllocationFailed,
                         "appearance_device_loss",
@@ -9571,21 +9587,13 @@ mod ablation_tests {
         }
     }
 
-    fn check_refinement_rebind(
-        discard_host_mirror: bool,
+    fn refinement_fixture(
+        ctx: &GpuContext,
         appearance_vjp: Option<AppearanceVjpPolicy>,
-        request_fusion: bool,
+    ) -> (
+        TrainConfig,
+        impl Fn(&TrainConfig) -> NativeModelOwnerStep + use<>,
     ) {
-        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
-            Ok(ctx) => ctx,
-            Err(error) => {
-                assert!(
-                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
-                    "{error:?}"
-                );
-                return;
-            }
-        };
         let cancel = CancelToken::new();
         let mut parsed = dataset();
         let template = parsed.points.points[0].clone();
@@ -9633,7 +9641,7 @@ mod ablation_tests {
             noise_lr_final: 0.0,
             ..owner_config()
         };
-        let make_owner = |config: &TrainConfig| {
+        let make_owner = move |config: &TrainConfig| {
             let mut owner = NativeModelOwnerStep::try_new(
                 plan_for(&prepared, config.clone(), gpu.clone()),
                 config.clone(),
@@ -9654,6 +9662,166 @@ mod ablation_tests {
                 .unwrap();
             owner
         };
+        (config, make_owner)
+    }
+
+    #[test]
+    fn c15_device_only_growth_retries_only_the_complete_generation() {
+        use crate::{NativeTrainingWorker, NativeTrainingWorkerBackend};
+
+        let request = CapabilityRequest::diagnose_default();
+        let mut ctx = match GpuContext::open(&request) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let (mut config, make_owner) = refinement_fixture(&ctx, Some(AppearanceVjpPolicy::Save));
+        config.noise_lr = 160.0;
+        config.noise_lr_final = 1.6;
+        let cancel = CancelToken::new();
+        let mut owner = make_owner(&config);
+        owner.enable_deferred_optimizer_publication();
+        owner.enable_batched_device_steps();
+        owner.enable_device_only_scores();
+        owner.enable_target_cache();
+        let mut state = None;
+        for _ in 0..2 {
+            owner
+                .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
+                .unwrap();
+            owner.discard_resident_host_mirror();
+        }
+        let old = state.as_ref().unwrap().test_replay_slot();
+        let frozen = old.test_device_state(&mut ctx);
+        let appearance = old.appearance.as_ref().unwrap();
+        let planes = appearance.snapshot(&mut ctx, &cancel).unwrap();
+        let score = old.test_score_snapshot(&mut ctx);
+        let sampler = owner.sampler.clone();
+        let draws = owner.native_sampler.rng_draws();
+        let identity = owner.lifecycle.owner_fingerprint();
+        let check = |owner: &NativeModelOwnerStep, ctx: &mut GpuContext| {
+            assert_eq!(owner.committed_trace_steps(), 2);
+            assert_eq!(owner.lifecycle.owner_fingerprint(), identity);
+            assert_eq!(owner.model.layout().count(), 255);
+            assert!(!owner.model.has_host_rows());
+            assert_eq!(owner.sampler, sampler);
+            assert_eq!(owner.native_sampler.rng_draws(), draws);
+            assert_eq!(ctx.retained_submission_count(), 0);
+            assert_eq!(ctx.pending_resource_counts().commands, 0);
+            assert_eq!(
+                ctx.resource_accounting().active_bytes(),
+                old.retained_gpu_bytes()
+            );
+            assert_eq!(old.test_device_state(ctx), frozen);
+            assert_eq!(old.test_score_snapshot(ctx), score);
+            assert_eq!(appearance.snapshot(ctx, &cancel).unwrap(), planes);
+        };
+        owner.next_update_fault = Some(TestLossFault::GpuSubmit);
+        let failure = owner
+            .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
+            .unwrap_err();
+        assert_eq!(failure.code(), ErrorCode::SubmitFailed);
+        check(&owner, &mut ctx);
+        owner.cancel_next_refinement = true;
+        let failure = owner
+            .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &CancelToken::new())
+            .unwrap_err();
+        assert_eq!(failure.code(), ErrorCode::Canceled);
+        check(&owner, &mut ctx);
+
+        owner.next_refinement_host_budget = Some(1);
+        let mut worker = NativeTrainingWorker::with_test_resident(owner, state);
+        worker.enable_device_only_optimizer_residency();
+        let step = |worker: &mut NativeTrainingWorker, ctx: &mut GpuContext| {
+            worker.execute_step(NativeTrainingWorkerBackend::Gpu, Some(ctx), None, &cancel)
+        };
+        let error = step(&mut worker, &mut ctx).unwrap_err();
+        assert!(crate::native_resident_window::is_refinement_budget_error(
+            &error
+        ));
+        assert_eq!(worker.resident_fallback_reason(), None);
+        check(worker.owner(), &mut ctx);
+        drop(old);
+
+        let mut history = Vec::new();
+        for count in [262, 262, 269] {
+            ctx.start_stage_timing().unwrap();
+            let result = step(&mut worker, &mut ctx).unwrap();
+            let timing = ctx.finish_stage_timing().unwrap();
+            assert_eq!(timing.work_counts["q1_noise_rows"], count);
+            assert!(timing.stages.contains_key("appearance_update"));
+            assert!(!timing.stages.contains_key("cpu_appearance_update"));
+            assert!(
+                !timing
+                    .work_counts
+                    .contains_key("appearance_gradient_readback")
+            );
+            assert_eq!(worker.owner().model.layout().count() as u64, count);
+            assert_eq!(worker.resident_fallback_reason(), None);
+            history.push((
+                result.frame_index,
+                result.refinement,
+                worker.owner().native_sampler.rng_draws(),
+            ));
+        }
+        assert_eq!(history[0].1.relocated, 1);
+        let sampler = worker.owner().sampler.clone();
+        let generation = ctx.generation();
+        ctx.inject_lost("C15 after two growth commits");
+        assert_eq!(
+            step(&mut worker, &mut ctx).unwrap_err().code(),
+            ErrorCode::DeviceLost
+        );
+        ctx.reopen(&request).unwrap();
+        assert_ne!(ctx.generation(), generation);
+        assert_eq!(
+            step(&mut worker, &mut ctx).unwrap_err().code(),
+            ErrorCode::DeviceLost
+        );
+        assert_eq!(worker.committed_steps(), 5);
+        assert_eq!(worker.owner().sampler, sampler);
+        assert_eq!(ctx.resource_accounting().current_bytes, 0);
+
+        let mut fresh = NativeTrainingWorker::with_test_resident(make_owner(&config), None);
+        fresh.enable_device_only_optimizer_residency();
+        fresh.enable_device_only_scores();
+        for i in 0..5 {
+            let result = step(&mut fresh, &mut ctx).unwrap();
+            if i >= 2 {
+                assert_eq!(
+                    (
+                        result.frame_index,
+                        result.refinement,
+                        fresh.owner().native_sampler.rng_draws()
+                    ),
+                    history[i - 2]
+                );
+            }
+        }
+    }
+
+    fn check_refinement_rebind(
+        discard_host_mirror: bool,
+        appearance_vjp: Option<AppearanceVjpPolicy>,
+        request_fusion: bool,
+    ) {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+        let cancel = CancelToken::new();
+        let (config, make_owner) = refinement_fixture(&ctx, appearance_vjp);
         let mut owner = make_owner(&config);
         let mut staged = make_owner(&config);
         let mut staged_ctx = GpuContext::open(&CapabilityRequest::diagnose_default()).unwrap();

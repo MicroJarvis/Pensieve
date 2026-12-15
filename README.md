@@ -86,15 +86,21 @@ regularization and AdaGrad on the GPU. Eligible batched warm steps read back
 zero appearance gradients. Total readback fell from 73,916 to 152 bytes with
 scoring and from 73,912 to 148 bytes in the ordinary control. Both use two
 submissions, waits and maps. Cold steps, including reentry after a save, report
-the host bridge. The fifth local candidate preserves signed subnormal
+the host bridge. The accepted C14 revision preserves signed subnormal
 values in PPISP color regularization and grid differences. A nonfinite total
 variation sum skips that cell's regularizer while retaining the image gradient.
 All 788 steps met the original per-channel tolerance, including the 184
 previous parameter failures. Metal checks also passed the six original cases,
 702 boundary cases, exposure regressions and all
 nine verification gates.
-Independent re-review is pending. Full-length T07 training
-remains paused.
+[C15](docs/phase-5/c15-residency.md) verifies ordinary and noisy warm steps
+with default appearance and Q1 at 136,029 and one million active rows under
+4 GiB on Metal. Each used two submissions, two waits and two maps, with
+148 bytes of readback on ordinary steps and 152 bytes with scoring.
+Truck ordinary steps 102–201 averaged 44.22 ms. The million-row growth
+probe rejected the 4 GiB budget and completed two expansions at 8 GiB.
+The local candidate passed all nine gates and awaits independent review.
+Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

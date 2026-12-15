@@ -757,18 +757,28 @@ pub(crate) fn compose_device(
     let output_bytes = u64::from(pixels) * 32;
     let backward_bytes = u64::from(pixels) * RASTER_BACKWARD_STATE_BYTES_PER_PIXEL;
     let allocation_bytes = prefix_bytes + output_bytes;
-    let input_desc = resident_composite_input(allocation_bytes);
-    let input_capacity = ctx.migration_prepared_buffer_capacity(&input_desc);
-    let peak = input_capacity
-        + ctx.training_buffer_capacity(output_bytes, BufferUsage::STORAGE_COPY)
-        + output_bytes
-        + 512;
+    let other_bytes =
+        ctx.training_buffer_capacity(output_bytes, BufferUsage::STORAGE_COPY) + output_bytes + 512;
     let account = ctx.resource_accounting();
     let limits = ctx.report().expect("live device").device_limits;
     let available_gpu = gpu_limit
         .min(account.budget_limit.unwrap_or(u64::MAX))
         .saturating_sub(account.active_bytes())
         .min(options.max_gpu_bytes);
+    let reserved_pairs = ctx.training_work_buffer_capacity(&tiles.intersections)? / 8;
+    let reserve = allocation_bytes + 16 * (reserved_pairs - u64::from(pairs));
+    let mut input_desc = resident_composite_input(allocation_bytes);
+    if ctx.migration_prepared_buffer_capacity(&input_desc) < reserve
+        && reserve
+            <= limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size)
+        && ctx.migration_prepared_buffer_capacity(&resident_composite_input(reserve)) + other_bytes
+            <= available_gpu
+    {
+        input_desc.size = reserve;
+    }
+    let peak = ctx.migration_prepared_buffer_capacity(&input_desc) + other_bytes;
     if peak > available_gpu {
         return Err(error(
             ErrorCode::AllocationFailed,
@@ -827,7 +837,7 @@ pub(crate) fn compose_device(
         pixels.into(),
     )?;
     let backward = (peak.max(vjp.gpu_peak) + backward_bytes <= available_gpu
-        && allocation_bytes
+        && ctx.training_work_buffer_capacity(&input)?
             + output_bytes
             + 2 * vjp.output
             + 4096

@@ -176,6 +176,9 @@ impl NativeTargetCache {
             self.slots.rotate_left(1);
             let slot = self.slots.last_mut().expect("cache slot");
             ctx.upload_buffer(&slot.buffer, 0, &packed)?;
+            if slot.key.is_some() {
+                ctx.record_stage_work_count("target_rgb8_evictions", 1);
+            }
             slot.key = Some(key);
             slot.buffer.clone()
         } else {

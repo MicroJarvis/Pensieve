@@ -192,14 +192,25 @@ fn medium_q1_ppisp_grid_defaults_to_device_after_cold_start() {
             .lines()
             .filter(|line| line.starts_with("train-path "))
             .collect();
+        let residency: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("train-residency "))
+            .collect();
         let steps: Vec<_> = stdout
             .lines()
             .filter(|line| json_event_name(line) == Some("StepCommitted"))
             .collect();
         assert_eq!(paths.len(), 2, "{stderr}");
+        assert_eq!(residency.len(), 2, "{stderr}");
         assert_eq!(steps.len(), 2, "{stdout}");
         for (i, path) in paths.iter().enumerate() {
             let hot = i == 1 && !unsupported;
+            let row = residency[i];
+            assert!(row.starts_with(&format!("train-residency step={} ", i + 1)));
+            assert!(row.contains(&format!("cpu_appearance={} ", !hot)), "{row}");
+            if hot {
+                assert!(row.contains("appearance_gradient_readbacks=0 "), "{row}");
+            }
             for field in [
                 "forward=gpu",
                 "vjp=gpu",

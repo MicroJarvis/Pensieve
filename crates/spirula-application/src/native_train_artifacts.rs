@@ -228,6 +228,33 @@ impl StepPath {
             ns("cpu_quant_commit"),
             report.dropped_passes
         );
+        let draws = count("sampler_draws_low") | (count("sampler_draws_high") << 32);
+        let cache = if has("target_rgb8_cache_hit") {
+            "hit"
+        } else if count("target_rgb8_evictions") > 0 {
+            "evict"
+        } else if has("target_rgb8_upload") {
+            "upload"
+        } else {
+            "unused"
+        };
+        eprintln!(
+            "train-residency step={step} cache={cache} cpu_appearance={} appearance_gradient_readbacks={} noise_rows={} added={} relocated={} dead={} draws={draws} pairs={} intersections_bytes={} sort_a_bytes={} sort_b_bytes={} allocations={} largest_bytes={}",
+            count("cpu_appearance_forward") > 0
+                || count("cpu_appearance_backward") > 0
+                || has("cpu_appearance_update"),
+            count("appearance_gradient_readback"),
+            count("q1_noise_rows"),
+            count("refinement_added"),
+            count("refinement_relocated"),
+            count("refinement_dead"),
+            count("sort_pairs"),
+            4 * count("sort_input_capacity_words"),
+            4 * count("sort_a_capacity_words"),
+            4 * count("sort_b_capacity_words"),
+            count("ledger_allocations"),
+            count("ledger_largest_allocation_bytes"),
+        );
     }
 }
 

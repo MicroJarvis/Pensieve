@@ -165,28 +165,71 @@ impl GpuSortRaster {
                 "resident sort exceeds enabled limits",
             ));
         }
-        let additional = 2 * plan.state_bytes + 4096;
-        budget(
-            ctx,
-            options,
-            additional
-                + plan.input_bytes
-                + u64::from(tiles.source_count) * 68
-                + tiles.projection.gpu_bytes(),
-            additional,
-        )?;
-        let a = make_buffer(
-            ctx,
-            "sort-state-a",
-            plan.state_bytes,
-            BufferUsage::STORAGE_COPY,
-        )?;
-        let b = make_buffer(
-            ctx,
-            "sort-state-b",
-            plan.state_bytes,
-            BufferUsage::STORAGE_COPY,
-        )?;
+        let pair_bytes = ctx.training_work_buffer_capacity(&tiles.intersections)?;
+        let retained = pair_bytes
+            + ctx.training_work_buffer_capacity(&tiles.records)?
+            + tiles.projection.gpu_bytes();
+        // Reserve both ping-pong buffers for the same intersection bucket.
+        // On a hit, bind and clear only the checked range of each lease.
+        let reserve =
+            crate::sort_raster::sort_buffer_bounds(0, pair_bytes / 8, tile_count, 0)?.state;
+        let [a, b] = ["sort-state-a", "sort-state-b"].map(|name| {
+            let mut desc = BufferDesc {
+                label: ResourceLabel::parse(&format!("spirula:render:buffer:{name}"))
+                    .expect("static sort-raster label"),
+                size: plan.state_bytes,
+                usage: BufferUsage::STORAGE_COPY,
+            };
+            if ctx.migration_prepared_buffer_capacity(&desc) < reserve {
+                desc.size = reserve;
+            }
+            desc
+        });
+        let additional = ctx.migration_prepared_buffer_capacity(&a)
+            + ctx.migration_prepared_buffer_capacity(&b)
+            + 4096;
+        let (a, b) = if reserve
+            <= limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size)
+            && budget(ctx, options, retained + additional, additional).is_ok()
+        {
+            (
+                ctx.create_migration_prepared_buffer(a)?,
+                ctx.create_migration_prepared_buffer(b)?,
+            )
+        } else {
+            let exact = 2 * ctx
+                .training_buffer_capacity(plan.state_bytes, BufferUsage::STORAGE_COPY)
+                + 4096;
+            budget(ctx, options, retained + exact, exact)?;
+            (
+                make_buffer(
+                    ctx,
+                    "sort-state-a",
+                    plan.state_bytes,
+                    BufferUsage::STORAGE_COPY,
+                )?,
+                make_buffer(
+                    ctx,
+                    "sort-state-b",
+                    plan.state_bytes,
+                    BufferUsage::STORAGE_COPY,
+                )?,
+            )
+        };
+        if ctx.stage_timing_active() {
+            for (counter, handle) in [
+                ("sort_input_capacity_words", &tiles.intersections),
+                ("sort_a_capacity_words", &a),
+                ("sort_b_capacity_words", &b),
+            ] {
+                let capacity = ctx.training_work_buffer_capacity(handle)?;
+                if let Ok(words) = u32::try_from(capacity / 4) {
+                    ctx.record_stage_work_count(counter, words);
+                }
+            }
+        }
         if plan.p > 0 {
             let keys = pipe(ctx, "keys_resident")?;
             let params = uniform(ctx, plan, 0)?;

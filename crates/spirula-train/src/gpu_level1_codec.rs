@@ -316,6 +316,9 @@ impl DeviceLevel1State {
         };
         dispatch_bound(ctx, entry, &params, rows, packed, groups, None)?;
         dispatch_bound(ctx, "unpack", &params, packed, rows, count, hard_clip)?;
+        if noise_amplitude > 0.0 {
+            ctx.record_stage_work_count("q1_noise_rows", count);
+        }
         dispatch_bound(ctx, "validate", &params, rows, validation, count, hard_clip)?;
         Ok(EncodedLevel1Candidate {
             candidate: ValidatedLevel1Candidate {
