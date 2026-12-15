@@ -86,10 +86,12 @@ regularization and AdaGrad on the GPU. Eligible batched warm steps read back
 zero appearance gradients. Total readback fell from 73,916 to 152 bytes with
 scoring and from 73,912 to 148 bytes in the ordinary control. Both use two
 submissions, waits and maps. Cold steps, including reentry after a save, report
-the host bridge. The fourth local candidate corrects PPISP division near
-FP32 midpoints, handles overflow in inactive exposures and preserves signed
-subnormal means. Metal checks passed for the original six cases, 702 boundary
-cases, the nine-camera VJP, 216 cancellation steps, exposure limits and all
+the host bridge. The fifth local candidate preserves signed subnormal
+values in PPISP color regularization and grid differences. A nonfinite total
+variation sum skips that cell's regularizer while retaining the image gradient.
+All 788 steps met the original per-channel tolerance, including the 184
+previous parameter failures. Metal checks also passed the six original cases,
+702 boundary cases, exposure regressions and all
 nine verification gates.
 Independent re-review is pending. Full-length T07 training
 remains paused.

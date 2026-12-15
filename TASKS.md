@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**C14 第四轮本地候选已通过门禁，待独立复审。** T07 暂停。后续顺序为 C15–C16 → T07 → T08–T32。
+**C14 第五轮本地候选已通过门禁，待独立复审。** T07 暂停。后续顺序为 C15–C16 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -225,9 +225,9 @@ cargo run -p spirula-xtask -- verify
 
 - [x] **C14 · 消除外观更新的参数梯度回读**
   - 结果　[C14 复核记录](docs/phase-5/c14-appearance.md)覆盖逐相机梯度、正则、AdaGrad、回滚和保存再入。
-    第四轮修复 PPISP 商的中点舍入、高曝光和原始均值次正规边界。九相机真实 VJP 和 216 步
-    抵消组参数超差分别从 6、56 降至零，高曝光与原始均值各 12 处超差、4 次有限输入误拒均归零。
-    原六项和 702 例通过，已复核发射首错来源和背景准入。
+    第五轮保留 PPISP 颜色矩阵和网格有符号邻差的次正规结果，按整格 TV 求和后的有限性决定跳过。
+    788 步的颜色、网格邻差、TV 溢出参数超差从 96、24、64 降至零，正式 owner 物化、原六项、
+    702 例、九相机真实 VJP、216 步抵消、高曝光和原始均值、首包与入口复验通过。
     Metal 默认合批热步外观梯度回读 0 B，含评分总回读 73,916 → 152 B，普通对照 73,912 → 148 B，均为 2/2/2。verify 9/9。
   - 对照 `EngineAppearance.cpp`、`EngineOptim.cpp`。从 train `gpu_appearance_forward.rs` 的
     `PendingAppearance::prepare`、`native_resident_window.rs` 的合并回读追到 `native_default_appearance.rs`。

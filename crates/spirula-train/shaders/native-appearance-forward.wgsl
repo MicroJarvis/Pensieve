@@ -624,12 +624,12 @@ fn exposure_mean_grad(m: f32) -> f32 {
 }
 
 fn rounded_dot(a: vec2f, b: vec2f) -> f32 {
-    return rounded(rounded(a.x * b.x) + rounded(a.y * b.y));
+    return ppisp_add(ppisp_product(a.x, b.x), ppisp_product(a.y, b.y));
 }
 
 fn latent_grad(sum: f32, nf: f32) -> f32 {
     let grad = smooth_grad(quotient(sum, nf), 0.005);
-    return quotient(rounded(params.matrix_x.x * grad), 8.0 * nf);
+    return quotient(ppisp_product(params.matrix_x.x, grad), 8.0 * nf);
 }
 
 // Metal may flush subnormal inputs. Express small nonnegative values in
@@ -645,7 +645,7 @@ fn add_units(bits: u32, increment: f32) -> u32 {
     return bitcast<u32>(units) - (149u << 23u);
 }
 
-// A raw exposure sum can be subnormal even when both summands are
+// A sum or a grid difference can be subnormal even when both inputs are
 // normal. Their signed unit counts share one scale and round once per add.
 fn ppisp_add(a: f32, b: f32) -> f32 {
     let x = bitcast<u32>(a) & 0x7fffffffu;
@@ -657,6 +657,10 @@ fn ppisp_add(a: f32, b: f32) -> f32 {
     let v = tiny_units(y);
     let sum = rounded(select(u, -u, bitcast<i32>(a) < 0) + select(v, -v, bitcast<i32>(b) < 0));
     return bitcast<f32>(add_units(0u, abs(sum)) | (bitcast<u32>(sum) & 0x80000000u));
+}
+
+fn ppisp_difference(a: f32, b: f32) -> f32 {
+    return ppisp_add(a, bitcast<f32>(bitcast<u32>(b) ^ 0x80000000u));
 }
 
 // Round a product to integral subnormal units before adding or dividing.
@@ -724,23 +728,31 @@ fn ppisp_regularizer(i: u32) -> f32 {
         let linear = linear_exposure(table[4u+i]);
         return finite_or_zero(exposure_ratio(weighted, linear, rounded(nf * m)));
     }
-    if params.matrix_x.x <= 0.0 { return 0.0; }
+    if bitcast<i32>(params.matrix_x.x) <= 0 { return 0.0; }
     let pair = (ch - 1u) / 2u;
     let block = array(PPISP_BLUE, PPISP_RED, PPISP_GREEN, PPISP_GRAY)[pair];
     var sum = vec2<f32>(0.0);
     for (var slot = 0u; slot < n; slot++) {
         let base = 5u + slot * 9u + pair * 2u;
         let color = vec2f(table[base], table[base+1u]);
-        sum.x = rounded(sum.x + rounded_dot(transpose(block)[0], color));
-        sum.y = rounded(sum.y + rounded_dot(transpose(block)[1], color));
+        sum.x = ppisp_add(sum.x, rounded_dot(transpose(block)[0], color));
+        sum.y = ppisp_add(sum.y, rounded_dot(transpose(block)[1], color));
     }
     let d = vec2f(latent_grad(sum.x, nf), latent_grad(sum.y, nf));
     return rounded_dot(block[(ch - 1u) % 2u], d);
 }
 
+// Preserve the signed FP32 difference before scaling. In particular, even
+// two normal neighbors can differ by a single subnormal unit.
+fn add_tv_neighbor(sum: f32, center: f32, neighbor: f32, scale: f32) -> f32 {
+    if bitcast<u32>(center) == bitcast<u32>(neighbor) { return sum; }
+    let delta = ppisp_difference(center, neighbor);
+    return ppisp_add(sum, ppisp_product(delta, scale));
+}
+
 fn grid_regularizer(i: u32, cell: u32) -> f32 {
     let shape = params.grid.xyz;
-    if params.background.z <= 0.0 { return 0.0; }
+    if bitcast<i32>(params.background.z) <= 0 { return 0.0; }
     let x = table[4u+i];
     var pos = cell;
     var stride = 9u;
@@ -749,12 +761,14 @@ fn grid_regularizer(i: u32, cell: u32) -> f32 {
         let width = shape[axis];
         if width > 1u {
             let scale = params.matrix_y[axis];
-            if pos % width > 0u { g += finite_or_zero((x - table[4u+i-stride]) * scale); }
-            if pos % width + 1u < width { g += finite_or_zero((x - table[4u+i+stride]) * scale); }
+            if pos % width > 0u { g = add_tv_neighbor(g, x, table[4u+i-stride], scale); }
+            if pos % width + 1u < width { g = add_tv_neighbor(g, x, table[4u+i+stride], scale); }
         }
         stride *= width;
         pos /= width;
     }
+    // The CPU skips the entire TV contribution if the ordered sum over
+    // this cell and channel is non-finite. Keep the image adjoint separate.
     return finite_or_zero(g);
 }
 
@@ -792,26 +806,22 @@ fn appearance_adagrad(@builtin(local_invocation_index) lane: u32, @builtin(workg
         if (i - pp) / params.grid.w == params.offsets.y {
             g = bitcast<f32>(source[4u+params.offsets.z+row]);
         }
-        g += grid_regularizer(i, row / 9u);
+        g = ppisp_add(g, grid_regularizer(i, row / 9u));
         lr = params.background.y;
     }
     let x = table[4u+i];
     let a = table[4u+total+i];
     var next = x;
     var accum = bitcast<u32>(a);
-    if lr > 0.0 {
+    if bitcast<i32>(lr) > 0 && (bitcast<u32>(g) & 0x7fffffffu) != 0u {
         accum = adagrad_sum(a, g);
         var norm = sqrt(bitcast<f32>(accum));
         if accum > 0u && accum < 0x800000u {
             norm = sqrt(0.5 * f32(accum)) * 0x1p-74;
         }
         let denominator = rounded(norm + 1e-15);
-        if i < pp {
-            let step = quotient(ppisp_product(lr, g), denominator);
-            next = ppisp_add(x, bitcast<f32>(bitcast<u32>(step) ^ 0x80000000u));
-        } else {
-            next = x - rounded(lr*g) / denominator;
-        }
+        let step = quotient(ppisp_product(lr, g), denominator);
+        next = ppisp_difference(x, step);
     }
     if (classify(bitcast<u32>(x), false) | classify(bitcast<u32>(g), false)
         | classify(bitcast<u32>(next), false) | classify(accum, false)) != 0u {

@@ -86,6 +86,9 @@ fn check_device_step(
     let grid_len = usize::from(cpu.rgb_grid_enabled()) * gg.len();
     assert_eq!(&merged[..gp.len()], gp, "adjoint {delta:?}");
     compare_channels(&merged[gp.len()..], &gg[..grid_len]);
+    for (i, (&actual, &expected)) in merged[gp.len()..].iter().zip(gg).enumerate() {
+        assert_eq!(actual, expected, "merged grid gradient {i}");
+    }
 
     assert_eq!(&snapshot[snapshot.len() / 2..], &bytes[bytes.len() / 2..]);
     cpu.publish_optim_step();
@@ -109,7 +112,12 @@ fn check_device_step(
         data = rest;
     }
     assert!(data.is_empty());
-    for (i, &value) in cpu.ppisp_accum.iter().enumerate() {
+    for (i, &value) in cpu
+        .ppisp_accum
+        .iter()
+        .chain(&cpu.grid_accum[..grid_len])
+        .enumerate()
+    {
         let index = snapshot.len() / 8 + i;
         assert_eq!(word(&snapshot, index), value.to_bits(), "accumulator {i}");
     }
@@ -204,19 +212,7 @@ fn exposure_cameras(
         ppisp_reg_exposure_mean: weight,
         ..Default::default()
     };
-    let mut dataset = spirula_io::load_colmap_dataset(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap"),
-        &spirula_io::ColmapLoadConfig::default(),
-        None,
-    )
-    .unwrap();
-    dataset
-        .frames
-        .resize(exposures.len(), dataset.frames[0].clone());
-    dataset.split.train = (0..exposures.len()).collect();
-    dataset.split.eval.clear();
-    dataset.split.validation.clear();
-    let mut cpu = NativeDefaultAppearance::try_new(&config, &dataset, cancel).unwrap();
+    let mut cpu = configured_cameras(&config, exposures.len(), cancel);
     for (slot, &x) in cpu
         .ppisp_params
         .as_chunks_mut::<9>()
@@ -227,6 +223,149 @@ fn exposure_cameras(
         slot[0] = x;
     }
     cpu
+}
+
+fn configured_cameras(
+    config: &TrainConfig,
+    count: usize,
+    cancel: &CancelToken,
+) -> NativeDefaultAppearance {
+    let mut dataset = spirula_io::load_colmap_dataset(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap"),
+        &spirula_io::ColmapLoadConfig::default(),
+        None,
+    )
+    .unwrap();
+    dataset.frames.resize(count, dataset.frames[0].clone());
+    dataset.split.train = (0..count).collect();
+    dataset.split.eval.clear();
+    dataset.split.validation.clear();
+    NativeDefaultAppearance::try_new(config, &dataset, cancel).unwrap()
+}
+
+fn regularizer_cameras(color: f32, tv: f32, cancel: &CancelToken) -> NativeDefaultAppearance {
+    let config = TrainConfig {
+        quantization_level: 1,
+        use_fused_proj_bwd_optim: true,
+        use_ppisp: true,
+        use_bilateral_grid: true,
+        depth_supervision_weight: 0.0,
+        normal_supervision_weight: 0.0,
+        ppisp_reg_color_mean: color,
+        bilagrid_tv_loss_weight: tv,
+        ..Default::default()
+    };
+    configured_cameras(&config, 2, cancel)
+}
+
+#[test]
+fn c14_color_and_grid_subnormal_neighbors_rebind() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        for (color, tv, center) in [
+            (1.0, 10.0, 0x00c00000u32),
+            (1e20, 1e24, 0x00c00000),
+            (1e20, 4e23, 0x00ffffff),
+        ] {
+            let mut cpu = regularizer_cameras(color, tv, &cancel);
+            let stride = cpu.grid.len() / 2;
+            for slot in 0..2 {
+                for sign in [-1.0, 1.0] {
+                    for offset in [-1, 0, 1] {
+                        for history in [0.0, 1e-38, 0.125] {
+                            cpu.ppisp_params.fill(0.0);
+                            cpu.grid.fill(0.0);
+                            cpu.ppisp_accum.fill(history);
+                            cpu.grid_accum.fill(history);
+                            // The red block produces two subnormal products. For TV
+                            // the inputs are normal but their difference is tiny.
+                            cpu.ppisp_params[slot * 9 + 3] =
+                                sign * f32::from_bits(0x02800000u32.wrapping_add_signed(offset));
+                            let grid = &mut cpu.grid[slot * stride..][..stride];
+                            for v in grid.iter_mut().step_by(9) {
+                                *v = sign * f32::MIN_POSITIVE;
+                            }
+                            grid[0] = sign * f32::from_bits(center.wrapping_add_signed(offset));
+                            let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+                            let snapshot =
+                                check_device_step(&mut ctx, &mut cpu, &pending, None, &cancel);
+                            check_zero_reentry(&mut ctx, &mut cpu, &snapshot, policy, &cancel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn c14_color_cancellation_and_tv_sum_overflow() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        for (weight, value) in [(1e20, f32::from_bits(0x02800000)), (1e-38, 0.0625)] {
+            let mut cpu = regularizer_cameras(weight, 46080.0, &cancel);
+            // Both columns contribute in every block. Two cameras almost
+            // cancel in the first case, and the weight is tiny in the second.
+            for pair in [1, 3, 5, 7] {
+                cpu.ppisp_params[pair] = value;
+                cpu.ppisp_params[pair + 1] = -value;
+                if weight > 1.0 {
+                    cpu.ppisp_params[9 + pair] = -value.next_up();
+                    cpu.ppisp_params[9 + pair + 1] = value.next_down();
+                }
+            }
+            // Each individual TV term is finite. Even the corner cells
+            // overflow on addition, so no cell may contribute a gradient.
+            let inactive = cpu.grid.len() / 2;
+            for (cell, v) in cpu.grid[inactive..].iter_mut().step_by(9).enumerate() {
+                let parity = (cell + cell / 16 + cell / 256) % 2;
+                *v = if parity == 0 {
+                    f32::MAX / 8.0
+                } else {
+                    -f32::MAX / 8.0
+                };
+            }
+            let pending = zero_vjp(&mut ctx, &mut cpu, policy, &cancel);
+            let snapshot = check_device_step(&mut ctx, &mut cpu, &pending, None, &cancel);
+            assert!(cpu.grid_accum.iter().all(|&a| a == 0.0));
+            check_zero_reentry(&mut ctx, &mut cpu, &snapshot, policy, &cancel);
+        }
+    }
+}
+
+#[test]
+fn c14_nonfinite_tv_skips_whole_sum_and_preserves_image_gradient() {
+    let Some(mut ctx) = gpu() else { return };
+    let cancel = CancelToken::new();
+    for policy in [AppearanceVjpPolicy::Save, AppearanceVjpPolicy::Replay] {
+        for sign in [-1.0, 1.0] {
+            for history in [0.0, 0.125] {
+                let mut cpu = regularizer_cameras(1.0, 46080.0, &cancel);
+                let inactive = cpu.grid.len() / 2;
+                let layer = 16 * 16 * 9;
+                // Red 0.5 samples layers 1 and 2. The -z neighbor overflows
+                // after the finite +x term. In slot 1, +x overflows first.
+                cpu.grid[0] = sign * f32::MAX;
+                cpu.grid[layer + 9] = sign * 0.002;
+                cpu.grid[inactive + 9] = -sign * f32::MAX;
+                cpu.grid[inactive + 16 * 9] = -sign * 0.002;
+                cpu.grid_accum.fill(history);
+                let pending = frame_vjp(&mut ctx, &mut cpu, policy, [0.5, 0.0, 0.0], 0.25, &cancel);
+                let snapshot = check_device_step(&mut ctx, &mut cpu, &pending, None, &cancel);
+                let offset = STATUS_BYTES + 4 * (9 + layer) as u64;
+                let raw =
+                    committed_readback(&mut ctx, &pending.publication, offset, 4, &cancel).unwrap();
+                let image = f32::from_bits(word(&raw, 0));
+                assert_ne!(image, 0.0);
+                assert_eq!(cpu.grid_accum[layer], history + image * image);
+                assert_eq!(cpu.grid_accum[inactive], history);
+                assert_eq!(cpu.grid[inactive], 0.0);
+                check_zero_reentry(&mut ctx, &mut cpu, &snapshot, policy, &cancel);
+            }
+        }
+    }
 }
 
 #[test]
@@ -367,28 +506,42 @@ fn c14_invalid_adjoint_or_parameter_rejects_candidate() {
         let committed = pending.encode(&mut ctx, &cpu, None, &cancel).unwrap();
         status_result(&mut ctx, &pending, &committed, &cancel).unwrap();
         let before = committed.snapshot(&mut ctx, &cancel).unwrap();
-        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-            for spec in [
-                SpecConstants::empty(),
-                SpecConstants::single("CAPTURE_APPEARANCE_GRADIENT", 1),
-            ] {
-                ctx.upload_buffer(&pending.publication, STATUS_BYTES, &bad.to_le_bytes())
-                    .unwrap();
-                let invalid = pending
-                    .encode_with_spec(&mut ctx, &cpu, Some(&committed), &cancel, spec.clone())
-                    .unwrap();
-                let error = status_result(&mut ctx, &pending, &invalid, &cancel).unwrap_err();
-                assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
-                ctx.upload_buffer(&pending.publication, STATUS_BYTES, &[0; 4])
-                    .unwrap();
-                cpu.ppisp_params[9] = bad;
-                let invalid = pending
-                    .encode_with_spec(&mut ctx, &cpu, None, &cancel, spec)
-                    .unwrap();
-                let error = status_result(&mut ctx, &pending, &invalid, &cancel).unwrap_err();
-                assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
-                assert_eq!(committed.snapshot(&mut ctx, &cancel).unwrap(), before);
-                DeviceAppearance::restore(&mut cpu, &before);
+        for spec in [
+            SpecConstants::empty(),
+            SpecConstants::single("CAPTURE_APPEARANCE_GRADIENT", 1),
+        ] {
+            // Corrupt the active adjoint or the inactive parameter for
+            // exposure, red and grid. A finite 1e20 adjoint overflows g*g.
+            for index in [0, 3, 9] {
+                let offset = STATUS_BYTES + 4 * index as u64;
+                for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e20] {
+                    ctx.upload_buffer(&pending.publication, offset, &bad.to_le_bytes())
+                        .unwrap();
+                    let invalid = pending
+                        .encode_with_spec(&mut ctx, &cpu, Some(&committed), &cancel, spec.clone())
+                        .unwrap();
+                    let error = status_result(&mut ctx, &pending, &invalid, &cancel).unwrap_err();
+                    assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+                    assert_eq!(committed.snapshot(&mut ctx, &cancel).unwrap(), before);
+                    ctx.upload_buffer(&pending.publication, offset, &[0; 4])
+                        .unwrap();
+                    if bad.is_finite() {
+                        continue;
+                    }
+                    if index == 9 {
+                        let inactive = cpu.grid.len() / 2;
+                        cpu.grid[inactive] = bad;
+                    } else {
+                        cpu.ppisp_params[9 + index] = bad;
+                    }
+                    let invalid = pending
+                        .encode_with_spec(&mut ctx, &cpu, None, &cancel, spec.clone())
+                        .unwrap();
+                    let error = status_result(&mut ctx, &pending, &invalid, &cancel).unwrap_err();
+                    assert_eq!(error.code(), ErrorCode::ValueOutOfRange);
+                    assert_eq!(committed.snapshot(&mut ctx, &cancel).unwrap(), before);
+                    DeviceAppearance::restore(&mut cpu, &before);
+                }
             }
         }
         let retry = pending
