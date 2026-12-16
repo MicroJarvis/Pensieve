@@ -1,6 +1,6 @@
 use crate::gpu_pixel_adjoint::DeferredPixelLoss;
 use crate::gpu_resident_refinement::{
-    PAIR_BYTES, PENDING_SPLIT_BYTES, RESET_BYTES, ResidentScore, ResidentSplit,
+    OpacityBounds, PAIR_BYTES, PENDING_SPLIT_BYTES, RESET_BYTES, ResidentScore, ResidentSplit,
 };
 use crate::native_owner_refinement::{HardSizeClip, RefinementDraws, refinement_score_config};
 use crate::native_update::{WGSL, error, get_f32, zeroed};
@@ -252,7 +252,7 @@ impl ResidentState {
         ctx: &mut GpuContext,
         model: &ReferenceSplatModel,
         refinement: &ResidentRefinement<'_>,
-        initial_weight_bound: f32,
+        opacity: OpacityBounds,
         update: NativeFp32UpdateConfig,
         clip: Option<HardSizeClip>,
         noise_amplitude: f32,
@@ -275,11 +275,11 @@ impl ResidentState {
         // With no donors, the full append allowance remains available.
         let may_relocate = may_draw_relocation
             && old > 1
-            && !ResidentScore::all_rows_dead(score_config, clip)
+            && !ResidentScore::all_rows_dead(score_config, clip, opacity.updated)
             && !ResidentScore::all_weights_dead(
                 self.score.as_ref(),
                 refinement.score.as_ref(),
-                initial_weight_bound,
+                opacity.before,
                 refinement.raster,
                 refinement.encoded_raster.as_ref(),
                 refinement.logical_step,
@@ -788,18 +788,16 @@ impl ResidentState {
                 cancel,
             )?
         };
-        // pack_rows copies these lanes unchanged. A warm window without a
-        // score reads the device slot instead, so its host mirror cannot
-        // narrow the sigmoid range. Existing histories take precedence.
-        let initial_weight_bound = if cold && refinement.as_ref().is_some_and(|r| r.score.is_none())
-        {
-            ResidentScore::initial_weight_bound(
-                &model.tensors().opacities_logit[..layout.count],
-                cancel,
-            )?
-        } else {
-            1.0
-        };
+        // pack_rows copies the cold logits verbatim, including on save
+        // reentry with a weight history. Never inspect a stale warm mirror.
+        let cold_logits = (cold && refinement.is_some())
+            .then(|| &model.tensors().opacities_logit[..layout.count]);
+        let opacity = ResidentScore::opacity_bounds(
+            state.as_ref().and_then(|resident| resident.score.as_ref()),
+            cold_logits,
+            config.lr_opacities,
+            cancel,
+        )?;
         if let Some(start) = prepare_started {
             ctx.record_host_stage_timing("adam_prepare", start);
         }
@@ -856,7 +854,7 @@ impl ResidentState {
                     ctx,
                     model,
                     refinement,
-                    initial_weight_bound,
+                    opacity,
                     config,
                     hard_clip,
                     noise_amplitude,
@@ -1090,7 +1088,7 @@ impl ResidentState {
                         resident.score.as_ref(),
                         resident.spare_score.as_ref(),
                         refinement.score.as_ref(),
-                        initial_weight_bound,
+                        opacity,
                         refinement.raster,
                         refinement.encoded_raster.as_ref(),
                         (current, layout.slot_bytes()),

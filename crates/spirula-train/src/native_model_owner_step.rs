@@ -9854,17 +9854,24 @@ mod ablation_tests {
         };
         let (base, make_owner) = refinement_fixture(&ctx, Some(AppearanceVjpPolicy::Save));
         let cancel = CancelToken::new();
-        for (half_life, save_every, criterion, threshold) in [
-            (20_000, 6, "max_weight", 0.999),
-            (1_386, 4, "max_weight", 0.999),
-            (20_000, 2, "either", 0.999),
-            (20_000, 6, "max_weight", 1.0),
-            (10_000, 3, "max_weight", 1.0),
-            (20_000, 2, "max_weight", 1.0),
+        let lr = base.opacities_lr;
+        let below = 0.999_f32.next_down();
+        for (half_life, save_every, criterion, threshold, opacities_lr) in [
+            (20_000, 6, "max_weight", 0.999, lr),
+            (1_386, 4, "max_weight", 0.999, lr),
+            (20_000, 2, "either", 0.999, lr),
+            (20_000, 6, "max_weight", 1.0, lr),
+            (10_000, 3, "max_weight", 1.0, lr),
+            (20_000, 2, "max_weight", 1.0, lr),
+            (20_000, 6, "max_weight", below, 0.0),
+            (20_000, 2, "max_weight", below, 0.0),
+            (20_000, 4, "either", below, 0.0),
+            (20_000, 3, "opacity", 0.999, 0.0),
         ] {
             let config = TrainConfig {
                 dead_criterion: criterion.into(),
                 min_opacity: threshold,
+                opacities_lr,
                 max_batch_per_epoch: half_life,
                 cap_max: 255,
                 ..base.clone()

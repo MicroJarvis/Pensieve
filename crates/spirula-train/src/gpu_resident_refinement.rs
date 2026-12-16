@@ -46,6 +46,13 @@ pub(crate) struct ResidentScore {
     step: i32,
     survival: Option<SurvivalBounds>,
     max_weight_bound: Option<f32>,
+    opacity_bound: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpacityBounds {
+    pub before: f32,
+    pub updated: f32,
 }
 
 fn weight_decay(step: i32, base_step: Option<i32>, half_life: f32) -> f32 {
@@ -54,6 +61,24 @@ fn weight_decay(step: i32, base_step: Option<i32>, half_life: f32) -> f32 {
 
 // The sum kernel in raster-score.wgsl records alpha * T with alpha <= 0.999 and T <= 1.
 const DEVICE_RASTER_BOUND: f32 = 0.999;
+
+fn round_up_f32(value: f64) -> f32 {
+    let nearest = value as f32;
+    if f64::from(nearest) < value {
+        nearest.next_up()
+    } else {
+        nearest
+    }
+}
+
+// projection-tiles uses the same before logit as accumulate. raster-score
+// rejects negative sigma. For 0..=88, exp(-sigma) <= 1 + 179 eps. Beyond
+// 88 even (3 + 2*f32::MAX) subnormal ULPs are less than 1e-6. Allow two
+// rounded products for opacity * exp(-sigma) * T, where 0 <= T <= 1.
+fn device_raster_bound(before: f32) -> f32 {
+    let upper = f64::from(before) * (1.0 + 182.0 * f64::from(f32::EPSILON));
+    round_up_f32(upper).min(DEVICE_RASTER_BOUND)
+}
 
 // A save can put the next draw on the upload step itself. In that case the
 // CPU already owns these lanes, but the packing pass comes after admission.
@@ -80,34 +105,58 @@ fn next_weight_bound(prior: Option<f32>, decay: f32, raster_bound: f32) -> Optio
 }
 
 impl ResidentScore {
-    /// Bound the sigmoid used by accumulate only when it seeds a new history.
+    /// Bound the sigmoid used for projection, initial weight and death.
     /// These are the active FP32 values copied verbatim into before, word 10.
     pub(crate) fn initial_weight_bound(
         logits: &[f32],
         cancel: &CancelToken,
     ) -> Result<f32, DomainError> {
+        if logits.is_empty() {
+            return Ok(1.0);
+        }
         let mut peak = f32::NEG_INFINITY;
         for (row, &logit) in logits.iter().enumerate() {
             if row.is_multiple_of(256) {
                 cancel.check()?;
             }
-            // Keep the sigmoid range bound outside the normal exp/divide domain.
-            if !(-80.0..=80.0).contains(&logit) {
+            // At this endpoint exp(87.33652) * (1 + 178 eps), even
+            // after adding one and rounding, is below 2^126. The opposite
+            // endpoint keeps exp(-x) normal. Outside, retain the range bound.
+            if !(-87.33652..=87.33652).contains(&logit) {
                 return Ok(1.0);
             }
             peak = peak.max(logit);
         }
-        // WGSL 15.7.4.1: exp error <= 3 + 2|x| ULP, hence <= 163 eps
-        // relative on this entire interval. Bound every row's denominator
-        // from below using the largest logit, without assuming a monotone
-        // device exp. Allow an extra eps for host math, one for addition,
-        // and round outwards past the 2.5 ULP division and conversion to f32.
+        // exp(x) >= (1 + x/2^28)^(2^28). Round each positive operation
+        // down, so neither host libm accuracy nor device exp monotonicity
+        // is required. WGSL 15.7.4.1 permits (3 + 2|x|) ULP for exp and
+        // 2.5 ULP for division. Allow one eps for denominator addition.
+        const SQUARINGS: u32 = 28;
+        let mut lower = (1.0 - f64::from(peak) / f64::from(1_u32 << SQUARINGS)).next_down();
+        for _ in 0..SQUARINGS {
+            lower = (lower * lower).next_down();
+        }
         let eps = f64::from(f32::EPSILON);
-        let exp_lower = (-f64::from(peak)).exp() * (1.0 - 164.0 * eps);
-        let denominator = (1.0 + exp_lower) * (1.0 - eps);
-        Ok((((1.0 + 3.0 * eps) / denominator) as f32)
-            .next_up()
-            .min(1.0))
+        let exp_lower = (lower * (1.0 - 178.0 * eps)).next_down();
+        let denominator = ((1.0 + exp_lower).next_down() * (1.0 - eps)).next_down();
+        let upper = ((1.0 + 2.5 * eps) / denominator).next_up();
+        Ok(round_up_f32(upper).min(1.0))
+    }
+
+    pub(crate) fn opacity_bounds(
+        previous: Option<&Self>,
+        cold_logits: Option<&[f32]>,
+        opacity_lr: f32,
+        cancel: &CancelToken,
+    ) -> Result<OpacityBounds, DomainError> {
+        let before = match cold_logits {
+            Some(logits) => Self::initial_weight_bound(logits, cancel)?,
+            None => previous.map_or(1.0, |state| state.opacity_bound),
+        };
+        // Adam still updates the moments. Its finite delta is zero at
+        // zero effective rate. Q1, size clipping and noise keep word 10.
+        let updated = if opacity_lr == 0.0 { before } else { 1.0 };
+        Ok(OpacityBounds { before, updated })
     }
 
     pub(crate) fn invalidate_survival(&mut self) {
@@ -116,9 +165,13 @@ impl ResidentScore {
 
     /// Matches accumulate after the current Q1 unpack. Every axis is clipped
     /// to the world limit. Opacity is bounded independently of score history.
-    pub(crate) fn all_rows_dead(score: RefinementScoreConfig, clip: Option<HardSizeClip>) -> bool {
+    pub(crate) fn all_rows_dead(
+        score: RefinementScoreConfig,
+        clip: Option<HardSizeClip>,
+        updated_opacity: f32,
+    ) -> bool {
         clip.is_some_and(|c| c.world_log_limit <= -40.0)
-            || (score.min_opacity == 1.0
+            || (updated_opacity <= score.min_opacity
                 && matches!(
                     score.dead_criterion,
                     RefinementDeadCriterion::Opacity | RefinementDeadCriterion::Either
@@ -149,7 +202,7 @@ impl ResidentScore {
         };
         let decay = weight_decay(step, base_step, score.max_weight_half_life);
         let raster_bound = if encoded.is_some() {
-            DEVICE_RASTER_BOUND
+            device_raster_bound(initial_weight_bound)
         } else if let Some(raster) = raster {
             preview_peak(raster.scores.iter().map(|s| s.max_weight as f32), cancel)?
         } else {
@@ -297,7 +350,7 @@ impl ResidentScore {
         previous: Option<&Self>,
         spare: Option<&BufferHandle>,
         host: Option<&NativeRefinementScoreState>,
-        initial_weight_bound: f32,
+        opacity: OpacityBounds,
         raster: Option<&RasterScoreOutput>,
         encoded: Option<&EncodedRasterScore>,
         before: Binding<'_>,
@@ -385,7 +438,7 @@ impl ResidentScore {
             ctx.upload_buffer(&uploaded, 0, &data)?;
             (&uploaded, state_bytes)
         } else {
-            prior_bound = Some(initial_weight_bound);
+            prior_bound = Some(opacity.before);
             uploaded = buffer(ctx, "refinement-score-empty", 4, BufferUsage::STORAGE_COPY)?;
             (&uploaded, 4)
         };
@@ -393,7 +446,7 @@ impl ResidentScore {
         let (raster, raster_bound) = if let Some(encoded) = encoded {
             (
                 encoded.resident_sum_binding(ctx, count as usize)?,
-                DEVICE_RASTER_BOUND,
+                device_raster_bound(opacity.before),
             )
         } else {
             let raster =
@@ -483,6 +536,7 @@ impl ResidentScore {
             step,
             survival: forecast.then_some(bounds),
             max_weight_bound: next_weight_bound(prior_bound, decay, raster_bound),
+            opacity_bound: opacity.updated,
         };
         dispatch(
             ctx,
@@ -758,6 +812,7 @@ impl ResidentScore {
         // Migrate rescales both entries by an opacity ratio. Reset alone
         // preserves weight, so invalidate only on a real split.
         self.max_weight_bound = None;
+        self.opacity_bound = 1.0;
         self.count = next_count;
         Ok(Some(ResidentSplit { handle, pairs }))
     }
@@ -909,6 +964,85 @@ mod tests {
     }
 
     #[test]
+    fn c15_low_logits_preserve_the_normal_peak() {
+        let cancel = CancelToken::new();
+        let peak = 4.896843;
+        let expected = ResidentScore::initial_weight_bound(&[peak], &cancel).unwrap();
+        assert!(expected < 0.993);
+        for low in [
+            (-80_f32).next_up(),
+            -80.0,
+            (-80_f32).next_down(),
+            -81.0,
+            -87.0,
+        ] {
+            for logits in [[low, peak], [peak, low]] {
+                assert_eq!(
+                    ResidentScore::initial_weight_bound(&logits, &cancel).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c15_opacity_proof_requires_current_logits_and_zero_effective_rate() {
+        let cancel = CancelToken::new();
+        let limit = 87.33652_f32;
+        let bound = |values: &[f32]| ResidentScore::initial_weight_bound(values, &cancel).unwrap();
+        assert_eq!(bound(&[-limit, 4.0]), bound(&[4.0]));
+        for unknown in [
+            (-limit).next_down(),
+            -100.0,
+            limit.next_up(),
+            100.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(bound(&[unknown, 4.0]), 1.0);
+        }
+        let mut score = refinement_score_config(&TrainConfig::default(), 1);
+        score.min_opacity = DEVICE_RASTER_BOUND.next_down();
+        for (logits, lr, proof) in [
+            (Some(&[4.896843][..]), 0.0, true),
+            (Some(&[4.896843][..]), f32::MIN_POSITIVE, false),
+            (Some(&[10.0][..]), 0.0, false),
+            (None, 0.0, false),
+        ] {
+            let opacity = ResidentScore::opacity_bounds(None, logits, lr, &cancel).unwrap();
+            for criterion in [
+                RefinementDeadCriterion::Opacity,
+                RefinementDeadCriterion::Either,
+            ] {
+                score.dead_criterion = criterion;
+                assert_eq!(
+                    ResidentScore::all_rows_dead(score, None, opacity.updated),
+                    proof
+                );
+            }
+            score.dead_criterion = RefinementDeadCriterion::MaxWeight;
+            assert!(!ResidentScore::all_rows_dead(score, None, opacity.updated));
+            assert_eq!(
+                device_raster_bound(opacity.updated) <= score.min_opacity,
+                proof
+            );
+        }
+    }
+
+    #[test]
+    fn c15_equal_weight_cutoff_does_not_round_up_twice() {
+        let cancel = CancelToken::new();
+        assert_eq!(weight_decay(1, Some(0), 100_000_000.0), 1.0);
+        for bits in 0x40dc_ffee..=0x40dd_002d {
+            let logit = f32::from_bits(bits);
+            let bound = ResidentScore::initial_weight_bound(&[logit], &cancel).unwrap();
+            assert!(1.0 / (1.0 + (-logit).exp()) <= bound);
+            assert!(bound <= DEVICE_RASTER_BOUND, "{bits:#x}: {bound}");
+        }
+    }
+
+    #[test]
     fn c15_weight_bound_tracks_source_decay_and_unknown_history() {
         let fresh = Some(1.0);
         let initial = weight_decay(0, None, 800.0);
@@ -1025,30 +1159,32 @@ mod tests {
             RefinementDeadCriterion::Either,
         ] {
             score.dead_criterion = criterion;
-            assert!(ResidentScore::all_rows_dead(score, None));
+            assert!(ResidentScore::all_rows_dead(score, None, 1.0));
             assert!(!ResidentScore::all_rows_dead(
                 RefinementScoreConfig {
                     min_opacity: 1.0_f32.next_down(),
                     ..score
                 },
-                None
+                None,
+                1.0
             ));
         }
         score.dead_criterion = RefinementDeadCriterion::MaxWeight;
-        assert!(!ResidentScore::all_rows_dead(score, None));
+        assert!(!ResidentScore::all_rows_dead(score, None, 1.0));
         score.min_opacity = 0.0;
         let clip = HardSizeClip {
             screen_limit: f32::INFINITY,
             hardness: 1.0,
             world_log_limit: -40.0,
         };
-        assert!(ResidentScore::all_rows_dead(score, Some(clip)));
+        assert!(ResidentScore::all_rows_dead(score, Some(clip), 1.0));
         assert!(!ResidentScore::all_rows_dead(
             score,
             Some(HardSizeClip {
                 world_log_limit: (-40.0_f32).next_up(),
                 ..clip
-            })
+            }),
+            1.0
         ));
 
         let rows = 1_000_000;
@@ -1227,6 +1363,7 @@ mod tests {
             step: 2,
             survival: None,
             max_weight_bound: None,
+            opacity_bound: 1.0,
         };
         let uniform = params(
             &mut ctx,

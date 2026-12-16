@@ -97,7 +97,7 @@ nine verification gates.
 with default appearance and Q1 at 136,029 and one million active rows under
 4 GiB on Metal. Each used two submissions, two waits and two maps, with
 148 bytes of readback on ordinary steps and 152 bytes with scoring.
-Truck ordinary steps 102–201 averaged 38.54 ms. The revised worker checks
+Truck ordinary steps 102–201 averaged 38.03 ms. The revised worker checks
 both model generations and migration buffers before updating appearance or model state.
 The million-row growth probe rejected 4 GiB and 6,027 MiB at this check
 and completed two expansions at 8 GiB. At one million rows with noise disabled,
@@ -118,9 +118,13 @@ that coincides with refinement. With a 20,000-step half-life, runs saving
 every two, three, four or six steps completed at 4 GiB. When scores have
 no history, the worker bounds the initial sigmoid from the active logits
 packed before the update. With a cutoff of 0.999 and a 20,000-step half-life,
-Truck finished six steps at 4 GiB. A high-logit control retained real donors
-and relocated 18,400 and 6,812 rows at 8 GiB. The seventh revision passed
-all nine gates and awaits independent review.
+Truck finished six steps at 4 GiB. The eighth revision bounds the sigmoid
+over its normal range and rounds the upper bound toward positive infinity
+once. It tracks fixed opacity through scoring, saves and resets, and
+invalidates the bound on a split. All 64 adjacent logit patterns tested at
+the cutoff completed six steps. A high-logit control retained real donors
+and relocated 18,401 and 6,814 rows at 8 GiB. All nine local gates passed.
+Independent review is pending.
 Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
