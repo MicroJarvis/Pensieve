@@ -9854,10 +9854,17 @@ mod ablation_tests {
         };
         let (base, make_owner) = refinement_fixture(&ctx, Some(AppearanceVjpPolicy::Save));
         let cancel = CancelToken::new();
-        for (half_life, save_every) in [(20_000, 6), (10_000, 3), (20_000, 2)] {
+        for (half_life, save_every, criterion, threshold) in [
+            (20_000, 6, "max_weight", 0.999),
+            (1_386, 4, "max_weight", 0.999),
+            (20_000, 2, "either", 0.999),
+            (20_000, 6, "max_weight", 1.0),
+            (10_000, 3, "max_weight", 1.0),
+            (20_000, 2, "max_weight", 1.0),
+        ] {
             let config = TrainConfig {
-                dead_criterion: "max_weight".into(),
-                min_opacity: 1.0,
+                dead_criterion: criterion.into(),
+                min_opacity: threshold,
                 max_batch_per_epoch: half_life,
                 cap_max: 255,
                 ..base.clone()
@@ -9881,6 +9888,10 @@ mod ablation_tests {
                     .unwrap();
                 assert!(actual.max_weights().iter().all(|&weight| weight <= bound));
                 assert!(bound <= 1.0, "step {step}, half-life {half_life}: {bound}");
+                assert!(
+                    bound <= threshold,
+                    "step {step}, half-life {half_life}: {bound} > {threshold}"
+                );
                 if matches!(step, 3 | 5) {
                     assert_eq!(result.refinement.dead, 255);
                     assert_eq!(result.refinement.relocated, 0);

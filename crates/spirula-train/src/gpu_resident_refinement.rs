@@ -80,6 +80,36 @@ fn next_weight_bound(prior: Option<f32>, decay: f32, raster_bound: f32) -> Optio
 }
 
 impl ResidentScore {
+    /// Bound the sigmoid used by accumulate only when it seeds a new history.
+    /// These are the active FP32 values copied verbatim into before, word 10.
+    pub(crate) fn initial_weight_bound(
+        logits: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<f32, DomainError> {
+        let mut peak = f32::NEG_INFINITY;
+        for (row, &logit) in logits.iter().enumerate() {
+            if row.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            // Keep the sigmoid range bound outside the normal exp/divide domain.
+            if !(-80.0..=80.0).contains(&logit) {
+                return Ok(1.0);
+            }
+            peak = peak.max(logit);
+        }
+        // WGSL 15.7.4.1: exp error <= 3 + 2|x| ULP, hence <= 163 eps
+        // relative on this entire interval. Bound every row's denominator
+        // from below using the largest logit, without assuming a monotone
+        // device exp. Allow an extra eps for host math, one for addition,
+        // and round outwards past the 2.5 ULP division and conversion to f32.
+        let eps = f64::from(f32::EPSILON);
+        let exp_lower = (-f64::from(peak)).exp() * (1.0 - 164.0 * eps);
+        let denominator = (1.0 + exp_lower) * (1.0 - eps);
+        Ok((((1.0 + 3.0 * eps) / denominator) as f32)
+            .next_up()
+            .min(1.0))
+    }
+
     pub(crate) fn invalidate_survival(&mut self) {
         self.survival = None;
     }
@@ -95,9 +125,11 @@ impl ResidentScore {
                 ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn all_weights_dead(
         previous: Option<&Self>,
         host: Option<&NativeRefinementScoreState>,
+        initial_weight_bound: f32,
         raster: Option<&RasterScoreOutput>,
         encoded: Option<&EncodedRasterScore>,
         step: i32,
@@ -113,7 +145,7 @@ impl ResidentScore {
                 Some(preview_peak(history.max_weights().iter().copied(), cancel)?),
                 Some(history.base_step()),
             ),
-            (None, None) => (Some(1.0), None), // Initialized from sigmoid(before_opacity).
+            (None, None) => (Some(initial_weight_bound), None),
         };
         let decay = weight_decay(step, base_step, score.max_weight_half_life);
         let raster_bound = if encoded.is_some() {
@@ -265,6 +297,7 @@ impl ResidentScore {
         previous: Option<&Self>,
         spare: Option<&BufferHandle>,
         host: Option<&NativeRefinementScoreState>,
+        initial_weight_bound: f32,
         raster: Option<&RasterScoreOutput>,
         encoded: Option<&EncodedRasterScore>,
         before: Binding<'_>,
@@ -319,8 +352,9 @@ impl ResidentScore {
         };
         ctx.upload_buffer(&handle, u64::from(capacity) * ROW_BYTES, &[0; 4])?;
         let uploaded;
-        let mut prior_bound = previous.map_or(Some(1.0), |state| state.max_weight_bound);
+        let prior_bound;
         let prior = if let Some(previous) = previous {
+            prior_bound = previous.max_weight_bound;
             previous.binding()
         } else if let Some(host) = host {
             let mut data = reserve_rows(state_bytes as usize)?;
@@ -351,6 +385,7 @@ impl ResidentScore {
             ctx.upload_buffer(&uploaded, 0, &data)?;
             (&uploaded, state_bytes)
         } else {
+            prior_bound = Some(initial_weight_bound);
             uploaded = buffer(ctx, "refinement-score-empty", 4, BufferUsage::STORAGE_COPY)?;
             (&uploaded, 4)
         };
@@ -854,6 +889,26 @@ mod tests {
     };
 
     #[test]
+    fn c15_cold_weight_bound_covers_logits_and_preserves_high_donors() {
+        let cancel = CancelToken::new();
+        let bound = |values: &[f32]| ResidentScore::initial_weight_bound(values, &cancel).unwrap();
+        for i in -1280..=1280 {
+            let x = i as f32 / 16.0;
+            let actual = 1.0 / (1.0 + (-x).exp());
+            assert!(actual <= bound(&[x]), "logit {x}");
+        }
+        let mut logits = [-2.0; 257];
+        logits[256] = 4.896843;
+        assert!(bound(&logits) < DEVICE_RASTER_BOUND);
+        logits[256] = 10.0;
+        assert!(bound(&logits) > DEVICE_RASTER_BOUND);
+        assert_eq!(bound(&[100.0]), 1.0);
+        assert_eq!(bound(&[f32::NAN]), 1.0);
+        cancel.request(spirula_core::CancelReason::User);
+        assert!(ResidentScore::initial_weight_bound(&logits, &cancel).is_err());
+    }
+
+    #[test]
     fn c15_weight_bound_tracks_source_decay_and_unknown_history() {
         let fresh = Some(1.0);
         let initial = weight_decay(0, None, 800.0);
@@ -929,6 +984,26 @@ mod tests {
                 ResidentScore::all_weights_dead(
                     None,
                     Some(&host),
+                    0.0,
+                    Some(&raster),
+                    None,
+                    2,
+                    score,
+                    &cancel,
+                )
+                .unwrap(),
+                no_donor
+            );
+        }
+        score.min_opacity = DEVICE_RASTER_BOUND;
+        raster.scores[0].max_weight = 0.91;
+        for (logit, no_donor) in [(4.896843, true), (10.0, false)] {
+            let initial = ResidentScore::initial_weight_bound(&[logit], &cancel).unwrap();
+            assert_eq!(
+                ResidentScore::all_weights_dead(
+                    None,
+                    None,
+                    initial,
                     Some(&raster),
                     None,
                     2,

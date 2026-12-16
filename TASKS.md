@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**C14 已验收，C15 第六轮候选通过本地门禁，待独立复审。** T07 暂停。后续顺序为 C16 → T07 → T08–T32。
+**C14 已验收，C15 第七轮候选通过本地门禁，待独立复审。** T07 暂停。后续顺序为 C16 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -239,12 +239,14 @@ cargo run -p spirula-xtask -- verify
 - [x] **C15 · 跨增长、噪声和百万规模验证常驻与同步**
   - 结果　[C15 验收记录](docs/phase-5/c15-residency.md)覆盖 98 个进程、4,940 个已提交步。
     默认外观与 Q1 下，初始和百万行普通、噪声热步分别回读 148、152 B，均为 2/2/2。
-    普通第 102–201 步均值 38.14 ms。4 GiB 下初始规模增长与重定位通过，百万行零噪声
+    普通第 102–201 步均值 38.54 ms。4 GiB 下初始规模增长与重定位通过，百万行零噪声
     纯重定位在 28 B 投影校验后、更新前拒绝。满百万行独立 1 和共享 0.75 两组在
     6,010 MiB 写前拒绝，6,011 MiB 完成六步及保存。零噪声下 opacity、either 和纯
     max_weight 门槛 1 的新 CLI 在 4 GiB 全死时均执行抽样与复位，六步保存。
     全死加默认噪声在 6,005 MiB 重绑，8 GiB 可追加两次。按实际打包权重与历史衰减预检，
-    长半衰期 20,000 在 4 GiB 分别按 2、3、4、6 步保存，均完成六步。verify 9/9。
+    长半衰期 20,000 在 4 GiB 分别按 2、3、4、6 步保存，均完成六步。
+    冷步无历史时按实际打包的 logit 计算 sigmoid 上界。门槛 0.999 时在 4 GiB 完成两次
+    零供体抽样与六步保存。高初值对照在 4 GiB 写前拒绝，8 GiB 实际重定位两次。verify 9/9。
   - 对照 `EngineDensify.cpp`、`EngineTrainStep.cpp`、`Tensor.h`。复核 train `native_training_worker.rs`、
     `native_owner_refinement.rs`、`native_resident_window.rs` 和 gpu `resource.rs`。
   - 验收　单列普通、噪声、增长与保存后再入。覆盖至少两次增长、重定位、缓存命中与驱逐，新增保留默认外观
