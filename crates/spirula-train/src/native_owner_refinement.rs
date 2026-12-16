@@ -640,10 +640,12 @@ impl RefinementDraws {
         }
     }
 
-    /// Relocations spend the shared allowance first. With an independent
-    /// allowance they can coexist with every scheduled append.
-    pub fn pair_limit(&self) -> usize {
-        self.split_limit + if self.shared_limit { 0 } else { self.wanted }
+    /// Each relocation uses a distinct dead destination and live donor.
+    /// P + added(P) is nondecreasing for both shared and independent quotas.
+    /// This bounds retained pairs, not the number of requested samples.
+    pub fn pair_limit(&self, rows: usize) -> usize {
+        let relocated = self.split_limit.min(rows / 2);
+        relocated + self.added(relocated)
     }
 
     pub fn append_draws(
@@ -795,6 +797,39 @@ pub(crate) fn noise_mean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c15_retained_pairs_cover_every_distinct_donor_and_append_count() {
+        for rows in 1..=17 {
+            for split_limit in 1..=rows {
+                for wanted in 0..=rows {
+                    for shared_limit in [false, true] {
+                        let draws = RefinementDraws {
+                            cap: rows + wanted,
+                            split_limit,
+                            opacity_k: 1.0,
+                            wanted,
+                            shared_limit,
+                        };
+                        let mut peak = 0;
+                        for dead in 0..=rows {
+                            let requested = dead.min(split_limit);
+                            for donors in 0..=rows - dead {
+                                let pairs = requested.min(donors);
+                                let appended = if shared_limit {
+                                    wanted.min(split_limit - pairs)
+                                } else {
+                                    wanted
+                                };
+                                peak = peak.max(pairs + appended);
+                            }
+                        }
+                        assert_eq!(draws.pair_limit(rows), peak);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn q1_hard_size_clip_uses_reference_cadence_and_axis_order() {

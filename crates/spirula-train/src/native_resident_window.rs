@@ -271,8 +271,16 @@ impl ResidentState {
             .is_none_or(|score| !score.excludes_death(score_config, update, clip));
         // A dead destination and a live donor are both required for a pair.
         // With no donors, the full append allowance remains available.
-        let may_relocate =
-            may_draw_relocation && old > 1 && !ResidentScore::all_rows_dead(score_config, clip);
+        let may_relocate = may_draw_relocation
+            && old > 1
+            && !ResidentScore::all_rows_dead(score_config, clip)
+            && !ResidentScore::all_weights_dead(
+                self.score.as_ref(),
+                refinement.score.as_ref(),
+                refinement.encoded_raster.as_ref(),
+                refinement.logical_step,
+                score_config,
+            );
         let count = old + added;
         let limit = max_gpu_bytes.min(ctx.resource_accounting().budget_limit.unwrap_or(u64::MAX));
         // The current render batch is waited and mapped before drawing. Only
@@ -295,7 +303,7 @@ impl ResidentState {
         // Pair buffers survive through split. The final migrate uniform and
         // reset (uniform, upload and status) retire with that submission.
         let pair_limit = if may_relocate {
-            draws.pair_limit()
+            draws.pair_limit(old)
         } else {
             added
         };

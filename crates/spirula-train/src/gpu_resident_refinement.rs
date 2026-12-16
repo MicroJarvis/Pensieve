@@ -45,6 +45,19 @@ pub(crate) struct ResidentScore {
     count: u32,
     step: i32,
     survival: Option<SurvivalBounds>,
+    max_weight_bound: Option<f32>,
+}
+
+fn weight_decay(step: i32, base_step: Option<i32>, half_life: f32) -> f32 {
+    2.0_f32.powf(-((step - base_step.unwrap_or(step)) as f32) / half_life)
+}
+
+/// The sum kernel in raster-score.wgsl records peak alpha * T with
+/// alpha <= 0.999 and T <= 1. Uploaded raster records allow up to 1.0001.
+/// Accumulate takes the maximum with the decayed history, even after reset.
+fn next_weight_bound(prior: Option<f32>, decay: f32, device_raster: bool) -> Option<f32> {
+    let raster = if device_raster { 0.999 } else { 1.0001 };
+    prior.map(|weight| (weight * decay).max(raster))
 }
 
 impl ResidentScore {
@@ -53,7 +66,7 @@ impl ResidentScore {
     }
 
     /// Matches accumulate after the current Q1 unpack. Every axis is clipped
-    /// to the world limit. Only opacity has a guaranteed upper bound of one.
+    /// to the world limit. Opacity is bounded independently of score history.
     pub(crate) fn all_rows_dead(score: RefinementScoreConfig, clip: Option<HardSizeClip>) -> bool {
         clip.is_some_and(|c| c.world_log_limit <= -40.0)
             || (score.min_opacity == 1.0
@@ -61,6 +74,26 @@ impl ResidentScore {
                     score.dead_criterion,
                     RefinementDeadCriterion::Opacity | RefinementDeadCriterion::Either
                 ))
+    }
+
+    pub(crate) fn all_weights_dead(
+        previous: Option<&Self>,
+        host: Option<&NativeRefinementScoreState>,
+        encoded: Option<&EncodedRasterScore>,
+        step: i32,
+        score: RefinementScoreConfig,
+    ) -> bool {
+        if matches!(score.dead_criterion, RefinementDeadCriterion::Opacity) {
+            return false;
+        }
+        let (prior, base_step) = match previous {
+            Some(state) => (state.max_weight_bound, Some(state.step)),
+            None if host.is_some() => return false, // Unknown until the upload.
+            None => (Some(1.0), None),              // Initialized from sigmoid(before_opacity).
+        };
+        let decay = weight_decay(step, base_step, score.max_weight_half_life);
+        next_weight_bound(prior, decay, encoded.is_some())
+            .is_some_and(|bound| bound <= score.min_opacity)
     }
 
     pub(crate) fn excludes_death(
@@ -250,10 +283,12 @@ impl ResidentScore {
         };
         ctx.upload_buffer(&handle, u64::from(capacity) * ROW_BYTES, &[0; 4])?;
         let uploaded;
+        let mut prior_bound = previous.map_or(Some(1.0), |state| state.max_weight_bound);
         let prior = if let Some(previous) = previous {
             previous.binding()
         } else if let Some(host) = host {
             let mut data = reserve_rows(state_bytes as usize)?;
+            let mut maximum = 0.0_f32;
             for (row, (&[weight, observations], (&oversize, &max_weight))) in host
                 .accum()
                 .iter()
@@ -263,12 +298,14 @@ impl ResidentScore {
                 if row.is_multiple_of(256) {
                     cancel.check()?;
                 }
+                maximum = maximum.max(max_weight);
                 data.extend_from_slice(
                     [weight, observations, oversize, max_weight, 0.0, 0.0]
                         .map(f32::to_le_bytes)
                         .as_flattened(),
                 );
             }
+            prior_bound = Some(maximum);
             uploaded = buffer(
                 ctx,
                 "refinement-score-prior",
@@ -307,8 +344,7 @@ impl ResidentScore {
         };
         let score_config = refinement_score_config(config, steps_per_epoch);
         crate::native_refinement_score::validate_config(score_config)?;
-        let decay = 2.0_f32
-            .powf(-((step - base_step.unwrap_or(step)) as f32) / score_config.max_weight_half_life);
+        let decay = weight_decay(step, base_step, score_config.max_weight_half_life);
         // Inspect the committed Q1 geometry and moments only ahead of a possible
         // refinement. The next step checks its actual rates and clipping limits.
         let forecast = config.refine_every > 0
@@ -368,6 +404,7 @@ impl ResidentScore {
             count,
             step,
             survival: forecast.then_some(bounds),
+            max_weight_bound: next_weight_bound(prior_bound, decay, encoded.is_some()),
         };
         dispatch(
             ctx,
@@ -640,6 +677,9 @@ impl ResidentScore {
             &[],
             amount,
         )?;
+        // Migrate rescales both entries by an opacity ratio. Reset alone
+        // preserves weight, so invalidate only on a real split.
+        self.max_weight_bound = None;
         self.count = next_count;
         Ok(Some(ResidentSplit { handle, pairs }))
     }
@@ -769,6 +809,22 @@ mod tests {
     use crate::{
         NativeTrainingScheduleInput, RefinementScoreInput, resolve_native_training_schedule,
     };
+
+    #[test]
+    fn c15_weight_bound_tracks_source_decay_and_unknown_history() {
+        let fresh = Some(1.0);
+        let initial = weight_decay(0, None, 800.0);
+        assert_eq!(next_weight_bound(fresh, initial, true), fresh);
+        let uploaded = next_weight_bound(fresh, initial, false);
+        assert_eq!(uploaded, Some(1.0001));
+        for prior in [1.0_f32.next_up(), 1.0001] {
+            assert_eq!(next_weight_bound(Some(prior), 1.0, true), Some(prior));
+        }
+        let decay = weight_decay(1, Some(0), 800.0);
+        assert!(next_weight_bound(uploaded, decay, true).unwrap() < 1.0);
+        assert_eq!(next_weight_bound(None, decay, true), None);
+        assert_eq!(next_weight_bound(fresh, 0.5, true), Some(0.999));
+    }
 
     #[test]
     fn c15_all_dead_proof_and_zero_pair_scratch_are_distinct() {
@@ -980,6 +1036,7 @@ mod tests {
             count: count as u32,
             step: 2,
             survival: None,
+            max_weight_bound: None,
         };
         let uniform = params(
             &mut ctx,

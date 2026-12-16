@@ -9790,6 +9790,9 @@ mod ablation_tests {
         for (criterion, cutoff, world, noise, cap, fraction) in [
             ("opacity", 1.0, f32::INFINITY, 0.0, 255, 0.1),
             ("either", 1.0, f32::INFINITY, 0.0, 255, 0.1),
+            ("max_weight", 1.0, f32::INFINITY, 0.0, 255, 0.75),
+            ("max_weight", 1.0, f32::INFINITY, 1.0, 255, 0.1),
+            ("max_weight", 1.0, f32::INFINITY, 0.0, 269, 1.0),
             ("opacity", 0.0, 1e-22, 0.0, 255, 0.1),
             ("opacity", 1.0, f32::INFINITY, 1.0, 255, 0.1),
             ("opacity", 1.0, f32::INFINITY, 0.0, 269, 0.1),
