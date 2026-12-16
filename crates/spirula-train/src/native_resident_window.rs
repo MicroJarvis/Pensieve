@@ -2,7 +2,7 @@ use crate::gpu_pixel_adjoint::DeferredPixelLoss;
 use crate::gpu_resident_refinement::{
     PAIR_BYTES, PENDING_SPLIT_BYTES, RESET_BYTES, ResidentScore, ResidentSplit,
 };
-use crate::native_owner_refinement::{HardSizeClip, RefinementDraws};
+use crate::native_owner_refinement::{HardSizeClip, RefinementDraws, refinement_score_config};
 use crate::native_update::{WGSL, error, get_f32, zeroed};
 use crate::{
     DeviceLevel1Codec, DeviceLevel1State, Level1QuantStorage, Level1StorageBounds,
@@ -264,9 +264,15 @@ impl ResidentState {
         };
         let old = self.layout.count;
         let added = draws.added(0);
-        let may_relocate = self.score.as_ref().is_none_or(|score| {
-            !score.excludes_relocation(refinement.config, refinement.steps_per_epoch, update, clip)
-        });
+        let score_config = refinement_score_config(refinement.config, refinement.steps_per_epoch);
+        let may_draw_relocation = self
+            .score
+            .as_ref()
+            .is_none_or(|score| !score.excludes_death(score_config, update, clip));
+        // A dead destination and a live donor are both required for a pair.
+        // With no donors, the full append allowance remains available.
+        let may_relocate =
+            may_draw_relocation && old > 1 && !ResidentScore::all_rows_dead(score_config, clip);
         let count = old + added;
         let limit = max_gpu_bytes.min(ctx.resource_accounting().budget_limit.unwrap_or(u64::MAX));
         // The current render batch is waited and mapped before drawing. Only
@@ -294,7 +300,8 @@ impl ResidentState {
             added
         };
         let pairs = pair_limit as u64 * PAIR_BYTES;
-        let draw_peak = active + ResidentScore::growth_scratch_bytes(count as u32, pairs)?;
+        let draw_peak =
+            active + ResidentScore::growth_scratch_bytes(count as u32, may_draw_relocation, pairs)?;
         if draw_peak > limit {
             return Err(refinement_budget_error(
                 "resident refinement scratch exceeds device budget",

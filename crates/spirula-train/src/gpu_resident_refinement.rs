@@ -5,7 +5,8 @@ use crate::native_owner_refinement::{
 use crate::native_update::get_f32;
 use crate::{
     NativeFp32UpdateConfig, NativeRefinementReport, NativeRefinementScoreState,
-    NativeWeightedSampleGpuBounds, RefinementDeadCriterion, RefinementScoreMode,
+    NativeWeightedSampleGpuBounds, RefinementDeadCriterion, RefinementScoreConfig,
+    RefinementScoreMode,
 };
 use spirula_core::{CancelToken, DomainError, ErrorCode, TrainConfig};
 use spirula_gpu::{
@@ -27,8 +28,7 @@ pub(crate) const RESET_BYTES: u64 = 2 * UNIFORM_BYTES + 4;
 pub(crate) const PENDING_SPLIT_BYTES: u64 = UNIFORM_BYTES + RESET_BYTES;
 type Binding<'a> = (&'a BufferHandle, u64);
 
-// Only a successful accumulation for this exact model can exclude relocation.
-// A weight-based death, an unknown bound or a rebind needs the full reservation.
+// Only a successful accumulation for this exact model can certify survival.
 #[derive(Clone, Copy)]
 struct SurvivalBounds {
     scale_lr: f32,
@@ -52,17 +52,26 @@ impl ResidentScore {
         self.survival = None;
     }
 
-    pub(crate) fn excludes_relocation(
+    /// Matches accumulate after the current Q1 unpack. Every axis is clipped
+    /// to the world limit. Only opacity has a guaranteed upper bound of one.
+    pub(crate) fn all_rows_dead(score: RefinementScoreConfig, clip: Option<HardSizeClip>) -> bool {
+        clip.is_some_and(|c| c.world_log_limit <= -40.0)
+            || (score.min_opacity == 1.0
+                && matches!(
+                    score.dead_criterion,
+                    RefinementDeadCriterion::Opacity | RefinementDeadCriterion::Either
+                ))
+    }
+
+    pub(crate) fn excludes_death(
         &self,
-        config: &TrainConfig,
-        steps_per_epoch: usize,
+        score: RefinementScoreConfig,
         update: NativeFp32UpdateConfig,
         clip: Option<HardSizeClip>,
     ) -> bool {
         let Some(bounds) = self.survival else {
             return false;
         };
-        let score = refinement_score_config(config, steps_per_epoch);
         matches!(score.dead_criterion, RefinementDeadCriterion::Opacity)
             && score.min_opacity <= bounds.min_opacity
             && score.dead_after_steps == bounds.dead_after
@@ -73,9 +82,14 @@ impl ResidentScore {
 
     /// Include earlier pairs while a later draw uses radix scratch. At most
     /// one draw is active and its source count cannot exceed the planned rows.
-    pub(crate) fn growth_scratch_bytes(rows: u32, pairs: u64) -> Result<u64, DomainError> {
+    pub(crate) fn growth_scratch_bytes(
+        rows: u32,
+        may_draw_relocation: bool,
+        pairs: u64,
+    ) -> Result<u64, DomainError> {
         let prefix = u64::from(rows.div_ceil(DEAD_BLOCK) + 1) * 4;
-        if pairs == 0 {
+        // All-dead still dispatches the masked draw and reads its status.
+        if !may_draw_relocation && pairs == 0 {
             return Ok(2 * prefix + RESET_BYTES);
         }
         let bounds = NativeWeightedSampleGpuBounds::for_shape(rows, 1)?;
@@ -426,7 +440,10 @@ impl ResidentScore {
                 wanted,
                 seed,
                 draws.opacity_k,
-                DrawKind::Relocate((&prefix, prefix_bytes)),
+                DrawKind::Relocate {
+                    prefix: (&prefix, prefix_bytes),
+                    live: self.count - dead as u32,
+                },
                 max_gpu_bytes,
                 cancel,
             )?;
@@ -486,14 +503,16 @@ impl ResidentScore {
         cancel: &CancelToken,
     ) -> Result<Option<ResidentSplit>, DomainError> {
         let bounds = NativeWeightedSampleGpuBounds::for_shape(self.count, requested)?;
-        let pair_bytes = u64::from(requested) * PAIR_BYTES;
-        admit(ctx, draw_scratch(bounds, pair_bytes), max_gpu_bytes)?;
-        let relocate = matches!(kind, DrawKind::Relocate(_));
-        let (mode, blend) = match kind {
-            DrawKind::Relocate(_) => (0, 0.0),
-            DrawKind::Append(None) => (1, 0.0),
-            DrawKind::Append(Some(blend)) => (2, blend),
+        // The request determines the draw. Only live rows can donate to a
+        // relocation, whereas append samples without the dead-row mask.
+        let (mode, blend, donor_limit) = match kind {
+            DrawKind::Relocate { live, .. } => (0, 0.0, live),
+            DrawKind::Append(None) => (1, 0.0, self.count),
+            DrawKind::Append(Some(blend)) => (2, blend, self.count),
         };
+        let relocate = matches!(kind, DrawKind::Relocate { .. });
+        let pair_bytes = u64::from(requested.min(donor_limit)) * PAIR_BYTES;
+        admit(ctx, draw_scratch(bounds, pair_bytes), max_gpu_bytes)?;
         let mut words = [
             self.count,
             self.capacity,
@@ -544,7 +563,7 @@ impl ResidentScore {
             self.count,
         )?;
         let status_bytes = readback(ctx, &status, 0, 8, max_gpu_bytes, cancel)?;
-        if word(&status_bytes, 0) != 0 || word(&status_bytes, 4) > self.count {
+        if word(&status_bytes, 0) != 0 || word(&status_bytes, 4) > donor_limit {
             return Err(invalid("invalid resident weighted sample key"));
         }
         let amount = if relocate {
@@ -565,7 +584,7 @@ impl ResidentScore {
             BufferUsage::STORAGE_COPY,
         )?;
         match kind {
-            DrawKind::Relocate(prefix) => dispatch(
+            DrawKind::Relocate { prefix, .. } => dispatch(
                 ctx,
                 "pair_relocate",
                 &uniform,
@@ -646,7 +665,7 @@ impl ResidentSplit {
 }
 
 enum DrawKind<'a> {
-    Relocate(Binding<'a>),
+    Relocate { prefix: Binding<'a>, live: u32 },
     Append(Option<f32>),
 }
 
@@ -750,6 +769,54 @@ mod tests {
     use crate::{
         NativeTrainingScheduleInput, RefinementScoreInput, resolve_native_training_schedule,
     };
+
+    #[test]
+    fn c15_all_dead_proof_and_zero_pair_scratch_are_distinct() {
+        let mut score = refinement_score_config(&TrainConfig::default(), 1);
+        score.min_opacity = 1.0;
+        for criterion in [
+            RefinementDeadCriterion::Opacity,
+            RefinementDeadCriterion::Either,
+        ] {
+            score.dead_criterion = criterion;
+            assert!(ResidentScore::all_rows_dead(score, None));
+            assert!(!ResidentScore::all_rows_dead(
+                RefinementScoreConfig {
+                    min_opacity: 1.0_f32.next_down(),
+                    ..score
+                },
+                None
+            ));
+        }
+        score.dead_criterion = RefinementDeadCriterion::MaxWeight;
+        assert!(!ResidentScore::all_rows_dead(score, None));
+        score.min_opacity = 0.0;
+        let clip = HardSizeClip {
+            screen_limit: f32::INFINITY,
+            hardness: 1.0,
+            world_log_limit: -40.0,
+        };
+        assert!(ResidentScore::all_rows_dead(score, Some(clip)));
+        assert!(!ResidentScore::all_rows_dead(
+            score,
+            Some(HardSizeClip {
+                world_log_limit: (-40.0_f32).next_up(),
+                ..clip
+            })
+        ));
+
+        let rows = 1_000_000;
+        let prefix = 4 * (3907 + 1);
+        assert_eq!(
+            ResidentScore::growth_scratch_bytes(rows, false, 0).unwrap(),
+            2 * prefix + RESET_BYTES
+        );
+        let draw = NativeWeightedSampleGpuBounds::for_shape(rows, 100_000).unwrap();
+        assert_eq!(
+            ResidentScore::growth_scratch_bytes(rows, true, 0).unwrap(),
+            prefix + 2 * UNIFORM_BYTES + draw_scratch(draw, 0)
+        );
+    }
 
     #[test]
     fn fixed_refinement_inputs_match_all_three_cpu_draws() {

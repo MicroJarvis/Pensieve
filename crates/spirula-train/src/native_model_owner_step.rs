@@ -9776,6 +9776,70 @@ mod ablation_tests {
     }
 
     #[test]
+    fn c15_all_dead_draws_without_relocation_and_rebinds_for_noise_or_append() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) if std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none() => {
+                eprintln!("GPU unavailable: {error:?}");
+                return;
+            }
+            Err(error) => panic!("GPU unavailable: {error:?}"),
+        };
+        let (base, make_owner) = refinement_fixture(&ctx, Some(AppearanceVjpPolicy::Save));
+        let cancel = CancelToken::new();
+        for (criterion, cutoff, world, noise, cap, fraction) in [
+            ("opacity", 1.0, f32::INFINITY, 0.0, 255, 0.1),
+            ("either", 1.0, f32::INFINITY, 0.0, 255, 0.1),
+            ("opacity", 0.0, 1e-22, 0.0, 255, 0.1),
+            ("opacity", 1.0, f32::INFINITY, 1.0, 255, 0.1),
+            ("opacity", 1.0, f32::INFINITY, 0.0, 269, 0.1),
+            ("opacity", 1.0, f32::INFINITY, 0.0, 269, 1.0),
+        ] {
+            let config = TrainConfig {
+                dead_criterion: criterion.into(),
+                min_opacity: cutoff,
+                max_world_size: world,
+                noise_lr: noise,
+                noise_lr_final: noise,
+                cap_max: cap,
+                max_split_fraction: fraction,
+                ..base.clone()
+            };
+            let mut owner = make_owner(&config);
+            owner.enable_deferred_optimizer_publication();
+            owner.enable_batched_device_steps();
+            owner.enable_device_only_scores();
+            owner.enable_target_cache();
+            let mut state = None;
+            for step in 1..=3 {
+                ctx.start_stage_timing().unwrap();
+                let result = owner
+                    .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
+                    .unwrap();
+                let trace = ctx.finish_stage_timing().unwrap();
+                owner.discard_resident_host_mirror();
+                if step == 3 {
+                    let added = if cap == 255 { 0 } else { 7 };
+                    let rebind = noise > 0.0 || added > 0;
+                    assert_eq!(result.refinement.dead, 255);
+                    assert_eq!(result.refinement.relocated, 0);
+                    assert_eq!(result.refinement.added, added);
+                    assert_eq!(trace.work_counts["relocation_seed"], 4);
+                    assert_eq!(
+                        trace.work_counts.contains_key("growth_rebind_peak_words"),
+                        rebind
+                    );
+                    assert_eq!(
+                        trace.work_counts.contains_key("refinement_new_words"),
+                        rebind
+                    );
+                    assert_eq!(trace.work_counts.contains_key("append_seed"), added > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn c15_device_only_growth_retries_only_the_complete_generation() {
         use crate::{NativeTrainingWorker, NativeTrainingWorkerBackend};
 

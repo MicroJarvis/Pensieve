@@ -97,15 +97,18 @@ nine verification gates.
 with default appearance and Q1 at 136,029 and one million active rows under
 4 GiB on Metal. Each used two submissions, two waits and two maps, with
 148 bytes of readback on ordinary steps and 152 bytes with scoring.
-Truck ordinary steps 102–201 averaged 38.07 ms. The revised worker checks
+Truck ordinary steps 102–201 averaged 41.55 ms. The revised worker checks
 both model generations and migration buffers before updating appearance or model state.
 The million-row growth probe rejected 4 GiB and 6,027 MiB at this check
 and completed two expansions at 8 GiB. At one million rows with noise disabled,
 the worker rejected relocation at 4 GiB after one 28-byte projection check.
-The six-step run with no dead rows fit at 4 GiB. Noise-only rebinding fit at
-6,005 MiB. The shared relocation and growth allowance still required 6,582 MiB
-for the tested input. Recycled GPU buffers are cleared once per lease.
-The third revision passed all nine gates and awaits independent review.
+At full capacity with zero noise, the six-step runs with all rows alive and
+all rows dead both fit at 4 GiB. The latter sampled twice with zero eligible
+donors and saved the model. With default noise it rebound at 6,005 MiB.
+At a zero opacity cutoff, 6,005 MiB supported refinement every other step.
+Consecutive refinement required 6,006 MiB on this input. The shared relocation
+and growth allowance required 6,582 MiB. Recycled GPU buffers are cleared once per lease.
+The fourth revision passed all nine gates and awaits independent review.
 Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
