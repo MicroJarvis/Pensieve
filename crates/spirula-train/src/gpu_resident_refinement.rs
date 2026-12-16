@@ -52,12 +52,31 @@ fn weight_decay(step: i32, base_step: Option<i32>, half_life: f32) -> f32 {
     2.0_f32.powf(-((step - base_step.unwrap_or(step)) as f32) / half_life)
 }
 
-/// The sum kernel in raster-score.wgsl records peak alpha * T with
-/// alpha <= 0.999 and T <= 1. Uploaded raster records allow up to 1.0001.
-/// Accumulate takes the maximum with the decayed history, even after reset.
-fn next_weight_bound(prior: Option<f32>, decay: f32, device_raster: bool) -> Option<f32> {
-    let raster = if device_raster { 0.999 } else { 1.0001 };
-    prior.map(|weight| (weight * decay).max(raster))
+// The sum kernel in raster-score.wgsl records alpha * T with alpha <= 0.999 and T <= 1.
+const DEVICE_RASTER_BOUND: f32 = 0.999;
+
+// A save can put the next draw on the upload step itself. In that case the
+// CPU already owns these lanes, but the packing pass comes after admission.
+fn preview_peak(
+    weights: impl Iterator<Item = f32>,
+    cancel: &CancelToken,
+) -> Result<f32, DomainError> {
+    let mut peak = 0.0_f32;
+    for (row, weight) in weights.enumerate() {
+        if row.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        if !weight.is_finite() {
+            return Ok(f32::INFINITY);
+        }
+        peak = peak.max(weight);
+    }
+    Ok(peak)
+}
+
+// Accumulate takes the maximum with the decayed history, even after reset.
+fn next_weight_bound(prior: Option<f32>, decay: f32, raster_bound: f32) -> Option<f32> {
+    prior.map(|weight| (weight * decay).max(raster_bound))
 }
 
 impl ResidentScore {
@@ -79,21 +98,33 @@ impl ResidentScore {
     pub(crate) fn all_weights_dead(
         previous: Option<&Self>,
         host: Option<&NativeRefinementScoreState>,
+        raster: Option<&RasterScoreOutput>,
         encoded: Option<&EncodedRasterScore>,
         step: i32,
         score: RefinementScoreConfig,
-    ) -> bool {
+        cancel: &CancelToken,
+    ) -> Result<bool, DomainError> {
         if matches!(score.dead_criterion, RefinementDeadCriterion::Opacity) {
-            return false;
+            return Ok(false);
         }
-        let (prior, base_step) = match previous {
-            Some(state) => (state.max_weight_bound, Some(state.step)),
-            None if host.is_some() => return false, // Unknown until the upload.
-            None => (Some(1.0), None),              // Initialized from sigmoid(before_opacity).
+        let (prior, base_step) = match (previous, host) {
+            (Some(state), _) => (state.max_weight_bound, Some(state.step)),
+            (None, Some(history)) => (
+                Some(preview_peak(history.max_weights().iter().copied(), cancel)?),
+                Some(history.base_step()),
+            ),
+            (None, None) => (Some(1.0), None), // Initialized from sigmoid(before_opacity).
         };
         let decay = weight_decay(step, base_step, score.max_weight_half_life);
-        next_weight_bound(prior, decay, encoded.is_some())
-            .is_some_and(|bound| bound <= score.min_opacity)
+        let raster_bound = if encoded.is_some() {
+            DEVICE_RASTER_BOUND
+        } else if let Some(raster) = raster {
+            preview_peak(raster.scores.iter().map(|s| s.max_weight as f32), cancel)?
+        } else {
+            return Ok(false);
+        };
+        Ok(next_weight_bound(prior, decay, raster_bound)
+            .is_some_and(|bound| bound <= score.min_opacity))
     }
 
     pub(crate) fn excludes_death(
@@ -155,6 +186,11 @@ impl ResidentScore {
             cancel,
         )?;
         NativeRefinementScoreState::from_resident_rows(&bytes, self.step, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_weight_bound(&self) -> Option<f32> {
+        self.max_weight_bound
     }
 
     #[cfg(test)]
@@ -319,19 +355,26 @@ impl ResidentScore {
             (&uploaded, 4)
         };
         let packed;
-        let raster = if let Some(encoded) = encoded {
-            encoded.resident_sum_binding(ctx, count as usize)?
+        let (raster, raster_bound) = if let Some(encoded) = encoded {
+            (
+                encoded.resident_sum_binding(ctx, count as usize)?,
+                DEVICE_RASTER_BOUND,
+            )
         } else {
             let raster =
                 raster.ok_or_else(|| invalid("resident refinement requires raster scores"))?;
             raster.validate_cancellable(count as usize, cancel)?;
             let mut data = reserve_rows(score_bytes as usize)?;
+            let mut peak = 0.0_f32;
             for (row, score) in raster.scores.iter().enumerate() {
                 if row.is_multiple_of(256) {
                     cancel.check()?;
                 }
+                // Carry the exact FP32 values consumed by accumulate across upload and reentry.
+                let max_weight = score.max_weight as f32;
+                peak = peak.max(max_weight);
                 data.extend_from_slice(&(score.accum_weight as f32).to_le_bytes());
-                data.extend_from_slice(&(score.max_weight as f32).to_le_bytes());
+                data.extend_from_slice(&max_weight.to_le_bytes());
             }
             packed = buffer(
                 ctx,
@@ -340,7 +383,7 @@ impl ResidentScore {
                 BufferUsage::STORAGE_COPY,
             )?;
             ctx.upload_buffer(&packed, 0, &data)?;
-            (&packed, score_bytes)
+            ((&packed, score_bytes), peak)
         };
         let score_config = refinement_score_config(config, steps_per_epoch);
         crate::native_refinement_score::validate_config(score_config)?;
@@ -404,7 +447,7 @@ impl ResidentScore {
             count,
             step,
             survival: forecast.then_some(bounds),
-            max_weight_bound: next_weight_bound(prior_bound, decay, encoded.is_some()),
+            max_weight_bound: next_weight_bound(prior_bound, decay, raster_bound),
         };
         dispatch(
             ctx,
@@ -814,16 +857,88 @@ mod tests {
     fn c15_weight_bound_tracks_source_decay_and_unknown_history() {
         let fresh = Some(1.0);
         let initial = weight_decay(0, None, 800.0);
-        assert_eq!(next_weight_bound(fresh, initial, true), fresh);
-        let uploaded = next_weight_bound(fresh, initial, false);
+        assert_eq!(
+            next_weight_bound(fresh, initial, DEVICE_RASTER_BOUND),
+            fresh
+        );
+        let uploaded = next_weight_bound(fresh, initial, 1.0001);
         assert_eq!(uploaded, Some(1.0001));
         for prior in [1.0_f32.next_up(), 1.0001] {
-            assert_eq!(next_weight_bound(Some(prior), 1.0, true), Some(prior));
+            assert_eq!(
+                next_weight_bound(Some(prior), 1.0, DEVICE_RASTER_BOUND),
+                Some(prior)
+            );
+            assert_eq!(next_weight_bound(fresh, initial, prior), Some(prior));
         }
         let decay = weight_decay(1, Some(0), 800.0);
-        assert!(next_weight_bound(uploaded, decay, true).unwrap() < 1.0);
-        assert_eq!(next_weight_bound(None, decay, true), None);
-        assert_eq!(next_weight_bound(fresh, 0.5, true), Some(0.999));
+        assert!(next_weight_bound(uploaded, decay, DEVICE_RASTER_BOUND).unwrap() < 1.0);
+        assert_eq!(next_weight_bound(None, decay, DEVICE_RASTER_BOUND), None);
+        assert_eq!(
+            next_weight_bound(fresh, 0.5, DEVICE_RASTER_BOUND),
+            Some(0.999)
+        );
+        assert_eq!(next_weight_bound(Some(0.5), decay, 0.75), Some(0.75));
+    }
+
+    #[test]
+    fn c15_reentry_previews_both_uploaded_weight_sources() {
+        use spirula_render::{
+            DensifyAccumMode, RASTER_SCORE_CONTRACT_VERSION, ScoreArithmetic, ScoreMapIdentity,
+            SourceRasterScore,
+        };
+        let cancel = CancelToken::new();
+        let mut score = refinement_score_config(&TrainConfig::default(), 1);
+        score.dead_criterion = RefinementDeadCriterion::MaxWeight;
+        score.min_opacity = 1.0;
+        score.max_weight_half_life = 20_000.0;
+        let mut raster = RasterScoreOutput {
+            contract_version: RASTER_SCORE_CONTRACT_VERSION,
+            mode: DensifyAccumMode::Sum,
+            identity: ScoreMapIdentity::PublishedRaw,
+            arithmetic: ScoreArithmetic::DeviceF32,
+            width: 1,
+            height: 1,
+            scores: vec![SourceRasterScore {
+                source_index: 0,
+                accum_weight: 1.0,
+                max_weight: 1.0,
+                contributing_pixels: 1,
+            }],
+            avg_num: vec![],
+            avg_den: vec![],
+            processed_pixels: 1,
+            processed_layers: 1,
+            cutoff_skipped_layers: 0,
+            early_out_pixels: 0,
+            retained_host_bytes: 1024,
+            host_peak_bound_bytes: 2048,
+        };
+        for (prior, current, no_donor) in [
+            (1.0, 1.0, true),
+            (1.0, f64::from(1.0_f32.next_up()), false),
+            (1.0001, 0.5, false),
+            (1.0_f32.next_up(), 0.5, true),
+        ] {
+            let row = [0., 0., 0., prior, 0., 0.].map(f32::to_le_bytes);
+            let host =
+                NativeRefinementScoreState::from_resident_rows(row.as_flattened(), 1, &cancel)
+                    .unwrap();
+            raster.scores[0].max_weight = current;
+            raster.validate(1).unwrap();
+            assert_eq!(
+                ResidentScore::all_weights_dead(
+                    None,
+                    Some(&host),
+                    Some(&raster),
+                    None,
+                    2,
+                    score,
+                    &cancel,
+                )
+                .unwrap(),
+                no_donor
+            );
+        }
     }
 
     #[test]

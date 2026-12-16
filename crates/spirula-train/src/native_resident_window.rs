@@ -258,6 +258,7 @@ impl ResidentState {
         publication_bytes: u64,
         appearance: Option<&crate::NativeDefaultAppearance>,
         max_gpu_bytes: u64,
+        cancel: &CancelToken,
     ) -> Result<(), DomainError> {
         let Some(draws) = &refinement.growth else {
             return Ok(());
@@ -277,10 +278,12 @@ impl ResidentState {
             && !ResidentScore::all_weights_dead(
                 self.score.as_ref(),
                 refinement.score.as_ref(),
+                refinement.raster,
                 refinement.encoded_raster.as_ref(),
                 refinement.logical_step,
                 score_config,
-            );
+                cancel,
+            )?;
         let count = old + added;
         let limit = max_gpu_bytes.min(ctx.resource_accounting().budget_limit.unwrap_or(u64::MAX));
         // The current render batch is waited and mapped before drawing. Only
@@ -845,6 +848,7 @@ impl ResidentState {
                     publication_bytes,
                     pending_appearance.map(|(_, app)| app),
                     budget.max_gpu_bytes,
+                    cancel,
                 )?;
             }
             let next_appearance = pending_appearance
@@ -1551,6 +1555,13 @@ impl ResidentState {
     #[cfg(test)]
     pub(crate) fn test_device_state(&self, ctx: &mut GpuContext) -> (Vec<u8>, Vec<u8>) {
         (self.test_rows(ctx), self.test_packed(ctx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_weight_bound(&self) -> Option<f32> {
+        self.score
+            .as_ref()
+            .and_then(ResidentScore::test_weight_bound)
     }
 
     #[cfg(test)]

@@ -9843,6 +9843,59 @@ mod ablation_tests {
     }
 
     #[test]
+    fn c15_long_weight_half_life_bounds_survive_upload_reset_and_reentry() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) if std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none() => {
+                eprintln!("GPU unavailable: {error:?}");
+                return;
+            }
+            Err(error) => panic!("GPU unavailable: {error:?}"),
+        };
+        let (base, make_owner) = refinement_fixture(&ctx, Some(AppearanceVjpPolicy::Save));
+        let cancel = CancelToken::new();
+        for (half_life, save_every) in [(20_000, 6), (10_000, 3), (20_000, 2)] {
+            let config = TrainConfig {
+                dead_criterion: "max_weight".into(),
+                min_opacity: 1.0,
+                max_batch_per_epoch: half_life,
+                cap_max: 255,
+                ..base.clone()
+            };
+            let mut owner = make_owner(&config);
+            owner.enable_deferred_optimizer_publication();
+            owner.enable_batched_device_steps();
+            owner.enable_device_only_scores();
+            owner.enable_target_cache();
+            let mut state = None;
+            for step in 1..=6 {
+                let result = owner
+                    .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
+                    .unwrap();
+                owner.discard_resident_host_mirror();
+                let published = state.as_ref().unwrap();
+                let bound = published.test_weight_bound().unwrap();
+                let actual = published
+                    .read_score(&mut ctx, u64::MAX, &cancel)
+                    .unwrap()
+                    .unwrap();
+                assert!(actual.max_weights().iter().all(|&weight| weight <= bound));
+                assert!(bound <= 1.0, "step {step}, half-life {half_life}: {bound}");
+                if matches!(step, 3 | 5) {
+                    assert_eq!(result.refinement.dead, 255);
+                    assert_eq!(result.refinement.relocated, 0);
+                    assert_eq!(result.refinement.added, 0);
+                }
+                if step < 6 && step % save_every == 0 {
+                    owner
+                        .materialize_resident_gpu(&mut state, &mut ctx, &cancel)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn c15_device_only_growth_retries_only_the_complete_generation() {
         use crate::{NativeTrainingWorker, NativeTrainingWorkerBackend};
 
