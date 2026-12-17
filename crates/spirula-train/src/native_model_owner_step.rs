@@ -9867,6 +9867,9 @@ mod ablation_tests {
             (20_000, 2, "max_weight", below, 0.0),
             (20_000, 4, "either", below, 0.0),
             (20_000, 3, "opacity", 0.999, 0.0),
+            (20_000, 6, "max_weight", below, 0.001),
+            (20_000, 2, "either", below, 1e-30),
+            (20_000, 6, "opacity", 1.0_f32.next_down(), lr),
         ] {
             let config = TrainConfig {
                 dead_criterion: criterion.into(),

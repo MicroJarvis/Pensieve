@@ -46,13 +46,14 @@ pub(crate) struct ResidentScore {
     step: i32,
     survival: Option<SurvivalBounds>,
     max_weight_bound: Option<f32>,
-    opacity_bound: f32,
+    opacity_range: Option<LogitRange>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct OpacityBounds {
     pub before: f32,
     pub updated: f32,
+    after: Option<LogitRange>,
 }
 
 fn weight_decay(step: i32, base_step: Option<i32>, half_life: f32) -> f32 {
@@ -71,13 +72,189 @@ fn round_up_f32(value: f64) -> f32 {
     }
 }
 
-// projection-tiles uses the same before logit as accumulate. raster-score
-// rejects negative sigma. For 0..=88, exp(-sigma) <= 1 + 179 eps. Beyond
-// 88 even (3 + 2*f32::MAX) subnormal ULPs are less than 1e-6. Allow two
-// rounded products for opacity * exp(-sigma) * T, where 0 <= T <= 1.
+fn floor_f32(value: f64) -> f32 {
+    -round_up_f32(-value)
+}
+
+// WGSL 15.7.4.1. For sigma in [0,1], exp(-sigma) has ULP <= eps/2
+// (including 1). exp(-s) + (3+2s)*eps/2 decreases, so the largest
+// representable result is 1+eps. Up to 88 even exp(-1)*(1+179 eps)
+// is below 1; further out the subnormal absolute error is < 1e-6.
+// T <= 1 cannot increase an already representable alpha.
 fn device_raster_bound(before: f32) -> f32 {
-    let upper = f64::from(before) * (1.0 + 182.0 * f64::from(f32::EPSILON));
-    round_up_f32(upper).min(DEVICE_RASTER_BOUND)
+    let raw = f64::from(before) * (1.0 + f64::from(f32::EPSILON));
+    round_up_f32(raw).min(DEVICE_RASTER_BOUND)
+}
+
+// The degree-15 Taylor polynomial lies below exp on both sides of zero.
+// For |z| < 0.35 the sum of absolute terms is below 1.42. Horner uses
+// 45 rounded operations, so 64 binary64 eps cover its absolute error.
+fn exp_lower_bound(x: f64) -> f64 {
+    let z = x / 256.0;
+    let mut sum = 1.0;
+    for i in (1..=15).rev() {
+        sum = 1.0 + sum * z / f64::from(i);
+    }
+    let mut lower = (sum - 64.0 * f64::EPSILON).next_down();
+    for _ in 0..8 {
+        lower = (lower * lower).next_down();
+    }
+    lower
+}
+
+// The largest denominator must stay within the guaranteed division range.
+// At the last safe negative logit exp(-x) is >203 ULP below 2^126;
+// after 178 ULP for exp and one for addition the reciprocal still has
+// >9 ULP of normal headroom including 2.5 ULP for division.
+const MIN_NORMAL_LOGIT: f32 = -87.33653;
+
+#[derive(Clone, Copy, Debug)]
+struct LogitRange {
+    low: f32,
+    high: f32,
+    motion: Option<AdamMotion>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AdamMotion {
+    age: u32,
+    ratio: f64,
+}
+
+impl AdamMotion {
+    // The cold row already contains the actual input moments and candidate
+    // age, including on reentry. A subnormal second moment may flush to zero.
+    fn from_row(row: &[u8], dimension: usize) -> Option<Self> {
+        let age = word(row, 4 * (4 * dimension + 1));
+        let first = get_f32(row, 4 * (2 * dimension + 10));
+        let second = get_f32(row, 4 * (3 * dimension + 10));
+        if age == 0 || !first.is_finite() || !second.is_finite() || second < 0.0 {
+            return None;
+        }
+        let root = if second.is_normal() {
+            f64::from(second).sqrt()
+        } else {
+            0.0
+        };
+        let ratio = 1.001 * f64::from(first.abs()) / (root + 1e-15);
+        Some(Self { age, ratio })
+    }
+
+    fn combine(self, other: Self) -> Option<Self> {
+        (self.age == other.age).then_some(Self {
+            age: self.age,
+            ratio: self.ratio.max(other.ratio),
+        })
+    }
+
+    fn advance(self, rate: f32) -> Option<(f64, Self)> {
+        // Bound |m|/(sqrt(v)+eps) across the opacity family. Cauchy on
+        // (sqrt(B2*v), sqrt(1-B2)*g) gives the coefficient of sqrt(v').
+        // The old eps term has coefficient 0.91*ratio. Q1 interpolates
+        // normalized first moments, then reconstructs both from one root.
+        if self.age > 256 || self.ratio > 128.0 || !rate.is_finite() {
+            return None;
+        }
+        let old = 0.91 * self.ratio;
+        let norm = (old * old + 3.2 * 3.2).sqrt();
+        let age = f64::from(self.age);
+        // 1/(1-.9^t) <= 1+9/t; 1-.999^t <= .001*t. Include the
+        // device pow errors, rounding and flush-to-zero near Adam epsilon.
+        let corrected = old.max(norm * (0.0011 * age).sqrt()) + 0.003 * norm;
+        let delta = 1.01 * (1.0 + 9.0 / age) * f64::from(rate.abs()) * corrected;
+        Some((
+            delta,
+            Self {
+                age: self.age + 1,
+                ratio: 1.01 * norm,
+            },
+        ))
+    }
+}
+
+impl LogitRange {
+    fn scan(
+        logits: &[f32],
+        packed: Option<(&[u8], usize)>,
+        cancel: &CancelToken,
+    ) -> Result<Option<Self>, DomainError> {
+        let mut low = f32::INFINITY;
+        let mut high = f32::NEG_INFINITY;
+        let mut motion: Option<AdamMotion> = None;
+        for (index, &value) in logits.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            if !value.is_finite() {
+                return Ok(None);
+            }
+            low = low.min(value);
+            high = high.max(value);
+            if let Some((bytes, dimension)) = packed {
+                let stride = 4 * (4 * dimension + 4);
+                let row = &bytes[index * stride..][..stride];
+                let current = AdamMotion::from_row(row, dimension);
+                motion = if index == 0 {
+                    current
+                } else {
+                    motion.zip(current).and_then(|(old, row)| old.combine(row))
+                };
+            }
+        }
+        Ok((low <= high).then_some(Self { low, high, motion }))
+    }
+
+    fn sigmoid_bound(self) -> f32 {
+        if self.low < MIN_NORMAL_LOGIT || self.high > 87.33652 {
+            return 1.0;
+        }
+        let peak = if self.high.is_subnormal() {
+            0.0
+        } else {
+            f64::from(self.high)
+        };
+        // For y = exp(-x), y - (3+2|ln y|)*ULP(y) increases within
+        // each binade. At successive powers of two the minima also
+        // increase. Check both the first interval and the next jump,
+        // without assuming that the device intrinsic is monotone.
+        let lower = exp_lower_bound(-peak);
+        let base = floor_f32(lower);
+        let spacing = f64::from(base.next_up() - base);
+        let boundary = spacing * f64::from(1_u32 << f32::MANTISSA_DIGITS);
+        let exponent = ((base.to_bits() >> 23) as i32 - 126).abs();
+        let at_peak = lower - (3.0 + 2.0 * peak.abs()).next_up() * spacing;
+        let log_bound = f64::from(exponent) * std::f64::consts::LN_2.next_up();
+        let jump_error = (3.0 + 2.0 * log_bound.next_up()).next_up();
+        let at_jump = boundary - jump_error * 2.0 * spacing;
+        let exp_min = round_up_f32(at_peak.min(at_jump).next_down());
+        // exp is FP32, addition is correctly rounded (either direction).
+        // The quotient and its ULP increase as the denominator decreases.
+        let denominator = floor_f32(1.0 + f64::from(exp_min));
+        let quotient = (1.0 / f64::from(denominator)).next_up();
+        let floor = floor_f32(quotient);
+        let ulp = f64::from(floor.next_up() - floor);
+        floor_f32((quotient + 2.5 * ulp).next_up()).min(1.0)
+    }
+
+    fn advance(self, rate: f32) -> Option<Self> {
+        let next = self.motion.and_then(|state| state.advance(rate));
+        if rate == 0.0 {
+            return Some(Self {
+                motion: next.map(|(_, state)| state),
+                ..self
+            });
+        }
+        let (delta, motion) = next?;
+        // Enclose both directions of the rounded addition, even if the
+        // displacement is smaller than a host f64 ULP.
+        // Flushing a subnormal numerator costs at most MIN_POSITIVE / EPS.
+        let margin = delta.max(1e-21);
+        Some(Self {
+            low: floor_f32((f64::from(self.low) - margin).next_down()),
+            high: round_up_f32((f64::from(self.high) + margin).next_up()),
+            motion: Some(motion),
+        })
+    }
 }
 
 // A save can put the next draw on the upload step itself. In that case the
@@ -105,58 +282,28 @@ fn next_weight_bound(prior: Option<f32>, decay: f32, raster_bound: f32) -> Optio
 }
 
 impl ResidentScore {
-    /// Bound the sigmoid used for projection, initial weight and death.
-    /// These are the active FP32 values copied verbatim into before, word 10.
-    pub(crate) fn initial_weight_bound(
-        logits: &[f32],
-        cancel: &CancelToken,
-    ) -> Result<f32, DomainError> {
-        if logits.is_empty() {
-            return Ok(1.0);
-        }
-        let mut peak = f32::NEG_INFINITY;
-        for (row, &logit) in logits.iter().enumerate() {
-            if row.is_multiple_of(256) {
-                cancel.check()?;
-            }
-            // At this endpoint exp(87.33652) * (1 + 178 eps), even
-            // after adding one and rounding, is below 2^126. The opposite
-            // endpoint keeps exp(-x) normal. Outside, retain the range bound.
-            if !(-87.33652..=87.33652).contains(&logit) {
-                return Ok(1.0);
-            }
-            peak = peak.max(logit);
-        }
-        // exp(x) >= (1 + x/2^28)^(2^28). Round each positive operation
-        // down, so neither host libm accuracy nor device exp monotonicity
-        // is required. WGSL 15.7.4.1 permits (3 + 2|x|) ULP for exp and
-        // 2.5 ULP for division. Allow one eps for denominator addition.
-        const SQUARINGS: u32 = 28;
-        let mut lower = (1.0 - f64::from(peak) / f64::from(1_u32 << SQUARINGS)).next_down();
-        for _ in 0..SQUARINGS {
-            lower = (lower * lower).next_down();
-        }
-        let eps = f64::from(f32::EPSILON);
-        let exp_lower = (lower * (1.0 - 178.0 * eps)).next_down();
-        let denominator = ((1.0 + exp_lower).next_down() * (1.0 - eps)).next_down();
-        let upper = ((1.0 + 2.5 * eps) / denominator).next_up();
-        Ok(round_up_f32(upper).min(1.0))
+    #[cfg(test)]
+    fn initial_weight_bound(logits: &[f32], cancel: &CancelToken) -> Result<f32, DomainError> {
+        Ok(LogitRange::scan(logits, None, cancel)?.map_or(1.0, LogitRange::sigmoid_bound))
     }
 
     pub(crate) fn opacity_bounds(
         previous: Option<&Self>,
         cold_logits: Option<&[f32]>,
+        packed: Option<(&[u8], usize)>,
         opacity_lr: f32,
         cancel: &CancelToken,
     ) -> Result<OpacityBounds, DomainError> {
-        let before = match cold_logits {
-            Some(logits) => Self::initial_weight_bound(logits, cancel)?,
-            None => previous.map_or(1.0, |state| state.opacity_bound),
+        let range = match cold_logits {
+            Some(logits) => LogitRange::scan(logits, packed, cancel)?,
+            None => previous.and_then(|state| state.opacity_range),
         };
-        // Adam still updates the moments. Its finite delta is zero at
-        // zero effective rate. Q1, size clipping and noise keep word 10.
-        let updated = if opacity_lr == 0.0 { before } else { 1.0 };
-        Ok(OpacityBounds { before, updated })
+        let after = range.and_then(|range| range.advance(opacity_lr));
+        Ok(OpacityBounds {
+            before: range.map_or(1.0, LogitRange::sigmoid_bound),
+            updated: after.map_or(1.0, LogitRange::sigmoid_bound),
+            after,
+        })
     }
 
     pub(crate) fn invalidate_survival(&mut self) {
@@ -536,7 +683,7 @@ impl ResidentScore {
             step,
             survival: forecast.then_some(bounds),
             max_weight_bound: next_weight_bound(prior_bound, decay, raster_bound),
-            opacity_bound: opacity.updated,
+            opacity_range: opacity.after,
         };
         dispatch(
             ctx,
@@ -812,7 +959,7 @@ impl ResidentScore {
         // Migrate rescales both entries by an opacity ratio. Reset alone
         // preserves weight, so invalidate only on a real split.
         self.max_weight_bound = None;
-        self.opacity_bound = 1.0;
+        self.opacity_range = None;
         self.count = next_count;
         Ok(Some(ResidentSplit { handle, pairs }))
     }
@@ -992,7 +1139,7 @@ mod tests {
         let bound = |values: &[f32]| ResidentScore::initial_weight_bound(values, &cancel).unwrap();
         assert_eq!(bound(&[-limit, 4.0]), bound(&[4.0]));
         for unknown in [
-            (-limit).next_down(),
+            MIN_NORMAL_LOGIT.next_down(),
             -100.0,
             limit.next_up(),
             100.0,
@@ -1010,7 +1157,7 @@ mod tests {
             (Some(&[10.0][..]), 0.0, false),
             (None, 0.0, false),
         ] {
-            let opacity = ResidentScore::opacity_bounds(None, logits, lr, &cancel).unwrap();
+            let opacity = ResidentScore::opacity_bounds(None, logits, None, lr, &cancel).unwrap();
             for criterion in [
                 RefinementDeadCriterion::Opacity,
                 RefinementDeadCriterion::Either,
@@ -1040,6 +1187,96 @@ mod tests {
             assert!(1.0 / (1.0 + (-logit).exp()) <= bound);
             assert!(bound <= DEVICE_RASTER_BOUND, "{bits:#x}: {bound}");
         }
+    }
+
+    #[test]
+    fn c15_normal_reciprocal_tail_keeps_the_mixed_table_peak() {
+        let cancel = CancelToken::new();
+        let peak = 4.896843;
+        let bound = |values: &[f32]| ResidentScore::initial_weight_bound(values, &cancel).unwrap();
+        for bits in 0xc2ae_ac4b..=0xc2ae_ac4e {
+            let low = f32::from_bits(bits);
+            assert_eq!(bound(&[low, peak]), bound(&[peak]), "{bits:#x}");
+            assert!(bound(&[low]) >= 1.0 / (1.0 + (-low).exp()));
+        }
+        assert_eq!(bound(&[f32::from_bits(0xc2ae_ac4f), peak]), 1.0);
+    }
+
+    #[test]
+    fn c15_exp_rounding_preserves_the_weight_endpoint() {
+        let cancel = CancelToken::new();
+        for bits in 0x40dc_ffee..=0x40dd_00a8 {
+            let peak = f32::from_bits(bits);
+            let bound = ResidentScore::initial_weight_bound(&[-5.9588695, peak], &cancel).unwrap();
+            assert!(bound >= 1.0 / (1.0 + (-peak).exp()));
+            assert!(bound <= DEVICE_RASTER_BOUND, "{bits:#x} {bound}");
+        }
+    }
+
+    #[test]
+    fn c15_raster_attenuation_respects_the_before_opacity() {
+        let before = 0.99258584;
+        let bound = device_raster_bound(before);
+        assert!((before..=0.99259).contains(&bound));
+        assert_eq!(device_raster_bound(1.0), DEVICE_RASTER_BOUND);
+    }
+
+    #[test]
+    fn c15_fixed_opacity_death_uses_the_active_range() {
+        let cancel = CancelToken::new();
+        let mut score = refinement_score_config(&TrainConfig::default(), 1);
+        score.min_opacity = 0.99258584_f32.next_down();
+        let logits = [-5.9588695, 4.896843];
+        let bound = ResidentScore::initial_weight_bound(&logits, &cancel).unwrap();
+        for criterion in [
+            RefinementDeadCriterion::Opacity,
+            RefinementDeadCriterion::Either,
+        ] {
+            score.dead_criterion = criterion;
+            assert!(ResidentScore::all_rows_dead(score, None, bound));
+        }
+    }
+
+    #[test]
+    fn c15_opacity_motion_requires_matching_packed_moments_and_ages() {
+        const DIM: usize = 14;
+        const STRIDE: usize = 4 * (4 * DIM + 4);
+        const AGE: usize = 4 * (4 * DIM + 1);
+        const FIRST: usize = 4 * (2 * DIM + 10);
+        let cancel = CancelToken::new();
+        let logits = [-5.9588695, 4.896843];
+        let mut rows = [0u8; STRIDE * 2];
+        for (row, value) in rows.as_chunks_mut::<STRIDE>().0.iter_mut().zip(logits) {
+            row[AGE..AGE + 4].copy_from_slice(&1_u32.to_le_bytes());
+            row[40..44].copy_from_slice(&f32::to_le_bytes(value));
+        }
+        let scan = |rows: &[u8]| {
+            LogitRange::scan(&logits, Some((rows, DIM)), &cancel)
+                .unwrap()
+                .unwrap()
+        };
+        for rate in [1e-30, 0.001, 0.025] {
+            let mut range = scan(&rows);
+            for age in 1..=6 {
+                assert_eq!(range.motion.unwrap().age, age);
+                let next = range.advance(rate).unwrap();
+                assert!(next.low <= range.low && next.high >= range.high);
+                if age <= 5 {
+                    assert!(next.sigmoid_bound() < DEVICE_RASTER_BOUND);
+                }
+                range = next;
+            }
+        }
+        rows[FIRST..FIRST + 4].copy_from_slice(&1_f32.to_le_bytes());
+        assert!(scan(&rows).advance(0.001).is_none());
+        rows[STRIDE + AGE..STRIDE + AGE + 4].copy_from_slice(&2_u32.to_le_bytes());
+        let mixed = scan(&rows);
+        assert!(mixed.motion.is_none());
+        assert!(mixed.advance(0.001).is_none());
+        assert_eq!(
+            mixed.advance(0.0).unwrap().sigmoid_bound(),
+            mixed.sigmoid_bound()
+        );
     }
 
     #[test]
@@ -1363,7 +1600,7 @@ mod tests {
             step: 2,
             survival: None,
             max_weight_bound: None,
-            opacity_bound: 1.0,
+            opacity_range: None,
         };
         let uniform = params(
             &mut ctx,

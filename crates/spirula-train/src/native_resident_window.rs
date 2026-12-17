@@ -795,6 +795,7 @@ impl ResidentState {
         let opacity = ResidentScore::opacity_bounds(
             state.as_ref().and_then(|resident| resident.score.as_ref()),
             cold_logits,
+            cold_logits.map(|_| (input.as_slice(), layout.dimension)),
             config.lr_opacities,
             cancel,
         )?;
