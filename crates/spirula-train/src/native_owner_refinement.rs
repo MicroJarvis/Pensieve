@@ -648,6 +648,15 @@ impl RefinementDraws {
         relocated + self.added(relocated)
     }
 
+    /// The relocation draw reserves min(requested, live) entries even
+    /// if no live row scores positively. Later draws retain earlier pairs.
+    pub(crate) fn pair_bounds(&self, rows: usize, live: usize, donors: usize) -> (usize, usize) {
+        let draw = self.split_limit.min(rows / 2).min(live);
+        let relocated = draw.min(donors);
+        let retained = self.pair_limit(rows).min(relocated + self.added(relocated));
+        (draw.max(retained), retained)
+    }
+
     pub fn append_draws(
         &self,
         config: &TrainConfig,
@@ -825,6 +834,46 @@ mod tests {
                             }
                         }
                         assert_eq!(draws.pair_limit(rows), peak);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn c15_draw_and_retained_bounds_cover_partial_and_empty_scores() {
+        for rows in 1..=13 {
+            for split_limit in 1..=rows {
+                for shared_limit in [false, true] {
+                    for wanted in [0, 1, rows / 2, rows] {
+                        let draws = RefinementDraws {
+                            cap: rows + wanted,
+                            split_limit,
+                            opacity_k: 0.5,
+                            wanted,
+                            shared_limit,
+                        };
+                        for live in 0..=rows {
+                            for donors in 0..=live {
+                                let (control, retained) = draws.pair_bounds(rows, live, donors);
+                                let mut peak = 0;
+                                let mut scratch = 0;
+                                for available in 0..=live {
+                                    let requested = (rows - available).min(split_limit);
+                                    scratch = scratch.max(requested.min(available));
+                                    for valid in 0..=donors.min(available) {
+                                        let pairs = requested.min(valid);
+                                        let append = if shared_limit {
+                                            wanted.min(split_limit - pairs)
+                                        } else {
+                                            wanted
+                                        };
+                                        peak = peak.max(pairs + append);
+                                    }
+                                }
+                                assert_eq!((control, retained), (scratch.max(peak), peak));
+                            }
+                        }
                     }
                 }
             }

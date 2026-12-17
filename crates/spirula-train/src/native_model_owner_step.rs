@@ -3279,6 +3279,7 @@ impl NativeModelOwnerStep {
                                 self.plan.dataset.max_height,
                             ),
                             render_options: self.budgets.render_options(),
+                            projection_cutoff: self.thresholds.alpha_cutoff as f32,
                             observed_pairs: stage.device_pair_count,
                             raster: stage.raster_score_frame.as_ref(),
                             encoded_raster: stage.encoded_refinement_score.take(),
@@ -9837,6 +9838,87 @@ mod ablation_tests {
                         rebind
                     );
                     assert_eq!(trace.work_counts.contains_key("append_seed"), added > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn c15_invisible_upload_keeps_real_draws_and_noise_rebinds_refresh_survival() {
+        let mut ctx = match GpuContext::open(&CapabilityRequest::diagnose_default()) {
+            Ok(ctx) => ctx,
+            Err(error) if std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none() => {
+                eprintln!("GPU unavailable: {error:?}");
+                return;
+            }
+            Err(error) => panic!("GPU unavailable: {error:?}"),
+        };
+        let (base, make_owner) = refinement_fixture(&ctx, Some(AppearanceVjpPolicy::Save));
+        let cancel = CancelToken::new();
+        for noise in [false, true] {
+            let mut config = TrainConfig {
+                cap_max: 255,
+                ..base.clone()
+            };
+            if noise {
+                config.refine_every = 1;
+                config.refine_start_iter = 1;
+                config.noise_lr = 1.0;
+                config.noise_lr_final = 1.0;
+                config.max_screen_size_clip_hardness = 1.5;
+            } else {
+                config.opacity_init = Some(1.0 / (1.0 + 6_f32.exp()));
+                config.opacities_lr = 0.0;
+                config.dead_criterion = "max_weight".into();
+                config.min_opacity = 0.00247;
+                config.max_batch_per_epoch = 100_000_000;
+            }
+            let mut owner = make_owner(&config);
+            if noise {
+                owner.model.refinement_geometry().1[0].fill(-35.717);
+                owner
+                    .lifecycle
+                    .rebind_optimizer_identity(&owner.model, &cancel)
+                    .unwrap();
+            }
+            owner.enable_deferred_optimizer_publication();
+            owner.enable_batched_device_steps();
+            owner.enable_device_only_scores();
+            owner.enable_target_cache();
+            let mut state = None;
+            for step in 1..=6 {
+                ctx.start_stage_timing().unwrap();
+                let result = owner
+                    .execute_resident_gpu_reusing_buffers(&mut state, &mut ctx, &cancel)
+                    .unwrap();
+                let trace = ctx.finish_stage_timing().unwrap();
+                owner.discard_resident_host_mirror();
+                if step < 3 || (!noise && step % 2 == 0) {
+                    continue;
+                }
+                assert_eq!(result.refinement.relocated, 0);
+                assert_eq!(result.refinement.dead, usize::from(!noise));
+                assert_eq!(trace.work_counts.contains_key("relocation_seed"), !noise);
+                assert_eq!(
+                    trace.work_counts.contains_key("growth_rebind_peak_words"),
+                    noise
+                );
+                if noise {
+                    let actual = [
+                        "refinement_active_words",
+                        "refinement_new_words",
+                        "refinement_scratch_words",
+                    ]
+                    .iter()
+                    .map(|&key| trace.work_counts[key])
+                    .sum::<u64>();
+                    assert!(trace.work_counts["growth_rebind_peak_words"] >= actual);
+                    // Count and prefix each need two words for this one-block fixture.
+                    let count_peak = trace.work_counts["growth_draw_peak_words"];
+                    let rebind = count_peak - 4
+                        + trace.work_counts["refinement_new_words"]
+                        + trace.work_counts["refinement_scratch_words"];
+                    assert_eq!(trace.work_counts["growth_rebind_peak_words"], rebind);
                 }
             }
         }

@@ -97,7 +97,7 @@ nine verification gates.
 with default appearance and Q1 at 136,029 and one million active rows under
 4 GiB on Metal. Each used two submissions, two waits and two maps, with
 148 bytes of readback on ordinary steps and 152 bytes with scoring.
-Truck ordinary steps 102–201 averaged 39.14 ms. The revised worker checks
+Truck ordinary steps 102–201 averaged 40.14 ms. The revised worker checks
 both model generations and migration buffers before updating appearance or model state.
 The million-row growth probe rejected 4 GiB and 6,027 MiB at this check
 and completed two expansions at 8 GiB. At one million rows with noise disabled,
@@ -105,8 +105,8 @@ the worker rejected relocation at 4 GiB after one 28-byte projection check.
 At full capacity with zero noise, the six-step runs with all rows alive and
 all rows dead both fit at 4 GiB. The latter sampled twice with zero eligible
 donors and saved the model. With default noise it rebound at 6,005 MiB.
-At a zero opacity cutoff, 6,005 MiB supported refinement every other step.
-Consecutive refinement required 6,006 MiB on this input. The shared relocation
+At a zero opacity cutoff with expiry disabled, the six-step run fit at
+6,005 MiB with both alternate and consecutive refinement. The shared relocation
 and growth allowance required 6,582 MiB. Recycled GPU buffers are cleared once per lease.
 At full capacity each relocation consumes a distinct dead row and a live donor.
 This bounds one million rows to 500,000 retained pairs. Both independent and shared
@@ -124,8 +124,14 @@ and raster weights. It also uses the packed Adam moments and update age
 to bound motion over short windows. At 4 GiB the negative tail, 64 earlier
 boundary patterns, five additional patterns, and the fixed and moving
 opacity cases completed six steps. A high-logit control with the default
-learning rate relocated 18,402 and 6,811 rows at 8 GiB. All nine local
-gates passed. Independent review is pending.
+learning rate relocated 18,400 and 6,813 rows at 8 GiB.
+The tenth revision uses the Adam bias correction at each update age and
+accounts for the extra quantization on a noise-only rebind. It checks
+projection visibility and score history separately, and budgets the sampling
+buffers and retained pairs independently. At one million rows, the six-step
+runs with the default opacity rate or sub-cutoff logits fit at 4 GiB.
+The single-live-row case fit at 6,005 MiB. All nine local gates passed.
+Independent review is pending.
 Full-length T07 training remains paused.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared

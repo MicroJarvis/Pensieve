@@ -61,6 +61,7 @@ pub(crate) struct ResidentRefinement<'a> {
     pub steps_per_epoch: usize,
     pub render_extent: (u32, u32),
     pub render_options: spirula_render::NativeRenderOptions,
+    pub projection_cutoff: f32,
     pub observed_pairs: Option<u32>,
     pub raster: Option<&'a spirula_render::RasterScoreOutput>,
     pub encoded_raster: Option<spirula_render::EncodedRasterScore>,
@@ -267,13 +268,14 @@ impl ResidentState {
         let old = self.layout.count;
         let added = draws.added(0);
         let score_config = refinement_score_config(refinement.config, refinement.steps_per_epoch);
-        let may_draw_relocation = self
-            .score
-            .as_ref()
-            .is_none_or(|score| !score.excludes_death(score_config, update, clip));
+        let may_draw_relocation = !opacity.excludes_death(score_config)
+            && self
+                .score
+                .as_ref()
+                .is_none_or(|score| !score.excludes_death(score_config, update, clip));
         // A dead destination and a live donor are both required for a pair.
         // With no donors, the full append allowance remains available.
-        let may_relocate = may_draw_relocation
+        let may_have_live = may_draw_relocation
             && old > 1
             && !ResidentScore::all_rows_dead(score_config, clip, opacity.updated)
             && !ResidentScore::all_weights_dead(
@@ -281,7 +283,7 @@ impl ResidentState {
                 refinement.score.as_ref(),
                 opacity.before,
                 refinement.raster,
-                refinement.encoded_raster.as_ref(),
+                opacity.device_raster(),
                 refinement.logical_step,
                 score_config,
                 cancel,
@@ -307,14 +309,21 @@ impl ResidentState {
             + publication_bytes;
         // Pair buffers survive through split. The final migrate uniform and
         // reset (uniform, upload and status) retire with that submission.
-        let pair_limit = if may_relocate {
-            draws.pair_limit(old)
+        let live = if may_have_live {
+            opacity.live_limit(old)
         } else {
-            added
+            0
         };
+        let donors = opacity.donor_limit(live);
+        let may_relocate = donors > 0;
+        let (draw_limit, pair_limit) = draws.pair_bounds(old, live, donors);
         let pairs = pair_limit as u64 * PAIR_BYTES;
-        let draw_peak =
-            active + ResidentScore::growth_scratch_bytes(count as u32, may_draw_relocation, pairs)?;
+        let draw_peak = active
+            + ResidentScore::growth_scratch_bytes(
+                count as u32,
+                may_draw_relocation,
+                draw_limit as u64 * PAIR_BYTES,
+            )?;
         if draw_peak > limit {
             return Err(refinement_budget_error(
                 "resident refinement scratch exceeds device budget",
@@ -792,13 +801,25 @@ impl ResidentState {
         // reentry with a weight history. Never inspect a stale warm mirror.
         let cold_logits = (cold && refinement.is_some())
             .then(|| &model.tensors().opacities_logit[..layout.count]);
-        let opacity = ResidentScore::opacity_bounds(
-            state.as_ref().and_then(|resident| resident.score.as_ref()),
-            cold_logits,
-            cold_logits.map(|_| (input.as_slice(), layout.dimension)),
-            config.lr_opacities,
-            cancel,
-        )?;
+        let opacity = if let Some(refinement) = &refinement {
+            ResidentScore::refinement_bounds(
+                state.as_ref().and_then(|resident| resident.score.as_ref()),
+                cold_logits,
+                (&input, layout.dimension),
+                config,
+                hard_clip,
+                refinement_score_config(refinement.config, refinement.steps_per_epoch),
+                refinement
+                    .encoded_raster
+                    .as_ref()
+                    .map(|_| refinement.projection_cutoff),
+                refinement.raster,
+                refinement.score.as_ref(),
+                cancel,
+            )?
+        } else {
+            OpacityBounds::default()
+        };
         if let Some(start) = prepare_started {
             ctx.record_host_stage_timing("adam_prepare", start);
         }

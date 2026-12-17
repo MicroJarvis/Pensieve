@@ -47,13 +47,20 @@ pub(crate) struct ResidentScore {
     survival: Option<SurvivalBounds>,
     max_weight_bound: Option<f32>,
     opacity_range: Option<LogitRange>,
+    scale_floor: Option<ScaleFloor>,
+    fixed_live: Option<FixedLive>,
+    zero_scores: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct OpacityBounds {
     pub before: f32,
     pub updated: f32,
     after: Option<LogitRange>,
+    scale_floor: Option<ScaleFloor>,
+    fixed_live: Option<FixedLive>,
+    device_raster: Option<f32>,
+    zero_scores: bool,
 }
 
 fn weight_decay(step: i32, base_step: Option<i32>, half_life: f32) -> f32 {
@@ -124,10 +131,10 @@ struct AdamMotion {
 impl AdamMotion {
     // The cold row already contains the actual input moments and candidate
     // age, including on reentry. A subnormal second moment may flush to zero.
-    fn from_row(row: &[u8], dimension: usize) -> Option<Self> {
+    fn from_row(row: &[u8], dimension: usize, field: usize) -> Option<Self> {
         let age = word(row, 4 * (4 * dimension + 1));
-        let first = get_f32(row, 4 * (2 * dimension + 10));
-        let second = get_f32(row, 4 * (3 * dimension + 10));
+        let first = get_f32(row, 4 * (2 * dimension + field));
+        let second = get_f32(row, 4 * (3 * dimension + field));
         if age == 0 || !first.is_finite() || !second.is_finite() || second < 0.0 {
             return None;
         }
@@ -148,27 +155,38 @@ impl AdamMotion {
     }
 
     fn advance(self, rate: f32) -> Option<(f64, Self)> {
-        // Bound |m|/(sqrt(v)+eps) across the opacity family. Cauchy on
+        // Bound |m|/(sqrt(v)+eps) within one Q1 family. Cauchy on
         // (sqrt(B2*v), sqrt(1-B2)*g) gives the coefficient of sqrt(v').
         // The old eps term has coefficient 0.91*ratio. Q1 interpolates
         // normalized first moments, then reconstructs both from one root.
-        if self.age > 256 || self.ratio > 128.0 || !rate.is_finite() {
+        if !(1..=256).contains(&self.age)
+            || !(0.0..=128.0).contains(&self.ratio)
+            || !rate.is_finite()
+        {
             return None;
         }
         let old = 0.91 * self.ratio;
         let norm = (old * old + 3.2 * 3.2).sqrt();
         let age = f64::from(self.age);
-        // 1/(1-.9^t) <= 1+9/t; 1-.999^t <= .001*t. Include the
-        // device pow errors, rounding and flush-to-zero near Adam epsilon.
+        // On ages 1..=256, pow(B1,t) uses exp2(t*log2(B1)). Even at
+        // log2 error 2^-21 and (3+2|z|) ULP exp2 error, the reciprocal
+        // including division is below 1.001/(1-.9^t). See the age sweep.
+        let inverse_bias = 1.001 / (1.0 - 0.9_f64.powi(self.age as i32));
         let corrected = old.max(norm * (0.0011 * age).sqrt()) + 0.003 * norm;
-        let delta = 1.01 * (1.0 + 9.0 / age) * f64::from(rate.abs()) * corrected;
+        let delta = 1.01 * inverse_bias * f64::from(rate.abs()) * corrected;
         Some((
             delta,
             Self {
                 age: self.age + 1,
-                ratio: 1.01 * norm,
+                ratio: 1.01 * norm + 1e-8,
             },
         ))
+    }
+
+    fn requantize(&mut self) {
+        // Rebinding packs and decodes the same family a second time,
+        // without a new optimizer step or a second screen clip.
+        self.ratio = 1.01 * self.ratio + 1e-8;
     }
 }
 
@@ -193,7 +211,7 @@ impl LogitRange {
             if let Some((bytes, dimension)) = packed {
                 let stride = 4 * (4 * dimension + 4);
                 let row = &bytes[index * stride..][..stride];
-                let current = AdamMotion::from_row(row, dimension);
+                let current = AdamMotion::from_row(row, dimension, 10);
                 motion = if index == 0 {
                     current
                 } else {
@@ -257,6 +275,114 @@ impl LogitRange {
     }
 }
 
+// Lower bound on min_row(max_axis(log_scale)). All three axes share
+// a Q1 family, so the moment bound must cover every axis, not just the
+// current maximum. The optimizer may change which axis is largest.
+#[derive(Clone, Copy)]
+struct ScaleFloor {
+    low: f32,
+    motion: AdamMotion,
+}
+
+impl ScaleFloor {
+    fn scan(
+        packed: &[u8],
+        dimension: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<Self>, DomainError> {
+        let mut low = f32::INFINITY;
+        let mut motion: Option<AdamMotion> = None;
+        for (index, row) in packed.chunks_exact(4 * (4 * dimension + 4)).enumerate() {
+            if index.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            let mut largest = f32::NEG_INFINITY;
+            for axis in 7..10 {
+                let value = get_f32(row, 4 * axis);
+                if !value.is_finite() {
+                    return Ok(None);
+                }
+                largest = largest.max(value);
+                let Some(current) = AdamMotion::from_row(row, dimension, axis) else {
+                    return Ok(None);
+                };
+                motion = match motion {
+                    None => Some(current),
+                    Some(previous) => previous.combine(current),
+                };
+                if motion.is_none() {
+                    return Ok(None);
+                }
+            }
+            low = low.min(largest);
+        }
+        Ok(motion.map(|motion| Self { low, motion }))
+    }
+
+    fn advance(self, rate: f32, clip: Option<HardSizeClip>) -> Option<Self> {
+        let (delta, motion) = self.motion.advance(rate)?;
+        let mut low = floor_f32((f64::from(self.low) - delta.max(1e-21)).next_down());
+        if let Some(clip) = clip {
+            if clip.world_log_limit != f32::INFINITY || !clip.hardness.is_finite() {
+                return None;
+            }
+            // The shader clamps the factor before log. Its error (including
+            // log near one) is covered by 1e-5 absolute or relative.
+            let shrink = f64::from(clip.hardness.max(1.0)).ln();
+            low = floor_f32(f64::from(low) - shrink - 1e-5 * shrink.max(1.0));
+        }
+        Some(Self { low, motion })
+    }
+}
+
+// Count an upper bound on the rows passing the opacity test. Only the
+// immutable-logit case can carry this scalar across arbitrary gradients.
+#[derive(Clone, Copy)]
+struct FixedLive {
+    threshold: f32,
+    rows: usize,
+}
+
+impl FixedLive {
+    fn scan(logits: &[f32], threshold: f32, cancel: &CancelToken) -> Result<Self, DomainError> {
+        // Certify a whole prefix with the same outward sigmoid bound used
+        // for the table. No assumption about monotonic device intrinsics.
+        let mut left = MIN_NORMAL_LOGIT;
+        let mut right = 87.33652;
+        let mut certified = f32::NEG_INFINITY;
+        for _ in 0..32 {
+            let high = (left + right) * 0.5;
+            let prefix = LogitRange {
+                low: MIN_NORMAL_LOGIT,
+                high,
+                motion: None,
+            };
+            if prefix.sigmoid_bound() <= threshold {
+                certified = high;
+                left = high;
+            } else {
+                right = high;
+            }
+        }
+        let mut rows = 0;
+        for chunk in logits.chunks(256) {
+            cancel.check()?;
+            rows += chunk
+                .iter()
+                .filter(|v| !(MIN_NORMAL_LOGIT..=certified).contains(*v))
+                .count();
+        }
+        Ok(Self { threshold, rows })
+    }
+
+    fn split(&mut self, amount: usize, relocate: bool, count: usize) {
+        // A relocation donor already passed this exact opacity test.
+        // Append has no mask and may change both entries of every pair.
+        let newly_possible = if relocate { amount } else { 2 * amount };
+        self.rows = count.min(self.rows + newly_possible);
+    }
+}
+
 // A save can put the next draw on the upload step itself. In that case the
 // CPU already owns these lanes, but the packing pass comes after admission.
 fn preview_peak(
@@ -281,6 +407,34 @@ fn next_weight_bound(prior: Option<f32>, decay: f32, raster_bound: f32) -> Optio
     prior.map(|weight| (weight * decay).max(raster_bound))
 }
 
+impl OpacityBounds {
+    pub(crate) fn excludes_death(self, score: RefinementScoreConfig) -> bool {
+        matches!(score.dead_criterion, RefinementDeadCriterion::Opacity)
+            && score.min_opacity == 0.0
+            && score.dead_after_steps == 0
+            && self
+                .after
+                .is_some_and(|range| range.low >= MIN_NORMAL_LOGIT && range.high <= 87.33652)
+            && self.scale_floor.is_some_and(|scale| scale.low > -40.0)
+    }
+
+    pub(crate) fn live_limit(self, count: usize) -> usize {
+        self.fixed_live.map_or(count, |bound| bound.rows.min(count))
+    }
+
+    pub(crate) fn donor_limit(self, count: usize) -> usize {
+        if self.zero_scores {
+            0
+        } else {
+            self.live_limit(count)
+        }
+    }
+
+    pub(crate) fn device_raster(self) -> Option<f32> {
+        self.device_raster
+    }
+}
+
 impl ResidentScore {
     #[cfg(test)]
     fn initial_weight_bound(logits: &[f32], cancel: &CancelToken) -> Result<f32, DomainError> {
@@ -303,11 +457,97 @@ impl ResidentScore {
             before: range.map_or(1.0, LogitRange::sigmoid_bound),
             updated: after.map_or(1.0, LogitRange::sigmoid_bound),
             after,
+            ..Default::default()
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refinement_bounds(
+        previous: Option<&Self>,
+        cold_logits: Option<&[f32]>,
+        packed: (&[u8], usize),
+        update: NativeFp32UpdateConfig,
+        clip: Option<HardSizeClip>,
+        score: RefinementScoreConfig,
+        projection_cutoff: Option<f32>,
+        raster: Option<&RasterScoreOutput>,
+        host: Option<&NativeRefinementScoreState>,
+        cancel: &CancelToken,
+    ) -> Result<OpacityBounds, DomainError> {
+        let mut bounds = Self::opacity_bounds(
+            previous,
+            cold_logits,
+            Some(packed),
+            update.lr_opacities,
+            cancel,
+        )?;
+        if matches!(score.dead_criterion, RefinementDeadCriterion::Opacity)
+            && score.min_opacity == 0.0
+            && score.dead_after_steps == 0
+        {
+            let scales = if cold_logits.is_some() {
+                ScaleFloor::scan(packed.0, packed.1, cancel)?
+            } else {
+                previous.and_then(|state| state.scale_floor)
+            };
+            bounds.scale_floor = scales.and_then(|scale| scale.advance(update.lr_scales, clip));
+        }
+        if update.lr_opacities == 0.0
+            && !matches!(score.dead_criterion, RefinementDeadCriterion::MaxWeight)
+        {
+            bounds.fixed_live = match cold_logits {
+                Some(logits) => Some(FixedLive::scan(logits, score.min_opacity, cancel)?),
+                None => previous
+                    .and_then(|state| state.fixed_live)
+                    .filter(|bound| bound.threshold == score.min_opacity),
+            };
+        }
+        // Only a device projection of these exact rows has this cutoff.
+        // The independent max-weight seed/history still enters accumulate.
+        let no_contribution = if let Some(cutoff) = projection_cutoff {
+            let hidden = bounds.before < cutoff;
+            bounds.device_raster = Some(if hidden {
+                0.0
+            } else {
+                device_raster_bound(bounds.before)
+            });
+            hidden
+        } else if let Some(raster) = raster {
+            // Cold steps can upload scores independently of projection.
+            // Inspect the actual FP32 accumulation lane, not max_weight.
+            preview_peak(
+                raster.scores.iter().map(|s| (s.accum_weight as f32).abs()),
+                cancel,
+            )? == 0.0
+        } else {
+            false
+        };
+        if no_contribution {
+            bounds.zero_scores = match (previous, host) {
+                (Some(state), _) => state.zero_scores,
+                (None, Some(history)) => {
+                    preview_peak(history.accum().iter().map(|row| row[0].abs()), cancel)? == 0.0
+                }
+                (None, None) => cold_logits.is_some(),
+            };
+        }
+        Ok(bounds)
     }
 
     pub(crate) fn invalidate_survival(&mut self) {
         self.survival = None;
+        // The device forecast predates re-quantization. Only independent
+        // family bounds can cross a noise-only rebind. Splits cleared both.
+        if let Some(motion) = self
+            .opacity_range
+            .as_mut()
+            .and_then(|range| range.motion.as_mut())
+        {
+            motion.requantize();
+        }
+        if let Some(scale) = &mut self.scale_floor {
+            scale.motion.requantize();
+        }
     }
 
     /// Matches accumulate after the current Q1 unpack. Every axis is clipped
@@ -331,7 +571,7 @@ impl ResidentScore {
         host: Option<&NativeRefinementScoreState>,
         initial_weight_bound: f32,
         raster: Option<&RasterScoreOutput>,
-        encoded: Option<&EncodedRasterScore>,
+        device_raster: Option<f32>,
         step: i32,
         score: RefinementScoreConfig,
         cancel: &CancelToken,
@@ -348,8 +588,8 @@ impl ResidentScore {
             (None, None) => (Some(initial_weight_bound), None),
         };
         let decay = weight_decay(step, base_step, score.max_weight_half_life);
-        let raster_bound = if encoded.is_some() {
-            device_raster_bound(initial_weight_bound)
+        let raster_bound = if let Some(bound) = device_raster {
+            bound
         } else if let Some(raster) = raster {
             preview_peak(raster.scores.iter().map(|s| s.max_weight as f32), cancel)?
         } else {
@@ -593,7 +833,7 @@ impl ResidentScore {
         let (raster, raster_bound) = if let Some(encoded) = encoded {
             (
                 encoded.resident_sum_binding(ctx, count as usize)?,
-                device_raster_bound(opacity.before),
+                opacity.device_raster.unwrap_or(DEVICE_RASTER_BOUND),
             )
         } else {
             let raster =
@@ -684,6 +924,9 @@ impl ResidentScore {
             survival: forecast.then_some(bounds),
             max_weight_bound: next_weight_bound(prior_bound, decay, raster_bound),
             opacity_range: opacity.after,
+            scale_floor: opacity.scale_floor,
+            fixed_live: opacity.fixed_live,
+            zero_scores: opacity.zero_scores,
         };
         dispatch(
             ctx,
@@ -797,6 +1040,7 @@ impl ResidentScore {
             &[],
             self.count,
         )?;
+        self.zero_scores = true;
         Ok((
             NativeRefinementReport {
                 added,
@@ -960,6 +1204,10 @@ impl ResidentScore {
         // preserves weight, so invalidate only on a real split.
         self.max_weight_bound = None;
         self.opacity_range = None;
+        self.scale_floor = None;
+        if let Some(live) = &mut self.fixed_live {
+            live.split(amount as usize, relocate, next_count as usize);
+        }
         self.count = next_count;
         Ok(Some(ResidentSplit { handle, pairs }))
     }
@@ -1280,6 +1528,115 @@ mod tests {
     }
 
     #[test]
+    fn c15_finite_window_bounds_both_sides_of_the_adam_update() {
+        let rate = 0.025_f32;
+        for lr in [rate.next_down(), rate, rate.next_up()] {
+            let mut range = LogitRange {
+                low: -5.9588695,
+                high: 4.896843,
+                motion: Some(AdamMotion { age: 1, ratio: 0.0 }),
+            };
+            for _ in 1..=5 {
+                let raster = device_raster_bound(range.sigmoid_bound());
+                range = range.advance(lr).unwrap();
+                assert!(range.sigmoid_bound() < 0.9984_f32.next_down());
+                assert!(raster < 0.99775_f32.next_down());
+            }
+        }
+    }
+
+    #[test]
+    fn c15_bias_encloses_device_pow_across_supported_ages() {
+        let eps = f64::from(f32::EPSILON);
+        for age in 1..=256 {
+            let t = f64::from(age);
+            for (beta, sign) in [(0.9_f32, 1.0), (0.999, -1.0)] {
+                let log = f64::from(beta).log2();
+                let error = 2.0_f64.powi(-21);
+                let z = t * (log + sign * error) * (1.0 - sign * eps);
+                let ulps = 3.0 + 2.0 * t * (log.abs() + error) * (1.0 + eps);
+                let bias = (1.0 - z.exp2() * (1.0 + sign * ulps * eps)) * (1.0 - sign * eps);
+                if beta == 0.9 {
+                    assert!((1.0 + 2.5 * eps) / bias < 1.001 / (1.0 - 0.9_f64.powi(age)));
+                } else {
+                    assert!(bias < 0.0011 * t);
+                }
+            }
+        }
+        for (age, ratio) in [(0, 0.0), (257, 0.0), (1, f64::NAN), (1, 129.0)] {
+            assert!(AdamMotion { age, ratio }.advance(0.025).is_none());
+        }
+    }
+
+    #[test]
+    fn c15_fixed_live_counts_protect_both_entries_after_a_split() {
+        let cancel = CancelToken::new();
+        for n in [0, 1, 3, 257] {
+            let mut values = [4.896843; 257];
+            values[..n].fill(10.0);
+            let mut live = FixedLive::scan(&values, 0.999, &cancel).unwrap();
+            assert_eq!(live.rows, n);
+            let pairs = n.min(257 - n);
+            live.split(pairs, true, 257);
+            assert_eq!(live.rows, n + pairs);
+            live.split(2, false, 259);
+            assert_eq!(live.rows, (n + pairs + 4).min(259));
+        }
+        let unknown = [f32::NAN, f32::NEG_INFINITY, -100.0, 100.0];
+        assert_eq!(FixedLive::scan(&unknown, 0.999, &cancel).unwrap().rows, 4);
+    }
+
+    #[test]
+    fn c15_scale_floor_tracks_the_maximum_axis_and_requantization() {
+        const DIM: usize = 14;
+        const STRIDE: usize = 4 * (4 * DIM + 4);
+        let cancel = CancelToken::new();
+        let mut data = [0u8; STRIDE * 2];
+        for (i, row) in data.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
+            let age = 4 * (4 * DIM + 1);
+            row[age..age + 4].copy_from_slice(&1_u32.to_le_bytes());
+            for axis in 7..10 {
+                let value = if axis == 7 + i { -35.717_f32 } else { -42.0 };
+                row[4 * axis..4 * axis + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let scan = |rows: &[u8]| ScaleFloor::scan(rows, DIM, &cancel).unwrap();
+        let mut floor = scan(&data).unwrap();
+        let clip = HardSizeClip {
+            screen_limit: 0.01,
+            hardness: 1.5,
+            world_log_limit: f32::INFINITY,
+        };
+        assert_eq!(floor.low, -35.717);
+        for step in 1..=6 {
+            floor = floor.advance(0.0201, Some(clip)).unwrap();
+            assert!(floor.low > -40.0);
+            let before = floor.motion.ratio;
+            floor.motion.requantize();
+            assert!(floor.motion.ratio > before);
+            assert_eq!(floor.motion.age, step + 1);
+        }
+        assert!(floor.advance(0.0201, Some(clip)).unwrap().low <= -40.0);
+        assert!(
+            floor
+                .advance(
+                    0.0,
+                    Some(HardSizeClip {
+                        world_log_limit: -41.0,
+                        ..clip
+                    })
+                )
+                .is_none()
+        );
+        let first = 4 * (2 * DIM + 9);
+        data[first..first + 4].copy_from_slice(&1_f32.to_le_bytes());
+        assert!(scan(&data).unwrap().advance(0.02, None).is_none());
+        let age = STRIDE + 4 * (4 * DIM + 1);
+        data[age..age + 4].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(scan(&data).is_none());
+    }
+
+    #[test]
     fn c15_weight_bound_tracks_source_decay_and_unknown_history() {
         let fresh = Some(1.0);
         let initial = weight_decay(0, None, 800.0);
@@ -1313,7 +1670,8 @@ mod tests {
             SourceRasterScore,
         };
         let cancel = CancelToken::new();
-        let mut score = refinement_score_config(&TrainConfig::default(), 1);
+        let config = TrainConfig::default();
+        let mut score = refinement_score_config(&config, 1);
         score.dead_criterion = RefinementDeadCriterion::MaxWeight;
         score.min_opacity = 1.0;
         score.max_weight_half_life = 20_000.0;
@@ -1339,6 +1697,51 @@ mod tests {
             retained_host_bytes: 1024,
             host_peak_bound_bytes: 2048,
         };
+        let update = resolve_native_training_schedule(
+            NativeTrainingScheduleInput {
+                config: &config,
+                train_frame_scale: 1.0,
+                splat_linear: false,
+                logical_step: 0,
+                stored_sh_degree: 0,
+                run_iterations: config.num_iterations,
+            },
+            &cancel,
+        )
+        .unwrap()
+        .step
+        .update;
+        let packed = [0u8; 4 * (4 * 14 + 4)];
+        let proof = |cutoff, raster: Option<&RasterScoreOutput>, history| {
+            ResidentScore::refinement_bounds(
+                None,
+                Some(&[-6.0]),
+                (&packed, 14),
+                update,
+                None,
+                score,
+                cutoff,
+                raster,
+                history,
+                &cancel,
+            )
+            .unwrap()
+        };
+        let before = ResidentScore::initial_weight_bound(&[-6.0], &cancel).unwrap();
+        for cutoff in [before.next_down(), before, before.next_up(), 1.0 / 255.0] {
+            let preview = proof(Some(cutoff), None, None);
+            assert_eq!(preview.zero_scores, cutoff > before);
+            assert_eq!(preview.device_raster == Some(0.0), cutoff > before);
+        }
+        assert!(!proof(None, None, None).zero_scores);
+        assert!(!proof(None, Some(&raster), None).zero_scores);
+        raster.scores[0].accum_weight = 0.0;
+        assert!(proof(None, Some(&raster), None).zero_scores);
+        let row = [1.0_f32, 1., 0., 1.0001, 0., 0.].map(f32::to_le_bytes);
+        let prior =
+            NativeRefinementScoreState::from_resident_rows(row.as_flattened(), 1, &cancel).unwrap();
+        assert!(!proof(Some(1.0 / 255.0), None, Some(&prior)).zero_scores);
+        raster.scores[0].accum_weight = 1.0;
         for (prior, current, no_donor) in [
             (1.0, 1.0, true),
             (1.0, f64::from(1.0_f32.next_up()), false),
@@ -1601,6 +2004,9 @@ mod tests {
             survival: None,
             max_weight_bound: None,
             opacity_range: None,
+            scale_floor: None,
+            fixed_live: None,
+            zero_scores: false,
         };
         let uniform = params(
             &mut ctx,
