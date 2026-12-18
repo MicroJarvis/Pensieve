@@ -1,0 +1,176 @@
+suite	case	expected	actual	stage	result
+guards.0mWQ26yj	initial	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	same-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	same-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	same-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	same-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	ancestor-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	ancestor-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	ancestor-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	ancestor-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	lower-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	lower-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	lower-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	lower-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	nested-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	nested-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	nested-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	nested-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	missing-parent-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	missing-parent-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	missing-parent-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	missing-parent-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	symlink-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	symlink-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	symlink-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	symlink-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	symlink-nested-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	symlink-nested-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	symlink-nested-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	symlink-nested-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	symlink-leaf-init	2	2	prelaunch	REJECT before launch: directory
+guards.0mWQ26yj	symlink-leaf-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	symlink-leaf-startup	2	2	prelaunch	REJECT before launch: directory
+guards.0mWQ26yj	symlink-leaf-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	dangling-leaf-init	2	2	prelaunch	REJECT before launch: directory
+guards.0mWQ26yj	dangling-leaf-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	dangling-leaf-startup	2	2	prelaunch	REJECT before launch: directory
+guards.0mWQ26yj	dangling-leaf-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	dotdot-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	dotdot-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	dotdot-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	dotdot-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	case-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	case-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	case-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	case-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	case-nested-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	case-nested-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	case-nested-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	case-nested-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	case-missing-init	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	case-missing-init-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	case-missing-startup	2	2	prelaunch	REJECT before launch: output overlaps dataset
+guards.0mWQ26yj	case-missing-startup-retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	sibling	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/artifacts/c16-01/truck-output
+guards.0mWQ26yj	parents	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	masks-000002.png	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000002.png
+guards.0mWQ26yj	masks-000002.png-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000002.png
+guards.0mWQ26yj	masks-000001.png	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000001.png
+guards.0mWQ26yj	masks-000001.png-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000001.png
+guards.0mWQ26yj	masks-000251.jpg.PNG	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000251.jpg.png
+guards.0mWQ26yj	masks-000251.jpg.PNG-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000251.jpg.png
+guards.0mWQ26yj	masks-000249_mask.png	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000249_mask.png
+guards.0mWQ26yj	masks-000249_mask.png-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000249_mask.png
+guards.0mWQ26yj	masks-000009.jpeg	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000009.jpeg
+guards.0mWQ26yj	masks-000009.jpeg-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000009.jpeg
+guards.0mWQ26yj	masks-000008.jpg.JPG	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000008.jpg.jpg
+guards.0mWQ26yj	masks-000008.jpg.JPG-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000008.jpg.jpg
+guards.0mWQ26yj	depths-000002_depth.png	2	2	prelaunch	REJECT before launch: unexpected auxiliary object depths/000002_depth.png
+guards.0mWQ26yj	depths-000002_depth.png-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object depths/000002_depth.png
+guards.0mWQ26yj	depths-000009.jpg.JPEG	2	2	prelaunch	REJECT before launch: unexpected auxiliary object depths/000009.jpg.jpeg
+guards.0mWQ26yj	depths-000009.jpg.JPEG-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object depths/000009.jpg.jpeg
+guards.0mWQ26yj	normals-000002_normal.png	2	2	prelaunch	REJECT before launch: unexpected auxiliary object normals/000002_normal.png
+guards.0mWQ26yj	normals-000002_normal.png-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object normals/000002_normal.png
+guards.0mWQ26yj	normals-000249.JPG	2	2	prelaunch	REJECT before launch: unexpected auxiliary object normals/000249.jpg
+guards.0mWQ26yj	normals-000249.JPG-startup	2	2	prelaunch	REJECT before launch: unexpected auxiliary object normals/000249.jpg
+guards.0mWQ26yj	transforms.json	2	2	prelaunch	REJECT before launch: unexpected dataset marker transforms.json
+guards.0mWQ26yj	transforms.json-startup	2	2	prelaunch	REJECT before launch: unexpected dataset marker transforms.json
+guards.0mWQ26yj	sparse-0-images.bin.orig	2	2	prelaunch	REJECT before launch: unexpected dataset marker sparse/0/images.bin.orig
+guards.0mWQ26yj	sparse-0-images.bin.orig-startup	2	2	prelaunch	REJECT before launch: unexpected dataset marker sparse/0/images.bin.orig
+guards.0mWQ26yj	mask-file	2	2	prelaunch	REJECT before launch: unexpected auxiliary object masks/000002.png
+guards.0mWQ26yj	mask-fifo	2	2	prelaunch	REJECT before launch: nonregular input
+guards.0mWQ26yj	mask-parent-file	2	2	prelaunch	REJECT before launch: file set
+guards.0mWQ26yj	recovered	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/blocked
+guards.0mWQ26yj	000002.jpg-hard	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	000002.jpg-symbolic	2	2	prelaunch	REJECT before launch: nonregular input
+guards.0mWQ26yj	config.json-hard	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	config.json-symbolic	2	2	prelaunch	REJECT before launch: config.json
+guards.0mWQ26yj	dangling-rust	2	2	prelaunch	REJECT before launch: occupied rust
+guards.0mWQ26yj	dangling-cpp	2	2	prelaunch	REJECT before launch: occupied cpp
+guards.0mWQ26yj	snapshot	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/FT8 正例
+guards.0mWQ26yj	bad-table	2	2	prelaunch	REJECT before launch: SHA $B/guards.0mWQ26yj/tools/c16-01/frames.tsv
+guards.0mWQ26yj	new-table	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/new
+guards.0mWQ26yj	bad-snapshot	2	2	prelaunch	REJECT before launch: SHA $B/guards.0mWQ26yj/new/frames.tsv
+guards.0mWQ26yj	restored-snapshot	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/new
+guards.0mWQ26yj	failed-copy	2	2	prelaunch	REJECT before launch: frames.tsv
+guards.0mWQ26yj	incomplete	2	2	prelaunch	REJECT before launch: frames.tsv
+guards.0mWQ26yj	occupied	2	2	prelaunch	REJECT before launch: directory
+guards.0mWQ26yj	fresh	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/guards.0mWQ26yj/fresh
+lockedx	initial	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	repeat	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	held-out	2	2	prelaunch	REJECT before launch: Truck SHA
+lockedx	bad-init	2	2	prelaunch	REJECT before launch: Truck SHA
+lockedx	reinit	2	2	prelaunch	REJECT before launch: Truck SHA
+lockedx	restored	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/reinit
+lockedx	exchange	2	2	prelaunch	REJECT before launch: Truck SHA
+lockedx	train-bit	2	2	prelaunch	REJECT before launch: Truck SHA
+lockedx	same-count-new-case	2	2	prelaunch	REJECT before launch: file set
+lockedx	regular-hardlink	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	regular-symlink	2	2	prelaunch	REJECT before launch: nonregular input
+lockedx	listlink	2	2	prelaunch	REJECT before launch: frames.tsv
+lockedx	configlink	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	changed-hard-config	2	2	prelaunch	REJECT before launch: config
+lockedx	config-extra	2	2	prelaunch	REJECT before launch: config
+lockedx	env-plus	2	2	prelaunch	REJECT before launch: environment
+lockedx	parent-env	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	rust-dup	2	2	prelaunch	REJECT before launch: Rust argv
+lockedx	rust-missing-lf	2	2	prelaunch	REJECT before launch: Rust argv
+lockedx	cpp-dup	2	2	prelaunch	REJECT before launch: C++ argv
+lockedx	cpp-missing-lf	2	2	prelaunch	REJECT before launch: C++ argv
+lockedx	metadata	2	2	prelaunch	REJECT before launch: Truck SHA
+lockedx	dotfile	2	2	prelaunch	REJECT before launch: file set
+lockedx	empty-dir	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	under-data	2	2	prelaunch	REJECT before launch: output overlaps dataset
+lockedx	case-alias	2	2	prelaunch	REJECT before launch: output overlaps dataset
+lockedx	extra-arg	2	2	prelaunch	REJECT before launch: arguments
+lockedx	dangling-out	2	2	prelaunch	REJECT before launch: occupied cpp
+lockedx	after-input-series	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	cargo-spec	2	2	prelaunch	REJECT before launch: Rust source
+lockedx	cpp-src	2	2	prelaunch	REJECT before launch: dirty C++ source
+lockedx	trusted-list	2	2	prelaunch	REJECT before launch: SHA $B/lockedx/input-repo/tools/c16-01/truck.sha256
+lockedx	tool-frame	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+lockedx	tool-frame-init	2	2	prelaunch	REJECT before launch: SHA $B/lockedx/input-repo/tools/c16-01/frames.tsv
+lockedx	extra-rs	2	2	prelaunch	REJECT before launch: extra build input
+lockedx	extra-cpp	2	2	prelaunch	REJECT before launch: dirty C++ source
+lockedx	startup-wrong	2	2	prelaunch	REJECT before launch: Truck SHA
+lockedx	post-restore	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/wrong
+lockedx	rebuilt-other	2	2	prelaunch	REJECT before launch: SHA $B/lockedx/input-repo/target/release/spirula
+lockedx	fresh-unaligned-cpp	2	2	prelaunch	REJECT before launch: SHA $B/lockedx/input-repo/artifacts/c16-01/release/spirula
+lockedx	final	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $B/lockedx/FT8 正例
+probe.JV8uCw7z	empty	0	0	probe	Cancelled after_steps=0
+probe.JV8uCw7z	000002.png	1	1	probe	SP-INP-003
+probe.JV8uCw7z	000001.png	1	1	probe	SP-INP-003
+probe.JV8uCw7z	000251.jpg.PNG	1	1	probe	SP-INP-003
+probe.JV8uCw7z	000249_mask.png	1	1	probe	SP-INP-003
+probe.JV8uCw7z	missing-image	1	1	probe	Cancelled after_steps=0, prepared digest mismatch
+probe.JV8uCw7z	missing-all	1	1	probe	SP-IO-001
+probe.JV8uCw7z	missing-config	1	1	probe	SP-IO-001
+probe.JV8uCw7z	bad-config	1	1	probe	SP-FMT-002
+probe.JV8uCw7z	bad-args	1	1	probe	SP-INP-002
+probe.JV8uCw7z	retry	0	0	probe	Cancelled after_steps=0
+native-final	normal-init	0	0	external	prelaunch
+native-final	normal	130	130	direct-rust	SIGINT_Started
+native-final	empty-parent	130	130	direct-rust	SIGINT_Started
+native-final	000002.png-guard	2	2	external	prelaunch
+native-final	000002.png	1	1	direct-rust	natural
+native-final	000001.png-guard	2	2	external	prelaunch
+native-final	000001.png	1	1	direct-rust	natural
+native-final	000249_mask.png-guard	2	2	external	prelaunch
+native-final	000249_mask.png	1	1	direct-rust	natural
+native-final	regular-guard	2	2	external	prelaunch
+native-final	regular-empty	1	1	direct-rust	natural
+native-final	restored	0	0	external	prelaunch
+native-final	restored	130	130	direct-rust	SIGINT_Started
+native-final	missing-guard	2	2	external	prelaunch
+native-final	missing-image	130	130	direct-rust	SIGINT_Started
+native-final	missing-retry	0	0	external	prelaunch
+native-final	low-budget	1	1	direct-rust	natural
+native-final	ini-guard	2	2	external	prelaunch
+native-final	ini	130	130	direct-rust	SIGINT_Started
+native-final	changed-init	0	0	external	prelaunch
+native-final	changed-guard	2	2	external	prelaunch
+native-final	changed-rust	130	130	direct-rust	SIGINT_Started
+native-final	changed-cpp	143	143	direct-cpp	SIGTERM_scene
+native-final	final	0	0	external	prelaunch
+native-final	final	130	130	direct-rust	SIGINT_Started

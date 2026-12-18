@@ -141,6 +141,8 @@ the update. All nine local gates passed. Independent review accepted the
 eleventh revision with the conservative reservations recorded in e851.
 [C16.01](docs/phase-5/c16-01-candidate.md) pins the two Release binaries,
 checks all 255 Truck files and verifies the ordered 219/32 frame split at startup.
+The startup guard rejects overlapping output paths and unexpected auxiliary
+inputs before creating a run directory.
 Full-length T07 training remains paused pending the remaining C16 checks.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared

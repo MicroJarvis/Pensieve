@@ -2,12 +2,13 @@
 # C16.01 only. Stop both production programs at startup. Keep every capture separate.
 set -euo pipefail
 set -C
+[[ $# == 1 ]] || { echo 'expected one new absolute output directory' >&2; exit 2; }
 tools=tools/c16-01
-archive="$PWD/artifacts/c16-01"
-run=${1:?new absolute output directory}
+archive="$(pwd -P)/artifacts/c16-01"
+run=$1
 truck="$archive/truck"
 fixture=fixtures/oracle/seed-config-step-v1/quality/default.json
-bash "$tools/check.sh" init "$run"
+bash "$tools/check.sh" init "$run" "$truck"
 
 # Link the read-only request inspection to this build's unique Release libraries.
 libs=()
@@ -25,7 +26,14 @@ while IFS= read -r arg; do env_args+=("$arg"); done < "$run/environment.txt"
 while IFS= read -r arg; do rust+=("$arg"); done < "$run/rust.argv"
 while IFS= read -r arg; do cpp+=("$arg"); done < "$run/cpp.argv"
 
-env -i "${env_args[@]}" "$run/probe" "${rust[@]:1}" > "$run/report" 2> "$run/probe.jsonl"
+if env -i "${env_args[@]}" "$run/probe" "${rust[@]:1}" > "$run/report" 2> "$run/probe.jsonl"; then
+    jq -es 'length==3 and .[0].event=="SetupAdmitted" and .[1].event=="Started" and
+        .[2]=={event:"Cancelled",after_steps:0}' "$run/probe.jsonl"
+else
+    rc=$?
+    cat "$run/probe.jsonl" >&2
+    exit "$rc"
+fi
 head -1 "$run/report" > "$run/effective.txt"
 tail -n +3 "$run/report" | cmp - "$run/frames.tsv"
 echo 'Rust release libraries: seed 42, interval 8, matching prepared digest and 251 frame rows'
@@ -103,6 +111,8 @@ for side in rust cpp; do
         echo 'Rust CLI: matching Started, cancelled at zero commits'
     else
         [[ $rc == 143 ]]
+        find "$run/cpp" -mindepth 1 -print | LC_ALL=C sort | \
+            cmp - <(printf '%s\n' "$run/cpp/config.json" "$run/cpp/scene_transform.json")
         jq -e --arg dir "$run" --arg truck "$truck" --slurpfile base "$fixture" '
             . == ($base[0] + {max_world_size:infinite, outlier_threshold:infinite,
                 output_dir_prefix:$dir, output_dir_name:"cpp", disable_viewer:true,

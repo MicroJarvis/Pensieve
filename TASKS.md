@@ -266,7 +266,8 @@ cargo run -p spirula-xtask -- verify
 
 - [ ] **C16 · 用 T07 候选二进制复核正式入口**
   - [C16.01 正式候选清单](docs/phase-5/c16-01-candidate.md)已核两端 Release、配置、原尺寸 Truck 及有序划分。
-    64 项准入检查符合预期，verify 9/9。后续分组、账本、预检、异常复验与 T07 准入包待验收。
+    首次返修在写前排除物理路径重叠及异常辅助对象，核原 64 项及[返修对照](docs/phase-5/c16-01/repair.tsv)，
+    verify 9/9，待同版复审。后续分组、账本、预检、异常复验与 T07 准入包待验收。
   - 对照 `TrainerCore.cpp`、`EngineTrainStep.cpp`。固定同一 Release SHA-256、FT0 输入和划分，按 C12
     对账无开关 4/48/300 步与 C15 分组。短程只筛查路径和数值。通过后按下方 `--steps 30000` 从零独立预检，
     收到第 3,000 个 `StepCommitted` 后受控取消并确认终态，只统计前 3,000 个连续提交步。

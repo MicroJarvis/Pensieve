@@ -1,0 +1,38 @@
+2026-12-18T23:56:20+0800
+PASS ft0-truck-medium-quality-v1 255 files 219/32 $ROOT/artifacts/c16-01-r2/accepted
+true
+Rust release libraries: seed 42, interval 8, matching prepared digest and 251 frame rows
+true
+Rust effective config: 252 fields match
+true
+C++ camera dump: 219 train, 32 held out by ordered complement
+PASS ft0-truck-medium-quality-v1 255 files 219/32 $ROOT/artifacts/c16-01-r2/accepted
+37812 $ROOT/target/release/spirula
+rust exit 130
+true
+Rust CLI: matching Started, cancelled at zero commits
+PASS ft0-truck-medium-quality-v1 255 files 219/32 $ROOT/artifacts/c16-01-r2/accepted
+37905 $ROOT/artifacts/c16-01/release/spirula
+tools/c16-01/startup.sh: line 68: 37905 Terminated: 15          env -i "${env_args[@]}" "${command_args[@]}" > "$run/$side.stdout" 2> "$run/$side.stderr"
+cpp exit 143
+true
+C++ effective config: 252 fields match
+8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf  $ROOT/target/release/spirula
+80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc  $ROOT/artifacts/c16-01/release/spirula
+67ab81e93bd0f5e9b78ef0f6175276b2d258b842a960fed7159c4369940ab4f6  $ROOT/artifacts/c16-01-r2/accepted/frames.tsv
+deaf97312722c73239da727df6009666c3a6c2b3ac04118919b8d3308018999d  $ROOT/artifacts/c16-01-r2/accepted/config.json
+2c4f06e8ddf61e18c61e66a269ed202dcb47bf0c04e57f9d2b4241284b643165  $ROOT/artifacts/c16-01-r2/accepted/effective.txt
+8509a2fab6d06a658d357c901fb7cc704040444985f0081b9ed1a662a2469f32  $ROOT/artifacts/c16-01-r2/accepted/cpp/config.json
+799ba79fc0e1414942240db1b22107a8c33339b7c4dcfe89017fc0b97d85765c  $ROOT/artifacts/c16-01-r2/accepted/environment.txt
+f2acb62e1e343c8f9023357a4d371f61e2696b1dd79b93680b5a1bc6e581fb84  $ROOT/artifacts/c16-01-r2/accepted/cpp.argv
+4d38c44d7f1ef98da5fbe04b6b81c68cfcf4d52b9122653b8071b7a417a7ce10  $ROOT/artifacts/c16-01-r2/accepted/rust.argv
+f1154380cd6154621fea546422fe30e93b08d68c3c82acc7fd1568ba307804fc  $ROOT/artifacts/c16-01-r2/accepted/train.txt
+bede9218fd3291b7fedf622429bbb8fd0324d6868866c897ef4b1bd14c4a631e  $ROOT/artifacts/c16-01-r2/accepted/eval.txt
+{"event":"SetupAdmitted","mode":null,"setup_peak_bytes":1334712742,"plan_digest":null,"prepared_digest":null,"after_steps":null}
+{"event":"Started","mode":"Gpu","setup_peak_bytes":null,"plan_digest":"dc743c99725bc9a0fcb8dcb9edff1ac8cf757ee77dce5d589253e8b419cf54f4","prepared_digest":"4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7","after_steps":null}
+{"event":"Cancelled","mode":null,"setup_peak_bytes":null,"plan_digest":null,"prepared_digest":null,"after_steps":0}
+true
+       2
+true
+       2
+2026-12-18T23:56:23+0800
