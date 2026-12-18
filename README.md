@@ -137,8 +137,11 @@ logits written by actual splits. All nine cases returned by the tenth review
 completed six steps and saved at their original budgets. With 20,034 high
 logits, the first reservation left four bytes at 6,005 MiB. Adding one more
 high logit exceeded that budget by eight bytes and stopped the step before
-the update. All nine local gates passed. Independent review is pending.
-Full-length T07 training remains paused.
+the update. All nine local gates passed. Independent review accepted the
+eleventh revision with the conservative reservations recorded in e851.
+[C16.01](docs/phase-5/c16-01-candidate.md) pins the two Release binaries,
+checks all 255 Truck files and verifies the ordered 219/32 frame split at startup.
+Full-length T07 training remains paused pending the remaining C16 checks.
 [FT1](docs/phase-5/ft1-input-split.md) routes configured `spirula train`
 through application to the native owner using real GPU capabilities, shared
 input/split identity and managed stage budgets. FT1 landed at `432dc0c`.

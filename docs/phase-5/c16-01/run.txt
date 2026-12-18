@@ -1,0 +1,114 @@
+[artifacts/c16-01/logs/version.log]
+2026.10.16 (9a24f09)
+[artifacts/c16-01/logs/accepted.log]
+PASS ft0-truck-medium-quality-v1 255 files 219/32 $ROOT/artifacts/c16-01/accepted
+Rust release libraries: seed 42, interval 8, matching prepared digest and 251 frame rows
+Rust effective config: 252 fields match
+C++ camera dump: 219 train, 32 held out by ordered complement
+PASS ft0-truck-medium-quality-v1 255 files 219/32 $ROOT/artifacts/c16-01/accepted
+68271 $ROOT/target/release/spirula
+rust exit 130
+Rust CLI: matching Started, cancelled at zero commits
+PASS ft0-truck-medium-quality-v1 255 files 219/32 $ROOT/artifacts/c16-01/accepted
+68365 $ROOT/artifacts/c16-01/release/spirula
+cpp exit 143
+C++ effective config: 252 fields match
+8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf  $ROOT/target/release/spirula
+80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc  $ROOT/artifacts/c16-01/release/spirula
+67ab81e93bd0f5e9b78ef0f6175276b2d258b842a960fed7159c4369940ab4f6  $ROOT/artifacts/c16-01/accepted/frames.tsv
+4ce2698a0832054ee4bfa33cab8739e646c5fc79d1ad4bb4410fbc1c12504661  $ROOT/artifacts/c16-01/accepted/config.json
+e6ea4405c8ce1ce85e0de78a440edf407f4d7a295aaf9eb1da8c4fdf7c013dde  $ROOT/artifacts/c16-01/accepted/effective.txt
+9ab18c4a8cd5ae83624809c6f46c6bd08e55d57aa3b836a6cb7112744fcf1b3e  $ROOT/artifacts/c16-01/accepted/cpp/config.json
+799ba79fc0e1414942240db1b22107a8c33339b7c4dcfe89017fc0b97d85765c  $ROOT/artifacts/c16-01/accepted/environment.txt
+8290daa6d876a10c119a169774e6712512feb2fdbcd60dee10b99461af77a7ea  $ROOT/artifacts/c16-01/accepted/cpp.argv
+75736fce6cdbe67c856bcbb805a543513336c4f42a26e2b258fe111437e3fd7a  $ROOT/artifacts/c16-01/accepted/rust.argv
+[artifacts/c16-01/accepted/environment.txt]
+HOME=$HOME
+PATH=/usr/bin:/bin
+LC_ALL=C
+[artifacts/c16-01/accepted/rust.argv]
+$ROOT/target/release/spirula
+train
+--dataset
+$ROOT/artifacts/c16-01/truck
+--config
+$ROOT/artifacts/c16-01/accepted/config.json
+--steps
+30000
+--seed
+42
+--eval-mode
+interval
+--eval-interval
+8
+--memory-budget-mib
+4096
+[artifacts/c16-01/accepted/cpp.argv]
+$ROOT/artifacts/c16-01/release/spirula
+train
+3dgs
+--data
+$ROOT/artifacts/c16-01/truck
+--num-iterations
+30000
+--max-steps
+30000
+--steps-per-save
+2000
+--eval-mode
+interval
+--eval-interval
+8
+--disable-viewer
+--output-dir-prefix
+$ROOT/artifacts/c16-01/accepted
+--output-dir-name
+cpp
+[artifacts/c16-01/accepted/config.json]
+{
+  "schema_version": 1,
+  "preset": "3dgs",
+  "quality": "medium",
+  "max_steps": 30000,
+  "steps_per_save": 2000,
+  "disable_viewer": true,
+  "output_dir_prefix": "$ROOT/artifacts/c16-01/accepted",
+  "output_dir_name": "rust"
+}
+[artifacts/c16-01/accepted/rust.stdout]
+{"event":"SetupAdmitted","setup_peak_bytes":1334712736,"allowed_host_bytes":4294967296,"allowed_device_bytes":4294967296,"prepared_input_bytes":81135428,"plan_config_bytes":47896,"outer_config_bytes":2291,"model_initialization_peak_bytes":238881185,"model_retained_bytes":236000000,"optimizer_retained_bytes":484000512,"lifecycle_retained_bytes":488000576,"sampler_peak_bytes":17584,"trace_sink_bytes":14464,"level1_packed_retained_bytes":240441656,"level1_packed_candidate_bytes":240441656,"level1_packed_peak_bytes":481033840,"fp32_full_capacity_buffers_retained":true,"logical_cap_max":1000000,"allocated_capacity":1000000,"growth_disabled_q1_physical_fit":false}
+{"event":"Started","contract":"native-owner-session-bridge-v5","plan_digest":"123724251819b935542d092ff7e55df3a2524ec5796487eaa6ec3513c05cfa26","prepared_digest":"4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7","max_steps":30000,"mode":"Gpu","proj_bwd_optim_requested":"fused","proj_bwd_optim_executed":"explicit-split-projection-bwd-optim","proj_bwd_optim_note":"requested fused=true (reference FPBO); executed explicit split projection-bwd then optim"}
+{"event":"Cancelled","after_steps":0}
+[artifacts/c16-01/accepted/cpp.stdout]
+设备：
+  * [0] Apple M5 Max (integrated, 65536 MB)
+警告： '$ROOT/artifacts/c16-01/truck/images/000002.jpg' 是 979x546，但其相机记为 1957x1091。将以 979x546 训练。该组合的后续消息不再输出。
+相机：219（拆分后 219），初始点：136029（train_frame_scale=5.161）
+评估：此构建不含推理层（SS_BUILD_SAM），因此不计算 LPIPS；reference/python/eval_lpips.py 可为 --save-eval-images 写出的图像评分。
+输出文件夹：$ROOT/artifacts/c16-01/accepted/cpp
+[artifacts/c16-01/cases.UIcGtvEY/replace.log]
+images/000001.jpg: FAILED
+shasum: WARNING: 1 computed checksum did NOT match
+REJECT before launch: Truck SHA
+2026-12-18T22:35:06+08:00 g-baseline rc=0 elapsed=8.639
+2026-12-18T22:40:10+08:00 g-cli rc=0 elapsed=18.075
+2026-12-18T22:40:19+08:00 g-render rc=0 elapsed=8.810
+2026-12-18T22:40:20+08:00 g-fmt rc=0 elapsed=0.957
+2026-12-18T22:40:29+08:00 g-check rc=0 elapsed=8.432
+test native_owner_refinement::tests::configured_refinement_power_holdout_strict_abs_2e5 ... ignored, open: fixed Metal reference differs from CPU powf at absolute 2e-5
+2026-12-18T22:47:53+08:00 g-workspace rc=0 elapsed=444.781
+2026-12-18T22:47:58+08:00 g-clippy rc=0 elapsed=4.651
+fixtures: ok (317 files verified; 13 format checks)
+docs: ok (75 features, 185 files, 1244 links, 26 error codes)
+policy: ok (9 members, 19 path edges, 0 optional features, combinations [default], rustc host [aarch64-apple-darwin], gate --target [aarch64-apple-darwin])
+reference baseline: source identity ok (1837 files; 9a24f09927944a795e7ba1bd8243a625bf419479; build/binary not certified)
+test native_owner_refinement::tests::configured_refinement_power_holdout_strict_abs_2e5 ... ignored, open: fixed Metal reference differs from CPU powf at absolute 2e-5
+verify: ok (9 checks passed in 477.7s)
+2026-12-18T22:55:56+08:00 g-verify rc=0 elapsed=478.102
+docs: ok (75 features, 186 files, 1258 links, 26 error codes)
+2026-12-18T22:55:57+08:00 g-docs rc=0 elapsed=0.413
+artifacts/c16-01/logs/g-workspace.log passed 1916 failed 0 ignored 1
+artifacts/c16-01/logs/g-verify.log passed 1916 failed 0 ignored 1
+artifacts/c16-01/logs/g-cli.log passed 23 failed 0 ignored 0
+artifacts/c16-01/logs/g-render.log passed 7 failed 0 ignored 0
+docs: ok (75 features, 186 files, 1264 links, 26 error codes)

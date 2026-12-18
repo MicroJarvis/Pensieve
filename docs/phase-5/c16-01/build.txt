@@ -1,0 +1,68 @@
+2026-12-18T22:50:40+0800
+$ROOT
+ProductName:		macOS
+ProductVersion:		27.3
+BuildVersion:		26C62
+Apple M5 Max
+68719476736
+rustc 1.99.0 (b940084d7 2026-09-28)
+binary: rustc
+commit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4
+commit-date: 2026-09-28
+host: aarch64-apple-darwin
+release: 1.99.0
+LLVM version: 23.1.1
+cargo 1.99.0 (5f94df478 2026-08-27)
+release: 1.99.0
+commit-hash: 5f94df4789f005f9a352888e8355ffc645b7ed0e
+commit-date: 2026-08-27
+host: aarch64-apple-darwin
+os: Mac OS 27.3.0 [64-bit]
+cmake version 4.3.0
+
+Apple clang version 21.0.0 (clang-2100.5.3.3)
+Target: arm64-apple-darwin27.3.0
+Thread model: posix
+InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin
+1.13.2.git.kitware.jobserver-pipe-1
+78db38d68dde4904f4a7a9cae2dfd0ef47f5f00e2ec88462b0f24d85ac610586  $HOME/.cache/uv/archive-v0/DCu61NGd9iH_db9JKU9Wk/bin/ninja
+b654e13463c1d1a7958494742f68a29a16ccd3d8d7b26a5e3e0fc22c34d18a8b  $HOME/Projects/spirula-studio/build/slang-2026.12.1-macos-aarch64/bin/slangc
+4dc79d300904e9584f06cf2ad1b927d53add9486183e306ab020c9eae0824f87  $HOME/Projects/spirula-studio/build/MoltenVK-1.4.2-macos/MoltenVK/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a
+287f9f6060e22fdcd28cb4c53e6ea56054bf368be9618bed9cabc76eb9b62294  /opt/homebrew/opt/libomp/lib/libomp.a
+0c2d1a7dffa9727e074befbde948a8bf517dbbf877c1b4f5ff8c068fe5c0914e  /usr/bin/c++
+766f9f2af9532c0faa17f3ee904e77c3edc501bd51ba8b10e6fd38c7666b9972  /opt/homebrew/bin/cmake
+fc7aa5077deca8abc0651f329e8ec1d968f520e996a93b428f9935014362b382  $HOME/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin/cargo
+dd6f58440b3418aa9157ae3f05d71eecff741ca41bc4eec120e7e8f2d933b9a0  $HOME/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin/rustc
+9a24f09927944a795e7ba1bd8243a625bf419479 f051b7b06f0447c26b823a73591024b94fe43a88
+4ac93a3f289d3230dcde94f99ae922abbbc37a0d 30237623b591dbe9d22d04f6ac20e432c3055721 53c538e7f95119770b48c4d28d8a29261ebdac68
+100644 blob aea0500d300ed24f45402d390f51718cc92bb559	Cargo.lock
+100644 blob 70ba3e46b8ec7c7511f23b20e0cc157bd8cbf52b	Cargo.toml
+040000 tree 1f48f23bdea2147c7f1347d382276fd5afb9256a	crates
+040000 tree 761c4bb5b3908755a71160b818fe73f14cd15d19	fixtures
+040000 tree f4f98ab819a1c160db578f4f0eb87d9fd6d9ad43	tools/xtask
+227 Rust dependency entries under worktree
+b50b33fb53038393b8fb5d13e911bd37e150781d1b85a6ad39dbb14d1e3480a6  $ROOT/artifacts/c16-01/release/vk_shaders_embedded.cpp
+CMAKE_BUILD_TYPE:STRING=Release
+CMAKE_CXX_FLAGS_RELEASE:STRING=-O3 -DNDEBUG
+CMAKE_MAKE_PROGRAM:UNINITIALIZED=$HOME/.cache/uv/archive-v0/DCu61NGd9iH_db9JKU9Wk/bin/ninja
+SS_BACKEND:STRING=vulkan
+SS_BUILD_GUI:BOOL=OFF
+SS_BUILD_SAM:BOOL=OFF
+SS_BUILD_SFM:BOOL=OFF
+SS_FONT_CJK:STRING=none
+SS_MOLTENVK_DIR:PATH=$HOME/Projects/spirula-studio/build/MoltenVK-1.4.2-macos
+SS_SLANGC:FILEPATH=$HOME/Projects/spirula-studio/build/slang-2026.12.1-macos-aarch64/bin/slangc
+80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc  artifacts/c16-01/bin/cpp/spirula
+8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf  artifacts/c16-01/bin/rust/spirula
+8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf  target/release/spirula
+80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc  artifacts/c16-01/release/spirula
+5d5e5c896105c13659ec8ed3e513e6d94c71aa43766394b59812cd97a7d7832b  Cargo.toml
+514a1f6ceb87afb61085d30c60a78f433238c0b534d7e6b5202a3d1ff1be23df  Cargo.lock
+d9a93766320a2f57fb4e64c73f883ca393f27eaa19d71676c767513a8b99fa3a  artifacts/c16-01/release/CMakeCache.txt
+677431117d8c493404b7a83d6ae5b2249ba6d69d735af1959c383a912ced20e8  artifacts/c16-01/release/compile_commands.json
+5bc058541923ae81fe18f17205ef72cbfa6d9ab878fea50edbd998914e4eb046  artifacts/c16-01/logs/source.log
+0012e046b9732801e6e16eb2784716bcd3ecc722c5b01da0be20e9e6a22e04e9  artifacts/c16-01/logs/cpp-configure.log
+7c5e5b5d14fcc679195f8e5f0f688bc7eaa8d7e7c2f86d9651b01112e34e8169  artifacts/c16-01/logs/cpp-build.log
+72996d298276d2c9c767df8a8a255c11dd72c07d7e4d4bbb987ad8279fd1aee6  artifacts/c16-01/logs/rust-build.log
+39d77f80bf4cf4a7ac558556ace75f307b5a6a742f858662b53f46ab9dd5dbbe  artifacts/c16-01/logs/g-baseline.log
+PASS

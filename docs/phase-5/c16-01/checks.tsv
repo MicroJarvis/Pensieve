@@ -1,0 +1,65 @@
+case	expected	actual	stage	message
+original	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $CASES/source
+isolated	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $CASES/run
+replace	2	2	prelaunch	REJECT before launch: Truck SHA
+missing	2	2	prelaunch	REJECT before launch: file set
+symlink	2	2	prelaunch	REJECT before launch: nonregular input
+restored	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $CASES/run
+extra	2	2	prelaunch	REJECT before launch: file set
+mutate-000251.jpg	2	2	prelaunch	REJECT before launch: Truck SHA
+mutate-images.bin	2	2	prelaunch	REJECT before launch: Truck SHA
+mutate-cameras.bin	2	2	prelaunch	REJECT before launch: Truck SHA
+mutate-points3D.bin	2	2	prelaunch	REJECT before launch: Truck SHA
+mutate-project.ini	2	2	prelaunch	REJECT before launch: Truck SHA
+frame-1d	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-251d	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-1s-000002-000001-	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-1s-train-eval-	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-1s-979-978-	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-1s-546-547-	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-field-2	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-field-3	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+frame-field-4	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+reordered	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+duplicate	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+swapped-groups	2	2	prelaunch	REJECT before launch: SHA $CASES/run/frames.tsv
+config-29999	2	2	prelaunch	REJECT before launch: config
+config-30001	2	2	prelaunch	REJECT before launch: config
+config-1999	2	2	prelaunch	REJECT before launch: config
+config-2001	2	2	prelaunch	REJECT before launch: config
+config-high	2	2	prelaunch	REJECT before launch: config
+config-false	2	2	prelaunch	REJECT before launch: config
+config-q0	2	2	prelaunch	REJECT before launch: config
+missing-config	2	2	prelaunch	REJECT before launch: config.json
+SPIRULA_GPU_Q1_CHAIN	2	2	prelaunch	REJECT before launch: environment
+SPIRULA_GPU_APPEARANCE_FORWARD	2	2	prelaunch	REJECT before launch: environment
+SPIRULA_GPU_APPEARANCE_VJP	2	2	prelaunch	REJECT before launch: environment
+SPIRULA_GPU_FUSION	2	2	prelaunch	REJECT before launch: environment
+SPIRULA_RESIDENT_LEVEL1	2	2	prelaunch	REJECT before launch: environment
+SPIRULA_GPU_STAGE_TIMING	2	2	prelaunch	REJECT before launch: environment
+SS_DUMP_CAMERAS	2	2	prelaunch	REJECT before launch: environment
+WGPU_BACKEND	2	2	prelaunch	REJECT before launch: environment
+rust-29999	2	2	prelaunch	REJECT before launch: Rust argv
+rust-30001	2	2	prelaunch	REJECT before launch: Rust argv
+rust-7	2	2	prelaunch	REJECT before launch: Rust argv
+rust-9	2	2	prelaunch	REJECT before launch: Rust argv
+rust-train-native-owner	2	2	prelaunch	REJECT before launch: Rust argv
+rust-wrong-path	2	2	prelaunch	REJECT before launch: Rust argv
+cpp-29999	2	2	prelaunch	REJECT before launch: C++ argv
+cpp-30001	2	2	prelaunch	REJECT before launch: C++ argv
+cpp-7	2	2	prelaunch	REJECT before launch: C++ argv
+cpp-9	2	2	prelaunch	REJECT before launch: C++ argv
+cpp-train-native-owner	2	2	prelaunch	REJECT before launch: C++ argv
+cpp-wrong-path	2	2	prelaunch	REJECT before launch: C++ argv
+rust-41	2	2	prelaunch	REJECT before launch: Rust argv
+rust-4095	2	2	prelaunch	REJECT before launch: Rust argv
+rust-4097	2	2	prelaunch	REJECT before launch: Rust argv
+occupied	2	2	prelaunch	REJECT before launch: occupied rust
+retry	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $CASES/run
+binary-original	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $CASES/mirror-run
+missing-rust	2	2	prelaunch	REJECT before launch: executable
+binary-rust	2	2	prelaunch	REJECT before launch: SHA $CASES/mirror/target/release/spirula
+missing-cpp	2	2	prelaunch	REJECT before launch: executable
+binary-cpp	2	2	prelaunch	REJECT before launch: SHA $CASES/mirror/artifacts/c16-01/release/spirula
+binary-restored	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $CASES/mirror-run
+original-again	0	0	prelaunch	PASS ft0-truck-medium-quality-v1 255 files 219/32 $CASES/final

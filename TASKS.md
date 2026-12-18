@@ -5,7 +5,7 @@
 `docs/agent/feature-definition-of-done.md`。保留现有九个 crate、公开契约、CPU 参考、fixture 与差分容差。
 架构蓝图仍是提案，不预设新 crate、trait 或资源模型。
 
-**C14 已验收，C15 第十一轮候选通过本地门禁，待独立复审。** T07 暂停。后续顺序为 C16 → T07 → T08–T32。
+**C15 第十一轮按 e851 复判通过，C16.01 候选清单待同版独审。** T07 暂停。后续顺序为 C16 → T07 → T08–T32。
 这里的 P0–P8 仅指[计算架构提案](docs/research/rust-training-compute-architecture.md)第十章的优先级。
 本清单安排验证顺序，未批准新接口，也未改变项目阶段。
 
@@ -265,6 +265,8 @@ cargo run -p spirula-xtask -- verify
     `cargo test -p spirula-gpu --test resource_lifecycle_synthetic`。
 
 - [ ] **C16 · 用 T07 候选二进制复核正式入口**
+  - [C16.01 正式候选清单](docs/phase-5/c16-01-candidate.md)已核两端 Release、配置、原尺寸 Truck 及有序划分。
+    64 项准入检查符合预期，verify 9/9。后续分组、账本、预检、异常复验与 T07 准入包待验收。
   - 对照 `TrainerCore.cpp`、`EngineTrainStep.cpp`。固定同一 Release SHA-256、FT0 输入和划分，按 C12
     对账无开关 4/48/300 步与 C15 分组。短程只筛查路径和数值。通过后按下方 `--steps 30000` 从零独立预检，
     收到第 3,000 个 `StepCommitted` 后受控取消并确认终态，只统计前 3,000 个连续提交步。
