@@ -1,5 +1,7 @@
 """CPU short-window admission. Capacities are inclusive, in bytes."""
 import csv
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import struct
@@ -22,18 +24,91 @@ CONTRACT_SHA = "ac58eded8e17d0652554bb30992e1af33e44fbe9d1e5da88a0fd8a9e165c756d
 GROUPS = ("B1", "B2", "V1", "V2", "V3", "V4", "V5", "V6", "V3S", "V5S")
 
 
+# Each owning operation provides a fixed-size sink. Nested file exits
+# propagate the original exception while reporting independent close errors.
+_failure_sink = ContextVar('failure_sink', default=None)
+
+
+@contextmanager
+def reporting(sink):
+    token = _failure_sink.set(sink)
+    try:
+        yield
+    finally:
+        _failure_sink.reset(token)
+
+
+def error_number(error):
+    try:
+        number = error.errno if isinstance(error, OSError) else None
+        if type(number) is int and -2**31 <= number < 2**31:
+            return number
+    except BaseException:
+        pass
+    return None
+
+
+def report(error, action):
+    sink = _failure_sink.get()
+    if sink is not None:
+        sink.fail(error, action)
+
+
+def perform(action, function, *args, **kwargs):
+    try:
+        return function(*args, **kwargs)
+    except BaseException as error:
+        report(error, action)
+        raise
+
+
+@contextmanager
+def managed(resource, closer=None):
+    close = resource.close if closer is None else closer
+    try:
+        yield resource
+    except BaseException as primary:
+        report(primary, 'operation')
+        try:
+            close()
+        except BaseException as later:
+            report(later, 'close')
+            if _failure_sink.get() is None:
+                try:
+                    BaseException.add_note(primary, 'close errno='+str(error_number(later)))
+                except BaseException:
+                    pass
+        raise
+    else:
+        perform('close', close)
+
+
+def opened(path, mode, **kwargs):
+    kwargs.setdefault('buffering', 8192)
+    return managed(perform('open', path.open, mode, **kwargs))
+
+
 def bounded(path, maximum):
-    if path.stat().st_size > maximum:
-        raise ValueError(f"oversized {path.name}")
-    with path.open("rb", buffering=0) as file:
-        data = file.read(path.stat().st_size)
-    if len(data) != path.stat().st_size:
-        raise ValueError(f"unstable {path.name}")
+    info = perform('stat', path.stat)
+    length = info.st_size
+    if not 0 <= length <= maximum:
+        raise ValueError(f'oversized {path.name}')
+    with opened(path, 'rb', buffering=0) as file:
+        if isinstance(path, Path):
+            def matches(current):
+                return (os.path.samestat(info, current) and current.st_size == length
+                        and current.st_mtime_ns == info.st_mtime_ns)
+            if not matches(perform('stat', os.fstat, file.fileno())):
+                raise ValueError(f'unstable {path.name}')
+        data = perform('read', file.read, length)
+        if len(data) != length or (isinstance(path, Path) and
+                (not matches(perform('stat', os.fstat, file.fileno())) or not matches(perform('stat', path.stat)))):
+            raise ValueError(f'unstable {path.name}')
     return data
 
 
 def signed_rows(name):
-    signatures = {'layers.tsv': 'ca12deb10ab131bd24a0e75500fcb5dc91c46d339177b77411bf8ddc7623c140', 'reserves.tsv': 'a72b78cea88b489470dce64857c4b28413dd8b07cda4ff9aab9c524bfaab3611', 'branches.tsv': '7d212bd14f855173ef973b68dd32c81c4cc695ccd19c9bea18b2d9e3e0a754ee', 'volumes.tsv':'ad226933c5c106897e9a6f8e9750ea065c0132786d3ea1660f3cc403734a5cea'}
+    signatures = {'layers.tsv': 'ca12deb10ab131bd24a0e75500fcb5dc91c46d339177b77411bf8ddc7623c140', 'reserves.tsv': '5122e94437ade94053b00a9b9ca68aa944b02f0035c472d90a8127ccfabc3388', 'branches.tsv': '796dcf9c70772fcdbb99bef254548ad04be51c571d4b30c106825ab2da3158c1', 'volumes.tsv':'ad226933c5c106897e9a6f8e9750ea065c0132786d3ea1660f3cc403734a5cea'}
     raw = bounded(CONTRACT.with_name(name), 16384)
     if hashlib.sha256(raw).hexdigest() != signatures[name]:
         raise ValueError(name + " identity")
@@ -109,10 +184,10 @@ def check_object(name, size, align, slots):
 
 def fingerprint(path):
     result = hashlib.sha256()
-    with path.open('rb', buffering=0) as source:
+    with opened(path, 'rb', buffering=0) as source:
         block = bytearray(262143)
         check_object('launcher_digest', 1, 1, block.__alloc__())
-        while n := source.readinto(block):
+        while n := perform('read', source.readinto, block):
             result.update(memoryview(block)[:n])
     return result.hexdigest()
 
@@ -294,28 +369,31 @@ def preflight(root):
 
 def vectors(root):
     runtime(root)
-    with (root / "capacity.csv").open("x") as out:
+    with opened(root / "capacity.csv", "x") as out:
         writer = csv.writer(out)
-        writer.writerow(("mode", "item", "bytes", "running", "remaining"))
+        perform('write', writer.writerow, ("mode", "item", "bytes", "running", "remaining"))
         for mode in ("control", "layout"):
             total = 0
             for key, size in ROWS.items():
                 total += size
-                writer.writerow((mode, key, size, total, K-total))
-    with (root / "edges.csv").open("x") as out:
+                perform('write', writer.writerow, (mode, key, size, total, K-total))
+        perform('flush', out.flush)
+    with opened(root / "edges.csv", "x") as out:
         writer = csv.writer(out)
-        writer.writerow(("other", "size", "unit", "pass"))
+        perform('write', writer.writerow, ("other", "size", "unit", "pass"))
         for other in (0, sum(ROWS.values()), K, K+1, 1 << 64):
             for size in (K-other-1, K-other, K-other+1, 0, 1, 1 << 64):
-                writer.writerow((other, size, 1, int(admits(other, size))))
+                perform('write', writer.writerow, (other, size, 1, int(admits(other, size))))
         for size in (8*PAGE, 9*PAGE, 9*PAGE+1, 10*PAGE):
-            writer.writerow((4294819840, size, PAGE, int(admits(4294819840, size, PAGE))))
-    with (root / "physical.csv").open("x") as out:
+            perform('write', writer.writerow, (4294819840, size, PAGE, int(admits(4294819840, size, PAGE))))
+        perform('flush', out.flush)
+    with opened(root / "physical.csv", "x") as out:
         writer = csv.writer(out)
-        writer.writerow(("old", "new", "delta", "pass"))
+        perform('write', writer.writerow, ("old", "new", "delta", "pass"))
         for old, new in ((0, 512), (0, 513), (256, 256), (256, 257), (0, 1)):
             for delta in (32, 33):
-                writer.writerow((old, new, delta, int(capacity(ROWS, old+new, delta))))
+                perform('write', writer.writerow, (old, new, delta, int(capacity(ROWS, old+new, delta))))
+        perform('flush', out.flush)
     for key, (width, count, _) in OBJECTS.items():
         for size, slots in ((width + 1, count), (width, count + 1)):
             try:

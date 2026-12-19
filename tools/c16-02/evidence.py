@@ -163,7 +163,7 @@ def counters(lines, branch):
     stops = int(last['stops'])
     points = lines[2:2+stops]
     stats = lines[2+stops]
-    require(branch['contract']=='5' and 'base0' in stats and all('point' in p for p in points), 'parent statistics')
+    require(branch['contract']=='6' and 'base0' in stats and all('point' in p for p in points), 'parent statistics')
     writes = 0
     for p in points:
         writes += p['sent']=='1'
@@ -179,7 +179,7 @@ def counters(lines, branch):
         base, rem, adj = (int(stats[key+str(i)]) for key in ('base','rem','adj'))
         if branch['stats']=='short':
             require(reads <= rem <= 17*reads and seen == 17*base+rem < 2**64
-                    and 0 <= adj <= seen-reads-base+int(stats['sintr']), 'short conservation')
+                    and 0 <= adj < 2**31, 'short conservation')
         else:
             require(base == rem == adj == 0, 'short branch')
         total += base+adj
@@ -187,6 +187,15 @@ def counters(lines, branch):
     windows = branch['windows'] != 'none'
     pieces = lines[3+stops: -5-int(branch['expected']!='accepted')]
     require(len(pieces)==7*windows and all('tail' in p for p in pieces), 'full tail witness')
+
+
+def pause_check(begin, first, marks, err):
+    scan, order = int(first['ns']), int(first['order'])
+    cutoff = begin + 150000000
+    require(0 <= begin <= scan <= int(first['at']) < 2**64 and cutoff < 2**64, 'scan order')
+    require(scan >= cutoff or first['err']=='0', 'congest pause stderr')
+    for serial, stamp in ((marks['err_eof'],err['eof']), (err['order'],err['at'])):
+        require(not (0 < int(serial) < order and int(stamp) < cutoff), 'congest pause stderr')
 
 
 def first_error(directory, lines, fault, generation):
@@ -239,6 +248,8 @@ def first_error(directory, lines, fault, generation):
     for point in points:
         q=int(point['order'])
         require((events[q-2][1] if q>1 else begin)<=int(point['ns'])<=int(point['at']),'scan order')
+    if fault=='congest' and points:
+        pause_check(begin, points[0], marks, err)
     if fault=='tail-first':
         require(max(order.index('out'),order.index('err'))<order.index('wait'), 'tail order')
     if fault=='status-first':
@@ -554,6 +565,7 @@ def context(pre):
     return sha(encode(pre)).encode('ascii')
 
 
+@semantics.work_scope()
 def validate(root,folder,start,received,original,checked_build=None):
     budget.role_limits(original)
     pre=read(folder/'pending',8192)
@@ -588,6 +600,10 @@ def validate(root,folder,start,received,original,checked_build=None):
     require(role==dict(role='P',argc='5',env='0',run=str(generation),target=args[1],attempted=attempted), 'actual role')
     require(('owner.proof' in folder.files)==(branch['proof']!='forbidden'),'proof applicability')
     require(('owner.state' in folder.files)==(branch['handshake']!='absent'),'handshake applicability')
+    if fault=='short':
+        declared = dict(object_rows(folder/'objects.tsv'))
+        require(declared['launcher_log']==(1,1,len(folder.files['parent.log'])), 'object launcher_log')
+        del declared
     verify(folder,receipt['status'],receipt['pid'],fault,mode,generation)
     check_objects(root,folder,pre)
     require(branch['expected'] in TERMINALS,'non-closable')
@@ -604,6 +620,7 @@ def record(path, limit=16384):
     return obj
 
 
+@semantics.work_scope()
 def chain(root, registry, through, original):
     runtime=budget.runtime(root)
     previous=None
@@ -701,6 +718,7 @@ def claim(batch,registry):
     return {k:batch[k] for k in ('id','authority','root','instance','grant')} | {'registry':str(registry)}
 
 
+@semantics.work_scope()
 def visible(root,registry,through,original,finished=False):
     batch,previous=chain(root,registry,through,original)
     present={p.name for p in registry.iterdir()}
@@ -722,6 +740,7 @@ def visible(root,registry,through,original,finished=False):
     return batch,previous
 
 
+@semantics.work_scope()
 def judge(root,directory,registry,seal,original,controlled=False):
     number=int(directory.name.split('-',1)[0])
     batch,previous=phase(root,registry,number,original,seal==root/'pending')

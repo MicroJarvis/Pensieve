@@ -1,5 +1,8 @@
 """Acceptance predicates shared by the launcher and offline reader."""
 import hashlib
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import re
 import struct
@@ -271,6 +274,198 @@ def supplement(folder,source):
     return fields
 
 
+FLOW_STEPS = 65536
+ENTRY_STEPS = 126 * 2 * FLOW_STEPS
+BATCH_STEPS = 2751 * 2 * FLOW_STEPS
+_entry = ContextVar('entry', default=None)
+_batch = ContextVar('batch', default=None)
+
+
+class Interrupted(ValueError):
+    def __init__(self, generation, stream, cut, used, limit, reason):
+        super().__init__('short resource interrupted')
+        self.add_note(f'generation={generation} stream={stream} cut={cut} used={used} limit={limit} reason={reason}')
+
+
+class Work:
+    __slots__ = ('limit','used','start','last','deadline','generation','stream','cut','depth')
+
+    def __init__(self, limit, seconds, generation=0, stream='batch'):
+        self.limit = limit
+        self.used = self.cut = self.depth = 0
+        self.generation, self.stream = generation, stream
+        self.start = self.last = self.now()
+        self.deadline = self.start + seconds*1000000000
+        if self.deadline >= 2**64:
+            self.stop('clock overflow')
+
+    def stop(self, reason):
+        raise Interrupted(self.generation, self.stream, self.cut, self.used, self.limit, reason)
+
+    def now(self):
+        try:
+            stamp = time.monotonic_ns()
+        except (Exception, KeyboardInterrupt):
+            self.stop('clock unavailable')
+        if type(stamp) is not int or not 0 <= stamp < 2**64:
+            self.stop('clock domain')
+        return stamp
+
+    def step(self, cut):
+        self.cut = cut
+        now = self.now()
+        for scope in (self, _entry.get(), _batch.get()):
+            if scope is None:
+                continue
+            scope.generation, scope.stream, scope.cut = self.generation, self.stream, cut
+            if not scope.last <= now < scope.deadline:
+                scope.stop('deadline')
+            if scope.used >= scope.limit:
+                scope.stop('steps')
+            scope.last = now
+            scope.used += 1
+
+
+@contextmanager
+def work_scope(batch=False, existing=None):
+    slot = _batch if batch else _entry
+    current = slot.get()
+    if current is not None:
+        yield current
+        return
+    work = existing or (Work(BATCH_STEPS,1800) if batch else Work(ENTRY_STEPS,120))
+    token = slot.set(work)
+    try:
+        yield work
+    finally:
+        slot.reset(token)
+
+
+def segment_upper(size, minimum, blocks, quotient):
+    """Largest possible limited-write count, or -1 for an empty family."""
+    if not 1 <= minimum <= min(16384,size) or not 1 <= blocks <= size-minimum+1:
+        return -1
+    remainder = size - 17*quotient
+    if not blocks <= remainder <= 17*blocks or not 0 <= quotient <= 963*blocks:
+        return -1
+    if quotient == 0:
+        return 0 if minimum <= 17 else -1
+    # Put a longest block last. Its quotient either just meets the LF
+    # lower bound, or exceeds it. A top quotient leaves at most 13 bytes.
+    floor = max(1, (minimum-1)//17)
+    best = -1
+    for exact in (True,False):
+        if not exact and floor == 963:
+            continue
+        rest = quotient-floor if exact else quotient
+        if rest < 0:
+            continue
+        first = (rest+962)//963 + int(exact)
+        last = min(blocks, quotient-floor+int(exact), (rest+961)//962+int(exact))
+        for long_count in range(first,last+1):
+            if exact:
+                top = int(floor==963) + max(0,rest-962*(long_count-1))
+                extra = max(0,minimum-17*floor-1)
+            else:
+                top = max(int(floor==962),quotient-962*long_count)
+                extra = 0
+            short_count = blocks-long_count
+            low = max(long_count+extra, remainder-17*short_count)
+            high = min(17*long_count-4*top, remainder-short_count)
+            if low <= high:
+                best = max(best, 17*quotient + high-17*long_count)
+    return best
+
+
+def joint_partition(segments, reads, base, actual, work):
+    # All attainable count intervals have the same lower endpoint (base).
+    # A branch may use only the upper endpoint of its own block assignment.
+    count = len(segments)
+    if reads == count:
+        expected = upper = 0
+        for pos,(size,minimum) in enumerate(segments):
+            work.step(pos)
+            check(minimum <= size <= 16384, 'read partition')
+            expected += (size-1)//17
+            upper += max(0,size-17)
+        check(expected == base, 'short partition base')
+        return actual <= upper
+    suffix = [None]*(count+1)
+    suffix[count] = (0,0,0,0)
+    for pos in reversed(range(count)):
+        work.step(pos)
+        size,minimum = segments[pos]
+        low = (size+16383)//16384
+        high = size-minimum+1
+        few,many,remaining,maximum = suffix[pos+1]
+        suffix[pos] = (few+low,many+high,remaining+size,maximum+(size-low)//17)
+    # No recursion, history or byte-sized tables. Each stack frame contains
+    # the residual targets, the next block count and the quotient cursor.
+    stack = []
+    def push(left, target, needed):
+        pos = len(stack)
+        work.step(pos)
+        size,minimum = segments[pos]
+        few,many,_,_ = suffix[pos+1]
+        first = max((size+16383)//16384,left-many)
+        last = min(size-minimum+1,left-few)
+        stack.append([left,target,needed,first,last,None,None])
+        work.depth = max(work.depth,len(stack))
+    if not count:
+        return False
+    push(reads,base,actual)
+    while stack:
+        pos = len(stack)-1
+        frame = stack[pos]
+        left,target,needed,k,last,trial,high = frame
+        size,minimum = segments[pos]
+        if k > last:
+            work.step(pos)
+            stack.pop()
+            continue
+        if trial is None:
+            work.step(pos)
+            _,_,tail,maximum = suffix[pos+1]
+            rest = left-k
+            low = max(0,(size+16)//17-k,target-min(maximum,(tail-rest)//17,963*rest))
+            high = min(target,(size-k)//17,963*k,target-max(0,(tail+16)//17-rest))
+            frame[5],frame[6] = low,high
+            trial = low
+        if trial > high:
+            work.step(pos)
+            frame[3],frame[5] = k+1,None
+            continue
+        work.step(pos)
+        frame[5] = trial+1
+        upper = segment_upper(size,minimum,k,trial)
+        if upper < 0:
+            continue
+        if pos+1 == count:
+            if trial == target and left == k and upper >= needed:
+                return True
+            continue
+        if needed-upper <= 17*(target-trial):
+            push(left-k,target-trial,needed-upper)
+    return False
+
+
+def short_witness(segments, seen, reads, base, actual, generation, stream):
+    try:
+        work = Work(FLOW_STEPS,2,generation,stream)
+    except (MemoryError, KeyboardInterrupt):
+        raise Interrupted(generation,stream,0,0,FLOW_STEPS,'cancelled')
+    try:
+        check(len(segments)<=9 and seen <= (131072 if stream=='out' else 4987), 'short extent')
+        check(base <= actual <= (seen-reads-16 if base else 0), 'short limited upper')
+        check(joint_partition(segments,reads,base,actual,work), 'short joint partition')
+    except (MemoryError, KeyboardInterrupt):
+        work.stop('cancelled')
+    except ValueError as error:
+        error.add_note(f'generation={generation} stream={stream} cut={work.cut} reads={reads} base={base} actual={actual}')
+        raise
+    return work
+
+
 def read_partition(lines, positions):
     # The cumulative coordinates belong to the entire positive read, even
     # when one scan discovers several LFs. Order events by P serial only.
@@ -291,7 +486,8 @@ def read_partition(lines, positions):
                 events.append((int(row['order']), 'sample', int(row[key]), lf))
         if stream['first_lost'] != '-1':
             events.append((int(stream['order']), 'loss', int(stream['before']), None))
-        cursor = least = most = base_min = base_max = 0
+        cursor = least = most = block_start = 0
+        segments = []
         for _,kind,offset,lf in sorted(events, key=lambda item:item[0]):
             delta = offset-cursor
             check(delta >= 0, 'read order')
@@ -303,19 +499,24 @@ def read_partition(lines, positions):
                 check(low <= high, 'read partition')
                 least += low
                 most += high
-                base_min += max(0, (delta+16)//17-high)
-                base_max += (delta-low)//17
+                block_start = cursor
+                segments.append((delta,delta-high+1))
+            elif lf is not None:
+                check(block_start < lf <= offset and offset-lf < 16384, 'scan LF')
             cursor = offset
             if kind == 'loss':
                 block = int(stream['block'])
                 check(least <= block-1 <= most, 'save block')
                 least = most = block
+                block_start = cursor
                 cursor = int(stream['crossed'])
+                check(1 <= cursor-block_start <= 16384, 'save block')
         check(least <= reads <= most and cursor==seen, 'read partition')
         if lines[0]['fault']=='short':
             base = int(stats['base'+str(index)])
-            check(base_min <= base <= min(base_max, 963*reads) and
-                  seen-17*base <= 17*reads-4*max(0,base-962*reads), 'short partition')
+            check(stream['first_lost']=='-1', 'short loss')
+            short_witness(segments,seen,reads,base,base+int(stats['adj'+str(index)]),
+                          int(lines[0]['run']),key)
 
 
 def costs(calls, fifo, extra, measured):

@@ -1,5 +1,6 @@
 """Recompute the sealed CPU evidence directly from per-run records."""
 import csv
+import io
 import sys
 from pathlib import Path
 if __name__=='__main__':
@@ -22,7 +23,7 @@ def boundaries(root):
     # Independent wide arithmetic. Each underlying store is counted once.
     totals = {}
     limits = {}
-    with Path(__file__).with_name("objects.tsv").open() as source:
+    with io.StringIO(budget.bounded(budget.CONTRACT, 16384).decode("ascii")) as source:
         for row in csv.DictReader(source, delimiter="\t"):
             group = row["group"]
             factors = [int(row[key]) for key in ("stride", "capacity", "copies")]
@@ -38,7 +39,7 @@ def boundaries(root):
     require(totals.pop("V5S") <= 262144, "stream slice")
     expected = list(totals.values())
     require(sum(expected) <= cap, "K")
-    with (root / "capacity.csv").open() as source:
+    with io.StringIO(budget.bounded(root / "capacity.csv", 16384).decode("ascii")) as source:
         table = list(csv.DictReader(source))
     require(len(table) == len(MODES) * len(expected), "capacity rows")
     for mode in MODES:
@@ -47,14 +48,14 @@ def boundaries(root):
         require([int(row["bytes"]) for row in part] == expected, "missing category")
         for index, row in enumerate(part, 1):
             require(int(row["remaining"]) == cap - sum(expected[:index]), row)
-    with (root / "edges.csv").open() as source:
+    with io.StringIO(budget.bounded(root / "edges.csv", 16384).decode("ascii")) as source:
         edges = list(csv.reader(source))[1:]
         require(len(edges) == 34, "missing total edge")
         for other, size, unit, accepted in edges:
             other, size, unit = int(other), int(size), int(unit)
             total = other + size + (-size % unit)
             require((min(other, size) >= 0 and total <= cap) == bool(int(accepted)), total)
-    with (root / "physical.csv").open() as source:
+    with io.StringIO(budget.bounded(root / "physical.csv", 16384).decode("ascii")) as source:
         physical = list(csv.reader(source))[1:]
         require(len(physical) == 10, "missing slot edge")
         for row in physical:
@@ -74,7 +75,7 @@ def check_objects(root, directory, limits, writer):
     observed["object_log"] = 1, 1, path.stat().st_size
     require(observed.keys() == limits.keys(), "missing physical record")
     abi = {}
-    for line in (root / "abi.txt").read_text().splitlines():
+    for line in budget.bounded(root/'abi.txt',16384).decode('ascii').splitlines():
         fields = dict(field.split("=", 1) for field in line.split())
         key = fields["object"]
         sample = tuple(int(fields[k]) for k in ("size", "align", "slots"))
@@ -167,6 +168,7 @@ def ledger(directory, group, events, writer):
         require(freed == {22}, "missing invalidation")
 
 
+@semantics.work_scope()
 def verify_run(root,directory,registry,seal,original=None,controlled=False):
     budget.runtime(root)
     original=original or root
@@ -184,6 +186,7 @@ def mapping(root,registry,source):
     return original
 
 
+@semantics.work_scope()
 def main(root, registry, output, source, controls):
     budget.runtime(root)
     if not (registry/'batch').exists():
@@ -204,12 +207,12 @@ def main(root, registry, output, source, controls):
     output.mkdir()
     budget.check_abi(root)
     limits = boundaries(root)
-    images = json.loads((root/"images.json").read_text())
+    images = ev.read(root/'images.json')
     for path, signature in images.items():
         require(digest(root/Path(path).name) == signature, "image")
-    with (output/"objects.csv").open("x") as objects, \
-            (output/"sets.csv").open("x") as sets, (output/"retry.csv").open("x") as retry, \
-            (output/"matrix.csv").open("x") as summary:
+    with budget.opened(output/"objects.csv", "x") as objects, \
+            budget.opened(output/"sets.csv", "x") as sets, budget.opened(output/"retry.csv", "x") as retry, \
+            budget.opened(output/"matrix.csv", "x") as summary:
         ow = csv.writer(objects)
         ow.writerow("run name size align slots stride capacity copies observed_per_copy reserved".split())
         sw, rw, mw = csv.writer(sets), csv.writer(retry), csv.writer(summary)
@@ -221,7 +224,7 @@ def main(root, registry, output, source, controls):
             for mode in MODES:
                 generation += 1
                 directory = root/f"{generation:03}-{fault}-{mode}"
-                receipt = json.loads((directory/"receipt.json").read_text())
+                receipt = ev.read(directory/'receipt.json',4096)
                 require((receipt['name'],receipt['mode'],receipt['generation']) == (fault,mode,generation), 'receipt identity')
 
                 lines = rows(directory/"parent.log")
@@ -229,7 +232,7 @@ def main(root, registry, output, source, controls):
                 seal = directory / ("accepted" if fault in SUCCESS else "rejected-closed")
                 require(seal.name==budget.BRANCHES[fault,mode]['expected'], 'visible chain')
                 check_objects(root, directory, limits, ow)
-                pre = json.loads(seal.read_text())
+                pre = ev.read(seal,8192)
                 require(pre["files"] == images and pre["generation"] == generation, "unsealed image")
                 # Darwin's Mach absolute time and CLOCK_MONOTONIC can have
                 # different epochs. Only subtract within each source.
@@ -240,13 +243,15 @@ def main(root, registry, output, source, controls):
                              out["seen"],err["seen"],p["stops"],p["first"],
                              launcher_ns, parent_ns))
                 if t["exit"] == "0":
-                    state = (directory/'owner.state').read_text()
+                    state = budget.bounded(directory/'owner.state',16384).decode('ascii')
                     for line in state.splitlines():
                         if line.startswith('retry '):
                             rw.writerow([directory.name,*re.findall(r'=([0-9]+)',line)])
                     if mode == 'layout':
                         for group, events in semantics.read_events(directory).items():
                             ledger(directory, group, events, sw)
+        for table in (summary, retry, sets, objects):
+            budget.perform('flush', table.flush)
     require(ev.visible(root,registry,42,original,True)==(batch,tail),'readback changed')
     print('verified 42/42, 8 controls, visible',tail,'external=unconfirmed launch=false')
 

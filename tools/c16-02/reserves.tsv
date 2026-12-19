@@ -37,7 +37,7 @@ V6	claim_history	1	32768	84	1	launcher	42_generations_double
 V6	stat_history	1	32768	84	1	launcher	42_generations_double
 V6	outer_history	1	32768	84	1	launcher	42_generations_double
 V6	python_lock	1	262144	4	1	launcher	realpath_digest_binding_failure
-V6	schema_v4	1	1024	1024	1	launcher	v5_streaming_8_points_and_single_run
+V6	schema_v4	1	1024	1024	1	launcher	v6_streaming_shared_short_search_16_frames
 V6	stderr_decode	1	16384	96	1	launcher	seven_rows_hooks_slices
 V6	stdout_decode	1	131072	8	1	launcher	lines_and_checks
-V6	errors_v4	1	1024	1024	1	launcher	v5_bounded_primary_secondary_no_traceback
+V6	errors_v4	1	1024	1024	1	launcher	v6_primary_secondary_action_bits_refusal
