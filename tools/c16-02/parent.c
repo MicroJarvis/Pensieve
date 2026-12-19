@@ -21,7 +21,7 @@
 #include <unwind.h>
 
 #define LIMIT (16u << 20)
-#define DISK (35612672ULL + 1048576 + 268435456)
+#define DISK (35612672ULL + 1048576 + 268435456 + 131072)
 #define TEST "gpu_raster_vjp::option1_verify::window"
 
 // Mirror the pinned panic_unwind/gcc.rs repr(C) layout. The boxed trait
@@ -69,8 +69,16 @@ static void close_ack(void) {
 }
 
 static void reject(int reason) {
-  if (!state.first)
+  if (!state.first) {
     state.first = reason;
+    close_ack();
+    int fd = open("first.error", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+      dprintf(fd, "first=%d points=%d out=%llu err=%llu\n", reason, state.points,
+              state.stream[0].seen, state.stream[1].seen);
+      close(fd);
+    }
+  }
   close_ack();
 }
 

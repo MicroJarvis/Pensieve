@@ -83,6 +83,7 @@ struct Window {
     anchor: usize,
     stack_span: usize,
     identity: (u64, u64),
+    origin: u64,
 }
 #[derive(Clone, Copy)]
 struct FirstWait {
@@ -93,6 +94,22 @@ struct FirstWait {
 }
 pub(crate) fn active() -> bool {
     BUSY.try_with(Cell::get).unwrap_or(false)
+}
+pub(crate) fn member(origin: u64, ctx: u64, generation: u64) -> bool {
+    if !active() {
+        return false;
+    }
+    CURRENT.with(|slot| {
+        let current = slot.borrow();
+        let Some(window) = current.as_ref() else {
+            return false;
+        };
+        let valid = origin != 0 && window.origin == origin && window.identity == (ctx, generation);
+        if !valid {
+            flag(2);
+        }
+        valid
+    })
 }
 fn nanos(t: Duration) -> u64 {
     u64::try_from(t.as_nanos()).unwrap_or(u64::MAX)
@@ -178,6 +195,10 @@ pub(crate) fn end_wait(ticket: SubmissionHandle, ok: bool) {
     CURRENT.with(|slot| {
         let mut current = slot.borrow_mut();
         let Some(w) = current.as_mut() else { return };
+        if (ticket.context_id().get(), ticket.generation().get()) != w.identity {
+            flag(2);
+            return;
+        }
         if let Some(f) = w.waits.iter_mut().flatten().find(|f| f.ticket == ticket) {
             let now = Instant::now();
             let remaining = f.deadline.saturating_duration_since(now);
@@ -333,7 +354,7 @@ pub fn with_raster_window(
     if !cfg!(target_endian = "little") || !valid(out) {
         return Err(1);
     }
-    if BUSY.get() || !ctx.raster_window_idle() {
+    if BUSY.get() {
         return Err(2);
     }
     let raw = NEXT
@@ -347,6 +368,7 @@ pub fn with_raster_window(
         .map_err(|_| 2u32)?;
     let _lease = StoreLease;
     let id = raw / 2;
+    let origin = ctx.raster_origin(id).ok_or(2u32)?;
     let original = Arc::downgrade(&ctx.resource_ledger);
     let identity = (ctx.id(), ctx.generation());
     for (i, &word) in out.iter().enumerate() {
@@ -364,6 +386,7 @@ pub fn with_raster_window(
             anchor: std::ptr::from_ref(&identity).addr(),
             stack_span: 0,
             identity: (ctx.id().get(), ctx.generation().get()),
+            origin,
         })
     });
     event(
@@ -490,6 +513,7 @@ mod tests {
             anchor: std::ptr::from_ref(&marker).addr(),
             stack_span: 0,
             identity: (1, 1),
+            origin: 1,
         };
         put(4, raw / 2);
         let last = EVENTS + 1696 * 16;

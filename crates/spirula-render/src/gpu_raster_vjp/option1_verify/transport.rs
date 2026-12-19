@@ -11,6 +11,13 @@ struct Delivery {
 }
 
 thread_local! {
+    static PROOF: RefCell<Option<File>> = const { RefCell::new(None) };
+    static PROOF_COUNT: Cell<usize> = const { Cell::new(0) };
+    static RETRIES: Cell<[[u64;4];9]> = const { Cell::new([[0;4];9]) };
+    static RETRY_COUNT: Cell<usize> = const { Cell::new(0) };
+    static ACK: Cell<[u8;8]> = const { Cell::new([0;8]) };
+    static ACK_COUNT: Cell<usize> = const { Cell::new(0) };
+    static PRESSURE: Cell<[usize;3]> = const { Cell::new([0;3]) };
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static DELIVERY: Cell<[Delivery; 2]> = Cell::new([Delivery::default(); 2]);
     static FAULT: Cell<&'static str> = const { Cell::new("normal") };
@@ -42,6 +49,7 @@ pub(super) fn start(mode: &str) {
         "tail-first",
         "status-first",
         "natural",
+        "proof-fail",
     ]
     .into_iter()
     .find(|name| *name == requested)
@@ -58,6 +66,19 @@ pub(super) fn start(mode: &str) {
     file.sync_all().unwrap();
     file.rewind().unwrap();
     JOURNAL.with(|slot| *slot.borrow_mut() = Some(file));
+    if mode == "layout" && fault != "early" {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open("owner.proof")
+            .unwrap();
+        for _ in 0..8 {
+            file.write_all(&[0; 16384]).unwrap();
+        }
+        file.sync_all().unwrap();
+        file.rewind().unwrap();
+        PROOF.with(|slot| *slot.borrow_mut() = Some(file));
+    }
     if matches!(fault, "out" | "err" | "both") {
         BROKEN.with(|slot| {
             *slot.borrow_mut() = Some(OpenOptions::new().write(true).open("/dev/fd/3").unwrap())
@@ -73,6 +94,45 @@ pub(super) fn start(mode: &str) {
         close_journal();
         std::process::exit(73);
     }
+}
+
+// Only after returning from with_raster_window, outside all resource guards.
+pub(super) fn proof(row: &[u64]) {
+    assert_eq!(row.len(), 16);
+    assert!(PROOF_COUNT.get() < 1024);
+    let mut data = [0u8; 128];
+    for (dst, word) in data.chunks_exact_mut(8).zip(row) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    PROOF.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .unwrap()
+            .write_all(&data)
+            .expect("independent ledger write")
+    });
+    PROOF_COUNT.set(PROOF_COUNT.get() + 1);
+}
+
+pub(super) fn retry(ticket: u64, budget: Duration, elapsed: Duration, sent: Duration) {
+    let mut rows = RETRIES.get();
+    let n = RETRY_COUNT.get();
+    rows[n] = [
+        ticket,
+        budget.as_nanos() as u64,
+        elapsed.as_nanos() as u64,
+        sent.as_nanos() as u64,
+    ];
+    RETRIES.set(rows);
+    RETRY_COUNT.set(n + 1);
+}
+
+fn ack(code: u8) {
+    let mut rows = ACK.get();
+    let n = ACK_COUNT.get();
+    rows[n] = code;
+    ACK.set(rows);
+    ACK_COUNT.set(n + 1);
 }
 
 pub(super) fn witness(args: std::fmt::Arguments<'_>) {
@@ -175,7 +235,10 @@ fn reply(label: &'static str, owner_deadline: Option<Instant>) -> io::Result<()>
             break io::Error::from(io::ErrorKind::TimedOut);
         }
         match io::stdin().read(&mut ack) {
-            Ok(1) if ack[0] == b'+' => return Ok(()),
+            Ok(1) if ack[0] == b'+' => {
+                self::ack(1);
+                return Ok(());
+            }
             Ok(0) => break io::Error::from(io::ErrorKind::UnexpectedEof),
             Ok(_) => break io::Error::from(io::ErrorKind::InvalidData),
             Err(error)
@@ -189,6 +252,12 @@ fn reply(label: &'static str, owner_deadline: Option<Instant>) -> io::Result<()>
             Err(error) => break error,
         }
     };
+    self::ack(match error.kind() {
+        io::ErrorKind::UnexpectedEof => 2,
+        io::ErrorKind::InvalidData => 3,
+        io::ErrorKind::TimedOut => 4,
+        _ => 5,
+    });
     remember(label, &error);
     LATCH.set(true);
     Err(error)
@@ -210,15 +279,66 @@ pub(super) fn pressure() {
         return;
     }
     let block = [b'x'; 8192];
+    let mut counts = PRESSURE.get();
+    counts[0] += 128 * block.len();
     for _ in 0..128 {
-        if let Err(error) = io::stderr().write_all(&block) {
-            remember("congest", &error);
-            return;
+        match io::stderr().write(&block) {
+            Ok(n) if n > 0 => {
+                counts[1] += n;
+                if n == block.len() {
+                    continue;
+                }
+            }
+            Err(error) => remember("congest", &error),
+            _ => remember("congest", &io::ErrorKind::WriteZero.into()),
         }
+        if counts[2] == 0 {
+            counts[2] = counts[1] + 1;
+        }
+        break;
     }
+    PRESSURE.set(counts);
 }
 
 pub(super) fn finish(fresh: u64) {
+    PROOF.with(|slot| {
+        if let Some(file) = slot.borrow_mut().take() {
+            // Final record binds this ledger to the number of retries and
+            // the owner tail. The negative control uses a real read-only FD.
+            let mut file = file;
+            if FAULT.get() == "proof-fail" {
+                file = File::open("owner.proof").unwrap();
+            }
+            let mut tail = [0u8; 128];
+            tail[..8].copy_from_slice(&(PROOF_COUNT.get() as u64).to_le_bytes());
+            tail[8..16].copy_from_slice(&(RETRY_COUNT.get() as u64).to_le_bytes());
+            if let Err(err) = file.write_all(&tail) {
+                remember("proof", &err);
+                witness(format_args!("proof_failed={:?}", err.raw_os_error()));
+                return;
+            }
+            file.set_len(((PROOF_COUNT.get() + 1) * 128) as u64)
+                .unwrap();
+            file.sync_all().unwrap();
+        }
+    });
+    witness(format_args!(
+        "proof={} retries={} ack={:?} owner={:?}",
+        PROOF_COUNT.get(),
+        RETRY_COUNT.get(),
+        ACK.get(),
+        std::thread::current().id()
+    ));
+    for [id, budget, elapsed, sent] in RETRIES.get() {
+        witness(format_args!(
+            "retry id={id} budget={budget} elapsed={elapsed} sent={sent}"
+        ));
+    }
+    let [offered, written, gap] = PRESSURE.get();
+    witness(format_args!(
+        "congestion={offered} written={written} first_gap={:?}",
+        gap.checked_sub(1)
+    ));
     if FAULT.get() == "limit" {
         let block = [b'x'; 8192];
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -261,7 +381,12 @@ fn close_journal() {
 
 pub(super) fn check_storage() {
     use super::capacity::measure;
-    let tls = size_of::<Cell<bool>>() * 2
+    let tls = size_of::<RefCell<Option<File>>>()
+        + size_of::<Cell<usize>>() * 3
+        + size_of::<Cell<[[u64; 4]; 9]>>()
+        + size_of::<Cell<[u8; 8]>>()
+        + size_of::<Cell<[usize; 3]>>()
+        + size_of::<Cell<bool>>() * 2
         + size_of::<Cell<[Delivery; 2]>>()
         + size_of::<Cell<&str>>()
         + 2 * size_of::<RefCell<Option<File>>>()

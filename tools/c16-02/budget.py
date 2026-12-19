@@ -1,5 +1,6 @@
 """CPU short-window admission. Capacities are inclusive, in bytes."""
 import csv
+import json
 import os
 import struct
 import re
@@ -9,13 +10,13 @@ import sys
 
 K = 1 << 32
 PAGE = 16384
-DISK = 35612672 + 1048576 + 268435456
+DISK = 35612672 + 1048576 + 268435456 + 131072
 M0 = (sum((128, 128, 320, 160, 320, 512, 128)) + 64) * 128 + 8 * 32768 + 256 * 64 + 1024
 
 # The table is a build input shared with both Rust ABI tests. The two
 # suballocation groups are charged once, through their enclosing pools.
 CONTRACT = Path(__file__).with_name("objects.tsv")
-CONTRACT_SHA = "7dc1c26ac2476815a09c29cd3eff8bdd2b9d8111a20d1324b9a3cf00976a5f9f"
+CONTRACT_SHA = "bbaa3e7eb128b6789f11599f1976ef71e304842b5b6fe7cb433e57af5b62140c"
 GROUPS = ("B1", "B2", "V1", "V2", "V3", "V4", "V5", "V6", "V3S", "V5S")
 
 
@@ -37,7 +38,7 @@ def load_contract():
     totals = dict.fromkeys(GROUPS, 0)
     for line in body.decode("ascii").splitlines()[1:]:
         group, name, width, count, copies, source, lifetime = line.split()
-        if name in objects or len(objects) >= 140 or not source or not lifetime:
+        if name in objects or len(objects) >= 176 or not source or not lifetime:
             raise ValueError(name)
         width, count, copies = int(width), int(count), int(copies)
         if min(width, copies) < 1 or count < 0 or max(width, count, copies) > K:
@@ -65,10 +66,54 @@ def check_object(name, size, align, slots):
         raise ValueError(f"object exceeds preseal: {name}")
 
 
+def fingerprint(path):
+    result = hashlib.sha256()
+    with path.open('rb', buffering=0) as source:
+        block = bytearray(262143)
+        check_object('launcher_digest', 1, 1, block.__alloc__())
+        while n := source.readinto(block):
+            result.update(memoryview(block)[:n])
+    return result.hexdigest()
+
+
+def check_sources(root, reports):
+    schema = bounded(CONTRACT.with_name('abi.tsv'), 16384)
+    if hashlib.sha256(schema).hexdigest() != '6b4b71c70f862167a8657bfd08be9ecf5cc54f97add5976e2725eba54b4089a2':
+        raise ValueError('ABI schema signature')
+    expected = sorted(tuple(line.split()) for line in schema.decode('ascii').splitlines())
+    binding = json.loads(bounded(root/'binding.json', 16384))
+    if binding['target'] != 'aarch64-apple-darwin' or binding['contract'] != CONTRACT_SHA:
+        raise ValueError('ABI target')
+    if binding['names'] != 'd1af66f80470c3b4c02dd3904177020085c9df63c425fcc76eb403c6374d274f' or fingerprint(root/'names.json') != binding['names']:
+        raise ValueError('CPU whitelist')
+    files = {'parent','leaf','gpu-tests','abi.txt','parent.su','calls.tsv'}
+    if binding['files'].keys() != files or any(fingerprint(root/name) != binding['files'][name] for name in files):
+        raise ValueError('ABI binary or input mismatch')
+    actual = []
+    originals = []
+    probes = {row[0] for row in expected}
+    if set(binding['logs']) != probes:
+        raise ValueError('ABI probes')
+    for probe in sorted(probes):
+        log = bounded(root/(probe+'.log'),16384)
+        if hashlib.sha256(log).hexdigest() != binding['logs'][probe]:
+            raise ValueError('probe log signature')
+        text = log.decode('utf8')
+        if 'running 1 test' not in text or '1 passed; 0 failed; 0 ignored' not in text:
+            raise ValueError('probe result')
+        for line in re.findall(r'object=\S+ size=\d+ align=\d+ slots=\d+[^\n]*',text):
+            originals.append(line)
+            sample = re.match(r'object=(\w+) size=(\d+) align=(\d+) slots=(\d+)',line)
+            actual.append((probe,*sample.groups()))
+    if sorted(actual) != expected or sorted(originals) != sorted(reports):
+        raise ValueError('ABI sample multiset')
+
+
 def check_abi(root):
     reports = bounded(root / "abi.txt", 16384).decode("ascii").splitlines()
     if len(reports) > 128:
         raise ValueError("ABI record capacity")
+    check_sources(root, reports)
     seen = {}
     for report in reports:
         match = re.fullmatch(r"object=(\w+) size=(\d+) align=(\d+) slots=(\d+)(?: .*)?", report)
@@ -77,9 +122,7 @@ def check_abi(root):
         key, size, alignment, slots = match.groups()
         check_object(key, int(size), int(alignment), int(slots))
         item = int(size), int(alignment), int(slots)
-        # TileBins, SortedRaster and CompositeImage share the saved_locals
-        # stride. Check all three first, then retain the largest for the log.
-        if key != "saved_locals" and key in seen and seen[key][:2] != item[:2]:
+        if key in seen and seen[key][:2] != item[:2]:
             raise ValueError(f"unstable layout: {key}")
         seen[key] = max(item, seen.get(key, item))
     required = set(OBJECTS) - set(NON_RUST)
@@ -97,7 +140,7 @@ def check_abi(root):
         key = frames.get(name, "p_helpers")
         check_object(key, 1, 1, int(size))
         seen[key] = (1, 1, max(int(size), seen.get(key, (1, 1, 0))[2]))
-    if not functions.issuperset(frames):
+    if len(functions) != len(stack) or not functions.issuperset(frames):
         raise ValueError("missing parent stack usage")
     if len(functions - frames.keys()) > 4:
         raise ValueError("parent helper copies")
@@ -109,7 +152,8 @@ startup launch_env control_args arguments exception launcher_args launcher_diges
 launcher_log launcher_state launcher_io launcher_records launcher_cases csv_fields files
 parent_log receipt pending journal stdout_queue stderr_queue overflow_tail ack_queue stdio
 schema_bytes schema_objects abi_input abi_rows stack_input csv_buffer abi_tables status_copy
-launcher_table executable_paths alignment file_pages object_log object_table""".split())
+launcher_table executable_paths alignment file_pages object_log object_table
+proof_file proof_record case_list container_headers startup_fields binding evidence_parse proof_decode proof_values proof_rows stream_decode phase_scratch file_handles launch_tables evidence_sources checkpoint_log case_header queue_scratch proof_input""".split())
 
 
 def admits(other, size, granularity=1):

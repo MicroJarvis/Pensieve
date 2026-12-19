@@ -1,5 +1,7 @@
 """Recompute the sealed CPU evidence directly from per-run records."""
 import csv
+import budget
+import semantics
 import json
 from pathlib import Path
 import re
@@ -7,7 +9,7 @@ import signal
 import subprocess
 import sys
 
-from launch import FAULTS, MODES, SUCCESS, complete, digest, issue, require, rows, verify, write
+from launch import inspect_seal, csv_width, FAULTS, MODES, SUCCESS, complete, digest, issue, require, rows, verify, write
 
 
 def boundaries(root):
@@ -22,7 +24,7 @@ def boundaries(root):
             require(min(factors) >= 0 and row["name"] not in limits, row)
             limits[row["name"]] = factors
             totals[group] = totals.get(group, 0) + factors[0] * factors[1] * factors[2]
-    require(len(limits) == 140, "missing reservation")
+    require(len(limits) == 162, "missing reservation")
     require(totals.pop("V3S") <= totals["V3"], "control slice")
     require(totals.pop("V5S") <= 262144, "stream slice")
     expected = list(totals.values())
@@ -74,13 +76,20 @@ def check_objects(root, directory, limits, writer):
     require(observed["parent"][2] == int(first["control"]), "supervisor")
     require(observed["blocks"][2] * 2 == int(first["blocks"]), "stream storage")
     require(observed["stdout_queue"][2] == int(out["seen"]), "stdout queue")
-    require(int(err["seen"]) <= observed["stderr_queue"][2] + observed["overflow_tail"][2] * 4, "stderr queue")
+    require(observed['overflow_tail'][2] == max(0,int(err['seen'])-16777216), 'excess tail')
+    require(observed['stderr_queue'][2] == min(int(err['seen']),16777216), 'stderr queue')
+    require(observed['ack_queue'][2] == int(last['stops']), 'ACK attempts')
+    require(observed['csv_fields'][2] == csv_width(root), 'CSV width')
+    require(observed['journal'][2] == (16384 if (directory/'owner.state').exists() else 0), 'journal reservation')
+    require(observed['proof_file'][2] == (131072 if (directory/'owner.proof').exists() else 0), 'proof reservation')
     require(observed["exception"] == (64, 16, 1), "exception layout")
     require(0 <= int(last["stops"]) <= 8, "ACK queue")
     for key, (width, slots, copies) in limits.items():
         size, alignment, count = observed[key]
         require(0 < size <= width and 0 <= count <= slots and alignment > 0 and
                 alignment & (alignment - 1) == 0 and size % alignment == 0, key)
+        if writer is None:
+            continue
         writer.writerow((directory.name, key, size, alignment, count, width, slots, copies,
                          size * count, width * slots * copies))
 
@@ -107,10 +116,10 @@ def ledger(directory, group, events, writer):
     original = {}
     freed = set()
     for snapshot in snapshots(events):
-        phase, ticket, pointer, ctx, gen, lost, live, limit, idle, peak, commands, slots = snapshot[510][0]
+        phase, ticket, origin, ctx, gen, lost, live, limit, idle, peak, commands, slots = snapshot[510][0]
         if identity is None:
-            identity = pointer, ctx, gen
-        require(identity == (pointer, ctx, gen) and pointer and gen == 1, "ledger changed")
+            identity = origin, ctx, gen
+        require(identity == (origin, ctx, gen) and origin and gen == 1, "ledger changed")
         counts = snapshot[511][0]
         keys = (512, 515, 516, 517, 518)
         require([len(snapshot.get(k, [])) for k in keys] == counts[:5], "set counts")
@@ -165,51 +174,6 @@ def ledger(directory, group, events, writer):
         require(freed == {22}, "missing invalidation")
 
 
-def pairs(directory, mode, writer, retry_writer):
-    raw = (directory/"owner.out").read_text()
-    require("test result: ok. 1 passed" in raw, "missing test result")
-    require("tickets=8 enabled=" in raw and "tickets=9 enabled=" in raw, "ticket boundary")
-    require(re.findall(r"reserve count=([0-9]+) old=([0-9]+) new=([0-9]+) overlap=([0-9]+) bytes=([0-9]+)", raw) ==
-            [(str(old+1), str(old), str(new), str(old+new), str(40*(old+new)))
-             for old, new in ((0,4), (4,8), (8,16), (16,32))], "migration")
-    require(("tickets=9 enabled=true flags=4" in raw) == (mode == "layout"), "9th admission")
-    retries = [tuple(map(int, t)) for t in re.findall(
-        r"retry id=(\d+) budget=(\d+) elapsed=(\d+) sent=(\d+)", raw)]
-    require([r[0] for r in retries] == [18,18,19,20,20,21,21,22,22], "ticket order")
-    for ticket, budget, elapsed, sent in retries:
-        require(sent == max(0, budget-elapsed), "extended wait")
-        require(budget == (0 if ticket in (18,22) else 30000000000), "original budget")
-        retry_writer.writerow((directory.name, ticket, budget, elapsed, sent))
-    if mode == "control":
-        require("_event=" not in raw, "control recorder")
-        return
-    observed = []
-    for group in ("cpu", "owner", "lost"):
-        events = [json.loads(line) for line in re.findall(group+r"_event=(\[.*?\])", raw)]
-        require(events and [row[0] for row in events] == list(range(1,len(events)+1)), "event gap")
-        require(len(set(row[1] for row in events)) == 1, "mixed window")
-        ledger(directory, group, events, writer)
-        starts = {}
-        waiting = None
-        for row in events:
-            code = row[3] & 65535
-            if code == 410:
-                ticket, ctx, gen, first, deadline, now, sent, remaining, retry = row[4:13]
-                require(waiting is None and remaining == max(0, deadline-now), "wait timing")
-                if retry:
-                    require(starts[ticket] == (ctx,gen,first,deadline), "deadline changed")
-                    observed.append((ticket,sent))
-                else:
-                    require(ticket not in starts and now == first and deadline-first == sent, "start")
-                    starts[ticket] = ctx,gen,first,deadline
-                waiting = ticket
-            if code == 411:
-                require(row[4] == waiting, "wait completion")
-                waiting = None
-        require(waiting is None, "wait end")
-    require(observed == [(row[0],row[3]) for row in retries], "owner / observer mismatch")
-
-
 def predicate_tests(root, directory, output):
     # Negative predicate inputs only. Never signal a process owning a child.
     status = subprocess.run([root/"parent", "--test-terminal-signal"], env={}).returncode
@@ -236,8 +200,15 @@ def predicate_tests(root, directory, output):
         write(case/"refused", {"test":reason,"next_run":"frozen"})
 
 
+def verify_run(root, directory, receipt, seal):
+    verify(directory,receipt['status'],receipt['pid'],receipt['name'],receipt['mode'],receipt['generation'])
+    inspect_seal(root,directory,seal,receipt)
+    check_objects(root,directory,budget.OBJECTS,None)
+
+
 def main(root, output):
     output.mkdir()
+    budget.check_abi(root)
     limits = boundaries(root)
     images = json.loads((root/"images.json").read_text())
     for path, signature in images.items():
@@ -257,11 +228,12 @@ def main(root, output):
                 generation += 1
                 directory = root/f"{generation:03}-{fault}-{mode}"
                 receipt = json.loads((directory/"receipt.json").read_text())
-                verify(directory,receipt["status"],receipt["pid"],fault,mode,generation)
+                require((receipt['name'],receipt['mode'],receipt['generation']) == (fault,mode,generation), 'receipt identity')
                 check_objects(root, directory, limits, ow)
                 lines = rows(directory/"parent.log")
                 t, out, err, p = lines[-4:]
                 seal = directory / ("accepted" if fault in SUCCESS else "rejected-closed")
+                verify_run(root, directory, receipt, seal)
                 pre = json.loads(seal.read_text())
                 require(pre["files"] == images and pre["generation"] == generation, "unsealed image")
                 # Darwin's Mach absolute time and CLOCK_MONOTONIC can have
@@ -272,9 +244,14 @@ def main(root, output):
                 mw.writerow((directory.name,receipt["status"],t["exit"],t["rss"],p["self_rss"],
                              out["seen"],err["seen"],p["stops"],p["first"],
                              launcher_ns, parent_ns))
-                if fault in ("normal", "eof", "stop", "bad", "late", "last", "short", "intr",
-                             "leak", "tail-first", "status-first", "natural"):
-                    pairs(directory,mode,sw,rw)
+                if t["exit"] == "0":
+                    state = (directory/'owner.state').read_text()
+                    for line in state.splitlines():
+                        if line.startswith('retry '):
+                            rw.writerow([directory.name,*re.findall(r'=([0-9]+)',line)])
+                    if mode == 'layout':
+                        for group, events in semantics.read_events(directory).items():
+                            ledger(directory, group, events, sw)
     predicate_tests(root,root/"001-normal-control",output)
 
 

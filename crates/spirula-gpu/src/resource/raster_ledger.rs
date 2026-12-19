@@ -1,10 +1,18 @@
 //! Numeric evidence only. Every call is made through an existing ledger guard.
 use super::*;
-use crate::diagnostics::raster_window::{active, event};
+use crate::diagnostics::raster_window::{event, member};
 
 impl ResourceLedger {
+    pub(super) fn raster_member(&self) -> bool {
+        member(
+            self.raster_origin,
+            self.context_id.get(),
+            self.generation.get(),
+        )
+    }
+
     pub(super) fn record_locked(&self, phase: u64, ticket: u64) {
-        if !active() {
+        if !self.raster_member() {
             return;
         }
         let seq = u64::from(event(
@@ -12,7 +20,7 @@ impl ResourceLedger {
             &[
                 phase,
                 ticket,
-                std::ptr::from_ref(self).addr() as u64,
+                self.raster_origin,
                 self.context_id.get(),
                 self.generation.get(),
                 self.invalidated as u64,
@@ -386,6 +394,42 @@ mod tests {
             measure::<u8>("diag_code", event.code.as_ref().map_or(0, String::capacity));
             measure::<u8>("diag_message", event.message.capacity());
         }
+    }
+
+    #[test]
+    fn rejects_foreign_ledger_and_restored_swap() {
+        use crate::diagnostics::with_raster_window;
+        let _serial = crate::diagnostics::raster_window::TEST_STORE
+            .lock()
+            .unwrap();
+        let mut ctx = open_ctx();
+        let mut words = vec![0u64; 62976];
+        words[..4].copy_from_slice(&[0x33565352, 3, 1, 62976]);
+        words[16] = 1;
+        words[17] = 97;
+        let (result, _, flags) = with_raster_window(&mut ctx, &mut words, |ctx, mark| {
+            mark(1);
+            let other = open_ctx();
+            ctx.resource_accounting();
+            other.resource_accounting();
+            let replacement = Arc::new(Mutex::new(ResourceLedger::new(ctx.id(), ctx.generation())));
+            let original = std::mem::replace(&mut ctx.resource_ledger, replacement);
+            ctx.resource_accounting();
+            ctx.resource_ledger = original;
+            ctx.resource_accounting();
+            Ok(())
+        })
+        .unwrap();
+        result.unwrap();
+        assert_eq!(flags, 2);
+        let ids: Vec<_> = words[32784..59920]
+            .chunks_exact(16)
+            .filter(|r| r[3] as u16 == 510)
+            .map(|r| (r[6], r[7], r[8]))
+            .collect();
+        assert_eq!(ids, [(words[4], ctx.id().get(), 1); 2]);
+        assert_eq!(event(510, &[99]), 0);
+        println!("foreign_refused=1 same_identity_swap_refused=1 revoked=1");
     }
 
     #[test]

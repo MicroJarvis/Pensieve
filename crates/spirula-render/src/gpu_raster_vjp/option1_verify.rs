@@ -98,9 +98,9 @@ fn short_cpu_admission() {
     measure::<[f64; 3]>("colors", colors.capacity());
     let seen = vec![false; sorted.pairs.len()];
     measure::<bool>("seen", seen.capacity());
-    measure::<crate::TileBins>("saved_locals", 1);
-    measure::<crate::SortedRaster>("saved_locals", 1);
-    measure::<crate::CompositeImage>("saved_locals", 1);
+    measure::<crate::TileBins>("saved_bins", 1);
+    measure::<crate::SortedRaster>("saved_sort", 1);
+    measure::<crate::CompositeImage>("saved_image", 1);
     measure::<crate::ProjectedTileSplat>("projection_temp", 1);
     measure::<OwnerWait>("owner_wait", 1);
     measure::<FirstFailure>("first_failure", 1);
@@ -110,7 +110,8 @@ fn short_cpu_admission() {
     measure::<[u8; 128]>("export_rows", 8);
     measure::<u8>("mutex", size_of_val(&OUTPUT) - WORDS * 8);
     measure::<usize>("cursors", 7);
-    measure::<&str>("panic_payload", 1);
+    measure::<&str>("static_payload", 1);
+    measure::<String>("dynamic_payload", 1);
     measure::<std::io::Error>("transport_error", 1);
     transport::check_storage();
     let pairs = &state.bins.as_ref().unwrap().pairs;
@@ -309,6 +310,7 @@ impl OwnerWait {
         let elapsed = now.duration_since(self.start);
         let budget = self.deadline.duration_since(self.start);
         assert_eq!(left, budget.saturating_sub(elapsed));
+        transport::retry(self.ticket.id(), budget, elapsed, left);
         // Losing a stream cannot unwind the owner while the ticket is live.
         report(format_args!(
             "retry id={} budget={} elapsed={} sent={}",
@@ -573,7 +575,14 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
             });
         })
         .err();
-        assert!(caught.is_some());
+        let payload = caught
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<String>()
+            .expect("formatted borrow panic");
+        assert_eq!(payload, "RefCell already borrowed");
+        assert_eq!((size_of_val(payload), align_of_val(payload)), (24, 8));
+        assert!(payload.capacity() <= 128);
         failure.observe("reentry", Err(std::io::ErrorKind::InvalidData.into()));
     }
     failure.observe(
@@ -615,6 +624,13 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
         assert_eq!(ctx.resource_accounting().current_bytes, 0);
         assert_eq!(ctx.resource_accounting().budget_limit, Some(48));
         transport::expired_replies();
+        witness(format_args!(
+            "invalidated={} old={} readback={} owner={owner:?} status={:?}",
+            batch.id(),
+            buffer.id(),
+            ticket.staging_id(),
+            ctx.status()
+        ));
         witness(format_args!(
             "cost batch={} encode_ns={encode_ns} accounting_calls={accounting_calls} accounting_ns={lock_ns} allocated={} peak={}",
             batch.id(),
@@ -669,6 +685,7 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
         );
     }
     let old = buffer.id();
+    let readback = ticket.staging_id();
     drop(ticket);
     drop(buffer);
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
@@ -683,7 +700,13 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
         leased.peak_bytes
     ));
     let nested = caught.is_some();
-    drop(caught);
+    if let Some(payload) = caught {
+        let capacity = payload.downcast_ref::<String>().unwrap().capacity();
+        drop(payload);
+        witness(format_args!(
+            "nested_payload=String size=24 align=8 capacity={capacity} value=RefCell_already_borrowed drops=1"
+        ));
+    }
     witness(format_args!(
         "retire={case:?} batch={batch:?} old={old} new={} returned={:?} cleanup={:?} transport={:?} nested={nested} retained=0",
         next.id(),
@@ -696,8 +719,19 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
         "retire={case:?} basis=reaped old={old} new={} generation={generation:?} bytes_before_new=0",
         next.id()
     );
+    let new_id = next.id();
     drop(next);
-    assert_eq!(ctx.resource_accounting().current_bytes, 0);
+    let released = ctx.resource_accounting();
+    assert_eq!(
+        (released.current_bytes, released.budget_limit),
+        (0, Some(48))
+    );
+    witness(format_args!(
+        "released={} old={old} readback={readback} new={new_id} live={} budget=48 maps={} owner={owner:?}",
+        batch.id(),
+        released.current_bytes,
+        ctx.work_counters().readback_maps
+    ));
     Ok(())
 }
 
@@ -797,6 +831,7 @@ fn stress_cpu(words: &mut [u64]) {
     assert_eq!((n, flags), (WORDS, 0));
     audit_layout(words);
     for row in events(words) {
+        transport::proof(row);
         record_line!("owner_event={row:?}");
     }
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
@@ -816,6 +851,7 @@ fn stress_cpu(words: &mut [u64]) {
         ctx.resource_accounting().current_bytes
     );
     for row in records(words) {
+        transport::proof(row);
         record_line!("lost_event={row:?}");
     }
     assert_eq!(ctx.retained_submission_count(), 0);
@@ -918,6 +954,7 @@ fn cpu_window(words: &mut [u64]) {
     }
     assert!(waits.next().is_none());
     for row in events(words) {
+        transport::proof(row);
         record_line!("cpu_event={row:?}");
     }
 }
@@ -978,6 +1015,7 @@ fn window() {
             payload.downcast_ref::<&str>(),
             Some(&"CPU-only unwind after empty ledger")
         );
+        assert_eq!((size_of::<&str>(), align_of::<&str>()), (16, 8));
         drop(payload);
         assert_eq!(ctx.resource_accounting().budget_limit, Some(48));
         witness(format_args!(

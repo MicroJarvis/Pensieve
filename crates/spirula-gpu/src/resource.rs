@@ -573,6 +573,7 @@ struct SubmissionEntry {
 }
 
 pub(crate) struct ResourceLedger {
+    raster_origin: u64,
     pub tracker: AccountedBytesTracker,
     timing: Option<crate::timing::ResourceTiming>,
     pub budget_limit: Option<u64>,
@@ -600,6 +601,7 @@ pub(crate) struct ResourceLedger {
 impl ResourceLedger {
     pub(crate) fn new(context_id: ContextId, generation: ContextGeneration) -> Self {
         Self {
+            raster_origin: 0,
             tracker: AccountedBytesTracker::new(),
             timing: None,
             budget_limit: None,
@@ -1172,18 +1174,32 @@ impl GpuContext {
     }
 
     pub(crate) fn raster_window_idle(&self) -> bool {
-        self.resource_ledger.lock().is_ok_and(|ledger| {
-            !ledger.invalidated
-                && ledger.submissions.is_empty()
-                && ledger.stagings.is_empty()
-                && ledger.buffers.is_empty()
-                && ledger.textures.is_empty()
-                && ledger.pending_commands.is_empty()
-                && ledger.pending_buffers.is_empty()
-                && ledger.pending_staging.is_empty()
-                && ledger.pending_textures.is_empty()
-                && ledger.tracker.current_bytes() == 0
-        })
+        self.raster_origin(0).is_some()
+    }
+
+    // Assign a process-unique lease number on the existing idle check only.
+    // Retain it across windows of the same ledger, including invalidation.
+    pub(crate) fn raster_origin(&self, lease: u64) -> Option<u64> {
+        let mut ledger = self.resource_ledger.lock().ok()?;
+        let idle = ledger.context_id == self.id()
+            && ledger.generation == self.generation()
+            && !ledger.invalidated
+            && ledger.submissions.is_empty()
+            && ledger.stagings.is_empty()
+            && ledger.buffers.is_empty()
+            && ledger.textures.is_empty()
+            && ledger.pending_commands.is_empty()
+            && ledger.pending_buffers.is_empty()
+            && ledger.pending_staging.is_empty()
+            && ledger.pending_textures.is_empty()
+            && ledger.tracker.current_bytes() == 0;
+        if !idle {
+            return None;
+        }
+        if ledger.raster_origin == 0 {
+            ledger.raster_origin = lease;
+        }
+        Some(ledger.raster_origin)
     }
 
     fn device_max_buffer_size(&self) -> u64 {
@@ -2735,7 +2751,9 @@ impl GpuContext {
                 started,
             );
         }
-        trace(404, &[sub_id, latched_failure.is_some() as u64]);
+        if led.raster_member() {
+            trace(404, &[sub_id, latched_failure.is_some() as u64]);
+        }
         led.submissions.insert(
             sub_id,
             SubmissionEntry {
@@ -3040,7 +3058,9 @@ impl GpuContext {
             ));
         }
         // Consume inject flag up front; host path still issues map_async then cancels.
-        trace(405, &[staging_id]);
+        if led.raster_member() {
+            trace(405, &[staging_id]);
+        }
         let force_deadline = led.inject_map_deadline;
         if force_deadline {
             led.inject_map_deadline = false;

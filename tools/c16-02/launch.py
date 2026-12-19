@@ -11,7 +11,9 @@ import sys
 import struct
 
 import budget
+import semantics
 
+RESERVATIONS = ('proof_record', 'container_headers', 'startup_fields', 'binding', 'evidence_parse', 'proof_decode', 'proof_values', 'proof_rows', 'stream_decode', 'phase_scratch', 'file_handles', 'launch_tables', 'evidence_sources', 'queue_scratch', 'proof_input')
 TEST = "gpu_raster_vjp::option1_verify::window"
 FAULTS = ("normal", "eof", "stop", "bad", "late", "last", "out", "err", "both",
           "congest", "short", "limit", "full", "intr", "early", "leak", "tail-first",
@@ -136,6 +138,24 @@ def verify(directory, status, pid, fault, mode, generation):
         require(int(err["eof"]) > int(terminal["wait4"]), "retained writer")
 
 
+    from replay import snapshots
+    semantics.proof(directory, mode, fault, journal, lines, snapshots)
+
+
+def case_shape(cases):
+    slots = (cases.__sizeof__() - [].__sizeof__()) // 8
+    budget.check_object('case_list', 8, 8, slots)
+    budget.check_object('case_header', 1, 1, sys.getsizeof([]))
+    for case in cases:
+        budget.check_object('launcher_cases', 1, 1, sys.getsizeof(case))
+    return slots
+
+
+def csv_width(root):
+    return max(len(field) for name in ('capacity.csv','physical.csv','edges.csv')
+               for line in budget.bounded(root/name, 16384).splitlines() for field in line.split(b','))
+
+
 def account(root, directory, measured, arguments, cases):
     # The object table charges every allowed branch simultaneously. Here
     # each observation is a payload capacity, a file extent, or a count of
@@ -160,8 +180,8 @@ def account(root, directory, measured, arguments, cases):
     require(max(sys.getsizeof(key) + sys.getsizeof(value)
                 for row in lines for key, value in row.items()) <= 256, "field payload")
     require(len(budget.OBJECTS) <= budget.OBJECTS["alignment"][2], "alignment copies")
-    require(sys.getsizeof(budget.OBJECTS) <= 140 * 256, "schema dictionary")
-    require(sys.getsizeof(measured) <= 140 * 256, "measurement dictionary")
+    require(sys.getsizeof(budget.OBJECTS) <= 176 * 256, "schema dictionary")
+    require(sys.getsizeof(measured) <= 176 * 256, "measurement dictionary")
     require(all(sys.getsizeof(key) + sys.getsizeof(value) <= 256
                 for key, value in budget.OBJECTS.items()), "schema tuple")
     measured.update({
@@ -179,16 +199,16 @@ def account(root, directory, measured, arguments, cases):
         "launcher_digest": 262144, "launcher_paths": longest, "launcher_log": log_size,
         "launcher_state": extent, "launcher_io": 8192,
         "launcher_records": max(len(line) for line in budget.bounded(directory / "parent.log", 3584).splitlines()),
-        "launcher_cases": max(len(case) for case in cases),
-        "csv_fields": max(len(value) for value in budget.ROWS),
+        "launcher_cases": max(map(sys.getsizeof, cases)),
+        "csv_fields": csv_width(root),
         "files": max((root / name).stat().st_size for name in
                      ("capacity.csv", "edges.csv", "physical.csv", "images.json")),
         "parent_log": max(len(line) + 1 for line in budget.bounded(directory / "parent.log", 3584).splitlines()),
         "receipt": (directory / "receipt.json").stat().st_size, "pending": pending.stat().st_size,
-        "journal": extent, "stdout_queue": int(out["seen"]),
+        "journal": 16384 if journal.exists() else 0, "stdout_queue": int(out["seen"]),
         "stderr_queue": min(int(err["seen"]), 16777216),
-        "overflow_tail": min(8192, max(int(err["seen"]) - 16777216, 0)),
-        "ack_queue": int(int(last["stops"]) > 0), "stdio": 8192,
+        "overflow_tail": max(int(err["seen"]) - 16777216, 0),
+        "ack_queue": int(last["stops"]), "stdio": 8192,
         "schema_bytes": budget.CONTRACT.stat().st_size,
         "schema_objects": max(sys.getsizeof(k) + sys.getsizeof(v) for k, v in budget.OBJECTS.items()),
         "abi_input": len(abi), "abi_rows": max(map(sys.getsizeof, abi.splitlines())),
@@ -199,9 +219,18 @@ def account(root, directory, measured, arguments, cases):
         "file_pages": os.sysconf("SC_PAGESIZE"),
         "object_table": max(sys.getsizeof(k) + sys.getsizeof(v) for k, v in measured.items()),
     }
+    measured['case_list'] = (8, 8, case_shape(cases))
+    sizes['case_header'] = sys.getsizeof([])
+    sizes['proof_file'] = 131072 if (directory/'owner.proof').exists() else 0
+    sizes['checkpoint_log'] = (directory/'first.error').stat().st_size if (directory/'first.error').exists() else 0
+    # Parser scratch and simultaneous copies are reservations. They are
+    # accounted at their full declared capacity even for early exit.
+    for key in RESERVATIONS:
+        width, slots, _ = budget.OBJECTS[key]
+        measured[key] = (width, width, slots)
     for key, count in sizes.items():
         measured[key] = (1, 1, count)
-    require(len(measured) + 1 <= 140, "measurement rows")
+    require(len(measured) + 1 <= 176, "measurement rows")
     require(set(measured) == budget.OBJECTS.keys() - {"object_log"}, "object coverage")
     with (directory / "objects.tsv").open("xb") as output:
         for key, item in measured.items():
@@ -211,6 +240,37 @@ def account(root, directory, measured, arguments, cases):
             output.write(line)
         output.flush()
         os.fsync(output.fileno())
+
+
+def close_run(root, directory, status, pid, fault, mode, generation):
+    from replay import check_objects
+    pending = root / 'pending'
+    require(pending.is_file(), 'missing pending')
+    try:
+        verify(directory, status, pid, fault, mode, generation)
+        check_objects(root, directory, budget.OBJECTS, None)
+        receipt = json.loads(budget.bounded(directory/'receipt.json',4096))
+        require((receipt['pid'],receipt['status'],receipt['name'],receipt['mode'],receipt['generation']) ==
+                (pid,status,fault,mode,generation), 'receipt mismatch')
+        inspect_seal(root, directory, pending, receipt)
+    except Exception as error:
+        write(directory/'refusal.json', {'error': str(error)[:256], 'generation':generation})
+        raise
+    pending.rename(directory/('accepted' if fault in SUCCESS else 'rejected-closed'))
+
+
+def inspect_seal(root, directory, seal, receipt):
+    pre = json.loads(budget.bounded(seal,8192))
+    require(pre['files'] == json.loads(budget.bounded(root/'images.json',16384)), 'image binding')
+    require(pre['binding'] == digest(root/'binding.json'), 'build binding')
+    require(pre['generation'] == receipt['generation'] and pre['start_ns'] < receipt['end_ns'], 'run identity')
+    require(Path(pre['cwd']).name == directory.name and pre['disk'] >= budget.DISK, 'preflight')
+    args = [bytes.fromhex(pre[key]).decode('ascii').split('\0') for key in ('P','T','env')]
+    control, leaf, env = args
+    mode, fault, gen = receipt['mode'], receipt['name'], str(receipt['generation'])
+    require(control[2:] == [mode,fault,gen,''] and set(control[:2]) == set(pre['files']), 'P argv')
+    require(leaf == [control[1],'--ignored','--exact',TEST,'--test-threads=1','--nocapture',''], 'T argv')
+    require(env == ['C16_MODE='+mode,'C16_FAULT='+fault,'C16_RUN='+gen,''], 'environment')
 
 
 def issue(root, files, generation, mode, fault, cases=()):
@@ -223,6 +283,9 @@ def issue(root, files, generation, mode, fault, cases=()):
     directory = root / f"{generation:03}-{fault}-{mode}"
     budget.check_object("launcher_paths", 1, 1, len(os.fsencode(directory)) + 1)
     require(len(os.fsencode(directory / "rejected-closed")) < 256, "path limit")
+    case_shape(cases)
+    budget.check_object('csv_fields',1,1,csv_width(root))
+    require(len(sys.argv) <= 44 and all(len(os.fsencode(arg)) <= 255 for arg in sys.argv), 'launcher arguments')
     directory.mkdir()
     args = [*files, mode, fault, str(generation)]
     command = [args[1], "--ignored", "--exact", TEST, "--test-threads=1", "--nocapture"]
@@ -231,22 +294,27 @@ def issue(root, files, generation, mode, fault, cases=()):
         return b"".join(os.fsencode(word)+b"\0" for word in items)
     argument_bytes = sum(len(encoded(items)) + 8 * (len(items) + 1) for items in (args, command, env))
     require(argument_bytes < 4096, "argv")
-    write(pending, {"generation": generation, "cwd": str(directory), "disk": free,
+    write(pending, {"binding": digest(root/"binding.json"), "generation": generation, "cwd": str(directory), "disk": free,
                     "files": files, "P": encoded(args).hex(), "T": encoded(command).hex(),
                     "env": encoded(env).hex(), "start_ns": time.monotonic_ns()})
     budget.check_object("pending", 1, 1, pending.stat().st_size)
     with (directory/"parent.log").open("xb") as log:
         with subprocess.Popen(args, cwd=directory, stdin=subprocess.DEVNULL, stdout=log,
                               stderr=subprocess.STDOUT, close_fds=True, env={}) as parent:
-            status = parent.wait()
+            try:
+                status = parent.wait(timeout=36)
+            except subprocess.TimeoutExpired:
+                write(directory/'unresolved.json', {'pid':parent.pid, 'generation':generation,
+                      'prefix': (directory/'parent.log').stat().st_size, 'frozen':True})
+                status = parent.wait()
+                raise ValueError('parent deadline exceeded')
         log.flush()
         os.fsync(log.fileno())
     write(directory/"receipt.json", {"pid": parent.pid, "status": status,
           "end_ns": time.monotonic_ns(), "name": fault, "mode": mode, "generation": generation})
     budget.check_object("receipt", 1, 1, (directory/"receipt.json").stat().st_size)
-    verify(directory, status, parent.pid, fault, mode, generation)
     account(root, directory, measured, argument_bytes, cases)
-    pending.rename(directory/("accepted" if fault in SUCCESS else "rejected-closed"))
+    close_run(root, directory, status, parent.pid, fault, mode, generation)
     print(directory.name, status, flush=True)
 
 
