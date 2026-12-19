@@ -21,7 +21,7 @@
 #include <unwind.h>
 
 #define LIMIT (16u << 20)
-#define DISK (35612672ULL + 1048576 + 268435456 + 131072)
+#define DISK (35612672ULL + 1048576 + 268435456 + 131072 + 16 * 32768 + 2 * 35612672)
 #define TEST "gpu_raster_vjp::option1_verify::window"
 
 // Mirror the pinned panic_unwind/gcc.rs repr(C) layout. The boxed trait
@@ -45,10 +45,15 @@ struct supervisor {
   char line[256];
   size_t len;
   bool overflow;
+  int first_point, replies;
+  uint64_t first_ns, first_out, first_err;
+  const char *phase;
+  bool io_error;
+  char cause[512];
 };
 static struct supervisor state;
 static char blocks[2][16384];
-_Static_assert(sizeof state <= 8192 && sizeof(void *) == 8, "control pool");
+_Static_assert(sizeof state == 976 && sizeof state <= 8192 && sizeof(void *) == 8, "control pool");
 _Static_assert(2 * sizeof blocks <= 65536, "forked stream buffers");
 
 static uint64_t now(void) {
@@ -68,18 +73,42 @@ static void close_ack(void) {
   }
 }
 
-static void reject(int reason) {
+static void reject_at(int reason, const char *phase) {
   if (!state.first) {
     state.first = reason;
-    close_ack();
-    int fd = open("first.error", O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd >= 0) {
-      dprintf(fd, "first=%d points=%d out=%llu err=%llu\n", reason, state.points,
-              state.stream[0].seen, state.stream[1].seen);
-      close(fd);
-    }
+    state.first_point = state.points;
+    state.first_ns = now();
+    state.first_out = state.stream[0].seen;
+    state.first_err = state.stream[1].seen;
+    state.phase = phase;
   }
   close_ack();
+}
+#define reject(reason) reject_at((reason), __func__)
+
+// No file operations while the owner needs us to drain its pipes. Keep
+// the original cause and the persistence result in separate fields.
+static void persist(const char *run) {
+  if (!state.first)
+    return;
+  int len = snprintf(state.cause, sizeof state.cause,
+      "first=%d points=%d out=%llu err=%llu phase=%s ns=%llu run=%s parent=%d\n",
+      state.first, state.first_point, state.first_out, state.first_err,
+      state.phase, state.first_ns, run, getpid());
+  if (len <= 0 || (size_t)len >= sizeof state.cause)
+    _exit(80);
+  int flags = fault("first-fail") ? O_RDONLY : O_WRONLY;
+  int fd = open("first.error", flags | O_CREAT | O_EXCL, 0600);
+  int opened = fd < 0 ? errno : 0;
+  ssize_t n = fd < 0 ? -1 : write(fd, state.cause, (size_t)len);
+  int error = n < 0 ? errno : 0;
+  struct stat info;
+  long long valid = fd >= 0 && fstat(fd, &info) == 0 ? info.st_size : -1;
+  int synced = fd < 0 ? -1 : fsync(fd) ? errno : 0;
+  int closed = fd < 0 ? -1 : close(fd) ? errno : 0;
+  state.cause[len-1] = 0;
+  printf("cause=%d %s open=%d wrote=%zd error=%d valid=%lld sync=%d close=%d\n",
+         state.first, state.cause, opened, n, error, valid, synced, closed);
 }
 
 static int nonblocking(int fd) {
@@ -99,29 +128,31 @@ static void checkpoint(void) {
     return;
   }
   state.points++;
-  printf("point=%d label=%s ns=%llu out=%llu err=%llu\n", state.points, label,
-         now(), state.stream[0].seen, state.stream[1].seen);
-  if (fault("eof") || fault("stop")) {
-    reject(fault("eof") ? EPIPE : ECANCELED);
-    return;
-  }
-  if (fault("late")) {
-    usleep(150000);
-    // A late byte may encounter EPIPE or an already latched reader.
-    ssize_t late = write(state.ack, "+", 1);
-    printf("late_ack=%zd error=%d ns=%llu\n", late, late < 0 ? errno : 0,
-           now());
-    reject(ETIMEDOUT);
-    return;
-  }
+  uint64_t scan_ns = now();
+  bool no_reply = fault("eof") || fault("stop") || fault("first-fail");
   bool invalid = fault("bad") || (fault("last") && state.points == 8);
   const char byte = invalid ? '-' : '+';
-  ssize_t sent;
-  do {
-    sent = write(state.ack, &byte, 1);
-  } while (sent < 0 && errno == EINTR);
-  if (sent != 1 || invalid)
-    reject(invalid ? EPROTO : errno);
+  ssize_t sent = 0;
+  int error = 0;
+  if (!no_reply) {
+    if (fault("late"))
+      usleep(150000);
+    do {
+      sent = write(state.ack, &byte, 1);
+    } while (sent < 0 && errno == EINTR);
+    error = sent < 0 ? errno : 0;
+    state.replies += sent == 1;
+  }
+  printf("point=%d label=%s ns=%llu out=%llu err=%llu sent=%zd byte=%d error=%d fifo=%d at=%llu\n",
+         state.points, label, scan_ns, state.stream[0].seen, state.stream[1].seen,
+         sent, no_reply ? 0 : byte, error, state.replies, now());
+  if (no_reply)
+    reject(fault("stop") ? ECANCELED : EPIPE);
+  else if (fault("late"))
+    reject(ETIMEDOUT);
+  else if (sent != 1 || invalid)
+    reject(invalid ? EPROTO : error);
+
 }
 
 static void scan(const char *data, size_t length) {
@@ -236,7 +267,7 @@ static int log_file(const char *path) {
   return open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv, char **envp) {
   // Launcher predicate test only. There is no child or live owner here.
   if (argc == 2 && !strcmp(argv[1], "--test-terminal-signal")) {
     signal(SIGTERM, SIG_DFL);
@@ -244,7 +275,7 @@ int main(int argc, char **argv) {
     return 79;
   }
   struct statvfs vol;
-  if (argc != 5 || strlen(argv[0]) > 255 || strlen(argv[1]) > 255 ||
+  if (argc != 5 || envp[0] || strlen(argv[0]) > 255 || strlen(argv[1]) > 255 ||
       (strcmp(argv[2], "layout") && strcmp(argv[2], "control")) ||
       strlen(argv[3]) > 24 || strlen(argv[4]) > 10 || statvfs(".", &vol) ||
       !vol.f_frsize || vol.f_bavail < (DISK + vol.f_frsize - 1) / vol.f_frsize)
@@ -290,6 +321,8 @@ int main(int argc, char **argv) {
          _Alignof(struct supervisor), sizeof blocks[0], sizeof state.line,
          sizeof(int), _Alignof(int), sizeof(void *), _Alignof(void *),
          sizeof(char), _Alignof(char));
+  printf("role=P argc=%d env=0 run=%s target=%s attempted=%s\n", argc, argv[4], argv[1],
+         fault("exec") ? "/nonexistent-c16-leaf" : fault("dup") ? "dup2" : argv[1]);
   if (fault("intr")) {
     struct sigaction action = {0};
     action.sa_handler = alarm_signal;
@@ -360,22 +393,15 @@ int main(int argc, char **argv) {
   close(startup[0]);
   if (n != 0 || !reaped || state.points != 8)
     reject(EPROTO);
-  printf("stage=%d errno=%d wait4=%llu raw=%d exit=%d signal=%d rss=%ld\n",
-         failure[0], failure[1], reaped, status,
-         reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-         reaped && WIFSIGNALED(status) ? WTERMSIG(status) : 0, usage.ru_maxrss);
   for (int i = 0; i < 2; ++i) {
-    struct stream *s = &state.stream[i];
-    if (!s->eof || fsync(s->file) < 0)
-      reject(EIO);
-    if (close(s->file))
-      reject(EIO);
-    printf(
-        "stream=%d reads=%llu seen=%llu saved=%llu first_lost=%lld eof=%llu\n",
-        i, s->chunks, s->seen, s->saved, s->discard ? (long long)s->lost : -1LL,
-        s->eof);
+    struct stream *stream = &state.stream[i];
+    if (!stream->eof || fsync(stream->file) < 0)
+      state.io_error = true;
+    if (close(stream->file))
+      state.io_error = true;
   }
-  // A successful libtest exit cannot mask a failed or missing owner record.
+  if (state.io_error)
+    reject(EIO);
   char *journal = blocks[0];
   int f = open("owner.state", O_RDONLY);
   ssize_t size = f < 0 ? -1 : read(f, journal, sizeof blocks[0] - 1);
@@ -389,11 +415,23 @@ int main(int argc, char **argv) {
         !strstr(journal, "retained=0 dropped=1 fresh="))
       reject(EPROTO);
   }
+  persist(argv[4]);
+  printf("stage=%d errno=%d wait4=%llu raw=%d exit=%d signal=%d rss=%ld\n",
+         failure[0], failure[1], reaped, status,
+         reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+         reaped && WIFSIGNALED(status) ? WTERMSIG(status) : 0, usage.ru_maxrss);
+  for (int i = 0; i < 2; ++i) {
+    struct stream *s = &state.stream[i];
+    printf(
+        "stream=%d reads=%llu seen=%llu saved=%llu first_lost=%lld eof=%llu\n",
+        i, s->chunks, s->seen, s->saved, s->discard ? (long long)s->lost : -1LL,
+        s->eof);
+  }
   if (getrusage(RUSAGE_SELF, &usage) || usage.ru_maxrss <= 0)
     return 78;
   printf("pre_exit=%llu self_rss=%ld first=%d ack_closes=%d stops=%d short=%d "
-         "intr=%d\n",
+         "intr=%d writes=%d io=%d\n",
          now(), usage.ru_maxrss, state.first, state.stops, state.points,
-         state.shorts, state.interruptions);
+         state.shorts, state.interruptions, state.replies, state.io_error);
   return state.first || ferror(stdout) ? 1 : 0;
 }

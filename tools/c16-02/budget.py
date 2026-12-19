@@ -10,13 +10,14 @@ import sys
 
 K = 1 << 32
 PAGE = 16384
-DISK = 35612672 + 1048576 + 268435456 + 131072
+DISK = 305227776 + 16 * 32768 + 2 * 35612672
+REGISTRY_DISK = 2 * 42 * 8 * 32768
 M0 = (sum((128, 128, 320, 160, 320, 512, 128)) + 64) * 128 + 8 * 32768 + 256 * 64 + 1024
 
 # The table is a build input shared with both Rust ABI tests. The two
 # suballocation groups are charged once, through their enclosing pools.
 CONTRACT = Path(__file__).with_name("objects.tsv")
-CONTRACT_SHA = "bbaa3e7eb128b6789f11599f1976ef71e304842b5b6fe7cb433e57af5b62140c"
+CONTRACT_SHA = "ac58eded8e17d0652554bb30992e1af33e44fbe9d1e5da88a0fd8a9e165c756d"
 GROUPS = ("B1", "B2", "V1", "V2", "V3", "V4", "V5", "V6", "V3S", "V5S")
 
 
@@ -28,6 +29,19 @@ def bounded(path, maximum):
     if len(data) != path.stat().st_size:
         raise ValueError(f"unstable {path.name}")
     return data
+
+
+def signed_rows(name):
+    signatures = {'layers.tsv': 'ca12deb10ab131bd24a0e75500fcb5dc91c46d339177b77411bf8ddc7623c140', 'reserves.tsv': '96a44418c13b9c56c249f20b40eab82dd98b9035027f5549832d197386a5f9ef', 'branches.tsv': 'c21086d4f7232c73841e0f5aeba102e2d5f194572ca6e6a7bfca3df8e40bc36b'}
+    raw = bounded(CONTRACT.with_name(name), 16384)
+    if hashlib.sha256(raw).hexdigest() != signatures[name]:
+        raise ValueError(name + " identity")
+    return list(csv.DictReader(raw.decode().splitlines(), delimiter="\t"))
+
+
+BRANCHES = {(r["fault"], r["mode"]): r for r in signed_rows("branches.tsv")}
+LAYERS = {r["name"]: r["class"] for r in signed_rows("layers.tsv")}
+EXTRA = signed_rows("reserves.tsv")
 
 
 def load_contract():
@@ -48,6 +62,18 @@ def load_contract():
             raise ValueError(name)
         totals[group] += charge
         objects[name] = (width, count, copies)
+    if objects.keys() != LAYERS.keys() or len(objects) != 162:
+        raise ValueError("object partition")
+    names = set(objects)
+    for row in EXTRA:
+        group = row['group']
+        width, slots, copies, align = (int(row[k]) for k in ('stride','capacity','copies','align'))
+        charge = width * slots * copies
+        if (row['name'] in names or min(width, slots, copies, align) < 1 or align & (align - 1)
+                or width % align or charge > K - totals[group]):
+            raise ValueError(row['name'])
+        names.add(row['name'])
+        totals[group] += charge
     if (totals.pop("V3S") > 65536 or totals.pop("V5S") > 262144
             or totals["V1"] != M0 or totals["V2"] != 512 * 32
             or totals["V3"] != 65536 or totals["V5"] < M0 + 262144
@@ -126,6 +152,8 @@ def check_abi(root):
             raise ValueError(f"unstable layout: {key}")
         seen[key] = max(item, seen.get(key, item))
     required = set(OBJECTS) - set(NON_RUST)
+    if required != {k for k, layer in LAYERS.items() if layer == 'R'}:
+        raise ValueError('Rust layer')
     if set(seen) != required:
         raise ValueError(f"ABI coverage: {sorted(required ^ set(seen))}")
     stack = bounded(root / "parent.su", 4096).decode("ascii").splitlines()
@@ -134,7 +162,7 @@ def check_abi(root):
     for line in stack:
         site, size, mode = line.split("\t")
         name = site.rsplit(":", 1)[-1]
-        if mode != "static" or len(functions) >= 11:
+        if mode != "static" or len(functions) >= 19:
             raise ValueError("unbounded parent frame")
         functions.add(name)
         key = frames.get(name, "p_helpers")
@@ -142,7 +170,7 @@ def check_abi(root):
         seen[key] = (1, 1, max(int(size), seen.get(key, (1, 1, 0))[2]))
     if len(functions) != len(stack) or not functions.issuperset(frames):
         raise ValueError("missing parent stack usage")
-    if len(functions - frames.keys()) > 4:
+    if len(functions - frames.keys()) > 16:
         raise ValueError("parent helper copies")
     return seen
 

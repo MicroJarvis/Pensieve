@@ -68,10 +68,10 @@ V4	event	8	16	3	raster_window.rs/write_record	writer+decoder+failure
 V4	cursors	8	7	2	option1_verify.rs/records	cursor+end
 V4	pressure_slots	40	48	1	option1_verify.rs/command_capacity	migration16+32
 V4	probes	8	12	4	raster_ledger.rs/record_locked	head+member+pending+error
-V4	main_frame	1	1024	2	parent.c/main	fork_both
+V4	main_frame	1	4096	2	parent.c/main	v3_all_branches_including_error_and_fork
 V4	launch_frame	1	1024	1	parent.c/launch	child_exec
-V4	drain_frame	1	1024	2	parent.c/drain	original+error
-V4	p_helpers	1	256	8	parent.c/nonblocking	4_helpers_fork_both
+V4	drain_frame	1	2048	2	parent.c/drain	v3_all_branches_including_error_and_fork
+V4	p_helpers	1	1024	32	parent.c/nonblocking	v3_all_branches_including_error_and_fork
 V4	cancel_frame	128	1	3	gpu_raster_vjp.rs/GpuRasterVjpOptions	options+request+rollback
 V4	forward_options	512	1	3	forward.rs/TrainingForwardOptions	options+preflight+finish
 V4	saved_bins	512	1	2	forward.rs/finish_state	bins+move
@@ -89,7 +89,7 @@ V5	overflow_tail	1	32768	1	transport.rs/finish	all_extra_bytes
 V5	ack_queue	1	8	1	parent.c/checkpoint	all_checkpoint_writes
 V5	startup	4	2	2	parent.c/start_error	both_ends
 V5	journal	1	16384	1	transport.rs/start	whole_file
-V5	parent_log	1	256	14	parent.c/printf	start+8points+late+wait+2EOF+SELF
+V5	parent_log	1	512	24	parent.c/printf	v3_all_branches_including_error_and_fork
 V5	receipt	1	4096	2	launch.py/issue	serialized+file
 V5	pending	1	8192	2	launch.py/issue	serialized+file
 V6	static_payload	16	1	1	panicking.rs/panic_handler	empty_static_box
@@ -99,10 +99,10 @@ V6	hook	1	1024	2	std/panicking.rs/default_hook	two_messages
 V6	launcher_args	1	4096	4	launch.py/encoded	raw+NUL+hex_two_copies
 V6	launcher_digest	1	262144	1	launch.py/digest	streaming_block
 V6	launcher_paths	1	512	64	launch.py/issue	32_CPython_paths_and_replacements
-V6	launcher_log	1	3584	4	launch.py/rows	read+decode+split+fields
+V6	launcher_log	1	12288	4	launch.py/rows	v3_all_branches_including_error_and_fork
 V6	launcher_state	1	16384	4	launch.py/verify	read+decode+split+fields
 V6	launcher_io	1	8192	4	launch.py/open	pending+log+receipt+stream
-V6	launcher_records	1	256	112	launch.py/rows	14_rows_x8_fields
+V6	launcher_records	1	512	256	launch.py/rows	v3_all_branches_including_error_and_fork
 V6	launcher_cases	1	128	84	launch.py/main	42_CPython_strings+parse_overlap
 V6	csv_fields	1	128	12	budget.py/vectors	one_row+format
 V6	files	1	16384	4	launch.py/write	signed_manifest+vectors_four_files
@@ -132,7 +132,7 @@ V6	stack_input	1	4096	3	budget.py/check_abi	file+split+copy
 V6	csv_buffer	4	32768	1	budget.py/vectors	csv_writer_fixed_first_growth
 V6	abi_tables	1	256	528	budget.py/check_abi	176x3
 V6	status_copy	1	16384	3	launch.py/verify	decoded_terminal_lines_and_list
-V6	launcher_table	1	256	336	launch.py/rows	14rows_x12_keyvalue_pairs
+V6	launcher_table	1	512	768	launch.py/rows	v3_all_branches_including_error_and_fork
 V6	executable_paths	1	256	8	launch.py/issue	executable_and_run_names
 V6	alignment	16	1	176	budget.py/load_contract	176_entries
 V6	file_pages	1	16384	4	launch.py/issue	four_fixed_metadata_files

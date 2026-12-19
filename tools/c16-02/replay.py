@@ -1,15 +1,18 @@
 """Recompute the sealed CPU evidence directly from per-run records."""
 import csv
+import sys
+from pathlib import Path
+if __name__=='__main__':
+    sys.path.insert(0,str(Path(__file__).resolve().parent))
+import argparse
 import budget
 import semantics
 import json
 from pathlib import Path
 import re
-import signal
-import subprocess
-import sys
 
-from launch import inspect_seal, csv_width, FAULTS, MODES, SUCCESS, complete, digest, issue, require, rows, verify, write
+import evidence as ev
+from evidence import FAULTS, MODES, SUCCESS, digest, require, rows
 
 
 def boundaries(root):
@@ -25,6 +28,10 @@ def boundaries(root):
             limits[row["name"]] = factors
             totals[group] = totals.get(group, 0) + factors[0] * factors[1] * factors[2]
     require(len(limits) == 162, "missing reservation")
+    for row in budget.signed_rows('reserves.tsv'):
+        size,slots,copies,alignment = (int(row[k]) for k in ('stride','capacity','copies','align'))
+        require(size%alignment==0 and 0<size*slots*copies<=cap,'reserve')
+        totals[row['group']]+=size*slots*copies
     require(totals.pop("V3S") <= totals["V3"], "control slice")
     require(totals.pop("V5S") <= 262144, "stream slice")
     expected = list(totals.values())
@@ -78,8 +85,8 @@ def check_objects(root, directory, limits, writer):
     require(observed["stdout_queue"][2] == int(out["seen"]), "stdout queue")
     require(observed['overflow_tail'][2] == max(0,int(err['seen'])-16777216), 'excess tail')
     require(observed['stderr_queue'][2] == min(int(err['seen']),16777216), 'stderr queue')
-    require(observed['ack_queue'][2] == int(last['stops']), 'ACK attempts')
-    require(observed['csv_fields'][2] == csv_width(root), 'CSV width')
+    require(observed['ack_queue'][2] == int(last['writes']), 'ACK writes')
+    require(observed['csv_fields'][2] == ev.csv_width(root), 'CSV width')
     require(observed['journal'][2] == (16384 if (directory/'owner.state').exists() else 0), 'journal reservation')
     require(observed['proof_file'][2] == (131072 if (directory/'owner.proof').exists() else 0), 'proof reservation')
     require(observed["exception"] == (64, 16, 1), "exception layout")
@@ -94,28 +101,12 @@ def check_objects(root, directory, limits, writer):
                          size * count, width * slots * copies))
 
 
-def snapshots(events):
-    current = None
-    for row in events:
-        kind = row[3] & 65535
-        if kind == 510:
-            require(current is None, "nested lock row")
-            current = {510: [row[4:]], "seq": row[0]}
-        if 511 <= kind <= 519:
-            require(current and row[4] == current["seq"], "orphan member")
-            current.setdefault(kind, []).append(row[5:])
-            if kind == 519:
-                yield current
-                current = None
-    require(current is None, "missing lock tail")
-
-
 def ledger(directory, group, events, writer):
     identity = None
     labels = set()
     original = {}
     freed = set()
-    for snapshot in snapshots(events):
+    for snapshot in semantics.snapshots(events):
         phase, ticket, origin, ctx, gen, lost, live, limit, idle, peak, commands, slots = snapshot[510][0]
         if identity is None:
             identity = origin, ctx, gen
@@ -174,39 +165,43 @@ def ledger(directory, group, events, writer):
         require(freed == {22}, "missing invalidation")
 
 
-def predicate_tests(root, directory, output):
-    # Negative predicate inputs only. Never signal a process owning a child.
-    status = subprocess.run([root/"parent", "--test-terminal-signal"], env={}).returncode
-    require(status == -signal.SIGTERM, "signal")
-    lines = rows(directory/"parent.log")
-    pid = int(lines[0]["parent"])
-    for reason, result, index, field in (
-        ("signal",status,0,None), ("post_self_failure",1,0,None), ("no_child",0,-4,"wait4"),
-        ("no_rss",0,-4,"rss"), ("stdout",0,-3,"eof"), ("stderr",0,-2,"eof"),
-        ("missing_self",0,-1,"self_rss"), ("wrong_generation",0,0,"run")):
-        case = output/reason
-        case.mkdir()
-        changed = [row.copy() for row in lines]
-        if field:
-            del changed[index][field]
-        write(case/"pending", {"signal_or_exit":result,"replay":changed})
-        require(not complete(result,pid,changed,"normal","control",1), reason)
-        try:
-            issue(case,{},2,"control","normal")
-        except ValueError as error:
-            require(str(error) == "frozen", reason)
-        else:
-            raise ValueError("unsafe continuation")
-        write(case/"refused", {"test":reason,"next_run":"frozen"})
+def verify_run(root,directory,registry,seal,original=None,controlled=False):
+    original=original or root
+    result,_,_=ev.judge(root,directory,registry,seal,original,controlled)
+    number=int(directory.name.split('-',1)[0])
+    if seal==root/'pending':
+        require(not any((directory/name).exists() for name in ev.TERMINALS),'terminal conflict')
+        return result,False
+    require(seal.name==result, 'wrong terminal')
+    ev.chain(root,registry,number,original)
+    return result,True
 
 
-def verify_run(root, directory, receipt, seal):
-    verify(directory,receipt['status'],receipt['pid'],receipt['name'],receipt['mode'],receipt['generation'])
-    inspect_seal(root,directory,seal,receipt)
-    check_objects(root,directory,budget.OBJECTS,None)
+def mapping(root,registry,source):
+    require(root==root.resolve(strict=True) and registry==registry.resolve(strict=True),'root alias')
+    batch=ev.record(registry/'batch')
+    original=Path(batch['root'])
+    require(original.is_absolute() and '..' not in original.parts and batch['authority'] in ('task','audit'),'original root')
+    require((source is None and root==original) or (source==original and root!=source), 'explicit original root required')
+    return original
 
 
-def main(root, output):
+def main(root, registry, output, source, controls):
+    if not (registry/'batch').exists():
+        raise ValueError('legacy/unanchored: observation only, unresolved')
+    original=mapping(root,registry,source)
+    require(not output.resolve().is_relative_to(root) and not output.resolve().is_relative_to(registry),'output location')
+    require(not (root/'pending').exists(),'unresolved')
+    batch,_=ev.chain(root,registry,42,original)
+    require(batch['cases']==ev.CASES and batch['build']==ev.build(root),'formal batch')
+    require({p.name for p in registry.iterdir()}=={'batch'}|{f'{i:03}.{ext}' for i in range(1,43)
+            for ext in ('start','receive','done')},'unresolved registry')
+    require({p.name for p in root.iterdir()}==set(batch['build'])|{
+            f'{i:03}-'+case.replace('/','-') for i,case in enumerate(ev.CASES,1)},'batch members')
+    negative=ev.record(controls/'launcher.json')
+    require(negative=={name:'frozen' for name in ('signal','post_self_failure','no_child','no_rss','stdout','stderr','missing_self','wrong_generation')},'launcher controls')
+    for name in negative:
+        require(ev.record(controls/name/'refused')=={'test':name,'next_run':'frozen'}, 'control result')
     output.mkdir()
     budget.check_abi(root)
     limits = boundaries(root)
@@ -229,11 +224,12 @@ def main(root, output):
                 directory = root/f"{generation:03}-{fault}-{mode}"
                 receipt = json.loads((directory/"receipt.json").read_text())
                 require((receipt['name'],receipt['mode'],receipt['generation']) == (fault,mode,generation), 'receipt identity')
-                check_objects(root, directory, limits, ow)
+
                 lines = rows(directory/"parent.log")
                 t, out, err, p = lines[-4:]
                 seal = directory / ("accepted" if fault in SUCCESS else "rejected-closed")
-                verify_run(root, directory, receipt, seal)
+                require(verify_run(root,directory,registry,seal,original)==(seal.name,True),"uncommitted")
+                check_objects(root, directory, limits, ow)
                 pre = json.loads(seal.read_text())
                 require(pre["files"] == images and pre["generation"] == generation, "unsealed image")
                 # Darwin's Mach absolute time and CLOCK_MONOTONIC can have
@@ -252,8 +248,15 @@ def main(root, output):
                     if mode == 'layout':
                         for group, events in semantics.read_events(directory).items():
                             ledger(directory, group, events, sw)
-    predicate_tests(root,root/"001-normal-control",output)
+    print('verified 42/42, 8 controls, complete')
 
 
-if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve())
+if __name__ == '__main__':
+    parser=argparse.ArgumentParser()
+    for name in ('root','registry','output'):
+        parser.add_argument(name,type=Path)
+    parser.add_argument('--from-root',type=Path,action='append')
+    parser.add_argument('--controls',type=Path)
+    args=parser.parse_args()
+    require(not sys.flags.optimize and len(args.from_root or [])<=1,'mapping count')
+    main(args.root,args.registry,args.output,(args.from_root or [None])[0],args.controls or args.root.parent/'regress')

@@ -1,5 +1,6 @@
 //! CPU fixture only. A blocked diagnostic never owns the submission deadline.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 
@@ -10,7 +11,31 @@ struct Delivery {
     first_gap: Option<u64>,
 }
 
+// Separate from the original ABI probes. reserves.tsv charges all three
+// banks even when one side of the fixture does not use a bank.
+struct Evidence {
+    source: [u8; 32],
+    segment: Sha256,
+    descriptors: [[u8; 128]; 3],
+    keys: usize,
+    streams: [Sha256; 2],
+    gaps: [[u64; 3]; 2],
+    causes: [[u64; 3]; 3],
+    late: bool,
+}
+const _: () = assert!(size_of::<RefCell<Evidence>>() <= 4096);
+const _: () =
+    assert!(size_of::<RefCell<[[u64; 6]; 14]>>() + size_of::<Cell<Instant>>() + 32 <= 1024);
+const _: () = assert!(size_of::<RefCell<[[u64; 10]; 8]>>() <= 1024);
 thread_local! {
+    static EVIDENCE: RefCell<Evidence> = RefCell::new(Evidence {
+        source: [0;32], segment: Sha256::new(), descriptors: [[0;128];3], keys: 0,
+        streams: Default::default(), gaps: [[0;3];2], causes: [[0;3];3], late: false,
+    });
+    static EPOCH: Instant = Instant::now();
+    static CALLS: RefCell<[[u64;6];14]> = const { RefCell::new([[0;6];14]) };
+    static FIFO: RefCell<[[u64;10];8]> = const { RefCell::new([[0;10];8]) };
+
     static PROOF: RefCell<Option<File>> = const { RefCell::new(None) };
     static PROOF_COUNT: Cell<usize> = const { Cell::new(0) };
     static RETRIES: Cell<[[u64;4];9]> = const { Cell::new([[0;4];9]) };
@@ -50,12 +75,24 @@ pub(super) fn start(mode: &str) {
         "status-first",
         "natural",
         "proof-fail",
+        "first-fail",
     ]
     .into_iter()
     .find(|name| *name == requested)
     .unwrap();
     FAULT.set(fault);
     let run: u32 = std::env::var("C16_RUN").unwrap().parse().unwrap();
+    let mut identity = [0; 64];
+    let mut context = File::open("source.id").unwrap();
+    assert_eq!(context.metadata().unwrap().len(), 64);
+    context.read_exact(&mut identity).unwrap();
+    let owner = std::thread::current().id();
+    let pid = std::process::id();
+    let mut hash = Sha256::new();
+    hash.update(identity);
+    write!(hash, "/{run}/{pid}/{owner:?}").unwrap();
+    EVIDENCE.with_borrow_mut(|ev| ev.source = hash.finalize().into());
+    EPOCH.with(|_| ());
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -89,6 +126,17 @@ pub(super) fn start(mode: &str) {
         std::process::id(),
         std::thread::current().id()
     ));
+    EVIDENCE.with_borrow(|ev| {
+        witness(format_args!(
+            "source={:02x?} state_cap=16384 proof_cap={}",
+            ev.source,
+            if mode == "layout" && fault != "early" {
+                131072
+            } else {
+                0
+            }
+        ))
+    });
     if fault == "early" {
         witness(format_args!("early no_owner=1"));
         close_journal();
@@ -97,21 +145,114 @@ pub(super) fn start(mode: &str) {
 }
 
 // Only after returning from with_raster_window, outside all resource guards.
-pub(super) fn proof(row: &[u64]) {
+pub(super) fn proof(words: &[u64], row: &[u64]) {
+    let n = PROOF_COUNT.get();
+    let (index, base, count, first_key, keys) = match n {
+        0..93 => (0, 0, 93, 0, 7),
+        93..463 => (1, 93, 370, 7, 8),
+        463..636 => (2, 463, 173, 15, 4),
+        _ => panic!("proof ceiling"),
+    };
     assert_eq!(row.len(), 16);
-    assert!(PROOF_COUNT.get() < 1024);
-    let mut data = [0u8; 128];
+    let mut data = [0; 128];
     for (dst, word) in data.chunks_exact_mut(8).zip(row) {
         dst.copy_from_slice(&word.to_le_bytes());
     }
-    PROOF.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .unwrap()
-            .write_all(&data)
-            .expect("independent ledger write")
+    PROOF.with_borrow_mut(|slot| {
+        let file = slot.as_mut().unwrap();
+        EVIDENCE.with_borrow_mut(|ev| {
+            if n == base {
+                assert_eq!(words[62480] as usize, keys);
+                assert_eq!(ev.keys, first_key);
+                let header = &mut ev.descriptors[index];
+                header[..32].copy_from_slice(&ev.source);
+                for (dst, value) in header[32..96].chunks_exact_mut(8).zip([
+                    index as u64,
+                    row[1],
+                    words[START + 4],
+                    words[START + 5],
+                    base as u64 * 128,
+                    count as u64,
+                    first_key as u64,
+                    keys as u64,
+                ]) {
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+                ev.segment.update(&header[..96]);
+                file.seek(io::SeekFrom::Start(81536 + first_key as u64 * 64))
+                    .unwrap();
+                for word in &words[59920..59920 + keys * 8] {
+                    let bytes = word.to_le_bytes();
+                    file.write_all(&bytes).unwrap();
+                    ev.segment.update(bytes);
+                }
+                ev.keys += keys;
+                file.seek(io::SeekFrom::Start(base as u64 * 128)).unwrap();
+            }
+            file.write_all(&data).unwrap();
+            ev.segment.update(data);
+            if n + 1 == base + count {
+                let digest = ev.segment.finalize_reset();
+                ev.descriptors[index][96..].copy_from_slice(&digest);
+                witness(format_args!(
+                    "segment={index} count={count} keys={keys} sha={digest:x}"
+                ));
+            }
+        });
     });
-    PROOF_COUNT.set(PROOF_COUNT.get() + 1);
+    PROOF_COUNT.set(n + 1);
+}
+
+fn stamp(t: Instant) -> u64 {
+    EPOCH.with(|epoch| u64::try_from(t.duration_since(*epoch).as_nanos()).unwrap())
+}
+
+pub(super) fn call(
+    id: u64,
+    start: Instant,
+    end: Instant,
+    now: Instant,
+    result: &Result<(), DomainError>,
+) {
+    if id < 18 {
+        return; // Capacity probes precede the five owner tickets.
+    }
+    let returned = Instant::now();
+    let code = match result {
+        Ok(()) => 0,
+        Err(e) if e.code() == ErrorCode::DeviceLost => 3,
+        Err(e) if e.context_value(ContextKey::Command) == Some("submit") => 2,
+        Err(_) => 1,
+    };
+    CALLS.with_borrow_mut(|calls| {
+        let index = calls.iter().position(|row| row[0] == 0).unwrap();
+        calls[index] = [
+            id,
+            stamp(start),
+            stamp(end),
+            stamp(now),
+            stamp(returned),
+            code,
+        ];
+    });
+}
+
+pub(super) fn cause(id: u64, returned: &DomainError, cleanup: &DomainError) {
+    let wait = |error: &DomainError| {
+        u64::from(
+            error.code() == ErrorCode::SubmitFailed
+                && error.context_value(ContextKey::Command) == Some("wait"),
+        )
+    };
+    EVIDENCE
+        .with_borrow_mut(|ev| ev.causes[id as usize - 20] = [id, wait(returned), wait(cleanup)]);
+}
+
+pub(super) fn late(error: &DomainError) {
+    EVIDENCE.with_borrow_mut(|ev| {
+        ev.late = error.code() == ErrorCode::SubmitFailed
+            && error.context_value(ContextKey::Command) == Some("submit")
+    });
 }
 
 pub(super) fn retry(ticket: u64, budget: Duration, elapsed: Duration, sent: Duration) {
@@ -178,6 +319,13 @@ pub(super) fn emit(stderr: bool, args: std::fmt::Arguments<'_>) -> io::Result<()
         io::stdout().lock().write(data)
     };
     let sent = result.as_ref().copied().unwrap_or(0);
+    EVIDENCE.with_borrow_mut(|ev| {
+        let index = usize::from(stderr);
+        ev.streams[index].update(&data[..sent]);
+        if sent != len && item.first_gap.is_none() {
+            ev.gaps[index] = [start, len as u64, sent as u64];
+        }
+    });
     item.written += sent as u64;
     if sent != len {
         item.first_gap.get_or_insert(start + sent as u64);
@@ -219,16 +367,41 @@ pub(super) fn checkpoint_before(
     if let Err(ref error) = send {
         remember(label, error);
     }
+    FIFO.with_borrow_mut(|fifo| {
+        let row = &mut fifo[usize::from(attempt - 1)];
+        row[..4].copy_from_slice(&[
+            u64::from(attempt),
+            DELIVERY.get()[0].written,
+            u64::from(send.is_ok()),
+            u64::from(matches!(attempt, 5 | 6)),
+        ]);
+    });
     send?;
     if !HANDOFF.get() || matches!(attempt, 5 | 6) || LATCH.get() {
         return Ok(());
     }
-    reply(label, owner_deadline)
+    reply(attempt, label, owner_deadline)
 }
 
-fn reply(label: &'static str, owner_deadline: Option<Instant>) -> io::Result<()> {
-    let limit = Instant::now() + Duration::from_millis(100);
+fn reply(point: u8, label: &'static str, owner_deadline: Option<Instant>) -> io::Result<()> {
+    let begin = Instant::now();
+    let limit = begin + Duration::from_millis(100);
     let deadline = owner_deadline.map_or(limit, |value| value.min(limit));
+    let record = |code: u8| {
+        let read = ACK_COUNT.get() as u64 + 1;
+        let origin = if matches!(code, 1 | 3) { read } else { 0 };
+        FIFO.with_borrow_mut(|fifo| {
+            fifo[usize::from(point - 1)][4..].copy_from_slice(&[
+                read,
+                origin,
+                u64::from(code),
+                stamp(begin),
+                stamp(deadline),
+                stamp(Instant::now()),
+            ]);
+        });
+        self::ack(code);
+    };
     let mut ack = [0u8];
     let error = loop {
         if Instant::now() >= deadline {
@@ -236,7 +409,7 @@ fn reply(label: &'static str, owner_deadline: Option<Instant>) -> io::Result<()>
         }
         match io::stdin().read(&mut ack) {
             Ok(1) if ack[0] == b'+' => {
-                self::ack(1);
+                record(1);
                 return Ok(());
             }
             Ok(0) => break io::Error::from(io::ErrorKind::UnexpectedEof),
@@ -252,7 +425,7 @@ fn reply(label: &'static str, owner_deadline: Option<Instant>) -> io::Result<()>
             Err(error) => break error,
         }
     };
-    self::ack(match error.kind() {
+    record(match error.kind() {
         io::ErrorKind::UnexpectedEof => 2,
         io::ErrorKind::InvalidData => 3,
         io::ErrorKind::TimedOut => 4,
@@ -267,9 +440,9 @@ pub(super) fn expired_replies() {
     if HANDOFF.get()
         && !LATCH.get()
         && STREAM_FAILURE.get().is_none()
-        && reply("held", None).is_ok()
+        && reply(5, "held", None).is_ok()
     {
-        let _ = reply("handoff", None);
+        let _ = reply(6, "handoff", None);
     }
 }
 
@@ -317,8 +490,24 @@ pub(super) fn finish(fresh: u64) {
                 witness(format_args!("proof_failed={:?}", err.raw_os_error()));
                 return;
             }
-            file.set_len(((PROOF_COUNT.get() + 1) * 128) as u64)
-                .unwrap();
+            assert_eq!(PROOF_COUNT.get(), 636);
+            file.seek(io::SeekFrom::Start(82752)).unwrap();
+            EVIDENCE.with_borrow(|ev| {
+                assert_eq!(ev.keys, 19);
+                let mut hash = Sha256::new();
+                hash.update(tail);
+                for descriptor in ev.descriptors {
+                    hash.update(descriptor);
+                    file.write_all(&descriptor).unwrap();
+                }
+                let digest = hash.finalize();
+                let mut trailer = [0; 128];
+                trailer[..32].copy_from_slice(&ev.source);
+                trailer[32..64].copy_from_slice(&digest);
+                file.write_all(&trailer).unwrap();
+                witness(format_args!("commitment={digest:x} length=83264"));
+            });
+            file.set_len(83264).unwrap();
             file.sync_all().unwrap();
         }
     });
@@ -329,6 +518,26 @@ pub(super) fn finish(fresh: u64) {
         ACK.get(),
         std::thread::current().id()
     ));
+    CALLS.with_borrow(|calls| {
+        for [id, start, deadline, begin, end, result] in calls {
+            witness(format_args!("call={id} start={start} deadline={deadline} begin={begin} end={end} result={result}"));
+        }
+    });
+    FIFO.with_borrow(|fifo| {
+        for row in fifo {
+            witness(format_args!("fifo={row:?}"));
+        }
+    });
+    EVIDENCE.with_borrow(|ev| {
+        for i in 0..2 {
+            let digest = ev.streams[i].clone().finalize();
+            witness(format_args!(
+                "delivery={i} gap={:?} sha={digest:x}",
+                ev.gaps[i]
+            ));
+        }
+        witness(format_args!("causes={:?} submit={}", ev.causes, ev.late));
+    });
     for [id, budget, elapsed, sent] in RETRIES.get() {
         witness(format_args!(
             "retry id={id} budget={budget} elapsed={elapsed} sent={sent}"
@@ -362,8 +571,18 @@ pub(super) fn finish(fresh: u64) {
             item.offered, item.written, item.first_gap
         ));
     }
+    let (original, returned, cleanup, late) = EVIDENCE.with_borrow(|ev| {
+        let first = ev.causes.iter().all(|row| row[1] == 1);
+        let second = ev.causes.iter().all(|row| row[2] == 1);
+        (
+            if first { "timeout" } else { "unknown" },
+            if first { "wait" } else { "unknown" },
+            if second { "wait" } else { "unknown" },
+            if ev.late { "submit" } else { "unknown" },
+        )
+    });
     witness(format_args!(
-        "end checkpoints={} transport={:?} original=timeout returned=wait cleanup=wait late=submit retained=0 dropped=1 fresh={fresh}",
+        "end checkpoints={} transport={:?} original={original} returned={returned} cleanup={cleanup} late={late} retained=0 dropped=1 fresh={fresh}",
         ATTEMPTS.get(),
         STREAM_FAILURE.get()
     ));

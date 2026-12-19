@@ -294,6 +294,7 @@ impl OwnerWait {
         let start = Instant::now();
         let deadline = start.checked_add(budget).expect("bounded fixture deadline");
         let result = ctx.wait(ticket, Some(budget));
+        transport::call(ticket.id(), start, deadline, start, &result);
         (
             Self {
                 ticket,
@@ -307,6 +308,7 @@ impl OwnerWait {
         let now = Instant::now();
         let left = self.deadline.saturating_duration_since(now);
         let result = ctx.wait(self.ticket, Some(left));
+        transport::call(self.ticket.id(), self.start, self.deadline, now, &result);
         let elapsed = now.duration_since(self.start);
         let budget = self.deadline.duration_since(self.start);
         assert_eq!(left, budget.saturating_sub(elapsed));
@@ -388,6 +390,8 @@ fn records(words: &[u64]) -> impl Iterator<Item = &[u64]> {
         if matches!(kind, 404 | 410) {
             let offset = base + key * 8;
             assert_eq!(words[offset..offset + 2], [words[4], seq]);
+            assert_eq!(words[offset + 2..offset + 4], words[START + 4..START + 6]);
+            assert_eq!(words[offset + 6..offset + 8], [0, 0]);
             assert_eq!(words[offset + 4..offset + 6], [row[4], u64::from(kind)]);
             key += 1;
         }
@@ -613,6 +617,7 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
         ));
     }
     frozen(ctx);
+    transport::cause(batch.id(), &returned, &cleanup);
     if case == Recovery::Expired {
         // A synthetic generation-loss notification exercises the invalidation
         // branch. It is never used on an unknown real submission.
@@ -649,6 +654,7 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
     assert_eq!(ctx.generation(), generation);
     if case == Recovery::LateError {
         let latched = terminal.unwrap_err();
+        transport::late(&latched);
         witness(format_args!(
             "latched batch={} code={:?} command={:?} returned={:?} cleanup={:?}",
             batch.id(),
@@ -831,7 +837,7 @@ fn stress_cpu(words: &mut [u64]) {
     assert_eq!((n, flags), (WORDS, 0));
     audit_layout(words);
     for row in events(words) {
-        transport::proof(row);
+        transport::proof(words, row);
         record_line!("owner_event={row:?}");
     }
     assert_eq!(ctx.resource_accounting().current_bytes, 0);
@@ -851,7 +857,7 @@ fn stress_cpu(words: &mut [u64]) {
         ctx.resource_accounting().current_bytes
     );
     for row in records(words) {
-        transport::proof(row);
+        transport::proof(words, row);
         record_line!("lost_event={row:?}");
     }
     assert_eq!(ctx.retained_submission_count(), 0);
@@ -954,7 +960,7 @@ fn cpu_window(words: &mut [u64]) {
     }
     assert!(waits.next().is_none());
     for row in events(words) {
-        transport::proof(row);
+        transport::proof(words, row);
         record_line!("cpu_event={row:?}");
     }
 }

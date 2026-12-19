@@ -1,9 +1,11 @@
 """Acceptance predicates shared by the launcher and offline reader."""
+import hashlib
+import json
 import re
 import struct
 from collections import Counter
 
-from budget import bounded
+from budget import bounded, BRANCHES
 
 
 LABELS = ['held', 'handoff'] * 3 + ['peak', 'unwind']
@@ -54,6 +56,22 @@ def expected_phases(group):
             yield 4, 0, shape, ()
 
 
+def snapshots(events):
+    current = None
+    for row in events:
+        kind = row[3] & 65535
+        if kind == 510:
+            check(current is None, "nested lock row")
+            current = {510: [row[4:]], "seq": row[0]}
+        if 511 <= kind <= 519:
+            check(current and row[4] == current["seq"], "orphan member")
+            current.setdefault(kind, []).append(row[5:])
+            if kind == 519:
+                yield current
+                current = None
+    check(current is None, "missing lock tail")
+
+
 def ledger(group, events, snapshots):
     expected = list(expected_phases(group))
     check(len(snapshots) == len(expected), 'missing locked phase')
@@ -76,7 +94,9 @@ def ledger(group, events, snapshots):
         check(len(snap[511]) == 1 and len(snap[519]) == 1, 'lock header or tail')
         counts = snap[511][0]
         check(counts[:5] == [len(tickets),int(has_buffer),0,len(stages),0], 'set cardinality')
-        check(all(0 <= n <= 3 for n in counts[5:10]), 'bucket limit')
+        check(all(n <= c and c in (0, 3) for n,c in zip(counts[:5], counts[5:10])), 'bucket capacity')
+        check(all(len(snap.get(k, [])) == n for k,n in zip((512,515,516,517,518), counts)), 'bucket members')
+        check(0 <= snap[510][0][10] <= snap[510][0][11] <= 32, 'command capacity')
         check(not snap.get(516) and not snap.get(518), 'foreign asset')
         check(sorted(r[:3] for r in snap.get(512,[])) == [[t,0,int(t==21)] for t in tickets], 'ticket set')
         members = []
@@ -103,6 +123,8 @@ def waits(group, events, retries):
     timeline = [r for r in events if r[3] & 65535 in (410,411)]
     check(len(timeline) == 2 * len(calls), 'wait count')
     starts = {}
+    balances = {}
+    previous = 0
     for i,(ticket,ok) in enumerate(calls):
         begin,end = timeline[2*i:2*i+2]
         check(begin[3] & 65535 == 410 and end[3] & 65535 == 411, 'wait order')
@@ -111,6 +133,10 @@ def waits(group, events, retries):
         budget = 0 if ticket in (18,22) else 30000000000
         check(deadline == first+budget and first <= now <= end[6] and
               remaining == max(0,deadline-now) and end[7] == max(0,deadline-end[6]), 'wait deadline')
+        check(previous <= now and deadline < 2**64, '410/411 order')
+        previous = end[6]
+        check(sent <= balances.get(ticket,budget) and (remaining or not sent), 'renewed deadline')
+        balances[ticket] = end[7]
         check(retry == int(ticket in starts), 'first wait')
         if retry:
             check(starts[ticket] == first and retries.pop(0) == (ticket,sent), 'owner retry')
@@ -121,23 +147,195 @@ def waits(group, events, retries):
         check(phases == ([] if ticket == 22 and i == 2 else [2,3] if ok or (ticket == 21 and i == 5) else [2]), 'wait locks')
 
 
+LENGTHS = {1:0, 2:40, 3:32, 4:24, 5:24, 404:16, 405:8, 410:72, 411:32,
+           510:96, 511:88, 512:32, 513:64, 514:32, 515:72, 516:56, 517:72, 518:24, 519:8}
+SEGMENTS = [('cpu',93,3,7), ('owner',370,4,8), ('lost',173,5,4)]
+
+
 def read_events(folder):
     data = bounded(folder/'owner.proof',131072)
-    check(len(data) == 637*128 and struct.unpack_from('<16Q',data,636*128) == (636,9)+(0,)*14, 'independent proof tail')
+    check(len(data) == 83264 and struct.unpack_from('<16Q',data,636*128) == (636,9)+(0,)*14,
+          'independent proof tail')
     groups = {}
     offset = 0
-    for name, count, window in [('cpu',93,3), ('owner',370,4), ('lost',173,5)]:
+    key = 81536
+    for name, count, window, keys in SEGMENTS:
         events = []
+        key_start = key
+        ctx = min(4, window)
         for seq in range(1,count+1):
             row = list(struct.unpack_from('<16Q',data,offset))
+            kind = row[3] & 65535
             check(row[:2] == [seq,window], 'lock sequence')
+            check(kind in LENGTHS and row[3] == kind | (LENGTHS[kind]<<32), 'kind/part/length')
+            check(not any(row[4+LENGTHS[kind]//8:]), 'event padding')
+            attempt = int(seq >= 4) + int(window == 4 and seq >= 198)
+            check(row[2] == (seq<<32) + attempt, 'association attempt')
+            if seq <= 4 or seq == count or window == 4 and seq == 198:
+                check(kind == {1:2,2:3,3:4,count:5}.get(seq,1), 'fixed header')
+            else:
+                check(kind >= 404 and kind not in (516,518), 'event class')
+            if kind in (404,410):
+                check(struct.unpack_from('<8Q',data,key) == (window,seq,ctx,1,row[4],kind,0,0), 'J identity')
+                key += 64
             events.append(row)
             offset += 128
+        check(key-key_start == keys*64, 'J count')
+        check([r[4] for r in events if r[3]&65535==405] == ([3,3] if name=='owner' else []), 'map order')
+        check(events[0][4:9] == [ctx,1,664,8,62976] and events[1][4:8] == [40,8,40,8]
+              and events[2][4:7] == [672,8,1] and events[-1][5:7] == [62976,62976], 'window layout')
         groups[name] = events
     return groups
 
 
-def proof(folder, mode, fault, journal, lines, snapshot_reader):
+def origin(folder, journal, lines):
+    run, pid, owner = one(journal, r'start run=(\d+) mode=\w+ fault=[\w-]+ pid=(\d+) owner=(ThreadId\(\d+\))')
+    check((run,pid)==(lines[0]['run'],lines[0]['child']), 'T identity')
+    source = hashlib.sha256(bounded(folder/'source.id',64)+f'/{run}/{pid}/{owner}'.encode()).digest()
+    cap = 131072 if lines[0]['mode']=='layout' and lines[0]['fault']!='early' else 0
+    expected = 'source=[' + ', '.join(f'{v:02x}' for v in source) + f'] state_cap=16384 proof_cap={cap}'
+    check(journal.splitlines()[1] == expected, 'owner source')
+    return source
+
+
+def commitment(folder, journal, source):
+    data = bounded(folder/'owner.proof',131072)
+    keys = offset = 0
+    for i, (_,count,window,nkeys) in enumerate(SEGMENTS):
+        header = source + struct.pack('<8Q',i,window,min(window,4),1,offset,count,keys,nkeys)
+        digest = hashlib.sha256(header + data[81536+64*keys:81536+64*(keys+nkeys)] +
+                                data[offset:offset+128*count]).digest()
+        check(data[82752+i*128:82880+i*128] == header+digest, f'segment {i} source/content')
+        check(f'segment={i} count={count} keys={nkeys} sha={digest.hex()}' in journal.splitlines(), 'segment state')
+        offset += 128*count
+        keys += nkeys
+    digest = hashlib.sha256(data[81408:81536]+data[82752:83136]).digest()
+    check(data[83136:] == source+digest+bytes(64) and
+          f'commitment={digest.hex()} length=83264' in journal.splitlines(), 'proof commitment')
+
+
+def owner_calls(journal):
+    schedule = [(18,1),(19,1),(18,1),(18,0),(19,0),(20,1),(20,1),(20,0),
+                (21,1),(21,1),(21,2),(22,1),(22,1),(22,3)]
+    rows = re.findall(r'^call=(\d+) start=(\d+) deadline=(\d+) begin=(\d+) end=(\d+) result=(\d+)$',journal,re.M)
+    check(len(rows)==14, 'call count')
+    last = 0
+    starts = {}
+    expected = []
+    for row, pair in zip(rows,schedule):
+        ticket,start,deadline,begin,end,result = map(int,row)
+        budget = 0 if ticket in (18,22) else 30000000000
+        check((ticket,result)==pair and start+budget==deadline and last<=begin<=end<2**64
+              and deadline<2**64, 'owner deadline/result')
+        if ticket in starts:
+            check(starts[ticket]==(start,deadline), 'owner renewal')
+            expected.append(f'retry id={ticket} budget={budget} elapsed={begin-start} sent={max(0,deadline-begin)}')
+        else:
+            check(start==begin, 'owner start')
+            starts[ticket] = start,deadline
+        last=end
+    check(expected==[l for l in journal.splitlines() if l.startswith('retry ')], 'owner retry elapsed/sent')
+    return starts, rows
+
+
+def acknowledgement(journal, points, lines, raw, fault, codes):
+    starts, calls = owner_calls(journal)
+    fifo = [json.loads(row[5:]) for row in journal.splitlines() if row.startswith('fifo=')]
+    check(len(fifo)==8, 'FIFO coverage')
+    out,err,last=lines[-3:]
+    positions = [m.end() for m in re.finditer(rb'^checkpoint=\w+ owner=ThreadId\(\d+\)\n',raw,re.M)]
+    previous = (0,0,0)
+    replies = []
+    for index,p in enumerate(points,1):
+        x,y,t,at,sent,byte,error,n = (int(p[k]) for k in ('out','err','ns','at','sent','byte','error','fifo'))
+        check(index <= len(positions) and positions[index-1] <= x <= int(out['seen']) and
+              previous[0]<=x and previous[1]<=y<=int(err['seen']), 'ACK prefix')
+        check(previous[2]<=t<=at<=int(out['eof']) and (t<int(err['eof']) or y==int(err['seen'])), 'ACK EOF')
+        previous = x,y,at
+        if fault in ('eof','stop','first-fail'):
+            check((sent,byte,error)==(0,0,0), 'stop position')
+        elif fault=='late':
+            check(at-t>=100000000 and byte==43 and (sent,error) in ((1,0),(-1,32)), 'late ACK')
+        else:
+            check((sent,byte,error)==(1,45 if fault=='bad' or fault=='last' and index==8 else 43,0), 'ACK byte')
+        if sent==1:
+            replies.append((index,byte))
+        check(len(replies)==n, 'ACK write order')
+    check(len(replies)==int(last['writes']), 'ACK writes')
+    read = previous_end = 0
+    for i,row in enumerate(fifo,1):
+        number,offset,ok,deferred,ordinal,origin,code,begin,deadline,end = row
+        check((number,ok,deferred)==(i,int(fault not in ('out','both')),int(i in (5,6))), 'checkpoint send')
+        if ok and fault!='full':
+            check(offset+64==positions[i-1], 'checkpoint offset')
+        skip = not ok or i in (5,6) and fault in ('err','natural','congest') or read>=8 or not codes[read]
+        if skip:
+            check(not any(row[4:]), 'unexpected ACK consumption')
+            continue
+        if i<=4:
+            entry=(5,6,8,9)[i-1]
+            check(int(calls[entry][4])<=begin and end<=int(calls[entry+1][3]), 'checkpoint call interval')
+        check(ordinal==read+1 and code==codes[read] and previous_end<=begin<=end, 'ACK read order')
+        limit = begin+100000000
+        if i<=4:
+            limit=min(limit,starts[20+(i-1)//2][1])
+        if i in (5,6):
+            check(begin>=int(calls[-1][4]), 'expired ticket still held')
+        check(deadline==limit and (code!=4 or end>=deadline), 'ACK deadline')
+        if code in (1,3):
+            check(read<len(replies) and replies[read]==(origin,43 if code==1 else 45), 'ACK FIFO origin')
+        else:
+            check(origin==0 and (code==4 or read==len(replies)), 'ACK no byte')
+        previous_end=end
+        read+=1
+    check(read==sum(bool(code) for code in codes), 'ACK missing read')
+
+
+def delivery(folder,journal,raw,fault):
+    counters = re.findall(r'^fixture_stream=(\d) offered=(\d+) written=(\d+) first_gap=(\S+)$',journal,re.M)
+    check(len(counters)==2, 'dual delivery')
+    for index,(side,offered,written,gap) in enumerate(counters):
+        offered,written = int(offered),int(written)
+        before,amount,part,digest = one(journal,rf'delivery={index} gap=\[(\d+), (\d+), (\d+)\] sha=([a-f0-9]{{64}})')
+        before,amount,part=map(int,(before,amount,part))
+        cut = fault in ('both',('out','err')[index])
+        check(int(side)==index and 0<=written<=offered<=131072 and offered>0, 'fixture extent')
+        if gap=='None':
+            check(not cut and offered==written and (before,amount,part)==(0,0,0), 'fixture missing gap')
+        else:
+            check((cut or index==1 and fault=='congest') and gap==f'Some({before+part})' and
+                  0<=part<amount<=4096 and before+part<=written<offered and before+amount<=offered, 'first gap')
+            if cut:
+                check(written==before and part==0 and (index==0 or written==0), 'broken pipe')
+        if index==0:
+            check(raw.startswith(b'\nrunning 1 test\ntest gpu_raster_vjp::option1_verify::window ... '), 'libtest prefix')
+            payload=raw[64:64+written]
+            if fault!='full':
+                check(raw[64+written:].startswith(b'ok\n\ntest result: ok.'), 'libtest suffix')
+        else:
+            stream = bounded(folder/'owner.err',16777216)
+            if fault=='limit':
+                pressure=int(one(journal,r'pressure_bytes=(\d+)'))
+                check(16777216<pressure<=16785408, 'pressure suffix')
+                stream=stream[:16384]
+            if fault=='congest':
+                stream=stream.replace(b'x'*8192,b'')
+            payload=b''.join(line for line in stream.splitlines(keepends=True) if line.startswith((b'HOLD ',b'HANDOFF ',b'LATE ')))
+        if fault=='full':
+            if index==0:
+                check(len(raw)==64, 'full stdout prefix')
+            else:
+                check(payload.startswith(b'HOLD case=Ready batch=SubmissionHandle { context_id: ContextId(4), generation: ContextGeneration(1), id: 20 } buffer=1 staging=3 original_late=false returned=') and payload.endswith(b'\n'), 'full stderr prefix')
+        if fault!='full':
+            check(len(payload)==written and hashlib.sha256(payload).hexdigest()==digest, 'fixture bytes '+side)
+
+
+def proof(folder, mode, fault, journal, lines):
+    source = origin(folder,journal,lines)
+    branch = BRANCHES[fault,mode]
+    check(journal.endswith('\n') and journal.count('causes=')==1 and
+          'causes=[[20, 1, 1], [21, 1, 1], [22, 1, 1]] submit=true' in journal.splitlines(), 'business causes')
+    check('original=timeout returned=wait cleanup=wait late=submit retained=0 dropped=1' in journal.splitlines()[-1], 'business return')
     check(journal.count('start run=') == journal.count('end checkpoints=') == 1 and
           journal.splitlines()[-1].startswith('end checkpoints=8 '), 'unique terminal')
     check(journal.count('unwind payload=') == 1 and journal.count('latched batch=21 ') == 1, 'terminal causes')
@@ -149,7 +347,7 @@ def proof(folder, mode, fault, journal, lines, snapshot_reader):
     times = [int(r['ns']) for r in points]
     check(times == sorted(times) and all(int(lines[0]['begin'])<=t<=int(lines[-1]['pre_exit']) for t in times), 'ACK times')
     ack = [1]*8
-    if fault in ('bad','late','stop','eof','full'):
+    if fault in ('bad','late','stop','eof','full','first-fail'):
         ack = [{'bad':3,'late':4}.get(fault,2)] + [0]*7
     if fault in ('both','out'):
         ack = [0]*8
@@ -157,14 +355,14 @@ def proof(folder, mode, fault, journal, lines, snapshot_reader):
         ack[-1] = 3
     if fault in ('err','natural','congest'):
         ack[-2:] = [0,0]
-    expected_error = {'eof':32,'stop':89,'bad':100,'late':60,'last':100,'out':100,'err':100,
+    expected_error = {'first-fail':32,'eof':32,'stop':89,'bad':100,'late':60,'last':100,'out':100,'err':100,
                       'both':100,'congest':100,'limit':27,'full':28,'leak':9,'natural':100,'proof-fail':100}
     check(int(lines[-1]['first']) == expected_error.get(fault,0), 'parent first failure')
-    check(count == (0 if fault in ('both','out') else 1 if fault in ('bad','stop','late','eof') else count if fault=='full' else 8), 'ACK count')
+    check(count == int(branch['ack_points']), 'ACK count')
     if fault == 'full':
         check(count == 0, 'discard must stop acknowledgement')
     expected_transport = {
-        'eof':'held/UnexpectedEof','stop':'held/UnexpectedEof','bad':'held/InvalidData',
+        'first-fail':'held/UnexpectedEof','eof':'held/UnexpectedEof','stop':'held/UnexpectedEof','bad':'held/InvalidData',
         'late':'held/TimedOut','last':'unwind/InvalidData','out':'held/BrokenPipe',
         'err':'stderr/BrokenPipe','both':'stderr/BrokenPipe','congest':'congest/WouldBlock',
         'full':'held/UnexpectedEof','natural':'reentry/InvalidData'}
@@ -174,6 +372,20 @@ def proof(folder, mode, fault, journal, lines, snapshot_reader):
             where, kind = expected_transport[fault].split('/')
             error = f'Some(("{where}", {kind}))'
         check(journal.splitlines()[-1].startswith('end checkpoints=8 transport='+error+' '), 'transport cause')
+    if fault=='proof-fail':
+        check('proof_failed=Some(9)' in journal.splitlines(), 'proof failure witness')
+        raise ValueError('independent proof tail EBADF')
+    labels=['start','source'] + ['segment']*(mode=='layout') + ['cost'] + ['nested_payload']*(fault=='natural')
+    labels+=['retire','released','latched','cost','retire','released']+['segment']*(mode=='layout')
+    labels+=['invalidated','cost','retire']+['segment']*(mode=='layout')+['unwind']+['commitment']*(mode=='layout')
+    labels+=['proof']+['call']*14+['fifo']*8+['delivery']*2+['causes']+['retry']*9+['congestion']
+    labels+=['pressure_bytes']*(fault=='limit')+['fixture_stream']*2+['end']
+    check([re.split('[ =]',row)[0] for row in journal.splitlines()]==labels,'state row order')
+    check(journal.splitlines()[-1]==f'end checkpoints=8 transport={error} original=timeout returned=wait cleanup=wait late=submit retained=0 dropped=1 fresh={9 if mode=="layout" else 0}', 'terminal fields')
+    check('latched batch=21 code=SubmitFailed command=Some("submit") returned=Some("wait") cleanup=Some("wait")' in journal.splitlines(), 'submit latch')
+    check('unwind payload=static_str drop=1 empty=1 original_tail=0' in journal.splitlines(), 'unwind fields')
+    for ticket,allocated in [(20,64),(21,128),(22,176)]:
+        one(journal,rf'cost batch={ticket} encode_ns=(\d{{1,20}}) accounting_calls=5 accounting_ns=(\d{{1,20}}) allocated={allocated} peak=48')
     proof_count = 636 if mode == 'layout' else 0
     check(f'proof={proof_count} retries=9 ack={ack} owner={owner}' in journal.splitlines(), 'ACK result/owner')
     check(journal.count('proof=') == 1, 'proof tail')
@@ -187,7 +399,11 @@ def proof(folder, mode, fault, journal, lines, snapshot_reader):
         prefix = f'retire={case} ' + ('basis=lost ' if i==2 else '') + 'batch='+batch+' '
         rows = [l for l in journal.splitlines() if l.startswith(prefix)]
         check(len(rows)==1, 'retirement identity')
+        transport=error if fault!='last' else 'None'
         old = 4*i+1
+        expected = (f'old_rejected=1 transport={transport}' if i==2 else
+                    f'old={old} new={old+3} returned=SubmitFailed cleanup=SubmitFailed transport={transport} nested={str(i==0 and fault=="natural").lower()} retained=0')
+        check(rows[0]==prefix+expected, 'retirement lease/transport')
         if i==2:
             check(f'invalidated=22 old=9 readback=11 owner={owner} status=Lost' in journal.splitlines(), 'invalidation')
         else:
@@ -215,14 +431,23 @@ def proof(folder, mode, fault, journal, lines, snapshot_reader):
     if intact:
         check(checkpoint_lines == [(label,owner) for label in LABELS], 'owner checkpoint')
         check('test result: ok. 1 passed; 0 failed; 0 ignored' in raw, 'test terminal')
+    expected_output = ['retire=Ready basis=reaped old=1 new=4 generation=ContextGeneration(1) bytes_before_new=0',
+                       'retire=LateError basis=reaped old=5 new=8 generation=ContextGeneration(1) bytes_before_new=0',
+                       'retire=Expired basis=lost generation=ContextGeneration(1) old_rejected=1']
+    actual = [line for line in raw.splitlines() if line.startswith('retire=')]
+    check(actual==(expected_output if intact else []), 'output retirement')
+    acknowledgement(journal,points,lines,raw.encode(),fault,ack)
+    delivery(folder,journal,raw.encode(),fault)
     if mode=='control':
+        check('segment=' not in journal and 'commitment=' not in journal, 'control provenance')
         check('_event=' not in raw and not (folder/'owner.proof').exists(), 'control evidence')
         return
     groups = read_events(folder)
     for group,events in groups.items():
-        ledger(group,events,list(snapshot_reader(events)))
+        ledger(group,events,list(snapshots(events)))
         waits(group,events,retries)
     check(not retries, 'unpaired retry')
+    commitment(folder,journal,source)
     originals = (f'{group}_event={row}' for group,events in groups.items() for row in events)
     for line in raw.splitlines():
         if '_event=' in line:

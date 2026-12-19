@@ -1,0 +1,163 @@
+name	class	source	method
+caller	R	scene.rs/RenderRequest	具名探针完整多重集
+splat	R	core/scene.rs/GaussianSplat	具名探针完整多重集
+state	R	forward.rs/TrainingForwardState	具名探针完整多重集
+visible	R	forward.rs/finish_state	具名探针完整多重集
+inverse	R	forward.rs/finish_state	具名探针完整多重集
+projected	R	tiles.rs/CpuTileBuilder	具名探针完整多重集
+coverage	R	tiles.rs/finish	具名探针完整多重集
+offsets	R	tiles.rs/CpuTileBuilder	具名探针完整多重集
+pairs	R	tiles.rs/CpuTileBuilder	具名探针完整多重集
+sorted	R	sort_raster.rs/CpuSortRaster	具名探针完整多重集
+ranges	R	sort_raster.rs/CpuSortRaster	具名探针完整多重集
+pixels	R	sort_raster.rs/CpuSortRaster	具名探针完整多重集
+image	R	compositing.rs/compose_from_sorted_cancellable	具名探针完整多重集
+colors	R	compositing.rs/collect_scene_sh0_colors	具名探针完整多重集
+seen	R	sort_raster.rs/validate	具名探针完整多重集
+gradient	R	option1_verify.rs/short_cpu_admission	具名探针完整多重集
+cancel	R	core/cancel.rs/CancelToken	具名探针完整多重集
+token_inner	R	core/cancel.rs/TokenState	具名探针完整多重集
+host_gate	R	gpu_raster_vjp.rs/raster_byte_bounds	具名探针完整多重集
+context	R	context.rs/open_synthetic	具名探针完整多重集
+capability	R	adapter.rs/diagnose_default	具名探针完整多重集
+features	R	adapter.rs/CapabilityId	具名探针完整多重集
+required	R	adapter.rs/diagnose_default	具名探针完整多重集
+eligible	R	adapter.rs/select_auto	具名探针完整多重集
+adapter	R	adapter.rs/select_auto	具名探针完整多重集
+name	R	adapter.rs/AdapterIdentity	具名探针完整多重集
+driver	R	adapter.rs/AdapterIdentity	具名探针完整多重集
+driver_info	R	adapter.rs/AdapterIdentity	具名探针完整多重集
+ledger	R	resource.rs/ResourceLedger	具名探针完整多重集
+cache	R	pipeline.rs/PipelineCache	具名探针完整多重集
+arc_headers	R	context.rs/fresh_ledger	具名探针完整多重集
+pipeline_entries	R	pipeline.rs/PipelineCache	具名探针完整多重集
+submissions	R	resource.rs/SubmissionEntry	具名探针完整多重集
+buffers	R	resource.rs/BufferEntry	具名探针完整多重集
+stagings	R	resource.rs/StagingEntry	具名探针完整多重集
+textures	R	resource.rs/TextureEntry	具名探针完整多重集
+hash_ctrl	R	hashbrown/raw.rs/TableLayout	具名探针完整多重集
+pending_ids	R	resource.rs/submit	具名探针完整多重集
+submitted_ids	R	resource.rs/SubmissionEntry	具名探针完整多重集
+reclaim	R	resource.rs/finish_wait_locked	具名探针完整多重集
+commands	R	resource.rs/PendingGpuCommand	具名探针完整多重集
+idle	R	resource.rs/IdleTrainingBuffer	具名探针完整多重集
+buffer_inner	R	resource.rs/BufferInner	具名探针完整多重集
+ticket_inner	R	resource.rs/ReadbackTicketInner	具名探针完整多重集
+handle_headers	R	resource.rs/BufferHandle	具名探针完整多重集
+label	R	resource.rs/ResourceLabel	具名探针完整多重集
+label_parts	R	resource.rs/ResourceLabel	具名探针完整多重集
+synthetic_bytes	R	resource.rs/GpuBuffer	具名探针完整多重集
+notices	R	context.rs/inject_lost	具名探针完整多重集
+reason	R	context.rs/inject_lost	具名探针完整多重集
+diagnostics	R	diagnostics.rs/DiagnosticRing	具名探针完整多重集
+diag_label	R	diagnostics.rs/utf8_truncate	具名探针完整多重集
+diag_code	R	diagnostics.rs/utf8_truncate	具名探针完整多重集
+diag_message	R	diagnostics.rs/utf8_truncate	具名探针完整多重集
+diagnostic_input	R	diagnostics.rs/push	具名探针完整多重集
+error	R	core/error.rs/DomainError	具名探针完整多重集
+error_message	R	core/error.rs/try_new	具名探针完整多重集
+error_pairs	R	core/error.rs/insert_context	具名探针完整多重集
+error_value	R	core/error.rs/insert_context	具名探针完整多重集
+store	R	raster_window.rs/WORD_STORE	具名探针完整多重集
+rows	R	option1_verify.rs/ROWS	具名探针完整多重集
+live	R	raster_window.rs/LIMITS	具名探针完整多重集
+pool	R	budget.py/control	具名探针完整多重集
+owner_wait	R	option1_verify.rs/OwnerWait	具名探针完整多重集
+window	R	raster_window.rs/Window	具名探针完整多重集
+event	R	raster_window.rs/write_record	具名探针完整多重集
+cursors	R	option1_verify.rs/records	具名探针完整多重集
+pressure_slots	R	option1_verify.rs/command_capacity	具名探针完整多重集
+probes	R	raster_ledger.rs/record_locked	具名探针完整多重集
+main_frame	M	parent.c/main	绑定 parent.su 逐函数帧、峰与份数
+launch_frame	M	parent.c/launch	绑定 parent.su 逐函数帧、峰与份数
+drain_frame	M	parent.c/drain	绑定 parent.su 逐函数帧、峰与份数
+p_helpers	M	parent.c/nonblocking	绑定 parent.su 逐函数帧、峰与份数
+cancel_frame	R	gpu_raster_vjp.rs/GpuRasterVjpOptions	具名探针完整多重集
+forward_options	R	forward.rs/TrainingForwardOptions	具名探针完整多重集
+saved_bins	R	forward.rs/finish_state	具名探针完整多重集
+projection_temp	R	tiles.rs/ProjectedTileSplat	具名探针完整多重集
+hash_input	R	forward.rs/request_digest	具名探针完整多重集
+account	R	resource.rs/ResourceAccountingSnapshot	具名探针完整多重集
+handles	R	resource.rs/SubmissionHandle	具名探针完整多重集
+result	R	option1_verify.rs/exercise_owner	具名探针完整多重集
+export	R	option1_verify.rs/OUTPUT	具名探针完整多重集
+export_rows	R	option1_verify.rs/EXPORT	具名探针完整多重集
+streams	R	budget.py/stream	具名探针完整多重集
+stdout_queue	M	parent.c/LIMIT	P 逐流 seen、超限尾与点位尝试
+stderr_queue	M	parent.c/LIMIT	P 逐流 seen、超限尾与点位尝试
+overflow_tail	M	transport.rs/finish	P 逐流 seen、超限尾与点位尝试
+ack_queue	M	parent.c/checkpoint	P 逐流 seen、超限尾与点位尝试
+startup	M	parent.c/start_error	P 编译布局、首行 ABI 与向量个数
+journal	M	transport.rs/start	分支实开、预写确认和独立终长
+parent_log	M	parent.c/printf	原日志最大行宽及换行口径
+receipt	M	launch.py/issue	对应原件实际字节或明示缺席分支
+pending	M	launch.py/issue	对应原件实际字节或明示缺席分支
+static_payload	R	panicking.rs/panic_handler	具名探针完整多重集
+exception	M	panic_unwind/gcc.rs/Exception	P 编译布局、首行 ABI 与向量个数
+nested_text	R	transport.rs/natural	具名探针完整多重集
+hook	R	std/panicking.rs/default_hook	具名探针完整多重集
+launcher_args	M	launch.py/encoded	原始有序 argv/env NUL 与指针
+launcher_digest	M	launch.py/digest	摘要缓冲实配含终止符
+launcher_paths	M	launch.py/issue	原根字节路径及阶段成员快照
+launcher_log	M	launch.py/rows	对应原件实际字节或明示缺席分支
+launcher_state	M	launch.py/verify	对应原件实际字节或明示缺席分支
+launcher_io	D	launch.py/open	固定声明、份数及对齐全等
+launcher_records	M	launch.py/rows	原日志最大行宽及换行口径
+launcher_cases	M	launch.py/main	原名单、目标 CPython 槽与表头
+csv_fields	M	budget.py/vectors	三表逐字段与四件实际最大文件长
+files	M	launch.py/write	三表逐字段与四件实际最大文件长
+launch_env	M	parent.c/launch	P 编译布局、首行 ABI 与向量个数
+control_args	M	parent.c/launch	原始有序 argv/env NUL 与指针
+transport_error	R	transport.rs/remember	具名探针完整多重集
+run_strings	R	transport.rs/start	具名探针完整多重集
+parent	M	parent.c/supervisor	P 编译布局、首行 ABI 与向量个数
+tls	R	raster_window.rs/CURRENT	具名探针完整多重集
+transport	R	transport.rs/DELIVERY	具名探针完整多重集
+mutex	R	option1_verify.rs/OUTPUT	具名探针完整多重集
+scalar	R	raster_window.rs/NEXT	具名探针完整多重集
+arguments	M	parent.c/launch	原始有序 argv/env NUL 与指针
+first_failure	R	option1_verify.rs/FirstFailure	具名探针完整多重集
+blocks	M	parent.c/blocks	P 编译布局、首行 ABI 与向量个数
+prewrite	R	transport.rs/start	具名探针完整多重集
+witness	R	transport.rs/witness	具名探针完整多重集
+emit	R	transport.rs/emit	具名探针完整多重集
+pressure	R	transport.rs/pressure	具名探针完整多重集
+stdio	D	transport.rs/emit	固定声明、份数及对齐全等
+scratch	M	parent.c/scan	P 编译布局、首行 ABI 与向量个数
+schema_bytes	M	budget.py/load_contract	对应原件实际字节或明示缺席分支
+schema_objects	M	budget.py/load_contract	绑定原解析器目标探针与逐项来源
+abi_input	M	budget.py/check_abi	对应原件实际字节或明示缺席分支
+abi_rows	M	budget.py/check_abi	绑定原解析器目标探针与逐项来源
+stack_input	M	budget.py/check_abi	对应原件实际字节或明示缺席分支
+csv_buffer	D	budget.py/vectors	固定声明、份数及对齐全等
+abi_tables	M	budget.py/check_abi	绑定原解析器目标探针与逐项来源
+status_copy	M	launch.py/verify	对应原件实际字节或明示缺席分支
+launcher_table	M	launch.py/rows	绑定原解析器目标探针与逐项来源
+executable_paths	M	launch.py/issue	原根字节路径及阶段成员快照
+alignment	D	budget.py/load_contract	固定声明、份数及对齐全等
+file_pages	M	launch.py/issue	目标页大小
+hash_state	R	forward.rs/request_digest	具名探针完整多重集
+object_log	M	budget.py/check_abi	对应原件实际字节或明示缺席分支
+object_table	M	budget.py/check_abi	绑定原解析器目标探针与逐项来源
+dynamic_payload	R	option1_verify.rs/exercise_owner	具名探针完整多重集
+saved_sort	R	forward.rs/finish_state	具名探针完整多重集
+saved_image	R	forward.rs/finish_state	具名探针完整多重集
+proof_file	M	transport.rs/proof	分支实开、预写确认和独立终长
+proof_record	D	transport.rs/proof	固定声明、份数及对齐全等
+case_list	M	launch.py/main	原名单、目标 CPython 槽与表头
+container_headers	D	launch.py/issue	固定声明、份数及对齐全等
+startup_fields	D	launch.py/issue	固定声明、份数及对齐全等
+binding	D	budget.py/check_abi	固定声明、份数及对齐全等
+evidence_parse	D	semantics.py/verify	固定声明、份数及对齐全等
+proof_decode	D	semantics.py/events	固定声明、份数及对齐全等
+proof_values	D	semantics.py/events	固定声明、份数及对齐全等
+proof_rows	D	semantics.py/events	固定声明、份数及对齐全等
+stream_decode	D	semantics.py/events	固定声明、份数及对齐全等
+phase_scratch	D	semantics.py/ledger	固定声明、份数及对齐全等
+file_handles	D	launch.py/issue	固定声明、份数及对齐全等
+launch_tables	D	budget.py/check_abi	固定声明、份数及对齐全等
+evidence_sources	D	budget.py/check_abi	固定声明、份数及对齐全等
+checkpoint_log	M	launch.py/issue	对应原件实际字节或明示缺席分支
+case_header	M	launch.py/main	原名单、目标 CPython 槽与表头
+queue_scratch	D	transport.rs/pressure	固定声明、份数及对齐全等
+proof_input	D	semantics.py/events	固定声明、份数及对齐全等
