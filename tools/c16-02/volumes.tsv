@@ -1,0 +1,12 @@
+volume	key	width	capacity	copies	align	producer	lifetime
+evidence	supplement	32768	42	2	16384	launcher	old+staged_or_failed
+evidence	log-growth	32768	42	2	16384	launcher	old+staged_or_failed
+evidence	receipt-growth	32768	42	2	16384	launcher	old+staged_or_failed
+evidence	batch-evidence	32768	2	2	16384	launcher	directory+scratch
+registry	identity	32768	42	2	16384	launcher	old+staged_or_failed
+registry	snapshot-index	32768	42	2	16384	launcher	old+staged_or_failed
+registry	generation	32768	42	2	16384	launcher	old+staged_or_failed
+registry	diagnostics	32768	42	2	16384	launcher	old+staged_or_failed
+registry	sync-check	32768	42	2	16384	launcher	old+staged_or_failed
+registry	history	32768	42	2	16384	launcher	old+staged_or_failed
+task	batch-index	32768	4	2	16384	launcher	directory+scratch

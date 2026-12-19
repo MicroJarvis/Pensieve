@@ -44,3 +44,5 @@ exec	layout	absent	forbidden	forbidden	required	0	rejected-closed
 first-fail	control	required	required	forbidden	EBADF	1	rejected-closed
 first-fail	layout	required	required	required	EBADF	1	rejected-closed
 proof-fail	layout	required	required	broken	required	8	frozen
+full16	control	required	required	forbidden	required	0	rejected-closed
+full16	layout	required	required	required	required	0	rejected-closed

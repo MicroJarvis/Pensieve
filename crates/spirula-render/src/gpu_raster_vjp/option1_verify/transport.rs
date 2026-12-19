@@ -27,7 +27,32 @@ const _: () = assert!(size_of::<RefCell<Evidence>>() <= 4096);
 const _: () =
     assert!(size_of::<RefCell<[[u64; 6]; 14]>>() + size_of::<Cell<Instant>>() + 32 <= 1024);
 const _: () = assert!(size_of::<RefCell<[[u64; 10]; 8]>>() <= 1024);
+// Separate, pre-reserved evidence for both control and layout. The original
+// owner journal and the private layout ledger retain their existing sizes.
+#[derive(Default)]
+struct Segments {
+    stderr: [[u64; 4]; 7],
+    sent: usize,
+    pressure: [u64; 3],
+    cases: [[u64; 6]; 3],
+    first: [Option<(&'static str, io::ErrorKind)>; 3],
+    map_ns: u64,
+    samples: [u64; 3],
+    count: usize,
+}
+#[derive(Default)]
+struct Order {
+    // send, last attempt, timeout observation, attempt count
+    points: [[u64; 4]; 8],
+    settled: u64,
+}
+const _: () = assert!(size_of::<RefCell<Segments>>() <= 4096);
+const _: () = assert!(size_of::<RefCell<Order>>() <= 1024);
+const _: () = assert!(size_of::<RefCell<Option<File>>>() + size_of::<Sha256>() <= 1024);
 thread_local! {
+    static SEGMENTS: RefCell<Segments> = RefCell::new(Segments::default());
+    static ORDER: RefCell<Order> = RefCell::new(Order::default());
+    static EXTRA: RefCell<Option<File>> = const { RefCell::new(None) };
     static EVIDENCE: RefCell<Evidence> = RefCell::new(Evidence {
         source: [0;32], segment: Sha256::new(), descriptors: [[0;128];3], keys: 0,
         streams: Default::default(), gaps: [[0;3];2], causes: [[0;3];3], late: false,
@@ -68,6 +93,7 @@ pub(super) fn start(mode: &str) {
         "short",
         "limit",
         "full",
+        "full16",
         "intr",
         "early",
         "leak",
@@ -103,6 +129,19 @@ pub(super) fn start(mode: &str) {
     file.sync_all().unwrap();
     file.rewind().unwrap();
     JOURNAL.with(|slot| *slot.borrow_mut() = Some(file));
+    if fault != "early" {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open("owner.extra")
+            .unwrap();
+        file.write_all(&[0; 16384]).unwrap();
+        file.sync_all().unwrap();
+        file.rewind().unwrap();
+        EXTRA.with_borrow_mut(|slot| *slot = Some(file));
+        SEGMENTS.with(|_| ());
+        ORDER.with(|_| ());
+    }
     if mode == "layout" && fault != "early" {
         let mut file = OpenOptions::new()
             .write(true)
@@ -326,6 +365,21 @@ pub(super) fn emit(stderr: bool, args: std::fmt::Arguments<'_>) -> io::Result<()
             ev.gaps[index] = [start, len as u64, sent as u64];
         }
     });
+    if stderr && HANDOFF.get() {
+        SEGMENTS.with_borrow_mut(|ev| {
+            ev.stderr[ev.sent] = [
+                start,
+                len as u64,
+                sent as u64,
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::raw_os_error)
+                    .unwrap_or(0) as u64,
+            ];
+            ev.sent += 1;
+        });
+    }
     item.written += sent as u64;
     if sent != len {
         item.first_gap.get_or_insert(start + sent as u64);
@@ -360,6 +414,8 @@ pub(super) fn checkpoint_before(
 ) -> io::Result<()> {
     let attempt = ATTEMPTS.get() + 1;
     ATTEMPTS.set(attempt);
+    ORDER
+        .with_borrow_mut(|order| order.points[usize::from(attempt - 1)][0] = stamp(Instant::now()));
     let send = emit(
         false,
         format_args!("checkpoint={label} owner={:?}", std::thread::current().id()),
@@ -385,7 +441,7 @@ pub(super) fn checkpoint_before(
 
 fn reply(point: u8, label: &'static str, owner_deadline: Option<Instant>) -> io::Result<()> {
     let begin = Instant::now();
-    let limit = begin + Duration::from_millis(100);
+    let limit = begin.checked_add(Duration::from_millis(100)).unwrap();
     let deadline = owner_deadline.map_or(limit, |value| value.min(limit));
     let record = |code: u8| {
         let read = ACK_COUNT.get() as u64 + 1;
@@ -404,7 +460,17 @@ fn reply(point: u8, label: &'static str, owner_deadline: Option<Instant>) -> io:
     };
     let mut ack = [0u8];
     let error = loop {
-        if Instant::now() >= deadline {
+        let sample = Instant::now();
+        ORDER.with_borrow_mut(|order| {
+            let row = &mut order.points[usize::from(point - 1)];
+            if sample >= deadline {
+                row[2] = stamp(sample);
+            } else {
+                row[1] = stamp(sample);
+                row[3] = row[3].checked_add(1).unwrap();
+            }
+        });
+        if sample >= deadline {
             break io::Error::from(io::ErrorKind::TimedOut);
         }
         match io::stdin().read(&mut ack) {
@@ -437,6 +503,7 @@ fn reply(point: u8, label: &'static str, owner_deadline: Option<Instant>) -> io:
 }
 
 pub(super) fn expired_replies() {
+    ORDER.with_borrow_mut(|order| order.settled = stamp(Instant::now()));
     if HANDOFF.get()
         && !LATCH.get()
         && STREAM_FAILURE.get().is_none()
@@ -470,10 +537,72 @@ pub(super) fn pressure() {
         }
         break;
     }
+    SEGMENTS.with_borrow_mut(|ev| {
+        ev.pressure[counts[0] / 1048576 - 1] = (counts[1] - PRESSURE.get()[1]) as u64;
+    });
     PRESSURE.set(counts);
 }
 
+pub(super) fn held(fields: [u64; 6], first: Option<(&'static str, io::ErrorKind)>) {
+    SEGMENTS.with_borrow_mut(|ev| {
+        let index = fields[2] as usize - 20;
+        ev.cases[index] = fields;
+        ev.first[index] = first;
+    });
+}
+
+pub(super) fn mapped(elapsed: Duration) -> u64 {
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap();
+    SEGMENTS.with_borrow_mut(|ev| ev.map_ns = ns);
+    ns
+}
+
+pub(super) fn stack_sample(sample: u64) -> u64 {
+    if HANDOFF.get() {
+        SEGMENTS.with_borrow_mut(|ev| {
+            ev.samples[ev.count] = sample;
+            ev.count += 1;
+        });
+    }
+    sample
+}
+
+fn supplement() {
+    let mut bytes = [0u8; 16384];
+    let mut row = io::Cursor::new(&mut bytes[80..]);
+    SEGMENTS.with_borrow(|ev| {
+        assert_eq!(ev.sent, 7);
+        writeln!(row, "cases={:?}", ev.cases).unwrap();
+        for first in ev.first {
+            writeln!(row, "first={first:?}").unwrap();
+        }
+        writeln!(row, "stderr={:?}", ev.stderr).unwrap();
+        writeln!(row, "pressure={:?}", ev.pressure).unwrap();
+        writeln!(row, "map={}", ev.map_ns).unwrap();
+        writeln!(row, "stack={:?}", ev.samples).unwrap();
+    });
+    ORDER.with_borrow(|order| {
+        writeln!(row, "points={:?}", order.points).unwrap();
+        writeln!(row, "settled={}", order.settled).unwrap();
+    });
+    writeln!(row, "end=7/3/8").unwrap();
+    let end = 80 + row.position() as usize;
+    bytes[..8].copy_from_slice(b"OWNER004");
+    bytes[8..16].copy_from_slice(&(end as u64).to_le_bytes());
+    EVIDENCE.with_borrow(|ev| bytes[16..48].copy_from_slice(&ev.source));
+    let mut hash = Sha256::new();
+    hash.update(&bytes[..48]);
+    hash.update(&bytes[80..end]);
+    bytes[48..80].copy_from_slice(&hash.finalize());
+    EXTRA.with_borrow_mut(|slot| {
+        let mut file = slot.take().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+    });
+}
+
 pub(super) fn finish(fresh: u64) {
+    supplement();
     PROOF.with(|slot| {
         if let Some(file) = slot.borrow_mut().take() {
             // Final record binds this ledger to the number of retries and

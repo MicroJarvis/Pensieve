@@ -1,0 +1,14 @@
+{
+  "bytecode": false,
+  "executable": "/opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/bin/python3.14",
+  "implementation": "cpython",
+  "isolated": 1,
+  "measurement": "sizeof+list.__sizeof__-empty/8:v1",
+  "optimize": 0,
+  "page": 16384,
+  "pointer": 8,
+  "sha256": "f2bb9677ea7661fcf4703fa704c2049d7b7066dc4a1ffb0cfd1ceceed3b2a79c",
+  "target": "aarch64-apple-darwin",
+  "version": 4,
+  "version_text": "3.14.7 (main, Aug  5 2026, 10:29:49) [Clang 21.0.0 (clang-2100.3.34.2)]"
+}

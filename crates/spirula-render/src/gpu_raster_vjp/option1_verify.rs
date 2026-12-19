@@ -457,7 +457,7 @@ fn audit_layout(words: &[u64]) {
         + 2 * (size_of::<RefCell<[[u8; 128]; 8]>>() - 1024) as u64;
     record_line!(
         "abi={abi:?} control={ctrl:?} fixed={fixed} stack_sample={} words={:?}",
-        tail[0],
+        transport::stack_sample(tail[0]),
         &tail[1..]
     );
     assert!(fixed <= 16384);
@@ -611,6 +611,17 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
         "handoff",
         transport::checkpoint_before("handoff", Some(wait.deadline)),
     );
+    transport::held(
+        [
+            batch.context_id().get(),
+            batch.generation().get(),
+            batch.id(),
+            buffer.id(),
+            ticket.staging_id(),
+            u64::from(case == Recovery::LateError),
+        ],
+        failure.0,
+    );
     if let Some((phase, kind)) = failure.0 {
         report(format_args!(
             "first_failure={phase}/{kind:?} case={case:?} retained=1 budget=48"
@@ -687,7 +698,7 @@ fn exercise_owner(ctx: &mut GpuContext, case: Recovery) -> Result<(), DomainErro
         record_line!(
             "map_ticket={} phase_ns={} error={map_error:?} retained_bytes={ready} maps=1",
             ticket.staging_id(),
-            map_start.elapsed().as_nanos()
+            transport::mapped(map_start.elapsed())
         );
     }
     let old = buffer.id();

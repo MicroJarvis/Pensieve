@@ -10,8 +10,9 @@ import sys
 
 K = 1 << 32
 PAGE = 16384
-DISK = 305227776 + 16 * 32768 + 2 * 35612672
-REGISTRY_DISK = 2 * 42 * 8 * 32768
+DISK = 385366016
+REGISTRY_DISK = 38535168
+INDEX_DISK = 262144
 M0 = (sum((128, 128, 320, 160, 320, 512, 128)) + 64) * 128 + 8 * 32768 + 256 * 64 + 1024
 
 # The table is a build input shared with both Rust ABI tests. The two
@@ -32,7 +33,7 @@ def bounded(path, maximum):
 
 
 def signed_rows(name):
-    signatures = {'layers.tsv': 'ca12deb10ab131bd24a0e75500fcb5dc91c46d339177b77411bf8ddc7623c140', 'reserves.tsv': '96a44418c13b9c56c249f20b40eab82dd98b9035027f5549832d197386a5f9ef', 'branches.tsv': 'c21086d4f7232c73841e0f5aeba102e2d5f194572ca6e6a7bfca3df8e40bc36b'}
+    signatures = {'layers.tsv': 'ca12deb10ab131bd24a0e75500fcb5dc91c46d339177b77411bf8ddc7623c140', 'reserves.tsv': 'a744f6f301ee73da3dad63eae9821abb919acd144bd36239137333bc971caf63', 'branches.tsv': '7dd16ac5be8a8388c280b0e2972a7b537b18c4d29fcaf3328d3d5d25e399fa60', 'volumes.tsv':'ad226933c5c106897e9a6f8e9750ea065c0132786d3ea1660f3cc403734a5cea'}
     raw = bounded(CONTRACT.with_name(name), 16384)
     if hashlib.sha256(raw).hexdigest() != signatures[name]:
         raise ValueError(name + " identity")
@@ -77,12 +78,26 @@ def load_contract():
     if (totals.pop("V3S") > 65536 or totals.pop("V5S") > 262144
             or totals["V1"] != M0 or totals["V2"] != 512 * 32
             or totals["V3"] != 65536 or totals["V5"] < M0 + 262144
-            or sum(totals.values()) > K):
+            or sum(totals.values()) != 363025865):
         raise ValueError("pool partition")
     return objects, totals
 
 
 OBJECTS, ROWS = load_contract()
+
+
+def disk_reservations():
+    totals={'evidence':376977408,'registry':22020096,'task':0}
+    for row in signed_rows('volumes.tsv'):
+        width,count,copies,align=[int(row[k]) for k in ('width','capacity','copies','align')]
+        if width%align or min(width,count,copies,align)<1:
+            raise ValueError('volume row')
+        totals[row['volume']]+=width*count*copies
+    if list(totals.values())!=[DISK,REGISTRY_DISK,INDEX_DISK] or sum(totals.values())!=424163328:
+        raise ValueError('volume preseal')
+
+
+disk_reservations()
 
 
 def check_object(name, size, align, slots):
@@ -102,7 +117,58 @@ def fingerprint(path):
     return result.hexdigest()
 
 
+def runtime(root=None):
+    raw = bounded(CONTRACT.with_name('runtime.json'),4096)
+    if hashlib.sha256(raw).hexdigest() != '2015d7e6052d349b812cd6d0e56d7098864138ad2caeafc5b6b0469d4984720c':
+        raise ValueError('runtime contract')
+    expected = json.loads(raw)
+    flags = sys.flags
+    exe = Path(sys.executable).resolve(strict=True)
+    if (sys.implementation.name != 'cpython' or sys.version != expected['version_text']
+            or str(exe) != expected['executable'] or fingerprint(exe) != expected['sha256']
+            or flags.optimize or not flags.isolated or not flags.dont_write_bytecode
+            or sys.platform != 'darwin' or os.uname().machine != 'arm64'
+            or os.sysconf('SC_PAGESIZE') != PAGE or struct.calcsize('P') != 8
+            or sys.byteorder != 'little' or sys.getsizeof('status-first/control') != 61
+            or sys.getsizeof([]) != 56 or ([0].__sizeof__()-[].__sizeof__()) != 8):
+        raise ValueError('CPython measurement identity')
+    if root is not None:
+        def unique(pairs):
+            result=dict(pairs)
+            if len(result)!=len(pairs):
+                raise ValueError('duplicate binding field')
+            return result
+        binding = json.loads(bounded(root/'binding.json',16384),object_pairs_hook=unique)
+        if json.dumps(binding.get('runtime'),sort_keys=True) != json.dumps(expected,sort_keys=True):
+            raise ValueError('binding runtime')
+    return expected
+
+
+def disk_plan(devices, free):
+    if len(devices)!=3 or len(free)!=3 or any(type(v) is not int or not 0<=v<2**64 for v in devices+free):
+        raise ValueError('volume type')
+    totals = {}
+    for device, amount in zip(devices,(DISK,REGISTRY_DISK,INDEX_DISK)):
+        totals[device] = totals.get(device,0)+amount
+    if any(n<totals[dev] for dev,n in zip(devices,free)):
+        raise ValueError('disk reservation')
+    return totals
+
+
+def volumes(*paths):
+    devices, free = [], []
+    for path in paths:
+        if path.resolve()!=path or not path.is_dir():
+            raise ValueError('volume path')
+        devices.append(path.stat().st_dev)
+        volume=os.statvfs(path)
+        free.append(volume.f_bavail*volume.f_frsize)
+    disk_plan(devices,free)
+    return {'devices':devices,'free':free}
+
+
 def check_sources(root, reports):
+    runtime(root)
     schema = bounded(CONTRACT.with_name('abi.tsv'), 16384)
     if hashlib.sha256(schema).hexdigest() != '6b4b71c70f862167a8657bfd08be9ecf5cc54f97add5976e2725eba54b4089a2':
         raise ValueError('ABI schema signature')
@@ -136,6 +202,7 @@ def check_sources(root, reports):
 
 
 def check_abi(root):
+    runtime(root)
     reports = bounded(root / "abi.txt", 16384).decode("ascii").splitlines()
     if len(reports) > 128:
         raise ValueError("ABI record capacity")
@@ -208,6 +275,7 @@ def check_disk(available):
 
 
 def preflight(root):
+    runtime(root)
     if (sys.platform != "darwin" or os.uname().machine != "arm64"
             or os.sysconf("SC_PAGESIZE") != PAGE or sys.byteorder != "little"
             or struct.calcsize("P") != 8 or M0 != 504832 or not capacity(ROWS, 512, 32)):
@@ -221,6 +289,7 @@ def preflight(root):
 
 
 def vectors(root):
+    runtime(root)
     with (root / "capacity.csv").open("x") as out:
         writer = csv.writer(out)
         writer.writerow(("mode", "item", "bytes", "running", "remaining"))

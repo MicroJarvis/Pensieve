@@ -21,7 +21,7 @@
 #include <unwind.h>
 
 #define LIMIT (16u << 20)
-#define DISK (35612672ULL + 1048576 + 268435456 + 131072 + 16 * 32768 + 2 * 35612672)
+#define DISK 385366016ULL
 #define TEST "gpu_raster_vjp::option1_verify::window"
 
 // Mirror the pinned panic_unwind/gcc.rs repr(C) layout. The boxed trait
@@ -52,6 +52,12 @@ struct supervisor {
   char cause[512];
 };
 static struct supervisor state;
+// Keep this forked bank separate from the original supervisor ABI.
+static struct {
+  uint64_t serial, mask, first_mask, first_order, wait, eof[2], startup, journal;
+  uint64_t before[2], crossed[2], block[2], when[2], order[2], point, startup_ns, journal_ns;
+} marks;
+_Static_assert(sizeof marks <= 1024, "P_marks");
 static char blocks[2][16384];
 _Static_assert(sizeof state == 976 && sizeof state <= 8192 && sizeof(void *) == 8, "control pool");
 _Static_assert(2 * sizeof blocks <= 65536, "forked stream buffers");
@@ -59,6 +65,8 @@ _Static_assert(2 * sizeof blocks <= 65536, "forked stream buffers");
 static uint64_t now(void) {
   struct timespec t;
   if (clock_gettime(CLOCK_MONOTONIC, &t))
+    _exit(77);
+  if (t.tv_sec < 0 || (uint64_t)t.tv_sec > (UINT64_MAX - t.tv_nsec) / 1000000000ULL)
     _exit(77);
   return t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
 }
@@ -75,6 +83,8 @@ static void close_ack(void) {
 
 static void reject_at(int reason, const char *phase) {
   if (!state.first) {
+    marks.first_order = ++marks.serial;
+    marks.first_mask = marks.mask;
     state.first = reason;
     state.first_point = state.points;
     state.first_ns = now();
@@ -92,9 +102,9 @@ static void persist(const char *run) {
   if (!state.first)
     return;
   int len = snprintf(state.cause, sizeof state.cause,
-      "first=%d points=%d out=%llu err=%llu phase=%s ns=%llu run=%s parent=%d\n",
+      "first=%d points=%d out=%llu err=%llu phase=%s ns=%llu run=%s parent=%d order=%llu mask=%llu\n",
       state.first, state.first_point, state.first_out, state.first_err,
-      state.phase, state.first_ns, run, getpid());
+      state.phase, state.first_ns, run, getpid(), marks.first_order, marks.first_mask);
   if (len <= 0 || (size_t)len >= sizeof state.cause)
     _exit(80);
   int flags = fault("first-fail") ? O_RDONLY : O_WRONLY;
@@ -143,9 +153,10 @@ static void checkpoint(void) {
     error = sent < 0 ? errno : 0;
     state.replies += sent == 1;
   }
-  printf("point=%d label=%s ns=%llu out=%llu err=%llu sent=%zd byte=%d error=%d fifo=%d at=%llu\n",
+  marks.point = ++marks.serial;
+  printf("point=%d label=%s ns=%llu out=%llu err=%llu sent=%zd byte=%d error=%d fifo=%d at=%llu order=%llu\n",
          state.points, label, scan_ns, state.stream[0].seen, state.stream[1].seen,
-         sent, no_reply ? 0 : byte, error, state.replies, now());
+         sent, no_reply ? 0 : byte, error, state.replies, now(), marks.point);
   if (no_reply)
     reject(fault("stop") ? ECANCELED : EPIPE);
   else if (fault("late"))
@@ -175,8 +186,12 @@ static void scan(const char *data, size_t length) {
 }
 
 static void save(struct stream *s, const char *data, size_t n) {
+  size_t index = (size_t)(s - state.stream);
+  bool capped = fault("full") || fault("full16");
+  size_t cap = capped ? (index ? 976 : fault("full16") ? 16 : 64) : LIMIT;
+  // Only a pending byte beyond the registered prefix triggers a fault.
   while (n && !s->discard) {
-    size_t amount = LIMIT - s->saved;
+    size_t amount = cap - s->saved;
     if (amount > n)
       amount = n;
     if (fault("short") && amount > 17) {
@@ -185,20 +200,22 @@ static void save(struct stream *s, const char *data, size_t n) {
     }
     ssize_t written;
     if (!amount) {
-      errno = EFBIG;
-      written = -1;
-    } else if (fault("full") && s->saved > 0) {
-      // Controlled ENOSPC at the file interface, not a full host volume.
-      errno = ENOSPC;
+      errno = capped ? ENOSPC : EFBIG;
       written = -1;
     } else
       written = write(s->file, data, amount);
     if (written < 0 && errno == EINTR)
       continue;
     if (written <= 0) {
+      int reason = written == 0 ? EIO : errno;
+      marks.before[index] = s->seen - (uint64_t)(data - blocks[index]) - n;
+      marks.crossed[index] = s->seen;
+      marks.block[index] = s->chunks;
+      marks.when[index] = now();
+      marks.order[index] = ++marks.serial;
       s->discard = true;
       s->lost = s->saved;
-      reject(written == 0 ? EIO : errno);
+      reject(reason);
       return;
     }
     s->saved += written;
@@ -216,10 +233,17 @@ static void drain(int index) {
   if (n <= 0) {
     if (n < 0)
       reject(errno);
-    else
+    else {
       s->eof = now();
+      marks.eof[index] = ++marks.serial;
+      marks.mask |= 1u << index;
+    }
     close(s->reader);
     s->reader = -1;
+    return;
+  }
+  if (s->seen > UINT64_MAX - (uint64_t)n) {
+    reject(EOVERFLOW);
     return;
   }
   s->chunks++;
@@ -298,7 +322,10 @@ int main(int argc, char **argv, char **envp) {
   if (state.stream[0].file < 0 || state.stream[1].file < 0)
     return 73;
   state.ack = ack[1];
-  uint64_t begin = now(), deadline = begin + 35000000000ULL;
+  uint64_t begin = now();
+  if (begin > UINT64_MAX - 35000000000ULL)
+    return 74;
+  uint64_t deadline = begin + 35000000000ULL;
   pid_t pid = fork();
   if (pid < 0)
     return 74;
@@ -353,12 +380,14 @@ int main(int argc, char **argv, char **envp) {
       }
       if (got == pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
         reaped = now();
+        marks.wait = ++marks.serial;
+        marks.mask |= 4;
         if (!WIFEXITED(status) || WEXITSTATUS(status) || usage.ru_maxrss <= 0)
-          reject(ECHILD);
+          reject_at(ECHILD, "wait4");
         if (extra >= 0) {
           close(extra);
           extra = -1;
-          reject(EBADF);
+          reject_at(EBADF, "leak");
         }
       }
     }
@@ -391,8 +420,11 @@ int main(int argc, char **argv, char **envp) {
     n = read(startup[0], failure, sizeof failure);
   } while (n < 0 && errno == EINTR);
   close(startup[0]);
+  marks.startup = ++marks.serial;
+  marks.startup_ns = now();
+  marks.mask |= 8;
   if (n != 0 || !reaped || state.points != 8)
-    reject(EPROTO);
+    reject_at(EPROTO, "startup");
   for (int i = 0; i < 2; ++i) {
     struct stream *stream = &state.stream[i];
     if (!stream->eof || fsync(stream->file) < 0)
@@ -407,14 +439,21 @@ int main(int argc, char **argv, char **envp) {
   ssize_t size = f < 0 ? -1 : read(f, journal, sizeof blocks[0] - 1);
   if (f >= 0)
     close(f);
-  if (size <= 0)
-    reject(EPROTO);
-  else {
+  bool valid = false;
+  if (size > 0) {
     journal[size] = 0;
-    if (!strstr(journal, "\nend checkpoints=8 transport=None ") ||
-        !strstr(journal, "retained=0 dropped=1 fresh="))
-      reject(EPROTO);
+    valid = strstr(journal, "\nend checkpoints=8 transport=None ") &&
+            strstr(journal, "retained=0 dropped=1 fresh=");
   }
+  marks.journal = ++marks.serial;
+  marks.journal_ns = now();
+  marks.mask |= 16;
+  if (!valid)
+    reject_at(EPROTO, "journal");
+  printf("marks=%zu wait=%llu out_eof=%llu err_eof=%llu startup=%llu startup_ns=%llu "
+         "journal=%llu journal_ns=%llu valid=%d\n",
+         sizeof marks, marks.wait, marks.eof[0], marks.eof[1], marks.startup,
+         marks.startup_ns, marks.journal, marks.journal_ns, valid);
   persist(argv[4]);
   printf("stage=%d errno=%d wait4=%llu raw=%d exit=%d signal=%d rss=%ld\n",
          failure[0], failure[1], reaped, status,
@@ -423,9 +462,9 @@ int main(int argc, char **argv, char **envp) {
   for (int i = 0; i < 2; ++i) {
     struct stream *s = &state.stream[i];
     printf(
-        "stream=%d reads=%llu seen=%llu saved=%llu first_lost=%lld eof=%llu\n",
+        "stream=%d reads=%llu seen=%llu saved=%llu first_lost=%lld eof=%llu order=%llu before=%llu crossed=%llu block=%llu at=%llu\n",
         i, s->chunks, s->seen, s->saved, s->discard ? (long long)s->lost : -1LL,
-        s->eof);
+        s->eof, marks.order[i], marks.before[i], marks.crossed[i], marks.block[i], marks.when[i]);
   }
   if (getrusage(RUSAGE_SELF, &usage) || usage.ru_maxrss <= 0)
     return 78;

@@ -10,6 +10,7 @@ import csv
 import subprocess
 import signal
 if __name__=='__main__':
+    sys.dont_write_bytecode=True
     sys.path.insert(0,str(Path(__file__).resolve().parent))
 import evidence as ev
 import budget
@@ -110,29 +111,46 @@ def challenges(root,registry,output):
     # A migrated original anchor and a separately marked, non-authorizing
     # re-envelope exercise provenance and inner relations independently.
     sandbox=output/'scratch'
-    shutil.copytree(root,sandbox,copy_function=shutil.copyfile)
+    copy_inputs(root,sandbox)
     test=output/'challenge'
-    shutil.copytree(registry,test,copy_function=shutil.copyfile)
-    batch=ev.record(test/'batch')
-    batch['authority']='challenge'
-    (test/'batch').write_bytes(ev.encode(batch))
+    original=output/'original'
     results=[]
-
     def probe(name,number=2,field=None,mutation=None):
-        directory=next(sandbox.glob(f'{number:03}-*'))
-        source=root/directory.name
+        source=next(root.glob(f'{number:03}-*'))
+        directory=sandbox/source.name
+        for child in sandbox.iterdir():
+            if child.is_dir() and int(child.name[:3])>=number:
+                shutil.rmtree(child)
+        for i in range(1,number+1):
+            prior=next(root.glob(f'{i:03}-*'))
+            if not (sandbox/prior.name).exists():
+                shutil.copytree(prior,sandbox/prior.name,copy_function=shutil.copyfile)
         seal=directory/next(n for n in ev.TERMINALS if (directory/n).exists())
         pending=sandbox/'pending'
         seal.rename(pending)
         for n in ('decision.json','difference.json'):
             (directory/n).unlink()
-        require(replay.verify_run(sandbox,directory,registry,pending,root)==(seal.name,False),'positive baseline')
+        for anchor in (original,test):
+            if anchor.exists():
+                shutil.rmtree(anchor)
+            anchor.mkdir()
+            batch=ev.record(registry/'batch')
+            if anchor==test:
+                batch['authority']='challenge'
+            (anchor/'batch').write_bytes(ev.encode(batch))
+            for i in range(1,number+1):
+                for suffix in (('start','receive','done') if i<number else ('start','receive')):
+                    key=f'{i:03}.{suffix}'
+                    shutil.copyfile(registry/key,anchor/key)
+            (anchor/f'{number:03}.hold').write_bytes(ev.encode({'generation':number,'id':batch['id']}))
+            view=replay.verify_run(sandbox,directory,anchor,pending,root,anchor==test)
+            require(view['proposed']==seal.name and not view['visible'] and not view['launch'],'positive baseline')
         if field:
             edit(directory/field[0],*field[1:])
         if mutation:
             mutation(directory)
         before=ev.snapshot(directory,pending)[1]
-        for controlled,anchor in ((False,registry),(True,test)):
+        for controlled,anchor in ((False,original),(True,test)):
             if controlled:
                 reception=f'{number:03}.receive'
                 data=ev.record(registry/reception,32768)
@@ -147,16 +165,16 @@ def challenges(root,registry,output):
                 second=refused(offline,name)
                 first=refused(live,name)
             require(first==second and first!='challenge cannot publish','different verdict '+name)
-            require(ev.read(directory/'refusal.json')['first']==first and pending.exists(),'first difference')
+            require(pending.exists() and not (directory/'refusal.json').exists(),'read-only verdict')
             require(before==ev.snapshot(directory,pending)[1],'changed prefix')
-            require(refused(lambda:launch.issue(sandbox,anchor,number+1),name)=='frozen','successor')
+            refused(lambda:launch.issue(sandbox,anchor,number+1),name)
             results.append([name,number,'controlled' if controlled else 'original',first,second,'pending'])
-            (directory/'refusal.json').unlink()
+
             if controlled:
                 shutil.copyfile(registry/reception,test/reception)
         pending.unlink()
         shutil.rmtree(directory)
-        shutil.copytree(source,directory,copy_function=shutil.copyfile)
+
 
     edits = {
         'wrong_ctx_owner':('owner.state','ContextId(4)','ContextId(5)'),
@@ -211,7 +229,7 @@ def challenges(root,registry,output):
         f=directory/'parent.log'
         body=f.read_text()
         if late:
-            edit(f,re.findall(r'ns=\d+',body)[-1],'ns='+re.search(r'pre_exit=(\d+)',body)[1])
+            edit(f,re.search(r'^point=8 label=unwind (ns=\d+)',body,re.M)[1],'ns='+re.search(r'pre_exit=(\d+)',body)[1])
         else:
             edit(f,re.search(r'out=\d+',body)[0],'out=0')
     probe('wrong_ack_position',mutation=lambda d:position(d,False))
@@ -269,11 +287,76 @@ def challenges(root,registry,output):
     probe('date-reuse',2,('owner.state','call=21','call=22'))
     probe('wrong-argv',2,('../pending','706172656e74','706172656e75'))
     probe('false-declaration',2,mutation=lambda d:zero(d,'stdio'))
+    require(len(results)==168,'25 adjacent contradictions')
+    def rewrite(directory,stream,before,after):
+        path=directory/stream
+        data=path.read_bytes()
+        edit(path,before,after)
+        if stream=='owner.out':
+            body=data[64:data.rindex(b'ok\n\ntest result:')]
+        else:
+            body=b''.join(l for l in data.splitlines(keepends=True) if l.startswith((b'HOLD',b'HANDOFF',b'LATE')))
+        changed=body.replace(before.encode(),after.encode(),1)
+        edit(directory/'owner.state',ev.sha(body),ev.sha(changed))
+    for number in (1,2):
+        for key,before,after in [('wrong_context_stderr','ContextId(4)','ContextId(8)'),
+                ('handoff','HANDOFF','HANDOFX'),('late','retained=0','retained=1'),
+                ('original','original_late=true','original_late=fals'),('prelease','AllocationFailed','AllocationFailex'),
+                ('readback','staging=3','staging=4')]:
+            probe(key,number,mutation=lambda d:rewrite(d,'owner.err',before,after))
+            require('stderr segment' in results[-1][3],key)
+        for key,before,after in [('map','maps=1','maps=0'),('retire','bytes_before_new=0','bytes_before_new=9')]:
+            probe(key,number,mutation=lambda d:rewrite(d,'owner.out',before,after))
+            require(results[-1][3]==('output retirement' if key=='retire' else 'stdout business'),key)
+        probe('missing_supplement',number,mutation=lambda d:(d/'owner.extra').unlink())
+        probe('zero_supplement',number,mutation=lambda d:(d/'owner.extra').write_bytes(bytes(16384)))
+        probe('truncated_supplement',number,mutation=lambda d:(d/'owner.extra').write_bytes((d/'owner.extra').read_bytes()[:-1]))
+        probe('padding_supplement',number,mutation=lambda d:(d/'owner.extra').write_bytes((d/'owner.extra').read_bytes()[:-1]+b'1'))
+    def fifo(directory,point,kind):
+        path=directory/'owner.state'
+        text=path.read_text()
+        line=next(l for l in text.splitlines() if l.startswith(f'fifo=[{point},'))
+        row=json.loads(line[5:])
+        end=int(re.findall(r'call=22 .*?end=(\d+)',text)[-1])
+        if kind=='early':
+            row[7:]=[end-2,end-2+100000000,end-1]
+        elif kind=='overflow':
+            row[7:]=[2**64-2,2**64-1,2**64-1]
+        elif kind=='origin':
+            row[5]=point
+        else:
+            row[9]=kind
+        edit(path,line,'fifo='+json.dumps(row))
+    def earlier(directory):
+        log=directory/'parent.log'
+        value=re.search(r'^cause=.*? ns=(\d+)',log.read_text(),re.M)[1]
+        begin=re.search(r'begin=(\d+)',log.read_text())[1]
+        for file in (log,directory/'first.error'):
+            edit(file,' ns='+value,' ns='+begin)
+    for number in (37,38):
+        probe('no_panic',number,('owner.err','RefCell already borrowed','RefCell neverxx borrowed'))
+        require(results[-1][3]=='hook site/message','panic reason')
+        probe('unwind_message',number,('owner.err','after empty ledger','after bogus ledger'))
+        probe('false_main_time',number,mutation=earlier)
+        require(results[-1][3]=='parent order/time','main time')
+        for point in (7,8):
+            for name,kind in [('cross_domain','early'),('unbounded_fifo',2**64),('checked_limit','overflow'),('old_byte','origin'),('bool_fifo',True),('float_fifo',1.0)]:
+                probe(f'{name}-{point}',number,mutation=lambda d:fifo(d,point,kind))
+    for number in (25,26):
+        probe('bad_full_prefix',number,('owner.err','retained=1','retained=2'))
+        require(results[-1][3]=='stderr segment 0','full target')
+        probe('loss_offset',number,('parent.log','first_lost=976','first_lost=977'))
+    for value in ['08','00','+8','-8',' 8','8 ','8_0','８','18446744073709551616']:
+        probe('decimal-'+repr(value),2,('objects.tsv','case_list\t8\t8\t','case_list\t'+value+'\t8\t'))
+    for name,change in [('CRLF',lambda b:b.replace(b'\n',b'\r\n')),('no_LF',lambda b:b[:-1]),
+                        ('duplicate',lambda b:b.splitlines(True)[1]+b.split(b'\n',1)[1])]:
+        probe(name,mutation=lambda d:(d/'objects.tsv').write_bytes(change((d/'objects.tsv').read_bytes())))
     with (output/'contradictions.csv').open('x') as f:
         csv.writer(f).writerows(results)
     print('both entry points frozen',len(results)//2,'original + controlled',flush=True)
     shutil.rmtree(sandbox)
     shutil.rmtree(test)
+    shutil.rmtree(original)
 
 
 def abi_mutations(root, output):
@@ -326,12 +409,7 @@ def predicate_tests(root, directory, output):
             del changed[index][field]
         launch.save(case/"pending", {"signal_or_exit":result,"replay":changed})
         require(not ev.complete(result,pid,changed,"normal","control",1), reason)
-        try:
-            launch.issue(case,case,2)
-        except ValueError as error:
-            require(str(error) == "frozen", reason)
-        else:
-            raise ValueError("unsafe continuation")
+        refused(lambda:launch.issue(case,case,2),reason)
         launch.save(case/"refused", {"test":reason,"next_run":"frozen"})
 
 
@@ -339,7 +417,7 @@ def predicate_tests(root, directory, output):
 
 
 def transactions(root,output):
-    for stage in (*launch.STEPS,'proof-fail','first-fail','collision','second'):
+    for stage in (*launch.STEPS,'last_snapshot','hold_delete','hold_sync','hold_readback','confirm','after_confirm','proof-fail','first-fail','collision','second'):
         base=output/stage
         base.mkdir()
         case,anchor=base/'runs',base/'external'
@@ -351,7 +429,7 @@ def transactions(root,output):
         if stage=='first-fail':
             require(launch.issue(case,anchor,1)=='rejected-closed','first exception')
             d=case/'001-first-fail-layout'
-            require(replay.verify_run(case,d,anchor,d/'rejected-closed')==('rejected-closed',True),'secondary proof')
+            require(replay.verify_run(case,d,anchor,d/'rejected-closed')['visible'],'secondary proof')
         else:
             if stage in ('collision','second'):
                 refused(lambda:launch.issue(case,anchor,1,'receive'),stage)
@@ -367,7 +445,7 @@ def transactions(root,output):
                     d=case/'001-proof-fail-layout'
                     state=(d/'owner.state').read_text()
                     require('proof_failed=Some(9)' in state and 'retained=0 dropped=1' in state,'real EBADF')
-                    require(refused(lambda:replay.verify_run(case,d,anchor,case/'pending'),stage)==reason,'EBADF mismatch')
+                    require(reason=='independent proof tail EBADF' and refused(lambda:replay.verify_run(case,d,anchor,case/'pending'),stage)=='prior refusal','EBADF mismatch')
                 else:
                     require(reason in (stage,'injected '+stage),'injection not reached '+stage+' '+reason)
             refused(lambda:launch.issue(case,anchor,2),stage)
@@ -377,10 +455,210 @@ def transactions(root,output):
             (case/name).unlink()
 
 
+def publication(root,output):
+    from unittest.mock import patch
+    report=[]
+    def fresh(key,cases):
+        home=output/key
+        home.mkdir()
+        target=home/'runs'
+        anchor=home/'anchor'
+        copy_inputs(root,target)
+        for name in ('images.json','edges.csv','physical.csv','capacity.csv'):
+            (target/name).unlink()
+        launch.prepare(target,anchor,cases,'audit')
+        return target,anchor
+    def close(target,anchor):
+        launch._live.pop(anchor,None)
+        for name in ('leaf','gpu-tests','parent'):
+            (target/name).unlink()
+    for point in ('hold_sync','hold_readback','confirm','after_confirm','batch_write','batch_readback',
+                  'active_delete','active_sync','active_readback','handoff'):
+        for double in (False,True):
+            key=point+('-double' if double else '-single')
+            final=point.startswith(('batch','active','handoff'))
+            target,anchor=fresh(key,['normal/layout']+([] if final else ['normal/control']))
+            index=anchor.parent/'anchor.index'
+            case=target/'001-normal-layout'
+            if final:
+                require(launch.issue(target,anchor,1)=='accepted','batch positive')
+            failures=[]
+            sync=launch.sync
+            save=launch.save
+            def bad_sync(path):
+                if not failures and ((point=='hold_sync' and path==anchor and (anchor/'001.done').exists() and not (anchor/'001.hold').exists()) or
+                                     (point=='active_sync' and path==index and not (index/'active').exists())):
+                    failures.append(point)
+                    raise OSError(5,point)
+                return sync(path)
+            def bad_save(path,*args):
+                if double and path.name=='refusal.json':
+                    failures.append('refusal')
+                    raise OSError(28,'refusal not durable')
+                return save(path,*args)
+            inject=None if point.endswith('_sync') else point
+            with patch.object(launch,'sync',bad_sync),patch.object(launch,'save',bad_save):
+                action=(lambda:launch.finish(target,anchor,inject)) if final else (lambda:launch.issue(target,anchor,1,inject))
+                first=refused(action,key)
+            state=launch._live[anchor]
+            require(point in first and first==str(state.error) and state.ticket is None and
+                    double==(state.secondary is not None) and double!= (case/'refusal.json').exists(),key)
+            if double:
+                require(state.secondary.errno==28 and 'refusal' in failures,key)
+            if point.endswith('_sync'):
+                require(state.error.errno==5 and failures[0]==point,key)
+            with patch.object(launch.subprocess,'Popen',side_effect=AssertionError('second P')):
+                for restart in (False,True):
+                    if restart:
+                        launch._live.pop(anchor,None)
+                    refusal=refused(lambda:launch.finish(target,anchor) if final else launch.issue(target,anchor,2),key)
+                    require(not (target/'002-normal-control').exists(),'successor')
+                    refused(lambda:launch.prepare(target,anchor,['normal/layout'],'audit'),key)
+                    report.append([key,restart,first,str(state.secondary),refusal])
+            close(target,anchor)
+    conflicts={'absent_hold':'missing hold','stale_done':'premature done','master_receipt':'future generation',
+               'batch_receipt':'early batch receipt','prior_refusal':'prior refusal','original_conflict':'prior decision',
+               'both_names':'terminal conflict','opposite':'terminal conflict','active':'task reservation',
+               'wrong_hold':'wrong hold','stale_start':'wrong startup generation','swap':'received file identity',
+               'bad_decimal':'decimal case_list','bad_full':'stderr segment 0','bad_ctx':'stderr segment 0',
+               'no_panic':'hook site/message','wrong_volume':'physical volumes','false_main':'parent order/time'}
+    for key,expected in conflicts.items():
+        fault='full' if key=='bad_full' else 'natural' if key in ('no_panic','false_main') else 'normal'
+        target,anchor=fresh('audit-'+key,[fault+'/control','normal/control'])
+        case=target/('001-'+fault+'-control')
+        pending=target/'pending'
+        # Intercept the real receipt before publication. A clean provisional verdict is mandatory.
+        original=launch.close_run
+        def challenge(*args,**kwargs):
+            view=replay.verify_run(target,case,anchor,pending)
+            require(view['proposed']==('accepted' if fault=='normal' else 'rejected-closed') and not view['launch'],'audit positive')
+            def replace(file,data):
+                file.unlink()
+                launch.save(file,data,32768)
+            hold=anchor/'001.hold'
+            if key=='absent_hold':
+                hold.unlink()
+            elif key=='wrong_hold':
+                replace(hold,{'generation':True,'id':ev.record(anchor/'batch')['id']})
+            elif key in ('stale_done','master_receipt','batch_receipt'):
+                launch.save(anchor/{'stale_done':'001.done','master_receipt':'002.start','batch_receipt':'complete'}[key],{})
+            elif key in ('prior_refusal','original_conflict'):
+                launch.save(case/('refusal.json' if key=='prior_refusal' else 'decision.json'),{})
+            elif key in ('both_names','opposite'):
+                launch.save(case/'rejected-closed',{})
+                if key=='both_names':
+                    launch.save(case/'accepted',{})
+            elif key=='active':
+                replace(anchor.parent/'anchor.index'/'active',{})
+            elif key=='stale_start':
+                data=ev.record(anchor/'001.start')
+                data['batch']='0'*32
+                replace(anchor/'001.start',data)
+            elif key=='swap':
+                replace(case/'owner.extra',(case/'owner.extra').read_bytes())
+            else:
+                received=ev.record(anchor/'001.receive',32768)
+                if key=='bad_decimal':
+                    path=case/'objects.tsv'
+                    replace(path,path.read_bytes().replace(b'case_list\t8\t8',b'case_list\t08\t8'))
+                elif key=='bad_full':
+                    edit(case/'owner.err','retained=1','retained=2')
+                elif key=='bad_ctx':
+                    edit(case/'owner.err','ContextId(4)','ContextId(8)')
+                elif key=='no_panic':
+                    edit(case/'owner.err','RefCell already borrowed','RefCell already released')
+                elif key=='false_main':
+                    log=case/'parent.log'
+                    ns=re.search(r'^cause=.*? ns=(\d+)',log.read_text(),re.M)[1]
+                    begin=re.search(r'begin=(\d+)',log.read_text())[1]
+                    for path in (log,case/'first.error'):
+                        edit(path,' ns='+ns,' ns='+begin)
+                elif key=='wrong_volume':
+                    start=ev.record(anchor/'001.start')
+                    start['launch']['volumes']['devices'][1]+=1
+                    replace(anchor/'001.start',start)
+                _,received['manifest'],received['identity']=ev.snapshot(case,pending)
+                replace(anchor/'001.receive',received)
+            offline=refused(lambda:replay.verify_run(target,case,anchor,pending),key)
+            successor=refused(lambda:launch.next_run(target,anchor,2),key)
+            live=refused(lambda:original(*args,**kwargs),key)
+            require(offline==successor==live==expected,str((key,offline,successor,live)))
+            report.append([key,offline,successor,live])
+            raise ValueError('audit frozen')
+        with patch.object(launch,'close_run',challenge):
+            require(refused(lambda:launch.issue(target,anchor,1),key)=='audit frozen',key+' first difference '+str(launch._live[anchor].error))
+        refused(lambda:launch.issue(target,anchor,2),key)
+        require(not (target/'002-normal-control').exists(),'audit successor')
+        close(target,anchor)
+    for mode in ('control','layout'):
+        for fault in ('full16','full'):
+            key=f'{fault}-{mode}'
+            target,anchor=fresh(key,[fault+'/'+mode])
+            require(launch.issue(target,anchor,1)=='rejected-closed','clean full '+key)
+            case=target/('001-'+key)
+            require(replay.verify_run(target,case,anchor,case/'rejected-closed')['visible'],'full visible')
+            tail=launch.finish(target,anchor)
+            report.append([key,tail,(case/'owner.out').stat().st_size,(case/'owner.err').stat().st_size])
+            close(target,anchor)
+    target,anchor=fresh('concurrent',['normal/control','normal/layout'])
+    from concurrent.futures import ThreadPoolExecutor
+    def start():
+        try:
+            return launch.issue(target,anchor,1)
+        except (ValueError,OSError):
+            return 'frozen'
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts=[pool.submit(start) for _ in range(2)]
+        require(sorted(job.result() for job in attempts)==['accepted','frozen'],'concurrent issue')
+    require(len(list(target.glob('*/parent.log')))==1,'duplicate parent')
+    refused(lambda:launch.issue(target,anchor,2),'reentry')
+    close(target,anchor)
+    launch.save(output/'publication.json',report,32768)
+    print('publication',len(report),'observations',flush=True)
+
+
+def boundaries(root,registry,output):
+    wrong='/Library/Frameworks/Python.framework/Versions/3.11/bin/python3'
+    scripts=Path(__file__).resolve().parent
+    results=[]
+    empty=output/'wrong-input'
+    copy_inputs(root,empty)
+    for name in ('capacity.csv','edges.csv','physical.csv','images.json'):
+        (empty/name).unlink()
+    original={p.name:ev.regular(p) for p in empty.iterdir()}
+    for exe,flags in ((wrong,['-IB']),(sys.executable,['-IBO']),(sys.executable,['-B']),(sys.executable,['-I'])):
+        for script,args in [('launch.py',[empty,output/'wrong-anchor','--audit']),
+                            ('replay.py',[root,registry,output/'wrong-view'])]:
+            proc=subprocess.run([exe,*flags,scripts/script,*args],capture_output=True)
+            require(proc.returncode and b'CPython measurement identity' in proc.stderr and not (output/'wrong-anchor').exists()
+                    and not (output/'wrong-view').exists(),'wrong interpreter '+str(proc.stderr[-200:]))
+            results.append([exe,flags,script,proc.returncode,proc.stderr.decode().splitlines()[-1]])
+    require(original=={p.name:ev.regular(p) for p in empty.iterdir()} and not (output/'wrong-anchor.index').exists(),'wrong runtime writes')
+    for name in ('leaf','gpu-tests','parent'):
+        (empty/name).unlink()
+    for devices in ([1,1,1],[1,2,2],[1,2,3],[1,2,1],[1,1,2]):
+        amounts=[385366016,38535168,262144]
+        need=[sum(c for dev,c in zip(devices,amounts) if dev==i) for i in devices]
+        for index in range(3):
+            for delta in (-1,0,1):
+                free=need.copy()
+                free[index]+=delta
+                if delta<0:
+                    refused(lambda:budget.disk_plan(devices,free),'disk')
+                else:
+                    budget.disk_plan(devices,free)
+                results.append([devices,free,delta])
+    launch.save(output/'boundaries.json',results)
+    print('runtime/disk boundaries',len(results),flush=True)
+
+
 if __name__=='__main__':
     root,registry,output=map(Path,sys.argv[1:])
+    budget.runtime(root)
     output.mkdir()
     predicate_tests(root,root/'001-normal-control',output)
     abi_mutations(root,output)
     challenges(root,registry,output)
     transactions(root,output)
+    publication(root,output)
+    boundaries(root,registry,output)

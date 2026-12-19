@@ -3,6 +3,7 @@ import csv
 import sys
 from pathlib import Path
 if __name__=='__main__':
+    sys.dont_write_bytecode=True
     sys.path.insert(0,str(Path(__file__).resolve().parent))
 import argparse
 import budget
@@ -16,6 +17,7 @@ from evidence import FAULTS, MODES, SUCCESS, digest, require, rows
 
 
 def boundaries(root):
+    budget.runtime(root)
     cap = 2**32
     # Independent wide arithmetic. Each underlying store is counted once.
     totals = {}
@@ -64,11 +66,11 @@ def boundaries(root):
 
 
 def check_objects(root, directory, limits, writer):
+    budget.runtime(root)
     observed = {}
     path = directory / "objects.tsv"
-    for name, size, align, count in csv.reader(path.read_text().splitlines(), delimiter="\t"):
-        require(name in limits and name not in observed and name != "object_log", name)
-        observed[name] = int(size), int(align), int(count)
+    for name,item in ev.object_rows(path):
+        observed[name]=item
     observed["object_log"] = 1, 1, path.stat().st_size
     require(observed.keys() == limits.keys(), "missing physical record")
     abi = {}
@@ -166,18 +168,14 @@ def ledger(directory, group, events, writer):
 
 
 def verify_run(root,directory,registry,seal,original=None,controlled=False):
+    budget.runtime(root)
     original=original or root
     result,_,_=ev.judge(root,directory,registry,seal,original,controlled)
-    number=int(directory.name.split('-',1)[0])
-    if seal==root/'pending':
-        require(not any((directory/name).exists() for name in ev.TERMINALS),'terminal conflict')
-        return result,False
-    require(seal.name==result, 'wrong terminal')
-    ev.chain(root,registry,number,original)
-    return result,True
+    return {'proposed':result,'visible':seal!=root/'pending','external':'unconfirmed','launch':False}
 
 
 def mapping(root,registry,source):
+    budget.runtime(root)
     require(root==root.resolve(strict=True) and registry==registry.resolve(strict=True),'root alias')
     batch=ev.record(registry/'batch')
     original=Path(batch['root'])
@@ -187,14 +185,15 @@ def mapping(root,registry,source):
 
 
 def main(root, registry, output, source, controls):
+    budget.runtime(root)
     if not (registry/'batch').exists():
         raise ValueError('legacy/unanchored: observation only, unresolved')
     original=mapping(root,registry,source)
     require(not output.resolve().is_relative_to(root) and not output.resolve().is_relative_to(registry),'output location')
     require(not (root/'pending').exists(),'unresolved')
-    batch,_=ev.chain(root,registry,42,original)
+    batch,tail=ev.visible(root,registry,42,original,True)
     require(batch['cases']==ev.CASES and batch['build']==ev.build(root),'formal batch')
-    require({p.name for p in registry.iterdir()}=={'batch'}|{f'{i:03}.{ext}' for i in range(1,43)
+    require({p.name for p in registry.iterdir()}=={'batch','complete'}|{f'{i:03}.{ext}' for i in range(1,43)
             for ext in ('start','receive','done')},'unresolved registry')
     require({p.name for p in root.iterdir()}==set(batch['build'])|{
             f'{i:03}-'+case.replace('/','-') for i,case in enumerate(ev.CASES,1)},'batch members')
@@ -228,7 +227,8 @@ def main(root, registry, output, source, controls):
                 lines = rows(directory/"parent.log")
                 t, out, err, p = lines[-4:]
                 seal = directory / ("accepted" if fault in SUCCESS else "rejected-closed")
-                require(verify_run(root,directory,registry,seal,original)==(seal.name,True),"uncommitted")
+                view=verify_run(root,directory,registry,seal,original)
+                require(view['visible'] and view['proposed']==seal.name and not view['launch'],'visible chain')
                 check_objects(root, directory, limits, ow)
                 pre = json.loads(seal.read_text())
                 require(pre["files"] == images and pre["generation"] == generation, "unsealed image")
@@ -248,10 +248,12 @@ def main(root, registry, output, source, controls):
                     if mode == 'layout':
                         for group, events in semantics.read_events(directory).items():
                             ledger(directory, group, events, sw)
-    print('verified 42/42, 8 controls, complete')
+    require(ev.visible(root,registry,42,original,True)==(batch,tail),'readback changed')
+    print('verified 42/42, 8 controls, visible',tail,'external=unconfirmed launch=false')
 
 
 if __name__ == '__main__':
+    budget.runtime()
     parser=argparse.ArgumentParser()
     for name in ('root','registry','output'):
         parser.add_argument(name,type=Path)

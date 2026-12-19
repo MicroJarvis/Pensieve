@@ -190,7 +190,7 @@ def read_events(folder):
 
 def origin(folder, journal, lines):
     run, pid, owner = one(journal, r'start run=(\d+) mode=\w+ fault=[\w-]+ pid=(\d+) owner=(ThreadId\(\d+\))')
-    check((run,pid)==(lines[0]['run'],lines[0]['child']), 'T identity')
+    check((run,pid)==(lines[0]['run'],lines[0]['child']) and 0<int(owner[9:-1])<2**64, 'T identity')
     source = hashlib.sha256(bounded(folder/'source.id',64)+f'/{run}/{pid}/{owner}'.encode()).digest()
     cap = 131072 if lines[0]['mode']=='layout' and lines[0]['fault']!='early' else 0
     expected = 'source=[' + ', '.join(f'{v:02x}' for v in source) + f'] state_cap=16384 proof_cap={cap}'
@@ -218,7 +218,7 @@ def owner_calls(journal):
     schedule = [(18,1),(19,1),(18,1),(18,0),(19,0),(20,1),(20,1),(20,0),
                 (21,1),(21,1),(21,2),(22,1),(22,1),(22,3)]
     rows = re.findall(r'^call=(\d+) start=(\d+) deadline=(\d+) begin=(\d+) end=(\d+) result=(\d+)$',journal,re.M)
-    check(len(rows)==14, 'call count')
+    check(len(rows)==14 and all(all(len(n)<=20 and int(n)<2**64 and str(int(n))==n for n in row) for row in rows), 'call count')
     last = 0
     starts = {}
     expected = []
@@ -238,10 +238,43 @@ def owner_calls(journal):
     return starts, rows
 
 
-def acknowledgement(journal, points, lines, raw, fault, codes):
+def numbers(value, count, name):
+    check(type(value) is list and len(value)==count and all(type(n) is int and 0<=n<2**64 for n in value), name)
+    return value
+
+
+def supplement(folder,source):
+    data=bounded(folder/'owner.extra',16384)
+    check(len(data)==16384 and data[:8]==b'OWNER004' and data[16:48]==source,'supplement identity')
+    end=int.from_bytes(data[8:16], 'little')
+    check(80<end<=16384 and not any(data[end:]) and
+          hashlib.sha256(data[:48]+data[80:end]).digest()==data[48:80],'supplement extent')
+    rows=data[80:end].decode('ascii').splitlines(keepends=True)
+    keys='cases first first first stderr pressure map stack points settled end'.split()
+    check(len(rows)==len(keys) and all(row.startswith(k+'=') and row.endswith('\n') for row,k in zip(rows,keys))
+          and rows[-1]=='end=7/3/8\n','supplement tail')
+    fields={'first':[line[6:-1] for line in rows[1:4]]}
+    for key,row in zip(keys,rows):
+        if key not in ('first','end'):
+            text=row[len(key)+1:-1]
+            value=json.loads(text)
+            check(text==json.dumps(value),'supplement syntax')
+            fields[key]=value
+    for key,count,width in [('cases',3,6),('stderr',7,4),('points',8,4)]:
+        check(type(fields[key]) is list and len(fields[key])==count,'supplement count')
+        for row in fields[key]:
+            numbers(row,width,key)
+    for key in ('pressure','stack'):
+        numbers(fields[key],3,key)
+    numbers([fields['map'],fields['settled']],2,'supplement clock')
+    check(fields['cases']==[[4,1,20,1,3,0],[4,1,21,5,7,1],[4,1,22,9,11,0]],'held handles')
+    return fields
+
+
+def acknowledgement(journal, points, lines, raw, fault, codes, extra):
     starts, calls = owner_calls(journal)
     fifo = [json.loads(row[5:]) for row in journal.splitlines() if row.startswith('fifo=')]
-    check(len(fifo)==8, 'FIFO coverage')
+    check(len(fifo)==8 and [f'fifo={row}' for row in fifo]==[r for r in journal.splitlines() if r.startswith('fifo=')], 'FIFO coverage')
     out,err,last=lines[-3:]
     positions = [m.end() for m in re.finditer(rb'^checkpoint=\w+ owner=ThreadId\(\d+\)\n',raw,re.M)]
     previous = (0,0,0)
@@ -262,25 +295,44 @@ def acknowledgement(journal, points, lines, raw, fault, codes):
             replies.append((index,byte))
         check(len(replies)==n, 'ACK write order')
     check(len(replies)==int(last['writes']), 'ACK writes')
-    read = previous_end = 0
+    settled=extra['settled']
+    check(int(calls[-1][4])<=settled<=extra['points'][6][0], 'loss settlement')
+    read = previous_end = previous_send = 0
     for i,row in enumerate(fifo,1):
+        numbers(row,10,'FIFO domain')
         number,offset,ok,deferred,ordinal,origin,code,begin,deadline,end = row
+        send,sample,timeout,attempts=extra['points'][i-1]
+        check(previous_send<=send and (i==6 or previous_end<=send),'send order')
+        previous_send=send
+        if i<=6:
+            entry=(5,6,8,9,11,12)[i-1]
+            check(int(calls[entry][4])<=send<=int(calls[entry+1][3]),'send interval')
+        else:
+            check(settled<=send,'post-loss send')
         check((number,ok,deferred)==(i,int(fault not in ('out','both')),int(i in (5,6))), 'checkpoint send')
-        if ok and fault!='full':
+        if ok:
             check(offset+64==positions[i-1], 'checkpoint offset')
+        else:
+            check(offset==len(raw)-64,'broken checkpoint offset')
         skip = not ok or i in (5,6) and fault in ('err','natural','congest') or read>=8 or not codes[read]
         if skip:
-            check(not any(row[4:]), 'unexpected ACK consumption')
+            check(not any(row[4:]) and not any((sample,timeout,attempts)), 'unexpected ACK consumption')
             continue
         if i<=4:
             entry=(5,6,8,9)[i-1]
             check(int(calls[entry][4])<=begin and end<=int(calls[entry+1][3]), 'checkpoint call interval')
         check(ordinal==read+1 and code==codes[read] and previous_end<=begin<=end, 'ACK read order')
+        check(send<=begin and begin+100000000<2**64,'ACK checked limit')
         limit = begin+100000000
         if i<=4:
             limit=min(limit,starts[20+(i-1)//2][1])
-        if i in (5,6):
-            check(begin>=int(calls[-1][4]), 'expired ticket still held')
+        if i>=5:
+            check(begin>=settled, 'expired ticket still held')
+        if attempts:
+            check(begin<=sample<deadline and sample<=end,'read sample')
+        else:
+            check(code==4 and sample==0,'missing read attempt')
+        check((deadline<=timeout<=end and timeout>=begin) if code==4 else timeout==0, 'timeout sample')
         check(deadline==limit and (code!=4 or end>=deadline), 'ACK deadline')
         if code in (1,3):
             check(read<len(replies) and replies[read]==(origin,43 if code==1 else 45), 'ACK FIFO origin')
@@ -291,48 +343,175 @@ def acknowledgement(journal, points, lines, raw, fault, codes):
     check(read==sum(bool(code) for code in codes), 'ACK missing read')
 
 
-def delivery(folder,journal,raw,fault):
-    counters = re.findall(r'^fixture_stream=(\d) offered=(\d+) written=(\d+) first_gap=(\S+)$',journal,re.M)
-    check(len(counters)==2, 'dual delivery')
-    for index,(side,offered,written,gap) in enumerate(counters):
-        offered,written = int(offered),int(written)
-        before,amount,part,digest = one(journal,rf'delivery={index} gap=\[(\d+), (\d+), (\d+)\] sha=([a-f0-9]{{64}})')
-        before,amount,part=map(int,(before,amount,part))
-        cut = fault in ('both',('out','err')[index])
-        check(int(side)==index and 0<=written<=offered<=131072 and offered>0, 'fixture extent')
-        if gap=='None':
-            check(not cut and offered==written and (before,amount,part)==(0,0,0), 'fixture missing gap')
+LIBTEST = b'\nrunning 1 test\ntest gpu_raster_vjp::option1_verify::window ... '
+WAIT = 'DomainError { code: SubmitFailed, message: "submission wait timed out (caller deadline; in-flight staging retained)", context: [(Command, "wait")], retryable: true, user_action: Some(Retry), source: None }'
+DENIED = 'DomainError { code: AllocationFailed, message: "preflight accounted allocation of 16 bytes would exceed scoped resident budget 48", context: [(Field, "memory.resource_budget_bytes"), (Expected, "48"), (Actual, "64"), (Command, "create"), (Resource, "spirula:gpu:buffer:short-owner")], retryable: false, user_action: None, source: None } premature=DomainError { code: InvalidArgument, message: "readback staging not ready; wait for submission first (GPU work not confirmed complete)", context: [(Field, "readback")], retryable: false, user_action: Some(CorrectInput), source: None }'
+LATE = 'DomainError { code: SubmitFailed, message: "injected wgpu validation scope failure on submit path", context: [(Command, "submit")], retryable: true, user_action: Some(Retry), source: None }'
+MAP = 'DomainError { code: SubmitFailed, message: "map_readback deadline (staging retained for retry)", context: [(Command, "map")], retryable: true, user_action: Some(Retry), source: None } retained_bytes=32 maps=1'
+CASES = ('Ready','LateError','Expired')
+
+
+def messages():
+    for i,case in enumerate(CASES):
+        batch='SubmissionHandle { context_id: ContextId(4), generation: ContextGeneration(1), id: '+str(20+i)+' }'
+        yield (f'HOLD case={case} batch={batch} buffer={1+4*i} staging={3+4*i} original_late={str(i==1).lower()} '
+               f'returned={WAIT} retained=1 budget=48 prelease={DENIED}\n').encode()
+        yield f'HANDOFF case={case} batch={batch} cleanup={WAIT} retained=1 budget=48\n'.encode()
+        if i==1:
+            yield f'LATE batch={batch} original={LATE} returned={WAIT} cleanup={WAIT} retained=0\n'.encode()
+
+
+def hook(stream,offset,native,nested,first):
+    name=b"\nthread 'gpu_raster_vjp::option1_verify::window' ("
+    match=re.compile(re.escape(name)+rb'([1-9][0-9]{0,19})\) panicked at ').match(stream,offset)
+    check(match and int(match[1])<2**64 and native in (None,match[1]),'hook thread')
+    site=b'578:36:\nRefCell already borrowed\n' if nested else b'1022:17:\nCPU-only unwind after empty ledger\n'
+    body=b'crates/spirula-render/src/gpu_raster_vjp/option1_verify.rs:'+site
+    if first:
+        body+=b'note: run with '+bytes([96])+b'RUST_BACKTRACE=1'+bytes([96])+b' environment variable to display a backtrace\n'
+    check(stream.startswith(body,match.end()),'hook site/message')
+    return match.end()+len(body),match[1]
+
+
+def stderr_segments(folder,extra,fault,journal,stream):
+    data=bounded(folder/'owner.err',16777216)
+    pressure=extra['pressure']
+    check(all(n<=1048576 for n in pressure) and (fault=='congest' or not any(pressure)), 'pressure source')
+    if fault=='congest':
+        check(min(pressure)<1048576,'missing pressure gap')
+        gap=sum(n for n in pressure[:next(i for i,n in enumerate(pressure) if n<1048576)+1])
+        check(f'congestion=3145728 written={sum(pressure)} first_gap=Some({gap})' in journal.splitlines(),'pressure ledger')
+    cursor=offered=0
+    native=None
+    written=[]
+    gap=None
+    for index,(msg,row) in enumerate(zip(messages(),extra['stderr'])):
+        if index in (0,2,5):
+            count=pressure[(0,2,5).index(index)]
+            check(count==0 or data.startswith(b'x'*count,cursor),'pressure span')
+            cursor+=count
+        start,request,sent,code=row
+        check((start,request)==(offered,len(msg)) and sent<=request,'stderr span')
+        if fault in ('err','both'):
+            check((sent,code)==(0,32),'broken stderr')
+        elif fault=='congest' and sent<request:
+            check(code==(35 if not sent else 0),'short stderr')
         else:
-            check((cut or index==1 and fault=='congest') and gap==f'Some({before+part})' and
-                  0<=part<amount<=4096 and before+part<=written<offered and before+amount<=offered, 'first gap')
-            if cut:
-                check(written==before and part==0 and (index==0 or written==0), 'broken pipe')
-        if index==0:
-            check(raw.startswith(b'\nrunning 1 test\ntest gpu_raster_vjp::option1_verify::window ... '), 'libtest prefix')
-            payload=raw[64:64+written]
-            if fault!='full':
-                check(raw[64+written:].startswith(b'ok\n\ntest result: ok.'), 'libtest suffix')
+            check((sent,code)==(request,0),'stderr send')
+        if sent!=request and gap is None:
+            gap=row[:3]
+        written.append(msg[:sent])
+        visible=max(0,min(sent,len(data)-cursor))
+        check(data[cursor:cursor+visible]==msg[:visible],f'stderr segment {index}')
+        cursor+=sent
+        offered+=request
+        if index==0 and fault=='natural':
+            cursor,native=hook(data,cursor,None,True,True)
+    if fault=='full':
+        check(len(data)==976 and len(written[0])==976 and cursor+246<=int(stream['seen'])<=cursor+265,'full stderr tail')
+    else:
+        cursor,_=hook(data,cursor,native,False,native is None)
+        if fault=='limit':
+            n=int(one(journal,r'pressure_bytes=(\d+)'))
+            check(16777216<n<=16785408 and int(stream['seen'])==cursor+n and len(data)==16777216
+                  and data.count(b'x',cursor)==len(data)-cursor,'pressure suffix')
         else:
-            stream = bounded(folder/'owner.err',16777216)
-            if fault=='limit':
-                pressure=int(one(journal,r'pressure_bytes=(\d+)'))
-                check(16777216<pressure<=16785408, 'pressure suffix')
-                stream=stream[:16384]
-            if fault=='congest':
-                stream=stream.replace(b'x'*8192,b'')
-            payload=b''.join(line for line in stream.splitlines(keepends=True) if line.startswith((b'HOLD ',b'HANDOFF ',b'LATE ')))
-        if fault=='full':
-            if index==0:
-                check(len(raw)==64, 'full stdout prefix')
-            else:
-                check(payload.startswith(b'HOLD case=Ready batch=SubmissionHandle { context_id: ContextId(4), generation: ContextGeneration(1), id: 20 } buffer=1 staging=3 original_late=false returned=') and payload.endswith(b'\n'), 'full stderr prefix')
-        if fault!='full':
-            check(len(payload)==written and hashlib.sha256(payload).hexdigest()==digest, 'fixture bytes '+side)
+            check(cursor==len(data)==int(stream['seen']),'stderr tail')
+    return b''.join(written),offered,gap
+
+
+def output_lines(owner,extra,groups,error,retries,fault):
+    layout=bool(groups)
+    enabled=str(layout).lower()
+    yield 'layout word=8 align=8 ctx=944 rows=1024 vec=24 cap=62976 payload=1009664'
+    yield f'tickets=8 enabled={enabled} flags=0 first_drop=0 retained=0'
+    yield f'tickets=9 enabled={enabled} flags={4 if layout else 0} first_drop={232 if layout else 0} retained=0'
+    yield from retries[:3]
+    def abi(i):
+        return f'abi=[40, 8, 40, 8] control=[672, 8, 1] fixed=722 stack_sample={extra["stack"][i]} words=[62976, 62976]'
+    if layout:
+        check(extra['stack'][:2]==[groups[g][-1][4] for g in ('cpu','owner')] and extra['stack'][2]>0,'stack sample')
+        yield abi(0)
+    else:
+        check(extra['stack']==[0]*3,'control stack')
+    for n,old,new in [(1,0,4),(5,4,8),(9,8,16),(17,16,32)]:
+        yield f'reserve count={n} old={old} new={new} overlap={old+new} bytes={(old+new)*40}'
+    if layout:
+        yield from (f'cpu_event={row}' for row in groups['cpu'])
+    for i,case in enumerate(CASES):
+        yield f'checkpoint=held owner={owner}'
+        yield retries[3+2*i]
+        yield f'checkpoint=handoff owner={owner}'
+        phase=None
+        for j in (0,2,5)[i],(1,3,6)[i]:
+            _,size,n,code=extra['stderr'][j]
+            if n<size:
+                phase='stderr/'+{32:'BrokenPipe',35:'WouldBlock',0:'WriteZero'}[code]
+                break
+        if not phase and fault=='out':
+            phase='held/BrokenPipe'
+        if not phase and not i and fault in ('eof','bad','late','first-fail','stop','full','natural'):
+            phase=error
+        expected='None'
+        if phase:
+            where,kind=phase.split('/')
+            expected=f'Some(("{where}", {kind}))'
+            yield f'first_failure={phase} case={case} retained=1 budget=48'
+        check(extra['first'][i]==expected,'case failure')
+        yield retries[4+2*i]
+        if not i:
+            yield f'map_ticket=3 phase_ns={extra["map"]} error={MAP}'
+        if i<2:
+            yield f'retire={case} basis=reaped old={1+4*i} new={4+4*i} generation=ContextGeneration(1) bytes_before_new=0'
+        else:
+            yield 'retire=Expired basis=lost generation=ContextGeneration(1) old_rejected=1'
+        if layout and i==1:
+            yield abi(1)
+            yield from (f'owner_event={row}' for row in groups['owner'])
+    if layout:
+        yield 'lost_flags=8 tail=5 retained=0 bytes=0'
+        yield from (f'lost_event={row}' for row in groups['lost'])
+        yield 'attempt_overflow flags=4 first_drop=12 tail=6'
+    yield 'X pressure original=1024 export=1024 last=8'
+    yield f'checkpoint=peak owner={owner}'
+    if layout:
+        yield abi(2)
+        yield 'pressure_done tail=7 flags=0 output_lock=503824 error_size=72 handle_size=8 ticket_size=8'
+    yield f'checkpoint=unwind owner={owner}'
+    if error:
+        yield f'evidence_rejected={error} scope_revoked=1'
+    yield 'unwind_revoked=1 fresh_tail=9' if layout else 'control_unwind=1 retained=0'
+
+
+def streams(folder,journal,raw,fault,mode,owner,extra,groups,error,lines,retries):
+    err,offered,gap=stderr_segments(folder,extra,fault,journal,lines[-2])
+    rows=output_lines(owner,extra,groups,error,retries,fault)
+    output=''.join(row+'\n' for row in rows).encode()
+    check(len(output)<=131072,'stdout bound')
+    cut=fault in ('out','both')
+    stop=output.index(b'checkpoint=held') if cut else len(output)
+    payload=output[:stop]
+    if fault=='full':
+        cap=16 if lines[0]['fault']=='full16' else 64
+        check(raw==LIBTEST[:cap] and len(LIBTEST)+len(payload)+90<=int(lines[-3]['seen'])<=len(LIBTEST)+len(payload)+130,'full stdout span')
+    else:
+        check(raw.startswith(LIBTEST+payload),'stdout business')
+        check(re.fullmatch(rb'ok\n\ntest result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in [0-9]+\.[0-9]{2}s\n\n',raw[64+stop:]),'libtest suffix')
+    out_gap=[stop,len(output[stop:].split(b'\n',1)[0])+1,0] if cut else None
+    for index,(body,count,missing) in enumerate(((payload,len(output),out_gap),(err,offered,gap))):
+        field='None' if missing is None else f'Some({missing[0]+missing[2]})'
+        check(f'fixture_stream={index} offered={count} written={len(body)} first_gap={field}' in journal.splitlines(),'fixture count '+str(index))
+        digest=hashlib.sha256(body).hexdigest()
+        check(f'delivery={index} gap={missing or [0,0,0]} sha={digest}' in journal.splitlines(),'fixture bytes '+str(index))
+    return payload
 
 
 def proof(folder, mode, fault, journal, lines):
     source = origin(folder,journal,lines)
     branch = BRANCHES[fault,mode]
+    extra=supplement(folder,source)
+    if fault=='full16':
+        fault='full'
     check(journal.endswith('\n') and journal.count('causes=')==1 and
           'causes=[[20, 1, 1], [21, 1, 1], [22, 1, 1]] submit=true' in journal.splitlines(), 'business causes')
     check('original=timeout returned=wait cleanup=wait late=submit retained=0 dropped=1' in journal.splitlines()[-1], 'business return')
@@ -385,7 +564,8 @@ def proof(folder, mode, fault, journal, lines):
     check('latched batch=21 code=SubmitFailed command=Some("submit") returned=Some("wait") cleanup=Some("wait")' in journal.splitlines(), 'submit latch')
     check('unwind payload=static_str drop=1 empty=1 original_tail=0' in journal.splitlines(), 'unwind fields')
     for ticket,allocated in [(20,64),(21,128),(22,176)]:
-        one(journal,rf'cost batch={ticket} encode_ns=(\d{{1,20}}) accounting_calls=5 accounting_ns=(\d{{1,20}}) allocated={allocated} peak=48')
+        times=one(journal,rf'cost batch={ticket} encode_ns=(\d{{1,20}}) accounting_calls=5 accounting_ns=(\d{{1,20}}) allocated={allocated} peak=48')
+        check(all(int(n)<2**64 and str(int(n))==n for n in times),'cost domain')
     proof_count = 636 if mode == 'layout' else 0
     check(f'proof={proof_count} retries=9 ack={ack} owner={owner}' in journal.splitlines(), 'ACK result/owner')
     check(journal.count('proof=') == 1, 'proof tail')
@@ -436,13 +616,13 @@ def proof(folder, mode, fault, journal, lines):
                        'retire=Expired basis=lost generation=ContextGeneration(1) old_rejected=1']
     actual = [line for line in raw.splitlines() if line.startswith('retire=')]
     check(actual==(expected_output if intact else []), 'output retirement')
-    acknowledgement(journal,points,lines,raw.encode(),fault,ack)
-    delivery(folder,journal,raw.encode(),fault)
+    groups=read_events(folder) if mode=='layout' else {}
+    payload=streams(folder,journal,raw.encode(),fault,mode,owner,extra,groups,expected_transport.get(fault),lines,retry_lines)
+    acknowledgement(journal,points,lines,LIBTEST+payload,fault,ack,extra)
     if mode=='control':
         check('segment=' not in journal and 'commitment=' not in journal, 'control provenance')
         check('_event=' not in raw and not (folder/'owner.proof').exists(), 'control evidence')
         return
-    groups = read_events(folder)
     for group,events in groups.items():
         ledger(group,events,list(snapshots(events)))
         waits(group,events,retries)
