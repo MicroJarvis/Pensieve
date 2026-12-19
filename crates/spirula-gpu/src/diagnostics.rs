@@ -1,6 +1,9 @@
 //! P2-F05: GPU-local diagnostic events (not application session history).
 
 use std::collections::VecDeque;
+#[path = "raster_window.rs"]
+pub(crate) mod raster_window;
+pub use raster_window::with_raster_window;
 
 use spirula_core::{ContextKey, DomainError, ErrorCode, UserAction};
 
@@ -441,6 +444,41 @@ pub fn map_wgpu_scope_error(err: wgpu::Error, class: ScopeClass) -> DomainError 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_ring_slots() {
+        let mut ring = DiagnosticRing::new(
+            ContextId::for_test(1),
+            ContextGeneration::for_test(1),
+            DEFAULT_DIAGNOSTIC_CAPACITY,
+        );
+        let mut overlap = 0;
+        for _ in 0..=DEFAULT_DIAGNOSTIC_CAPACITY {
+            let old = ring.events.capacity();
+            ring.push(
+                DiagnosticKind::Error,
+                GpuOperation::Wait,
+                Some("spirula:gpu:buffer:short-owner"),
+                Some("SP-GPU-003"),
+                "timeout",
+                None,
+                None,
+                None,
+            );
+            let new = ring.events.capacity();
+            if old != new {
+                overlap = overlap.max(old + new);
+            }
+            assert!(new <= 64 && overlap <= 96);
+        }
+        assert_eq!(ring.events.capacity(), 64);
+        println!(
+            "object=diagnostics size={} align={} slots={} overlap={overlap}",
+            size_of::<GpuDiagnosticEvent>(),
+            align_of::<GpuDiagnosticEvent>(),
+            ring.events.capacity()
+        );
+    }
 
     #[test]
     fn ring_drops_oldest_and_reports_counter() {

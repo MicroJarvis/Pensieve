@@ -17,6 +17,8 @@ use spirula_gpu::{
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod option1_verify;
 const WGSL: &str = include_str!("../shaders/raster-vjp.wgsl");
 const FULL_SLOTS: &str = r"
 const COMPACT_GRADIENTS: bool = false;
@@ -230,6 +232,29 @@ pub(crate) fn raster_byte_bounds(
         host_peak,
         gpu_peak,
     })
+}
+
+fn check_gpu_budget(
+    gpu_peak: u64,
+    retained_bytes: u64,
+    incremental_gpu_peak: u64,
+    max_gpu_bytes: u64,
+    current: &spirula_gpu::ResourceAccountingSnapshot,
+) -> Result<(), DomainError> {
+    if gpu_peak > max_gpu_bytes
+        || retained_bytes + incremental_gpu_peak > max_gpu_bytes
+        || current
+            .active_bytes()
+            .checked_add(incremental_gpu_peak)
+            .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
+    {
+        return Err(error(
+            ErrorCode::AllocationFailed,
+            "gpu_bytes",
+            "raster VJP operation/context budget exceeded",
+        ));
+    }
+    Ok(())
 }
 
 pub struct GpuRasterVjp;
@@ -608,19 +633,13 @@ impl GpuRasterVjp {
             tail_bytes + 2 * output_bytes - unstaged + 4096 + 2 * score_bytes
         });
         let retained_bytes = retained_input.map_or(0, RetainedRasterInput::allocation_bytes);
-        if gpu_peak > options.max_gpu_bytes
-            || retained_bytes + incremental_gpu_peak > options.max_gpu_bytes
-            || current
-                .active_bytes()
-                .checked_add(incremental_gpu_peak)
-                .is_none_or(|v| current.budget_limit.is_some_and(|b| v > b))
-        {
-            return Err(error(
-                ErrorCode::AllocationFailed,
-                "gpu_bytes",
-                "raster VJP operation/context budget exceeded",
-            ));
-        }
+        check_gpu_budget(
+            gpu_peak,
+            retained_bytes,
+            incremental_gpu_peak,
+            options.max_gpu_bytes,
+            &current,
+        )?;
         let report = ctx.report().expect("live context");
         let limits = report.device_limits;
         if input_bytes > limits.max_storage_buffer_binding_size

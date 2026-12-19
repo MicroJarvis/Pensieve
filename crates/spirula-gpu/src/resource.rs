@@ -3,6 +3,9 @@
 //! Not a general wgpu mirror. Labels, sizes, usages, and ranges are checked in
 //! Rust before any wgpu call.
 
+mod raster_ledger;
+use crate::diagnostics::raster_window::event as trace;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -720,6 +723,7 @@ impl ResourceLedger {
     }
 
     pub(crate) fn invalidate_all(&mut self) {
+        self.record_locked(5, 0);
         self.timing = None;
         self.invalidated = true;
         self.training_reuse_limit = 0;
@@ -742,6 +746,7 @@ impl ResourceLedger {
             let _ = self.tracker.free(s.accounted);
         }
         self.submissions.clear();
+        self.record_locked(6, 0);
     }
 
     pub(crate) fn ensure_live(
@@ -1069,7 +1074,10 @@ impl GpuContext {
     pub fn resource_accounting(&self) -> ResourceAccountingSnapshot {
         self.resource_ledger
             .lock()
-            .map(|l| l.snapshot())
+            .map(|ledger| {
+                ledger.record_locked(4, 0);
+                ledger.snapshot()
+            })
             .unwrap_or(ResourceAccountingSnapshot {
                 source: RESOURCE_ACCOUNT_SOURCE,
                 allocated_bytes: 0,
@@ -1161,6 +1169,21 @@ impl GpuContext {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn raster_window_idle(&self) -> bool {
+        self.resource_ledger.lock().is_ok_and(|ledger| {
+            !ledger.invalidated
+                && ledger.submissions.is_empty()
+                && ledger.stagings.is_empty()
+                && ledger.buffers.is_empty()
+                && ledger.textures.is_empty()
+                && ledger.pending_commands.is_empty()
+                && ledger.pending_buffers.is_empty()
+                && ledger.pending_staging.is_empty()
+                && ledger.pending_textures.is_empty()
+                && ledger.tracker.current_bytes() == 0
+        })
     }
 
     fn device_max_buffer_size(&self) -> u64 {
@@ -2596,6 +2619,7 @@ impl GpuContext {
 
         let mut led = self.resource_ledger.lock().expect("ledger");
         let sub_id = NEXT_SUBMISSION_ID.fetch_add(1, Ordering::SeqCst);
+        led.record_locked(0, sub_id);
         let staging_ids = std::mem::take(&mut led.pending_staging);
         let buffer_ids = std::mem::take(&mut led.pending_buffers);
         let texture_ids = std::mem::take(&mut led.pending_textures);
@@ -2711,6 +2735,7 @@ impl GpuContext {
                 started,
             );
         }
+        trace(404, &[sub_id, latched_failure.is_some() as u64]);
         led.submissions.insert(
             sub_id,
             SubmissionEntry {
@@ -2722,6 +2747,7 @@ impl GpuContext {
                 scope_failure: latched_failure.as_ref().map(DomainError::without_source),
             },
         );
+        led.record_locked(1, sub_id);
         drop(led);
 
         if latched_failure.is_some() && self.stage_timing.take().is_some() {
@@ -2772,7 +2798,10 @@ impl GpuContext {
         let timing = self
             .stage_timing_active()
             .then(|| (submission.id, Instant::now()));
-        self.wait_submission(submission, timeout)?;
+        crate::diagnostics::raster_window::begin_wait(self, submission, timeout);
+        let result = self.wait_submission(submission, timeout);
+        crate::diagnostics::raster_window::end_wait(submission, result.is_ok());
+        result?;
         self.work_counters.waits = self.work_counters.waits.saturating_add(1);
         if let (Some((id, started)), Some(capture)) = (timing, &mut self.stage_timing) {
             capture.record_wait(id, started);
@@ -2791,6 +2820,7 @@ impl GpuContext {
         }
         let mut led = self.resource_ledger.lock().expect("ledger");
         led.ensure_live(submission.context_id, submission.generation)?;
+        led.record_locked(2, submission.id);
         if led.inject_wait_timeout {
             led.inject_wait_timeout = false;
             // Release the ledger so unrelated handles may Drop during the
@@ -2884,6 +2914,7 @@ impl GpuContext {
             led.submissions.remove(&submission.id);
             let failed = scope_failure.is_some();
             self.finish_wait_locked(&mut led, staging_ids, buffer_ids, texture_ids, failed)?;
+            led.record_locked(3, submission.id);
             drop(led);
             return match scope_failure {
                 Some(err) => Err(err),
@@ -2899,6 +2930,7 @@ impl GpuContext {
         led.submissions.remove(&submission.id);
         let failed = scope_failure.is_some();
         self.finish_wait_locked(&mut led, staging_ids, buffer_ids, texture_ids, failed)?;
+        led.record_locked(3, submission.id);
         drop(led);
         match scope_failure {
             Some(err) => Err(err),
@@ -2995,6 +3027,7 @@ impl GpuContext {
         let texture_pitch = ticket.inner.texture_pitch;
         let mut led = self.resource_ledger.lock().expect("ledger");
         led.ensure_live(ticket.inner.context_id, ticket.inner.generation)?;
+        led.record_locked(7, staging_id);
         let ready = led
             .stagings
             .get(&staging_id)
@@ -3007,6 +3040,7 @@ impl GpuContext {
             ));
         }
         // Consume inject flag up front; host path still issues map_async then cancels.
+        trace(405, &[staging_id]);
         let force_deadline = led.inject_map_deadline;
         if force_deadline {
             led.inject_map_deadline = false;
