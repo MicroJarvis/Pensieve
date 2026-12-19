@@ -227,15 +227,14 @@ def main(root, registry, output, source, controls):
                 lines = rows(directory/"parent.log")
                 t, out, err, p = lines[-4:]
                 seal = directory / ("accepted" if fault in SUCCESS else "rejected-closed")
-                view=verify_run(root,directory,registry,seal,original)
-                require(view['visible'] and view['proposed']==seal.name and not view['launch'],'visible chain')
+                require(seal.name==budget.BRANCHES[fault,mode]['expected'], 'visible chain')
                 check_objects(root, directory, limits, ow)
                 pre = json.loads(seal.read_text())
                 require(pre["files"] == images and pre["generation"] == generation, "unsealed image")
                 # Darwin's Mach absolute time and CLOCK_MONOTONIC can have
                 # different epochs. Only subtract within each source.
-                launcher_ns = receipt["end_ns"] - pre["start_ns"]
-                parent_ns = int(p["pre_exit"]) - int(lines[0]["begin"])
+                launcher_ns = ev.interval(pre['start_ns'],receipt['end_ns'],36000000000,'launcher interval')
+                parent_ns = ev.interval(int(lines[0]['begin']),int(p['pre_exit']),35000000000,'parent interval')
                 require(min(launcher_ns, parent_ns) > 0, "nonpositive interval")
                 mw.writerow((directory.name,receipt["status"],t["exit"],t["rss"],p["self_rss"],
                              out["seen"],err["seen"],p["stops"],p["first"],

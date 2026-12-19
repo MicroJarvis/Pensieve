@@ -107,7 +107,7 @@ def programs(directory):
     path.write_bytes(ev.encode(pre))
 
 
-def challenges(root,registry,output):
+def challenges(root,registry,output,reverse=False):
     # A migrated original anchor and a separately marked, non-authorizing
     # re-envelope exercise provenance and inner relations independently.
     sandbox=output/'scratch'
@@ -158,7 +158,7 @@ def challenges(root,registry,output):
                 (test/reception).write_bytes(ev.encode(data))
             live=lambda:launch.close_run(sandbox,directory,anchor,root,controlled)
             offline=lambda:replay.verify_run(sandbox,directory,anchor,pending,root,controlled)
-            if number%2:
+            if bool(number%2) != reverse:
                 first=refused(live,name)
                 second=refused(offline,name)
             else:
@@ -502,9 +502,8 @@ def publication(root,output):
                 first=refused(action,key)
             state=launch._live[anchor]
             require(point in first and first==str(state.error) and state.ticket is None and
-                    double==(state.secondary is not None) and double!= (case/'refusal.json').exists(),key)
-            if double:
-                require(state.secondary.errno==28 and 'refusal' in failures,key)
+                    state.secondary is None and not (case/'refusal.json').exists(),key)
+            require('refusal' not in failures, 'closed generation modified')
             if point.endswith('_sync'):
                 require(state.error.errno==5 and failures[0]==point,key)
             with patch.object(launch.subprocess,'Popen',side_effect=AssertionError('second P')):
@@ -528,7 +527,7 @@ def publication(root,output):
         case=target/('001-'+fault+'-control')
         pending=target/'pending'
         # Intercept the real receipt before publication. A clean provisional verdict is mandatory.
-        original=launch.close_run
+        original=launch._close_run
         def challenge(*args,**kwargs):
             view=replay.verify_run(target,case,anchor,pending)
             require(view['proposed']==('accepted' if fault=='normal' else 'rejected-closed') and not view['launch'],'audit positive')
@@ -585,7 +584,7 @@ def publication(root,output):
             require(offline==successor==live==expected,str((key,offline,successor,live)))
             report.append([key,offline,successor,live])
             raise ValueError('audit frozen')
-        with patch.object(launch,'close_run',challenge):
+        with patch.object(launch,'_close_run',challenge):
             require(refused(lambda:launch.issue(target,anchor,1),key)=='audit frozen',key+' first difference '+str(launch._live[anchor].error))
         refused(lambda:launch.issue(target,anchor,2),key)
         require(not (target/'002-normal-control').exists(),'audit successor')
@@ -615,6 +614,360 @@ def publication(root,output):
     close(target,anchor)
     launch.save(output/'publication.json',report,32768)
     print('publication',len(report),'observations',flush=True)
+
+
+def r4_observations(root,output):
+    # Independent audit authority. Intercept an actual positive receipt, then
+    # exercise both verdicts before the operation can persist its refusal.
+    from unittest.mock import patch
+    expected = {'next_out':'ACK stdout upper','future_err':'ACK stderr upper',
+                'wait_early':'ACK after wait4','one_read':'read capacity',
+                'short_lie':'short branch','full_held':'stderr segment 0',
+                'full_extra':'full stdout tail','trunc_full':'full stderr tail',
+                'clock_compare':'launcher interval','map_far':'map envelope',
+                'null_eof':'incomplete terminal','wrong_valid':'journal observation','bad_mask':'cause mask'}
+    cases = [(name,'normal','control') for name in ('next_out','future_err','wait_early','null_eof',
+             'short_lie','map_far','clock_compare')]
+    cases.extend([('next_out','normal','layout'),('one_read','normal','layout'),
+                  ('wrong_valid','leak','layout'),('bad_mask','natural','control'),
+                  ('full_extra','full16','layout'),('trunc_full','full','control')])
+    cases.extend(('full_held',f,m) for f in ('full','full16') for m in ('control','layout'))
+    report = []
+    for name,fault,mode in cases:
+        key = '-'.join((name,fault,mode))
+        home = output/key
+        home.mkdir()
+        stage,anchor = home/'runs',home/'external'
+        copy_inputs(root,stage)
+        for k in ('images.json','capacity.csv','edges.csv','physical.csv'):
+            (stage/k).unlink()
+        launch.prepare(stage,anchor,[fault+'/'+mode,'normal/control'],'audit')
+        directory = stage/('001-'+fault+'-'+mode)
+        pending = stage/'pending'
+        original = launch._close_run
+        def challenge(*args,**kwargs):
+            def offline():
+                return replay.verify_run(stage,directory,anchor,pending)
+            baseline = offline()
+            require(baseline['proposed']==budget.BRANCHES[fault,mode]['expected'] and not baseline['visible'],key)
+            shutil.copytree(directory,home/'positive')
+            shutil.copyfile(anchor/'001.receive',home/'prior')
+            mutate_observation(name,directory)
+            image = ev.snapshot(directory,pending)[0]
+            objects = ev.physical(stage,image,ev.record(pending))
+            payload = ''.join('%s\t%d\t%d\t%d\n'%(k,*v) for k,v in objects.items()).encode()
+            replace_file(directory/'objects.tsv',payload)
+            for controlled in (False,True):
+                if controlled:
+                    receipt = ev.record(anchor/'001.receive',32768)
+                    _,receipt['manifest'],receipt['identity']=ev.snapshot(directory,pending)
+                    receipt['receipt']=ev.record(directory/'receipt.json')
+                    replace_file(anchor/'001.receive',receipt)
+                reason = expected[name] if controlled else 'receipt content'
+                for reverse in (False,True):
+                    order = [offline, lambda:original(*args,**kwargs)]
+                    if reverse:
+                        order.reverse()
+                    results = [refused(action,key) for action in order]
+                    results.append(refused(lambda:launch.next_run(stage,anchor,2),key))
+                    require(results==[reason]*3, str((key,controlled,results)))
+                    report.append([key,controlled,reverse,*results])
+            return original(*args,**kwargs)
+        with patch.object(launch,'_close_run',challenge):
+            reason = refused(lambda:launch.issue(stage,anchor,1),key)
+            require(reason==expected[name],str((key,reason)))
+        state = launch._live.pop(anchor)
+        require(state.error and state.ticket is None and not (anchor/'001.done').exists() and
+                not (stage/'002-normal-control').exists(),key)
+        for k in ('parent','leaf','gpu-tests'):
+            (stage/k).unlink()
+    with (output/'round4.csv').open('x') as stream:
+        csv.writer(stream).writerows(report)
+    print('round 4 original, reanchored and reverse',len(cases),len(report),flush=True)
+
+
+def replace_file(path,data):
+    path.unlink()
+    launch.save(path,data,131072)
+
+
+def mutate_observation(name,directory):
+    path = directory/'parent.log'
+    rows = ev.rows(path)
+    if name=='next_out':
+        rows[2]['out']=rows[3]['out']
+    elif name=='future_err':
+        rows[2]['err']=rows[3]['err']='1324'
+    elif name=='wait_early':
+        marks=rows[-5]
+        wait=int(marks['wait'])
+        marks['wait']='1'
+        rows[-4]['wait4']=rows[2]['ns']
+        for row in rows[2:10]:
+            row['order']=str(int(row['order'])+1)
+        for key in ('out_eof','err_eof'):
+            if int(marks[key])<wait:
+                marks[key]=str(int(marks[key])+1)
+    elif name=='one_read':
+        rows[-3]['reads']='1'
+    elif name=='short_lie':
+        rows[-1]['short']='1'
+    elif name=='bad_mask':
+        rows[-5]['mask']='0'
+    elif name=='null_eof':
+        rows[-2]['eof']='0'
+    elif name=='wrong_valid':
+        rows[-6]['valid']='0'
+    elif name=='trunc_full':
+        rows[-2]['seen']='4968' if rows[-2]['seen']!='4968' else '4974'
+    elif name=='full_extra':
+        rows[-3]['seen']=str(int(rows[-3]['seen'])+18)
+    elif name=='full_held':
+        path = directory/'owner.err'
+        replace_file(path,path.read_bytes().replace(b'retained=1',b'retained=2',1))
+        return
+    elif name=='clock_compare':
+        path=directory/'receipt.json'
+        receipt=ev.record(path)
+        receipt['end_ns']=ev.record(directory.parent/'pending')['start_ns']
+        replace_file(path,receipt)
+        return
+    elif name=='map_far':
+        extend_map(directory,rows)
+    else:
+        raise ValueError(name)
+    body=''.join(' '.join(k+'='+v for k,v in row.items())+'\n' for row in rows)
+    replace_file(path,body.encode())
+
+
+def extend_map(directory,rows):
+    import hashlib
+    path=directory/'owner.extra'
+    raw=path.read_bytes()
+    body=raw[80:int.from_bytes(raw[8:16],'little')]
+    old=re.search(rb'map=(\d+)',body)[1]
+    new=str(2**64-1).encode()
+    body=body.replace(b'map='+old,b'map='+new)
+    head=raw[:8]+(80+len(body)).to_bytes(8,'little')+raw[16:48]
+    replace_file(path,(head+hashlib.sha256(head+body).digest()+body).ljust(len(raw),b'\0'))
+    out=directory/'owner.out'
+    data=out.read_bytes().replace(b'phase_ns='+old,b'phase_ns='+new)
+    replace_file(out,data)
+    delta=len(new)-len(old)
+    state=directory/'owner.state'
+    text=state.read_text()
+    count=int(re.search(r'fixture_stream=0 offered=(\d+)',text)[1])
+    text=text.replace(f'offered={count} written={count}',f'offered={count+delta} written={count+delta}')
+    text=re.sub(r'(delivery=0 .*?sha=)[a-f0-9]+',lambda m:m[1]+ev.sha(data[64:64+count+delta]),text)
+    def shift(match):
+        point=json.loads(match[1])
+        if point[0]>=3:
+            point[1]+=delta
+        return 'fifo='+json.dumps(point)
+    replace_file(state,re.sub(r'fifo=(\[.*\])',shift,text).encode())
+    for row in rows[4:10]:
+        row['out']=str(int(row['out'])+delta)
+    for field in ('seen','saved'):
+        rows[-3][field]=str(int(rows[-3][field])+delta)
+
+
+def prefix_challenge(root,registry,output):
+    home=output/'multi'
+    home.mkdir()
+    stage=home/'relocated-to-a-different-length'
+    anchor=home/'external'
+    shutil.copytree(root,stage,copy_function=shutil.copyfile)
+    shutil.copytree(registry,anchor,copy_function=shutil.copyfile)
+    first=stage/'001-normal-control'
+    batch=ev.record(anchor/'batch')
+    view=lambda:replay.verify_run(stage,first,anchor,first/'accepted',root)
+    require(view()['visible'],'multi baseline')
+    mutate_observation('next_out',first)
+    require(refused(view,'original')=='receipt content','multi original')
+    previous=None
+    for number,case in enumerate(batch['cases'],1):
+        prefix=f'{number:03}'
+        directory=stage/(prefix+'-'+case.replace('/','-'))
+        start,received,done=[anchor/(prefix+'.'+suffix) for suffix in ('start','receive','done')]
+        decision=directory/'decision.json'
+        launch_record=ev.record(start)
+        launch_record['previous']=previous
+        replace_file(start,launch_record)
+        receipt=ev.record(received,32768)
+        receipt['start']=ev.digest(start)
+        if number==1:
+            log=first/'parent.log'
+            receipt['manifest']['parent.log']=[log.stat().st_size,ev.digest(log)]
+        replace_file(received,receipt)
+        verdict=ev.record(decision)
+        verdict['receive']=ev.digest(received)
+        replace_file(decision,verdict)
+        completion=ev.record(done)
+        completion.update(previous=previous,decision=ev.digest(decision))
+        replace_file(done,completion)
+        previous=ev.digest(done)
+    complete=ev.record(anchor/'complete')
+    complete['last']=previous
+    replace_file(anchor/'complete',complete)
+    checks=[view,lambda:ev.chain(stage,anchor,1,root),lambda:ev.chain(stage,anchor,21,root),
+            lambda:ev.visible(stage,anchor,42,root,True),
+            lambda:replay.main(stage,anchor,home/'offline',root,output)]
+    observations=[refused(action,'multi') for action in checks]
+    require(observations==['ACK stdout upper']*len(checks) and not (home/'offline').exists(), 'multi prefix')
+    launch.save(home/'results.json',dict(original='receipt content',generation=1,tail=previous,checks=observations))
+    print('multi 42 reconnected',observations,flush=True)
+    for key in ('parent','leaf','gpu-tests'):
+        (stage/key).unlink()
+
+
+def operation_faults(root, output):
+    from unittest.mock import patch
+    cases = {'binding_io':'binding.json', 'runtime_io':'runtime.json', 'batch_io':'batch',
+             'preflight_io':'abi.txt', 'late_batch_read':'001.done', 'start_loss':'001.start'}
+    results = {}
+    def fresh(name, modes):
+        home = output/name
+        home.mkdir()
+        target, anchor = home/'runs', home/'external'
+        copy_inputs(root,target)
+        for key in ('capacity.csv','edges.csv','physical.csv','images.json'):
+            (target/key).unlink()
+        launch.prepare(target,anchor,modes,'audit')
+        return target, anchor
+
+    def release():
+        launch._live.pop(anchor,None)
+        for name in ('leaf','gpu-tests','parent'):
+            (target/name).unlink()
+
+    def snapshot(directory):
+        return {p.name:(ev.regular(p),ev.digest(p)) for p in directory.iterdir()}
+
+    for name, file in cases.items():
+        final = name in ('batch_io','late_batch_read')
+        target,anchor = fresh(name,['normal/control']+([] if final else ['normal/layout']))
+        require(launch.issue(target,anchor,1)=='accepted',name)
+        directory = target/'001-normal-control'
+        before = snapshot(directory)
+        action = (lambda:launch.finish(target,anchor)) if final else (lambda:launch.issue(target,anchor,2))
+        original = Path.open
+        hits = []
+        def fail(path,*args,**kwargs):
+            if path.name==file and not hits:
+                hits.append(file)
+                raise OSError(5,'controlled read error',str(path))
+            return original(path,*args,**kwargs)
+        with patch.object(Path,'open',fail):
+            first = refused(action,name)
+        state = launch._live[anchor]
+        require(hits==[file] and state.error.errno==5 and state.ticket is None and
+                state.error.stage==file and state.secondary is None and str(state.error)==first,name)
+        with patch.object(launch.subprocess,'Popen',side_effect=AssertionError('second parent')):
+            require(refused(action,name)=='unconfirmed instance',name)
+        require(snapshot(directory)==before and not (anchor/'complete').exists() and
+                not (target/'002-normal-layout').exists(),name)
+        results[name] = [first,state.error.stage,'frozen',1]
+        release()
+
+    for name in ('direct_none','direct_root','primary_receive','refusal_write','reentrant','healthy'):
+        target,anchor = fresh(name,['normal/control','normal/layout'])
+        state = launch._live[anchor]
+        directory = target/'001-normal-control'
+        if name.startswith('direct'):
+            # Pause at a real pending receipt, then use the public close entry.
+            with patch.object(launch,'_close_run',return_value='pending'):
+                require(launch.issue(target,anchor,1)=='pending',name)
+            original = target if name=='direct_root' else None
+            with patch.object(budget,'runtime',side_effect=OSError(5,'runtime')):
+                refused(lambda:launch.close_run(target,directory,anchor,original),name)
+            require(state.error.operation=='close_run' and state.error.errno==5 and
+                    state.ticket is None and (directory/'refusal.json').exists(),name)
+            refused(lambda:launch.close_run(target,directory,anchor,original),name)
+        elif name in ('primary_receive','refusal_write'):
+            original = launch.save
+            def fail_save(path,*args,**kwargs):
+                if path.name==('001.receive' if name=='primary_receive' else 'refusal.json'):
+                    raise OSError(28,'controlled persistence error')
+                return original(path,*args,**kwargs)
+            with patch.object(ev,'physical',side_effect=OSError(5,'physical')), patch.object(launch,'save',fail_save):
+                first = refused(lambda:launch.issue(target,anchor,1),name)
+            require(state.ticket is None and first==str(state.error) and state.error.errno==5
+                    and state.secondary.errno==28 and not hasattr(state.error,'__traceback__'),name)
+            refused(lambda:launch.issue(target,anchor,1),name)
+        else:
+            require(refused(lambda: launch.issue(output,anchor,1),name)=='unconfirmed instance',name)
+            require(state.ticket==(1,None), 'foreign revocation')
+            original = budget.runtime
+            def nested(*args):
+                for action in (lambda: launch.issue(target,anchor,1), lambda: launch.finish(target,anchor),
+                               lambda: launch.close_run(target,directory,anchor,target)):
+                    require(refused(action,name)=='operation in progress',name)
+                return original(*args)
+            with patch.object(budget,'runtime',nested if name=='reentrant' else original):
+                require(launch.issue(target,anchor,1)=='accepted',name)
+            require(launch.issue(target,anchor,2)=='accepted' and launch.finish(target,anchor)['last']==ev.digest(anchor/'002.done'),name)
+        parents = len(list(target.glob('*/parent.log')))
+        require(parents==(2 if name in ('reentrant','healthy') else 1),name)
+        results[name] = [str(state.error),str(state.secondary),parents]
+        release()
+    launch.save(output/'operations.json',results)
+    print('operation faults and controls',len(results),flush=True)
+
+
+def clock_and_partition_edges(output):
+    import semantics
+    checks = []
+    for deadline in (35000000000,36000000000):
+        for end in (9,10,11,deadline+9,deadline+10,deadline+11,True,11.0,2**64):
+            if type(end) is int and 10<end<deadline+10:
+                require(ev.interval(10,end,deadline,'clock')==end-10,'clock')
+            else:
+                refused(lambda:ev.interval(10,end,deadline,'clock'),'clock')
+            checks.append(['clock',deadline,end])
+    calls = [[0]*6 for _ in range(14)]
+    fifo = [[0]*10 for _ in range(8)]
+    extra = {'points':[[0]*4 for _ in range(8)]}
+    for i in range(3):
+        begin = (15000000,15552208,16000000)[i]
+        for j in range(3):
+            calls[5+3*i+j][3:5]=[begin+30*j,begin+30*j+5]
+        for j in range(2):
+            extra['points'][2*i+j][0]=begin+30*j+10
+            fifo[2*i+j][-1]=begin+30*j+20 if i<2 else 17000000
+    calls[7][4]=15474875
+    for value in (0,4875,62832,62833,62834,2**64-1):
+        extra['map']=value
+        action=lambda:semantics.costs(calls,fifo,extra,[(0,30),(14500,30),(0,50)])
+        if value<=62833:
+            action()
+        else:
+            require(refused(action,'map')=='map envelope','joint map')
+        checks.append(['map',value])
+    extra['map']=0
+    for i in range(3):
+        measures = [(0,30),(14500,30),(0,50)]
+        measures[i]=(0,measures[i][1]+1)
+        require(refused(lambda:semantics.costs(calls,fifo,extra,measures),'accounting')=='accounting envelope','accounting')
+        checks.append(['accounting',i])
+    for size in (164,165,166):
+        root=Path('/'+'r'*(size-6))
+        if size<=165:
+            budget.role_limits(root)
+        else:
+            refused(lambda:budget.role_limits(root),'role')
+        checks.append(['role',size])
+    for count in (99,100,101,110):
+        lines=[{'fault':'normal'},{'point':'1','order':'1','out':'120','err':'0'},
+               {'base0':'0'},{'marks':'672','out_eof':'2','err_eof':'3'},
+               {'seen':'120','reads':str(count),'first_lost':'-1'},
+               {'seen':'0','reads':'0','first_lost':'-1'},{}]
+        if count<=100:
+            semantics.read_partition(lines,[100])
+        else:
+            refused(lambda:semantics.read_partition(lines,[100]),'first LF')
+        checks.append(['LF',count])
+    launch.save(output/'cost-edges.json',checks)
+    print('clock and partition edges',len(checks),flush=True)
 
 
 def boundaries(root,registry,output):
@@ -662,3 +1015,7 @@ if __name__=='__main__':
     transactions(root,output)
     publication(root,output)
     boundaries(root,registry,output)
+    operation_faults(root,output)
+    r4_observations(root,output)
+    clock_and_partition_edges(output)
+    prefix_challenge(root,registry,output)

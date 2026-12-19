@@ -1,6 +1,7 @@
 """One launcher and one direct P. Reservations survive every ambiguous exit."""
 import argparse
 import ctypes
+from contextlib import contextmanager
 import threading
 from dataclasses import dataclass
 import os
@@ -53,47 +54,127 @@ def move(source,target):
 
 # Only this process can consume a successful return. Disk state alone
 # never recreates the capability after interruption, fork or restart.
-@dataclass
+@dataclass(frozen=True, slots=True)
+class Failure:
+    operation: str
+    stage: str
+    errno: int | None
+    message: str
+
+    def __str__(self):
+        return self.message
+
+
+@dataclass(slots=True)
 class Session:
     pid: int
     root: Path
-    batch: bytes
+    batch: str
     ticket: tuple | None
-    error: BaseException | None = None
-    secondary: BaseException | None = None
+    error: Failure | None = None
+    secondary: Failure | None = None
     committed: int = 0
+    pending: tuple | None = None
+    operation: str = ''
+    stage: str = ''
+
+    def fail(self, error):
+        self.ticket = None
+        if self.secondary is not None:
+            return
+        try:
+            detail = str(error)[:256]
+        except BaseException:
+            detail = type(error).__name__[:64]
+        where = getattr(error, 'filename', None)
+        stage = Path(os.fsdecode(where)).name[:64] if where else self.stage
+        failure = Failure(self.operation, stage, getattr(error, 'errno', None), detail)
+        if self.error is None:
+            self.error = failure
+        else:
+            self.secondary = failure
+
+    def refuse(self, inject):
+        # Only a directory created by this very operation, still pending.
+        if self.pending is None:
+            return
+        directory, identity = self.pending
+        self.stage = 'refusal'
+        try:
+            info = directory.lstat()
+            if (info.st_dev, info.st_ino) != identity or directory.resolve() != directory:
+                return
+            if not (self.root/'pending').is_file() or any((directory/name).exists() for name in ev.POST):
+                return
+            if isinstance(inject, tuple):
+                raise OSError(28, 'refusal not durable')
+            save(directory/'refusal.json', {'first': str(self.error), 'generation': self.committed+1})
+        except BaseException as later:
+            self.fail(later)
 
 
 _live = {}
 _lock = threading.RLock()
+_local = threading.local()
 
 
-def session(root,registry,batch):
-    state=_live.get(registry)
-    require(state is not None and state.pid==os.getpid() and state.root==root and state.batch==encode(batch)
-            and state.error is None,'unconfirmed instance')
+@contextmanager
+def exclusive():
+    with _lock:
+        require(not getattr(_local, 'busy', False), 'operation in progress')
+        _local.busy = True
+        try:
+            yield
+        finally:
+            _local.busy = False
+
+
+def owner(root, registry):
+    state = _live.get(registry)
+    if state is None or state.pid != os.getpid() or state.root != root:
+        budget.runtime()
+        raise ValueError('unconfirmed instance')
+    require(state.error is None, 'unconfirmed instance')
     return state
 
 
-def freeze(registry,primary,directory=None,secondary=False):
-    state=_live.get(registry)
-    if state is None or state.pid!=os.getpid() or state.error is not None:
-        return
-    state.ticket=None
-    state.error=primary
-    try:
-        if directory is None or not directory.is_dir():
-            return
-        if secondary:
-            raise OSError('refusal not durable')
-        save(directory/'refusal.json',{'first':str(primary)[:256],'generation':int(directory.name[:3])})
-    except BaseException as later:
-        state.secondary=later
-        primary.add_note('persistence: '+str(later)[:256])
+def session(root, registry, batch):
+    state = owner(root, registry)
+    require(state.batch == ev.sha(encode(batch)), 'unconfirmed instance')
+    return state
+
+
+@contextmanager
+def operation(root, registry, name, inject):
+    with exclusive():
+        state = owner(root, registry)
+        try:
+            state.operation = name
+            state.stage = 'runtime'
+            ticket, state.ticket = state.ticket, None
+            budget.runtime(root)
+            budget.role_limits(root)
+            state.stage = 'batch'
+            yield state, ticket
+        except BaseException as error:
+            if state.error is None:
+                state.fail(error)
+            state.refuse(inject)
+            raise
+        finally:
+            state.operation = ''
 
 
 def next_run(root,registry,number):
-    budget.runtime(root)
+    with _lock:
+        budget.runtime(root)
+        batch, previous = ready(root, registry, number)
+        state = session(root, registry, batch)
+        require(state.ticket == (number, previous) and not state.operation, 'one-use grant')
+        return batch, previous
+
+
+def ready(root, registry, number):
     require(type(number) is int and 1<=number<=42,'generation range')
     if (root/'pending').exists():
         if (registry/'batch').exists() and number>1:
@@ -103,8 +184,6 @@ def next_run(root,registry,number):
         raise ValueError('frozen')
     batch,previous=ev.visible(root,registry,number-1,root)
     require(batch['authority'] in ('task','audit') and number<=len(batch['cases']),'batch authority')
-    state=session(root,registry,batch)
-    require(state.ticket==(number,previous),'one-use grant')
     require(record(Path(batch['index'])/'active')==ev.claim(batch,registry),'task reservation')
     return batch,previous
 
@@ -115,90 +194,94 @@ def fault_at(inject,stage):
 
 
 def close_run(root,directory,registry,original=None,controlled=False,inject=None):
-    with _lock:
-        return _close_run(root,directory,registry,original,controlled,inject)
+    if controlled or original not in (None, root):
+        budget.runtime(root)
+        ev.judge(root, directory, registry, root/'pending', original or root, controlled)
+        raise ValueError('challenge cannot publish')
+    with operation(root, registry, 'close_run', inject) as (state, ticket):
+        require(ticket is None and state.pending and state.pending[0] == directory, 'inactive reservation')
+        return _close_run(root, directory, registry, state, inject)
 
 
-def _close_run(root,directory,registry,original,controlled,inject):
-    budget.runtime(root)
-    pending=root/'pending'
-    number=int(directory.name.split('-',1)[0])
+def _close_run(root, directory, registry, state, inject):
+    state.stage = 'generation'
+    pending = root/'pending'
+    number = int(directory.name.split('-', 1)[0])
+    require(state.pending and state.pending[0] == directory and number == state.committed+1,
+            'inactive reservation')
     def step(name):
-        fault_at(inject,name)
-    try:
-        result,receive,identities=ev.judge(root,directory,registry,pending,original or root,controlled)
-        require(not controlled and original in (None,root),'challenge cannot publish')
-        batch=record(registry/'batch')
-        state=session(root,registry,batch)
-        require(state.ticket is None and state.committed==number-1,'inactive reservation')
-        start=record(registry/f'{number:03}.start')
-        anchor_ids={file:ev.regular(file) for file in registry.iterdir()}
-        folder_id=directory.stat().st_ino
-        decision={'receive':sha(encode(receive)),'result':result,'generation':number}
-        seal_id=ev.regular(pending)
-        step('decision')
-        save(directory/'decision.json',decision)
-        step('difference')
-        save(directory/'difference.json',{'first':None})
-        post_ids={file:ev.regular(directory/file) for file in ('decision.json','difference.json')}
-        _,manifest,actual=ev.snapshot(directory,pending)
-        require((manifest,actual)==(receive['manifest'],identities) and ev.build(root)==start['build'], 'post-validation change')
-        require({p.name for p in directory.iterdir()} & ev.POST=={'decision.json','difference.json'}, 'submission conflict')
-        require(record(directory/'difference.json')=={'first':None} and record(directory/'decision.json')==decision, 'unstable decision')
-        step('rename')
-        move(pending,directory/result)
-        step('sync_source')
-        sync(root)
-        step('sync_target')
-        sync(directory)
-        done={'batch':start['batch'],'decision':sha(encode(decision)),'generation':number,
-              'seal':sha(encode(start['launch'])),'result':result,'previous':start['previous']}
-        step('completion')
-        dest=registry/f'{number:03}.done'
-        save(dest,done)
-        done_id=ev.regular(dest)
-        step('completion_sync')
-        sync(registry)
-        step('readback')
-        require(record(dest)==done,'completion readback')
-        step('last_snapshot')
-        require(ev.snapshot(directory,directory/result)[1:]==(manifest,identities),'post-rename change')
-        require(directory.stat().st_ino==folder_id and all(ev.regular(f)==identity for f,identity in anchor_ids.items()),'identity change')
-        step('hold_delete')
-        (registry/f'{number:03}.hold').unlink()
-        step('hold_sync')
-        sync(registry)
-        step('hold_readback')
-        current,previous=ev.visible(root,registry,number,root)
-        require(current==batch and previous==sha(encode(done)) and ev.snapshot(directory,directory/result)[1:]==(manifest,identities),'final snapshot')
-        require(all(ev.regular(f)==i for f,i in anchor_ids.items() if not f.name.endswith('.hold')),'final identity')
-        require(ev.regular(directory/result)==seal_id and ev.regular(dest)==done_id and directory.stat().st_ino==folder_id
-                and all(ev.regular(directory/f)==identity for f,identity in post_ids.items()),'post identity')
-        step('confirm')
-        state.committed=number
-        state.ticket=(number+1,previous)
-        step('after_confirm')
-        return result
-    except BaseException as error:
-        if original is None and not controlled:
-            freeze(registry,error,directory,isinstance(inject,tuple))
-        raise
+        state.stage = name
+        fault_at(inject, name)
+    state.stage = 'judge'
+    info = directory.lstat()
+    require((info.st_dev, info.st_ino)==state.pending[1], 'pending identity')
+    result,receive,identities=ev.judge(root,directory,registry,pending,root)
+    batch=record(registry/'batch')
+    state=session(root,registry,batch)
+    require(state.ticket is None and state.committed==number-1,'inactive reservation')
+    start=record(registry/f'{number:03}.start')
+    anchor_ids={file.name:ev.regular(file) for file in registry.iterdir()}
+    folder_id=directory.stat().st_ino
+    decision={'receive':sha(encode(receive)),'result':result,'generation':number}
+    seal_id=ev.regular(pending)
+    step('decision')
+    save(directory/'decision.json',decision)
+    step('difference')
+    save(directory/'difference.json',{'first':None})
+    post_ids={file:ev.regular(directory/file) for file in ('decision.json','difference.json')}
+    snapshot,manifest,actual=ev.snapshot(directory,pending)
+    del snapshot
+    require((manifest,actual)==(receive['manifest'],identities) and ev.build(root)==start['build'], 'post-validation change')
+    require({p.name for p in directory.iterdir()} & ev.POST=={'decision.json','difference.json'}, 'submission conflict')
+    require(record(directory/'difference.json')=={'first':None} and record(directory/'decision.json')==decision, 'unstable decision')
+    step('rename')
+    move(pending,directory/result)
+    state.pending = None
+    step('sync_source')
+    sync(root)
+    step('sync_target')
+    sync(directory)
+    done={'batch':start['batch'],'decision':sha(encode(decision)),'generation':number,
+          'seal':sha(encode(start['launch'])),'result':result,'previous':start['previous']}
+    step('completion')
+    dest=registry/f'{number:03}.done'
+    save(dest,done)
+    done_id=ev.regular(dest)
+    step('completion_sync')
+    sync(registry)
+    step('readback')
+    require(record(dest)==done,'completion readback')
+    step('last_snapshot')
+    require(ev.snapshot(directory,directory/result)[1:]==(manifest,identities),'post-rename change')
+    require(directory.stat().st_ino==folder_id and all(ev.regular(registry/name)==identity for name,identity in anchor_ids.items()),'identity change')
+    step('hold_delete')
+    (registry/f'{number:03}.hold').unlink()
+    step('hold_sync')
+    sync(registry)
+    step('hold_readback')
+    current,previous=ev.visible(root,registry,number,root)
+    require(current==batch and previous==sha(encode(done)) and ev.snapshot(directory,directory/result)[1:]==(manifest,identities),'final snapshot')
+    require(all(ev.regular(registry/name)==i for name,i in anchor_ids.items() if not name.endswith('.hold')),'final identity')
+    require(ev.regular(directory/result)==seal_id and ev.regular(dest)==done_id and directory.stat().st_ino==folder_id
+            and all(ev.regular(directory/f)==identity for f,identity in post_ids.items()),'post identity')
+    step('confirm')
+    state.committed=number
+    state.ticket=(number+1,previous)
+    step('after_confirm')
+    return result
 
 
 def issue(root,registry,generation,inject=None):
-    budget.runtime(root)
-    with _lock:
-        try:
-            batch,previous=next_run(root,registry,generation)
-            state=session(root,registry,batch)
-            state.ticket=None
-            return _issue(root,registry,generation,batch,previous,inject)
-        except BaseException as error:
-            freeze(registry,error)
-            raise
+    with operation(root, registry, 'issue', inject) as (state, ticket):
+        state.stage = 'prefix'
+        batch, previous = ready(root, registry, generation)
+        session(root, registry, batch)
+        require(ticket == (generation, previous) and generation == state.committed+1, 'one-use grant')
+        state.stage = 'preflight'
+        return _issue(root, registry, generation, batch, previous, inject, state)
 
 
-def _issue(root,registry,generation,batch,previous,inject):
+def _issue(root,registry,generation,batch,previous,inject,state):
     cases=batch['cases']
     fault,mode=cases[generation-1].split('/')
     free,_=budget.preflight(root)
@@ -217,30 +300,41 @@ def _issue(root,registry,generation,batch,previous,inject):
              P_env='',widths=[6,7,4],start_ns=time.monotonic_ns(),**vectors)
     require(0<=pre['start_ns']<2**64-36000000000,'launcher clock')
     start={'batch':batch['id'],'previous':previous,'launch':pre,'build':build}
+    state.stage = 'reserve'
     save(registry/f'{generation:03}.hold',{'generation':generation,'id':batch['id']})
     fault_at(inject,'reserve')
     directory.mkdir()
+    info = directory.lstat()
+    state.pending = (directory, (info.st_dev, info.st_ino))
+    state.stage = 'pending'
     sync(root)
     save(root/'pending',pre,8192)
     fault_at(inject,'pending')
     save(directory/'source.id',ev.context(pre),64)
     save(registry/f'{generation:03}.start',start)
     fault_at(inject,'startup')
+    state.stage = 'parent'
     with (directory/'parent.log').open('xb') as log:
         with subprocess.Popen(args,cwd=directory,stdin=subprocess.DEVNULL,stdout=log,
                               stderr=subprocess.STDOUT,close_fds=True,env={}) as parent:
             try:
                 status=parent.wait(timeout=36)
-            except subprocess.TimeoutExpired:
-                parent.wait()
-                save(directory/'unresolved.json',{'pid':parent.pid,'generation':generation,'frozen':True})
-                raise ValueError('parent deadline exceeded')
+            except BaseException as error:
+                state.fail(error)
+                try:
+                    parent.wait()
+                    save(directory/'unresolved.json',{'pid':parent.pid,'generation':generation,'frozen':True})
+                except BaseException as later:
+                    state.fail(later)
+                raise
         log.flush()
         os.fsync(log.fileno())
+    state.stage = 'receipt'
     receipt=dict(pid=parent.pid,status=status,end_ns=time.monotonic_ns(),name=fault,mode=mode,generation=generation)
     save(directory/'receipt.json',receipt,4096)
     image,raw,ids=ev.snapshot(directory,root/'pending')
     receive=dict(volumes=volumes,start=sha(encode(start)),receipt=receipt,manifest=raw,identity=ids)
+    state.stage = 'physical'
     try:
         objects=ev.physical(root,image,pre)
         payload=''.join('%s\t%d\t%d\t%d\n'%(name,*item) for name,item in objects.items()).encode()
@@ -248,16 +342,28 @@ def _issue(root,registry,generation,batch,previous,inject):
         body,identity=ev.capture(directory/'objects.tsv',16384)
         raw['objects.tsv']=[len(body),sha(body)]
         ids['objects.tsv']=identity
-    except Exception as error:
-        save(registry/f'{generation:03}.receive',receive,32768)
-        freeze(registry,error,directory)
+    except BaseException as error:
+        state.fail(error)
+        state.stage = 'receive'
+        try:
+            save(registry/f'{generation:03}.receive',receive,32768)
+        except BaseException as later:
+            state.fail(later)
         raise
+    state.stage = 'receive'
     save(registry/f'{generation:03}.receive',receive,32768)
     fault_at(inject,'receive')
-    return close_run(root,directory,registry,inject=inject)
+    del image, raw, ids, receive, objects, payload, body
+    return _close_run(root, directory, registry, state, inject)
 
 
 def prepare(root,registry,cases,authority,grant=None,inject=None):
+    with exclusive():
+        return _prepare(root, registry, cases, authority, grant, inject)
+
+
+def _prepare(root,registry,cases,authority,grant,inject):
+    budget.role_limits(root)
     runtime=budget.runtime(root)
     require(root==root.resolve() and registry==registry.resolve() and not registry.is_relative_to(root)
             and not root.is_relative_to(registry) and not (root/'pending').exists(),'frozen')
@@ -304,43 +410,44 @@ def prepare(root,registry,cases,authority,grant=None,inject=None):
     save(root/'images.json',{str(root/name):digest(root/name) for name in ('parent','leaf')})
     batch['build']=ev.build(root)
     save(registry/'batch',batch)
-    _live[registry]=Session(os.getpid(),root,encode(batch),(1,None))
+    _live[registry]=Session(os.getpid(),root,ev.sha(encode(batch)),(1,None))
     return batch
 
 
 def finish(root,registry,inject=None):
-    budget.runtime(root)
-    batch=record(registry/'batch')
-    index=Path(batch['index'])
-    state=session(root,registry,batch)
-    with _lock:
-        try:
-            n=len(batch['cases'])
-            _,last=ev.visible(root,registry,n,root)
-            require(state.ticket==(n+1,last) and state.committed==n,'incomplete batch')
-            state.ticket=None
-            require(record(index/'active')==ev.claim(batch,registry),'missing active')
-            result={'id':batch['id'],'last':last,'instance':batch['instance']}
-            fault_at(inject,'batch_write')
-            save(registry/'complete',result)
-            save(index/batch['id'],{'registry':str(registry),'completion':last})
-            receipt_ids={path:ev.regular(path) for path in (registry/'complete',index/batch['id'])}
-            fault_at(inject,'batch_readback')
-            require(record(registry/'complete')==result,'batch receipt')
-            fault_at(inject,'active_delete')
-            (index/'active').unlink()
-            fault_at(inject,'active_sync')
-            sync(index)
-            fault_at(inject,'active_readback')
-            require(not (index/'active').exists() and record(index/batch['id'])['completion']==last,'batch readback')
-            ev.visible(root,registry,n,root,True)
-            require(all(ev.regular(path)==identity for path,identity in receipt_ids.items()),'changed batch receipt')
-            fault_at(inject,'handoff')
-            del _live[registry]
-            return result
-        except BaseException as error:
-            freeze(registry,error,root/(f"{len(batch['cases']):03}-"+batch['cases'][-1].replace('/','-')),isinstance(inject,tuple))
-            raise
+    with operation(root, registry, 'finish', inject) as (state, ticket):
+        batch = record(registry/'batch')
+        session(root, registry, batch)
+        index = Path(batch['index'])
+        state.stage = 'prefix'
+        n=len(batch['cases'])
+        _,last=ev.visible(root,registry,n,root)
+        require(ticket==(n+1,last) and state.committed==n,'incomplete batch')
+        require(record(index/'active')==ev.claim(batch,registry),'missing active')
+        result={'id':batch['id'],'last':last,'instance':batch['instance']}
+        state.stage = 'batch_write'
+        fault_at(inject,state.stage)
+        save(registry/'complete',result)
+        save(index/batch['id'],{'registry':str(registry),'completion':last})
+        receipt_ids={path:ev.regular(path) for path in (registry/'complete',index/batch['id'])}
+        state.stage = 'batch_readback'
+        fault_at(inject,state.stage)
+        require(record(registry/'complete')==result,'batch receipt')
+        state.stage = 'active_delete'
+        fault_at(inject,state.stage)
+        (index/'active').unlink()
+        state.stage = 'active_sync'
+        fault_at(inject,state.stage)
+        sync(index)
+        state.stage = 'active_readback'
+        fault_at(inject,state.stage)
+        require(not (index/'active').exists() and record(index/batch['id'])['completion']==last,'batch readback')
+        ev.visible(root,registry,n,root,True)
+        require(all(ev.regular(path)==identity for path,identity in receipt_ids.items()),'changed batch receipt')
+        state.stage = 'handoff'
+        fault_at(inject,state.stage)
+        del _live[registry]
+        return result
 
 
 def main():

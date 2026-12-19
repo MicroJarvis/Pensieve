@@ -2,6 +2,7 @@
 // readers, the ACK writer, and wait4. No observer child or device access.
 #define _DARWIN_C_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
@@ -56,7 +57,11 @@ static struct supervisor state;
 static struct {
   uint64_t serial, mask, first_mask, first_order, wait, eof[2], startup, journal;
   uint64_t before[2], crossed[2], block[2], when[2], order[2], point, startup_ns, journal_ns;
+  uint64_t cursor[2], valid[2], base[2], remainder[2], adjust[2];
+  uint64_t wait_intr, poll_intr, save_intr, ack_intr, reserved[2];
+  unsigned char output[101], error[265];
 } marks;
+_Static_assert(sizeof marks == 672, "contract 5 marks layout");
 _Static_assert(sizeof marks <= 1024, "P_marks");
 static char blocks[2][16384];
 _Static_assert(sizeof state == 976 && sizeof state <= 8192 && sizeof(void *) == 8, "control pool");
@@ -126,6 +131,25 @@ static int nonblocking(int fd) {
   return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+static void count(uint64_t *value, uint64_t increment) {
+  if (*value > UINT64_MAX - increment) {
+    state.io_error = true;
+    reject(EOVERFLOW);
+    return;
+  }
+  *value += increment;
+}
+
+static void interrupted(uint64_t *source) {
+  if (state.interruptions == INT_MAX) {
+    state.io_error = true;
+    reject(EOVERFLOW);
+    return;
+  }
+  ++state.interruptions;
+  count(source, 1);
+}
+
 static void checkpoint(void) {
   const char *expected[] = {"held", "handoff", "held", "handoff",
                             "held", "handoff", "peak", "unwind"};
@@ -149,6 +173,8 @@ static void checkpoint(void) {
       usleep(150000);
     do {
       sent = write(state.ack, &byte, 1);
+      if (sent < 0 && errno == EINTR)
+        count(&marks.ack_intr, 1);
     } while (sent < 0 && errno == EINTR);
     error = sent < 0 ? errno : 0;
     state.replies += sent == 1;
@@ -185,6 +211,48 @@ static void scan(const char *data, size_t length) {
   }
 }
 
+static void remember_tail(int i, const char *data, size_t length) {
+  unsigned char *dst = i ? marks.error : marks.output;
+  size_t width = i ? sizeof marks.error : sizeof marks.output;
+  if (length >= width) {
+    memcpy(dst, data + length - width, width);
+    marks.cursor[i] = 0;
+    marks.valid[i] = width;
+    return;
+  }
+  size_t cursor = marks.cursor[i];
+  size_t first = width - cursor;
+  if (first > length)
+    first = length;
+  memcpy(dst + cursor, data, first);
+  memcpy(dst, data + first, length - first);
+  marks.cursor[i] = (cursor + length) % width;
+  size_t valid = marks.valid[i] + length;
+  marks.valid[i] = valid < width ? valid : width;
+}
+
+// Only encode after both pipes have been drained and T has been reaped.
+static void print_tail(int i) {
+  const char digits[] = "0123456789abcdef";
+  const unsigned char *src = i ? marks.error : marks.output;
+  size_t width = i ? sizeof marks.error : sizeof marks.output;
+  size_t size = marks.valid[i];
+  size_t start = size == width ? marks.cursor[i] : 0;
+  for (size_t offset = 0; offset < size; offset += 64) {
+    char hex[129];
+    size_t n = size - offset > 64 ? 64 : size - offset;
+    for (size_t j = 0; j < n; ++j) {
+      unsigned byte = src[(start + offset + j) % width];
+      hex[2*j] = digits[byte >> 4];
+      hex[2*j+1] = digits[byte & 15];
+    }
+    hex[2*n] = 0;
+    printf("tail=%d part=%zu hex=%s\n", i, offset / 64, hex);
+  }
+}
+
+static size_t ideal(size_t n) { return n ? (n - 1) / 17 : 0; }
+
 static void save(struct stream *s, const char *data, size_t n) {
   size_t index = (size_t)(s - state.stream);
   bool capped = fault("full") || fault("full16");
@@ -194,7 +262,13 @@ static void save(struct stream *s, const char *data, size_t n) {
     size_t amount = cap - s->saved;
     if (amount > n)
       amount = n;
-    if (fault("short") && amount > 17) {
+    bool limited = fault("short") && amount > 17;
+    if (limited) {
+      if (state.shorts == INT_MAX) {
+        state.io_error = true;
+        reject(EOVERFLOW);
+        return;
+      }
       amount = 17;
       ++state.shorts;
     }
@@ -204,8 +278,14 @@ static void save(struct stream *s, const char *data, size_t n) {
       written = -1;
     } else
       written = write(s->file, data, amount);
-    if (written < 0 && errno == EINTR)
+    if (written < 0 && errno == EINTR) {
+      count(&marks.save_intr, 1);
+      if (limited)
+        count(&marks.adjust[index], 1);
       continue;
+    }
+    if (limited && written > 0)
+      count(&marks.adjust[index], 1 - (ideal(n) - ideal(n - (size_t)written)));
     if (written <= 0) {
       int reason = written == 0 ? EIO : errno;
       marks.before[index] = s->seen - (uint64_t)(data - blocks[index]) - n;
@@ -245,6 +325,13 @@ static void drain(int index) {
   if (s->seen > UINT64_MAX - (uint64_t)n) {
     reject(EOVERFLOW);
     return;
+  }
+  if (fault("full") || fault("full16"))
+    remember_tail(index, data, (size_t)n);
+  if (fault("short")) {
+    size_t q = ideal((size_t)n);
+    count(&marks.base[index], q);
+    count(&marks.remainder[index], (size_t)n - 17 * q);
   }
   s->chunks++;
   s->seen += n;
@@ -299,7 +386,7 @@ int main(int argc, char **argv, char **envp) {
     return 79;
   }
   struct statvfs vol;
-  if (argc != 5 || envp[0] || strlen(argv[0]) > 255 || strlen(argv[1]) > 255 ||
+  if (argc != 5 || envp[0] || strlen(argv[0]) > 255 || strlen(argv[1]) > 165 ||
       (strcmp(argv[2], "layout") && strcmp(argv[2], "control")) ||
       strlen(argv[3]) > 24 || strlen(argv[4]) > 10 || statvfs(".", &vol) ||
       !vol.f_frsize || vol.f_bavail < (DISK + vol.f_frsize - 1) / vol.f_frsize)
@@ -371,7 +458,7 @@ int main(int argc, char **argv, char **envp) {
     if (!reaped && (!fault("tail-first") || both_closed || state.first)) {
       pid_t got = wait4(pid, &status, WNOHANG, &usage);
       if (got < 0 && errno == EINTR) {
-        ++state.interruptions;
+        interrupted(&marks.wait_intr);
         continue;
       }
       if (got < 0) {
@@ -403,7 +490,7 @@ int main(int argc, char **argv, char **envp) {
     int ready = poll(fds, 2, 2);
     if (ready < 0) {
       if (errno == EINTR) {
-        ++state.interruptions;
+        interrupted(&marks.poll_intr);
         continue;
       }
       reject(errno);
@@ -450,6 +537,15 @@ int main(int argc, char **argv, char **envp) {
   marks.mask |= 16;
   if (!valid)
     reject_at(EPROTO, "journal");
+  printf("base0=%llu base1=%llu rem0=%llu rem1=%llu adj0=%llu adj1=%llu "
+         "wintr=%llu pintr=%llu sintr=%llu aintr=%llu\n",
+         marks.base[0], marks.base[1], marks.remainder[0], marks.remainder[1],
+         marks.adjust[0], marks.adjust[1], marks.wait_intr, marks.poll_intr,
+         marks.save_intr, marks.ack_intr);
+  if (fault("full") || fault("full16")) {
+    print_tail(0);
+    print_tail(1);
+  }
   printf("marks=%zu wait=%llu out_eof=%llu err_eof=%llu startup=%llu startup_ns=%llu "
          "journal=%llu journal_ns=%llu valid=%d\n",
          sizeof marks, marks.wait, marks.eof[0], marks.eof[1], marks.startup,

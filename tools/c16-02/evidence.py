@@ -135,15 +135,58 @@ def argv(root, mode, fault, generation):
 
 
 def rows(path):
-    raw=budget.bounded(path,12288).decode('ascii')
-    require(raw.endswith('\n') and len(raw.splitlines())<=24,'parent log capacity')
-    result=[]
-    for line in raw.splitlines():
-        require(0<len(line)<512 and re.fullmatch(r'\w+=\S+(?: \w+=\S+)*',line),'log encoding')
-        fields=[part.split('=',1) for part in line.split()]
-        require(len(dict(fields))==len(fields)<=20,'duplicate parent field')
-        result.append(dict(fields))
+    raw = budget.bounded(path, 12288).decode('ascii')
+    require(raw.endswith('\n') and '\r' not in raw and raw.count('\n') <= 24, 'parent log capacity')
+    result = []
+    count = 0
+    for line in raw[:-1].split('\n'):
+        require(0 < len(line) < 512 and re.fullmatch(r'\w+=\S+(?: \w+=\S+)*', line), 'log encoding')
+        require(line.count(' ') < 20, 'parent field count')
+        fields = dict(part.split('=', 1) for part in line.split(' '))
+        count += len(fields)
+        require(len(fields) == line.count(' ')+1 and count <= 201, 'duplicate parent field')
+        require(sys.getsizeof(fields) <= 512 and all(sys.getsizeof(k)+sys.getsizeof(v) <= 256
+                for k,v in fields.items()), 'field payload')
+        result.append(fields)
+    slots = (result.__sizeof__() - [].__sizeof__()) // 8
+    require(slots <= 24 and count <= 256 and 2*count+slots <= 768, 'launcher slots')
     return result
+
+
+def interval(start, end, limit, reason):
+    require(type(start) is int and type(end) is int and 0 <= start < end < start+limit < 2**64, reason)
+    return end-start
+
+
+def counters(lines, branch):
+    last = lines[-1]
+    stops = int(last['stops'])
+    points = lines[2:2+stops]
+    stats = lines[2+stops]
+    require(branch['contract']=='5' and 'base0' in stats and all('point' in p for p in points), 'parent statistics')
+    writes = 0
+    for p in points:
+        writes += p['sent']=='1'
+        require(int(p['fifo']) == writes, 'ACK writes')
+    require(int(last['writes']) == writes, 'ACK writes')
+    intr = int(stats['wintr']) + int(stats['pintr'])
+    require(intr == int(last['intr']) < 2**31 and (intr > 0) == (branch['stats']=='intr'), 'intr source')
+    require(stats['sintr']==stats['aintr']=='0' and intr <= 1, 'unexpected interruption')
+    total = 0
+    for i, stream in enumerate(lines[-3:-1]):
+        seen, reads = int(stream['seen']), int(stream['reads'])
+        require(0 <= reads <= seen <= 16384*reads < 2**64, 'read capacity')
+        base, rem, adj = (int(stats[key+str(i)]) for key in ('base','rem','adj'))
+        if branch['stats']=='short':
+            require(reads <= rem <= 17*reads and seen == 17*base+rem < 2**64
+                    and 0 <= adj <= seen-reads-base+int(stats['sintr']), 'short conservation')
+        else:
+            require(base == rem == adj == 0, 'short branch')
+        total += base+adj
+    require(total == int(last['short']) < 2**31 and (total>0)==(branch['stats']=='short'), 'short branch')
+    windows = branch['windows'] != 'none'
+    pieces = lines[3+stops: -5-int(branch['expected']!='accepted')]
+    require(len(pieces)==7*windows and all('tail' in p for p in pieces), 'full tail witness')
 
 
 def first_error(directory, lines, fault, generation):
@@ -153,12 +196,14 @@ def first_error(directory, lines, fault, generation):
     require(tail['io']=='0' and failed==bool(first), 'parent persistence')
     records=[r for r in lines if 'cause' in r]
     require(len(records)==int(failed) and (directory/'first.error').exists()==failed,'first.error presence')
-    require(len(lines)==7+int(tail['stops'])+int(failed),'parent row set')
+    require(len(lines)==8+int(tail['stops'])+int(failed)+7*(fault in ('full','full16')),'parent row set')
     terminal,out,err=lines[-4:-1]
     marks=lines[-5-int(failed)]
-    require(marks.get('marks')=='176' and marks['valid']==str(int(fault in SUCCESS or fault in ('leak','limit'))),'journal observation')
+    require('run' in head and 'role' in lines[1] and 'stage' in terminal and 'stream' in out
+            and 'stream' in err and 'pre_exit' in tail, 'parent row order')
+    require(marks.get('marks')=='672' and marks['valid']==str(int(fault in SUCCESS or fault in ('leak','limit'))),'journal observation')
     begin=int(head['begin'])
-    require(begin+35000000000<2**64 and int(tail['pre_exit'])<begin+35000000000,'parent deadline')
+    interval(begin, int(tail['pre_exit']), 35000000000, 'parent interval')
     events=[]
     def event(order,when,kind):
         events.append((int(order),int(when),kind))
@@ -194,8 +239,10 @@ def first_error(directory, lines, fault, generation):
     for point in points:
         q=int(point['order'])
         require((events[q-2][1] if q>1 else begin)<=int(point['ns'])<=int(point['at']),'scan order')
-    if fault in ('tail-first','status-first'):
-        require((max(order.index('out'),order.index('err'))<order.index('wait'))==(fault=='tail-first'),'tail order')
+    if fault=='tail-first':
+        require(max(order.index('out'),order.index('err'))<order.index('wait'), 'tail order')
+    if fault=='status-first':
+        require(order.index('wait')<order.index('out'), 'tail order')
     if not failed:
         return
     expected_phase = ('checkpoint' if fault in ('eof','stop','late','bad','last','first-fail')
@@ -260,6 +307,8 @@ def verify(directory, status, pid, fault, mode, generation):
         'run':'run mode fault parent child begin control blocks disk exception alignment abi',
         'role':'role argc env run target attempted',
         'point':'point label ns out err sent byte error fifo at order',
+        'base0':'base0 base1 rem0 rem1 adj0 adj1 wintr pintr sintr aintr',
+        'tail':'tail part hex',
         'marks':'marks wait out_eof err_eof startup startup_ns journal journal_ns valid',
         'cause':'cause first points out err phase ns run parent order mask open wrote error valid sync close',
         'stage':'stage errno wait4 raw exit signal rss',
@@ -269,18 +318,21 @@ def verify(directory, status, pid, fault, mode, generation):
     for fields in lines:
         require(list(fields)==schemas[next(iter(fields))].split(), 'parent field set')
         for key,value in fields.items():
-            if key not in ('mode','fault','abi','role','target','attempted','label','phase'):
-                require(str(int(value))==value and -1<=int(value)<2**64, 'parent integer '+key)
+            if key not in ('mode','fault','abi','role','target','attempted','label','phase','hex'):
+                low = -1 if key in ('sent','wrote','first_lost') else 0
+                require(str(int(value))==value and low<=int(value)<2**64, 'parent integer '+key)
     require(lines[0]['control']=='976' and lines[0]['abi']=='8/16384/256/4/4/8/8/1/1','C layout')
     require(sum(map(len,lines))<=256 and len(lines) <= 24 and all(len(line) <= 20 for line in lines), "parent rows")
     budget.check_object("parent", 1, 1, int(lines[0]["control"]))
     budget.check_object("blocks", 1, 1, int(lines[0]["blocks"]) // 2)
     budget.check_object("exception", int(lines[0]["exception"]), int(lines[0]["alignment"]), 1)
+    interval(int(lines[0]['begin']), int(lines[-1]['pre_exit']), 35000000000, 'parent interval')
     require(complete(status, pid, lines, fault, mode, generation), "incomplete terminal")
     require(int(lines[0]["exception"]) == 64 and int(lines[0]["alignment"]) == 16, "C ABI")
     terminal, out, err, last = lines[-4:]
     first_error(directory, lines, fault, generation)
     require(int(last['stops']) == int(budget.BRANCHES[fault,mode]['ack_points']), 'point count')
+    counters(lines, budget.BRANCHES[fault,mode])
     require(lines[0]['child'] != str(pid) and pid>0, 'direct child')
     for item, name in ((out, "owner.out"), (err, "owner.err")):
         size = (directory / name).stat().st_size
@@ -295,6 +347,8 @@ def verify(directory, status, pid, fault, mode, generation):
     require(all(int(point["point"]) == index for index,point in
                 enumerate((line for line in lines if "point" in line), 1)), "checkpoint order")
     require((directory/'owner.extra').exists()==(fault not in EARLY),'supplement applicability')
+    if fault in EARLY:
+        semantics.read_partition(lines, [])
     if fault in ('dup','exec','early'):
         require(budget.bounded(directory/'owner.out',64)==(semantics.LIBTEST if fault=='early' else b''),'early bytes')
         require(int(out['seen'])==(64 if fault=='early' else 0) and int(err['seen'])==0 and last['writes']=='0', 'pre-owner streams')
@@ -415,7 +469,7 @@ def account(root, directory, measured, arguments, cases, original, seal):
         "abi_input": len(abi), "abi_rows": max(map(sys.getsizeof, abi.splitlines())),
         "stack_input": (root / "parent.su").stat().st_size,
         "abi_tables": max(map(sys.getsizeof, measured)), "status_copy": extent,
-        "launcher_table": max(sys.getsizeof(row) // len(row) for row in lines),
+        "launcher_table": max(map(sys.getsizeof, lines)),
         "executable_paths": max(len(os.fsencode(original / f)) + 1 for f in ("parent", "leaf")),
         "file_pages": os.sysconf("SC_PAGESIZE"),
         "object_table": max(sys.getsizeof(k) + sys.getsizeof(v) for k, v in measured.items()),
@@ -500,7 +554,8 @@ def context(pre):
     return sha(encode(pre)).encode('ascii')
 
 
-def validate(root,folder,start,received,original):
+def validate(root,folder,start,received,original,checked_build=None):
+    budget.role_limits(original)
     pre=read(folder/'pending',8192)
     receipt=read(folder/'receipt.json',4096)
     fault,mode,generation=receipt['name'],receipt['mode'],receipt['generation']
@@ -517,7 +572,8 @@ def validate(root,folder,start,received,original):
     require(encode(receipt)==encode(received['receipt']) and received['start']==sha(encode(start)),'external receipt')
     for obj,keys in [(pre,('start_ns','generation','disk','registry_disk')),(receipt,('pid','generation','end_ns','status'))]:
         require(all(type(obj[k]) is int and 0<=obj[k]<2**64 for k in keys),'receipt integer')
-    require(type(pre['same_volume']) is bool and pre['start_ns']<=receipt['end_ns']<pre['start_ns']+36000000000<2**64,'launcher deadline')
+    require(type(pre['same_volume']) is bool,'volume type')
+    interval(pre['start_ns'], receipt['end_ns'], 36000000000, 'launcher interval')
     volume=pre['volumes']
     require(set(volume)=={'devices','free'} and type(volume['devices']) is list and type(volume['free']) is list,'volume schema')
     devices=volume['devices']
@@ -525,7 +581,7 @@ def validate(root,folder,start,received,original):
     require(pre['same_volume']==(devices[0]==devices[1]) and volume['free'][:2]==[pre['disk'],pre['registry_disk']]
             and encode(volume)==encode(received['volumes']) and pre['runtime_id']==sha(encode(budget.runtime(root))), 'volume identity')
     require(encode(pre['cut'])==encode(cutpoints(fault)),'stream cut')
-    require(encode(start['build'])==encode(build(root)) and pre['binding']==start['build']['binding.json'][1], 'build anchor')
+    require(encode(start['build'])==encode(checked_build if checked_build is not None else build(root)) and pre['binding']==start['build']['binding.json'][1], 'build anchor')
     require(pre['files']==read(root/'images.json')=={str(original/n):start['build'][n][1] for n in ('parent','leaf')},'image identity')
     role=rows(folder/'parent.log')[1]
     attempted={'exec':'/nonexistent-c16-leaf','dup':'dup2'}.get(fault,args[1])
@@ -566,6 +622,7 @@ def chain(root, registry, through, original):
     require(re.fullmatch('[0-9a-f]{32}',batch['id']) and batch['authority'] in ('audit','task','challenge'), 'batch id')
     require(all(isinstance(c,str) and tuple(c.split('/')) in budget.BRANCHES for c in batch['cases']),'batch cases')
     require(0<len(batch['cases'])<=42 and 0<=through<=len(batch['cases']), 'generation range')
+    last_end = 0
     for i in range(1,through+1):
         prefix=registry/f'{i:03}'
         start=record(prefix.with_suffix('.start'))
@@ -584,15 +641,27 @@ def chain(root, registry, through, original):
         require(directory.resolve()==directory and not (registry/f'{i:03}.hold').exists(), 'frozen')
         require(encode(record(directory/result,8192))==encode(start['launch']),'terminal seal')
         require(start['build']==batch['build'] and start['launch']['cwd']==str(original/name), 'prefix build')
-        _,manifest,ids=snapshot(directory,directory/result)
-        require(encode(manifest)==encode(receive['manifest']), 'prefix source changed')
+        image,manifest,ids=snapshot(directory,directory/result)
+        require(encode(manifest)==encode(receive['manifest']), 'receipt content')
         if original==root:
             require(encode(receive['identity'])==encode(ids), 'prefix replacement')
         decision={'receive':sha(encode(receive)),'result':result,'generation':i}
         require(encode(record(directory/'decision.json'))==encode(decision) and record(directory/'difference.json')=={'first':None},'decision')
         require(done=={'batch':batch['id'],'decision':sha(encode(decision)),'generation':i,
                        'seal':sha(encode(start['launch'])),'result':result,'previous':previous},'completion')
+        if original == root:
+            require(start['launch']['volumes']['devices'] == [p.stat().st_dev for p in (root, registry, Path(batch['index']))], 'physical volumes')
+        try:
+            verdict = validate(root, image, start, receive, original, batch['build'])
+        except ValueError as failure:
+            failure.add_note(f'generation {i:03}')
+            raise
+        require(verdict == result and start['launch']['start_ns'] >= last_end, 'launcher sequence')
+        last_end = receive['receipt']['end_ns']
+        require(record(prefix.with_suffix('.start'))==start and record(prefix.with_suffix('.receive'),32768)==receive
+                and record(prefix.with_suffix('.done'))==done, 'registry change')
         previous=sha(encode(done))
+        del image, manifest, ids, start, receive, done
     return batch,previous
 
 
@@ -669,7 +738,11 @@ def judge(root,directory,registry,seal,original,controlled=False):
         require(encode(receive['identity'])==encode(identities), 'received file identity')
     if original==root:
         require(pre['launch']['volumes']['devices']==[path.stat().st_dev for path in (root,registry,Path(batch['index']))], 'physical volumes')
-    result=validate(root,image,pre,receive,original)
+    result=validate(root,image,pre,receive,original,batch['build'])
+    if number > 1:
+        prior = record(registry/f'{number-1:03}.receive',32768)
+        require(prior['receipt']['end_ns'] <= pre['launch']['start_ns'], 'launcher sequence')
+    del image
     if seal!=root/'pending':
         require(seal.name==result,'wrong terminal')
         present={p.name for p in registry.iterdir()}

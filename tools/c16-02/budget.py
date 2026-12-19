@@ -33,7 +33,7 @@ def bounded(path, maximum):
 
 
 def signed_rows(name):
-    signatures = {'layers.tsv': 'ca12deb10ab131bd24a0e75500fcb5dc91c46d339177b77411bf8ddc7623c140', 'reserves.tsv': 'a744f6f301ee73da3dad63eae9821abb919acd144bd36239137333bc971caf63', 'branches.tsv': '7dd16ac5be8a8388c280b0e2972a7b537b18c4d29fcaf3328d3d5d25e399fa60', 'volumes.tsv':'ad226933c5c106897e9a6f8e9750ea065c0132786d3ea1660f3cc403734a5cea'}
+    signatures = {'layers.tsv': 'ca12deb10ab131bd24a0e75500fcb5dc91c46d339177b77411bf8ddc7623c140', 'reserves.tsv': 'a72b78cea88b489470dce64857c4b28413dd8b07cda4ff9aab9c524bfaab3611', 'branches.tsv': '7d212bd14f855173ef973b68dd32c81c4cc695ccd19c9bea18b2d9e3e0a754ee', 'volumes.tsv':'ad226933c5c106897e9a6f8e9750ea065c0132786d3ea1660f3cc403734a5cea'}
     raw = bounded(CONTRACT.with_name(name), 16384)
     if hashlib.sha256(raw).hexdigest() != signatures[name]:
         raise ValueError(name + " identity")
@@ -226,15 +226,19 @@ def check_abi(root):
     stack = bounded(root / "parent.su", 4096).decode("ascii").splitlines()
     frames = {"main": "main_frame", "launch": "launch_frame", "drain": "drain_frame"}
     functions = set()
+    frames_total = 0
     for line in stack:
         site, size, mode = line.split("\t")
         name = site.rsplit(":", 1)[-1]
         if mode != "static" or len(functions) >= 19:
             raise ValueError("unbounded parent frame")
         functions.add(name)
+        frames_total += int(size)
         key = frames.get(name, "p_helpers")
         check_object(key, 1, 1, int(size))
         seen[key] = (1, 1, max(int(size), seen.get(key, (1, 1, 0))[2]))
+    if frames_total > 4096:
+        raise ValueError('parent stack sum')
     if len(functions) != len(stack) or not functions.issuperset(frames):
         raise ValueError("missing parent stack usage")
     if len(functions - frames.keys()) > 16:
@@ -326,3 +330,15 @@ def vectors(root):
             raise ValueError(key)
     if check_disk(DISK-1) or not check_disk(DISK):
         raise ValueError("disk edge")
+
+
+def role_limits(root):
+    target = str(root / 'leaf')
+    if not target.isascii() or any(c.isspace() for c in target):
+        raise ValueError('role path')
+    for key in ('target', 'attempted'):
+        if sys.getsizeof(key) + sys.getsizeof(target) > 256:
+            raise ValueError('role path capacity')
+    role = f'role=P argc=5 env=0 run=42 target={target} attempted={target}\n'
+    if len(role) > 512:
+        raise ValueError('role line capacity')

@@ -271,19 +271,92 @@ def supplement(folder,source):
     return fields
 
 
-def acknowledgement(journal, points, lines, raw, fault, codes, extra):
+def read_partition(lines, positions):
+    # The cumulative coordinates belong to the entire positive read, even
+    # when one scan discovers several LFs. Order events by P serial only.
+    marks = next(row for row in lines if 'marks' in row)
+    stats = next(row for row in lines if 'base0' in row)
+    points = [row for row in lines if 'point' in row]
+    for prev, point in zip(points, points[1:]):
+        if int(prev['out']) >= positions[int(point['point'])-1]:
+            check(prev['out']==point['out'] and prev['err']==point['err'] and
+                  int(prev['order'])+1==int(point['order']), 'ACK same block')
+    for index, key in enumerate(('out', 'err')):
+        stream = lines[-3+index]
+        seen, reads = int(stream['seen']), int(stream['reads'])
+        events = [(int(marks[key+'_eof']), 'eof', seen, None)]
+        for row in lines:
+            if 'point' in row or 'cause' in row:
+                lf = positions[int(row['point'])-1] if 'point' in row and index==0 else None
+                events.append((int(row['order']), 'sample', int(row[key]), lf))
+        if stream['first_lost'] != '-1':
+            events.append((int(stream['order']), 'loss', int(stream['before']), None))
+        cursor = least = most = base_min = base_max = 0
+        for _,kind,offset,lf in sorted(events, key=lambda item:item[0]):
+            delta = offset-cursor
+            check(delta >= 0, 'read order')
+            if delta:
+                low, high = (delta+16383)//16384, delta
+                if lf is not None:
+                    check(cursor < lf <= offset and offset-lf < 16384, 'scan LF')
+                    high = lf-cursor
+                check(low <= high, 'read partition')
+                least += low
+                most += high
+                base_min += max(0, (delta+16)//17-high)
+                base_max += (delta-low)//17
+            cursor = offset
+            if kind == 'loss':
+                block = int(stream['block'])
+                check(least <= block-1 <= most, 'save block')
+                least = most = block
+                cursor = int(stream['crossed'])
+        check(least <= reads <= most and cursor==seen, 'read partition')
+        if lines[0]['fault']=='short':
+            base = int(stats['base'+str(index)])
+            check(base_min <= base <= min(base_max, 963*reads) and
+                  seen-17*base <= 17*reads-4*max(0,base-962*reads), 'short partition')
+
+
+def costs(calls, fifo, extra, measured):
+    for i,(encode,accounting) in enumerate(measured):
+        start = 5+3*i
+        gap = int(calls[start][3])-int(calls[start-1][4])
+        if i==1:
+            check(extra['map']+encode <= gap, 'map envelope')
+        else:
+            check(encode <= gap, 'encode envelope')
+        room = 0
+        for j in range(2):
+            point = 2*i+j
+            send = extra['points'][point][0]
+            # Ticket 22 defers both reads until after its third wait.
+            returned = (fifo[point][-1] or send) if i<2 else send
+            left, right = int(calls[start+j][4]), int(calls[start+j+1][3])
+            check(left <= send <= returned <= right, 'accounting order')
+            room += (send-left)+(right-returned)
+        check(accounting <= room < 2**64, 'accounting envelope')
+
+
+def acknowledgement(journal, points, lines, raw, fault, codes, extra, caps, measured):
     starts, calls = owner_calls(journal)
     fifo = [json.loads(row[5:]) for row in journal.splitlines() if row.startswith('fifo=')]
     check(len(fifo)==8 and [f'fifo={row}' for row in fifo]==[r for r in journal.splitlines() if r.startswith('fifo=')], 'FIFO coverage')
     out,err,last=lines[-3:]
     positions = [m.end() for m in re.finditer(rb'^checkpoint=\w+ owner=ThreadId\(\d+\)\n',raw,re.M)]
+    marks = next(row for row in lines if 'marks' in row)
+    wait = int(marks['wait'])
     previous = (0,0,0)
     replies = []
     for index,p in enumerate(points,1):
         x,y,t,at,sent,byte,error,n = (int(p[k]) for k in ('out','err','ns','at','sent','byte','error','fifo'))
         check(index <= len(positions) and positions[index-1] <= x <= int(out['seen']) and
               previous[0]<=x and previous[1]<=y<=int(err['seen']), 'ACK prefix')
-        check(previous[2]<=t<=at<=int(out['eof']) and (t<int(err['eof']) or y==int(err['seen'])), 'ACK EOF')
+        order = int(p['order'])
+        check(previous[2]<=t<=at<=int(out['eof']) and
+              (order < int(marks['err_eof']) or y==int(err['seen'])), 'ACK EOF')
+        if sent==1 or fault in ('stop','eof','first-fail'):
+            check(order < wait, 'ACK after wait4')
         previous = x,y,at
         if fault in ('eof','stop','first-fail'):
             check((sent,byte,error)==(0,0,0), 'stop position')
@@ -298,6 +371,13 @@ def acknowledgement(journal, points, lines, raw, fault, codes, extra):
     settled=extra['settled']
     check(int(calls[-1][4])<=settled<=extra['points'][6][0], 'loss settlement')
     read = previous_end = previous_send = 0
+    def before_release(point, consumer):
+        # A byte can be consumed before P samples its post-write timestamp.
+        # Only previously producible stream prefixes can be in that read.
+        upper = raw.index(b'retire=Expired') if consumer in (5,6) else positions[consumer-1]
+        check(int(point['out']) <= upper, 'ACK stdout upper')
+        check(int(point['err']) <= caps[consumer-1], 'ACK stderr upper')
+        check(int(point['order']) < int(marks['err_eof']), 'ACK after stderr EOF')
     for i,row in enumerate(fifo,1):
         numbers(row,10,'FIFO domain')
         number,offset,ok,deferred,ordinal,origin,code,begin,deadline,end = row
@@ -336,11 +416,18 @@ def acknowledgement(journal, points, lines, raw, fault, codes, extra):
         check(deadline==limit and (code!=4 or end>=deadline), 'ACK deadline')
         if code in (1,3):
             check(read<len(replies) and replies[read]==(origin,43 if code==1 else 45), 'ACK FIFO origin')
+            before_release(points[origin-1], i)
         else:
             check(origin==0 and (code==4 or read==len(replies)), 'ACK no byte')
+            if code==2:
+                cause = next(row for row in lines if 'cause' in row)
+                check(int(cause['order']) < wait, 'ACK after wait4')
+                before_release(cause, i)
         previous_end=end
         read+=1
     check(read==sum(bool(code) for code in codes), 'ACK missing read')
+    read_partition(lines, positions)
+    costs(calls, fifo, extra, measured)
 
 
 LIBTEST = b'\nrunning 1 test\ntest gpu_raster_vjp::option1_verify::window ... '
@@ -373,7 +460,23 @@ def hook(stream,offset,native,nested,first):
     return match.end()+len(body),match[1]
 
 
-def stderr_segments(folder,extra,fault,journal,stream):
+def tail_window(lines, index, width):
+    parts = [row for row in lines if 'tail' in row]
+    start = 2*index
+    data = bytearray()
+    for part in range((width+63)//64):
+        row = parts[start+part]
+        size = min(64,width-64*part)
+        check(row['tail']==str(index) and row['part']==str(part) and
+              len(row['hex'])==size*2 and re.fullmatch('[0-9a-f]+',row['hex']), 'full tail witness')
+        data.extend(bytes.fromhex(row['hex']))
+    check(len(data)==min(int(lines[-3+index]['seen']),width)==width, 'full tail length')
+    return bytes(data)
+
+
+def stderr_segments(folder,extra,fault,journal,lines):
+    stream = lines[-2]
+    caps = []
     data=bounded(folder/'owner.err',16777216)
     pressure=extra['pressure']
     check(all(n<=1048576 for n in pressure) and (fault=='congest' or not any(pressure)), 'pressure source')
@@ -407,8 +510,16 @@ def stderr_segments(folder,extra,fault,journal,stream):
         offered+=request
         if index==0 and fault=='natural':
             cursor,native=hook(data,cursor,None,True,True)
+        if index != 4:
+            caps.append(cursor)
+    caps[4:] = [cursor]*4
     if fault=='full':
-        check(len(data)==976 and len(written[0])==976 and cursor+246<=int(stream['seen'])<=cursor+265,'full stderr tail')
+        window = tail_window(lines, 1, 265)
+        offset = cursor+len(window)-int(stream['seen'])
+        check(len(data)==976 and len(written[0])==976 and cursor==4722 and 0<=offset<=19 and
+              window[:offset]==written[-1][len(written[-1])-offset:], 'full stderr tail')
+        end, native = hook(window, offset, None, False, True)
+        check(end==265 and offset==20-len(native), 'full stderr tail')
     else:
         cursor,_=hook(data,cursor,native,False,native is None)
         if fault=='limit':
@@ -417,7 +528,7 @@ def stderr_segments(folder,extra,fault,journal,stream):
                   and data.count(b'x',cursor)==len(data)-cursor,'pressure suffix')
         else:
             check(cursor==len(data)==int(stream['seen']),'stderr tail')
-    return b''.join(written),offered,gap
+    return b''.join(written),offered,gap,caps
 
 
 def output_lines(owner,extra,groups,error,retries,fault):
@@ -484,7 +595,7 @@ def output_lines(owner,extra,groups,error,retries,fault):
 
 
 def streams(folder,journal,raw,fault,mode,owner,extra,groups,error,lines,retries):
-    err,offered,gap=stderr_segments(folder,extra,fault,journal,lines[-2])
+    err,offered,gap,caps=stderr_segments(folder,extra,fault,journal,lines)
     rows=output_lines(owner,extra,groups,error,retries,fault)
     output=''.join(row+'\n' for row in rows).encode()
     check(len(output)<=131072,'stdout bound')
@@ -493,17 +604,24 @@ def streams(folder,journal,raw,fault,mode,owner,extra,groups,error,lines,retries
     payload=output[:stop]
     if fault=='full':
         cap=16 if lines[0]['fault']=='full16' else 64
-        check(raw==LIBTEST[:cap] and len(LIBTEST)+len(payload)+90<=int(lines[-3]['seen'])<=len(LIBTEST)+len(payload)+130,'full stdout span')
+        window = tail_window(lines, 0, 101)
+        size = int(lines[-3]['seen'])-len(LIBTEST)-len(payload)
+        check(raw==LIBTEST[:cap] and size in (100,101) and
+              window[:-size]==payload[len(payload)-(101-size):], 'full stdout tail')
+        suffix = window[-size:]
     else:
         check(raw.startswith(LIBTEST+payload),'stdout business')
-        check(re.fullmatch(rb'ok\n\ntest result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in [0-9]+\.[0-9]{2}s\n\n',raw[64+stop:]),'libtest suffix')
+        suffix = raw[64+stop:]
+    check(re.fullmatch(rb'ok\n\ntest result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                       rb'69 filtered out; finished in (?:(?:[0-9]|[12][0-9]|3[0-4])\.[0-9]{2}|35\.00)s\n\n',
+                       suffix), 'libtest suffix')
     out_gap=[stop,len(output[stop:].split(b'\n',1)[0])+1,0] if cut else None
     for index,(body,count,missing) in enumerate(((payload,len(output),out_gap),(err,offered,gap))):
         field='None' if missing is None else f'Some({missing[0]+missing[2]})'
         check(f'fixture_stream={index} offered={count} written={len(body)} first_gap={field}' in journal.splitlines(),'fixture count '+str(index))
         digest=hashlib.sha256(body).hexdigest()
         check(f'delivery={index} gap={missing or [0,0,0]} sha={digest}' in journal.splitlines(),'fixture bytes '+str(index))
-    return payload
+    return payload, caps
 
 
 def proof(folder, mode, fault, journal, lines):
@@ -563,9 +681,11 @@ def proof(folder, mode, fault, journal, lines):
     check(journal.splitlines()[-1]==f'end checkpoints=8 transport={error} original=timeout returned=wait cleanup=wait late=submit retained=0 dropped=1 fresh={9 if mode=="layout" else 0}', 'terminal fields')
     check('latched batch=21 code=SubmitFailed command=Some("submit") returned=Some("wait") cleanup=Some("wait")' in journal.splitlines(), 'submit latch')
     check('unwind payload=static_str drop=1 empty=1 original_tail=0' in journal.splitlines(), 'unwind fields')
+    measured = []
     for ticket,allocated in [(20,64),(21,128),(22,176)]:
         times=one(journal,rf'cost batch={ticket} encode_ns=(\d{{1,20}}) accounting_calls=5 accounting_ns=(\d{{1,20}}) allocated={allocated} peak=48')
         check(all(int(n)<2**64 and str(int(n))==n for n in times),'cost domain')
+        measured.append(tuple(map(int,times)))
     proof_count = 636 if mode == 'layout' else 0
     check(f'proof={proof_count} retries=9 ack={ack} owner={owner}' in journal.splitlines(), 'ACK result/owner')
     check(journal.count('proof=') == 1, 'proof tail')
@@ -617,8 +737,8 @@ def proof(folder, mode, fault, journal, lines):
     actual = [line for line in raw.splitlines() if line.startswith('retire=')]
     check(actual==(expected_output if intact else []), 'output retirement')
     groups=read_events(folder) if mode=='layout' else {}
-    payload=streams(folder,journal,raw.encode(),fault,mode,owner,extra,groups,expected_transport.get(fault),lines,retry_lines)
-    acknowledgement(journal,points,lines,LIBTEST+payload,fault,ack,extra)
+    payload,caps=streams(folder,journal,raw.encode(),fault,mode,owner,extra,groups,expected_transport.get(fault),lines,retry_lines)
+    acknowledgement(journal,points,lines,LIBTEST+payload,fault,ack,extra,caps,measured)
     if mode=='control':
         check('segment=' not in journal and 'commitment=' not in journal, 'control provenance')
         check('_event=' not in raw and not (folder/'owner.proof').exists(), 'control evidence')
