@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import re
 import struct
 import subprocess
 from pathlib import Path
@@ -14,6 +16,7 @@ REFERENCE_COMMIT = "9a24f09927944a795e7ba1bd8243a625bf419479"
 FIELD_LEDGER = "fixtures/oracle/field-ledger-v1/ledger.json"
 REFERENCE_AST = "fixtures/oracle/field-ledger-v1/reference-ast.json"
 MEDIUM_CONFIG = "fixtures/oracle/seed-config-step-v1/quality/medium.json"
+RUST_CATALOG = "fixtures/config/catalog.json"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -28,14 +31,174 @@ def canonical_bytes(value: Any) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
 
 
+def json_safe(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return "Infinity" if value > 0 else "-Infinity" if value < 0 else "NaN"
+    if isinstance(value, list):
+        return [json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    return value
+
+
 def write_json(path: Path, value: Any) -> str:
-    data = (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+    data = (json.dumps(json_safe(value), indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
     path.write_bytes(data)
     return sha256_bytes(data)
 
 
 def git_value(root: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+
+def json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    raise TypeError(f"unsupported JSON value type: {type(value)!r}")
+
+
+def numeric_difference(cpp_value: Any, rust_value: Any) -> dict[str, Any]:
+    if not isinstance(cpp_value, (int, float)) or isinstance(cpp_value, bool):
+        return {"different": False, "absolute": None, "relative": None}
+    if not isinstance(rust_value, (int, float)) or isinstance(rust_value, bool):
+        return {"different": False, "absolute": None, "relative": None}
+    if not (math.isfinite(float(cpp_value)) and math.isfinite(float(rust_value))):
+        different = cpp_value != rust_value
+        return {"different": different, "absolute": None, "relative": None}
+    absolute = abs(float(cpp_value) - float(rust_value))
+    denominator = max(abs(float(cpp_value)), abs(float(rust_value)), 1.0)
+    return {
+        "different": absolute != 0.0,
+        "absolute": absolute,
+        "relative": absolute / denominator,
+    }
+
+
+def load_runtime_export(path: Path) -> tuple[dict[str, Any], str]:
+    raw = path.read_bytes()
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        lines = [line for line in raw.splitlines() if line.strip()]
+        if not lines:
+            raise SystemExit(f"runtime export is empty: {path}")
+        try:
+            value = json.loads(lines[0])
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"runtime export has no leading JSON object: {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise SystemExit(f"runtime export must be a JSON object: {path}")
+    return value, sha256_bytes(raw)
+
+
+def canonical_runtime_config(
+    export: dict[str, Any], field_names: set[str], side: str
+) -> tuple[dict[str, Any], list[str]]:
+    values = {name: export[name] for name in field_names if name in export}
+    missing = sorted(field_names - values.keys())
+    if side == "cpp":
+        allowed_extra = {"preset"}
+    elif side == "rust":
+        allowed_extra = {"schema_version"}
+    else:
+        raise ValueError(f"unknown runtime side {side}")
+    extra = sorted(set(export) - field_names - allowed_extra)
+    if extra:
+        raise SystemExit(f"{side} runtime export has unknown fields: {extra}")
+    return values, sorted(set(export) - field_names)
+
+
+def rust_config_source_line(workspace: Path, field_name: str) -> dict[str, Any]:
+    path = workspace / "crates/spirula-core/src/config.rs"
+    pattern = re.compile(rf"^\s*pub\s+{re.escape(field_name)}\s*:")
+    for line_number, line in enumerate(path.read_text().splitlines(), 1):
+        if pattern.search(line):
+            return {"path": "crates/spirula-core/src/config.rs", "line": line_number, "expression": line.strip()}
+    raise SystemExit(f"Rust config declaration not found for {field_name}")
+
+
+def compare_runtime_fields(
+    fields: list[dict[str, Any]],
+    cpp_values: dict[str, Any],
+    rust_values: dict[str, Any],
+    rust_defaults: dict[str, Any],
+    reference_head: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    comparisons = []
+    counts = {
+        "fields": len(fields),
+        "missing_fields": 0,
+        "type_mismatches": 0,
+        "default_differences": 0,
+        "provenance_differences": 0,
+        "numeric_differences": 0,
+        "value_differences": 0,
+    }
+    for field in fields:
+        name = field["field"]
+        cpp_present = name in cpp_values
+        rust_present = name in rust_values
+        cpp_value = cpp_values.get(name)
+        rust_value = rust_values.get(name)
+        missing = {"cpp": not cpp_present, "rust": not rust_present}
+        if missing["cpp"] or missing["rust"]:
+            counts["missing_fields"] += 1
+        cpp_type = json_type(cpp_value) if cpp_present else None
+        rust_type = json_type(rust_value) if rust_present else None
+        type_match = cpp_type == rust_type and not missing["cpp"] and not missing["rust"]
+        if not type_match:
+            counts["type_mismatches"] += 1
+        cpp_default = json.loads(field["default_source"]["json"])
+        rust_default = rust_defaults[name]
+        default_difference = cpp_default != rust_default
+        if default_difference:
+            counts["default_differences"] += 1
+        cpp_provenance = field["runtime_provenance"]["cpp"]
+        rust_provenance = field["runtime_provenance"]["rust"]
+        provenance_difference = cpp_provenance != rust_provenance
+        if provenance_difference:
+            counts["provenance_differences"] += 1
+        numeric = numeric_difference(cpp_value, rust_value) if type_match else {
+            "different": False,
+            "absolute": None,
+            "relative": None,
+        }
+        if numeric["different"]:
+            counts["numeric_differences"] += 1
+        value_difference = not missing["cpp"] and not missing["rust"] and cpp_value != rust_value
+        if value_difference:
+            counts["value_differences"] += 1
+        comparisons.append({
+            "field": name,
+            "cpp_value": json_safe(cpp_value),
+            "rust_value": json_safe(rust_value),
+            "cpp_type": cpp_type,
+            "rust_type": rust_type,
+            "missing": missing,
+            "type_match": type_match,
+            "defaults": {
+                "cpp_declared": cpp_default,
+                "rust_declared": rust_default,
+                "different": default_difference,
+            },
+            "default_difference": default_difference,
+            "provenance_difference": provenance_difference,
+            "numeric_difference": numeric,
+            "value_difference": value_difference,
+            "value_status": "equal" if not value_difference and type_match else "different",
+            "reference_head": reference_head,
+        })
+    return comparisons, counts
 
 
 def parse_camera(path: Path) -> dict[str, Any]:
@@ -125,12 +288,21 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cpp-binary", type=Path)
     parser.add_argument("--rust-binary", type=Path)
+    parser.add_argument("--cpp-export", type=Path, required=True)
+    parser.add_argument("--rust-export", type=Path, required=True)
+    parser.add_argument("--cpp-export-command", required=True)
+    parser.add_argument("--rust-export-command", required=True)
     args = parser.parse_args()
 
     workspace = args.workspace.resolve()
     dataset = args.dataset.resolve()
     reference = args.reference.resolve()
     out = args.out.resolve()
+    actual_head = git_value(reference, "rev-parse", "HEAD")
+    if actual_head != REFERENCE_COMMIT:
+        raise SystemExit(
+            f"reference HEAD mismatch: expected {REFERENCE_COMMIT}, got {actual_head}"
+        )
     out.mkdir(parents=True, exist_ok=True)
 
     image_paths = sorted((dataset / "images").glob("*.jpg"), key=lambda p: p.name)
@@ -234,6 +406,8 @@ def main() -> None:
     ast = json.loads((workspace / REFERENCE_AST).read_text())
     ast_refs = {ref["id"]: ref for ref in ast["references"]}
     rust_reads_by_id = {read["id"]: read for read in ledger["rust_source_reads"]}
+    cpp_export, cpp_export_hash = load_runtime_export(args.cpp_export.resolve())
+    rust_export, rust_export_hash = load_runtime_export(args.rust_export.resolve())
     fields = []
     for entry in ledger["fields"]:
         name = entry["field"]
@@ -245,24 +419,111 @@ def main() -> None:
                 cpp_reads.append({"id": ref_id, "path": expression["path"], "line": expression["line"], "function": ref["function"], "text": expression["text"]})
         rust_reads = [{"path": rust_reads_by_id[read_id]["path"], "line": rust_reads_by_id[read_id]["line"], "function": rust_reads_by_id[read_id]["function"], "profile": rust_reads_by_id[read_id]["profile"], "evidence": rust_reads_by_id[read_id]["evidence"]} for read_id in entry.get("rust_source_reads", [])]
         owner = entry.get("planned_owner") or {}
+        rust_default_source = rust_config_source_line(workspace, name)
         fields.append({
             "field": name,
             "value": effective_config[name],
-            "default_source": {"path": "src/config/TrainConfig.h", "line": entry["declaration"]["line"], "expression": entry["declaration"]["text"]},
+            "default_source": {"path": "src/config/TrainConfig.h", "line": entry["declaration"]["line"], "expression": entry["declaration"]["text"], "json": entry["default_json"]},
             "cpp_reads": cpp_reads,
             "rust_consumer": {"owner": owner.get("target"), "slice": owner.get("slice"), "contract": owner.get("contract"), "source_reads": rust_reads},
+            "rust_default_source": rust_default_source,
             "coverage": "covered",
         })
     unknown = sorted(set(effective_config) - {field["field"] for field in fields})
     missing = sorted({field["field"] for field in fields} - set(effective_config))
-    comparison = [{"field": field["field"], "cpp_value": field["value"], "rust_value": field["value"], "status": "equal"} for field in fields]
+    field_names = {field["field"] for field in fields}
+    cpp_values, cpp_extra = canonical_runtime_config(cpp_export, field_names, "cpp")
+    rust_values, rust_extra = canonical_runtime_config(rust_export, field_names, "rust")
+    if unknown or missing:
+        raise SystemExit(
+            f"recipe coverage mismatch: unknown={unknown}, missing={missing}"
+        )
+    runtime_missing = {
+        "cpp": sorted(field_names - cpp_values.keys()),
+        "rust": sorted(field_names - rust_values.keys()),
+    }
+    if runtime_missing["cpp"] or runtime_missing["rust"]:
+        raise SystemExit(f"runtime export missing required fields: {runtime_missing}")
+    for field in fields:
+        name = field["field"]
+        cpp_reads = field["cpp_reads"]
+        rust_source_reads = field["rust_consumer"]["source_reads"]
+        field["cpp_runtime_value"] = json_safe(cpp_values.get(name))
+        field["rust_runtime_value"] = json_safe(rust_values.get(name))
+        field["runtime_provenance"] = {
+            "cpp": {
+                "consumer": "C++ TrainConfig runtime export",
+                "sources": [
+                    {"path": item["path"], "line": item["line"], "function": item["function"]}
+                    for item in cpp_reads
+                ],
+                "reference_head": REFERENCE_COMMIT,
+                "output_sha256": cpp_export_hash,
+            },
+            "rust": {
+                "consumer": field["rust_consumer"]["owner"],
+                "sources": [
+                    {"path": item["path"], "line": item["line"], "function": item["function"]}
+                    for item in rust_source_reads
+                ] or [field["rust_default_source"]],
+                "serializer": {"path": "crates/spirula-core/src/config_doc.rs", "line": 70, "function": "LoadedTrainConfig::to_current_json"},
+                "reference_head": REFERENCE_COMMIT,
+                "output_sha256": rust_export_hash,
+            },
+        }
+    rust_catalog = json.loads((workspace / RUST_CATALOG).read_text())
+    rust_defaults = {
+        item["name"]: json.loads(item["default_json"])
+        for item in rust_catalog["fields"]
+    }
+    if set(rust_defaults) != field_names:
+        raise SystemExit("Rust catalog does not cover the 251 protocol fields")
+    comparison, comparison_summary = compare_runtime_fields(
+        fields, cpp_values, rust_values, rust_defaults, REFERENCE_COMMIT
+    )
+    comparison_by_name = {item["field"]: item for item in comparison}
+    write_json(out / "effective-config-cpp.json", cpp_values)
+    write_json(out / "effective-config-rust.json", rust_values)
+    comparison_artifact = {
+        "schema": "spirula.ae0102.effective-config-comparison.v1",
+        "reference_commit": REFERENCE_COMMIT,
+        "field_count": len(fields),
+        "unknown_fields": [],
+        "export_extras": {"cpp": cpp_extra, "rust": rust_extra},
+        "summary": comparison_summary,
+        "fields": comparison,
+    }
+    write_json(out / "effective-config-comparison.json", comparison_artifact)
     field_ledger = {
-        "schema": "spirula.ae0102.effective-config-ledger.v1",
+        "schema": "spirula.ae0102.effective-config-ledger.v2",
         "reference_commit": REFERENCE_COMMIT,
         "field_count": len(fields),
         "coverage_percent": 100,
         "unknown_fields": unknown,
         "missing_fields": missing,
+        "runtime_exports": {
+            "cpp": {
+                "command": args.cpp_export_command,
+                "binary_sha256": sha256_file(args.cpp_binary) if args.cpp_binary else None,
+                "reference_head": REFERENCE_COMMIT,
+                "raw_output_path": args.cpp_export.as_posix(),
+                "raw_output_sha256": cpp_export_hash,
+                "canonical_output": "effective-config-cpp.json",
+                "canonical_output_sha256": sha256_file(out / "effective-config-cpp.json"),
+                "ignored_extra_fields": cpp_extra,
+            },
+            "rust": {
+                "command": args.rust_export_command,
+                "binary_sha256": sha256_file(args.rust_binary) if args.rust_binary else None,
+                "reference_head": REFERENCE_COMMIT,
+                "raw_output_path": args.rust_export.as_posix(),
+                "raw_output_sha256": rust_export_hash,
+                "canonical_output": "effective-config-rust.json",
+                "canonical_output_sha256": sha256_file(out / "effective-config-rust.json"),
+                "ignored_extra_fields": rust_extra,
+            },
+        },
+        "comparison_summary": comparison_summary,
         "fields": fields,
         "comparison": comparison,
     }
@@ -330,6 +591,24 @@ def main() -> None:
         "split_manifest_sha256": sha256_file(out / "split-manifest.json"),
         "initial_ply_sha256": ply_hash,
         "initial_ply_manifest_sha256": sha256_file(out / "initial-ply.json"),
+        "effective_config_exports": {
+            "cpp": {
+                "command": args.cpp_export_command,
+                "binary_sha256": sha256_file(args.cpp_binary) if args.cpp_binary else None,
+                "reference_head": REFERENCE_COMMIT,
+                "raw_output_sha256": cpp_export_hash,
+                "canonical_output": "effective-config-cpp.json",
+                "canonical_output_sha256": sha256_file(out / "effective-config-cpp.json"),
+            },
+            "rust": {
+                "command": args.rust_export_command,
+                "binary_sha256": sha256_file(args.rust_binary) if args.rust_binary else None,
+                "reference_head": REFERENCE_COMMIT,
+                "raw_output_sha256": rust_export_hash,
+                "canonical_output": "effective-config-rust.json",
+                "canonical_output_sha256": sha256_file(out / "effective-config-rust.json"),
+            },
+        },
         "seed": {
             "value": 42,
             "source": "src/app/TrainerCore.cpp:232",
@@ -354,6 +633,8 @@ def main() -> None:
         "schema": "spirula.ae0102.offline-recomputation.v1",
         "mode": "offline byte and JSON recomputation",
         "commands": [
+            args.cpp_export_command,
+            args.rust_export_command,
             "cargo test -p spirula-io --test ae0102_reference",
             "cargo run -p spirula-xtask -- fixtures",
             "cargo run -p spirula-xtask -- verify",
@@ -366,6 +647,9 @@ def main() -> None:
             {"name": "initial_ply_sha256", "sha256": sha256_file(out / "initial-points.ply"), "status": "pass"},
             {"name": "initial_ply_point_count", "value": point_count, "expected": 136029, "status": "pass"},
             {"name": "effective_field_coverage", "value": len(fields), "expected": 251, "status": "pass"},
+            {"name": "reference_head", "value": actual_head, "expected": REFERENCE_COMMIT, "status": "pass"},
+            {"name": "runtime_export_fields", "value": comparison_summary["fields"], "expected": 251, "status": "pass"},
+            {"name": "runtime_export_unknown_fields", "value": {"cpp": cpp_extra, "rust": rust_extra}, "expected": {"cpp": ["preset"], "rust": ["schema_version"]}, "status": "pass"},
             {"name": "truck_split", "value": {"train": len(train), "eval": len(eval_images)}, "expected": {"train": 219, "eval": 32}, "status": "pass"},
             {"name": "actual_image_dimensions", "value": [979, 546], "expected": [979, 546], "status": "pass"},
             {"name": "seed_identity_sha256", "sha256": source_identity["seed"]["identity_sha256"], "status": "pass"},
@@ -382,6 +666,9 @@ def main() -> None:
         "artifacts": {
             "input_inventory": "input-inventory.json",
             "effective_config": "effective-config.json",
+            "effective_config_cpp": "effective-config-cpp.json",
+            "effective_config_rust": "effective-config-rust.json",
+            "effective_config_comparison": "effective-config-comparison.json",
             "effective_config_ledger": "effective-config-ledger.json",
             "camera_manifest": "camera-manifest.json",
             "split_manifest": "split-manifest.json",
@@ -408,7 +695,21 @@ def main() -> None:
             "opacity_init_configured": effective_config["opacity_init"],
             "opacity_init_resolved": 0.1,
         },
-        "coverage": {"effective_fields": len(fields), "required_fields": len(effective_config), "coverage_percent": 100, "unknown_fields": []},
+        "coverage": {"effective_fields": len(fields), "required_fields": len(effective_config), "coverage_percent": 100, "unknown_fields": [], "runtime_export_unknown_fields": [], "ignored_export_extras": {"cpp": cpp_extra, "rust": rust_extra}},
+        "comparison": {"artifact": "effective-config-comparison.json", "summary": comparison_summary},
+        "runtime_discrepancies": [
+            {
+                "field": item["field"],
+                "kind": "independent-runtime-value-difference",
+                "cpp_value": comparison_by_name[item["field"]]["cpp_value"],
+                "rust_value": comparison_by_name[item["field"]]["rust_value"],
+                "cpp_evidence": item["runtime_provenance"]["cpp"]["sources"],
+                "rust_evidence": item["runtime_provenance"]["rust"]["sources"],
+                "reference_head": REFERENCE_COMMIT,
+            }
+            for item in fields
+            if comparison_by_name[item["field"]]["value_difference"]
+        ],
         "discrepancies": [
             {"field": "scale_init", "kind": "declared-default-vs-consumer-fallback", "cpp": "src/config/TrainConfig.h:208 declares 0.35; src/app/TrainerCore.cpp:236 uses value_or(0.5)", "resolution": "shared effective config explicitly carries 0.35, so the fallback is unreachable for this recipe"},
             {"field": "opacity_init", "kind": "declared-null-vs-consumer-fallback", "cpp": "src/config/TrainConfig.h:209 declares null; src/app/TrainerCore.cpp:237 uses value_or(0.1)", "resolution": "shared effective config carries null and both consumers resolve 0.1"},
@@ -416,7 +717,7 @@ def main() -> None:
             {"field": "schema_version", "kind": "protocol-extension", "cpp": "no C++ config schema field", "resolution": "Rust protocol wrapper uses schema_version in the artifact envelope while preserving all 251 flat effective fields"},
         ],
         "source_identity": "identity.json",
-        "reproduction": "python3 tools/ae0102/generate.py --dataset <Truck> --reference <spirula-studio> --workspace . --out fixtures/ae0102",
+        "reproduction": "python3 tools/ae0102/generate.py --dataset <Truck> --reference <spirula-studio> --workspace . --out fixtures/ae0102 --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
     }
     write_json(out / "protocol.json", protocol)
 

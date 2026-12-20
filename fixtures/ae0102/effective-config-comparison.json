@@ -1,0 +1,6866 @@
+{
+  "schema": "spirula.ae0102.effective-config-comparison.v1",
+  "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+  "field_count": 251,
+  "unknown_fields": [],
+  "export_extras": {
+    "cpp": [
+      "preset"
+    ],
+    "rust": [
+      "schema_version"
+    ]
+  },
+  "summary": {
+    "fields": 251,
+    "missing_fields": 0,
+    "type_mismatches": 7,
+    "default_differences": 0,
+    "provenance_differences": 251,
+    "numeric_differences": 0,
+    "value_differences": 10
+  },
+  "fields": [
+    {
+      "field": "data",
+      "cpp_value": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
+      "rust_value": null,
+      "cpp_type": "string",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": false,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "resume",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "output_dir_prefix",
+      "cpp_value": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity",
+      "rust_value": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "outputs",
+        "rust_declared": "outputs",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "output_dir_name",
+      "cpp_value": "cpp",
+      "rust_value": "rust",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "num_iterations",
+      "cpp_value": 30000,
+      "rust_value": 30000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 30000,
+        "rust_declared": 30000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "steps_per_save",
+      "cpp_value": 2000,
+      "rust_value": 2000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2000,
+        "rust_declared": 2000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "save_only_latest_checkpoint",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "save_full_checkpoint",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "save_eval_images",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "eval_lpips",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "lpips_checkpoints",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "log_performance",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "viewer_port",
+      "cpp_value": 7007,
+      "rust_value": 7007,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 7007,
+        "rust_declared": 7007,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "disable_viewer",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "keep_viewer_alive",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "data_format",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "image_dir",
+      "cpp_value": "images",
+      "rust_value": "images",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "images",
+        "rust_declared": "images",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "mask_dir",
+      "cpp_value": "masks",
+      "rust_value": "masks",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "masks",
+        "rust_declared": "masks",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "load_masks",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "apply_loss_for_mask",
+      "cpp_value": false,
+      "rust_value": null,
+      "cpp_type": "bool",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": false,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "flip_mask",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "mask_boundary_offset",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "depth_dir",
+      "cpp_value": "depths",
+      "rust_value": "depths",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "depths",
+        "rust_declared": "depths",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "normal_dir",
+      "cpp_value": "normals",
+      "rust_value": "normals",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "normals",
+        "rust_declared": "normals",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "load_depths",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "load_normals",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "depth_unit_scale_factor",
+      "cpp_value": 0.001,
+      "rust_value": 0.001,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.001,
+        "rust_declared": 0.001,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "colmap_recon_dir",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "metashape_xml",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "metashape_ply",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "metashape_psx",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "seed_pointcloud",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "init_ply",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "init_ply_add_points",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "partition",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "partition_part",
+      "cpp_value": -1,
+      "rust_value": -1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": -1,
+        "rust_declared": -1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "roi_region",
+      "cpp_value": "off",
+      "rust_value": null,
+      "cpp_type": "string",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": false,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "roi_outside_weight",
+      "cpp_value": 0.0001,
+      "rust_value": 0.0001,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0001,
+        "rust_declared": 0.0001,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "roi_outside_opacity_decay",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "roi_splat_samples",
+      "cpp_value": 4,
+      "rust_value": 4,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 4,
+        "rust_declared": 4,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "roi_mask_pixels",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "train_resolution_divisor",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "downscale_rounding_mode",
+      "cpp_value": "floor",
+      "rust_value": "floor",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "floor",
+        "rust_declared": "floor",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "progressive_resolution",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "progressive_resolution_start",
+      "cpp_value": 4,
+      "rust_value": 4,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 4,
+        "rust_declared": 4,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "progressive_resolution_full_at",
+      "cpp_value": 0.3,
+      "rust_value": 0.3,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.3,
+        "rust_declared": 0.3,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "progressive_resolution_schedule",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "progressive_splat_budget",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "progressive_splat_budget_schedule",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "eval_mode",
+      "cpp_value": "interval",
+      "rust_value": "interval",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "all",
+        "rust_declared": "all",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "eval_interval",
+      "cpp_value": 8,
+      "rust_value": 8,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 8,
+        "rust_declared": 8,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "train_split_fraction",
+      "cpp_value": 0.9,
+      "rust_value": 0.9,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.9,
+        "rust_declared": 0.9,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "validation_fraction",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "warp_to_pinhole",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "warp_spherical_to_pinhole",
+      "cpp_value": true,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "warp_face_fit",
+      "cpp_value": "uniform",
+      "rust_value": "uniform",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "uniform",
+        "rust_declared": "uniform",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "warp_back_face",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "deblur_training_images",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "exif_orientation",
+      "cpp_value": "orient",
+      "rust_value": "none",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "orient",
+        "rust_declared": "orient",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "orientation_method",
+      "cpp_value": "up",
+      "rust_value": "up",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "up",
+        "rust_declared": "up",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "center_method",
+      "cpp_value": "poses",
+      "rust_value": "poses",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "poses",
+        "rust_declared": "poses",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "auto_scale_poses",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "outlier_threshold",
+      "cpp_value": "Infinity",
+      "rust_value": "Infinity",
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "Infinity",
+        "rust_declared": "Infinity",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scene_center",
+      "cpp_value": "auto",
+      "rust_value": "auto",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "auto",
+        "rust_declared": "auto",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scene_center_threshold",
+      "cpp_value": 20,
+      "rust_value": 20,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 20,
+        "rust_declared": 20,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "relative_scale",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "train_frame",
+      "cpp_value": "points",
+      "rust_value": "points",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "points",
+        "rust_declared": "points",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "primitive",
+      "cpp_value": "3dgs",
+      "rust_value": "3dgs",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "3dgs",
+        "rust_declared": "3dgs",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "sh_degree",
+      "cpp_value": 3,
+      "rust_value": 3,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 3,
+        "rust_declared": 3,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "sb_lobes",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "sh_degree_warmup_every",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_mode",
+      "cpp_value": "color",
+      "rust_value": "color",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "color",
+        "rust_declared": "color",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_color",
+      "cpp_value": [
+        0,
+        0,
+        0
+      ],
+      "rust_value": [
+        0,
+        0,
+        0
+      ],
+      "cpp_type": "array",
+      "rust_type": "array",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": [
+          0,
+          0,
+          0
+        ],
+        "rust_declared": [
+          0,
+          0,
+          0
+        ],
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_sh_degree",
+      "cpp_value": 4,
+      "rust_value": 4,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 4,
+        "rust_declared": 4,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_noise_warmup",
+      "cpp_value": 2000,
+      "rust_value": 2000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2000,
+        "rust_declared": 2000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_noise_pre_warmup",
+      "cpp_value": 0.25,
+      "rust_value": 0.25,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.25,
+        "rust_declared": 0.25,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_match_luminance",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scale_init",
+      "cpp_value": 0.35,
+      "rust_value": 0.35,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.35,
+        "rust_declared": 0.35,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "opacity_init",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "suppress_initial_scales",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "random_init",
+      "cpp_value": "auto",
+      "rust_value": "auto",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "auto",
+        "rust_declared": "auto",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "random_init_fraction",
+      "cpp_value": 0.1,
+      "rust_value": 0.1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.1,
+        "rust_declared": 0.1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "random_init_distribution",
+      "cpp_value": "isotropic-gaussian",
+      "rust_value": "isotropic-gaussian",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "isotropic-gaussian",
+        "rust_declared": "isotropic-gaussian",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "random_init_center",
+      "cpp_value": "camera-median",
+      "rust_value": "camera-median",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "camera-median",
+        "rust_declared": "camera-median",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "random_init_spread",
+      "cpp_value": "median",
+      "rust_value": "median",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "median",
+        "rust_declared": "median",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "random_init_std",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_camera_optimizer",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "quality",
+      "cpp_value": "medium",
+      "rust_value": "medium",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "medium",
+        "rust_declared": "medium",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "cap_max",
+      "cpp_value": 1000000,
+      "rust_value": 1000000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1000000,
+        "rust_declared": 1000000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "distraction_robustness",
+      "cpp_value": "off",
+      "rust_value": "off",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "off",
+        "rust_declared": "off",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "min_init_fraction",
+      "cpp_value": 0.1,
+      "rust_value": 0.1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.1,
+        "rust_declared": 0.1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "growth_factor",
+      "cpp_value": 1.05,
+      "rust_value": 1.05,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1.05,
+        "rust_declared": 1.05,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "min_opacity",
+      "cpp_value": 0.005,
+      "rust_value": 0.005,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.005,
+        "rust_declared": 0.005,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "dead_criterion",
+      "cpp_value": "either",
+      "rust_value": "either",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "either",
+        "rust_declared": "either",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "refine_every",
+      "cpp_value": 100,
+      "rust_value": 100,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 100,
+        "rust_declared": 100,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "refine_start_iter",
+      "cpp_value": 500,
+      "rust_value": 500,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 500,
+        "rust_declared": 500,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "refine_stop_num_iter",
+      "cpp_value": 2500,
+      "rust_value": 2500,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2500,
+        "rust_declared": 2500,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "refine_stop_iter",
+      "cpp_value": 14000,
+      "rust_value": 14000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 14000,
+        "rust_declared": 14000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "noise_lr",
+      "cpp_value": 160,
+      "rust_value": 160,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 160,
+        "rust_declared": 160,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "noise_lr_final",
+      "cpp_value": 1.6,
+      "rust_value": 1.6,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1.6,
+        "rust_declared": 1.6,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_revised_densification",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_score_mode",
+      "cpp_value": "mean",
+      "rust_value": "mean",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "mean",
+        "rust_declared": "mean",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_score_blend_world_grad",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_loss_map_mode",
+      "cpp_value": "auto",
+      "rust_value": "auto",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "auto",
+        "rust_declared": "auto",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_robust_edge_aware_quantile",
+      "cpp_value": 0.9,
+      "rust_value": 0.9,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.9,
+        "rust_declared": 0.9,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_nms_falloff",
+      "cpp_value": 0.5,
+      "rust_value": 0.5,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.5,
+        "rust_declared": 0.5,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_loss_map_normalize",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_loss_map_clip_quantile",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_loss_map_power",
+      "cpp_value": 2,
+      "rust_value": 2,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2,
+        "rust_declared": 2,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_accum_mode",
+      "cpp_value": "sum",
+      "rust_value": "sum",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "sum",
+        "rust_declared": "sum",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_score_power",
+      "cpp_value": 0.2,
+      "rust_value": 0.2,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.2,
+        "rust_declared": 0.2,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_score_clip_quantile",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_final_score_power",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_learned_score",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_oversize_split_fraction",
+      "cpp_value": 0.15,
+      "rust_value": 0.15,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.15,
+        "rust_declared": 0.15,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "densify_oversize_score_blend",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_long_axis_split",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "long_axis_split_opacity_k",
+      "cpp_value": [
+        0.5,
+        0.55,
+        15000
+      ],
+      "rust_value": [
+        0.5,
+        0.55,
+        15000
+      ],
+      "cpp_type": "array",
+      "rust_type": "array",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": [
+          0.5,
+          0.55,
+          15000
+        ],
+        "rust_declared": [
+          0.5,
+          0.55,
+          15000
+        ],
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_split_fraction",
+      "cpp_value": 0.1,
+      "rust_value": 0.1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.1,
+        "rust_declared": 0.1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "split_weight_by_renders",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "dead_after_epochs",
+      "cpp_value": 2,
+      "rust_value": 2,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2,
+        "rust_declared": 2,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_screen_size",
+      "cpp_value": 0.3,
+      "rust_value": 0.3,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.3,
+        "rust_declared": 0.3,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_screen_size_clip_hardness",
+      "cpp_value": 1.5,
+      "rust_value": 1.5,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1.5,
+        "rust_declared": 1.5,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_screen_size_penalty",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_world_size",
+      "cpp_value": "Infinity",
+      "rust_value": "Infinity",
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "Infinity",
+        "rust_declared": "Infinity",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ssim_lambda",
+      "cpp_value": 0.2,
+      "rust_value": 0.2,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.2,
+        "rust_declared": 0.2,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "perceptual_loss",
+      "cpp_value": "ssim_blur_tolerant",
+      "rust_value": "ssim_blur_tolerant",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "ssim_blur_tolerant",
+        "rust_declared": "ssim_blur_tolerant",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "l1_weight",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "l2_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "l1_weight_y",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "l2_weight_y",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "l2_weight_u",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "l2_weight_v",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "loss_scale_min_pixels",
+      "cpp_value": 1920,
+      "rust_value": 1920,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1920,
+        "rust_declared": 1920,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "num_loss_scales",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "alpha_loss_weight",
+      "cpp_value": 0.5,
+      "rust_value": 0.5,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.5,
+        "rust_declared": 0.5,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "alpha_loss_weight_under",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "loss_saturation_threshold",
+      "cpp_value": -1,
+      "rust_value": -1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": -1,
+        "rust_declared": -1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "loss_luminance_normalization",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "view_sampling",
+      "cpp_value": "uniform",
+      "rust_value": "uniform",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "uniform",
+        "rust_declared": "uniform",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "view_deficit_power",
+      "cpp_value": 0.5,
+      "rust_value": 0.5,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.5,
+        "rust_declared": 0.5,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "view_deficit_max_ratio",
+      "cpp_value": 8,
+      "rust_value": 8,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 8,
+        "rust_declared": 8,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "floater_suppression",
+      "cpp_value": "off",
+      "rust_value": "off",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "off",
+        "rust_declared": "off",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "depth_distortion_reg",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "normal_distortion_reg",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "rgb_distortion_reg",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "distortion_reg_warmup",
+      "cpp_value": 6000,
+      "rust_value": 6000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 6000,
+        "rust_declared": 6000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "normal_reg_weight",
+      "cpp_value": 0.04,
+      "rust_value": 0.04,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.04,
+        "rust_declared": 0.04,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "normal_reg_warmup",
+      "cpp_value": 6000,
+      "rust_value": 6000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 6000,
+        "rust_declared": 6000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "alpha_reg_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "alpha_reg_warmup",
+      "cpp_value": 12000,
+      "rust_value": 12000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 12000,
+        "rust_declared": 12000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "reg_warmup_length",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "depth_supervision_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "normal_supervision_weight",
+      "cpp_value": 0.01,
+      "rust_value": 0.01,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.01,
+        "rust_declared": 0.01,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "input_depth_is_ray_depth",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "supervision_warmup",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "mean_median_depth_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "median_depth_normal_reg_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "median_normal_supervision_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "median_render_normal_reg_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "median_warmup",
+      "cpp_value": 6000,
+      "rust_value": 6000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 6000,
+        "rust_declared": 6000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "opacity_reg",
+      "cpp_value": 0.01,
+      "rust_value": 0.01,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.01,
+        "rust_declared": 0.01,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "reg_rendered_only",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scale_reg",
+      "cpp_value": 0.01,
+      "rust_value": 0.01,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.01,
+        "rust_declared": 0.01,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "opacity_reg_decay_power",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scale_reg_decay_power",
+      "cpp_value": 0.4,
+      "rust_value": 0.4,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.4,
+        "rust_declared": 0.4,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "opacity_decay",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scale_decay",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "erank_reg",
+      "cpp_value": 0.001,
+      "rust_value": 0.001,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.001,
+        "rust_declared": 0.001,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "erank_reg_s3",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scale_regularization_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_gauss_ratio",
+      "cpp_value": 10,
+      "rust_value": 10,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 10,
+        "rust_declared": 10,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "dc_reg",
+      "cpp_value": 0.001,
+      "rust_value": 0.001,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.001,
+        "rust_declared": 0.001,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "sh_reg",
+      "cpp_value": 0.001,
+      "rust_value": 0.001,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.001,
+        "rust_declared": 0.001,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "overexposure_reg",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "quat_norm_reg",
+      "cpp_value": 0.01,
+      "rust_value": 0.01,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.01,
+        "rust_declared": 0.01,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_bilateral_grid",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_type",
+      "cpp_value": "ppisp",
+      "rust_value": "ppisp",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "ppisp",
+        "rust_declared": "ppisp",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_shape",
+      "cpp_value": [
+        16,
+        16,
+        8
+      ],
+      "rust_value": [
+        16,
+        16,
+        8
+      ],
+      "cpp_type": "array",
+      "rust_type": "array",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": [
+          16,
+          16,
+          8
+        ],
+        "rust_declared": [
+          16,
+          16,
+          8
+        ],
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_tv_loss_weight",
+      "cpp_value": 10,
+      "rust_value": 10,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 10,
+        "rust_declared": 10,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "color_shift_reg_weight",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "color_shift_reg_ema_period",
+      "cpp_value": 750,
+      "rust_value": 750,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 750,
+        "rust_declared": 750,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_bilateral_grid_for_geometry",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_shape_geometry",
+      "cpp_value": [
+        8,
+        8,
+        4
+      ],
+      "rust_value": [
+        8,
+        8,
+        4
+      ],
+      "cpp_type": "array",
+      "rust_type": "array",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": [
+          8,
+          8,
+          4
+        ],
+        "rust_declared": [
+          8,
+          8,
+          4
+        ],
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_tv_loss_weight_geometry",
+      "cpp_value": 10,
+      "rust_value": 10,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 10,
+        "rust_declared": 10,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_adagrad_bilagrid_optim",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_ppisp",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_param_type",
+      "cpp_value": "no_crf_no_vig",
+      "rust_value": "no_crf_no_vig",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "no_crf_no_vig",
+        "rust_declared": "no_crf_no_vig",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_exposure_from_exif",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_exposure_arithmetic_mean",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "apply_ppisp_before_bilagrid",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "apply_ppisp_before_color_space",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_adagrad_ppisp_optim",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_reg_exposure_mean",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_reg_color_mean",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_reg_vig_center",
+      "cpp_value": 0.02,
+      "rust_value": 0.02,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.02,
+        "rust_declared": 0.02,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_reg_vig_non_pos",
+      "cpp_value": 0.01,
+      "rust_value": 0.01,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.01,
+        "rust_declared": 0.01,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_reg_vig_channel_var",
+      "cpp_value": 0.1,
+      "rust_value": 0.1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.1,
+        "rust_declared": 0.1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_reg_crf_channel_var",
+      "cpp_value": 0.1,
+      "rust_value": 0.1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.1,
+        "rust_declared": 0.1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_adagrad_lr",
+      "cpp_value": 0.04,
+      "rust_value": 0.04,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.04,
+        "rust_declared": 0.04,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_adagrad_depth_lr",
+      "cpp_value": 0.04,
+      "rust_value": 0.04,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.04,
+        "rust_declared": 0.04,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_adagrad_normal_lr",
+      "cpp_value": 0.01,
+      "rust_value": 0.01,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.01,
+        "rust_declared": 0.01,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_adagrad_lr",
+      "cpp_value": 0.1,
+      "rust_value": 0.1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.1,
+        "rust_declared": 0.1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_lr",
+      "cpp_value": 0.002,
+      "rust_value": 0.002,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.002,
+        "rust_declared": 0.002,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_lr_final",
+      "cpp_value": 0.0001,
+      "rust_value": 0.0001,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0001,
+        "rust_declared": 0.0001,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_lr_warmup",
+      "cpp_value": 1000,
+      "rust_value": 1000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1000,
+        "rust_declared": 1000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_depth_lr",
+      "cpp_value": 0.002,
+      "rust_value": 0.002,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.002,
+        "rust_declared": 0.002,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_depth_lr_final",
+      "cpp_value": 0.0001,
+      "rust_value": 0.0001,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0001,
+        "rust_declared": 0.0001,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_depth_lr_warmup",
+      "cpp_value": 2000,
+      "rust_value": 2000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2000,
+        "rust_declared": 2000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_normal_lr",
+      "cpp_value": 0.0005,
+      "rust_value": 0.0005,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0005,
+        "rust_declared": 0.0005,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_normal_lr_final",
+      "cpp_value": 4e-05,
+      "rust_value": 4e-05,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 4e-05,
+        "rust_declared": 4e-05,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bilagrid_normal_lr_warmup",
+      "cpp_value": 2000,
+      "rust_value": 2000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2000,
+        "rust_declared": 2000,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_lr",
+      "cpp_value": 0.002,
+      "rust_value": 0.002,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.002,
+        "rust_declared": 0.002,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_lr_final",
+      "cpp_value": 2e-05,
+      "rust_value": 2e-05,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 2e-05,
+        "rust_declared": 2e-05,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "ppisp_lr_warmup",
+      "cpp_value": 500,
+      "rust_value": 500,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 500,
+        "rust_declared": 500,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "image_color_is_linear",
+      "cpp_value": null,
+      "rust_value": false,
+      "cpp_type": "null",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": false,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "image_color_transfer",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "image_color_gamut",
+      "cpp_value": null,
+      "rust_value": "Rec.709",
+      "cpp_type": "null",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": false,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "splat_color_is_linear",
+      "cpp_value": null,
+      "rust_value": false,
+      "cpp_type": "null",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": false,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "splat_color_transfer",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "splat_color_gamut",
+      "cpp_value": null,
+      "rust_value": "Rec.709",
+      "cpp_type": "null",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": false,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": true,
+      "value_status": "different",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "point_color_is_linear",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "point_color_transfer",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "point_color_gamut",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "cache_images",
+      "cpp_value": "disk",
+      "rust_value": "disk",
+      "cpp_type": "string",
+      "rust_type": "string",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": "disk",
+        "rust_declared": "disk",
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_batch_per_epoch",
+      "cpp_value": 800,
+      "rust_value": 800,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 800,
+        "rust_declared": 800,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "min_renders_per_refine",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "render_quantile",
+      "cpp_value": 0.1,
+      "rust_value": 0.1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.1,
+        "rust_declared": 0.1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_train_batch_size",
+      "cpp_value": -1,
+      "rust_value": -1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": -1,
+        "rust_declared": -1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "split_batch",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_fused_proj_bwd_optim",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "packed",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "quantization_level",
+      "cpp_value": 1,
+      "rust_value": 1,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 1,
+        "rust_declared": 1,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "bin_tile_size",
+      "cpp_value": 0,
+      "rust_value": 0,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0,
+        "rust_declared": 0,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "preallocate_splat_tensors",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "optimizer_offload",
+      "cpp_value": null,
+      "rust_value": null,
+      "cpp_type": "null",
+      "rust_type": "null",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_bvh",
+      "cpp_value": false,
+      "rust_value": false,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": false,
+        "rust_declared": false,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "means_lr",
+      "cpp_value": 0.000256,
+      "rust_value": 0.000256,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.000256,
+        "rust_declared": 0.000256,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "means_lr_final",
+      "cpp_value": 3.2e-06,
+      "rust_value": 3.2e-06,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 3.2e-06,
+        "rust_declared": 3.2e-06,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scales_lr",
+      "cpp_value": 0.02,
+      "rust_value": 0.02,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.02,
+        "rust_declared": 0.02,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "scales_lr_final",
+      "cpp_value": 0.005,
+      "rust_value": 0.005,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.005,
+        "rust_declared": 0.005,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "quats_lr",
+      "cpp_value": 0.0015,
+      "rust_value": 0.0015,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0015,
+        "rust_declared": 0.0015,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "opacities_lr",
+      "cpp_value": 0.025,
+      "rust_value": 0.025,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.025,
+        "rust_declared": 0.025,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "features_dc_lr",
+      "cpp_value": 0.005,
+      "rust_value": 0.005,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.005,
+        "rust_declared": 0.005,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "features_sh_lr",
+      "cpp_value": 0.00025,
+      "rust_value": 0.00025,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.00025,
+        "rust_declared": 0.00025,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "features_sb_lr",
+      "cpp_value": 0.0025,
+      "rust_value": 0.0025,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0025,
+        "rust_declared": 0.0025,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_dc_lr",
+      "cpp_value": 0.0025,
+      "rust_value": 0.0025,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0025,
+        "rust_declared": 0.0025,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "background_sh_lr",
+      "cpp_value": 0.0005,
+      "rust_value": 0.0005,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": 0.0005,
+        "rust_declared": 0.0005,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "max_steps",
+      "cpp_value": 30000,
+      "rust_value": 30000,
+      "cpp_type": "number",
+      "rust_type": "number",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": null,
+        "rust_declared": null,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": 0.0,
+        "relative": 0.0
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_scale_agnostic_mean",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    {
+      "field": "use_per_splat_bias_correction",
+      "cpp_value": true,
+      "rust_value": true,
+      "cpp_type": "bool",
+      "rust_type": "bool",
+      "missing": {
+        "cpp": false,
+        "rust": false
+      },
+      "type_match": true,
+      "defaults": {
+        "cpp_declared": true,
+        "rust_declared": true,
+        "different": false
+      },
+      "default_difference": false,
+      "provenance_difference": true,
+      "numeric_difference": {
+        "different": false,
+        "absolute": null,
+        "relative": null
+      },
+      "value_difference": false,
+      "value_status": "equal",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    }
+  ]
+}

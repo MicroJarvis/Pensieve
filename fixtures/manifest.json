@@ -10,8 +10,8 @@
     },
     {
       "path": "ae0102/effective-config-ledger.json",
-      "bytes": 716911,
-      "sha256": "f72bde00ff4b5b8fc53352b716359fd104173840d66e335ff7b62623c9133d4a"
+      "bytes": 1569741,
+      "sha256": "039bbfbba8f45756e4d9eabc5d26a1f03963c1f7cda890f7792be5a69ccbb8a4"
     },
     {
       "path": "ae0102/effective-config.json",
@@ -25,8 +25,8 @@
     },
     {
       "path": "ae0102/identity.json",
-      "bytes": 1446,
-      "sha256": "937c71bb128219f38bdb2646a27fadd4ae47c35a02ec691fd50078ac7d545d11"
+      "bytes": 3235,
+      "sha256": "3770607f99df532dc480e303dcc12b5b2151de438a3c7031c69f94bca752fb24"
     },
     {
       "path": "ae0102/initial-ply.json",
@@ -45,8 +45,8 @@
     },
     {
       "path": "ae0102/protocol.json",
-      "bytes": 2610,
-      "sha256": "bd76bad3cb075c3730c5ba39d4fb01c5facb357c796f9d85f7a5796770834759"
+      "bytes": 22140,
+      "sha256": "1cba61cd1894ca2cb852cae1a97f5f67b26cb0aae45a402ef3417a0618c4101f"
     },
     {
       "path": "ae0102/split-manifest.json",
@@ -1642,6 +1642,26 @@
       "path": "train-plan/strategy-v2/separate-horizons.plan.json",
       "bytes": 35392,
       "sha256": "62fa9ceaf08374d1712fa16a9d10a2b9fbc81d19bcdb8356fb0c8a0eba727f44"
+    },
+    {
+      "path": "ae0102/effective-config-comparison.json",
+      "bytes": 175138,
+      "sha256": "d77ff24639bd19dfc0b0552c09f3d8c1e05ac268ec3777f4930582434fbe6bf4"
+    },
+    {
+      "path": "ae0102/effective-config-cpp.json",
+      "bytes": 7762,
+      "sha256": "2c2be5a84be47ce4252ca4df6588f3af4807b749c86c1302dedbaa4d60cdf9ab"
+    },
+    {
+      "path": "ae0102/effective-config-rust.json",
+      "bytes": 7687,
+      "sha256": "73701abc604531e6fe762e2d85bce99d2090f786613e1e5e9fc8ce9a1f5d2b8e"
+    },
+    {
+      "path": "ae0102/recomputation-evidence.json",
+      "bytes": 3447,
+      "sha256": "e06df1f4a2792d6c7329760ebf60bf43324d94e8a663aaa0b48bb22e088c2c0f"
     }
   ]
 }

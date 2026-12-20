@@ -16,6 +16,18 @@ Issue #84 freezes the shared recipe and effective configuration before later tra
 
 The complete identity record is [`identity.json`](../../fixtures/ae0102/identity.json). The seed identity is the SHA-256 of canonical `{"seed":42}` and is recorded with the C++ seed source.
 
+## Repair baseline and independent runtime exports
+
+The repair started from Rust commit `9a2af531fa0fbe241910d50c3242e9e577bd422b` with a clean worktree. The previous AE-01/02 commits `143448a1ebf9986e5bac535aeb8ea762a2dc8642` and `9a2af531fa0fbe241910d50c3242e9e577bd422b` remain in the branch history.
+
+`tools/ae0102/generate.py` now requires separate runtime export inputs for both sides. It checks the pinned checkout with `git -C <reference> rev-parse HEAD` and exits before writing generated artifacts when the result differs from `9a24f09927944a795e7ba1bd8243a625bf419479`.
+
+The C++ capture came from `identity/cpp/config.json`, emitted by the pinned C++ training binary. Its raw output SHA-256 is `996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a`, and the binary SHA-256 is `80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc`. The Rust capture came from the runtime report JSON line in `identity/report.txt`, emitted by the Rust configured train entry point. Its raw output SHA-256 is `25531bdb8fe666f9d42890fd2b18f504a92771004d1f051b4f8a15360f0cdedb`, and the binary SHA-256 is `05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09`.
+
+The canonical side outputs are [`effective-config-cpp.json`](../../fixtures/ae0102/effective-config-cpp.json) and [`effective-config-rust.json`](../../fixtures/ae0102/effective-config-rust.json). [`effective-config-comparison.json`](../../fixtures/ae0102/effective-config-comparison.json) contains one typed record for each of the 251 protocol fields. The comparison found 0 missing fields, 7 type mismatches, 0 default-value mismatches, 251 provenance differences between the two runtime source paths, 0 numeric differences, and 10 runtime value differences. Raw export envelope keys `preset` and `schema_version` are recorded as ignored extras, while protocol unknown fields remain empty.
+
+Each ledger field now carries its C++ and Rust runtime consumer, source file and line evidence, output hash, and reference HEAD. The report records each runtime value discrepancy with those source locations in the protocol artifact. The comparison uses the side-specific outputs and does not copy values from a shared effective-config object.
+
 ## Frozen values
 
 | Value | Frozen result | Evidence |
@@ -36,9 +48,9 @@ The generated initial PLY is binary little-endian XYZ/RGB. Its SHA-256 is `7e325
 
 ## Effective configuration coverage
 
-[`effective-config.json`](../../fixtures/ae0102/effective-config.json) contains exactly 251 flat fields. [`effective-config-ledger.json`](../../fixtures/ae0102/effective-config-ledger.json) binds every field to its C++ declaration line, C++ read sites, and a Rust owner or source read. The ledger records 251 of 251 fields, 100 percent coverage, and zero unknown or missing fields.
+[`effective-config.json`](../../fixtures/ae0102/effective-config.json) contains the 251-field frozen recipe. The side-specific runtime outputs and [`effective-config-ledger.json`](../../fixtures/ae0102/effective-config-ledger.json) bind every field to its C++ declaration line, C++ read sites, Rust consumer, runtime export provenance, output hashes, and reference HEAD. The ledger records 251 of 251 fields, 100 percent coverage, and zero unknown or missing fields.
 
-The field comparison is equal for every field in the frozen profile. The protocol retains two semantic source details. `scale_init` has a declared default of `0.35` and a consumer fallback of `0.5`, but this recipe carries the explicit `0.35`. `opacity_init` is declared as null and its consumer fallback resolves it to `0.1`.
+The runtime comparison keeps values and provenance separate. The protocol retains two semantic source details. `scale_init` has a declared default of `0.35` and a consumer fallback of `0.5`, but this recipe carries the explicit `0.35`. `opacity_init` is declared as null and its consumer fallback resolves it to `0.1`. The 10 observed runtime value discrepancies are preserved in the protocol's `runtime_discrepancies` list with exact C++ and Rust evidence locations.
 
 ## Event dictionary and state summaries
 
@@ -51,7 +63,7 @@ The field comparison is equal for every field in the frozen profile. The protoco
 The following commands were run in this worktree.
 
 ```text
-python3 tools/ae0102/generate.py --dataset <Truck dataset> --reference <pinned Spirula Studio checkout> --workspace . --out fixtures/ae0102 --cpp-binary <pinned C++ binary> --rust-binary target/release/spirula
+python3 tools/ae0102/generate.py --dataset <Truck dataset> --reference <pinned Spirula Studio checkout> --workspace . --out fixtures/ae0102 --cpp-binary <pinned C++ binary> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ export command>' --rust-export-command '<recorded Rust export command>'
 exit 0
 
 cargo build --locked --release -p spirula-cli --bin spirula
@@ -60,17 +72,25 @@ exit 0
 cargo test -p spirula-io --test ae0102_reference
 3 passed, 0 failed
 
+python3 -m unittest tools/ae0102/test_generate.py
+2 passed, 0 failed
+
+python3 tools/ae0102/generate.py --dataset /tmp --reference . --workspace . --out /tmp/ae0102-head-mismatch --cpp-export /tmp/missing-cpp --rust-export /tmp/missing-rust --cpp-export-command 'cpp export' --rust-export-command 'rust export'
+exit 1
+reference HEAD mismatch: expected 9a24f09927944a795e7ba1bd8243a625bf419479, got 9a2af531fa0fbe241910d50c3242e9e577bd422b
+
 cargo run -p spirula-xtask -- fixtures
-fixtures: ok (328 files verified; 13 format checks)
+fixtures: ok (332 files verified; 13 format checks)
 
 cargo run -p spirula-xtask -- verify
-verify: ok (8 checks passed in 263.1s)
+reference baseline: skipped (no default checkout; parity unverified)
+verify: ok (8 checks passed in 187.7s)
 ```
 
-The full workspace verification command is run before the candidate commit. No long training or GPU task is part of AE-01/02.
+The full workspace verification command is run before the candidate commit. No long training or GPU task is part of AE-01/02. The final candidate and publication SHAs are recorded below after the normal push and local/remote comparison.
 
 ## Worktree state at report capture
 
 The worktree started clean at the baseline above. The final candidate changes are limited to the AE-01/02 generator, fixture bundle, fixture manifest entry set, focused test, and the synchronized project, phase, capability, and root documentation links. No existing source implementation or unrelated phase artifact was changed. The final commit, push result, and local/remote SHA comparison are recorded here after publication.
 
-The candidate content commit `143448a1ebf9986e5bac535aeb8ea762a2dc8642` was pushed normally to `origin/sukie91/ae0102-reference`. The remote branch initially resolved to the same full SHA. A follow-up documentation commit contains this publication note and is pushed normally after the note is added. The final branch SHA is reported with the task completion message after the follow-up push.
+The repair candidate commit and final publication commit are recorded after the verification and push steps. Both use a normal push to `origin/sukie91/ae0102-reference`, followed by a full local and remote SHA comparison.

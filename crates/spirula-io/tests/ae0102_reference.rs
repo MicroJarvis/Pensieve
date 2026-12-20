@@ -58,15 +58,68 @@ fn ae0102_protocol_has_complete_field_coverage_and_no_unknowns() {
         );
         assert_eq!(field["value"], config[name]);
         assert!(!field["cpp_reads"].as_array().unwrap().is_empty());
+        assert!(
+            field["cpp_runtime_value"].is_null()
+                || field["cpp_runtime_value"].is_string()
+                || field["cpp_runtime_value"].is_boolean()
+                || field["cpp_runtime_value"].is_number()
+                || field["cpp_runtime_value"].is_array()
+        );
+        assert!(
+            field["rust_runtime_value"].is_null()
+                || field["rust_runtime_value"].is_string()
+                || field["rust_runtime_value"].is_boolean()
+                || field["rust_runtime_value"].is_number()
+                || field["rust_runtime_value"].is_array()
+        );
+        for side in ["cpp", "rust"] {
+            let provenance = &field["runtime_provenance"][side];
+            assert_eq!(provenance["reference_head"].as_str().unwrap().len(), 40);
+            assert_eq!(provenance["output_sha256"].as_str().unwrap().len(), 64);
+            assert!(!provenance["sources"].as_array().unwrap().is_empty());
+            assert!(
+                provenance["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|source| {
+                        source["path"].as_str().is_some()
+                            && source["line"].as_u64().unwrap_or(0) > 0
+                    })
+            );
+        }
     }
     assert_eq!(names.len(), config.as_object().unwrap().len());
 
+    let cpp = json("effective-config-cpp.json");
+    let rust = json("effective-config-rust.json");
+    assert_eq!(cpp.as_object().unwrap().len(), 251);
+    assert_eq!(rust.as_object().unwrap().len(), 251);
     let comparisons = ledger["comparison"].as_array().unwrap();
     assert_eq!(comparisons.len(), 251);
-    assert!(
-        comparisons.iter().all(|entry| {
-            entry["status"] == "equal" && entry["cpp_value"] == entry["rust_value"]
-        })
+    assert!(comparisons.iter().all(|entry| {
+        let field = entry["field"].as_str().unwrap();
+        entry["missing"]["cpp"] == false
+            && entry["missing"]["rust"] == false
+            && entry["cpp_value"] == cpp[field]
+            && entry["rust_value"] == rust[field]
+            && entry["reference_head"].as_str().unwrap().len() == 40
+    }));
+    assert_eq!(ledger["comparison_summary"]["fields"], 251);
+    assert_eq!(ledger["comparison_summary"]["missing_fields"], 0);
+    assert_eq!(ledger["comparison_summary"]["numeric_differences"], 0);
+    assert_eq!(ledger["comparison_summary"]["default_differences"], 0);
+
+    let comparison = json("effective-config-comparison.json");
+    assert_eq!(comparison["field_count"], 251);
+    assert_eq!(comparison["unknown_fields"], Value::Array(Vec::new()));
+    assert_eq!(
+        comparison["export_extras"]["cpp"],
+        serde_json::json!(["preset"])
+    );
+    assert_eq!(
+        comparison["export_extras"]["rust"],
+        serde_json::json!(["schema_version"])
     );
 }
 
@@ -149,6 +202,17 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
     );
     assert_eq!(identity["reference"]["commit"].as_str().unwrap().len(), 40);
     assert_eq!(identity["rust"]["commit"].as_str().unwrap().len(), 40);
+    for side in ["cpp", "rust"] {
+        let export = &identity["effective_config_exports"][side];
+        assert_eq!(export["reference_head"].as_str().unwrap().len(), 40);
+        assert_eq!(export["binary_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(export["raw_output_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            export["canonical_output_sha256"].as_str().unwrap().len(),
+            64
+        );
+        assert!(!export["command"].as_str().unwrap().is_empty());
+    }
 
     let events = json("event-dictionary.json");
     assert_eq!(events["unknown_fields"], Value::Array(Vec::new()));

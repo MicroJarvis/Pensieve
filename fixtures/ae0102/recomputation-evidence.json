@@ -2,6 +2,8 @@
   "schema": "spirula.ae0102.offline-recomputation.v1",
   "mode": "offline byte and JSON recomputation",
   "commands": [
+    "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/release/spirula train 3dgs --data /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --num-iterations 30000 --max-steps 30000 --steps-per-save 2000 --eval-mode interval --eval-interval 8 --disable-viewer true --output-dir-prefix /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity --output-dir-name cpp",
+    "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/target/release/spirula train --dataset /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --config /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/config.json --steps 30000 --seed 42 --eval-mode interval --eval-interval 8 --memory-budget-mib 4096",
     "cargo test -p spirula-io --test ae0102_reference",
     "cargo run -p spirula-xtask -- fixtures",
     "cargo run -p spirula-xtask -- verify"
@@ -42,6 +44,38 @@
       "name": "effective_field_coverage",
       "value": 251,
       "expected": 251,
+      "status": "pass"
+    },
+    {
+      "name": "reference_head",
+      "value": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "expected": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "status": "pass"
+    },
+    {
+      "name": "runtime_export_fields",
+      "value": 251,
+      "expected": 251,
+      "status": "pass"
+    },
+    {
+      "name": "runtime_export_unknown_fields",
+      "value": {
+        "cpp": [
+          "preset"
+        ],
+        "rust": [
+          "schema_version"
+        ]
+      },
+      "expected": {
+        "cpp": [
+          "preset"
+        ],
+        "rust": [
+          "schema_version"
+        ]
+      },
       "status": "pass"
     },
     {

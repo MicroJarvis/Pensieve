@@ -6,8 +6,8 @@
     "source_root": "pinned reference checkout"
   },
   "rust": {
-    "commit": "583aa14d87ce2064ef46221c13f8c8f3921fce02",
-    "tree": "91d8289e73c61c76108c590ca36ce32f05b11992"
+    "commit": "9a2af531fa0fbe241910d50c3242e9e577bd422b",
+    "tree": "167903f6be675e96b9bc3e4c97f277a8ddf77333"
   },
   "input_inventory_sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
   "effective_config_sha256": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
@@ -15,6 +15,24 @@
   "split_manifest_sha256": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
   "initial_ply_sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
   "initial_ply_manifest_sha256": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
+  "effective_config_exports": {
+    "cpp": {
+      "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/release/spirula train 3dgs --data /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --num-iterations 30000 --max-steps 30000 --steps-per-save 2000 --eval-mode interval --eval-interval 8 --disable-viewer true --output-dir-prefix /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity --output-dir-name cpp",
+      "binary_sha256": "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "raw_output_sha256": "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a",
+      "canonical_output": "effective-config-cpp.json",
+      "canonical_output_sha256": "2c2be5a84be47ce4252ca4df6588f3af4807b749c86c1302dedbaa4d60cdf9ab"
+    },
+    "rust": {
+      "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/target/release/spirula train --dataset /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --config /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/config.json --steps 30000 --seed 42 --eval-mode interval --eval-interval 8 --memory-budget-mib 4096",
+      "binary_sha256": "05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "raw_output_sha256": "25531bdb8fe666f9d42890fd2b18f504a92771004d1f051b4f8a15360f0cdedb",
+      "canonical_output": "effective-config-rust.json",
+      "canonical_output_sha256": "73701abc604531e6fe762e2d85bce99d2090f786613e1e5e9fc8ce9a1f5d2b8e"
+    }
+  },
   "seed": {
     "value": 42,
     "source": "src/app/TrainerCore.cpp:232",
