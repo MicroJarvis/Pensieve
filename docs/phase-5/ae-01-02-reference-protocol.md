@@ -84,7 +84,7 @@ fixtures: ok (332 files verified; 13 format checks)
 
 cargo run -p spirula-xtask -- verify
 reference baseline: skipped (no default checkout; parity unverified)
-verify: ok (8 checks passed in 187.7s)
+verify: ok (8 checks passed in 190.0s)
 ```
 
 The full workspace verification command is run before the candidate commit. No long training or GPU task is part of AE-01/02. The final candidate and publication SHAs are recorded below after the normal push and local/remote comparison.
@@ -93,4 +93,4 @@ The full workspace verification command is run before the candidate commit. No l
 
 The worktree started clean at the baseline above. The final candidate changes are limited to the AE-01/02 generator, fixture bundle, fixture manifest entry set, focused test, and the synchronized project, phase, capability, and root documentation links. No existing source implementation or unrelated phase artifact was changed. The final commit, push result, and local/remote SHA comparison are recorded here after publication.
 
-The repair candidate commit and final publication commit are recorded after the verification and push steps. Both use a normal push to `origin/sukie91/ae0102-reference`, followed by a full local and remote SHA comparison.
+The repair candidate commit is `10803f2f00435a7a222610f351dfb8971e84d77b`. It contains the generator repair, independent export artifacts, typed comparison, focused tests, fixture manifest update, and this report's repair evidence. The final publication commit is recorded after this report update, and both commits use a normal push to `origin/sukie91/ae0102-reference` followed by a full local and remote SHA comparison.
