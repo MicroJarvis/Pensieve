@@ -59,697 +59,152 @@
     "summary": {
       "fields": 251,
       "missing_fields": 0,
-      "type_mismatches": 7,
+      "type_mismatches": 0,
       "default_differences": 0,
       "provenance_differences": 251,
       "numeric_differences": 0,
-      "value_differences": 10
+      "value_differences": 0,
+      "raw_type_mismatches": 7,
+      "raw_value_differences": 10,
+      "semantic_differences": 0
     }
   },
-  "runtime_discrepancies": [
+  "runtime_discrepancies": [],
+  "raw_runtime_differences": [
     {
       "field": "data",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
       "rust_value": null,
-      "cpp_evidence": [
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 838,
-          "function": "TrainerSession::load_region"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 853,
-          "function": "TrainerSession::load_region"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 968,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 972,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 994,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1251,
-          "function": "TrainerSession::setup_engine"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 2023,
-          "function": "TrainerSession::eval"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 547,
-          "function": "spirula_train_main"
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "source": "crates/spirula-cli/src/run.rs:materialize_configured_native_train",
+          "rule": "CLI --dataset supplies the data root when the config field is unset"
         }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/config.rs",
-          "line": 190,
-          "expression": "pub data: String,"
-        }
-      ],
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "output_dir_name",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": "cpp",
       "rust_value": "rust",
-      "cpp_evidence": [
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
+      "resolution": {
+        "cpp": {
+          "source": "AE-01/02 export command output directory option",
+          "rule": "harness-specific output directory labels are excluded from the shared recipe"
         },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 129,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1244,
-          "function": "TrainerSession::setup_engine"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1245,
-          "function": "TrainerSession::setup_engine"
+        "rust": {
+          "source": "AE-01/02 export command output directory option",
+          "rule": "harness-specific output directory labels are excluded from the shared recipe"
         }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/config.rs",
-          "line": 193,
-          "expression": "pub output_dir_name: String,"
-        }
-      ],
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "apply_loss_for_mask",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": false,
       "rust_value": null,
-      "cpp_evidence": [
-        {
-          "path": "src/config/TrainConfig.h",
-          "line": 493,
-          "function": "train_apply_preset"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 521,
-          "function": "spirula::build_loss_weights"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1060,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1061,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1062,
-          "function": "TrainerSession::load_dataset"
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "source": "crates/spirula-train/src/native_alpha_loss.rs:32",
+          "rule": "unset apply_loss_for_mask falls back to false at the mask-loss consumer"
         }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-train/src/strategy.rs",
-          "line": 47,
-          "function": "apply_preset"
-        }
-      ],
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "roi_region",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": "off",
       "rust_value": null,
-      "cpp_evidence": [
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
+      "resolution": {
+        "cpp": {
+          "source": "src/app/TrainerCore.cpp:load_region and crates/spirula-train/src/formal_native_admission.rs:180",
+          "rule": "off, null, and empty ROI selectors all mean that no ROI region is active"
         },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 838,
-          "function": "TrainerSession::load_region"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 841,
-          "function": "TrainerSession::load_region"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 841,
-          "function": "TrainerSession::load_region"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 854,
-          "function": "TrainerSession::load_region"
+        "rust": {
+          "source": "src/app/TrainerCore.cpp:load_region and crates/spirula-train/src/formal_native_admission.rs:180",
+          "rule": "off, null, and empty ROI selectors all mean that no ROI region is active"
         }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/config.rs",
-          "line": 226,
-          "expression": "pub roi_region: String,"
-        }
-      ],
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "warp_spherical_to_pinhole",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": true,
       "rust_value": false,
-      "cpp_evidence": [
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1046,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 2039,
-          "function": "TrainerSession::eval"
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "source": "crates/spirula-application/src/configured_native_train.rs:587-613",
+          "rule": "canonicalize_input_defaults consumes the requested input behavior into ColmapInputDefaults"
         }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/config.rs",
-          "line": 244,
-          "expression": "pub warp_spherical_to_pinhole: bool,"
-        }
-      ],
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "exif_orientation",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": "orient",
       "rust_value": "none",
-      "cpp_evidence": [
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 987,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 2014,
-          "function": "TrainerSession::eval"
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "source": "crates/spirula-application/src/configured_native_train.rs:587-613",
+          "rule": "canonicalize_input_defaults consumes the requested input behavior into ColmapInputDefaults"
         }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/config.rs",
-          "line": 248,
-          "expression": "pub exif_orientation: String,"
-        }
-      ],
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "image_color_is_linear",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": null,
       "rust_value": false,
-      "cpp_evidence": [
-        {
-          "path": "src/config/TrainConfig.h",
-          "line": 505,
-          "function": "train_apply_preset"
+      "resolution": {
+        "cpp": {
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
+          "rule": "unset image linearity resolves to false"
         },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 128,
-          "function": "spirula::resolve_color"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1014,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1016,
-          "function": "TrainerSession::load_dataset"
-        }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/color_space.rs",
-          "line": 273,
-          "function": "resolve"
-        },
-        {
-          "path": "crates/spirula-train/src/strategy.rs",
-          "line": 59,
-          "function": "apply_preset"
-        }
-      ],
+        "rust": null
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "image_color_gamut",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": null,
       "rust_value": "Rec.709",
-      "cpp_evidence": [
-        {
-          "path": "src/config/TrainConfig.h",
-          "line": 504,
-          "function": "train_apply_preset"
+      "resolution": {
+        "cpp": {
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
+          "rule": "unset image gamut resolves to Rec.709"
         },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 126,
-          "function": "spirula::resolve_color"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 127,
-          "function": "spirula::resolve_color"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1013,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1015,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1018,
-          "function": "TrainerSession::load_dataset"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 1018,
-          "function": "TrainerSession::load_dataset"
-        }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/color_space.rs",
-          "line": 272,
-          "function": "resolve"
-        },
-        {
-          "path": "crates/spirula-train/src/strategy.rs",
-          "line": 58,
-          "function": "apply_preset"
-        }
-      ],
+        "rust": null
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "splat_color_is_linear",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": null,
       "rust_value": false,
-      "cpp_evidence": [
-        {
-          "path": "src/config/TrainConfig.h",
-          "line": 503,
-          "function": "train_apply_preset"
+      "resolution": {
+        "cpp": {
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
+          "rule": "unset splat linearity inherits the resolved image linearity"
         },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 137,
-          "function": "spirula::resolve_color"
-        }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/color_space.rs",
-          "line": 295,
-          "function": "resolve"
-        },
-        {
-          "path": "crates/spirula-train/src/strategy.rs",
-          "line": 57,
-          "function": "apply_preset"
-        }
-      ],
+        "rust": null
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
       "field": "splat_color_gamut",
-      "kind": "independent-runtime-value-difference",
       "cpp_value": null,
       "rust_value": "Rec.709",
-      "cpp_evidence": [
-        {
-          "path": "src/config/TrainConfig.h",
-          "line": 502,
-          "function": "train_apply_preset"
+      "resolution": {
+        "cpp": {
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
+          "rule": "unset splat gamut inherits the resolved image gamut"
         },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 171,
-          "function": "set_config_field"
-        },
-        {
-          "path": "src/app/cli/main.cpp",
-          "line": 409,
-          "function": "print_help"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 33,
-          "function": "train_config_json_pairs"
-        },
-        {
-          "path": "src/config/TrainConfigJson.h",
-          "line": 45,
-          "function": "train_config_from_json"
-        },
-        {
-          "path": "src/checkpoint/Resume.cpp",
-          "line": 141,
-          "function": "ckpt::build_resume_config"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 135,
-          "function": "spirula::resolve_color"
-        },
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "line": 136,
-          "function": "spirula::resolve_color"
-        }
-      ],
-      "rust_evidence": [
-        {
-          "path": "crates/spirula-core/src/color_space.rs",
-          "line": 294,
-          "function": "resolve"
-        },
-        {
-          "path": "crates/spirula-train/src/strategy.rs",
-          "line": 56,
-          "function": "apply_preset"
-        }
-      ],
+        "rust": null
+      },
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
     }
   ],

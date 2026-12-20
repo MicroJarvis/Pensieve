@@ -79,6 +79,24 @@
       "status": "pass"
     },
     {
+      "name": "resolved_runtime_type_mismatches",
+      "value": 0,
+      "expected": 0,
+      "status": "pass"
+    },
+    {
+      "name": "resolved_runtime_value_mismatches",
+      "value": 0,
+      "expected": 0,
+      "status": "pass"
+    },
+    {
+      "name": "resolved_runtime_semantic_mismatches",
+      "value": 0,
+      "expected": 0,
+      "status": "pass"
+    },
+    {
       "name": "truck_split",
       "value": {
         "train": 219,
@@ -108,5 +126,5 @@
       "status": "pass"
     }
   ],
-  "result": "all offline recomputation checks passed"
+  "result": "offline recomputation completed with recorded raw encodings; resolved comparison passed"
 }

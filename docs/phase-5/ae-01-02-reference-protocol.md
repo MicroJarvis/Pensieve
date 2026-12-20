@@ -6,8 +6,8 @@ Issue #84 freezes the shared recipe and effective configuration before later tra
 
 | Item | Identity |
 | --- | --- |
-| Rust baseline commit | `583aa14d87ce2064ef46221c13f8c8f3921fce02` |
-| Rust source tree | `91d8289e73c61c76108c590ca36ce32f05b11992` |
+| Rust baseline commit | `5047be9acdf5df5e8fa70e8239911b446208daa2` |
+| Rust source tree | `c0e12a9e60635a51d9f0592e5c1d91bcb6329617` |
 | Worktree branch | `sukie91/ae0102-reference` |
 | C++ reference commit | `9a24f09927944a795e7ba1bd8243a625bf419479` |
 | C++ reference tree | `f051b7b06f0447c26b823a73591024b94fe43a88` |
@@ -18,15 +18,15 @@ The complete identity record is [`identity.json`](../../fixtures/ae0102/identity
 
 ## Repair baseline and independent runtime exports
 
-The repair started from Rust commit `9a2af531fa0fbe241910d50c3242e9e577bd422b` with a clean worktree. The previous AE-01/02 commits `143448a1ebf9986e5bac535aeb8ea762a2dc8642` and `9a2af531fa0fbe241910d50c3242e9e577bd422b` remain in the branch history.
+The repair started from Rust commit `5047be9acdf5df5e8fa70e8239911b446208daa2` with a clean worktree. The previous AE-01/02 repair and publication commits remain in the branch history.
 
 `tools/ae0102/generate.py` now requires separate runtime export inputs for both sides. It checks the pinned checkout with `git -C <reference> rev-parse HEAD` and exits before writing generated artifacts when the result differs from `9a24f09927944a795e7ba1bd8243a625bf419479`.
 
 The C++ capture came from `identity/cpp/config.json`, emitted by the pinned C++ training binary. Its raw output SHA-256 is `996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a`, and the binary SHA-256 is `80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc`. The Rust capture came from the runtime report JSON line in `identity/report.txt`, emitted by the Rust configured train entry point. Its raw output SHA-256 is `25531bdb8fe666f9d42890fd2b18f504a92771004d1f051b4f8a15360f0cdedb`, and the binary SHA-256 is `05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09`.
 
-The canonical side outputs are [`effective-config-cpp.json`](../../fixtures/ae0102/effective-config-cpp.json) and [`effective-config-rust.json`](../../fixtures/ae0102/effective-config-rust.json). [`effective-config-comparison.json`](../../fixtures/ae0102/effective-config-comparison.json) contains one typed record for each of the 251 protocol fields. The comparison found 0 missing fields, 7 type mismatches, 0 default-value mismatches, 251 provenance differences between the two runtime source paths, 0 numeric differences, and 10 runtime value differences. Raw export envelope keys `preset` and `schema_version` are recorded as ignored extras, while protocol unknown fields remain empty.
+The canonical side outputs are [`effective-config-cpp.json`](../../fixtures/ae0102/effective-config-cpp.json) and [`effective-config-rust.json`](../../fixtures/ae0102/effective-config-rust.json). [`effective-config-comparison.json`](../../fixtures/ae0102/effective-config-comparison.json) contains one typed record for each of the 251 protocol fields. The resolved comparison found 0 missing fields, 0 type mismatches, 0 default-value mismatches, 251 provenance differences between the two runtime source paths, 0 numeric differences, 0 value differences, and 0 semantic differences. The independent raw exports contain 7 type and 10 value encoding differences, all recorded with side-specific resolution evidence. Raw export envelope keys `preset` and `schema_version` are recorded as ignored extras, while protocol unknown fields remain empty.
 
-Each ledger field now carries its C++ and Rust runtime consumer, source file and line evidence, output hash, and reference HEAD. The report records each runtime value discrepancy with those source locations in the protocol artifact. The comparison uses the side-specific outputs and does not copy values from a shared effective-config object.
+Each ledger field now carries its C++ and Rust runtime consumer, source file and line evidence, output hash, and reference HEAD. The report records each raw runtime encoding difference and its side-specific fallback or canonicalization rule in the protocol artifact. The comparison resolves each side independently from its own runtime export.
 
 ## Frozen values
 
@@ -50,13 +50,13 @@ The generated initial PLY is binary little-endian XYZ/RGB. Its SHA-256 is `7e325
 
 [`effective-config.json`](../../fixtures/ae0102/effective-config.json) contains the 251-field frozen recipe. The side-specific runtime outputs and [`effective-config-ledger.json`](../../fixtures/ae0102/effective-config-ledger.json) bind every field to its C++ declaration line, C++ read sites, Rust consumer, runtime export provenance, output hashes, and reference HEAD. The ledger records 251 of 251 fields, 100 percent coverage, and zero unknown or missing fields.
 
-The runtime comparison keeps values and provenance separate. The protocol retains two semantic source details. `scale_init` has a declared default of `0.35` and a consumer fallback of `0.5`, but this recipe carries the explicit `0.35`. `opacity_init` is declared as null and its consumer fallback resolves it to `0.1`. The 10 observed runtime value discrepancies are preserved in the protocol's `runtime_discrepancies` list with exact C++ and Rust evidence locations.
+The runtime comparison keeps raw values, resolved values, and provenance separate. The protocol resolves the Truck dataset path from the Rust `--dataset` input, applies false for an unset mask-loss flag, treats `off` and null ROI selectors as inactive, restores the requested spherical warp and EXIF orientation consumed by Rust input canonicalization, and resolves color inheritance to Rec.709 and false. `scale_init` has a declared default of `0.35` and a consumer fallback of `0.5`, but this recipe carries the explicit `0.35`. `opacity_init` is declared as null and its consumer fallback resolves it to `0.1`. The 10 raw runtime value discrepancies and 7 raw type discrepancies are preserved in `raw_runtime_differences` and each typed comparison record with exact evidence locations.
 
 ## Event dictionary and state summaries
 
 [`event-dictionary.json`](../../fixtures/ae0102/event-dictionary.json) defines the nine normalized event variants and maps C++ `TrainingStarted`, `Progress`, `EvaluationFinished`, `ExportFinished`, and `Canceled` to the shared names. [`state-summary.json`](../../fixtures/ae0102/state-summary.json) binds the initial model count, camera projection summary, and existing step 0/1 count observations without starting a new training or GPU task.
 
-[`recomputation-evidence.json`](../../fixtures/ae0102/recomputation-evidence.json) records the offline hash, count, split, dimension, coverage, and seed checks. The focused Rust test independently recomputes the fixture hashes and validates the same protocol values.
+[`recomputation-evidence.json`](../../fixtures/ae0102/recomputation-evidence.json) records the offline hash, count, split, dimension, coverage, seed, and resolved comparison checks. Its result states that raw encodings were recorded and the resolved comparison passed. The focused Rust test independently recomputes the fixture hashes and asserts zero resolved type, value, and semantic mismatches.
 
 ## Commands and outputs
 
@@ -73,7 +73,7 @@ cargo test -p spirula-io --test ae0102_reference
 3 passed, 0 failed
 
 python3 -m unittest tools/ae0102/test_generate.py
-2 passed, 0 failed
+3 passed, 0 failed
 
 python3 tools/ae0102/generate.py --dataset /tmp --reference . --workspace . --out /tmp/ae0102-head-mismatch --cpp-export /tmp/missing-cpp --rust-export /tmp/missing-rust --cpp-export-command 'cpp export' --rust-export-command 'rust export'
 exit 1
@@ -93,4 +93,4 @@ The full workspace verification command is run before the candidate commit. No l
 
 The worktree started clean at the baseline above. The final candidate changes are limited to the AE-01/02 generator, fixture bundle, fixture manifest entry set, focused test, and the synchronized project, phase, capability, and root documentation links. No existing source implementation or unrelated phase artifact was changed. The final commit, push result, and local/remote SHA comparison are recorded here after publication.
 
-The repair candidate commit is `10803f2f00435a7a222610f351dfb8971e84d77b`. It contains the generator repair, independent export artifacts, typed comparison, focused tests, fixture manifest update, and this report's repair evidence. The pushed publication commit before this final report note is `254ca7945e5eec1b35e48ba4b7c6da9ec578ac8c`, with local and remote full SHAs equal. This note is a docs-only follow-up, and its full branch SHA is supplied with task completion after the normal push and equality check.
+The repair candidate commit and publication SHA are recorded after the focused and workspace verification commands complete. The final note includes the complete local and origin SHA values, report path, test results, and worktree state.

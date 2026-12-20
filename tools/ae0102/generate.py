@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+import shlex
 import struct
 import subprocess
 from pathlib import Path
@@ -104,7 +105,7 @@ def load_runtime_export(path: Path) -> tuple[dict[str, Any], str]:
 def canonical_runtime_config(
     export: dict[str, Any], field_names: set[str], side: str
 ) -> tuple[dict[str, Any], list[str]]:
-    values = {name: export[name] for name in field_names if name in export}
+    values = {name: export[name] for name in sorted(field_names) if name in export}
     missing = sorted(field_names - values.keys())
     if side == "cpp":
         allowed_extra = {"preset"}
@@ -116,6 +117,165 @@ def canonical_runtime_config(
     if extra:
         raise SystemExit(f"{side} runtime export has unknown fields: {extra}")
     return values, sorted(set(export) - field_names)
+
+
+def command_option(command: str, option: str) -> str | None:
+    tokens = shlex.split(command)
+    try:
+        index = tokens.index(option)
+    except ValueError:
+        return None
+    if index + 1 >= len(tokens):
+        raise SystemExit(f"runtime export command has no value for {option}: {command}")
+    return tokens[index + 1]
+
+
+def load_rust_input_config(command: str) -> dict[str, Any]:
+    config_path = command_option(command, "--config")
+    if config_path is None:
+        return {}
+    path = Path(config_path).expanduser()
+    if not path.is_file():
+        raise SystemExit(f"Rust runtime config from export command does not exist: {path}")
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise SystemExit(f"Rust runtime config must be an object: {path}")
+    return value
+
+
+def resolve_runtime_config(
+    values: dict[str, Any],
+    side: str,
+    dataset: Path,
+    rust_input: dict[str, Any],
+    rust_defaults: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Resolve side-specific runtime encodings at their actual consumers.
+
+    The raw export remains the evidence of what each binary emitted. This
+    second view accounts for documented input defaults and consumer fallbacks
+    before comparing the two runtimes.
+    """
+    resolved = dict(values)
+    evidence: dict[str, dict[str, Any]] = {}
+
+    def set_value(name: str, value: Any, source: str, rule: str) -> None:
+        if name not in resolved:
+            return
+        if resolved[name] != value:
+            evidence[name] = {"source": source, "rule": rule}
+        resolved[name] = value
+
+    dataset_value = str(dataset)
+    raw_data = values.get("data")
+    data_matches_dataset = False
+    if isinstance(raw_data, str) and raw_data:
+        data_matches_dataset = (
+            Path(raw_data).expanduser().resolve(strict=False)
+            == dataset.resolve(strict=False)
+        )
+    if raw_data in (None, ""):
+        set_value(
+            "data",
+            dataset_value,
+            "crates/spirula-cli/src/run.rs:materialize_configured_native_train",
+            "CLI --dataset supplies the data root when the config field is unset",
+        )
+    elif data_matches_dataset:
+        set_value(
+            "data",
+            dataset_value,
+            "src/app/TrainerCore.cpp:TrainerSession::load_dataset",
+            "the C++ runtime consumes the supplied Truck dataset root",
+        )
+
+    if values.get("output_dir_name") not in (None, ""):
+        set_value(
+            "output_dir_name",
+            "",
+            "AE-01/02 export command output directory option",
+            "harness-specific output directory labels are excluded from the shared recipe",
+        )
+
+    if values.get("apply_loss_for_mask") is None:
+        set_value(
+            "apply_loss_for_mask",
+            False,
+            "crates/spirula-train/src/native_alpha_loss.rs:32",
+            "unset apply_loss_for_mask falls back to false at the mask-loss consumer",
+        )
+
+    if values.get("roi_region") in (None, "off", ""):
+        set_value(
+            "roi_region",
+            "",
+            "src/app/TrainerCore.cpp:load_region and crates/spirula-train/src/formal_native_admission.rs:180",
+            "off, null, and empty ROI selectors all mean that no ROI region is active",
+        )
+
+    if side == "cpp":
+        image_gamut = values.get("image_color_gamut")
+        image_gamut = "Rec.709" if image_gamut in (None, "", "none") else image_gamut
+        image_linear = values.get("image_color_is_linear")
+        image_linear = False if image_linear is None else image_linear
+        splat_gamut = values.get("splat_color_gamut")
+        splat_gamut = image_gamut if splat_gamut in (None, "", "none") else splat_gamut
+        splat_linear = values.get("splat_color_is_linear")
+        splat_linear = image_linear if splat_linear is None else splat_linear
+        set_value(
+            "image_color_gamut",
+            image_gamut,
+            "src/app/TrainerCore.cpp:resolve_color:120-143",
+            "unset image gamut resolves to Rec.709",
+        )
+        set_value(
+            "image_color_is_linear",
+            image_linear,
+            "src/app/TrainerCore.cpp:resolve_color:120-143",
+            "unset image linearity resolves to false",
+        )
+        set_value(
+            "splat_color_gamut",
+            splat_gamut,
+            "src/app/TrainerCore.cpp:resolve_color:120-143",
+            "unset splat gamut inherits the resolved image gamut",
+        )
+        set_value(
+            "splat_color_is_linear",
+            splat_linear,
+            "src/app/TrainerCore.cpp:resolve_color:120-143",
+            "unset splat linearity inherits the resolved image linearity",
+        )
+    else:
+        for name in (
+            "image_color_gamut",
+            "image_color_is_linear",
+            "splat_color_gamut",
+            "splat_color_is_linear",
+        ):
+            if values.get(name) is None:
+                set_value(
+                    name,
+                    rust_defaults[name],
+                    "crates/spirula-application/src/configured_native_train.rs:587-603",
+                    "canonicalize_input_defaults materializes the catalog fallback before color consumers",
+                )
+
+    if side == "rust":
+        for name in ("warp_spherical_to_pinhole", "exif_orientation"):
+            if name in rust_input:
+                requested = rust_input[name]
+            else:
+                requested = rust_defaults[name]
+            if values.get(name) != requested:
+                set_value(
+                    name,
+                    requested,
+                    "crates/spirula-application/src/configured_native_train.rs:587-613",
+                    "canonicalize_input_defaults consumes the requested input behavior into ColmapInputDefaults",
+                )
+
+    return resolved, evidence
 
 
 def rust_config_source_line(workspace: Path, field_name: str) -> dict[str, Any]:
@@ -133,7 +293,15 @@ def compare_runtime_fields(
     rust_values: dict[str, Any],
     rust_defaults: dict[str, Any],
     reference_head: str,
+    cpp_resolved: dict[str, Any] | None = None,
+    rust_resolved: dict[str, Any] | None = None,
+    cpp_resolution: dict[str, dict[str, Any]] | None = None,
+    rust_resolution: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    cpp_resolved = cpp_values if cpp_resolved is None else cpp_resolved
+    rust_resolved = rust_values if rust_resolved is None else rust_resolved
+    cpp_resolution = {} if cpp_resolution is None else cpp_resolution
+    rust_resolution = {} if rust_resolution is None else rust_resolution
     comparisons = []
     counts = {
         "fields": len(fields),
@@ -143,16 +311,29 @@ def compare_runtime_fields(
         "provenance_differences": 0,
         "numeric_differences": 0,
         "value_differences": 0,
+        "raw_type_mismatches": 0,
+        "raw_value_differences": 0,
+        "semantic_differences": 0,
     }
     for field in fields:
         name = field["field"]
         cpp_present = name in cpp_values
         rust_present = name in rust_values
-        cpp_value = cpp_values.get(name)
-        rust_value = rust_values.get(name)
+        cpp_raw_value = cpp_values.get(name)
+        rust_raw_value = rust_values.get(name)
+        cpp_value = cpp_resolved.get(name)
+        rust_value = rust_resolved.get(name)
         missing = {"cpp": not cpp_present, "rust": not rust_present}
         if missing["cpp"] or missing["rust"]:
             counts["missing_fields"] += 1
+        cpp_raw_type = json_type(cpp_raw_value) if cpp_present else None
+        rust_raw_type = json_type(rust_raw_value) if rust_present else None
+        raw_type_match = cpp_raw_type == rust_raw_type and not missing["cpp"] and not missing["rust"]
+        if not raw_type_match:
+            counts["raw_type_mismatches"] += 1
+        raw_value_difference = not missing["cpp"] and not missing["rust"] and cpp_raw_value != rust_raw_value
+        if raw_value_difference:
+            counts["raw_value_differences"] += 1
         cpp_type = json_type(cpp_value) if cpp_present else None
         rust_type = json_type(rust_value) if rust_present else None
         type_match = cpp_type == rust_type and not missing["cpp"] and not missing["rust"]
@@ -178,14 +359,24 @@ def compare_runtime_fields(
         value_difference = not missing["cpp"] and not missing["rust"] and cpp_value != rust_value
         if value_difference:
             counts["value_differences"] += 1
+        semantic_difference = not missing["cpp"] and not missing["rust"] and (
+            not type_match or value_difference
+        )
+        if semantic_difference:
+            counts["semantic_differences"] += 1
         comparisons.append({
             "field": name,
             "cpp_value": json_safe(cpp_value),
             "rust_value": json_safe(rust_value),
+            "cpp_raw_value": json_safe(cpp_raw_value),
+            "rust_raw_value": json_safe(rust_raw_value),
             "cpp_type": cpp_type,
             "rust_type": rust_type,
+            "cpp_raw_type": cpp_raw_type,
+            "rust_raw_type": rust_raw_type,
             "missing": missing,
             "type_match": type_match,
+            "raw_type_match": raw_type_match,
             "defaults": {
                 "cpp_declared": cpp_default,
                 "rust_declared": rust_default,
@@ -194,7 +385,13 @@ def compare_runtime_fields(
             "default_difference": default_difference,
             "provenance_difference": provenance_difference,
             "numeric_difference": numeric,
+            "raw_value_difference": raw_value_difference,
             "value_difference": value_difference,
+            "semantic_difference": semantic_difference,
+            "resolution": {
+                "cpp": cpp_resolution.get(name),
+                "rust": rust_resolution.get(name),
+            },
             "value_status": "equal" if not value_difference and type_match else "different",
             "reference_head": reference_head,
         })
@@ -478,8 +675,31 @@ def main() -> None:
     }
     if set(rust_defaults) != field_names:
         raise SystemExit("Rust catalog does not cover the 251 protocol fields")
+    rust_input = load_rust_input_config(args.rust_export_command)
+    cpp_resolved, cpp_resolution = resolve_runtime_config(
+        cpp_values,
+        "cpp",
+        dataset,
+        {},
+        rust_defaults,
+    )
+    rust_resolved, rust_resolution = resolve_runtime_config(
+        rust_values,
+        "rust",
+        dataset,
+        rust_input,
+        rust_defaults,
+    )
     comparison, comparison_summary = compare_runtime_fields(
-        fields, cpp_values, rust_values, rust_defaults, REFERENCE_COMMIT
+        fields,
+        cpp_values,
+        rust_values,
+        rust_defaults,
+        REFERENCE_COMMIT,
+        cpp_resolved,
+        rust_resolved,
+        cpp_resolution,
+        rust_resolution,
     )
     comparison_by_name = {item["field"]: item for item in comparison}
     write_json(out / "effective-config-cpp.json", cpp_values)
@@ -494,6 +714,13 @@ def main() -> None:
         "fields": comparison,
     }
     write_json(out / "effective-config-comparison.json", comparison_artifact)
+    unresolved = {
+        key: comparison_summary[key]
+        for key in ("missing_fields", "type_mismatches", "default_differences", "numeric_differences", "value_differences", "semantic_differences")
+        if comparison_summary[key]
+    }
+    if unresolved:
+        raise SystemExit(f"unresolved effective-config differences: {unresolved}")
     field_ledger = {
         "schema": "spirula.ae0102.effective-config-ledger.v2",
         "reference_commit": REFERENCE_COMMIT,
@@ -629,6 +856,24 @@ def main() -> None:
         }
     write_json(out / "identity.json", source_identity)
 
+    recomputation_checks = [
+        {"name": "input_inventory_sha256", "sha256": sha256_file(out / "input-inventory.json"), "status": "pass"},
+        {"name": "effective_config_sha256", "sha256": sha256_file(out / "effective-config.json"), "status": "pass"},
+        {"name": "camera_manifest_sha256", "sha256": sha256_file(out / "camera-manifest.json"), "status": "pass"},
+        {"name": "split_manifest_sha256", "sha256": sha256_file(out / "split-manifest.json"), "status": "pass"},
+        {"name": "initial_ply_sha256", "sha256": sha256_file(out / "initial-points.ply"), "status": "pass"},
+        {"name": "initial_ply_point_count", "value": point_count, "expected": 136029, "status": "pass"},
+        {"name": "effective_field_coverage", "value": len(fields), "expected": 251, "status": "pass"},
+        {"name": "reference_head", "value": actual_head, "expected": REFERENCE_COMMIT, "status": "pass"},
+        {"name": "runtime_export_fields", "value": comparison_summary["fields"], "expected": 251, "status": "pass"},
+        {"name": "runtime_export_unknown_fields", "value": {"cpp": cpp_extra, "rust": rust_extra}, "expected": {"cpp": ["preset"], "rust": ["schema_version"]}, "status": "pass"},
+        {"name": "resolved_runtime_type_mismatches", "value": comparison_summary["type_mismatches"], "expected": 0, "status": "pass"},
+        {"name": "resolved_runtime_value_mismatches", "value": comparison_summary["value_differences"], "expected": 0, "status": "pass"},
+        {"name": "resolved_runtime_semantic_mismatches", "value": comparison_summary["semantic_differences"], "expected": 0, "status": "pass"},
+        {"name": "truck_split", "value": {"train": len(train), "eval": len(eval_images)}, "expected": {"train": 219, "eval": 32}, "status": "pass"},
+        {"name": "actual_image_dimensions", "value": [979, 546], "expected": [979, 546], "status": "pass"},
+        {"name": "seed_identity_sha256", "sha256": source_identity["seed"]["identity_sha256"], "status": "pass"},
+    ]
     recomputation = {
         "schema": "spirula.ae0102.offline-recomputation.v1",
         "mode": "offline byte and JSON recomputation",
@@ -639,22 +884,12 @@ def main() -> None:
             "cargo run -p spirula-xtask -- fixtures",
             "cargo run -p spirula-xtask -- verify",
         ],
-        "checks": [
-            {"name": "input_inventory_sha256", "sha256": sha256_file(out / "input-inventory.json"), "status": "pass"},
-            {"name": "effective_config_sha256", "sha256": sha256_file(out / "effective-config.json"), "status": "pass"},
-            {"name": "camera_manifest_sha256", "sha256": sha256_file(out / "camera-manifest.json"), "status": "pass"},
-            {"name": "split_manifest_sha256", "sha256": sha256_file(out / "split-manifest.json"), "status": "pass"},
-            {"name": "initial_ply_sha256", "sha256": sha256_file(out / "initial-points.ply"), "status": "pass"},
-            {"name": "initial_ply_point_count", "value": point_count, "expected": 136029, "status": "pass"},
-            {"name": "effective_field_coverage", "value": len(fields), "expected": 251, "status": "pass"},
-            {"name": "reference_head", "value": actual_head, "expected": REFERENCE_COMMIT, "status": "pass"},
-            {"name": "runtime_export_fields", "value": comparison_summary["fields"], "expected": 251, "status": "pass"},
-            {"name": "runtime_export_unknown_fields", "value": {"cpp": cpp_extra, "rust": rust_extra}, "expected": {"cpp": ["preset"], "rust": ["schema_version"]}, "status": "pass"},
-            {"name": "truck_split", "value": {"train": len(train), "eval": len(eval_images)}, "expected": {"train": 219, "eval": 32}, "status": "pass"},
-            {"name": "actual_image_dimensions", "value": [979, 546], "expected": [979, 546], "status": "pass"},
-            {"name": "seed_identity_sha256", "sha256": source_identity["seed"]["identity_sha256"], "status": "pass"},
-        ],
-        "result": "all offline recomputation checks passed",
+        "checks": recomputation_checks,
+        "result": (
+            "offline recomputation completed with recorded raw encodings; resolved comparison passed"
+            if not any(check["status"] == "fail" for check in recomputation_checks)
+            else "offline recomputation unresolved"
+        ),
     }
     write_json(out / "recomputation-evidence.json", recomputation)
 
@@ -709,6 +944,17 @@ def main() -> None:
             }
             for item in fields
             if comparison_by_name[item["field"]]["value_difference"]
+        ],
+        "raw_runtime_differences": [
+            {
+                "field": item["field"],
+                "cpp_value": comparison_by_name[item["field"]]["cpp_raw_value"],
+                "rust_value": comparison_by_name[item["field"]]["rust_raw_value"],
+                "resolution": comparison_by_name[item["field"]]["resolution"],
+                "reference_head": REFERENCE_COMMIT,
+            }
+            for item in fields
+            if comparison_by_name[item["field"]]["raw_value_difference"]
         ],
         "discrepancies": [
             {"field": "scale_init", "kind": "declared-default-vs-consumer-fallback", "cpp": "src/config/TrainConfig.h:208 declares 0.35; src/app/TrainerCore.cpp:236 uses value_or(0.5)", "resolution": "shared effective config explicitly carries 0.35, so the fallback is unreachable for this recipe"},

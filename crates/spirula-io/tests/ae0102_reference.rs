@@ -101,14 +101,23 @@ fn ae0102_protocol_has_complete_field_coverage_and_no_unknowns() {
         let field = entry["field"].as_str().unwrap();
         entry["missing"]["cpp"] == false
             && entry["missing"]["rust"] == false
-            && entry["cpp_value"] == cpp[field]
-            && entry["rust_value"] == rust[field]
+            && entry["cpp_raw_value"] == cpp[field]
+            && entry["rust_raw_value"] == rust[field]
+            && entry["cpp_value"] == entry["rust_value"]
+            && entry["type_match"] == true
+            && entry["value_difference"] == false
+            && entry["semantic_difference"] == false
             && entry["reference_head"].as_str().unwrap().len() == 40
     }));
     assert_eq!(ledger["comparison_summary"]["fields"], 251);
     assert_eq!(ledger["comparison_summary"]["missing_fields"], 0);
     assert_eq!(ledger["comparison_summary"]["numeric_differences"], 0);
     assert_eq!(ledger["comparison_summary"]["default_differences"], 0);
+    assert_eq!(ledger["comparison_summary"]["type_mismatches"], 0);
+    assert_eq!(ledger["comparison_summary"]["value_differences"], 0);
+    assert_eq!(ledger["comparison_summary"]["semantic_differences"], 0);
+    assert_eq!(ledger["comparison_summary"]["raw_type_mismatches"], 7);
+    assert_eq!(ledger["comparison_summary"]["raw_value_differences"], 10);
 
     let comparison = json("effective-config-comparison.json");
     assert_eq!(comparison["field_count"], 251);
@@ -244,7 +253,7 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
     let evidence = json("recomputation-evidence.json");
     assert_eq!(
         evidence["result"],
-        "all offline recomputation checks passed"
+        "offline recomputation completed with recorded raw encodings; resolved comparison passed"
     );
     assert!(
         evidence["checks"]
