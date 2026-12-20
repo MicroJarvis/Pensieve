@@ -6,8 +6,13 @@ Issue #84 freezes the shared recipe and effective configuration before later tra
 
 | Item | Identity |
 | --- | --- |
-| Rust baseline commit | `5047be9acdf5df5e8fa70e8239911b446208daa2` |
-| Rust source tree | `c0e12a9e60635a51d9f0592e5c1d91bcb6329617` |
+| Reviewed HEAD | `f00fc060dda15d4f35be4f7f36105059e2a02aac` |
+| Reviewed HEAD tree | `e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66` |
+| Semantic repair commit | `a616758ed2b6cbee68f1a9f6edce7b92efb82203` |
+| Semantic repair tree | `58cb8331649ff027cb769f435e64984ac141e5bb` |
+| Publication docs commit | `f00fc060dda15d4f35be4f7f36105059e2a02aac` |
+| Binary build commit | `583aa14d87ce2064ef46221c13f8c8f3921fce02` |
+| Binary build source tree | `91d8289e73c61c76108c590ca36ce32f05b11992` |
 | Worktree branch | `sukie91/ae0102-reference` |
 | C++ reference commit | `9a24f09927944a795e7ba1bd8243a625bf419479` |
 | C++ reference tree | `f051b7b06f0447c26b823a73591024b94fe43a88` |
@@ -18,7 +23,7 @@ The complete identity record is [`identity.json`](../../fixtures/ae0102/identity
 
 ## Repair baseline and independent runtime exports
 
-The repair started from Rust commit `5047be9acdf5df5e8fa70e8239911b446208daa2` with a clean worktree. The previous AE-01/02 repair and publication commits remain in the branch history.
+The repair started from Rust commit `5047be9acdf5df5e8fa70e8239911b446208daa2` with a clean worktree. The binary used for the captured Rust export was built from `583aa14d87ce2064ef46221c13f8c8f3921fce02`, the source commit recorded in the initial AE-01/02 identity layer. The semantic repair is `a616758ed2b6cbee68f1a9f6edce7b92efb82203`, and the reviewed publication HEAD is `f00fc060dda15d4f35be4f7f36105059e2a02aac`.
 
 `tools/ae0102/generate.py` now requires separate runtime export inputs for both sides. It checks the pinned checkout with `git -C <reference> rev-parse HEAD` and exits before writing generated artifacts when the result differs from `9a24f09927944a795e7ba1bd8243a625bf419479`.
 
@@ -87,10 +92,10 @@ reference baseline: skipped (no default checkout; parity unverified)
 verify: ok (8 checks passed in 190.0s)
 ```
 
-The full workspace verification command is run before the candidate commit. No long training or GPU task is part of AE-01/02. The final candidate and publication SHAs are recorded below after the normal push and local/remote comparison.
+The full workspace verification command is run before the publication commit. No long training or GPU task is part of AE-01/02. The reviewed and publication identities are recorded below, while the new correction commit and its local/remote comparison are supplied with task completion after the normal push.
 
 ## Worktree state at report capture
 
-The worktree started clean at the baseline above. The final candidate changes are limited to the AE-01/02 generator, fixture bundle, fixture manifest entry set, focused test, and the synchronized project, phase, capability, and root documentation links. No existing source implementation or unrelated phase artifact was changed. The final commit, push result, and local/remote SHA comparison are recorded here after publication.
+The worktree started clean at the baseline above. The reviewed AE-01/02 changes are limited to the generator, fixture bundle, fixture manifest entry set, focused test, and synchronized project, phase, capability, and root documentation links. No existing source implementation or unrelated phase artifact was changed. The correction commit, push result, and local/remote SHA comparison are supplied with task completion after publication.
 
-The repair candidate commit is `a616758ed2b6cbee68f1a9f6edce7b92efb82203`. The branch was pushed normally to `origin/sukie91/ae0102-reference`, and the local and origin full SHAs matched at `a616758ed2b6cbee68f1a9f6edce7b92efb82203` after the full verification run. This report update is a documentation follow-up, and its publication SHA is included in the task completion record alongside the candidate SHA.
+The reviewed HEAD is `f00fc060dda15d4f35be4f7f36105059e2a02aac`. The semantic repair commit is `a616758ed2b6cbee68f1a9f6edce7b92efb82203`, the publication docs commit is the reviewed HEAD, and the Rust binary build commit is `583aa14d87ce2064ef46221c13f8c8f3921fce02`. The branch was pushed normally to `origin/sukie91/ae0102-reference`, and the local and origin full SHAs match at the reviewed HEAD after the final publication push.

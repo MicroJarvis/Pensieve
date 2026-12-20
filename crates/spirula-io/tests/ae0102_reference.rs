@@ -209,6 +209,32 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
         identity["seed"]["identity_sha256"],
         "f43c89b365f22147e069e5c3fe1d02681aee1ff1c4ca1a0997914aef71c8a99d"
     );
+    let layers = &identity["identity_layers"];
+    assert_eq!(
+        layers["reviewed_head"]["commit"],
+        "f00fc060dda15d4f35be4f7f36105059e2a02aac"
+    );
+    assert_eq!(
+        layers["semantic_repair"]["commit"],
+        "a616758ed2b6cbee68f1a9f6edce7b92efb82203"
+    );
+    assert_eq!(
+        layers["publication_docs"]["commit"],
+        "f00fc060dda15d4f35be4f7f36105059e2a02aac"
+    );
+    assert_eq!(
+        layers["binary_build"]["commit"],
+        "583aa14d87ce2064ef46221c13f8c8f3921fce02"
+    );
+    for layer in [
+        "reviewed_head",
+        "semantic_repair",
+        "publication_docs",
+        "binary_build",
+    ] {
+        assert_eq!(layers[layer]["commit"].as_str().unwrap().len(), 40);
+        assert_eq!(layers[layer]["tree"].as_str().unwrap().len(), 40);
+    }
     assert_eq!(identity["reference"]["commit"].as_str().unwrap().len(), 40);
     assert_eq!(identity["rust"]["commit"].as_str().unwrap().len(), 40);
     for side in ["cpp", "rust"] {

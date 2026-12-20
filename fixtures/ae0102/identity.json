@@ -1,13 +1,31 @@
 {
   "schema": "spirula.ae0102.identity.v1",
+  "identity_layers": {
+    "reviewed_head": {
+      "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
+      "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
+    },
+    "semantic_repair": {
+      "commit": "a616758ed2b6cbee68f1a9f6edce7b92efb82203",
+      "tree": "58cb8331649ff027cb769f435e64984ac141e5bb"
+    },
+    "publication_docs": {
+      "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
+      "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
+    },
+    "binary_build": {
+      "commit": "583aa14d87ce2064ef46221c13f8c8f3921fce02",
+      "tree": "91d8289e73c61c76108c590ca36ce32f05b11992"
+    }
+  },
   "reference": {
     "commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
     "tree": "f051b7b06f0447c26b823a73591024b94fe43a88",
     "source_root": "pinned reference checkout"
   },
   "rust": {
-    "commit": "5047be9acdf5df5e8fa70e8239911b446208daa2",
-    "tree": "c0e12a9e60635a51d9f0592e5c1d91bcb6329617"
+    "commit": "583aa14d87ce2064ef46221c13f8c8f3921fce02",
+    "tree": "91d8289e73c61c76108c590ca36ce32f05b11992"
   },
   "input_inventory_sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
   "effective_config_sha256": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
