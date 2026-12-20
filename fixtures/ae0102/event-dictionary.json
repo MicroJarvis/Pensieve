@@ -1,0 +1,133 @@
+{
+  "schema": "spirula.ae0102.event-dictionary.v1",
+  "unknown_fields": [],
+  "variants": [
+    {
+      "name": "SetupAdmitted",
+      "fields": [
+        "setup_peak_bytes",
+        "allowed_host_bytes",
+        "allowed_device_bytes",
+        "prepared_input_bytes",
+        "plan_config_bytes",
+        "outer_config_bytes",
+        "model_initialization_peak_bytes",
+        "model_retained_bytes",
+        "optimizer_retained_bytes",
+        "lifecycle_retained_bytes",
+        "sampler_peak_bytes",
+        "trace_sink_bytes",
+        "logical_cap_max",
+        "allocated_capacity"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:160-183"
+    },
+    {
+      "name": "Started",
+      "fields": [
+        "contract",
+        "plan_digest",
+        "prepared_digest",
+        "max_steps",
+        "mode",
+        "proj_bwd_optim_requested",
+        "proj_bwd_optim_executed",
+        "proj_bwd_optim_note"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:102-115"
+    },
+    {
+      "name": "StepCommitted",
+      "fields": [
+        "step_index",
+        "frame_index",
+        "frame_indices",
+        "epoch",
+        "cursor",
+        "loss",
+        "splats",
+        "active_sh",
+        "elapsed_ms",
+        "gpu_work",
+        "resident_fallback_reason"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:116-128"
+    },
+    {
+      "name": "Evaluated",
+      "fields": [
+        "result",
+        "training_elapsed_ms",
+        "eval_elapsed_ms"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:129-136"
+    },
+    {
+      "name": "HeldOutEvaluated",
+      "fields": [
+        "evaluation"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:137-141"
+    },
+    {
+      "name": "ArtifactSaved",
+      "fields": [
+        "steps_committed",
+        "model_identity",
+        "path",
+        "save_elapsed_ms"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:142-147"
+    },
+    {
+      "name": "Failed",
+      "fields": [
+        "after_steps",
+        "error"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:148-151"
+    },
+    {
+      "name": "Cancelled",
+      "fields": [
+        "after_steps"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:152-155"
+    },
+    {
+      "name": "Finished",
+      "fields": [
+        "steps_committed",
+        "elapsed_ms"
+      ],
+      "source": "crates/spirula-application/src/native_owner_bridge.rs:156-159"
+    }
+  ],
+  "cpp_normalization": [
+    {
+      "cpp_event": "TrainingStarted",
+      "protocol_event": "Started",
+      "source": "docs/phase-0/runtime-contracts.md:205-205"
+    },
+    {
+      "cpp_event": "Progress",
+      "protocol_event": "StepCommitted",
+      "source": "docs/phase-0/runtime-contracts.md:206-206"
+    },
+    {
+      "cpp_event": "EvaluationFinished",
+      "protocol_event": "HeldOutEvaluated",
+      "source": "docs/phase-0/runtime-contracts.md:210-210"
+    },
+    {
+      "cpp_event": "ExportFinished",
+      "protocol_event": "ArtifactSaved",
+      "source": "docs/phase-0/runtime-contracts.md:211-211"
+    },
+    {
+      "cpp_event": "Canceled",
+      "protocol_event": "Cancelled",
+      "source": "docs/phase-0/runtime-contracts.md:259-259"
+    }
+  ]
+}

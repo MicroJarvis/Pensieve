@@ -1,0 +1,24 @@
+{
+  "schema": "spirula.ae0102.initial-ply.v1",
+  "format": "binary_little_endian_ply_xyz_rgb",
+  "point_count": 136029,
+  "source": {
+    "path": "sparse/0/points3D.bin",
+    "sha256": "6ac9db28d60a3edd5e14c34e972ad2f4486f2925b0964f19c3ddb4d4cbf2069b",
+    "cpp_reader": "src/data/parsers/ColmapParser.cpp:823-829"
+  },
+  "derived_file": {
+    "path": "initial-points.ply",
+    "sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
+    "bytes": 2040615
+  },
+  "conversion": "COLMAP point id and track payload are omitted, xyz are float32, RGB bytes are preserved",
+  "seed_consumer": {
+    "path": "src/app/TrainerCore.cpp",
+    "lines": "230-315",
+    "seed": 42,
+    "scale_init_resolved": 0.35,
+    "opacity_init_resolved": 0.1,
+    "sh_dc_c0": 0.28209479177387814
+  }
+}

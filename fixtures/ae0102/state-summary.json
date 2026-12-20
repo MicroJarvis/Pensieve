@@ -1,0 +1,32 @@
+{
+  "schema": "spirula.ae0102.state-summary.v1",
+  "initial_model": {
+    "point_count": 136029,
+    "ply_sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
+    "source": "initial-ply.json"
+  },
+  "camera_projection": {
+    "frame_count": 251,
+    "train_count": 219,
+    "eval_count": 32,
+    "width": 979,
+    "height": 546,
+    "effective_intrinsics": [
+      581.9245675736333,
+      578.6701201866216,
+      489.5,
+      273.0
+    ]
+  },
+  "step_0": {
+    "status": "observed",
+    "splats": 136029,
+    "source": "docs/phase-5/ft0-direct-baseline.md:55"
+  },
+  "step_1": {
+    "status": "observed",
+    "splats": 136029,
+    "source": "docs/phase-5/c16-01/run.txt:86"
+  },
+  "gpu_execution": "not run by AE-01/02"
+}

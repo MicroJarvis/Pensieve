@@ -1,0 +1,74 @@
+# AE-01/02 reference protocol and Truck initialization freeze
+
+Issue #84 freezes the shared recipe and effective configuration before later training comparisons. The bundle is under [`fixtures/ae0102`](../../fixtures/ae0102) and is validated by [`ae0102_reference.rs`](../../crates/spirula-io/tests/ae0102_reference.rs).
+
+## Baseline and source identity
+
+| Item | Identity |
+| --- | --- |
+| Rust baseline commit | `583aa14d87ce2064ef46221c13f8c8f3921fce02` |
+| Rust source tree | `91d8289e73c61c76108c590ca36ce32f05b11992` |
+| Worktree branch | `sukie91/ae0102-reference` |
+| C++ reference commit | `9a24f09927944a795e7ba1bd8243a625bf419479` |
+| C++ reference tree | `f051b7b06f0447c26b823a73591024b94fe43a88` |
+| C++ binary SHA-256 | `80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc` |
+| Rust binary SHA-256 | `05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09` |
+
+The complete identity record is [`identity.json`](../../fixtures/ae0102/identity.json). The seed identity is the SHA-256 of canonical `{"seed":42}` and is recorded with the C++ seed source.
+
+## Frozen values
+
+| Value | Frozen result | Evidence |
+| --- | --- | --- |
+| Truck images | 251 JPEG files | [`input-inventory.json`](../../fixtures/ae0102/input-inventory.json) |
+| Actual loaded image size | 979 × 546 | input inventory and camera manifest |
+| COLMAP camera metadata | PINHOLE, 1957 × 1091, camera id 1 | [`camera-manifest.json`](../../fixtures/ae0102/camera-manifest.json) |
+| Camera conversion | `sx = 979 / 1957`, `sy = 546 / 1091`, applied independently to `fx/cx` and `fy/cy` | `src/data/parsers/DatasetCommon.cpp:629-679` |
+| Split | 219 train and 32 eval, zero-based `index % 8 == 0` in eval | `src/data/parsers/DatasetCommon.cpp:196-241` and [`split-manifest.json`](../../fixtures/ae0102/split-manifest.json) |
+| Initial point count | 136029 | [`initial-ply.json`](../../fixtures/ae0102/initial-ply.json) |
+| Initialization seed | 42 | `src/app/TrainerCore.cpp:232` |
+| Background | `background_mode=color`, RGB `[0, 0, 0]` | `src/config/TrainConfig.h:202-204` and `src/app/TrainerCore.cpp:928-930` |
+| SH degree and DC coefficient | SH3 and `0.28209479177387814` | `src/config/TrainConfig.h:199` and `src/app/TrainerCore.cpp:314` |
+| Scale initialization | configured `0.35`, resolved `0.35` | `src/config/TrainConfig.h:208`, `src/app/TrainerCore.cpp:236` |
+| Opacity initialization | configured `null`, resolved `0.1` | `src/config/TrainConfig.h:209`, `src/app/TrainerCore.cpp:237` |
+
+The generated initial PLY is binary little-endian XYZ/RGB. Its SHA-256 is `7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583`. The source `points3D.bin` identity is recorded alongside it. This is a deterministic input-derived PLY representation. It does not claim to be a trained checkpoint.
+
+## Effective configuration coverage
+
+[`effective-config.json`](../../fixtures/ae0102/effective-config.json) contains exactly 251 flat fields. [`effective-config-ledger.json`](../../fixtures/ae0102/effective-config-ledger.json) binds every field to its C++ declaration line, C++ read sites, and a Rust owner or source read. The ledger records 251 of 251 fields, 100 percent coverage, and zero unknown or missing fields.
+
+The field comparison is equal for every field in the frozen profile. The protocol retains two semantic source details. `scale_init` has a declared default of `0.35` and a consumer fallback of `0.5`, but this recipe carries the explicit `0.35`. `opacity_init` is declared as null and its consumer fallback resolves it to `0.1`.
+
+## Event dictionary and state summaries
+
+[`event-dictionary.json`](../../fixtures/ae0102/event-dictionary.json) defines the nine normalized event variants and maps C++ `TrainingStarted`, `Progress`, `EvaluationFinished`, `ExportFinished`, and `Canceled` to the shared names. [`state-summary.json`](../../fixtures/ae0102/state-summary.json) binds the initial model count, camera projection summary, and existing step 0/1 count observations without starting a new training or GPU task.
+
+[`recomputation-evidence.json`](../../fixtures/ae0102/recomputation-evidence.json) records the offline hash, count, split, dimension, coverage, and seed checks. The focused Rust test independently recomputes the fixture hashes and validates the same protocol values.
+
+## Commands and outputs
+
+The following commands were run in this worktree.
+
+```text
+python3 tools/ae0102/generate.py --dataset <Truck dataset> --reference <pinned Spirula Studio checkout> --workspace . --out fixtures/ae0102 --cpp-binary <pinned C++ binary> --rust-binary target/release/spirula
+exit 0
+
+cargo build --locked --release -p spirula-cli --bin spirula
+exit 0
+
+cargo test -p spirula-io --test ae0102_reference
+3 passed, 0 failed
+
+cargo run -p spirula-xtask -- fixtures
+fixtures: ok (328 files verified; 13 format checks)
+
+cargo run -p spirula-xtask -- verify
+verify: ok (8 checks passed in 263.1s)
+```
+
+The full workspace verification command is run before the candidate commit. No long training or GPU task is part of AE-01/02.
+
+## Worktree state at report capture
+
+The worktree started clean at the baseline above. The final candidate changes are limited to the AE-01/02 generator, fixture bundle, fixture manifest entry set, focused test, and the synchronized project, phase, capability, and root documentation links. No existing source implementation or unrelated phase artifact was changed. The final commit, push result, and local/remote SHA comparison are recorded here after publication.

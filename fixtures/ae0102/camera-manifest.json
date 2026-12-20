@@ -1,0 +1,4836 @@
+{
+  "schema": "spirula.ae0102.camera-manifest.v1",
+  "camera_count": 1,
+  "frame_count": 251,
+  "source": {
+    "path": "sparse/0/cameras.bin",
+    "sha256": "f183f5e1a0ddbca7bb4e1e12c74ee2939069ea69929710a5af0692d3f53e3ac5",
+    "cpp_reader": "src/data/parsers/ColmapParser.cpp:883-895"
+  },
+  "conversion": {
+    "rule": "tw=min(reconstruction_width, image_width), th=min(reconstruction_height, image_height), fx*=tw/W, cx*=tw/W, fy*=th/H, cy*=th/H",
+    "cpp_source": "src/data/parsers/DatasetCommon.cpp:629-679",
+    "reconstruction_dimensions": [
+      1957,
+      1091
+    ],
+    "actual_dimensions": [
+      979,
+      546
+    ],
+    "scale_xy": [
+      0.5002554931016863,
+      0.5004582951420715
+    ],
+    "source_parameters": [
+      1163.2547280302354,
+      1156.280404988286,
+      978.5,
+      545.5
+    ],
+    "effective_parameters": [
+      581.9245675736333,
+      578.6701201866216,
+      489.5,
+      273.0
+    ]
+  },
+  "cameras": [
+    {
+      "camera_id": 1,
+      "model": "PINHOLE",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "effective_dimensions": [
+        979,
+        546
+      ],
+      "source_parameters": [
+        1163.2547280302354,
+        1156.280404988286,
+        978.5,
+        545.5
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "image_id": 1,
+      "camera_id": 1,
+      "name": "000001.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 2,
+      "camera_id": 1,
+      "name": "000002.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 3,
+      "camera_id": 1,
+      "name": "000003.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 4,
+      "camera_id": 1,
+      "name": "000004.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 5,
+      "camera_id": 1,
+      "name": "000005.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 6,
+      "camera_id": 1,
+      "name": "000006.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 7,
+      "camera_id": 1,
+      "name": "000007.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 8,
+      "camera_id": 1,
+      "name": "000008.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 9,
+      "camera_id": 1,
+      "name": "000009.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 10,
+      "camera_id": 1,
+      "name": "000010.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 11,
+      "camera_id": 1,
+      "name": "000011.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 12,
+      "camera_id": 1,
+      "name": "000012.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 13,
+      "camera_id": 1,
+      "name": "000013.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 14,
+      "camera_id": 1,
+      "name": "000014.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 15,
+      "camera_id": 1,
+      "name": "000015.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 16,
+      "camera_id": 1,
+      "name": "000016.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 17,
+      "camera_id": 1,
+      "name": "000017.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 18,
+      "camera_id": 1,
+      "name": "000018.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 19,
+      "camera_id": 1,
+      "name": "000019.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 20,
+      "camera_id": 1,
+      "name": "000020.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 21,
+      "camera_id": 1,
+      "name": "000021.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 22,
+      "camera_id": 1,
+      "name": "000022.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 23,
+      "camera_id": 1,
+      "name": "000023.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 24,
+      "camera_id": 1,
+      "name": "000024.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 25,
+      "camera_id": 1,
+      "name": "000025.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 26,
+      "camera_id": 1,
+      "name": "000026.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 27,
+      "camera_id": 1,
+      "name": "000027.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 28,
+      "camera_id": 1,
+      "name": "000028.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 29,
+      "camera_id": 1,
+      "name": "000029.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 30,
+      "camera_id": 1,
+      "name": "000030.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 31,
+      "camera_id": 1,
+      "name": "000031.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 32,
+      "camera_id": 1,
+      "name": "000032.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 33,
+      "camera_id": 1,
+      "name": "000033.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 34,
+      "camera_id": 1,
+      "name": "000034.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 35,
+      "camera_id": 1,
+      "name": "000035.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 36,
+      "camera_id": 1,
+      "name": "000036.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 37,
+      "camera_id": 1,
+      "name": "000037.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 38,
+      "camera_id": 1,
+      "name": "000038.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 39,
+      "camera_id": 1,
+      "name": "000039.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 40,
+      "camera_id": 1,
+      "name": "000040.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 41,
+      "camera_id": 1,
+      "name": "000041.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 42,
+      "camera_id": 1,
+      "name": "000042.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 43,
+      "camera_id": 1,
+      "name": "000043.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 44,
+      "camera_id": 1,
+      "name": "000044.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 45,
+      "camera_id": 1,
+      "name": "000045.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 46,
+      "camera_id": 1,
+      "name": "000046.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 47,
+      "camera_id": 1,
+      "name": "000047.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 48,
+      "camera_id": 1,
+      "name": "000048.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 49,
+      "camera_id": 1,
+      "name": "000049.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 50,
+      "camera_id": 1,
+      "name": "000050.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 51,
+      "camera_id": 1,
+      "name": "000051.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 52,
+      "camera_id": 1,
+      "name": "000052.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 53,
+      "camera_id": 1,
+      "name": "000053.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 54,
+      "camera_id": 1,
+      "name": "000054.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 55,
+      "camera_id": 1,
+      "name": "000055.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 56,
+      "camera_id": 1,
+      "name": "000056.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 57,
+      "camera_id": 1,
+      "name": "000057.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 58,
+      "camera_id": 1,
+      "name": "000058.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 59,
+      "camera_id": 1,
+      "name": "000059.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 60,
+      "camera_id": 1,
+      "name": "000060.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 61,
+      "camera_id": 1,
+      "name": "000061.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 62,
+      "camera_id": 1,
+      "name": "000062.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 63,
+      "camera_id": 1,
+      "name": "000063.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 64,
+      "camera_id": 1,
+      "name": "000064.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 65,
+      "camera_id": 1,
+      "name": "000065.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 66,
+      "camera_id": 1,
+      "name": "000066.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 67,
+      "camera_id": 1,
+      "name": "000067.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 68,
+      "camera_id": 1,
+      "name": "000068.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 69,
+      "camera_id": 1,
+      "name": "000069.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 70,
+      "camera_id": 1,
+      "name": "000070.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 71,
+      "camera_id": 1,
+      "name": "000071.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 72,
+      "camera_id": 1,
+      "name": "000072.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 73,
+      "camera_id": 1,
+      "name": "000073.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 74,
+      "camera_id": 1,
+      "name": "000074.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 75,
+      "camera_id": 1,
+      "name": "000075.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 76,
+      "camera_id": 1,
+      "name": "000076.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 77,
+      "camera_id": 1,
+      "name": "000077.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 78,
+      "camera_id": 1,
+      "name": "000078.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 79,
+      "camera_id": 1,
+      "name": "000079.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 80,
+      "camera_id": 1,
+      "name": "000080.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 81,
+      "camera_id": 1,
+      "name": "000081.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 82,
+      "camera_id": 1,
+      "name": "000082.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 83,
+      "camera_id": 1,
+      "name": "000083.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 84,
+      "camera_id": 1,
+      "name": "000084.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 85,
+      "camera_id": 1,
+      "name": "000085.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 86,
+      "camera_id": 1,
+      "name": "000086.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 87,
+      "camera_id": 1,
+      "name": "000087.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 88,
+      "camera_id": 1,
+      "name": "000088.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 89,
+      "camera_id": 1,
+      "name": "000089.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 90,
+      "camera_id": 1,
+      "name": "000090.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 91,
+      "camera_id": 1,
+      "name": "000091.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 92,
+      "camera_id": 1,
+      "name": "000092.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 93,
+      "camera_id": 1,
+      "name": "000093.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 94,
+      "camera_id": 1,
+      "name": "000094.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 95,
+      "camera_id": 1,
+      "name": "000095.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 96,
+      "camera_id": 1,
+      "name": "000096.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 97,
+      "camera_id": 1,
+      "name": "000097.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 98,
+      "camera_id": 1,
+      "name": "000098.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 99,
+      "camera_id": 1,
+      "name": "000099.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 100,
+      "camera_id": 1,
+      "name": "000100.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 101,
+      "camera_id": 1,
+      "name": "000101.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 102,
+      "camera_id": 1,
+      "name": "000102.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 103,
+      "camera_id": 1,
+      "name": "000103.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 104,
+      "camera_id": 1,
+      "name": "000104.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 105,
+      "camera_id": 1,
+      "name": "000105.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 106,
+      "camera_id": 1,
+      "name": "000106.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 107,
+      "camera_id": 1,
+      "name": "000107.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 108,
+      "camera_id": 1,
+      "name": "000108.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 109,
+      "camera_id": 1,
+      "name": "000109.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 110,
+      "camera_id": 1,
+      "name": "000110.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 111,
+      "camera_id": 1,
+      "name": "000111.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 112,
+      "camera_id": 1,
+      "name": "000112.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 113,
+      "camera_id": 1,
+      "name": "000113.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 114,
+      "camera_id": 1,
+      "name": "000114.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 115,
+      "camera_id": 1,
+      "name": "000115.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 116,
+      "camera_id": 1,
+      "name": "000116.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 117,
+      "camera_id": 1,
+      "name": "000117.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 118,
+      "camera_id": 1,
+      "name": "000118.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 119,
+      "camera_id": 1,
+      "name": "000119.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 120,
+      "camera_id": 1,
+      "name": "000120.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 121,
+      "camera_id": 1,
+      "name": "000121.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 122,
+      "camera_id": 1,
+      "name": "000122.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 123,
+      "camera_id": 1,
+      "name": "000123.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 124,
+      "camera_id": 1,
+      "name": "000124.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 125,
+      "camera_id": 1,
+      "name": "000125.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 126,
+      "camera_id": 1,
+      "name": "000126.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 127,
+      "camera_id": 1,
+      "name": "000127.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 128,
+      "camera_id": 1,
+      "name": "000128.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 129,
+      "camera_id": 1,
+      "name": "000129.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 130,
+      "camera_id": 1,
+      "name": "000130.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 131,
+      "camera_id": 1,
+      "name": "000131.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 132,
+      "camera_id": 1,
+      "name": "000132.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 133,
+      "camera_id": 1,
+      "name": "000133.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 134,
+      "camera_id": 1,
+      "name": "000134.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 135,
+      "camera_id": 1,
+      "name": "000135.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 136,
+      "camera_id": 1,
+      "name": "000136.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 137,
+      "camera_id": 1,
+      "name": "000137.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 138,
+      "camera_id": 1,
+      "name": "000138.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 139,
+      "camera_id": 1,
+      "name": "000139.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 140,
+      "camera_id": 1,
+      "name": "000140.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 141,
+      "camera_id": 1,
+      "name": "000141.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 142,
+      "camera_id": 1,
+      "name": "000142.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 143,
+      "camera_id": 1,
+      "name": "000143.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 144,
+      "camera_id": 1,
+      "name": "000144.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 145,
+      "camera_id": 1,
+      "name": "000145.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 146,
+      "camera_id": 1,
+      "name": "000146.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 147,
+      "camera_id": 1,
+      "name": "000147.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 148,
+      "camera_id": 1,
+      "name": "000148.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 149,
+      "camera_id": 1,
+      "name": "000149.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 150,
+      "camera_id": 1,
+      "name": "000150.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 151,
+      "camera_id": 1,
+      "name": "000151.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 152,
+      "camera_id": 1,
+      "name": "000152.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 153,
+      "camera_id": 1,
+      "name": "000153.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 154,
+      "camera_id": 1,
+      "name": "000154.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 155,
+      "camera_id": 1,
+      "name": "000155.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 156,
+      "camera_id": 1,
+      "name": "000156.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 157,
+      "camera_id": 1,
+      "name": "000157.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 158,
+      "camera_id": 1,
+      "name": "000158.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 159,
+      "camera_id": 1,
+      "name": "000159.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 160,
+      "camera_id": 1,
+      "name": "000160.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 161,
+      "camera_id": 1,
+      "name": "000161.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 162,
+      "camera_id": 1,
+      "name": "000162.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 163,
+      "camera_id": 1,
+      "name": "000163.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 164,
+      "camera_id": 1,
+      "name": "000164.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 165,
+      "camera_id": 1,
+      "name": "000165.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 166,
+      "camera_id": 1,
+      "name": "000166.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 167,
+      "camera_id": 1,
+      "name": "000167.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 168,
+      "camera_id": 1,
+      "name": "000168.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 169,
+      "camera_id": 1,
+      "name": "000169.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 170,
+      "camera_id": 1,
+      "name": "000170.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 171,
+      "camera_id": 1,
+      "name": "000171.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 172,
+      "camera_id": 1,
+      "name": "000172.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 173,
+      "camera_id": 1,
+      "name": "000173.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 174,
+      "camera_id": 1,
+      "name": "000174.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 175,
+      "camera_id": 1,
+      "name": "000175.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 176,
+      "camera_id": 1,
+      "name": "000176.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 177,
+      "camera_id": 1,
+      "name": "000177.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 178,
+      "camera_id": 1,
+      "name": "000178.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 179,
+      "camera_id": 1,
+      "name": "000179.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 180,
+      "camera_id": 1,
+      "name": "000180.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 181,
+      "camera_id": 1,
+      "name": "000181.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 182,
+      "camera_id": 1,
+      "name": "000182.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 183,
+      "camera_id": 1,
+      "name": "000183.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 184,
+      "camera_id": 1,
+      "name": "000184.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 185,
+      "camera_id": 1,
+      "name": "000185.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 186,
+      "camera_id": 1,
+      "name": "000186.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 187,
+      "camera_id": 1,
+      "name": "000187.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 188,
+      "camera_id": 1,
+      "name": "000188.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 189,
+      "camera_id": 1,
+      "name": "000189.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 190,
+      "camera_id": 1,
+      "name": "000190.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 191,
+      "camera_id": 1,
+      "name": "000191.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 192,
+      "camera_id": 1,
+      "name": "000192.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 193,
+      "camera_id": 1,
+      "name": "000193.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 194,
+      "camera_id": 1,
+      "name": "000194.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 195,
+      "camera_id": 1,
+      "name": "000195.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 196,
+      "camera_id": 1,
+      "name": "000196.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 197,
+      "camera_id": 1,
+      "name": "000197.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 198,
+      "camera_id": 1,
+      "name": "000198.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 199,
+      "camera_id": 1,
+      "name": "000199.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 200,
+      "camera_id": 1,
+      "name": "000200.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 201,
+      "camera_id": 1,
+      "name": "000201.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 202,
+      "camera_id": 1,
+      "name": "000202.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 203,
+      "camera_id": 1,
+      "name": "000203.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 204,
+      "camera_id": 1,
+      "name": "000204.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 205,
+      "camera_id": 1,
+      "name": "000205.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 206,
+      "camera_id": 1,
+      "name": "000206.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 207,
+      "camera_id": 1,
+      "name": "000207.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 208,
+      "camera_id": 1,
+      "name": "000208.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 209,
+      "camera_id": 1,
+      "name": "000209.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 210,
+      "camera_id": 1,
+      "name": "000210.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 211,
+      "camera_id": 1,
+      "name": "000211.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 212,
+      "camera_id": 1,
+      "name": "000212.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 213,
+      "camera_id": 1,
+      "name": "000213.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 214,
+      "camera_id": 1,
+      "name": "000214.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 215,
+      "camera_id": 1,
+      "name": "000215.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 216,
+      "camera_id": 1,
+      "name": "000216.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 217,
+      "camera_id": 1,
+      "name": "000217.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 218,
+      "camera_id": 1,
+      "name": "000218.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 219,
+      "camera_id": 1,
+      "name": "000219.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 220,
+      "camera_id": 1,
+      "name": "000220.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 221,
+      "camera_id": 1,
+      "name": "000221.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 222,
+      "camera_id": 1,
+      "name": "000222.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 223,
+      "camera_id": 1,
+      "name": "000223.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 224,
+      "camera_id": 1,
+      "name": "000224.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 225,
+      "camera_id": 1,
+      "name": "000225.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 226,
+      "camera_id": 1,
+      "name": "000226.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 227,
+      "camera_id": 1,
+      "name": "000227.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 228,
+      "camera_id": 1,
+      "name": "000228.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 229,
+      "camera_id": 1,
+      "name": "000229.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 230,
+      "camera_id": 1,
+      "name": "000230.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 231,
+      "camera_id": 1,
+      "name": "000231.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 232,
+      "camera_id": 1,
+      "name": "000232.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 233,
+      "camera_id": 1,
+      "name": "000233.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 234,
+      "camera_id": 1,
+      "name": "000234.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 235,
+      "camera_id": 1,
+      "name": "000235.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 236,
+      "camera_id": 1,
+      "name": "000236.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 237,
+      "camera_id": 1,
+      "name": "000237.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 238,
+      "camera_id": 1,
+      "name": "000238.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 239,
+      "camera_id": 1,
+      "name": "000239.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 240,
+      "camera_id": 1,
+      "name": "000240.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 241,
+      "camera_id": 1,
+      "name": "000241.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 242,
+      "camera_id": 1,
+      "name": "000242.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 243,
+      "camera_id": 1,
+      "name": "000243.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 244,
+      "camera_id": 1,
+      "name": "000244.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 245,
+      "camera_id": 1,
+      "name": "000245.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 246,
+      "camera_id": 1,
+      "name": "000246.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 247,
+      "camera_id": 1,
+      "name": "000247.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 248,
+      "camera_id": 1,
+      "name": "000248.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 249,
+      "camera_id": 1,
+      "name": "000249.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 250,
+      "camera_id": 1,
+      "name": "000250.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    },
+    {
+      "image_id": 251,
+      "camera_id": 1,
+      "name": "000251.jpg",
+      "reconstruction_dimensions": [
+        1957,
+        1091
+      ],
+      "actual_dimensions": [
+        979,
+        546
+      ],
+      "effective_parameters": [
+        581.9245675736333,
+        578.6701201866216,
+        489.5,
+        273.0
+      ]
+    }
+  ],
+  "manifest_sha256": "6bede19d63f8778483adf33c6b409bc5c3bb851fb5a2ef552de559bac943a2d5"
+}

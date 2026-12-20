@@ -4,6 +4,61 @@
   "description": "Phase 0 minimal compatibility fixtures",
   "files": [
     {
+      "path": "ae0102/camera-manifest.json",
+      "bytes": 87998,
+      "sha256": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9"
+    },
+    {
+      "path": "ae0102/effective-config-ledger.json",
+      "bytes": 716911,
+      "sha256": "f72bde00ff4b5b8fc53352b716359fd104173840d66e335ff7b62623c9133d4a"
+    },
+    {
+      "path": "ae0102/effective-config.json",
+      "bytes": 7650,
+      "sha256": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3"
+    },
+    {
+      "path": "ae0102/event-dictionary.json",
+      "bytes": 3390,
+      "sha256": "601265f57ba653e6a9cb90e62f220cf3c6fb94e7a088fb9377dbb759b7a59a08"
+    },
+    {
+      "path": "ae0102/identity.json",
+      "bytes": 1446,
+      "sha256": "937c71bb128219f38bdb2646a27fadd4ae47c35a02ec691fd50078ac7d545d11"
+    },
+    {
+      "path": "ae0102/initial-ply.json",
+      "bytes": 798,
+      "sha256": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1"
+    },
+    {
+      "path": "ae0102/initial-points.ply",
+      "bytes": 2040615,
+      "sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583"
+    },
+    {
+      "path": "ae0102/input-inventory.json",
+      "bytes": 39811,
+      "sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46"
+    },
+    {
+      "path": "ae0102/protocol.json",
+      "bytes": 2610,
+      "sha256": "bd76bad3cb075c3730c5ba39d4fb01c5facb357c796f9d85f7a5796770834759"
+    },
+    {
+      "path": "ae0102/split-manifest.json",
+      "bytes": 7102,
+      "sha256": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056"
+    },
+    {
+      "path": "ae0102/state-summary.json",
+      "bytes": 748,
+      "sha256": "6cb5c808ff2441245f7b7baa85cfba331eb5ed4f289598967a3c58e98f1cb7b4"
+    },
+    {
       "path": "camera/cpp-golden/camera_math.json",
       "bytes": 27378,
       "sha256": "9c587e52ddf3ee3b64e2ce2cf233008775a1d3cbf81876b6cdea1a09d42caef2"

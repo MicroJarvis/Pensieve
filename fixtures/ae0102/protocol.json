@@ -1,0 +1,73 @@
+{
+  "schema": "spirula.ae0102.reference-protocol.v1",
+  "issue": 84,
+  "feature": "AE-01/02",
+  "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+  "artifacts": {
+    "input_inventory": "input-inventory.json",
+    "effective_config": "effective-config.json",
+    "effective_config_ledger": "effective-config-ledger.json",
+    "camera_manifest": "camera-manifest.json",
+    "split_manifest": "split-manifest.json",
+    "initial_ply": "initial-ply.json",
+    "event_dictionary": "event-dictionary.json",
+    "state_summary": "state-summary.json",
+    "identity": "identity.json",
+    "recomputation_evidence": "recomputation-evidence.json"
+  },
+  "required_values": {
+    "images": 251,
+    "train_images": 219,
+    "eval_images": 32,
+    "actual_width": 979,
+    "actual_height": 546,
+    "initial_points": 136029,
+    "seed": 42,
+    "background_mode": "color",
+    "background_color": [
+      0,
+      0,
+      0
+    ],
+    "sh_degree": 3,
+    "sh_dc_c0": 0.28209479177387814,
+    "scale_init_configured": 0.35,
+    "scale_init_resolved": 0.35,
+    "opacity_init_configured": null,
+    "opacity_init_resolved": 0.1
+  },
+  "coverage": {
+    "effective_fields": 251,
+    "required_fields": 251,
+    "coverage_percent": 100,
+    "unknown_fields": []
+  },
+  "discrepancies": [
+    {
+      "field": "scale_init",
+      "kind": "declared-default-vs-consumer-fallback",
+      "cpp": "src/config/TrainConfig.h:208 declares 0.35; src/app/TrainerCore.cpp:236 uses value_or(0.5)",
+      "resolution": "shared effective config explicitly carries 0.35, so the fallback is unreachable for this recipe"
+    },
+    {
+      "field": "opacity_init",
+      "kind": "declared-null-vs-consumer-fallback",
+      "cpp": "src/config/TrainConfig.h:209 declares null; src/app/TrainerCore.cpp:237 uses value_or(0.1)",
+      "resolution": "shared effective config carries null and both consumers resolve 0.1"
+    },
+    {
+      "field": "camera_dimensions",
+      "kind": "metadata-vs-loaded-image",
+      "cpp": "src/data/parsers/DatasetCommon.cpp:640-679",
+      "resolution": "COLMAP metadata 1957x1091 is rescaled to actual JPEG 979x546 with sx=979/1957 and sy=546/1091"
+    },
+    {
+      "field": "schema_version",
+      "kind": "protocol-extension",
+      "cpp": "no C++ config schema field",
+      "resolution": "Rust protocol wrapper uses schema_version in the artifact envelope while preserving all 251 flat effective fields"
+    }
+  ],
+  "source_identity": "identity.json",
+  "reproduction": "python3 tools/ae0102/generate.py --dataset <Truck> --reference <spirula-studio> --workspace . --out fixtures/ae0102"
+}

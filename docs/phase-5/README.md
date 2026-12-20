@@ -272,6 +272,12 @@ split 执行。无 lifecycle
 full-capacity 年龄 owner 与调度准入。历史 `TrainingWorker` 只由显式旧参数路径消费，
 P5-F02 的默认 medium 质量与完整策略门禁仍未关闭。
 
+Issue #84 的 [AE-01/02 reference protocol](ae-01-02-reference-protocol.md) 已冻结
+Rust 与 Spirula Studio 共用的 Truck recipe、251 字段 effective config、输入/相机/划分
+身份、136029 点初始 PLY、事件字典和默认值证据。该切片的 focused tests 与完整
+`cargo run -p spirula-xtask -- verify` 已通过，P5-F02 继续保持当前，后续训练和 GPU
+行为门禁仍按主计划推进。
+
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|
 | P5-F01 | 训练 worker 与 step 调度 | [training-worker.md](training-worker.md) | 已完成 |

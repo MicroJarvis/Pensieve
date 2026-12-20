@@ -22,6 +22,11 @@ pinned commit, toolchain and build/test entry points are recorded in
 [docs/phase-0/reference-baseline.md](docs/phase-0/reference-baseline.md); set
 `SPIRULA_REFERENCE_REPO` to locate the checkout (default `../spirula-studio`).
 
+Issue #84's [AE-01/02 protocol](docs/phase-5/ae-01-02-reference-protocol.md)
+freezes the shared Truck input, camera conversion, interval-8 split, 251-field
+effective configuration, initial 136029-point PLY, event dictionary, and
+source/binary identity hashes before later training comparisons.
+
 As of 2026-11-15, training comparisons directly build and run the pinned Spirula
 C++ production program. Do not add or extend Python evaluation tooling. Establish
 real C++/Rust training, evaluation and saved-output baselines before fixing actual

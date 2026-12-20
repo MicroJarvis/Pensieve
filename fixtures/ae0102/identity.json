@@ -1,0 +1,33 @@
+{
+  "schema": "spirula.ae0102.identity.v1",
+  "reference": {
+    "commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+    "tree": "f051b7b06f0447c26b823a73591024b94fe43a88",
+    "source_root": "pinned reference checkout"
+  },
+  "rust": {
+    "commit": "583aa14d87ce2064ef46221c13f8c8f3921fce02",
+    "tree": "91d8289e73c61c76108c590ca36ce32f05b11992"
+  },
+  "input_inventory_sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
+  "effective_config_sha256": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
+  "camera_manifest_sha256": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9",
+  "split_manifest_sha256": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
+  "initial_ply_sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
+  "initial_ply_manifest_sha256": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
+  "seed": {
+    "value": 42,
+    "source": "src/app/TrainerCore.cpp:232",
+    "identity_sha256": "f43c89b365f22147e069e5c3fe1d02681aee1ff1c4ca1a0997914aef71c8a99d"
+  },
+  "cpp_binary": {
+    "path": "C++ binary supplied to generator",
+    "sha256": "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc",
+    "bytes": 126129896
+  },
+  "rust_binary": {
+    "path": "target/release/spirula",
+    "sha256": "05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09",
+    "bytes": 12440784
+  }
+}
