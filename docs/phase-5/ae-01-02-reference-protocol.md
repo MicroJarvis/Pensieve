@@ -93,4 +93,4 @@ The full workspace verification command is run before the candidate commit. No l
 
 The worktree started clean at the baseline above. The final candidate changes are limited to the AE-01/02 generator, fixture bundle, fixture manifest entry set, focused test, and the synchronized project, phase, capability, and root documentation links. No existing source implementation or unrelated phase artifact was changed. The final commit, push result, and local/remote SHA comparison are recorded here after publication.
 
-The repair candidate commit and publication SHA are recorded after the focused and workspace verification commands complete. The final note includes the complete local and origin SHA values, report path, test results, and worktree state.
+The repair candidate commit is `a616758ed2b6cbee68f1a9f6edce7b92efb82203`. The branch was pushed normally to `origin/sukie91/ae0102-reference`, and the local and origin full SHAs matched at `a616758ed2b6cbee68f1a9f6edce7b92efb82203` after the full verification run. This report update is a documentation follow-up, and its publication SHA is included in the task completion record alongside the candidate SHA.
