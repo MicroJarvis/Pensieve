@@ -14,9 +14,35 @@ use spirula_train::{
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
 
 const HOST_BYTES: u64 = 4096 << 20;
 const GPU_BYTES: u64 = 4096 << 20;
+
+fn allowed_capture_entry(key: &OsStr, value: &OsStr) -> bool {
+    match key.to_str() {
+        Some("HOME" | "PATH" | "LC_ALL") => true,
+        // CoreFoundation adds this locale marker to Rust processes on macOS
+        // after the supervisor has installed its clean environment.
+        Some("__CF_USER_TEXT_ENCODING") => {
+            let Some(value) = value.to_str() else {
+                return false;
+            };
+            let fields: Vec<_> = value.split(':').collect();
+            fields.len() == 3
+                && fields.iter().all(|field| {
+                    field.len() > 2
+                        && field.starts_with("0x")
+                        && field[2..].chars().all(|c| c.is_ascii_hexdigit())
+                })
+        }
+        _ => false,
+    }
+}
+
+fn allowed_capture_environment() -> bool {
+    std::env::vars_os().all(|(key, value)| allowed_capture_entry(&key, &value))
+}
 
 fn worker(
     launch: &Path,
@@ -258,8 +284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("extra probe arguments".into());
         }
         if mode == "--capture"
-            && std::env::vars_os()
-                .any(|(key, _)| !matches!(key.to_str(), Some("HOME" | "PATH" | "LC_ALL")))
+            && !allowed_capture_environment()
         {
             return Err("expected clean R7 process environment".into());
         }
@@ -521,4 +546,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("strict paired validation failed".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod environment_tests {
+    #[test]
+    fn accepts_macos_corefoundation_locale_marker() {
+        assert!(super::allowed_capture_entry(
+            std::ffi::OsStr::new("__CF_USER_TEXT_ENCODING"),
+            std::ffi::OsStr::new("0x1F5:0x19:0x34"),
+        ));
+    }
+
+    #[test]
+    fn rejects_unapproved_environment_keys_and_malformed_marker() {
+        assert!(!super::allowed_capture_entry(
+            std::ffi::OsStr::new("ORCA_AGENT_SESSION_ID"),
+            std::ffi::OsStr::new("unexpected"),
+        ));
+        assert!(!super::allowed_capture_entry(
+            std::ffi::OsStr::new("__CF_USER_TEXT_ENCODING"),
+            std::ffi::OsStr::new("not-a-locale-marker"),
+        ));
+    }
 }
