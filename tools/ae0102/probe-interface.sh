@@ -1,24 +1,85 @@
 #!/bin/bash
-# CPU-only production interface gate. It validates identities before either probe starts.
+# CPU only. --verify reads an existing result and never dispatches a worker.
 set -euo pipefail
-probe=${1:?probe build directory}; cpp_config=${2:?R7 C++ config}; rust_launch=${3:?R7 launch.json}; dataset=${4:?dataset from R7 config.data}; out=${5:?fresh output}
-r7=$(cd "$(dirname "$cpp_config")" && pwd -P); originals=$(dirname "$r7"); lock=$originals/r7-originals.sha256
-[[ "$out" = /* && ! -e "$out" ]] || { echo 'output must be fresh and absolute' >&2; exit 2; }
-test "$cpp_config" = "$r7/config.json"; test "$rust_launch" = "$r7/launch.json"
-test "$(shasum -a 256 "$cpp_config" | cut -d' ' -f1)" = 996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a
-test "$(shasum -a 256 "$rust_launch" | cut -d' ' -f1)" = c1cf456d9566fb1da9e86ee2742281d5f4b0085c0d24b08cf40504912bdc22
-(cd "$originals" && shasum -a 256 -c "$lock" >/dev/null)
-config_dataset=$(jq -er '.data' "$cpp_config"); launch_cpp_dataset=$(jq -er '.cpp[4]' "$rust_launch"); launch_rust_dataset=$(jq -er '.rust[3]' "$rust_launch")
-test "$config_dataset" = "$dataset"; test "$launch_cpp_dataset" = "$dataset"; test "$launch_rust_dataset" = "$dataset"
-jq -e '(.cpp[4] == .rust[3]) and ((.cpp + .rust) | all(startswith("--seed") | not))' "$rust_launch" >/dev/null
-(cd "$dataset" && shasum -a 256 -c "$r7/truck.sha256" >/dev/null)
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+source tools/ae0102/probe-identity.sh
+probe=${1:?absolute build directory}
+r7=/Users/tfjiang/Projects/ae0102-r7/originals/r7
+launch=$r7/launch.json
+config=$r7/config.json
+lock=$repo/tools/ae0102/r7-originals.sha256
+case $# in
+    3|4)
+        [[ $2 == "$r7" ]]
+        out=$3
+        mode=${4---check}
+        ;;
+    5)
+        # Older callers pass both filenames and a dataset. Treat them as assertions.
+        [[ $2 == "$config" && $3 == "$launch" && -n $4 ]]
+        out=$5
+        mode=--check
+        ;;
+    *) exit 2 ;;
+esac
+case "$mode" in --check|--verify|--preflight) ;; *) exit 2 ;; esac
+[[ $probe = /* && $out = /* && $(cd "$r7" && pwd -P) == "$r7" ]]
+if [[ $mode == --check ]]; then [[ ! -e $out && ! -L $out ]]; fi
+verify_originals "$r7" "$lock"
+dataset=$(resolve_dataset "$config" "$launch")
+if [[ $# == 5 ]]; then [[ $4 == "$dataset" ]]; fi
+cmp "$(jq -er '.rust[5]' "$launch")" "$r7/input-config.json"
+( cd "$dataset" && shasum -a 256 -c "$r7/truck.sha256" >/dev/null )
+cmp "$dataset/images/000240.jpg" "$r7/000240.jpg"
 test "$(cat "$probe/cpp.source")" = '1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a e9c21062730752b832ee7434a0c8a36f4583ecf4'
-read -r rust_commit rust_tree < "$probe/rust.source"; test "$(git log -1 --format='%H %T' "$rust_commit")" = "$rust_commit $rust_tree"; test -z "$(git status --porcelain)"
-for file in build.sha256 cpp.inputs; do shasum -a 256 -c "$probe/$file" >/dev/null; done
-mkdir "$out"
-env -i HOME=${HOME:-/Users/tfjiang} PATH=/usr/bin:/bin LC_ALL=C "$probe/capture-cpp" --check "$cpp_config" "$dataset" "$out/cpp"
-env -i HOME=${HOME:-/Users/tfjiang} PATH=/usr/bin:/bin LC_ALL=C "$probe/capture-rust" --check "$rust_launch" "$dataset" "$out/rust"
-for side in cpp rust; do jq -e --argfile expected "$r7/$side-sampler.json" '(.mode == "check" and .count == 136029 and .seed == 42 and .requested_seed == null and .draws == $expected.draws and .order == $expected.order and .grouped == $expected.grouped and .workers == $expected.workers and .prefetch == $expected.prefetch and .frame_contract_check.frame_id == $expected.image_id and .frame_contract_check.frame_name == "000240.jpg" and .frame_contract_check.frame_width == 979 and .frame_contract_check.frame_height == 546 and (.frame_contract_check.frame_rgb_sha256|length)==64)' "$out/$side/$side-interface.json" >/dev/null; done
-cmp "$out/cpp/cpp.bin" "$r7/cpp.bin"; cmp "$out/rust/rust.bin" "$r7/rust.bin"; cmp "$out/cpp/cpp.rgb" "$r7/cpp.rgb"; cmp "$out/rust/rust.rgb" "$r7/cpp.rgb"
-test "$(jq -r .frame_contract_check.frame_id "$out/cpp/cpp-interface.json")" = "$(jq -r .frame_contract_check.frame_id "$out/rust/rust-interface.json")"; test "$(jq -r .frame_contract_check.frame_name "$out/cpp/cpp-interface.json")" = "$(jq -r .frame_contract_check.frame_name "$out/rust/rust-interface.json")"; test ! -e "$out/cpp/cpp.S0" -a ! -e "$out/rust/rust.S0"
-echo 'production probe CPU/interface gate passed (GPU count 0)'
+test "$(git log -1 --format='%H %T')" = "$(cat "$probe/rust.source")"
+test -z "$(git status --porcelain)"
+for file in build.sha256 cpp.inputs; do
+    shasum -a 256 -c "$probe/$file" >/dev/null
+done
+for src in capture.cpp capture.rs probe-interface.sh probe-identity.sh build-host.sh; do
+    cmp "tools/ae0102/$src" "$probe/source/tools/ae0102/$src"
+done
+for name in capture-cpp capture-rust cpp.inputs rust.source cpp.source; do
+    grep -Fx "$(sha "$probe/$name")  $probe/$name" "$probe/build.sha256"
+done
+if [[ $mode == --preflight ]]; then exit 0; fi
+if [[ $mode == --check ]]; then
+    mkdir "$out"
+    shasum -a 256 "$probe/build.sha256" "$launch" "$config" "$lock" > "$out/inputs.sha256"
+else
+    shasum -a 256 "$probe/build.sha256" "$launch" "$config" "$lock" | cmp - "$out/inputs.sha256"
+fi
+for side in cpp rust; do
+    base=$out/$side/$side
+    if [[ $mode == --check ]]; then
+        input=$launch
+        if [[ $side == cpp ]]; then input=$r7/config.json; fi
+        echo "Running $side --check"
+        env -i HOME=/Users/tfjiang PATH=/usr/bin:/bin LC_ALL=C \
+            "$probe/capture-$side" --check "$input" "$dataset" "$out/$side"
+    fi
+    for suffix in S0 S1 delta optimizer loss event; do test ! -e "$base.$suffix"; done
+    cmp "$base.bin" "$r7/$side.bin"
+    # Archived Rust RGB predates the decoder repair. Pin both sides to C++ bytes.
+    cmp "$base.rgb" "$r7/cpp.rgb"
+    jq -e --slurpfile prior "$r7/$side-sampler.json" --slurpfile rust "$r7/rust-sampler.json" \
+        --arg sha "$(sha "$base.rgb")" --arg side "$side" '
+        . as $live | $prior[0] as $ref | $rust[0] as $mapping |
+        ($mapping.frames[] | select(.index == $mapping.delivered)) as $frame |
+        .mode == "check" and .count == 136029 and has("requested_seed") and .requested_seed == null and
+        .seed == 42 and .draws == 986 and (.order | length) == 219 and
+        all($ref | keys[]; $live[.] == $ref[.]) and
+        .issued == .order[0] and .completed == .issued and .delivered == .completed and
+        .frame_contract_check == {frame_index:.delivered,frame_id:$frame.image_id,frame_name:$frame.name,
+            frame_width:$frame.size[0],frame_height:$frame.size[1],frame_rgb_sha256:$sha} and
+        (if $side == "cpp" then .dequeued == .issued and .cursor == 50 and .workers == 1 and .prefetch == 4 and
+            .frames[.delivered].name == $frame.name and .production_entry == "TrainerSession::training_data_config"
+        else .production_entry == "ConfiguredNativeTrainRequest+NativeTrainingWorker" end)' "$base-interface.json" >/dev/null
+    if [[ $side == rust ]]; then cmp "$base-schedule.txt" "$r7/rust-schedule.txt"; fi
+    jq '{seed,draws,issued,dequeued,completed,delivered,frame_contract_check}' "$base-interface.json"
+done
+cmp "$out/cpp/cpp.bin" "$out/rust/rust.bin"
+cmp "$out/cpp/cpp.rgb" "$out/rust/rust.rgb"
+echo 'R7 CPU interface verified, training steps 0'

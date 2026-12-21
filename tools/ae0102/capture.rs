@@ -1,6 +1,5 @@
 //! Independent Rust production probe. It owns the same native model owner and
-//! sampler used by the application. `--check` performs no GPU work. `--capture`
-//! opens one real device context and commits exactly one owner step.
+//! sampler used by the application. This review build accepts only `--check`.
 use serde_json::{Value, json};
 use spirula_application::ConfiguredNativeTrainRequest;
 use spirula_cli::{CliAction, TrainMode, parse_args};
@@ -158,8 +157,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = PathBuf::from(args.next().ok_or("missing config")?);
     let dataset = PathBuf::from(args.next().ok_or("missing dataset")?);
     let out = PathBuf::from(args.next().ok_or("missing output")?);
-    if mode != "--check" && mode != "--capture" {
-        return Err("unknown mode".into());
+    if mode != "--check" {
+        return Err("CPU review requires --check".into());
     }
     if args.next().is_some() {
         return Err("extra probe arguments".into());

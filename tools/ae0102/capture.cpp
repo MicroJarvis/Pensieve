@@ -261,7 +261,8 @@ static void write_json(const fs::path& path, const std::map<std::string, float>&
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 5 || (std::string(argv[1]) != "--check" && std::string(argv[1]) != "--capture"))
+        // Only CPU delivery is admitted during independent review.
+        if (argc != 5 || std::string(argv[1]) != "--check")
             return 2;
         const bool capture = std::string(argv[1]) == "--capture";
         const fs::path config_path = argv[2], dataset = argv[3], out = argv[4];
