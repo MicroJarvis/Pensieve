@@ -20,13 +20,40 @@
   },
   "step_0": {
     "status": "observed",
+    "step_index": 0,
     "splats": 136029,
-    "source": "docs/phase-5/ft0-direct-baseline.md:55"
+    "source": "31f2a1d8021abd00ec5f20e64a405ccbd0e28674:docs/phase-5/c16-01/run.txt:86",
+    "source_sha256": "3a7122551dd03dc86c3352db5232d8ad040cbdaf8f6b083fa3a05c8d2e761f56"
   },
   "step_1": {
     "status": "observed",
+    "step_index": 1,
     "splats": 136029,
-    "source": "docs/phase-5/c16-01/run.txt:86"
+    "event": "StepCommitted",
+    "source": "t07-ft8-20261220/run-30000/train.stdout:3",
+    "source_sha256": "5892c774778aa0473b6e24d8fbfca0c0faca85258da088c4375dd83efdec746b",
+    "event_sha256": "c6ea542342ff75051ad71e3c0923765e0a268523be03b659077971df090025cd",
+    "supervisor_sha256": "514d6ccc03489dbab306ff7bb72a1e75453c567281954e4fb0e1ac809005f060",
+    "config_sha256": "542c7fc3ab11396eb28cc556c9d5ffe08aefa3422e0e99eb753968cbaad876a5",
+    "report_sha256": "9492a39dcb251288eee25fe1f12ce126e3216a5ea6bcd7eae90bfec73d122885",
+    "argv_sha256": "2d4a3dd5b67868a0b748aa6497ff55394148bd58578ca60471e5c00d00ee0600",
+    "baseline": {
+      "commit": "31f2a1d8021abd00ec5f20e64a405ccbd0e28674",
+      "tree": "78279599833916874afe026d8cc151074e4e549b"
+    },
+    "build": {
+      "commit": "4ac93a3f289d3230dcde94f99ae922abbbc37a0d",
+      "tree": "53c538e7f95119770b48c4d28d8a29261ebdac68"
+    },
+    "binary_sha256": "8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf",
+    "prepared_digest": "4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7",
+    "inventory_sha256": "5992f35724777d9bde5bb64bad092a5d8625db7b5036f228b103b254803f63c8",
+    "terminal": {
+      "after_steps": 3500,
+      "code": "SP-GPU-004",
+      "event": "Failed",
+      "message": "resident growth working capacity: migration work capacity exceeds device or reuse budget"
+    }
   },
   "gpu_execution": "not run by AE-01/02"
 }

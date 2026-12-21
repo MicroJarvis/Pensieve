@@ -2,12 +2,25 @@
   "schema": "spirula.ae0102.offline-recomputation.v1",
   "mode": "offline byte and JSON recomputation",
   "commands": [
-    "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/release/spirula train 3dgs --data /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --num-iterations 30000 --max-steps 30000 --steps-per-save 2000 --eval-mode interval --eval-interval 8 --disable-viewer true --output-dir-prefix /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity --output-dir-name cpp",
-    "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/target/release/spirula train --dataset /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --config /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/config.json --steps 30000 --seed 42 --eval-mode interval --eval-interval 8 --memory-budget-mib 4096",
-    "cargo test -p spirula-io --test ae0102_reference",
-    "cargo run -p spirula-xtask -- fixtures",
-    "cargo run -p spirula-xtask -- verify"
+    "cargo test --offline -p spirula-io --test ae0102_reference",
+    "cargo run --offline -p spirula-xtask -- fixtures"
   ],
+  "artifacts_sha256": {
+    "camera-manifest.json": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9",
+    "effective-config-comparison.json": "3b9410cc7a230c654970e2b64d7e6f97703c93925aaff8dee69cd52a4c2a7ec6",
+    "effective-config-cpp.json": "8a0b0e48c605c9e459807c108a24e1cdb5eafc338b29f72c72dcab7a7eee91de",
+    "effective-config-ledger.json": "99b00c89a37f0b0c7e2c1f22fcd03c7d1b64579b2a7683b184df03085170ae38",
+    "effective-config-rust.json": "a1ad388b274cbbbc67baea143377939e1eb1080a03a6e75dbc058c11679505d7",
+    "effective-config.json": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
+    "event-dictionary.json": "601265f57ba653e6a9cb90e62f220cf3c6fb94e7a088fb9377dbb759b7a59a08",
+    "identity.json": "09520613a50551071266b1b4dbe6d513636edfc76e41c5c30175c62fd6633a14",
+    "initial-ply.json": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
+    "initial-points.ply": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
+    "input-inventory.json": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
+    "protocol.json": "31a7efdc69b4067175b85e7548161b052570aa5d88426b5b0820e4072a5be60c",
+    "split-manifest.json": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
+    "state-summary.json": "296c75fb19aeef19990cd1a689d68d1255aceb3b4a1d637ce245824c79eda79a"
+  },
   "checks": [
     {
       "name": "input_inventory_sha256",
@@ -94,6 +107,30 @@
       "name": "resolved_runtime_semantic_mismatches",
       "value": 0,
       "expected": 0,
+      "status": "pass"
+    },
+    {
+      "name": "raw_runtime_type_mismatches",
+      "value": 7,
+      "expected": 7,
+      "status": "pass"
+    },
+    {
+      "name": "raw_runtime_value_differences",
+      "value": 10,
+      "expected": 10,
+      "status": "pass"
+    },
+    {
+      "name": "step_1",
+      "value": [
+        1,
+        136029
+      ],
+      "expected": [
+        1,
+        136029
+      ],
       "status": "pass"
     },
     {

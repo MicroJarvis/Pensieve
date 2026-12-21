@@ -10,10 +10,20 @@ import re
 import shlex
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 REFERENCE_COMMIT = "9a24f09927944a795e7ba1bd8243a625bf419479"
+FREEZE = "143448a1ebf9986e5bac535aeb8ea762a2dc8642"
+REVIEWED = "f00fc060dda15d4f35be4f7f36105059e2a02aac"
+REPAIR = "a616758ed2b6cbee68f1a9f6edce7b92efb82203"
+C16 = "31f2a1d8021abd00ec5f20e64a405ccbd0e28674"
+C16_BUILD = "4ac93a3f289d3230dcde94f99ae922abbbc37a0d"
+RUN_LOG = "docs/phase-5/c16-01/run.txt"
+STEP_STDOUT = "5892c774778aa0473b6e24d8fbfca0c0faca85258da088c4375dd83efdec746b"
+LAUNCH_SHA = "8c42e77bfda1af8a7a0f2dd3e73cd29d031b541c3a900cdf758eb62c41e8cb07"
+CONFIG_SHA = "98a7117ca2cda4828d8fc225adb3e3171bb9bcff3df58771e72743ee829514df"
 FIELD_LEDGER = "fixtures/oracle/field-ledger-v1/ledger.json"
 REFERENCE_AST = "fixtures/oracle/field-ledger-v1/reference-ast.json"
 MEDIUM_CONFIG = "fixtures/oracle/seed-config-step-v1/quality/medium.json"
@@ -48,8 +58,58 @@ def write_json(path: Path, value: Any) -> str:
     return sha256_bytes(data)
 
 
+def git_bytes(root: Path, *args: str) -> bytes:
+    return subprocess.check_output(["git", "--no-replace-objects", "-C", str(root), *args])
+
+
 def git_value(root: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+    return git_bytes(root, *args).decode().strip()
+
+
+def checked_bytes(path: Path, expected: str) -> bytes:
+    data = path.read_bytes()
+    if sha256_bytes(data) != expected:
+        raise SystemExit(f"SHA-256 mismatch: {path}")
+    return data
+
+
+def checked_commit(root: Path, commit: str, tree: str) -> dict[str, str]:
+    if git_value(root, "show", "-s", "--format=%H %T", commit) != f"{commit} {tree}":
+        raise SystemExit(f"Git commit/tree mismatch: {commit} {tree}")
+    git_bytes(root, "cat-file", "-e", f"{tree}^{{tree}}")
+    return {"commit": commit, "tree": tree}
+
+
+def build_identities(workspace: Path, reference: Path, args: argparse.Namespace) -> dict:
+    # The first freeze recorded the release before the later ledger regenerations.
+    receipt_path = f"{FREEZE}:fixtures/ae0102/identity.json"
+    receipt_bytes = git_bytes(workspace, "show", receipt_path)
+    receipt = json.loads(receipt_bytes)
+    reviewed = checked_commit(workspace, REVIEWED, "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66")
+    repair = checked_commit(workspace, REPAIR, "58cb8331649ff027cb769f435e64984ac141e5bb")
+    build = checked_commit(workspace, **receipt["rust"])
+    if (git_value(workspace, "rev-parse", f"{REVIEWED}^") != REPAIR
+            or git_value(workspace, "rev-parse", f"{FREEZE}^") != build["commit"]):
+        raise SystemExit("unexpected AE-01/02 commit ancestry")
+    git_bytes(workspace, "merge-base", "--is-ancestor", REVIEWED, "HEAD")
+    git_bytes(workspace, "diff", "--quiet", build["commit"], "--", "Cargo.toml", "Cargo.lock",
+              "crates/*/Cargo.toml", "crates/*/build.rs", "crates/*/src/*", FIELD_LEDGER,
+              REFERENCE_AST, MEDIUM_CONFIG, RUST_CATALOG)
+    checked_commit(reference, REFERENCE_COMMIT, receipt["reference"]["tree"])
+    git_bytes(reference, "diff", "--quiet", REFERENCE_COMMIT, "--")
+    if receipt["reference"]["commit"] != REFERENCE_COMMIT:
+        raise SystemExit("reference commit differs from initial freeze")
+    for side, path in [("cpp", args.cpp_binary), ("rust", args.rust_binary)]:
+        binary = receipt[f"{side}_binary"]
+        if path.stat().st_size != binary["bytes"] or sha256_file(path) != binary["sha256"]:
+            raise SystemExit(f"{side} release does not match the initial build receipt: {path}")
+    return {
+        "identity_layers": {"reviewed_head": reviewed, "semantic_repair": repair,
+                            "publication_docs": reviewed, "binary_build": build},
+        "reference": receipt["reference"], "rust": build,
+        "build_receipt": receipt_path, "build_receipt_sha256": sha256_bytes(receipt_bytes),
+        "cpp_binary": receipt["cpp_binary"], "rust_binary": receipt["rust_binary"],
+    }
 
 
 def json_type(value: Any) -> str:
@@ -106,7 +166,6 @@ def canonical_runtime_config(
     export: dict[str, Any], field_names: set[str], side: str
 ) -> tuple[dict[str, Any], list[str]]:
     values = {name: export[name] for name in sorted(field_names) if name in export}
-    missing = sorted(field_names - values.keys())
     if side == "cpp":
         allowed_extra = {"preset"}
     elif side == "rust":
@@ -119,28 +178,27 @@ def canonical_runtime_config(
     return values, sorted(set(export) - field_names)
 
 
-def command_option(command: str, option: str) -> str | None:
+def command_option(command: str, option: str) -> str:
     tokens = shlex.split(command)
-    try:
-        index = tokens.index(option)
-    except ValueError:
-        return None
-    if index + 1 >= len(tokens):
+    if tokens.count(option) != 1 or any(token.startswith(option + "=") for token in tokens):
+        raise SystemExit(f"runtime export command requires exactly one {option}")
+    index = tokens.index(option)
+    if index + 1 >= len(tokens) or not tokens[index + 1] or tokens[index + 1].startswith("--"):
         raise SystemExit(f"runtime export command has no value for {option}: {command}")
     return tokens[index + 1]
 
 
-def load_rust_input_config(command: str) -> dict[str, Any]:
-    config_path = command_option(command, "--config")
-    if config_path is None:
-        return {}
-    path = Path(config_path).expanduser()
-    if not path.is_file():
-        raise SystemExit(f"Rust runtime config from export command does not exist: {path}")
-    value = json.loads(path.read_text())
-    if not isinstance(value, dict):
-        raise SystemExit(f"Rust runtime config must be an object: {path}")
-    return value
+def capture_inputs(args: argparse.Namespace, dataset: Path) -> tuple[dict, dict]:
+    for command, option in [(args.cpp_export_command, "--data"), (args.rust_export_command, "--dataset")]:
+        if Path(command_option(command, option)).resolve(strict=True) != dataset:
+            raise SystemExit(f"{option} conflicts with Truck inventory root")
+    config_path = Path(command_option(args.rust_export_command, "--config"))
+    launch = json.loads(checked_bytes(config_path.with_name("launch.json"), LAUNCH_SHA))
+    for side, command in [("cpp", args.cpp_export_command), ("rust", args.rust_export_command)]:
+        if shlex.split(command) != launch[side]:
+            raise SystemExit(f"{side} command differs from the recorded launch")
+    config = json.loads(checked_bytes(config_path, CONFIG_SHA))
+    return launch, config
 
 
 def resolve_runtime_config(
@@ -168,34 +226,31 @@ def resolve_runtime_config(
 
     dataset_value = str(dataset)
     raw_data = values.get("data")
-    data_matches_dataset = False
-    if isinstance(raw_data, str) and raw_data:
-        data_matches_dataset = (
-            Path(raw_data).expanduser().resolve(strict=False)
-            == dataset.resolve(strict=False)
-        )
-    if raw_data in (None, ""):
+    if raw_data in (None, "") and side == "rust":
         set_value(
             "data",
             dataset_value,
             "crates/spirula-cli/src/run.rs:materialize_configured_native_train",
             "CLI --dataset supplies the data root when the config field is unset",
         )
-    elif data_matches_dataset:
+    elif isinstance(raw_data, str) and raw_data and Path(raw_data).resolve() == dataset:
         set_value(
             "data",
             dataset_value,
             "src/app/TrainerCore.cpp:TrainerSession::load_dataset",
             "the C++ runtime consumes the supplied Truck dataset root",
         )
+    else:
+        raise SystemExit(f"{side} exported data conflicts with the command dataset")
 
-    if values.get("output_dir_name") not in (None, ""):
-        set_value(
-            "output_dir_name",
-            "",
-            "AE-01/02 export command output directory option",
-            "harness-specific output directory labels are excluded from the shared recipe",
-        )
+    if values.get("output_dir_name") != side:
+        raise SystemExit(f"{side} output_dir_name differs from the capture")
+    set_value(
+        "output_dir_name",
+        "",
+        "AE-01/02 export command output directory option",
+        "harness-specific output directory labels are excluded from the shared recipe",
+    )
 
     if values.get("apply_loss_for_mask") is None:
         set_value(
@@ -262,12 +317,16 @@ def resolve_runtime_config(
                 )
 
     if side == "rust":
-        for name in ("warp_spherical_to_pinhole", "exif_orientation"):
-            if name in rust_input:
-                requested = rust_input[name]
-            else:
-                requested = rust_defaults[name]
-            if values.get(name) != requested:
+        for name, normalized in [("warp_spherical_to_pinhole", False), ("exif_orientation", "none")]:
+            requested = rust_input.get(name, rust_defaults[name])
+            if type(requested) is not type(normalized) or (
+                name == "exif_orientation" and requested not in ("none", "orient")
+            ):
+                raise SystemExit(f"invalid requested {name}: {requested!r}")
+            raw = values.get(name)
+            if type(raw) is not type(normalized) or raw != normalized:
+                raise SystemExit(f"invalid Rust canonical {name}: expected {normalized!r}, got {raw!r}")
+            if raw != requested:
                 set_value(
                     name,
                     requested,
@@ -341,7 +400,7 @@ def compare_runtime_fields(
             counts["type_mismatches"] += 1
         cpp_default = json.loads(field["default_source"]["json"])
         rust_default = rust_defaults[name]
-        default_difference = cpp_default != rust_default
+        default_difference = json_type(cpp_default) != json_type(rust_default) or cpp_default != rust_default
         if default_difference:
             counts["default_differences"] += 1
         cpp_provenance = field["runtime_provenance"]["cpp"]
@@ -422,8 +481,7 @@ def parse_camera(path: Path) -> dict[str, Any]:
     return {"count": count, "records": records, "sha256": sha256_bytes(data), "bytes": len(data)}
 
 
-def parse_images(path: Path) -> list[dict[str, Any]]:
-    data = path.read_bytes()
+def parse_images(data: bytes) -> list[dict[str, Any]]:
     offset = 0
     count = struct.unpack_from("<Q", data, offset)[0]
     offset += 8
@@ -477,30 +535,147 @@ def write_initial_ply(points_path: Path, out_path: Path) -> tuple[int, str, str]
     return len(rows), source_hash, sha256_bytes(header + body)
 
 
+def historical_capture(workspace: Path, root: Path, launch: dict, identities: dict,
+                       inventory_hash: str, export_hash: str) -> dict:
+    baseline = checked_commit(workspace, C16, "78279599833916874afe026d8cc151074e4e549b")
+    source = checked_commit(workspace, C16_BUILD, "53c538e7f95119770b48c4d28d8a29261ebdac68")
+    git_bytes(workspace, "diff", "--quiet", C16_BUILD, C16, "--", "crates", "Cargo.toml", "Cargo.lock")
+    git_bytes(workspace, "diff", "--quiet", C16_BUILD, identities["rust"]["commit"], "--",
+              "crates/spirula-core/src/config.rs", "crates/spirula-core/src/config_doc.rs",
+              "crates/spirula-application/src/configured_native_train.rs")
+    receipt = git_bytes(workspace, "show", f"{C16}:docs/phase-5/c16-01/build.txt")
+    cli_hash = sha256_file(root / "bin/rust/spirula")
+    cpp_hash = identities["cpp_binary"]["sha256"]
+    expected_lines = [
+        f"{REFERENCE_COMMIT} {identities['reference']['tree']}",
+        f"{C16_BUILD} {git_value(workspace, 'rev-parse', C16_BUILD + '^')} {source['tree']}",
+        f"{cli_hash}  artifacts/c16-01/bin/rust/spirula",
+        f"{cpp_hash}  artifacts/c16-01/release/spirula",
+    ]
+    if not set(expected_lines).issubset(receipt.decode().splitlines()):
+        raise SystemExit("historical binaries or source differ from C16 build receipt")
+    if sha256_file(Path(launch["cpp"][0])) != cpp_hash:
+        raise SystemExit("C++ launch binary differs from build receipt")
+
+    # The archived CLI stopped at Started. Its companion probe serialized the report.
+    capture = root / "identity"
+    probe_hash = "80242c85d634a9d1dd85795026b76c6f3670d2cb6d6eae24d10ef26504a62266"
+    log_hash = "6a3727672bbe29b9a29094d7aae7ee241dc5841497676548e7860b3de0aebafa"
+    checked_bytes(root / "probe", probe_hash)
+    checked_bytes(root / "logs/probe-build.log", log_hash)
+    probe_output = checked_bytes(capture / "probe.out", export_hash)
+    frames = git_bytes(workspace, "show", f"{C16}:tools/c16-01/frames.tsv")
+    if probe_output.split(b"\n", 2)[2] != frames:
+        raise SystemExit("Rust probe frame inventory mismatch")
+    events = checked_bytes(capture / "rust.stdout",
+                           "cce4ec0b90876833f0b9b9fa25396137e0bdf29b830c4494624d28e15bf76f59")
+    checked_bytes(capture / "probe.jsonl", sha256_bytes(events))
+    _, started, cancelled = map(json.loads, events.splitlines())
+    if started["event"] != "Started" or cancelled != {"event": "Cancelled", "after_steps": 0}:
+        raise SystemExit("unexpected C16 startup events")
+    return {
+        "baseline": baseline, "build": source,
+        "build_receipt": f"{C16}:docs/phase-5/c16-01/build.txt",
+        "build_receipt_sha256": sha256_bytes(receipt), "cli_binary_sha256": cli_hash,
+        "probe_binary_sha256": probe_hash, "probe_build_log_sha256": log_hash,
+        "cli_stdout_sha256": sha256_bytes(events), "prepared_digest": started["prepared_digest"],
+        "inventory_sha256": inventory_hash, "frames_sha256": sha256_bytes(frames),
+        "launch_sha256": LAUNCH_SHA, "config_sha256": CONFIG_SHA,
+    }
+
+
+def step_observations(workspace: Path, run: Path, capture: dict, launch: dict,
+                      rust_input: dict, point_count: int) -> tuple[dict, dict]:
+    log = git_bytes(workspace, "show", f"{C16}:{RUN_LOG}")
+    lines = log.decode().splitlines()
+    initial = re.search(r"初始点：([0-9]+)（", lines[85])
+    if (sha256_bytes(log) != "3a7122551dd03dc86c3352db5232d8ad040cbdaf8f6b083fa3a05c8d2e761f56"
+            or not initial or int(initial.group(1)) != point_count
+            or json.loads(lines[80]) != {"event": "Cancelled", "after_steps": 0}):
+        raise SystemExit("invalid run.txt initialization or cancellation evidence")
+    step_zero = {"status": "observed", "step_index": 0, "splats": int(initial.group(1)),
+                 "source": f"{C16}:{RUN_LOG}:86", "source_sha256": sha256_bytes(log)}
+
+    stdout = checked_bytes(run / "train.stdout", STEP_STDOUT)
+    supervisor_bytes = checked_bytes(run / "supervisor.json",
+                         "514d6ccc03489dbab306ff7bb72a1e75453c567281954e4fb0e1ac809005f060")
+    config_bytes = checked_bytes(run / "config.json",
+                         "542c7fc3ab11396eb28cc556c9d5ffe08aefa3422e0e99eb753968cbaad876a5")
+    report = checked_bytes(run.parent / "T07-FT8-30000-report.md",
+                         "9492a39dcb251288eee25fe1f12ce126e3216a5ea6bcd7eae90bfec73d122885")
+    supervisor = json.loads(supervisor_bytes)
+    args = supervisor["args"]
+    expected_args = launch["rust"].copy()
+    expected_args[expected_args.index("--config") + 1] = str(run / "config.json")
+    if args != expected_args or json.loads(config_bytes) != dict(rust_input, output_dir_prefix=str(run)):
+        raise SystemExit("T07 command or recipe mismatch")
+    if (supervisor["binary_sha256"] != capture["cli_binary_sha256"]
+            or any(value not in report.decode() for value in (
+                C16, REFERENCE_COMMIT, capture["inventory_sha256"], supervisor["binary_sha256"], STEP_STDOUT))):
+        raise SystemExit("T07 source, dataset or binary mismatch")
+    rows = stdout.splitlines()
+    started, first = map(json.loads, rows[1:3])
+    if (started["event"] != "Started" or started["prepared_digest"] != capture["prepared_digest"]
+            or started["max_steps"] != 30000 or first != supervisor["first_step"]
+            or json.loads(rows[-1]) != supervisor["last_event"]):
+        raise SystemExit("T07 prepared input or supervisor mismatch")
+    validate_first_step(first, point_count)
+    return step_zero, {
+        "status": "observed", "step_index": first["step_index"], "splats": first["splats"],
+        "event": first["event"], "source": "t07-ft8-20261220/run-30000/train.stdout:3",
+        "source_sha256": sha256_bytes(stdout), "event_sha256": sha256_bytes(rows[2]),
+        "supervisor_sha256": sha256_bytes(supervisor_bytes), "config_sha256": sha256_bytes(config_bytes),
+        "report_sha256": sha256_bytes(report), "argv_sha256": sha256_bytes(canonical_bytes(args)),
+        "baseline": capture["baseline"], "build": capture["build"],
+        "binary_sha256": supervisor["binary_sha256"], "prepared_digest": started["prepared_digest"],
+        "inventory_sha256": capture["inventory_sha256"], "terminal": supervisor["last_event"],
+    }
+
+
+def validate_first_step(event: dict, point_count: int) -> None:
+    if (event.get("event") != "StepCommitted" or type(event.get("step_index")) is not int
+            or event["step_index"] != 1 or type(event.get("splats")) is not int
+            or event["splats"] != point_count):
+        raise SystemExit("T07 step 1 event or splat count mismatch")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--cpp-binary", type=Path)
-    parser.add_argument("--rust-binary", type=Path)
+    parser.add_argument("--cpp-binary", type=Path, required=True)
+    parser.add_argument("--rust-binary", type=Path, required=True)
+    parser.add_argument("--step-run", type=Path, required=True)
     parser.add_argument("--cpp-export", type=Path, required=True)
     parser.add_argument("--rust-export", type=Path, required=True)
     parser.add_argument("--cpp-export-command", required=True)
     parser.add_argument("--rust-export-command", required=True)
     args = parser.parse_args()
 
-    workspace = args.workspace.resolve()
-    dataset = args.dataset.resolve()
-    reference = args.reference.resolve()
-    out = args.out.resolve()
+    destination = args.out.absolute()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".ae0102-") as temp:
+        staging = Path(temp) / "bundle"
+        staging.mkdir()
+        generate(args, staging)
+        if destination.is_symlink() or (destination.exists() and any(destination.iterdir())):
+            raise SystemExit(f"existing output preserved, use a fresh directory: {destination}")
+        staging.rename(destination)
+
+
+def generate(args: argparse.Namespace, out: Path) -> None:
+    workspace = args.workspace.resolve(strict=True)
+    dataset = args.dataset.resolve(strict=True)
+    reference = args.reference.resolve(strict=True)
     actual_head = git_value(reference, "rev-parse", "HEAD")
     if actual_head != REFERENCE_COMMIT:
         raise SystemExit(
             f"reference HEAD mismatch: expected {REFERENCE_COMMIT}, got {actual_head}"
         )
-    out.mkdir(parents=True, exist_ok=True)
+    identities = build_identities(workspace, reference, args)
+    launch, rust_input = capture_inputs(args, dataset)
 
     image_paths = sorted((dataset / "images").glob("*.jpg"), key=lambda p: p.name)
     if len(image_paths) != 251:
@@ -512,6 +687,12 @@ def main() -> None:
         path = dataset / rel
         input_files.append({"path": rel, "sha256": sha256_file(path), "bytes": path.stat().st_size})
     inventory_lines = "".join(f"{item['sha256']}  {item['path']}\n" for item in input_files).encode()
+    if inventory_lines != git_bytes(workspace, "show", f"{C16}:tools/c16-01/truck.sha256"):
+        raise SystemExit("Truck input inventory differs from C16")
+    actual_paths = {p.relative_to(dataset).as_posix() for p in dataset.rglob("*")
+                    if p.is_file() and not (p.parent == dataset / "logs" and p.suffix == ".log")}
+    if actual_paths != {item["path"] for item in input_files}:
+        raise SystemExit("unexpected Truck input files")
     input_inventory = {
         "schema": "spirula.ae0102.input-inventory.v1",
         "source": {
@@ -527,8 +708,12 @@ def main() -> None:
     }
     write_json(out / "input-inventory.json", input_inventory)
 
+    input_hashes = {item["path"]: item["sha256"] for item in input_files}
     camera_data = parse_camera(dataset / "sparse/0/cameras.bin")
-    image_records = parse_images(dataset / "sparse/0/images.bin")
+    if camera_data["sha256"] != input_hashes["sparse/0/cameras.bin"]:
+        raise SystemExit("Truck camera changed during generation")
+    images_file = "sparse/0/images.bin"
+    image_records = parse_images(checked_bytes(dataset / images_file, input_hashes[images_file]))
     image_records.sort(key=lambda item: item["name"])
     source_camera = camera_data["records"][0]
     sx = 979 / source_camera["reconstruction_width"]
@@ -631,7 +816,7 @@ def main() -> None:
     field_names = {field["field"] for field in fields}
     cpp_values, cpp_extra = canonical_runtime_config(cpp_export, field_names, "cpp")
     rust_values, rust_extra = canonical_runtime_config(rust_export, field_names, "rust")
-    if unknown or missing:
+    if len(fields) != 251 or len(field_names) != 251 or unknown or missing:
         raise SystemExit(
             f"recipe coverage mismatch: unknown={unknown}, missing={missing}"
         )
@@ -675,7 +860,6 @@ def main() -> None:
     }
     if set(rust_defaults) != field_names:
         raise SystemExit("Rust catalog does not cover the 251 protocol fields")
-    rust_input = load_rust_input_config(args.rust_export_command)
     cpp_resolved, cpp_resolution = resolve_runtime_config(
         cpp_values,
         "cpp",
@@ -721,6 +905,28 @@ def main() -> None:
     }
     if unresolved:
         raise SystemExit(f"unresolved effective-config differences: {unresolved}")
+    if cpp_export_hash != "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a":
+        raise SystemExit("C++ raw export SHA-256 mismatch")
+    if rust_export_hash != "25531bdb8fe666f9d42890fd2b18f504a92771004d1f051b4f8a15360f0cdedb":
+        raise SystemExit("Rust raw export SHA-256 mismatch")
+    capture = historical_capture(workspace, dataset.parent, launch, identities,
+                                 input_inventory["inventory_sha256"], rust_export_hash)
+    exports = {}
+    for side, command, binary_hash, raw_hash in [
+        ("cpp", args.cpp_export_command, identities["cpp_binary"]["sha256"], cpp_export_hash),
+        ("rust", args.rust_export_command, capture["probe_binary_sha256"], rust_export_hash),
+    ]:
+        canonical = f"effective-config-{side}.json"
+        exports[side] = {
+            "command": command,
+            "binary_sha256": binary_hash,
+            "reference_head": REFERENCE_COMMIT,
+            "raw_output_sha256": raw_hash,
+            "canonical_output": canonical,
+            "canonical_output_sha256": sha256_file(out / canonical),
+        }
+    exports["rust"]["command_binary_sha256"] = capture["cli_binary_sha256"]
+    exports["rust"]["export_entry_point"] = "artifacts/c16-01/probe"
     field_ledger = {
         "schema": "spirula.ae0102.effective-config-ledger.v2",
         "reference_commit": REFERENCE_COMMIT,
@@ -729,26 +935,8 @@ def main() -> None:
         "unknown_fields": unknown,
         "missing_fields": missing,
         "runtime_exports": {
-            "cpp": {
-                "command": args.cpp_export_command,
-                "binary_sha256": sha256_file(args.cpp_binary) if args.cpp_binary else None,
-                "reference_head": REFERENCE_COMMIT,
-                "raw_output_path": args.cpp_export.as_posix(),
-                "raw_output_sha256": cpp_export_hash,
-                "canonical_output": "effective-config-cpp.json",
-                "canonical_output_sha256": sha256_file(out / "effective-config-cpp.json"),
-                "ignored_extra_fields": cpp_extra,
-            },
-            "rust": {
-                "command": args.rust_export_command,
-                "binary_sha256": sha256_file(args.rust_binary) if args.rust_binary else None,
-                "reference_head": REFERENCE_COMMIT,
-                "raw_output_path": args.rust_export.as_posix(),
-                "raw_output_sha256": rust_export_hash,
-                "canonical_output": "effective-config-rust.json",
-                "canonical_output_sha256": sha256_file(out / "effective-config-rust.json"),
-                "ignored_extra_fields": rust_extra,
-            },
+            "cpp": {**exports["cpp"], "raw_output_path": args.cpp_export.as_posix(), "ignored_extra_fields": cpp_extra},
+            "rust": {**exports["rust"], "raw_output_path": args.rust_export.as_posix(), "ignored_extra_fields": rust_extra},
         },
         "comparison_summary": comparison_summary,
         "fields": fields,
@@ -794,66 +982,37 @@ def main() -> None:
     }
     write_json(out / "event-dictionary.json", event_dictionary)
 
+    if point_count != 136029 or points_hash != input_hashes["sparse/0/points3D.bin"]:
+        raise SystemExit("unexpected initial point count or point file hash")
+    step_zero, step_one = step_observations(workspace, args.step_run.resolve(strict=True), capture,
+                                             launch, rust_input, point_count)
     state_summary = {
         "schema": "spirula.ae0102.state-summary.v1",
         "initial_model": {"point_count": point_count, "ply_sha256": ply_hash, "source": "initial-ply.json"},
         "camera_projection": {"frame_count": 251, "train_count": 219, "eval_count": 32, "width": 979, "height": 546, "effective_intrinsics": effective},
-        "step_0": {"status": "observed", "splats": 136029, "source": "docs/phase-5/ft0-direct-baseline.md:55"},
-        "step_1": {"status": "observed", "splats": 136029, "source": "docs/phase-5/c16-01/run.txt:86"},
+        "step_0": step_zero,
+        "step_1": step_one,
         "gpu_execution": "not run by AE-01/02",
     }
     write_json(out / "state-summary.json", state_summary)
 
     source_identity = {
         "schema": "spirula.ae0102.identity.v1",
-        "reference": {
-            "commit": REFERENCE_COMMIT,
-            "tree": git_value(reference, "rev-parse", "HEAD^{tree}"),
-            "source_root": "pinned reference checkout",
-        },
-        "rust": {"commit": git_value(workspace, "rev-parse", "HEAD"), "tree": git_value(workspace, "rev-parse", "HEAD^{tree}")},
+        **identities,
+        "historical_capture": capture,
         "input_inventory_sha256": sha256_file(out / "input-inventory.json"),
         "effective_config_sha256": sha256_file(out / "effective-config.json"),
         "camera_manifest_sha256": sha256_file(out / "camera-manifest.json"),
         "split_manifest_sha256": sha256_file(out / "split-manifest.json"),
         "initial_ply_sha256": ply_hash,
         "initial_ply_manifest_sha256": sha256_file(out / "initial-ply.json"),
-        "effective_config_exports": {
-            "cpp": {
-                "command": args.cpp_export_command,
-                "binary_sha256": sha256_file(args.cpp_binary) if args.cpp_binary else None,
-                "reference_head": REFERENCE_COMMIT,
-                "raw_output_sha256": cpp_export_hash,
-                "canonical_output": "effective-config-cpp.json",
-                "canonical_output_sha256": sha256_file(out / "effective-config-cpp.json"),
-            },
-            "rust": {
-                "command": args.rust_export_command,
-                "binary_sha256": sha256_file(args.rust_binary) if args.rust_binary else None,
-                "reference_head": REFERENCE_COMMIT,
-                "raw_output_sha256": rust_export_hash,
-                "canonical_output": "effective-config-rust.json",
-                "canonical_output_sha256": sha256_file(out / "effective-config-rust.json"),
-            },
-        },
+        "effective_config_exports": exports,
         "seed": {
             "value": 42,
             "source": "src/app/TrainerCore.cpp:232",
             "identity_sha256": sha256_bytes(canonical_bytes({"seed": 42})),
         },
     }
-    if args.cpp_binary:
-        source_identity["cpp_binary"] = {
-            "path": "C++ binary supplied to generator",
-            "sha256": sha256_file(args.cpp_binary),
-            "bytes": args.cpp_binary.stat().st_size,
-        }
-    if args.rust_binary:
-        source_identity["rust_binary"] = {
-            "path": "target/release/spirula",
-            "sha256": sha256_file(args.rust_binary),
-            "bytes": args.rust_binary.stat().st_size,
-        }
     write_json(out / "identity.json", source_identity)
 
     recomputation_checks = [
@@ -870,29 +1029,13 @@ def main() -> None:
         {"name": "resolved_runtime_type_mismatches", "value": comparison_summary["type_mismatches"], "expected": 0, "status": "pass"},
         {"name": "resolved_runtime_value_mismatches", "value": comparison_summary["value_differences"], "expected": 0, "status": "pass"},
         {"name": "resolved_runtime_semantic_mismatches", "value": comparison_summary["semantic_differences"], "expected": 0, "status": "pass"},
+        {"name": "raw_runtime_type_mismatches", "value": comparison_summary["raw_type_mismatches"], "expected": 7, "status": "pass"},
+        {"name": "raw_runtime_value_differences", "value": comparison_summary["raw_value_differences"], "expected": 10, "status": "pass"},
+        {"name": "step_1", "value": [step_one["step_index"], step_one["splats"]], "expected": [1, 136029], "status": "pass"},
         {"name": "truck_split", "value": {"train": len(train), "eval": len(eval_images)}, "expected": {"train": 219, "eval": 32}, "status": "pass"},
         {"name": "actual_image_dimensions", "value": [979, 546], "expected": [979, 546], "status": "pass"},
         {"name": "seed_identity_sha256", "sha256": source_identity["seed"]["identity_sha256"], "status": "pass"},
     ]
-    recomputation = {
-        "schema": "spirula.ae0102.offline-recomputation.v1",
-        "mode": "offline byte and JSON recomputation",
-        "commands": [
-            args.cpp_export_command,
-            args.rust_export_command,
-            "cargo test -p spirula-io --test ae0102_reference",
-            "cargo run -p spirula-xtask -- fixtures",
-            "cargo run -p spirula-xtask -- verify",
-        ],
-        "checks": recomputation_checks,
-        "result": (
-            "offline recomputation completed with recorded raw encodings; resolved comparison passed"
-            if not any(check["status"] == "fail" for check in recomputation_checks)
-            else "offline recomputation unresolved"
-        ),
-    }
-    write_json(out / "recomputation-evidence.json", recomputation)
-
     protocol = {
         "schema": "spirula.ae0102.reference-protocol.v1",
         "issue": 84,
@@ -963,10 +1106,25 @@ def main() -> None:
             {"field": "schema_version", "kind": "protocol-extension", "cpp": "no C++ config schema field", "resolution": "Rust protocol wrapper uses schema_version in the artifact envelope while preserving all 251 flat effective fields"},
         ],
         "source_identity": "identity.json",
-        "reproduction": "python3 tools/ae0102/generate.py --dataset <Truck> --reference <spirula-studio> --workspace . --out fixtures/ae0102 --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
+        "reproduction": "python3 tools/ae0102/generate.py --dataset <Truck> --reference <spirula-studio> --workspace . --out <fresh-directory> --step-run <T07-run-30000> --cpp-binary <C++-release> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
     }
     write_json(out / "protocol.json", protocol)
+    for check in recomputation_checks:
+        if "expected" in check and check["value"] != check["expected"]:
+            raise SystemExit(f"failed recomputation: {check['name']}")
+    write_json(out / "recomputation-evidence.json", {
+        "schema": "spirula.ae0102.offline-recomputation.v1",
+        "mode": "offline byte and JSON recomputation",
+        "commands": ["cargo test --offline -p spirula-io --test ae0102_reference",
+                     "cargo run --offline -p spirula-xtask -- fixtures"],
+        "artifacts_sha256": {p.name: sha256_file(p) for p in sorted(out.iterdir())},
+        "checks": recomputation_checks,
+        "result": "offline recomputation completed with recorded raw encodings; resolved comparison passed",
+    })
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"AE-01/02 evidence unavailable or invalid: {error}") from error

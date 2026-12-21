@@ -274,9 +274,9 @@ P5-F02 的默认 medium 质量与完整策略门禁仍未关闭。
 
 Issue #84 的 [AE-01/02 reference protocol](ae-01-02-reference-protocol.md) 已冻结
 Rust 与 Spirula Studio 共用的 Truck recipe、251 字段 effective config、输入/相机/划分
-身份、136029 点初始 PLY、事件字典和默认值证据。该切片的 focused tests 与完整
-`cargo run -p spirula-xtask -- verify` 已通过，P5-F02 继续保持当前，后续训练和 GPU
-行为门禁仍按主计划推进。
+身份、136029 点初始 PLY、事件字典和默认值证据。R3 仅做 CPU 离线核验，仓外
+重建 15 个文件逐字节一致，仓内外 Rust 各 4/4、归档回归 6/6、fixtures 和 docs 通过。
+第 1 步采用独立 T07 历史观测，构建身份及该次运行的失败终态见协议。P5-F02 继续保持当前。
 
 | 编号 | 功能点 | 契约 | 状态 |
 |---|---|---|---|

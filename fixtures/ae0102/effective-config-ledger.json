@@ -10,22 +10,24 @@
       "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/release/spirula train 3dgs --data /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --num-iterations 30000 --max-steps 30000 --steps-per-save 2000 --eval-mode interval --eval-interval 8 --disable-viewer true --output-dir-prefix /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity --output-dir-name cpp",
       "binary_sha256": "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc",
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
-      "raw_output_path": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/cpp/config.json",
       "raw_output_sha256": "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a",
       "canonical_output": "effective-config-cpp.json",
       "canonical_output_sha256": "8a0b0e48c605c9e459807c108a24e1cdb5eafc338b29f72c72dcab7a7eee91de",
+      "raw_output_path": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/cpp/config.json",
       "ignored_extra_fields": [
         "preset"
       ]
     },
     "rust": {
       "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/target/release/spirula train --dataset /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --config /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/config.json --steps 30000 --seed 42 --eval-mode interval --eval-interval 8 --memory-budget-mib 4096",
-      "binary_sha256": "05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09",
+      "binary_sha256": "80242c85d634a9d1dd85795026b76c6f3670d2cb6d6eae24d10ef26504a62266",
       "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
-      "raw_output_path": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt",
       "raw_output_sha256": "25531bdb8fe666f9d42890fd2b18f504a92771004d1f051b4f8a15360f0cdedb",
       "canonical_output": "effective-config-rust.json",
       "canonical_output_sha256": "a1ad388b274cbbbc67baea143377939e1eb1080a03a6e75dbc058c11679505d7",
+      "command_binary_sha256": "8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf",
+      "export_entry_point": "artifacts/c16-01/probe",
+      "raw_output_path": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt",
       "ignored_extra_fields": [
         "schema_version"
       ]

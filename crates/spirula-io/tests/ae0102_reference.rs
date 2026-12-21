@@ -120,6 +120,9 @@ fn ae0102_protocol_has_complete_field_coverage_and_no_unknowns() {
     assert_eq!(ledger["comparison_summary"]["raw_value_differences"], 10);
 
     let comparison = json("effective-config-comparison.json");
+    assert_eq!(comparison["fields"], ledger["comparison"]);
+    assert_eq!(comparison["summary"], ledger["comparison_summary"]);
+    assert_eq!(comparison["summary"], protocol["comparison"]["summary"]);
     assert_eq!(comparison["field_count"], 251);
     assert_eq!(comparison["unknown_fields"], Value::Array(Vec::new()));
     assert_eq!(
@@ -226,28 +229,66 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
         layers["binary_build"]["commit"],
         "583aa14d87ce2064ef46221c13f8c8f3921fce02"
     );
-    for layer in [
-        "reviewed_head",
-        "semantic_repair",
-        "publication_docs",
-        "binary_build",
+    assert_eq!(layers["reviewed_head"], layers["publication_docs"]);
+    assert_eq!(layers["binary_build"], identity["rust"]);
+    for (layer, tree) in [
+        ("reviewed_head", "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"),
+        (
+            "semantic_repair",
+            "58cb8331649ff027cb769f435e64984ac141e5bb",
+        ),
+        ("binary_build", "91d8289e73c61c76108c590ca36ce32f05b11992"),
     ] {
-        assert_eq!(layers[layer]["commit"].as_str().unwrap().len(), 40);
-        assert_eq!(layers[layer]["tree"].as_str().unwrap().len(), 40);
+        assert_eq!(layers[layer]["tree"], tree);
     }
-    assert_eq!(identity["reference"]["commit"].as_str().unwrap().len(), 40);
-    assert_eq!(identity["rust"]["commit"].as_str().unwrap().len(), 40);
+    assert_eq!(
+        identity["reference"]["commit"],
+        "9a24f09927944a795e7ba1bd8243a625bf419479"
+    );
+    assert_eq!(
+        identity["reference"]["tree"],
+        "f051b7b06f0447c26b823a73591024b94fe43a88"
+    );
+    assert_eq!(
+        identity["rust_binary"]["sha256"],
+        "05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09"
+    );
+    let ledger = json("effective-config-ledger.json");
+    let capture = &identity["historical_capture"];
     for side in ["cpp", "rust"] {
         let export = &identity["effective_config_exports"][side];
-        assert_eq!(export["reference_head"].as_str().unwrap().len(), 40);
-        assert_eq!(export["binary_sha256"].as_str().unwrap().len(), 64);
+        for (key, value) in export.as_object().unwrap() {
+            assert_eq!(ledger["runtime_exports"][side][key], *value);
+        }
+        assert_eq!(export["reference_head"], identity["reference"]["commit"]);
         assert_eq!(export["raw_output_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(
-            export["canonical_output_sha256"].as_str().unwrap().len(),
-            64
+            export["canonical_output_sha256"],
+            file_hash(&format!("effective-config-{side}.json"))
         );
         assert!(!export["command"].as_str().unwrap().is_empty());
     }
+    let exports = &identity["effective_config_exports"];
+    assert_eq!(
+        identity["cpp_binary"]["sha256"],
+        "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc"
+    );
+    assert_eq!(
+        capture["probe_binary_sha256"],
+        "80242c85d634a9d1dd85795026b76c6f3670d2cb6d6eae24d10ef26504a62266"
+    );
+    assert_eq!(
+        exports["cpp"]["binary_sha256"],
+        identity["cpp_binary"]["sha256"]
+    );
+    assert_eq!(
+        exports["rust"]["binary_sha256"],
+        capture["probe_binary_sha256"]
+    );
+    assert_eq!(
+        exports["rust"]["command_binary_sha256"],
+        capture["cli_binary_sha256"]
+    );
 
     let events = json("event-dictionary.json");
     assert_eq!(events["unknown_fields"], Value::Array(Vec::new()));
@@ -277,6 +318,22 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
     );
 
     let evidence = json("recomputation-evidence.json");
+    let artifacts = evidence["artifacts_sha256"].as_object().unwrap();
+    assert_eq!(artifacts.len(), 14);
+    let names = fs::read_dir(root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(names.len(), artifacts.len() + 1);
+    for name in names {
+        if name != "recomputation-evidence.json" {
+            assert_eq!(
+                file_hash(&name),
+                artifacts[&name],
+                "stale evidence for {name}"
+            );
+        }
+    }
     assert_eq!(
         evidence["result"],
         "offline recomputation completed with recorded raw encodings; resolved comparison passed"
@@ -286,8 +343,53 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|check| check["status"] == "pass")
+            .all(|check| check["status"] == "pass" && check["value"] == check["expected"])
     );
+}
+
+#[test]
+fn ae0102_first_step_is_bound_to_the_historical_run() {
+    let identity = json("identity.json");
+    let capture = &identity["historical_capture"];
+    let state = json("state-summary.json");
+    let initial = &state["step_0"];
+    let first = &state["step_1"];
+    assert_eq!(initial["step_index"], 0);
+    assert_eq!(initial["splats"], 136029);
+    assert_eq!(
+        initial["source_sha256"],
+        "3a7122551dd03dc86c3352db5232d8ad040cbdaf8f6b083fa3a05c8d2e761f56"
+    );
+    assert_eq!(first["source"], "t07-ft8-20261220/run-30000/train.stdout:3");
+    assert_eq!(
+        first["source_sha256"],
+        "5892c774778aa0473b6e24d8fbfca0c0faca85258da088c4375dd83efdec746b"
+    );
+    assert_eq!(first["event"], "StepCommitted");
+    assert_eq!(first["step_index"], 1);
+    assert_eq!(first["splats"], initial["splats"]);
+    assert_eq!(
+        first["baseline"]["commit"],
+        "31f2a1d8021abd00ec5f20e64a405ccbd0e28674"
+    );
+    assert_eq!(
+        first["build"]["commit"],
+        "4ac93a3f289d3230dcde94f99ae922abbbc37a0d"
+    );
+    assert_eq!(
+        first["binary_sha256"],
+        "8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf"
+    );
+    assert_eq!(first["binary_sha256"], capture["cli_binary_sha256"]);
+    assert_eq!(
+        first["inventory_sha256"],
+        json("input-inventory.json")["inventory_sha256"]
+    );
+    for key in ["baseline", "build", "prepared_digest", "inventory_sha256"] {
+        assert_eq!(first[key], capture[key]);
+    }
+    assert_eq!(first["terminal"]["event"], "Failed");
+    assert_eq!(first["terminal"]["after_steps"], 3500);
 }
 
 #[allow(dead_code)]
