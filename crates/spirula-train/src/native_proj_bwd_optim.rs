@@ -25,6 +25,39 @@ use spirula_core::TrainConfig;
 pub const EXPLICIT_SPLIT_PROJ_BWD_OPTIM: &str = "explicit-split-projection-bwd-optim";
 pub const FUSED_PROJ_BWD_OPTIM: &str = "fused-projection-bwd-optim";
 
+/// Decide whether the resident update may bind the fused projection shader.
+///
+/// The requested and effective flags are both checked at the step boundary so
+/// a stale plan or an accidental fallback cannot enable FPBO indirectly from
+/// the presence of level-1 storage.  Every other condition describes the
+/// resident B1 dispatch contract.  A false result keeps the existing explicit
+/// projection/update path.
+pub(crate) struct FusedProjectionDispatchConditions {
+    pub requested_fused: bool,
+    pub effective_fused: bool,
+    pub quant_storage_present: bool,
+    pub batch_size: usize,
+    pub refinement_grows: bool,
+    pub resident_supports_validation: bool,
+    pub device_radii_present: bool,
+    pub split_projection_disabled: bool,
+    pub max_storage_buffers_per_stage: u32,
+}
+
+pub(crate) fn should_use_fused_projection_dispatch(
+    conditions: FusedProjectionDispatchConditions,
+) -> bool {
+    conditions.requested_fused
+        && conditions.effective_fused
+        && conditions.quant_storage_present
+        && conditions.batch_size == 1
+        && !conditions.refinement_grows
+        && conditions.resident_supports_validation
+        && !conditions.device_radii_present
+        && !conditions.split_projection_disabled
+        && conditions.max_storage_buffers_per_stage >= 4
+}
+
 /// Requested fused flag vs the implementation that actually runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProjBwdOptimExecutionReport {
@@ -106,5 +139,48 @@ mod tests {
         let report = resolve_proj_bwd_optim_execution(&cfg);
         assert!(report.requested_fused);
         assert_eq!(report.executed, FUSED_PROJ_BWD_OPTIM);
+    }
+
+    #[test]
+    fn fused_projection_dispatch_requires_both_runtime_flags_and_all_b1_guards() {
+        let enabled = |requested, effective| {
+            should_use_fused_projection_dispatch(FusedProjectionDispatchConditions {
+                requested_fused: requested,
+                effective_fused: effective,
+                quant_storage_present: true,
+                batch_size: 1,
+                refinement_grows: false,
+                resident_supports_validation: true,
+                device_radii_present: false,
+                split_projection_disabled: false,
+                max_storage_buffers_per_stage: 4,
+            })
+        };
+        assert!(enabled(true, true));
+        assert!(!enabled(false, true));
+        assert!(!enabled(true, false));
+
+        for (batch, grows, validation, radii, disabled, buffers) in [
+            (2, false, true, false, false, 4),
+            (1, true, true, false, false, 4),
+            (1, false, false, false, false, 4),
+            (1, false, true, true, false, 4),
+            (1, false, true, false, true, 4),
+            (1, false, true, false, false, 3),
+        ] {
+            assert!(!should_use_fused_projection_dispatch(
+                FusedProjectionDispatchConditions {
+                    requested_fused: true,
+                    effective_fused: true,
+                    quant_storage_present: true,
+                    batch_size: batch,
+                    refinement_grows: grows,
+                    resident_supports_validation: validation,
+                    device_radii_present: radii,
+                    split_projection_disabled: disabled,
+                    max_storage_buffers_per_stage: buffers,
+                }
+            ));
+        }
     }
 }

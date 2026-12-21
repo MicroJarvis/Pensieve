@@ -236,6 +236,9 @@ pub use native_proj_bwd_optim::{
     EXPLICIT_SPLIT_PROJ_BWD_OPTIM, FUSED_PROJ_BWD_OPTIM, ProjBwdOptimExecutionReport,
     resolve_proj_bwd_optim_execution,
 };
+pub(crate) use native_proj_bwd_optim::{
+    FusedProjectionDispatchConditions, should_use_fused_projection_dispatch,
+};
 pub use native_split_batch::{NativeSplitBatchGradients, native_gradient_bytes};
 pub use native_training_worker::{
     NATIVE_TRAINING_WORKER_CONTRACT, NativeTrainingWorker, NativeTrainingWorkerBackend,

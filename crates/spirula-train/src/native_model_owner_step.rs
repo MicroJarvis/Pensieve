@@ -2826,14 +2826,7 @@ impl NativeModelOwnerStep {
         // no-op and FPBO owns the projection cotangent through Adam. Preserve
         // the requested config in the plan identity, but use the effective
         // per-step config for schedule, regularizer and bias domains.
-        let mut step_config = self.config.clone();
-        if count == 1
-            && step_config.split_batch
-            && step_config.use_fused_proj_bwd_optim
-            && step_config.quantization_level == 1
-        {
-            step_config.split_batch = false;
-        }
+        let step_config = Self::effective_b1_step_config(&self.config, count);
         let (step, update) = if step_config.split_batch {
             resolve_admitted_native_split_batch_update(
                 &step_config,
@@ -2867,6 +2860,18 @@ impl NativeModelOwnerStep {
         )?;
         cancel.check()?;
         Ok((schedule, update))
+    }
+
+    fn effective_b1_step_config(config: &TrainConfig, count: usize) -> TrainConfig {
+        let mut effective = config.clone();
+        if count == 1
+            && effective.split_batch
+            && effective.use_fused_proj_bwd_optim
+            && effective.quantization_level == 1
+        {
+            effective.split_batch = false;
+        }
+        effective
     }
 
     /// Post-decode B1 graph live loader charge: quiescent cache + container
@@ -4303,16 +4308,28 @@ impl NativeModelOwnerStep {
                 } else {
                     None
                 };
-                let fuse_projection = self.quant_storage.is_some()
-                    && self.native_sampler.batch_size() == 1
-                    && !schedule.refinement.grows
-                    && resident.is_some_and(ResidentState::supports_deferred_raster_validation)
-                    && forward.device_radii().is_none()
-                    && std::env::var_os("SPIRULA_Q1_SPLIT_PROJECTION_ADAM")
-                        .is_none_or(|value| value != "1")
-                    && ctx.report().is_some_and(|report| {
-                        report.device_limits.max_storage_buffers_per_shader_stage >= 4
-                    });
+                let split_projection_disabled =
+                    std::env::var_os("SPIRULA_Q1_SPLIT_PROJECTION_ADAM")
+                        .is_some_and(|value| value == "1");
+                let max_storage_buffers_per_stage = ctx.report().map_or(0, |report| {
+                    report.device_limits.max_storage_buffers_per_shader_stage
+                });
+                let fuse_projection = crate::should_use_fused_projection_dispatch(
+                    // Read both identities at the actual dispatch boundary. A
+                    // quantized resident allocation alone never enables FPBO.
+                    crate::FusedProjectionDispatchConditions {
+                        requested_fused: self.config.use_fused_proj_bwd_optim,
+                        effective_fused: step_schedule.use_fused_proj_bwd_optim,
+                        quant_storage_present: self.quant_storage.is_some(),
+                        batch_size: self.native_sampler.batch_size(),
+                        refinement_grows: schedule.refinement.grows,
+                        resident_supports_validation: resident
+                            .is_some_and(ResidentState::supports_deferred_raster_validation),
+                        device_radii_present: forward.device_radii().is_some(),
+                        split_projection_disabled,
+                        max_storage_buffers_per_stage,
+                    },
+                );
                 let (grad, colors) = if device_raster {
                     let (grad, queued) = NativeRenderer::encode_resident_training_backward(
                         ctx,
@@ -6407,6 +6424,32 @@ mod ablation_tests {
         let root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/datasets/tiny-colmap");
         load_colmap_dataset(&root, &ColmapLoadConfig::default(), None).unwrap()
+    }
+
+    #[test]
+    fn q1_b1_effective_step_config_only_unsplits_single_view() {
+        let requested = TrainConfig {
+            quantization_level: 1,
+            use_fused_proj_bwd_optim: true,
+            split_batch: true,
+            ..owner_config()
+        };
+        let single = NativeModelOwnerStep::effective_b1_step_config(&requested, 1);
+        assert!(!single.split_batch);
+        assert!(single.use_fused_proj_bwd_optim);
+        assert_eq!(single.quantization_level, 1);
+
+        let multi = NativeModelOwnerStep::effective_b1_step_config(&requested, 2);
+        assert!(multi.split_batch);
+        assert!(multi.use_fused_proj_bwd_optim);
+
+        let mut non_fused = requested.clone();
+        non_fused.use_fused_proj_bwd_optim = false;
+        assert!(NativeModelOwnerStep::effective_b1_step_config(&non_fused, 1).split_batch);
+
+        let mut q0 = requested;
+        q0.quantization_level = 0;
+        assert!(NativeModelOwnerStep::effective_b1_step_config(&q0, 1).split_batch);
     }
 
     fn plan_for(
