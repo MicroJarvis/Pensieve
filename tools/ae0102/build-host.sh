@@ -53,6 +53,7 @@ flags=(-DSS_BACKEND_VULKAN -DSS_DEFAULT_LANG=en -DSS_SOURCE_ROOT=\""$cpp"\" \
     -O3 -DNDEBUG -std=gnu++17 -arch arm64 -fmacro-prefix-map="$cpp/"= \
     -Wno-sign-compare -Xclang -fopenmp -fno-access-control)
 source tools/ae0102/build-observers.sh
+/usr/bin/c++ -O2 -std=c++17 tools/ae0102/readback-test.cpp -o "$out/readback-test"
 inputs=("$out/observed-optim.o" "$out/observed-loss.o" "${inputs[@]}")
 shasum -a 256 "${inputs[@]}" > "$out/cpp.inputs"
 /usr/bin/c++ "${flags[@]}" -MMD -MF "$out/capture.d" -c tools/ae0102/capture.cpp -o "$out/capture.o"
@@ -74,7 +75,7 @@ args=()
 while read -r name lib; do
     args+=(-L "dependency=$(dirname "$lib")")
     case "$name" in
-        spirula_cli|spirula_application|spirula_train|spirula_io|spirula_core|spirula_gpu|serde_json|nalgebra)
+        libc|spirula_cli|spirula_application|spirula_train|spirula_io|spirula_core|spirula_gpu|serde_json|nalgebra)
             args+=(--extern "$name=$lib") ;;
     esac
 done < <(jq -r 'select(.reason=="compiler-artifact") | .target.name as $n | .filenames[] | select(endswith(".rlib") or endswith(".dylib")) | "\($n) \(.)"' "$out/cargo.jsonl")
@@ -84,6 +85,6 @@ rustc --edition 2024 -O --test "${args[@]}" tools/ae0102/step-validator.rs -o "$
 cd "$repo"
 check_source
 test "$(git log -1 --format='%H %T')" = "$(cat "$out/rust.source")"
-shasum -a 256 "$out"/{cpp.source,rust.source,cpp.inputs,build.log,step-validator,step-contract,r7-build.h,observed-optim.cpp,observed-loss.cpp,capture.d,capture.map,capture.o,linkage,observed.inc,r7-observed.inc,cargo.jsonl,capture-cpp,capture-rust,release/spirula,build/release/spirula} \
-    "$out/source"/tools/ae0102/{capture.cpp,capture.rs,step-validator.rs,paired.rs,first-step.sh,build-observers.sh,build-host.sh,review-cpu.sh,regress-entry.sh,regress-r7.sh,probe-interface.sh,probe-identity.sh,regress-interface.sh,r7-originals.sha256} \
+shasum -a 256 "$out"/{cpp.source,rust.source,cpp.inputs,build.log,readback-test,step-validator,step-contract,r7-build.h,observed-optim.cpp,observed-loss.cpp,capture.d,capture.map,capture.o,linkage,observed.inc,r7-observed.inc,cargo.jsonl,capture-cpp,capture-rust,release/spirula,build/release/spirula} \
+    "$out/source"/tools/ae0102/{capture.cpp,capture.rs,readback.h,readback-test.cpp,step-validator.rs,supervisor.rs,supervisor-tests.rs,paired.rs,first-step.sh,build-observers.sh,build-host.sh,review-cpu.sh,regress-entry.sh,regress-r7.sh,probe-interface.sh,probe-identity.sh,regress-interface.sh,r7-originals.sha256} \
     "$cpp"/src/{app/TrainerCore,data/DataManager,engine/EngineDataManager}.cpp > "$out/build.sha256"

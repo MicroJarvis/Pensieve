@@ -37,14 +37,14 @@ for side in cpp rust; do
     cp "$exe" "$negative/$side-copy"
     reject "$side-copy" "$negative/$side-copy" --preflight "$input" "$dataset" "$out"
     for file in cpu.sha256 build/rust.source interface/cpp/cpp-interface.json interface/rust/rust-interface.json \
-                interface/input-mapping.json negative.status event.status regress.status contract.status interface.status contract.log; do
+                interface/input-mapping.json interface/rust/rust-plan.json negative.status event.status regress.status contract.status interface.status contract.log; do
         target=$work/$file
         mv "$target" "$negative/saved"
         case $file in
             cpu.sha256) ;;
             *.status) echo 1 > "$target" ;;
             build/rust.source) cp "$work/build/cpp.source" "$target" ;;
-            *.json) jq 'del(.frame_contract_check, .truck)' "$negative/saved" > "$target" ;;
+            *.json) jq 'del(.frame_contract_check, .truck, .digest)' "$negative/saved" > "$target" ;;
             *) cp "$negative/saved" "$target"; echo changed >> "$target" ;;
         esac
         reject "$side-$(basename "$file")" "$exe" --preflight "$input" "$dataset" "$out"
@@ -52,7 +52,7 @@ for side in cpp rust; do
     done
 done
 shasum -a 256 -c "$work/cpu.sha256" >/dev/null
-test "$(grep -c '^rejected ' "$work/entry-results.log")" = 26
+test "$(grep -c '^rejected ' "$work/entry-results.log")" = 28
 echo 0 > "$work/entry.status"
 shasum -a 256 "$work/cpu.sha256" "$work/entry.status" "$work/entry-results.log" > "$work/review.sha256"
 for side in cpp rust; do

@@ -73,13 +73,34 @@ trust file at `ae0102-r7/review/allowed_signers` and detached `review.sha256.sig
 or approval blocks the device path. Review the unsigned workspace privately
 before signing, including the entry rejection log.
 
-The signed mode requires a clean environment (only HOME, PATH and LC_ALL)
-and claims a fresh attempt once. Rust admission requires the
-completed C++ record to pass independent readback. The probes stage raw
-measurements and storage beside the six per-side records under `attempt/`.
-The runtime reader binds the actual probe hashes, source commits, trees and
-CPU receipt, and reuses the archival paired comparator with its original
-limits. The archival replay continues to require separately locked originals.
+After independent approval, the signed supervisor in `step-validator` owns
+the entire attempt. It creates `attempt/run.json` once and launches each
+child with only HOME, PATH and LC_ALL. Admission checks both parent images
+through macOS libproc and consumes a grant over the child's stdin pipe.
+The grant binds that PID, the run nonce and both signed input identities.
+The supervisor waits for a normal zero exit, records the child status and
+independently replays its seal before publishing `complete-cpp.json` with an
+exclusive hard link. Rust must verify that exact record and the C++ artifacts
+before claiming its slot. Failures retain the attempt directory and logs.
+
+The final `complete-rust.json` covers both probes, source commits and trees,
+consumed RGB, receipts, the C++ completion digest and all twelve staged
+artifacts. The runtime pair reader rechecks this chain against the active
+build and uses the original tolerances in `paired.rs`. The separate `r7.rs`
+archive retains its own historical producer and input locks.
+
+The default single-view Q1 plan requests fused updates with split enabled.
+The effective B1 schedule disables split. Without a residency override the
+worker takes the staged GPU branch. The committed observation must report
+`staged_gpu=true` and `queued_projection=false`. Both Rust plans are saved.
+The probe re-admits the CPU recipe against the device report before the
+step, and the reader rebuilds the plan and checks its canonical digest.
+
+Every synchronous readback checks the backend's first error before exposing
+data. A final check runs before C++ sealing. The host-only contract suite
+uses a mock backend and child processes for failure injection, including
+partial copies, late errors, signals and the interval after sealing but
+before process exit. Its ignored helper runs only as a child of those tests.
 
 The C++ build replaces two host objects in the probe link to read the
 current device reductions before asynchronous display and the initialized

@@ -44,12 +44,12 @@ grep -q '^test result: ok. 1 passed; 0 failed' "$work/event.log"
 test "$(grep -c '^rejected ' "$work/negative.log")" = 36
 test "$(grep -c '^dual rejection ' "$work/regress.log")" = 28
 grep -Fxq 'relocation, isolated failure and retry passed' "$work/regress.log"
-grep -q '^test result: ok. 2 passed; 0 failed' "$work/contract.log"
+grep -q '^test result: ok. 9 passed; 0 failed; 1 ignored' "$work/contract.log"
 grep -Fxq 'R7 isolated step contract passed' "$work/contract.log"
 jq -e '.paired_step.status == "blocked" and (.paired_step.missing|length)==12' \
     "$work/regress/ae0102/state-summary.json" >/dev/null
-files=("$build"/{build.sha256,cpp.inputs,cpp.source,rust.source,capture-cpp,capture-rust,step-validator,step-contract}
-       "$cpu"/{inputs.sha256,input-mapping.json,cpp/cpp{.bin,.rgb,-interface.json},rust/rust{.bin,.rgb,-interface.json,-schedule.txt}}
+files=("$build"/{build.sha256,cpp.inputs,cpp.source,rust.source,capture-cpp,capture-rust,step-validator,step-contract,readback-test}
+       "$cpu"/{inputs.sha256,input-mapping.json,cpp/cpp{.bin,.rgb,-interface.json},rust/rust{.bin,.rgb,-interface.json,-schedule.txt,-plan.json}}
        "$work"/{interface,negative,event,regress,contract}.{status,log}
        "$work"/regress/ae0102/{identity,recomputation-evidence,state-summary}.json
        "$r7"/{launch.json,config.json,truck.sha256,input-config.json,000240.jpg,r7-plan.json}
@@ -71,16 +71,11 @@ esac
 review=/Users/tfjiang/Projects/ae0102-r7/review
 test "$(realpath "$work/review.sha256")" = "$work/review.sha256"
 test "$(cat "$work/entry.status")" = 0
-test "$(grep -c '^rejected ' "$work/entry-results.log")" = 26
+test "$(grep -c '^rejected ' "$work/entry-results.log")" = 28
 shasum -a 256 "$receipt" "$work/entry.status" "$work/entry-results.log" | cmp - "$work/review.sha256"
 /usr/bin/ssh-keygen -Y verify -f "$review/allowed_signers" -I item-122 -n ae0102-r7-first-step \
     -s "$work/review.sha256.sig" < "$work/review.sha256"
 if [[ $mode == --review ]]; then exit 0; fi
-if [[ $side == cpp ]]; then
-    mkdir "$work/attempt"
-else
-    test "$(realpath "$work/attempt")" = "$work/attempt"
-    "$build/step-validator" cpp "$work"
-fi
-# Exclusive one-use claim survives any subsequent error or interrupted step.
-mkdir "$out.claim"
+# Keep the native probe as the validator's direct parent. Only a living
+# supervisor may supply the per-child grant via the inherited stdin pipe.
+exec "$build/step-validator" "admit-$side" "$work"

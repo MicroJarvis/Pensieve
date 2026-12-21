@@ -8,6 +8,7 @@
 static std::atomic<int> first_issue{-1}, first_dequeue{-1}, first_complete{-1};
 #include "app/TrainerCore.h"
 #include "backend/api/BackendRuntime.h"
+#include "readback.h"
 #include "config/TrainConfigJson.h"
 #include "core/Sha256.h"
 #include <r7-observed.inc>
@@ -217,17 +218,9 @@ static struct {
     std::vector<float> before;
 } observed;
 
-template <class T>
-static std::vector<T> download(const T* ptr, size_t count) {
-    if (!ptr || !count) throw std::runtime_error("missing device storage");
-    std::vector<T> data(count);
-    backend::memcpy_sync(data.data(), ptr, count * sizeof(T), backend::MemcpyKind::DeviceToHost);
-    return data;
-}
-
 void r7_ssim(const float* scalar) {
     if (++observed.similarities != 1) throw std::runtime_error("unexpected SSIM count");
-    observed.ssim = download(scalar, 1).front();
+    observed.ssim = download("loss.ssim", scalar, 1).front();
 }
 
 void r7_loss(const float* rgb, const float* weights, int length, float ssim, int scales, bool mask) {
@@ -239,20 +232,20 @@ void r7_loss(const float* rgb, const float* weights, int length, float ssim, int
     }
     observed.rgb_weight = weights[(int)LossWeightIndex::RgbSupL1];
     observed.ssim_weight = ssim;
-    observed.weighted_rgb = download(rgb, 1).front();
+    observed.weighted_rgb = download("loss.rgb", rgb, 1).front();
 }
 
 // Save active packed cells and bounds in native order. SH uses entire
 // 256-splat blocks, paired and transposed exactly as in core/Tensor.h.
 template <class Storage, class Decode>
-static void unpack(const Storage& q, size_t count, int width, bool sh,
+static void unpack(const std::string& field, const Storage& q, size_t count, int width, bool sh,
                    std::ofstream& raw, Decode decode) {
     const size_t blocks = (count + 255) / 256;
     const size_t cells = sh ? sh_fpbo_cells(count, 15) : count * width;
     if (!q.initialized() || q.n_cells < (int64_t)cells || q.n_bounds < (int64_t)blocks)
         throw std::runtime_error("incomplete FPBO storage");
-    auto bytes = download(q.packed_ptr(), cells * Storage::kBytesPerCell);
-    auto bounds = download(q.bounds_ptr(), blocks);
+    auto bytes = download(field + ".packed", q.packed_ptr(), cells * Storage::kBytesPerCell);
+    auto bounds = download(field + ".bounds", q.bounds_ptr(), blocks);
     raw.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     raw.write(reinterpret_cast<const char*>(bounds.data()), blocks * sizeof(bounds[0]));
     const auto address = sh_quant_addr(15, 0);
@@ -269,14 +262,15 @@ static std::vector<float> moments(int age, size_t count, std::ofstream& raw) {
     if (!opt.fused_state_active || !opt.use_per_splat_bias_correction ||
         opt.sh_optim_bits != 8 || opt.non_sh_optim_bits != 16 || engine().world.sh_value_bits != 16)
         throw std::runtime_error("unexpected FPBO codec");
-    auto ages = download(opt.bias_correction_steps.data_ptr(), count);
+    const std::string stage = age == 0 ? "S0.optimizer." : "S1.optimizer.";
+    auto ages = download(stage + "age", opt.bias_correction_steps.data_ptr(), count);
     if (!std::all_of(ages.begin(), ages.end(), [age](int a) { return a == age; }))
         throw std::runtime_error("inconsistent per-splat optimizer ages");
     raw.write(reinterpret_cast<const char*>(ages.data()), ages.size() * sizeof(int32_t));
     std::vector<float> rows(count * 118);
-    auto attr = [&](const auto& q, int offset, int width) {
+    auto attr = [&](const char* name, const auto& q, int offset, int width) {
         using Codec = std::decay_t<decltype(q)>;
-        unpack(q, count, width, offset == 14, raw, [&](size_t i, int j, auto p, auto cell, float4 bounds) {
+        unpack(stage + name, q, count, width, offset == 14, raw, [&](size_t i, int j, auto p, auto cell, float4 bounds) {
             const auto pair = Codec::decode_g1g2(p, cell, bounds);
             if (!std::isfinite(pair.x) || !std::isfinite(pair.y) || pair.y < 0 ||
                 (age == 0 && (pair.x != 0 || pair.y != 0)))
@@ -285,12 +279,12 @@ static std::vector<float> moments(int age, size_t count, std::ofstream& raw) {
             rows[118*i + 59 + offset + j] = pair.y;
         });
     };
-    attr(opt.means_quant_state_fpbo, 0, 3);
-    attr(opt.quats_quant_state_fpbo, 3, 4);
-    attr(opt.scales_quant_state_fpbo, 7, 3);
-    attr(opt.opacities_quant_state_fpbo, 10, 1);
-    attr(opt.features_dc_quant_state_fpbo, 11, 3);
-    attr(opt.sh_quant_state_fpbo, 14, 45);
+    attr("means", opt.means_quant_state_fpbo, 0, 3);
+    attr("quats", opt.quats_quant_state_fpbo, 3, 4);
+    attr("scales", opt.scales_quant_state_fpbo, 7, 3);
+    attr("opacities", opt.opacities_quant_state_fpbo, 10, 1);
+    attr("features_dc", opt.features_dc_quant_state_fpbo, 11, 3);
+    attr("sh", opt.sh_quant_state_fpbo, 14, 45);
     return rows;
 }
 
@@ -303,16 +297,17 @@ static std::ofstream binary(const fs::path& path) {
 static void world(const std::vector<uint64_t>& ids, const char* name, std::ofstream& raw) {
     size_t count = ids.size();
     const auto& w = engine().world;
-    auto field = [count](const auto& attr, size_t width) {
-        return download(reinterpret_cast<const float*>(attr.data_ptr()), count * width);
+    const std::string stage = std::string(name) + ".";
+    auto field = [&](const char* label, const auto& attr, size_t width) {
+        return download(stage + label, reinterpret_cast<const float*>(attr.data_ptr()), count * width);
     };
     std::vector<float> sh(count * 45);
-    unpack(w.features_sh_quant16_fpbo, count, 45, true, raw,
+    unpack(stage + "features_sh", w.features_sh_quant16_fpbo, count, 45, true, raw,
         [&](size_t i, int j, auto p, auto cell, float2 bounds) {
             sh[i*45+j] = QuantizedTensor<16, 256>::decode_v(p, cell, bounds);
         });
-    write_rows(observed.out / name, ids, field(w.means, 3), field(w.quats, 4),
-               field(w.scales, 3), field(w.opacities, 1), field(w.features_dc, 3), sh, count, 45);
+    write_rows(observed.out / name, ids, field("means", w.means, 3), field("quats", w.quats, 4),
+               field("scales", w.scales, 3), field("opacities", w.opacities, 1), field("features_dc", w.features_dc, 3), sh, count, 45);
 }
 
 static std::vector<uint64_t> active_ids;
@@ -453,6 +448,7 @@ int main(int argc, char** argv, char** env) {
         if (completed != 1) throw std::runtime_error("missing production callback");
         const auto frame = observe_delivery(*engine().dm, session, out, true);
         finish_step(frame, step, completed, iterations);
+        check_before_seal();
         run_checked({R7_BUILD "/step-validator", "finish-cpp", fs::path(R7_BUILD).parent_path().string()});
         return 0;
     } catch (const std::exception& e) {

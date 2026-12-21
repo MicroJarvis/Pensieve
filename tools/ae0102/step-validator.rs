@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use spirula_io::sha256_hex;
 use std::{fs, io::Write, path::Path};
 mod paired;
+mod supervisor;
 
 const ROW: usize = 8 + 59 * 4;
 const ADAM: usize = 8 + 4 * 59 * 4;
@@ -156,12 +157,60 @@ fn verify_storage(raw: &[u8], age: i32, state: &[u8], adam: &[u8]) {
     }
 }
 
+fn read_plan(dir: &Path, trace: &Value) -> spirula_train::TrainPlan {
+    let encoded = bytes(&dir.join("rust-plan.json"));
+    let plan = spirula_train::TrainPlan::from_json(std::str::from_utf8(&encoded).unwrap()).unwrap();
+    assert_eq!(plan.to_json().unwrap().as_bytes(), encoded);
+    assert_eq!(trace["plan_digest"], plan.digest);
+    assert_eq!(trace["prepared_digest"], plan.dataset.dataset_id);
+    let config = spirula_core::LoadedTrainConfig::parse(&plan.config)
+        .unwrap()
+        .config;
+    assert!(config.use_fused_proj_bwd_optim && config.split_batch);
+    assert_eq!(config.quantization_level, 1);
+    assert_eq!(trace["requested_fused"], true);
+    assert_eq!(trace["requested_split"], true);
+    assert_eq!(trace["quantization_level"], 1);
+    plan
+}
+
+fn verify_plan(cpu: &Path, reference: &Value, dir: &Path, live: &Value) {
+    use spirula_gpu::{AdapterLimits, BackendKind, FeatureBits};
+    let host = read_plan(cpu, reference);
+    let device = read_plan(dir, live);
+    assert_eq!(host.gpu.backend, "noop");
+    assert_eq!(host.gpu.adapter_name, "host-test");
+    let gpu = &device.gpu;
+    assert_eq!(gpu.backend, BackendKind::Metal.as_str());
+    assert_ne!(gpu.adapter_name, "host-test");
+    let snapshot = spirula_train::GpuCapabilitySnapshot {
+        adapter_name: gpu.adapter_name.clone(),
+        backend: BackendKind::Metal,
+        features: FeatureBits {
+            subgroup: gpu.subgroup,
+            shader_f16: gpu.shader_f16,
+            timestamp_query: gpu.timestamp_query,
+            float32_atomic_add: gpu.float32_atomic_add,
+        },
+        limits: AdapterLimits {
+            max_buffer_size: gpu.max_buffer_size,
+            max_storage_buffers_per_shader_stage: gpu.max_storage_buffers_per_shader_stage,
+            max_compute_workgroup_storage_size: gpu.max_compute_workgroup_storage_size,
+        },
+    };
+    assert_eq!(host.re_admit(snapshot).unwrap(), device);
+    assert_eq!(live["effective_fused"], true);
+    assert_eq!(live["effective_split"], false);
+    assert_eq!(live["staged_gpu"], true);
+    assert_eq!(live["queued_projection"], false);
+}
+
 fn verify_trace(side: &str, cpu: &Value, live: &Value) {
     assert_eq!(cpu["mode"], "check");
     assert_eq!(live["mode"], "capture");
     for (key, value) in cpu.as_object().unwrap() {
-        // CPU and physical device have distinct plan capabilities.
-        if !matches!(key.as_str(), "mode" | "plan_digest") {
+        // verify_plan recomputes the distinct live device plan from the CPU recipe.
+        if key != "mode" && !(side == "rust" && key == "plan_digest") {
             assert_eq!(live.get(key), Some(value), "{side} {key}");
         }
     }
@@ -205,6 +254,7 @@ fn validate_step(
     assert_eq!(digest(&file("rgb")), rgb);
     assert_eq!(frame["frame_rgb_sha256"], rgb);
     if side == "rust" {
+        verify_plan(&cpu, &reference, &dir, &live);
         assert_eq!(
             bytes(&dir.join("rust-schedule.txt")),
             bytes(&cpu.join("rust-schedule.txt"))
@@ -255,6 +305,12 @@ fn validate_step(
     event["producer"] = json!(producer);
     event["build_sha256"] = json!(digest(&build.join("build.sha256")));
     event["receipt_sha256"] = json!(digest(&work.join("cpu.sha256")));
+    event["review_sha256"] = json!(digest(&work.join("review.sha256")));
+    event["claim"] = supervisor::claim(work, side);
+    if side == "rust" {
+        event["plan_sha256"] = json!(digest(&dir.join("rust-plan.json")));
+        event["plan_digest"] = live["plan_digest"].clone();
+    }
     event["frame"] = frame.clone();
     event["trace_sha256"] = json!(digest(&dir.join(&trace)));
     event["measurement_sha256"] = json!(digest(&file("measurement")));
@@ -281,6 +337,7 @@ fn validate_step(
 }
 
 fn validate(work: &Path, mode: &str, count: usize) {
+    supervisor::read_run(work);
     let cpu = object(&bytes(&work.join("interface/rust/rust-interface.json")));
     let id = cpu["frame_contract_check"]["frame_id"].as_u64().unwrap();
     let mut trusted = json!({"sampler":{"issued":{"image_id":id}}});
@@ -296,6 +353,7 @@ fn validate(work: &Path, mode: &str, count: usize) {
     if matches!(mode, "cpp" | "finish-cpp") {
         paired::validate_side(work, &trusted, &lock, count, "cpp");
     } else {
+        supervisor::check_completion(work, "cpp");
         assert_eq!(lock, object(&bytes(&work.join("attempt/finish-cpp.json"))));
         validate_step(
             work,
@@ -308,27 +366,34 @@ fn validate(work: &Path, mode: &str, count: usize) {
         paired::validate(work, &trusted, &lock, count);
     }
     if mode.starts_with("finish-") {
-        create(
-            &work.join("attempt").join(format!("{mode}.json")),
-            &serde_json::to_vec_pretty(&lock).unwrap(),
-        );
+        supervisor::publish(&work.join("attempt").join(format!("{mode}.json")), &lock);
     } else {
         let side = if mode == "cpp" { "cpp" } else { "rust" };
         assert_eq!(
-            lock,
-            object(&bytes(
-                &work.join("attempt").join(format!("finish-{side}.json"))
-            ))
+            serde_json::to_vec_pretty(&lock).unwrap(),
+            bytes(&work.join("attempt").join(format!("finish-{side}.json")))
         );
+        if mode == "pair" {
+            supervisor::check_completion(work, "rust");
+        }
     }
 }
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert_eq!(args.len(), 3);
+    if args[1] == "cpu-plan" {
+        let dir = Path::new(&args[2]);
+        let trace = object(&bytes(&dir.join("rust-interface.json")));
+        assert_eq!(trace["mode"], "check");
+        let plan = read_plan(dir, &trace);
+        assert_eq!(plan.gpu.backend, "noop");
+        assert_eq!(plan.gpu.adapter_name, "host-test");
+        return;
+    }
     assert!(matches!(
         args[1].as_str(),
-        "finish-cpp" | "finish-rust" | "cpp" | "pair"
+        "finish-cpp" | "finish-rust" | "cpp" | "pair" | "supervise" | "admit-cpp" | "admit-rust"
     ));
     let work = Path::new(&args[2]);
     assert_eq!(
@@ -342,21 +407,28 @@ fn main() {
     let gate = Path::new(env!("R7_REPO")).join("tools/ae0102/first-step.sh");
     assert_eq!(digest(&gate), env!("R7_GATE_SHA"));
     let map = object(&bytes(&work.join("interface/input-mapping.json")));
-    let approved = std::process::Command::new("/bin/bash")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
-        .env("HOME", "/Users/tfjiang")
-        .env("LC_ALL", "C")
-        .arg(gate)
-        .args([env!("R7_REPO"), env!("R7_BUILD"), "--review", "cpp"])
-        .arg(build.join("capture-cpp"))
-        .arg(map["probe_inputs"]["cpp"][0].as_str().unwrap())
-        .arg(map["dataset_realpath"].as_str().unwrap())
-        .arg(work.join("attempt/cpp"))
-        .status()
-        .unwrap();
-    assert!(approved.success(), "missing signed R7 review");
-    validate(work, &args[1], 136029);
+    for side in ["cpp", "rust"] {
+        let approved = std::process::Command::new("/bin/bash")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
+            .env("HOME", "/Users/tfjiang")
+            .env("LC_ALL", "C")
+            .arg(&gate)
+            .args([env!("R7_REPO"), env!("R7_BUILD"), "--review", side])
+            .arg(build.join(format!("capture-{side}")))
+            .arg(map["probe_inputs"][side][0].as_str().unwrap())
+            .arg(map["dataset_realpath"].as_str().unwrap())
+            .arg(work.join("attempt").join(side))
+            .status()
+            .unwrap();
+        assert!(approved.success(), "missing signed R7 review");
+    }
+    match args[1].as_str() {
+        "supervise" => supervisor::supervise(work, &map),
+        "admit-cpp" => supervisor::admit(work, "cpp"),
+        "admit-rust" => supervisor::admit(work, "rust"),
+        mode => validate(work, mode, 136029),
+    }
 }
 
 #[cfg(test)]
@@ -368,14 +440,15 @@ mod tests {
     // executable probes, external lock or publication directory.
     fn fixture() -> spirula_io::TempHarness {
         let fixture = spirula_io::TempHarness::new().unwrap();
-        let root = fixture.path();
+        let root = &fixture.path().canonicalize().unwrap();
         fs::create_dir(root.join("build")).unwrap();
         create(&root.join("build/build.sha256"), b"isolated build");
         create(&root.join("cpu.sha256"), b"isolated CPU");
+        create(&root.join("review.sha256"), b"isolated review receipt");
         for (side, step, name, slot) in [("cpp", 0, "on_step", 1), ("rust", 1, "StepCommitted", 2)]
         {
             let cpu = root.join("interface").join(side);
-            let dir = root.join("attempt").join(side);
+            let dir = root.join("samples").join(side);
             fs::create_dir_all(&cpu).unwrap();
             fs::create_dir_all(&dir).unwrap();
             let rgb = [7, 23, 52];
@@ -390,6 +463,40 @@ mod tests {
             if side == "cpp" {
                 trace["dequeued"] = json!(slot);
             } else {
+                use spirula_train::{
+                    DatasetSummary, GpuCapabilitySnapshot, resolve_train_plan_from_config,
+                };
+                let host = resolve_train_plan_from_config(
+                    spirula_core::TrainConfig::default(),
+                    DatasetSummary {
+                        dataset_id: "tiny-colmap".into(),
+                        train_images: 1,
+                        eval_images: 0,
+                        validation_images: 0,
+                        point_count: 4,
+                        max_width: 64,
+                        max_height: 48,
+                    },
+                    Some(GpuCapabilitySnapshot::host_test()),
+                )
+                .unwrap();
+                create(
+                    &cpu.join("rust-plan.json"),
+                    host.to_json().unwrap().as_bytes(),
+                );
+                trace["plan_digest"] = json!(host.digest);
+                trace["prepared_digest"] = json!(host.dataset.dataset_id);
+                trace["requested_fused"] = json!(true);
+                trace["requested_split"] = json!(true);
+                trace["quantization_level"] = json!(1);
+                let mut capabilities = GpuCapabilitySnapshot::host_test();
+                capabilities.backend = spirula_gpu::BackendKind::Metal;
+                capabilities.adapter_name = "isolated synthetic plan".into();
+                let device = host.re_admit(capabilities).unwrap();
+                create(
+                    &dir.join("rust-plan.json"),
+                    device.to_json().unwrap().as_bytes(),
+                );
                 for d in [&cpu, &dir] {
                     create(&d.join("rust-schedule.txt"), b"synthetic order");
                 }
@@ -399,6 +506,12 @@ mod tests {
             trace["mode"] = json!("capture");
             if side == "rust" {
                 trace["committed"] = json!(slot);
+                trace["plan_digest"] =
+                    object(&bytes(&dir.join("rust-plan.json")))["digest"].clone();
+                trace["effective_fused"] = json!(true);
+                trace["effective_split"] = json!(false);
+                trace["staged_gpu"] = json!(true);
+                trace["queued_projection"] = json!(false);
             }
             create(&dir.join(&log), &serde_json::to_vec(&trace).unwrap());
             create(&cpu.join(format!("{side}.rgb")), &rgb);
@@ -437,15 +550,32 @@ mod tests {
                 &serde_json::to_vec(&measured).unwrap(),
             );
         }
+        supervisor::tests::start_fixture(root);
         fixture
+    }
+    #[test]
+    fn legitimate_zero_means_keep_signed_delta() {
+        let tmp = fixture();
+        let root = tmp.path().canonicalize().unwrap();
+        for side in ["cpp", "rust"] {
+            let path = root.join(format!("attempt/{side}/{side}.S1"));
+            let mut state = bytes(&path);
+            state[8..20].fill(0);
+            fs::write(path, state).unwrap();
+        }
+        supervisor::tests::complete_fixture(&root);
+        validate(&root, "pair", 1);
+        assert_eq!(
+            bytes(&root.join("attempt/cpp/cpp.delta"))[8..20],
+            (-0.5f32).to_le_bytes().repeat(3)
+        );
     }
     #[test]
     fn strict_pair_and_mutations() {
         let fixture = fixture();
         let root = fixture.path().canonicalize().unwrap();
-        for mode in ["finish-cpp", "cpp", "finish-rust", "pair"] {
-            validate(&root, mode, 1);
-        }
+        supervisor::tests::complete_fixture(&root);
+        validate(&root, "pair", 1);
         let dir = root.join("attempt/rust");
         let change = bytes(&dir.join("rust.delta"));
         assert_eq!(change[8..], (-0.25f32).to_le_bytes().repeat(59));
@@ -455,6 +585,14 @@ mod tests {
             "build/cpp.source",
             "build/build.sha256",
             "attempt/finish-cpp.json",
+            "attempt/finish-rust.json",
+            "attempt/complete-cpp.json",
+            "attempt/complete-rust.json",
+            "attempt/run.json",
+            "attempt/cpp.claim",
+            "attempt/rust.claim",
+            "attempt/rust/rust-plan.json",
+            "review.sha256",
             "attempt/rust/rust.rgb",
             "attempt/cpp/cpp-interface.json",
             "attempt/rust/rust.S0",
@@ -478,6 +616,40 @@ mod tests {
             );
             fs::write(path, original).unwrap();
         }
+    }
+    #[test]
+    fn plan_and_actual_route_are_required_before_sealing() {
+        let fixture = fixture();
+        let root = fixture.path().canonicalize().unwrap();
+        let cpu = root.join("interface/rust");
+        let dir = root.join("attempt/rust");
+        let host = object(&bytes(&cpu.join("rust-interface.json")));
+        let trace = object(&bytes(&dir.join("rust-interface.json")));
+        verify_plan(&cpu, &host, &dir, &trace);
+        for key in [
+            "queued_projection",
+            "staged_gpu",
+            "effective_fused",
+            "effective_split",
+            "requested_fused",
+            "requested_split",
+            "plan_digest",
+            "prepared_digest",
+            "quantization_level",
+        ] {
+            for value in [Value::Null, json!(!trace[key].as_bool().unwrap_or(false))] {
+                let mut change = trace.clone();
+                change[key] = value;
+                assert!(
+                    catch_unwind(|| verify_plan(&cpu, &host, &dir, &change)).is_err(),
+                    "accepted {key}"
+                );
+            }
+        }
+        let mut changed = trace.clone();
+        changed["plan_digest"] = host["plan_digest"].clone();
+        fs::copy(cpu.join("rust-plan.json"), dir.join("rust-plan.json")).unwrap();
+        assert!(catch_unwind(|| verify_plan(&cpu, &host, &dir, &changed)).is_err());
     }
     #[test]
     fn first_side_rejects_incomplete_measurements() {

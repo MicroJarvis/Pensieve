@@ -8,7 +8,7 @@ use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{SamplerTraceEvent, sha256_hex};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, NativeModelOwnerStep,
-    NativeTrainingWorker, NativeTrainingWorkerBackend, TrainPlanRequest,
+    NativeTrainingWorker, NativeTrainingWorkerBackend, TrainPlan, TrainPlanRequest,
     resolve_train_plan_budgeted,
 };
 use std::fs::{self, File};
@@ -287,8 +287,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => GpuCapabilitySnapshot::host_test(),
     };
-    let mut worker = worker(&config_path, &dataset, gpu, &cancel)?;
+    let mut worker = worker(&config_path, &dataset, gpu.clone(), &cancel)?;
     let owner = worker.owner();
+    let plan = owner.plan();
+    let encoded_plan = plan.to_json()?;
+    if TrainPlan::from_json(&encoded_plan)? != *plan {
+        return Err("noncanonical plan".into());
+    }
+    fs::write(out.join("rust-plan.json"), &encoded_plan)?;
+    let requested = spirula_core::LoadedTrainConfig::parse(&plan.config)?.config;
     let (ids, s0) = flatten(owner);
     let width = owner.model().layout().basis().row_floats() + 14;
     let (schedule, view, _) = owner.sampler_snapshot(HOST_BYTES, &cancel)?.restore();
@@ -304,6 +311,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "draws":schedule.rng_draws(), "order":view.frame_indices, "frames":frames,
         "production_entry":"ConfiguredNativeTrainRequest+NativeTrainingWorker",
         "count":ids.len(), "plan_digest":owner.plan().digest, "prepared_digest":owner.prepared_digest(),
+        "requested_fused":requested.use_fused_proj_bwd_optim,
+        "requested_split":requested.split_batch,"quantization_level":requested.quantization_level,
     });
     if mode == "--check" {
         let (frame, sink) = worker.into_first_delivery(&cancel)?;
@@ -372,6 +381,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rows(&out.join("rust.S0"), &ids, &s0, width)?;
     let build = Path::new(env!("R7_BUILD"));
     let work = build.parent().ok_or("missing build root")?;
+    let host = TrainPlan::from_json(&fs::read_to_string(
+        work.join("interface/rust/rust-plan.json"),
+    )?)?;
+    if host.re_admit(gpu)? != *plan || plan.gpu.backend != "metal" {
+        return Err("device plan differs from admitted CPU recipe".into());
+    }
+    interface["effective_split"] = json!(step.split_batch);
+    interface["effective_fused"] = json!(step.use_fused_proj_bwd_optim);
     if fs::read(out.join("rust.S0"))? != fs::read(work.join("interface/rust/rust.bin"))? {
         return Err("initial state differs from CPU".into());
     }
@@ -386,6 +403,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cancel,
     )?;
     let observed = result.first_delivery.ok_or("missing first delivery")?;
+    if !observed.staged_gpu || observed.queued_projection {
+        return Err("unexpected default Q1 execution route".into());
+    }
     let frame = observed.frame;
     let rgb = sha256_hex(&frame.rgb);
     if result.frame_indices != [slot]
@@ -450,6 +470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     interface["committed"] = json!(committed[0]);
     interface["image_id"] = json!(frame.image_id);
     interface["queued_projection"] = json!(observed.queued_projection);
+    interface["staged_gpu"] = json!(observed.staged_gpu);
     interface["frame_contract_check"] = json!({"frame_index":frame.frame_index,"frame_id":frame.image_id,
         "frame_name":meta.name,"frame_width":frame.width,"frame_height":frame.height,"frame_rgb_sha256":rgb});
     fs::write(out.join("rust.rgb"), frame.rgb)?;

@@ -286,6 +286,8 @@ pub struct NativeFirstDelivery {
     pub weighted_ssim: f64,
     pub mean_ssim: f64,
     pub update: crate::NativeFp32UpdateConfig,
+    /// The committed update used a device context without a resident window.
+    pub staged_gpu: bool,
     pub queued_projection: bool,
 }
 
@@ -2393,6 +2395,7 @@ impl NativeModelOwnerStep {
         // Every successful commit replaces the old derived publication, including
         // enabled->enabled and enabled->none. Failed steps never reach this point.
         self.published_raster_score = run.raster_score;
+        let staged_gpu = ctx.is_some() && resident.is_none();
         let retained_gpu = resident.and_then(|state| state.as_ref()).map_or(
             0,
             crate::native_resident_window::ResidentState::retained_gpu_bytes,
@@ -2410,6 +2413,7 @@ impl NativeModelOwnerStep {
                 weighted_ssim: observation.terms.weighted_ssim,
                 mean_ssim: observation.terms.mean_ssim,
                 update: observation.update,
+                staged_gpu,
                 queued_projection: observation.queued_projection,
             }),
             frame_index: frame_id,

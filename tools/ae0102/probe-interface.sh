@@ -40,10 +40,10 @@ for file in build.sha256 cpp.inputs; do
     shasum -a 256 -c "$probe/$file" >/dev/null
 done
 for src in capture.cpp capture.rs probe-interface.sh probe-identity.sh build-host.sh regress-interface.sh r7-originals.sha256 \
-           build-observers.sh step-validator.rs paired.rs first-step.sh review-cpu.sh regress-entry.sh regress-r7.sh; do
+           build-observers.sh readback.h readback-test.cpp step-validator.rs supervisor.rs supervisor-tests.rs paired.rs first-step.sh review-cpu.sh regress-entry.sh regress-r7.sh; do
     cmp "tools/ae0102/$src" "$probe/source/tools/ae0102/$src"
 done
-for name in capture-cpp capture-rust step-validator step-contract cpp.inputs rust.source cpp.source; do
+for name in capture-cpp capture-rust step-validator step-contract readback-test cpp.inputs rust.source cpp.source; do
     test "$(realpath "$probe/$name")" = "$probe/$name"
     grep -Fxq "$(sha "$probe/$name")  $probe/$name" "$probe/build.sha256"
 done
@@ -83,7 +83,17 @@ for side in cpp rust; do
         (if $side == "cpp" then .dequeued == .issued and .cursor == 50 and .workers == 1 and .prefetch == 4 and
             .frames[.delivered].name == $frame.name and .production_entry == "TrainerSession::training_data_config"
         else .production_entry == "ConfiguredNativeTrainRequest+NativeTrainingWorker" end)' "$base-interface.json" >/dev/null
-    if [[ $side == rust ]]; then cmp "$base-schedule.txt" "$r7/rust-schedule.txt"; fi
+    if [[ $side == rust ]]; then
+        cmp "$base-schedule.txt" "$r7/rust-schedule.txt"
+        "$probe/step-validator" cpu-plan "$out/rust"
+        jq -e --slurpfile plan "$base-plan.json" '
+            ($plan|length)==1 and .requested_fused==true and .requested_split==true and
+            .quantization_level==1 and .plan_digest==$plan[0].digest and
+            .plan_digest=="6c5c648af49c3e7c7e540d42bd44649c8785ec3735edb3329b56fcd50c63ad20" and
+            .prepared_digest==$plan[0].dataset.dataset_id and
+            $plan[0].gpu.backend=="noop" and $plan[0].gpu.adapter_name=="host-test" and
+            (has("staged_gpu") or has("queued_projection") | not)' "$base-interface.json" >/dev/null
+    fi
     jq '{seed,draws,issued,dequeued,completed,delivered,frame_contract_check}' "$base-interface.json"
 done
 cmp "$out/cpp/cpp.bin" "$out/rust/rust.bin"
