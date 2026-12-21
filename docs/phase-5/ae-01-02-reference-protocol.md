@@ -2,7 +2,7 @@
 
 Issue #84 freezes the shared recipe and effective configuration before later training comparisons. The bundle is under [`fixtures/ae0102`](../../fixtures/ae0102) and is validated by [`ae0102_reference.rs`](../../crates/spirula-io/tests/ae0102_reference.rs).
 
-The current candidate identity is closed to reviewed commit `6dd51fca43306d04c3b57220f983eb639d65bb6e` and tree `b4006c84f290cde2736bce30ec2feaffa949e5a4`. `identity.json:candidate` records this pair, the report SHA-256, every non-self fixture artifact SHA-256, and a recomputation binding digest over those artifact hashes. The R7 archived producer and the earlier aligned producer remain separate historical layers.
+The reviewed Rust candidate remains closed to commit `6dd51fca43306d04c3b57220f983eb639d65bb6e` and tree `b4006c84f290cde2736bce30ec2feaffa949e5a4`. The isolated production probe is separately bound to source commit `1fb23b94491910775ea5e085655e2108ebc0c0f6` and tree `4c5ecd7e17b1b888619fd77d776c27010f1a0500` in `identity.json:production_probe`. The R7 archived producer and the earlier aligned producer remain separate historical layers.
 
 ## R5 decision · first delivery blocked
 
@@ -169,7 +169,21 @@ This command exited 0. It rebuilt the replay binary through `tools/ae0102/replay
 
 The frozen R7 launch commands identify the C++ producer as commit `1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a`, tree `e9c21062730752b832ee7434a0c8a36f4583ecf4`, and the reviewed Rust candidate as commit `6dd51fca43306d04c3b57220f983eb639d65bb6e`, tree `b4006c84f290cde2736bce30ec2feaffa949e5a4`.
 
-The CPU gate does not authorize a first-step capture by itself. The frozen C++ and Rust binaries expose the ordinary training entry points in `r7/launch.json`, while no trusted entry point emits the required 136029-row `S0`, `S1`, signed delta, optimizer, loss, and `StepCommitted` event artifacts for both endpoints. The C++ source tree remains frozen at the R7 reference and the Rust branch has no paired-capture interface. Therefore R10 stops before GPU work with the original 12-item missing list preserved under `paired_step.missing`: `r7/cpp.S0`, `r7/cpp.S1`, `r7/cpp.delta`, `r7/cpp.optimizer`, `r7/cpp.loss`, `r7/cpp.event`, `r7/rust.S0`, `r7/rust.S1`, `r7/rust.delta`, `r7/rust.optimizer`, `r7/rust.loss`, and `r7/rust.event`. No step was retried, no frame was forced, and no paired artifact was fabricated.
+R11 adds isolated production probes at [`capture.cpp`](../../tools/ae0102/capture.cpp) and [`capture.rs`](../../tools/ae0102/capture.rs). The C++ probe links archived objects from the external C16 artifact root after checking the frozen reference checkout at `9a24f09927944a795e7ba1bd8243a625bf419479`, and calls `TrainerSession::load_dataset`, `setup_engine` and `train_step(0)`. The Rust probe constructs `NativeModelOwnerStep` through the production initialization and owner path, and calls `execute_gpu` only in capture mode. Probe source, build inputs, output binaries, interface outputs, recipe, dataset and historical run identity are bound in `identity.json:production_probe`. The C++ and Rust build outputs remain outside this worktree and the frozen C++ tree was clean before and after the build.
+
+The CPU/interface gate passed with zero device opens or executions. Its reproducible command is:
+
+```sh
+bash tools/ae0102/probe-interface.sh /tmp/ae0102-probe-build-r11-1797846072 \
+  /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json \
+  /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt \
+  /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck \
+  /tmp/ae0102-probe-interface-r11-1797846106
+```
+
+The gate observed 136029 points on both sides, resolved seed 42 on Rust, prepared digest `4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7`, plan digest `e2fe15c9f48aece1b8e5c4f72f814f7ae98c4c0094f5799f81e1e4c644701981`, and the real production entries named above. One C++ capture was then attempted under the original medium/30000 recipe. It reached Vulkan setup and stopped before `train_step(0)` with `Vulkan backend: dispatch of bilagrid_tv.bilagrid_encode_q16 failed: vkCreateComputePipelines failed (VkResult -1000012000)`. The external runtime also logged a MoltenVK SPIR-V to MSL conversion failure for the bilagrid encode shader.
+
+This is a pre-step infrastructure blocker. The attempt produced only `cpp-interface.json` at `/tmp/ae0102-capture-cpp-final`, SHA-256 `1d15ec15750db32657ef3b5e6e1232db37fe40213fb5d0e9fdbbc5a293406aa7`, and no `S0`, `S1`, `delta`, optimizer, loss or event artifact. Rust capture was not started after the C++ setup failure. GPU execution count is zero, with one C++ initialization attempt and zero committed steps. The 12-item paired artifact list remains blocked and unchanged, and no retry, frame reselection, forced state, fabricated artifact or long training run occurred.
 
 Run from the worktree root with the archived inputs at their original locations, complete Git history including the C16 branch, the frozen Release and the pinned C++ checkout. Historical commands are data. Use a fresh output root and the original R5 tar. Diagnostic mode admits exactly the frozen blocked record. Strict publication and strict external consumption both reject it because same-frame S0/S1 are missing.
 
@@ -236,6 +250,4 @@ R3 reproduced 15 files with Rust 4/4 and Python 6/6. The table below preserves t
 | Artifact | SHA-256 |
 | --- | --- |
 | Comparison | `3b9410cc7a230c654970e2b64d7e6f97703c93925aaff8dee69cd52a4c2a7ec6` |
-| Identity | `91395fe22db68fbeab541badc93ec5a6b3466866c65a4994a4e2d0ab9d618ed8` |
 | State | `91abd2a1a997445a215e506c622f07ca3473bc033740d067ab17629a88c29f15` |
-| Recomputation | `6f76531582bc38873c6a373bc671d6dbe66d8553bac3ecf344b3bc9eeb18d550` |

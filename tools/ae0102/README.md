@@ -17,3 +17,26 @@ The Rust JPEG path is fail-closed. If `stb_image_nrp` rejects a JPEG, the produc
 Set `AE0102_ORIGINALS` to the extracted originals and `SPIRULA_FIXTURES` to the parent of the generated `ae0102` directory. Strict generation and consumption reject the missing paired step. Use `--diagnostic-only` for generation and `AE0102_DIAGNOSTIC_ONLY=1` for the external Rust test to verify the blocked record and replay the original CPU bytes. The local fixture test pins the record and also replays when `AE0102_ORIGINALS` is supplied.
 
 `tools/ae0102/regress-r7.sh` builds its replay binary in the caller-provided build directory through `bash tools/ae0102/replay.sh`, so it has no dependency on a pre-existing `ae0102-replay` executable.
+
+## Isolated production probe
+
+`capture.cpp` and `capture.rs` are independent probe sources. They are built by
+`build-host.sh` into a caller-owned directory outside the worktree. The C++
+probe checks the frozen `9a24f09927944a795e7ba1bd8243a625bf419479` checkout and
+uses `TrainerSession::load_dataset`, `setup_engine`, and `train_step(0)`. The Rust
+probe constructs `NativeModelOwnerStep` through the production initialization
+path and invokes `execute_gpu` only with `--capture`.
+
+Run the CPU/interface gate before any capture. It creates a fresh output
+subdirectory and checks the 136029-point identity and seed-42 plan without
+opening a device.
+
+```sh
+bash tools/ae0102/probe-interface.sh <probe-build> <cpp-config> <rust-report> <truck> <fresh-output>
+```
+
+A capture is one serialized attempt per endpoint under the original recipe.
+The caller must stop after the first setup or step failure and preserve the
+output directory. Missing `S0`, `S1`, delta, optimizer, loss, or event files
+keep publication blocked. The probe does not install a fallback decoder,
+replace the production RNG, force a frame, or retry a failed capture.
