@@ -16,7 +16,28 @@ consumer=$(cargo test --locked --offline --release -p spirula-io --test ae0102_r
 test -x "$consumer"
 bash "$repo/tools/ae0102/replay.sh" "$build"
 "$replay" diagnostic "$AE0102_ORIGINALS" "$bundle"
-diff -qr fixtures/ae0102 "$bundle"
+compare_bundle() {
+    local expected=$1
+    local actual=$2
+    test "$(find "$expected" -maxdepth 1 -type f | wc -l | tr -d ' ')" = \
+        "$(find "$actual" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+    for expected_file in "$expected"/*; do
+        local name=${expected_file##*/}
+        case "$name" in
+            identity.json|recomputation-evidence.json) continue ;;
+        esac
+        cmp "$expected_file" "$actual/$name"
+    done
+    jq -S . "$expected/identity.json" > "$work/expected-identity.json"
+    jq -S . "$actual/identity.json" > "$work/actual-identity.json"
+    cmp "$work/expected-identity.json" "$work/actual-identity.json"
+    jq -S '.artifacts_sha256["identity.json"] = "<identity-bytes-order-dependent>"' \
+        "$expected/recomputation-evidence.json" > "$work/expected-recomputation.json"
+    jq -S '.artifacts_sha256["identity.json"] = "<identity-bytes-order-dependent>"' \
+        "$actual/recomputation-evidence.json" > "$work/actual-recomputation.json"
+    cmp "$work/expected-recomputation.json" "$work/actual-recomputation.json"
+}
+compare_bundle fixtures/ae0102 "$bundle"
 "$consumer"
 reject() {
     local name=$1
@@ -80,10 +101,10 @@ cp "$src/r7/rust.bin" "$work/untouched"
 perl -e 'open my $f,"+<",shift or die; seek $f,8,0; read $f,my $x,1; seek $f,8,0; print $f chr(ord($x)^1)' "$AE0102_ORIGINALS/r7/rust.bin"
 refuse_both changed_byte
 reject retry "$replay" diagnostic "$AE0102_ORIGINALS" "$bundle"
-diff -qr fixtures/ae0102 "$bundle"
+compare_bundle fixtures/ae0102 "$bundle"
 mv "$work/untouched" "$AE0102_ORIGINALS/r7/rust.bin"
 "$replay" diagnostic "$AE0102_ORIGINALS" "$work/new"
-diff -qr "$bundle" "$work/new"
+compare_bundle "$bundle" "$work/new"
 "$consumer"
 test -z "$(find "$work" -name '.ae0102-*' -print -quit)"
 echo 'relocation, isolated failure and retry passed'

@@ -252,6 +252,81 @@
   "initial_ply_manifest_sha256": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
   "initial_ply_sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
   "input_inventory_sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
+  "production_probe": {
+    "build": {
+      "capture_cpp_sha256": "be12c4147ee2dcf231fe7d8fd03609e1d902628031c6f4fda6373cf06041733a",
+      "capture_rust_sha256": "ee4f5bdbeec877d04f249684def5928830103a960e4e90d2b8630fffe30b085e",
+      "cargo_manifest_sha256": "69a62a9545dcb28851b82ab4490619c18bb7acf6e53b6bb7ed03b88fc11ff273",
+      "command": "AE0102_C16=/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01 bash tools/ae0102/build-host.sh <external-build-root>",
+      "cpp_inputs_sha256": "7ba4e5b4078cbdb2f1a98aa5907e49a8aa961e7d0f576477bbffccb76fbcc20e",
+      "root": "/tmp/ae0102-probe-build-r11-1797846072",
+      "trainer_inputs_sha256": "668c818ede7ca298c8083e57d01f2a083fc0c56e48138fcefd937f6850cbaadd"
+    },
+    "capture_attempt": {
+      "committed_steps": 0,
+      "cpp_command": "/tmp/ae0102-probe-build-r11-1797846072/capture-cpp --capture /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-capture-cpp-final",
+      "cpp_initialization_attempts": 1,
+      "cpp_interface_sha256": "1d15ec15750db32657ef3b5e6e1232db37fe40213fb5d0e9fdbbc5a293406aa7",
+      "error": "Vulkan backend: dispatch of bilagrid_tv.bilagrid_encode_q16 failed: vkCreateComputePipelines failed (VkResult -1000012000)",
+      "gpu_execution_count": 0,
+      "missing": [
+        "cpp.S0",
+        "cpp.S1",
+        "cpp.delta",
+        "cpp.optimizer",
+        "cpp.loss",
+        "cpp.event",
+        "rust.S0",
+        "rust.S1",
+        "rust.delta",
+        "rust.optimizer",
+        "rust.loss",
+        "rust.event"
+      ],
+      "output_root": "/tmp/ae0102-capture-cpp-final",
+      "present": [
+        "cpp-interface.json"
+      ],
+      "retry_count": 0,
+      "runtime_detail": "MoltenVK SPIR-V to MSL conversion failure for the bilagrid encode shader",
+      "rust_initialization_attempts": 0,
+      "status": "blocked_before_train_step"
+    },
+    "cpu_interface_gate": {
+      "command": "bash tools/ae0102/probe-interface.sh /tmp/ae0102-probe-build-r11-1797846072 /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-probe-interface-r11-1797846106",
+      "cpp_count": 136029,
+      "cpp_interface_sha256": "6a0139fa5ba7106bde44284722eafe2f597b78a8836e46a8bdb6d1d11d96881f",
+      "gpu_execution_count": 0,
+      "output_root": "/tmp/ae0102-probe-interface-r11-1797846106",
+      "plan_digest": "e2fe15c9f48aece1b8e5c4f72f814f7ae98c4c0094f5799f81e1e4c644701981",
+      "prepared_digest": "4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7",
+      "rust_count": 136029,
+      "rust_interface_sha256": "d4b528ca644af1415d0cbffa30f00d13bb065c77b6ffcc7df113e88142f8eae8",
+      "rust_seed": 42,
+      "status": "pass"
+    },
+    "input": {
+      "config": "/Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json",
+      "dataset": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
+      "dataset_point_count": 136029,
+      "historical_run": "/Users/tfjiang/Projects/t07-ft8-20261220/run-30000/train.stdout",
+      "historical_run_sha256": "5892c774778aa0473b6e24d8fbfca0c0faca85258da088c4375dd83efdec746b",
+      "recipe": "medium/30000/eval_interval_8",
+      "rust_report": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt"
+    },
+    "source": {
+      "commit": "1fb23b94491910775ea5e085655e2108ebc0c0f6",
+      "frozen_cpp_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "frozen_cpp_tree": "f051b7b06f0447c26b823a73591024b94fe43a88",
+      "paths": [
+        "tools/ae0102/build-host.sh",
+        "tools/ae0102/capture.cpp",
+        "tools/ae0102/capture.rs",
+        "tools/ae0102/probe-interface.sh"
+      ],
+      "tree": "4c5ecd7e17b1b888619fd77d776c27010f1a0500"
+    }
+  },
   "publication_docs_commit": {
     "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
     "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
@@ -284,80 +359,5 @@
     "commit": "a616758ed2b6cbee68f1a9f6edce7b92efb82203",
     "tree": "58cb8331649ff027cb769f435e64984ac141e5bb"
   },
-  "split_manifest_sha256": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
-  "production_probe": {
-    "source": {
-      "commit": "1fb23b94491910775ea5e085655e2108ebc0c0f6",
-      "tree": "4c5ecd7e17b1b888619fd77d776c27010f1a0500",
-      "paths": [
-        "tools/ae0102/build-host.sh",
-        "tools/ae0102/capture.cpp",
-        "tools/ae0102/capture.rs",
-        "tools/ae0102/probe-interface.sh"
-      ],
-      "frozen_cpp_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
-      "frozen_cpp_tree": "f051b7b06f0447c26b823a73591024b94fe43a88"
-    },
-    "build": {
-      "command": "AE0102_C16=/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01 bash tools/ae0102/build-host.sh <external-build-root>",
-      "root": "/tmp/ae0102-probe-build-r11-1797846072",
-      "capture_cpp_sha256": "be12c4147ee2dcf231fe7d8fd03609e1d902628031c6f4fda6373cf06041733a",
-      "capture_rust_sha256": "ee4f5bdbeec877d04f249684def5928830103a960e4e90d2b8630fffe30b085e",
-      "cpp_inputs_sha256": "7ba4e5b4078cbdb2f1a98aa5907e49a8aa961e7d0f576477bbffccb76fbcc20e",
-      "trainer_inputs_sha256": "668c818ede7ca298c8083e57d01f2a083fc0c56e48138fcefd937f6850cbaadd",
-      "cargo_manifest_sha256": "69a62a9545dcb28851b82ab4490619c18bb7acf6e53b6bb7ed03b88fc11ff273"
-    },
-    "input": {
-      "config": "/Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json",
-      "rust_report": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt",
-      "dataset": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
-      "recipe": "medium/30000/eval_interval_8",
-      "dataset_point_count": 136029,
-      "historical_run": "/Users/tfjiang/Projects/t07-ft8-20261220/run-30000/train.stdout",
-      "historical_run_sha256": "5892c774778aa0473b6e24d8fbfca0c0faca85258da088c4375dd83efdec746b"
-    },
-    "cpu_interface_gate": {
-      "command": "bash tools/ae0102/probe-interface.sh /tmp/ae0102-probe-build-r11-1797846072 /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-probe-interface-r11-1797846106",
-      "output_root": "/tmp/ae0102-probe-interface-r11-1797846106",
-      "status": "pass",
-      "gpu_execution_count": 0,
-      "cpp_interface_sha256": "6a0139fa5ba7106bde44284722eafe2f597b78a8836e46a8bdb6d1d11d96881f",
-      "rust_interface_sha256": "d4b528ca644af1415d0cbffa30f00d13bb065c77b6ffcc7df113e88142f8eae8",
-      "cpp_count": 136029,
-      "rust_count": 136029,
-      "rust_seed": 42,
-      "prepared_digest": "4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7",
-      "plan_digest": "e2fe15c9f48aece1b8e5c4f72f814f7ae98c4c0094f5799f81e1e4c644701981"
-    },
-    "capture_attempt": {
-      "cpp_command": "/tmp/ae0102-probe-build-r11-1797846072/capture-cpp --capture /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-capture-cpp-final",
-      "output_root": "/tmp/ae0102-capture-cpp-final",
-      "status": "blocked_before_train_step",
-      "cpp_initialization_attempts": 1,
-      "rust_initialization_attempts": 0,
-      "gpu_execution_count": 0,
-      "error": "Vulkan backend: dispatch of bilagrid_tv.bilagrid_encode_q16 failed: vkCreateComputePipelines failed (VkResult -1000012000)",
-      "runtime_detail": "MoltenVK SPIR-V to MSL conversion failure for the bilagrid encode shader",
-      "present": [
-        "cpp-interface.json"
-      ],
-      "cpp_interface_sha256": "1d15ec15750db32657ef3b5e6e1232db37fe40213fb5d0e9fdbbc5a293406aa7",
-      "missing": [
-        "cpp.S0",
-        "cpp.S1",
-        "cpp.delta",
-        "cpp.optimizer",
-        "cpp.loss",
-        "cpp.event",
-        "rust.S0",
-        "rust.S1",
-        "rust.delta",
-        "rust.optimizer",
-        "rust.loss",
-        "rust.event"
-      ],
-      "retry_count": 0,
-      "committed_steps": 0
-    }
-  }
+  "split_manifest_sha256": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056"
 }

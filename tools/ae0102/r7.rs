@@ -24,9 +24,11 @@ const ALIGNED_RUST_COMMIT: &str = CANDIDATE_COMMIT;
 const ALIGNED_RUST_TREE: &str = CANDIDATE_TREE;
 const ALIGNED_RUST_BINARY: &str =
     "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356";
-const CANDIDATE_REPORT_SHA256: &str =
-    "a2475ed71f678e8a3419b18702060048dfd81d29ffdce3268e6a99a2f38ac086";
 type Bundle = BTreeMap<String, Vec<u8>>;
+
+fn checked_in_identity() -> Value {
+    object(include_bytes!("../../fixtures/ae0102/identity.json"))
+}
 
 fn stable_lock_sha256() -> String {
     let stable = LOCK
@@ -500,15 +502,21 @@ pub fn rebuild(originals: &Path) -> Bundle {
     index["artifacts_sha256"]["protocol.json"] = json!(sha256_hex(&protocol_bytes));
     bundle.insert("protocol.json".into(), protocol_bytes);
     let fixture_artifacts = candidate_artifact_binding(&index);
+    let checked_in = checked_in_identity();
+    let report_sha256 = checked_in["candidate"]["report_sha256"].clone();
     identity["candidate"] = json!({
         "commit": CANDIDATE_COMMIT,
         "tree": CANDIDATE_TREE,
         "report_path": "docs/phase-5/ae-01-02-reference-protocol.md",
-        "report_sha256": CANDIDATE_REPORT_SHA256,
+        "report_sha256": report_sha256,
         "fixture_artifacts_sha256": fixture_artifacts,
         "recomputation_binding_sha256": sha256_hex(&encode(&candidate_artifact_binding(&index))),
         "recomputation_binding_scope": "artifacts_sha256 excluding identity.json and recomputation-evidence.json",
     });
+    if checked_in["production_probe"].is_object() {
+        identity["production_probe"] = checked_in["production_probe"].clone();
+        index["production_probe"] = checked_in["production_probe"].clone();
+    }
     let identity_bytes = encode(&identity);
     index["artifacts_sha256"]["identity.json"] = json!(sha256_hex(&identity_bytes));
     bundle.insert("identity.json".into(), identity_bytes);

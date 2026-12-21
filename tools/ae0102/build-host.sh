@@ -7,6 +7,14 @@ cpp="$archive/cpp"
 release="$archive/release"
 test "$(git -C "$cpp" rev-parse HEAD)" = 9a24f09927944a795e7ba1bd8243a625bf419479
 test -z "$(git -C "$cpp" status --porcelain)"
+mvk_root=${AE0102_MOLTENVK_ROOT:-/Users/tfjiang/Projects/ae0102-r7/MoltenVK-1.4.2-macos}
+mvk="$mvk_root/MoltenVK/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a"
+mvk_include="$mvk_root/MoltenVK/include"
+test -f "$mvk"
+test -f "$mvk_include/vulkan/vulkan.h"
+# The frozen C++ production binary uses the pinned MoltenVK static archive.
+# Linking the Homebrew loader here selects a separate ICD and can fail during
+# bilagrid SPIR-V translation before the production entry reaches train_step.
 mkdir -p "$out"
 objects="$release/CMakeFiles/csrc_portable.dir/src"
 inputs=("$objects"/{checkpoint,core,data,data/parsers,external}/*.o "$release"/libss_{dense,i18n,backend_vulkan}.a /opt/homebrew/opt/libomp/lib/libomp.a)
@@ -14,19 +22,21 @@ trainer="$objects/app/TrainerCore.cpp.o"
 shasum -a 256 "$trainer" > "$out/trainer.inputs"
 shasum -a 256 "${inputs[@]}" > "$out/cpp.inputs"
 flags=(-DSS_BACKEND_VULKAN -DSS_DEFAULT_LANG=en -DSS_SOURCE_ROOT=\""$cpp"\" \
-    -I"$cpp/src" -I"$release" -isystem /opt/homebrew/opt/libomp/include \
+    -I"$cpp/src" -I"$release" -I"$mvk_include" -isystem /opt/homebrew/opt/libomp/include \
     -O3 -DNDEBUG -std=gnu++17 -arch arm64 -fmacro-prefix-map="$cpp/"= \
-    -Wno-sign-compare -Xclang -fopenmp -Wl,-dead_strip -Wl,-rpath,/usr/local/lib -L/usr/local/lib -lvulkan)
+    -Wno-sign-compare -Xclang -fopenmp -Wl,-dead_strip)
+vulkan_link=("$mvk" -framework Metal -framework Foundation -framework QuartzCore \
+    -framework IOSurface -framework IOKit -framework CoreGraphics -framework AppKit)
 /usr/bin/c++ "${flags[@]}" tools/ae0102/observe.cpp \
-    "${inputs[@]}" -framework CoreFoundation -o "$out/observe-cpp"
+    "${inputs[@]}" "${vulkan_link[@]}" -framework CoreFoundation -o "$out/observe-cpp"
 sampler_inputs=()
 for file in "${inputs[@]}"; do
     [[ $file = */DataManager.cpp.o ]] || sampler_inputs+=("$file")
 done
 /usr/bin/c++ "${flags[@]}" -fno-access-control tools/ae0102/sampler.cpp "$trainer" \
-    "${sampler_inputs[@]}" -framework CoreFoundation -o "$out/sampler-cpp"
+    "${sampler_inputs[@]}" "${vulkan_link[@]}" -framework CoreFoundation -o "$out/sampler-cpp"
 /usr/bin/c++ "${flags[@]}" -fno-access-control tools/ae0102/capture.cpp \
-    "${sampler_inputs[@]}" -framework CoreFoundation -o "$out/capture-cpp"
+    "${sampler_inputs[@]}" "${vulkan_link[@]}" -framework CoreFoundation -o "$out/capture-cpp"
 CARGO_TARGET_DIR="$out/build" cargo build --release --offline --locked -p spirula-train \
     --message-format=json > "$out/cargo.jsonl"
 args=()

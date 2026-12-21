@@ -10,7 +10,7 @@ mod host;
 #[path = "../../../tools/ae0102/r7.rs"]
 mod r7;
 
-const R7_INDEX: &str = "794c4f4ce698f5bfc45cc52b5195793f467d86413ea09bf077d0d742b3b62bf2";
+const R7_INDEX: &str = "68e6cbb36f2dcd2c99b2cea32e48d7eafb5e1939f1d32ff0a9aaa7a89e96ae64";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
