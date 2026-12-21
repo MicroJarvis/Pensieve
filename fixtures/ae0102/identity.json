@@ -26,7 +26,7 @@
     "recomputation_binding_scope": "artifacts_sha256 excluding identity.json and recomputation-evidence.json",
     "recomputation_binding_sha256": "c49a31ac277c37de1fce74869b62c79f3e787ccc9de2d76d61215db2b6ff20a1",
     "report_path": "docs/phase-5/ae-01-02-reference-protocol.md",
-    "report_sha256": "13ef234e0349ec450b2701e148d12e2ffbef0e849bd25064c330281330009883",
+    "report_sha256": "a2475ed71f678e8a3419b18702060048dfd81d29ffdce3268e6a99a2f38ac086",
     "tree": "b4006c84f290cde2736bce30ec2feaffa949e5a4"
   },
   "cpp_binary": {

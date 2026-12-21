@@ -25,7 +25,7 @@ const ALIGNED_RUST_TREE: &str = CANDIDATE_TREE;
 const ALIGNED_RUST_BINARY: &str =
     "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356";
 const CANDIDATE_REPORT_SHA256: &str =
-    "13ef234e0349ec450b2701e148d12e2ffbef0e849bd25064c330281330009883";
+    "a2475ed71f678e8a3419b18702060048dfd81d29ffdce3268e6a99a2f38ac086";
 type Bundle = BTreeMap<String, Vec<u8>>;
 
 fn stable_lock_sha256() -> String {

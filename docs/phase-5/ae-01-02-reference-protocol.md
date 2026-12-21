@@ -140,6 +140,37 @@ The `default_path` section of the state summary records the R7 natural-default C
 
 ## CPU-only reproduction and self-review
 
+### R10 structured-originals replay
+
+The R10 replay used the complete structured originals root at `/Users/tfjiang/Projects/ae0102-r7/originals`. The root contains `base/`, `r5-lock.json`, `r6a/`, `r6b/`, `r7/`, `r7-originals.sha256`, `run.txt`, and `t07/`. A flat directory entry is not accepted because `tools/ae0102/regress-r7.sh` copies and validates these relative paths before replay. The directly reproducible command from the worktree root is:
+
+```sh
+AE0102_ROOT=/Users/tfjiang/Projects/ae0102-r7/originals
+AE0102_WORK=$(mktemp -d /tmp/ae0102-r10-regress.XXXXXX)/work
+AE0102_BUILD=$(dirname "$AE0102_WORK")/build
+bash tools/ae0102/regress-r7.sh "$AE0102_ROOT" "$AE0102_WORK" "$AE0102_BUILD"
+```
+
+This command exited 0. It rebuilt the replay binary through `tools/ae0102/replay.sh`, passed the seven local protocol tests, passed every mutation and dual rejection, checked all six missing-original cases, preserved the changed-byte rejection, and passed relocation, isolated failure, and clean retry. The original identities used by this run are listed below.
+
+| Original | SHA-256 |
+| --- | --- |
+| `r7-originals.sha256` | `a5a3f1ed26fcba36d767794b1e222eb9037d7ac212c0fe1962009c4804b9259c` |
+| `r7/r7-plan.json` | `8089f0c6a50cde1bcb2277622744b52d7effbbdd873b797bbca37d04e9b04ad7` |
+| `run.txt` | `3a7122551dd03dc86c3352db5232d8ad040cbdaf8f6b083fa3a05c8d2e761f56` |
+| `r7/rust.bin` | `d1bab2d456ce79fc260fc8604025e033026efbb95258c71a8a60f56a65f49039` |
+| `r7/cpp-production` | `f4b8d435a5b3df19858dbdf0b2b7205411c1362e182aceb8d64d5586b0b2cb20` |
+| `r7/launch.json` | `c1cf456d9566fb1da9e86ee2742281d5f4b008ff5c0d24b08cf40504912bdc22` |
+| `r7/config.json` | `996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a` |
+| `r7/rust-config.json` | `d2b2adeca266ed7e56e8f78674e1ddaffcd28fa42ea2e57ee128643a34f28eba` |
+| `r7/000240.jpg` | `c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792` |
+| `r7/cpp.rgb` | `a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748` |
+| `r7/rust.rgb` | `5fd99112c2f0f69994d5569cd6543dd7ef064f0fe38eafc42d682c3a485b142d` |
+
+The frozen R7 launch commands identify the C++ producer as commit `1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a`, tree `e9c21062730752b832ee7434a0c8a36f4583ecf4`, and the reviewed Rust candidate as commit `6dd51fca43306d04c3b57220f983eb639d65bb6e`, tree `b4006c84f290cde2736bce30ec2feaffa949e5a4`.
+
+The CPU gate does not authorize a first-step capture by itself. The frozen C++ and Rust binaries expose the ordinary training entry points in `r7/launch.json`, while no trusted entry point emits the required 136029-row `S0`, `S1`, signed delta, optimizer, loss, and `StepCommitted` event artifacts for both endpoints. The C++ source tree remains frozen at the R7 reference and the Rust branch has no paired-capture interface. Therefore R10 stops before GPU work with the original 12-item missing list preserved under `paired_step.missing`: `r7/cpp.S0`, `r7/cpp.S1`, `r7/cpp.delta`, `r7/cpp.optimizer`, `r7/cpp.loss`, `r7/cpp.event`, `r7/rust.S0`, `r7/rust.S1`, `r7/rust.delta`, `r7/rust.optimizer`, `r7/rust.loss`, and `r7/rust.event`. No step was retried, no frame was forced, and no paired artifact was fabricated.
+
 Run from the worktree root with the archived inputs at their original locations, complete Git history including the C16 branch, the frozen Release and the pinned C++ checkout. Historical commands are data. Use a fresh output root and the original R5 tar. Diagnostic mode admits exactly the frozen blocked record. Strict publication and strict external consumption both reject it because same-frame S0/S1 are missing.
 
 ```sh
