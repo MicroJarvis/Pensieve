@@ -4184,7 +4184,6 @@ name = "spirula-io"
 version = "0.1.0"
 dependencies = [
  "image",
- "libc",
  "nalgebra",
  "png",
  "serde_json",

@@ -8,8 +8,6 @@ use crate::native_remainder_sort::{Remainder, sort_remainders};
 use crate::sampler_trace::SamplerTraceBoundary;
 use crate::{ParsedDataset, SamplerState};
 use spirula_core::{CameraModel, CancelToken, ContextKey, DomainError, ErrorCode};
-use std::sync::OnceLock;
-use std::time::Instant;
 
 mod deficit;
 pub use deficit::{DeficitSamplingConfig, DeficitViewStat, NativeDeficitSchedule};
@@ -90,8 +88,7 @@ impl Mt64 {
     }
 }
 
-/// Persistent group order and RNG. A zero seed follows the C++ DataManager
-/// default and resolves to a monotonic clock seed at schedule construction.
+/// Persistent group order and RNG. No clock-seeded or DISK completion promise.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NativeUniformSchedule {
     rng: Mt64,
@@ -206,12 +203,17 @@ impl NativeUniformSchedule {
 
     fn rewound_groups(
         dataset: &ParsedDataset,
-        requested_seed: u64,
+        seed: u64,
         batch_size: usize,
         cancel: &CancelToken,
     ) -> Result<Self, DomainError> {
         let n = dataset.split.train.len();
-        let seed = resolve_seed(requested_seed);
+        if seed == 0 {
+            return Err(error(
+                ErrorCode::UnimplementedOption,
+                "reference seed zero uses a clock; supply an explicit nonzero sampler seed",
+            ));
+        }
         let mut records = reserve(n)?;
         for (position, &index) in dataset.split.train.iter().enumerate() {
             if position.is_multiple_of(256) {
@@ -615,40 +617,6 @@ impl NativeUniformSchedule {
     pub fn rng_draws(&self) -> u64 {
         self.rng.draws
     }
-}
-
-/// Match `DataManager.cpp:1198-1200`, where a zero configuration seed selects
-/// a monotonic clock value. `Instant` is the Rust standard-library monotonic
-/// clock and avoids turning the default path into a wall-clock or fixed-seed
-/// policy. The process-relative origin is immaterial to the reference
-/// contract, which only promises a nondeterministic monotonic value.
-fn resolve_seed(requested_seed: u64) -> u64 {
-    if requested_seed != 0 {
-        return requested_seed;
-    }
-    #[cfg(unix)]
-    {
-        let mut clock = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `clock` is a valid writable timespec and CLOCK_MONOTONIC is
-        // available on every Unix target supported by this workspace.
-        #[allow(unsafe_code)]
-        let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) };
-        if result == 0 {
-            let seconds = u64::try_from(clock.tv_sec).unwrap_or(u64::MAX / 1_000_000_000);
-            let nanos = u64::try_from(clock.tv_nsec).unwrap_or(0);
-            return seconds
-                .saturating_mul(1_000_000_000)
-                .saturating_add(nanos)
-                .max(1);
-        }
-    }
-    static PROCESS_MONOTONIC_START: OnceLock<Instant> = OnceLock::new();
-    let start = PROCESS_MONOTONIC_START.get_or_init(Instant::now);
-    let nanos = Instant::now().saturating_duration_since(*start).as_nanos();
-    u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
 }
 
 #[cfg(test)]

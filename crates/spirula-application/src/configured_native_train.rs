@@ -48,9 +48,7 @@ pub struct ConfiguredNativeTrainRequest {
     pub config_path: Option<PathBuf>,
     /// Explicit CLI `--steps` override (applied before expand / identity).
     pub steps: Option<u64>,
-    /// Explicit CLI `--seed` override. An absent seed preserves the C++
-    /// DataManager default of zero, which resolves to a monotonic clock seed
-    /// when the native schedule is constructed.
+    /// Explicit CLI `--seed` override; default 42 when absent. Zero is rejected.
     pub seed: Option<u64>,
     /// Explicit CLI eval overrides (validated before formal config admit).
     pub eval_mode: Option<String>,
@@ -87,7 +85,7 @@ pub fn run_configured_native_train(
 
     let budgets = request.budgets;
     let diagnostic_eval_index = request.diagnostic_eval_index;
-    let seed = request.seed.unwrap_or(0);
+    let loader = configured_loader(request.seed);
     let allowed_host_bytes = budgets.max_host_bytes;
     let allowed_device_bytes = budgets.max_gpu_bytes;
     let dataset = std::mem::take(&mut request.dataset);
@@ -389,10 +387,7 @@ pub fn run_configured_native_train(
         config: owner_config,
         max_steps: run_iterations,
         budgets: bridge_budgets,
-        loader: BoundedLoaderConfig {
-            seed,
-            ..Default::default()
-        },
+        loader,
     };
     let bridge = run_native_owner_bridge_with_artifacts(
         bridge_request,
@@ -669,6 +664,13 @@ struct MaterializedConfig {
     /// Preset selected before expand (provenance for plan field consumers).
     preset: String,
     unknown_fields: Vec<UnknownField>,
+}
+
+fn configured_loader(seed: Option<u64>) -> BoundedLoaderConfig {
+    BoundedLoaderConfig {
+        seed: seed.unwrap_or(42),
+        ..Default::default()
+    }
 }
 
 fn validate_request_overrides(request: &ConfiguredNativeTrainRequest) -> Result<(), DomainError> {
@@ -2025,6 +2027,14 @@ mod tests {
         plan_req.preset = material.preset.clone();
         plan_req.materialize_strategy = false;
         assert_eq!(plan_req.preset, "synthetic");
+    }
+
+    #[test]
+    fn configured_loader_resolves_only_an_absent_sampler_seed() {
+        assert_eq!(configured_loader(None).seed, 42);
+        for seed in [1, 42, u64::MAX] {
+            assert_eq!(configured_loader(Some(seed)).seed, seed);
+        }
     }
 
     #[test]

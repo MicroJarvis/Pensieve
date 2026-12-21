@@ -873,6 +873,38 @@ mod tests {
     }
 
     #[test]
+    fn configured_sampler_seed_preserves_omission_and_positive_overrides() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["train", "--dataset", "fixture"];
+            argv.extend_from_slice(args);
+            parse_args(&argv)
+        };
+        for expected in [None, Some(1_u64), Some(42), Some(u64::MAX)] {
+            let action = match expected {
+                Some(value) => parse(&["--seed", &value.to_string()]),
+                None => parse(&[]),
+            };
+            assert!(matches!(action, Ok(CliAction::Train {
+                mode: TrainMode::ConfiguredNative { seed, .. }, ..
+            }) if seed == expected));
+        }
+        for invalid in [
+            &["--seed"][..],
+            &["--seed", "0"],
+            &["--seed", "-1"],
+            &["--seed", "18446744073709551616"],
+            &["--seed", "1", "--seed", "2"],
+            &["--seed", "1", "--out", "legacy"],
+            &["--seed", "1", "--resume"],
+        ] {
+            assert!(
+                matches!(parse(invalid), Err(ParseError::Usage(_))),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn configured_train_accepts_only_a_positive_representable_memory_budget() {
         let parse =
             |mib| parse_args(&["train", "--dataset", "fixture", "--memory-budget-mib", mib]);

@@ -1,0 +1,12 @@
+{
+  "authority": "https://github.com/MicroJarvis/rust-spirula/issues/84#issuecomment-7903417806",
+  "bases": ["9a24f09927944a795e7ba1bd8243a625bf419479", "dc4bc93824563f42e5eb1187788578148d073bcd"],
+  "inherit_samples_units_limits": "r5-plan.json sha256 cb6c5045910750757b406035d81c996291657ccd18fe6ca000bf137845567476",
+  "recipe": "Truck 3dgs medium 30000 interval 8, fresh train, both omit seed. Require resolved 42. One natural CPU first delivery per side, no forced order or reruns.",
+  "views": "All ten frozen sample rays for each train slot 0, 218 and the natural first issue. Record overlap, require distinct poses. Same world point. Visibility exact. 0.002 px and 0.000005 scene depth absolute.",
+  "identity": "Exact train names, original IDs, global mapping, JPEG and decoded RGB8 bytes, MT words, cursor, draws, issue, delivery, step, optimizer counters, tensor layout and source IDs. No RGB tolerance. Report first difference, never replace an attempt.",
+  "states": "All 136029 live rows in source order. S0 and S1 and signed S1-S0 per native component under original limits. Reject nonfinite, missing or unmappable fields. C++ zero-based step and callback 0, completed 1 against Rust StepCommitted 1.",
+  "optimizer": "Compare uncorrected Adam m and v at identical parameter, row and component, in gradient and squared-gradient units. S0 zero exact. S1 and signed deltas abs<=2e-6 + 2e-6*abs(reference), 16 binary32 eps at unit and relative scale for first gradient, square and EMA accumulation. Preserve storage bytes, no rounding to a common lower precision. Rates per parameter and bias-correction powers in optimizer units use the same limit. Discrete state exact.",
+  "loss": "Per named unweighted RGB L1 mean per normalized channel pair, mean dimensionless SSIM and 1-SSIM, each active weighted term and total training objective before update, same masks, denominators and component units. Require finite abs<=4e-6 + 4e-6*abs(reference), 32 binary32 eps at unit and relative scale for local operations and ~21 pairwise reduction levels over 1603602 channels. Different reductions, units or unavailable mapping block, no post-hoc widening.",
+  "gate": "All CPU prerequisites and item 122 receipt before one serialized first update per side. No GPU when evidence is missing or differs. No long training."
+}

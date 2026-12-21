@@ -1257,6 +1257,13 @@ impl NativeModelOwnerStep {
             }
             let _ = native_raw_accum_mode(&config)?;
         }
+        if loader.seed == 0 {
+            return Err(err(
+                ErrorCode::UnimplementedOption,
+                "sampler_seed",
+                "native issue profile needs an explicit nonzero seed and bounded train count",
+            ));
+        }
         for &index in &prepared.dataset().split.train {
             let frame = &prepared.dataset().frames[index];
             loss_weights.validate_for_shape(frame.width, frame.height)?;
