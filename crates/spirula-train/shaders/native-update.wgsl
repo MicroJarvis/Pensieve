@@ -265,14 +265,14 @@ fn native_scatter_color(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 @compute @workgroup_size(64)
 fn native_update(@builtin(global_invocation_id) gid:vec3<u32>){
- native_update_row(gid.x,false,0u);
+ native_update_row(gid.x,false,0u,false);
 }
 @compute @workgroup_size(64)
 fn native_update_device_radii(@builtin(global_invocation_id) gid:vec3<u32>){
  let id=gid.x;
  if id>=word(0u){return;}
  let radius=projection_radii[id];
- native_update_row(id,true,select(radius,0u,radius==0xffffffffu));
+ native_update_row(id,true,select(radius,0u,radius==0xffffffffu),false);
 }
 @compute @workgroup_size(64)
 fn native_update_device_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -380,9 +380,21 @@ fn store_window_row(row: u32, words: u32, columns: u32) {
     }
 }
 
-fn native_update_row(id:u32,device_radius:bool,device_radius_bits:u32){
+fn native_update_row(id:u32,device_radius:bool,device_radius_bits:u32,add_projection:bool){
  let n=word(0u);let cap=word(1u);if id>=select(cap,n,word(6u)!=0u){return;}
  dim=word(2u);let words=4u*dim+4u;let base=id*words;
+ var projection_mean=vec3<f32>(0.0);
+ var projection_quat=vec4<f32>(0.0);
+ var projection_scale=vec3<f32>(0.0);
+ var projection_logit=0.0;
+ var projection_dc=vec3<f32>(0.0);
+ if add_projection {
+  projection_mean=vec3(r[dim],r[dim+1u],r[dim+2u]);
+  projection_quat=vec4(r[dim+3u],r[dim+4u],r[dim+5u],r[dim+6u]);
+  projection_scale=vec3(r[dim+7u],r[dim+8u],r[dim+9u]);
+  projection_logit=r[dim+10u];
+  projection_dc=vec3(r[dim+11u],r[dim+12u],r[dim+13u]);
+ }
  let warm_window=flag(512u);
  let stream_color=warm_window&&!flag(2u);
  let row_columns=select(dim,11u,stream_color);
@@ -409,6 +421,13 @@ fn native_update_row(id:u32,device_radius:bool,device_radius_bits:u32){
    for(var j=11u;j<row_columns;j++){r[dim+j]=bitcast<f32>(input[color+j-11u]);}
   }else{
    for(var j=0u;j<row_columns;j++){r[dim+j]=bitcast<f32>(input[source+j]);}
+  }
+  if add_projection {
+   for(var j=0u;j<3u;j++){r[dim+j]+=projection_mean[j];}
+   for(var j=0u;j<4u;j++){r[dim+3u+j]+=projection_quat[j];}
+   for(var j=0u;j<3u;j++){r[dim+7u+j]+=projection_scale[j];}
+   r[dim+10u]+=projection_logit;
+   for(var j=0u;j<3u;j++){r[dim+11u+j]+=projection_dc[j];}
   }
   let metadata=step_metadata_row(id,dim);
   radius=select(input[metadata],device_radius_bits,device_radius);

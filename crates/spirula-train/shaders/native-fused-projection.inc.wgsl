@@ -29,5 +29,5 @@ fn native_update_fused_projection(@builtin(global_invocation_id) gid: vec3<u32>)
     }
     for (var j=0u; j<4u; j++) { r[dim+3u+j] = g.quat[j]; }
     r[dim+10u] = g.logit;
-    native_update_row(id, false, 0u);
+    native_update_row(id, false, 0u, true);
 }
