@@ -17,9 +17,9 @@
     "initial-ply.json": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
     "initial-points.ply": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
     "input-inventory.json": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
-    "protocol.json": "31a7efdc69b4067175b85e7548161b052570aa5d88426b5b0820e4072a5be60c",
+    "protocol.json": "a28ec5cebb16dfacea41cff7eda10e2392066a06444aa956c9d13a747aff34bf",
     "split-manifest.json": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
-    "state-summary.json": "296c75fb19aeef19990cd1a689d68d1255aceb3b4a1d637ce245824c79eda79a"
+    "state-summary.json": "1a1409720754bdc3fe3c008f57b5cf6f8d1fe9100d4c736aa9e8f163313fdfed"
   },
   "checks": [
     {
@@ -122,7 +122,7 @@
       "status": "pass"
     },
     {
-      "name": "step_1",
+      "name": "historical_rust_step_1",
       "value": [
         1,
         136029
@@ -131,6 +131,18 @@
         1,
         136029
       ],
+      "status": "pass"
+    },
+    {
+      "name": "initial_model",
+      "value": 136029,
+      "expected": 136029,
+      "status": "pass"
+    },
+    {
+      "name": "camera_projection",
+      "value": 40,
+      "expected": 40,
       "status": "pass"
     },
     {
@@ -163,5 +175,16 @@
       "status": "pass"
     }
   ],
-  "result": "offline recomputation completed with recorded raw encodings; resolved comparison passed"
+  "paired_step": {
+    "status": "blocked",
+    "default": "clock seed versus 42",
+    "controlled": "first delivery mismatch",
+    "missing": [
+      "S0",
+      "S1",
+      "delta",
+      "paired events"
+    ]
+  },
+  "result": "blocked"
 }

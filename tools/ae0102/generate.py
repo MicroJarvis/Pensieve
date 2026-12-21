@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 import struct
@@ -28,6 +29,7 @@ FIELD_LEDGER = "fixtures/oracle/field-ledger-v1/ledger.json"
 REFERENCE_AST = "fixtures/oracle/field-ledger-v1/reference-ast.json"
 MEDIUM_CONFIG = "fixtures/oracle/seed-config-step-v1/quality/medium.json"
 RUST_CATALOG = "fixtures/config/catalog.json"
+R5_INDEX = "3e40898f226e25a46720122c29436ae53a2f6b456a27478fdaccb54b529610ea"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -622,7 +624,8 @@ def step_observations(workspace: Path, run: Path, capture: dict, launch: dict,
     validate_first_step(first, point_count)
     return step_zero, {
         "status": "observed", "step_index": first["step_index"], "splats": first["splats"],
-        "event": first["event"], "source": "t07-ft8-20261220/run-30000/train.stdout:3",
+        "event": first["event"], "frame_index": first["frame_index"],
+        "scope": "historical Rust event only", "source": "t07-ft8-20261220/run-30000/train.stdout:3",
         "source_sha256": sha256_bytes(stdout), "event_sha256": sha256_bytes(rows[2]),
         "supervisor_sha256": sha256_bytes(supervisor_bytes), "config_sha256": sha256_bytes(config_bytes),
         "report_sha256": sha256_bytes(report), "argv_sha256": sha256_bytes(canonical_bytes(args)),
@@ -639,12 +642,31 @@ def validate_first_step(event: dict, point_count: int) -> None:
         raise SystemExit("T07 step 1 event or splat count mismatch")
 
 
+def validate_staging(out: Path, diagnostic_only: bool) -> None:
+    # The index itself is pinned outside the writable bundle. Rehashing a
+    # changed state or deleting a check cannot create a new trusted generation.
+    index = out / "recomputation-evidence.json"
+    data = index.read_bytes()
+    if sha256_bytes(data) != R5_INDEX:
+        raise SystemExit(f"untrusted R5 index: {sha256_bytes(data)}")
+    evidence = json.loads(data)
+    expected = evidence["artifacts_sha256"]
+    if not evidence["checks"] or {p.name for p in out.iterdir()} != {*expected, index.name}:
+        raise SystemExit("incomplete R5 evidence")
+    for name, digest in expected.items():
+        checked_bytes(out / name, digest)
+    if not diagnostic_only:
+        raise SystemExit("R5 blocked: first delivery mismatch, paired S0/S1 unavailable")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--diagnostic-only", action="store_true",
+                        help="reproduce the blocked R5 diagnosis without claiming step parity")
     parser.add_argument("--cpp-binary", type=Path, required=True)
     parser.add_argument("--rust-binary", type=Path, required=True)
     parser.add_argument("--step-run", type=Path, required=True)
@@ -660,6 +682,7 @@ def main() -> None:
         staging = Path(temp) / "bundle"
         staging.mkdir()
         generate(args, staging)
+        validate_staging(staging, args.diagnostic_only)
         if destination.is_symlink() or (destination.exists() and any(destination.iterdir())):
             raise SystemExit(f"existing output preserved, use a fresh directory: {destination}")
         staging.rename(destination)
@@ -986,10 +1009,27 @@ def generate(args: argparse.Namespace, out: Path) -> None:
         raise SystemExit("unexpected initial point count or point file hash")
     step_zero, step_one = step_observations(workspace, args.step_run.resolve(strict=True), capture,
                                              launch, rust_input, point_count)
+    # Only consume the fixed CPU receipt. Numerical replay lives in compare.rs.
+    tools = Path(__file__).resolve().parent
+    lock = json.loads((tools / "r5-lock.json").read_bytes())
+    checked_commit(workspace, **lock["rust"])
+    git_bytes(workspace, "merge-base", "--is-ancestor", lock["rust"]["commit"], "HEAD")
+    if lock["cpp"] != {key: identities["reference"][key] for key in ("commit", "tree")}:
+        raise SystemExit("R5 reference mismatch")
+    for name, digest in lock["sources"].items():
+        checked_bytes(tools / name, digest)
+    originals = Path(os.environ.get("AE0102_ORIGINALS", workspace / "target/ae0102-r5/originals"))
+    for name, digest in lock["originals"].items():
+        if name != "host.json":
+            checked_bytes(originals / name, digest)
+    host = json.loads(checked_bytes(originals / "host.json", lock["originals"]["host.json"]))
     state_summary = {
-        "schema": "spirula.ae0102.state-summary.v1",
-        "initial_model": {"point_count": point_count, "ply_sha256": ply_hash, "source": "initial-ply.json"},
-        "camera_projection": {"frame_count": 251, "train_count": 219, "eval_count": 32, "width": 979, "height": 546, "effective_intrinsics": effective},
+        "schema": "spirula.ae0102.state-summary.v2",
+        "receipt": lock,
+        "input_ply": {"point_count": point_count, "ply_sha256": ply_hash, "source": "initial-ply.json"},
+        **host,
+        "paired_step": {"status": "blocked", "default": "clock seed versus 42",
+                        "controlled": "first delivery mismatch", "missing": ["S0", "S1", "delta", "paired events"]},
         "step_0": step_zero,
         "step_1": step_one,
         "gpu_execution": "not run by AE-01/02",
@@ -1031,7 +1071,9 @@ def generate(args: argparse.Namespace, out: Path) -> None:
         {"name": "resolved_runtime_semantic_mismatches", "value": comparison_summary["semantic_differences"], "expected": 0, "status": "pass"},
         {"name": "raw_runtime_type_mismatches", "value": comparison_summary["raw_type_mismatches"], "expected": 7, "status": "pass"},
         {"name": "raw_runtime_value_differences", "value": comparison_summary["raw_value_differences"], "expected": 10, "status": "pass"},
-        {"name": "step_1", "value": [step_one["step_index"], step_one["splats"]], "expected": [1, 136029], "status": "pass"},
+        {"name": "historical_rust_step_1", "value": [step_one["step_index"], step_one["splats"]], "expected": [1, 136029], "status": "pass"},
+        {"name": "initial_model", "value": host["initial_model"]["count"], "expected": 136029, "status": "pass"},
+        {"name": "camera_projection", "value": len(host["camera_projection"]), "expected": 40, "status": "pass"},
         {"name": "truck_split", "value": {"train": len(train), "eval": len(eval_images)}, "expected": {"train": 219, "eval": 32}, "status": "pass"},
         {"name": "actual_image_dimensions", "value": [979, 546], "expected": [979, 546], "status": "pass"},
         {"name": "seed_identity_sha256", "sha256": source_identity["seed"]["identity_sha256"], "status": "pass"},
@@ -1106,7 +1148,7 @@ def generate(args: argparse.Namespace, out: Path) -> None:
             {"field": "schema_version", "kind": "protocol-extension", "cpp": "no C++ config schema field", "resolution": "Rust protocol wrapper uses schema_version in the artifact envelope while preserving all 251 flat effective fields"},
         ],
         "source_identity": "identity.json",
-        "reproduction": "python3 tools/ae0102/generate.py --dataset <Truck> --reference <spirula-studio> --workspace . --out <fresh-directory> --step-run <T07-run-30000> --cpp-binary <C++-release> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
+        "reproduction": "python3 tools/ae0102/generate.py --diagnostic-only --dataset <Truck> --reference <spirula-studio> --workspace . --out <fresh-directory> --step-run <T07-run-30000> --cpp-binary <C++-release> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
     }
     write_json(out / "protocol.json", protocol)
     for check in recomputation_checks:
@@ -1119,7 +1161,8 @@ def generate(args: argparse.Namespace, out: Path) -> None:
                      "cargo run --offline -p spirula-xtask -- fixtures"],
         "artifacts_sha256": {p.name: sha256_file(p) for p in sorted(out.iterdir())},
         "checks": recomputation_checks,
-        "result": "offline recomputation completed with recorded raw encodings; resolved comparison passed",
+        "paired_step": state_summary["paired_step"],
+        "result": "blocked",
     })
 
 

@@ -1,0 +1,45 @@
+{
+  "rust": {
+    "commit": "31041045aa72faee017da175b13af63c78971e69",
+    "tree": "14c6f571d29712110b34faeec4f0a47356e1eccb"
+  },
+  "cpp": {
+    "commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+    "tree": "f051b7b06f0447c26b823a73591024b94fe43a88"
+  },
+  "build": "Apple clang 21.0.0 arm64, rustc 1.100.1 aarch64-apple-darwin release offline locked",
+  "sources": {
+    "build-host.sh": "3e50db865e9f596a3934afd3708f4cf85ed9f9bfe083dc3fa4d12b96a959e788",
+    "compare.rs": "c334ea74a52d8c26d89eb95acc7a9e810d5a1a925734a7f6b24e34120e8cb3a5",
+    "observe.cpp": "95948f05ea5e95b4f9937c44762881e99334e218bd7b68179037b7317b954cb4",
+    "observe.rs": "dcef74e7d479fa8e08b7213f7c52d19a4988cfd5b6f80e3e6e4cb54a93c1893b",
+    "r5-controlled.json": "96ca7f39ec882c6842ff978cf5b0fb85a3c40f3ec84af204d22a9182c82b042a",
+    "r5-plan.json": "cb6c5045910750757b406035d81c996291657ccd18fe6ca000bf137845567476",
+    "sampler.cpp": "40aec095e58414b63f96ea2a1c686ff62adb9de8057bff051623b45d5c36ce14",
+    "sampler.rs": "33372ca0ba60d6659bf1ed7b5b459761ccabd96729b39ea9cf17cfc6ac3661d9"
+  },
+  "originals": {
+    "000150.jpg": "338acb202a72adba1e1f259bb6de70671528d8a1bb882517ab14b44518f5c7c2",
+    "000240.jpg": "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792",
+    "TrainerCore.cpp": "3661dda1b042acf4081cbab3b7b12ba13768e7da419d3f17fcea0beaecb9eaa1",
+    "commands.txt": "fef815f24cbe93c8ebd9545be462a570e0b6f4c19d245baa72304f04d941065f",
+    "controlled-commands.txt": "406392fd1611df4381b71c21d04728d9582fc0c37a7467a46285dfc1ea217424",
+    "controlled.diff": "2e25df5c7ab334f86474863b163088a1649f5137fe42baabd12b7f83942cc494",
+    "cpp-sampler.json": "a7e699dd9e4f72556d77c8f5405e51ea908e09e74f2fedb9bfa29f9ae89a066f",
+    "cpp.bin": "d1bab2d456ce79fc260fc8604025e033026efbb95258c71a8a60f56a65f49039",
+    "cpp.inputs": "922f8cf6a7ed497b8de0ffbd32f3395a365eb457dbfaf3f56b0308c2fda2464c",
+    "cpp.json": "c6b6bbfc35d19eaf31f1950e77fb9aa6c9ccffcb63c15ecec7aad09029c6b700",
+    "cpp.rgb": "be92f978d6396a4f18ccac8d416f3247f265985a3bdee61e6f9cb46b18e21524",
+    "host.json": "fa0f9a67f964f852dce4ff1ad8365a6f8c81239a0909872c619eb2a11e8d56e8",
+    "observe-cpp": "b2500661302343cac635519841ffaf153bb08401cde027d9eecb92118195a13c",
+    "observe-rust": "f30d3be4451455470a9e197a6b094e59989fa36e40df8cee1d22c0e621734b00",
+    "rust-sampler.json": "d008f289ab64d2cf8ce23fa4512b6fe3bfd8cb62d35a9b9df2ae5e78b9a2f428",
+    "rust-schedule.txt": "32c3e87fe6ecc4b3a4901176cd9c3a0c95786e5cd5a9096aaf867913a58c9b90",
+    "rust.bin": "d1bab2d456ce79fc260fc8604025e033026efbb95258c71a8a60f56a65f49039",
+    "rust.json": "b4078e13625d2f5c4de826f62d1f853e16b7686f8e3fa9c7bea95cfdabc0658c",
+    "rust.rgb": "5fd99112c2f0f69994d5569cd6543dd7ef064f0fe38eafc42d682c3a485b142d",
+    "sampler-cpp": "0245b91649382935f1c3529a3e3bb92c5c55c749101722165b9ba5f386b566c1",
+    "sampler-rust": "9db4611d129a6706e9fde5b53f5921920bab6a8dad799751f4fb037a7764ccb3",
+    "trainer.inputs": "668c818ede7ca298c8083e57d01f2a083fc0c56e48138fcefd937f6850cbaadd"
+  }
+}

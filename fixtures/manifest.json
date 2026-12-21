@@ -45,8 +45,8 @@
     },
     {
       "path": "ae0102/protocol.json",
-      "bytes": 8358,
-      "sha256": "31a7efdc69b4067175b85e7548161b052570aa5d88426b5b0820e4072a5be60c"
+      "bytes": 8376,
+      "sha256": "a28ec5cebb16dfacea41cff7eda10e2392066a06444aa956c9d13a747aff34bf"
     },
     {
       "path": "ae0102/split-manifest.json",
@@ -55,8 +55,8 @@
     },
     {
       "path": "ae0102/state-summary.json",
-      "bytes": 2254,
-      "sha256": "296c75fb19aeef19990cd1a689d68d1255aceb3b4a1d637ce245824c79eda79a"
+      "bytes": 40934,
+      "sha256": "1a1409720754bdc3fe3c008f57b5cf6f8d1fe9100d4c736aa9e8f163313fdfed"
     },
     {
       "path": "camera/cpp-golden/camera_math.json",
@@ -1660,8 +1660,8 @@
     },
     {
       "path": "ae0102/recomputation-evidence.json",
-      "bytes": 4777,
-      "sha256": "276351e603e5dea6707724ad4899613d64adb0cdb256de1c60b8e3ffdac08c13"
+      "bytes": 5158,
+      "sha256": "3e40898f226e25a46720122c29436ae53a2f6b456a27478fdaccb54b529610ea"
     }
   ]
 }

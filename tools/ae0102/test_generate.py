@@ -1,16 +1,18 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from generate import (
     REVIEWED, canonical_runtime_config, checked_commit, compare_runtime_fields,
-    json_safe, resolve_runtime_config, sha256_file, validate_first_step,
+    json_safe, main, resolve_runtime_config, sha256_file, validate_first_step, validate_staging,
 )
 
 WORKSPACE = Path(__file__).resolve().parents[2]
@@ -99,6 +101,97 @@ class GenerateRuntimeComparisonTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("AE0102_C16"), "requires archived CPU replay inputs")
 class OfflineRegenerationTests(unittest.TestCase):
+    def test_reindexed_bundles_fail_before_rename_and_at_external_consumer(self):
+        # Use the real focused entry point, even in diagnostic mode. A strict
+        # rejection because the step is blocked would mask validation holes.
+        build = subprocess.run([
+            "cargo", "test", "--offline", "--locked", "--release", "-p", "spirula-io",
+            "--test", "ae0102_reference", "--no-run", "--message-format=json",
+        ], check=True, cwd=WORKSPACE, capture_output=True, text=True)
+        binary, = [row["executable"] for row in map(json.loads, build.stdout.splitlines())
+                   if row.get("executable") and row["target"]["name"] == "ae0102_reference"]
+        source = WORKSPACE / "fixtures/ae0102"
+        originals = Path(os.environ.get("AE0102_ORIGINALS", WORKSPACE / "target/ae0102-r5/originals"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / "ae0102"
+            shutil.copytree(source, bundle)
+            state = bundle / "state-summary.json"
+            index = bundle / "recomputation-evidence.json"
+            previous = index.read_bytes()
+
+            def consume(diagnostic=True, archive=originals):
+                env = dict(os.environ, SPIRULA_FIXTURES=temp, AE0102_ORIGINALS=str(archive),
+                           AE0102_DIAGNOSTIC_ONLY="1" if diagnostic else "0")
+                return subprocess.run([binary], cwd=WORKSPACE, env=env, text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+            def stage(_args, staging):
+                shutil.copytree(bundle, staging, dirs_exist_ok=True)
+
+            def reject():
+                destination = root / "retry"
+                argv = ["generate.py", "--diagnostic-only", "--out", str(destination)]
+                for name in ("dataset", "reference", "workspace", "cpp-binary", "rust-binary",
+                             "step-run", "cpp-export", "rust-export", "cpp-export-command", "rust-export-command"):
+                    argv.extend([f"--{name}", "unused"])
+                with patch.object(sys, "argv", argv), patch("generate.generate", stage), \
+                        self.assertRaisesRegex(SystemExit, "untrusted R5 index"):
+                    main()
+                self.assertFalse(destination.exists())
+                self.assertFalse(list(root.glob(".ae0102-*")))
+                result = consume()
+                self.assertEqual(result.returncode, 101, result.stdout)
+                self.assertIn("ae0102_host_receipt_and_delivery_boundary ... FAILED", result.stdout)
+
+            self.assertEqual(consume().returncode, 0)
+            self.assertIn("paired S0/S1 unavailable", consume(False).stdout)
+            with self.assertRaisesRegex(SystemExit, "paired S0/S1 unavailable"):
+                validate_staging(bundle, False)
+            for field, replacement in [
+                ("initial_model", None), ("camera_projection", None), ("step_1/event_sha256", None),
+                ("step_1/event_sha256", "0" * 64), ("step_1/frame_index", 149),
+                ("observations/cpp", None), ("observations/rust/commit", "0" * 40),
+                ("initial_model/fields/means/rust/sha256", "f" * 64),
+                ("camera_projection/0/rust_uvz/0", 0), ("camera_projection/0/rust_visible", False),
+                ("sampler/cpp_delivered/name", "000240.jpg"), ("paired_step/status", "pass"),
+                ("paired_step/missing", []), ("checks", []), ("old_generation", None),
+            ]:
+                with self.subTest(field=field, replacement=replacement):
+                    payload = json.loads((source / state.name).read_bytes())
+                    evidence = json.loads(previous)
+                    if field == "checks":
+                        evidence["checks"] = []
+                    elif field == "old_generation":
+                        state.write_bytes(subprocess.check_output([
+                            "git", "show", f'{payload["receipt"]["rust"]["commit"]}:fixtures/ae0102/{state.name}',
+                        ], cwd=WORKSPACE))
+                    else:
+                        parent = payload
+                        *path, key = [int(k) if k.isnumeric() else k for k in field.split("/")]
+                        for part in path:
+                            parent = parent[part]
+                        if replacement is None:
+                            del parent[key]
+                        else:
+                            parent[key] = replacement
+                        state.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+                    evidence["artifacts_sha256"] = {p.name: sha256_file(p) for p in sorted(bundle.iterdir()) if p != index}
+                    index.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n")
+                    reject()
+                    shutil.copyfile(source / state.name, state)
+                    index.write_bytes(previous)
+            # Preserve byte length and splat count while changing one real row.
+            altered = root / "originals"
+            shutil.copytree(originals, altered)
+            with (altered / "rust.bin").open("r+b") as raw:
+                raw.seek(8)
+                byte = raw.read(1)[0]
+                raw.seek(8)
+                raw.write(bytes([byte ^ 1]))
+            self.assertIn("untrusted original rust.bin", consume(archive=altered).stdout)
+            self.assertEqual(consume().returncode, 0)
+
     def test_rebuild_and_failed_retries(self):
         archive = Path(os.environ["AE0102_C16"])
         capture = archive / "identity"
@@ -111,8 +204,11 @@ class OfflineRegenerationTests(unittest.TestCase):
             "--cpp-export-command": shlex.join(launch["cpp"]), "--rust-export-command": shlex.join(launch["rust"]),
         }
 
-        def run(out, changes, error=None):
-            command = [sys.executable, "-B", str(WORKSPACE / "tools/ae0102/generate.py"), "--out", str(out)]
+        def run(out, changes, error=None, diagnostic=True):
+            command = [sys.executable, "-B", str(WORKSPACE / "tools/ae0102/generate.py"),
+                       "--out", str(out)]
+            if diagnostic:
+                command.append("--diagnostic-only")
             for option, value in {**options, **changes}.items():
                 command.extend([option, str(value)])
             result = subprocess.run(command, capture_output=True, text=True)
@@ -164,11 +260,34 @@ class OfflineRegenerationTests(unittest.TestCase):
             run(out, {"--reference": WORKSPACE}, "reference HEAD mismatch")
             run(out, {}, "existing output preserved")
             fresh = Path(temp) / "fresh"
+            run(fresh, {}, "paired S0/S1 unavailable", diagnostic=False)
+            self.assertFalse(fresh.exists())
+            archive_copy = Path(temp) / "originals"
+            shutil.copytree(os.environ.get("AE0102_ORIGINALS", WORKSPACE / "target/ae0102-r5/originals"),
+                            archive_copy)
+            with patch.dict(os.environ, AE0102_ORIGINALS=str(archive_copy)):
+                with (archive_copy / "rust.bin").open("r+b") as raw:
+                    raw.seek(8)
+                    byte = raw.read(1)[0]
+                    raw.seek(8)
+                    raw.write(bytes([byte ^ 1]))
+                run(out, {}, "SHA-256 mismatch")
+                self.assertEqual(hashes(out), expected)
+                (archive_copy / "cpp.bin").unlink()
+                run(fresh, {}, "cpp.bin")
+                self.assertFalse(fresh.exists())
+            with patch.dict(os.environ, AE0102_ORIGINALS=temp):
+                run(fresh, {}, "000150.jpg")
+                self.assertFalse(fresh.exists())
+                run(out, {}, "000150.jpg")
+                self.assertEqual(hashes(out), expected)
             run(fresh, {"--step-run": temp}, "train.stdout")
             self.assertFalse(fresh.exists())
             (Path(temp) / "train.stdout").write_bytes(b'{}')
             run(out, {"--step-run": temp}, "SHA-256 mismatch")
             self.assertEqual(hashes(out), expected)
+            run(fresh, {})
+            self.assertEqual(hashes(fresh), expected)
             self.assertFalse(list(Path(temp).glob(".ae0102-*")))
 
 

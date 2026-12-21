@@ -8,4 +8,6 @@ The image bytes remain external because the local Truck archive is 179 MB. Every
 
 Follow the [CPU-only reproduction commands](../../docs/phase-5/ae-01-02-reference-protocol.md#cpu-only-reproduction-and-self-review) to generate a fresh external bundle from the pinned Git objects, archived releases, C16 launch and export records, and T07 step evidence. The generator treats the historical commands as text and publishes the directory only after validation.
 
-Set `SPIRULA_FIXTURES` to the parent of the generated `ae0102` directory to run `cargo test --offline -p spirula-io --test ae0102_reference` against that bundle. The same tests check the repository fixtures by default.
+R5 records a blocked first delivery. The controlled C++ disk loader returned image 150 and Rust returned image 240. The historical T07 event covers Rust alone. The [receipt](r5-lock.json) binds the external originals, producer sources and command files. The build script compiles host programs. Only run the offline comparator against the archived originals. The sampler executables document a single capture.
+
+Set `AE0102_ORIGINALS` to the extracted originals and `SPIRULA_FIXTURES` to the parent of the generated `ae0102` directory. Strict generation and consumption reject the missing paired step. Use `--diagnostic-only` for generation and `AE0102_DIAGNOSTIC_ONLY=1` for the external Rust test to verify the blocked record and replay the original CPU bytes. The local fixture test pins the record and also replays when `AE0102_ORIGINALS` is supplied.

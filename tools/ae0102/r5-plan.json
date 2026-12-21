@@ -1,0 +1,22 @@
+{
+  "rust": "31041045aa72faee017da175b13af63c78971e69",
+  "cpp": "9a24f09927944a795e7ba1bd8243a625bf419479",
+  "inventory": "5992f35724777d9bde5bb64bad092a5d8625db7b5036f228b103b254803f63c8",
+  "recipe": "Truck 3dgs medium 30000 seed 42 interval 8",
+  "ids": "all 136029 points3D.bin u64 IDs in file order, no replacement, no padding",
+  "train_slots": [0,218],
+  "filenames": ["000002.jpg","000251.jpg"],
+  "samples_uvz": [[489.5,273,2],[0.25,273,2],[978.75,273,2],[489.5,0.25,2],[489.5,545.75,2],[-0.25,273,2],[979.25,273,2],[489.5,-0.25,2],[489.5,546.25,2],[489.5,273,-2]],
+  "world": "C++ c2w OpenGL backproject once per sample, same XYZ for both, f64 dot products. Visibility z>0 and [0,979) x [0,546).",
+  "criterion": "finite abs(rust-cpp) <= atol + rtol*abs(cpp). IDs, counts, shape, frames, visibility, zero SH at seed and discrete values exact. No sign folding of WXYZ.",
+  "limits": {
+    "center_raw_f64": [1e-8,1e-6],
+    "unit_rotation_f32": [1e-5,1e-3],
+    "scene_units": [2e-6,2e-6],
+    "log_scale_logit_dc_sh": [2e-6,2e-6],
+    "intrinsic_pixels": [0.000125,0],
+    "projected_pixels": [0.002,0],
+    "depth_scene_units": [0.000005,0]
+  },
+  "basis": "parity-plan 661-662 for smooth f64 center/raw transform and normalized f32 rotations only. Means, translations, frame scale, log/logit and SH allow 16 f32 eps rounding at unit and relative scale for cast, distance and transcendentals. K allows two f32 eps at 1024 px. At |z|=2 and scene scale ~5, 3-term pose products and center subtraction allow 5e-6 depth units and 16 f32 eps at 1024 px for projected coordinates, below 0.25 px margin. Same component limits apply to states and signed deltas, IDs, frame and step exact."
+}

@@ -2,7 +2,12 @@ use serde_json::Value;
 use spirula_io::hash::sha256_hex;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+#[path = "../../../tools/ae0102/compare.rs"]
+mod host;
+
+const R5_INDEX: &str = "3e40898f226e25a46720122c29436ae53a2f6b456a27478fdaccb54b529610ea";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
@@ -334,10 +339,12 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
             );
         }
     }
+    assert_eq!(evidence["result"], "blocked");
     assert_eq!(
-        evidence["result"],
-        "offline recomputation completed with recorded raw encodings; resolved comparison passed"
+        evidence["paired_step"],
+        json("state-summary.json")["paired_step"]
     );
+    assert_eq!(evidence["checks"].as_array().unwrap().len(), 21);
     assert!(
         evidence["checks"]
             .as_array()
@@ -366,6 +373,12 @@ fn ae0102_first_step_is_bound_to_the_historical_run() {
         "5892c774778aa0473b6e24d8fbfca0c0faca85258da088c4375dd83efdec746b"
     );
     assert_eq!(first["event"], "StepCommitted");
+    assert_eq!(first["scope"], "historical Rust event only");
+    assert_eq!(first["frame_index"], 239);
+    assert_eq!(
+        first["event_sha256"],
+        "c6ea542342ff75051ad71e3c0923765e0a268523be03b659077971df090025cd"
+    );
     assert_eq!(first["step_index"], 1);
     assert_eq!(first["splats"], initial["splats"]);
     assert_eq!(
@@ -392,7 +405,85 @@ fn ae0102_first_step_is_bound_to_the_historical_run() {
     assert_eq!(first["terminal"]["after_steps"], 3500);
 }
 
-#[allow(dead_code)]
-fn _path_exists(path: &Path) -> bool {
-    path.exists()
+#[test]
+fn ae0102_host_receipt_and_delivery_boundary() {
+    // Independent trust root even when the caller supplies every fixture file.
+    let state = json("state-summary.json");
+    let lock: Value =
+        serde_json::from_str(include_str!("../../../tools/ae0102/r5-lock.json")).unwrap();
+    assert_eq!(state["receipt"], lock);
+    assert_eq!(state["schema"], "spirula.ae0102.state-summary.v2");
+    assert_eq!(
+        state["input_ply"]["ply_sha256"],
+        file_hash("initial-points.ply")
+    );
+    assert_eq!(
+        state["inventory"],
+        json("input-inventory.json")["inventory_sha256"]
+    );
+    let model = &state["initial_model"];
+    assert_eq!(model["count"], 136029);
+    assert_eq!(model["fields"].as_object().unwrap().len(), 6);
+    for side in ["cpp", "rust"] {
+        let observed = &state["observations"][side];
+        assert_eq!(observed["commit"], lock[side]["commit"]);
+        assert_eq!(
+            observed["raw_sha256"],
+            lock["originals"][format!("{side}.bin")]
+        );
+        assert_eq!(
+            observed["metadata_sha256"],
+            lock["originals"][format!("{side}.json")]
+        );
+        assert_eq!(observed["metadata"]["count"], model["count"]);
+    }
+    for field in model["fields"].as_object().unwrap().values() {
+        assert_eq!(field["cpp"], field["rust"]);
+        assert_eq!(field["max_abs"], 0.0);
+    }
+    let samples = state["camera_projection"].as_array().unwrap();
+    assert_eq!(samples.len(), 40);
+    let schedule = &state["sampler"];
+    assert_eq!(schedule["seed"], 42);
+    assert_eq!(schedule["issued"]["name"], "000240.jpg");
+    assert_eq!(schedule["cpp_delivered"]["name"], "000150.jpg");
+    assert_eq!(schedule["rust_delivered"]["name"], "000240.jpg");
+    assert_eq!(schedule["same_delivery"], false);
+    assert_eq!(state["paired_step"]["status"], "blocked");
+    assert_eq!(
+        file_hash("state-summary.json"),
+        json("recomputation-evidence.json")["artifacts_sha256"]["state-summary.json"]
+    );
+    assert_eq!(
+        file_hash("recomputation-evidence.json"),
+        R5_INDEX,
+        "untrusted R5 index"
+    );
+
+    // A portable checkout can pin the blocked record. An external replay
+    // additionally needs the original producer bytes outside the bundle.
+    let external = std::env::var_os("SPIRULA_FIXTURES").is_some();
+    let supplied = std::env::var_os("AE0102_ORIGINALS");
+    if external || supplied.is_some() {
+        let originals = supplied.map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ae0102-r5/originals")
+        });
+        for (name, digest) in lock["originals"].as_object().unwrap() {
+            let bytes = fs::read(originals.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(sha256_hex(&bytes), *digest, "untrusted original {name}");
+        }
+        let raw = fs::read(originals.join("host.json")).unwrap();
+        assert_eq!(format!("{}\n", host::recompute(&originals)).as_bytes(), raw);
+        let replay: Value = serde_json::from_slice(&raw).unwrap();
+        for (name, value) in replay.as_object().unwrap() {
+            assert_eq!(state[name], *value, "host replay differs for {name}");
+        }
+    }
+    if external {
+        assert_eq!(
+            std::env::var("AE0102_DIAGNOSTIC_ONLY").as_deref(),
+            Ok("1"),
+            "R5 blocked: first delivery mismatch, paired S0/S1 unavailable"
+        );
+    }
 }

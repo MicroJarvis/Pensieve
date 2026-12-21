@@ -1,0 +1,9 @@
+{
+  "plan_sha256": "cb6c5045910750757b406035d81c996291657ccd18fe6ca000bf137845567476",
+  "authority": "https://github.com/MicroJarvis/rust-spirula/issues/84#issuecomment-7898676793",
+  "change": "C++ DataManagerConfig.seed=42 only in isolated reference probe",
+  "additional_camera": "natural first training issue on both sides, selected once by actual native schedule, identical original name, image ID and JPEG SHA-256 mandatory",
+  "samples": "reuse all ten samples_uvz and all limits in original plan. First and last training slot remain mandatory. No frame forcing.",
+  "order": "Exact ordered train names and bytes, actual seed, first batch count, filename and original ID. Filtered C++ slot maps via filename to Rust global index.",
+  "step": "Require all host checks before GPU. Each side one actual first update, original medium schedule, same observed frame, IDs in source order, stored f32 components and signed changes subject to original per-field limits. Preserve native storage precision. Missing evidence blocks."
+}
