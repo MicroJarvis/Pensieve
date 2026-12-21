@@ -17,8 +17,8 @@
       "observe.rs": "dcef74e7d479fa8e08b7213f7c52d19a4988cfd5b6f80e3e6e4cb54a93c1893b",
       "r5-controlled.json": "96ca7f39ec882c6842ff978cf5b0fb85a3c40f3ec84af204d22a9182c82b042a",
       "r5-plan.json": "cb6c5045910750757b406035d81c996291657ccd18fe6ca000bf137845567476",
-      "sampler.cpp": "40aec095e58414b63f96ea2a1c686ff62adb9de8057bff051623b45d5c36ce14",
-      "sampler.rs": "33372ca0ba60d6659bf1ed7b5b459761ccabd96729b39ea9cf17cfc6ac3661d9"
+      "sampler.cpp": "e713b43a07c09e0634f576af140f2fedba43e8fd0541ee7018d728f7b311f9d3",
+      "sampler.rs": "2ebc77d273689916424ae53ad20b575b82b07ec30881bed009166306c1ead552"
     },
     "originals": {
       "000150.jpg": "338acb202a72adba1e1f259bb6de70671528d8a1bb882517ab14b44518f5c7c2",
@@ -1622,5 +1622,122 @@
       "message": "resident growth working capacity: migration work capacity exceeds device or reuse budget"
     }
   },
-  "gpu_execution": "not run by AE-01/02"
+  "gpu_execution": "not run by AE-01/02",
+  "default_path": {
+    "status": "blocked",
+    "scope": "natural default CPU first-fetch observation only. No GPU execution, first training step, forced frame, or rerun.",
+    "reference": {
+      "commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "sources": [
+        {
+          "path": "src/app/TrainerCore.cpp",
+          "lines": "1382-1428",
+          "role": "default DataManagerConfig leaves seed at zero"
+        },
+        {
+          "path": "src/data/DataManager.h",
+          "lines": "73-75",
+          "role": "seed declaration defaults to zero"
+        },
+        {
+          "path": "src/data/DataManager.cpp",
+          "lines": "1198-1200",
+          "role": "zero seed resolves from steady_clock"
+        },
+        {
+          "path": "src/data/DataManager.cpp",
+          "lines": "1887-1889,1991",
+          "role": "group and train schedule shuffles"
+        },
+        {
+          "path": "src/data/DataManager.cpp",
+          "lines": "2264-2265,2374-2379,2463-2478",
+          "role": "DISK issue and ready delivery"
+        }
+      ]
+    },
+    "rust": {
+      "source_head": "31041045aa72faee017da175b13af63c78971e69",
+      "sources": [
+        {
+          "path": "crates/spirula-application/src/configured_native_train.rs",
+          "lines": "52,90",
+          "role": "absent seed preserves zero default"
+        },
+        {
+          "path": "crates/spirula-train/src/native_model_owner_step.rs",
+          "lines": "1405-1455",
+          "role": "native schedule construction"
+        },
+        {
+          "path": "crates/spirula-io/src/native_uniform_schedule.rs",
+          "lines": "91,208-218,286-319,620-645",
+          "role": "zero seed resolves CLOCK_MONOTONIC and applies MT19937-64 schedule"
+        },
+        {
+          "path": "crates/spirula-train/src/native_model_owner_step.rs",
+          "lines": "1499,2225-2242,2783-2816",
+          "role": "issue-ordered delivery and frame validation"
+        }
+      ]
+    },
+    "cpp_observation": {
+      "producer": "target/ae0102-r6-default-build-1797819285/sampler-cpp",
+      "binary_sha256": "559acc810abafc803539c0353eb6193df3c070eac3a76a925075fe51608ac904",
+      "output_path": "target/ae0102-r6-default-2/cpp/cpp-sampler.json",
+      "output_sha256": "d116dbf9c18e0a73e6a011fc4e4e48fde45ab4eb6484166f2fb18ee36db1ad5a",
+      "rgb_path": "target/ae0102-r6-default-2/cpp/cpp.rgb",
+      "rgb_sha256": "0748e55783f685922ce6d72ac28c9fd5d75b6fb64494629269e6160688f8dac3",
+      "configured_seed": 0,
+      "seed_source": "steady_clock",
+      "first_frame_index": 39,
+      "first_frame_name": "000046.jpg",
+      "order_head": [
+        160,
+        118,
+        39,
+        214,
+        180
+      ]
+    },
+    "rust_observation": {
+      "producer": "target/ae0102-r6-default-build-1797819285/sampler-rust",
+      "binary_sha256": "3ef57e67a8edbb66380eebaf4396ce6b68cf7f3617979a3a25ab733540590f83",
+      "output_path": "target/ae0102-r6-default-2/rust/rust-sampler.json",
+      "output_sha256": "fdfa76087e0d1f7c59f82b2d9df4448dc567abb2e6cdb0e1c5b6e1751e3e0670",
+      "rgb_path": "target/ae0102-r6-default-2/rust/rust.rgb",
+      "rgb_sha256": "d5248e05342a94e682967bdffaef7ccfb643b333b43d8b007c8213bfd86b955a",
+      "requested_seed": 0,
+      "resolved_seed": 66618913373000,
+      "seed_source": "CLOCK_MONOTONIC",
+      "first_frame_index": 38,
+      "first_image_id": 39,
+      "first_frame_name": "000039.jpg",
+      "order_head": [
+        38,
+        148,
+        127,
+        47,
+        83
+      ]
+    },
+    "first_difference": {
+      "field": "natural_default_first_frame",
+      "cpp": {
+        "first_frame_index": 39,
+        "first_frame_name": "000046.jpg",
+        "rgb_sha256": "0748e55783f685922ce6d72ac28c9fd5d75b6fb64494629269e6160688f8dac3"
+      },
+      "rust": {
+        "first_frame_index": 38,
+        "first_image_id": 39,
+        "first_frame_name": "000039.jpg",
+        "rgb_sha256": "d5248e05342a94e682967bdffaef7ccfb643b333b43d8b007c8213bfd86b955a"
+      },
+      "reason": "independent monotonic clock seeds differ between separately launched processes",
+      "gpu_gate": "blocked"
+    },
+    "same_frame": false,
+    "controlled_seed42_is_diagnostic_only": true
+  }
 }

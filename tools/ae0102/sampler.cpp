@@ -6,6 +6,7 @@
 #include <fstream>
 #include <filesystem>
 #include <iomanip>
+#include <charconv>
 
 template<class T>
 static void array(std::ostream& out, const T* p, size_t n) {
@@ -15,7 +16,7 @@ static void array(std::ostream& out, const T* p, size_t n) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
     spirula::TrainerSession session;
     std::ifstream config(argv[1]);
     std::string text(std::istreambuf_iterator<char>{config}, {});
@@ -30,7 +31,14 @@ int main(int argc, char** argv) {
     if (ds.train_indices.size() != 219 || !ds.val_indices.empty() || post.any_warp ||
         session.has_mask || session.has_depth || session.has_normal || post.any_fov_mask) return 4;
     DataManagerConfig dm;
-    dm.seed = 42; // Only controlled departure from TrainerCore.cpp:1382.
+    uint64_t requested_seed = 0;
+    if (argc == 4) {
+        const std::string value = argv[3];
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), requested_seed);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || requested_seed == 0)
+            return 2;
+        dm.seed = requested_seed;
+    }
     dm.cache_mode = CacheMode::DISK;
     dm.train_batch_size = std::max(1, int(double(ds.train_indices.size()) / cfg.max_batch_per_epoch + 0.5));
     dm.val_batch_size = 1;
@@ -56,7 +64,9 @@ int main(int argc, char** argv) {
     std::lock_guard<std::mutex> lock(impl._sampling_mu);
     if (impl._train_groups.size() != 1 || impl._issued >= 219 || impl._train_schedule.size() != 219) return 6;
     std::ofstream out("cpp-sampler.json");
-    out << std::setprecision(17) << "{\"seed\":" << impl._cfg.seed << ",\"consumed\":" << batch.indices[0]
+    out << std::setprecision(17) << "{\"configured_seed\":" << impl._cfg.seed
+        << ",\"seed_source\":\"" << (impl._cfg.seed == 0 ? "steady_clock" : "explicit")
+        << "\",\"consumed\":" << batch.indices[0]
         << ",\"workers\":" << impl._cfg.workers_rgb << ",\"prefetch\":" << impl._cfg.prefetch_batches
         << ",\"mt64\":\"" << impl._rng << "\",\"order\":[";
     for (size_t i=0; i<219; ++i) out << (i ? "," : "") << impl._train_schedule[i].at(0).picks.at(0);

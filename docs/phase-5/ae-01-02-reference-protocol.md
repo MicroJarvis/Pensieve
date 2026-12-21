@@ -8,9 +8,17 @@ Issue #84 remains blocked before the first update. The original C++ sampler sele
 
 The clean registered worktree and live origin started at `31041045aa72faee017da175b13af63c78971e69`, tree `14c6f571d29712110b34faeec4f0a47356e1eccb`, on `sukie91/ae0102-reference`. R5 used its production crates and C++ `9a24f09927944a795e7ba1bd8243a625bf419479`, tree `f051b7b06f0447c26b823a73591024b94fe43a88`. The two C++ checkouts were clean before and after observation. The handoff carries the post-push HEAD and live lookup. The older four identities below belong to the historical configuration freeze.
 
+## R6 default-path gate · blocked before GPU
+
+The configured-native Rust entry now preserves an absent sampler seed as zero. `NativeUniformSchedule` resolves that zero through the Unix `CLOCK_MONOTONIC` source at construction, matching the C++ `DataManager.cpp:1198-1200` steady-clock policy. Explicit `--seed 42` remains the separately controlled diagnostic path.
+
+The R6 repair began from local and `origin/sukie91/ae0102-reference` SHA `0edb02641b8c807fd4486b911fab011e1a720e3d`, with a clean worktree and the R5 evidence retained.
+
+One natural CPU first-fetch observation per endpoint produced different seeds and different first delivered frames. C++ configured seed `0` delivered train index `39`, `000046.jpg`, with RGB8 SHA-256 `0748e55783f685922ce6d72ac28c9fd5d75b6fb64494629269e6160688f8dac3`. Rust requested `0`, resolved `66618913373000`, and delivered train index `38`, image ID `39`, `000039.jpg`, with RGB8 SHA-256 `d5248e05342a94e682967bdffaef7ccfb643b333b43d8b007c8213bfd86b955a`. The independent sampler outputs and binaries are bound in [`state-summary.json`](../../fixtures/ae0102/state-summary.json) under `default_path`, with producer hashes and source-line evidence in [`identity.json`](../../fixtures/ae0102/identity.json). The first difference remains the natural default frame identity, so the GPU gate remains blocked and no S0/S1 pair was collected.
+
 ### External originals and applicability
 
-Worktree root `/Users/tfjiang/orca/workspaces/rust-spirula/ae0102-reference`. The preserved archive `artifacts/ae0102-r5/originals.tar` has SHA-256 `e19e7a4e92729bd3f6dcfe79f7f403372d3e3ab1ffe689e2087c4ca3b28efb71`. Its extracted directory is `artifacts/ae0102-r5/originals`. The [out-of-bundle lock](../../tools/ae0102/r5-lock.json) hashes every original, source, build input list and producer. Its SHA-256 is `5d2465a49014361554ab1a4286356b129fa43f99ee32a3b559125fb813481cf0`. Both entry points independently pin the final diagnostic index. The lock is outside the supplied fixture root.
+Worktree root `/Users/tfjiang/orca/workspaces/rust-spirula/ae0102-reference`. The preserved archive `artifacts/ae0102-r5/originals.tar` has SHA-256 `e19e7a4e92729bd3f6dcfe79f7f403372d3e3ab1ffe689e2087c4ca3b28efb71`. Its extracted directory is `artifacts/ae0102-r5/originals`. The [out-of-bundle lock](../../tools/ae0102/r5-lock.json) hashes every original, source, build input list and producer. Its SHA-256 is `d0c1062c0388fe09d4ab002d146edaffeae17ad0edbae4df9dc85a0f6078af41`. Both entry points independently pin the final diagnostic index. The lock is outside the supplied fixture root.
 
 | R5 evidence | SHA-256 |
 | --- | --- |
@@ -22,10 +30,10 @@ Worktree root `/Users/tfjiang/orca/workspaces/rust-spirula/ae0102-reference`. Th
 | rust-sampler.json | `d008f289ab64d2cf8ce23fa4512b6fe3bfd8cb62d35a9b9df2ae5e78b9a2f428` |
 | rust-schedule.txt | `32c3e87fe6ecc4b3a4901176cd9c3a0c95786e5cd5a9096aaf867913a58c9b90` |
 | host.json | `fa0f9a67f964f852dce4ff1ad8365a6f8c81239a0909872c619eb2a11e8d56e8` |
-| state-summary.json | `1a1409720754bdc3fe3c008f57b5cf6f8d1fe9100d4c736aa9e8f163313fdfed` |
-| recomputation-evidence.json | `3e40898f226e25a46720122c29436ae53a2f6b456a27478fdaccb54b529610ea` |
+| state-summary.json | `91abd2a1a997445a215e506c622f07ca3473bc033740d067ab17629a88c29f15` |
+| recomputation-evidence.json | `6f76531582bc38873c6a373bc671d6dbe66d8553bac3ecf344b3bc9eeb18d550` |
 
-The [build script](../../tools/ae0102/build-host.sh) uses the archived portable C++ objects and libraries, Apple clang 21.0.0 with dead stripping, and locked offline Rust 1.100.1 release crates on arm64 macOS. A fresh build reproduced all four binary hashes. The analyzer hash is `fde9c0a7b51f39b193770273931dcc60fc37dc95b90ce9a549886b35c859e0ac`. The initial observations and controlled fetches each exited 0 per side. The archive preserves their exact commands in `commands.txt` and `controlled-commands.txt`, with the build run from the workspace and observer commands from `target/ae0102-r5/originals`. The original `TrainerCore.cpp` and `controlled.diff` document the single configuration override at line 1382. The actual standalone [C++ sampler](../../tools/ae0102/sampler.cpp) sets it at line 33 and directly constructs the production DataManager. The diff is explanatory. All four executable inputs are archived. The reproduction below reads captured fetches exactly once per comparison and only rebuilds binaries.
+The [build script](../../tools/ae0102/build-host.sh) uses the archived portable C++ objects and libraries, Apple clang 21.0.0 with dead stripping, and locked offline Rust 1.100.1 release crates on arm64 macOS. A fresh build reproduced all four binary hashes. The analyzer hash is `fde9c0a7b51f39b193770273931dcc60fc37dc95b90ce9a549886b35c859e0ac`. The initial observations and controlled fetches each exited 0 per side. The archive preserves their exact commands in `commands.txt` and `controlled-commands.txt`, with the build run from the workspace and observer commands from `target/ae0102-r5/originals`. The original `TrainerCore.cpp` and `controlled.diff` document the single configuration override at line 1382. The actual standalone [C++ sampler](../../tools/ae0102/sampler.cpp) constructs `DataManagerConfig` at line 33 and accepts an optional controlled seed at lines 34–40, while the no-argument path leaves the C++ seed at zero. The diff is explanatory. All four executable inputs are archived. The reproduction below reads captured fetches exactly once per comparison and only rebuilds binaries.
 
 The CPU observers use the independent C16 materialized exports below with the verified Truck root, split, 3dgs medium, 30000-step schedule and initialization seed 42. Rust uses the host-test Noop plan for CPU admission and matches the C16 prepared digest. Its plan digest is local to that admission. The Rust startup event and T07 first commit remain historical. All 251 fields compare with 7 raw type and 10 raw value differences, zero unresolved differences and zero missing or unknown fields. The sampler seed sits outside those 251 fields.
 
@@ -46,7 +54,7 @@ Before observation the [field and sample plan](../../tools/ae0102/r5-plan.json) 
 
 ### First divergence and self-review
 
-**Default path.** The Gaussian initializer uses 42 in TrainerCore.cpp:232 and seed_rng.rs:13–14. Training sampling is separate. TrainerCore.cpp:1382–1428 leaves DataManager.h:73–75 at zero. EngineDataManager.cpp:34–72 moves cfg directly, DataManager.cpp:2575–2586 forwards it and 1078 stores it. Lines 1198–1200 substitute steady_clock. Rust configured_native_train.rs:88,390–392 supplies loader.seed 42, native_model_owner_step.rs:1260–1266 rejects zero and 1411,1446–1452 passes the seed through. This discrete difference blocks the default pair.
+**Default path.** The Gaussian initializer uses 42 in TrainerCore.cpp:232 and seed_rng.rs:13–14. Training sampling is separate. TrainerCore.cpp:1382–1428 leaves DataManager.h:73–75 at zero. EngineDataManager.cpp:34–72 moves cfg directly, DataManager.cpp:2575–2586 forwards it and 1078 stores it. Lines 1198–1200 substitute steady_clock. Rust configured_native_train.rs:52,90 preserves the absent seed as zero, and native_uniform_schedule.rs resolves zero through CLOCK_MONOTONIC before the MT19937-64 group and step shuffles. One CPU observation per endpoint still produced different natural seeds and the first-frame difference recorded in `state-summary.json:default_path.first_difference`. This is the default-path gate and blocks GPU capture.
 
 **Controlled path.** For Truck, B=1, uniform, disk, no progressive resolution. At C++ DataManager.cpp:903,1204–1215,1887–1889,1991 and Rust native_uniform_schedule.rs:23–86,184–200,268–291 both use MT19937-64, group rewind, epoch group shuffle and step shuffle. Rust implements forward swaps with low-bit rejection. The [Rust fetch](../../tools/ae0102/sampler.rs) uses the CLI seed and actual schedule, trace and loader. The two captured 219-name inputs, post-shuffle groups and first epoch issue list agree after mapping C++ subset indices to Rust global indices. All 312 state words agree after aligning libc++ lazy and Rust eager twists at cursor 50 (986 Rust draws), SHA-256 `af3b8a4e3a56af4d2adce4ea9542bc310d3356d0c10401d76e7fcaecc919f529`.
 
@@ -120,6 +128,8 @@ The runtime comparison keeps raw values, resolved values, and provenance separat
 
 [The event dictionary](../../fixtures/ae0102/event-dictionary.json) defines nine normalized variants. [The state summary](../../fixtures/ae0102/state-summary.json) binds the initial model, camera projection and two independent observations.
 
+The `default_path` section of the state summary records the R6 natural-default CPU observations. It includes both producer binary hashes, output and RGB hashes, requested and resolved seed information, source-line references, first delivered frame IDs, and the first difference. The controlled seed-42 sampler remains diagnostic evidence and is excluded from the default gate.
+
 - Step 0 comes from `31f2a1d8021abd00ec5f20e64a405ccbd0e28674:docs/phase-5/c16-01/run.txt`, SHA-256 `3a7122551dd03dc86c3352db5232d8ad040cbdaf8f6b083fa3a05c8d2e761f56`. Line 81 reports cancellation at zero steps. Line 86 records 136029 initial points, consistent with [FT0](ft0-direct-baseline.md).
 - Step 1 comes from `t07-ft8-20261220/run-30000/train.stdout:3`, full file SHA-256 `5892c774778aa0473b6e24d8fbfca0c0faca85258da088c4375dd83efdec746b`. The record is `StepCommitted` with integer step 1 and 136029 splats. The event hash excludes the line terminator. The generator checks the full event against `supervisor.json`, the prepared digest against the C16 startup stream, and the command and configuration against the archived launch. Only the config path and output prefix move. The shared recipe uses 3dgs medium, 30000 steps, seed 42, interval 8 and 4096 MiB. The 255-file Truck inventory digest is `5992f35724777d9bde5bb64bad092a5d8625db7b5036f228b103b254803f63c8`.
 - The historical run failed with `SP-GPU-004` after 3500 steps. This evidence supports the first event only. The historical `T07-FT8-30000-report.md:64` prints a 63-digit supervisor digest. The generator pins the measured 64-digit SHA-256 `514d6ccc03489dbab306ff7bb72a1e75453c567281954e4fb0e1ac809005f060` and checks the raw stdout independently against the digest on line 60. Missing or altered evidence blocks publication.
@@ -140,6 +150,10 @@ bash tools/ae0102/build-host.sh "$AE0102_OUTPUT/probes"
 "$AE0102_OUTPUT/probes/compare" "$AE0102_ORIGINALS" > "$AE0102_OUTPUT/host.json"
 cmp "$AE0102_OUTPUT/host.json" "$AE0102_ORIGINALS/host.json"
 AE0102_LAUNCH="$AE0102_C16/identity/launch.json"
+jq '.rust as $r | ($r | index("--seed")) as $i | .rust = ($r[:$i] + $r[$i+2:])' "$AE0102_LAUNCH" > "$AE0102_OUTPUT/default-launch.json"
+mkdir "$AE0102_OUTPUT/default-cpp" "$AE0102_OUTPUT/default-rust"
+(cd "$AE0102_OUTPUT/default-cpp" && "$AE0102_OUTPUT/probes/sampler-cpp" "$AE0102_C16/identity/cpp/config.json" "$AE0102_C16/truck")
+(cd "$AE0102_OUTPUT/default-rust" && "$AE0102_OUTPUT/probes/sampler-rust" "$AE0102_C16/identity/report.txt" "$AE0102_C16/truck" "$AE0102_OUTPUT/default-launch.json")
 python3 -B tools/ae0102/generate.py --diagnostic-only \
   --workspace . --reference "$AE0102_REFERENCE" --dataset "$AE0102_C16/truck" \
   --cpp-binary "$AE0102_C16/release/spirula" --rust-binary target/release/spirula \
@@ -147,6 +161,12 @@ python3 -B tools/ae0102/generate.py --diagnostic-only \
   --rust-export "$AE0102_C16/identity/report.txt" \
   --cpp-export-command "$(jq -r '.cpp | join(" ")' "$AE0102_LAUNCH")" \
   --rust-export-command "$(jq -r '.rust | join(" ")' "$AE0102_LAUNCH")" \
+  --default-cpp-sampler "$AE0102_OUTPUT/default-cpp/cpp-sampler.json" \
+  --default-cpp-rgb "$AE0102_OUTPUT/default-cpp/cpp.rgb" \
+  --default-cpp-binary "$AE0102_OUTPUT/probes/sampler-cpp" \
+  --default-rust-sampler "$AE0102_OUTPUT/default-rust/rust-sampler.json" \
+  --default-rust-rgb "$AE0102_OUTPUT/default-rust/rust.rgb" \
+  --default-rust-binary "$AE0102_OUTPUT/probes/sampler-rust" \
   --step-run "$AE0102_STEP_RUN" --out "$AE0102_OUTPUT/ae0102"
 diff -qr fixtures/ae0102 "$AE0102_OUTPUT/ae0102"
 AE0102_DIAGNOSTIC_ONLY=1 SPIRULA_FIXTURES="$AE0102_OUTPUT" cargo test --offline --locked --release -p spirula-io --test ae0102_reference
@@ -181,6 +201,6 @@ R3 reproduced 15 files with Rust 4/4 and Python 6/6. The table below preserves t
 | Artifact | SHA-256 |
 | --- | --- |
 | Comparison | `3b9410cc7a230c654970e2b64d7e6f97703c93925aaff8dee69cd52a4c2a7ec6` |
-| Identity | `09520613a50551071266b1b4dbe6d513636edfc76e41c5c30175c62fd6633a14` |
-| State | `296c75fb19aeef19990cd1a689d68d1255aceb3b4a1d637ce245824c79eda79a` |
-| Recomputation | `276351e603e5dea6707724ad4899613d64adb0cdb256de1c60b8e3ffdac08c13` |
+| Identity | `91395fe22db68fbeab541badc93ec5a6b3466866c65a4994a4e2d0ab9d618ed8` |
+| State | `91abd2a1a997445a215e506c622f07ca3473bc033740d067ab17629a88c29f15` |
+| Recomputation | `6f76531582bc38873c6a373bc671d6dbe66d8553bac3ecf344b3bc9eeb18d550` |

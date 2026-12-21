@@ -222,7 +222,8 @@ fn speculative_epoch_cancel_budget_and_rejected_shape_leave_rng_and_order_unchan
             .code(),
         ErrorCode::UnimplementedOption
     );
-    assert!(NativeUniformSchedule::from_dataset(&ds, 0, bound, &token).is_err());
+    let (_, clock_view) = NativeUniformSchedule::from_dataset(&ds, 0, bound, &token).unwrap();
+    assert_ne!(clock_view.seed, 0);
 }
 
 #[test]

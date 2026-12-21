@@ -90,5 +90,17 @@
     "value": 42,
     "source": "src/app/TrainerCore.cpp:232",
     "identity_sha256": "f43c89b365f22147e069e5c3fe1d02681aee1ff1c4ca1a0997914aef71c8a99d"
+  },
+  "default_path": {
+    "status": "blocked",
+    "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+    "rust_source_head": "31041045aa72faee017da175b13af63c78971e69",
+    "cpp_binary_sha256": "559acc810abafc803539c0353eb6193df3c070eac3a76a925075fe51608ac904",
+    "rust_binary_sha256": "3ef57e67a8edbb66380eebaf4396ce6b68cf7f3617979a3a25ab733540590f83",
+    "cpp_output_sha256": "d116dbf9c18e0a73e6a011fc4e4e48fde45ab4eb6484166f2fb18ee36db1ad5a",
+    "rust_output_sha256": "fdfa76087e0d1f7c59f82b2d9df4448dc567abb2e6cdb0e1c5b6e1751e3e0670",
+    "cpp_first_frame": "000046.jpg",
+    "rust_first_frame": "000039.jpg",
+    "controlled_seed42_scope": "diagnostic only. It cannot satisfy the default-path gate."
   }
 }

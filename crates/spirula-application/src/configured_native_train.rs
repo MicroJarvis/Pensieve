@@ -48,7 +48,9 @@ pub struct ConfiguredNativeTrainRequest {
     pub config_path: Option<PathBuf>,
     /// Explicit CLI `--steps` override (applied before expand / identity).
     pub steps: Option<u64>,
-    /// Explicit CLI `--seed` override; default 42 when absent. Zero is rejected.
+    /// Explicit CLI `--seed` override. An absent seed preserves the C++
+    /// DataManager default of zero, which resolves to a monotonic clock seed
+    /// when the native schedule is constructed.
     pub seed: Option<u64>,
     /// Explicit CLI eval overrides (validated before formal config admit).
     pub eval_mode: Option<String>,
@@ -85,7 +87,7 @@ pub fn run_configured_native_train(
 
     let budgets = request.budgets;
     let diagnostic_eval_index = request.diagnostic_eval_index;
-    let seed = request.seed.unwrap_or(42);
+    let seed = request.seed.unwrap_or(0);
     let allowed_host_bytes = budgets.max_host_bytes;
     let allowed_device_bytes = budgets.max_gpu_bytes;
     let dataset = std::mem::take(&mut request.dataset);

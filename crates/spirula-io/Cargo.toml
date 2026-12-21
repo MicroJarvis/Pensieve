@@ -18,6 +18,7 @@ serde_json.workspace = true
 spirula-core = { path = "../spirula-core" }
 image.workspace = true
 png.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
 spirula-core = { path = "../spirula-core" }

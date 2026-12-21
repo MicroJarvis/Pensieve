@@ -235,5 +235,14 @@
     }
   ],
   "source_identity": "identity.json",
-  "reproduction": "python3 tools/ae0102/generate.py --diagnostic-only --dataset <Truck> --reference <spirula-studio> --workspace . --out <fresh-directory> --step-run <T07-run-30000> --cpp-binary <C++-release> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'"
+  "reproduction": "python3 tools/ae0102/generate.py --diagnostic-only --dataset <Truck> --reference <spirula-studio> --workspace . --out <fresh-directory> --step-run <T07-run-30000> --cpp-binary <C++-release> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
+  "default_path_gate": {
+    "status": "blocked",
+    "seed_policy": "C++ zero -> steady_clock at DataManager construction. Rust absent seed -> zero -> CLOCK_MONOTONIC at native schedule construction.",
+    "first_difference": "state-summary.json:default_path.first_difference",
+    "cpp_first_frame": "000046.jpg",
+    "rust_first_frame": "000039.jpg",
+    "gpu_count": 0,
+    "controlled_seed42": "diagnostic only"
+  }
 }

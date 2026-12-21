@@ -98,6 +98,17 @@ class GenerateRuntimeComparisonTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 validate_first_step({**first, **change}, 136029)
 
+    def test_default_path_gate_preserves_first_difference_and_blocks_gpu(self):
+        state = json.loads((WORKSPACE / "fixtures/ae0102/state-summary.json").read_bytes())
+        default = state["default_path"]
+        self.assertEqual(default["status"], "blocked")
+        self.assertFalse(default["same_frame"])
+        self.assertEqual(default["cpp_observation"]["seed_source"], "steady_clock")
+        self.assertEqual(default["rust_observation"]["seed_source"], "CLOCK_MONOTONIC")
+        self.assertEqual(default["first_difference"]["cpp"]["first_frame_name"], "000046.jpg")
+        self.assertEqual(default["first_difference"]["rust"]["first_frame_name"], "000039.jpg")
+        self.assertEqual(default["first_difference"]["gpu_gate"], "blocked")
+
 
 @unittest.skipUnless(os.environ.get("AE0102_C16"), "requires archived CPU replay inputs")
 class OfflineRegenerationTests(unittest.TestCase):
@@ -202,6 +213,12 @@ class OfflineRegenerationTests(unittest.TestCase):
             "--cpp-binary": archive / "release/spirula", "--rust-binary": WORKSPACE / "target/release/spirula",
             "--cpp-export": capture / "cpp/config.json", "--rust-export": capture / "report.txt",
             "--cpp-export-command": shlex.join(launch["cpp"]), "--rust-export-command": shlex.join(launch["rust"]),
+            "--default-cpp-sampler": WORKSPACE / "target/ae0102-r6-default-2/cpp/cpp-sampler.json",
+            "--default-cpp-rgb": WORKSPACE / "target/ae0102-r6-default-2/cpp/cpp.rgb",
+            "--default-cpp-binary": WORKSPACE / "target/ae0102-r6-default-build-1797819285/sampler-cpp",
+            "--default-rust-sampler": WORKSPACE / "target/ae0102-r6-default-2/rust/rust-sampler.json",
+            "--default-rust-rgb": WORKSPACE / "target/ae0102-r6-default-2/rust/rust.rgb",
+            "--default-rust-binary": WORKSPACE / "target/ae0102-r6-default-build-1797819285/sampler-rust",
         }
 
         def run(out, changes, error=None, diagnostic=True):

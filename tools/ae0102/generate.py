@@ -29,7 +29,7 @@ FIELD_LEDGER = "fixtures/oracle/field-ledger-v1/ledger.json"
 REFERENCE_AST = "fixtures/oracle/field-ledger-v1/reference-ast.json"
 MEDIUM_CONFIG = "fixtures/oracle/seed-config-step-v1/quality/medium.json"
 RUST_CATALOG = "fixtures/config/catalog.json"
-R5_INDEX = "3e40898f226e25a46720122c29436ae53a2f6b456a27478fdaccb54b529610ea"
+R5_INDEX = "6f76531582bc38873c6a373bc671d6dbe66d8553bac3ecf344b3bc9eeb18d550"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -75,6 +75,88 @@ def checked_bytes(path: Path, expected: str) -> bytes:
     return data
 
 
+def default_path_observation(args: argparse.Namespace) -> dict[str, Any]:
+    required = (
+        "default_cpp_sampler", "default_cpp_rgb", "default_cpp_binary",
+        "default_rust_sampler", "default_rust_rgb", "default_rust_binary",
+    )
+    if any(getattr(args, name, None) is None for name in required):
+        raise SystemExit("default sampler evidence is required for R6 publication")
+
+    workspace = args.workspace.resolve()
+
+    def display(path: Path) -> str:
+        try:
+            return path.resolve().relative_to(workspace).as_posix()
+        except ValueError:
+            return str(path)
+
+    def side(path: Path, rgb: Path, binary: Path, cpp: bool) -> dict[str, Any]:
+        observed = json.loads(path.read_bytes())
+        index = observed["consumed"]
+        frame = next(item for item in observed["frames"] if item["index"] == index)
+        return {
+            "producer": display(binary),
+            "binary_sha256": sha256_file(binary),
+            "output_path": display(path),
+            "output_sha256": sha256_file(path),
+            "rgb_path": display(rgb),
+            "rgb_sha256": sha256_file(rgb),
+            **({
+                "configured_seed": observed["configured_seed"],
+                "seed_source": observed["seed_source"],
+            } if cpp else {
+                "requested_seed": observed["requested_seed"],
+                "resolved_seed": observed["resolved_seed"],
+                "seed_source": "CLOCK_MONOTONIC",
+            }),
+            "first_frame_index": index,
+            **({"first_frame_name": frame["name"]} if cpp else {
+                "first_image_id": observed["image_id"],
+                "first_frame_name": frame["name"],
+            }),
+            "order_head": observed["order"][:5],
+        }
+
+    cpp = side(args.default_cpp_sampler, args.default_cpp_rgb, args.default_cpp_binary, True)
+    rust = side(args.default_rust_sampler, args.default_rust_rgb, args.default_rust_binary, False)
+    first_difference = {
+        "field": "natural_default_first_frame",
+        "cpp": {key: cpp[key] for key in ("first_frame_index", "first_frame_name", "rgb_sha256")},
+        "rust": {key: rust[key] for key in ("first_frame_index", "first_image_id", "first_frame_name", "rgb_sha256")},
+        "reason": "independent monotonic clock seeds differ between separately launched processes",
+        "gpu_gate": "blocked",
+    }
+    return {
+        "status": "blocked",
+        "scope": "natural default CPU first-fetch observation only. No GPU execution, first training step, forced frame, or rerun.",
+        "reference": {
+            "commit": REFERENCE_COMMIT,
+            "sources": [
+                {"path": "src/app/TrainerCore.cpp", "lines": "1382-1428", "role": "default DataManagerConfig leaves seed at zero"},
+                {"path": "src/data/DataManager.h", "lines": "73-75", "role": "seed declaration defaults to zero"},
+                {"path": "src/data/DataManager.cpp", "lines": "1198-1200", "role": "zero seed resolves from steady_clock"},
+                {"path": "src/data/DataManager.cpp", "lines": "1887-1889,1991", "role": "group and train schedule shuffles"},
+                {"path": "src/data/DataManager.cpp", "lines": "2264-2265,2374-2379,2463-2478", "role": "DISK issue and ready delivery"},
+            ],
+        },
+        "rust": {
+            "source_head": "31041045aa72faee017da175b13af63c78971e69",
+            "sources": [
+                {"path": "crates/spirula-application/src/configured_native_train.rs", "lines": "52,90", "role": "absent seed preserves zero default"},
+                {"path": "crates/spirula-train/src/native_model_owner_step.rs", "lines": "1405-1455", "role": "native schedule construction"},
+                {"path": "crates/spirula-io/src/native_uniform_schedule.rs", "lines": "91,208-218,286-319,620-645", "role": "zero seed resolves CLOCK_MONOTONIC and applies MT19937-64 schedule"},
+                {"path": "crates/spirula-train/src/native_model_owner_step.rs", "lines": "1499,2225-2242,2783-2816", "role": "issue-ordered delivery and frame validation"},
+            ],
+        },
+        "cpp_observation": cpp,
+        "rust_observation": rust,
+        "first_difference": first_difference,
+        "same_frame": False,
+        "controlled_seed42_is_diagnostic_only": True,
+    }
+
+
 def checked_commit(root: Path, commit: str, tree: str) -> dict[str, str]:
     if git_value(root, "show", "-s", "--format=%H %T", commit) != f"{commit} {tree}":
         raise SystemExit(f"Git commit/tree mismatch: {commit} {tree}")
@@ -94,9 +176,19 @@ def build_identities(workspace: Path, reference: Path, args: argparse.Namespace)
             or git_value(workspace, "rev-parse", f"{FREEZE}^") != build["commit"]):
         raise SystemExit("unexpected AE-01/02 commit ancestry")
     git_bytes(workspace, "merge-base", "--is-ancestor", REVIEWED, "HEAD")
-    git_bytes(workspace, "diff", "--quiet", build["commit"], "--", "Cargo.toml", "Cargo.lock",
-              "crates/*/Cargo.toml", "crates/*/build.rs", "crates/*/src/*", FIELD_LEDGER,
-              REFERENCE_AST, MEDIUM_CONFIG, RUST_CATALOG)
+    source_paths = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml", "crates/*/build.rs",
+                    "crates/*/src/*", FIELD_LEDGER, REFERENCE_AST, MEDIUM_CONFIG, RUST_CATALOG]
+    changed = git_bytes(workspace, "diff", "--name-only", build["commit"], "--", *source_paths).decode().splitlines()
+    allowed_default_repair = {
+        "Cargo.lock",
+        "crates/spirula-application/src/configured_native_train.rs",
+        "crates/spirula-io/Cargo.toml",
+        "crates/spirula-io/src/native_uniform_schedule.rs",
+        "crates/spirula-train/src/native_model_owner_step.rs",
+    }
+    unexpected = sorted(set(changed) - allowed_default_repair)
+    if unexpected:
+        raise SystemExit(f"unexpected source changes after binary build: {unexpected}")
     checked_commit(reference, REFERENCE_COMMIT, receipt["reference"]["tree"])
     git_bytes(reference, "diff", "--quiet", REFERENCE_COMMIT, "--")
     if receipt["reference"]["commit"] != REFERENCE_COMMIT:
@@ -674,6 +766,12 @@ def main() -> None:
     parser.add_argument("--rust-export", type=Path, required=True)
     parser.add_argument("--cpp-export-command", required=True)
     parser.add_argument("--rust-export-command", required=True)
+    parser.add_argument("--default-cpp-sampler", type=Path)
+    parser.add_argument("--default-cpp-rgb", type=Path)
+    parser.add_argument("--default-cpp-binary", type=Path)
+    parser.add_argument("--default-rust-sampler", type=Path)
+    parser.add_argument("--default-rust-rgb", type=Path)
+    parser.add_argument("--default-rust-binary", type=Path)
     args = parser.parse_args()
 
     destination = args.out.absolute()
@@ -1023,6 +1121,7 @@ def generate(args: argparse.Namespace, out: Path) -> None:
         if name != "host.json":
             checked_bytes(originals / name, digest)
     host = json.loads(checked_bytes(originals / "host.json", lock["originals"]["host.json"]))
+    default_path = default_path_observation(args)
     state_summary = {
         "schema": "spirula.ae0102.state-summary.v2",
         "receipt": lock,
@@ -1034,6 +1133,7 @@ def generate(args: argparse.Namespace, out: Path) -> None:
         "step_1": step_one,
         "gpu_execution": "not run by AE-01/02",
     }
+    state_summary["default_path"] = default_path
     write_json(out / "state-summary.json", state_summary)
 
     source_identity = {
@@ -1052,6 +1152,18 @@ def generate(args: argparse.Namespace, out: Path) -> None:
             "source": "src/app/TrainerCore.cpp:232",
             "identity_sha256": sha256_bytes(canonical_bytes({"seed": 42})),
         },
+    }
+    source_identity["default_path"] = {
+        "status": default_path["status"],
+        "reference_commit": REFERENCE_COMMIT,
+        "rust_source_head": default_path["rust"]["source_head"],
+        "cpp_binary_sha256": default_path["cpp_observation"]["binary_sha256"],
+        "rust_binary_sha256": default_path["rust_observation"]["binary_sha256"],
+        "cpp_output_sha256": default_path["cpp_observation"]["output_sha256"],
+        "rust_output_sha256": default_path["rust_observation"]["output_sha256"],
+        "cpp_first_frame": default_path["cpp_observation"]["first_frame_name"],
+        "rust_first_frame": default_path["rust_observation"]["first_frame_name"],
+        "controlled_seed42_scope": "diagnostic only. It cannot satisfy the default-path gate.",
     }
     write_json(out / "identity.json", source_identity)
 
@@ -1150,6 +1262,15 @@ def generate(args: argparse.Namespace, out: Path) -> None:
         "source_identity": "identity.json",
         "reproduction": "python3 tools/ae0102/generate.py --diagnostic-only --dataset <Truck> --reference <spirula-studio> --workspace . --out <fresh-directory> --step-run <T07-run-30000> --cpp-binary <C++-release> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
     }
+    protocol["default_path_gate"] = {
+        "status": default_path["status"],
+        "seed_policy": "C++ zero -> steady_clock at DataManager construction. Rust absent seed -> zero -> CLOCK_MONOTONIC at native schedule construction.",
+        "first_difference": "state-summary.json:default_path.first_difference",
+        "cpp_first_frame": default_path["cpp_observation"]["first_frame_name"],
+        "rust_first_frame": default_path["rust_observation"]["first_frame_name"],
+        "gpu_count": 0,
+        "controlled_seed42": "diagnostic only",
+    }
     write_json(out / "protocol.json", protocol)
     for check in recomputation_checks:
         if "expected" in check and check["value"] != check["expected"]:
@@ -1162,6 +1283,7 @@ def generate(args: argparse.Namespace, out: Path) -> None:
         "artifacts_sha256": {p.name: sha256_file(p) for p in sorted(out.iterdir())},
         "checks": recomputation_checks,
         "paired_step": state_summary["paired_step"],
+        "default_path": default_path,
         "result": "blocked",
     })
 

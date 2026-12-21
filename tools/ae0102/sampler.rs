@@ -14,12 +14,11 @@ fn main() -> std::io::Result<()> {
     let dataset = PathBuf::from(args.next().unwrap());
     let launch: serde_json::Value = serde_json::from_slice(&fs::read(args.next().unwrap())?)?;
     let argv = launch["rust"].as_array().unwrap();
-    let seed = argv[argv.iter().position(|arg| arg == "--seed").unwrap() + 1]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(seed, 42);
+    let seed = argv
+        .iter()
+        .position(|arg| arg == "--seed")
+        .map(|position| argv[position + 1].as_str().unwrap().parse().unwrap())
+        .unwrap_or(0);
     let config = LoadedTrainConfig::parse(export.lines().next().unwrap())
         .unwrap()
         .config;
@@ -66,7 +65,7 @@ fn main() -> std::io::Result<()> {
     assert_eq!(issued, [first.frame_index]);
     fs::write("rust.rgb", &first.rgb)?;
     fs::write("rust-schedule.txt", format!("{schedule:?}\n"))?;
-    let observed = json!({"seed":view.seed,"draws":schedule.rng_draws(),"consumed":first.frame_index,"image_id":first.image_id,"order":view.frame_indices,"frames":frames});
+    let observed = json!({"requested_seed":seed,"resolved_seed":view.seed,"seed_source":if seed == 0 {"steady_clock"} else {"explicit"},"draws":schedule.rng_draws(),"consumed":first.frame_index,"image_id":first.image_id,"order":view.frame_indices,"frames":frames});
     serde_json::to_writer(fs::File::create_new("rust-sampler.json")?, &observed)?;
     Ok(())
 }

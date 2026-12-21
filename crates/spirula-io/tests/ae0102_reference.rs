@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[path = "../../../tools/ae0102/compare.rs"]
 mod host;
 
-const R5_INDEX: &str = "3e40898f226e25a46720122c29436ae53a2f6b456a27478fdaccb54b529610ea";
+const R5_INDEX: &str = "6f76531582bc38873c6a373bc671d6dbe66d8553bac3ecf344b3bc9eeb18d550";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
@@ -459,6 +459,28 @@ fn ae0102_host_receipt_and_delivery_boundary() {
         R5_INDEX,
         "untrusted R5 index"
     );
+
+    let default_path = &state["default_path"];
+    assert_eq!(default_path["status"], "blocked");
+    assert_eq!(default_path["same_frame"], false);
+    assert_eq!(default_path["controlled_seed42_is_diagnostic_only"], true);
+    assert_eq!(
+        default_path["cpp_observation"]["seed_source"],
+        "steady_clock"
+    );
+    assert_eq!(
+        default_path["rust_observation"]["seed_source"],
+        "CLOCK_MONOTONIC"
+    );
+    assert_eq!(
+        default_path["first_difference"]["cpp"]["first_frame_name"],
+        "000046.jpg"
+    );
+    assert_eq!(
+        default_path["first_difference"]["rust"]["first_frame_name"],
+        "000039.jpg"
+    );
+    assert_eq!(default_path["first_difference"]["gpu_gate"], "blocked");
 
     // A portable checkout can pin the blocked record. An external replay
     // additionally needs the original producer bytes outside the bundle.
