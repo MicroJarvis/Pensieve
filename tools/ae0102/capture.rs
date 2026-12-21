@@ -4,7 +4,10 @@
 use serde_json::json;
 use spirula_core::{CancelToken, LoadedTrainConfig};
 use spirula_gpu::{CapabilityRequest, GpuContext};
-use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_dataset_budgeted};
+use spirula_io::{
+    BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, decode_rgb8, load_dataset_budgeted,
+    sha256_hex,
+};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, NativeModelOwnerStep,
     NativeTrainingWorker, NativeTrainingWorkerBackend, TrainPlanRequest, resolve_train_plan_budgeted,
@@ -161,12 +164,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     opt.flush()?;
     let frame = &worker.owner().dataset().frames[result.frame_index];
+    let (rgb_width, rgb_height, rgb) = decode_rgb8(&frame.path)?;
+    if (rgb_width, rgb_height) != (frame.width, frame.height) {
+        return Err("consumed frame RGB dimensions differ from admitted frame".into());
+    }
+    let frame_rgb_sha256 = sha256_hex(&rgb);
     let event = json!({
         "event": "StepCommitted",
         "step_index": result.lifecycle_logical_step,
         "frame_index": result.frame_index,
         "frame_id": frame.image_id,
         "frame_name": frame.name,
+        "frame_rgb_sha256": frame_rgb_sha256,
         "splats": ids.len(),
         "loss": result.loss_value,
         "sampler_cursor": result.sampler_cursor,
