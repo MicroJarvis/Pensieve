@@ -6,7 +6,7 @@ source tools/ae0102/probe-identity.sh
 build=${1:?absolute probe build}
 result=${2:?completed CPU output}
 work=${3:?new absolute test directory}
-[[ $work = /* ]]
+[[ $work = /* ]] || exit 2
 mkdir "$work"
 r7=/Users/tfjiang/Projects/ae0102-r7/originals/r7
 lock=$PWD/tools/ae0102/r7-originals.sha256
@@ -14,19 +14,24 @@ gate=tools/ae0102/probe-interface.sh
 reject() {
     local name=$1
     shift
-    if "$@" >"$work/$name.log" 2>&1; then
+    local status=0
+    "$@" >"$work/$name.log" 2>&1 || status=$?
+    if [[ $status == 0 ]]; then
         echo "unexpected acceptance: $name" >&2
         exit 1
     fi
-    [[ ! -e $work/unexpected ]]
+    case "$name" in
+        stale_output|wrong_root|wrong_dataset|forbidden_mode|extra_arg) test "$status" = 2 ;;
+    esac
+    test ! -e "$work/unexpected"
     if grep -Fq 'Running ' "$work/$name.log"; then exit 1; fi
     echo "rejected $name"
 }
 
 bash "$gate" "$build" "$r7" "$result" --verify
 reject stale_output bash "$gate" "$build" "$r7" "$result"
-reject wrong_root bash "$gate" "$build" "$r7/.." "$work/unexpected"
-reject wrong_dataset bash "$gate" "$build" "$r7/config.json" "$r7/launch.json" "$r7/truck" "$work/unexpected"
+reject wrong_root bash "$gate" "$build" "$r7/.." "$work/unexpected" --preflight
+reject wrong_dataset bash "$gate" "$work/no-binaries" "$r7/config.json" "$r7/launch.json" "$r7/truck" "$work/unexpected"
 reject forbidden_mode bash "$gate" "$build" "$r7" "$work/unexpected" --unsupported
 reject extra_arg bash "$gate" "$build" "$r7" "$work/unexpected" --verify extra
 for field in '.cpp[4]' '.rust[3]'; do

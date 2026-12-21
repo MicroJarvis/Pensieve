@@ -7,8 +7,8 @@ r7=${AE0102_ORIGINALS:?structured originals root}/r7
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 source tools/ae0102/probe-identity.sh
-[[ $r7 == /Users/tfjiang/Projects/ae0102-r7/originals/r7 ]]
-verify_originals "$r7" "$repo/tools/ae0102/r7-originals.sha256"
+[[ $r7 == /Users/tfjiang/Projects/ae0102-r7/originals/r7 ]] || exit 2
+verify_originals "$r7" "$repo/tools/ae0102/r7-originals.sha256" || exit 1
 check_source() {
     test "$(git -C "$cpp" log -1 --format='%H %T %P')" = '1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a e9c21062730752b832ee7434a0c8a36f4583ecf4 9a24f09927944a795e7ba1bd8243a625bf419479'
     test -z "$(git -C "$cpp" status --porcelain --ignored)"

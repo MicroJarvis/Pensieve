@@ -9,26 +9,27 @@ r7=/Users/tfjiang/Projects/ae0102-r7/originals/r7
 launch=$r7/launch.json
 config=$r7/config.json
 lock=$repo/tools/ae0102/r7-originals.sha256
+# Bash 3.2 does not apply errexit to a failed [[ ... ]] command.
 case $# in
     3|4)
-        [[ $2 == "$r7" ]]
+        [[ $2 == "$r7" ]] || exit 2
         out=$3
-        mode=${4:---check}
+        mode=${4---check}
         ;;
     5)
         # Older callers pass both filenames and a dataset. Treat them as assertions.
-        [[ $2 == "$config" && $3 == "$launch" && -n $4 ]]
+        [[ $2 == "$config" && $3 == "$launch" && -n $4 ]] || exit 2
         out=$5
         mode=--check
         ;;
     *) exit 2 ;;
 esac
 case "$mode" in --check|--verify|--preflight) ;; *) exit 2 ;; esac
-[[ $probe = /* && $out = /* && $(cd "$r7" && pwd -P) == "$r7" ]]
-if [[ $mode == --check ]]; then [[ ! -e $out && ! -L $out ]]; fi
-verify_originals "$r7" "$lock"
-dataset=$(resolve_dataset "$config" "$launch")
-if [[ $# == 5 ]]; then [[ $4 == "$dataset" ]]; fi
+[[ $probe = /* && $out = /* && $(cd "$r7" && pwd -P) == "$r7" ]] || exit 2
+if [[ $mode == --check && ( -e $out || -L $out ) ]]; then exit 2; fi
+verify_originals "$r7" "$lock" || exit 1
+dataset=$(resolve_dataset "$config" "$launch") || exit 1
+if [[ $# == 5 && $4 != "$dataset" ]]; then exit 2; fi
 cmp "$(jq -er '.rust[5]' "$launch")" "$r7/input-config.json"
 ( cd "$dataset" && shasum -a 256 -c "$r7/truck.sha256" >/dev/null )
 cmp "$dataset/images/000240.jpg" "$r7/000240.jpg"
