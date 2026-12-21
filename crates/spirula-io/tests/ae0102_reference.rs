@@ -10,7 +10,7 @@ mod host;
 #[path = "../../../tools/ae0102/r7.rs"]
 mod r7;
 
-const R7_INDEX: &str = "68e6cbb36f2dcd2c99b2cea32e48d7eafb5e1939f1d32ff0a9aaa7a89e96ae64";
+const R7_INDEX: &str = "01cf078181d463afe1b5a13bf9792d0de05fa2cada374aa7b4f4f5bc7495a4b5";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
@@ -538,7 +538,7 @@ fn ae0102_host_receipt_and_delivery_boundary() {
     );
     assert_eq!(
         identity["candidate"]["report_sha256"],
-        "13ead3efbe745064ad1423d7f1598075738e0317e0d49f8ff9aa5a9095992627"
+        "299c70cfbe43bfeea00df3f03e81a6711da6da3f9c0e2c693c22279942c8f392"
     );
     assert_eq!(
         identity["candidate"]["fixture_artifacts_sha256"]["state-summary.json"],

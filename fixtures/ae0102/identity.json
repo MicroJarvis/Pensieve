@@ -26,7 +26,7 @@
     "recomputation_binding_scope": "artifacts_sha256 excluding identity.json and recomputation-evidence.json",
     "recomputation_binding_sha256": "c49a31ac277c37de1fce74869b62c79f3e787ccc9de2d76d61215db2b6ff20a1",
     "report_path": "docs/phase-5/ae-01-02-reference-protocol.md",
-    "report_sha256": "13ead3efbe745064ad1423d7f1598075738e0317e0d49f8ff9aa5a9095992627",
+    "report_sha256": "299c70cfbe43bfeea00df3f03e81a6711da6da3f9c0e2c693c22279942c8f392",
     "tree": "b4006c84f290cde2736bce30ec2feaffa949e5a4"
   },
   "cpp_binary": {
@@ -254,54 +254,112 @@
   "input_inventory_sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
   "production_probe": {
     "build": {
-      "capture_cpp_sha256": "be12c4147ee2dcf231fe7d8fd03609e1d902628031c6f4fda6373cf06041733a",
+      "capture_cpp_sha256": "704d679ec941292523233fa798b283af45d71b093c0352a75c4b254caa1a0a8e",
       "capture_rust_sha256": "ee4f5bdbeec877d04f249684def5928830103a960e4e90d2b8630fffe30b085e",
-      "cargo_manifest_sha256": "69a62a9545dcb28851b82ab4490619c18bb7acf6e53b6bb7ed03b88fc11ff273",
-      "command": "AE0102_C16=/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01 bash tools/ae0102/build-host.sh <external-build-root>",
+      "cargo_manifest_sha256": "23942683a0c6cc443c29696eca52eb8ef868a75cb144f2dc4d31b70daf570f77",
+      "command": "AE0102_C16=/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01 AE0102_MOLTENVK_ROOT=/Users/tfjiang/Projects/ae0102-r7/MoltenVK-1.4.2-macos bash tools/ae0102/build-host.sh <external-build-root>",
       "cpp_inputs_sha256": "7ba4e5b4078cbdb2f1a98aa5907e49a8aa961e7d0f576477bbffccb76fbcc20e",
-      "root": "/tmp/ae0102-probe-build-r11-1797846072",
+      "linkage": "MoltenVK 1.4.2 static archive plus frozen framework set, no Vulkan loader or ICD",
+      "moltenvk_archive_sha256": "4dc79d300904e9584f06cf2ad1b927d53add9486183e306ab020c9eae0824f87",
+      "root": "/tmp/ae0102-probe-build-r12-static-1797847071",
       "trainer_inputs_sha256": "668c818ede7ca298c8083e57d01f2a083fc0c56e48138fcefd937f6850cbaadd"
     },
     "capture_attempt": {
-      "committed_steps": 0,
-      "cpp_command": "/tmp/ae0102-probe-build-r11-1797846072/capture-cpp --capture /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-capture-cpp-final",
+      "artifacts_sha256": {
+        "cpp-interface.json": "1d15ec15750db32657ef3b5e6e1232db37fe40213fb5d0e9fdbbc5a293406aa7",
+        "cpp.S0": "d1bab2d456ce79fc260fc8604025e033026efbb95258c71a8a60f56a65f49039",
+        "cpp.S1": "e022213303877e7dd39b0cb9a2c7bf2f77c51e83424849583864cf50471f7802",
+        "cpp.delta": "1f83a2b9370aa61209c6f825f8a65dcb582a663c19e2e1daff38436fbf121937",
+        "cpp.event": "a2855c81ed05a8e59d09dfeab88fa9298c75212efd5088dec36980883d0f9bed",
+        "cpp.loss": "a2855c81ed05a8e59d09dfeab88fa9298c75212efd5088dec36980883d0f9bed",
+        "cpp.optimizer": "52bdf3aa4244057b373b52132554d7126145389763d26a2c8304aa57d2119cea",
+        "rust-interface.json": "7b37c5114a864f02fbe6a83445b45c083ddc7fdc107b177869cee3cd3fa4c9d7",
+        "rust.S0": "d1bab2d456ce79fc260fc8604025e033026efbb95258c71a8a60f56a65f49039",
+        "rust.S1": "ae8a10a27c3c75bcef726c4daf74a5fe83626f5f2ac3d17c254be2eb83a01614",
+        "rust.delta": "c360c6170ee7439650a2088f8b8032a80f176f21a35bd2ebc3eafb4afbcbb53f",
+        "rust.event": "b07d612c5c34993a4cf6072e3d61431bc7d2a3188da52c45e9ae64da3b3f9507",
+        "rust.loss": "4c9f8d0de7dfeabdad354e75fd9951c9bd57412b82d33ca6a098c1a65802c98b",
+        "rust.optimizer": "ea9f96d31a95169f6f7d871a815a9eb5417919aea5574afebda90dd5543a5157"
+      },
+      "committed_steps": 2,
+      "cpp_command": "/tmp/ae0102-probe-build-r12-static-1797847071/capture-cpp --capture /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-capture-cpp-r12-static-1797847605",
       "cpp_initialization_attempts": 1,
-      "cpp_interface_sha256": "1d15ec15750db32657ef3b5e6e1232db37fe40213fb5d0e9fdbbc5a293406aa7",
-      "error": "Vulkan backend: dispatch of bilagrid_tv.bilagrid_encode_q16 failed: vkCreateComputePipelines failed (VkResult -1000012000)",
-      "gpu_execution_count": 0,
-      "missing": [
+      "first_difference": {
+        "cpp": -0.12410824745893478,
+        "cpp_bytes": "772cfebd3140b83f",
+        "field": "S1.means[0]",
+        "note": "same S0 and same frame, post-step state divergence",
+        "row": 0,
+        "rust": -0.12445209175348282,
+        "rust_bytes": "bde0febd754bb83f"
+      },
+      "frame_id": 240,
+      "frame_name": "000240.jpg",
+      "gpu_execution_count": 2,
+      "missing": [],
+      "output_root_cpp": "/tmp/ae0102-capture-cpp-r12-static-1797847605",
+      "output_root_rust": "/tmp/ae0102-capture-rust-r12-static-1797847621",
+      "present": [
+        "cpp-interface.json",
         "cpp.S0",
         "cpp.S1",
         "cpp.delta",
-        "cpp.optimizer",
-        "cpp.loss",
         "cpp.event",
+        "cpp.loss",
+        "cpp.optimizer",
+        "rust-interface.json",
         "rust.S0",
         "rust.S1",
         "rust.delta",
-        "rust.optimizer",
+        "rust.event",
         "rust.loss",
-        "rust.event"
+        "rust.optimizer"
       ],
-      "output_root": "/tmp/ae0102-capture-cpp-final",
-      "present": [
-        "cpp-interface.json"
-      ],
+      "prior_blocker": {
+        "committed_steps": 0,
+        "cpp_command": "/tmp/ae0102-probe-build-r11-1797846072/capture-cpp --capture /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-capture-cpp-final",
+        "cpp_initialization_attempts": 1,
+        "cpp_interface_sha256": "1d15ec15750db32657ef3b5e6e1232db37fe40213fb5d0e9fdbbc5a293406aa7",
+        "error": "Vulkan backend: dispatch of bilagrid_tv.bilagrid_encode_q16 failed: vkCreateComputePipelines failed (VkResult -1000012000)",
+        "gpu_execution_count": 0,
+        "missing": [
+          "cpp.S0",
+          "cpp.S1",
+          "cpp.delta",
+          "cpp.optimizer",
+          "cpp.loss",
+          "cpp.event",
+          "rust.S0",
+          "rust.S1",
+          "rust.delta",
+          "rust.optimizer",
+          "rust.loss",
+          "rust.event"
+        ],
+        "output_root": "/tmp/ae0102-capture-cpp-final",
+        "present": [
+          "cpp-interface.json"
+        ],
+        "retry_count": 0,
+        "runtime_detail": "MoltenVK SPIR-V to MSL conversion failure for the bilagrid encode shader",
+        "rust_initialization_attempts": 0,
+        "status": "blocked_before_train_step"
+      },
       "retry_count": 0,
-      "runtime_detail": "MoltenVK SPIR-V to MSL conversion failure for the bilagrid encode shader",
-      "rust_initialization_attempts": 0,
-      "status": "blocked_before_train_step"
+      "rust_command": "/tmp/ae0102-probe-build-r12-static-1797847071/capture-rust --capture /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-capture-rust-r12-static-1797847621",
+      "rust_initialization_attempts": 1,
+      "s0_byte_identical": true,
+      "same_frame": true,
+      "status": "blocked_after_one_step_first_difference"
     },
     "cpu_interface_gate": {
-      "command": "bash tools/ae0102/probe-interface.sh /tmp/ae0102-probe-build-r11-1797846072 /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-probe-interface-r11-1797846106",
+      "command": "bash tools/ae0102/probe-interface.sh /tmp/ae0102-probe-build-r12-static-1797847071 /Users/tfjiang/Projects/ae0102-r7/originals/r7/config.json /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck /tmp/ae0102-probe-interface-r12-static",
       "cpp_count": 136029,
-      "cpp_interface_sha256": "6a0139fa5ba7106bde44284722eafe2f597b78a8836e46a8bdb6d1d11d96881f",
       "gpu_execution_count": 0,
-      "output_root": "/tmp/ae0102-probe-interface-r11-1797846106",
+      "output_root": "/tmp/ae0102-probe-interface-r12-static",
       "plan_digest": "e2fe15c9f48aece1b8e5c4f72f814f7ae98c4c0094f5799f81e1e4c644701981",
       "prepared_digest": "4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7",
       "rust_count": 136029,
-      "rust_interface_sha256": "d4b528ca644af1415d0cbffa30f00d13bb065c77b6ffcc7df113e88142f8eae8",
       "rust_seed": 42,
       "status": "pass"
     },
@@ -315,7 +373,7 @@
       "rust_report": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/report.txt"
     },
     "source": {
-      "commit": "1fb23b94491910775ea5e085655e2108ebc0c0f6",
+      "commit": "7f14c174f0a74c7e5d46ba20a67e8f998fc33b9b",
       "frozen_cpp_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
       "frozen_cpp_tree": "f051b7b06f0447c26b823a73591024b94fe43a88",
       "paths": [
@@ -324,7 +382,7 @@
         "tools/ae0102/capture.rs",
         "tools/ae0102/probe-interface.sh"
       ],
-      "tree": "4c5ecd7e17b1b888619fd77d776c27010f1a0500"
+      "tree": "7d2faf9ff20b2f6fa417fe40b9663b756ab84335"
     }
   },
   "publication_docs_commit": {

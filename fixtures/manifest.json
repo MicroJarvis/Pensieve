@@ -25,8 +25,8 @@
     },
     {
       "path": "ae0102/identity.json",
-      "bytes": 17777,
-      "sha256": "b22f732700d7c6594af90bd99dfaa55b2ffb91484464ee344808d40688aef055"
+      "bytes": 21035,
+      "sha256": "c48baa61478541e492e2ee1cc11562171a9172d2a7434a07062769c1f52518ca"
     },
     {
       "path": "ae0102/initial-ply.json",
@@ -1660,8 +1660,8 @@
     },
     {
       "path": "ae0102/recomputation-evidence.json",
-      "bytes": 10093,
-      "sha256": "68e6cbb36f2dcd2c99b2cea32e48d7eafb5e1939f1d32ff0a9aaa7a89e96ae64"
+      "bytes": 13351,
+      "sha256": "01cf078181d463afe1b5a13bf9792d0de05fa2cada374aa7b4f4f5bc7495a4b5"
     }
   ]
 }

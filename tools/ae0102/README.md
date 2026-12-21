@@ -26,6 +26,9 @@ probe checks the frozen `9a24f09927944a795e7ba1bd8243a625bf419479` checkout and
 uses `TrainerSession::load_dataset`, `setup_engine`, and `train_step(0)`. The Rust
 probe constructs `NativeModelOwnerStep` through the production initialization
 path and invokes `execute_gpu` only with `--capture`.
+The C++ probe links the pinned MoltenVK 1.4.2 static archive used by the frozen
+build. Set `AE0102_MOLTENVK_ROOT` when that archive is stored outside the default
+R7 location.
 
 Run the CPU/interface gate before any capture. It creates a fresh output
 subdirectory and checks the 136029-point identity and seed-42 plan without
