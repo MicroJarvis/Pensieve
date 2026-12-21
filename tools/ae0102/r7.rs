@@ -18,6 +18,9 @@ const STATE: &str = "state-summary.json";
 const R6: &str = "dc4bc93824563f42e5eb1187788578148d073bcd";
 const CPP: &str = "1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a";
 const RUST: &str = "27ac1850fba95678e228175fc4fbe2146b09869c";
+const ALIGNED_RUST_COMMIT: &str = "38325d996c5bd3f0cc3ffa6a5b0f4d276d55aeaa";
+const ALIGNED_RUST_TREE: &str = "pending-decoder-repair-tree";
+const ALIGNED_RUST_BINARY: &str = "e988785673d65bc588e275415f2d68bd01085956a1c1ed501cc28b3f385644ba";
 type Bundle = BTreeMap<String, Vec<u8>>;
 
 fn stable_lock_sha256() -> String {
@@ -130,6 +133,44 @@ fn configuration(root: &Path, launch: &Value) -> Value {
            "boundary":"CLI materialization before Rust input canonicalization. Historical exports retain their own 7/10 raw differences."})
 }
 
+fn compare_rgb8(cpp: &[u8], rust: &[u8], same_frame: bool) -> Value {
+    let mut different = 0;
+    let mut max_abs = 0;
+    let mut first_difference = Value::Null;
+    if !same_frame {
+        first_difference = json!({"field":"frame"});
+    } else {
+        for offset in 0..cpp.len().max(rust.len()) {
+            let a = cpp.get(offset).copied();
+            let b = rust.get(offset).copied();
+            if a != b {
+                if different == 0 {
+                    first_difference = json!({
+                        "field":"RGB8",
+                        "byte_offset":offset,
+                        "x":offset/3%979,
+                        "y":offset/3/979,
+                        "channel":offset%3,
+                        "cpp":a,
+                        "rust":b
+                    });
+                }
+                different += 1;
+                if let (Some(a), Some(b)) = (a, b) {
+                    max_abs = max_abs.max(a.abs_diff(b));
+                }
+            }
+        }
+    }
+    json!({
+        "bytes_cpp": cpp.len(),
+        "bytes_rust": rust.len(),
+        "different": different,
+        "max_abs": max_abs,
+        "first_difference": first_difference
+    })
+}
+
 fn historical_attempt(root: &Path, generation: &str, trusted: bool) -> Value {
     let mut attempt = json!({"source_head":trusted.then_some(R6),"build":if trusted {1797819285} else {1797819141},
         "scope":if trusted {"R6 loader diagnosis"} else {"quarantined: source not established"}});
@@ -208,38 +249,49 @@ fn default_path(root: &Path, digests: &Value) -> Value {
     );
     let same_frame = result["sampler"]["cpp_delivered"]["image_id"]
         == result["sampler"]["rust_delivered"]["image_id"];
-    let [cpp, rust] = ["cpp.rgb", "rust.rgb"].map(|name| read(&raw, name));
-    let mut different = 0;
-    let mut max_abs = 0;
-    let mut first_difference = Value::Null;
-    if !same_frame {
-        first_difference = json!({"field":"frame"});
-    } else {
-        for (offset, (&a, &b)) in cpp.iter().zip(&rust).enumerate() {
-            if a != b {
-                if different == 0 {
-                    first_difference = json!({"field":"RGB8","byte_offset":offset,"x":offset/3%979,"y":offset/3/979,
-                                              "channel":offset%3,"cpp":a,"rust":b});
-                }
-                different += 1;
-                max_abs = max_abs.max(a.abs_diff(b));
-            }
-        }
-    }
+    let cpp = read(&raw, "cpp.rgb");
+    let historical_rust = read(&raw, "rust.rgb");
+    let (aligned_width, aligned_height, aligned_rust) =
+        spirula_io::decode_rgb8_bytes_hinted(&source_jpeg, Some("jpg")).unwrap();
+    assert_eq!((aligned_width, aligned_height), (979, 546));
+    let historical_rgb8 = compare_rgb8(&cpp, &historical_rust, same_frame);
+    let aligned_rgb8 = compare_rgb8(&cpp, &aligned_rust, same_frame);
+    assert_eq!(aligned_rgb8["different"], 0);
+    let first_difference = aligned_rgb8["first_difference"].clone();
     result["sampler"]["cursor"] = json!(result["sampler"]["draws"].as_u64().unwrap() % 312);
     result["producers"] = ids.clone();
+    result["producers"]["rust"]["historical"] = json!({
+        "commit": RUST,
+        "production_sha256": digests["r7/rust-production"],
+        "output_sha256": digests["r7/rust.rgb"],
+        "scope": "R7 archived decoder output before stb_image alignment"
+    });
+    result["producers"]["rust"]["aligned"] = json!({
+        "commit": ALIGNED_RUST_COMMIT,
+        "tree": ALIGNED_RUST_TREE,
+        "production_sha256": ALIGNED_RUST_BINARY,
+        "input_sha256": digests["r7/000240.jpg"],
+        "output_sha256": spirula_io::hash::sha256_hex(&aligned_rust),
+        "scope": "CPU JPEG decode through the Rust stb_image-compatible production path"
+    });
     result["same_frame"] = json!(same_frame);
     result["configuration"] = config;
-    result["same_rgb"] = json!(same_frame && different == 0);
-    result["status"] = json!(if same_frame && different == 0 {
+    result["same_rgb"] = json!(same_frame && aligned_rgb8["different"] == 0);
+    result["status"] = json!(if same_frame && aligned_rgb8["different"] == 0 {
         "pass"
     } else {
         "blocked"
     });
     result["first_difference"] = first_difference;
-    result["rgb8"] = json!({"bytes":cpp.len(), "different":different, "max_abs":max_abs});
+    result["rgb8"] = json!({
+        "bytes": cpp.len(),
+        "different": aligned_rgb8["different"],
+        "max_abs": aligned_rgb8["max_abs"],
+        "aligned_sha256": spirula_io::hash::sha256_hex(&aligned_rust),
+        "historical": historical_rgb8
+    });
     result["decoder_diagnosis"] = json!({
-        "status": "blocked",
+        "status": "pass",
         "input": decoder_input,
         "cpp": {
             "binary_sha256": ids["cpp"]["production_sha256"],
@@ -257,21 +309,20 @@ fn default_path(root: &Path, digests: &Value) -> Value {
             "output_sha256": digests["r7/cpp.rgb"]
         },
         "rust": {
-            "binary_sha256": ids["rust"]["production_sha256"],
-            "decoder": "image 0.25.10 -> zune-jpeg 0.5.15",
+            "binary_sha256": ALIGNED_RUST_BINARY,
+            "decoder": "stb_image_nrp scalar port verified against stb_image v2.30",
             "source": [
-                {"path": "crates/spirula-io/src/image_probe.rs", "lines": "373-421,424-445,494-505", "role": "read bytes, image::load_from_memory, DynamicImage::into_rgb8, contiguous RGB output"},
-                {"path": "image-0.25.10/src/codecs/jpeg/decoder.rs", "lines": "28-40", "role": "image JPEG decoder constructs zune-jpeg"},
-                {"path": "zune-jpeg-0.5.15/src/upsampler/scalar.rs", "lines": "77-115", "role": "4:2:0 bilinear chroma upsample"},
-                {"path": "zune-jpeg-0.5.15/src/color_convert/scalar.rs", "lines": "81-128", "role": "fixed-point YCbCr to RGB conversion"}
+                {"path": "crates/spirula-io/src/image_probe.rs", "lines": "400-447", "role": "routes JPEG bytes through the stb_image-compatible scalar decoder and validates dimensions"},
+                {"path": "crates/spirula-io/src/stb_image_nrp/jpeg.rs", "lines": "1-2062", "role": "JPEG entropy decode, chroma upsample, IDCT and YCbCr-to-RGB scalar arithmetic"},
+                {"path": "crates/spirula-io/src/stb_image_nrp/mod.rs", "lines": "1-873", "role": "stb_image-compatible memory loader and requested RGB channel conversion"}
             ],
             "source_sha256": {
-                "crates/spirula-io/src/image_probe.rs": "abcc558c438788deec0885344e2cd5f4cefba5faf049e178f334f76807a249f9",
-                "image-0.25.10/src/codecs/jpeg/decoder.rs": "135116b08028d03ba7481f7e704a461e239b01f960f576c1e70f48d7e9616569",
-                "zune-jpeg-0.5.15/src/upsampler/scalar.rs": "cc86288e29db2d6cbb25f5238f3064e3ad30179d0c1cfdab35d51fd54b074710",
-                "zune-jpeg-0.5.15/src/color_convert/scalar.rs": "daf7a7595775ce00bec28997330bc72f0fd3cd113d764cf742a7b502ca93c108"
+                "crates/spirula-io/src/image_probe.rs": "92546bd36a36cb168f4dd2734412ea360f9d99a727f1f92603406acdc785ec59",
+                "crates/spirula-io/src/stb_image_nrp/jpeg.rs": "pending-source-hash",
+                "crates/spirula-io/src/stb_image_nrp/mod.rs": "pending-source-hash"
             },
-            "output_sha256": digests["r7/rust.rgb"]
+            "output_sha256": spirula_io::hash::sha256_hex(&aligned_rust),
+            "historical_output_sha256": digests["r7/rust.rgb"]
         },
         "checks": {
             "same_input_bytes": true,
@@ -280,10 +331,11 @@ fn default_path(root: &Path, digests: &Value) -> Value {
             "same_row_stride": true,
             "same_orientation_transform": true,
             "same_resize": true,
-            "first_difference_preserved": true
+            "first_difference_preserved": true,
+            "aligned_bytewise_equal": aligned_rgb8["different"] == 0
         },
-        "cause": "decoder implementation split in JPEG 4:2:0 chroma upsampling and YCbCr-to-RGB fixed-point arithmetic",
-        "scope": "CPU first delivery only. This blocks GPU capture and S0/S1 pairing."
+        "cause": "Rust production JPEG decoder now follows the stb_image-compatible scalar path",
+        "scope": "CPU first delivery only. S0/S1 pairing remains separately blocked until step artifacts exist."
     });
     result["scope"] = json!("CPU loader delivery before training consumption");
     result

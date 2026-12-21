@@ -541,3 +541,20 @@ fn ae0102_host_receipt_and_delivery_boundary() {
         r7::validate(&root(), &expected, diagnostic);
     }
 }
+
+#[test]
+fn ae0102_r7_stb_image_decoder_matches_frozen_cpp() {
+    let Some(originals) = std::env::var_os("AE0102_ORIGINALS") else {
+        return;
+    };
+    let originals = PathBuf::from(originals);
+    let jpeg = fs::read(originals.join("r7/000240.jpg")).unwrap();
+    let cpp = fs::read(originals.join("r7/cpp.rgb")).unwrap();
+    let (width, height, rust) = spirula_io::decode_rgb8_bytes_hinted(&jpeg, Some("jpg")).unwrap();
+    assert_eq!((width, height), (979, 546));
+    assert_eq!(rust, cpp);
+    assert_eq!(
+        sha256_hex(&rust),
+        "a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748"
+    );
+}

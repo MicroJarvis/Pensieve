@@ -45,6 +45,8 @@ pub mod sample_workload;
 pub mod sampler_trace;
 pub mod scene_apply;
 pub mod scene_transform;
+#[allow(dead_code)]
+mod stb_image_nrp;
 pub mod temp_harness;
 
 pub use bounded_loader::{
