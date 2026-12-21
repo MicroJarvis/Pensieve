@@ -18,28 +18,29 @@ Set `AE0102_ORIGINALS` to the extracted originals and `SPIRULA_FIXTURES` to the 
 
 `tools/ae0102/regress-r7.sh` builds its replay binary in the caller-provided build directory through `bash tools/ae0102/replay.sh`, so it has no dependency on a pre-existing `ae0102-replay` executable.
 
-## Isolated production probe
+## R7 CPU interface review
 
-`capture.cpp` and `capture.rs` are independent probe sources. They are built by
-`build-host.sh` into a caller-owned directory outside the worktree. The C++
-probe checks the frozen `9a24f09927944a795e7ba1bd8243a625bf419479` checkout and
-uses `TrainerSession::load_dataset`, `setup_engine`, and `train_step(0)`. The Rust
-probe constructs `NativeModelOwnerStep` through the production initialization
-path and invokes `execute_gpu` only with `--capture`.
-The C++ probe links the pinned MoltenVK 1.4.2 static archive used by the frozen
-build. Set `AE0102_MOLTENVK_ROOT` when that archive is stored outside the default
-R7 location.
+The review binaries accept only `--check`. C++ uses the independently restored
+candidate `1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a`. Both checks consume one
+default B1 delivery and exit before device initialization or training. The gate
+requires a clean checkout at the exact Rust build commit and tree.
 
-Run the CPU/interface gate before any capture. It creates a fresh output
-subdirectory and checks the 136029-point identity and seed-42 plan without
-opening a device.
+From the task worktree, set `AE0102_CPP` to the clean candidate and `WORK` to a
+fresh absolute directory outside both checkouts. Use the formal R7 entry point.
 
 ```sh
-bash tools/ae0102/probe-interface.sh <probe-build> <cpp-config> <rust-report> <truck> <fresh-output>
+r7=/Users/tfjiang/Projects/ae0102-r7/originals/r7
+AE0102_ORIGINALS="$(dirname "$r7")" bash tools/ae0102/build-host.sh "$WORK/build"
+bash tools/ae0102/probe-interface.sh "$WORK/build" "$r7" "$WORK/interface"
+bash tools/ae0102/regress-interface.sh "$WORK/build" "$WORK/interface" "$WORK/negative"
 ```
 
-A capture is one serialized attempt per endpoint under the original recipe.
-The caller must stop after the first setup or step failure and preserve the
-output directory. Missing `S0`, `S1`, delta, optimizer, loss, or event files
-keep publication blocked. The probe does not install a fallback decoder,
-replace the production RNG, force a frame, or retry a failed capture.
+The gate compares the entire external manifest to the versioned lock before
+checking every file, including the three base evidence records. It requires
+`config.data`, `launch.cpp[4]` and `launch.rust[3]` to identify the same dataset,
+then verifies the Truck inventory, JPEG and Rust input config. Legacy arguments
+must match those paths exactly. Only the probes create their child directories.
+Each result is checked before proceeding. The two index spaces meet at the
+COLMAP image ID and filename. Both decoded payloads must match the pinned C++
+bytes. Append `--verify` to the interface command to check saved files offline.
+The negative suite uses private copies and never repeats a delivery.

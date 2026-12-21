@@ -13,7 +13,7 @@ case $# in
     3|4)
         [[ $2 == "$r7" ]]
         out=$3
-        mode=${4---check}
+        mode=${4:---check}
         ;;
     5)
         # Older callers pass both filenames and a dataset. Treat them as assertions.
@@ -33,16 +33,18 @@ cmp "$(jq -er '.rust[5]' "$launch")" "$r7/input-config.json"
 ( cd "$dataset" && shasum -a 256 -c "$r7/truck.sha256" >/dev/null )
 cmp "$dataset/images/000240.jpg" "$r7/000240.jpg"
 test "$(cat "$probe/cpp.source")" = '1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a e9c21062730752b832ee7434a0c8a36f4583ecf4'
-test "$(git log -1 --format='%H %T')" = "$(cat "$probe/rust.source")"
-test -z "$(git status --porcelain)"
+source_id=$(git log -1 --format='%H %T')
+test "$source_id" = "$(cat "$probe/rust.source")"
+changes=$(git status --porcelain)
+test -z "$changes"
 for file in build.sha256 cpp.inputs; do
     shasum -a 256 -c "$probe/$file" >/dev/null
 done
-for src in capture.cpp capture.rs probe-interface.sh probe-identity.sh build-host.sh; do
+for src in capture.cpp capture.rs probe-interface.sh probe-identity.sh build-host.sh regress-interface.sh r7-originals.sha256; do
     cmp "tools/ae0102/$src" "$probe/source/tools/ae0102/$src"
 done
 for name in capture-cpp capture-rust cpp.inputs rust.source cpp.source; do
-    grep -Fx "$(sha "$probe/$name")  $probe/$name" "$probe/build.sha256"
+    grep -Fxq "$(sha "$probe/$name")  $probe/$name" "$probe/build.sha256"
 done
 if [[ $mode == --preflight ]]; then exit 0; fi
 if [[ $mode == --check ]]; then
