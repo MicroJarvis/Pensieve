@@ -165,6 +165,21 @@ fn default_path(root: &Path, digests: &Value) -> Value {
     let raw = root.join("r7");
     let launch = object(&read(&raw, "launch.json"));
     let config = configuration(root, &launch);
+    let source_jpeg = read(&raw, "000240.jpg");
+    assert_eq!(source_jpeg.len(), 434_990);
+    assert_eq!(&source_jpeg[..2], b"\xff\xd8");
+    let decoder_input = json!({
+        "path": "r7/000240.jpg",
+        "sha256": digests["r7/000240.jpg"],
+        "bytes": source_jpeg.len(),
+        "dimensions": [979, 546],
+        "jpeg_components": 3,
+        "jpeg_sampling": "YCbCr 4:2:0 (SOF0 component sampling 2x2, 1x1, 1x1)",
+        "channel_order": "RGB interleaved",
+        "row_stride": 979 * 3,
+        "orientation_transform": "none",
+        "resize": "none"
+    });
     let mut ids = json!({
         "cpp":{"commit":CPP,"tree":"e9c21062730752b832ee7434a0c8a36f4583ecf4"},
         "rust":{"commit":RUST,"tree":"4205bda54ddbfd0b4873f4fdf2c978d0573a2c4b"}
@@ -212,7 +227,7 @@ fn default_path(root: &Path, digests: &Value) -> Value {
         }
     }
     result["sampler"]["cursor"] = json!(result["sampler"]["draws"].as_u64().unwrap() % 312);
-    result["producers"] = ids;
+    result["producers"] = ids.clone();
     result["same_frame"] = json!(same_frame);
     result["configuration"] = config;
     result["same_rgb"] = json!(same_frame && different == 0);
@@ -223,6 +238,53 @@ fn default_path(root: &Path, digests: &Value) -> Value {
     });
     result["first_difference"] = first_difference;
     result["rgb8"] = json!({"bytes":cpp.len(), "different":different, "max_abs":max_abs});
+    result["decoder_diagnosis"] = json!({
+        "status": "blocked",
+        "input": decoder_input,
+        "cpp": {
+            "binary_sha256": ids["cpp"]["production_sha256"],
+            "decoder": "stb_image v2.30",
+            "source": [
+                {"path": "src/data/DataManager.cpp", "lines": "448-513", "role": "decode_rgb_into calls stbi_load with desired_channels=3 and copies decoded RGB bytes"},
+                {"path": "src/external/stb_image.h", "lines": "3505-3522", "role": "4:2:0 chroma upsample"},
+                {"path": "src/external/stb_image.h", "lines": "3657-3683", "role": "fixed-point YCbCr to RGB conversion"}
+            ],
+            "source_sha256": {
+                "src/data/DataManager.cpp": "0fc477eed254bdb237cf639909d0fc12647636bbc74da04d65a445477e981f47",
+                "src/external/stb_image.h": "cc6117a7370d197ee109111a14485027be27f0a870c7c1edbee5e1f7ed434607",
+                "src/external/stb_image_impl.cpp": "07ef54804972bbd57ef6f3068a605e67d464ca161288728abf19f4f88b75a2f4"
+            },
+            "output_sha256": digests["r7/cpp.rgb"]
+        },
+        "rust": {
+            "binary_sha256": ids["rust"]["production_sha256"],
+            "decoder": "image 0.25.10 -> zune-jpeg 0.5.15",
+            "source": [
+                {"path": "crates/spirula-io/src/image_probe.rs", "lines": "373-421,424-445,494-505", "role": "read bytes, image::load_from_memory, DynamicImage::into_rgb8, contiguous RGB output"},
+                {"path": "image-0.25.10/src/codecs/jpeg/decoder.rs", "lines": "28-40", "role": "image JPEG decoder constructs zune-jpeg"},
+                {"path": "zune-jpeg-0.5.15/src/upsampler/scalar.rs", "lines": "77-115", "role": "4:2:0 bilinear chroma upsample"},
+                {"path": "zune-jpeg-0.5.15/src/color_convert/scalar.rs", "lines": "81-128", "role": "fixed-point YCbCr to RGB conversion"}
+            ],
+            "source_sha256": {
+                "crates/spirula-io/src/image_probe.rs": "abcc558c438788deec0885344e2cd5f4cefba5faf049e178f334f76807a249f9",
+                "image-0.25.10/src/codecs/jpeg/decoder.rs": "135116b08028d03ba7481f7e704a461e239b01f960f576c1e70f48d7e9616569",
+                "zune-jpeg-0.5.15/src/upsampler/scalar.rs": "cc86288e29db2d6cbb25f5238f3064e3ad30179d0c1cfdab35d51fd54b074710",
+                "zune-jpeg-0.5.15/src/color_convert/scalar.rs": "daf7a7595775ce00bec28997330bc72f0fd3cd113d764cf742a7b502ca93c108"
+            },
+            "output_sha256": digests["r7/rust.rgb"]
+        },
+        "checks": {
+            "same_input_bytes": true,
+            "same_dimensions": true,
+            "same_channel_order": true,
+            "same_row_stride": true,
+            "same_orientation_transform": true,
+            "same_resize": true,
+            "first_difference_preserved": true
+        },
+        "cause": "decoder implementation split in JPEG 4:2:0 chroma upsampling and YCbCr-to-RGB fixed-point arithmetic",
+        "scope": "CPU first delivery only. This blocks GPU capture and S0/S1 pairing."
+    });
     result["scope"] = json!("CPU loader delivery before training consumption");
     result
 }

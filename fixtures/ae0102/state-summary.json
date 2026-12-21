@@ -1833,6 +1833,95 @@
       "resolved_sha256": "ac28bf189b0e0a25fe8b125f5dc96fc7680c38048b1bc7b6b419d7055c07d070",
       "unknown": 0
     },
+    "decoder_diagnosis": {
+      "cause": "decoder implementation split in JPEG 4:2:0 chroma upsampling and YCbCr-to-RGB fixed-point arithmetic",
+      "checks": {
+        "first_difference_preserved": true,
+        "same_channel_order": true,
+        "same_dimensions": true,
+        "same_input_bytes": true,
+        "same_orientation_transform": true,
+        "same_resize": true,
+        "same_row_stride": true
+      },
+      "cpp": {
+        "binary_sha256": "f4b8d435a5b3df19858dbdf0b2b7205411c1362e182aceb8d64d5586b0b2cb20",
+        "decoder": "stb_image v2.30",
+        "output_sha256": "a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748",
+        "source": [
+          {
+            "lines": "448-513",
+            "path": "src/data/DataManager.cpp",
+            "role": "decode_rgb_into calls stbi_load with desired_channels=3 and copies decoded RGB bytes"
+          },
+          {
+            "lines": "3505-3522",
+            "path": "src/external/stb_image.h",
+            "role": "4:2:0 chroma upsample"
+          },
+          {
+            "lines": "3657-3683",
+            "path": "src/external/stb_image.h",
+            "role": "fixed-point YCbCr to RGB conversion"
+          }
+        ],
+        "source_sha256": {
+          "src/data/DataManager.cpp": "0fc477eed254bdb237cf639909d0fc12647636bbc74da04d65a445477e981f47",
+          "src/external/stb_image.h": "cc6117a7370d197ee109111a14485027be27f0a870c7c1edbee5e1f7ed434607",
+          "src/external/stb_image_impl.cpp": "07ef54804972bbd57ef6f3068a605e67d464ca161288728abf19f4f88b75a2f4"
+        }
+      },
+      "input": {
+        "bytes": 434990,
+        "channel_order": "RGB interleaved",
+        "dimensions": [
+          979,
+          546
+        ],
+        "jpeg_components": 3,
+        "jpeg_sampling": "YCbCr 4:2:0 (SOF0 component sampling 2x2, 1x1, 1x1)",
+        "orientation_transform": "none",
+        "path": "r7/000240.jpg",
+        "resize": "none",
+        "row_stride": 2937,
+        "sha256": "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792"
+      },
+      "rust": {
+        "binary_sha256": "217e0385d51bb51ec45c93c7810c61a02417106f58796a317b86990061aa30ab",
+        "decoder": "image 0.25.10 -> zune-jpeg 0.5.15",
+        "output_sha256": "5fd99112c2f0f69994d5569cd6543dd7ef064f0fe38eafc42d682c3a485b142d",
+        "source": [
+          {
+            "lines": "373-421,424-445,494-505",
+            "path": "crates/spirula-io/src/image_probe.rs",
+            "role": "read bytes, image::load_from_memory, DynamicImage::into_rgb8, contiguous RGB output"
+          },
+          {
+            "lines": "28-40",
+            "path": "image-0.25.10/src/codecs/jpeg/decoder.rs",
+            "role": "image JPEG decoder constructs zune-jpeg"
+          },
+          {
+            "lines": "77-115",
+            "path": "zune-jpeg-0.5.15/src/upsampler/scalar.rs",
+            "role": "4:2:0 bilinear chroma upsample"
+          },
+          {
+            "lines": "81-128",
+            "path": "zune-jpeg-0.5.15/src/color_convert/scalar.rs",
+            "role": "fixed-point YCbCr to RGB conversion"
+          }
+        ],
+        "source_sha256": {
+          "crates/spirula-io/src/image_probe.rs": "abcc558c438788deec0885344e2cd5f4cefba5faf049e178f334f76807a249f9",
+          "image-0.25.10/src/codecs/jpeg/decoder.rs": "135116b08028d03ba7481f7e704a461e239b01f960f576c1e70f48d7e9616569",
+          "zune-jpeg-0.5.15/src/color_convert/scalar.rs": "daf7a7595775ce00bec28997330bc72f0fd3cd113d764cf742a7b502ca93c108",
+          "zune-jpeg-0.5.15/src/upsampler/scalar.rs": "cc86288e29db2d6cbb25f5238f3064e3ad30179d0c1cfdab35d51fd54b074710"
+        }
+      },
+      "scope": "CPU first delivery only. This blocks GPU capture and S0/S1 pairing.",
+      "status": "blocked"
+    },
     "default_plan_sha256": "8089f0c6a50cde1bcb2277622744b52d7effbbdd873b797bbca37d04e9b04ad7",
     "first_difference": {
       "byte_offset": 1,

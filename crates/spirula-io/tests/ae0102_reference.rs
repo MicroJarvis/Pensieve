@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use spirula_io::hash::sha256_hex;
 use std::collections::BTreeSet;
 use std::fs;
@@ -10,7 +10,7 @@ mod host;
 #[path = "../../../tools/ae0102/r7.rs"]
 mod r7;
 
-const R7_INDEX: &str = "5579ad4440e5e5fab21e39a1b6bf07eff7de3a62dae0bfefad1e974939f1f7a0";
+const R7_INDEX: &str = "0cee2060a91a36c23e26b4e2f013155fde9dfef4ddcf303538b48b28463e6c44";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
@@ -492,6 +492,32 @@ fn ae0102_host_receipt_and_delivery_boundary() {
     assert_eq!(current["same_rgb"], false);
     assert_eq!(current["rgb8"]["different"], 292361);
     assert_eq!(current["first_difference"]["byte_offset"], 1);
+    let decoder = &current["decoder_diagnosis"];
+    assert_eq!(decoder["status"], "blocked");
+    assert_eq!(
+        decoder["input"]["sha256"],
+        "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792"
+    );
+    assert_eq!(decoder["input"]["dimensions"], json!([979, 546]));
+    assert_eq!(decoder["input"]["channel_order"], "RGB interleaved");
+    assert_eq!(decoder["input"]["row_stride"], 2937);
+    assert_eq!(decoder["cpp"]["decoder"], "stb_image v2.30");
+    assert_eq!(
+        decoder["rust"]["decoder"],
+        "image 0.25.10 -> zune-jpeg 0.5.15"
+    );
+    for check in [
+        "same_input_bytes",
+        "same_dimensions",
+        "same_channel_order",
+        "same_row_stride",
+        "same_orientation_transform",
+        "same_resize",
+        "first_difference_preserved",
+    ] {
+        assert_eq!(decoder["checks"][check], true, "decoder check {check}");
+    }
+    assert!(decoder["cause"].as_str().unwrap().contains("4:2:0"));
     assert_eq!(current["sampler"]["ordered_frames"], 219);
     assert_eq!(current["sampler"]["draws"], 986);
     assert_eq!(current["sampler"]["cursor"], 50);
