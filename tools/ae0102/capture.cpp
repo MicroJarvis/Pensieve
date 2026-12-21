@@ -6,6 +6,8 @@
 #include "app/TrainerCore.cpp"
 #include "backend/api/BackendRuntime.h"
 #include "config/TrainConfigJson.h"
+#include "core/Sha256.h"
+#include "data/DataManager.cpp"
 #include "engine/Engine.h"
 #include "engine/EngineState.h"
 
@@ -115,11 +117,64 @@ static std::vector<float> copy_world(int64_t capacity, int sh_cells, bool gradie
     return rows;
 }
 
+static std::string json_string(const std::string& value) {
+    std::string out;
+    out.reserve(value.size() + 2);
+    out.push_back('"');
+    for (const unsigned char c : value) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                out += "\\u00";
+                const char* hex = "0123456789abcdef";
+                out.push_back(hex[c >> 4]);
+                out.push_back(hex[c & 0xf]);
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+struct ConsumedFrame {
+    int32_t frame_index = -1;
+    std::string frame_name;
+    std::string rgb_sha256;
+};
+
+static ConsumedFrame consumed_frame() {
+    if (!engine().dm || !engine().dm->_impl || !engine().dm->_impl->_last_train_step_held ||
+        engine().dm->_impl->_last_train_step_held->subs.size() != 1 ||
+        !engine().dm->_impl->_last_train_step_held->subs.front())
+        throw std::runtime_error("production sampler did not retain exactly one consumed batch");
+    const auto& batch = *engine().dm->_impl->_last_train_step_held->subs.front();
+    if (batch.indices.size() != 1 || batch.indices.front() < 0 ||
+        static_cast<size_t>(batch.indices.front()) >= engine().dm->_impl->_image_filenames.size() ||
+        batch.rgb_buffer.empty())
+        throw std::runtime_error("retained consumed batch lacks a single frame and RGB payload");
+    spirula::Sha256 sha;
+    sha.update(batch.rgb_buffer.data(), batch.rgb_buffer.size());
+    return {batch.indices.front(),
+            fs::path(engine().dm->_impl->_image_filenames[static_cast<size_t>(batch.indices.front())])
+                .filename().generic_string(),
+            sha.hex()};
+}
+
 static void write_json(const fs::path& path, const std::map<std::string, float>& losses,
-                       int64_t count, int step, const std::string& frame_sha) {
+                       int64_t count, int step, const ConsumedFrame& frame) {
     std::ofstream out(path);
     out << std::setprecision(17) << "{\"event\":\"on_step\",\"step\":" << step
-        << ",\"count\":" << count << ",\"frame_rgb_sha256\":\"" << frame_sha << "\",\"losses\":{";
+        << ",\"count\":" << count << ",\"frame_index\":" << frame.frame_index
+        << ",\"frame_id\":" << frame.frame_index << ",\"frame_name\":"
+        << json_string(frame.frame_name) << ",\"frame_rgb_sha256\":"
+        << json_string(frame.rgb_sha256) << ",\"losses\":{";
     bool first = true;
     for (const auto& [name, value] : losses) {
         if (!first) out << ',';
@@ -186,6 +241,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(session.engine_mutex);
             losses = session.train_step(0);
         }
+        const ConsumedFrame frame = consumed_frame();
         write_state("S1");
         auto s0 = fs::file_size(out / "cpp.S0");
         auto s1 = fs::file_size(out / "cpp.S1");
@@ -243,8 +299,8 @@ int main(int argc, char** argv) {
         std::ofstream opt(out / "cpp.optimizer", std::ios::binary);
         export_opt(opt);
         opt.close();
-        write_json(out / "cpp.loss", losses, count, 0, "");
-        write_json(out / "cpp.event", losses, count, 0, "");
+        write_json(out / "cpp.loss", losses, count, 0, frame);
+        write_json(out / "cpp.event", losses, count, 0, frame);
         return 0;
     } catch (const std::exception& e) {
         std::ofstream err("probe-error.txt"); err << e.what() << '\n';

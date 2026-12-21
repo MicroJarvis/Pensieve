@@ -10,10 +10,9 @@ fn native_update_fused_projection(@builtin(global_invocation_id) gid: vec3<u32>)
     let id = gid.x;
     if id >= word(0u) { return; }
     dim = word(2u);
-    let at = id * 48u;
-    let row = ModelRow(vec3<f32>(model_f(at), model_f(at+1u), model_f(at+2u)),
-        vec4<f32>(model_f(at+3u), model_f(at+4u), model_f(at+5u), model_f(at+6u)),
-        vec3<f32>(model_f(at+7u), model_f(at+8u), model_f(at+9u)), model_f(at+10u),
+    let row = ModelRow(vec3<f32>(model_f(model_word(id, 0u, dim)), model_f(model_word(id, 1u, dim)), model_f(model_word(id, 2u, dim))),
+        vec4<f32>(model_f(model_word(id, 3u, dim)), model_f(model_word(id, 4u, dim)), model_f(model_word(id, 5u, dim)), model_f(model_word(id, 6u, dim))),
+        vec3<f32>(model_f(model_word(id, 7u, dim)), model_f(model_word(id, 8u, dim)), model_f(model_word(id, 9u, dim))), model_f(model_word(id, 10u, dim)),
         vec3<f32>(model_f(model_word(id, 11u, dim)), model_f(model_word(id, 12u, dim)), model_f(model_word(id, 13u, dim))));
     let i = id * 16u;
     let cotangent = Adjoint(vec3<f32>(screen(i), screen(i+1u), screen(i+2u)), screen(i+3u),
