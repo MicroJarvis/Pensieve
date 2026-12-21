@@ -14,7 +14,7 @@ mkdir "$out/cpp" "$out/rust"
 "$probe/capture-rust" --check "$rust_config" "$dataset" "$out/rust"
 jq -e '.mode == "check" and .count == 136029 and .production_entry == "TrainerSession::setup_engine+train_step"' \
     "$out/cpp/cpp-interface.json" >/dev/null
-jq -e '.mode == "check" and .count == 136029 and .seed == 42 and .production_entry == "NativeModelOwnerStep::try_new+execute_gpu"' \
+jq -e '.mode == "check" and .count == 136029 and .seed == 42 and .production_entry == "NativeTrainingWorker::try_new+execute_step(Gpu)"' \
     "$out/rust/rust-interface.json" >/dev/null
 test ! -e "$out/cpp/cpp.S0" -a ! -e "$out/rust/rust.S0"
 echo 'production probe CPU/interface gate passed (GPU count 0)'
