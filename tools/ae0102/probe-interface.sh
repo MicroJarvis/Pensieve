@@ -28,11 +28,9 @@ case "$mode" in --check|--verify|--preflight) ;; *) exit 2 ;; esac
 [[ $probe = /* && $out = /* && $(cd "$r7" && pwd -P) == "$r7" ]] || exit 2
 if [[ $mode == --check && ( -e $out || -L $out ) ]]; then exit 2; fi
 verify_originals "$r7" "$lock" || exit 1
-dataset=$(resolve_dataset "$config" "$launch") || exit 1
+mapping=$(input_mapping "$r7") || exit 1
+dataset=$(jq -er '.dataset_realpath' <<< "$mapping")
 if [[ $# == 5 && $4 != "$dataset" ]]; then exit 2; fi
-cmp "$(jq -er '.rust[5]' "$launch")" "$r7/input-config.json"
-( cd "$dataset" && shasum -a 256 -c "$r7/truck.sha256" >/dev/null )
-cmp "$dataset/images/000240.jpg" "$r7/000240.jpg"
 test "$(cat "$probe/cpp.source")" = '1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a e9c21062730752b832ee7434a0c8a36f4583ecf4'
 source_id=$(git log -1 --format='%H %T')
 test "$source_id" = "$(cat "$probe/rust.source")"
@@ -48,18 +46,20 @@ for name in capture-cpp capture-rust cpp.inputs rust.source cpp.source; do
     grep -Fxq "$(sha "$probe/$name")  $probe/$name" "$probe/build.sha256"
 done
 if [[ $mode == --preflight ]]; then exit 0; fi
+inputs=("$probe/build.sha256" "$launch" "$config" "$lock" "$r7"/{truck.sha256,input-config.json,000240.jpg})
 if [[ $mode == --check ]]; then
     mkdir "$out"
-    shasum -a 256 "$probe/build.sha256" "$launch" "$config" "$lock" > "$out/inputs.sha256"
+    printf '%s\n' "$mapping" > "$out/input-mapping.json"
+    shasum -a 256 "${inputs[@]}" > "$out/inputs.sha256"
 else
-    shasum -a 256 "$probe/build.sha256" "$launch" "$config" "$lock" | cmp - "$out/inputs.sha256"
+    cmp "$out/input-mapping.json" - <<< "$mapping"
+    shasum -a 256 "${inputs[@]}" | cmp - "$out/inputs.sha256"
 fi
 for side in cpp rust; do
     base=$out/$side/$side
     if [[ $mode == --check ]]; then
-        input=$launch
-        if [[ $side == cpp ]]; then input=$r7/config.json; fi
-        echo "Running $side --check"
+        input=$(jq -er --arg side "$side" '.probe_inputs[$side][0]' <<< "$mapping")
+        echo "Running $side --check $input $dataset $out/$side"
         env -i HOME=/Users/tfjiang PATH=/usr/bin:/bin LC_ALL=C \
             "$probe/capture-$side" --check "$input" "$dataset" "$out/$side"
     fi
@@ -68,13 +68,14 @@ for side in cpp rust; do
     # Archived Rust RGB predates the decoder repair. Pin both sides to C++ bytes.
     cmp "$base.rgb" "$r7/cpp.rgb"
     jq -e --slurpfile prior "$r7/$side-sampler.json" --slurpfile rust "$r7/rust-sampler.json" \
-        --arg sha "$(sha "$base.rgb")" --arg side "$side" '
+        --arg sha "$(sha "$base.rgb")" --arg side "$side" --arg dataset "$dataset" '
         . as $live | $prior[0] as $ref | $rust[0] as $mapping |
         ($mapping.frames[] | select(.index == $mapping.delivered)) as $frame |
         .mode == "check" and .count == 136029 and has("requested_seed") and .requested_seed == null and
         .seed == 42 and .draws == 986 and (.order | length) == 219 and
         all($ref | keys[]; $live[.] == $ref[.]) and
         .issued == .order[0] and .completed == .issued and .delivered == .completed and
+        .dataset == $dataset and .frame_path == ($dataset + "/images/" + $frame.name) and
         .frame_contract_check == {frame_index:.delivered,frame_id:$frame.image_id,frame_name:$frame.name,
             frame_width:$frame.size[0],frame_height:$frame.size[1],frame_rgb_sha256:$sha} and
         (if $side == "cpp" then .dequeued == .issued and .cursor == 50 and .workers == 1 and .prefetch == 4 and

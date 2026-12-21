@@ -195,6 +195,8 @@ static ConsumedFrame observe_delivery(DataManager& loader, const spirula::Traine
     if (!(replay == impl._rng)) throw std::runtime_error("unmapped MT state");
     file << std::setprecision(17) << "{\"mode\":\"" << (capture ? "capture" : "check")
          << "\",\"production_entry\":\"TrainerSession::training_data_config\",\"count\":" << ds.points.num()
+         << ",\"dataset\":" << json_string(session.cfg.data)
+         << ",\"frame_path\":" << json_string(impl._image_filenames.at(slot))
          << ",\"requested_seed\":null,\"seed\":" << impl._cfg.seed << ",\"draws\":" << draws
          << ",\"cursor\":" << impl._rng.__i_ << ",\"mt64\":\"" << impl._rng << "\",\"issued\":" << first_issue
          << ",\"dequeued\":" << first_dequeue << ",\"completed\":" << first_complete << ",\"delivered\":" << slot

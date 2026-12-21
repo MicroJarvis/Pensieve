@@ -233,6 +233,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         interface["completed"] = json!(completed);
         interface["delivered"] = json!(consumed);
         interface["image_id"] = json!(frame.image_id);
+        interface["dataset"] = json!(dataset);
+        interface["frame_path"] = json!(frame.path);
         interface["frame_contract_check"] = json!({"frame_index":frame.frame_index,"frame_id":frame.image_id,
             "frame_name":meta.name,"frame_width":frame.width,"frame_height":frame.height,"frame_rgb_sha256":sha256_hex(&frame.rgb)});
         fs::write(out.join("rust.rgb"), frame.rgb)?;

@@ -38,8 +38,14 @@ bash tools/ae0102/regress-interface.sh "$WORK/build" "$WORK/interface" "$WORK/ne
 The gate compares the entire external manifest to the versioned lock before
 checking every file, including the three base evidence records. It requires
 `config.data`, `launch.cpp[4]` and `launch.rust[3]` to identify the same dataset,
-then verifies the Truck inventory, JPEG and Rust input config. Legacy arguments
-must match those paths exactly. Only the probes create their child directories.
+then resolves the external physical Truck directory against the R7 relative
+inventory. The gate rebuilds the inventory in byte order, excluding only the
+top-level logs directory. It rejects links, missing or extra inputs and changed
+bytes. It compares the delivered JPEG source and the config at `launch.rust[5]`
+with the R7 copies. `input-mapping.json` records every relative path, physical
+path, digest and both probe inputs. Offline verification regenerates the map
+and checks the loader frame paths in both receipts. Legacy arguments must
+match those paths exactly. Only the probes create their child directories.
 Each result is checked before proceeding. The two index spaces meet at the
 COLMAP image ID and filename. Both decoded payloads must match the pinned C++
 bytes. Append `--verify` to the interface command to check saved files offline.
