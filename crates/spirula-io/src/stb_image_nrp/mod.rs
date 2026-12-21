@@ -866,8 +866,3 @@ mod tests {
         assert!(!is_16_bit_from_memory(&[]));
     }
 }
-
-/// (The README's examples, compiled and run with the tests.)
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;

@@ -47,15 +47,7 @@
   "default_path_gate": {
     "controlled_seed42": "diagnostic only",
     "cpp_first_frame": "000240.jpg",
-    "first_difference": {
-      "byte_offset": 1,
-      "channel": 1,
-      "cpp": 121,
-      "field": "RGB8",
-      "rust": 122,
-      "x": 0,
-      "y": 0
-    },
+    "first_difference": null,
     "gpu_count": 0,
     "rust_first_frame": "000240.jpg",
     "seed_policy": "fresh production training defaults to 42",

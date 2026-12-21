@@ -10,7 +10,7 @@ mod host;
 #[path = "../../../tools/ae0102/r7.rs"]
 mod r7;
 
-const R7_INDEX: &str = "0cee2060a91a36c23e26b4e2f013155fde9dfef4ddcf303538b48b28463e6c44";
+const R7_INDEX: &str = "fff5d7b09fe028183df200ade12cbead127f83b478a58594ba5fb22653e89b27";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
@@ -358,9 +358,7 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
     assert_eq!(evidence["checks"].as_array().unwrap().len(), 24);
     assert!(evidence["checks"].as_array().unwrap().iter().all(|check| {
         match check["name"].as_str().unwrap() {
-            "decoded_rgb8" | "paired_step" => {
-                check["status"] == "blocked" && check["value"] != check["expected"]
-            }
+            "paired_step" => check["status"] == "blocked" && check["value"] != check["expected"],
             _ => check["status"] == "pass" && check["value"] == check["expected"],
         }
     }));
@@ -487,13 +485,18 @@ fn ae0102_host_receipt_and_delivery_boundary() {
     assert_eq!(current["camera_projection"].as_array().unwrap().len(), 30);
     assert_eq!(current["configuration"]["fields"], 251);
     assert_eq!(current["configuration"]["resolved_differences"], 0);
-    assert_eq!(current["status"], "blocked");
+    assert_eq!(current["status"], "pass");
     assert_eq!(current["same_frame"], true);
-    assert_eq!(current["same_rgb"], false);
-    assert_eq!(current["rgb8"]["different"], 292361);
-    assert_eq!(current["first_difference"]["byte_offset"], 1);
+    assert_eq!(current["same_rgb"], true);
+    assert_eq!(current["rgb8"]["different"], 0);
+    assert!(current["first_difference"].is_null());
+    assert_eq!(current["rgb8"]["historical"]["different"], 292361);
+    assert_eq!(
+        current["rgb8"]["historical"]["first_difference"]["byte_offset"],
+        1
+    );
     let decoder = &current["decoder_diagnosis"];
-    assert_eq!(decoder["status"], "blocked");
+    assert_eq!(decoder["status"], "pass");
     assert_eq!(
         decoder["input"]["sha256"],
         "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792"
@@ -504,7 +507,7 @@ fn ae0102_host_receipt_and_delivery_boundary() {
     assert_eq!(decoder["cpp"]["decoder"], "stb_image v2.30");
     assert_eq!(
         decoder["rust"]["decoder"],
-        "image 0.25.10 -> zune-jpeg 0.5.15"
+        "stb_image_nrp scalar port verified against stb_image v2.30"
     );
     for check in [
         "same_input_bytes",
@@ -514,10 +517,23 @@ fn ae0102_host_receipt_and_delivery_boundary() {
         "same_orientation_transform",
         "same_resize",
         "first_difference_preserved",
+        "aligned_bytewise_equal",
     ] {
         assert_eq!(decoder["checks"][check], true, "decoder check {check}");
     }
-    assert!(decoder["cause"].as_str().unwrap().contains("4:2:0"));
+    assert!(decoder["cause"].as_str().unwrap().contains("stb_image"));
+    assert_eq!(
+        current["producers"]["rust"]["aligned"]["commit"],
+        "957f51bb867986fb0e1e752cbf42a3eb233e7dee"
+    );
+    assert_eq!(
+        current["producers"]["rust"]["aligned"]["tree"],
+        "08deb2c0a165652dc47ea10d8f652b7c3f449ae1"
+    );
+    assert_eq!(
+        current["producers"]["rust"]["aligned"]["production_sha256"],
+        "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356"
+    );
     assert_eq!(current["sampler"]["ordered_frames"], 219);
     assert_eq!(current["sampler"]["draws"], 986);
     assert_eq!(current["sampler"]["cursor"], 50);

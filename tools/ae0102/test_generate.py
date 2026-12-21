@@ -114,19 +114,21 @@ class GenerateRuntimeComparisonTests(unittest.TestCase):
 
 
 
-    def test_r7_default_path_aligns_seed_and_frame_but_blocks_rgb(self):
+    def test_r7_default_path_aligns_seed_frame_and_rgb(self):
         state = json.loads((WORKSPACE / "fixtures/ae0102/state-summary.json").read_text())
         default = state["default_path"]
-        self.assertEqual(default["status"], "blocked")
+        self.assertEqual(default["status"], "pass")
         self.assertTrue(default["same_frame"])
-        self.assertFalse(default["same_rgb"])
+        self.assertTrue(default["same_rgb"])
         self.assertEqual(default["producers"]["cpp"]["resolved_seed"], 42)
         self.assertEqual(default["producers"]["rust"]["resolved_seed"], 42)
         self.assertEqual(default["sampler"]["cpp_delivered"]["name"], "000240.jpg")
         self.assertEqual(default["sampler"]["rust_delivered"]["name"], "000240.jpg")
-        self.assertEqual(default["first_difference"]["byte_offset"], 1)
-        self.assertEqual(default["first_difference"]["cpp"], 121)
-        self.assertEqual(default["first_difference"]["rust"], 122)
+        self.assertIsNone(default["first_difference"])
+        self.assertEqual(default["rgb8"]["different"], 0)
+        self.assertEqual(default["rgb8"]["historical"]["first_difference"]["byte_offset"], 1)
+        self.assertEqual(default["rgb8"]["historical"]["first_difference"]["cpp"], 121)
+        self.assertEqual(default["rgb8"]["historical"]["first_difference"]["rust"], 122)
         evidence = json.loads((WORKSPACE / "fixtures/ae0102/recomputation-evidence.json").read_text())
         self.assertEqual(evidence["result"], "blocked")
         self.assertEqual(evidence["default_path"]["gpu_count"], 0)

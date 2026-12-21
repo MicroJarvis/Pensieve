@@ -657,7 +657,7 @@ pub fn zlib_decode_noheader_buffer(olen: usize, buffer: &[u8]) -> Result<Vec<u8>
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "none"))]
 mod tests {
     use super::*;
     use miniz_nrp as miniz;

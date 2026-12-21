@@ -18,9 +18,10 @@ const STATE: &str = "state-summary.json";
 const R6: &str = "dc4bc93824563f42e5eb1187788578148d073bcd";
 const CPP: &str = "1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a";
 const RUST: &str = "27ac1850fba95678e228175fc4fbe2146b09869c";
-const ALIGNED_RUST_COMMIT: &str = "38325d996c5bd3f0cc3ffa6a5b0f4d276d55aeaa";
-const ALIGNED_RUST_TREE: &str = "pending-decoder-repair-tree";
-const ALIGNED_RUST_BINARY: &str = "e988785673d65bc588e275415f2d68bd01085956a1c1ed501cc28b3f385644ba";
+const ALIGNED_RUST_COMMIT: &str = "957f51bb867986fb0e1e752cbf42a3eb233e7dee";
+const ALIGNED_RUST_TREE: &str = "08deb2c0a165652dc47ea10d8f652b7c3f449ae1";
+const ALIGNED_RUST_BINARY: &str =
+    "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356";
 type Bundle = BTreeMap<String, Vec<u8>>;
 
 fn stable_lock_sha256() -> String {
@@ -317,9 +318,9 @@ fn default_path(root: &Path, digests: &Value) -> Value {
                 {"path": "crates/spirula-io/src/stb_image_nrp/mod.rs", "lines": "1-873", "role": "stb_image-compatible memory loader and requested RGB channel conversion"}
             ],
             "source_sha256": {
-                "crates/spirula-io/src/image_probe.rs": "92546bd36a36cb168f4dd2734412ea360f9d99a727f1f92603406acdc785ec59",
-                "crates/spirula-io/src/stb_image_nrp/jpeg.rs": "pending-source-hash",
-                "crates/spirula-io/src/stb_image_nrp/mod.rs": "pending-source-hash"
+                "crates/spirula-io/src/image_probe.rs": "f60010d5925821de2369f952c1edc2f7a25ccad7da293c9f8b7731e675faa248",
+                "crates/spirula-io/src/stb_image_nrp/jpeg.rs": "5f3ceafcc22fe38ba204e4d6f5c7f0522190bf032575828da892f82a62dec61b",
+                "crates/spirula-io/src/stb_image_nrp/mod.rs": "0b42e451765d37e62bbc19cf163d1aefbb200249e3efe2021b2e6adbabb1ca6e"
             },
             "output_sha256": spirula_io::hash::sha256_hex(&aligned_rust),
             "historical_output_sha256": digests["r7/rust.rgb"]

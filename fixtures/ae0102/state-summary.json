@@ -1834,8 +1834,9 @@
       "unknown": 0
     },
     "decoder_diagnosis": {
-      "cause": "decoder implementation split in JPEG 4:2:0 chroma upsampling and YCbCr-to-RGB fixed-point arithmetic",
+      "cause": "Rust production JPEG decoder now follows the stb_image-compatible scalar path",
       "checks": {
+        "aligned_bytewise_equal": true,
         "first_difference_preserved": true,
         "same_channel_order": true,
         "same_dimensions": true,
@@ -1887,51 +1888,38 @@
         "sha256": "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792"
       },
       "rust": {
-        "binary_sha256": "217e0385d51bb51ec45c93c7810c61a02417106f58796a317b86990061aa30ab",
-        "decoder": "image 0.25.10 -> zune-jpeg 0.5.15",
-        "output_sha256": "5fd99112c2f0f69994d5569cd6543dd7ef064f0fe38eafc42d682c3a485b142d",
+        "binary_sha256": "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356",
+        "decoder": "stb_image_nrp scalar port verified against stb_image v2.30",
+        "historical_output_sha256": "5fd99112c2f0f69994d5569cd6543dd7ef064f0fe38eafc42d682c3a485b142d",
+        "output_sha256": "a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748",
         "source": [
           {
-            "lines": "373-421,424-445,494-505",
+            "lines": "400-447",
             "path": "crates/spirula-io/src/image_probe.rs",
-            "role": "read bytes, image::load_from_memory, DynamicImage::into_rgb8, contiguous RGB output"
+            "role": "routes JPEG bytes through the stb_image-compatible scalar decoder and validates dimensions"
           },
           {
-            "lines": "28-40",
-            "path": "image-0.25.10/src/codecs/jpeg/decoder.rs",
-            "role": "image JPEG decoder constructs zune-jpeg"
+            "lines": "1-2062",
+            "path": "crates/spirula-io/src/stb_image_nrp/jpeg.rs",
+            "role": "JPEG entropy decode, chroma upsample, IDCT and YCbCr-to-RGB scalar arithmetic"
           },
           {
-            "lines": "77-115",
-            "path": "zune-jpeg-0.5.15/src/upsampler/scalar.rs",
-            "role": "4:2:0 bilinear chroma upsample"
-          },
-          {
-            "lines": "81-128",
-            "path": "zune-jpeg-0.5.15/src/color_convert/scalar.rs",
-            "role": "fixed-point YCbCr to RGB conversion"
+            "lines": "1-873",
+            "path": "crates/spirula-io/src/stb_image_nrp/mod.rs",
+            "role": "stb_image-compatible memory loader and requested RGB channel conversion"
           }
         ],
         "source_sha256": {
-          "crates/spirula-io/src/image_probe.rs": "abcc558c438788deec0885344e2cd5f4cefba5faf049e178f334f76807a249f9",
-          "image-0.25.10/src/codecs/jpeg/decoder.rs": "135116b08028d03ba7481f7e704a461e239b01f960f576c1e70f48d7e9616569",
-          "zune-jpeg-0.5.15/src/color_convert/scalar.rs": "daf7a7595775ce00bec28997330bc72f0fd3cd113d764cf742a7b502ca93c108",
-          "zune-jpeg-0.5.15/src/upsampler/scalar.rs": "cc86288e29db2d6cbb25f5238f3064e3ad30179d0c1cfdab35d51fd54b074710"
+          "crates/spirula-io/src/image_probe.rs": "f60010d5925821de2369f952c1edc2f7a25ccad7da293c9f8b7731e675faa248",
+          "crates/spirula-io/src/stb_image_nrp/jpeg.rs": "5f3ceafcc22fe38ba204e4d6f5c7f0522190bf032575828da892f82a62dec61b",
+          "crates/spirula-io/src/stb_image_nrp/mod.rs": "0b42e451765d37e62bbc19cf163d1aefbb200249e3efe2021b2e6adbabb1ca6e"
         }
       },
-      "scope": "CPU first delivery only. This blocks GPU capture and S0/S1 pairing.",
-      "status": "blocked"
+      "scope": "CPU first delivery only. S0/S1 pairing remains separately blocked until step artifacts exist.",
+      "status": "pass"
     },
     "default_plan_sha256": "8089f0c6a50cde1bcb2277622744b52d7effbbdd873b797bbca37d04e9b04ad7",
-    "first_difference": {
-      "byte_offset": 1,
-      "channel": 1,
-      "cpp": 121,
-      "field": "RGB8",
-      "rust": 122,
-      "x": 0,
-      "y": 0
-    },
+    "first_difference": null,
     "initial_model": {
       "count": 136029,
       "fields": {
@@ -2311,6 +2299,14 @@
         "tree": "e9c21062730752b832ee7434a0c8a36f4583ecf4"
       },
       "rust": {
+        "aligned": {
+          "commit": "957f51bb867986fb0e1e752cbf42a3eb233e7dee",
+          "input_sha256": "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792",
+          "output_sha256": "a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748",
+          "production_sha256": "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356",
+          "scope": "CPU JPEG decode through the Rust stb_image-compatible production path",
+          "tree": "08deb2c0a165652dc47ea10d8f652b7c3f449ae1"
+        },
         "argv": [
           "/Users/tfjiang/Projects/ae0102-r7/host-build/release/spirula",
           "train",
@@ -2331,6 +2327,12 @@
         "completed": 239,
         "delivered": 239,
         "draws": 986,
+        "historical": {
+          "commit": "27ac1850fba95678e228175fc4fbe2146b09869c",
+          "output_sha256": "5fd99112c2f0f69994d5569cd6543dd7ef064f0fe38eafc42d682c3a485b142d",
+          "production_sha256": "217e0385d51bb51ec45c93c7810c61a02417106f58796a317b86990061aa30ab",
+          "scope": "R7 archived decoder output before stb_image alignment"
+        },
         "host_sha256": "822694664c741f203caef6004755866c32c713f696a0ce0776b4eb7b920fd5b1",
         "issued": 239,
         "order_head": [
@@ -2348,12 +2350,28 @@
       }
     },
     "rgb8": {
+      "aligned_sha256": "a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748",
       "bytes": 1603602,
-      "different": 292361,
-      "max_abs": 4
+      "different": 0,
+      "historical": {
+        "bytes_cpp": 1603602,
+        "bytes_rust": 1603602,
+        "different": 292361,
+        "first_difference": {
+          "byte_offset": 1,
+          "channel": 1,
+          "cpp": 121,
+          "field": "RGB8",
+          "rust": 122,
+          "x": 0,
+          "y": 0
+        },
+        "max_abs": 4
+      },
+      "max_abs": 0
     },
     "same_frame": true,
-    "same_rgb": false,
+    "same_rgb": true,
     "sampler": {
       "cpp_delivered": {
         "image_id": 240,
@@ -2444,7 +2462,7 @@
       "seed": 42
     },
     "scope": "CPU loader delivery before training consumption",
-    "status": "blocked"
+    "status": "pass"
   },
   "gpu_execution": "not run by AE-01/02",
   "historical_scope": "receipt, sampler, initial_model, observations and camera_projection are R5. step_0 and step_1 are single historical C16/T07 records. Only default_path contains R7 observations.",
@@ -2788,15 +2806,7 @@
   },
   "paired_step": {
     "controlled": "R5 seed override is diagnostic only",
-    "default": {
-      "byte_offset": 1,
-      "channel": 1,
-      "cpp": 121,
-      "field": "RGB8",
-      "rust": 122,
-      "x": 0,
-      "y": 0
-    },
+    "default": null,
     "missing": [
       "r7/cpp.S0",
       "r7/cpp.S1",

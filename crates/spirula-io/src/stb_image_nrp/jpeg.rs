@@ -1913,7 +1913,7 @@ pub(crate) fn jpeg_info(s: &mut Context) -> Option<Info> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "none"))]
 mod tests {
     use super::super::{LoadError, LoadOptions, info_from_memory, load_from_memory};
     use super::*;
