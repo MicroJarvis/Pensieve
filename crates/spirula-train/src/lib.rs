@@ -227,8 +227,8 @@ pub use formal_native_admission::{
     configured_native_refinement_active,
 };
 pub use native_model_owner_step::{
-    NATIVE_MODEL_OWNER_STEP_CONTRACT, NativeFixedViewBounds, NativeFixedViewEval,
-    NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
+    NATIVE_MODEL_OWNER_STEP_CONTRACT, NativeFirstDelivery, NativeFixedViewBounds,
+    NativeFixedViewEval, NativeModelOwnerBudgets, NativeModelOwnerStep, NativeModelOwnerStepResult,
     NativeOwnerDeficitSnapshot, NativeRawRasterScore, ResidentFallbackReason,
     admit_native_model_owner_config,
 };

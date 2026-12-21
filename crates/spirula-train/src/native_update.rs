@@ -65,6 +65,11 @@ pub struct NativeFp32UpdateConfig {
     pub screen_penalty: f32,
 }
 impl NativeFp32UpdateConfig {
+    /// Uncorrected powers used in the two Adam bias denominators.
+    pub fn beta_powers(age: i32) -> [f32; 2] {
+        [B1.powf(age as f32), B2.powf(age as f32)]
+    }
+
     pub(crate) fn validate_color_extent(
         self,
         model: &ReferenceSplatModel,
@@ -89,6 +94,7 @@ impl NativeFp32UpdateConfig {
         Ok(())
     }
     pub(crate) fn values(self) -> [f32; 23] {
+        let [beta1, beta2] = Self::beta_powers(self.scalar_step);
         [
             self.lr_means,
             self.lr_quats,
@@ -110,8 +116,8 @@ impl NativeFp32UpdateConfig {
             self.sh_reg,
             self.max_screen_size,
             self.screen_penalty,
-            1.0 - B1.powf(self.scalar_step as f32),
-            1.0 - B2.powf(self.scalar_step as f32),
+            1.0 - beta1,
+            1.0 - beta2,
             0.0,
         ]
     }

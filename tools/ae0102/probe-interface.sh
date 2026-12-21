@@ -39,10 +39,12 @@ test -z "$changes"
 for file in build.sha256 cpp.inputs; do
     shasum -a 256 -c "$probe/$file" >/dev/null
 done
-for src in capture.cpp capture.rs probe-interface.sh probe-identity.sh build-host.sh regress-interface.sh r7-originals.sha256; do
+for src in capture.cpp capture.rs probe-interface.sh probe-identity.sh build-host.sh regress-interface.sh r7-originals.sha256 \
+           build-observers.sh step-validator.rs paired.rs first-step.sh review-cpu.sh regress-entry.sh regress-r7.sh; do
     cmp "tools/ae0102/$src" "$probe/source/tools/ae0102/$src"
 done
-for name in capture-cpp capture-rust cpp.inputs rust.source cpp.source; do
+for name in capture-cpp capture-rust step-validator step-contract cpp.inputs rust.source cpp.source; do
+    test "$(realpath "$probe/$name")" = "$probe/$name"
     grep -Fxq "$(sha "$probe/$name")  $probe/$name" "$probe/build.sha256"
 done
 if [[ $mode == --preflight ]]; then exit 0; fi

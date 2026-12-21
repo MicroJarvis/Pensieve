@@ -277,11 +277,24 @@ impl NativeModelOwnerBudgets {
     }
 }
 
+/// Payload and effective coefficients of an explicitly observed single-view update.
+/// The loader allocation moves to the caller only after commit.
+#[derive(Clone, Debug)]
+pub struct NativeFirstDelivery {
+    pub frame: LoadedRgbFrame,
+    pub weighted_rgb: f64,
+    pub weighted_ssim: f64,
+    pub mean_ssim: f64,
+    pub update: crate::NativeFp32UpdateConfig,
+    pub queued_projection: bool,
+}
+
 /// Result of one successfully committed native owner step.
 #[derive(Clone, Debug)]
 pub struct NativeModelOwnerStepResult {
     pub contract: &'static str,
     pub loss_value: f64,
+    pub first_delivery: Option<NativeFirstDelivery>,
     /// First view, retained for compatibility. All sources are in `frame_indices`.
     pub frame_index: usize,
     pub frame_indices: Vec<usize>,
@@ -324,6 +337,7 @@ pub struct NativeModelOwnerStep {
     sampler_host_peak: u64,
     trace: SamplerTraceBoundary,
     sink: BoundedSamplerTraceSink,
+    pub(crate) observe_first_delivery: bool,
     budgets: NativeModelOwnerBudgets,
     background: crate::formal_native_admission::NativeTrainingBackground,
     target_rgb: NativeRgb8Target,
@@ -1562,6 +1576,7 @@ impl NativeModelOwnerStep {
             sampler_host_peak: sampler_bound,
             trace,
             sink,
+            observe_first_delivery: false,
             budgets,
             background,
             target_rgb,
@@ -1947,6 +1962,14 @@ impl NativeModelOwnerStep {
 
     pub fn committed_trace_steps(&self) -> u64 {
         self.trace.committed_step()
+    }
+    pub fn sampler_trace(&self) -> &BoundedSamplerTraceSink {
+        &self.sink
+    }
+
+    /// Resident users must materialize the optimizer before reading host storage.
+    pub fn level1_storage(&self) -> Option<&Level1QuantStorage> {
+        self.quant_storage.as_ref()
     }
     pub fn dataset(&self) -> &ParsedDataset {
         self.loader.dataset()
@@ -2381,6 +2404,14 @@ impl NativeModelOwnerStep {
         Ok(NativeModelOwnerStepResult {
             contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
             loss_value: run.loss,
+            first_delivery: run.observation.map(|observation| NativeFirstDelivery {
+                frame,
+                weighted_rgb: observation.terms.weighted_rgb,
+                weighted_ssim: observation.terms.weighted_ssim,
+                mean_ssim: observation.terms.mean_ssim,
+                update: observation.update,
+                queued_projection: observation.queued_projection,
+            }),
             frame_index: frame_id,
             frame_indices: issued,
             frame_width,
@@ -2810,6 +2841,7 @@ impl NativeModelOwnerStep {
         Ok(NativeModelOwnerStepResult {
             contract: NATIVE_MODEL_OWNER_STEP_CONTRACT,
             loss_value: loss,
+            first_delivery: None,
             frame_index: issued[0],
             frame_indices: issued,
             frame_width,
@@ -3257,6 +3289,12 @@ impl NativeModelOwnerStep {
             }
             Ok(StepOutputs {
                 loss: stage.loss,
+                observation: (self.observe_first_delivery && schedule.step.logical_step == 0)
+                    .then_some(StepObservation {
+                        terms: stage.pixel_terms,
+                        update,
+                        queued_projection: stage.queued_projection.is_some(),
+                    }),
                 active_sh: stage.active_sh,
                 raw_score_map: stage.raw_score_map,
                 raw_score: stage.raw_score,
@@ -3822,6 +3860,7 @@ impl NativeModelOwnerStep {
         let mut fused_raw_score = None;
         let mut device_radii = None;
         let mut deferred_loss = None;
+        let pixel_terms;
         let (loss_value, grad, radii, update_host, raw_map, raw_score, raster) = if let Some(ctx) =
             ctx
         {
@@ -4505,6 +4544,7 @@ impl NativeModelOwnerStep {
                     &mut host_left,
                     cancel,
                 )?;
+                pixel_terms = PixelTerms::from(&loss);
                 (
                     loss.value,
                     grad,
@@ -4902,6 +4942,7 @@ impl NativeModelOwnerStep {
                     &mut host_left,
                     cancel,
                 )?;
+                pixel_terms = PixelTerms::from(&loss);
                 (
                     loss.value,
                     grad,
@@ -4934,6 +4975,7 @@ impl NativeModelOwnerStep {
             device_radii,
             update_host,
             loss: loss_value,
+            pixel_terms,
             deferred_loss,
             active_sh: step_schedule.active_sh,
             raw_score_map: raw_map,
@@ -5148,6 +5190,28 @@ fn run_owner_update(
     }
 }
 
+struct PixelTerms {
+    weighted_rgb: f64,
+    weighted_ssim: f64,
+    mean_ssim: f64,
+}
+
+impl From<&crate::NativeDefaultLossOutput> for PixelTerms {
+    fn from(loss: &crate::NativeDefaultLossOutput) -> Self {
+        Self {
+            weighted_rgb: loss.rgb_value,
+            weighted_ssim: loss.ssim_value,
+            mean_ssim: loss.mean_ssim,
+        }
+    }
+}
+
+struct StepObservation {
+    terms: PixelTerms,
+    update: crate::NativeFp32UpdateConfig,
+    queued_projection: bool,
+}
+
 struct FrameAdjoints {
     grad: spirula_render::NativeModelGradients,
     queued_colors: Option<Vec<spirula_render::EncodedViewColorChunk>>,
@@ -5156,6 +5220,7 @@ struct FrameAdjoints {
     device_radii: Option<spirula_render::EncodedProjectionRadii>,
     update_host: u64,
     loss: f64,
+    pixel_terms: PixelTerms,
     deferred_loss: Option<crate::gpu_pixel_adjoint::DeferredPixelLoss>,
     active_sh: i32,
     raw_score_map: Option<Vec<f32>>,
@@ -5168,6 +5233,7 @@ struct FrameAdjoints {
 
 struct StepOutputs {
     loss: f64,
+    observation: Option<StepObservation>,
     active_sh: i32,
     raw_score_map: Option<Vec<f32>>,
     raw_score: crate::ResolvedRawScoreMap,

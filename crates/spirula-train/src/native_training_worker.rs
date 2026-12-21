@@ -95,6 +95,11 @@ impl NativeTrainingWorker {
         self.resident_enabled = true;
     }
 
+    /// Return the first committed B1 payload and reject automatic backend retries.
+    pub fn observe_first_delivery(&mut self) {
+        self.owner.observe_first_delivery = true;
+    }
+
     /// Why the latest GPU step bypassed residency, when residency was enabled.
     pub fn resident_fallback_reason(&self) -> Option<ResidentFallbackReason> {
         self.resident_fallback_reason
@@ -206,7 +211,10 @@ impl NativeTrainingWorker {
                         .owner
                         .execute_resident_gpu(&mut self.resident, gpu, cancel)
                     {
-                        Err(error) if is_refinement_budget_error(&error) => {
+                        Err(error)
+                            if !self.owner.observe_first_delivery
+                                && is_refinement_budget_error(&error) =>
+                        {
                             self.resident_fallback_reason =
                                 Some(ResidentFallbackReason::RequiresStagedRefinement);
                             self.materialize_gpu_optimizer(gpu, cancel)?;

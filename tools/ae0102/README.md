@@ -20,7 +20,7 @@ Set `AE0102_ORIGINALS` to the extracted originals and `SPIRULA_FIXTURES` to the 
 
 ## R7 CPU interface review
 
-The review binaries accept only `--check`. C++ uses the independently restored
+The CPU delivery mode is `--check`. C++ uses the independently restored
 candidate `1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a`. Both checks consume one
 default B1 delivery and exit before device initialization or training. The gate
 requires a clean checkout at the exact Rust build commit and tree.
@@ -50,3 +50,42 @@ Each result is checked before proceeding. The two index spaces meet at the
 COLMAP image ID and filename. Both decoded payloads must match the pinned C++
 bytes. Append `--verify` to the interface command to check saved files offline.
 The negative suite uses private copies and never repeats a delivery.
+
+## Controlled first step
+
+For a fresh review, build in `$WORK/build` as above, then run the following
+CPU suite once. It includes both delivery checks and their negative suite.
+
+```sh
+bash tools/ae0102/review-cpu.sh "$WORK"
+bash tools/ae0102/regress-entry.sh "$WORK"
+```
+
+Both native entry points check their own executable path and the embedded
+gate digest. The gate replays both CPU receipts, verifies the input inventory,
+the clean build and its source identity, then matches every prerequisite
+status, log and binary against `cpu.sha256`. Direct `--preflight` stops here.
+The independent reviewer signs `review.sha256` covering the CPU receipt
+and the direct entry rejection results with SSH namespace
+`ae0102-r7-first-step` and principal `item-122`. The verifier reads the separate
+trust file at `ae0102-r7/review/allowed_signers` and detached `review.sha256.sig`.
+`--review` checks that signature and exits before device setup. Missing trust
+or approval blocks the device path. Review the unsigned workspace privately
+before signing, including the entry rejection log.
+
+The signed mode requires a clean environment (only HOME, PATH and LC_ALL)
+and claims a fresh attempt once. Rust admission requires the
+completed C++ record to pass independent readback. The probes stage raw
+measurements and storage beside the six per-side records under `attempt/`.
+The runtime reader binds the actual probe hashes, source commits, trees and
+CPU receipt, and reuses the archival paired comparator with its original
+limits. The archival replay continues to require separately locked originals.
+
+The C++ build replaces two host objects in the probe link to read the
+current device reductions before asynchronous display and the initialized
+FPBO storage before the age increment. Rust retains the committed loader
+payload on request and records the effective update and weighted loss terms.
+Both readers preserve ages, 16-bit non-SH moments, 8-bit SH moments, 16-bit SH
+values and bounds in native order. The validator decodes them again, checks
+the single-scale RGB L1 and SSIM decomposition, computes signed S1 minus S0
+in source row order and binds the event to the five artifact hashes.

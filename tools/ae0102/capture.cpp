@@ -1,6 +1,10 @@
 // Link the candidate TrainerCore and engine. The private DataManager copy adds
 // read-only taps at issue, worker dequeue and ready publication.
 #include <atomic>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <r7-build.h>
 static std::atomic<int> first_issue{-1}, first_dequeue{-1}, first_complete{-1};
 #include "app/TrainerCore.h"
 #include "backend/api/BackendRuntime.h"
@@ -72,48 +76,7 @@ static void write_rows(const fs::path& path, const std::vector<uint64_t>& ids,
         put(&dc[static_cast<size_t>(i) * 3], 3);
         put(&sh[static_cast<size_t>(i) * sh_width], sh_width);
     }
-}
-
-template <typename T>
-static std::vector<float> read_device(const T& value, size_t count) {
-    std::vector<float> out(count);
-    if (count != 0 && value.data_ptr() != nullptr)
-        backend::memcpy_sync(out.data(), value.data_ptr(), count * sizeof(float),
-                             backend::MemcpyKind::DeviceToHost);
-    return out;
-}
-
-static std::vector<float> copy_world(int64_t capacity, int sh_cells, bool gradients) {
-    const int sh_width = sh_cells * 3;
-    std::vector<float> means(static_cast<size_t>(capacity) * 3);
-    std::vector<float> quats(static_cast<size_t>(capacity) * 4);
-    std::vector<float> scales(static_cast<size_t>(capacity) * 3);
-    std::vector<float> opacities(static_cast<size_t>(capacity));
-    std::vector<float> dc(static_cast<size_t>(capacity) * 3);
-    std::vector<float> sh(static_cast<size_t>(capacity) * sh_width);
-    auto tv = [](void* ptr, std::vector<int64_t> shape) -> TorchTensorView {
-        return {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)), sizeof(float), std::move(shape)};
-    };
-    if (gradients) {
-        engine_copy_grads_to_host(tv(means.data(), {capacity, 3}), tv(quats.data(), {capacity, 4}),
-                                  tv(scales.data(), {capacity, 3}), tv(opacities.data(), {capacity, 1}),
-                                  tv(dc.data(), {capacity, 3}), tv(sh.data(), {capacity, sh_cells, 3}));
-    } else {
-        engine_copy_splats_to_host(tv(means.data(), {capacity, 3}), tv(quats.data(), {capacity, 4}),
-                                   tv(scales.data(), {capacity, 3}), tv(opacities.data(), {capacity, 1}),
-                                   tv(dc.data(), {capacity, 3}), tv(sh.data(), {capacity, sh_cells, 3}));
-    }
-    std::vector<float> rows;
-    rows.reserve(static_cast<size_t>(capacity) * (14 + sh_width));
-    for (int64_t i = 0; i < capacity; ++i) {
-        rows.insert(rows.end(), &means[static_cast<size_t>(i) * 3], &means[static_cast<size_t>(i + 1) * 3]);
-        rows.insert(rows.end(), &quats[static_cast<size_t>(i) * 4], &quats[static_cast<size_t>(i + 1) * 4]);
-        rows.insert(rows.end(), &scales[static_cast<size_t>(i) * 3], &scales[static_cast<size_t>(i + 1) * 3]);
-        rows.push_back(opacities[static_cast<size_t>(i)]);
-        rows.insert(rows.end(), &dc[static_cast<size_t>(i) * 3], &dc[static_cast<size_t>(i + 1) * 3]);
-        rows.insert(rows.end(), &sh[static_cast<size_t>(i) * sh_width], &sh[static_cast<size_t>(i + 1) * sh_width]);
-    }
-    return rows;
+    out.close();
 }
 
 static std::string json_string(const std::string& value) {
@@ -244,29 +207,205 @@ static void check_first_delivery(spirula::TrainerSession& session, const fs::pat
     observe_delivery(loader, session, out, false);
 }
 
-static void write_json(const fs::path& path, const std::map<std::string, float>& losses,
-                       int64_t count, int step, const ConsumedFrame& frame) {
-    std::ofstream out(path);
-    out << std::setprecision(17) << "{\"event\":\"on_step\",\"step\":" << step
-        << ",\"count\":" << count << ",\"frame_index\":" << frame.frame_index
-        << ",\"frame_id\":" << frame.image_id << ",\"frame_name\":"
-        << json_string(frame.frame_name) << ",\"frame_rgb_sha256\":"
-        << json_string(frame.rgb_sha256) << ",\"losses\":{";
-    bool first = true;
-    for (const auto& [name, value] : losses) {
-        if (!first) out << ',';
-        first = false;
-        out << '"' << name << "\":" << value;
-    }
-    out << "}}\n";
+// The public progress readout is one iteration late. The isolated build taps
+// the two current device scalars at issue, without changing gradients or weights.
+static struct {
+    fs::path out;
+    OptimConfig rates;
+    int updates = 0, losses = 0, similarities = 0;
+    float weighted_rgb, ssim, rgb_weight, ssim_weight;
+    std::vector<float> before;
+} observed;
+
+template <class T>
+static std::vector<T> download(const T* ptr, size_t count) {
+    if (!ptr || !count) throw std::runtime_error("missing device storage");
+    std::vector<T> data(count);
+    backend::memcpy_sync(data.data(), ptr, count * sizeof(T), backend::MemcpyKind::DeviceToHost);
+    return data;
 }
 
-int main(int argc, char** argv) {
+void r7_ssim(const float* scalar) {
+    if (++observed.similarities != 1) throw std::runtime_error("unexpected SSIM count");
+    observed.ssim = download(scalar, 1).front();
+}
+
+void r7_loss(const float* rgb, const float* weights, int length, float ssim, int scales, bool mask) {
+    if (++observed.losses != 1 || scales != 1 || mask || ssim != 0.2f)
+        throw std::runtime_error("unexpected R7 reduction");
+    for (int i = 0; i < length; ++i) {
+        if (weights[i] != (i == (int)LossWeightIndex::RgbSupL1 ? 0.8f : 0.0f))
+            throw std::runtime_error("unexpected active loss term");
+    }
+    observed.rgb_weight = weights[(int)LossWeightIndex::RgbSupL1];
+    observed.ssim_weight = ssim;
+    observed.weighted_rgb = download(rgb, 1).front();
+}
+
+// Save active packed cells and bounds in native order. SH uses entire
+// 256-splat blocks, paired and transposed exactly as in core/Tensor.h.
+template <class Storage, class Decode>
+static void unpack(const Storage& q, size_t count, int width, bool sh,
+                   std::ofstream& raw, Decode decode) {
+    const size_t blocks = (count + 255) / 256;
+    const size_t cells = sh ? sh_fpbo_cells(count, 15) : count * width;
+    if (!q.initialized() || q.n_cells < (int64_t)cells || q.n_bounds < (int64_t)blocks)
+        throw std::runtime_error("incomplete FPBO storage");
+    auto bytes = download(q.packed_ptr(), cells * Storage::kBytesPerCell);
+    auto bounds = download(q.bounds_ptr(), blocks);
+    raw.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    raw.write(reinterpret_cast<const char*>(bounds.data()), blocks * sizeof(bounds[0]));
+    const auto address = sh_quant_addr(15, 0);
+    for (size_t i = 0; i < count; ++i) {
+        for (int j = 0; j < width; ++j) {
+            auto cell = sh ? address.cell(address.base(i), j) : i * width + j;
+            decode(i, j, bytes.data(), cell, bounds[i / 256]);
+        }
+    }
+}
+
+static std::vector<float> moments(int age, size_t count, std::ofstream& raw) {
+    const auto& opt = engine().optim;
+    if (!opt.fused_state_active || !opt.use_per_splat_bias_correction ||
+        opt.sh_optim_bits != 8 || opt.non_sh_optim_bits != 16 || engine().world.sh_value_bits != 16)
+        throw std::runtime_error("unexpected FPBO codec");
+    auto ages = download(opt.bias_correction_steps.data_ptr(), count);
+    if (!std::all_of(ages.begin(), ages.end(), [age](int a) { return a == age; }))
+        throw std::runtime_error("inconsistent per-splat optimizer ages");
+    raw.write(reinterpret_cast<const char*>(ages.data()), ages.size() * sizeof(int32_t));
+    std::vector<float> rows(count * 118);
+    auto attr = [&](const auto& q, int offset, int width) {
+        using Codec = std::decay_t<decltype(q)>;
+        unpack(q, count, width, offset == 14, raw, [&](size_t i, int j, auto p, auto cell, float4 bounds) {
+            const auto pair = Codec::decode_g1g2(p, cell, bounds);
+            if (!std::isfinite(pair.x) || !std::isfinite(pair.y) || pair.y < 0 ||
+                (age == 0 && (pair.x != 0 || pair.y != 0)))
+                throw std::runtime_error("invalid Adam state");
+            rows[118*i + offset + j] = pair.x;
+            rows[118*i + 59 + offset + j] = pair.y;
+        });
+    };
+    attr(opt.means_quant_state_fpbo, 0, 3);
+    attr(opt.quats_quant_state_fpbo, 3, 4);
+    attr(opt.scales_quant_state_fpbo, 7, 3);
+    attr(opt.opacities_quant_state_fpbo, 10, 1);
+    attr(opt.features_dc_quant_state_fpbo, 11, 3);
+    attr(opt.sh_quant_state_fpbo, 14, 45);
+    return rows;
+}
+
+static std::ofstream binary(const fs::path& path) {
+    std::ofstream stream(path, std::ios::binary);
+    stream.exceptions(std::ios::failbit | std::ios::badbit);
+    return stream;
+}
+
+static void world(const std::vector<uint64_t>& ids, const char* name, std::ofstream& raw) {
+    size_t count = ids.size();
+    const auto& w = engine().world;
+    auto field = [count](const auto& attr, size_t width) {
+        return download(reinterpret_cast<const float*>(attr.data_ptr()), count * width);
+    };
+    std::vector<float> sh(count * 45);
+    unpack(w.features_sh_quant16_fpbo, count, 45, true, raw,
+        [&](size_t i, int j, auto p, auto cell, float2 bounds) {
+            sh[i*45+j] = QuantizedTensor<16, 256>::decode_v(p, cell, bounds);
+        });
+    write_rows(observed.out / name, ids, field(w.means, 3), field(w.quats, 4),
+               field(w.scales, 3), field(w.opacities, 1), field(w.features_dc, 3), sh, count, 45);
+}
+
+static std::vector<uint64_t> active_ids;
+void r7_before_update(int step, const OptimConfig& cfg) {
+    if (step || ++observed.updates != 1 || !cfg.use_fused_proj_bwd_optim || cfg.split_batch ||
+        cfg.quantization_level != 1 || active_ids.size() != engine().cur_num_splats)
+        throw std::runtime_error("unexpected FPBO boundary");
+    observed.rates = cfg;
+    auto raw = binary(observed.out / "cpp.packed0");
+    observed.before = moments(0, active_ids.size(), raw);
+    world(active_ids, "cpp.S0", raw);
+    raw.close();
+    if (spirula::sha256_file((observed.out / "cpp.S0").string()) !=
+        spirula::sha256_file((fs::path(R7_BUILD).parent_path() / "interface/cpp/cpp.bin").string()))
+        throw std::runtime_error("initial state differs from CPU");
+}
+
+static void finish_step(const ConsumedFrame& frame, int step, int completed, int iterations) {
+    if (observed.updates != 1 || observed.losses != 1 || observed.similarities != 1 ||
+        engine().cur_num_splats != active_ids.size()) throw std::runtime_error("incomplete first step");
+    auto raw = binary(observed.out / "cpp.packed1");
+    auto after = moments(completed, active_ids.size(), raw);
+    world(active_ids, "cpp.S1", raw);
+    raw.close();
+    auto opt = binary(observed.out / "cpp.optimizer");
+    for (size_t i = 0; i < active_ids.size(); ++i) {
+        opt.write(reinterpret_cast<const char*>(&active_ids[i]), 8);
+        opt.write(reinterpret_cast<const char*>(&observed.before[118*i]), 118*4);
+        opt.write(reinterpret_cast<const char*>(&after[118*i]), 118*4);
+    }
+    opt.close();
+    const auto& cfg = observed.rates;
+    const double weighted_ssim = observed.ssim_weight * (1.0 - observed.ssim);
+    auto file = binary(observed.out / "cpp.measurement");
+    file << std::setprecision(17) << "{\"event\":\"on_step\",\"step\":" << step
+         << ",\"commit_count\":" << completed << ",\"iterations\":" << iterations
+         << ",\"count\":" << active_ids.size() << ",\"optimizer_age\":" << completed
+         << ",\"image_id\":" << frame.image_id << ",\"rgb\":" << json_string(frame.rgb_sha256)
+         << ",\"rates\":{\"means\":" << cfg.lr_means << ",\"rotation\":" << cfg.lr_quats
+         << ",\"scale\":" << cfg.lr_scales << ",\"opacity\":" << cfg.lr_opacities
+         << ",\"dc\":" << cfg.lr_features_dc << ",\"sh\":" << cfg.lr_features_sh
+         << ",\"beta1_power\":" << std::pow(kFpboBeta1, completed)
+         << ",\"beta2_power\":" << std::pow(kFpboBeta2, completed)
+         << "},\"loss\":{\"rgb_l1\":" << double(observed.weighted_rgb) / observed.rgb_weight
+         << ",\"ssim\":" << observed.ssim << ",\"one_minus_ssim\":" << 1.0 - observed.ssim
+         << ",\"weighted_rgb\":" << observed.weighted_rgb << ",\"weighted_ssim\":" << weighted_ssim
+         << ",\"total\":" << observed.weighted_rgb + weighted_ssim << "}}\n";
+    file.close();
+}
+
+static void run_checked(std::vector<std::string> command) {
+    std::vector<char*> args;
+    for (auto& arg : command) args.push_back(arg.data());
+    args.push_back(nullptr);
+    char path[] = "PATH=/usr/bin:/bin:/opt/homebrew/bin";
+    char home[] = "HOME=/Users/tfjiang";
+    char locale[] = "LC_ALL=C";
+    char* env[] = {path, home, locale, nullptr};
+    pid_t pid;
+    int status;
+    if (posix_spawn(&pid, args.front(), nullptr, nullptr, args.data(), env) ||
+        waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status))
+        throw std::runtime_error("R7 gate rejected");
+}
+
+static void authorize(char** argv) {
+    char image[PATH_MAX];
+    uint32_t size = sizeof(image);
+    const std::string gate = R7_REPO "/tools/ae0102/first-step.sh";
+    if (_NSGetExecutablePath(image, &size) || spirula::sha256_file(gate) != R7_GATE_SHA)
+        throw std::runtime_error("untrusted R7 executable or gate");
+    run_checked({"/bin/bash", gate, R7_REPO, R7_BUILD, argv[1], "cpp",
+                 fs::canonical(image).string(), argv[2], argv[3], argv[4]});
+}
+
+int main(int argc, char** argv, char** env) {
     try {
-        // Only CPU delivery is admitted during independent review.
-        if (argc != 5 || std::string(argv[1]) != "--check")
-            return 2;
-        const bool capture = std::string(argv[1]) == "--capture";
+        if (argc != 5) return 2;
+        const std::string mode = argv[1];
+        const bool capture = mode == "--capture";
+        if (capture) {
+            for (; *env; ++env) {
+                const std::string entry(*env);
+                const auto key = entry.substr(0, entry.find('='));
+                if (key != "HOME" && key != "PATH" && key != "LC_ALL")
+                    throw std::runtime_error("expected clean R7 process environment");
+            }
+        }
+        if (mode != "--check") {
+            if (!capture && mode != "--preflight" && mode != "--review") return 2;
+            authorize(argv);
+            if (!capture) return 0;
+        }
         const fs::path config_path = argv[2], dataset = argv[3], out = argv[4];
         if (spirula::sha256_file(config_path.string()) != "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a")
             throw std::runtime_error("untrusted R7 C++ config");
@@ -295,31 +434,11 @@ int main(int argc, char** argv) {
         session.setup_engine();
         if (!engine().dm) throw std::runtime_error("missing production loader");
         check_route(engine().dm->_impl->_cfg);
-        const int64_t capacity = engine_get_max_num_splats();
-        const int64_t count = engine_get_cur_num_splats();
-        const int sh_cells = engine_get_num_sh();
-        const int sh_width = sh_cells * 3;
-        if (count != static_cast<int64_t>(ids.size()) || sh_cells != 15)
+        if (engine_get_cur_num_splats() != ids.size() || engine_get_num_sh() != 15)
             throw std::runtime_error("production model identity mismatch");
-        auto write_state = [&](const char* name) {
-            auto rows = copy_world(capacity, sh_cells, false);
-            std::vector<uint64_t> active(ids.begin(), ids.begin() + count);
-            std::vector<float> means(static_cast<size_t>(capacity) * 3), quats(static_cast<size_t>(capacity) * 4),
-                scales(static_cast<size_t>(capacity) * 3), opacities(static_cast<size_t>(capacity)), dc(static_cast<size_t>(capacity) * 3),
-                sh(static_cast<size_t>(capacity) * sh_width);
-            size_t p = 0;
-            for (int64_t i = 0; i < capacity; ++i) {
-                std::copy_n(&rows[static_cast<size_t>(i) * (14 + sh_width)], 3, &means[static_cast<size_t>(i) * 3]); p += 3;
-                std::copy_n(&rows[static_cast<size_t>(i) * (14 + sh_width) + 3], 4, &quats[static_cast<size_t>(i) * 4]);
-                std::copy_n(&rows[static_cast<size_t>(i) * (14 + sh_width) + 7], 3, &scales[static_cast<size_t>(i) * 3]);
-                opacities[static_cast<size_t>(i)] = rows[static_cast<size_t>(i) * (14 + sh_width) + 10];
-                std::copy_n(&rows[static_cast<size_t>(i) * (14 + sh_width) + 11], 3, &dc[static_cast<size_t>(i) * 3]);
-                std::copy_n(&rows[static_cast<size_t>(i) * (14 + sh_width) + 14], sh_width, &sh[static_cast<size_t>(i) * sh_width]);
-            }
-            write_rows(out / (std::string("cpp.") + name), active, means, quats, scales, opacities, dc, sh, count, sh_width);
-        };
-        write_state("S0");
-        std::map<std::string, float> losses;
+        observed.out = out;
+        active_ids = ids;
+        int step = -1, iterations = 0;
         spirula::TrainerCallbacks callbacks;
         int completed = 0;
         callbacks.on_step = [&](const spirula::TrainerProgress& progress) {
@@ -327,70 +446,14 @@ int main(int argc, char** argv) {
             session.stop_requested.store(true);
             if (++completed != 1 || progress.step != 0 || session.cur_step.load() != 1 || progress.total_steps != 30000)
                 throw std::runtime_error("unexpected optimizer boundary");
-            losses = progress.losses;
+            step = progress.step;
+            iterations = progress.total_steps;
         };
         session.train(callbacks);
         if (completed != 1) throw std::runtime_error("missing production callback");
         const auto frame = observe_delivery(*engine().dm, session, out, true);
-        write_state("S1");
-        auto s0 = fs::file_size(out / "cpp.S0");
-        auto s1 = fs::file_size(out / "cpp.S1");
-        if (s0 != s1) throw std::runtime_error("S0/S1 row sizes differ");
-        std::ifstream a(out / "cpp.S0", std::ios::binary), b(out / "cpp.S1", std::ios::binary);
-        std::ofstream d(out / "cpp.delta", std::ios::binary);
-        std::vector<char> ba(8 + (14 + sh_width) * sizeof(float)), bb(ba.size());
-        while (a.read(ba.data(), ba.size()) && b.read(bb.data(), bb.size())) {
-            d.write(ba.data(), 8);
-            const float* x = reinterpret_cast<const float*>(ba.data() + 8);
-            const float* y = reinterpret_cast<const float*>(bb.data() + 8);
-            for (size_t i = 0; i < 14 + static_cast<size_t>(sh_width); ++i) {
-                const float value = y[i] - x[i];
-                d.write(reinterpret_cast<const char*>(&value), sizeof value);
-            }
-        }
-        // The optimizer export is direct production-device state, with exact
-        // pre-step zero moments followed by the post-step m/v rows.
-        auto optimizer_rows = [&](bool second) {
-            const auto& o = engine().optim;
-            const auto& means = second ? o.g2_means : o.g1_means;
-            const auto& quats = second ? o.g2_quats : o.g1_quats;
-            const auto& scales = second ? o.g2_scales : o.g1_scales;
-            const auto& opacities = second ? o.g2_opacities : o.g1_opacities;
-            const auto& dc = second ? o.g2_features_dc : o.g1_features_dc;
-            const auto& sh = second ? o.g2_features_sh : o.g1_features_sh;
-            std::vector<float> m = read_device(means, static_cast<size_t>(count) * 3);
-            std::vector<float> q = read_device(quats, static_cast<size_t>(count) * 4);
-            std::vector<float> s = read_device(scales, static_cast<size_t>(count) * 3);
-            std::vector<float> a = read_device(opacities, static_cast<size_t>(count));
-            std::vector<float> c = read_device(dc, static_cast<size_t>(count) * 3);
-            std::vector<float> h = read_device(sh, static_cast<size_t>(count) * sh_width);
-            std::vector<float> rows;
-            rows.reserve(static_cast<size_t>(count) * (14 + sh_width));
-            for (int64_t i = 0; i < count; ++i) {
-                rows.insert(rows.end(), &m[static_cast<size_t>(i) * 3], &m[static_cast<size_t>(i + 1) * 3]);
-                rows.insert(rows.end(), &q[static_cast<size_t>(i) * 4], &q[static_cast<size_t>(i + 1) * 4]);
-                rows.insert(rows.end(), &s[static_cast<size_t>(i) * 3], &s[static_cast<size_t>(i + 1) * 3]);
-                rows.push_back(a[static_cast<size_t>(i)]);
-                rows.insert(rows.end(), &c[static_cast<size_t>(i) * 3], &c[static_cast<size_t>(i + 1) * 3]);
-                rows.insert(rows.end(), &h[static_cast<size_t>(i) * sh_width], &h[static_cast<size_t>(i + 1) * sh_width]);
-            }
-            return rows;
-        };
-        auto export_opt = [&](std::ofstream& dst) {
-            const auto m = optimizer_rows(false), v = optimizer_rows(true);
-            for (int64_t i = 0; i < count; ++i) {
-                const uint64_t id = ids[static_cast<size_t>(i)]; dst.write(reinterpret_cast<const char*>(&id), 8);
-                std::vector<float> zero(2 * (14 + sh_width), 0.0f);
-                dst.write(reinterpret_cast<const char*>(zero.data()), zero.size() * sizeof(float));
-                dst.write(reinterpret_cast<const char*>(&m[static_cast<size_t>(i) * (14 + sh_width)]), (14 + sh_width) * sizeof(float));
-                dst.write(reinterpret_cast<const char*>(&v[static_cast<size_t>(i) * (14 + sh_width)]), (14 + sh_width) * sizeof(float));
-            }
-        };
-        std::ofstream opt(out / "cpp.optimizer", std::ios::binary);
-        export_opt(opt);
-        opt.close();
-        write_json(out / "cpp.loss", losses, count, 0, frame);
-        write_json(out / "cpp.event", losses, count, 0, frame);
+        finish_step(frame, step, completed, iterations);
+        run_checked({R7_BUILD "/step-validator", "finish-cpp", fs::path(R7_BUILD).parent_path().string()});
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

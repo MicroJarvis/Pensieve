@@ -1,5 +1,5 @@
 //! Independent Rust production probe. It owns the same native model owner and
-//! sampler used by the application. This review build accepts only `--check`.
+//! sampler used by the application. The production entry requires the reviewed CPU receipt.
 use serde_json::{Value, json};
 use spirula_application::ConfiguredNativeTrainRequest;
 use spirula_cli::{CliAction, TrainMode, parse_args};
@@ -147,6 +147,99 @@ fn rows(
     Ok(())
 }
 
+type ProbeResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn authorize(mode: &str, input: &Path, dataset: &Path, out: &Path) -> ProbeResult<()> {
+    let gate = Path::new(env!("R7_REPO")).join("tools/ae0102/first-step.sh");
+    if sha256_hex(&fs::read(&gate)?) != env!("R7_GATE_SHA") {
+        return Err("untrusted R7 gate".into());
+    }
+    let status = std::process::Command::new("/bin/bash")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
+        .env("HOME", "/Users/tfjiang")
+        .env("LC_ALL", "C")
+        .arg(gate)
+        .args([env!("R7_REPO"), env!("R7_BUILD"), mode, "rust"])
+        .arg(std::env::current_exe()?.canonicalize()?)
+        .args([input, dataset, out])
+        .status()?;
+    if !status.success() {
+        return Err("R7 gate rejected".into());
+    }
+    Ok(())
+}
+
+// Archive the same active packed cells as the C++ FPBO reader. Decode with the
+// native codec, never the transient pre-quantization FP32 working rows.
+fn snapshot(
+    owner: &NativeModelOwnerStep,
+    age: i32,
+    out: &Path,
+    values: &mut [f32],
+) -> ProbeResult<Vec<f32>> {
+    use spirula_train::NonShAdamAttr::*;
+    let storage = owner.level1_storage().ok_or("missing q1 storage")?;
+    let layout = storage.layout();
+    let count = layout.count;
+    if count != 136029 || layout.cells_per_splat != 45 || values.len() != count * 59 {
+        return Err("unexpected packed layout".into());
+    }
+    let mut raw = BufWriter::new(File::create_new(out.join(format!("rust.packed{age}")))?);
+    let blocks = count.div_ceil(256);
+    let cells = blocks * 256 * 46;
+    let ages = &owner.lifecycle().steps()[..count];
+    for actual in ages {
+        if *actual != age {
+            return Err("unexpected optimizer age".into());
+        }
+        raw.write_all(&actual.to_le_bytes())?;
+    }
+    let mut rows = vec![0.0; 118 * count];
+    let mut offset = 0;
+    for (attr, width) in [
+        (Means, 3),
+        (Quats, 4),
+        (Scales, 3),
+        (Opacities, 1),
+        (FeaturesDc, 3),
+    ] {
+        let (bytes, bounds) = storage.non_sh_adam_storage(attr);
+        raw.write_all(&bytes[..count * width * 4])?;
+        for x in bounds[..blocks].iter().flatten() {
+            raw.write_all(&x.to_le_bytes())?;
+        }
+        for (i, row) in rows.chunks_exact_mut(118).enumerate() {
+            for j in 0..width {
+                (row[offset + j], row[59 + offset + j]) =
+                    storage.decode_non_sh_adam_g1g2(attr, i, j)?;
+            }
+        }
+        offset += width;
+    }
+    raw.write_all(&storage.sh_adam_packed()[..2 * cells])?;
+    for x in storage.sh_adam_bounds()[..blocks].iter().flatten() {
+        raw.write_all(&x.to_le_bytes())?;
+    }
+    raw.write_all(&storage.sh_value_packed()[..2 * cells])?;
+    for x in storage.sh_value_bounds()[..blocks].iter().flatten() {
+        raw.write_all(&x.to_le_bytes())?;
+    }
+    raw.flush()?;
+    for (i, row) in rows.chunks_exact_mut(118).enumerate() {
+        for j in 0..45 {
+            (row[14 + j], row[73 + j]) = storage.decode_sh_adam_g1g2(i, j)?;
+            values[59 * i + 14 + j] = storage.decode_sh_value_cell(i, j)?;
+        }
+        if row.iter().any(|x| !x.is_finite() || age == 0 && *x != 0.0)
+            || row[59..].iter().any(|x| *x < 0.0)
+        {
+            return Err("invalid packed moments".into());
+        }
+    }
+    Ok(rows)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let mode = args
@@ -158,7 +251,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dataset = PathBuf::from(args.next().ok_or("missing dataset")?);
     let out = PathBuf::from(args.next().ok_or("missing output")?);
     if mode != "--check" {
-        return Err("CPU review requires --check".into());
+        if !matches!(mode.as_str(), "--preflight" | "--review" | "--capture") {
+            return Err("invalid mode".into());
+        }
+        if args.next().is_some() {
+            return Err("extra probe arguments".into());
+        }
+        if mode == "--capture"
+            && std::env::vars_os()
+                .any(|(key, _)| !matches!(key.to_str(), Some("HOME" | "PATH" | "LC_ALL")))
+        {
+            return Err("expected clean R7 process environment".into());
+        }
+        authorize(&mode, &config_path, &dataset, &out)?;
+        if mode != "--capture" {
+            return Ok(());
+        }
     }
     if args.next().is_some() {
         return Err("extra probe arguments".into());
@@ -245,12 +353,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
-    serde_json::to_writer_pretty(
-        File::create_new(out.join("rust-interface.json"))?,
-        &interface,
-    )?;
+    let iterations = owner.plan().resolved.iterations;
+    let step = owner.peek_next_training_schedule(&cancel)?.step;
+    let weights = owner.loss_weights();
+    if width != 59
+        || step.split_batch
+        || !step.use_fused_proj_bwd_optim
+        || !step.use_per_splat_bias_correction
+        || step.quantization_level != 1
+        || step.logical_step != 0
+        || weights.rgb.rgb_l1 != 0.8
+        || weights.ssim_lambda != 0.2
+    {
+        return Err("unexpected step config".into());
+    }
+    let mut s0 = s0;
+    let before = snapshot(owner, 0, &out, &mut s0)?;
     rows(&out.join("rust.S0"), &ids, &s0, width)?;
+    let build = Path::new(env!("R7_BUILD"));
+    let work = build.parent().ok_or("missing build root")?;
+    if fs::read(out.join("rust.S0"))? != fs::read(work.join("interface/rust/rust.bin"))? {
+        return Err("initial state differs from CPU".into());
+    }
     let context = context.as_mut().ok_or("missing GPU context")?;
+    worker.observe_first_delivery();
     worker.enable_gpu_optimizer_residency();
     worker.enable_deferred_optimizer_publication();
     let result = worker.execute_step(
@@ -259,64 +385,119 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
         &cancel,
     )?;
+    let observed = result.first_delivery.ok_or("missing first delivery")?;
+    let frame = observed.frame;
+    let rgb = sha256_hex(&frame.rgb);
     if result.frame_indices != [slot]
-        || result.frame_width != meta.width
-        || result.frame_height != meta.height
+        || frame.frame_index != slot
+        || frame.image_id != meta.image_id
+        || frame.path != meta.path
+        || frame.width != meta.width
+        || frame.height != meta.height
+        || frame.rgb.len() != frame.width as usize * frame.height as usize * 3
+        || result
+            .frame_rgb_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            != rgb
     {
-        return Err("committed frame differs from issue".into());
+        return Err("committed payload mismatch".into());
     }
+    let trace = worker.owner().sampler_trace().to_vec();
+    let [
+        SamplerTraceEvent::Issued {
+            logical_step: 0,
+            epoch: 0,
+            cursor_before: 0,
+            frame_ids,
+            divisor: 1,
+            ..
+        },
+        SamplerTraceEvent::Completed {
+            logical_step: 0,
+            frame_id: completed,
+            ..
+        },
+        SamplerTraceEvent::Consumed {
+            logical_step: 0,
+            frame_id: consumed,
+            ..
+        },
+        SamplerTraceEvent::CommittedSuccess {
+            logical_step: 0,
+            epoch: 0,
+            cursor_after: 1,
+            frame_ids: committed,
+        },
+    ] = trace.as_slice()
+    else {
+        return Err("incomplete committed B1 trace".into());
+    };
+    if frame_ids != &[slot]
+        || committed != frame_ids
+        || *completed != slot
+        || *consumed != slot
+        || worker.committed_steps() != 1
+    {
+        return Err("trace differs from first delivery".into());
+    }
+    interface["dataset"] = json!(dataset);
+    interface["frame_path"] = json!(frame.path);
+    interface["issued"] = json!(frame_ids[0]);
+    interface["completed"] = json!(completed);
+    interface["delivered"] = json!(consumed);
+    interface["committed"] = json!(committed[0]);
+    interface["image_id"] = json!(frame.image_id);
+    interface["queued_projection"] = json!(observed.queued_projection);
+    interface["frame_contract_check"] = json!({"frame_index":frame.frame_index,"frame_id":frame.image_id,
+        "frame_name":meta.name,"frame_width":frame.width,"frame_height":frame.height,"frame_rgb_sha256":rgb});
+    fs::write(out.join("rust.rgb"), frame.rgb)?;
+    serde_json::to_writer_pretty(
+        File::create_new(out.join("rust-interface.json"))?,
+        &interface,
+    )?;
     worker.materialize_gpu_optimizer(context, &cancel)?;
-    let (_, s1) = flatten(worker.owner());
-    rows(&out.join("rust.S1"), &ids, &s1, width)?;
-    let mut delta = Vec::with_capacity(s1.len());
-    for (after, before) in s1.iter().zip(&s0) {
-        delta.push(after - before);
+    let (post_ids, mut s1) = flatten(worker.owner());
+    if ids != post_ids {
+        return Err("active source rows changed".into());
     }
-    rows(&out.join("rust.delta"), &ids, &delta, width)?;
-    let first = worker.owner().lifecycle().optimizer().first();
-    let second = worker.owner().lifecycle().optimizer().second();
-    let mut opt = BufWriter::new(File::create(out.join("rust.optimizer"))?);
-    let zero = vec![0.0_f32; width];
-    let d = width;
+    let age = result.lifecycle_logical_step;
+    if age != 1 {
+        return Err("unexpected logical step".into());
+    }
+    let after = snapshot(worker.owner(), age, &out, &mut s1)?;
+    rows(&out.join("rust.S1"), &ids, &s1, width)?;
+    let mut opt = BufWriter::new(File::create_new(out.join("rust.optimizer"))?);
     for (i, id) in ids.iter().enumerate() {
         opt.write_all(&id.to_le_bytes())?;
-        for values in [
-            &zero[..],
-            &zero[..],
-            &first[i * d..(i + 1) * d],
-            &second[i * d..(i + 1) * d],
-        ] {
-            for value in values {
-                opt.write_all(&value.to_le_bytes())?;
+        for state in [&before, &after] {
+            for x in &state[i * 118..(i + 1) * 118] {
+                opt.write_all(&x.to_le_bytes())?;
             }
         }
     }
     opt.flush()?;
-    let frame = &worker.owner().dataset().frames[result.frame_index];
-    let frame_rgb_sha256 = result
-        .frame_rgb_sha256
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let event = json!({
-        "event": "StepCommitted",
-        "step_index": result.lifecycle_logical_step,
-        "frame_index": result.frame_index,
-        "frame_id": frame.image_id,
-        "frame_name": frame.name,
-        "frame_width": result.frame_width,
-        "frame_height": result.frame_height,
-        "frame_rgb_sha256": frame_rgb_sha256,
-        "splats": ids.len(),
-        "loss": result.loss_value,
-        "sampler_cursor": result.sampler_cursor,
-        "sampler_epoch": result.sampler_epoch,
-        "committed_trace_steps": result.committed_trace_steps,
-    });
-    serde_json::to_writer_pretty(File::create(out.join("rust.event"))?, &event)?;
+    let u = observed.update;
+    let [b1, b2] = spirula_train::NativeFp32UpdateConfig::beta_powers(age);
+    let measurement = json!({"event":"StepCommitted", "step":age,"commit_count":result.committed_trace_steps,
+        "iterations":iterations,"count":ids.len(),"optimizer_age":age,"image_id":frame.image_id,"rgb":rgb,
+        "rates":{"means":u.lr_means,"rotation":u.lr_quats,"scale":u.lr_scales,"opacity":u.lr_opacities,
+            "dc":u.lr_dc,"sh":u.lr_sh,"beta1_power":b1,"beta2_power":b2},
+        "loss":{"rgb_l1":observed.weighted_rgb/f64::from(weights.rgb.rgb_l1),"ssim":observed.mean_ssim,
+            "one_minus_ssim":1.0-observed.mean_ssim,"weighted_rgb":observed.weighted_rgb,
+            "weighted_ssim":observed.weighted_ssim,"total":result.loss_value}});
     serde_json::to_writer_pretty(
-        File::create(out.join("rust.loss"))?,
-        &json!({"total": result.loss_value}),
+        File::create_new(out.join("rust.measurement"))?,
+        &measurement,
     )?;
+    if !std::process::Command::new(build.join("step-validator"))
+        .arg("finish-rust")
+        .arg(work)
+        .status()?
+        .success()
+    {
+        return Err("strict paired validation failed".into());
+    }
     Ok(())
 }

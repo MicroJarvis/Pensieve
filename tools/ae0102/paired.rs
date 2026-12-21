@@ -1,5 +1,5 @@
-//! Only the pre-registered 59-component Truck row layout. The current capture
-//! has no step records. Unit examples below never enter the external trust root.
+//! Shared by archival replay and the separately attested runtime pair.
+//! Each caller supplies the trusted producer identities for its own layer.
 use super::{object, read};
 use serde_json::Value;
 use spirula_io::hash::sha256_hex;
@@ -34,46 +34,66 @@ fn compare_fields(a: &Value, b: &Value, required: &[&str], tolerance: f64) {
 // S0/S1 and signed delta repeat the source u64 id on every little-endian row.
 // The optimizer carries the same id followed by m0,v0,m1,v1, each 59 f32.
 pub(super) fn validate(root: &Path, default: &Value, digests: &Value, count: usize) {
-    let [left, right] = ["cpp", "rust"].map(|side| {
-        let path = |file: &str| format!("r7/{side}.{file}");
-        let load = |file: &str| read(root, &path(file));
-        let event = object(&load("event"));
-        assert_eq!(event["source"], default["producers"][side]["commit"]);
-        assert_eq!(
-            event["producer"],
-            default["producers"][side]["production_sha256"]
-        );
-        assert_eq!(
-            event["rgb"],
-            default["sampler"][format!("{side}_delivered")]["rgb_sha256"]
-        );
-        assert_eq!(event["image_id"], default["sampler"]["issued"]["image_id"]);
-        assert_eq!(event["commit_count"], 1);
-        assert_eq!(event["iterations"], 30000);
-        assert_eq!(event["step"], if side == "cpp" { 0 } else { 1 });
-        assert_eq!(
-            event["event"],
-            if side == "cpp" {
-                "on_step"
-            } else {
-                "StepCommitted"
-            }
-        );
-        assert_eq!(event["optimizer_age"], 1);
-        assert_eq!(event["count"], count);
-        for name in ["S0", "S1", "delta", "optimizer", "loss"] {
-            assert_eq!(event["artifacts"][name], digests[&path(name)]);
-            assert_eq!(sha256_hex(&load(name)), digests[&path(name)]);
+    let [left, right] =
+        ["cpp", "rust"].map(|side| validate_side(root, default, digests, count, side));
+    compare_pair(left, right, count);
+}
+
+type Step = (Value, Value, [Vec<u8>; 3], Vec<u8>);
+
+pub(super) fn validate_side(
+    root: &Path,
+    default: &Value,
+    digests: &Value,
+    count: usize,
+    side: &str,
+) -> Step {
+    let path = |file: &str| format!("r7/{side}.{file}");
+    let load = |file: &str| read(root, &path(file));
+    let event_bytes = load("event");
+    assert_eq!(sha256_hex(&event_bytes), digests[&path("event")]);
+    let event = object(&event_bytes);
+    for field in ["source", "producer", "rgb"] {
+        assert!(event[field].as_str().is_some_and(|x| !x.is_empty()));
+    }
+    assert_eq!(event["source"], default["producers"][side]["commit"]);
+    assert_eq!(
+        event["producer"],
+        default["producers"][side]["production_sha256"]
+    );
+    assert_eq!(
+        event["rgb"],
+        default["sampler"][format!("{side}_delivered")]["rgb_sha256"]
+    );
+    assert_eq!(event["image_id"], default["sampler"]["issued"]["image_id"]);
+    assert_eq!(event["commit_count"], 1);
+    assert_eq!(event["iterations"], 30000);
+    assert_eq!(event["step"], if side == "cpp" { 0 } else { 1 });
+    assert_eq!(
+        event["event"],
+        if side == "cpp" {
+            "on_step"
+        } else {
+            "StepCommitted"
         }
-        assert_eq!(digests[&path("S0")], digests[&path("bin")]);
-        let states = ["S0", "S1", "delta"].map(load);
-        let adam = load("optimizer");
-        assert_eq!(adam.len(), count * (8 + 16 * WIDTH));
-        for bytes in &states {
-            assert_eq!(bytes.len(), count * ROW);
-        }
-        (event, object(&load("loss")), states, adam)
-    });
+    );
+    assert_eq!(event["optimizer_age"], 1);
+    assert_eq!(event["count"], count);
+    for name in ["S0", "S1", "delta", "optimizer", "loss"] {
+        assert_eq!(event["artifacts"][name], digests[&path(name)]);
+        assert_eq!(sha256_hex(&load(name)), digests[&path(name)]);
+    }
+    assert_eq!(digests[&path("S0")], digests[&path("bin")]);
+    let states = ["S0", "S1", "delta"].map(load);
+    let adam = load("optimizer");
+    assert_eq!(adam.len(), count * (8 + 16 * WIDTH));
+    for bytes in &states {
+        assert_eq!(bytes.len(), count * ROW);
+    }
+    (event, object(&load("loss")), states, adam)
+}
+
+fn compare_pair(left: Step, right: Step, count: usize) {
     compare_fields(
         &left.1,
         &right.1,

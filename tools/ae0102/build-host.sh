@@ -45,14 +45,16 @@ test -f "$mvk"
 objects="$release/CMakeFiles/csrc_portable.dir/src"
 inputs=()
 while IFS= read -r object; do
-    [[ $object == */DataManager.cpp.o ]] || inputs+=("$object")
+    [[ $object == */DataManager.cpp.o || $object == */EngineOptim.cpp.o ]] || inputs+=("$object")
 done < <(find "$objects" -type f -name '*.o' | LC_ALL=C sort)
 inputs+=("$release"/libss_{dense,i18n,backend_vulkan,license}.a /opt/homebrew/opt/libomp/lib/libomp.a "$mvk")
-shasum -a 256 "${inputs[@]}" > "$out/cpp.inputs"
 flags=(-DSS_BACKEND_VULKAN -DSS_DEFAULT_LANG=en -DSS_SOURCE_ROOT=\""$cpp"\" \
     -I"$cpp/src" -I"$release" -I"$out" -I"${mvk%/static/*}/include" -isystem /opt/homebrew/opt/libomp/include \
     -O3 -DNDEBUG -std=gnu++17 -arch arm64 -fmacro-prefix-map="$cpp/"= \
     -Wno-sign-compare -Xclang -fopenmp -fno-access-control)
+source tools/ae0102/build-observers.sh
+inputs=("$out/observed-optim.o" "$out/observed-loss.o" "${inputs[@]}")
+shasum -a 256 "${inputs[@]}" > "$out/cpp.inputs"
 /usr/bin/c++ "${flags[@]}" -MMD -MF "$out/capture.d" -c tools/ae0102/capture.cpp -o "$out/capture.o"
 /usr/bin/c++ -arch arm64 -Wl,-dead_strip -Wl,-map,"$out/capture.map" "$out/capture.o" "${inputs[@]}" \
     -framework Metal -framework Foundation -framework QuartzCore -framework IOSurface -framework IOKit \
@@ -62,7 +64,8 @@ grep -Fq "$out/r7-observed.inc" "$out/capture.d"
 for name in app/TrainerCore engine/EngineDataManager engine/EngineTrainStep; do
     grep -Fq "$objects/$name.cpp.o" "$out/capture.map"
 done
-if grep -Fq '/data/DataManager.cpp.o' "$out/capture.map"; then exit 1; fi
+for unit in optim loss; do grep -Fq "$out/observed-$unit.o" "$out/capture.map"; done
+if grep -Fq -e '/data/DataManager.cpp.o' -e '/engine/EngineOptim.cpp.o' -e '(PerPixelLoss.cpp.o)' "$out/capture.map"; then exit 1; fi
 otool -L "$out/capture-cpp" > "$out/linkage"
 if grep -i 'libvulkan\|MoltenVK' "$out/linkage"; then exit 1; fi
 CARGO_TARGET_DIR="$out/build" cargo build --release --offline --locked -p spirula-cli \
@@ -76,9 +79,11 @@ while read -r name lib; do
     esac
 done < <(jq -r 'select(.reason=="compiler-artifact") | .target.name as $n | .filenames[] | select(endswith(".rlib") or endswith(".dylib")) | "\($n) \(.)"' "$out/cargo.jsonl")
 rustc --edition 2024 -O "${args[@]}" tools/ae0102/capture.rs -o "$out/capture-rust"
+rustc --edition 2024 -O "${args[@]}" tools/ae0102/step-validator.rs -o "$out/step-validator"
+rustc --edition 2024 -O --test "${args[@]}" tools/ae0102/step-validator.rs -o "$out/step-contract"
 cd "$repo"
 check_source
 test "$(git log -1 --format='%H %T')" = "$(cat "$out/rust.source")"
-shasum -a 256 "$out"/{cpp.source,rust.source,cpp.inputs,build.log,capture.d,capture.map,capture.o,linkage,observed.inc,r7-observed.inc,cargo.jsonl,capture-cpp,capture-rust,release/spirula,build/release/spirula} \
-    "$out/source"/tools/ae0102/{capture.cpp,capture.rs,build-host.sh,probe-interface.sh,probe-identity.sh,regress-interface.sh,r7-originals.sha256} \
+shasum -a 256 "$out"/{cpp.source,rust.source,cpp.inputs,build.log,step-validator,step-contract,r7-build.h,observed-optim.cpp,observed-loss.cpp,capture.d,capture.map,capture.o,linkage,observed.inc,r7-observed.inc,cargo.jsonl,capture-cpp,capture-rust,release/spirula,build/release/spirula} \
+    "$out/source"/tools/ae0102/{capture.cpp,capture.rs,step-validator.rs,paired.rs,first-step.sh,build-observers.sh,build-host.sh,review-cpu.sh,regress-entry.sh,regress-r7.sh,probe-interface.sh,probe-identity.sh,regress-interface.sh,r7-originals.sha256} \
     "$cpp"/src/{app/TrainerCore,data/DataManager,engine/EngineDataManager}.cpp > "$out/build.sha256"

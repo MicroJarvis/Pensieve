@@ -573,6 +573,12 @@ impl Level1QuantStorage {
         ))
     }
 
+    /// Canonical packed moments and block bounds, in attribute storage order.
+    pub fn non_sh_adam_storage(&self, attr: NonShAdamAttr) -> (&[u8], &[[f32; 4]]) {
+        let state = self.attr(attr);
+        (&state.packed, &state.bounds)
+    }
+
     fn attr(&self, attr: NonShAdamAttr) -> &PackedAdamAttr {
         match attr {
             NonShAdamAttr::Means => &self.means,
