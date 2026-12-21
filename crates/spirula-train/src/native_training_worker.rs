@@ -77,6 +77,20 @@ impl NativeTrainingWorker {
         &self.owner
     }
 
+    /// Stop at the first host delivery, before admitting an optimizer commit.
+    pub fn into_first_delivery(
+        self,
+        cancel: &CancelToken,
+    ) -> Result<
+        (
+            spirula_io::LoadedRgbFrame,
+            spirula_io::BoundedSamplerTraceSink,
+        ),
+        DomainError,
+    > {
+        self.owner.into_first_delivery(cancel)
+    }
+
     pub fn enable_gpu_optimizer_residency(&mut self) {
         self.resident_enabled = true;
     }

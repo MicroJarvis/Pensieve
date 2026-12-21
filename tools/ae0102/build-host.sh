@@ -1,52 +1,81 @@
 #!/bin/bash
-# Run from the reviewed workspace root. Outputs only to an isolated build root.
+# One clean R7 production build. All generated sources and objects stay outside Git.
 set -euo pipefail
-out=${1:?fresh build directory}
-archive=${AE0102_C16:?}
-cpp="$archive/cpp"
-release="$archive/release"
-test "$(git -C "$cpp" rev-parse HEAD)" = 9a24f09927944a795e7ba1bd8243a625bf419479
-test -z "$(git -C "$cpp" status --porcelain)"
-mvk_root=${AE0102_MOLTENVK_ROOT:-/Users/tfjiang/Projects/ae0102-r7/MoltenVK-1.4.2-macos}
-mvk="$mvk_root/MoltenVK/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a"
-mvk_include="$mvk_root/MoltenVK/include"
+out=${1:?fresh absolute build directory}
+cpp=${AE0102_CPP:?independently restored R7 candidate}
+r7=${AE0102_ORIGINALS:?structured originals root}/r7
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+check_source() {
+    test "$(git -C "$cpp" log -1 --format='%H %T %P')" = '1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a e9c21062730752b832ee7434a0c8a36f4583ecf4 9a24f09927944a795e7ba1bd8243a625bf419479'
+    test -z "$(git -C "$cpp" status --porcelain --ignored)"
+    test ! -e "$cpp/.git/objects/info/alternates"
+    test -z "$(git status --porcelain)"
+}
+check_source
+case "$out" in /*) ;; *) exit 2 ;; esac
+mkdir "$out"
+out=$(cd "$out" && pwd -P)
+case "$out/" in "$repo/"*|"$cpp/"*) exit 2 ;; esac
+# Build only the committed Rust sources, including the external probe units.
+git log -1 --format='%H %T' > "$out/rust.source"
+git -C "$cpp" log -1 --format='%H %T' > "$out/cpp.source"
+mkdir "$out/source"
+git archive HEAD | tar -x -C "$out/source"
+cd "$out/source"
+test "$(shasum -a 256 "$r7/build.sh" | cut -d' ' -f1)" = 9755b1838f39078f4d3e4bea82604adee5bf218a3def09db0cc15fcd973329bc
+release="$out/release"
+bash "$r7/build.sh" "$cpp" "$release" > "$out/build.log" 2>&1
+grep -Fx "CMAKE_HOME_DIRECTORY:INTERNAL=$cpp" "$release/CMakeCache.txt"
+grep -Fx 'CMAKE_BUILD_TYPE:STRING=Release' "$release/CMakeCache.txt"
+# Same two read-only taps as the archived R7 observer, plus actual job dequeue.
+awk '
+/\+\+_train_sched_cursor;/ {print "    if (_issued == 0) first_issue = spec.at(0).picks.at(0);"}
+/job.step_q->push/ {print "        if (first_complete < 0) first_complete = job.step->subs.at(0)->indices.at(0);"}
+{print}
+' "$cpp/src/data/DataManager.cpp" > "$out/observed.inc"
+test "$(shasum -a 256 "$out/observed.inc" | cut -d' ' -f1)" = 4c35607ad28b783411edb995006f98ea4e382a48fee46d4569c9caf6f66490b0
+awk '{print} /while \(_q_rgb->pop\(job\)\)/ {print "        if (first_dequeue < 0) first_dequeue = job.ds_index;"}' \
+    "$out/observed.inc" > "$out/r7-observed.inc"
+mvk=$(awk '/libMoltenVK.a$/ && $1 == "4dc79d300904e9584f06cf2ad1b927d53add9486183e306ab020c9eae0824f87" {print $2}' "$out/build.log")
 test -f "$mvk"
-test -f "$mvk_include/vulkan/vulkan.h"
-# The frozen C++ production binary uses the pinned MoltenVK static archive.
-# Linking the Homebrew loader here selects a separate ICD and can fail during
-# bilagrid SPIR-V translation before the production entry reaches train_step.
-mkdir -p "$out"
 objects="$release/CMakeFiles/csrc_portable.dir/src"
-inputs=("$objects"/{checkpoint,core,data,data/parsers,external}/*.o "$release"/libss_{dense,i18n,backend_vulkan}.a /opt/homebrew/opt/libomp/lib/libomp.a)
-trainer="$objects/app/TrainerCore.cpp.o"
-shasum -a 256 "$trainer" > "$out/trainer.inputs"
+inputs=()
+while IFS= read -r object; do
+    [[ $object == */DataManager.cpp.o ]] || inputs+=("$object")
+done < <(find "$objects" -type f -name '*.o' | LC_ALL=C sort)
+inputs+=("$release"/libss_{dense,i18n,backend_vulkan,license}.a /opt/homebrew/opt/libomp/lib/libomp.a "$mvk")
 shasum -a 256 "${inputs[@]}" > "$out/cpp.inputs"
 flags=(-DSS_BACKEND_VULKAN -DSS_DEFAULT_LANG=en -DSS_SOURCE_ROOT=\""$cpp"\" \
-    -I"$cpp/src" -I"$release" -I"$mvk_include" -isystem /opt/homebrew/opt/libomp/include \
+    -I"$cpp/src" -I"$release" -I"$out" -I"${mvk%/static/*}/include" -isystem /opt/homebrew/opt/libomp/include \
     -O3 -DNDEBUG -std=gnu++17 -arch arm64 -fmacro-prefix-map="$cpp/"= \
-    -Wno-sign-compare -Xclang -fopenmp -Wl,-dead_strip)
-vulkan_link=("$mvk" -framework Metal -framework Foundation -framework QuartzCore \
-    -framework IOSurface -framework IOKit -framework CoreGraphics -framework AppKit)
-/usr/bin/c++ "${flags[@]}" tools/ae0102/observe.cpp \
-    "${inputs[@]}" "${vulkan_link[@]}" -framework CoreFoundation -o "$out/observe-cpp"
-sampler_inputs=()
-for file in "${inputs[@]}"; do
-    [[ $file = */DataManager.cpp.o ]] || sampler_inputs+=("$file")
+    -Wno-sign-compare -Xclang -fopenmp -fno-access-control)
+/usr/bin/c++ "${flags[@]}" -MMD -MF "$out/capture.d" -c tools/ae0102/capture.cpp -o "$out/capture.o"
+/usr/bin/c++ -arch arm64 -Wl,-dead_strip -Wl,-map,"$out/capture.map" "$out/capture.o" "${inputs[@]}" \
+    -framework Metal -framework Foundation -framework QuartzCore -framework IOSurface -framework IOKit \
+    -framework CoreGraphics -framework AppKit -framework CoreFoundation -o "$out/capture-cpp"
+grep -Fq "$cpp/src/app/TrainerCore.h" "$out/capture.d"
+grep -Fq "$out/r7-observed.inc" "$out/capture.d"
+for name in app/TrainerCore engine/EngineDataManager engine/EngineTrainStep; do
+    grep -Fq "$objects/$name.cpp.o" "$out/capture.map"
 done
-/usr/bin/c++ "${flags[@]}" -fno-access-control tools/ae0102/sampler.cpp "$trainer" \
-    "${sampler_inputs[@]}" "${vulkan_link[@]}" -framework CoreFoundation -o "$out/sampler-cpp"
-/usr/bin/c++ "${flags[@]}" -fno-access-control tools/ae0102/capture.cpp \
-    "${sampler_inputs[@]}" "${vulkan_link[@]}" -framework CoreFoundation -o "$out/capture-cpp"
-CARGO_TARGET_DIR="$out/build" cargo build --release --offline --locked -p spirula-train \
+if grep -Fq '/data/DataManager.cpp.o' "$out/capture.map"; then exit 1; fi
+otool -L "$out/capture-cpp" > "$out/linkage"
+if grep -i 'libvulkan\|MoltenVK' "$out/linkage"; then exit 1; fi
+CARGO_TARGET_DIR="$out/build" cargo build --release --offline --locked -p spirula-cli \
     --message-format=json > "$out/cargo.jsonl"
 args=()
 while read -r name lib; do
     args+=(-L "dependency=$(dirname "$lib")")
     case "$name" in
-        spirula_train|spirula_io|spirula_core|spirula_gpu|serde_json|nalgebra) args+=(--extern "$name=$lib") ;;
+        spirula_cli|spirula_application|spirula_train|spirula_io|spirula_core|spirula_gpu|serde_json|nalgebra)
+            args+=(--extern "$name=$lib") ;;
     esac
 done < <(jq -r 'select(.reason=="compiler-artifact") | .target.name as $n | .filenames[] | select(endswith(".rlib") or endswith(".dylib")) | "\($n) \(.)"' "$out/cargo.jsonl")
-rustc --edition 2024 -O "${args[@]}" tools/ae0102/observe.rs -o "$out/observe-rust"
-rustc --edition 2024 -O "${args[@]}" tools/ae0102/sampler.rs -o "$out/sampler-rust"
-rustc --edition 2024 -O "${args[@]}" tools/ae0102/compare.rs -o "$out/compare"
 rustc --edition 2024 -O "${args[@]}" tools/ae0102/capture.rs -o "$out/capture-rust"
+cd "$repo"
+check_source
+test "$(git log -1 --format='%H %T')" = "$(cat "$out/rust.source")"
+shasum -a 256 "$out"/{cpp.source,rust.source,cpp.inputs,build.log,capture.d,capture.map,capture.o,linkage,observed.inc,r7-observed.inc,cargo.jsonl,capture-cpp,capture-rust,release/spirula,build/release/spirula} \
+    "$out/source"/tools/ae0102/{capture.cpp,capture.rs,build-host.sh,probe-interface.sh} \
+    "$cpp"/src/{app/TrainerCore,data/DataManager,engine/EngineDataManager}.cpp > "$out/build.sha256"

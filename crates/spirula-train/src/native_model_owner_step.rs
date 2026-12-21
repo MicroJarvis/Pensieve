@@ -2149,6 +2149,82 @@ impl NativeModelOwnerStep {
             })
     }
 
+    /// Deliver a fresh uniform B1 input through the production trace and loader.
+    /// Consuming the owner prevents continuing a run with a pending delivery.
+    pub(crate) fn into_first_delivery(
+        mut self,
+        cancel: &CancelToken,
+    ) -> Result<(LoadedRgbFrame, BoundedSamplerTraceSink), DomainError> {
+        if self.sampler.epoch != 0
+            || self.sampler.cursor != 0
+            || self.native_sampler.batch_size() != 1
+            || self.deficit.is_some()
+            || self.resolution_divisor() != 1
+        {
+            return Err(err(
+                ErrorCode::InvalidState,
+                "sampler",
+                "expected fresh uniform full-resolution B1 input",
+            ));
+        }
+        let (_, frame) = self.deliver_single_frame(self.retained_step_owner_bytes()?, cancel)?;
+        Ok((frame, self.sink))
+    }
+
+    fn deliver_single_frame(
+        &mut self,
+        retained: u64,
+        cancel: &CancelToken,
+    ) -> Result<(Vec<usize>, LoadedRgbFrame), DomainError> {
+        let divisor = self.resolution_divisor();
+        let issued = self.trace.issue_count_at_divisor(
+            &self.sampler,
+            1,
+            divisor as i32,
+            &mut self.sink,
+            cancel,
+        )?;
+        let frame_id = issued[0];
+
+        let frame = match self
+            .load_issued_frame(frame_id, cancel)
+            .and_then(|mut frame| {
+                if divisor != 1 {
+                    let live = self.graph_stage_loader_live_bytes(&frame)?;
+                    let scratch = self
+                        .budgets
+                        .max_host_bytes
+                        .checked_sub(retained)
+                        .and_then(|remaining| remaining.checked_sub(live))
+                        .ok_or_else(|| {
+                            err(
+                                ErrorCode::AllocationFailed,
+                                "host_bytes",
+                                "no scaled RGB workspace remains",
+                            )
+                        })?;
+                    frame.downscale_training_rgb(divisor, scratch, cancel)?;
+                }
+                Ok(frame)
+            }) {
+            Ok(frame) => frame,
+            Err(e) => {
+                let _ = self.trace.abort(format!("load: {e}"), &mut self.sink);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.trace.complete(frame_id, &mut self.sink, cancel) {
+            let _ = self.trace.abort(format!("complete: {e}"), &mut self.sink);
+            return Err(e);
+        }
+        if let Err(e) = self.trace.consume(frame_id, &mut self.sink, cancel) {
+            let _ = self.trace.abort(format!("consume: {e}"), &mut self.sink);
+            return Err(e);
+        }
+
+        Ok((issued, frame))
+    }
+
     fn execute_inner(
         &mut self,
         mut ctx: Option<&mut GpuContext>,
@@ -2227,60 +2303,14 @@ impl NativeModelOwnerStep {
             self.sampler = view;
         }
 
-        let divisor = self.resolution_divisor();
-        let issued = match self.trace.issue_count_at_divisor(
-            &self.sampler,
-            1,
-            divisor as i32,
-            &mut self.sink,
-            cancel,
-        ) {
-            Ok(ids) => ids,
-            Err(e) => {
+        let (issued, frame) = match self.deliver_single_frame(retained, cancel) {
+            Ok(delivery) => delivery,
+            Err(error) => {
                 self.sampler = sampler_snapshot;
-                return Err(e);
+                return Err(error);
             }
         };
         let frame_id = issued[0];
-
-        let frame = match self
-            .load_issued_frame(frame_id, cancel)
-            .and_then(|mut frame| {
-                if divisor != 1 {
-                    let live = self.graph_stage_loader_live_bytes(&frame)?;
-                    let scratch = self
-                        .budgets
-                        .max_host_bytes
-                        .checked_sub(retained)
-                        .and_then(|remaining| remaining.checked_sub(live))
-                        .ok_or_else(|| {
-                            err(
-                                ErrorCode::AllocationFailed,
-                                "host_bytes",
-                                "no scaled RGB workspace remains",
-                            )
-                        })?;
-                    frame.downscale_training_rgb(divisor, scratch, cancel)?;
-                }
-                Ok(frame)
-            }) {
-            Ok(frame) => frame,
-            Err(e) => {
-                let _ = self.trace.abort(format!("load: {e}"), &mut self.sink);
-                self.sampler = sampler_snapshot;
-                return Err(e);
-            }
-        };
-        if let Err(e) = self.trace.complete(frame_id, &mut self.sink, cancel) {
-            let _ = self.trace.abort(format!("complete: {e}"), &mut self.sink);
-            self.sampler = sampler_snapshot;
-            return Err(e);
-        }
-        if let Err(e) = self.trace.consume(frame_id, &mut self.sink, cancel) {
-            let _ = self.trace.abort(format!("consume: {e}"), &mut self.sink);
-            self.sampler = sampler_snapshot;
-            return Err(e);
-        }
 
         // Sink-admit the commit event before any model/lifecycle publication.
         // OOM / oversized / cancel here must not start the update. After a
@@ -6485,6 +6515,48 @@ mod ablation_tests {
         let mut q0 = requested;
         q0.quantization_level = 0;
         assert!(NativeModelOwnerStep::effective_b1_step_config(&q0, 1).split_batch);
+    }
+
+    #[test]
+    fn cpu_event_contract_first_delivery_consumes_the_issued_payload_once() {
+        use spirula_io::SamplerTraceEvent::{Completed, Consumed, Issued};
+
+        let cancel = CancelToken::new();
+        let prepared = PreparedDataset::prepare(dataset(), &cancel).unwrap();
+        let config = owner_config();
+        let plan = plan_for(
+            &prepared,
+            config.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let owner = NativeModelOwnerStep::try_new(
+            plan,
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let index = owner.sampler().peek().unwrap();
+        let expected = owner.dataset().frames[index].clone();
+        let (width, height, rgb) = spirula_io::decode_rgb8(&expected.path).unwrap();
+        let (frame, sink) = owner.into_first_delivery(&cancel).unwrap();
+        assert_eq!(
+            (frame.frame_index, frame.image_id),
+            (index, expected.image_id)
+        );
+        assert_eq!(frame.path, expected.path);
+        assert_eq!((frame.width, frame.height), (width, height));
+        assert_eq!(frame.rgb, rgb);
+        assert!(matches!(sink.to_vec().as_slice(), [
+            Issued { frame_ids, cursor_before: 0, divisor: 1, .. },
+            Completed { frame_id: completed, .. },
+            Consumed { frame_id: consumed, .. },
+        ] if frame_ids == &[index] && *completed == index && *consumed == index));
     }
 
     #[test]

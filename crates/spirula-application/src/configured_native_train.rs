@@ -71,15 +71,34 @@ pub struct ConfiguredNativeTrainReport {
     pub bridge: NativeOwnerBridgeReport,
 }
 
-/// Materialize effective config, validate overrides, admit formal executable
-/// options, prepare from mapped [`ColmapLoadConfig`], run a two-phase setup
-/// admission (early live material reject, then measured plan/config after GPU
-/// capability), emit one [`NativeOwnerBridgeEvent::SetupAdmitted`], then bridge.
-pub fn run_configured_native_train(
+struct ConfiguredInput {
+    input_transform: ColmapInputTransform,
+    material: MaterializedConfig,
+    prepared: PreparedDataset,
+    loader: BoundedLoaderConfig,
+    output_directory: PathBuf,
+    run_iterations: u64,
+    batch: usize,
+    prepared_input_bytes: u64,
+    host_after_material: u64,
+    early_setup: NativeOwnerSetupBounds,
+}
+
+impl ConfiguredNativeTrainRequest {
+    /// Resolve the production input through the last host check before device admission.
+    pub fn into_training_input(
+        self,
+        cancel: &CancelToken,
+    ) -> Result<(TrainConfig, PreparedDataset, BoundedLoaderConfig), DomainError> {
+        let input = prepare_configured_input(self, cancel)?;
+        Ok((input.material.effective, input.prepared, input.loader))
+    }
+}
+
+fn prepare_configured_input(
     mut request: ConfiguredNativeTrainRequest,
     cancel: &CancelToken,
-    mut on_event: impl FnMut(&NativeOwnerBridgeEvent),
-) -> Result<ConfiguredNativeTrainReport, DomainError> {
+) -> Result<ConfiguredInput, DomainError> {
     cancel.check()?;
     validate_request_overrides(&request)?;
 
@@ -87,7 +106,6 @@ pub fn run_configured_native_train(
     let diagnostic_eval_index = request.diagnostic_eval_index;
     let loader = configured_loader(request.seed);
     let allowed_host_bytes = budgets.max_host_bytes;
-    let allowed_device_bytes = budgets.max_gpu_bytes;
     let dataset = std::mem::take(&mut request.dataset);
     let dataset_path_bytes = dataset.capacity() as u64;
     let host_for_materialize = allowed_host_bytes
@@ -229,6 +247,45 @@ pub fn run_configured_native_train(
     early_setup.admit(allowed_host_bytes)?;
     prepared.bind_geometry_supervision(&material.effective, cancel)?;
     cancel.check()?;
+    Ok(ConfiguredInput {
+        input_transform,
+        material,
+        prepared,
+        loader,
+        output_directory,
+        run_iterations,
+        batch,
+        prepared_input_bytes,
+        host_after_material,
+        early_setup,
+    })
+}
+
+/// Materialize effective config, validate overrides, admit formal executable
+/// options, prepare from mapped [`ColmapLoadConfig`], run a two-phase setup
+/// admission (early live material reject, then measured plan/config after GPU
+/// capability), emit one [`NativeOwnerBridgeEvent::SetupAdmitted`], then bridge.
+pub fn run_configured_native_train(
+    request: ConfiguredNativeTrainRequest,
+    cancel: &CancelToken,
+    mut on_event: impl FnMut(&NativeOwnerBridgeEvent),
+) -> Result<ConfiguredNativeTrainReport, DomainError> {
+    let budgets = request.budgets;
+    let diagnostic_eval_index = request.diagnostic_eval_index;
+    let allowed_host_bytes = budgets.max_host_bytes;
+    let allowed_device_bytes = budgets.max_gpu_bytes;
+    let ConfiguredInput {
+        input_transform,
+        material,
+        prepared,
+        loader,
+        output_directory,
+        run_iterations,
+        batch,
+        prepared_input_bytes,
+        host_after_material,
+        early_setup,
+    } = prepare_configured_input(request, cancel)?;
     let context = GpuContext::open(&CapabilityRequest::diagnose_default()).map_err(|e| {
         err(
             ErrorCode::NoAdapter,

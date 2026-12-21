@@ -1,13 +1,12 @@
-// Independent C++ production probe. This source lives outside the frozen
-// reference checkout and links its archived production objects without
-// modifying them. --check performs only host-side argument and identity
-// checks. --capture executes setup_engine() and exactly one TrainerSession
-// train_step(0), when the caller has already passed the external gate.
-#include "app/TrainerCore.cpp"
+// Link the candidate TrainerCore and engine. The private DataManager copy adds
+// read-only taps at issue, worker dequeue and ready publication.
+#include <atomic>
+static std::atomic<int> first_issue{-1}, first_dequeue{-1}, first_complete{-1};
+#include "app/TrainerCore.h"
 #include "backend/api/BackendRuntime.h"
 #include "config/TrainConfigJson.h"
 #include "core/Sha256.h"
-#include "data/DataManager.cpp"
+#include <r7-observed.inc>
 #include "engine/Engine.h"
 #include "engine/EngineState.h"
 
@@ -60,7 +59,7 @@ static void write_rows(const fs::path& path, const std::vector<uint64_t>& ids,
         sh.size() < static_cast<size_t>(count) * sh_width)
         throw std::runtime_error("production tensor rows are incomplete");
     std::ofstream out(path, std::ios::binary);
-    if (!out) throw std::runtime_error("cannot create " + path.string());
+    out.exceptions(std::ios::badbit | std::ios::failbit);
     auto put = [&](const float* p, size_t n) {
         out.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(n * sizeof(float)));
     };
@@ -145,26 +144,102 @@ static std::string json_string(const std::string& value) {
 
 struct ConsumedFrame {
     int32_t frame_index = -1;
+    int32_t image_id;
+    int width, height;
     std::string frame_name;
     std::string rgb_sha256;
 };
 
-static ConsumedFrame consumed_frame() {
-    if (!engine().dm || !engine().dm->_impl || !engine().dm->_impl->_last_train_step_held ||
-        engine().dm->_impl->_last_train_step_held->subs.size() != 1 ||
-        !engine().dm->_impl->_last_train_step_held->subs.front())
-        throw std::runtime_error("production sampler did not retain exactly one consumed batch");
-    const auto& batch = *engine().dm->_impl->_last_train_step_held->subs.front();
-    if (batch.indices.size() != 1 || batch.indices.front() < 0 ||
-        static_cast<size_t>(batch.indices.front()) >= engine().dm->_impl->_image_filenames.size() ||
-        batch.rgb_buffer.empty())
-        throw std::runtime_error("retained consumed batch lacks a single frame and RGB payload");
+static void check_route(const DataManagerConfig& dm) {
+    if (dm.cache_mode != CacheMode::DISK || dm.train_batch_size != 1 || dm.workers_rgb != 1 ||
+        dm.prefetch_batches != 4 || dm.deficit_sampling || dm.load_masks || dm.load_depths ||
+        dm.load_normals || !dm.resolution_stages.empty() || !dm.seed)
+        throw std::runtime_error("expected fresh DISK uniform RGB-only B1 FIFO");
+}
+
+static ConsumedFrame observe_delivery(DataManager& loader, const spirula::TrainerSession& session,
+                                      const fs::path& out, bool capture) {
+    auto& impl = *loader._impl;
+    check_route(impl._cfg);
+    if (!impl._last_train_step_held || impl._last_train_step_held->subs.size() != 1 ||
+        !impl._last_train_step_held->subs.front())
+        throw std::runtime_error("missing retained production step");
+    const auto& batch = *impl._last_train_step_held->subs.front();
+    const auto slot = batch.indices.at(0);
+    const auto& ds = session.ds;
+    if (batch.indices.size() != 1 || slot < 0 || batch.input_width != ds.widths.at(slot) ||
+        batch.input_height != ds.heights.at(slot) || batch.rgb_buffer.size() != 979 * 546 * 3 ||
+        impl._image_filenames.at(slot) != ds.image_filenames.at(slot))
+        throw std::runtime_error("invalid consumed RGB identity");
+    const auto name = fs::path(impl._image_filenames.at(slot)).filename().generic_string();
+    std::map<std::string, int32_t> images;
+    for (const auto& [id, image] : read_images_binary(session.cfg.data + "/sparse/0")) {
+        if (!images.emplace(image.name, id).second) throw std::runtime_error("ambiguous image name");
+    }
     spirula::Sha256 sha;
     sha.update(batch.rgb_buffer.data(), batch.rgb_buffer.size());
-    return {batch.indices.front(),
-            fs::path(engine().dm->_impl->_image_filenames[static_cast<size_t>(batch.indices.front())])
-                .filename().generic_string(),
-            sha.hex()};
+    ConsumedFrame frame{slot, images.at(name), batch.input_width, batch.input_height, name, sha.hex()};
+    std::ofstream pixels(out / "cpp.rgb", std::ios::binary);
+    pixels.exceptions(std::ios::badbit | std::ios::failbit);
+    pixels.write(reinterpret_cast<const char*>(batch.rgb_buffer.data()), batch.rgb_buffer.size());
+    pixels.close();
+    std::ofstream file(out / "cpp-interface.json");
+    file.exceptions(std::ios::badbit | std::ios::failbit);
+    std::lock_guard<std::mutex> lock(impl._sampling_mu);
+    if (impl._train_groups.size() != 1 || impl._train_schedule.size() != 219 || impl._issued >= 219)
+        throw std::runtime_error("unexpected sampler epoch");
+    // Measure the distance to the live state using a separate engine, never drawing from the loader.
+    std::mt19937_64 replay(impl._cfg.seed);
+    size_t draws = 0;
+    while (!(replay == impl._rng) && draws < 4096) { replay(); ++draws; }
+    if (!(replay == impl._rng)) throw std::runtime_error("unmapped MT state");
+    file << std::setprecision(17) << "{\"mode\":\"" << (capture ? "capture" : "check")
+         << "\",\"production_entry\":\"TrainerSession::training_data_config\",\"count\":" << ds.points.num()
+         << ",\"requested_seed\":null,\"seed\":" << impl._cfg.seed << ",\"draws\":" << draws
+         << ",\"cursor\":" << impl._rng.__i_ << ",\"mt64\":\"" << impl._rng << "\",\"issued\":" << first_issue
+         << ",\"dequeued\":" << first_dequeue << ",\"completed\":" << first_complete << ",\"delivered\":" << slot
+         << ",\"workers\":" << impl._cfg.workers_rgb << ",\"prefetch\":" << impl._cfg.prefetch_batches
+         << ",\"frame_contract_check\":{\"frame_index\":" << slot << ",\"frame_id\":" << frame.image_id
+         << ",\"frame_name\":" << json_string(name) << ",\"frame_rgb_sha256\":" << json_string(frame.rgb_sha256)
+         << ",\"frame_width\":" << frame.width << ",\"frame_height\":" << frame.height << "},\"order\":[";
+    for (size_t i=0; i<219; ++i) file << (i ? "," : "") << impl._train_schedule[i].at(0).picks.at(0);
+    file << "],\"grouped\":[";
+    for (size_t i=0; i<219; ++i) file << (i ? "," : "") << impl._train_groups[0].indices.at(i);
+    file << "],\"frames\":[";
+    for (int i : impl._train_indices) {
+        file << (i == impl._train_indices.front() ? "" : ",") << "{\"index\":" << i
+             << ",\"name\":" << fs::path(ds.image_filenames.at(i)).filename()
+             << ",\"size\":[" << ds.widths.at(i) << ',' << ds.heights.at(i) << "],\"K\":[";
+        for (int j=0; j<4; ++j) file << (j ? "," : "") << ds.intrins.at(4*i+j);
+        file << "],\"c2w\":[";
+        for (int j=0; j<12; ++j) file << (j ? "," : "") << ds.c2w.at(12*i+j);
+        file << "]}";
+    }
+    file << "]}\n";
+    file.close();
+    if (first_issue != slot || first_dequeue != slot || first_complete != slot ||
+        impl._train_schedule.front().at(0).picks.at(0) != slot)
+        throw std::runtime_error("DISK FIFO first-delivery mismatch");
+    return frame;
+}
+
+static void check_first_delivery(spirula::TrainerSession& session, const fs::path& out,
+                                 const std::vector<uint64_t>& ids) {
+    const auto& ds = session.ds;
+    const auto& post = session.post;
+    const auto dm = session.training_data_config();
+    check_route(dm);
+    const auto seeds = session.seed_world(spirula::resolve_color(session.cfg));
+    if (seeds.num != 136029 || seeds.num != ds.points.num() || ids.size() != seeds.num)
+        throw std::runtime_error("initial model size mismatch");
+    write_rows(out / "cpp.bin", ids, seeds.means, seeds.quats, seeds.scales, seeds.opacities,
+               seeds.features_dc, seeds.features_sh, seeds.num, 45);
+    DataManager loader(dm, ds.camera_models, ds.camera_distortions, ds.image_filenames,
+        {}, {}, {}, ds.widths, ds.heights, {}, {}, post.viewmats, post.intrins, post.dist_coeffs,
+        {}, {}, {}, post.input_intrins, post.input_dist_coeffs, post.redistort_models,
+        post.redistort_params, ds.train_indices, ds.val_indices);
+    loader.next_train_step();
+    observe_delivery(loader, session, out, false);
 }
 
 static void write_json(const fs::path& path, const std::map<std::string, float>& losses,
@@ -172,7 +247,7 @@ static void write_json(const fs::path& path, const std::map<std::string, float>&
     std::ofstream out(path);
     out << std::setprecision(17) << "{\"event\":\"on_step\",\"step\":" << step
         << ",\"count\":" << count << ",\"frame_index\":" << frame.frame_index
-        << ",\"frame_id\":" << frame.frame_index << ",\"frame_name\":"
+        << ",\"frame_id\":" << frame.image_id << ",\"frame_name\":"
         << json_string(frame.frame_name) << ",\"frame_rgb_sha256\":"
         << json_string(frame.rgb_sha256) << ",\"losses\":{";
     bool first = true;
@@ -190,6 +265,8 @@ int main(int argc, char** argv) {
             return 2;
         const bool capture = std::string(argv[1]) == "--capture";
         const fs::path config_path = argv[2], dataset = argv[3], out = argv[4];
+        if (spirula::sha256_file(config_path.string()) != "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a")
+            throw std::runtime_error("untrusted R7 C++ config");
         std::ifstream config(config_path);
         std::string text(std::istreambuf_iterator<char>{config}, {});
         spirula::TrainerSession session;
@@ -200,18 +277,21 @@ int main(int argc, char** argv) {
             throw std::runtime_error("probe config identity does not match frozen R7 recipe");
         const auto ids = point_ids(dataset.string());
         if (ids.empty()) throw std::runtime_error("empty point identity");
-        fs::create_directories(out);
-        std::ofstream check(out / "cpp-interface.json");
-        check << "{\"mode\":\"" << (capture ? "capture" : "check")
-              << "\",\"production_entry\":\"TrainerSession::setup_engine+train_step\""
-              << ",\"count\":" << ids.size() << "}\n";
-        check.close();
-        if (!capture) return 0;
-
+        if (!fs::create_directory(out)) throw std::runtime_error("expected fresh output");
         session.out_dir_override = (out / "training").string();
         session.write_config_json = false;
         session.load_dataset();
+        if (!session.cfg.resume.empty() || !session.ds.val_indices.empty() || session.post.any_warp ||
+            session.ds.train_indices.size() != 219 || session.cfg.view_sampling != "uniform" ||
+            session.cfg.progressive_resolution || session.has_mask || session.has_normal || session.has_depth)
+            throw std::runtime_error("invalid Truck route");
+        if (!capture) {
+            check_first_delivery(session, out, ids);
+            return 0;
+        }
         session.setup_engine();
+        if (!engine().dm) throw std::runtime_error("missing production loader");
+        check_route(engine().dm->_impl->_cfg);
         const int64_t capacity = engine_get_max_num_splats();
         const int64_t count = engine_get_cur_num_splats();
         const int sh_cells = engine_get_num_sh();
@@ -237,11 +317,18 @@ int main(int argc, char** argv) {
         };
         write_state("S0");
         std::map<std::string, float> losses;
-        {
-            std::lock_guard<std::mutex> lock(session.engine_mutex);
-            losses = session.train_step(0);
-        }
-        const ConsumedFrame frame = consumed_frame();
+        spirula::TrainerCallbacks callbacks;
+        int completed = 0;
+        callbacks.on_step = [&](const spirula::TrainerProgress& progress) {
+            session.save_on_stop.store(false);
+            session.stop_requested.store(true);
+            if (++completed != 1 || progress.step != 0 || session.cur_step.load() != 1 || progress.total_steps != 30000)
+                throw std::runtime_error("unexpected optimizer boundary");
+            losses = progress.losses;
+        };
+        session.train(callbacks);
+        if (completed != 1) throw std::runtime_error("missing production callback");
+        const auto frame = observe_delivery(*engine().dm, session, out, true);
         write_state("S1");
         auto s0 = fs::file_size(out / "cpp.S0");
         auto s1 = fs::file_size(out / "cpp.S1");
@@ -290,8 +377,8 @@ int main(int argc, char** argv) {
             const auto m = optimizer_rows(false), v = optimizer_rows(true);
             for (int64_t i = 0; i < count; ++i) {
                 const uint64_t id = ids[static_cast<size_t>(i)]; dst.write(reinterpret_cast<const char*>(&id), 8);
-                std::vector<float> zero(14 + sh_width, 0.0f);
-                dst.write(reinterpret_cast<const char*>(zero.data()), zero.size() * sizeof(float) * 2);
+                std::vector<float> zero(2 * (14 + sh_width), 0.0f);
+                dst.write(reinterpret_cast<const char*>(zero.data()), zero.size() * sizeof(float));
                 dst.write(reinterpret_cast<const char*>(&m[static_cast<size_t>(i) * (14 + sh_width)]), (14 + sh_width) * sizeof(float));
                 dst.write(reinterpret_cast<const char*>(&v[static_cast<size_t>(i) * (14 + sh_width)]), (14 + sh_width) * sizeof(float));
             }
@@ -303,7 +390,7 @@ int main(int argc, char** argv) {
         write_json(out / "cpp.event", losses, count, 0, frame);
         return 0;
     } catch (const std::exception& e) {
-        std::ofstream err("probe-error.txt"); err << e.what() << '\n';
+        std::fprintf(stderr, "%s\n", e.what());
         return 1;
     }
 }
