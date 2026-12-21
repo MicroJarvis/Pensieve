@@ -1,50 +1,37 @@
 {
-  "schema": "spirula.ae0102.reference-protocol.v1",
-  "issue": 84,
-  "feature": "AE-01/02",
-  "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
   "artifacts": {
-    "input_inventory": "input-inventory.json",
-    "effective_config": "effective-config.json",
-    "effective_config_cpp": "effective-config-cpp.json",
-    "effective_config_rust": "effective-config-rust.json",
-    "effective_config_comparison": "effective-config-comparison.json",
-    "effective_config_ledger": "effective-config-ledger.json",
     "camera_manifest": "camera-manifest.json",
-    "split_manifest": "split-manifest.json",
-    "initial_ply": "initial-ply.json",
+    "effective_config": "effective-config.json",
+    "effective_config_comparison": "effective-config-comparison.json",
+    "effective_config_cpp": "effective-config-cpp.json",
+    "effective_config_ledger": "effective-config-ledger.json",
+    "effective_config_rust": "effective-config-rust.json",
     "event_dictionary": "event-dictionary.json",
-    "state_summary": "state-summary.json",
     "identity": "identity.json",
-    "recomputation_evidence": "recomputation-evidence.json"
+    "initial_ply": "initial-ply.json",
+    "input_inventory": "input-inventory.json",
+    "recomputation_evidence": "recomputation-evidence.json",
+    "split_manifest": "split-manifest.json",
+    "state_summary": "state-summary.json"
   },
-  "required_values": {
-    "images": 251,
-    "train_images": 219,
-    "eval_images": 32,
-    "actual_width": 979,
-    "actual_height": 546,
-    "initial_points": 136029,
-    "seed": 42,
-    "background_mode": "color",
-    "background_color": [
-      0,
-      0,
-      0
-    ],
-    "sh_degree": 3,
-    "sh_dc_c0": 0.28209479177387814,
-    "scale_init_configured": 0.35,
-    "scale_init_resolved": 0.35,
-    "opacity_init_configured": null,
-    "opacity_init_resolved": 0.1
+  "comparison": {
+    "artifact": "effective-config-comparison.json",
+    "summary": {
+      "default_differences": 0,
+      "fields": 251,
+      "missing_fields": 0,
+      "numeric_differences": 0,
+      "provenance_differences": 251,
+      "raw_type_mismatches": 7,
+      "raw_value_differences": 10,
+      "semantic_differences": 0,
+      "type_mismatches": 0,
+      "value_differences": 0
+    }
   },
   "coverage": {
-    "effective_fields": 251,
-    "required_fields": 251,
     "coverage_percent": 100,
-    "unknown_fields": [],
-    "runtime_export_unknown_fields": [],
+    "effective_fields": 251,
     "ignored_export_extras": {
       "cpp": [
         "preset"
@@ -52,197 +39,218 @@
       "rust": [
         "schema_version"
       ]
-    }
+    },
+    "required_fields": 251,
+    "runtime_export_unknown_fields": [],
+    "unknown_fields": []
   },
-  "comparison": {
-    "artifact": "effective-config-comparison.json",
-    "summary": {
-      "fields": 251,
-      "missing_fields": 0,
-      "type_mismatches": 0,
-      "default_differences": 0,
-      "provenance_differences": 251,
-      "numeric_differences": 0,
-      "value_differences": 0,
-      "raw_type_mismatches": 7,
-      "raw_value_differences": 10,
-      "semantic_differences": 0
-    }
+  "default_path_gate": {
+    "controlled_seed42": "diagnostic only",
+    "cpp_first_frame": "000240.jpg",
+    "first_difference": {
+      "byte_offset": 1,
+      "channel": 1,
+      "cpp": 121,
+      "field": "RGB8",
+      "rust": 122,
+      "x": 0,
+      "y": 0
+    },
+    "gpu_count": 0,
+    "rust_first_frame": "000240.jpg",
+    "seed_policy": "fresh production training defaults to 42",
+    "status": "blocked"
   },
-  "runtime_discrepancies": [],
-  "raw_runtime_differences": [
-    {
-      "field": "data",
-      "cpp_value": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
-      "rust_value": null,
-      "resolution": {
-        "cpp": null,
-        "rust": {
-          "source": "crates/spirula-cli/src/run.rs:materialize_configured_native_train",
-          "rule": "CLI --dataset supplies the data root when the config field is unset"
-        }
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "output_dir_name",
-      "cpp_value": "cpp",
-      "rust_value": "rust",
-      "resolution": {
-        "cpp": {
-          "source": "AE-01/02 export command output directory option",
-          "rule": "harness-specific output directory labels are excluded from the shared recipe"
-        },
-        "rust": {
-          "source": "AE-01/02 export command output directory option",
-          "rule": "harness-specific output directory labels are excluded from the shared recipe"
-        }
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "apply_loss_for_mask",
-      "cpp_value": false,
-      "rust_value": null,
-      "resolution": {
-        "cpp": null,
-        "rust": {
-          "source": "crates/spirula-train/src/native_alpha_loss.rs:32",
-          "rule": "unset apply_loss_for_mask falls back to false at the mask-loss consumer"
-        }
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "roi_region",
-      "cpp_value": "off",
-      "rust_value": null,
-      "resolution": {
-        "cpp": {
-          "source": "src/app/TrainerCore.cpp:load_region and crates/spirula-train/src/formal_native_admission.rs:180",
-          "rule": "off, null, and empty ROI selectors all mean that no ROI region is active"
-        },
-        "rust": {
-          "source": "src/app/TrainerCore.cpp:load_region and crates/spirula-train/src/formal_native_admission.rs:180",
-          "rule": "off, null, and empty ROI selectors all mean that no ROI region is active"
-        }
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "warp_spherical_to_pinhole",
-      "cpp_value": true,
-      "rust_value": false,
-      "resolution": {
-        "cpp": null,
-        "rust": {
-          "source": "crates/spirula-application/src/configured_native_train.rs:587-613",
-          "rule": "canonicalize_input_defaults consumes the requested input behavior into ColmapInputDefaults"
-        }
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "exif_orientation",
-      "cpp_value": "orient",
-      "rust_value": "none",
-      "resolution": {
-        "cpp": null,
-        "rust": {
-          "source": "crates/spirula-application/src/configured_native_train.rs:587-613",
-          "rule": "canonicalize_input_defaults consumes the requested input behavior into ColmapInputDefaults"
-        }
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "image_color_is_linear",
-      "cpp_value": null,
-      "rust_value": false,
-      "resolution": {
-        "cpp": {
-          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
-          "rule": "unset image linearity resolves to false"
-        },
-        "rust": null
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "image_color_gamut",
-      "cpp_value": null,
-      "rust_value": "Rec.709",
-      "resolution": {
-        "cpp": {
-          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
-          "rule": "unset image gamut resolves to Rec.709"
-        },
-        "rust": null
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "splat_color_is_linear",
-      "cpp_value": null,
-      "rust_value": false,
-      "resolution": {
-        "cpp": {
-          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
-          "rule": "unset splat linearity inherits the resolved image linearity"
-        },
-        "rust": null
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    },
-    {
-      "field": "splat_color_gamut",
-      "cpp_value": null,
-      "rust_value": "Rec.709",
-      "resolution": {
-        "cpp": {
-          "source": "src/app/TrainerCore.cpp:resolve_color:120-143",
-          "rule": "unset splat gamut inherits the resolved image gamut"
-        },
-        "rust": null
-      },
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
-    }
-  ],
   "discrepancies": [
     {
+      "cpp": "src/config/TrainConfig.h:208 declares 0.35; src/app/TrainerCore.cpp:236 uses value_or(0.5)",
       "field": "scale_init",
       "kind": "declared-default-vs-consumer-fallback",
-      "cpp": "src/config/TrainConfig.h:208 declares 0.35; src/app/TrainerCore.cpp:236 uses value_or(0.5)",
       "resolution": "shared effective config explicitly carries 0.35, so the fallback is unreachable for this recipe"
     },
     {
+      "cpp": "src/config/TrainConfig.h:209 declares null; src/app/TrainerCore.cpp:237 uses value_or(0.1)",
       "field": "opacity_init",
       "kind": "declared-null-vs-consumer-fallback",
-      "cpp": "src/config/TrainConfig.h:209 declares null; src/app/TrainerCore.cpp:237 uses value_or(0.1)",
       "resolution": "shared effective config carries null and both consumers resolve 0.1"
     },
     {
+      "cpp": "src/data/parsers/DatasetCommon.cpp:640-679",
       "field": "camera_dimensions",
       "kind": "metadata-vs-loaded-image",
-      "cpp": "src/data/parsers/DatasetCommon.cpp:640-679",
       "resolution": "COLMAP metadata 1957x1091 is rescaled to actual JPEG 979x546 with sx=979/1957 and sy=546/1091"
     },
     {
+      "cpp": "no C++ config schema field",
       "field": "schema_version",
       "kind": "protocol-extension",
-      "cpp": "no C++ config schema field",
       "resolution": "Rust protocol wrapper uses schema_version in the artifact envelope while preserving all 251 flat effective fields"
     }
   ],
-  "source_identity": "identity.json",
-  "reproduction": "python3 tools/ae0102/generate.py --diagnostic-only --dataset <Truck> --reference <spirula-studio> --workspace . --out <fresh-directory> --step-run <T07-run-30000> --cpp-binary <C++-release> --rust-binary target/release/spirula --cpp-export <C++ runtime effective-config.json> --rust-export <Rust runtime effective-config.json> --cpp-export-command '<recorded C++ command>' --rust-export-command '<recorded Rust command>'",
-  "default_path_gate": {
-    "status": "blocked",
-    "seed_policy": "C++ zero -> steady_clock at DataManager construction. Rust absent seed -> zero -> CLOCK_MONOTONIC at native schedule construction.",
-    "first_difference": "state-summary.json:default_path.first_difference",
-    "cpp_first_frame": "000046.jpg",
-    "rust_first_frame": "000039.jpg",
-    "gpu_count": 0,
-    "controlled_seed42": "diagnostic only"
-  }
+  "feature": "AE-01/02",
+  "issue": 84,
+  "raw_runtime_differences": [
+    {
+      "cpp_value": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
+      "field": "data",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "rule": "CLI --dataset supplies the data root when the config field is unset",
+          "source": "crates/spirula-cli/src/run.rs:materialize_configured_native_train"
+        }
+      },
+      "rust_value": null
+    },
+    {
+      "cpp_value": "cpp",
+      "field": "output_dir_name",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": {
+          "rule": "harness-specific output directory labels are excluded from the shared recipe",
+          "source": "AE-01/02 export command output directory option"
+        },
+        "rust": {
+          "rule": "harness-specific output directory labels are excluded from the shared recipe",
+          "source": "AE-01/02 export command output directory option"
+        }
+      },
+      "rust_value": "rust"
+    },
+    {
+      "cpp_value": false,
+      "field": "apply_loss_for_mask",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "rule": "unset apply_loss_for_mask falls back to false at the mask-loss consumer",
+          "source": "crates/spirula-train/src/native_alpha_loss.rs:32"
+        }
+      },
+      "rust_value": null
+    },
+    {
+      "cpp_value": "off",
+      "field": "roi_region",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": {
+          "rule": "off, null, and empty ROI selectors all mean that no ROI region is active",
+          "source": "src/app/TrainerCore.cpp:load_region and crates/spirula-train/src/formal_native_admission.rs:180"
+        },
+        "rust": {
+          "rule": "off, null, and empty ROI selectors all mean that no ROI region is active",
+          "source": "src/app/TrainerCore.cpp:load_region and crates/spirula-train/src/formal_native_admission.rs:180"
+        }
+      },
+      "rust_value": null
+    },
+    {
+      "cpp_value": true,
+      "field": "warp_spherical_to_pinhole",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "rule": "canonicalize_input_defaults consumes the requested input behavior into ColmapInputDefaults",
+          "source": "crates/spirula-application/src/configured_native_train.rs:587-613"
+        }
+      },
+      "rust_value": false
+    },
+    {
+      "cpp_value": "orient",
+      "field": "exif_orientation",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": null,
+        "rust": {
+          "rule": "canonicalize_input_defaults consumes the requested input behavior into ColmapInputDefaults",
+          "source": "crates/spirula-application/src/configured_native_train.rs:587-613"
+        }
+      },
+      "rust_value": "none"
+    },
+    {
+      "cpp_value": null,
+      "field": "image_color_is_linear",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": {
+          "rule": "unset image linearity resolves to false",
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143"
+        },
+        "rust": null
+      },
+      "rust_value": false
+    },
+    {
+      "cpp_value": null,
+      "field": "image_color_gamut",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": {
+          "rule": "unset image gamut resolves to Rec.709",
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143"
+        },
+        "rust": null
+      },
+      "rust_value": "Rec.709"
+    },
+    {
+      "cpp_value": null,
+      "field": "splat_color_is_linear",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": {
+          "rule": "unset splat linearity inherits the resolved image linearity",
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143"
+        },
+        "rust": null
+      },
+      "rust_value": false
+    },
+    {
+      "cpp_value": null,
+      "field": "splat_color_gamut",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
+      "resolution": {
+        "cpp": {
+          "rule": "unset splat gamut inherits the resolved image gamut",
+          "source": "src/app/TrainerCore.cpp:resolve_color:120-143"
+        },
+        "rust": null
+      },
+      "rust_value": "Rec.709"
+    }
+  ],
+  "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+  "reproduction": "See tools/ae0102/README.md for the Rust replay and the external consumer.",
+  "required_values": {
+    "actual_height": 546,
+    "actual_width": 979,
+    "background_color": [
+      0,
+      0,
+      0
+    ],
+    "background_mode": "color",
+    "eval_images": 32,
+    "images": 251,
+    "initial_points": 136029,
+    "opacity_init_configured": null,
+    "opacity_init_resolved": 0.1,
+    "scale_init_configured": 0.35,
+    "scale_init_resolved": 0.35,
+    "seed": 42,
+    "sh_dc_c0": 0.28209479177387814,
+    "sh_degree": 3,
+    "train_images": 219
+  },
+  "runtime_discrepancies": [],
+  "schema": "spirula.ae0102.reference-protocol.v1",
+  "source_identity": "identity.json"
 }

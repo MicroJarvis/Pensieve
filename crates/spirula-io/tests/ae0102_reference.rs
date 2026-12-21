@@ -7,7 +7,10 @@ use std::path::PathBuf;
 #[path = "../../../tools/ae0102/compare.rs"]
 mod host;
 
-const R5_INDEX: &str = "6f76531582bc38873c6a373bc671d6dbe66d8553bac3ecf344b3bc9eeb18d550";
+#[path = "../../../tools/ae0102/r7.rs"]
+mod r7;
+
+const R7_INDEX: &str = "5579ad4440e5e5fab21e39a1b6bf07eff7de3a62dae0bfefad1e974939f1f7a0";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
@@ -235,7 +238,14 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
         "583aa14d87ce2064ef46221c13f8c8f3921fce02"
     );
     assert_eq!(layers["reviewed_head"], layers["publication_docs"]);
-    assert_eq!(layers["binary_build"], identity["rust"]);
+    assert_eq!(
+        identity["rust"]["commit"],
+        "27ac1850fba95678e228175fc4fbe2146b09869c"
+    );
+    assert_eq!(
+        identity["rust"]["tree"],
+        "4205bda54ddbfd0b4873f4fdf2c978d0573a2c4b"
+    );
     for (layer, tree) in [
         ("reviewed_head", "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"),
         (
@@ -256,7 +266,7 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
     );
     assert_eq!(
         identity["rust_binary"]["sha256"],
-        "05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09"
+        "822694664c741f203caef6004755866c32c713f696a0ce0776b4eb7b920fd5b1"
     );
     let ledger = json("effective-config-ledger.json");
     let capture = &identity["historical_capture"];
@@ -340,18 +350,20 @@ fn ae0102_identity_and_event_dictionary_are_traceable() {
         }
     }
     assert_eq!(evidence["result"], "blocked");
+    assert_eq!(evidence["offline"], "blocked");
     assert_eq!(
         evidence["paired_step"],
         json("state-summary.json")["paired_step"]
     );
-    assert_eq!(evidence["checks"].as_array().unwrap().len(), 21);
-    assert!(
-        evidence["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|check| check["status"] == "pass" && check["value"] == check["expected"])
-    );
+    assert_eq!(evidence["checks"].as_array().unwrap().len(), 24);
+    assert!(evidence["checks"].as_array().unwrap().iter().all(|check| {
+        match check["name"].as_str().unwrap() {
+            "decoded_rgb8" | "paired_step" => {
+                check["status"] == "blocked" && check["value"] != check["expected"]
+            }
+            _ => check["status"] == "pass" && check["value"] == check["expected"],
+        }
+    }));
 }
 
 #[test]
@@ -412,7 +424,7 @@ fn ae0102_host_receipt_and_delivery_boundary() {
     let lock: Value =
         serde_json::from_str(include_str!("../../../tools/ae0102/r5-lock.json")).unwrap();
     assert_eq!(state["receipt"], lock);
-    assert_eq!(state["schema"], "spirula.ae0102.state-summary.v2");
+    assert_eq!(state["schema"], "spirula.ae0102.state-summary.v3");
     assert_eq!(
         state["input_ply"]["ply_sha256"],
         file_hash("initial-points.ply")
@@ -456,56 +468,50 @@ fn ae0102_host_receipt_and_delivery_boundary() {
     );
     assert_eq!(
         file_hash("recomputation-evidence.json"),
-        R5_INDEX,
-        "untrusted R5 index"
+        R7_INDEX,
+        "untrusted R7 index"
     );
 
-    let default_path = &state["default_path"];
-    assert_eq!(default_path["status"], "blocked");
-    assert_eq!(default_path["same_frame"], false);
-    assert_eq!(default_path["controlled_seed42_is_diagnostic_only"], true);
-    assert_eq!(
-        default_path["cpp_observation"]["seed_source"],
-        "steady_clock"
-    );
-    assert_eq!(
-        default_path["rust_observation"]["seed_source"],
-        "CLOCK_MONOTONIC"
-    );
-    assert_eq!(
-        default_path["first_difference"]["cpp"]["first_frame_name"],
-        "000046.jpg"
-    );
-    assert_eq!(
-        default_path["first_difference"]["rust"]["first_frame_name"],
-        "000039.jpg"
-    );
-    assert_eq!(default_path["first_difference"]["gpu_gate"], "blocked");
-
-    // A portable checkout can pin the blocked record. An external replay
-    // additionally needs the original producer bytes outside the bundle.
-    let external = std::env::var_os("SPIRULA_FIXTURES").is_some();
-    let supplied = std::env::var_os("AE0102_ORIGINALS");
-    if external || supplied.is_some() {
-        let originals = supplied.map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ae0102-r5/originals")
-        });
-        for (name, digest) in lock["originals"].as_object().unwrap() {
-            let bytes = fs::read(originals.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(sha256_hex(&bytes), *digest, "untrusted original {name}");
-        }
-        let raw = fs::read(originals.join("host.json")).unwrap();
-        assert_eq!(format!("{}\n", host::recompute(&originals)).as_bytes(), raw);
-        let replay: Value = serde_json::from_slice(&raw).unwrap();
-        for (name, value) in replay.as_object().unwrap() {
-            assert_eq!(state[name], *value, "host replay differs for {name}");
-        }
-    }
-    if external {
+    let attempts = &state["r6_attempts"];
+    assert_eq!(attempts.as_array().unwrap().len(), 2);
+    assert!(attempts[0]["source_head"].is_null());
+    assert_eq!(attempts[0]["cpp"]["delivered"], "000127.jpg");
+    assert_eq!(attempts[0]["rust"]["delivered"], "000142.jpg");
+    assert_eq!(attempts[1]["cpp"]["delivered"], "000046.jpg");
+    assert!(attempts[1]["cpp"]["resolved_seed"].is_null());
+    assert_eq!(attempts[1]["rust"]["delivered"], "000039.jpg");
+    assert_eq!(attempts[1]["rust"]["train_slot"], 33);
+    assert_eq!(attempts[1]["rust"]["global_index"], 38);
+    let current = &state["default_path"];
+    assert_eq!(current["initial_model"]["count"], 136029);
+    assert_eq!(current["camera_projection"].as_array().unwrap().len(), 30);
+    assert_eq!(current["configuration"]["fields"], 251);
+    assert_eq!(current["configuration"]["resolved_differences"], 0);
+    assert_eq!(current["status"], "blocked");
+    assert_eq!(current["same_frame"], true);
+    assert_eq!(current["same_rgb"], false);
+    assert_eq!(current["rgb8"]["different"], 292361);
+    assert_eq!(current["first_difference"]["byte_offset"], 1);
+    assert_eq!(current["sampler"]["ordered_frames"], 219);
+    assert_eq!(current["sampler"]["draws"], 986);
+    assert_eq!(current["sampler"]["cursor"], 50);
+    for side in ["cpp", "rust"] {
+        let producer = &current["producers"][side];
+        assert_eq!(producer["resolved_seed"], 42);
+        assert_eq!(producer["issued"], producer["delivered"]);
         assert_eq!(
-            std::env::var("AE0102_DIAGNOSTIC_ONLY").as_deref(),
-            Ok("1"),
-            "R5 blocked: first delivery mismatch, paired S0/S1 unavailable"
+            current["sampler"][format!("{side}_delivered")]["image_id"],
+            240
         );
+    }
+    if std::env::var_os("SPIRULA_FIXTURES").is_some()
+        || std::env::var_os("AE0102_ORIGINALS").is_some()
+    {
+        let originals = PathBuf::from(
+            std::env::var_os("AE0102_ORIGINALS").expect("external replay requires originals"),
+        );
+        let expected = r7::rebuild(&originals);
+        let diagnostic = std::env::var("AE0102_DIAGNOSTIC_ONLY").as_deref() == Ok("1");
+        r7::validate(&root(), &expected, diagnostic);
     }
 }

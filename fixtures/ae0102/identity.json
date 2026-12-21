@@ -1,44 +1,178 @@
 {
-  "schema": "spirula.ae0102.identity.v1",
-  "identity_layers": {
-    "reviewed_head": {
-      "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
-      "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
-    },
-    "semantic_repair": {
-      "commit": "a616758ed2b6cbee68f1a9f6edce7b92efb82203",
-      "tree": "58cb8331649ff027cb769f435e64984ac141e5bb"
-    },
-    "publication_docs": {
-      "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
-      "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
-    },
-    "binary_build": {
-      "commit": "583aa14d87ce2064ef46221c13f8c8f3921fce02",
-      "tree": "91d8289e73c61c76108c590ca36ce32f05b11992"
-    }
-  },
-  "reference": {
-    "commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
-    "tree": "f051b7b06f0447c26b823a73591024b94fe43a88",
-    "source_root": "pinned reference checkout"
-  },
-  "rust": {
+  "binary_build_commit": {
     "commit": "583aa14d87ce2064ef46221c13f8c8f3921fce02",
     "tree": "91d8289e73c61c76108c590ca36ce32f05b11992"
   },
   "build_receipt": "143448a1ebf9986e5bac535aeb8ea762a2dc8642:fixtures/ae0102/identity.json",
   "build_receipt_sha256": "937c71bb128219f38bdb2646a27fadd4ae47c35a02ec691fd50078ac7d545d11",
+  "camera_manifest_sha256": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9",
   "cpp_binary": {
+    "bytes": 126129896,
     "path": "C++ binary supplied to generator",
-    "sha256": "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc",
-    "bytes": 126129896
+    "sha256": "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc"
   },
-  "rust_binary": {
-    "path": "target/release/spirula",
-    "sha256": "05172c4e4bf5024931cb834174f1a4e5d1d87bc4724c9f78a61f83815be83c09",
-    "bytes": 12440784
+  "default_path": {
+    "configuration_exports": [
+      "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a",
+      "d2b2adeca266ed7e56e8f78674e1ddaffcd28fa42ea2e57ee128643a34f28eba"
+    ],
+    "content_lock_sha256": "6d3d1a1bbbac62dfe1e7500959b07995ebd30511105b4838e20ff7708ecc016b",
+    "cpp_bundle_sha256": "a4115f8ee435758f5f22050713aceb14cde89ca43d7f8cdfaa53d40f933c02ea",
+    "cpp_patch_sha256": "e5449e85d63f6eef319a96438024de70fa9ac452b9989d5308bdf6a1b3119e32",
+    "launch_sha256": "c1cf456d9566fb1da9e86ee2742281d5f4b008ff5c0d24b08cf40504912bdc22",
+    "plan_sha256": "8089f0c6a50cde1bcb2277622744b52d7effbbdd873b797bbca37d04e9b04ad7",
+    "producers": {
+      "cpp": {
+        "argv": [
+          "/Users/tfjiang/Projects/ae0102-r7/cpp-host",
+          "train",
+          "3dgs",
+          "--data",
+          "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
+          "--num-iterations",
+          "30000",
+          "--max-steps",
+          "30000",
+          "--steps-per-save",
+          "2000",
+          "--eval-mode",
+          "interval",
+          "--eval-interval",
+          "8",
+          "--disable-viewer",
+          "true",
+          "--output-dir-prefix",
+          "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity",
+          "--output-dir-name",
+          "cpp"
+        ],
+        "commit": "1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a",
+        "completed": 209,
+        "delivered": 209,
+        "draws": 986,
+        "host_sha256": "e3e4cf9c4f6ab197de305cb2f6e357d1d9f7e28ac9c5f6179f6cea32c73adfa9",
+        "issued": 209,
+        "order_head": [
+          209,
+          130,
+          203,
+          49,
+          98
+        ],
+        "output_sha256": "f41944b11b193c1208111f2b4a308d7f0bcc42129ddbe5a9aae95bda2c3088e7",
+        "production_sha256": "f4b8d435a5b3df19858dbdf0b2b7205411c1362e182aceb8d64d5586b0b2cb20",
+        "resolved_seed": 42,
+        "source_head": "1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a",
+        "tree": "e9c21062730752b832ee7434a0c8a36f4583ecf4"
+      },
+      "rust": {
+        "argv": [
+          "/Users/tfjiang/Projects/ae0102-r7/host-build/release/spirula",
+          "train",
+          "--dataset",
+          "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck",
+          "--config",
+          "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/config.json",
+          "--steps",
+          "30000",
+          "--eval-mode",
+          "interval",
+          "--eval-interval",
+          "8",
+          "--memory-budget-mib",
+          "4096"
+        ],
+        "commit": "27ac1850fba95678e228175fc4fbe2146b09869c",
+        "completed": 239,
+        "delivered": 239,
+        "draws": 986,
+        "host_sha256": "822694664c741f203caef6004755866c32c713f696a0ce0776b4eb7b920fd5b1",
+        "issued": 239,
+        "order_head": [
+          239,
+          149,
+          233,
+          57,
+          113
+        ],
+        "output_sha256": "a025906723041ea020420fb6a42436c9e23ebbe783678c2bc9f06827a8ccf08f",
+        "production_sha256": "217e0385d51bb51ec45c93c7810c61a02417106f58796a317b86990061aa30ab",
+        "resolved_seed": 42,
+        "source_head": "27ac1850fba95678e228175fc4fbe2146b09869c",
+        "tree": "4205bda54ddbfd0b4873f4fdf2c978d0573a2c4b"
+      }
+    },
+    "r6_attempts": [
+      {
+        "build": 1797819141,
+        "cpp": {
+          "clock_branch": "not observed",
+          "delivered": "000127.jpg",
+          "global_index": 126,
+          "issue_rank_one_based": 4,
+          "issued": "000228.jpg",
+          "resolved_seed": null,
+          "train_slot": 110
+        },
+        "rust": {
+          "clock_branch": "not observed",
+          "delivered": "000142.jpg",
+          "global_index": 141,
+          "issue_rank_one_based": 1,
+          "issued": "000142.jpg",
+          "resolved_seed": 1,
+          "train_slot": 123
+        },
+        "scope": "quarantined: source not established",
+        "source_head": null
+      },
+      {
+        "build": 1797819285,
+        "cpp": {
+          "clock_branch": "not observed",
+          "delivered": "000046.jpg",
+          "global_index": 45,
+          "issue_rank_one_based": 3,
+          "issued": "000184.jpg",
+          "resolved_seed": null,
+          "train_slot": 39
+        },
+        "rust": {
+          "clock_branch": "not observed",
+          "delivered": "000039.jpg",
+          "global_index": 38,
+          "issue_rank_one_based": 1,
+          "issued": "000039.jpg",
+          "resolved_seed": 66618913373000,
+          "train_slot": 33
+        },
+        "scope": "R6 loader diagnosis",
+        "source_head": "dc4bc93824563f42e5eb1187788578148d073bcd"
+      }
+    ],
+    "status": "blocked"
   },
+  "effective_config_exports": {
+    "cpp": {
+      "binary_sha256": "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc",
+      "canonical_output": "effective-config-cpp.json",
+      "canonical_output_sha256": "8a0b0e48c605c9e459807c108a24e1cdb5eafc338b29f72c72dcab7a7eee91de",
+      "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/release/spirula train 3dgs --data /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --num-iterations 30000 --max-steps 30000 --steps-per-save 2000 --eval-mode interval --eval-interval 8 --disable-viewer true --output-dir-prefix /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity --output-dir-name cpp",
+      "raw_output_sha256": "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    },
+    "rust": {
+      "binary_sha256": "80242c85d634a9d1dd85795026b76c6f3670d2cb6d6eae24d10ef26504a62266",
+      "canonical_output": "effective-config-rust.json",
+      "canonical_output_sha256": "a1ad388b274cbbbc67baea143377939e1eb1080a03a6e75dbc058c11679505d7",
+      "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/target/release/spirula train --dataset /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --config /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/config.json --steps 30000 --seed 42 --eval-mode interval --eval-interval 8 --memory-budget-mib 4096",
+      "command_binary_sha256": "8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf",
+      "export_entry_point": "artifacts/c16-01/probe",
+      "raw_output_sha256": "25531bdb8fe666f9d42890fd2b18f504a92771004d1f051b4f8a15360f0cdedb",
+      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479"
+    }
+  },
+  "effective_config_sha256": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
   "historical_capture": {
     "baseline": {
       "commit": "31f2a1d8021abd00ec5f20e64a405ccbd0e28674",
@@ -51,56 +185,67 @@
     "build_receipt": "31f2a1d8021abd00ec5f20e64a405ccbd0e28674:docs/phase-5/c16-01/build.txt",
     "build_receipt_sha256": "21b7847e3e4eafe17920c1eff169b31c253fbee7523887deb6d0e321610de129",
     "cli_binary_sha256": "8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf",
-    "probe_binary_sha256": "80242c85d634a9d1dd85795026b76c6f3670d2cb6d6eae24d10ef26504a62266",
-    "probe_build_log_sha256": "6a3727672bbe29b9a29094d7aae7ee241dc5841497676548e7860b3de0aebafa",
     "cli_stdout_sha256": "cce4ec0b90876833f0b9b9fa25396137e0bdf29b830c4494624d28e15bf76f59",
-    "prepared_digest": "4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7",
-    "inventory_sha256": "5992f35724777d9bde5bb64bad092a5d8625db7b5036f228b103b254803f63c8",
+    "config_sha256": "98a7117ca2cda4828d8fc225adb3e3171bb9bcff3df58771e72743ee829514df",
     "frames_sha256": "67ab81e93bd0f5e9b78ef0f6175276b2d258b842a960fed7159c4369940ab4f6",
+    "inventory_sha256": "5992f35724777d9bde5bb64bad092a5d8625db7b5036f228b103b254803f63c8",
     "launch_sha256": "8c42e77bfda1af8a7a0f2dd3e73cd29d031b541c3a900cdf758eb62c41e8cb07",
-    "config_sha256": "98a7117ca2cda4828d8fc225adb3e3171bb9bcff3df58771e72743ee829514df"
+    "prepared_digest": "4e1b1be680a11caa62acf901e473c6a60074084ea4f82338f1d53af14d85b3a7",
+    "probe_binary_sha256": "80242c85d634a9d1dd85795026b76c6f3670d2cb6d6eae24d10ef26504a62266",
+    "probe_build_log_sha256": "6a3727672bbe29b9a29094d7aae7ee241dc5841497676548e7860b3de0aebafa"
   },
-  "input_inventory_sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
-  "effective_config_sha256": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
-  "camera_manifest_sha256": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9",
-  "split_manifest_sha256": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
-  "initial_ply_sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
-  "initial_ply_manifest_sha256": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
-  "effective_config_exports": {
-    "cpp": {
-      "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/release/spirula train 3dgs --data /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --num-iterations 30000 --max-steps 30000 --steps-per-save 2000 --eval-mode interval --eval-interval 8 --disable-viewer true --output-dir-prefix /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity --output-dir-name cpp",
-      "binary_sha256": "80b95e3c70d7482bb1fd9e373cccad6a96c28e22eed813c2c57412e990d469bc",
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
-      "raw_output_sha256": "996091bfe29c1f87f23a99993841507e96b3f94bf34add384a6eaa481451cc5a",
-      "canonical_output": "effective-config-cpp.json",
-      "canonical_output_sha256": "8a0b0e48c605c9e459807c108a24e1cdb5eafc338b29f72c72dcab7a7eee91de"
+  "identity_layers": {
+    "binary_build": {
+      "commit": "583aa14d87ce2064ef46221c13f8c8f3921fce02",
+      "tree": "91d8289e73c61c76108c590ca36ce32f05b11992"
     },
-    "rust": {
-      "command": "/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/target/release/spirula train --dataset /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck --config /Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/identity/config.json --steps 30000 --seed 42 --eval-mode interval --eval-interval 8 --memory-budget-mib 4096",
-      "binary_sha256": "80242c85d634a9d1dd85795026b76c6f3670d2cb6d6eae24d10ef26504a62266",
-      "reference_head": "9a24f09927944a795e7ba1bd8243a625bf419479",
-      "raw_output_sha256": "25531bdb8fe666f9d42890fd2b18f504a92771004d1f051b4f8a15360f0cdedb",
-      "canonical_output": "effective-config-rust.json",
-      "canonical_output_sha256": "a1ad388b274cbbbc67baea143377939e1eb1080a03a6e75dbc058c11679505d7",
-      "command_binary_sha256": "8fa1b2fcc67ac2fd09e69d61ed61e33312ef1be5b0d9533a92633da15d94b3cf",
-      "export_entry_point": "artifacts/c16-01/probe"
+    "publication_docs": {
+      "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
+      "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
+    },
+    "reviewed_head": {
+      "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
+      "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
+    },
+    "semantic_repair": {
+      "commit": "a616758ed2b6cbee68f1a9f6edce7b92efb82203",
+      "tree": "58cb8331649ff027cb769f435e64984ac141e5bb"
     }
   },
-  "seed": {
-    "value": 42,
-    "source": "src/app/TrainerCore.cpp:232",
-    "identity_sha256": "f43c89b365f22147e069e5c3fe1d02681aee1ff1c4ca1a0997914aef71c8a99d"
+  "initial_ply_manifest_sha256": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
+  "initial_ply_sha256": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
+  "input_inventory_sha256": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
+  "publication_docs_commit": {
+    "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
+    "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
   },
-  "default_path": {
-    "status": "blocked",
-    "reference_commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
-    "rust_source_head": "31041045aa72faee017da175b13af63c78971e69",
-    "cpp_binary_sha256": "559acc810abafc803539c0353eb6193df3c070eac3a76a925075fe51608ac904",
-    "rust_binary_sha256": "3ef57e67a8edbb66380eebaf4396ce6b68cf7f3617979a3a25ab733540590f83",
-    "cpp_output_sha256": "d116dbf9c18e0a73e6a011fc4e4e48fde45ab4eb6484166f2fb18ee36db1ad5a",
-    "rust_output_sha256": "fdfa76087e0d1f7c59f82b2d9df4448dc567abb2e6cdb0e1c5b6e1751e3e0670",
-    "cpp_first_frame": "000046.jpg",
-    "rust_first_frame": "000039.jpg",
-    "controlled_seed42_scope": "diagnostic only. It cannot satisfy the default-path gate."
-  }
+  "reference": {
+    "commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
+    "source_root": "pinned reference checkout",
+    "tree": "f051b7b06f0447c26b823a73591024b94fe43a88"
+  },
+  "reviewed_head": {
+    "commit": "f00fc060dda15d4f35be4f7f36105059e2a02aac",
+    "tree": "e0b9e98bbb7689cb94ea65c87e779b1a3dacfd66"
+  },
+  "rust": {
+    "commit": "27ac1850fba95678e228175fc4fbe2146b09869c",
+    "tree": "4205bda54ddbfd0b4873f4fdf2c978d0573a2c4b"
+  },
+  "rust_binary": {
+    "bytes": 12440784,
+    "path": "/Users/tfjiang/Projects/ae0102-r7/host-build/release/spirula",
+    "sha256": "822694664c741f203caef6004755866c32c713f696a0ce0776b4eb7b920fd5b1"
+  },
+  "schema": "spirula.ae0102.identity.v1",
+  "seed": {
+    "identity_sha256": "f43c89b365f22147e069e5c3fe1d02681aee1ff1c4ca1a0997914aef71c8a99d",
+    "source": "src/app/TrainerCore.cpp:232",
+    "value": 42
+  },
+  "semantic_repair_commit": {
+    "commit": "a616758ed2b6cbee68f1a9f6edce7b92efb82203",
+    "tree": "58cb8331649ff027cb769f435e64984ac141e5bb"
+  },
+  "split_manifest_sha256": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056"
 }

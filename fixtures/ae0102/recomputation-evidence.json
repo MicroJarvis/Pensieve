@@ -1,10 +1,4 @@
 {
-  "schema": "spirula.ae0102.offline-recomputation.v1",
-  "mode": "offline byte and JSON recomputation",
-  "commands": [
-    "cargo test --offline -p spirula-io --test ae0102_reference",
-    "cargo run --offline -p spirula-xtask -- fixtures"
-  ],
   "artifacts_sha256": {
     "camera-manifest.json": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9",
     "effective-config-comparison.json": "3b9410cc7a230c654970e2b64d7e6f97703c93925aaff8dee69cd52a4c2a7ec6",
@@ -13,13 +7,13 @@
     "effective-config-rust.json": "a1ad388b274cbbbc67baea143377939e1eb1080a03a6e75dbc058c11679505d7",
     "effective-config.json": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
     "event-dictionary.json": "601265f57ba653e6a9cb90e62f220cf3c6fb94e7a088fb9377dbb759b7a59a08",
-    "identity.json": "91395fe22db68fbeab541badc93ec5a6b3466866c65a4994a4e2d0ab9d618ed8",
+    "identity.json": "c9125757a18e3bf4c38819fe843b2494d508b24bea0a04299c1eabde0af23ddc",
     "initial-ply.json": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
     "initial-points.ply": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
     "input-inventory.json": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
-    "protocol.json": "bc9487615b58e4f8c5b90b1e15e3411627e2a4683b1a408fd00e211e9d72197b",
+    "protocol.json": "d2ced90902681e8088efe6fed4a1543e70f0fdc3704830c4682fff6bfc31ff93",
     "split-manifest.json": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
-    "state-summary.json": "91abd2a1a997445a215e506c622f07ca3473bc033740d067ab17629a88c29f15"
+    "state-summary.json": "b0858f2717ad4d382d0dbdce3e7cafe53580f4bcfe62b12c786da49ec574e1d7"
   },
   "checks": [
     {
@@ -48,31 +42,40 @@
       "status": "pass"
     },
     {
+      "expected": 136029,
       "name": "initial_ply_point_count",
-      "value": 136029,
-      "expected": 136029,
-      "status": "pass"
+      "status": "pass",
+      "value": 136029
     },
     {
+      "expected": 251,
       "name": "effective_field_coverage",
-      "value": 251,
-      "expected": 251,
-      "status": "pass"
+      "status": "pass",
+      "value": 251
     },
     {
-      "name": "reference_head",
-      "value": "9a24f09927944a795e7ba1bd8243a625bf419479",
       "expected": "9a24f09927944a795e7ba1bd8243a625bf419479",
-      "status": "pass"
+      "name": "reference_head",
+      "status": "pass",
+      "value": "9a24f09927944a795e7ba1bd8243a625bf419479"
     },
     {
-      "name": "runtime_export_fields",
-      "value": 251,
       "expected": 251,
-      "status": "pass"
+      "name": "runtime_export_fields",
+      "status": "pass",
+      "value": 251
     },
     {
+      "expected": {
+        "cpp": [
+          "preset"
+        ],
+        "rust": [
+          "schema_version"
+        ]
+      },
       "name": "runtime_export_unknown_fields",
+      "status": "pass",
       "value": {
         "cpp": [
           "preset"
@@ -80,228 +83,160 @@
         "rust": [
           "schema_version"
         ]
-      },
-      "expected": {
-        "cpp": [
-          "preset"
-        ],
-        "rust": [
-          "schema_version"
-        ]
-      },
-      "status": "pass"
+      }
     },
     {
+      "expected": 0,
       "name": "resolved_runtime_type_mismatches",
-      "value": 0,
-      "expected": 0,
-      "status": "pass"
+      "status": "pass",
+      "value": 0
     },
     {
+      "expected": 0,
       "name": "resolved_runtime_value_mismatches",
-      "value": 0,
-      "expected": 0,
-      "status": "pass"
+      "status": "pass",
+      "value": 0
     },
     {
+      "expected": 0,
       "name": "resolved_runtime_semantic_mismatches",
-      "value": 0,
-      "expected": 0,
-      "status": "pass"
+      "status": "pass",
+      "value": 0
     },
     {
-      "name": "raw_runtime_type_mismatches",
-      "value": 7,
       "expected": 7,
-      "status": "pass"
+      "name": "raw_runtime_type_mismatches",
+      "status": "pass",
+      "value": 7
     },
     {
-      "name": "raw_runtime_value_differences",
-      "value": 10,
       "expected": 10,
-      "status": "pass"
+      "name": "raw_runtime_value_differences",
+      "status": "pass",
+      "value": 10
     },
     {
+      "expected": [
+        1,
+        136029
+      ],
       "name": "historical_rust_step_1",
+      "status": "pass",
       "value": [
         1,
         136029
-      ],
-      "expected": [
-        1,
-        136029
-      ],
-      "status": "pass"
+      ]
     },
     {
-      "name": "initial_model",
-      "value": 136029,
-      "expected": 136029,
-      "status": "pass"
-    },
-    {
-      "name": "camera_projection",
-      "value": 40,
-      "expected": 40,
-      "status": "pass"
-    },
-    {
-      "name": "truck_split",
-      "value": {
-        "train": 219,
-        "eval": 32
-      },
       "expected": {
-        "train": 219,
-        "eval": 32
+        "eval": 32,
+        "train": 219
       },
-      "status": "pass"
+      "name": "truck_split",
+      "status": "pass",
+      "value": {
+        "eval": 32,
+        "train": 219
+      }
     },
     {
-      "name": "actual_image_dimensions",
-      "value": [
-        979,
-        546
-      ],
       "expected": [
         979,
         546
       ],
-      "status": "pass"
+      "name": "actual_image_dimensions",
+      "status": "pass",
+      "value": [
+        979,
+        546
+      ]
     },
     {
       "name": "seed_identity_sha256",
       "sha256": "f43c89b365f22147e069e5c3fe1d02681aee1ff1c4ca1a0997914aef71c8a99d",
       "status": "pass"
+    },
+    {
+      "expected": 136029,
+      "name": "initial_model",
+      "status": "pass",
+      "value": 136029
+    },
+    {
+      "expected": 30,
+      "name": "camera_projection",
+      "status": "pass",
+      "value": 30
+    },
+    {
+      "expected": true,
+      "name": "frame",
+      "status": "pass",
+      "value": true
+    },
+    {
+      "expected": true,
+      "name": "decoded_rgb8",
+      "status": "blocked",
+      "value": false
+    },
+    {
+      "expected": "pass",
+      "name": "paired_step",
+      "status": "blocked",
+      "value": "blocked"
     }
   ],
-  "paired_step": {
-    "status": "blocked",
-    "default": "clock seed versus 42",
-    "controlled": "first delivery mismatch",
-    "missing": [
-      "S0",
-      "S1",
-      "delta",
-      "paired events"
-    ]
-  },
+  "commands": [
+    "cargo test --offline -p spirula-io --test ae0102_reference",
+    "cargo run --offline -p spirula-xtask -- fixtures"
+  ],
   "default_path": {
-    "status": "blocked",
-    "scope": "natural default CPU first-fetch observation only. No GPU execution, first training step, forced frame, or rerun.",
-    "reference": {
-      "commit": "9a24f09927944a795e7ba1bd8243a625bf419479",
-      "sources": [
-        {
-          "path": "src/app/TrainerCore.cpp",
-          "lines": "1382-1428",
-          "role": "default DataManagerConfig leaves seed at zero"
-        },
-        {
-          "path": "src/data/DataManager.h",
-          "lines": "73-75",
-          "role": "seed declaration defaults to zero"
-        },
-        {
-          "path": "src/data/DataManager.cpp",
-          "lines": "1198-1200",
-          "role": "zero seed resolves from steady_clock"
-        },
-        {
-          "path": "src/data/DataManager.cpp",
-          "lines": "1887-1889,1991",
-          "role": "group and train schedule shuffles"
-        },
-        {
-          "path": "src/data/DataManager.cpp",
-          "lines": "2264-2265,2374-2379,2463-2478",
-          "role": "DISK issue and ready delivery"
-        }
-      ]
-    },
-    "rust": {
-      "source_head": "31041045aa72faee017da175b13af63c78971e69",
-      "sources": [
-        {
-          "path": "crates/spirula-application/src/configured_native_train.rs",
-          "lines": "52,90",
-          "role": "absent seed preserves zero default"
-        },
-        {
-          "path": "crates/spirula-train/src/native_model_owner_step.rs",
-          "lines": "1405-1455",
-          "role": "native schedule construction"
-        },
-        {
-          "path": "crates/spirula-io/src/native_uniform_schedule.rs",
-          "lines": "91,208-218,286-319,620-645",
-          "role": "zero seed resolves CLOCK_MONOTONIC and applies MT19937-64 schedule"
-        },
-        {
-          "path": "crates/spirula-train/src/native_model_owner_step.rs",
-          "lines": "1499,2225-2242,2783-2816",
-          "role": "issue-ordered delivery and frame validation"
-        }
-      ]
-    },
-    "cpp_observation": {
-      "producer": "target/ae0102-r6-default-build-1797819285/sampler-cpp",
-      "binary_sha256": "559acc810abafc803539c0353eb6193df3c070eac3a76a925075fe51608ac904",
-      "output_path": "target/ae0102-r6-default-2/cpp/cpp-sampler.json",
-      "output_sha256": "d116dbf9c18e0a73e6a011fc4e4e48fde45ab4eb6484166f2fb18ee36db1ad5a",
-      "rgb_path": "target/ae0102-r6-default-2/cpp/cpp.rgb",
-      "rgb_sha256": "0748e55783f685922ce6d72ac28c9fd5d75b6fb64494629269e6160688f8dac3",
-      "configured_seed": 0,
-      "seed_source": "steady_clock",
-      "first_frame_index": 39,
-      "first_frame_name": "000046.jpg",
-      "order_head": [
-        160,
-        118,
-        39,
-        214,
-        180
-      ]
-    },
-    "rust_observation": {
-      "producer": "target/ae0102-r6-default-build-1797819285/sampler-rust",
-      "binary_sha256": "3ef57e67a8edbb66380eebaf4396ce6b68cf7f3617979a3a25ab733540590f83",
-      "output_path": "target/ae0102-r6-default-2/rust/rust-sampler.json",
-      "output_sha256": "fdfa76087e0d1f7c59f82b2d9df4448dc567abb2e6cdb0e1c5b6e1751e3e0670",
-      "rgb_path": "target/ae0102-r6-default-2/rust/rust.rgb",
-      "rgb_sha256": "d5248e05342a94e682967bdffaef7ccfb643b333b43d8b007c8213bfd86b955a",
-      "requested_seed": 0,
-      "resolved_seed": 66618913373000,
-      "seed_source": "CLOCK_MONOTONIC",
-      "first_frame_index": 38,
-      "first_image_id": 39,
-      "first_frame_name": "000039.jpg",
-      "order_head": [
-        38,
-        148,
-        127,
-        47,
-        83
-      ]
-    },
+    "controlled_seed42": "diagnostic only",
+    "cpp_first_frame": "000240.jpg",
     "first_difference": {
-      "field": "natural_default_first_frame",
-      "cpp": {
-        "first_frame_index": 39,
-        "first_frame_name": "000046.jpg",
-        "rgb_sha256": "0748e55783f685922ce6d72ac28c9fd5d75b6fb64494629269e6160688f8dac3"
-      },
-      "rust": {
-        "first_frame_index": 38,
-        "first_image_id": 39,
-        "first_frame_name": "000039.jpg",
-        "rgb_sha256": "d5248e05342a94e682967bdffaef7ccfb643b333b43d8b007c8213bfd86b955a"
-      },
-      "reason": "independent monotonic clock seeds differ between separately launched processes",
-      "gpu_gate": "blocked"
+      "byte_offset": 1,
+      "channel": 1,
+      "cpp": 121,
+      "field": "RGB8",
+      "rust": 122,
+      "x": 0,
+      "y": 0
     },
-    "same_frame": false,
-    "controlled_seed42_is_diagnostic_only": true
+    "gpu_count": 0,
+    "rust_first_frame": "000240.jpg",
+    "seed_policy": "fresh production training defaults to 42",
+    "status": "blocked"
   },
-  "result": "blocked"
+  "mode": "Offline replay with separate historical single-run and current default gates.",
+  "offline": "blocked",
+  "paired_step": {
+    "controlled": "R5 seed override is diagnostic only",
+    "default": {
+      "byte_offset": 1,
+      "channel": 1,
+      "cpp": 121,
+      "field": "RGB8",
+      "rust": 122,
+      "x": 0,
+      "y": 0
+    },
+    "missing": [
+      "r7/cpp.S0",
+      "r7/cpp.S1",
+      "r7/cpp.delta",
+      "r7/cpp.optimizer",
+      "r7/cpp.loss",
+      "r7/cpp.event",
+      "r7/rust.S0",
+      "r7/rust.S1",
+      "r7/rust.delta",
+      "r7/rust.optimizer",
+      "r7/rust.loss",
+      "r7/rust.event"
+    ],
+    "status": "blocked"
+  },
+  "result": "blocked",
+  "schema": "spirula.ae0102.offline-recomputation.v1"
 }

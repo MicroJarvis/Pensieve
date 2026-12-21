@@ -200,10 +200,15 @@ fn verify_rng(root: &Path, cpp: &Value, rust: &Value) -> String {
     )
 }
 
-fn controlled(root: &Path, plan: &Value) -> (Value, Vec<Value>) {
+fn schedule(root: &Path, plan: &Value, natural: bool) -> (Value, Vec<Value>) {
     let [cpp, rust] = ["cpp", "rust"].map(|side| {
         let bytes = fs::read(root.join(format!("{side}-sampler.json"))).unwrap();
         let captured: Value = serde_json::from_slice(&bytes).unwrap();
+        if natural {
+            assert!(captured.get("requested_seed").unwrap().is_null());
+            assert_eq!(captured["issued"], captured["order"][0]);
+            assert_eq!(captured["completed"], captured["delivered"]);
+        }
         assert_eq!(captured["seed"], 42);
         for field in ["frames", "order"] {
             assert_eq!(captured[field].as_array().unwrap().len(), 219);
@@ -225,8 +230,15 @@ fn controlled(root: &Path, plan: &Value) -> (Value, Vec<Value>) {
     }
     let mt = verify_rng(root, &cpp, &rust);
     let first = cpp["order"][0].as_u64().unwrap() as usize;
-    let delivered = cpp["consumed"].as_u64().unwrap() as usize;
-    assert_eq!(rust["consumed"], rust["order"][0]);
+    let delivery = if natural { "delivered" } else { "consumed" };
+    let delivered = cpp[delivery].as_u64().unwrap() as usize;
+    assert_eq!(rust[delivery], rust["order"][0]);
+    if natural {
+        assert_eq!(cpp["workers"], 1);
+        assert_eq!(cpp["prefetch"], 4);
+        assert_eq!(cpp["draws"], rust["draws"]);
+        assert_eq!(cpp["cursor"], rust["draws"].as_u64().unwrap() % 312);
+    }
     assert_eq!(rust["image_id"], rust["frames"][first]["image_id"]);
     let mut samples = Vec::new();
     let mut mapping = json!({});
@@ -243,7 +255,7 @@ fn controlled(root: &Path, plan: &Value) -> (Value, Vec<Value>) {
             "slot": slot, "index": b["index"], "image_id": b["image_id"],
             "name": name, "jpeg_sha256": sha256_hex(&jpeg)
         });
-        if label != "rust_delivered" {
+        if label != "rust_delivered" && (!natural || label == "issued") {
             samples.extend(project_frame(plan, a, b, name));
             mapping[label]["cpp_camera"] = a.clone();
             mapping[label]["rust_camera"] = b.clone();
@@ -270,7 +282,16 @@ fn controlled(root: &Path, plan: &Value) -> (Value, Vec<Value>) {
 }
 
 pub fn recompute(root: &Path) -> Value {
-    let plan: Value = serde_json::from_str(PLAN).unwrap();
+    recompute_for(root, None)
+}
+
+pub fn recompute_for(root: &Path, producers: Option<&Value>) -> Value {
+    let mut plan: Value = serde_json::from_str(PLAN).unwrap();
+    if let Some(ids) = producers {
+        for side in ["cpp", "rust"] {
+            plan[side] = ids[side]["commit"].clone();
+        }
+    }
     let mut observations = json!({});
     let [cpp, rust] = ["cpp", "rust"].map(|side| {
         let meta = fs::read(root.join(format!("{side}.json"))).unwrap();
@@ -327,15 +348,20 @@ pub fn recompute(root: &Path) -> Value {
             plan["filenames"][i].as_str().unwrap(),
         ));
     }
-    let (sampler, extra) = controlled(root, &plan);
+    let (sampler, extra) = schedule(root, &plan, producers.is_some());
     samples.extend(extra);
-    json!({
+    let mut result = json!({
         "sampler": sampler,
-        "controlled_sha256": sha256_hex(include_bytes!("r5-controlled.json")),
         "plan_sha256": sha256_hex(PLAN.as_bytes()),
         "inventory": plan["inventory"], "observations": observations,
         "initial_model": initial, "camera_projection": samples
-    })
+    });
+    if producers.is_some() {
+        result["default_plan_sha256"] = json!(sha256_hex(include_bytes!("r7-plan.json")));
+    } else {
+        result["controlled_sha256"] = json!(sha256_hex(include_bytes!("r5-controlled.json")));
+    }
+    result
 }
 
 #[cfg(not(test))]

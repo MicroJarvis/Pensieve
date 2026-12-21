@@ -182,6 +182,7 @@ def build_identities(workspace: Path, reference: Path, args: argparse.Namespace)
     allowed_default_repair = {
         "Cargo.lock",
         "crates/spirula-application/src/configured_native_train.rs",
+        "crates/spirula-cli/src/args.rs",
         "crates/spirula-io/Cargo.toml",
         "crates/spirula-io/src/native_uniform_schedule.rs",
         "crates/spirula-train/src/native_model_owner_step.rs",

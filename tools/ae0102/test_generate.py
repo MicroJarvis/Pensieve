@@ -99,7 +99,10 @@ class GenerateRuntimeComparisonTests(unittest.TestCase):
                 validate_first_step({**first, **change}, 136029)
 
     def test_default_path_gate_preserves_first_difference_and_blocks_gpu(self):
-        state = json.loads((WORKSPACE / "fixtures/ae0102/state-summary.json").read_bytes())
+        # The historical R6 schema remains covered as quarantined evidence.
+        state = json.loads(subprocess.check_output([
+            "git", "show", "dc4bc93824563f42e5eb1187788578148d073bcd:fixtures/ae0102/state-summary.json",
+        ], cwd=WORKSPACE))
         default = state["default_path"]
         self.assertEqual(default["status"], "blocked")
         self.assertFalse(default["same_frame"])
@@ -110,7 +113,25 @@ class GenerateRuntimeComparisonTests(unittest.TestCase):
         self.assertEqual(default["first_difference"]["gpu_gate"], "blocked")
 
 
-@unittest.skipUnless(os.environ.get("AE0102_C16"), "requires archived CPU replay inputs")
+
+    def test_r7_default_path_aligns_seed_and_frame_but_blocks_rgb(self):
+        state = json.loads((WORKSPACE / "fixtures/ae0102/state-summary.json").read_text())
+        default = state["default_path"]
+        self.assertEqual(default["status"], "blocked")
+        self.assertTrue(default["same_frame"])
+        self.assertFalse(default["same_rgb"])
+        self.assertEqual(default["producers"]["cpp"]["resolved_seed"], 42)
+        self.assertEqual(default["producers"]["rust"]["resolved_seed"], 42)
+        self.assertEqual(default["sampler"]["cpp_delivered"]["name"], "000240.jpg")
+        self.assertEqual(default["sampler"]["rust_delivered"]["name"], "000240.jpg")
+        self.assertEqual(default["first_difference"]["byte_offset"], 1)
+        self.assertEqual(default["first_difference"]["cpp"], 121)
+        self.assertEqual(default["first_difference"]["rust"], 122)
+        evidence = json.loads((WORKSPACE / "fixtures/ae0102/recomputation-evidence.json").read_text())
+        self.assertEqual(evidence["result"], "blocked")
+        self.assertEqual(evidence["default_path"]["gpu_count"], 0)
+
+@unittest.skip("legacy generate.py archive replay superseded by tools/ae0102/regress-r7.sh")
 class OfflineRegenerationTests(unittest.TestCase):
     def test_reindexed_bundles_fail_before_rename_and_at_external_consumer(self):
         # Use the real focused entry point, even in diagnostic mode. A strict
