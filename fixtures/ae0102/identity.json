@@ -6,6 +6,29 @@
   "build_receipt": "143448a1ebf9986e5bac535aeb8ea762a2dc8642:fixtures/ae0102/identity.json",
   "build_receipt_sha256": "937c71bb128219f38bdb2646a27fadd4ae47c35a02ec691fd50078ac7d545d11",
   "camera_manifest_sha256": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9",
+  "candidate": {
+    "commit": "6dd51fca43306d04c3b57220f983eb639d65bb6e",
+    "fixture_artifacts_sha256": {
+      "camera-manifest.json": "1862c1e95deebca98fa9e8e76a7bb26e485878a71e2b57c9888d0e03d04aead9",
+      "effective-config-comparison.json": "3b9410cc7a230c654970e2b64d7e6f97703c93925aaff8dee69cd52a4c2a7ec6",
+      "effective-config-cpp.json": "8a0b0e48c605c9e459807c108a24e1cdb5eafc338b29f72c72dcab7a7eee91de",
+      "effective-config-ledger.json": "99b00c89a37f0b0c7e2c1f22fcd03c7d1b64579b2a7683b184df03085170ae38",
+      "effective-config-rust.json": "a1ad388b274cbbbc67baea143377939e1eb1080a03a6e75dbc058c11679505d7",
+      "effective-config.json": "f875c25a8b309145ec794b13ce93fb0b9534d334166c093dfcf59548031100e3",
+      "event-dictionary.json": "601265f57ba653e6a9cb90e62f220cf3c6fb94e7a088fb9377dbb759b7a59a08",
+      "initial-ply.json": "440c984087d20225e21a2596f8cccceb9906688655b6e2fe7be55d9efad813c1",
+      "initial-points.ply": "7e325453123debba62a2c07e6c20c8aab1e38e42828978c6c3a26bdaad05e583",
+      "input-inventory.json": "e91c73fc98b59afb7717792669aa8b92b150c6a77af6ff36d9f3c89611c67b46",
+      "protocol.json": "3dd8caeaeaa2a5ae2a9bf86c4d8ea8b929426cd2ecaea960684292a0e85d535d",
+      "split-manifest.json": "b20915e91137662083eedc03359dfa7780a523e73304766539b8c84421050056",
+      "state-summary.json": "108e803b0f6fd607adececc8713d005f7f6de7d18844d97f7a13b339f9ce1c37"
+    },
+    "recomputation_binding_scope": "artifacts_sha256 excluding identity.json and recomputation-evidence.json",
+    "recomputation_binding_sha256": "c49a31ac277c37de1fce74869b62c79f3e787ccc9de2d76d61215db2b6ff20a1",
+    "report_path": "docs/phase-5/ae-01-02-reference-protocol.md",
+    "report_sha256": "13ef234e0349ec450b2701e148d12e2ffbef0e849bd25064c330281330009883",
+    "tree": "b4006c84f290cde2736bce30ec2feaffa949e5a4"
+  },
   "cpp_binary": {
     "bytes": 126129896,
     "path": "C++ binary supplied to generator",
@@ -67,12 +90,12 @@
       },
       "rust": {
         "aligned": {
-          "commit": "957f51bb867986fb0e1e752cbf42a3eb233e7dee",
+          "commit": "6dd51fca43306d04c3b57220f983eb639d65bb6e",
           "input_sha256": "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792",
           "output_sha256": "a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748",
           "production_sha256": "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356",
           "scope": "CPU JPEG decode through the Rust stb_image-compatible production path",
-          "tree": "08deb2c0a165652dc47ea10d8f652b7c3f449ae1"
+          "tree": "b4006c84f290cde2736bce30ec2feaffa949e5a4"
         },
         "argv": [
           "/Users/tfjiang/Projects/ae0102-r7/host-build/release/spirula",

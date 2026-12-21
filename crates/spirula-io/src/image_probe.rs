@@ -403,32 +403,30 @@ pub(crate) fn decode_rgb8_bytes_hinted_source(
 ) -> Result<(u32, u32, Vec<u8>, bool), DomainError> {
     let (w, h) = probe_image_size_bytes_hinted(bytes, ext_hint)?;
     let (decoded_w, decoded_h, pixels, source_rgb8) = if is_jpeg(bytes) {
-        match crate::stb_image_nrp::load_from_memory(
+        let loaded = crate::stb_image_nrp::load_from_memory(
             bytes,
             3,
             &crate::stb_image_nrp::LoadOptions::default(),
-        ) {
-            Ok(loaded) => {
-                if loaded.x < 0 || loaded.y < 0 {
-                    return Err(err(
-                        ErrorCode::MalformedRecord,
-                        "image",
-                        "stb_image returned negative dimensions",
-                    ));
-                }
-                (loaded.x as u32, loaded.y as u32, loaded.data, true)
-            }
-            // Keep the existing image decoder as a compatibility fallback for
-            // legacy JPEGs that the scalar stb_image port refuses. The frozen
-            // 000240.jpg path succeeds through stb_image and remains bytewise
-            // checked against the C++ reference.
-            Err(_) => {
-                let img = load_dynamic(bytes, ext_hint)?;
-                let source_rgb8 = matches!(img, image::DynamicImage::ImageRgb8(_));
-                let rgb = img.into_rgb8();
-                (rgb.width(), rgb.height(), rgb.into_raw(), source_rgb8)
-            }
+        )
+        .map_err(|error| {
+            err(
+                ErrorCode::DecodeFailed,
+                "image",
+                format!(
+                    "JPEG stb_image-compatible decode failed, compatibility fallback disabled: {error}"
+                ),
+            )
+        })?;
+        if loaded.x < 0 || loaded.y < 0 {
+            return Err(err(
+                ErrorCode::MalformedRecord,
+                "image",
+                "stb_image returned negative dimensions",
+            ));
         }
+        // JPEG production bytes are admitted only from the audited stb_image
+        // compatible path. A different decoder would change the RGB contract.
+        (loaded.x as u32, loaded.y as u32, loaded.data, true)
     } else {
         let img = load_dynamic(bytes, ext_hint)?;
         let source_rgb8 = matches!(img, image::DynamicImage::ImageRgb8(_));

@@ -4,16 +4,17 @@ set -euo pipefail
 src=$1
 work=$2
 build=$3
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 mkdir "$work"
 cp -R "$src" "$work/relocated"
 export AE0102_ORIGINALS="$work/relocated" SPIRULA_FIXTURES="$work" AE0102_DIAGNOSTIC_ONLY=1
-export CARGO_TARGET_DIR="$build"
 replay="$build/ae0102-replay"
 bundle="$work/ae0102"
 state="$bundle/state-summary.json"
 index="$bundle/recomputation-evidence.json"
 consumer=$(cargo test --locked --offline --release -p spirula-io --test ae0102_reference --no-run --message-format=json | jq -r 'select(.target.name=="ae0102_reference" and .executable) | .executable')
 test -x "$consumer"
+bash "$repo/tools/ae0102/replay.sh" "$build"
 "$replay" diagnostic "$AE0102_ORIGINALS" "$bundle"
 diff -qr fixtures/ae0102 "$bundle"
 "$consumer"

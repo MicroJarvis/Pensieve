@@ -12,4 +12,8 @@ R5 records a blocked controlled first delivery. The controlled C++ disk loader r
 
 R7 records both the historical decoder mismatch and repaired CPU alignment in `state-summary.json:default_path.decoder_diagnosis`. The same 434990-byte JPEG is decoded at 979x546 with RGB interleaving and a 2937-byte row stride. C++ uses stb_image v2.30, and Rust uses the `stb_image_nrp` scalar production path. The repaired RGB8 output is bytewise equal to C++ with SHA-256 `a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748`, while the archived R7 Rust output and its offset-1 mismatch remain preserved.
 
+The Rust JPEG path is fail-closed. If `stb_image_nrp` rejects a JPEG, the production loader returns a typed decode error and does not switch to the `image` crate, because no independent bytewise equivalence evidence exists for a second decoder. `identity.json:candidate` binds reviewed commit `6dd51fca43306d04c3b57220f983eb639d65bb6e`, tree `b4006c84f290cde2736bce30ec2feaffa949e5a4`, the report hash, and the non-self fixture/recomputation binding hashes.
+
 Set `AE0102_ORIGINALS` to the extracted originals and `SPIRULA_FIXTURES` to the parent of the generated `ae0102` directory. Strict generation and consumption reject the missing paired step. Use `--diagnostic-only` for generation and `AE0102_DIAGNOSTIC_ONLY=1` for the external Rust test to verify the blocked record and replay the original CPU bytes. The local fixture test pins the record and also replays when `AE0102_ORIGINALS` is supplied.
+
+`tools/ae0102/regress-r7.sh` builds its replay binary in the caller-provided build directory through `bash tools/ae0102/replay.sh`, so it has no dependency on a pre-existing `ae0102-replay` executable.

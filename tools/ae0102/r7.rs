@@ -18,10 +18,14 @@ const STATE: &str = "state-summary.json";
 const R6: &str = "dc4bc93824563f42e5eb1187788578148d073bcd";
 const CPP: &str = "1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a";
 const RUST: &str = "27ac1850fba95678e228175fc4fbe2146b09869c";
-const ALIGNED_RUST_COMMIT: &str = "957f51bb867986fb0e1e752cbf42a3eb233e7dee";
-const ALIGNED_RUST_TREE: &str = "08deb2c0a165652dc47ea10d8f652b7c3f449ae1";
+const CANDIDATE_COMMIT: &str = "6dd51fca43306d04c3b57220f983eb639d65bb6e";
+const CANDIDATE_TREE: &str = "b4006c84f290cde2736bce30ec2feaffa949e5a4";
+const ALIGNED_RUST_COMMIT: &str = CANDIDATE_COMMIT;
+const ALIGNED_RUST_TREE: &str = CANDIDATE_TREE;
 const ALIGNED_RUST_BINARY: &str =
     "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356";
+const CANDIDATE_REPORT_SHA256: &str =
+    "13ef234e0349ec450b2701e148d12e2ffbef0e849bd25064c330281330009883";
 type Bundle = BTreeMap<String, Vec<u8>>;
 
 fn stable_lock_sha256() -> String {
@@ -52,6 +56,13 @@ fn encode(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(value).unwrap();
     bytes.push(b'\n');
     bytes
+}
+
+fn candidate_artifact_binding(index: &Value) -> Value {
+    let mut artifacts = index["artifacts_sha256"].as_object().unwrap().clone();
+    artifacts.remove("identity.json");
+    artifacts.remove(INDEX);
+    Value::Object(artifacts)
 }
 
 fn verify_originals(root: &Path) -> Value {
@@ -336,6 +347,13 @@ fn default_path(root: &Path, digests: &Value) -> Value {
             "aligned_bytewise_equal": aligned_rgb8["different"] == 0
         },
         "cause": "Rust production JPEG decoder now follows the stb_image-compatible scalar path",
+        "fallback_policy": {
+            "status": "fail_closed",
+            "decoder": "stb_image_nrp",
+            "legacy_decoder": "image crate fallback disabled",
+            "reason": "No independent bytewise equivalence evidence exists for a second JPEG decoder",
+            "source": "crates/spirula-io/src/image_probe.rs:405-432"
+        },
         "scope": "CPU first delivery only. S0/S1 pairing remains separately blocked until step artifacts exist."
     });
     result["scope"] = json!("CPU loader delivery before training consumption");
@@ -475,15 +493,25 @@ pub fn rebuild(originals: &Path) -> Bundle {
     index["default_path"] = protocol["default_path_gate"].clone();
     index["mode"] =
         json!("Offline replay with separate historical single-run and current default gates.");
-    for (name, value) in [
-        (STATE, state),
-        ("identity.json", identity),
-        ("protocol.json", protocol),
-    ] {
-        let bytes = encode(&value);
-        index["artifacts_sha256"][name] = json!(sha256_hex(&bytes));
-        bundle.insert(name.into(), bytes);
-    }
+    let state_bytes = encode(&state);
+    index["artifacts_sha256"][STATE] = json!(sha256_hex(&state_bytes));
+    bundle.insert(STATE.into(), state_bytes);
+    let protocol_bytes = encode(&protocol);
+    index["artifacts_sha256"]["protocol.json"] = json!(sha256_hex(&protocol_bytes));
+    bundle.insert("protocol.json".into(), protocol_bytes);
+    let fixture_artifacts = candidate_artifact_binding(&index);
+    identity["candidate"] = json!({
+        "commit": CANDIDATE_COMMIT,
+        "tree": CANDIDATE_TREE,
+        "report_path": "docs/phase-5/ae-01-02-reference-protocol.md",
+        "report_sha256": CANDIDATE_REPORT_SHA256,
+        "fixture_artifacts_sha256": fixture_artifacts,
+        "recomputation_binding_sha256": sha256_hex(&encode(&candidate_artifact_binding(&index))),
+        "recomputation_binding_scope": "artifacts_sha256 excluding identity.json and recomputation-evidence.json",
+    });
+    let identity_bytes = encode(&identity);
+    index["artifacts_sha256"]["identity.json"] = json!(sha256_hex(&identity_bytes));
+    bundle.insert("identity.json".into(), identity_bytes);
     bundle.insert(INDEX.into(), encode(&index));
     bundle
 }

@@ -1872,6 +1872,13 @@
           "src/external/stb_image_impl.cpp": "07ef54804972bbd57ef6f3068a605e67d464ca161288728abf19f4f88b75a2f4"
         }
       },
+      "fallback_policy": {
+        "decoder": "stb_image_nrp",
+        "legacy_decoder": "image crate fallback disabled",
+        "reason": "No independent bytewise equivalence evidence exists for a second JPEG decoder",
+        "source": "crates/spirula-io/src/image_probe.rs:405-432",
+        "status": "fail_closed"
+      },
       "input": {
         "bytes": 434990,
         "channel_order": "RGB interleaved",
@@ -2300,12 +2307,12 @@
       },
       "rust": {
         "aligned": {
-          "commit": "957f51bb867986fb0e1e752cbf42a3eb233e7dee",
+          "commit": "6dd51fca43306d04c3b57220f983eb639d65bb6e",
           "input_sha256": "c8f2026d65d75ecf67418b4454455ebb227155be760c1cad0fb2c8d2aceb2792",
           "output_sha256": "a4eb882d89790cc1a7345c4149162f3e1d4a46cfa13e3144ed3712c2ddaf9748",
           "production_sha256": "9691110e725a900af5ee4bb430e3548c90ac75fc68afe6167042d4316353c356",
           "scope": "CPU JPEG decode through the Rust stb_image-compatible production path",
-          "tree": "08deb2c0a165652dc47ea10d8f652b7c3f449ae1"
+          "tree": "b4006c84f290cde2736bce30ec2feaffa949e5a4"
         },
         "argv": [
           "/Users/tfjiang/Projects/ae0102-r7/host-build/release/spirula",

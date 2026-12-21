@@ -153,7 +153,7 @@ fn session_command_prepare_normalized_mask_e2e() {
 }
 
 #[test]
-fn session_command_jpeg_exif_orientation_none_override() {
+fn session_command_jpeg_exif_orientation_none_override_rejects_unproven_decoder() {
     let app = ApplicationService::start(SessionLimits::for_test());
     let path = fixtures().join("orient6_1x1.jpg");
     let id = match app.submit(Command::new(CommandPayload::PrepareOrientedImage {
@@ -164,7 +164,13 @@ fn session_command_jpeg_exif_orientation_none_override() {
         SubmitOutcome::Accepted { id } => id,
         SubmitOutcome::Rejected { error } => panic!("reject: {error}"),
     };
-    wait_terminal(&app, id);
+    let terminal = wait_terminal(&app, id);
+    match terminal.event {
+        Event::Completed {
+            outcome: OutcomeView::Failed { error },
+        } => assert_eq!(error.code(), ErrorCode::DecodeFailed),
+        other => panic!("expected fail-closed JPEG decode, got {other:?}"),
+    }
     let snap = app.snapshot();
     let replay = app
         .replay(spirula_application::EventCursor::new(snap.session_id, 0))
@@ -172,16 +178,14 @@ fn session_command_jpeg_exif_orientation_none_override() {
     let spirula_application::ReplayOutcome::ControlEvents(events) = replay else {
         panic!("resync");
     };
-    let o = events.iter().find_map(|e| match &e.event {
-        Event::ImagePrepared {
-            orientation,
-            width,
-            height,
-            ..
-        } if e.command_id == Some(id) => Some((*orientation, *width, *height)),
+    let prepared = events.iter().find_map(|e| match &e.event {
+        Event::ImagePrepared { .. } if e.command_id == Some(id) => Some(()),
         _ => None,
     });
-    assert_eq!(o, Some((6, 1, 1)));
+    assert!(
+        prepared.is_none(),
+        "unproven JPEG decoder must not publish ImagePrepared"
+    );
 }
 
 #[test]

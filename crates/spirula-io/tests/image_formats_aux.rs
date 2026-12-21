@@ -6,9 +6,9 @@ use spirula_core::ErrorCode;
 use spirula_io::{
     DecodedRgb, MaskNormalizeOptions, MaskSourceKind, apply_mask_boundary_offset_frac,
     apply_mask_boundary_offset_px, decode_depth16_bytes, decode_normal_rgb8_bytes,
-    decode_rgb_auto_bytes, decode_rgb8, extract_alpha_plane, extract_nonzero_plane,
-    normalize_depth16, normalize_mask, normalize_normal_rgb8, probe_image_size,
-    turn_normal_vectors,
+    decode_rgb_auto_bytes, decode_rgb8, decode_rgb8_bytes_hinted, extract_alpha_plane,
+    extract_nonzero_plane, normalize_depth16, normalize_mask, normalize_normal_rgb8,
+    probe_image_size, turn_normal_vectors,
 };
 
 fn fixtures() -> PathBuf {
@@ -25,6 +25,72 @@ fn probe_and_decode_bmp_tga_tiff() {
         assert_eq!((dw, dh), (2, 2));
         assert_eq!(rgb.len(), 12);
     }
+}
+
+fn jpeg_boundary_fixture() -> Vec<u8> {
+    let width = 17;
+    let height = 9;
+    let mut pixels = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[
+                (x * 13 + y * 3) as u8,
+                (y * 19 + x * 5) as u8,
+                (x * 7 + y * 23) as u8,
+            ]);
+        }
+    }
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100)
+        .encode(
+            &pixels,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    bytes
+}
+
+#[test]
+fn jpeg_production_decode_covers_rgb_channels_and_idct_boundary() {
+    let bytes = jpeg_boundary_fixture();
+    let (width, height, rgb) = decode_rgb8_bytes_hinted(&bytes, Some("jpg")).unwrap();
+    assert_eq!((width, height), (17, 9));
+    assert_eq!(rgb.len(), 17 * 9 * 3);
+    assert!(
+        rgb.as_chunks::<3>()
+            .0
+            .iter()
+            .any(|pixel| pixel[0] != pixel[1])
+    );
+    assert!(
+        rgb.as_chunks::<3>()
+            .0
+            .iter()
+            .any(|pixel| pixel[1] != pixel[2])
+    );
+}
+
+#[test]
+fn jpeg_truncation_corruption_and_unsupported_precision_fail_closed() {
+    let bytes = jpeg_boundary_fixture();
+    for truncated in [
+        &bytes[..2],
+        &bytes[..bytes.len() / 2],
+        &bytes[..bytes.len() - 2],
+    ] {
+        assert!(decode_rgb8_bytes_hinted(truncated, Some("jpg")).is_err());
+    }
+
+    let mut unsupported_precision = bytes.clone();
+    let sof = unsupported_precision
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xc0])
+        .expect("baseline JPEG SOF0");
+    unsupported_precision[sof + 4] = 12;
+    let error = decode_rgb8_bytes_hinted(&unsupported_precision, Some("jpg")).unwrap_err();
+    assert!(error.to_string().contains("fallback disabled"));
 }
 
 #[test]

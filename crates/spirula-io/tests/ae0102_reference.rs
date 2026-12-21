@@ -10,7 +10,7 @@ mod host;
 #[path = "../../../tools/ae0102/r7.rs"]
 mod r7;
 
-const R7_INDEX: &str = "fff5d7b09fe028183df200ade12cbead127f83b478a58594ba5fb22653e89b27";
+const R7_INDEX: &str = "a9c09e78a50da7cfb62f0a120c32409a3d835e75222bf22bbdb56f761646f5e6";
 
 fn root() -> PathBuf {
     spirula_io::fixtures::default_fixture_root().join("ae0102")
@@ -419,6 +419,7 @@ fn ae0102_first_step_is_bound_to_the_historical_run() {
 fn ae0102_host_receipt_and_delivery_boundary() {
     // Independent trust root even when the caller supplies every fixture file.
     let state = json("state-summary.json");
+    let identity = json("identity.json");
     let lock: Value =
         serde_json::from_str(include_str!("../../../tools/ae0102/r5-lock.json")).unwrap();
     assert_eq!(state["receipt"], lock);
@@ -522,13 +523,45 @@ fn ae0102_host_receipt_and_delivery_boundary() {
         assert_eq!(decoder["checks"][check], true, "decoder check {check}");
     }
     assert!(decoder["cause"].as_str().unwrap().contains("stb_image"));
+    assert_eq!(decoder["fallback_policy"]["status"], "fail_closed");
+    assert_eq!(
+        decoder["fallback_policy"]["legacy_decoder"],
+        "image crate fallback disabled"
+    );
+    assert_eq!(
+        identity["candidate"]["commit"],
+        "6dd51fca43306d04c3b57220f983eb639d65bb6e"
+    );
+    assert_eq!(
+        identity["candidate"]["tree"],
+        "b4006c84f290cde2736bce30ec2feaffa949e5a4"
+    );
+    assert_eq!(
+        identity["candidate"]["report_sha256"],
+        "13ef234e0349ec450b2701e148d12e2ffbef0e849bd25064c330281330009883"
+    );
+    assert_eq!(
+        identity["candidate"]["fixture_artifacts_sha256"]["state-summary.json"],
+        file_hash("state-summary.json")
+    );
+    assert_eq!(
+        identity["candidate"]["fixture_artifacts_sha256"]["protocol.json"],
+        file_hash("protocol.json")
+    );
+    assert_eq!(
+        identity["candidate"]["recomputation_binding_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
     assert_eq!(
         current["producers"]["rust"]["aligned"]["commit"],
-        "957f51bb867986fb0e1e752cbf42a3eb233e7dee"
+        "6dd51fca43306d04c3b57220f983eb639d65bb6e"
     );
     assert_eq!(
         current["producers"]["rust"]["aligned"]["tree"],
-        "08deb2c0a165652dc47ea10d8f652b7c3f449ae1"
+        "b4006c84f290cde2736bce30ec2feaffa949e5a4"
     );
     assert_eq!(
         current["producers"]["rust"]["aligned"]["production_sha256"],
