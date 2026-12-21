@@ -123,6 +123,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut worker = worker(config.clone(), prepared, gpu, &cancel)?;
     let (ids, s0) = flatten(worker.owner());
     let width = worker.owner().model().layout().basis().row_floats() + 14;
+    let check_frame_contract = if mode == "--check" {
+        let frame_index = worker
+            .owner()
+            .sampler()
+            .peek()
+            .ok_or("sampler has no frame for contract check")?;
+        let frame = worker
+            .owner()
+            .dataset()
+            .frames
+            .get(frame_index)
+            .ok_or("sampler frame is outside the prepared dataset")?;
+        let (rgb_width, rgb_height, rgb) = decode_rgb8(&frame.path)?;
+        if (rgb_width, rgb_height) != (frame.width, frame.height) {
+            return Err("checked frame RGB dimensions differ from admitted frame".into());
+        }
+        Some(json!({
+            "frame_index": frame_index,
+            "frame_id": frame.image_id,
+            "frame_name": frame.name,
+            "frame_width": rgb_width,
+            "frame_height": rgb_height,
+            "frame_rgb_sha256": sha256_hex(&rgb),
+        }))
+    } else {
+        None
+    };
     let interface = json!({
         "mode": mode.trim_start_matches('-'),
         "production_entry": "NativeTrainingWorker::try_new+execute_step(Gpu)",
@@ -130,6 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "count": ids.len(),
         "plan_digest": worker.owner().plan().digest,
         "prepared_digest": worker.owner().prepared_digest(),
+        "frame_contract_check": check_frame_contract,
     });
     serde_json::to_writer_pretty(File::create(out.join("rust-interface.json"))?, &interface)?;
     if mode == "--check" { return Ok(()); }
@@ -164,17 +192,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     opt.flush()?;
     let frame = &worker.owner().dataset().frames[result.frame_index];
-    let (rgb_width, rgb_height, rgb) = decode_rgb8(&frame.path)?;
-    if (rgb_width, rgb_height) != (frame.width, frame.height) {
-        return Err("consumed frame RGB dimensions differ from admitted frame".into());
-    }
-    let frame_rgb_sha256 = sha256_hex(&rgb);
+    let frame_rgb_sha256 = result
+        .frame_rgb_sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let event = json!({
         "event": "StepCommitted",
         "step_index": result.lifecycle_logical_step,
         "frame_index": result.frame_index,
         "frame_id": frame.image_id,
         "frame_name": frame.name,
+        "frame_width": result.frame_width,
+        "frame_height": result.frame_height,
         "frame_rgb_sha256": frame_rgb_sha256,
         "splats": ids.len(),
         "loss": result.loss_value,

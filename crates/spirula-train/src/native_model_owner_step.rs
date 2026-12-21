@@ -285,6 +285,12 @@ pub struct NativeModelOwnerStepResult {
     /// First view, retained for compatibility. All sources are in `frame_indices`.
     pub frame_index: usize,
     pub frame_indices: Vec<usize>,
+    /// Dimensions and digest of the RGB payload loaded by this committed step.
+    /// The digest is computed from the `LoadedRgbFrame` consumed by the step,
+    /// after any admitted training downscale and before publication.
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub frame_rgb_sha256: [u8; 32],
     pub sampler_cursor: usize,
     pub sampler_epoch: u64,
     pub lifecycle_logical_step: i32,
@@ -2313,6 +2319,9 @@ impl NativeModelOwnerStep {
                 return Err(e);
             }
         };
+        let frame_width = frame.width;
+        let frame_height = frame.height;
+        let frame_rgb_sha256 = Sha256::digest(&frame.rgb).into();
 
         let _committed = self.trace.publish_commit_success(&mut self.sampler);
         if let Some(next) = next_native_sampler {
@@ -2344,6 +2353,9 @@ impl NativeModelOwnerStep {
             loss_value: run.loss,
             frame_index: frame_id,
             frame_indices: issued,
+            frame_width,
+            frame_height,
+            frame_rgb_sha256,
             sampler_cursor: self.sampler.cursor,
             sampler_epoch: self.sampler.epoch,
             lifecycle_logical_step: self.lifecycle.logical_step(),
@@ -2533,6 +2545,7 @@ impl NativeModelOwnerStep {
             };
             let mut last_map: Option<Vec<f32>> = None;
             let mut map_source_frame: Option<usize> = None;
+            let mut first_frame_contract: Option<(u32, u32, [u8; 32])> = None;
             let mut fold_mode = None;
             for (view_index, &id) in issued.iter().enumerate() {
                 #[cfg(not(test))]
@@ -2547,6 +2560,10 @@ impl NativeModelOwnerStep {
                     )
                 })?;
                 let frame = self.load_issued_frame(id, cancel)?;
+                if view_index == 0 {
+                    first_frame_contract =
+                        Some((frame.width, frame.height, Sha256::digest(&frame.rgb).into()));
+                }
                 self.trace.complete(id, &mut self.sink, cancel)?;
                 self.trace.consume(id, &mut self.sink, cancel)?;
                 #[cfg(test)]
@@ -2719,9 +2736,16 @@ impl NativeModelOwnerStep {
             self.publish_aux_optim_step();
             // No fallible work or cancellation after model/quant publication.
             self.trace.publish_commit_success(&mut self.sampler);
-            Ok((issued, loss, active_sh, last_map, published_score))
+            Ok((
+                issued,
+                loss,
+                active_sh,
+                last_map,
+                published_score,
+                first_frame_contract,
+            ))
         })();
-        let (issued, loss, active_sh, last_map, published_score) = match run {
+        let (issued, loss, active_sh, last_map, published_score, first_frame_contract) = match run {
             Ok(v) => v,
             Err(e) => {
                 self.discard_aux_step_staging();
@@ -2733,6 +2757,14 @@ impl NativeModelOwnerStep {
                 return Err(e);
             }
         };
+        let (frame_width, frame_height, frame_rgb_sha256) =
+            first_frame_contract.ok_or_else(|| {
+                err(
+                    ErrorCode::InvalidState,
+                    "frame",
+                    "split batch loaded no frame",
+                )
+            })?;
         if let Some(next) = next {
             self.native_sampler = next;
         }
@@ -2750,6 +2782,9 @@ impl NativeModelOwnerStep {
             loss_value: loss,
             frame_index: issued[0],
             frame_indices: issued,
+            frame_width,
+            frame_height,
+            frame_rgb_sha256,
             sampler_cursor: self.sampler.cursor,
             sampler_epoch: self.sampler.epoch,
             lifecycle_logical_step: self.lifecycle.logical_step(),
@@ -6450,6 +6485,44 @@ mod ablation_tests {
         let mut q0 = requested;
         q0.quantization_level = 0;
         assert!(NativeModelOwnerStep::effective_b1_step_config(&q0, 1).split_batch);
+    }
+
+    #[test]
+    fn cpu_event_contract_binds_loaded_rgb_payload_and_dimensions() {
+        let cancel = CancelToken::new();
+        let parsed = dataset();
+        let prepared = PreparedDataset::prepare(parsed, &cancel).unwrap();
+        let config = owner_config();
+        let plan = plan_for(
+            &prepared,
+            config.clone(),
+            GpuCapabilitySnapshot::host_test(),
+        );
+        let mut owner = NativeModelOwnerStep::try_new(
+            plan,
+            config,
+            prepared,
+            BoundedLoaderConfig {
+                seed: 42,
+                ..Default::default()
+            },
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let expected_index = owner.sampler().peek().unwrap();
+        let expected_frame = owner.dataset().frames[expected_index].clone();
+        let (expected_width, expected_height, expected_rgb) =
+            spirula_io::decode_rgb8(&expected_frame.path).unwrap();
+        let expected_digest: [u8; 32] = Sha256::digest(&expected_rgb).into();
+
+        let result = owner.execute_cpu(None, &cancel).unwrap();
+
+        assert_eq!(result.frame_index, expected_index);
+        assert_eq!(result.frame_width, expected_width);
+        assert_eq!(result.frame_height, expected_height);
+        assert_eq!(result.frame_rgb_sha256, expected_digest);
+        assert_eq!(result.frame_indices, [expected_index]);
     }
 
     fn plan_for(
