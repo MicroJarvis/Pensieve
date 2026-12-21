@@ -202,7 +202,7 @@ pub fn resolve_native_step_schedule(
 
 /// Admit the resolved schedule into the restricted scalar FP32 kernel path.
 /// Rejects unsupported quantized variants / split-batch. Requested fused is
-/// accepted (FT6): the consumer runs explicit split projection-bwd then Adam.
+/// accepted for the level-1 resident FPBO path.
 /// Default level-1 fused storage admits `quantization_level=1` with fused.
 /// Per-splat birth requires the transactional
 /// [`crate::NativeFp32StepLifecycle`] owner (see
@@ -222,7 +222,8 @@ fn admit_common(
         0 => {}
         1 if schedule.use_fused_proj_bwd_optim => {
             // Narrow q1 B1 default-fused layout: packed SH16 / Adam codecs with
-            // explicit-split execution. Unsupported non-fused q1 stays rejected.
+            // resident fused projection VJP plus Adam. Unsupported non-fused q1
+            // stays rejected.
         }
         1 => {
             return Err(error(
@@ -235,8 +236,8 @@ fn admit_common(
             ));
         }
     }
-    // Requested fused is retained on the schedule for truthful effective config /
-    // reporting; this gate does not rewrite or reject it.
+    // Requested fused is retained on the schedule for truthful effective config
+    // and reporting. This gate does not rewrite or reject it.
     if schedule.split_batch && !allow_split {
         return Err(error(
             "native step schedule rejects split_batch grad_scale in this slice",

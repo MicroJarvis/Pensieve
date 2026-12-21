@@ -233,7 +233,8 @@ pub use native_model_owner_step::{
     admit_native_model_owner_config,
 };
 pub use native_proj_bwd_optim::{
-    EXPLICIT_SPLIT_PROJ_BWD_OPTIM, ProjBwdOptimExecutionReport, resolve_proj_bwd_optim_execution,
+    EXPLICIT_SPLIT_PROJ_BWD_OPTIM, FUSED_PROJ_BWD_OPTIM, ProjBwdOptimExecutionReport,
+    resolve_proj_bwd_optim_execution,
 };
 pub use native_split_batch::{NativeSplitBatchGradients, native_gradient_bytes};
 pub use native_training_worker::{

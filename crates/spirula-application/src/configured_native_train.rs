@@ -2321,10 +2321,7 @@ mod tests {
         admit_formal_configured_native_train(&material.effective, 2).unwrap();
         let report = resolve_proj_bwd_optim_execution(&material.effective);
         assert!(report.requested_fused);
-        assert_eq!(
-            report.executed,
-            spirula_train::EXPLICIT_SPLIT_PROJ_BWD_OPTIM
-        );
+        assert_eq!(report.executed, spirula_train::FUSED_PROJ_BWD_OPTIM);
     }
 
     #[test]

@@ -2821,9 +2821,22 @@ impl NativeModelOwnerStep {
         count: usize,
         cancel: &CancelToken,
     ) -> Result<(NativeTrainingSchedule, crate::NativeFp32UpdateConfig), DomainError> {
-        let (step, update) = if self.config.split_batch {
+        // EngineDataManager resolves the B1 split_batch/fused conflict at the
+        // actual step boundary. With one post-split camera, split_batch is a
+        // no-op and FPBO owns the projection cotangent through Adam. Preserve
+        // the requested config in the plan identity, but use the effective
+        // per-step config for schedule, regularizer and bias domains.
+        let mut step_config = self.config.clone();
+        if count == 1
+            && step_config.split_batch
+            && step_config.use_fused_proj_bwd_optim
+            && step_config.quantization_level == 1
+        {
+            step_config.split_batch = false;
+        }
+        let (step, update) = if step_config.split_batch {
             resolve_admitted_native_split_batch_update(
-                &self.config,
+                &step_config,
                 &self.model,
                 self.train_frame_scale,
                 &self.lifecycle,
@@ -2832,7 +2845,7 @@ impl NativeModelOwnerStep {
             )?
         } else {
             resolve_admitted_native_fp32_update_with_lifecycle(
-                &self.config,
+                &step_config,
                 &self.model,
                 self.train_frame_scale,
                 &self.lifecycle,
@@ -2846,7 +2859,7 @@ impl NativeModelOwnerStep {
             .checked_sub(1)
             .map(|index| self.growth_caps[index].1);
         let schedule = crate::native_training_schedule::enrich_model_training_schedule(
-            &self.config,
+            &step_config,
             &self.model,
             self.train_frame_scale,
             step,
@@ -4290,6 +4303,16 @@ impl NativeModelOwnerStep {
                 } else {
                     None
                 };
+                let fuse_projection = self.quant_storage.is_some()
+                    && self.native_sampler.batch_size() == 1
+                    && !schedule.refinement.grows
+                    && resident.is_some_and(ResidentState::supports_deferred_raster_validation)
+                    && forward.device_radii().is_none()
+                    && std::env::var_os("SPIRULA_Q1_SPLIT_PROJECTION_ADAM")
+                        .is_none_or(|value| value != "1")
+                    && ctx.report().is_some_and(|report| {
+                        report.device_limits.max_storage_buffers_per_shader_stage >= 4
+                    });
                 let (grad, colors) = if device_raster {
                     let (grad, queued) = NativeRenderer::encode_resident_training_backward(
                         ctx,
@@ -4305,6 +4328,7 @@ impl NativeModelOwnerStep {
                             )
                         }),
                         defer_raster_validation,
+                        fuse_projection,
                     )?;
                     queued_projection = queued.projection;
                     (grad, queued.colors)
@@ -5490,10 +5514,10 @@ fn admit_config(config: &TrainConfig) -> Result<(), DomainError> {
     // coefficients once admission succeeds.
     resolve_native_default_loss_weights(config)?;
     // Narrow q1+B1+fused packed storage / FP16 image path; unsupported variants
-    // still reject. Requested fused flag is never rewritten (FT6 reporting).
+    // still reject. Requested fused flag is never rewritten.
     crate::admit_level1_quant_training(config)?;
-    // FT6: accept use_fused_proj_bwd_optim=true; bridge reports via
-    // resolve_proj_bwd_optim_execution while owner runs explicit split.
+    // The q1 B1 resident owner reports and executes the fused projection/Adam
+    // dispatch. FP32 owners retain the explicit split fallback.
     admit_native_progressive_splat_budget(config)?;
     if crate::appearance_enabled(config) {
         crate::admit_native_default_appearance_config(config)?;

@@ -18394,7 +18394,7 @@
       "id": "rust-0083",
       "field": "primitive",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
-      "line": 273,
+      "line": 274,
       "function": "resolve_admitted_native_fp32_update",
       "text": "    if config.primitive != \"3dgs\" {",
       "profile": "opt-in-native-step-schedule",
@@ -18404,7 +18404,7 @@
       "id": "rust-0084",
       "field": "split_batch",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
-      "line": 314,
+      "line": 315,
       "function": "resolve_admitted_native_split_batch_update",
       "text": "    if !config.split_batch || batch_count == 0 || batch_count > i32::MAX as usize {",
       "profile": "opt-in-native-step-schedule",
@@ -18414,7 +18414,7 @@
       "id": "rust-0085",
       "field": "primitive",
       "path": "crates/spirula-train/src/native_step_schedule.rs",
-      "line": 338,
+      "line": 339,
       "function": "resolve_lifecycle",
       "text": "    if config.primitive != \"3dgs\" {",
       "profile": "opt-in-native-step-schedule",
@@ -20777,8 +20777,8 @@
       "production_end": 18455
     },
     "crates/spirula-train/src/native_step_schedule.rs": {
-      "sha256": "9bc28763cf11d9c9720e896e7fe9a240e64aa78493e5a32196a92b0f3717e8ce",
-      "production_end": 13437
+      "sha256": "74398ffe9742c745395b84817993808863d3554eda8a8ffee9f5844c5173241f",
+      "production_end": 13439
     },
     "crates/spirula-train/src/native_loss_weights.rs": {
       "sha256": "b59e7d5eba8662d2c68aca2568645cd654526d429042184a2cba21151baec56b",

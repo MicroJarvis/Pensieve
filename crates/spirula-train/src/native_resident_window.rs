@@ -326,16 +326,22 @@ impl ResidentState {
                 "queued color rows do not match the warm resident layout",
             ));
         }
+        let screen = projection
+            .map(|p| p.screen_bindings(ctx, layout.count, optimizer.model_identity()))
+            .transpose()?
+            .flatten();
         let pose = projection
-            .map(|projection| projection.binding(ctx, layout.count, optimizer.model_identity()))
+            .filter(|_| screen.is_none())
+            .map(|p| p.binding(ctx, layout.count, optimizer.model_identity()))
             .transpose()?;
+        let device_pose = projection.is_some();
         let device_radii = device_radii
             .map(|radii| radii.binding(ctx, layout.count, optimizer.model_identity()))
             .transpose()?;
         if cold && device_radii.is_some() {
             return Err(error("device radii require a warm resident step"));
         }
-        let age_only_metadata = device_radii.is_some() && pose.is_some();
+        let age_only_metadata = device_radii.is_some() && device_pose;
         let direct_gradients = match (colors, pose, device_radii) {
             (Some(colors), Some(pose), Some(radii))
                 if !config.color_trust
@@ -380,7 +386,7 @@ impl ResidentState {
         }
         let age_bytes =
             NativeFp32Optimizer::candidate_ages_staging_bytes(model.layout().capacity())?;
-        let step_input = if pose.is_some() {
+        let step_input = if device_pose {
             layout.count as u64 * u64::from(metadata_words) * 4
         } else if colors.is_some() {
             layout.pose_input_bytes()
@@ -462,7 +468,7 @@ impl ResidentState {
             device_radii.is_none().then_some(radii),
             config,
             colors.is_some(),
-            pose.is_some(),
+            device_pose,
             cancel,
         )?;
         let ages = optimizer.candidate_pre_step_ages(cancel)?;
@@ -477,7 +483,7 @@ impl ResidentState {
                 device_radii.is_none().then_some(radii),
                 &ages,
                 colors.is_some(),
-                pose.is_some(),
+                device_pose,
                 step_input,
                 cancel,
             )?
@@ -536,7 +542,7 @@ impl ResidentState {
                 config,
                 !cold,
                 colors.is_some(),
-                pose.is_some(),
+                device_pose,
                 metadata_words,
                 compact_publication,
                 refinement_bytes != 0,
@@ -609,7 +615,9 @@ impl ResidentState {
             } else {
                 let update = pipeline(
                     ctx,
-                    if device_radii.is_some() {
+                    if screen.is_some() {
+                        "native_update_fused_projection"
+                    } else if device_radii.is_some() {
                         "native_update_device_radii"
                     } else {
                         "native_update"
@@ -634,13 +642,23 @@ impl ResidentState {
                         layout,
                         current,
                         colors,
-                        pose.is_some(),
+                        device_pose,
                         age_only_metadata,
                         cancel,
                     )?;
                 }
                 cancel.check()?;
-                if let Some(radii) = device_radii {
+                if let Some([camera, raster]) = screen {
+                    ctx.dispatch_compact_raster(
+                        &update,
+                        &params,
+                        (current, layout.slot_bytes()),
+                        (candidate, layout.packed + output_bytes),
+                        camera,
+                        raster,
+                        layout.count as u32,
+                    )?;
+                } else if let Some(radii) = device_radii {
                     ctx.dispatch_resident_render(
                         &update,
                         &params,
@@ -954,7 +972,7 @@ impl ResidentState {
             } else {
                 optimizer.commit_window_step(
                     model,
-                    pose.is_none().then_some(grad.opacities_logit.as_slice()),
+                    (!device_pose).then_some(grad.opacities_logit.as_slice()),
                     &bytes,
                     radii,
                     &ages,
@@ -1473,7 +1491,16 @@ fn pipeline(
     entry: &str,
 ) -> Result<spirula_gpu::ComputePipelineHandle, DomainError> {
     ctx.obtain_compute_pipeline(ComputePipelineDesc {
-        source: WGSL.to_owned(),
+        source: if entry == "native_update_fused_projection" {
+            [
+                WGSL,
+                spirula_render::PROJECTION_VJP_MATH_WGSL,
+                include_str!("../shaders/native-fused-projection.inc.wgsl"),
+            ]
+            .join("\n")
+        } else {
+            WGSL.to_owned()
+        },
         entry_point: entry.to_owned(),
         spec: SpecConstants::empty(),
         bind_layout_version: 1,

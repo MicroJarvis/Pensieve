@@ -14,16 +14,16 @@
 //!   time when both are on; Rust keeps the requested flags truthful and does
 //!   not silently flip them.
 //!
-//! FT policy (first-training-milestone): accept requested `fused=true` and
-//! execute the explicit split path (projection VJP, then optimizer). For
-//! working FP32 3dgs that path is the mathematical equivalent of FPBO when
-//! world grads are materialized; it is not a silent config rewrite and does
-//! not claim bit-identical FPBO kernel output.
+//! The level-1 B1 resident path keeps screen cotangents and runs projection VJP
+//! plus Adam in one native update dispatch. FP32 and unsupported owners keep
+//! the explicit split path. The requested config remains unchanged in either
+//! case.
 
 use spirula_core::TrainConfig;
 
 /// Stable id for the Rust-executed projection-bwd+optim implementation.
 pub const EXPLICIT_SPLIT_PROJ_BWD_OPTIM: &str = "explicit-split-projection-bwd-optim";
+pub const FUSED_PROJ_BWD_OPTIM: &str = "fused-projection-bwd-optim";
 
 /// Requested fused flag vs the implementation that actually runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,21 +45,23 @@ impl ProjBwdOptimExecutionReport {
 
     pub fn difference_note(self) -> &'static str {
         if self.requested_fused {
-            "requested fused=true (reference FPBO); executed explicit split projection-bwd then optim"
+            "requested fused=true (reference FPBO); executed resident fused projection-bwd plus optim"
         } else {
             "requested fused=false; executed explicit split projection-bwd then optim"
         }
     }
 }
 
-/// Resolve the executed projection-bwd+optim implementation for an admitted
-/// working-FP32 owner config. Does not admit quantization or rewrite flags.
+/// Resolve the production projection-bwd+optim implementation for an admitted
+/// owner config. Level-1 fused B1 uses the resident fused dispatch.
 pub fn resolve_proj_bwd_optim_execution(config: &TrainConfig) -> ProjBwdOptimExecutionReport {
     ProjBwdOptimExecutionReport {
         requested_fused: config.use_fused_proj_bwd_optim,
-        // Working FP32 owner always materializes world grads and runs the
-        // existing split projection-bwd + lifecycle Adam path.
-        executed: EXPLICIT_SPLIT_PROJ_BWD_OPTIM,
+        executed: if config.quantization_level == 1 && config.use_fused_proj_bwd_optim {
+            FUSED_PROJ_BWD_OPTIM
+        } else {
+            EXPLICIT_SPLIT_PROJ_BWD_OPTIM
+        },
     }
 }
 
@@ -92,5 +94,17 @@ mod tests {
         assert!(!report.requested_fused);
         assert_eq!(report.requested_label(), "split");
         assert_eq!(report.executed, EXPLICIT_SPLIT_PROJ_BWD_OPTIM);
+    }
+
+    #[test]
+    fn level1_fused_request_selects_resident_fpbo_execution() {
+        let cfg = TrainConfig {
+            use_fused_proj_bwd_optim: true,
+            quantization_level: 1,
+            ..Default::default()
+        };
+        let report = resolve_proj_bwd_optim_execution(&cfg);
+        assert!(report.requested_fused);
+        assert_eq!(report.executed, FUSED_PROJ_BWD_OPTIM);
     }
 }

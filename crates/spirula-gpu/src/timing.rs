@@ -120,6 +120,7 @@ pub(crate) fn compute_stage(key: &PipelineKey) -> Option<&'static str> {
         ("native-update", "native_validate_publication") => Some("adam_validate_publication"),
         ("native-update", "native_scatter_color") => Some("adam_color_scatter"),
         ("native-update", "native_scatter_projection") => Some("adam_projection_scatter"),
+        ("native-update", "native_update_fused_projection") => Some("adam_fused_projection"),
         ("native-rgb-loss", "pixels") => Some("rgb_loss"),
         ("native-loss-images", "pack") => Some("loss_image_pack"),
         ("native-ssim" | "native-ssim-bt", _) => Some("ssim_loss"),

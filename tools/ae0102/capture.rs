@@ -7,7 +7,7 @@ use spirula_gpu::{CapabilityRequest, GpuContext};
 use spirula_io::{BoundedLoaderConfig, ColmapLoadConfig, PreparedDataset, load_dataset_budgeted};
 use spirula_train::{
     DatasetSummary, GpuCapabilitySnapshot, NativeModelOwnerBudgets, NativeModelOwnerStep,
-    TrainPlanRequest, resolve_train_plan_budgeted,
+    NativeTrainingWorker, NativeTrainingWorkerBackend, TrainPlanRequest, resolve_train_plan_budgeted,
 };
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -40,12 +40,12 @@ fn prepared(config: &spirula_core::TrainConfig, dataset: &Path, cancel: &CancelT
     Ok(PreparedDataset::prepare_budgeted(parsed, cancel, HOST_BYTES)?)
 }
 
-fn owner(
+fn worker(
     config: spirula_core::TrainConfig,
     prepared: PreparedDataset,
     gpu: GpuCapabilitySnapshot,
     cancel: &CancelToken,
-) -> Result<NativeModelOwnerStep, Box<dyn std::error::Error>> {
+) -> Result<NativeTrainingWorker, Box<dyn std::error::Error>> {
     let ds = prepared.dataset();
     let request = TrainPlanRequest::new(
         config.clone(),
@@ -64,12 +64,13 @@ fn owner(
     request.materialize_strategy = false;
     request.preset = "3dgs".into();
     let plan = resolve_train_plan_budgeted(&request, HOST_BYTES, cancel)?;
-    Ok(NativeModelOwnerStep::try_new(
+    Ok(NativeTrainingWorker::try_new(
         plan,
         config,
         prepared,
         BoundedLoaderConfig { seed: 42, ..Default::default() },
         NativeModelOwnerBudgets { max_host_bytes: HOST_BYTES, max_gpu_bytes: GPU_BYTES },
+        30000,
         cancel,
     )?)
 }
@@ -116,16 +117,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = CancelToken::new();
     let prepared = prepared(&config, &dataset, &cancel)?;
     let gpu = GpuCapabilitySnapshot::host_test();
-    let mut owner = owner(config.clone(), prepared, gpu, &cancel)?;
-    let (ids, s0) = flatten(&owner);
-    let width = owner.model().layout().basis().row_floats() + 14;
+    let mut worker = worker(config.clone(), prepared, gpu, &cancel)?;
+    let (ids, s0) = flatten(worker.owner());
+    let width = worker.owner().model().layout().basis().row_floats() + 14;
     let interface = json!({
         "mode": mode.trim_start_matches('-'),
-        "production_entry": "NativeModelOwnerStep::try_new+execute_gpu",
+        "production_entry": "NativeTrainingWorker::try_new+execute_step(Gpu)",
         "seed": 42,
         "count": ids.len(),
-        "plan_digest": owner.plan().digest,
-        "prepared_digest": owner.prepared_digest(),
+        "plan_digest": worker.owner().plan().digest,
+        "prepared_digest": worker.owner().prepared_digest(),
     });
     serde_json::to_writer_pretty(File::create(out.join("rust-interface.json"))?, &interface)?;
     if mode == "--check" { return Ok(()); }
@@ -133,14 +134,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut context = GpuContext::open(&CapabilityRequest::diagnose_default())
         .map_err(|error| format!("GPU open failed after CPU gate: {error:?}"))?;
-    let result = owner.execute_gpu(&mut context, &cancel)?;
-    let (_, s1) = flatten(&owner);
+    worker.enable_gpu_optimizer_residency();
+    worker.enable_deferred_optimizer_publication();
+    let result = worker.execute_step(
+        NativeTrainingWorkerBackend::Gpu,
+        Some(&mut context),
+        None,
+        &cancel,
+    )?;
+    worker.materialize_gpu_optimizer(&mut context, &cancel)?;
+    let (_, s1) = flatten(worker.owner());
     rows(&out.join("rust.S1"), &ids, &s1, width)?;
     let mut delta = Vec::with_capacity(s1.len());
     for (after, before) in s1.iter().zip(&s0) { delta.push(after - before); }
     rows(&out.join("rust.delta"), &ids, &delta, width)?;
-    let first = owner.lifecycle().optimizer().first();
-    let second = owner.lifecycle().optimizer().second();
+    let first = worker.owner().lifecycle().optimizer().first();
+    let second = worker.owner().lifecycle().optimizer().second();
     let mut opt = BufWriter::new(File::create(out.join("rust.optimizer"))?);
     let zero = vec![0.0_f32; width];
     let d = width;
@@ -151,7 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     opt.flush()?;
-    let frame = &owner.dataset().frames[result.frame_index];
+    let frame = &worker.owner().dataset().frames[result.frame_index];
     let event = json!({
         "event": "StepCommitted",
         "step_index": result.lifecycle_logical_step,

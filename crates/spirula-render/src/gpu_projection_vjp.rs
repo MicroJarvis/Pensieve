@@ -13,7 +13,12 @@ use spirula_gpu::{
 };
 use std::time::{Duration, Instant};
 
-const WGSL: &str = include_str!("../shaders/projection-vjp.wgsl");
+const WGSL: &str = concat!(
+    include_str!("../shaders/projection-vjp.wgsl"),
+    include_str!("../shaders/projection-vjp-math.inc.wgsl")
+);
+/// Shared projection VJP math for resident fused projection plus Adam.
+pub const PROJECTION_VJP_MATH_WGSL: &str = include_str!("../shaders/projection-vjp-math.inc.wgsl");
 
 fn error(code: ErrorCode, field: &str, message: impl Into<String>) -> DomainError {
     DomainError::try_new(code, message)
@@ -74,6 +79,22 @@ impl GpuProjectionVjp {
             None,
             cancel,
         )
+    }
+
+    pub(crate) fn upload_camera_header(
+        ctx: &mut GpuContext,
+        request: RenderInput<'_>,
+        cancel: &CancelToken,
+    ) -> Result<BufferHandle, DomainError> {
+        let data = pack(request, None, 128, true, cancel)?;
+        let header = buffer(
+            ctx,
+            "fused-projection-camera",
+            128,
+            BufferUsage::STORAGE_COPY,
+        )?;
+        ctx.upload_buffer(&header, 0, &data)?;
+        Ok(header)
     }
 
     pub(crate) fn encode_device_raster(

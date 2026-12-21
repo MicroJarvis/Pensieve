@@ -632,6 +632,7 @@ impl GpuContext {
                             } else if matches!(
                                 (header.name.as_str(), desc.entry_point.as_str()),
                                 ("projection-vjp", "parameter_vjp_device_raster")
+                                    | ("native-update", "native_update_fused_projection")
                                     | (
                                         "view-color",
                                         "view_color_device_raster" | "view_color_projected_raster"
@@ -1891,6 +1892,7 @@ impl GpuContext {
             ),
             ("projection-tiles", 4, "projection_compact_metadata", 2)
                 | ("raster-vjp", 1, "raster_vjp_tile", 2)
+                | ("native-update", 1, "native_update_fused_projection", 1)
         ) {
             return Err(inp("not a compact raster pipeline", "pipeline"));
         }

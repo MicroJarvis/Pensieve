@@ -810,8 +810,17 @@ pub struct NativeModelGradients {
     model_identity: NativeModelIdentity,
 }
 
+enum ProjectionGradientStorage {
+    World(spirula_gpu::BufferHandle),
+    Screen {
+        camera: spirula_gpu::BufferHandle,
+        raster: spirula_gpu::BufferHandle,
+        bytes: u64,
+    },
+}
+
 pub struct EncodedProjectionGradients {
-    output: spirula_gpu::BufferHandle,
+    storage: ProjectionGradientStorage,
     rows: usize,
     model_identity: NativeModelIdentity,
     raster_validation: Option<crate::gpu_raster_vjp::DeferredRasterValidation>,
@@ -848,6 +857,26 @@ impl EncodedProjectionGradients {
         self.raster_validation.as_ref()
     }
 
+    pub fn screen_bindings(
+        &self,
+        ctx: &GpuContext,
+        rows: usize,
+        identity: NativeModelIdentity,
+    ) -> Result<Option<[(&spirula_gpu::BufferHandle, u64); 2]>, DomainError> {
+        match &self.storage {
+            ProjectionGradientStorage::World(_) => Ok(None),
+            ProjectionGradientStorage::Screen {
+                camera,
+                raster,
+                bytes,
+            } => {
+                self.validate_binding(ctx, rows, identity, camera)?;
+                self.validate_binding(ctx, rows, identity, raster)?;
+                Ok(Some([(camera, 128), (raster, *bytes)]))
+            }
+        }
+    }
+
     /// Dense source-indexed FP32 rows with shader validation status in word 15.
     pub fn binding(
         &self,
@@ -855,16 +884,32 @@ impl EncodedProjectionGradients {
         rows: usize,
         model_identity: NativeModelIdentity,
     ) -> Result<(&spirula_gpu::BufferHandle, u64), DomainError> {
+        let ProjectionGradientStorage::World(output) = &self.storage else {
+            return Err(color_error(
+                "world projection gradients were not materialized",
+            ));
+        };
+        self.validate_binding(ctx, rows, model_identity, output)?;
+        Ok((output, self.rows as u64 * 64))
+    }
+
+    fn validate_binding(
+        &self,
+        ctx: &GpuContext,
+        rows: usize,
+        identity: NativeModelIdentity,
+        buffer: &spirula_gpu::BufferHandle,
+    ) -> Result<(), DomainError> {
         if self.rows != rows
-            || self.model_identity != model_identity
-            || self.output.context_id() != ctx.id()
-            || self.output.generation() != ctx.generation()
+            || self.model_identity != identity
+            || buffer.context_id() != ctx.id()
+            || buffer.generation() != ctx.generation()
         {
             return Err(color_error(
                 "queued projection gradients differ from resident step",
             ));
         }
-        Ok((&self.output, self.rows as u64 * 64))
+        Ok(())
     }
 }
 
@@ -1803,6 +1848,7 @@ impl NativeRenderer {
             None,
             None,
             false,
+            false,
         )
     }
 
@@ -1828,6 +1874,7 @@ impl NativeRenderer {
             Some(observe),
             None,
             None,
+            false,
             false,
         )
     }
@@ -1927,6 +1974,7 @@ impl NativeRenderer {
             Some(observe),
             None,
             false,
+            false,
         )
         .map(|(gradients, queued)| (gradients, queued.colors))
     }
@@ -1952,6 +2000,7 @@ impl NativeRenderer {
             cancel,
             raw_score.map(|(mode, output)| (mode, Some(output))),
             false,
+            false,
         )
     }
 
@@ -1965,6 +2014,7 @@ impl NativeRenderer {
         cancel: &CancelToken,
         raw_score: Option<(DensifyAccumMode, Option<&mut [f32]>)>,
         defer_raster_validation: bool,
+        fuse_projection: bool,
     ) -> Result<(NativeModelGradients, QueuedTrainingGradients), DomainError> {
         Self::backward_gpu_training_pixels(
             ctx,
@@ -1977,6 +2027,7 @@ impl NativeRenderer {
             None::<fn(&[SourceGradient]) -> Result<(), DomainError>>,
             raw_score,
             defer_raster_validation,
+            fuse_projection,
         )
     }
 
@@ -1992,6 +2043,7 @@ impl NativeRenderer {
         observe: Option<impl FnOnce(&[SourceGradient]) -> Result<(), DomainError>>,
         raw_score: Option<(DensifyAccumMode, Option<&mut [f32]>)>,
         defer_raster_validation: bool,
+        fuse_projection: bool,
     ) -> Result<(NativeModelGradients, QueuedTrainingGradients), DomainError> {
         let mut queued = QueuedTrainingGradients::default();
         if queue_color {
@@ -2013,6 +2065,7 @@ impl NativeRenderer {
             queue_color.then_some(&mut queued),
             raw_score,
             defer_raster_validation,
+            fuse_projection,
         )?;
         Ok((grads, queued))
     }
@@ -2032,6 +2085,7 @@ impl NativeRenderer {
         mut queued: Option<&mut QueuedTrainingGradients>,
         raw_score: Option<(DensifyAccumMode, Option<&mut [f32]>)>,
         defer_raster_validation: bool,
+        fuse_projection: bool,
     ) -> Result<NativeModelGradients, DomainError> {
         cancel.check()?;
         let bounds = NativeRenderBounds::for_request(
@@ -2122,18 +2176,31 @@ impl NativeRenderer {
                 seed_pose_gradients(source, frame.model_identity, &geometry, bounds, cancel)?
             }
             TrainingRasterAdjoints::Device(raster) => {
-                let output = GpuProjectionVjp::encode_device_raster(
-                    ctx,
-                    raster,
-                    source.device_rows.expect("resident raster model rows"),
-                    projection_options,
-                    cancel,
-                )?;
+                let storage = if fuse_projection && raster.slots().is_none() {
+                    let (buffer, bytes) = raster.binding(ctx)?;
+                    ProjectionGradientStorage::Screen {
+                        camera: GpuProjectionVjp::upload_camera_header(
+                            ctx,
+                            raster.request(),
+                            cancel,
+                        )?,
+                        raster: buffer.clone(),
+                        bytes,
+                    }
+                } else {
+                    ProjectionGradientStorage::World(GpuProjectionVjp::encode_device_raster(
+                        ctx,
+                        raster,
+                        source.device_rows.expect("resident raster model rows"),
+                        projection_options,
+                        cancel,
+                    )?)
+                };
                 queued
                     .as_mut()
                     .expect("resident raster gradient consumer")
                     .projection = Some(EncodedProjectionGradients {
-                    output,
+                    storage,
                     rows: source.count,
                     model_identity: frame.model_identity,
                     raster_validation,
