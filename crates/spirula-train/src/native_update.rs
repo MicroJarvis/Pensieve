@@ -10,7 +10,7 @@ const B1: f32 = 0.9;
 const B2: f32 = 0.999;
 const EPS: f32 = 1e-15;
 const C0: f32 = 0.282_094_8;
-pub const NATIVE_FP32_UPDATE_PROFILE: &str = "spirula-9a24f099-apple-moltenvk-fp32-post-scale-v1";
+pub const NATIVE_FP32_UPDATE_PROFILE: &str = "spirula-9a24f099-apple-moltenvk-fp32-pre-scale-v2";
 pub const WGSL: &str = include_str!("../shaders/native-update.wgsl");
 
 pub(crate) fn error(message: &str) -> DomainError {
@@ -1779,7 +1779,10 @@ fn cpu_row(
     }
     row[10] += adam(row, d, 10, go, c.lr_opacities, bc1, bc2);
     let gm = Vector3::new(row[d], row[d + 1], row[d + 2]) * c.grad_scale;
-    let s = Vector3::new(row[7], row[8], row[9]); // Apple runtime profile: post-update scale.
+    // The native optimizer computes the scale-agnostic mean numerator from
+    // the pre-update scale snapshot.  Keep using the snapshot captured above
+    // even though the scale Adam update has already written row[7..10].
+    let s = old_s;
     row[4 * d + 3] = s.max().exp() * gm.norm();
     let vnum = if c.scale_agnostic {
         let r = q.to_rotation_matrix();
@@ -2032,6 +2035,75 @@ mod tests {
             .unwrap();
         assert_eq!(state.visits(), [65536, 0]);
         assert_eq!(g.quats_wxyz, [[0.; 4]; 2]);
+    }
+
+    #[test]
+    fn scale_agnostic_mean_uses_pre_update_scale_snapshot() {
+        let mut config = NativeFp32UpdateConfig {
+            scalar_step: 1,
+            scale_agnostic: true,
+            color_trust: false,
+            linear: false,
+            per_splat_steps: false,
+            plain_color_extent: crate::NativePlainColorExtent::ActiveRows,
+            zero_grad: false,
+            reg_rendered_only: false,
+            lr_means: 0.1,
+            lr_quats: 0.0,
+            lr_scales: 0.0,
+            lr_opacities: 0.0,
+            lr_dc: 0.0,
+            lr_sh: 0.0,
+            lr_sb: 0.0,
+            grad_scale: 1.0,
+            eps_tr: 0.0,
+            max_gauss_ratio: 4.0,
+            scale_reg: 0.0,
+            mcmc_opacity_reg: 0.0,
+            mcmc_scale_reg: 0.0,
+            erank_reg: 0.0,
+            erank_s3: 0.0,
+            quat_norm_reg: 0.0,
+            dc_reg: 0.0,
+            sh_reg: 0.0,
+            max_screen_size: 1.0,
+            screen_penalty: 0.0,
+        };
+        let mut initial = [0.0_f32; 540];
+        initial[3] = 1.0;
+        initial[14] = 1.0;
+        initial[21] = -1.0;
+        initial[22] = -1.0;
+        initial[23] = -1.0;
+        initial[56] = 1.0;
+        let mut run = |lr_scales: f32| {
+            config.lr_scales = lr_scales;
+            let mut row = initial;
+            cpu_row(
+                &mut row,
+                14,
+                0,
+                1,
+                config,
+                None,
+                CpuPlainColorBias {
+                    source: 0,
+                    capacity: 1,
+                    steps: &[1],
+                    device: None,
+                },
+            );
+            row
+        };
+        let without_scale_update = run(0.0);
+        let with_scale_update = run(0.02);
+        assert_eq!(&with_scale_update[..3], &without_scale_update[..3]);
+        assert!(
+            with_scale_update[7..10]
+                .iter()
+                .all(|x| (*x - 0.02).abs() <= f32::EPSILON)
+        );
+        assert_eq!(without_scale_update[7..10], [0.0; 3]);
     }
 
     #[test]

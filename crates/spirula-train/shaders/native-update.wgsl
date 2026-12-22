@@ -469,7 +469,7 @@ fn update_parameters(id:u32,n:u32,cap:u32,row_columns:u32){
  for(var j=0u;j<4u;j++){newq[j]+=adam(3u+j,gq[j],c(1u),bc1,bc2);}
  newq=normalize(newq);for(var j=0u;j<4u;j++){r[3u+j]=newq[j];}
  r[10u]+=adam(10u,go,c(3u),bc1,bc2);
- let gm=c(7u)*vec3(r[dim],r[dim+1u],r[dim+2u]);let s=vec3(r[7u],r[8u],r[9u]);
+ let gm=c(7u)*vec3(r[dim],r[dim+1u],r[dim+2u]);let s=s0;
  r[4u*dim+3u]=exp(max(max(s.x,s.y),s.z))*length(gm);
  var vnum=gm;if flag(1u){let rot=rotation(q);vnum=(rot*(exp(s)*(transpose(rot)*gm)))*sqrt(2.0*log(max(255.0*sig,1.00001)));}
  for(var j=0u;j<3u;j++){

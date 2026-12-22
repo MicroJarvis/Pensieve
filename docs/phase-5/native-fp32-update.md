@@ -18,13 +18,13 @@ quantized/FPBO/fused 和时间调度没有在此静默替换为 FP32 固定参�
 导入，不表示 renderer 已计算这些值。成功后保留模型张量分配地址，按新内容
 更新身份；梯度必须重新计算或显式绑定。inactive capacity 保持正零。
 
-数值 profile 为 `spirula-9a24f099-apple-moltenvk-fp32-post-scale-v1`，依照
+数值 profile 为 `spirula-9a24f099-apple-moltenvk-fp32-pre-scale-v2`，依照
 [真实原生 oracle](native-optimizer-oracle.md)与实际 MoltenVK Metal 代码：
 
 - beta1=.9、beta2=.999、epsilon=1e-15，支持 SH0–4/SB0–8。
 - 顺序 geometry→DC→SH/SB；先 normalize 旧 WXYZ，梯度投影到切空间，更新
   坐标 moments，再 normalize 新 WXYZ。SAM mean m1 和 score 在此 profile
-  读取更新后 scale、旧 normalized quat 与旧 opacity。其它设备的读时序未验证。
+  读取更新前 scale、旧 normalized quat 与旧 opacity。其它设备的读时序未验证。
 - geometry 正则除以 N，包含 ratio、entropy/min-scale、opacity、quat 与读取
   旧 m2 的 screen hinge；plain/trust 的正则、分组 LR、step 来源分别实现。
   trust 读取新 opacity/DC，linear DC 使用原 encode/decode，SB 绕过 SH 正则和限幅。
