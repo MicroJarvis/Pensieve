@@ -2107,6 +2107,32 @@ mod tests {
     }
 
     #[test]
+    fn native_shader_keeps_scale_and_quaternion_snapshots_before_updates() {
+        let s0 = WGSL
+            .find("let s0=vec3(r[7u],r[8u],r[9u]);")
+            .expect("shader must snapshot the pre-update scale");
+        let scale_update = WGSL
+            .find("r[7u+j]+=adam(7u+j,gs[j],c(2u),bc1,bc2);")
+            .expect("shader must update scale through Adam");
+        let mean_snapshot = WGSL
+            .find("let gm=c(7u)*vec3(r[dim],r[dim+1u],r[dim+2u]);let s=s0;")
+            .expect("scale-agnostic mean must consume the scale snapshot");
+        assert!(s0 < scale_update && scale_update < mean_snapshot);
+        assert!(!WGSL.contains("let s=vec3(r[7u],r[8u],r[9u]);"));
+
+        let quaternion_snapshot = WGSL
+            .find("let s0=vec3(r[7u],r[8u],r[9u]);let q=normalize(vec4(r[3u],r[4u],r[5u],r[6u]));")
+            .expect("shader must normalize the pre-update quaternion");
+        let tangent_projection = WGSL
+            .find("gq-=dot(q,gq)*q;var newq=q;")
+            .expect("shader must project quaternion gradients to the tangent space");
+        let quaternion_update = WGSL
+            .find("newq=normalize(newq);for(var j=0u;j<4u;j++){r[3u+j]=newq[j];}")
+            .expect("shader must normalize the post-update quaternion");
+        assert!(quaternion_snapshot < tangent_projection && tangent_projection < quaternion_update);
+    }
+
+    #[test]
     fn relocation_state_clears_destination_and_visit_rows_transactionally() {
         let cancel = CancelToken::new();
         let config = TrainConfig {
