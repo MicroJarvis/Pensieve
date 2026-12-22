@@ -69,13 +69,14 @@ for unit in optim loss; do grep -Fq "$out/observed-$unit.o" "$out/capture.map"; 
 if grep -Fq -e '/data/DataManager.cpp.o' -e '/engine/EngineOptim.cpp.o' -e '(PerPixelLoss.cpp.o)' "$out/capture.map"; then exit 1; fi
 otool -L "$out/capture-cpp" > "$out/linkage"
 if grep -i 'libvulkan\|MoltenVK' "$out/linkage"; then exit 1; fi
-CARGO_TARGET_DIR="$out/build" cargo build --release --offline --locked -p spirula-cli \
+export R7_SOURCE="$(cat "$out/rust.source")"
+CARGO_TARGET_DIR="$out/build" cargo build --release --offline --locked -p spirula-cli -p spirula-train --features spirula-train/staged-observation \
     --message-format=json > "$out/cargo.jsonl"
 args=()
 while read -r name lib; do
     args+=(-L "dependency=$(dirname "$lib")")
     case "$name" in
-        libc|spirula_cli|spirula_application|spirula_train|spirula_io|spirula_core|spirula_gpu|serde_json|nalgebra)
+        libc|spirula_cli|spirula_application|spirula_train|spirula_io|spirula_core|spirula_gpu|serde_json|nalgebra|sha2)
             args+=(--extern "$name=$lib") ;;
     esac
 done < <(jq -r 'select(.reason=="compiler-artifact") | .target.name as $n | .filenames[] | select(endswith(".rlib") or endswith(".dylib")) | "\($n) \(.)"' "$out/cargo.jsonl")
@@ -86,5 +87,5 @@ cd "$repo"
 check_source
 test "$(git log -1 --format='%H %T')" = "$(cat "$out/rust.source")"
 shasum -a 256 "$out"/{cpp.source,rust.source,cpp.inputs,build.log,readback-test,step-validator,step-contract,r7-build.h,observed-optim.cpp,observed-loss.cpp,capture.d,capture.map,capture.o,linkage,observed.inc,r7-observed.inc,cargo.jsonl,capture-cpp,capture-rust,release/spirula,build/release/spirula} \
-    "$out/source"/tools/ae0102/{capture.cpp,capture.rs,readback.h,readback-test.cpp,step-validator.rs,supervisor.rs,supervisor-tests.rs,paired.rs,first-step.sh,build-observers.sh,build-host.sh,review-cpu.sh,regress-entry.sh,regress-r7.sh,probe-interface.sh,probe-identity.sh,regress-interface.sh,r7-originals.sha256} \
+    "$out/source"/tools/ae0102/{capture.cpp,capture.rs,raw.rs,raw_export.rs,raw_verify.rs,readback.h,readback-test.cpp,step-validator.rs,supervisor.rs,supervisor-tests.rs,paired.rs,first-step.sh,build-observers.sh,build-host.sh,review-cpu.sh,regress-entry.sh,regress-r7.sh,probe-interface.sh,probe-identity.sh,regress-interface.sh,r7-originals.sha256} \
     "$cpp"/src/{app/TrainerCore,data/DataManager,engine/EngineDataManager}.cpp > "$out/build.sha256"

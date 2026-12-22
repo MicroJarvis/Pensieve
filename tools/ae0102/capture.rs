@@ -11,10 +11,12 @@ use spirula_train::{
     NativeTrainingWorker, NativeTrainingWorkerBackend, TrainPlan, TrainPlanRequest,
     resolve_train_plan_budgeted,
 };
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::ffi::OsStr;
+mod raw;
+mod raw_export;
 
 const HOST_BYTES: u64 = 4096 << 20;
 const GPU_BYTES: u64 = 4096 << 20;
@@ -193,6 +195,11 @@ fn authorize(mode: &str, input: &Path, dataset: &Path, out: &Path) -> ProbeResul
     if !status.success() {
         return Err("R7 gate rejected".into());
     }
+    if fs::read_to_string(Path::new(env!("R7_BUILD")).join("rust.source"))?.trim()
+        != env!("R7_SOURCE")
+    {
+        return Err("R7 gate rejected mismatched compiled source".into());
+    }
     Ok(())
 }
 
@@ -283,9 +290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.next().is_some() {
             return Err("extra probe arguments".into());
         }
-        if mode == "--capture"
-            && !allowed_capture_environment()
-        {
+        if mode == "--capture" && !allowed_capture_environment() {
             return Err("expected clean R7 process environment".into());
         }
         authorize(&mode, &config_path, &dataset, &out)?;
@@ -421,12 +426,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     worker.observe_first_delivery();
     worker.enable_gpu_optimizer_residency();
     worker.enable_deferred_optimizer_publication();
-    let result = worker.execute_step(
-        NativeTrainingWorkerBackend::Gpu,
-        Some(context),
-        None,
-        &cancel,
-    )?;
+    let (result, raw_sha) = raw_export::capture(work, &ids, || {
+        worker
+            .execute_step(
+                NativeTrainingWorkerBackend::Gpu,
+                Some(context),
+                None,
+                &cancel,
+            )
+            .map_err(Box::<dyn std::error::Error>::from)
+    })?;
     let observed = result.first_delivery.ok_or("missing first delivery")?;
     if !observed.staged_gpu || observed.queued_projection {
         return Err("unexpected default Q1 execution route".into());
@@ -526,7 +535,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     opt.flush()?;
     let u = observed.update;
     let [b1, b2] = spirula_train::NativeFp32UpdateConfig::beta_powers(age);
-    let measurement = json!({"event":"StepCommitted", "step":age,"commit_count":result.committed_trace_steps,
+    let measurement = json!({"event":"StepCommitted", "raw_sha256":raw_sha,"step":age,"commit_count":result.committed_trace_steps,
         "iterations":iterations,"count":ids.len(),"optimizer_age":age,"image_id":frame.image_id,"rgb":rgb,
         "rates":{"means":u.lr_means,"rotation":u.lr_quats,"scale":u.lr_scales,"opacity":u.lr_opacities,
             "dc":u.lr_dc,"sh":u.lr_sh,"beta1_power":b1,"beta2_power":b2},
@@ -544,6 +553,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .success()
     {
         return Err("strict paired validation failed".into());
+    }
+    // The child must have sealed the original in-memory stream digests, even
+    // if both the sidecar and its adjacent manifest changed before validation.
+    let seal: Value = serde_json::from_slice(&fs::read(work.join("attempt/finish-rust.json"))?)?;
+    if seal["r7/rust.raw.json"] != raw_sha {
+        return Err("Rust raw seal differs from observed bytes".into());
     }
     Ok(())
 }

@@ -398,6 +398,23 @@ impl NativeFp32Optimizer {
         mut quant: Option<&mut Level1QuantStorage>,
     ) -> Result<NativeUpdateBounds, DomainError> {
         let ages = self.candidate_pre_step_ages(cancel)?;
+        #[cfg(feature = "staged-observation")]
+        let observe = spirula_render::staged_observation::enabled();
+        #[cfg(not(feature = "staged-observation"))]
+        let observe = false;
+        let extra = if observe {
+            if quant.is_none() {
+                return Err(error("staged observation requires active-only rows"));
+            }
+            model.layout().count() as u64 * 4
+        } else {
+            0
+        };
+        let mut budget = budget;
+        budget.max_host_bytes = budget
+            .max_host_bytes
+            .checked_sub(extra * 2)
+            .ok_or_else(|| error("staged observation exceeds host budget"))?;
         config.per_splat_steps = true;
         let mut bounds = self.preflight_pre_step(
             model,
@@ -426,6 +443,14 @@ impl NativeFp32Optimizer {
                 .checked_add(q_peak)
                 .ok_or_else(|| error("level-1 quant candidate host peak overflow"))?;
         }
+        bounds.host_peak_bytes = bounds
+            .host_peak_bytes
+            .checked_add(extra * 2)
+            .ok_or_else(|| error("staged observation host overflow"))?;
+        bounds.gpu_peak_bytes = bounds
+            .gpu_peak_bytes
+            .checked_add(extra * 2)
+            .ok_or_else(|| error("staged observation GPU overflow"))?;
         ctx.poll_host_lost();
         ctx.device_handle()?;
         if !ctx.backend_is_host() {
@@ -473,9 +498,12 @@ impl NativeFp32Optimizer {
         };
         let dispatch_rows = rows as u32;
         let packed_bytes = bounds.packed_bytes / u64::from(cap) * u64::from(dispatch_rows);
+        let output_bytes = packed_bytes
+            .checked_add(extra)
+            .ok_or_else(|| error("staged observation size overflow"))?;
         let limits = ctx.report().expect("live report").device_limits;
-        if packed_bytes > limits.max_storage_buffer_binding_size
-            || packed_bytes > limits.max_buffer_size
+        if output_bytes > limits.max_storage_buffer_binding_size
+            || output_bytes > limits.max_buffer_size
             || dispatch_rows.div_ceil(64) > limits.max_compute_workgroups_per_dimension
         {
             return Err(error("native optimizer launch exceeds device limits"));
@@ -495,7 +523,8 @@ impl NativeFp32Optimizer {
                 usage: BufferUsage::UNIFORM_UPLOAD,
             })?;
             let mut bytes = [0_u8; 128];
-            let flags = u32::from(config.scale_agnostic)
+            let flags = (u32::from(observe) << 16)
+                | u32::from(config.scale_agnostic)
                 | u32::from(config.color_trust) << 1
                 | u32::from(config.linear) << 2
                 | u32::from(config.per_splat_steps) << 3
@@ -528,12 +557,19 @@ impl NativeFp32Optimizer {
                 size: packed_bytes,
                 usage: BufferUsage::STORAGE_COPY,
             })?;
+            #[cfg(feature = "staged-observation")]
+            spirula_render::staged_observation::emit(
+                spirula_render::staged_observation::Sample::Update {
+                    params: &bytes,
+                    input: &packed,
+                },
+            )?;
             ctx.upload_buffer(&input, 0, &packed)?;
             // Upload owns the bytes on device; drop host pack instead of shrink_to_fit.
             drop(std::mem::take(&mut packed));
             let output = ctx.create_buffer(BufferDesc {
                 label: label("buffer", "native-update-output"),
-                size: packed_bytes,
+                size: output_bytes,
                 usage: BufferUsage::STORAGE_COPY,
             })?;
             cancel.check()?;
@@ -543,14 +579,26 @@ impl NativeFp32Optimizer {
                 &input,
                 &output,
                 packed_bytes,
-                packed_bytes,
+                output_bytes,
                 dispatch_rows,
             )?;
-            let ticket = ctx.readback_buffer(&output, 0, packed_bytes)?;
+            let ticket = ctx.readback_buffer(&output, 0, output_bytes)?;
             cancel.check()?;
             let submission = ctx.submit()?;
             ctx.wait(submission, Some(Duration::from_secs(30)))?;
             let mut bytes = ctx.map_readback(&ticket)?;
+            #[cfg(feature = "staged-observation")]
+            if observe {
+                if bytes.len() as u64 != output_bytes {
+                    return Err(error("incomplete staged observation readback"));
+                }
+                spirula_render::staged_observation::emit(
+                    spirula_render::staged_observation::Sample::Rendered(
+                        &bytes[packed_bytes as usize..],
+                    ),
+                )?;
+                bytes.truncate(packed_bytes as usize);
+            }
             if let Some(storage) = quant.as_mut() {
                 self.commit_with_steps_level1_quant(
                     model,

@@ -4,6 +4,10 @@ use serde_json::{Value, json};
 use spirula_io::sha256_hex;
 use std::{fs, io::Write, path::Path};
 mod paired;
+mod raw;
+#[cfg(test)]
+mod raw_export;
+mod raw_verify;
 mod supervisor;
 
 const ROW: usize = 8 + 59 * 4;
@@ -310,6 +314,15 @@ fn validate_step(
     }
     event["claim"] = supervisor::claim(work, side);
     if side == "rust" {
+        let seal = raw_verify::verify(work, count);
+        for (ext, hash) in seal["sha256"].as_object().unwrap() {
+            lock[name(ext)] = hash.clone();
+        }
+        assert_eq!(
+            event["raw_sha256"],
+            sha256_hex(&serde_json::to_vec(&seal).unwrap())
+        );
+        lock[name(raw::MANIFEST)] = event["raw_sha256"].clone();
         event["plan_sha256"] = json!(digest(&dir.join("rust-plan.json")));
         event["plan_digest"] = live["plan_digest"].clone();
     }
@@ -391,6 +404,12 @@ fn main() {
         let plan = read_plan(dir, &trace);
         assert_eq!(plan.gpu.backend, "noop");
         assert_eq!(plan.gpu.adapter_name, "host-test");
+        let points = Path::new(trace["dataset"].as_str().unwrap()).join("sparse/0/points3D.bin");
+        let (digest, point) = raw::index(&points, &bytes(&dir.join("rust.bin")), 136029);
+        println!(
+            "R7 points3D {digest} source row {} point {point}",
+            raw::focus(136029)
+        );
         return;
     }
     assert!(matches!(
@@ -406,6 +425,12 @@ fn main() {
     // resource, frame, artifact and completion gates remain active.
     let build = Path::new(env!("R7_BUILD"));
     assert_eq!(work.join("build"), build);
+    assert_eq!(
+        fs::read_to_string(build.join("rust.source"))
+            .unwrap()
+            .trim(),
+        env!("R7_SOURCE")
+    );
     let map = object(&bytes(&work.join("interface/input-mapping.json")));
     match args[1].as_str() {
         "supervise" => supervisor::supervise(work, &map),
@@ -426,6 +451,15 @@ mod tests {
         let fixture = spirula_io::TempHarness::new().unwrap();
         let root = &fixture.path().canonicalize().unwrap();
         fs::create_dir(root.join("build")).unwrap();
+        create(&root.join("build/step-validator"), b"fixture validator");
+        fs::create_dir_all(root.join("sparse/0")).unwrap();
+        let mut points = vec![0u8; 8 + 51];
+        points[..8].copy_from_slice(&1u64.to_le_bytes());
+        points[8..16].copy_from_slice(&37u64.to_le_bytes());
+        create(&root.join("sparse/0/points3D.bin"), &points);
+        fs::create_dir(root.join("interface")).unwrap();
+        create(&root.join("interface/input-mapping.json"), &serde_json::to_vec(&json!({"dataset_realpath":root,
+            "truck":{"files":[{"relative":"sparse/0/points3D.bin","physical":root.join("sparse/0/points3D.bin"),"sha256":sha256_hex(&points)}]}})).unwrap());
         create(&root.join("build/build.sha256"), b"isolated build");
         create(&root.join("cpu.sha256"), b"isolated CPU");
         create(&root.join("review.sha256"), b"isolated review receipt");
@@ -439,10 +473,14 @@ mod tests {
             let file = |ext: &str| dir.join(format!("{side}.{ext}"));
             create(
                 &root.join(format!("build/{side}.source")),
-                format!("{side}-source {side}-tree").as_bytes(),
+                if side == "rust" {
+                    env!("R7_SOURCE").as_bytes()
+                } else {
+                    b"cpp-source cpp-tree"
+                },
             );
             create(&root.join(format!("build/capture-{side}")), side.as_bytes());
-            let mut trace = json!({"mode":"check","issued":slot,"completed":slot,"delivered":slot,
+            let mut trace = json!({"dataset":root,"mode":"check","issued":slot,"completed":slot,"delivered":slot,
                 "frame_contract_check":{"frame_index":slot,"frame_id":7,"frame_name":"sample.jpg","frame_rgb_sha256":sha256_hex(&rgb)}});
             if side == "cpp" {
                 trace["dequeued"] = json!(slot);
@@ -536,6 +574,177 @@ mod tests {
         }
         supervisor::tests::start_fixture(root);
         fixture
+    }
+
+    pub(crate) fn export_fixture(work: &Path) {
+        use spirula_train::staged_observation::{Sample, emit};
+        let mut pi = [0; 256];
+        pi[8..12].copy_from_slice(&1u32.to_le_bytes());
+        pi[128..188].copy_from_slice(&0.5f32.to_le_bytes().repeat(15));
+        let mut pg = [0; 64];
+        pg[..4].copy_from_slice(&2f32.to_le_bytes());
+        pg[44..48].copy_from_slice(&(-1f32).to_le_bytes());
+        let mut ci = [0; 228];
+        ci[24..36].copy_from_slice(&0.5f32.to_le_bytes().repeat(3));
+        let mut cg = [0; 216];
+        cg[24..28].copy_from_slice(&3f32.to_le_bytes());
+        let mut params = [0; 128];
+        for (i, v) in [1u32, 1, 59, 45, 65544, 1, 1].into_iter().enumerate() {
+            params[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut row = [0; raw::UPDATE];
+        row[..236].copy_from_slice(&0.5f32.to_le_bytes().repeat(59));
+        row[236..240].copy_from_slice(&5f32.to_le_bytes());
+        row[276..280].copy_from_slice(&(-1f32).to_le_bytes());
+        row[948..952].copy_from_slice(&1u32.to_le_bytes());
+        let (_, hash) =
+            raw_export::capture(work, &[37], || -> Result<(), Box<dyn std::error::Error>> {
+                emit(Sample::Projection {
+                    input: &pi,
+                    output: &pg,
+                })?;
+                emit(Sample::ColorInput {
+                    start: 0,
+                    rows: 1,
+                    coefficients: 45,
+                    input: &ci,
+                })?;
+                emit(Sample::ColorOutput {
+                    start: 0,
+                    output: &cg,
+                })?;
+                emit(Sample::Update {
+                    params: &params,
+                    input: &row,
+                })?;
+                emit(Sample::Rendered(&3u32.to_le_bytes()))?;
+                Ok(())
+            })
+            .unwrap();
+        let path = work.join("attempt/rust/rust.measurement");
+        let mut value = object(&bytes(&path));
+        value["raw_sha256"] = json!(hash);
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn raw_files_required_before_finish_and_after_exit() {
+        for ext in raw::FILES.into_iter().chain([raw::MANIFEST]) {
+            for late in [false, true] {
+                let fixture = fixture();
+                let work = fixture.path().canonicalize().unwrap();
+                let file = work.join(format!("attempt/rust/rust.{ext}"));
+                assert!(
+                    catch_unwind(|| supervisor::tests::complete_with(&work, |_, finished| {
+                        if late == finished {
+                            fs::remove_file(&file).unwrap();
+                        }
+                    }))
+                    .is_err()
+                );
+                assert!(!file.exists());
+                assert_eq!(work.join("attempt/finish-rust.json").exists(), late);
+                assert!(!work.join("attempt/complete-rust.json").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn raw_self_consistent_replacements_cannot_rebind_batch_or_row() {
+        for field in [
+            "source",
+            "producer",
+            "build",
+            "mapping",
+            "entry",
+            "claim",
+            "point_id",
+            "row",
+            "chunks",
+            "index",
+            raw::FOCUS,
+            raw::ACTIVE,
+            raw::PROJECTION,
+            raw::COLOR,
+            "projection-input",
+            "color-input",
+            "update-input",
+            "rendered-words",
+        ] {
+            let fixture = fixture();
+            let work = fixture.path().canonicalize().unwrap();
+            let dir = work.join("attempt/rust");
+            let path = dir.join("rust.raw.json");
+            let result = catch_unwind(|| {
+                supervisor::tests::complete_with(&work, |_, finished| {
+                    if finished {
+                        return;
+                    }
+                    let mut doc = object(&bytes(&path));
+                    match field {
+                        "source" | "producer" => {
+                            doc["binding"]["run"]["binding"]["rust"][field] = json!("other")
+                        }
+                        "build" | "mapping" | "entry" => {
+                            doc["binding"]["run"]["binding"][field] = json!("other")
+                        }
+                        "claim" => doc["binding"]["claim"]["pid"] = json!(1),
+                        "point_id" | "row" => doc["binding"][field] = json!(99),
+                        "chunks" => doc["layout"]["chunks_start_rows_k"][0][0] = json!(1),
+                        "index" => {
+                            let file = work.join("sparse/0/points3D.bin");
+                            let mut data = bytes(&file);
+                            data[8] ^= 1;
+                            fs::write(&file, &data).unwrap();
+                            doc["binding"]["points3D_sha256"] = json!(sha256_hex(&data));
+                        }
+                        ext => {
+                            let file = dir.join(format!("rust.{ext}"));
+                            let mut data = bytes(&file);
+                            let at = match ext {
+                                raw::COLOR => 27,
+                                raw::PROJECTION => 3,
+                                "projection-input" => 128 + 16,
+                                "color-input" => 36,
+                                "update-input" => 128 + 236 + 3,
+                                raw::FOCUS => 8,
+                                _ => 0,
+                            };
+                            data[at] ^= 1;
+                            fs::write(&file, &data).unwrap();
+                            doc["sha256"][ext] = json!(sha256_hex(&data));
+                        }
+                    }
+                    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+                    let measurement = dir.join("rust.measurement");
+                    let mut value = object(&bytes(&measurement));
+                    value["raw_sha256"] = json!(digest(&path));
+                    fs::write(measurement, serde_json::to_vec(&value).unwrap()).unwrap();
+                })
+            });
+            assert!(result.is_err() && path.is_file(), "{field}");
+            assert!(!work.join("attempt/finish-rust.json").exists());
+            assert!(!work.join("attempt/complete-rust.json").exists());
+        }
+    }
+
+    #[test]
+    fn raw_staged_export_bound_to_completion() {
+        let fixture = fixture();
+        let work = fixture.path().canonicalize().unwrap();
+        supervisor::tests::complete_fixture(&work);
+        validate(&work, "pair", 1);
+        let complete = object(&bytes(&work.join("attempt/complete-rust.json")));
+        for ext in raw::FILES.into_iter().chain([raw::MANIFEST]) {
+            assert_eq!(
+                complete["artifacts"][format!("r7/rust.{ext}")],
+                digest(&work.join(format!("attempt/rust/rust.{ext}")))
+            );
+        }
+        assert_eq!(
+            bytes(&work.join("attempt/rust/rust.active-row-bitmap-original")),
+            [1]
+        );
     }
     #[test]
     fn legitimate_zero_means_keep_signed_delta() {

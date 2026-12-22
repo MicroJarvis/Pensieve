@@ -527,6 +527,11 @@ fn execute(
             "parameter VJP byte length mismatch",
         ));
     }
+    #[cfg(feature = "staged-observation")]
+    crate::staged_observation::emit(crate::staged_observation::Sample::Projection {
+        input: input_data,
+        output: &bytes,
+    })?;
     for (index, record) in bytes.as_chunks::<64>().0.iter().enumerate() {
         cancel.check()?;
         let mut values = [0.0_f64; 16];

@@ -2713,7 +2713,7 @@ fn apply_chunked_view_color_gpu(
                 end,
                 cancel,
             )?;
-            GpuViewColor::run(ctx, inputs, options, cancel)?.0
+            GpuViewColor::run_chunk(ctx, inputs, options, cancel, Some(start))?.0
         };
         apply_color_gradients_range(source, grads, start, &colors, cancel)?;
         drop(colors);

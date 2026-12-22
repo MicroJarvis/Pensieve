@@ -7,6 +7,9 @@ license.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+staged-observation = []
+
 [dependencies]
 nalgebra.workspace = true
 sha2.workspace = true

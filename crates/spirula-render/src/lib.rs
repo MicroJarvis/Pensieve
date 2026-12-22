@@ -3,6 +3,8 @@
 mod gpu_tiles;
 mod scene;
 mod splat_buffer;
+#[cfg(feature = "staged-observation")]
+pub mod staged_observation;
 mod tiles;
 pub use gpu_tiles::{GpuTileBuilder, TileBuildMetrics};
 

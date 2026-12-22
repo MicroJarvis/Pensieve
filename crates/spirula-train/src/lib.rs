@@ -2,6 +2,8 @@
 
 mod plan;
 pub use plan::*;
+#[cfg(feature = "staged-observation")]
+pub use spirula_render::staged_observation;
 mod plan_payload;
 pub use plan_payload::{native_owner_plan_config_payload_bytes, train_plan_owned_payload_bytes};
 mod plan_transient;

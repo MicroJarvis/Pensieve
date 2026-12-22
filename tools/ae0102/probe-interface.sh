@@ -39,7 +39,7 @@ test -z "$changes"
 for file in build.sha256 cpp.inputs; do
     shasum -a 256 -c "$probe/$file" >/dev/null
 done
-for src in capture.cpp capture.rs probe-interface.sh probe-identity.sh build-host.sh regress-interface.sh r7-originals.sha256 \
+for src in capture.cpp capture.rs raw.rs raw_export.rs raw_verify.rs probe-interface.sh probe-identity.sh build-host.sh regress-interface.sh r7-originals.sha256 \
            build-observers.sh readback.h readback-test.cpp step-validator.rs supervisor.rs supervisor-tests.rs paired.rs first-step.sh review-cpu.sh regress-entry.sh regress-r7.sh; do
     cmp "tools/ae0102/$src" "$probe/source/tools/ae0102/$src"
 done

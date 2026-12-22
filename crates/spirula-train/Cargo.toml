@@ -7,6 +7,9 @@ license.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+staged-observation = ["spirula-render/staged-observation"]
+
 [dependencies]
 spirula-core = { path = "../spirula-core" }
 spirula-io = { path = "../spirula-io" }

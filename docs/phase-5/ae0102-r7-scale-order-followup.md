@@ -22,7 +22,7 @@ formal Rust producer 仍绑定 commit
 `1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a`、tree
 `e9c21062730752b832ee7434a0c8a36f4583ecf4`。这些值来自 formal run 原件，不能替代目标 worktree 的现场身份核对。
 
-同一 target 的离线绑定可以读取事项清单中的 commit
+历史清单生成时的 target 快照为 commit
 `0f5bde726a838704be3429962653de0edb6f69e2`、tree
 `ba40a441c83d9388ab1d8821dafdea1d940125e7`。该 commit 和 tree 已在当前 Git 对象库中用
 `git show -s --format="%H %T %P" <target-commit>` 只读复核，formal Rust producer 是它的祖先，距离为 2 个 commit。清单同时记录
@@ -91,7 +91,7 @@ formal producer binary SHA 为 C++ `9a12838215edbdcdbc63695a7870adfad25960b338c4
 | 49779 | 87597 | 12146076 | 47389608 |
 | 38526 | 49779 | 9400344 | 36676752 |
 
-因此真实的 row 49779 是 point 87597。证据文件名 `row49779.json` 若记录 point 49779，实际对应 row 38526，不能把文件名当作行号。旧 JSON 和 derived 文件均保持原样，本轮只在文档中修正这项歧义。
+因此真实的 row 49779 是 point 87597。历史诊断文件 `row49779.json` 按 point 49779 查找，实际对应 row 38526，不能把文件名当作行号。旧 JSON 和 derived 文件均保持原样。新探针按源行读取 point ID。
 
 ## 首差与 quaternion 消费链
 
@@ -105,7 +105,7 @@ formal producer binary SHA 为 C++ `9a12838215edbdcdbc63695a7870adfad25960b338c4
 `0.0021401941776275635`，阈值为
 `0.00042256594657897955`。完整文件首个不同字节位于 offset 20，该文件偏移不能与 row geometry field index 混写。
 
-可验证的消费链是 projection VJP 或 fused projection 生成 16-float projection ABI，`native-update.wgsl` 读取 quaternion slots，先归一化旧 quaternion，再做切空间投影、Adam 更新和新 quaternion 归一化。CPU mirror 位于 `native_update.rs::cpu_row`。WGSL 的 `load_device_gradients` 将 projection VJP 的 logit gradient 放入 `dim+10`，`r[dim+10u] != 0.0` 产生 rendered 判定。C++ fused projection path 使用 `v_splat_world.opacity != 0.0f`。这些源码可以证明消费语义和索引位置，不能证明 formal run 中缺失的 producer raw buffer。
+默认 staged 路径在 `gpu_projection_vjp.rs` 读回每行 16 个字，其中 4–7 为四元数梯度，11 为 logit 梯度。`seed_pose_gradients` 按源行写入，`apply_color_gradients_range` 把方向梯度加到 mean 并写入 DC 和 SH。`pack_rows` 将四元数和 logit 梯度分别放到 `dim+3..=dim+6` 和 `dim+10`。`native-update.wgsl` 依次归一化旧四元数、投影切空间梯度、更新 Adam 并归一化新四元数。resident 路径中的 `load_device_gradients` 与融合投影不属于这条 staged 路径。C++ fused projection 用 `v_splat_world.opacity != 0.0f` 判定 rendered。历史批次缺少这些中间值，无法从源码单独确定首差成因。
 
 ## row 49779 观察
 
@@ -120,9 +120,25 @@ formal producer binary SHA 为 C++ `9a12838215edbdcdbc63695a7870adfad25960b338c4
 
 如果讨论 point 49779，必须使用 row 38526 的原件。该行两端都有独立变化，不能替代真实 row 49779，也不能作为 producer raw input。
 
-## 默认采集路径与缺失原件
+## 新批次的 Rust 原始输入导出
 
-只读检查了 `tools/ae0102/capture.cpp`、`tools/ae0102/capture.rs`、`crates/spirula-train/src/native_model_owner_step.rs`、`crates/spirula-train/shaders/native-update.wgsl`、`crates/spirula-render/shaders/projection-vjp.wgsl` 和 `native-fused-projection.inc.wgsl`。默认 capture 路径会落盘 state、optimizer、packed、loss 和 event 等文件，不会自动保全 projection-gradient raw、color-gradient raw、active-row bitmap raw 或 row49779 producer raw input。
+`build-host.sh` 为探针启用 `staged-observation`。`capture.rs` 只在默认 worker 的一次 `execute_step` 作用域内安装同步观察器。普通构建和 CPU 接口检查均不安装。以下八件侧文件均在 `attempt/rust/` 下独占创建，文件名前加 `rust.`，布局为小端序，每个字 4 字节。
+
+| 文件后缀 | 来源与布局 |
+| --- | --- |
+| `projection-input`、`projection-gradient-original` | 32 字相机头和每行 32 字模型及光栅伴随量。输出是解码前的每行 16 字原始读回。 |
+| `color-input`、`color-gradient-original` | 按实际块顺序串接上传前的 12+k 字输入和合并前的 9+k 字输出。k 为该块的系数列数，全裁剪块可以为 0。 |
+| `update-input` | 32 字 uniform 和每行 240 字更新前输入，包含 59 列参数、梯度、一阶矩、二阶矩及半径、步龄、访问计数、分数。 |
+| `rendered-words`、`active-row-bitmap-original` | 更新着色器在写 visits 前将实际 rendered 判定写入同次输出尾部，每行 u32，位 1 标识已写入，位 0 保存判定。按源行将位 0 压成低位在先的位图，末字节高位补零。 |
+| `row49779-producer-input` | 两个 u64 保存行号及实际 point ID，后接投影头和行、颜色输入行、更新头和行。第 4 个块内的行偏移为 627。 |
+
+`rust.raw.json` 绑定布局、分块、流式 SHA-256、编译时源提交及 tree、入口、构建、run、claim、计划、输入映射和首帧。CPU 门禁及封存校验都从固定哈希的 COLMAP 文件读取源行顺序，逐行对照 CPU 初态。校验器还逐行核对投影与颜色的实际合并、活动位与上传输入，逐字节比对选中行。探针核对封存的清单哈希与内存中计算的值。只有正常零退出且 supervisor 独立复验通过才生成 `complete-rust.json`。
+
+CPU 合成样例验证格式及拒绝行为。真实设备的输出尾部、资源峰值、两端首步与容差仍待同版独立复核和另行授权。此改动不补写历史批次。
+
+## 历史采集路径与缺失原件
+
+历史 bb2f2ea 批次保留了 state、optimizer、packed、loss 和 event，缺少原始梯度、活动位图与 row 49779 的 producer 输入。
 
 只读检索范围包括
 
@@ -133,21 +149,21 @@ formal producer binary SHA 为 C++ `9a12838215edbdcdbc63695a7870adfad25960b338c4
 - `/Users/tfjiang/Projects/ae0102-r7/originals/r7`
 - `/Users/tfjiang/Projects/rust-spirula/.worktrees/c16-01-candidate/artifacts/c16-01/truck`
 
-按文件名和内容检索没有发现同版可追溯的 projection-gradient raw、color-gradient raw、active-row bitmap raw、row49779 producer raw input 或 `complete-rust.json`。formal 目录只有 `attempt/complete-cpp.json`。现有 `cpp.packed0/1` 和 `rust.packed0/1` 是 packed optimizer state，derived consumed gradient 只表示诊断反推结果，均不能替代 raw producer input。缺失项从未保存的结论保持 fail-closed，不能伪造、回填或使用邻近 run。
+按文件名和内容检索没有发现同版可追溯的 projection-gradient raw、color-gradient raw、active-row bitmap raw、row49779 producer raw input 或 `complete-rust.json`。formal 目录只有 `attempt/complete-cpp.json`。现有 `cpp.packed0/1` 和 `rust.packed0/1` 记录了量化矩、SH 值及边界，derived consumed gradient 只表示诊断反推结果，均不能替代 raw producer input。缺失项从未保存的结论保持 fail-closed，不能伪造、回填或使用邻近 run。
 
-最小补证方案仅适用于后续获得独立授权时执行。应在真实 producer 输出被 merge、overwrite 或 readback 前，同时保全 projection gradient、color gradient、active-row bitmap、row49779 的 producer raw input，以及 source row 和 point ID 映射。每件原件都要绑定 dtype、维度、顺序、stride、计数、frame、RGB、run、claim、producer binary、build、source commit/tree 和配置身份。完成回执必须包含每件原件 SHA、producer/build/input identity、run/claim/finish/complete 状态、消费端校验结果和 fail-closed 结果。该方案不改变本轮只读范围。
+历史缺件无法通过离线导出补齐。后续如获授权，必须在新的空目录使用同一版本的正式构建与真实输入，独立核验两端退出状态、原件哈希与完成链。
 
 ## fail-closed 和运行计数
 
 历史 formal C++ capture 1 次，GPU formal step 1 次，训练首步完成 1 次，exit 0。formal Rust capture 1 次，GPU formal step 1 次，训练首步到达 `StepCommitted` 后 paired validator 失败，exit 1。formal capture 总数 2，GPU formal steps 2，training attempts 2，retry 0，长训 0，publication `0/12`。
 
-已有复核报告单独披露过 host-test GPU dispatch。该 dispatch 与历史 formal GPU steps 分开记录，不能概括为 GPU=0，也不能计入正式 capture、训练或 publication。当前文档修改只做 CPU、manifest、hash 和文档核对，没有新增正式 GPU step、capture、训练或 publication。
+已有复核报告单独披露过 host-test GPU dispatch。该 dispatch 与历史 formal GPU steps 分开记录，不能概括为 GPU=0，也不能计入正式 capture、训练或 publication。新探针开发期间仅进行离线编译和 CPU 验证，未新增 GPU dispatch、capture、训练或 publication。
 
 formal quarantine 没有 literal sentinel 文件。未改写、未重跑和旧 quarantine 隔离由既有 artifact、status、review hash、entry log、counts 和 supervisor fail-closed 状态共同支持。不能把不存在的 sentinel 写成直接证明。
 
-## 离线验证和证据清单
+## 历史离线验证和证据清单
 
-离线定向结果如下
+下列记录属于历史版本。新探针的编译和定向测试结果见同版外部回执。
 
 - `cargo fmt --all -- --check` 通过
 - `git diff --check` 通过
@@ -200,6 +216,6 @@ formal 证据清单文件 SHA 如下
 
 ## 结论
 
-可补齐项是文档中的固定历史基线说明、正确 row/point 索引、消费语义、默认路径能力说明和离线验证记录。不可补齐项是三类 raw producer buffer、row49779 producer raw input、`complete-rust.json` 和 formal producer 到目标 worktree 的身份闭环。derived gradients、packed artifacts、历史 formal run 或离线架构证据都不能替代这些缺失项。
+Rust 新探针已具备上述导出与消费检查。历史批次的三类原始缓冲、row 49779 的 producer 输入和 Rust 完成回执仍缺失。历史 producer 不能认证后续提交。
 
 formal paired consumption 保持 fail-closed。本文没有启动正式流程、GPU、训练、重试或 publication，没有改写旧 quarantine，也没有写入目标 worktree 以外的正式原件。提交后的真实 commit、tree、local、origin、`git ls-remote` 和工作树状态只在外部回执报告。

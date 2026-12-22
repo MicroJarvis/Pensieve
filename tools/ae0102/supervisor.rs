@@ -25,6 +25,10 @@ fn binding(work: &Path) -> Value {
     let mut binding = json!({
         "work":work, "cpu":digest(&work.join("cpu.sha256")),
         "build":digest(&build.join("build.sha256")),
+        "mapping":digest(&work.join("interface/input-mapping.json")),
+        "initial":digest(&work.join("interface/rust/rust.bin")),
+        "validator":digest(&build.join("step-validator")),
+        "entry":spirula_io::sha256_hex(include_bytes!("first-step.sh")),
     });
     if work.join("review.sha256").is_file() {
         binding["review"] = json!(digest(&work.join("review.sha256")));

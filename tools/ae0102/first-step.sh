@@ -44,7 +44,7 @@ grep -q '^test result: ok. 1 passed; 0 failed' "$work/event.log"
 test "$(grep -c '^rejected ' "$work/negative.log")" = 36
 test "$(grep -c '^dual rejection ' "$work/regress.log")" = 28
 grep -Fxq 'relocation, isolated failure and retry passed' "$work/regress.log"
-grep -q '^test result: ok. 10 passed; 0 failed; 1 ignored' "$work/contract.log"
+grep -q '^test result: ok. 14 passed; 0 failed; 1 ignored' "$work/contract.log"
 grep -Fxq 'R7 isolated step contract passed' "$work/contract.log"
 jq -e '.paired_step.status == "blocked" and (.paired_step.missing|length)==12' \
     "$work/regress/ae0102/state-summary.json" >/dev/null

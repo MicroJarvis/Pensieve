@@ -21,15 +21,24 @@ pub(crate) fn start_fixture(work: &Path) {
 }
 
 pub(crate) fn complete_fixture(work: &Path) {
+    complete_with(work, |_, _| {});
+}
+
+pub(crate) fn complete_with(work: &Path, mutate: impl Fn(&Path, bool)) {
     for side in ["cpp", "rust"] {
         if side == "rust" {
             simulated_claim(work, side);
+            crate::tests::export_fixture(work);
+            mutate(work, false);
         }
         validate(work, &format!("finish-{side}"), 1);
         create(
             &work.join(format!("attempt/{side}.exit")),
             &serde_json::to_vec(&json!({"pid":process::id(),"code":0,"signal":null})).unwrap(),
         );
+        if side == "rust" {
+            mutate(work, true);
+        }
         validate(work, if side == "cpp" { "cpp" } else { "verify-pair" }, 1);
         publish(
             &work.join(format!("attempt/complete-{side}.json")),
@@ -42,7 +51,12 @@ fn setup() -> spirula_io::TempHarness {
     let tmp = spirula_io::TempHarness::new().unwrap();
     let work = tmp.path();
     fs::create_dir(work.join("build")).unwrap();
-    for name in ["cpu.sha256", "review.sha256", "build/build.sha256"] {
+    for name in [
+        "cpu.sha256",
+        "review.sha256",
+        "build/build.sha256",
+        "build/step-validator",
+    ] {
         create(&work.join(name), name.as_bytes());
     }
     for side in ["cpp", "rust"] {
@@ -51,6 +65,8 @@ fn setup() -> spirula_io::TempHarness {
         fs::create_dir_all(work.join("interface").join(side)).unwrap();
         create(&work.join(format!("interface/{side}/{side}.rgb")), b"rgb");
     }
+    create(&work.join("interface/input-mapping.json"), b"{}");
+    create(&work.join("interface/rust/rust.bin"), b"simulated");
     tmp
 }
 
@@ -104,6 +120,9 @@ fn probe() {
         &attempt.join(format!("finish-{side}.json")),
         &json!({"sample":side}),
     );
+    if side == "rust" && fault == "rust-exit" {
+        process::exit(7);
+    }
     if side == "cpp" {
         match fault.as_str() {
             "exit" => process::exit(7),
@@ -210,6 +229,12 @@ fn readback_failures_stop_before_seal() {
 
 #[test]
 fn nonzero_signal_and_invalid_seal_block_rust() {
+    let tmp = setup();
+    let work = tmp.path().canonicalize().unwrap();
+    assert!(catch_unwind(|| simulate(&work, "rust-exit")).is_err());
+    assert_eq!(object(&bytes(&work.join("attempt/rust.exit")))["code"], 7);
+    assert!(work.join("attempt/finish-rust.json").is_file());
+    assert!(!work.join("attempt/complete-rust.json").exists());
     for fault in ["exit", "signal", "bad-seal"] {
         let tmp = setup();
         let work = tmp.path().canonicalize().unwrap();

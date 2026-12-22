@@ -457,6 +457,16 @@ impl GpuViewColor {
         options: ViewColorOptions,
         cancel: &CancelToken,
     ) -> Result<(Vec<ViewColorOutput>, ViewColorMetrics), DomainError> {
+        Self::run_chunk(ctx, inputs, options, cancel, None)
+    }
+
+    pub(crate) fn run_chunk(
+        ctx: &mut GpuContext,
+        inputs: Vec<Option<ViewColorInput<'_>>>,
+        options: ViewColorOptions,
+        cancel: &CancelToken,
+        backward_start: Option<usize>,
+    ) -> Result<(Vec<ViewColorOutput>, ViewColorMetrics), DomainError> {
         cancel.check()?;
         let pending = ctx.pending_resource_counts();
         if pending.commands != 0
@@ -467,7 +477,8 @@ impl GpuViewColor {
             return Err(color_error("color requires an empty unsubmitted queue"));
         }
         let result = (|| {
-            let (encoded, mut metrics) = Self::encode(ctx, inputs, None, options, cancel)?;
+            let (encoded, mut metrics) =
+                Self::encode(ctx, inputs, None, options, cancel, backward_start)?;
             let started = Instant::now();
             let output_bytes = encoded.output_bytes();
             let ticket = ctx.readback_buffer(encoded.output(), 0, output_bytes)?;
@@ -477,6 +488,13 @@ impl GpuViewColor {
             ctx.wait(submission, Some(Duration::from_secs(30)))?;
             let bytes = ctx.map_readback(&ticket)?;
             metrics.sync_ns = sync.elapsed().as_nanos();
+            #[cfg(feature = "staged-observation")]
+            if let Some(start) = backward_start {
+                crate::staged_observation::emit(crate::staged_observation::Sample::ColorOutput {
+                    start,
+                    output: &bytes,
+                })?;
+            }
             Ok((decode_chunk(&encoded, &bytes, cancel)?, metrics))
         })();
         if result.is_err() {
@@ -495,7 +513,8 @@ impl GpuViewColor {
         options: ViewColorOptions,
         cancel: &CancelToken,
     ) -> Result<EncodedViewColorChunk, DomainError> {
-        Self::encode(ctx, inputs, Some(coefficient_words), options, cancel).map(|(chunk, _)| chunk)
+        Self::encode(ctx, inputs, Some(coefficient_words), options, cancel, None)
+            .map(|(chunk, _)| chunk)
     }
 
     fn encode(
@@ -504,6 +523,7 @@ impl GpuViewColor {
         fixed_words: Option<usize>,
         options: ViewColorOptions,
         cancel: &CancelToken,
+        _backward_start: Option<usize>,
     ) -> Result<(EncodedViewColorChunk, ViewColorMetrics), DomainError> {
         cancel.check()?;
         let n = u32::try_from(inputs.len()).map_err(|_| color_error("color count exceeds u32"))?;
@@ -627,6 +647,15 @@ impl GpuViewColor {
         param_bytes[..4].copy_from_slice(&n.to_le_bytes());
         param_bytes[4..8].copy_from_slice(&(row_words as u32).to_le_bytes());
         ctx.upload_buffer(&params, 0, &param_bytes)?;
+        #[cfg(feature = "staged-observation")]
+        if let Some(start) = _backward_start {
+            crate::staged_observation::emit(crate::staged_observation::Sample::ColorInput {
+                start,
+                rows: n as usize,
+                coefficients: row_words,
+                input: &packed,
+            })?;
+        }
         ctx.upload_buffer(&input, 0, &packed)?;
         drop(packed);
         cancel.check()?;

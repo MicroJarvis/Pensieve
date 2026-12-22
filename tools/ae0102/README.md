@@ -109,3 +109,12 @@ Both readers preserve ages, 16-bit non-SH moments, 8-bit SH moments, 16-bit SH
 values and bounds in native order. The validator decodes them again, checks
 the single-scale RGB L1 and SSIM decomposition, computes signed S1 minus S0
 in source row order and binds the event to the five artifact hashes.
+
+The Rust staged observer streams eight additional files under `attempt/rust`
+and binds them in `rust.raw.json`. The paired seal retains the original twelve
+artifacts and includes these nine additional digests. See the [binary layouts
+and source index](../../docs/phase-5/ae0102-r7-scale-order-followup.md#新批次的-rust-原始输入导出).
+The active mask comes from the shader branch itself. Its extra output and
+readback consume four bytes per source row each, within the existing budget.
+A partial stream, unexpected execution route, wrong batch, or changed index
+prevents completion. Historical attempts remain quarantined.

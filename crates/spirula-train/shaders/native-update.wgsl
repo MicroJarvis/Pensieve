@@ -451,6 +451,9 @@ fn update_parameters(id:u32,n:u32,cap:u32,row_columns:u32){
  let bias=geometry_bias(step);let bc1=bias.x;let bc2=bias.y;
  let s0=vec3(r[7u],r[8u],r[9u]);let q=normalize(vec4(r[3u],r[4u],r[5u],r[6u]));let op0=r[10u];
  let rendered=r[dim+10u]!=0.0;
+ // Staged observation only. A written word carries a valid bit and the
+ // actual predicate consumed below. Unwritten output must fail validation.
+ if flag(65536u){output[n*(4u*dim+4u)+id]=2u|u32(rendered);}
  r[4u*dim+2u]=bitcast<f32>(next_visits(bitcast<u32>(r[4u*dim+2u]),rendered));
  let regularize=!(flag(32u)&&!rendered);
  var gs=vec3(0.0);var gq=vec4(0.0);
