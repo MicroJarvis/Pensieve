@@ -103,7 +103,7 @@ pub(super) fn check_completion(work: &Path, side: &str) {
 }
 
 // The shell gate execs admission in place. Check both live parent images
-// against the canonical signed paths before accepting the inherited pipe.
+// against the canonical executable paths before accepting the inherited pipe.
 fn parent_of(pid: u32, image: &Path) -> u32 {
     let mut path = [0u8; 4096];
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
