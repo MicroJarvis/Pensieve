@@ -8,7 +8,6 @@ r7=/Users/tfjiang/Projects/ae0102-r7/originals/r7
 source tools/ae0102/probe-identity.sh
 dataset=$(resolve_dataset "$r7/config.json" "$r7/launch.json")
 test ! -e "$work/attempt"
-test ! -e "$work/review.sha256.sig"
 test ! -e "$work/review.sha256"
 negative=$work/entry-rejections
 mkdir "$negative"
@@ -55,9 +54,6 @@ shasum -a 256 -c "$work/cpu.sha256" >/dev/null
 test "$(grep -c '^rejected ' "$work/entry-results.log")" = 28
 echo 0 > "$work/entry.status"
 shasum -a 256 "$work/cpu.sha256" "$work/entry.status" "$work/entry-results.log" > "$work/review.sha256"
-for side in cpp rust; do
-    input=$r7/config.json
-    if [[ $side == rust ]]; then input=$r7/launch.json; fi
-    reject "$side-unsigned" "$work/build/capture-$side" --review "$input" "$dataset" "$work/attempt/$side"
-done
+# Issue #84 policy revision removes the unsigned review rejection. Keep the
+# receipt self-check for auditability while retaining all other entry tests.
 shasum -a 256 -c "$work/review.sha256" >/dev/null

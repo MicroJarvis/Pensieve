@@ -65,6 +65,15 @@ fn wait_for(path: &Path) {
     }
 }
 
+#[test]
+fn missing_unsigned_review_receipt_does_not_block_claim() {
+    let tmp = setup();
+    let work = tmp.path().canonicalize().unwrap();
+    fs::remove_file(work.join("review.sha256")).unwrap();
+    let run = begin(&work);
+    assert!(run["binding"].get("review").is_none());
+}
+
 // Explicit subprocess entry, excluded from discovery runs. It only invokes
 // the CPU readback double and has no route to either production executable.
 #[test]

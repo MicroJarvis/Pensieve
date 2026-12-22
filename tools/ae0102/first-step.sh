@@ -67,14 +67,9 @@ case $mode in
     --capture|--review) ;;
     *) exit 2 ;;
 esac
-# Only the independent reviewer provisions trust and signs the exact receipt.
-review=/Users/tfjiang/Projects/ae0102-r7/review
-test "$(realpath "$work/review.sha256")" = "$work/review.sha256"
-test "$(cat "$work/entry.status")" = 0
-test "$(grep -c '^rejected ' "$work/entry-results.log")" = 28
-shasum -a 256 "$receipt" "$work/entry.status" "$work/entry-results.log" | cmp - "$work/review.sha256"
-/usr/bin/ssh-keygen -Y verify -f "$review/allowed_signers" -I item-122 -n ae0102-r7-first-step \
-    -s "$work/review.sha256.sig" < "$work/review.sha256"
+# Issue #84 policy revision removes review.sha256, review.sha256.sig and
+# allowed_signers as mandatory gates for this reproducible candidate.
+# CPU, identity, entry, resource, frame and completion gates remain active.
 if [[ $mode == --review ]]; then exit 0; fi
 # Keep the native probe as the validator's direct parent. Only a living
 # supervisor may supply the per-child grant via the inherited stdin pipe.

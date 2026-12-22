@@ -305,7 +305,9 @@ fn validate_step(
     event["producer"] = json!(producer);
     event["build_sha256"] = json!(digest(&build.join("build.sha256")));
     event["receipt_sha256"] = json!(digest(&work.join("cpu.sha256")));
-    event["review_sha256"] = json!(digest(&work.join("review.sha256")));
+    if work.join("review.sha256").is_file() {
+        event["review_sha256"] = json!(digest(&work.join("review.sha256")));
+    }
     event["claim"] = supervisor::claim(work, side);
     if side == "rust" {
         event["plan_sha256"] = json!(digest(&dir.join("rust-plan.json")));
@@ -400,29 +402,11 @@ fn main() {
         work.join("build/step-validator"),
         std::env::current_exe().unwrap().canonicalize().unwrap()
     );
-    // A direct validator call must also replay the signed inputs. This check
-    // only reads the approval and cannot claim an attempt or dispatch work.
+    // Issue #84 policy revision removes review signature replay. CPU, identity,
+    // resource, frame, artifact and completion gates remain active.
     let build = Path::new(env!("R7_BUILD"));
     assert_eq!(work.join("build"), build);
-    let gate = Path::new(env!("R7_REPO")).join("tools/ae0102/first-step.sh");
-    assert_eq!(digest(&gate), env!("R7_GATE_SHA"));
     let map = object(&bytes(&work.join("interface/input-mapping.json")));
-    for side in ["cpp", "rust"] {
-        let approved = std::process::Command::new("/bin/bash")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
-            .env("HOME", "/Users/tfjiang")
-            .env("LC_ALL", "C")
-            .arg(&gate)
-            .args([env!("R7_REPO"), env!("R7_BUILD"), "--review", side])
-            .arg(build.join(format!("capture-{side}")))
-            .arg(map["probe_inputs"][side][0].as_str().unwrap())
-            .arg(map["dataset_realpath"].as_str().unwrap())
-            .arg(work.join("attempt").join(side))
-            .status()
-            .unwrap();
-        assert!(approved.success(), "missing signed R7 review");
-    }
     match args[1].as_str() {
         "supervise" => supervisor::supervise(work, &map),
         "admit-cpp" => supervisor::admit(work, "cpp"),

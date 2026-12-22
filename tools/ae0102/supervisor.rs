@@ -24,9 +24,11 @@ fn binding(work: &Path) -> Value {
     let build = work.join("build");
     let mut binding = json!({
         "work":work, "cpu":digest(&work.join("cpu.sha256")),
-        "review":digest(&work.join("review.sha256")),
         "build":digest(&build.join("build.sha256")),
     });
+    if work.join("review.sha256").is_file() {
+        binding["review"] = json!(digest(&work.join("review.sha256")));
+    }
     for side in ["cpp", "rust"] {
         binding[side] = json!({
             "source":fs::read_to_string(build.join(format!("{side}.source"))).unwrap().trim(),
