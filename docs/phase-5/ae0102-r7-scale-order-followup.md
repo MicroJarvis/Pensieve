@@ -22,6 +22,13 @@ formal Rust producer 仍绑定 commit
 `1f7d670d517afd8f2fff8cf4c35ca98af21b5d9a`、tree
 `e9c21062730752b832ee7434a0c8a36f4583ecf4`。这些值来自 formal run 原件，不能替代目标 worktree 的现场身份核对。
 
+同一 target 的离线绑定可以读取事项清单中的 commit
+`0f5bde726a838704be3429962653de0edb6f69e2`、tree
+`ba40a441c83d9388ab1d8821dafdea1d940125e7`。该 commit 和 tree 已在当前 Git 对象库中用
+`git show -s --format="%H %T %P" <target-commit>` 只读复核，formal Rust producer 是它的祖先，距离为 2 个 commit。清单同时记录
+`source_matches_current_target=false` 和
+`blocked-formal-producer-identity-gap`，因此可以证明 target 对象存在并能计算祖先关系，仍不能形成 producer 与 target 的同版 identity closure。
+
 ## 当前修复语义
 
 CPU `cpu_row` 在 scale Adam 之前保存 `old_s`，之后以该快照计算 densification score、scale-agnostic mean numerator 和 mean moments。WGSL `update_parameters` 在 `s0` 处保存同一快照，随后执行 scale Adam，仍以 `s0` 计算 score 与 `vnum`。两端 quaternion 都先归一化旧四元数，再投影切空间梯度，更新 Adam moments，归一化新四元数。
@@ -148,6 +155,10 @@ formal quarantine 没有 literal sentinel 文件。未改写、未重跑和旧 q
 - `cargo test -p spirula-train --lib --no-default-features native_update::tests::native_shader_keeps_scale_and_quaternion_snapshots_before_updates` 通过
 - `cargo test -p spirula-train --test native_optimizer_oracle --no-default-features` 通过 3/3
 - 根目录执行 `sha256sum -c /private/tmp/ae0102-r7-scale-order-followup-20261222/release-artifacts.sha256` 通过 2/2
+
+`evidence.sha256` 的条目是证据目录内的 basename。进入
+`/private/tmp/ae0102-gradient-evidence-20261222` 后执行
+`sha256sum -c evidence.sha256` 通过 9/9。直接从仓库根目录执行同一清单会因这些 basename 不在根目录而失败，不能把该失败写成证据文件损坏。`release-artifacts.sha256` 使用仓库相对路径，因此从仓库根目录执行其 `sha256sum -c` 通过 2/2。
 
 release artifact 清单文件 SHA 为
 `f4932e7be511b14d59d06b150c7b03b6b07f2c58c5ba4f8de4b90a72a244f70c`，独立校验日志 SHA 为
