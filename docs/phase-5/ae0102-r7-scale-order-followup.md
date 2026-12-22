@@ -2,14 +2,16 @@
 
 状态为离线定位完成，正式 paired-step 仍保持阻断。本文基于 bb2f2ea 的 scale-order 修复记录当前 CPU/WGSL 语义、quaternion 更新顺序、row49779 的可见证据和未验证边界。正式 quarantine 原件保持原路径和原名称，本文没有改写或重新标记。
 
-## 目标身份
+## 目标与 producer 身份
 
-- Rust commit `bb2f2ea82f97e6da0cc1554c393224994fd9ae76`
-- Rust tree `e29f1e2893ef3f4ac39243f180511a6187cc1310`
-- parent `d0b9aa08e9a3ec8f51db8c01333eb2fd2940a4bb`
-- branch `sukie91/ae0102-reference`
-- `origin/sukie91/ae0102-reference` 与 `git ls-remote` 同指 `bb2f2ea82f97e6da0cc1554c393224994fd9ae76`
-- `bb2f2ea` 基线提交的受跟踪文件无未提交改动，本次离线工作只新增下文列出的测试和文档
+- 当前 source target commit `0f5bde726a838704be3429962653de0edb6f69e2`
+- 当前 source target tree `ba40a441c83d9388ab1d8821dafdea1d940125e7`
+- 当前 source target parent `2eaca46d37b1cc06c4522eb38158d7c53d3262cc`
+- formal Rust producer commit `bb2f2ea82f97e6da0cc1554c393224994fd9ae76`
+- formal Rust producer tree `e29f1e2893ef3f4ac39243f180511a6187cc1310`
+- formal Rust producer parent `d0b9aa08e9a3ec8f51db8c01333eb2fd2940a4bb`
+- 当前工作分支 `sukie91/ae0102-reference` 的 local、origin 和 `git ls-remote` 均指向文档 candidate commit `34544480a2171891e2c6d28eec697adc1afe0e5b`、tree `17773904ac3e16f318253f1bdd0000f4b42521ca`
+- formal producer 与当前 source target 不一致，formal 原件不能认证当前 candidate 或 target
 
 ## 当前修复语义
 
@@ -134,7 +136,7 @@ formal quarantine 中没有名为 sentinel 的 literal 文件。未改写、未�
 
 ## 最终只读证据定位复核
 
-本次复核以事项 122 的目标 `0724d4fe5185ed1211abf4f911ee2136adf1245e`、tree `e16c148b256da35f075840590a02e9944a8a014c` 为记录基线，当前工作树在后续文档提交后实际为 commit `5bdce9a144196e7497ff6d4f98434c6f184126b1`、tree `100a783a009cc192f1c7354d52bf492819d8d266`。本次只读复核得到 local、`origin/sukie91/ae0102-reference` 和 `git ls-remote` 均指向 `5bdce9a144196e7497ff6d4f98434c6f184126b1`，对应 tree 均为 `100a783a009cc192f1c7354d52bf492819d8d266`，工作树保持 clean。清单 `originals-manifest.json` 内的 `current_worktree` 仍是生成时的 `0f5bde726a838704be3429962653de0edb6f69e2/tree ba40a441c83d9388ab1d8821dafdea1d940125e7` 快照，该字段不能替代本段记录的当前 HEAD 身份。
+本次复核以事项 122 的目标 `0724d4fe5185ed1211abf4f911ee2136adf1245e`、tree `e16c148b256da35f075840590a02e9944a8a014c` 为记录基线，并单独核对当前 source target `0f5bde726a838704be3429962653de0edb6f69e2/tree ba40a441c83d9388ab1d8821dafdea1d940125e7`。当前工作树实际为 candidate commit `34544480a2171891e2c6d28eec697adc1afe0e5b`、tree `17773904ac3e16f318253f1bdd0000f4b42521ca`，local、`origin/sukie91/ae0102-reference` 和 `git ls-remote` 均指向该 candidate，工作树保持 clean。清单 `originals-manifest.json` 内的 `current_worktree` 仍是生成时的 `0f5bde726a838704be3429962653de0edb6f69e2/tree ba40a441c83d9388ab1d8821dafdea1d940125e7` 快照，该字段可作为 target binding 读取，但不能替代本段记录的当前 candidate HEAD 身份。
 
 只读检索范围为 `/private/tmp/ae0102-r7-formal.bb2f2ea-3`、`/private/tmp/ae0102-scale-order-check`、`/private/tmp/ae0102-r7-scale-order-followup-20261222` 和 `/private/tmp/ae0102-gradient-evidence-20261222`。按文件名检索 `projection-gradient`、`color-gradient`、`active-row-bitmap`、`complete-rust.json` 以及 `row49779` producer raw input 均没有结果。formal 目录存在 `attempt/complete-cpp.json`，不存在 `attempt/complete-rust.json`，并保有两端 `S0`、`S1`、`delta`、`optimizer`、`loss`、`event` 和 packed artifacts。packed artifacts 只记录 optimizer 状态，derived consumed gradients 只记录诊断反推结果，二者都不能替代三类 raw producer buffer 或 row49779 原始输入。
 
