@@ -33,7 +33,7 @@ CPU `cpu_row` 在 scale Adam 之前保存 `old_s`，之后以该快照计算 den
 - `cargo test -p spirula-train native_update::tests::scale_agnostic_mean_uses_pre_update_scale_snapshot --lib --no-default-features` 通过
 - `cargo test -p spirula-train native_update::tests::native_shader_keeps_scale_and_quaternion_snapshots_before_updates --lib --no-default-features` 通过
 - `cargo test -p spirula-train --test native_optimizer_oracle --no-default-features -- --nocapture` 通过 3/3，结果属于历史 oracle 形状和时序诊断
-- 本次没有运行 GPU 变体、正式 capture、训练或 publication
+- 本轮离线文档和证据核对没有新增正式 GPU step、formal capture、训练或 publication。既有复核报告已单独披露误触发的 host-test GPU dispatch，该记录不计入历史 formal GPU steps，也不与正式 capture、训练和 publication 计数混同。
 
 本次新增离线复核证据位于 `/private/tmp/ae0102-r7-scale-order-followup-20261222`。CPU debug build、Release build、三组定向测试、fmt 和 diff-check 均成功。Release 产物 `target/release/libspirula_train.rlib` 的 SHA256 为 `2929a1c7373b26b28990cb1885c5f79e484060bd06079e3dbffaa09e8cc7e2e1`，对应证据文件 `release-artifacts.sha256` 已修正为 `sha256sum -c` 可直接消费的两行格式，文件 SHA256 为 `f4932e7be511b14d59d06b150c7b03b6b07f2c58c5ba4f8de4b90a72a244f70c`，独立校验日志 SHA256 为 `9722a66820e896f93c4f72cd62509288910ff053ce1b52e7feab4d81e52aa18e`，校验结果为两项 `OK`。本次 `cpu-build.log`、`release-build.log`、`cpu-tests.log`、`format-diff.log` 的 SHA256 依次为 `1570687340d50b7740472d3c7619f785aae98a90168d978046487132baacc254`、`a8c9659fee576b0f356d7d4dd2bbb9cd75100e08a3f26b10a97edd04da65fad1`、`f5e124f09998ccc63677e68a34729768ea7632512fdbf45458388b087c10e572`、`a225c5c0b1a9870746b731c71190ac1a92e853a4190afcff26ac74af1082c4bd`。
 
@@ -85,7 +85,7 @@ row49779 的 retained state 证明 Rust 获得了与 C++ 不同的 active-gradie
 - Rust formal capture 1 次，GPU formal step 1 次，训练首步到达 `StepCommitted` 后 paired validator 失败，exit 1
 - formal capture 总数 2，GPU formal steps 2，training attempts 2
 - retry 0，长训 0，publication `0/12`
-- 本次离线分析的 GPU、训练和正式采集计数均为 0
+- 本轮只做离线文档和证据核对，没有新增正式 GPU step、formal capture、训练或 publication。既有 host-test GPU dispatch 保持单列，不能用 `GPU=0` 概括整个运行范围。
 - Rust 非零退出后 supervisor 以 101 停止，没有 `complete-rust.json`，没有继续采集
 
 ## 证据摘要 SHA256
@@ -100,7 +100,7 @@ row49779 的 retained state 证明 Rust 获得了与 C++ 不同的 active-gradie
 
 ## 未验证项
 
-- 未重跑正式首步，未扩大 GPU，未启动训练，未写入 publication
+- 未重跑正式首步，未追加正式 GPU step 或 capture，未启动训练，未写入 publication。既有 host-test GPU dispatch 记录与历史 formal GPU steps 分开保留。
 - row49779 的原始 projection/color gradient buffer 未保全，具体 producer 仍待独立 CPU 或同版证据复核
 - row 0 quaternion 首差需要单独定位 projection VJP arithmetic、gradient source 或消费顺序
 - 历史 native_fp32 fixture 需要另行决定是否建立 pre-scale 版本，当前任务没有改写历史 fixture
@@ -121,4 +121,13 @@ formal paired consumption 继续阻断。缺失项明确为 projection-gradient 
 
 清单消费说明位于 `/private/tmp/ae0102-gradient-evidence-20261222/consumption-policy.json`，SHA256 为 `0b28ad93e0d321ae2511c6f285b3e22218cb7ea3a2ac87971745cfad27db5d5e`。验证脚本 `validate_manifest.py` 的 SHA256 为 `39a51960886039eaaa2856464d6f99231b56ea447dc65048907149a6ae146bd8`，manifest 回归日志 `manifest-regression.log` 的 SHA256 为 `7d8cd6ea68d7ec0c7255f367b04e64eaa6239d77bd8440ffb4d522d1f45fff61`。验证结果为 `identity-closure=OK`、`artifact-manifest=OK`、`input-rgb-binding=OK`、`paired-S0=OK`、`raw-originals=BLOCKED`、`current-target-identity=BLOCKED`、`formal-paired-consumption=BLOCKED`、`offline-architecture-consumption=CPU-ONLY` 和 `publication=0/12`。
 
-证据目录为 `/private/tmp/ae0102-gradient-evidence-20261222`。`originals-manifest.json` SHA256 为 `674b88bf4392798d687180eb02631262e2ad48b93bf7a478cb25a48c561ead5a`，`cpu-validation-rerun.log` SHA256 为 `62c7457f13afb854c550f2bdeb99f9745a7c80beb482f5d34e1c7db1746f94ae`，`evidence.sha256` SHA256 为 `b7fbc4adffa93a226b0787290a1bfe1405cc3964a61d1425ddd41421fea18d92`，`evidence.verify.log` SHA256 为 `6a91e8cf4c36340f5e6b5fab78f1139623205068fc599c15db363d6e8bda43c6`。`sha256sum -c evidence.sha256` 对清单列出的九个证据文件全部返回 `OK`。正式 quarantine `/private/tmp/ae0102-r7-formal.bb2f2ea-3` 在本轮保持只读，未重跑、未重标、未追加 capture，publication 仍为 `0/12`。
+证据目录为 `/private/tmp/ae0102-gradient-evidence-20261222`。`originals-manifest.json` SHA256 为 `674b88bf4392798d687180eb02631262e2ad48b93bf7a478cb25a48c561ead5a`，`cpu-validation-rerun.log` SHA256 为 `62c7457f13afb854c550f2bdeb99f9745a7c80beb482f5d34e1c7db1746f94ae`，`evidence.sha256` SHA256 为 `b7fbc4adffa93a226b0787290a1bfe1405cc3964a61d1425ddd41421fea18d92`，`evidence.verify.log` SHA256 为 `6a91e8cf4c36340f5e6b5fab78f1139623205068fc599c15db363d6e8bda43c6`。`sha256sum -c evidence.sha256` 对清单列出的九个证据文件全部返回 `OK`。正式 quarantine `/private/tmp/ae0102-r7-formal.bb2f2ea-3` 在本轮只读核对，未发起正式流程。该目录没有可用的 literal quarantine sentinel，因此不能用 sentinel 直接证明未改写，隔离结论改由 `artifact-sha256.txt`、`review.sha256`、`entry.status`、`entry-results.log`、`counts.txt` 和 `supervisor.log` 的既有 hash 与 fail-closed 状态共同支持，publication 仍为 `0/12`。
+
+
+## 运行范围和 quarantine 隔离证据修订
+
+此前记录中把离线分析写成 GPU=0，表述不完整。历史 formal run 的 GPU steps 为 2，formal capture 为 2，training attempts 为 2，retry 为 0，publication 为 `0/12`。另有既有复核报告披露的误触发 host-test GPU dispatch，该记录单独保留，不计入 formal GPU steps，也不计入正式 capture、训练或 publication。当前文档修正本身只做 CPU、manifest、hash 和文档核对，没有新增正式 GPU step、capture、训练或 publication。
+
+formal quarantine 中没有名为 sentinel 的 literal 文件。未改写、未重跑和旧 quarantine 隔离的证据采用既有 artifact/status 链，`artifact-sha256.txt` SHA256 为 `90781f6fb169ea29a2221a697e06120c477b8a00b7ff1004e86049991937131c`，`review.sha256` SHA256 为 `dfedd66371577e5fdb203d5d2ae96acb14c06dcfb48f0749c85f19477fd45e9d`，`entry.status` SHA256 为 `9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa`，`entry-results.log` SHA256 为 `0735eacbe8365a24baedfe07be589fa078b5c6c1d73e1a96c3b4e70e69776080`，`counts.txt` SHA256 为 `bb9c8c51a66a98743584b5e1da5cdf254fa668cf7552b670105c9aa572a190de`，`supervisor.log` SHA256 为 `2890afa34fc68980989d178e74905cb11f4ece7edccee704f21a8b52fd3affc0`。counts 内容记录 formal capture 2、GPU steps 2、training attempts 2 和 publication `0/12`，Rust exit 1 后 supervisor 以 101 fail-closed 停止。上述 artifact、status 和日志证据支持旧 quarantine 保持隔离及未继续正式流程，但不把缺失 sentinel 当作直接证明。
+
+三类 projection-gradient-original、color-gradient-original、active-row-bitmap-original、row49779 producer raw input、`complete-rust.json` 和 formal producer identity gap 结论保持不变。derived gradient、packed artifact、历史 formal run 或离线架构证据都不能替代这些缺失项。
