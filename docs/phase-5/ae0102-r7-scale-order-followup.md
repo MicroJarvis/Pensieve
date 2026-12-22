@@ -10,7 +10,7 @@
 - formal Rust producer commit `bb2f2ea82f97e6da0cc1554c393224994fd9ae76`
 - formal Rust producer tree `e29f1e2893ef3f4ac39243f180511a6187cc1310`
 - formal Rust producer parent `d0b9aa08e9a3ec8f51db8c01333eb2fd2940a4bb`
-- 当前工作分支 `sukie91/ae0102-reference` 的 local、origin 和 `git ls-remote` 均指向文档 candidate commit `e2724474f84301cd259478941d204dfbb979b288`、tree `d3b0f18361dec640d1e47c3c0dad58069b5ee2c3`
+- 当前工作分支 `sukie91/ae0102-reference` 的 local、origin 和 `git ls-remote` 均指向文档 candidate commit `2a9640bdb4675e79ccef0ee367811c157a64a28e`、tree `d30d48962c8b762a57ce73fc6c2be52c1e17a3e1`
 - formal producer 与当前 source target 不一致，formal 原件不能认证当前 candidate 或 target
 
 ## 当前修复语义
@@ -136,7 +136,7 @@ formal quarantine 中没有名为 sentinel 的 literal 文件。未改写、未�
 
 ## 最终只读证据定位复核
 
-本次复核以事项 122 的目标 `0724d4fe5185ed1211abf4f911ee2136adf1245e`、tree `e16c148b256da35f075840590a02e9944a8a014c` 为记录基线，并单独核对当前 source target `0f5bde726a838704be3429962653de0edb6f69e2/tree ba40a441c83d9388ab1d8821dafdea1d940125e7`。当前工作树实际为 candidate commit `e2724474f84301cd259478941d204dfbb979b288`、tree `d3b0f18361dec640d1e47c3c0dad58069b5ee2c3`，local、`origin/sukie91/ae0102-reference` 和 `git ls-remote` 均指向该 candidate，工作树保持 clean。清单 `originals-manifest.json` 内的 `current_worktree` 仍是生成时的 `0f5bde726a838704be3429962653de0edb6f69e2/tree ba40a441c83d9388ab1d8821dafdea1d940125e7` 快照，该字段可作为 target binding 读取，但不能替代本段记录的当前 candidate HEAD 身份。
+本次复核以事项 122 的目标 `0724d4fe5185ed1211abf4f911ee2136adf1245e`、tree `e16c148b256da35f075840590a02e9944a8a014c` 为记录基线，并单独核对当前 source target `0f5bde726a838704be3429962653de0edb6f69e2/tree ba40a441c83d9388ab1d8821dafdea1d940125e7`。当前工作树实际为 candidate commit `2a9640bdb4675e79ccef0ee367811c157a64a28e`、tree `d30d48962c8b762a57ce73fc6c2be52c1e17a3e1`，local、`origin/sukie91/ae0102-reference` 和 `git ls-remote` 均指向该 candidate，工作树保持 clean。清单 `originals-manifest.json` 内的 `current_worktree` 仍是生成时的 `0f5bde726a838704be3429962653de0edb6f69e2/tree ba40a441c83d9388ab1d8821dafdea1d940125e7` 快照，该字段可作为 target binding 读取，但不能替代本段记录的当前 candidate HEAD 身份。
 
 只读检索范围为 `/private/tmp/ae0102-r7-formal.bb2f2ea-3`、`/private/tmp/ae0102-scale-order-check`、`/private/tmp/ae0102-r7-scale-order-followup-20261222` 和 `/private/tmp/ae0102-gradient-evidence-20261222`。按文件名检索 `projection-gradient`、`color-gradient`、`active-row-bitmap`、`complete-rust.json` 以及 `row49779` producer raw input 均没有结果。formal 目录存在 `attempt/complete-cpp.json`，不存在 `attempt/complete-rust.json`，并保有两端 `S0`、`S1`、`delta`、`optimizer`、`loss`、`event` 和 packed artifacts。packed artifacts 只记录 optimizer 状态，derived consumed gradients 只记录诊断反推结果，二者都不能替代三类 raw producer buffer 或 row49779 原始输入。
 
