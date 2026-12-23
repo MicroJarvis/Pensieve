@@ -468,7 +468,7 @@ fn update_parameters(id:u32,n:u32,cap:u32,row_columns:u32){
   for(var j=0u;j<3u;j++){gs[j]+=push*relative[j]*(sqrt(max(r[3u*dim+7u+j]/bc2,0.0))+EPS);}
  }
  for(var j=0u;j<3u;j++){r[7u+j]+=adam(7u+j,gs[j],c(2u),bc1,bc2);}
- gq-=dot(q,gq)*q;var newq=q;
+ let tangent_dot=dot(q,gq);for(var j=0u;j<4u;j++){gq[j]=fma(-q[j],tangent_dot,gq[j]);}var newq=q;
  for(var j=0u;j<4u;j++){newq[j]+=adam(3u+j,gq[j],c(1u),bc1,bc2);}
  newq=normalize(newq);for(var j=0u;j<4u;j++){r[3u+j]=newq[j];}
  r[10u]+=adam(10u,go,c(3u),bc1,bc2);

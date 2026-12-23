@@ -2124,8 +2124,8 @@ mod tests {
             .find("let s0=vec3(r[7u],r[8u],r[9u]);let q=normalize(vec4(r[3u],r[4u],r[5u],r[6u]));")
             .expect("shader must normalize the pre-update quaternion");
         let tangent_projection = WGSL
-            .find("gq-=dot(q,gq)*q;var newq=q;")
-            .expect("shader must project quaternion gradients to the tangent space");
+            .find("let tangent_dot=dot(q,gq);for(var j=0u;j<4u;j++){gq[j]=fma(-q[j],tangent_dot,gq[j]);}var newq=q;")
+            .expect("shader must project quaternion gradients to the tangent space with FMA");
         let quaternion_update = WGSL
             .find("newq=normalize(newq);for(var j=0u;j<4u;j++){r[3u+j]=newq[j];}")
             .expect("shader must normalize the post-update quaternion");
