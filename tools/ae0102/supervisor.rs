@@ -20,8 +20,47 @@ pub(super) fn publish(path: &Path, value: &Value) {
     fs::remove_file(pending).unwrap();
 }
 
+// Only absence is optional. A dangling link, directory or inaccessible receipt
+// must never silently turn into an unsigned/missing one.
+fn present(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            assert!(meta.is_file(), "invalid receipt {}", path.display());
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
+}
+
+fn manifest(work: &Path, names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| {
+            let file = work.join(name);
+            assert!(present(&file));
+            format!("{}  {}\n", digest(&file), file.display())
+        })
+        .collect()
+}
+
+const REVIEW: &[&str] = &["cpu.sha256", "entry.status", "entry-results.log"];
+// The optional pre-device summary must describe *this* pair. A post-run
+// archive checksum can pass shasum -c while naming another directory entirely.
+const RELEASE: &[&str] = &[
+    "cpu.sha256",
+    "build/build.sha256",
+    "build/cpp.source",
+    "build/rust.source",
+    "build/release/spirula",
+    "build/build/release/spirula",
+    "entry.status",
+    "resource.status",
+];
+
 fn binding(work: &Path) -> Value {
     let build = work.join("build");
+    assert!(present(&work.join("cpu.sha256")));
     let mut binding = json!({
         "work":work, "cpu":digest(&work.join("cpu.sha256")),
         "build":digest(&build.join("build.sha256")),
@@ -30,17 +69,30 @@ fn binding(work: &Path) -> Value {
         "validator":digest(&build.join("step-validator")),
         "entry":spirula_io::sha256_hex(include_bytes!("first-step.sh")),
     });
-    if work.join("review.sha256").is_file() {
-        binding["review"] = json!(digest(&work.join("review.sha256")));
-    }
     for (name, key) in [
         ("entry.status", "entry_status"),
         ("resource.status", "resource_status"),
-        ("release-artifact-summary.sha256", "release_artifact_summary"),
     ] {
         let path = work.join(name);
-        if path.is_file() {
-            binding[key] = json!(digest(&path));
+        if present(&path) {
+            let data = bytes(&path);
+            assert_eq!(data, b"0\n", "failed {name}");
+            binding[key] = json!(spirula_io::sha256_hex(&data));
+        }
+    }
+    for (name, key, files) in [
+        ("review.sha256", "review", REVIEW),
+        (
+            "release-artifact-summary.sha256",
+            "release_artifact_summary",
+            RELEASE,
+        ),
+    ] {
+        let path = work.join(name);
+        if present(&path) {
+            let data = bytes(&path);
+            assert_eq!(data, manifest(work, files).as_bytes(), "stale {name}");
+            binding[key] = json!(spirula_io::sha256_hex(&data));
         }
     }
     for side in ["cpp", "rust"] {
@@ -54,7 +106,20 @@ fn binding(work: &Path) -> Value {
     binding
 }
 
+pub(super) fn check_receipts(work: &Path, checked_cpu: &str) {
+    let current = if work.join("attempt").try_exists().unwrap() {
+        read_run(work)["binding"].clone()
+    } else {
+        binding(work)
+    };
+    assert_eq!(
+        current["cpu"], checked_cpu,
+        "CPU receipt replaced after verification"
+    );
+}
+
 fn begin(work: &Path) -> Value {
+    let inputs = binding(work);
     let attempt = work.join("attempt");
     fs::create_dir(&attempt).expect("R7 attempt already claimed or unavailable");
     let mut nonce = [0; 32];
@@ -62,7 +127,8 @@ fn begin(work: &Path) -> Value {
         .unwrap()
         .read_exact(&mut nonce)
         .unwrap();
-    let run = json!({"id":spirula_io::sha256_hex(&nonce), "supervisor":process::id(), "binding":binding(work)});
+    let run =
+        json!({"id":spirula_io::sha256_hex(&nonce), "supervisor":process::id(), "binding":inputs});
     publish(&attempt.join("run.json"), &run);
     run
 }
@@ -151,6 +217,7 @@ fn accept(work: &Path, side: &str, probe: u32, supervisor: u32, message: &[u8]) 
 }
 
 pub(super) fn admit(work: &Path, side: &str) {
+    check_receipts(work, &std::env::var("R7_CHECKED_CPU").unwrap());
     let build = work.join("build");
     let child = parent_of(process::id(), &build.join("step-validator"));
     let parent = parent_of(child, &build.join(format!("capture-{side}")));

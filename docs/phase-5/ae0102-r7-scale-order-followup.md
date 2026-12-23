@@ -110,7 +110,7 @@ formal producer binary SHA 为 C++ `9a12838215edbdcdbc63695a7870adfad25960b338c4
 `/private/tmp/ae0102-formal-71e3d82-20261223` 的当前首差仍位于 row 0、point 60830、quaternion field 3。冻结 C++ producer 在 `FusedGeometryOptim.cu` 使用普通的
 `v_quat -= dot(quat, v_quat) * quat` 投影。Rust 的 WGSL 和 CPU mirror 已恢复同一普通乘减后相减语义，shader snapshot 断言也绑定该文本。该修复只依据已保存的 producer 行为和离线测试，不宣称新的正式 paired-step 通过。
 
-正式证据中的 `release-artifact-summary.sha256` 曾保存旧的 `formal-audit.sha256` 与校验日志摘要，且 formal 目录缺少独立 `entry.status` 和 `resource.status`。`tools/ae0102/record-audit-receipts.sh` 在独立输出目录复核当前 audit 后生成这两类状态回执、显式记录当前 audit SHA 的 JSON summary 以及新的 checksum summary。回执生成器不写入 formal 目录，存在于首步 work 目录时，entry、resource 和 summary 的 SHA 会绑定进 `attempt/run.json` 与每端 event。
+历史审计摘要曾引用旧清单。独立审计脚本 `tools/ae0102/record-audit-receipts.sh` 只在单独目录生成事后回执。新批次只在独立工作目录独占创建 `cpu.sha256`，双端核对清单内容，并在准入时比对已验证的摘要与 supervisor 快照。入口、资源状态及可选的同批 Release 清单随运行身份封存，双端事件使用已复验的快照。事后回执不能移入新批次代替设备前检查。详见[入口回执约定](../../tools/ae0102/README.md#independent-status-and-audit-receipts)。
 
 默认 staged 路径在 `gpu_projection_vjp.rs` 读回每行 16 个字，其中 4–7 为四元数梯度，11 为 logit 梯度。`seed_pose_gradients` 按源行写入，`apply_color_gradients_range` 把方向梯度加到 mean 并写入 DC 和 SH。`pack_rows` 将四元数和 logit 梯度分别放到 `dim+3..=dim+6` 和 `dim+10`。`native-update.wgsl` 依次归一化旧四元数、投影切空间梯度、更新 Adam 并归一化新四元数。resident 路径中的 `load_device_gradients` 与融合投影不属于这条 staged 路径。C++ fused projection 用 `v_splat_world.opacity != 0.0f` 判定 rendered。历史批次缺少这些中间值，无法从源码单独确定首差成因。
 

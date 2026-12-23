@@ -47,16 +47,30 @@ pub(crate) fn complete_with(work: &Path, mutate: impl Fn(&Path, bool)) {
     }
 }
 
+pub(crate) fn install_receipts(work: &Path) {
+    for name in ["entry.status", "resource.status"] {
+        create(&work.join(name), b"0\n");
+    }
+    create(&work.join("entry-results.log"), b"fixture entry results");
+    for name in ["build/release", "build/build/release"] {
+        fs::create_dir_all(work.join(name)).unwrap();
+        create(&work.join(name).join("spirula"), name.as_bytes());
+    }
+    create(
+        &work.join("review.sha256"),
+        manifest(work, REVIEW).as_bytes(),
+    );
+    create(
+        &work.join("release-artifact-summary.sha256"),
+        manifest(work, RELEASE).as_bytes(),
+    );
+}
+
 fn setup() -> spirula_io::TempHarness {
     let tmp = spirula_io::TempHarness::new().unwrap();
-    let work = tmp.path();
+    let work = &tmp.path().canonicalize().unwrap();
     fs::create_dir(work.join("build")).unwrap();
-    for name in [
-        "cpu.sha256",
-        "review.sha256",
-        "build/build.sha256",
-        "build/step-validator",
-    ] {
+    for name in ["cpu.sha256", "build/build.sha256", "build/step-validator"] {
         create(&work.join(name), name.as_bytes());
     }
     for side in ["cpp", "rust"] {
@@ -67,7 +81,47 @@ fn setup() -> spirula_io::TempHarness {
     }
     create(&work.join("interface/input-mapping.json"), b"{}");
     create(&work.join("interface/rust/rust.bin"), b"simulated");
+    install_receipts(work);
     tmp
+}
+
+#[test]
+fn receipts_reject_cross_batch_and_post_seal_replacement() {
+    let tmp = setup();
+    let work = tmp.path().canonicalize().unwrap();
+    let other = setup();
+    let hash = digest(&work.join("cpu.sha256"));
+    check_receipts(&work, &hash);
+    assert!(catch_unwind(|| check_receipts(&work, "different")).is_err());
+    for name in ["review.sha256", "release-artifact-summary.sha256"] {
+        let path = work.join(name);
+        let saved = bytes(&path);
+        fs::copy(other.path().join(name), &path).unwrap();
+        assert!(catch_unwind(|| begin(&work)).is_err());
+        assert!(!work.join("attempt").exists());
+        fs::write(path, saved).unwrap();
+    }
+    let run = begin(&work);
+    for name in [
+        "cpu.sha256",
+        "review.sha256",
+        "entry.status",
+        "resource.status",
+        "release-artifact-summary.sha256",
+    ] {
+        let path = work.join(name);
+        let saved = bytes(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(catch_unwind(|| check_receipts(&work, &hash)).is_err());
+        std::os::unix::fs::symlink(other.path().join(name), &path).unwrap();
+        assert!(catch_unwind(|| simulated_claim(&work, "cpp")).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"1\n").unwrap();
+        assert!(catch_unwind(|| simulated_claim(&work, "cpp")).is_err());
+        assert!(!work.join("attempt/cpp.claim").exists());
+        fs::write(path, saved).unwrap();
+        assert_eq!(read_run(&work), run);
+    }
 }
 
 fn wait_for(path: &Path) {

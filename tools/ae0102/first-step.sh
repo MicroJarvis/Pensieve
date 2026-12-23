@@ -11,9 +11,18 @@ dataset=$7
 out=$8
 cd "$repo"
 work=$(dirname "$build")
+test "$(realpath "$work")" = "$work"
+case "$work/" in "$repo/"*) exit 2 ;; esac
 r7=/Users/tfjiang/Projects/ae0102-r7/originals/r7
 cpu=$work/interface
-receipt=$work/cpu.sha256
+readonly cpu_receipt="$work/cpu.sha256"
+if [[ $mode == --seal ]]; then
+    test ! -e "$work/attempt" && test ! -L "$work/attempt" || exit 1
+    test ! -e "$cpu_receipt" && test ! -L "$cpu_receipt" || exit 1
+else
+    test -f "$cpu_receipt"
+    test "$(realpath "$cpu_receipt")" = "$cpu_receipt"
+fi
 case $side in
     cpp) test "$input" = "$r7/config.json" ;;
     rust) test "$input" = "$r7/launch.json" ;;
@@ -39,14 +48,13 @@ for log in interface negative event regress contract; do
 done
 # Optional standalone receipts are accepted only when they explicitly pass.
 # Their hashes are bound into attempt/run.json and each side's event.
-for receipt in entry.status resource.status; do
-    if [[ -f "$work/$receipt" ]]; then
-        test "$(tr -d '[:space:]' < "$work/$receipt")" = 0
+for status_file in "$work/entry.status" "$work/resource.status"; do
+    if [[ -e $status_file || -L $status_file ]]; then
+        test -f "$status_file"
+        test "$(realpath "$status_file")" = "$status_file"
+        printf '0\n' | cmp - "$status_file"
     fi
 done
-if [[ -f "$work/release-artifact-summary.sha256" ]]; then
-    shasum -a 256 -c "$work/release-artifact-summary.sha256" >/dev/null
-fi
 test "$(grep -c '^Running ' "$work/interface.log")" = 2
 grep -Fxq 'R7 CPU interface verified, training steps 0' "$work/interface.log"
 grep -Fxq 'CPU rejection regression passed' "$work/negative.log"
@@ -54,7 +62,7 @@ grep -q '^test result: ok. 1 passed; 0 failed' "$work/event.log"
 test "$(grep -c '^rejected ' "$work/negative.log")" = 36
 test "$(grep -c '^dual rejection ' "$work/regress.log")" = 28
 grep -Fxq 'relocation, isolated failure and retry passed' "$work/regress.log"
-grep -q '^test result: ok. 14 passed; 0 failed; 1 ignored' "$work/contract.log"
+grep -q '^test result: ok. 15 passed; 0 failed; 1 ignored' "$work/contract.log"
 grep -Fxq 'R7 isolated step contract passed' "$work/contract.log"
 jq -e '.paired_step.status == "blocked" and (.paired_step.missing|length)==12' \
     "$work/regress/ae0102/state-summary.json" >/dev/null
@@ -64,14 +72,27 @@ files=("$build"/{build.sha256,cpp.inputs,cpp.source,rust.source,capture-cpp,capt
        "$work"/regress/ae0102/{identity,recomputation-evidence,state-summary}.json
        "$r7"/{launch.json,config.json,truck.sha256,input-config.json,000240.jpg,r7-plan.json}
        "$(dirname "$r7")/r7-originals.sha256")
-for file in "${files[@]}"; do test "$(realpath "$file")" = "$file"; done
+for file in "${files[@]}"; do
+    test -f "$file"
+    test "$(realpath "$file")" = "$file"
+done
+manifest=$(shasum -a 256 "${files[@]}")
 if [[ $mode == --seal ]]; then
+    # A fresh CPU suite precedes the entry regression and resource review.
+    for later in review.sha256 entry.status resource.status release-artifact-summary.sha256; do
+        test ! -e "$work/$later"
+        test ! -L "$work/$later"
+    done
     set -C
-    shasum -a 256 "${files[@]}" > "$receipt"
+    printf '%s\n' "$manifest" > "$cpu_receipt"
     exit 0
 fi
-test "$(realpath "$receipt")" = "$receipt"
-shasum -a 256 "${files[@]}" | cmp - "$receipt"
+printf '%s\n' "$manifest" | cmp - "$cpu_receipt"
+# Carry the digest of the checked bytes across exec. A later reopen alone
+# could accept a different file after cmp or after the supervisor's snapshot.
+R7_CHECKED_CPU=$(printf '%s\n' "$manifest" | shasum -a 256 | cut -d' ' -f1)
+export R7_CHECKED_CPU
+"$build/step-validator" check-receipts "$work"
 case $mode in
     --preflight) echo "$side CPU gates passed before dispatch"; exit 0 ;;
     --capture|--review) ;;

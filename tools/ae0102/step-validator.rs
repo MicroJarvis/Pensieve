@@ -308,18 +308,20 @@ fn validate_step(
     event["tree"] = json!(tree);
     event["producer"] = json!(producer);
     event["build_sha256"] = json!(digest(&build.join("build.sha256")));
-    event["receipt_sha256"] = json!(digest(&work.join("cpu.sha256")));
-    if work.join("review.sha256").is_file() {
-        event["review_sha256"] = json!(digest(&work.join("review.sha256")));
-    }
-    for (name, key) in [
-        ("entry.status", "entry_status_sha256"),
-        ("resource.status", "resource_status_sha256"),
-        ("release-artifact-summary.sha256", "release_artifact_summary_sha256"),
+    let run = supervisor::read_run(work);
+    let binding = &run["binding"];
+    event["receipt_sha256"] = binding["cpu"].clone();
+    for key in [
+        "review",
+        "entry_status",
+        "resource_status",
+        "release_artifact_summary",
     ] {
-        let path = work.join(name);
-        if path.is_file() {
-            event[key] = json!(digest(&path));
+        let field = format!("{key}_sha256");
+        if let Some(hash) = binding.get(key) {
+            event[field] = hash.clone();
+        } else {
+            assert!(event.get(&field).is_none(), "unbound {field}");
         }
     }
     event["claim"] = supervisor::claim(work, side);
@@ -424,7 +426,14 @@ fn main() {
     }
     assert!(matches!(
         args[1].as_str(),
-        "finish-cpp" | "finish-rust" | "cpp" | "pair" | "supervise" | "admit-cpp" | "admit-rust"
+        "finish-cpp"
+            | "finish-rust"
+            | "cpp"
+            | "pair"
+            | "supervise"
+            | "admit-cpp"
+            | "admit-rust"
+            | "check-receipts"
     ));
     let work = Path::new(&args[2]);
     assert_eq!(
@@ -443,6 +452,9 @@ fn main() {
     );
     let map = object(&bytes(&work.join("interface/input-mapping.json")));
     match args[1].as_str() {
+        "check-receipts" => {
+            supervisor::check_receipts(work, &std::env::var("R7_CHECKED_CPU").unwrap())
+        }
         "supervise" => supervisor::supervise(work, &map),
         "admit-cpp" => supervisor::admit(work, "cpp"),
         "admit-rust" => supervisor::admit(work, "rust"),
@@ -472,7 +484,6 @@ mod tests {
             "truck":{"files":[{"relative":"sparse/0/points3D.bin","physical":root.join("sparse/0/points3D.bin"),"sha256":sha256_hex(&points)}]}})).unwrap());
         create(&root.join("build/build.sha256"), b"isolated build");
         create(&root.join("cpu.sha256"), b"isolated CPU");
-        create(&root.join("review.sha256"), b"isolated review receipt");
         for (side, step, name, slot) in [("cpp", 0, "on_step", 1), ("rust", 1, "StepCommitted", 2)]
         {
             let cpu = root.join("interface").join(side);
@@ -582,6 +593,7 @@ mod tests {
                 &serde_json::to_vec(&measured).unwrap(),
             );
         }
+        supervisor::tests::install_receipts(root);
         supervisor::tests::start_fixture(root);
         fixture
     }
@@ -745,6 +757,20 @@ mod tests {
         supervisor::tests::complete_fixture(&work);
         validate(&work, "pair", 1);
         let complete = object(&bytes(&work.join("attempt/complete-rust.json")));
+        for side in ["cpp", "rust"] {
+            let event = object(&bytes(&work.join(format!("attempt/{side}/{side}.event"))));
+            let bound = &complete["run"]["binding"];
+            assert_eq!(event["receipt_sha256"], bound["cpu"]);
+            for key in [
+                "review",
+                "entry_status",
+                "resource_status",
+                "release_artifact_summary",
+            ] {
+                assert!(bound[key].is_string());
+                assert_eq!(event[format!("{key}_sha256")], bound[key]);
+            }
+        }
         for ext in raw::FILES.into_iter().chain([raw::MANIFEST]) {
             assert_eq!(
                 complete["artifacts"][format!("r7/rust.{ext}")],
@@ -796,6 +822,12 @@ mod tests {
             "attempt/rust.claim",
             "attempt/rust/rust-plan.json",
             "review.sha256",
+            "entry.status",
+            "entry-results.log",
+            "resource.status",
+            "release-artifact-summary.sha256",
+            "build/release/spirula",
+            "build/build/release/spirula",
             "attempt/rust/rust.rgb",
             "attempt/cpp/cpp-interface.json",
             "attempt/rust/rust.S0",
