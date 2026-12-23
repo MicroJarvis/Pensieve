@@ -37,6 +37,16 @@ jq -e --arg dataset "$dataset" '.dataset_realpath == $dataset' "$cpu/input-mappi
 for log in interface negative event regress contract; do
     test "$(cat "$work/$log.status")" = 0
 done
+# Optional standalone receipts are accepted only when they explicitly pass.
+# Their hashes are bound into attempt/run.json and each side's event.
+for receipt in entry.status resource.status; do
+    if [[ -f "$work/$receipt" ]]; then
+        test "$(tr -d '[:space:]' < "$work/$receipt")" = 0
+    fi
+done
+if [[ -f "$work/release-artifact-summary.sha256" ]]; then
+    shasum -a 256 -c "$work/release-artifact-summary.sha256" >/dev/null
+fi
 test "$(grep -c '^Running ' "$work/interface.log")" = 2
 grep -Fxq 'R7 CPU interface verified, training steps 0' "$work/interface.log"
 grep -Fxq 'CPU rejection regression passed' "$work/negative.log"

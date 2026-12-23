@@ -1764,11 +1764,9 @@ fn cpu_row(
     for j in 0..3 {
         row[7 + j] += adam(row, d, 7 + j, gs[j], c.lr_scales, bc1, bc2);
     }
-    // Actual native Metal contracts v - q*dot(q,v). Preserving the FMA
-    // residual matters: Adam with epsilon=1e-15 amplifies a near-zero tangent
-    // component. A separately rounded subtraction can turn it into exact zero.
-    let tangent_dot = qv.dot(&gq);
-    gq = Vector4::from_fn(|j, _| (-qv[j]).mul_add(tangent_dot, gq[j]));
+    // Keep the CPU mirror aligned with the frozen C++ producer's ordinary
+    // multiply-then-subtract tangent projection.
+    gq -= qv.dot(&gq) * qv;
     let mut newq = qv;
     for j in 0..4 {
         newq[j] += adam(row, d, 3 + j, gq[j], c.lr_quats, bc1, bc2);
@@ -2124,8 +2122,8 @@ mod tests {
             .find("let s0=vec3(r[7u],r[8u],r[9u]);let q=normalize(vec4(r[3u],r[4u],r[5u],r[6u]));")
             .expect("shader must normalize the pre-update quaternion");
         let tangent_projection = WGSL
-            .find("let tangent_dot=dot(q,gq);for(var j=0u;j<4u;j++){gq[j]=fma(-q[j],tangent_dot,gq[j]);}var newq=q;")
-            .expect("shader must project quaternion gradients to the tangent space with FMA");
+            .find("gq-=dot(q,gq)*q;var newq=q;")
+            .expect("shader must project quaternion gradients to the tangent space");
         let quaternion_update = WGSL
             .find("newq=normalize(newq);for(var j=0u;j<4u;j++){r[3u+j]=newq[j];}")
             .expect("shader must normalize the post-update quaternion");

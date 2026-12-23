@@ -33,6 +33,16 @@ fn binding(work: &Path) -> Value {
     if work.join("review.sha256").is_file() {
         binding["review"] = json!(digest(&work.join("review.sha256")));
     }
+    for (name, key) in [
+        ("entry.status", "entry_status"),
+        ("resource.status", "resource_status"),
+        ("release-artifact-summary.sha256", "release_artifact_summary"),
+    ] {
+        let path = work.join(name);
+        if path.is_file() {
+            binding[key] = json!(digest(&path));
+        }
+    }
     for side in ["cpp", "rust"] {
         binding[side] = json!({
             "source":fs::read_to_string(build.join(format!("{side}.source"))).unwrap().trim(),

@@ -118,3 +118,27 @@ The active mask comes from the shader branch itself. Its extra output and
 readback consume four bytes per source row each, within the existing budget.
 A partial stream, unexpected execution route, wrong batch, or changed index
 prevents completion. Historical attempts remain quarantined.
+
+## Independent status and audit receipts
+
+A formal evidence directory can be audited without changing its preserved
+artifacts. Run the receipt generator with a separate output directory.
+
+```sh
+bash tools/ae0102/record-audit-receipts.sh \
+  /absolute/formal-evidence \
+  /absolute/offline-receipts
+```
+
+The command verifies the current `formal-audit.sha256`, derives standalone
+`entry.status` and `resource.status` files from the recorded gate statuses and
+resource snapshots, and writes `release-artifact-summary.json` with the exact
+current audit SHA and audit-verify SHA. The accompanying
+`release-artifact-summary.sha256` and `receipt.sha256` are rechecked before the
+command exits. The source evidence directory is read-only to this command.
+
+When these receipts are present in a first-step work directory, their hashes
+are included in `attempt/run.json` and each side's event. A nonzero standalone
+entry or resource status is rejected before dispatch. The release summary is
+also bound when present, so a summary from an older audit cannot be silently
+reused.

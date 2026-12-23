@@ -312,6 +312,16 @@ fn validate_step(
     if work.join("review.sha256").is_file() {
         event["review_sha256"] = json!(digest(&work.join("review.sha256")));
     }
+    for (name, key) in [
+        ("entry.status", "entry_status_sha256"),
+        ("resource.status", "resource_status_sha256"),
+        ("release-artifact-summary.sha256", "release_artifact_summary_sha256"),
+    ] {
+        let path = work.join(name);
+        if path.is_file() {
+            event[key] = json!(digest(&path));
+        }
+    }
     event["claim"] = supervisor::claim(work, side);
     if side == "rust" {
         let seal = raw_verify::verify(work, count);
