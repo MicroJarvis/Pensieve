@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "source": "COLMAP",
+  "source_version": "synthetic-v1",
+  "world_frame": "RightHandedXRightYDownZForward",
+  "scale": {"MetersPerUnit": 0.125},
+  "images": [
+    {
+      "id": 42,
+      "original": {"path": "a.png", "width": 80, "height": 60},
+      "mask": {"path": "mask.png", "width": 80, "height": 60},
+      "keypoints": [[40.0, 30.0], [46.25, 35.0]]
+    },
+    {
+      "id": 7,
+      "original": {"path": "b.png", "width": 128, "height": 96},
+      "mask": null,
+      "keypoints": [[64.0, 48.0]]
+    },
+    {
+      "id": 99,
+      "original": {"path": "c.png", "width": 80, "height": 60},
+      "mask": null,
+      "keypoints": [[50.0, 30.0], [56.25, 35.0]]
+    }
+  ],
+  "cameras": [
+    {"id": 20, "calibration": {"width": 128, "height": 96, "model": "OPENCV", "parameters": [100.125, 99.25, 64.0, 48.0, -0.125, 0.01765432101234568, 0.001, -0.002]}},
+    {"id": 10, "calibration": {"width": 80, "height": 60, "model": "PINHOLE", "parameters": [50.0, 40.0, 40.0, 30.0]}}
+  ],
+  "frames": [
+    {"image_id": 99, "camera_id": 10, "world_to_camera": {"rotation_wxyz": [1.0, 0.0, 0.0, 0.0], "translation": [1.0, 0.0, 0.0]}},
+    {"image_id": 42, "camera_id": 10, "world_to_camera": {"rotation_wxyz": [1.0, 0.0, 0.0, 0.0], "translation": [0.0, 0.0, 0.0]}},
+    {"image_id": 7, "camera_id": 20, "world_to_camera": {"rotation_wxyz": [1.0, 0.0, 0.0, 1.0], "translation": [0.0, -0.0, 0.25]}}
+  ],
+  "points": [
+    {"id": 1234, "xyz": [0.0, 0.0, 5.0], "rgb": [255, 0, 128], "error_px": 0.0,
+     "observations": [{"image_id": 42, "keypoint_index": 0}, {"image_id": 7, "keypoint_index": 0}, {"image_id": 99, "keypoint_index": 0}]},
+    {"id": 9007199254740993, "xyz": [0.625, 0.625, 5.0], "rgb": [8, 16, 32], "error_px": 0.12345678901234568,
+     "observations": [{"image_id": 99, "keypoint_index": 1}, {"image_id": 42, "keypoint_index": 1}]}
+  ]
+}

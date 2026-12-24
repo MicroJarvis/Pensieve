@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 glam.workspace = true
+serde.workspace = true
 pensieve-core.workspace = true
 
 [lints]

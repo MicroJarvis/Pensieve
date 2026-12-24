@@ -1,5 +1,11 @@
 # P0-E1-S4 验证构建准入
 
+## P2-E1-S1 统一重建契约（#118）
+
+相对 `544e80089320def98fe1cf0f9136fe2092960df8`，复核根清单、scene 与 reconstruction 清单、源码及[自建夹具](reconstruction.md)。锁文件只增加六条本地发起的边。scene 使用 serde，reconstruction 使用 scene、serde、serde_json、image 和仅限测试的 tempfile。重新核对两棵树和四组编译单元，主机 image 增加 jpeg，serde_json 增加 float_roundtrip。前者核对原图尺寸，后者保持 f64 精确往返。外部包版本、来源、代码许可清单、Brush 边界和准入用途不变。
+
+署名清单同步两份本地记录及九份依赖记录。Linux 和 Windows 的解析树纳入 TIFF 与 JPEG 路径，两者仍只解析。内部夹具只使用自建 JSON 和运行时生成的临时 PNG。没有执行外部位姿工具、训练、加载模型权重或授予发布许可。
+
 ## P1-E2-S3 相机数学（#113）
 
 从 `37810804a023aef1d56eb8d471614be884305782` 追加 Metal FP32 中间量范围与次正规数归零检查。复核 pensieve-brush 的相机转换和测试两份输入，新增自建二次幂边界样本。仅更新工作区输入摘要，锁文件、依赖、编译单元、署名及准入范围不变。

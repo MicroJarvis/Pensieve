@@ -5437,6 +5437,13 @@ version = "0.1.0"
 [[package]]
 name = "pensieve-reconstruction"
 version = "0.1.0"
+dependencies = [
+ "image",
+ "pensieve-scene",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "pensieve-scene"
@@ -5444,6 +5451,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "pensieve-core",
+ "serde",
 ]
 
 [[package]]

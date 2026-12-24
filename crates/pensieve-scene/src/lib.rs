@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 
 pub mod camera;
+pub mod reconstruction;
 use camera::Camera;
 mod instance;
 pub use instance::{InstanceState, LocalTransform};
