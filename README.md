@@ -5,3 +5,4 @@
 ## Documentation
 
 - [Architecture Design](docs/architecture.md)
+- [Story Points Breakdown](docs/story-points.md)
