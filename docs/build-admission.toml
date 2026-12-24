@@ -4,7 +4,7 @@ bundle = false
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
 lock_sha256 = "2795c6de169eef405b397d2c219bec1df40c60ca6a7901cc72ae8d82288c2739"
-inputs_sha256 = "97d1ca356e1fb0f2cfbe1bf7770cbf928909c385d080d523796cf096a4009453"
+inputs_sha256 = "06d9617ab69364f40b22ddb5edd2a1f8d63d37515d62e435d03e14d7a9fe9482"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]

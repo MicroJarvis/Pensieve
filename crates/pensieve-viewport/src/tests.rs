@@ -39,6 +39,57 @@ fn axial_clipping_precedes_perspective_divide() {
 }
 
 #[test]
+fn rotated_clip_planes_include_exact_points_and_unprojected_pixels() {
+    let intrinsics = Intrinsics::from_colmap(
+        UVec2::new(1280, 900),
+        "PINHOLE",
+        &[815., 997., 605.25, 463.75],
+    )
+    .unwrap();
+    let clip = ClipPlanes::new(0.125, 128.).unwrap();
+    for (q, t, world, z) in [
+        (
+            [1., 0., 1., 0.],
+            [0.25, -0.5, -2.],
+            [-2.125, 0.5, -0.25],
+            0.125,
+        ),
+        ([1., 2., -2., 4.], [0., 0., -22.], [120., -72., 54.], 128.),
+    ] {
+        let pose = Pose::from_colmap(q, DVec3::from_array(t)).unwrap();
+        let view = Frustum(Camera {
+            intrinsics,
+            pose,
+            clip,
+        });
+        let point = DVec3::from_array(world);
+        let projection = view.project(point).unwrap();
+        assert!(view.contains(point));
+        assert_eq!(projection.camera.z, z);
+        assert!(projection.pixel.distance(intrinsics.center()) < 1e-8);
+        for (depth, ndc) in [(0.125, 0.0), (128., 1.0)] {
+            for pixel in [intrinsics.center(), DVec2::new(1120.5, 211.5)] {
+                let lifted = view.unproject(pixel, depth).unwrap();
+                assert!(view.contains(lifted));
+                let result = view.project(lifted).unwrap();
+                assert_eq!(result.camera.z, depth);
+                assert_eq!(result.ndc.z, ndc);
+                assert!(result.pixel.distance(pixel) < 1e-8);
+            }
+        }
+        for (depth, expected) in [
+            (-1., BehindCamera),
+            (0.125 - 1e-10, BeforeNear),
+            (128. + 1e-10, BeyondFar),
+        ] {
+            let outside = pose.camera_to_world().transform_point3(DVec3::Z * depth);
+            assert_eq!(view.project(outside), Err(expected));
+            assert!(!view.contains(outside));
+        }
+    }
+}
+
+#[test]
 fn depth_uses_camera_axes_after_pose() {
     let mut view = view(Distortion::None);
     // Cyclic permutation R(x,y,z)=(z,x,y), t=(0,-1,-2).

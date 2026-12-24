@@ -195,6 +195,40 @@ impl Pose {
         DAffine3::from_rotation_translation(self.rotation, self.translation)
     }
 
+    /// World-to-view transform for inclusive depth clipping. A rotated dot
+    /// product and its inverse can lose low bits at either clip plane. Keep
+    /// supplied depths and exact Z pass-through strictly ordered.
+    pub fn view_point(self, world: DVec3, clip: ClipPlanes) -> DVec3 {
+        let transform = self.world_to_camera();
+        let mut point = transform.transform_point3(world);
+        if !point.is_finite() || point.z <= 0.0 {
+            return point;
+        }
+        let axis = transform.matrix3.row(2);
+        if axis.abs() == DVec3::Z && self.translation.z == 0.0 {
+            return point;
+        }
+        // Scale the allowance with operands, not just the result after
+        // cancellation. Never bridge an unresolved or very thin depth range.
+        let scale = if axis.abs() == DVec3::Z {
+            world.z.abs().max(self.translation.z.abs())
+        } else {
+            world
+                .abs()
+                .max_element()
+                .max(self.translation.abs().max_element())
+        };
+        let tolerance = (16.0 * f64::EPSILON * scale)
+            .min(point.z * f64::EPSILON.sqrt())
+            .min((clip.far - clip.near) * 0.25);
+        if (point.z - clip.near).abs() <= tolerance {
+            point.z = clip.near;
+        } else if (point.z - clip.far).abs() <= tolerance {
+            point.z = clip.far;
+        }
+        point
+    }
+
     pub fn camera_to_world(self) -> DAffine3 {
         DAffine3::from_rotation_translation(self.orientation(), self.center())
     }

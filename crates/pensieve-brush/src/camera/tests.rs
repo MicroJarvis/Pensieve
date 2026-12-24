@@ -62,8 +62,40 @@ fn reference_projection() {
             count += 1;
         }
     }
-    assert_eq!(count, 27);
+    assert_eq!(count, 31);
     println!("count={count} max_px(viewport,reprojection,recovered)={maximum:?}");
+}
+
+#[test]
+fn reject_near_field_cancellation_before_rendering() {
+    for case in cases()
+        .iter()
+        .filter(|case| case["name"].as_str().unwrap().starts_with("near_"))
+    {
+        let mut camera = fixture(case);
+        for (q, t, world) in [
+            (
+                [1., 2., 2., 0.],
+                [4., 4., 4.],
+                [-2.2890625, -5.7109375, 2.994140625],
+            ),
+            ([1., 2., 3., 4.], [-3., 2., 3.], [-4.29, -1.612, 0.484]),
+        ] {
+            camera.pose = Pose::from_colmap(q, DVec3::from_array(t)).unwrap();
+            let reference = Frustum(camera).project(DVec3::from_array(world)).unwrap();
+            assert!(reference.pixel.distance(camera.intrinsics.center()) < 1e-8);
+            assert_eq!(
+                RenderCamera::try_from(camera).err(),
+                Some(CameraConversionError::ViewPrecisionLoss)
+            );
+            // The very same transform is usable at larger depths.
+            let distant = Camera {
+                clip: ClipPlanes::new(10., 128.).unwrap(),
+                ..camera
+            };
+            assert!(RenderCamera::try_from(distant).is_ok());
+        }
+    }
 }
 
 #[test]
@@ -175,7 +207,7 @@ mod metal {
                 count += 1;
             }
         }
-        assert_eq!(count, 27);
+        assert_eq!(count, 31);
         println!("count={count} max_px(metal-reference,metal-viewport)={maximum:?}");
     }
 }

@@ -73,7 +73,7 @@ impl Frustum {
     }
 
     pub fn project(&self, world: DVec3) -> Result<Projection, ProjectionError> {
-        let camera = self.0.pose.world_to_camera().transform_point3(world);
+        let camera = self.0.pose.view_point(world, self.0.clip);
         if !camera.is_finite() {
             return Err(ProjectionError::NonFinite);
         }
