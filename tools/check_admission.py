@@ -11,6 +11,7 @@ import sys
 
 from check_deps import CRATES, GIT, ROOT, check_manifest, check_packages, metadata, read_toml, require
 from check_upstream import LEDGER, check_boundary, check_ledger
+import check_pose_tools
 
 POLICY = ROOT / "docs/build-admission.toml"
 OUTPUT = ROOT / "target/admission"
@@ -61,6 +62,7 @@ def check_policy(policy, sample, purpose):
             and fixture.get("basis") == "project-inline-integers" and fixture["source"] == SAMPLE,
             "sample requires local provenance and substitution-only approval")
     require(digest((ROOT / SAMPLE).read_bytes()) == fixture["sha256"], "sample content changed")
+    return check_pose_tools.check_review(policy)
 
 
 def check_names(names):

@@ -1,5 +1,7 @@
 # P2-E1-S1 统一重建契约 v1（#118）
 
+后续 [#120 位姿工具准入](pose-tools.md) 增加 `admission::authorize` 和 `admission::import_reviewed`。真实外部工具均停用。受审导入仅用于本页的项目自建原始夹具。直接使用下述结构校验 API 时仍须独立确认数据权利。
+
 [架构 §7](architecture.md#7-相机位姿与重建前端) 的公共边界是 `pensieve_reconstruction::Reconstruction`。适配器构造可编辑的 `Manifest`，交给 `Reconstruction::new` 或用 `from_json` 从字节读取，两条路径都显式传入数据集根目录和尺度策略。两者校验通过后才发布只读快照。`replace_from_json` 先准备完整候选，任何错误均保留旧快照。文件由调用方持有，磁盘内容可能在检查后变化，可在使用前重新调用 `manifest().validate`。
 
 ## 字段与不变量

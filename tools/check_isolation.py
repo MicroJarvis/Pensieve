@@ -13,6 +13,7 @@ import zipfile
 
 import check_admission as s4
 import check_attribution as attribution
+import check_pose_tools
 import check_vgg_provenance as vgg
 from check_deps import ROOT, read_toml, require
 
@@ -154,10 +155,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--purpose", required=True, choices=DECISIONS)
     parser.add_argument("--contains-weights", action="store_true", help="declare weighted input (denied)")
+    parser.add_argument("--pose-tool", help="declare a requested tool payload (denied)")
     parser.add_argument("--brush", type=Path, default=Path.home() / "Projects/brush")
     args = parser.parse_args()
     policy = read_toml(s4.POLICY)
-    s4.check_policy(policy, "mock-11", "internal")
+    pose_review = s4.check_policy(policy, "mock-11", "internal")
+    if args.pose_tool is not None:
+        check_pose_tools.authorize(pose_review, args.pose_tool, "bundle")
     review = vgg.check_review(vgg.LEDGER.read_bytes(), policy)
     vgg.check_brush(args.brush, review, policy)
     check_scope(policy, review, args.purpose, args.contains_weights)

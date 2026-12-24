@@ -4,12 +4,14 @@ use std::path::{Component, Path};
 
 use pensieve_scene::camera::CameraError;
 
+use crate::admission::{self, Action, Denial};
 use crate::{
     CameraId, ImageId, Manifest, Raster, ScaleError, ScalePolicy, Source, VERSION, WorldFrame,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Code {
+    Admission(Denial),
     Json {
         line: usize,
         column: usize,
@@ -113,10 +115,21 @@ impl Raster {
         if !file.starts_with(root) || !file.is_file() {
             return Err(at_path(Code::InvalidPath));
         }
-        // Inspect the stored raster before any EXIF orientation or resizing.
-        let (width, height) = image::ImageReader::open(file)
+        // Check in-process use separately from any external invocation.
+        admission::authorize(admission::Component::Image, Action::Format)
+            .map_err(|d| at_path(Code::Admission(d)))?;
+        let reader = image::ImageReader::open(file)
             .and_then(|r| r.with_guessed_format())
-            .map_err(|_| at_path(Code::UnreadableFile))?
+            .map_err(|_| at_path(Code::UnreadableFile))?;
+        let codec = match reader.format() {
+            Some(image::ImageFormat::Png) => admission::Component::Png,
+            Some(image::ImageFormat::Jpeg) => admission::Component::ZuneJpeg,
+            Some(image::ImageFormat::Tiff) => admission::Component::Tiff,
+            _ => return Err(at_path(Code::InvalidRaster)),
+        };
+        admission::authorize(codec, Action::Format).map_err(|d| at_path(Code::Admission(d)))?;
+        // Inspect the stored raster before any EXIF orientation or resizing.
+        let (width, height) = reader
             .into_dimensions()
             .map_err(|_| at_path(Code::InvalidRaster))?;
         self.check_size(width, height, field, Code::FileSizeMismatch)

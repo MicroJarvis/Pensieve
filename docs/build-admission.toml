@@ -1,10 +1,11 @@
 # P0-E1-S4 • 2026-12-25 • internal checks only, no publication grant.
 target = "aarch64-apple-darwin"
 bundle = false
+pose_tools_sha256 = "ed3691c3845f3d880dd2c8be4b36740e106a7c36edbc7005abd949f8b371d996"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
 lock_sha256 = "41fe8a89146122a2f823538cce9781c55109c3632d34371c54617490e2b886f0"
-inputs_sha256 = "684caf43fb5d48bab9a7cef9db80efc410526a9ccfbb8065c9825da9a488f0ed"
+inputs_sha256 = "98cbf82d04e6d0cc75300d839289d672cfdd172a284c2aa9d62feedd5c154d7b"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]

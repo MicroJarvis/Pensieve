@@ -1,0 +1,287 @@
+[
+  {
+    "component": "COLMAP",
+    "version": "3.11.1",
+    "source": "https://github.com/colmap/colmap",
+    "inputs": "Images, calibrated cameras or estimates, SQLite features and matches for mapping",
+    "runtime": "Ceres, Eigen, SQLite, FreeImage, Boost, FLANN and build-specific Qt/CUDA etc.",
+    "license": "BSD-3-Clause for COLMAP itself. Dependencies licensed separately.",
+    "evidence": "https://github.com/colmap/colmap/blob/3.11.1/COPYING.txt",
+    "evidence_sha256": "564ee0b950551510264a481f82cbfe254d6b400e97ebe7f515b50399decace4e",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Binary origin, linked libraries, notices and rights to each real sparse model and image unverified.",
+    "actions": {
+      "invoke": "pending",
+      "format": "pending",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "GLOMAP",
+    "version": "99806d0869f802fad218516a2e027793e7ca687d",
+    "source": "https://github.com/colmap/glomap",
+    "inputs": "COLMAP database and image directory to sparse COLMAP model",
+    "runtime": "Standalone archived mapper, COLMAP and PoseLib with their build dependencies",
+    "license": "BSD-3-Clause for standalone GLOMAP.",
+    "evidence": "https://github.com/colmap/glomap/blob/99806d0869f802fad218516a2e027793e7ca687d/LICENSE",
+    "evidence_sha256": "358b9447b62440370a71eea5d3509a32a5f8fd9b3560c731b66efa6ab0b5f1d4",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Installed build, dependency closure, notices and actual database/model rights unverified. No transfer to COLMAP global mapper.",
+    "actions": {
+      "invoke": "pending",
+      "format": "pending",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "LoopMap",
+    "version": "551a64e4ec9ec6f1b6e22516589888ed719cee05",
+    "source": "https://github.com/facebookresearch/loopmap",
+    "inputs": "Candidate only. Overlapping images or video, pretrained checkpoint",
+    "runtime": "Python >=3.10, torch >=2.4, Pillow, OpenCV, safetensors, Hugging Face Hub and compatible backend",
+    "license": "FAIR Noncommercial Research License v1 section 1.b.i restricts use including outputs to noncommercial research.",
+    "evidence": "https://github.com/facebookresearch/loopmap/blob/551a64e4ec9ec6f1b6e22516589888ed719cee05/LICENSE",
+    "evidence_sha256": "27696e51930daf5d24222e2d9d65339f529153e853de0e2eb457133a1a6f5239",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Intended implementation, version, actual I/O, checkpoint terms, AUP, dependencies and permitted use of results unconfirmed.",
+    "actions": {
+      "invoke": "pending",
+      "format": "pending",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "FFmpeg",
+    "version": "n7.1",
+    "source": "https://github.com/FFmpeg/FFmpeg",
+    "inputs": "Media container and selected video stream to frames and timestamps",
+    "runtime": "libavformat, libavcodec, libavutil, optional filters, external codecs and hardware drivers",
+    "license": "LGPL-2.1-or-later baseline. GPL/version3 options alter terms. Nonfree builds are not redistributable.",
+    "evidence": "https://github.com/FFmpeg/FFmpeg/blob/n7.1/LICENSE.md",
+    "evidence_sha256": "cb48bf09a11f5fb576cddb0431c8f5ed0a60157a9ec942adffc13907cbe083f2",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Build flags, linked codecs, binary provenance, patent and media rights, and distribution obligations unverified.",
+    "actions": {
+      "invoke": "pending",
+      "format": "pending",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "fax",
+    "version": "0.2.7",
+    "source": "https://crates.io/crates/fax/0.2.7",
+    "inputs": "TIFF CCITT data",
+    "runtime": "Rust library, no external runtime",
+    "license": "MIT",
+    "evidence": "https://docs.rs/crate/fax/0.2.7/source/LICENSE",
+    "evidence_sha256": "7101390b4c8edd752f4c0de47f35d61b44d9cf0ee8dd032115e25644e277cfff",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "fdeflate",
+    "version": "0.3.7",
+    "source": "https://crates.io/crates/fdeflate/0.3.7",
+    "inputs": "PNG DEFLATE blocks",
+    "runtime": "simd-adler32",
+    "license": "MIT OR Apache-2.0",
+    "evidence": "https://docs.rs/crate/fdeflate/0.3.7/source/LICENSE-MIT",
+    "evidence_sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "flate2",
+    "version": "1.1.9",
+    "source": "https://crates.io/crates/flate2/1.1.9",
+    "inputs": "PNG/TIFF compressed streams",
+    "runtime": "crc32fast, miniz_oxide",
+    "license": "MIT OR Apache-2.0",
+    "evidence": "https://docs.rs/crate/flate2/1.1.9/source/LICENSE-MIT",
+    "evidence_sha256": "025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "image",
+    "version": "0.25.10",
+    "source": "https://crates.io/crates/image/0.25.10",
+    "inputs": "PNG, JPEG and TIFF raster headers",
+    "runtime": "png, zune-core, zune-jpeg, tiff, moxcms, bytemuck, byteorder-lite, num-traits",
+    "license": "MIT OR Apache-2.0",
+    "evidence": "https://docs.rs/crate/image/0.25.10/source/LICENSE-MIT",
+    "evidence_sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "miniz_oxide",
+    "version": "0.8.9",
+    "source": "https://crates.io/crates/miniz_oxide/0.8.9",
+    "inputs": "DEFLATE and zlib streams",
+    "runtime": "adler2, simd-adler32",
+    "license": "MIT OR Zlib OR Apache-2.0",
+    "evidence": "https://docs.rs/crate/miniz_oxide/0.8.9/source/LICENSE-MIT.md",
+    "evidence_sha256": "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "png",
+    "version": "0.18.1",
+    "source": "https://crates.io/crates/png/0.18.1",
+    "inputs": "PNG image and mask headers, synthetic test PNG encoding",
+    "runtime": "bitflags, crc32fast, fdeflate, flate2, miniz_oxide",
+    "license": "MIT OR Apache-2.0",
+    "evidence": "https://docs.rs/crate/png/0.18.1/source/LICENSE-MIT",
+    "evidence_sha256": "eaf40297c75da471f7cda1f3458e8d91b4b2ec866e609527a13acfa93b638652",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "tiff",
+    "version": "0.11.3",
+    "source": "https://crates.io/crates/tiff/0.11.3",
+    "inputs": "TIFF directories and tags",
+    "runtime": "fax, flate2, half, quick-error, weezl, zune-jpeg",
+    "license": "MIT",
+    "evidence": "https://docs.rs/crate/tiff/0.11.3/source/LICENSE",
+    "evidence_sha256": "20c097d0de27e2adc179140a3d542091951a030699c7e1c78655f2a2d08d4e3e",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "weezl",
+    "version": "0.1.12",
+    "source": "https://crates.io/crates/weezl/0.1.12",
+    "inputs": "TIFF LZW data",
+    "runtime": "Rust std",
+    "license": "MIT OR Apache-2.0",
+    "evidence": "https://docs.rs/crate/weezl/0.1.12/source/LICENSE-MIT",
+    "evidence_sha256": "573f5227db835cd30bbdd3aed3f82615f80119a4d5c82b4daf642dbfe2b6afde",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "zune-core",
+    "version": "0.5.3",
+    "source": "https://crates.io/crates/zune-core/0.5.3",
+    "inputs": "JPEG byte reader and decoder options",
+    "runtime": "Rust std",
+    "license": "MIT OR Apache-2.0 OR Zlib",
+    "evidence": "https://docs.rs/crate/zune-core/0.5.3/source/LICENSE-MIT",
+    "evidence_sha256": "d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "zune-jpeg",
+    "version": "0.5.15",
+    "source": "https://crates.io/crates/zune-jpeg/0.5.15",
+    "inputs": "JPEG headers including TIFF JPEG dependency",
+    "runtime": "zune-core",
+    "license": "MIT OR Apache-2.0 OR Zlib",
+    "evidence": "https://docs.rs/crate/zune-jpeg/0.5.15/source/LICENSE-MIT",
+    "evidence_sha256": "d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Distribution of a linked build, notices and third-party media require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "internal-headers",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  },
+  {
+    "component": "Pensieve",
+    "version": "synthetic-v1",
+    "source": "docs/reconstruction.md",
+    "inputs": "#118 project-authored reconstruction JSON and generated blank PNGs only",
+    "runtime": "pensieve-reconstruction v1, serde_json and locked image stack",
+    "license": "Internal project fixture review under #118 and #120. No external solver output.",
+    "evidence": "crates/pensieve-reconstruction/src/fixture.json",
+    "evidence_sha256": "0c303a962b2326b26fd7c21e5839b85b7388127a342d81e8dd4cab6155fc8da9",
+    "reviewed": "2026-12-25",
+    "reviewer": "Codex (#120 technical review)",
+    "pending": "Any other result, underlying data and distribution rights require separate review.",
+    "actions": {
+      "invoke": "denied",
+      "format": "synthetic-v1",
+      "download": "denied",
+      "bundle": "pending"
+    }
+  }
+]

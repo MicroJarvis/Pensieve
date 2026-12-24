@@ -1,5 +1,11 @@
 # P0-E1-S4 验证构建准入
 
+## P2-E1-S3 位姿与解码授权（#120）
+
+相对 #118 `51b4bbd7d1b916097984e1259732d426380c2395`，复核 reconstruction 的入口、准入模块、内嵌台账、文件校验和测试共五份输入。更新 inputs_sha256，另以 pose_tools_sha256 固定[核验范围与证据](pose-tools.md)。未修改锁、依赖、特性、两棵树、编译单元或署名包。仅内部复验 #118 自建多相机 JSON、空白 PNG 及其拒绝对照。外部工具、模型、权重、下载与发行均未获准。
+
+预检在运行 Cargo 或创建临时包之前核对四类动作、锁内库与 E3 材料，署名、权重溯源、隔离三项沿用同一入口。先运行 `python3 -B tools/check_pose_tools.py` 和 `python3 -B tools/test_check_pose_tools.py`，再按下文及 E3 文档复验。
+
 ## P2-E1-S1 统一重建契约（#118）
 
 相对 `544e80089320def98fe1cf0f9136fe2092960df8`，复核根清单、scene 与 reconstruction 清单、源码及[自建夹具](reconstruction.md)。锁文件只增加六条本地发起的边。scene 使用 serde，reconstruction 使用 scene、serde、serde_json、image 和仅限测试的 tempfile。重新核对两棵树和四组编译单元，主机 image 增加 jpeg，serde_json 增加 float_roundtrip。前者核对原图尺寸，后者保持 f64 精确往返。外部包版本、来源、代码许可清单、Brush 边界和准入用途不变。

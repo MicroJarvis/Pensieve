@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 const FIXTURE: &[u8] = include_bytes!("fixture.json");
 
-fn fixture() -> (TempDir, Reconstruction) {
+fn fixture_root() -> TempDir {
     let root = tempfile::tempdir().unwrap();
     for (name, w, h) in [
         ("a.png", 80, 60),
@@ -17,8 +17,103 @@ fn fixture() -> (TempDir, Reconstruction) {
             .save(root.path().join(name))
             .unwrap();
     }
+    root
+}
+
+fn fixture() -> (TempDir, Reconstruction) {
+    let root = fixture_root();
     let state = Reconstruction::from_json(FIXTURE, root.path(), RequireMetric).unwrap();
     (root, state)
+}
+
+#[test]
+fn admission_denies_before_discovery_launch_download_or_packaging() {
+    use admission::{Action, Component, Denial, Reason, authorize};
+    let root = tempfile::tempdir().unwrap();
+    let manual = root.path().join("manual tool");
+    std::fs::write(&manual, b"synthetic, never run").unwrap();
+    let mut effects = 0;
+    for component in [
+        Component::Colmap,
+        Component::Glomap,
+        Component::LoopMap,
+        Component::Ffmpeg,
+    ] {
+        for (action, reason) in [
+            (Action::Invoke(None), Reason::NoInvocationGrant),
+            (
+                Action::Invoke(Some(manual.clone())),
+                Reason::NoInvocationGrant,
+            ),
+            (Action::Format, Reason::NoFormatGrant),
+            (Action::Download, Reason::NoRedistributionGrant),
+            (Action::Bundle, Reason::NoRedistributionGrant),
+        ] {
+            let result = authorize(component, action.clone()).map(|_| effects += 1);
+            assert_eq!(
+                result,
+                Err(Denial {
+                    component,
+                    action,
+                    reason
+                })
+            );
+        }
+    }
+    assert_eq!(effects, 0);
+    assert_eq!(std::fs::read(&manual).unwrap(), b"synthetic, never run");
+}
+
+#[test]
+fn admission_imports_reviewed_multicamera_result_with_all_solvers_disabled() {
+    use admission::{Action, Component, Denial, Reason, authorize, import_reviewed};
+    for solver in [Component::Colmap, Component::Glomap, Component::LoopMap] {
+        assert_eq!(
+            authorize(solver, Action::Invoke(None)).unwrap_err().reason,
+            Reason::NoInvocationGrant
+        );
+    }
+    let root = fixture_root();
+    let state = import_reviewed(FIXTURE, root.path(), RequireMetric).unwrap();
+    let data = state.manifest();
+    assert_eq!(data.cameras.len(), 2);
+    assert_eq!(data.frames.len(), 3);
+    assert_eq!(data.points.len(), 2);
+    assert_eq!(data.source, Source::Colmap);
+    assert_eq!(data, &serde_json::from_slice::<Manifest>(FIXTURE).unwrap());
+    // Even a valid manifest with identical provenance cannot grant itself rights.
+    let mut other = data.clone();
+    other.points.clear();
+    let bytes = serde_json::to_vec(&other).unwrap();
+    assert_eq!(
+        import_reviewed(&bytes, root.path(), RequireMetric)
+            .unwrap_err()
+            .code,
+        Code::Admission(Denial {
+            component: Component::Pensieve,
+            action: Action::Format,
+            reason: Reason::UnreviewedResult
+        })
+    );
+    image::GrayImage::from_pixel(80, 60, image::Luma([1]))
+        .save(root.path().join("mask.png"))
+        .unwrap();
+    assert!(matches!(
+        import_reviewed(FIXTURE, root.path(), RequireMetric)
+            .unwrap_err()
+            .code,
+        Code::Admission(Denial {
+            reason: Reason::UnreviewedResult,
+            ..
+        })
+    ));
+    std::fs::remove_file(root.path().join("mask.png")).unwrap();
+    assert_eq!(
+        import_reviewed(FIXTURE, root.path(), RequireMetric)
+            .unwrap_err()
+            .code,
+        Code::MissingFile
+    );
 }
 
 #[test]
