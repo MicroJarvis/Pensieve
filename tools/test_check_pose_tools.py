@@ -109,6 +109,11 @@ class PoseTests(unittest.TestCase):
                "unreviewed pose tool evidence")
         file.write_bytes(gate.LEDGER.read_bytes().replace(b'"invoke":', b'"invoke":"approved","invoke":', 1))
         self.cli("--ledger", file, reason="duplicate field invoke")
+        file.write_bytes(gate.LEDGER.read_bytes().replace(b'"source":', b'"source":"duplicate","source":', 1))
+        self.cli("--ledger", file, reason="duplicate field source")
+        reject(lambda rows: rows[0]["actions"].update(invoke="denied"),
+               "COLMAP.invoke: no verified grant")
+        reject(lambda rows: rows[0].update(version="3.11.2"), "unreviewed pose tool evidence")
 
     def test_s4_and_e3_fail_before_build_or_archive(self):
         for folder in ("tools", "docs", "crates"):

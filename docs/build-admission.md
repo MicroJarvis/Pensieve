@@ -1,5 +1,11 @@
 # P0-E1-S4 验证构建准入
 
+## P2-E1-S4 外部任务生命周期（#121）
+
+相对 #119 `0b49e93fe199f27b80298db696d37764601a3074`，复核[任务边界与夹具](external-jobs.md)、工作区输入、锁、两棵树及四组单元。application 增加 reconstruction、tempfile、Unix 下的 rustix 和仅测试用的 image，reconstruction 用 sha2 固定 #120 原始台账。全部沿用锁内版本，805 包不变。三目标解析树均新增 sha2、digest、block-buffer，crypto-common 0.1.7 增加 std。署名清单复核这四条特性记录和两条本地记录。
+
+指定目标 aarch64-apple-darwin 共 493 包，check、all、test、clippy 分别为 595、614、613、614 单元。仅内部运行自建进程夹具及已审合成输入，四个真实工具及手动路径均无调用许可。下载、外发及随包仍关闭。
+
 ## P2-E1-S2 内部媒体预处理（#119）
 
 相对 #120 `6364338a88e6a77afdbd5aa0262fb3524d9ced79`，复核 [IO 与重建代码及夹具](media.md)、[解码台账](pose-tools.md)、输入、锁和两棵树。IO 引用 reconstruction、scene、image、serde，测试另用 viewport、glam、serde_json 和 tempfile。reconstruction 直用 glam。仅新增九条本地发起的边，更新两条本地署名记录。外部包、特性集合、四组编译单元摘要和 #118 受审导入范围不变。授权限进程内自建静帧与 Mask 的编解码和方向处理，外部执行、下载与分发仍关闭。

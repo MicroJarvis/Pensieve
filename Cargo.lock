@@ -5375,7 +5375,11 @@ dependencies = [
 name = "pensieve-application"
 version = "0.1.0"
 dependencies = [
+ "image",
  "pensieve-core",
+ "pensieve-reconstruction",
+ "rustix 1.1.4",
+ "tempfile",
 ]
 
 [[package]]
@@ -5453,6 +5457,7 @@ dependencies = [
  "pensieve-scene",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

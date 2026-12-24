@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{Code, Diagnostic, Reconstruction, ScalePolicy};
 
@@ -88,6 +89,12 @@ struct Actions {
 type Review = BTreeMap<Component, Option<Scope>>;
 
 fn parse(raw: &str) -> Option<Review> {
+    // Pin the same reviewed bytes as check_pose_tools.py before serde can
+    // collapse duplicate evidence keys or accept drift in a nonempty field.
+    const REVIEWED: &str = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b";
+    if format!("{:x}", Sha256::digest(raw)) != REVIEWED {
+        return None;
+    }
     let entries: Vec<Entry> = serde_json::from_str(raw).ok()?;
     let mut review = Review::new();
     for entry in entries {
@@ -212,6 +219,11 @@ pub fn import_reviewed(
 fn incomplete_or_self_approved_review_fails_closed() {
     let raw = include_str!("pose-tools.json");
     assert!(parse(raw).is_some());
+    assert!(
+        parse(&raw.replacen("\"source\":", "\"source\":\"duplicate\",\"source\":", 1)).is_none()
+    );
+    assert!(parse(&raw.replacen("\"invoke\": \"pending\"", "\"invoke\": \"denied\"", 1)).is_none());
+    assert!(parse(&raw.replacen("3.11.1", "3.11.2", 1)).is_none());
     for (key, value) in [
         ("invoke", "approved"),
         ("format", "synthetic-v1"),
