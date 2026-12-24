@@ -5438,6 +5438,9 @@ version = "0.1.0"
 [[package]]
 name = "pensieve-scene"
 version = "0.1.0"
+dependencies = [
+ "pensieve-core",
+]
 
 [[package]]
 name = "pensieve-studio"

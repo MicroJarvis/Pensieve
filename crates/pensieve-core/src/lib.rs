@@ -2,9 +2,11 @@
 
 mod cancellation;
 mod error;
+mod ids;
 
 pub use cancellation::Cancellation;
 pub use error::{Error, ErrorCode};
+pub use ids::{AnimationId, AssetId, DatasetId, SceneId, SceneNodeId, TrainingRunId};
 
 use std::path::PathBuf;
 
