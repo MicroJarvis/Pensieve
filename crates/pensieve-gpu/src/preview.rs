@@ -72,7 +72,7 @@ impl Scalar<'_> {
         let gpu = self.gpu.handles();
         let buffer = self.buffer;
         let offset = self.offset;
-        let device = &gpu.device;
+        let device = gpu.device();
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("device probe"),
             size: Extent3d {
@@ -154,7 +154,7 @@ impl Scalar<'_> {
             pass.draw(0..3, 0..1);
         }
         gpu.record("render begin");
-        let index = gpu.queue.submit([encoder.finish()]);
+        let index = gpu.queue().submit([encoder.finish()]);
         eprintln!(
             "render submit={index:?} buffer={:x} view={:x}",
             label(buffer),

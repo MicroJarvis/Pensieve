@@ -4,11 +4,11 @@ bundle = false
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
 lock_sha256 = "7b38da3cfe6afd69daee587c9c09e1667826f10e4e542c915386e921e5008173"
-inputs_sha256 = "42c027fb0cfd313ff5b592de79e78c5c35ed33ec5184e273ecdc89d1d7a9f424"
+inputs_sha256 = "ad6563ae20deeffd63bbd38a78bb54bbfcf0369ff69df114fe58777ca64f44e1"
 
 [trees]
-"normal,build" = "7bfcf678d78842d7229b5660ffc5bb3b69a5a7170c68ae0d5abf40234451bc5f"
-"normal,build,dev" = "50ebc46d07233870df12a29464da3db04477ff9c16e687936f9c56fcf8843f61"
+"normal,build" = "c3855ff09999a3587cf78a0abb146f7cbc5da834ad224a6bd1676235d2ae2f78"
+"normal,build,dev" = "5ce65a71880f737583691bded31ed2df8291545e6860cb1a2fa24db4b875c0be"
 
 [units]
 check = "2ebd7d8f675d6ecd95868f2c4796c34308a6fd17549d71a4a661179d4b9d75f0"

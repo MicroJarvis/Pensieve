@@ -4,9 +4,9 @@
 
 基线 `98348f1ca9eaafbdb4cfd7e13f5455bccd4eb443`。以下检查仍限内部工作区，沿用 S4 的主机、工具链和默认特性。未增加获准样例，`mock-11` 仍仅用于替换测试。Studio 的设备自检直接对整数常量 11 求平方，精确预期为 121。它不读样本文件，不加载权重，不训练模型。未放行发布或分发。
 
-相对下文 S4 历史记录，锁文件只变动两个本地包的边。Studio 引用 eframe 和三个项目库，测试使用 log 和 pollster。适配器引用 gpu，并通过 serde_json 解码 Brush 未重导出的 Burn 类型标签。三项 registry 库已在原锁与许可清单中。gpu 显式请求原已合并的 wgsl。外部编译单元和特性不变，新增单元均来自 Studio 库、二进制和 Metal 测试。清单只更新锁、工作区输入、两棵树及四组编译摘要。指定目标 check、all、test、clippy 四组分别为 592/666、611/685、610/1096、611/685（单元/文件）。
+相对下文 S4 历史记录，锁文件只变动两个本地包的边。Studio 引用 eframe 和三个项目库，用 pollster 等待设备创建，测试另用 log。适配器引用 gpu，并通过 serde_json 解码 Brush 未重导出的 Burn 类型标签。三项 registry 库已在原锁与许可清单中。gpu 显式请求原已合并的 wgsl。外部编译单元和特性不变，新增单元均来自 Studio 库、二进制和 Metal 测试。清单只更新锁、工作区输入、两棵树及四组编译摘要。指定目标 check、all、test、clippy 四组分别为 592/666、611/685、610/1096、611/685（单元/文件）。
 
-先执行下文离线重放。在 macOS 上，普通 `cargo test` 自动执行四种替换回归。无窗口测试用 eframe 的测试上下文和 Frame，使用真实 Metal、egui-wgpu Renderer、Studio 及其绘制回调。其他平台跳过 Metal 测试。在有图形会话的 Mac 上，从已扫描的 test 产物分进程运行下列 `run_native` 实机检查，保留标准错误和退出码。
+先执行下文离线重放。在 macOS 上，普通 `cargo test` 自动执行四种替换回归。无窗口测试用 eframe 的测试 Frame，使用真实 Metal、egui-wgpu Renderer、Studio 及其绘制回调。其他平台跳过 Metal 测试。在有图形会话的 Mac 上，从已扫描的 test 产物分进程运行下列 `run_native` 实机检查，保留标准错误和退出码。
 
 ```sh
 set -e
@@ -19,15 +19,18 @@ for mode in positive device queue foreign-device foreign-queue all; do
 done
 ```
 
-1. 正控要求一次设备请求。eframe 的 CreationContext 提供 RenderState。登记器核对设备、队列归属后才占用唯一登记位。哈希只作进程内分类标签。CubeCL 仅导入这组句柄，检查 Existing 设备、服务和 Burn CubeTensor。训练侧整数核调度后回读 4 字节核对结果。预览直接绑定同一分配，提交三角形绘制后等待对应序号，再释放借用。egui 注册同一张 3×5 RGBA8 纹理的视图。实际渲染通道上的完成回调触发后才能通过。
-2. 对照原始 wgpu-core 日志复查 dispatch、draw、用户纹理绑定和 draw_indexed 后各自成功的提交序号。单帧串行检查只归类含对应命令的提交。若窗口持续 Occluded，测试使用同一 RenderState 和 Studio UI 向离屏附件实绘，记录 `present=false`。要复验交换链呈现，保持窗口可见并确认没有走离屏路径。
-3. `device`、`queue` 在原适配器请求第二对句柄，`foreign-device`、`foreign-queue` 在独立 Metal Instance 请求第一对句柄，断言跨实例的 Device 和 Queue 局部 ID 分别相等。保留原 Instance 和 Adapter，每次单换一个字段。首次登记须返回 `Unpaired`，再正常启动 Studio。已登记后，`verify`、再次登记和 Studio 的 `Completion::prepare` 均须按字段拒绝，只有原组重复登记返回 `AlreadyRegistered`。测试通过实际 `Renderer::update_buffers` 触发回调，捕获且核对预期断言，检查期间 `Queue::submit` 计数不变。合法克隆须继续可用并完成实绘。`all` 还在同一进程复跑四项，覆盖先前待处理的回调轮询另一设备的情形。
+1. 正控只允许一次设备请求。核对 `trusted request`、`eframe RenderState Existing`、登记、导入、计算、预览和 UI 日志的 binding 及三个对象标签。CubeCL 导入 Existing，核对服务与 Burn 张量。整数核计算后只回读 4 字节验值，预览直接绑定同一分配，等到画完才释放借用。egui 使用同一 3×5 RGBA8 预览视图，等待实际绘制通道的完成回调。
+2. 在 wgpu-core 原始日志中分别追踪 dispatch、draw、用户纹理绑定和 draw_indexed 后的成功提交序号。若窗口持续 Occluded，仍检查原生 Painter 的 prepare，再在同一 Renderer 上用绑定中的句柄向离屏附件实绘，记录 `present=false`。检查交换链呈现需让窗口可见并确认没有走离屏路径。
+3. `device`、`queue` 在原适配器上申请第二对，`foreign-device`、`foreign-queue` 在另一 Metal Instance 申请第一对，断言后者的局部 ID 与原组相等。每次单换一个借用，分别在普通调用、二层回调待处理、回调内跨设备轮询后重入三种情况下验证。实际 Renderer::update_buffers 先用合法组准备 uniform，去掉 mesh，只保留 Studio 生成的 Completion。断言拒绝字段和合法组恢复。测试用候选 Device 的 Wait(None) 读取锁定版 wgpu-core 的 `last_successful_submission_index`，登记前后、prepare 后均须为 0。只在原组设置测试回调，因为在新候选队列注册完成回调本身就会提交零缓冲初始化。
+4. `all` 和 macOS 默认回归还要在慢完成回调未释放、另一线程持续轮询时完成 2000 次合法克隆验证和等量错配拒绝。常规文档测试验证无法改写设备或队列字段。
 
-### 设备与队列的归属核对
+### 归属与信任边界
 
-锁定 wgpu 的 `wgpu/src/backend/wgpu_core.rs` 第 750–753 行中，Instance 按上下文地址判等，Adapter、Device、Queue 只比较实例内 ID。保留 eframe 的 Instance 和 Adapter 为初始来源。首次登记时先用传入 Device 轮询传入 Queue 上新设的一次性完成回调，再用 Instance 轮询该队列的另一个回调，另核对设备的适配器信息。单换 Device 或 Queue 时无法通过第一步，整对跨实例替换无法通过第二步。登记后用候选 Device 轮询原 Queue、原 Device 轮询候选 Queue。只有指定轮询线程实际收到相应回调才通过。其他线程抢先交付时有限重试，错误或缺失均拒绝。
+锁定版 wgpu 的 `wgpu/src/backend/wgpu_core.rs` 第 750–753 行中，Adapter、Device、Queue 只按实例内 ID 判等。项目在 `pensieve_gpu::Source` 内创建 Instance 与 Adapter，`open` 将同一次请求返回的 Device 与 Queue 连同来源封入私有分配。公开的 Handles 只能整组克隆。登记器只接收该凭证，验证使用 `Arc::ptr_eq`，合法副本重复登记返回 `AlreadyRegistered`，其他绑定返回 `DifferentBinding`。借用检查只接受该分配中两个固定字段的引用。单独克隆出的裸包装不携带凭证。日志哈希只用于定位。
 
-这依赖锁定版 wgpu-core 的原生单队列及同步派发行为，见 `device/life.rs` 的 `add_work_done_closure`、`device/global.rs` 的 `device_poll` 和 `device/queue.rs` 的 `on_submitted_work_done`。当前内部检查在 Studio 线程串行执行，先排空旧回调，验证期间要求不重入其他设备轮询。每次设备等待限 15 秒。回调登记可能刷新已有写入并占用序号，检查本身不编码命令或调用 `Queue::submit`。负控采用空闲候选，固定屏幕参数并先用原组准备 uniform，仅向候选传递回调任务。此项未验证多队列、其他后端、持续并发轮询或帧率，也不依据适配器元数据推断任意外部 Adapter 的唯一身份。
+Studio 只公开 `run()`。私有启动函数在调用 eframe 前覆盖 WgpuSetup 为整组 Existing，在 eframe 的创建闭包内取回 Renderer 并登记同一个凭证，再供 Burn/CubeCL 导入。RenderState 字段比较仅作诊断，不从可修改的状态反推凭证。无公开的裸句柄、RenderState 或自定义创建闭包导入入口。
+
+原生 egui-wgpu Painter 内部另持有 RenderState 的副本。创建闭包将已有凭证放入该 Renderer 的私有回调资源。启动帧的私有 PinPainter 只记录这个封闭 Painter 持有的两个包装字段位置，不创建 GPU 凭证。后续 Completion::prepare 先验证 Renderer 凭证，再要求两处借用同时来自该 Painter 或同时来自不可变绑定。位置只在同一 Renderer 生命周期内比较，不解引用地址。该方案依赖锁定版 Painter 私有字段在运行期间固定且不被替换，移动会拒绝，升级需复测。启动作业、Renderer 和应用构造器均不对外开放。身份判断不安装队列回调、不轮询、不等待 GPU，不依赖投递线程或完成顺序。绘制完成回调和提交等待只用于资源生命周期与验收。
 
 ## S4 原始记录（#95）
 

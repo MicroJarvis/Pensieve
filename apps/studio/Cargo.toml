@@ -9,13 +9,13 @@ workspace = true
 
 [dependencies]
 eframe.workspace = true
+pollster.workspace = true
 pensieve-gpu.workspace = true
 pensieve-engine.workspace = true
 pensieve-brush.workspace = true
 
 [dev-dependencies]
 log.workspace = true
-pollster.workspace = true
 
 # winit needs the macOS main thread. Run the opt-in probe in its own process.
 [[test]]

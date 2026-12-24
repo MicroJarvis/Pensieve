@@ -5,7 +5,7 @@ use cubecl::{
     wgpu::{AutoCompiler, RuntimeOptions, WgpuServer, WgpuSetup, try_init_device},
 };
 use pensieve_engine::Engine;
-use pensieve_gpu::{Gpu, Handles, Preview};
+use pensieve_gpu::{Gpu, Preview};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -14,21 +14,14 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 pub fn attach(gpu: Gpu) -> Result<(Engine, Preview), Error> {
     let owner = gpu.handles();
     let setup = WgpuSetup {
-        instance: owner.instance.clone(),
-        adapter: owner.adapter.clone(),
-        device: owner.device.clone(),
-        queue: owner.queue.clone(),
-        backend: owner.adapter.get_info().backend,
+        instance: owner.instance().clone(),
+        adapter: owner.adapter().clone(),
+        device: owner.device().clone(),
+        queue: owner.queue().clone(),
+        backend: owner.adapter().get_info().backend,
     };
-    let imported = Handles {
-        instance: setup.instance.clone(),
-        adapter: setup.adapter.clone(),
-        device: setup.device.clone(),
-        queue: setup.queue.clone(),
-    };
-    owner.verify(&imported)?;
     let burn: MainDevice = try_init_device(setup, RuntimeOptions::try_default()?)?;
-    imported.record("import Burn/CubeCL");
+    owner.record("import Burn/CubeCL");
 
     let device = CubeDevice::from(burn);
     let client = device.client();
@@ -37,7 +30,7 @@ pub fn attach(gpu: Gpu) -> Result<(Engine, Preview), Error> {
     }
     eprintln!("device={device:?} service={:?}", client.service_id());
 
-    imported.record("compute begin");
+    owner.record("compute begin");
     // Brush re-exports Burn's CubeTensor but not its DType. Use Burn's
     // serialized tag to preserve the sole, branch-pinned transitive Burn.
     let tensor = create_tensor_from_slice(&[11u32], &device, serde_json::from_str(r#""U32""#)?);
@@ -59,8 +52,8 @@ pub fn attach(gpu: Gpu) -> Result<(Engine, Preview), Error> {
     if result.as_ref() != 121u32.to_ne_bytes() {
         return Err("GPU square mismatch".into());
     }
-    imported.wait(None)?;
-    imported.record("compute complete 11^2=121 readback=4");
+    owner.wait(None)?;
+    owner.record("compute complete 11^2=121 readback=4");
     let preview = buffer.render()?;
     drop(lease);
     Ok((

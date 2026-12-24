@@ -1,9 +1,12 @@
 //! Automatic offscreen Metal regression on macOS. Explicit modes use run_native.
+#[path = "../src/app.rs"]
+mod app;
 #[path = "metal/identity.rs"]
 mod identity;
+use app::Studio;
 use eframe::{App, egui, egui_wgpu, wgpu};
-use pensieve_gpu::{Gpu, Rejection};
-use pensieve_studio::{Studio, handles};
+use pensieve_gpu::{Gpu, Handles, Rejection, Source};
+thread_local! { static INDEX: std::cell::Cell<usize> = const {std::cell::Cell::new(usize::MAX)}; }
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -68,6 +71,9 @@ impl log::Log for Trace {
         if msg == "Adapter::request_device" {
             REQUESTS.fetch_add(1, SeqCst);
         }
+        if let Some(index) = msg.strip_prefix("Device::maintain: waiting for submission index ") {
+            INDEX.set(index.parse().unwrap());
+        }
         if msg == "Queue::submit" {
             SUBMITS.fetch_add(1, SeqCst);
         }
@@ -92,7 +98,8 @@ fn offscreen(studio: &mut Studio, frame: &mut eframe::Frame) {
     let mut output = ctx.run_ui(input, |ui| studio.ui(ui, frame));
     let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
     let state = frame.wgpu_render_state().unwrap();
-    let device = &state.device;
+    let device = studio.owner.device();
+    let queue = studio.owner.queue();
     let screen = egui_wgpu::ScreenDescriptor {
         size_in_pixels: [320, 240],
         pixels_per_point: output.pixels_per_point,
@@ -116,10 +123,10 @@ fn offscreen(studio: &mut Studio, frame: &mut eframe::Frame) {
     let mut renderer = state.renderer.write();
     for (id, deltas) in output.textures_delta.set.drain() {
         for delta in deltas {
-            renderer.update_texture(device, &state.queue, id, &delta);
+            renderer.update_texture(device, queue, id, &delta);
         }
     }
-    let mut commands = renderer.update_buffers(device, &state.queue, &mut encoder, &jobs, &screen);
+    let mut commands = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
     let mut pass = encoder
         .begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("egui offscreen"),
@@ -138,9 +145,9 @@ fn offscreen(studio: &mut Studio, frame: &mut eframe::Frame) {
     renderer.render(&mut pass, &jobs, &screen);
     drop(pass);
     commands.push(encoder.finish());
-    let index = state.queue.submit(commands);
+    let index = queue.submit(commands);
     eprintln!("ui offscreen submit={index:?} present=false");
-    handles(state).wait(Some(index)).unwrap();
+    studio.owner.wait(Some(index)).unwrap();
     for id in output.textures_delta.free.drain() {
         renderer.free_texture(&id);
     }
@@ -155,8 +162,7 @@ impl eframe::App for Probe {
             CHECKED.store(self.2.len(), SeqCst);
             self.2.clear();
         }
-        let state = frame.wgpu_render_state().unwrap();
-        handles(state).wait(None).unwrap();
+        self.0.owner.wait(None).unwrap();
         if self.0.completed() == 0 && OCCLUDED.load(SeqCst) && self.1 >= 3 {
             offscreen(&mut self.0, frame);
         }
@@ -173,31 +179,36 @@ impl eframe::App for Probe {
     }
 }
 
-fn metal_instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::METAL,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    })
+fn setup(mode: &str) -> (Handles, Vec<identity::Case>) {
+    let source = pollster::block_on(Source::request(wgpu::Backends::METAL)).unwrap();
+    let owner = pollster::block_on(source.open()).unwrap();
+    owner.record("trusted request");
+    let cases = identity::cases(&source, &owner, mode);
+    (owner, cases)
 }
 
 // Only the context and frame are fixtures. Use the real renderer, the
 // production Studio callback and three native devices, even without a GUI.
 fn headless() -> eframe::Result {
+    let (owner, cases) = setup("all");
+    let config = egui_wgpu::WgpuConfiguration {
+        wgpu_setup: app::setup(&owner),
+        ..Default::default()
+    };
     let state = pollster::block_on(egui_wgpu::RenderState::create(
-        &Default::default(),
-        &metal_instance(),
+        &config,
+        owner.instance(),
         None,
         Default::default(),
     ))
     .unwrap();
-    let cases = identity::cases(&state, "all");
+
     assert_eq!(cases.len(), 4);
-    let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-    cc.wgpu_render_state = Some(state.clone());
+    let mut studio = Studio::new(owner, state.renderer.clone()).unwrap();
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(state);
-    let mut studio = Studio::new(&cc).unwrap();
     identity::check(&mut studio, &mut frame, &cases);
+    identity::stress(&studio.owner, &cases);
     offscreen(&mut studio, &mut frame);
     assert_eq!(REQUESTS.load(SeqCst), 3);
     eprintln!("PASS headless Metal 4 replacement cases");
@@ -222,6 +233,7 @@ fn main() -> eframe::Result {
     };
     log::set_logger(&Trace(true)).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
+    let (owner, cases) = setup(&mode);
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([320., 240.]),
         ..Default::default()
@@ -235,25 +247,23 @@ fn main() -> eframe::Result {
         );
         original(status)
     });
-    let mut owner = None;
-    eframe::run_native(
-        "Pensieve Metal",
-        options,
-        Box::new(|cc| {
-            let state = cc.wgpu_render_state.as_ref().unwrap();
-            assert_eq!(state.adapter.get_info().backend, wgpu::Backend::Metal);
-            owner = Some(handles(state));
-            let cases = identity::cases(state, &mode);
-            let studio = Studio::new(cc)?;
-            assert_eq!(
-                Gpu::register(handles(state)).err(),
-                Some(Rejection::AlreadyRegistered)
-            );
-            handles(state).verify(&handles(state)).unwrap();
-            eprintln!("duplicate=AlreadyRegistered owner_clone=ok");
-            Ok(Box::new(Probe(studio, 0, cases)))
-        }),
-    )?;
+
+    app::launch(options, owner.clone(), |studio| {
+        assert_eq!(
+            studio.owner.adapter().get_info().backend,
+            wgpu::Backend::Metal
+        );
+        if mode == "all" {
+            identity::stress(&owner, &cases);
+        }
+        assert_eq!(
+            Gpu::register(owner.clone()).err(),
+            Some(Rejection::AlreadyRegistered)
+        );
+        owner.verify(&owner.clone()).unwrap();
+        eprintln!("duplicate=AlreadyRegistered owner_clone=ok");
+        Probe(studio, 0, cases)
+    })?;
     assert!(COMPLETED.load(SeqCst));
     assert_eq!(CHECKED.load(SeqCst), expected_cases);
     assert_eq!(REQUESTS.load(SeqCst), requests);
@@ -265,7 +275,7 @@ fn main() -> eframe::Result {
         "missing or unordered GPU work: {:?}",
         trace.submitted
     );
-    let owner = owner.unwrap();
+
     for (work, index) in &trace.submitted {
         owner.record(&format!("validated stage={work:?} submit={index}"));
     }
