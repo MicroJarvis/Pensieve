@@ -4,7 +4,14 @@ bundle = false
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
 lock_sha256 = "7b38da3cfe6afd69daee587c9c09e1667826f10e4e542c915386e921e5008173"
-inputs_sha256 = "ad6563ae20deeffd63bbd38a78bb54bbfcf0369ff69df114fe58777ca64f44e1"
+inputs_sha256 = "5360a661e55e4d339dbffd9fb80d0dcc7e0157c213179df3653b63e821508280"
+
+# P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
+[isolation]
+internal = "weight-free-validation"
+training = "blocked-mandatory-lpips"
+external = "blocked-distribution"
+installer = "blocked-bundle"
 
 [trees]
 "normal,build" = "c3855ff09999a3587cf78a0abb146f7cbc5da834ad224a6bd1676235d2ae2f78"

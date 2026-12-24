@@ -160,11 +160,18 @@ def cargo(args, log):
     result.check_returncode()
 
 
+def verify_tree(tree, edges, expected):
+    # --prefix depth prints the depth immediately before the real package name.
+    names = {line.split()[0].lstrip("0123456789") for line in tree.splitlines() if line.strip()}
+    check_names(names)
+    actual = digest(tree.replace(str(ROOT), "$ROOT").encode())
+    require(actual == expected, f"{edges} target graph or feature drift: {actual}")
+
+
 def check_tree(edges, expected):
     path = OUTPUT / f"tree-{edges}.txt"
     cargo(["tree", "--prefix", "depth", "--edges", edges, "--format", "{p} {f}"], path)
-    actual = digest(path.read_text().replace(str(ROOT), "$ROOT").encode())
-    require(actual == expected, f"{edges} target graph or feature drift: {actual}")
+    verify_tree(path.read_text(), edges, expected)
 
 
 def compiled_units(messages, packages, *, require_executables=False):

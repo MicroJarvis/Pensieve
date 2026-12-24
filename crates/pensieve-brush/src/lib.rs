@@ -11,6 +11,34 @@ const _: fn(brush_cube::MainDevice) -> cubecl::wgpu::WgpuDevice = std::convert::
 const _: fn(brush_cube::CubeDevice) -> cubek::cubecl::Device = std::convert::identity;
 const _: fn(brush_render::camera::Camera) -> glam::Vec3 = |camera| camera.position;
 
+/// Availability in this build, independent of GPU attachment. An error is
+/// suitable for display alongside a disabled control.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub lpips: Result<(), &'static str>,
+    pub training: Result<(), &'static str>,
+}
+
+/// Query before opening a device or accepting training data.
+pub fn capabilities() -> Capabilities {
+    Capabilities {
+        lpips: Err("LPIPS 已禁用，VGG 和校准权重的使用授权未核实，本构建不含这些权重。"),
+        training: Err(
+            "训练已禁用，当前 brush-train 强制依赖 LPIPS，将损失权重设为零也无法移除依赖。",
+        ),
+    }
+}
+
+#[test]
+fn validation_capabilities() {
+    let status = capabilities();
+    let lpips = status.lpips.unwrap_err();
+    let training = status.training.unwrap_err();
+    println!("{lpips}\n{training}");
+    assert!(lpips.contains("VGG") && lpips.contains("授权"));
+    assert!(training.contains("brush-train") && training.contains("LPIPS"));
+}
+
 /// Assemble the validation build without creating a GPU or loading training weights.
 pub fn engine() -> Engine {
     Engine::new(BrushBackend { device: None })
