@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P2-E1-S2 内部媒体预处理（#119）
+
+相对 #120 `6364338a88e6a77afdbd5aa0262fb3524d9ced79`，复核 [IO 与重建代码及夹具](media.md)、[解码台账](pose-tools.md)、输入、锁和两棵树。IO 引用 reconstruction、scene、image、serde，测试另用 viewport、glam、serde_json 和 tempfile。reconstruction 直用 glam。仅新增九条本地发起的边，更新两条本地署名记录。外部包、特性集合、四组编译单元摘要和 #118 受审导入范围不变。授权限进程内自建静帧与 Mask 的编解码和方向处理，外部执行、下载与分发仍关闭。
+
 ## P2-E1-S3 位姿与解码授权（#120）
 
 相对 #118 `51b4bbd7d1b916097984e1259732d426380c2395`，复核 reconstruction 的入口、准入模块、内嵌台账、文件校验和测试共五份输入。更新 inputs_sha256，另以 pose_tools_sha256 固定[核验范围与证据](pose-tools.md)。未修改锁、依赖、特性、两棵树、编译单元或署名包。仅内部复验 #118 自建多相机 JSON、空白 PNG 及其拒绝对照。外部工具、模型、权重、下载与发行均未获准。

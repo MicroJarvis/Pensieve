@@ -1,13 +1,13 @@
 # P2-E1-S3 位姿工具与解码准入（#120）
 
-2026-12-25（上海），Codex 按[架构 §7、§10](architecture.md)及[共用核验协议第 4 条](story-points.md)完成技术核查。**三种求解器和 FFmpeg 均停用。禁止自动获取工具或权重，禁止随包。** 仅放行内部验证所需的图像头检查、测试夹具生成和 #118 自建结果导入。独立复核、实际二进制审核与发布授权仍待完成。
+2026-12-25（上海），Codex 按[架构 §7、§10](architecture.md)及[共用核验协议第 4 条](story-points.md)完成技术核查。**三种求解器和 FFmpeg 均停用。禁止自动获取工具或权重，禁止随包。** 仅放行内部验证所需的图像头检查、测试夹具生成、[#119 自建媒体预处理](media.md)和 #118 自建结果导入。独立复核、实际二进制审核与发布授权仍待完成。
 
 [机器台账](../crates/pensieve-reconstruction/src/pose-tools.json)逐项列出核查人、日期、来源、文本版本、输入、主要运行依赖、许可、证据及 SHA-256、缺口和四项动作。外部项目版本标识所读的书面材料，具体可执行文件、构建和依赖版本均待核。库版本以 Cargo.lock 为准。pending 表示依据未齐，denied 表示本次策略明确禁用，两者都不能执行。库的 invoke 表示启动外部程序，进程内用途仅按 format 的限定范围核准。
 
 | 对象 | 本机调用 invoke | 格式或已有结果 format | 自动下载 download | 二进制随包 bundle |
 | --- | --- | --- | --- | --- |
 | COLMAP、GLOMAP、LoopMap、FFmpeg（逐项） | 待核 | 真实数据和原生格式待核 | 禁止 | 待核 |
-| 锁内十个图像与压缩组件（逐项） | 禁止 | internal-headers | 禁止 | 待核 |
+| 锁内十个图像与压缩组件（逐项） | 禁止 | internal-raster | 禁止 | 待核 |
 | Pensieve v1 | 禁止 | synthetic-v1 | 禁止 | 待核 |
 
 ## 上游依据与限制
@@ -19,17 +19,17 @@
 
 ## 进程内图像路径
 
-[清单](../crates/pensieve-reconstruction/Cargo.toml)关闭 image 默认特性，只启用 png、jpeg、tiff。逐个核对锁内发布包的 Cargo 声明和原件。每项 evidence 链接到该版源码包中的 MIT 文本，摘要对应 [E3 署名清单](attribution/packages.jsonl) 中的材料，原文由 [texts.jsonl](attribution/texts.jsonl) 按摘要索引。选用 MIT 作为本次内部依据，复制时须保留版权及许可声明。未批准含这些库的成品发行，也未引入上游测试图。
+[重建](../crates/pensieve-reconstruction/Cargo.toml)与 [IO](../crates/pensieve-io/Cargo.toml) 清单均关闭 image 默认特性，只启用 png、jpeg、tiff。逐个核对锁内发布包的 Cargo 声明和原件。每项 evidence 链接到该版源码包中的 MIT 文本，摘要对应 [E3 署名清单](attribution/packages.jsonl) 中的材料，原文由 [texts.jsonl](attribution/texts.jsonl) 按摘要索引。选用 MIT 作为本次内部依据，复制时须保留版权及许可声明。未批准含这些库的成品发行，也未引入上游测试图。
 
 | 精确发布包 | 代码许可选项 | 所在路径 |
 | --- | --- | --- |
-| image 0.25.10、png 0.18.1 | MIT 或 Apache-2.0 | 格式识别和头部尺寸，自建空白 PNG 的测试写入及复核 |
-| tiff 0.11.3、fax 0.2.7 | MIT | TIFF 目录及 CCITT 依赖 |
-| zune-jpeg 0.5.15、zune-core 0.5.3 | MIT、Apache-2.0 或 Zlib | JPEG 头和字节读取，TIFF 也依赖 JPEG |
+| image 0.25.10、png 0.18.1 | MIT 或 Apache-2.0 | 格式、尺寸、像素、EXIF 方向，合成照片、帧和 Mask 的写入与复核 |
+| tiff 0.11.3、fax 0.2.7 | MIT | TIFF 目录、方向、首图像素及 CCITT 依赖 |
+| zune-jpeg 0.5.15、zune-core 0.5.3 | MIT、Apache-2.0 或 Zlib | JPEG 头、EXIF、字节与像素解码，TIFF 也依赖 JPEG |
 | weezl 0.1.12、fdeflate 0.3.7、flate2 1.1.9 | MIT 或 Apache-2.0 | TIFF LZW、PNG DEFLATE 和共享压缩流 |
 | miniz_oxide 0.8.9 | MIT、Zlib 或 Apache-2.0 | flate2 的 Rust 后端及 PNG 依赖 |
 
-依赖入图只说明该路径可达，尚未验证完整像素解码、EXIF、视频方向或时间戳。其他算术、色彩和校验等传递包沿用 E3 与 S4 的版本、特性、文本和构建单元复核。后续 #119 引入新库、格式或完整像素处理时需复核台账与准入范围。
+#119 逐项核对本地 .crate 与锁内 checksum、Cargo 声明及 MIT 原文摘要。核对 image 0.25.10 的 src/metadata.rs、src/codecs/png.rs、src/codecs/jpeg/decoder.rs 和 src/codecs/tiff.rs 对方向和像素的处理。internal-raster 限内部头部检查和自建夹具的编码、方向读取及像素解码。序列端口读取自建帧及显式给定的时间戳，无容器解析或外部工具。其他算术、色彩和校验等传递包沿用 E3 与 S4 的版本、特性、文本和构建单元复核。新增来源、格式、解码工具和真实数据需另核。
 
 ## 调用边界与复验
 

@@ -34,7 +34,7 @@ def check_decisions(row):
             f"{name}: incomplete action register")
     # A source license, a URL, or another row's approval is never a binary grant.
     invocation = "pending" if name in EXTERNAL else "denied"
-    fmt = "internal-headers" if name in LIBRARIES else "pending"
+    fmt = "internal-raster" if name in LIBRARIES else "pending"
     if name == "Pensieve":
         fmt = "synthetic-v1"
     for action, state in (("invoke", invocation), ("format", fmt),
@@ -43,9 +43,11 @@ def check_decisions(row):
 
 
 def check_libraries(rows):
-    image = read_toml(CRATE / "Cargo.toml")["dependencies"]["image"]
-    require(image == {"version": "=" + rows["image"]["version"], "default-features": False,
-                      "features": ["png", "jpeg", "tiff"]}, "unreviewed image features or version")
+    for crate in (CRATE, ROOT / "crates/pensieve-io"):
+        image = read_toml(crate / "Cargo.toml")["dependencies"]["image"]
+        require(image == {"version": "=" + rows["image"]["version"], "default-features": False,
+                          "features": ["png", "jpeg", "tiff"]},
+                f"{crate.name}: unreviewed image features or version")
     lock = read_toml(ROOT / "Cargo.lock")["package"]
     attribution = ROOT / "docs/attribution"
     with (attribution / "packages.jsonl").open(encoding="utf-8") as records:
@@ -112,7 +114,7 @@ def authorize(rows, name, action, path=None):
     if action in ("bundle", "download"):
         raise ValueError(f"{name}.{action}: no redistribution grant")
     scope = rows[name]["actions"]["format"]
-    require(scope in ("internal-headers", "synthetic-v1"), f"{name}.format: no format grant")
+    require(scope in ("internal-raster", "synthetic-v1"), f"{name}.format: no format grant")
     return scope
 
 

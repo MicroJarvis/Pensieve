@@ -10,6 +10,7 @@ pub use pensieve_scene::reconstruction::{
 use serde::{Deserialize, Serialize};
 
 pub mod admission;
+pub mod preprocess;
 mod validate;
 pub use validate::{Code, Diagnostic};
 

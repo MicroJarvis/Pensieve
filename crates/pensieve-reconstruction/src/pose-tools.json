@@ -85,11 +85,11 @@
     "evidence": "https://docs.rs/crate/fax/0.2.7/source/LICENSE",
     "evidence_sha256": "7101390b4c8edd752f4c0de47f35d61b44d9cf0ee8dd032115e25644e277cfff",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -104,11 +104,11 @@
     "evidence": "https://docs.rs/crate/fdeflate/0.3.7/source/LICENSE-MIT",
     "evidence_sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -123,11 +123,11 @@
     "evidence": "https://docs.rs/crate/flate2/1.1.9/source/LICENSE-MIT",
     "evidence_sha256": "025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -136,17 +136,17 @@
     "component": "image",
     "version": "0.25.10",
     "source": "https://crates.io/crates/image/0.25.10",
-    "inputs": "PNG, JPEG and TIFF raster headers",
+    "inputs": "PNG, JPEG, TIFF headers, pixels and orientation (EXIF or TIFF tag), including synthetic frame sequences, masks and test encoding",
     "runtime": "png, zune-core, zune-jpeg, tiff, moxcms, bytemuck, byteorder-lite, num-traits",
     "license": "MIT OR Apache-2.0",
     "evidence": "https://docs.rs/crate/image/0.25.10/source/LICENSE-MIT",
     "evidence_sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -161,11 +161,11 @@
     "evidence": "https://docs.rs/crate/miniz_oxide/0.8.9/source/LICENSE-MIT.md",
     "evidence_sha256": "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -174,17 +174,17 @@
     "component": "png",
     "version": "0.18.1",
     "source": "https://crates.io/crates/png/0.18.1",
-    "inputs": "PNG image and mask headers, synthetic test PNG encoding",
+    "inputs": "PNG headers, eXIf, image and mask pixels, synthetic test encoding",
     "runtime": "bitflags, crc32fast, fdeflate, flate2, miniz_oxide",
     "license": "MIT OR Apache-2.0",
     "evidence": "https://docs.rs/crate/png/0.18.1/source/LICENSE-MIT",
     "evidence_sha256": "eaf40297c75da471f7cda1f3458e8d91b4b2ec866e609527a13acfa93b638652",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -193,17 +193,17 @@
     "component": "tiff",
     "version": "0.11.3",
     "source": "https://crates.io/crates/tiff/0.11.3",
-    "inputs": "TIFF directories and tags",
+    "inputs": "TIFF directories, Orientation tag and first raster, synthetic test encoding",
     "runtime": "fax, flate2, half, quick-error, weezl, zune-jpeg",
     "license": "MIT",
     "evidence": "https://docs.rs/crate/tiff/0.11.3/source/LICENSE",
     "evidence_sha256": "20c097d0de27e2adc179140a3d542091951a030699c7e1c78655f2a2d08d4e3e",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -218,11 +218,11 @@
     "evidence": "https://docs.rs/crate/weezl/0.1.12/source/LICENSE-MIT",
     "evidence_sha256": "573f5227db835cd30bbdd3aed3f82615f80119a4d5c82b4daf642dbfe2b6afde",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -237,11 +237,11 @@
     "evidence": "https://docs.rs/crate/zune-core/0.5.3/source/LICENSE-MIT",
     "evidence_sha256": "d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }
@@ -250,17 +250,17 @@
     "component": "zune-jpeg",
     "version": "0.5.15",
     "source": "https://crates.io/crates/zune-jpeg/0.5.15",
-    "inputs": "JPEG headers including TIFF JPEG dependency",
+    "inputs": "JPEG headers, EXIF and pixels including TIFF JPEG dependency",
     "runtime": "zune-core",
     "license": "MIT OR Apache-2.0 OR Zlib",
     "evidence": "https://docs.rs/crate/zune-jpeg/0.5.15/source/LICENSE-MIT",
     "evidence_sha256": "d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745",
     "reviewed": "2026-12-25",
-    "reviewer": "Codex (#120 technical review)",
+    "reviewer": "Codex (#120 headers, #119 internal synthetic pixel decoding)",
     "pending": "Distribution of a linked build, notices and third-party media require separate review.",
     "actions": {
       "invoke": "denied",
-      "format": "internal-headers",
+      "format": "internal-raster",
       "download": "denied",
       "bundle": "pending"
     }

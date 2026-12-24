@@ -36,7 +36,7 @@ class PoseTests(unittest.TestCase):
 
     def test_inventory_and_real_import(self):
         self.assertIn("15 reviewed entries", self.cli())
-        for name, scope in (("Pensieve", "synthetic-v1"), ("image", "internal-headers")):
+        for name, scope in (("Pensieve", "synthetic-v1"), ("image", "internal-raster")):
             self.assertIn(scope, self.cli("--component", name, "--action", "format"))
         cmd = ["cargo", "test", "--locked", "--offline", "-p", "pensieve-reconstruction",
                "admission", "--", "--nocapture"]
@@ -74,7 +74,8 @@ class PoseTests(unittest.TestCase):
             ("bundle", [], "no redistribution grant"),
             ("download", [], "no redistribution grant"),
         ]:
-            self.cli("--component", "COLMAP", "--action", action, *args, reason=reason)
+            for component in ("COLMAP", "FFmpeg"):
+                self.cli("--component", component, "--action", action, *args, reason=reason)
         self.assertEqual(list(self.root.iterdir()), [manual])
 
     def test_mutations(self):
@@ -88,6 +89,13 @@ class PoseTests(unittest.TestCase):
             self.cli("--ledger", file, reason=reason)
             self.assertEqual(file.read_bytes(), before)
 
+        for name in sorted(gate.LIBRARIES):
+            self.assertEqual(gate.authorize(self.rows, name, "format"), "internal-raster")
+            def downgrade(rows):
+                entry = next(row for row in rows if row["component"] == name)
+                entry["actions"]["format"] = "internal-headers"
+
+            reject(downgrade, f"{name}.format: no verified grant")
         reject(lambda rows: rows.pop(2), "missing entries: ['LoopMap']")
         reject(lambda rows: rows.append(rows[0]), "duplicate component COLMAP")
         reject(lambda rows: rows[0]["actions"].pop("invoke"), "incomplete action register")
@@ -118,6 +126,11 @@ class PoseTests(unittest.TestCase):
         ]:
             self.cli(*args, reason="COLMAP.invoke: no verified grant", script=f"tools/{script}.py")
         shutil.copyfile(gate.LEDGER, ledger)
+        manifest = self.root / "crates/pensieve-io/Cargo.toml"
+        reviewed = manifest.read_text()
+        manifest.write_text(reviewed.replace('"tiff"', '"gif"'))
+        self.cli(reason="pensieve-io: unreviewed image features", script="tools/check_pose_tools.py")
+        manifest.write_text(reviewed)
         texts = self.root / "docs/attribution/texts.jsonl"
         digest = self.rows["png"]["evidence_sha256"]
         texts.write_text("".join(line for line in texts.read_text().splitlines(keepends=True)

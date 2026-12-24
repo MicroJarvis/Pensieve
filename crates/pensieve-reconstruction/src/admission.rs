@@ -47,7 +47,8 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    InternalRasterHeaders,
+    /// In-process headers and pixels, including orientation, for internal fixtures.
+    InternalRaster,
     SyntheticV1,
 }
 
@@ -93,7 +94,7 @@ fn parse(raw: &str) -> Option<Review> {
         let id = entry.component;
         let a = entry.actions;
         // A missing approval anywhere in the linked decoder stack must also
-        // disable the top-level header reader.
+        // disable the top-level raster reader.
         let scope = match id {
             Component::Colmap | Component::Glomap | Component::LoopMap | Component::Ffmpeg
                 if a.format == "pending" =>
@@ -111,9 +112,9 @@ fn parse(raw: &str) -> Option<Review> {
             | Component::Fdeflate
             | Component::Flate2
             | Component::MinizOxide
-                if a.format == "internal-headers" =>
+                if a.format == "internal-raster" =>
             {
-                Some(Scope::InternalRasterHeaders)
+                Some(Scope::InternalRaster)
             }
             _ => return None,
         };
@@ -226,5 +227,5 @@ fn incomplete_or_self_approved_review_fails_closed() {
     assert!(parse(&serde_json::to_string(&data).unwrap()).is_none());
     data.push(data[0].clone());
     assert!(parse(&serde_json::to_string(&data).unwrap()).is_none());
-    assert!(parse(&raw.replace("internal-headers", "pending")).is_none());
+    assert!(parse(&raw.replace("internal-raster", "pending")).is_none());
 }
