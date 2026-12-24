@@ -25,7 +25,7 @@ fn project(@builtin(global_invocation_id) gid:vec3<u32>){
  let i=gid.x;if i>=p.count{return;}
  let s=32u+i*16u;
  for(var word=0u;word<20u;word++){camera_words[word]=f(word);}
- project_row(i, s, s+4u, s+8u, s+12u);
+ project_row(i, s, s+4u, s+8u, s+12u, src[21u] != 0u);
  let o=i*17u;
  if p.masked != 0u && dst[o+15u] == 1u {
   let mask_start = 32u + p.count * 16u;
@@ -43,7 +43,7 @@ fn project_resident(@builtin(global_invocation_id) gid:vec3<u32>){
  let i=gid.x;if i>=p.count{return;}
  let s=i*p.stride;
  for(var word=0u;word<20u;word++){camera_words[word]=bitcast<f32>(camera[word]);}
- project_row(i, s, s+3u, s+7u, s+10u);
+ project_row(i, s, s+3u, s+7u, s+10u, camera[21u] != 0u);
  let o=i*17u;
  if p.masked != 0u && dst[o+15u] == 1u {
   var count = 0u;
@@ -69,7 +69,7 @@ fn project_resident(@builtin(global_invocation_id) gid:vec3<u32>){
   }
  }
 }
-fn project_row(i:u32, position:u32, rotation:u32, scales:u32, logit:u32) {
+fn project_row(i:u32, position:u32, rotation:u32, scales:u32, logit:u32, native_training:bool) {
  let o=i*17u;for(var k=0u;k<17u;k++){dst[o+k]=0u;}
  let relative=vec3<f32>(f(position),f(position+1u),f(position+2u))-row(9u);
  let c=view(relative);
@@ -114,28 +114,31 @@ fn project_row(i:u32, position:u32, rotation:u32, scales:u32, logit:u32) {
   return;
  }
  if det<=0.0{return;}
- // run_packed_mask clips to pixel centres. Leave the entire record zero
- // on rejection so neither entry point can bin or differentiate this row.
+ // Only native training requires run_packed_mask for visibility. The
+ // dimensionless view statistic always uses its clipped support.
  let clipped_lo=clamp(lo,vec2<f32>(0.0),vec2<f32>(w-1.0,h-1.0));
  let clipped_hi=clamp(hi,vec2<f32>(0.0),vec2<f32>(w-1.0,h-1.0));
- if !all(clipped_hi-clipped_lo>vec2<f32>(1e-3)){return;}
+ let defined=all(clipped_hi-clipped_lo>vec2<f32>(1e-3));
+ if native_training && !defined {return;}
  let extent=vec2<u32>(u32(ceil(w/tile)),u32(ceil(h/tile)));
  let bmin=min(vec2<u32>(floor((max(lo,vec2<f32>(0.0))+0.5)/tile)),extent);
  let bmax=min(vec2<u32>(ceil((min(hi,vec2<f32>(w,h))+0.5)/tile)),extent);
  if any(bmin>=bmax){return;}
  put(o,pixel.x);put(o+1u,pixel.y);put(o+2u,depth);put(o+3u,ray);
  var normalized_radius=0.0;
- let world_extend=sqrt(2.0*log(max(255.0*opacity,1.0)));
- let world_radius=exp(max(max(f(scales),f(scales+1u)),f(scales+2u)))*world_extend;
- let distance=length(relative);
- // Inside the support sphere the reference expression is radius/radius.
- // Spell the exact result to avoid reciprocal lowering returning 1+1 ULP.
- if finite(world_radius)&&world_radius>0.0&&distance<=world_radius {normalized_radius=1.0;}
- else {normalized_radius=world_radius/(max(distance,world_radius)+sqrt(max(distance*distance-world_radius*world_radius,0.0)));}
- if !finite(normalized_radius)||normalized_radius<0.0||normalized_radius>1.0 {
-  put(o+4u,world_radius);put(o+5u,distance);put(o+9u,opacity);put(o+16u,normalized_radius);
-  dst[o+15u]=4u;
-  return;
+ if defined {
+  let world_extend=sqrt(2.0*log(max(255.0*opacity,1.0)));
+  let world_radius=exp(max(max(f(scales),f(scales+1u)),f(scales+2u)))*world_extend;
+  let distance=length(relative);
+  // Inside the support sphere the reference expression is radius/radius.
+  // Spell the exact result to avoid reciprocal lowering returning 1+1 ULP.
+  if finite(world_radius)&&world_radius>0.0&&distance<=world_radius {normalized_radius=1.0;}
+  else {normalized_radius=world_radius/(max(distance,world_radius)+sqrt(max(distance*distance-world_radius*world_radius,0.0)));}
+  if !finite(normalized_radius)||normalized_radius<0.0||normalized_radius>1.0 {
+   put(o+4u,world_radius);put(o+5u,distance);put(o+9u,opacity);put(o+16u,normalized_radius);
+   dst[o+15u]=4u;
+   return;
+  }
  }
  put(o+16u,normalized_radius);
  put(o+4u,radius.x);put(o+5u,radius.y);put(o+6u,cov.x);put(o+7u,cov.y);put(o+8u,cov.z);put(o+9u,opacity);

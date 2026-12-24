@@ -96,6 +96,15 @@ impl RenderThresholds {
     }
 }
 
+/// Visibility contract for tile projection, independent of opacity and storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionPolicy {
+    /// Retain full image coverage, including the outer half-pixel strip.
+    Conservative,
+    /// Apply the native training producer's clipped-AABB mask before binning.
+    NativeTraining,
+}
+
 /// Complete, validated host-side render request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderRequest {
@@ -106,6 +115,7 @@ pub struct RenderRequest {
     pub color_space: ColorSpace,
     pub sh_degree: u8,
     pub thresholds: RenderThresholds,
+    pub projection_policy: ProjectionPolicy,
     pub(crate) native: Option<NativeSnapshot>,
 }
 
@@ -119,6 +129,7 @@ pub(crate) struct NativeSnapshot {
 
 #[derive(Debug)]
 pub(crate) struct ResidentRenderFrame {
+    pub projection_policy: ProjectionPolicy,
     pub device_radii: bool,
     pub camera: PinholeCamera,
     pub count: usize,
@@ -134,6 +145,13 @@ pub(crate) enum RenderInput<'a> {
 }
 
 impl<'a> RenderInput<'a> {
+    pub(crate) fn projection_policy(self) -> ProjectionPolicy {
+        match self {
+            Self::Host(request) => request.projection_policy,
+            Self::Resident(frame) => frame.projection_policy,
+        }
+    }
+
     pub(crate) fn camera(self) -> &'a PinholeCamera {
         match self {
             Self::Host(request) => &request.camera,
@@ -195,6 +213,7 @@ impl RenderRequest {
             color_space,
             sh_degree,
             thresholds,
+            projection_policy: ProjectionPolicy::Conservative,
             native: None,
         };
         request.validate()?;

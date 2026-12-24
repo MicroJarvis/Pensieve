@@ -392,6 +392,13 @@ fn wait_map(
     ctx.wait(submission, Some(Duration::from_secs(30)))?;
     ctx.map_readback(ticket)
 }
+fn projection_flags(header: &mut [f64; 32], ellipse: bool, policy: crate::ProjectionPolicy) {
+    header[20] = f64::from(u8::from(ellipse));
+    // Device rows can accompany a host snapshot, so the entry point cannot
+    // select the policy. Both camera headers have the same reserved word.
+    header[21] = f64::from(u8::from(policy == crate::ProjectionPolicy::NativeTraining));
+}
+
 fn execute(
     ctx: &mut GpuContext,
     request: RenderInput<'_>,
@@ -474,7 +481,11 @@ fn execute(
     header[17] = f64::from(camera.height());
     header[18] = f64::from(options.tile_size);
     header[19] = thresholds.alpha_cutoff;
-    header[20] = f64::from(u8::from(device_scan && matches!(options.tile_size, 8 | 16)));
+    projection_flags(
+        &mut header,
+        device_scan && matches!(options.tile_size, 8 | 16),
+        request.projection_policy(),
+    );
     for value in header {
         if value != 0.0 && (value as f32) == 0.0 {
             return Err(error(
@@ -1156,6 +1167,44 @@ mod tests {
     use spirula_core::{CameraPose, OpenCvDistortion, PinholeCamera};
 
     #[test]
+    fn projection_shader_reads_policy_from_both_camera_headers() {
+        for ellipse in [false, true] {
+            for (policy, reference) in [
+                (crate::ProjectionPolicy::Conservative, false),
+                (crate::ProjectionPolicy::NativeTraining, true),
+            ] {
+                let mut header = [0.; 32];
+                projection_flags(&mut header, ellipse, policy);
+                assert_eq!((header[20] as f32).to_bits() != 0, ellipse);
+                assert_eq!((header[21] as f32).to_bits() != 0, reference);
+            }
+        }
+        // Offline ABI check. The host snapshot can also use resident rows.
+        assert!(SOURCE.contains("project_row(i, s, s+4u, s+8u, s+12u, src[21u] != 0u)"));
+        assert!(SOURCE.contains("project_row(i, s, s+3u, s+7u, s+10u, camera[21u] != 0u)"));
+        let gate = SOURCE
+            .find("if native_training && !defined {return;}")
+            .unwrap();
+        assert!(gate < SOURCE.find("let bmin=").unwrap());
+        let literal = SOURCE
+            .split_once("all(clipped_hi-clipped_lo>vec2<f32>(")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        let shader_limit: f32 = literal.parse().unwrap();
+        let limit = 1e-3_f32;
+        for (extent, keep) in [
+            (limit.next_down(), false),
+            (limit, false),
+            (limit.next_up(), true),
+        ] {
+            assert_eq!(extent > shader_limit, keep);
+        }
+    }
+
+    #[test]
     fn resident_projection_summary_preserves_wide_visits_and_first_error() {
         let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
             Ok(ctx) => ctx,
@@ -1179,6 +1228,7 @@ mod tests {
         )
         .unwrap();
         let request = ResidentRenderFrame {
+            projection_policy: crate::ProjectionPolicy::NativeTraining,
             device_radii: true,
             camera: PinholeCamera::try_new(
                 10_003,
@@ -1310,6 +1360,7 @@ mod tests {
             let bytes = (count * RECORD_WORDS * 4) as u64;
             let records = buffer(&mut ctx, "scan-test", bytes, BufferUsage::STORAGE_COPY).unwrap();
             let request = ResidentRenderFrame {
+                projection_policy: crate::ProjectionPolicy::NativeTraining,
                 device_radii: true,
                 camera,
                 count,
@@ -1442,6 +1493,7 @@ mod tests {
             crate::NativeModelIdentity::for_device_step(ctx.device_handle().unwrap(), &storage, 0);
         let rows = DeviceModelRows::adam_slot(&storage, count, basis, identity).unwrap();
         let request = std::sync::Arc::new(ResidentRenderFrame {
+            projection_policy: crate::ProjectionPolicy::NativeTraining,
             device_radii: true,
             camera,
             count,

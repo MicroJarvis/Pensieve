@@ -5,8 +5,8 @@ use spirula_core::{
 use spirula_core::{try_quat_wxyz, try_vec3};
 use spirula_gpu::{BufferDesc, BufferUsage, CapabilityRequest, GpuContext, ResourceLabel};
 use spirula_render::{
-    ColorSpace, CpuTileBuilder, GpuTileBuilder, RenderPrimitive, RenderRequest, RenderThresholds,
-    TileBuildOptions, TrainingTileMask,
+    ColorSpace, CpuTileBuilder, GpuTileBuilder, ProjectionPolicy, RenderPrimitive, RenderRequest,
+    RenderThresholds, TileBuildOptions, TrainingTileMask,
 };
 fn request(n: usize, scale: [f64; 3], mean: [f64; 3]) -> RenderRequest {
     let camera = PinholeCamera::try_new(
@@ -113,7 +113,12 @@ fn cpu_clipped_extent_gate_applies_to_both_axes_before_binning() {
             [32.0, extent - radius],
         ] {
             let mean = [(x - 32.0) / 16.0, (24.0 - y) / 16.0, -2.0];
-            let req = request(1, [1e-8; 3], mean);
+            let mut req = request(1, [1e-8; 3], mean);
+            let generic = CpuTileBuilder::build(&req, TileBuildOptions::default()).unwrap();
+            let overlaps = x + radius > 0. && y + radius > 0.;
+            assert_eq!(generic.projected[0].is_some(), overlaps);
+            assert_eq!(generic.pairs.is_empty(), !overlaps);
+            req.projection_policy = ProjectionPolicy::NativeTraining;
             let bins = CpuTileBuilder::build(&req, TileBuildOptions::default()).unwrap();
             assert_eq!(bins.projected[0].is_some(), keep, "{x} {y} {extent}");
             assert_eq!(bins.pairs.is_empty(), !keep);
@@ -136,9 +141,15 @@ fn cpu_non_degenerate_low_opacity_is_not_culled_by_view_radius() {
     )
     .unwrap();
     req.scene = SplatSet::try_from_splats(vec![dim]).unwrap();
-    let bins = CpuTileBuilder::build(&req, TileBuildOptions::default()).unwrap();
-    assert_eq!(bins.projected[0].unwrap().normalized_radius, 0.);
-    assert!(!bins.pairs.is_empty());
+    for policy in [
+        ProjectionPolicy::Conservative,
+        ProjectionPolicy::NativeTraining,
+    ] {
+        req.projection_policy = policy;
+        let bins = CpuTileBuilder::build(&req, TileBuildOptions::default()).unwrap();
+        assert_eq!(bins.projected[0].unwrap().normalized_radius, 0.);
+        assert!(!bins.pairs.is_empty());
+    }
 }
 
 #[test]

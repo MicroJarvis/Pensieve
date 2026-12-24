@@ -208,6 +208,67 @@ fn cpu_small_image_clears_holes_and_clamps_only_lower_sh0_bound() {
 }
 
 #[test]
+fn conservative_edges_and_narrow_views_keep_contributing_pixels() {
+    use spirula_render::{CpuRasterVjp, CpuTrainingForward, PixelGradient, ProjectionPolicy};
+
+    for (width, height, x, y, column, row) in [
+        (64, 48, 65.0739161164922, 24.5, 63, 24),
+        (64, 48, 32.5, 49.0739161164922, 32, 47),
+        (1, 7, 0.5, 3.5, 0, 3),
+        (7, 1, 3.5, 0.5, 3, 0),
+        (1, 1, 0.5, 0.5, 0, 0),
+    ] {
+        // The same pixel contributes under both cutoffs. Only the explicit
+        // projection policy may change whether the clipped splat is binned.
+        let mut req = request(width, x, &[(2., [0.; 3], 0.)], 1e-4, 1e-4);
+        req.camera = PinholeCamera::try_new(
+            width,
+            height,
+            1.,
+            1.,
+            x,
+            y,
+            OpenCvDistortion::try_new(0., 0., 0., 0.).unwrap(),
+            CameraPose::identity(),
+        )
+        .unwrap();
+        assert_eq!(req.projection_policy, ProjectionPolicy::Conservative);
+        for cutoff in [1e-4, 1. / 255.] {
+            req.thresholds.alpha_cutoff = cutoff;
+            let pixel = (row * width + column) as usize;
+            let image = CpuCompositor::compose(&req, Default::default()).unwrap();
+            let expected = if width == 64 {
+                0.008052008221537727
+            } else {
+                0.5
+            };
+            assert!(
+                (image.pixels[pixel].alpha - expected).abs() < 5e-13,
+                "{width}x{height} {x} {y} {cutoff}"
+            );
+            let forward = CpuTrainingForward::run(&req, Default::default()).unwrap();
+            let bins = forward.bins.as_ref().unwrap();
+            assert!(!bins.pairs.is_empty());
+            assert_eq!(bins.projected[0].unwrap().normalized_radius, 0.);
+            let mut upstream = vec![PixelGradient::ZERO; image.pixels.len()];
+            upstream[pixel].alpha = 1.;
+            let backward =
+                CpuRasterVjp::run(&req, &forward, &upstream, Default::default()).unwrap();
+            assert!(backward.gradients[0].opacity > 0.);
+            let mut training = req.clone();
+            training.projection_policy = ProjectionPolicy::NativeTraining;
+            let forward = CpuTrainingForward::run(&training, Default::default()).unwrap();
+            let bins = forward.bins.as_ref().unwrap();
+            assert_eq!(bins.projected, [None]);
+            assert!(bins.pairs.is_empty());
+            let backward =
+                CpuRasterVjp::run(&training, &forward, &upstream, Default::default()).unwrap();
+            assert_eq!(backward.gradients[0].opacity, 0.);
+        }
+    }
+}
+
+#[test]
 fn invalid_tile_geometry_is_a_typed_error_before_arithmetic() {
     let request = request(1, 0.5, &[(2.0, [0.0; 3], 0.0)], 1e-4, 1e-4);
     for tile_size in [0, 3, 256] {

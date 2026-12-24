@@ -212,7 +212,7 @@ pub struct ProjectedTileSplat {
     pub ray_depth: f64,
     pub radius_px: [f64; 2],
     /// Reference dimensionless view radius (world support sphere / distance).
-    /// Projections rejected by the clipped-AABB gate have no record.
+    /// Zero outside the native clipped AABB even for conservative coverage.
     /// This is independent of the pixel-space footprint above.
     pub normalized_radius: f64,
     /// Symmetric blurred 2D covariance [xx, xy, yy].
@@ -530,11 +530,16 @@ fn project(
     ];
     let w = f64::from(request.camera.width());
     let h = f64::from(request.camera.height());
-    // Match projection_fwd.slang run_packed_mask. A rejected row must not
-    // reach the raster VJP with a zero view radius and nonzero gradients.
-    if bounds[2].clamp(0.0, w - 1.0) - bounds[0].clamp(0.0, w - 1.0) <= 1e-3
-        || bounds[3].clamp(0.0, h - 1.0) - bounds[1].clamp(0.0, h - 1.0) <= 1e-3
-    {
+    if bounds[2] <= 0.0 || bounds[3] <= 0.0 || bounds[0] >= w || bounds[1] >= h {
+        return Ok(None);
+    }
+    // run_packed_mask gates training visibility. Generic compositing can
+    // still sample the last half pixel even when the view statistic is zero.
+    let defined = native_extent(
+        bounds[2].clamp(0.0, w - 1.0) - bounds[0].clamp(0.0, w - 1.0),
+        bounds[3].clamp(0.0, h - 1.0) - bounds[1].clamp(0.0, h - 1.0),
+    );
+    if request.projection_policy == crate::ProjectionPolicy::NativeTraining && !defined {
         return Ok(None);
     }
     // Conservative full precision AABB, with the reference pixel-center shift.
@@ -555,12 +560,34 @@ fn project(
         depth,
         ray_depth: (gl.x * gl.x + gl.y * gl.y + gl.z * gl.z).sqrt(),
         radius_px: radius,
-        normalized_radius: view_radius(request, i)?,
+        normalized_radius: if defined {
+            view_radius(request, i)?
+        } else {
+            0.0
+        },
         covariance: cov,
         opacity,
         tile_bounds: b,
     }))
 }
+
+fn native_extent(width: f64, height: f64) -> bool {
+    width > 1e-3 && height > 1e-3
+}
+
+#[test]
+fn native_extent_is_strict_on_both_axes() {
+    let limit = 1e-3_f64;
+    for (extent, keep) in [
+        (limit.next_down(), false),
+        (limit, false),
+        (limit.next_up(), true),
+    ] {
+        assert_eq!(native_extent(1., extent), keep);
+        assert_eq!(native_extent(extent, 1.), keep);
+    }
+}
+
 /// Pinned view_radius_3dgs for a surviving projection.
 /// The fixed 255 is the reference support cutoff, not a screen pixel scale.
 fn view_radius(request: &RenderRequest, index: usize) -> Result<f64, DomainError> {

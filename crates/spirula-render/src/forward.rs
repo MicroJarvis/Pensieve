@@ -733,13 +733,14 @@ pub(crate) fn finish_state(
 
 fn request_digest(request: &RenderRequest) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"spirula-training-request-v2");
+    hash.update(b"spirula-training-request-v3");
     for value in [
         request.contract_version,
         request.camera.width(),
         request.camera.height(),
         request.primitive as u32,
         request.color_space as u32,
+        request.projection_policy as u32,
         u32::from(request.sh_degree),
     ] {
         hash.update(value.to_le_bytes());
@@ -1028,6 +1029,14 @@ mod tests {
             RenderThresholds::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn saved_state_rejects_a_different_projection_policy() {
+        let mut request = request();
+        let state = CpuTrainingForward::run(&request, Default::default()).unwrap();
+        request.projection_policy = crate::ProjectionPolicy::NativeTraining;
+        assert!(state.validate_for_request(&request).is_err());
     }
 
     #[test]

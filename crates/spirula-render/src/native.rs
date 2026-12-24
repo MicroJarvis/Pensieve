@@ -33,6 +33,8 @@ use std::sync::Arc;
 const VIEW_COLOR_BACKWARD_CHUNK_ROWS: usize = 16_384;
 const TRAINING_SORT_ONLY: bool = true;
 const TRAINING_RETAIN_RASTER_INPUT: bool = true;
+// Materialized and resident views of the native model must agree on visibility.
+const NATIVE_PROJECTION: crate::ProjectionPolicy = crate::ProjectionPolicy::NativeTraining;
 
 struct TensorHash<'a> {
     hash: &'a mut Sha256,
@@ -345,6 +347,7 @@ impl<'a> NativeRenderRequest<'a> {
             0,
             self.thresholds,
         )?;
+        request.projection_policy = NATIVE_PROJECTION;
         request.native = Some(NativeSnapshot {
             raw_quats: self.tensors.quats_wxyz[..self.count].to_vec(),
             colors: vec![[0.0; 3]; self.count],
@@ -1390,6 +1393,7 @@ impl NativeRenderer {
         bounds.admit(options, false)?;
         let model_identity = source.model_identity(cancel)?;
         let request = Arc::new(crate::scene::ResidentRenderFrame {
+            projection_policy: NATIVE_PROJECTION,
             device_radii,
             camera: source.camera,
             count: source.count,
