@@ -1,0 +1,45 @@
+# P0-E1-S2 依赖复验
+
+以 [共用验收协议](story-points.md#共用验收协议与本地依据) 和 [架构 §3](architecture.md#3-代码仓库组织) 为准。使用 rustup 的 Rust 1.100.0（含 rustfmt、Clippy）、Edition 2024、Cargo resolver 3 和 Python 3.11+ 标准库。首次解析需要获取 Git 和 registry 源。根 `Cargo.lock` 必须随源码提交，日常检查使用 `--locked`。
+
+## 来源及特性
+
+| 依赖 | 固定来源及版本 | 本次选择 |
+| --- | --- | --- |
+| Brush | ArthurBrussee/brush 1.0.0 @ `f0c682ccd370c4d1b7fa6ef60c02531587de82d2` | 只有 pensieve-brush 直接使用 brush-cube、brush-render，未启用 metal 或 debug-validation |
+| Burn | tracel-ai/burn 0.23.0-pre.2 @ `bb4d9ddd57e5c4905061d8fe3c25d84e9811613b` | Brush 传递开启 std、optim、extension、cubecl、fusion、wgpu、autodiff，burn-wgpu 启用 exclusive-memory-only |
+| CubeCL | ArthurBrussee/cubecl 0.12.0-pre.2 @ `303a491e6901907e5310fb84fb67b42d287630fd` | 直接依赖关闭默认特性，开启 wgpu，根补丁替换 tracel-ai/cubecl 的 22 个包 |
+| cubek | tracel-ai/cubek 0.4.0-pre.2 @ `906b6a99290a901c70bf4f36e37492cd55b7bcf9` | 直接依赖关闭默认特性，内核特性由 Burn 合并 |
+| wgpu、naga | ArthurBrussee/wgpu 30.0.1 @ `de4d137a5303486913156e094ccf68491fe745af` | 根替换 crates.io 的 wgpu、wgpu-core、wgpu-hal、wgpu-types、naga。wgpu 直接关闭默认特性并开启 naga-ir，naga 保留默认 |
+| egui、eframe、egui-wgpu | crates.io 0.36.1 | egui 保留默认，eframe 关闭默认并开启 wgpu、wayland、x11，egui-wgpu 直接关闭默认 |
+| glam | crates.io 0.33.12 | 默认及 serde |
+
+Brush 在清单中以 `branch = "main"` 引用 Burn。Cargo 拒绝同一 Git 地址的自补丁，额外的 `rev` 依赖会产生不同的包身份。这里保留唯一的传递来源，在根 `[workspace.metadata.burn]` 记录完整提交，由锁文件固定全部 Burn 包，脚本逐包核验 URL、版本和实际提交。Cargo 自身不执行 metadata 中的约束。勿删除锁文件重新解析或绕过脚本升级。上游 wgpu、CubeCL 的分支选择器已在根补丁换成锁中完整 rev。
+
+表中直接设置与合并结果分开记录。eframe 等传递依赖可重新启用 wgpu 和 egui-wgpu 默认特性。脚本输出跨目标解析的特性全集，当前主机的实际特性见下方 cargo tree。S1 基线 `96fdb7308d0aff668680ace3d8cf291807f53d82` 只有 14 个本地包。S2 引入 791 个外部包，包含 4 个 Brush 包。未接入 brush-train、lpips 或权重。S2 只验证依赖与类型，不作训练、运行时设备身份、授权或发布结论。
+
+## 在干净检出中复验
+
+```sh
+git status --porcelain
+rustc -Vv
+cargo -V
+python3 tools/check_deps.py --brush "$HOME/Projects/brush" --output target/deps
+cmp target/deps/snapshot-1.jsonl target/deps/snapshot-2.jsonl
+python3 -B tools/test_check_deps.py
+cargo tree --locked --workspace --edges normal --invert wgpu
+cargo tree --locked --workspace --edges normal --invert naga
+cargo tree --locked --workspace --format '{p} {f}' > target/deps/features.txt
+cargo fmt --all -- --check
+cargo check --locked --workspace
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+git diff --check 96fdb7308d0aff668680ace3d8cf291807f53d82 HEAD
+git status --porcelain
+```
+
+- `--brush` 只通过 git show 读取指定提交的两份文件，逐项对照补丁和全部外部包。允许上游工作区成员成为 Git 包、分支选择器改为同一提交的 rev。无本地 Brush 时可省略该选项，仍检查独立基线和四项 registry 校验值。
+- 两次 `cargo metadata --locked --format-version 1` 应匹配锁文件，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。预期 805 个包，wgpu 和 naga 各一个。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
+- 正常依赖路径从 pensieve-ui 经 eframe、egui-wgpu，以及从 pensieve-brush 经 Brush、Burn、CubeCL 进入同一 wgpu 和 naga。egui 由前两个 UI 包共享。常规编译检查 UI 入口、着色器 IR、Brush 设备与相机类型。shared_types 集成测试编译从 RenderState 到 WgpuSetup 的字段赋值，检查纹理视图和 Module 类型，无需初始化设备。
+- 负控在内存副本中注入 rev 缺失、源或校验值漂移、wgpu/naga 重复版本和同版本不同源、跨层改名依赖、断边和特性缺失。在临时工作区验证缺锁和过期锁，并分别向已能编译的 pensieve-core 注入局部 unsafe 块和只含 allow(unsafe_code) 的函数。预期前者被 forbid 拒绝，后者报 E0453。测试命令仅在所有预期拒绝均成立时返回 0。

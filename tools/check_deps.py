@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Check the P0-E1-S2 baseline. Python 3.11+, no third-party modules."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+# Independent of both the proposed Cargo.toml and Cargo.lock.
+GIT = {
+    "brush": ("ArthurBrussee/brush", "f0c682ccd370c4d1b7fa6ef60c02531587de82d2", "1.0.0"),
+    "burn": ("tracel-ai/burn", "bb4d9ddd57e5c4905061d8fe3c25d84e9811613b", "0.23.0-pre.2"),
+    "cubecl": ("ArthurBrussee/cubecl", "303a491e6901907e5310fb84fb67b42d287630fd", "0.12.0-pre.2"),
+    "cubek": ("tracel-ai/cubek", "906b6a99290a901c70bf4f36e37492cd55b7bcf9", "0.4.0-pre.2"),
+    "wgpu": ("ArthurBrussee/wgpu", "de4d137a5303486913156e094ccf68491fe745af", "30.0.1"),
+}
+CRATES = {
+    "eframe": ("0.36.1", "2afc0cbcdb6896b7bfb1dbbebaf7b9af9635ff38fd01e89bdd0174c1717b1857"),
+    "egui": ("0.36.1", "c977ac91dfaa651633fd9722e4ce9ccb32cda4c748b89a5cb57e504036e37c13"),
+    "egui-wgpu": ("0.36.1", "2fc362cc6bc8c1d7169c9cb0e7741ff1e03063681373d6e55cc3b25fd21213f3"),
+    "glam": ("0.33.12", "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"),
+}
+GPU_PATCH = {"wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"}
+CUBE_PATCH = {"cubecl"} | {"cubecl-" + suffix for suffix in (
+    "common core cpp cpu cuda environment hip ir llvm macros macros-internal metal "
+    "monitoring opt runtime server spirv std tile wgpu zspace"
+).split()}
+FEATURES = {
+    "burn": {"wgpu", "cubecl", "autodiff", "fusion"},
+    "burn-wgpu": {"exclusive-memory-only"},
+    "cubecl": {"wgpu"},
+    "eframe": {"wgpu", "wayland", "x11"},
+    "glam": {"serde"},
+    "wgpu": {"naga-ir"},
+}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def read_toml(path):
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def family(name):
+    prefix = name.split("-")[0]
+    if name == "cubecl-hip-sys":  # separate registry binding
+        return None
+    if prefix == "naga":
+        return "wgpu"
+    return prefix if prefix in GIT else None
+
+
+def check_pin(name, spec):
+    repo, rev, _ = GIT[family(name)]
+    require(isinstance(spec, dict) and spec.get("git") == "https://github.com/" + repo
+            and spec.get("rev") == rev and not {"branch", "tag"} & spec.keys(),
+            f"{name}: missing or incorrect git/rev")
+
+
+def check_manifest(root):
+    ws = root["workspace"]
+    require(ws["lints"]["rust"]["unsafe_code"] == "forbid", "unsafe_code must be forbidden")
+    check_pin("burn", ws["metadata"]["burn"])
+    deps = ws["dependencies"]
+    for name, spec in deps.items():
+        if isinstance(spec, dict) and "git" in spec:
+            require(re.fullmatch("[a-f0-9]{40}", spec.get("rev", "")) and not {"branch", "tag"} & spec.keys(),
+                    f"{name}: missing git/rev")
+    for name in ("brush-render", "brush-cube", "cubecl", "cubek"):
+        check_pin(name, deps[name])
+    for name in (*CRATES, "wgpu", "naga"):
+        version = CRATES[name][0] if name in CRATES else GIT["wgpu"][2]
+        spec = deps[name]
+        req = spec if isinstance(spec, str) else spec["version"]
+        require(req == "=" + version, f"{name}: expected exact version ={version}")
+    for source, names in [("crates-io", GPU_PATCH), ("https://github.com/tracel-ai/cubecl", CUBE_PATCH)]:
+        patches = root["patch"][source]
+        require(patches.keys() == names, f"{source}: patch set changed")
+        for name, spec in patches.items():
+            check_pin(name, spec)
+
+
+def check_packages(packages, *, locked):
+    counts = Counter(p["name"] for p in packages)
+    for name in (*CRATES, "wgpu", "naga", "brush-render", "brush-cube", "burn", "burn-wgpu",
+                 "burn-cubecl", "cubecl", "cubecl-wgpu", "cubek"):
+        require(counts[name] == 1, f"{name}: expected one package, found {counts[name]}")
+    for p in packages:
+        name, src = p["name"], p.get("source")
+        kind = family(name)
+        if name in CRATES:
+            version, checksum = CRATES[name]
+            require((src, p["version"]) == (REGISTRY, version), f"{name}: registry/version drift")
+            if locked:
+                require(p.get("checksum") == checksum, f"{name}: checksum drift")
+        elif kind:
+            repo, rev, version = GIT[kind]
+            query = "branch=main" if kind == "burn" else "rev=" + rev
+            expected = f"git+https://github.com/{repo}?{query}#{rev}"
+            require((src, p["version"]) == (expected, version), f"{name}: source/version drift: {src}")
+        elif src:
+            require(src == REGISTRY, f"{name}: unexpected source: {src}")
+        require(name not in {"lpips", "brush-train"}, f"{name}: outside the validation build")
+
+
+def key(p):
+    return p["name"], p["version"], p.get("source") or "workspace"
+
+
+def compare_brush(path, root, lock):
+    """Read committed files only. Normalize branch vs rev, retaining the resolved commit."""
+    rev = GIT["brush"][1]
+
+    def upstream(filename):
+        raw = subprocess.check_output(["git", "-C", path, "show", f"{rev}:{filename}"])
+        return tomllib.loads(raw.decode())
+
+    patches = upstream("Cargo.toml")["patch"]
+    for source, entries in patches.items():
+        ours = root["patch"][source]
+        require(entries.keys() == ours.keys(), f"{source}: Brush patch set differs")
+        for name, spec in entries.items():
+            require(spec["git"] == ours[name]["git"], f"{name}: Brush patch URL differs")
+
+    def identity(p):
+        src = p.get("source", "")
+        # Brush workspace members become git packages when imported here.
+        if family(p["name"]) == "brush":
+            src = ""
+        return p["name"], p["version"], src.partition("?")[0], src.partition("#")[2], p.get("checksum")
+
+    expected = {identity(p) for p in upstream("Cargo.lock")["package"]}
+    external = [p for p in lock if p.get("source")]
+    for p in external:
+        require(identity(p) in expected, f"{key(p)} differs from Brush lock")
+    print(f"OK: {len(external)} external packages match Brush {rev}")
+
+
+def check_graph(data, lock):
+    packages = data["packages"]
+    check_packages(packages, locked=False)
+    require(Counter(map(key, packages)) == Counter(map(key, lock)), "metadata differs from Cargo.lock")
+    by_id = {p["id"]: p for p in packages}
+    nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
+    members = data["workspace_members"]
+    require(len(members) == 14, "expected 14 members")
+    require({p["id"] for p in packages if not p["source"]} == set(members), "unexpected path dependency")
+    for pkg_id in members:
+        p = by_id[pkg_id]
+        manifest = read_toml(Path(p["manifest_path"]))
+        require(manifest.get("lints", {}).get("workspace") is True, f'{p["name"]}: missing workspace lints')
+        # Also cover renamed, optional, target-specific, build and dev dependencies.
+        for dep in p["dependencies"]:
+            name = dep["name"]
+            if family(name) == "brush" or "ArthurBrussee/brush" in (dep["source"] or ""):
+                require(p["name"] == "pensieve-brush", f'{p["name"]}: direct Brush dependency')
+            if family(name) or name in CRATES:
+                table = manifest["target"][dep["target"]] if dep["target"] else manifest
+                section = (dep["kind"] + "-" if dep["kind"] else "") + "dependencies"
+                spec = table[section][dep["rename"] or name]
+                require(isinstance(spec, dict) and spec.get("workspace") is True,
+                        f'{p["name"]}: {name} must inherit its workspace pin')
+
+    ids = {p["name"]: p["id"] for p in packages}
+    for name, expected in FEATURES.items():
+        missing = expected.difference(nodes[ids[name]]["features"])
+        require(not missing, f"{name}: missing features {missing}")
+
+    # Require normal dependencies on both sides, even if the bridge test
+    # independently introduces the same crates as dev-dependencies.
+    for chain in (
+        "pensieve-brush brush-render burn cubecl cubecl-wgpu wgpu naga",
+        "pensieve-brush brush-cube burn-wgpu cubecl",
+        "brush-render burn-cubecl cubek cubecl",
+        "pensieve-ui eframe egui-wgpu wgpu",
+        "pensieve-gpu wgpu",
+        "pensieve-gpu naga",
+        "eframe egui",
+        "egui-wgpu egui",
+    ):
+        names = chain.split()
+        for left, right in zip(names, names[1:]):
+            deps = nodes[ids[left]]["deps"]
+            require(any(dep["pkg"] == ids[right] and any(k["kind"] is None for k in dep["dep_kinds"])
+                        for dep in deps), f"missing edge {left} -> {right}")
+
+    # Normalize checkout-specific path IDs, preserving package identity and every resolved edge.
+    return sorted((key(p), sorted(nodes[p["id"]]["features"]),
+                   sorted(key(by_id[d]) for d in nodes[p["id"]]["dependencies"])) for p in packages)
+
+
+def metadata():
+    cmd = ["cargo", "metadata", "--locked", "--format-version", "1"]
+    print("+", *cmd, flush=True)
+    return json.loads(subprocess.check_output(cmd, cwd=ROOT))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, help="save both raw graphs and normalized snapshots")
+    parser.add_argument("--brush", type=Path, help="also compare with the pinned local Brush commit")
+    args = parser.parse_args()
+    root = read_toml(ROOT / "Cargo.toml")
+    check_manifest(root)
+    lock = read_toml(ROOT / "Cargo.lock")["package"]
+    check_packages(lock, locked=True)
+    if args.brush:
+        compare_brush(args.brush, root, lock)
+    snapshots = []
+    for i in (1, 2):
+        data = metadata()
+        snapshot = check_graph(data, lock)
+        snapshots.append(snapshot)
+        if args.output:
+            args.output.mkdir(parents=True, exist_ok=True)
+            (args.output / f"metadata-{i}.json").write_text(json.dumps(data))
+            (args.output / f"snapshot-{i}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in snapshot))
+    require(snapshots[0] == snapshots[1], "package, feature or edge drift between runs")
+    print(f"OK: 14 members, {len(lock)} identical packages, one shared wgpu and naga")
+    for (name, version, source), features, _ in snapshot:
+        if name in {*CRATES, *GIT, "brush-cube", "brush-render", "burn-wgpu", "cubecl-wgpu", "naga"}:
+            print(name, version, source, ",".join(features))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"dependency check failed: {error}")

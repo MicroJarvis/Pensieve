@@ -6,3 +6,6 @@ publish.workspace = true
 
 [dependencies]
 pensieve-core.workspace = true
+
+[lints]
+workspace = true

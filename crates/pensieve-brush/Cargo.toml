@@ -3,3 +3,18 @@ name = "pensieve-brush"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+brush-cube.workspace = true
+brush-render.workspace = true
+cubecl.workspace = true
+cubek.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+eframe.workspace = true
+wgpu.workspace = true
+naga.workspace = true
+
+[lints]
+workspace = true
