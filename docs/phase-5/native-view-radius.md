@@ -26,13 +26,14 @@ SAM、screen 正则和后续 refinement 的输入；不关闭完整 S05/S08，�
 
 - `ProjectedTileSplat.normalized_radius` 保存 CPU f64 / GPU f32 原始投影统计，
   CPU 使用 nalgebra 距离，WGSL 独立计算；没有 host 数值填充 GPU 输出。
-- `TileBins` 内部 contract v3；projection-tiles shader v2/layout2，project/
-  scan/emit 一起升级到 17-word 输出。第 16 word 保持 status，第 17 word 新增
-  radius。输入 splat 仍 16 words / 64 B，绑定种类不变；gpu 继续允许 legacy
-  v1/layout1，不接受交叉版本。非有限或越界统计明确失败。
-- 沿用保守 tile AABB；参考 clipped-AABB 退化时 stat 为 0，但 Rust 的 projected
-  record 仍可能为 Some。这只对齐统计，不声称量化 AABB、椭圆 tile rejection
-  或完整 projection visibility 已等价。
+- `TileBins` 内部 contract v3。projection-tiles shader v4/layout2 沿用 v2 引入的
+  17 字输出，第 16 字为 status，第 17 字为 radius。普通入口输入 splat 为
+  16 字 / 64 B，常驻入口按模型步幅读取。非有限或越界统计明确失败。
+- CPU 和 WGSL 的两个投影入口均按 Vulkan `run_packed_mask` 在分配瓦片前剔除
+  裁剪后宽或高不超过 `1e-3` 的行。CPU 返回 `None`，WGSL 保留清零的投影记录，
+  状态和本行瓦片数均为 0。保留行仍以原 AABB 计算瓦片。通用请求允许低于
+  `1/255` 的 cutoff，不能用统计半径等于零代替几何判定。
+  [Truck 首帧离线回归](ae0102-clipped-projection.md)记录了影响和验证范围。
 - `NativeForwardState::normalized_radii()` 返回无分配、full-capacity/full-source
   顺序的借用 iterator，culled/inactive 为 0。caller 若收集或跨相机 max，须拥有
   并预先预算该数组。forward 不擅自清空或覆盖 caller 的旧统计。

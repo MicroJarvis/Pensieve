@@ -212,7 +212,7 @@ pub struct ProjectedTileSplat {
     pub ray_depth: f64,
     pub radius_px: [f64; 2],
     /// Reference dimensionless view radius (world support sphere / distance).
-    /// Zero if the reference clipped-AABB gate rejects this projection.
+    /// Projections rejected by the clipped-AABB gate have no record.
     /// This is independent of the pixel-space footprint above.
     pub normalized_radius: f64,
     /// Symmetric blurred 2D covariance [xx, xy, yy].
@@ -530,7 +530,11 @@ fn project(
     ];
     let w = f64::from(request.camera.width());
     let h = f64::from(request.camera.height());
-    if bounds[2] <= 0.0 || bounds[3] <= 0.0 || bounds[0] >= w || bounds[1] >= h {
+    // Match projection_fwd.slang run_packed_mask. A rejected row must not
+    // reach the raster VJP with a zero view radius and nonzero gradients.
+    if bounds[2].clamp(0.0, w - 1.0) - bounds[0].clamp(0.0, w - 1.0) <= 1e-3
+        || bounds[3].clamp(0.0, h - 1.0) - bounds[1].clamp(0.0, h - 1.0) <= 1e-3
+    {
         return Ok(None);
     }
     // Conservative full precision AABB, with the reference pixel-center shift.
@@ -551,22 +555,15 @@ fn project(
         depth,
         ray_depth: (gl.x * gl.x + gl.y * gl.y + gl.z * gl.z).sqrt(),
         radius_px: radius,
-        normalized_radius: view_radius(request, i, bounds)?,
+        normalized_radius: view_radius(request, i)?,
         covariance: cov,
         opacity,
         tile_bounds: b,
     }))
 }
-/// Pinned view_radius_3dgs, gated by the original projection launch epilogue.
+/// Pinned view_radius_3dgs for a surviving projection.
 /// The fixed 255 is the reference support cutoff, not a screen pixel scale.
-fn view_radius(request: &RenderRequest, index: usize, aabb: [f64; 4]) -> Result<f64, DomainError> {
-    let w = f64::from(request.camera.width()) - 1.0;
-    let h = f64::from(request.camera.height()) - 1.0;
-    if aabb[2].clamp(0.0, w) - aabb[0].clamp(0.0, w) <= 1e-3
-        || aabb[3].clamp(0.0, h) - aabb[1].clamp(0.0, h) <= 1e-3
-    {
-        return Ok(0.0);
-    }
+fn view_radius(request: &RenderRequest, index: usize) -> Result<f64, DomainError> {
     let splat = &request.scene.splats()[index];
     let extend = (2.0 * (255.0 * splat.opacity()).max(1.0).ln()).sqrt();
     let radius = splat.scale_log().max().exp() * extend;

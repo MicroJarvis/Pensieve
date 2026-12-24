@@ -30,6 +30,25 @@ fn close(actual: f32, expected: f32) {
 
 #[test]
 fn original_multicamera_view_radius_full_capacity_and_prior_max() {
+    let ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            assert!(
+                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
+                "GPU required {e:?}"
+            );
+            None
+        }
+    };
+    check_multicamera(ctx);
+}
+
+#[test]
+fn cpu_multicamera_culls_undefined_projections_and_preserves_prior_max() {
+    check_multicamera(None);
+}
+
+fn check_multicamera(mut ctx: Option<GpuContext>) {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../fixtures/render/native-view-radius.json"
     ))
@@ -85,16 +104,6 @@ fn original_multicamera_view_radius_full_capacity_and_prior_max() {
     let mut cpu_acc = values(&capture["radii_initial"]);
     let mut gpu_acc = cpu_acc.clone();
     let cancel = CancelToken::new();
-    let mut ctx = match GpuContext::open(&spirula_gpu::CapabilityRequest::diagnose_default()) {
-        Ok(ctx) => Some(ctx),
-        Err(e) => {
-            assert!(
-                std::env::var_os("SPIRULA_REQUIRE_RENDER_GPU").is_none(),
-                "GPU required {e:?}"
-            );
-            None
-        }
-    };
     let mut peak_bound = 0;
     for camera_index in 0..2 {
         let intr = &intrinsics[4 * camera_index..4 * camera_index + 4];
@@ -148,6 +157,7 @@ fn original_multicamera_view_radius_full_capacity_and_prior_max() {
                 close(radius, native_each[camera_index * n + i]);
                 if capture["screen_defined"][camera_index * n + i] == 0 {
                     assert_eq!(radius, 0.);
+                    assert!(cpu.forward().bins.as_ref().unwrap().projected[i].is_none());
                 }
                 cpu_acc[i] = cpu_acc[i].max(radius);
             } else {
@@ -162,6 +172,9 @@ fn original_multicamera_view_radius_full_capacity_and_prior_max() {
                 close(radius, actual[i]);
                 if i < n {
                     close(radius, native_each[camera_index * n + i]);
+                    if capture["screen_defined"][camera_index * n + i] == 0 {
+                        assert!(gpu.forward().bins.as_ref().unwrap().projected[i].is_none());
+                    }
                     gpu_acc[i] = gpu_acc[i].max(radius);
                 } else {
                     assert_eq!(radius, 0.);
@@ -183,7 +196,7 @@ fn original_multicamera_view_radius_full_capacity_and_prior_max() {
     assert_eq!(cpu_acc[6], 0.25); // culled but prior stat remains
     assert_eq!(cpu_acc[7], 0.); // below 1/255 alpha cutoff
     assert_eq!(cpu_acc[9], 1.); // camera inside support sphere
-    assert_eq!(cpu_acc[11], 0.); // clipped AABB degenerate, though tile cover is conservative
+    assert_eq!(cpu_acc[11], 0.); // clipped AABB degenerate in both views
     assert!(cpu_acc[8] > 0. && cpu_acc[8] < 0.001);
     assert!(cpu_acc[10] > 0. && cpu_acc[10] < 0.1);
     if let Some(ctx) = ctx {

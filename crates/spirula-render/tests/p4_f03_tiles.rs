@@ -101,6 +101,47 @@ fn source_order_scan_culling_and_integrity() {
     assert!(empty.pairs.is_empty());
 }
 #[test]
+fn cpu_clipped_extent_gate_applies_to_both_axes_before_binning() {
+    // Tiny world scales leave only the 0.3 screen blur at this precision.
+    // The last pixel centres are 63 and 47, not the image dimensions.
+    let radius = 3.33 * 0.3_f64.sqrt();
+    for (extent, keep) in [(-0.25, false), (0.0009, false), (0.0011, true)] {
+        for [x, y] in [
+            [63.0 + radius - extent, 24.0],
+            [32.0, 47.0 + radius - extent],
+            [extent - radius, 24.0],
+            [32.0, extent - radius],
+        ] {
+            let mean = [(x - 32.0) / 16.0, (24.0 - y) / 16.0, -2.0];
+            let req = request(1, [1e-8; 3], mean);
+            let bins = CpuTileBuilder::build(&req, TileBuildOptions::default()).unwrap();
+            assert_eq!(bins.projected[0].is_some(), keep, "{x} {y} {extent}");
+            assert_eq!(bins.pairs.is_empty(), !keep);
+            assert_eq!(bins.inclusive_offsets[0] == 0, !keep);
+        }
+    }
+}
+
+#[test]
+fn cpu_non_degenerate_low_opacity_is_not_culled_by_view_radius() {
+    // The generic renderer can admit opacity below the training cutoff.
+    let mut req = request(1, [0.1; 3], [0., 0., -2.]);
+    let splat = &req.scene.splats()[0];
+    let dim = GaussianSplat::try_new(
+        splat.mean(),
+        try_quat_wxyz(1., 0., 0., 0.).unwrap(),
+        splat.scale_log(),
+        -6.,
+        try_vec3(0., 0., 0.).unwrap(),
+    )
+    .unwrap();
+    req.scene = SplatSet::try_from_splats(vec![dim]).unwrap();
+    let bins = CpuTileBuilder::build(&req, TileBuildOptions::default()).unwrap();
+    assert_eq!(bins.projected[0].unwrap().normalized_radius, 0.);
+    assert!(!bins.pairs.is_empty());
+}
+
+#[test]
 fn cpu_culls_finite_rank_collapse() {
     let depth = 2.0_f64.powi(-24);
     let req = request(1, [1e-10, 1e-10, 1.0], [depth / 2.0, -depth / 2.0, -depth]);
