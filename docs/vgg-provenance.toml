@@ -1,0 +1,126 @@
+# P0-E3-S2. Decisions apply to Pensieve at this revision.
+revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
+
+[code]
+source = "https://github.com/ArthurBrussee/brush/tree/f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
+version = "1.0.0"
+rights = "根 LICENSE Apache-2.0 和下列三包继承的代码声明。§2 允许复制、修改、分发，§3 专利范围有限。未单列权重授权。"
+internal = { approved = true, basis = "§2 仅核查源码。构建仍限 S4 workspace-checks 的四包，不含这三个包。" }
+commercial = { approved = false, basis = "代码许可无非商业限制。本次未审准含训练依赖的商业组合。" }
+bundle = { approved = false, basis = "§4 要求附许可、保留声明、标记修改并按需带 NOTICE。S1 和 S4 未放行分发。" }
+reviewer = "Codex (Orca task_01129bd3ebab，技术核查)"
+reviewed_on = 2026-12-25
+decision = "仅源码核查获准。禁止从代码许可推定任何参数授权。"
+
+[code.files]
+"LICENSE" = { bytes = 11358, sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }
+"Cargo.toml" = { bytes = 12278, sha256 = "d996e82b3b4d821d2282d61cc0da660dd55d2380200bcc1a542d51bdbedfff2d" }
+"crates/brush-train/Cargo.toml" = { bytes = 1127, sha256 = "1d009051d5c0dfda41d3726647c86a632adb6677a89058654204cff83b538397" }
+"crates/brush-train/src/config.rs" = { bytes = 6251, sha256 = "b5c403dccbc724aefff2f1ec5bf97439a952be1ed3e6bcd71b3605754a5e7c1f" }
+"crates/brush-train/src/train.rs" = { bytes = 36352, sha256 = "816df3897550d4b019eabc98128b60a5a4154b06c16573149e130c6c071c2d93" }
+"crates/lpips/Cargo.toml" = { bytes = 724, sha256 = "6c3715adc8d13cbf9f789c80ab16242dc70ae29a6072e6c37a5b1e6af01ebcc2" }
+"crates/lpips/src/lib.rs" = { bytes = 7483, sha256 = "72053b02ce7ad0130ac2206fba2044e03f768db2af2497cdadfeb6b5a88dd629" }
+"crates/lpips-convert/Cargo.toml" = { bytes = 609, sha256 = "c2102e7ddf2eed0640ab2b9ba70cab3cb4ffe1e69663451d1dffaaa22cb5d8fe" }
+"crates/lpips-convert/src/main.rs" = { bytes = 1332, sha256 = "4cd45997aee9f2b03d9b246597a034365dbc3739d7f562fe137c521bb767d459" }
+
+[vgg]
+source = "crates/lpips/src/lib.rs:116 blocks。候选 Oxford VGG_ILSVRC_16_layers.caffemodel 或 TorchVision VGG16_Weights.IMAGENET1K_V1，实际输入不明。"
+references = ["oxford", "cc_by", "trunk", "vision", "warning"]
+version = "unknown"
+bytes = "unknown"
+sha256 = "unknown"
+rights = "Oxford D/E Caffe 模型适用 CC BY 4.0 §§2–3，允许商用、改编和分享，分享需署名、保留许可和适用声明、说明修改。TorchVision 提示另核模型及训练数据相关条件。"
+internal = { approved = false, basis = "无原检查点及其与 blocks 的映射，无法确认内部使用条款。" }
+commercial = { approved = false, basis = "无法把 Oxford 商用范围关联到实际权重，未取得其他适用许可。" }
+bundle = { approved = false, basis = "无实际版本的许可、署名、变更链及再分发依据。" }
+reviewer = "Codex (Orca task_01129bd3ebab，技术核查)"
+reviewed_on = 2026-12-25
+decision = "未获准。须确认原件、摘要及实际适用条款。"
+
+[lpips]
+source = "crates/lpips/src/lib.rs:129 heads。候选 richzhang/PerceptualSimilarity lpips/weights/v{0.0,0.1}/vgg.pth。"
+references = ["calibration", "loader", "tree", "bsd"]
+version = "unknown"
+bytes = "unknown"
+sha256 = "unknown"
+rights = "参考仓库 LICENSE 为 BSD-2-Clause，允许有条件使用、修改和再分发软件，未明确关联 Brush 的校准参数。"
+internal = { approved = false, basis = "无实际线性校准文件、版本或使用许可关联。" }
+commercial = { approved = false, basis = "未确认该软件许可覆盖实际参数及其商用派生。" }
+bundle = { approved = false, basis = "无参数再分发授权证据。BSD 要求保留版权、条件和免责声明。" }
+reviewer = "Codex (Orca task_01129bd3ebab，技术核查)"
+reviewed_on = 2026-12-25
+decision = "未获准。须补实际参数原件、映射和权利依据。"
+
+[remapped]
+source = "crates/lpips-convert/src/main.rs:21 PytorchStore::from_file"
+artifact = "./lpips_vgg_remapped.pth"
+version = "unknown"
+bytes = "unknown"
+sha256 = "unknown"
+rights = "固定提交未收录该输入，未知是否来自以上候选，缺合并、重映射和派生权证明。"
+internal = { approved = false, basis = "无输入身份和加载、转换依据。" }
+commercial = { approved = false, basis = "无两类输入合并后的商用依据。" }
+bundle = { approved = false, basis = "无中间制品的再分发依据。" }
+reviewer = "Codex (Orca task_01129bd3ebab，技术核查)"
+reviewed_on = 2026-12-25
+decision = "未获准。须补原件指纹、生成脚本、执行记录及两类权利链。"
+
+[conversion]
+source = "crates/lpips-convert/src/main.rs:11–28 CastF16 → ./burn_mapped.bpk，crates/lpips/src/lib.rs:154 include_bytes!。仅代码指向，未确认生成过程。"
+artifact = "crates/lpips/burn_mapped.bpk"
+version = "28089b0ae929ca8b864ed3d7516777248e5e1984" # Git blob
+bytes = 29435648
+sha256 = "ff80f1f56a24c6021d1e82b9957f92ee9a28d1b2fef4198e8ad1eedfbb93c252"
+rights = "仅确认仓库制品身份，未证实重映射、半精度转换和封装权限。"
+internal = { approved = false, basis = "仅只读核验和排除扫描，缺模型验证、训练或推理依据。" }
+commercial = { approved = false, basis = "缺两类参数和派生制品的商业授权链。" }
+bundle = { approved = false, basis = "缺转换输出及嵌入分发依据，S4 明确排除。" }
+reviewer = "Codex (Orca task_01129bd3ebab，技术核查)"
+reviewed_on = 2026-12-25
+decision = "未获准。阻断相关使用和发布，须补输入输出关联、转换及各用途授权。"
+
+# First-party text or tree metadata as retrieved on the review date. Never model data.
+[references.oxford]
+url = "https://www.robots.ox.ac.uk/~vgg/research/very_deep/"
+bytes = 10908
+sha256 = "c544575f284b1ecc0f493fd388f1129fef0c639bd4b92402d85ff626a6cfcb86"
+
+[references.cc_by]
+url = "https://creativecommons.org/licenses/by/4.0/legalcode.en"
+bytes = 49542
+sha256 = "d86513515c844d8ce02f00930137a703da585ca5062f6386701dd9fc2a4bdf7e"
+
+[references.trunk]
+url = "https://raw.githubusercontent.com/richzhang/PerceptualSimilarity/082bb24f84c091ea94de2867d34c4544f68e0963/lpips/pretrained_networks.py"
+bytes = 6507
+sha256 = "6a27f714c51796db466e86bebba6a617c1bfc4d566f3a1756497629c1248686e"
+
+[references.vision]
+url = "https://raw.githubusercontent.com/pytorch/vision/v0.15.2/torchvision/models/vgg.py"
+bytes = 19208
+sha256 = "f843c91a925c2c8b4bc0bda56e0a3e4d6a8ecd3b13f62501be8786c65804be19"
+
+[references.warning]
+url = "https://raw.githubusercontent.com/pytorch/vision/v0.15.2/README.rst"
+bytes = 11254
+sha256 = "7060aab9ae1038796d1d4a9e5ab3d6a818ca37e1c75689bb1211887e559c9002"
+
+[references.calibration]
+url = "https://raw.githubusercontent.com/richzhang/PerceptualSimilarity/082bb24f84c091ea94de2867d34c4544f68e0963/README.md"
+bytes = 10273
+sha256 = "7d4c741dd55f4667997f10c70b7356d45a4703e514f2cfa33efebec858519421"
+
+[references.loader]
+url = "https://raw.githubusercontent.com/richzhang/PerceptualSimilarity/082bb24f84c091ea94de2867d34c4544f68e0963/lpips/lpips.py"
+bytes = 10101
+sha256 = "3eaeb96c0029b2d849745e6691ccb0d85361bed9cf9953b7ceaed8dc948a6d83"
+
+[references.tree]
+url = "https://api.github.com/repos/richzhang/PerceptualSimilarity/git/trees/082bb24f84c091ea94de2867d34c4544f68e0963?recursive=1"
+bytes = 20278
+sha256 = "5a1cd0ca3a37c1bf6012004af9e172157ec5dac6a360cc35fdbc428f760eb24f"
+
+[references.bsd]
+url = "https://raw.githubusercontent.com/richzhang/PerceptualSimilarity/082bb24f84c091ea94de2867d34c4544f68e0963/LICENSE"
+bytes = 1357
+sha256 = "59d091d66b48f09a8a5107216f2007d9e775ffb4cc467a25733ec25f7c5c8fa1"

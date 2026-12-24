@@ -1,4 +1,5 @@
 """S4 controls. Change only temporary copies, never the workspace or upstream."""
+import mmap
 from pathlib import Path
 import shutil
 import subprocess
@@ -63,10 +64,15 @@ class AdmissionTests(unittest.TestCase):
 
     def test_reference_payload_detection(self):
         brush = next(p for p in gate.metadata()["packages"] if p["name"] == "brush-render")
-        raw = (Path(brush["manifest_path"]).parents[2] / gate.WEIGHT).read_bytes()
+        reference = Path(brush["manifest_path"]).parents[2] / gate.WEIGHT
         with self.assertRaisesRegex(ValueError, "invalid LPIPS"):
-            gate.verify_payload(raw[:-1])
-        payload = gate.verify_payload(raw)
+            gate.verify_payload(b"truncated")
+        # Scan the original in place. Never write the reference into a fixture.
+        with reference.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as raw:
+            with self.assertRaisesRegex(ValueError, "embedded LPIPS"):
+                gate.check_artifact(reference, gate.verify_payload(raw))
+            print(f"detected original {len(raw)} bytes {gate.digest(raw)}", flush=True)
+        payload = b"synthetic unaligned marker"
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "anonymous.bin"
             path.write_bytes(b"no embedded weights")
@@ -74,7 +80,6 @@ class AdmissionTests(unittest.TestCase):
             path.write_bytes(b"prefix" + payload + b"suffix")
             with self.assertRaisesRegex(ValueError, "embedded LPIPS"):
                 gate.check_artifact(path, payload)
-            print(f"detected unaligned {len(payload)} bytes {gate.digest(raw)}", flush=True)
 
     def test_missing_test_executable(self):
         artifact = dict(reason="compiler-artifact", package_id="id", features=[],

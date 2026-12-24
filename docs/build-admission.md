@@ -62,6 +62,8 @@ Rust/Cargo 1.100.0，macOS 27.3，主机与目标 `aarch64-apple-darwin`。仅�
 
 ### 分清两条路径
 
+逐项许可、候选来源、缺口和权重拒绝测试见 [P0-E3-S2 权重溯源](vgg-provenance.md)。
+
 - Pensieve 的 crates/pensieve-brush/Cargo.toml 和 Cargo.lock:5382、666–726 中，唯一入口 pensieve-brush 直连 brush-cube 和 brush-render。后者再到 brush-cube、brush-scan、brush-sort，sort 又到 scan 和 cube，scan 到 cube。四包代码、两棵树、编译记录均无 brush-train、lpips、lpips-convert。Cargo 缓存包含上游整仓及权重，不能据缓存目录判断链接内容，也不得打包该目录。
 - 下列路径相对上述 Brush 提交。其**自身** Cargo.lock:1419、5987 及 crates/brush-train/Cargo.toml:16 显示普通非可选依赖 lpips。crates/brush-train/src/config.rs:104–105 默认 0.0，crates/brush-train/src/train.rs:183 只在正值时调用 load_vgg_lpips。crates/lpips/src/lib.rs:154 用 `include_bytes!("../burn_mapped.bpk")` 编译期纳入数据。把损失设为零或关默认特性均不能作为剔除证据。
 - crates/lpips/burn_mapped.bpk 实测 **29,435,648 字节**，SHA-256 `ff80f1f56a24c6021d1e82b9957f92ee9a28d1b2fef4198e8ad1eedfbb93c252`。crates/lpips/src/lib.rs:116、129 分别定义 VGG blocks 与 LPIPS heads。crates/lpips-convert/src/main.rs:21–28 指向 `./lpips_vgg_remapped.pth`、CastF16 和 `./burn_mapped.bpk`。该提交未见输入文件，无法重建来源链。两类参数各自的原件、版本、授权与转换权限均待核。Apache-2.0 代码声明无法单独证明其使用、派生或再分发许可。只读比对摘要与检查载荷，禁止转换、加载或训练。
@@ -102,6 +104,6 @@ cargo fmt --all -- --check
 git diff --check 3c570706a36bb0c31dec68f6d0f801e6133261ba HEAD
 ```
 
-- 正控和控制套件应退出 0。准入脚本固定 --locked --offline --workspace 和目标，实际执行表中四组编译，test 仅到 --no-run。另按 [S3 复验](upstream.md#离线复验)执行原生门禁。未知用途、样例或证据缺失均拒绝。可单独以 `--purpose bundle` 或 `--sample garden.ply` 验证退出 1。控制套件还在临时副本注入缺失依据、额外样例和三个禁用包，并检查别名、目标漂移、缺失制品和带前后缀的原始权重阳性样本。临时样本随测试删除。
+- 正控和控制套件应退出 0。准入脚本固定 --locked --offline --workspace 和目标，实际执行表中四组编译，test 仅到 --no-run。另按 [S3 复验](upstream.md#离线复验)执行原生门禁。未知用途、样例或证据缺失均拒绝。可单独以 `--purpose bundle` 或 `--sample garden.ply` 验证退出 1。控制套件还在临时副本注入缺失依据、额外样例和三个禁用包，并检查别名、目标漂移、缺失制品。原载荷阳性检查直接只读扫描现有缓存原件。另用合成标记验证带前后缀的非对齐匹配，临时样本随测试删除。
 - target/admission 保存 inputs 和 brush 的逐文件 SHA-256、licenses、两份 tree、原始 cargo JSONL 与 units 快照。清单锁定根清单、工具链、apps、crates、tests、benchmarks 和本地 .cargo 输入（忽略 .DS_Store）。tree 仅替换工作树绝对路径为 $ROOT。units 逐条取 Cargo 实际包名、版本、目标类型与名称、测试标志及排序后的特性，保留重复编译单元。JSONL 按行内容对应的元组排序，使用 Python 标准 json.dumps 和 LF。变更后先对照旧快照和依据再评审摘要，禁止自动采纳新值。
 - 以受信的工具链、Cargo 配置、缓存和未改动的复验环境为前提。扫描 Cargo 报告的文件全段，包括资源区，检查完整连续原载荷。无法由此排除压缩、重编码、拆分或未知权重。未生成安装包。逐目标发布义务、二进制与安装包解包复核留给 P0-E3，任何含未准依赖或载荷的组合仍暂停。
