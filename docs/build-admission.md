@@ -1,0 +1,73 @@
+# P0-E1-S4 验证构建准入
+
+2026-12-25 按[共用验收协议](story-points.md#共用验收协议与本地依据)核对 #95，基线为 Pensieve `3c570706a36bb0c31dec68f6d0f801e6133261ba`。本次沿用 S2 锁和 S3 骨架。**仅放行下表内部检查及项目内直接构造的整数夹具。真实训练、外部样例、权重加载和随包分发均暂停。** [结构化清单](build-admission.toml)中的 false 表示本次无准入决定，不判断权利人是否永久禁止。项目内部测试任务与代码许可提供本次依据，未取得额外书面许可。独立审核按提交另记。
+
+## 可运行范围
+
+Rust/Cargo 1.100.0，macOS 27.3，主机与目标 `aarch64-apple-darwin`。仅整个 workspace 的开发/测试配置，沿用清单默认特性，无额外 feature、编译参数、数据路径或 URL。以下为明确指定目标时的实测。每组 490 个包（名称与版本），四个 Brush 库的实际特性均为空。
+
+| 组合 | 依赖边 | 编译单元 / 输出文件 | 内部用途 |
+| --- | --- | ---: | --- |
+| check | normal、build | 591 / 665 | 仅编译检查 |
+| check --all-targets | 加 dev | 608 / 682 | 含工作区测试目标 |
+| test --no-run 后 test | 加 dev | 606 / 1091 | 先查含 17 个测试可执行文件的产物，再跑 7 项测试和文档测试 |
+| clippy --all-targets -- -D warnings | 加 dev | 608 / 682 | 严格静态检查 |
+
+本机另复验省略 `--target` 的 S2/S3 命令。原生 test 构建为 590 单元 / 1059 文件，其余计数同表。原生与指定目标的单元去重后相同，四组另扫均未检出原载荷。复验准入请固定表中目标。跨平台 metadata 的特性并集不代表本机编译。例如 CubeCL 此处启用 wgpu、stdlib、tile、exclusive-memory-only 等，未启用 cpu、cuda、hip。Burn 启用 autodiff、burn-optim、cubecl、extension、fusion、ir、optim、std、wgpu。wgpu 自身启用 metal，Brush 未启用 metal 或 debug-validation。
+
+## 代码与数据分别取证
+
+[依赖锁源表](dependencies.md#来源及特性)列出各项精确版本和提交。根 Cargo.lock 共 805 包，14 个本地包均继承 unsafe_code forbid。审计把 791 个外部包的名称、版本、来源和 Cargo 许可声明逐包写入 licenses.jsonl。无 SPDX 字段的 cfg_block 0.1.1 以其 LICENSE 内的 Apache-2.0 声明及文件摘要核对。下面的使用范围只适用于上表，所有项均不放行随包分发。
+
+| 对象与来源 | 内部依据与边界 | 随包前缺项 |
+| --- | --- | --- |
+| ArthurBrussee/brush 1.0.0 @ `f0c682ccd370c4d1b7fa6ef60c02531587de82d2` | 根 LICENSE、Cargo.toml:33 及四个包各自的 license.workspace，Apache-2.0 §2。仅编译和接口测试，逐文件比对四包 48 个文件 | §4 许可副本、适用归属、修改标识与 NOTICE 审核。该提交未见独立 NOTICE |
+| tracel-ai/burn、ArthurBrussee/cubecl、tracel-ai/cubek | 各自 Cargo 声明及根 LICENSE-MIT、LICENSE-APACHE，MIT 或 Apache-2.0，限计算栈编译与类型验证 | 按选用条款保留声明、许可并复核各传递包 |
+| ArthurBrussee/wgpu 的 wgpu、naga | Cargo 声明及根 LICENSE.MIT、LICENSE.APACHE，MIT 或 Apache-2.0，限图形与着色器类型验证 | 同上，含补丁和目标特有依赖 |
+| crates.io 的 glam、egui、eframe、egui-wgpu | 锁校验值及各包 Cargo 声明均对照 S2，MIT 或 Apache-2.0，限数学与 UI 桥接测试。glam 另附双许可文本 | UI 包需补齐适用文本，epaint_default_fonts 还列 OFL-1.1 与 Ubuntu-font-1.0，禁止按单一代码许可概括 |
+
+### 分清两条路径
+
+- Pensieve 的 crates/pensieve-brush/Cargo.toml 和 Cargo.lock:5382、666–726 中，唯一入口 pensieve-brush 直连 brush-cube 和 brush-render。后者再到 brush-cube、brush-scan、brush-sort，sort 又到 scan 和 cube，scan 到 cube。四包代码、两棵树、编译记录均无 brush-train、lpips、lpips-convert。Cargo 缓存包含上游整仓及权重，不能据缓存目录判断链接内容，也不得打包该目录。
+- 下列路径相对上述 Brush 提交。其**自身** Cargo.lock:1419、5987 及 crates/brush-train/Cargo.toml:16 显示普通非可选依赖 lpips。crates/brush-train/src/config.rs:104–105 默认 0.0，crates/brush-train/src/train.rs:183 只在正值时调用 load_vgg_lpips。crates/lpips/src/lib.rs:154 用 `include_bytes!("../burn_mapped.bpk")` 编译期纳入数据。把损失设为零或关默认特性均不能作为剔除证据。
+- crates/lpips/burn_mapped.bpk 实测 **29,435,648 字节**，SHA-256 `ff80f1f56a24c6021d1e82b9957f92ee9a28d1b2fef4198e8ad1eedfbb93c252`。crates/lpips/src/lib.rs:116、129 分别定义 VGG blocks 与 LPIPS heads。crates/lpips-convert/src/main.rs:21–28 指向 `./lpips_vgg_remapped.pth`、CastF16 和 `./burn_mapped.bpk`。该提交未见输入文件，无法重建来源链。两类参数各自的原件、版本、授权与转换权限均待核。Apache-2.0 代码声明无法单独证明其使用、派生或再分发许可。只读比对摘要与检查载荷，禁止转换、加载或训练。
+
+### 样例范围
+
+| 输入 | 来源、依据与决定 |
+| --- | --- |
+| mock-11 | S3 [substitution.rs](../crates/pensieve-brush/tests/substitution.rs) 内直接构造 TrainingSample(11)、3×5 请求和模拟设备 7，无图片、模型或第三方数据。仅本项目替换测试，检查修订 11/22、帧 26/37 和过期请求。其余用例只涉及类型、路径字符串、取消和错误。真实后端仍返回 Unavailable |
+| Brush 合成参考 | crates/brush-bench-test/test_cases 下 README.md、generate_reference.py:80–90 说明 gSplat 参考与 tiny/basic/mix 三例种子 14/3/6。未核实三个 safetensors 对应生成记录和使用范围，全部拒绝 |
+| Brush 公开测试文件 | crates/lpips/src/lib.rs:171–172 引用 apple.png、pear.png。apps/brush-c/tests/integration.rs:46、133 引用 test_dataset 的 init.ply、train/r_0.png、transforms.json。引用关系未提供独立数据权利证据，均拒绝 |
+| 公开演示 | Brush CHANGELOG.md:265、267 分列 garden.ply 参考场景与 mushroom_centered.ply 拍摄描述。未见获准版本、文件指纹、验证或再分发授权。均未下载，拒绝使用 |
+
+工作区 tests/datasets 只有占位文件。没有获准的训练小样本。外部、用户指定、本机已有或新增合成样例一律先暂停，须登记来源、指纹、生成输入、权利原件、验证和再分发范围、日期及审核决定再复验。P0-E2-S2 需另获无未准权重依赖的计算路径与合规样例，回归基础训练。优先使用上游支持的裁切方案，去权重维护补丁超出[三类范围](upstream.md)，须另行裁决。无依据时维持阻塞。
+
+## 离线重放
+
+使用已缓存的 S2 依赖、完整 Brush Git 检出缓存和 Python 3.11+。在干净工作树执行，任一步失败立即停。不得读取上轮成功输出替代本轮退出码。
+
+```sh
+set -e
+rustc -vV
+cargo -V
+brush="$HOME/Projects/brush"
+rev=f0c682ccd370c4d1b7fa6ef60c02531587de82d2
+git -C "$brush" ls-tree -rl "$rev" -- crates/lpips crates/brush-bench-test/test_cases apps/brush-c/tests/data
+git -C "$brush" show "${rev}:crates/lpips/burn_mapped.bpk" | shasum -a 256
+git -C "$brush" grep -nE 'lpips|include_bytes!|CastF16' "$rev" -- crates/brush-train/Cargo.toml crates/brush-train/src/train.rs crates/lpips/src/lib.rs crates/lpips-convert/src/main.rs
+python3 -B tools/check_deps.py --brush "$HOME/Projects/brush" --output target/deps
+cmp target/deps/snapshot-1.jsonl target/deps/snapshot-2.jsonl
+python3 -B tools/test_check_deps.py
+python3 -B tools/check_upstream.py
+python3 -B tools/test_check_upstream.py
+python3 -B tools/check_admission.py --purpose internal --sample mock-11
+python3 -B tools/test_check_admission.py
+cargo test --workspace --locked --offline --target aarch64-apple-darwin
+cargo fmt --all -- --check
+git diff --check 3c570706a36bb0c31dec68f6d0f801e6133261ba HEAD
+```
+
+- 正控和控制套件应退出 0。准入脚本固定 --locked --offline --workspace 和目标，实际执行表中四组编译，test 仅到 --no-run。另按 [S3 复验](upstream.md#离线复验)执行原生门禁。未知用途、样例或证据缺失均拒绝。可单独以 `--purpose bundle` 或 `--sample garden.ply` 验证退出 1。控制套件还在临时副本注入缺失依据、额外样例和三个禁用包，并检查别名、目标漂移、缺失制品和带前后缀的原始权重阳性样本。临时样本随测试删除。
+- target/admission 保存 inputs 和 brush 的逐文件 SHA-256、licenses、两份 tree、原始 cargo JSONL 与 units 快照。清单锁定根清单、工具链、apps、crates、tests、benchmarks 和本地 .cargo 输入（忽略 .DS_Store）。tree 仅替换工作树绝对路径为 $ROOT。units 逐条取 Cargo 实际包名、版本、目标类型与名称、测试标志及排序后的特性，保留重复编译单元。JSONL 按行内容对应的元组排序，使用 Python 标准 json.dumps 和 LF。变更后先对照旧快照和依据再评审摘要，禁止自动采纳新值。
+- 以受信的工具链、Cargo 配置、缓存和未改动的复验环境为前提。扫描 Cargo 报告的文件全段，包括资源区，检查完整连续原载荷。无法由此排除压缩、重编码、拆分或未知权重。未生成安装包。逐目标发布义务、二进制与安装包解包复核留给 P0-E3，任何含未准依赖或载荷的组合仍暂停。

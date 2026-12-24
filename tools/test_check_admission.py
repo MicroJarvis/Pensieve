@@ -1,0 +1,122 @@
+"""S4 controls. Change only temporary copies, never the workspace or upstream."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import check_admission as gate
+
+
+class AdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = gate.read_toml(gate.POLICY)
+
+    def check(self):
+        gate.check_policy(self.policy, "mock-11", "internal")
+
+    def test_reviewed_sample_and_lock(self):
+        self.check()
+        lock = gate.read_toml(gate.ROOT / "Cargo.lock")
+        gate.check_names({p["name"] for p in lock["package"]})
+
+    def test_internal_only(self):
+        for purpose in ("bundle", "train", "unknown"):
+            with self.subTest(purpose=purpose), self.assertRaisesRegex(ValueError, "denied"):
+                gate.check_policy(self.policy, "mock-11", purpose)
+        self.policy["sample"]["bundle"] = True
+        with self.assertRaisesRegex(ValueError, "sample requires"):
+            self.check()
+
+    def test_target_and_scope(self):
+        for field, value in [("target", "wasm32-unknown-unknown"), ("units", {"release": ""}),
+                             ("brush", [*gate.BRUSH, "brush-train"])]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "unreviewed"):
+                gate.check_policy(self.policy | {field: value}, "mock-11", "internal")
+
+    def test_exclusions_cannot_self_approve(self):
+        for name, item in self.policy["excluded"].items():
+            for purpose in ("internal", "bundle"):
+                item[purpose] = True
+                with self.subTest(name=name, purpose=purpose), self.assertRaisesRegex(ValueError, name):
+                    self.check()
+                item[purpose] = False
+
+    def test_missing_or_changed_evidence(self):
+        for field, value in [("basis", ""), ("basis", "public"), ("source", "garden.ply"),
+                             ("sha256", "0" * 64), ("internal", "train")]:
+            fixture = self.policy["sample"] | {field: value}
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "sample"):
+                gate.check_policy(self.policy | {"sample": fixture}, "mock-11", "internal")
+        with self.assertRaisesRegex(ValueError, "license evidence"):
+            list(gate.licenses([dict(name="fixture", source="git", license=None, license_file=None)]))
+
+    def test_compiled_identity_not_alias(self):
+        for name in gate.FORBIDDEN:
+            artifact = dict(reason="compiler-artifact", package_id="id", features=[],
+                            target=dict(name="renamed", kind=["lib"]), profile=dict(test=True),
+                            filenames=["renamed.rlib"], executable=None)
+            packages = {"id": dict(name=name, version="1.0.0")}
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "weight dependency.*" + name):
+                gate.compiled_units([artifact], packages)
+
+    def test_reference_payload_detection(self):
+        brush = next(p for p in gate.metadata()["packages"] if p["name"] == "brush-render")
+        raw = (Path(brush["manifest_path"]).parents[2] / gate.WEIGHT).read_bytes()
+        with self.assertRaisesRegex(ValueError, "invalid LPIPS"):
+            gate.verify_payload(raw[:-1])
+        payload = gate.verify_payload(raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "anonymous.bin"
+            path.write_bytes(b"no embedded weights")
+            gate.check_artifact(path, payload)
+            path.write_bytes(b"prefix" + payload + b"suffix")
+            with self.assertRaisesRegex(ValueError, "embedded LPIPS"):
+                gate.check_artifact(path, payload)
+            print(f"detected unaligned {len(payload)} bytes {gate.digest(raw)}", flush=True)
+
+    def test_missing_test_executable(self):
+        artifact = dict(reason="compiler-artifact", package_id="id", features=[],
+                        target=dict(name="substitution", kind=["test"]), profile=dict(test=True),
+                        filenames=["fixture.rmeta"], executable=None)
+        packages = {"id": dict(name="pensieve-brush", version="0.1.0")}
+        with self.assertRaisesRegex(ValueError, "missing test executable"):
+            gate.compiled_units([artifact], packages, require_executables=True)
+
+    def test_cli_preflight_fails_before_compilation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ("apps", "crates", "tests", "benchmarks", "tools", "docs"):
+                shutil.copytree(gate.ROOT / folder, root / folder)
+            for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+                shutil.copy(gate.ROOT / name, root / name)
+
+            def denied(reason, *args):
+                cmd = [sys.executable, "-B", "tools/check_admission.py", *args]
+                result = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                print(*cmd, f"exit={result.returncode}", result.stderr.strip(), flush=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn("+ cargo", result.stdout)
+
+            denied("not cleared", "--sample", "garden.ply")
+            denied("denied", "--purpose", "bundle")
+            source = gate.POLICY.read_text()
+            policy = root / "docs/build-admission.toml"
+            policy.write_text(source.replace('basis = "project-inline-integers"', ""))
+            denied("sample requires local provenance")
+            policy.write_text(source)
+            extra = root / "tests/datasets/unknown"
+            extra.write_bytes(b"unreviewed fixture")
+            denied("unreviewed workspace inputs or samples")
+            extra.unlink()
+            for name in sorted(gate.FORBIDDEN):
+                with self.subTest(name=name):
+                    (root / "Cargo.lock").write_text((gate.ROOT / "Cargo.lock").read_text()
+                                                    + f'\n[[package]]\nname = "{name}"\nversion = "1.0.0"\n')
+                    denied("weight dependency: ['" + name + "']")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

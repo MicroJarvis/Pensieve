@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""P0-E1-S4 internal validation only. Never load a dataset or run a test binary."""
+import argparse
+from hashlib import sha256
+import json
+import mmap
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from check_deps import CRATES, GIT, ROOT, check_manifest, check_packages, metadata, read_toml, require
+from check_upstream import LEDGER, check_boundary, check_ledger
+
+POLICY = ROOT / "docs/build-admission.toml"
+OUTPUT = ROOT / "target/admission"
+TARGET = "aarch64-apple-darwin"
+BRUSH = {"brush-cube", "brush-render", "brush-scan", "brush-sort"}
+FORBIDDEN = {"brush-train", "lpips", "lpips-convert"}
+SAMPLE = "crates/pensieve-brush/tests/substitution.rs"
+WEIGHT = "crates/lpips/burn_mapped.bpk"
+WEIGHT_SHA = "ff80f1f56a24c6021d1e82b9957f92ee9a28d1b2fef4198e8ad1eedfbb93c252"
+MODES = {
+    "check": ["check"],
+    "all": ["check", "--all-targets"],
+    "test": ["test", "--no-run"],
+    "clippy": ["clippy", "--all-targets"],
+}
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def snapshot(path, rows):
+    text = "".join(json.dumps(row, sort_keys=True) + "\n" for row in sorted(rows))
+    path.write_text(text, encoding="utf-8")
+    return digest(text.encode())
+
+
+def check_policy(policy, sample, purpose):
+    require(purpose == "internal" and policy["bundle"] is False, "distribution or unknown use denied")
+    require(policy["target"] == TARGET and policy["units"].keys() == MODES.keys(),
+            "unreviewed target or build combination")
+    require(sorted(policy["brush"]) == sorted(BRUSH) and policy["revision"] == GIT["brush"][1],
+            "unreviewed Brush dependency")
+    require(policy["code"]["internal"] == "workspace-checks" and policy["code"]["bundle"] is False,
+            "code not cleared for this scope")
+    packed = policy["excluded"]["conversion"]
+    require((packed["artifact"], packed["bytes"], packed["sha256"]) == (WEIGHT, 29435648, WEIGHT_SHA),
+            "incorrect LPIPS reference identity")
+    require(policy["excluded"].keys() == {"trainer", "vgg", "lpips", "conversion", "images",
+                                          "reference", "dataset", "garden", "mushroom"},
+            "incomplete exclusion register")
+    for name, item in policy["excluded"].items():
+        require(item["internal"] is False and item["bundle"] is False and item["source"].strip()
+                and item["reason"].strip(), f"{name}: unapproved input or missing exclusion evidence")
+    fixture = policy["sample"]
+    require(sample == "mock-11" and fixture["id"] == sample, f"sample {sample!r} not cleared")
+    require(fixture["internal"] == "substitution" and fixture["bundle"] is False
+            and fixture.get("basis") == "project-inline-integers" and fixture["source"] == SAMPLE,
+            "sample requires local provenance and substitution-only approval")
+    require(digest((ROOT / SAMPLE).read_bytes()) == fixture["sha256"], "sample content changed")
+
+
+def check_names(names):
+    banned = FORBIDDEN.intersection(names)
+    require(not banned, f"unapproved weight dependency: {sorted(banned)}")
+    require({n for n in names if n.startswith("brush-")} == BRUSH, "Brush package set changed")
+
+
+def local_inputs(root):
+    # Include untracked build inputs and fixtures, including newly discovered Cargo targets.
+    paths = [root / "Cargo.toml", root / "rust-toolchain.toml"]
+    for folder in ("apps", "crates", "tests", "benchmarks", ".cargo"):
+        directory = root / folder
+        require(not directory.is_symlink(), f"unexpected symlink: {directory}")
+        for path in directory.rglob("*"):
+            require(not path.is_symlink(), f"unexpected symlink: {path}")
+            if not path.is_dir() and path.name != ".DS_Store":
+                require(path.is_file(), f"unexpected input: {path}")
+                paths.append(path)
+    return [(str(p.relative_to(root)), digest(p.read_bytes())) for p in paths]
+
+
+def licenses(packages):
+    for p in packages:
+        if not p["source"]:
+            continue
+        basis = p["license"]
+        if not basis and p["license_file"]:
+            path = Path(p["manifest_path"]).parent / p["license_file"]
+            basis = f'{p["license_file"]} sha256={digest(path.read_bytes())}'
+        require(basis, f'{p["name"]}: missing code license evidence')
+        yield p["name"], p["version"], p["source"], basis
+
+
+def verify_payload(data):
+    require(len(data) == 29435648 and digest(data) == WEIGHT_SHA, "invalid LPIPS reference bytes")
+    return data
+
+
+def check_artifact(path, payload):
+    # Scan complete files, including resource sections. No assumption about filename or alignment.
+    with path.open("rb") as file:
+        size = path.stat().st_size
+        # Cargo check produces empty metadata for binary/test targets.
+        require(size > 0 or path.suffix == ".rmeta", f"empty artifact: {path}")
+        if size >= len(payload):
+            with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                require(data.find(payload) < 0, f"embedded LPIPS payload: {path}")
+
+
+def preflight(policy):
+    lock = read_toml(ROOT / "Cargo.lock")["package"]
+    check_names({p["name"] for p in lock})
+    check_packages(lock, locked=True)
+    check_manifest(read_toml(ROOT / "Cargo.toml"))
+    ledger = read_toml(LEDGER)
+    check_ledger(ledger)
+    require(ledger["head"] == policy["revision"], "unreviewed Brush maintenance revision")
+    require(digest((ROOT / "Cargo.lock").read_bytes()) == policy["lock_sha256"], "lock changed")
+    inputs = snapshot(OUTPUT / "inputs.jsonl", local_inputs(ROOT))
+    require(inputs == policy["inputs_sha256"], f"unreviewed workspace inputs or samples: {inputs}")
+    rust = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True).splitlines()
+    require(f"host: {TARGET}" in rust and "release: 1.100.0" in rust, "unreviewed host or compiler")
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"):
+        require(not os.environ.get(key), f"unreviewed compiler flags: {key}")
+    graph = metadata()
+    check_boundary(graph, lock)
+    packages = {p["id"]: p for p in graph["packages"]}
+    required = BRUSH | CRATES.keys() | {"burn", "cubecl", "cubek", "wgpu", "naga"}
+    declarations = {p["name"]: p["license"] for p in packages.values() if p["name"] in required}
+    require(declarations.keys() == required and declarations == policy["code"]["declarations"],
+            "missing or changed dependency license declaration")
+    basis = snapshot(OUTPUT / "licenses.jsonl", licenses(packages.values()))
+    require(basis == policy["code"]["licenses_sha256"], f"license inventory changed: {basis}")
+    brush = next(p for p in packages.values() if p["name"] == "brush-render")
+    checkout = Path(brush["manifest_path"]).parents[2]
+    require(digest((checkout / "LICENSE").read_bytes()) == policy["code"]["apache_sha256"],
+            "Brush license mismatch")
+    sources = [(str(p.relative_to(checkout)), digest(p.read_bytes()))
+               for name in BRUSH for p in (checkout / "crates" / name).rglob("*") if p.is_file()]
+    actual = snapshot(OUTPUT / "brush.jsonl", sources)
+    require(actual == policy["code"]["sources_sha256"], f"unreviewed Brush sources: {actual}")
+    payload = verify_payload((checkout / WEIGHT).read_bytes())
+    print(f"OK: lock, workspace inputs, licenses, Brush reference {WEIGHT} {len(payload)} {WEIGHT_SHA}")
+    return packages, payload
+
+
+def cargo(args, log):
+    cmd = ["cargo", *args, "--locked", "--offline", "--workspace", "--target", TARGET]
+    if args[0] == "clippy":
+        cmd.extend(["--", "-D", "warnings"])
+    print("+", *cmd, flush=True)
+    with log.open("wb") as out:
+        result = subprocess.run(cmd, cwd=ROOT, stdout=out)
+    print(f"exit={result.returncode} {log}")
+    result.check_returncode()
+
+
+def check_tree(edges, expected):
+    path = OUTPUT / f"tree-{edges}.txt"
+    cargo(["tree", "--prefix", "depth", "--edges", edges, "--format", "{p} {f}"], path)
+    actual = digest(path.read_text().replace(str(ROOT), "$ROOT").encode())
+    require(actual == expected, f"{edges} target graph or feature drift: {actual}")
+
+
+def compiled_units(messages, packages, *, require_executables=False):
+    rows, paths = [], set()
+    for message in messages:
+        if message["reason"] != "compiler-artifact":
+            continue
+        p = packages[message["package_id"]]
+        target = message["target"]
+        rows.append((p["name"], p["version"], target["kind"], target["name"],
+                     message["profile"]["test"], sorted(message["features"])))
+        require(message["filenames"], f'missing outputs for {p["name"]}')
+        if require_executables and message["profile"]["test"]:
+            require(message["executable"], f'missing test executable for {target["name"]}')
+        paths.update(map(Path, message["filenames"]))
+        if message["executable"]:
+            paths.add(Path(message["executable"]))
+    check_names({row[0] for row in rows})
+    require(paths, "no actual build output")
+    return rows, paths
+
+
+def check_build(mode, expected, packages, payload):
+    path = OUTPUT / f"cargo-{mode}.jsonl"
+    cargo([*MODES[mode], "--message-format=json"], path)
+    with path.open() as log:
+        rows, paths = compiled_units(map(json.loads, log), packages, require_executables=mode == "test")
+    actual = snapshot(OUTPUT / f"units-{mode}.jsonl", rows)
+    require(actual == expected, f"{mode}: unreviewed packages, targets or features: {actual}")
+    for artifact in sorted(paths):
+        check_artifact(artifact, payload)
+    print(f"OK: {mode} {len(rows)} units {actual}, {len(paths)} files without reference payload")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sample", default="mock-11")
+    parser.add_argument("--purpose", default="internal")
+    args = parser.parse_args()
+    policy = read_toml(POLICY)
+    check_policy(policy, args.sample, args.purpose)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    packages, payload = preflight(policy)
+    for edges in ("normal,build", "normal,build,dev"):
+        check_tree(edges, policy["trees"][edges])
+    for mode in MODES:
+        check_build(mode, policy["units"][mode], packages, payload)
+    print(f"OK: {TARGET} internal workspace checks and mock-11 only. No training or distribution.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"admission denied: {error}")
