@@ -1,2 +1,0 @@
-pin=9a24f09927944a795e7ba1bd8243a625bf419479
-Extracted exact function bodies from git show 9a24f09927944a795e7ba1bd8243a625bf419479:src/data/parsers/ColmapParser.cpp; type declarations from DatasetParser.h; model/fit support compiled unchanged from pin. Output rows: id model tier fx fy cx cy source fit_max_px d[8]; ray id px0 py0 px1 py1 px2 py2 via camhost::ray_pixel; pose.
