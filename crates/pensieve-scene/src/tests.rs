@@ -342,3 +342,61 @@ fn removing_unknown_ids_is_atomic() {
         p.remove_animation(AnimationId(99))
     });
 }
+
+#[test]
+fn local_transform_applies_scale_then_rotation_then_position() {
+    use super::LocalTransform;
+    use glam::{Mat4, Vec3};
+
+    assert_eq!(LocalTransform::default().matrix(), Mat4::IDENTITY);
+    let local = LocalTransform::from_trs([10., 20., 30.], [0., 0., 1., 1.], [2., 3., 4.])
+        .unwrap()
+        .matrix();
+    for (input, expected) in [
+        (Vec3::ZERO, [10., 20., 30.]),
+        (Vec3::X, [10., 22., 30.]),
+        (Vec3::Y, [7., 20., 30.]),
+        (Vec3::Z, [10., 20., 34.]),
+    ] {
+        assert!(
+            local
+                .transform_point3(input)
+                .abs_diff_eq(expected.into(), 1e-5)
+        );
+    }
+    for invalid in [0., f32::NAN, f32::INFINITY, f32::MAX] {
+        assert!(LocalTransform::from_trs([0.; 3], [invalid; 4], [1.; 3]).is_none());
+    }
+    let identity = [0., 0., 0., 1.];
+    assert!(LocalTransform::from_trs([f32::NAN; 3], identity, [1.; 3]).is_none());
+    assert!(LocalTransform::from_trs([0.; 3], identity, [f32::INFINITY; 3]).is_none());
+}
+
+#[test]
+fn only_instances_have_overrides_and_reused_ids_start_fresh() {
+    use super::InstanceState;
+    let mut p = project();
+    let hidden = InstanceState {
+        visible: false,
+        opacity: 25,
+        tint: [3, 4, 5],
+        ..Default::default()
+    };
+    p.set_instance(TREE, hidden).unwrap();
+    for id in [ENV, NEAR, CROP] {
+        rejected(&mut p, GraphError::ExpectedInstance(id), |p| {
+            p.set_instance(id, hidden)
+        });
+    }
+    rejected(&mut p, Missing(Node(NEW)), |p| p.set_instance(NEW, hidden));
+    rejected(&mut p, Duplicate(Node(TREE)), |p| {
+        p.add_node(TREE, node("replace", Camera, None))
+    });
+    p.reparent(TREE, None).unwrap();
+    assert_eq!(p.instance(TREE), Ok(&hidden));
+    assert_eq!(p.instance(OTHER_TREE), Ok(&InstanceState::default()));
+    let old = p.remove_node(TREE).unwrap();
+    assert_eq!(p.instance(TREE), Err(Missing(Node(TREE))));
+    p.add_node(TREE, old).unwrap();
+    assert_eq!(p.instance(TREE), Ok(&InstanceState::default()));
+}

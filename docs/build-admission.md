@@ -1,5 +1,13 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E1-S2 资产与实例（#108）
+
+相对 `a05857ea63b0fca0f70b6badf07c021e867b57c0`，锁文件增加 `pensieve-gpu → pensieve-scene` 和 `pensieve-scene → glam`。macOS 的 gpu 单测显式启用锁内 wgpu 的 metal 特性，工作区已合并该特性。复核两个清单、源码、测试、锁与两棵树，同步两个本地包的署名记录。外部包、四组编译单元和准入范围不变。
+
+在 macOS 运行 `cargo test --locked --offline -p pensieve-gpu shared_parameters_on_metal -- --nocapture`。使用自建的 14 个 FP32 数值及测试用着色器，不读模型或权重。单场景 20 个实例和双场景各 10 个实例均只创建一个 56 B 参数缓冲。每次诊断回读另计临时 56 B，比较后立即归还。无回读的退出对照单独核对总创建次数。
+
+每个在管 Project 对应一个 SceneId。实例和训练记录按 AssetId 持有引用，隐藏保留引用，图外快照和资产元数据不占用 GPU。上传和后续使用均由同一队列提交，每次完成回调持有同一受管分配。最后引用移除时若仍有待完成工作，禁止重用该 ID。设备轮询或等待后调用 `Gpu::collect_assets` 回收已完成项。测试日志中的零超时等待只有返回 Timeout 时才表明采样时 GPU 尚未完成。回调计数记录尚未收到的完成确认。
+
 ## P1-E1-S1 项目对象图（#107）
 
 相对 `9a0d6ca7b9c3b18f4f7f12e869cf0f264497a33a`，两棵树和锁文件只新增本地依赖 `pensieve-scene → pensieve-core`。工作区输入变化限两个库的 ID、对象图、测试和 scene 清单。同步 scene 的署名记录。四组编译单元、外部包、特性及准入范围不变。

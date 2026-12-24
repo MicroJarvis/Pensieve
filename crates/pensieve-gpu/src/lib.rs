@@ -9,9 +9,11 @@ use std::{
     time::Duration,
 };
 
+mod assets;
 mod layout;
 mod ledger;
 mod managed;
+pub use assets::{AssetError, AssetStatus};
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
 pub use managed::{AllocationError, Managed};
@@ -166,7 +168,10 @@ impl Handles {
 ///     gpu.register_scalar(raw, 0);
 /// }
 /// ```
-pub struct Gpu(&'static Handles);
+pub struct Gpu {
+    handles: &'static Handles,
+    assets: assets::AssetManager,
+}
 
 static OWNER: OnceLock<(Handles, AllocationLedger)> = OnceLock::new();
 
@@ -183,7 +188,10 @@ impl Gpu {
         let (owner, _) = OWNER.get().unwrap();
         owner.record("init registered GPU");
         eprintln!("adapter_info={:?}", owner.adapter().get_info());
-        Ok(Self(owner))
+        Ok(Self {
+            handles: owner,
+            assets: Default::default(),
+        })
     }
 
     pub fn ledger(&self) -> &AllocationLedger {
@@ -195,6 +203,6 @@ impl Gpu {
     }
 
     pub fn handles(&self) -> &Handles {
-        self.0
+        self.handles
     }
 }

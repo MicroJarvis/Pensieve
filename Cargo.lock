@@ -5419,6 +5419,7 @@ name = "pensieve-gpu"
 version = "0.1.0"
 dependencies = [
  "naga",
+ "pensieve-scene",
  "pollster",
  "wgpu",
 ]
@@ -5439,6 +5440,7 @@ version = "0.1.0"
 name = "pensieve-scene"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "pensieve-core",
 ]
 

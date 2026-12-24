@@ -32,6 +32,8 @@
 
 use std::collections::BTreeMap;
 
+mod instance;
+pub use instance::{InstanceState, LocalTransform};
 pub use pensieve_core::{AnimationId, AssetId, DatasetId, SceneId, SceneNodeId, TrainingRunId};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,6 +90,7 @@ pub enum GraphError {
     Missing(ObjectId),
     ExpectedGroup(SceneNodeId),
     ExpectedCamera(SceneNodeId),
+    ExpectedInstance(SceneNodeId),
     SelfParent(SceneNodeId),
     Cycle {
         node: SceneNodeId,
@@ -114,6 +117,7 @@ pub struct Project {
     datasets: BTreeMap<DatasetId, Dataset>,
     assets: BTreeMap<AssetId, Asset>,
     nodes: BTreeMap<SceneNodeId, SceneNode>,
+    instances: BTreeMap<SceneNodeId, InstanceState>,
     training_runs: BTreeMap<TrainingRunId, TrainingRun>,
     animations: BTreeMap<AnimationId, Animation>,
 }
@@ -125,6 +129,7 @@ impl Project {
             datasets: BTreeMap::new(),
             assets: BTreeMap::new(),
             nodes: BTreeMap::new(),
+            instances: BTreeMap::new(),
             training_runs: BTreeMap::new(),
             animations: BTreeMap::new(),
         }
@@ -144,6 +149,37 @@ impl Project {
 
     pub fn nodes(&self) -> &BTreeMap<SceneNodeId, SceneNode> {
         &self.nodes
+    }
+
+    pub fn instance(&self, id: SceneNodeId) -> Result<&InstanceState, GraphError> {
+        self.require_node(id)?;
+        self.instances
+            .get(&id)
+            .ok_or(GraphError::ExpectedInstance(id))
+    }
+
+    pub fn set_instance(
+        &mut self,
+        id: SceneNodeId,
+        state: InstanceState,
+    ) -> Result<(), GraphError> {
+        self.require_node(id)?;
+        *self
+            .instances
+            .get_mut(&id)
+            .ok_or(GraphError::ExpectedInstance(id))? = state;
+        Ok(())
+    }
+
+    /// Asset records are metadata. Only instance edges and training runs pin parameters.
+    pub fn referenced_assets(&self) -> impl Iterator<Item = AssetId> + '_ {
+        self.nodes
+            .values()
+            .filter_map(|node| match node.kind {
+                NodeKind::Instance(asset) => Some(asset),
+                _ => None,
+            })
+            .chain(self.training_runs.values().map(|run| run.asset))
     }
 
     pub fn training_runs(&self) -> &BTreeMap<TrainingRunId, TrainingRun> {
@@ -236,6 +272,7 @@ impl Project {
         self.check_parent(id, node.parent)?;
         if let NodeKind::Instance(asset) = node.kind {
             self.require_asset(asset)?;
+            self.instances.insert(id, InstanceState::default());
         }
         self.nodes.insert(id, node);
         Ok(())
@@ -343,7 +380,9 @@ impl Project {
                 by: ObjectId::Animation(animation),
             });
         }
-        self.nodes.remove(&id).ok_or(GraphError::Missing(target))
+        let node = self.nodes.remove(&id).ok_or(GraphError::Missing(target))?;
+        self.instances.remove(&id);
+        Ok(node)
     }
 
     pub fn remove_training_run(&mut self, id: TrainingRunId) -> Result<TrainingRun, GraphError> {

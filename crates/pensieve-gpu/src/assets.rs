@@ -1,0 +1,285 @@
+//! Device-local parameters and the live project graphs that reference them.
+//! The unique Gpu owns the only manager. Detached Project snapshots are CPU data.
+use crate::{AllocationError, Gpu, Managed};
+use pensieve_scene::{
+    AssetId, DatasetId, GraphError, InstanceState, NodeKind, Project, SceneId, SceneNode,
+    SceneNodeId, TrainingRunId,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, SubmissionIndex};
+
+#[derive(Debug)]
+pub enum AssetError {
+    Duplicate(AssetId),
+    Missing(AssetId),
+    Retiring(AssetId),
+    Referenced(AssetId),
+    InvalidSize(u64),
+    Allocation(AllocationError),
+    Map(wgpu::MapRangeError),
+    DuplicateScene(SceneId),
+    MissingScene(SceneId),
+    Graph(GraphError),
+}
+
+impl std::fmt::Display for AssetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "asset manager error: {self:?}")
+    }
+}
+
+impl std::error::Error for AssetError {}
+
+impl From<GraphError> for AssetError {
+    fn from(error: GraphError) -> Self {
+        Self::Graph(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AssetStatus {
+    pub bytes: u64,
+    pub references: usize,
+    pub retiring: bool,
+    /// Submissions whose completion callback has not yet released its hold.
+    pub pending: usize,
+}
+
+struct Parameters {
+    buffer: Arc<Managed<Buffer>>,
+    retiring: bool,
+}
+
+impl Parameters {
+    fn pending(&self) -> usize {
+        // The manager owns one strong reference. No raw handle or Arc escapes.
+        Arc::strong_count(&self.buffer) - 1
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AssetManager {
+    scenes: BTreeMap<SceneId, Project>,
+    parameters: BTreeMap<AssetId, Parameters>,
+}
+
+impl AssetManager {
+    fn live(&self, id: AssetId) -> Result<&Parameters, AssetError> {
+        match self.parameters.get(&id) {
+            None => Err(AssetError::Missing(id)),
+            Some(p) if p.retiring => Err(AssetError::Retiring(id)),
+            Some(p) => Ok(p),
+        }
+    }
+
+    // Derive the count from both kinds of edge. Visibility never affects ownership.
+    fn references(&self, id: AssetId) -> usize {
+        self.scenes
+            .values()
+            .flat_map(Project::referenced_assets)
+            .filter(|&asset| asset == id)
+            .count()
+    }
+
+    fn scene_mut(&mut self, id: SceneId) -> Result<&mut Project, AssetError> {
+        self.scenes.get_mut(&id).ok_or(AssetError::MissingScene(id))
+    }
+
+    fn retire_if_unused(&mut self, id: AssetId) {
+        if self.references(id) == 0 {
+            let parameters = self.parameters.get_mut(&id).expect("validated live edge");
+            if parameters.pending() == 0 {
+                self.parameters.remove(&id);
+            } else {
+                parameters.retiring = true;
+            }
+        }
+    }
+}
+
+impl Gpu {
+    /// Upload one nonempty, word-aligned parameter block. A fresh upload with no
+    /// edges stays available for first use until explicitly released.
+    pub fn upload_asset(
+        &mut self,
+        id: AssetId,
+        data: &[u8],
+    ) -> Result<SubmissionIndex, AssetError> {
+        if self.assets.parameters.contains_key(&id) {
+            return Err(AssetError::Duplicate(id));
+        }
+        let size = data.len() as u64;
+        if size == 0 || !size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+            return Err(AssetError::InvalidSize(size));
+        }
+        let buffer = self
+            .create_buffer(&BufferDescriptor {
+                label: Some("Pensieve asset parameters"),
+                size,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+            .map_err(AssetError::Allocation)?;
+        buffer
+            .resource()
+            .get_mapped_range_mut(..)
+            .map_err(AssetError::Map)?
+            .copy_from_slice(data);
+        buffer.resource().unmap();
+        let parameters = Parameters {
+            buffer: Arc::new(buffer),
+            retiring: false,
+        };
+        let index = self.submit_parameters(&parameters, |_, _| {});
+        self.assets.parameters.insert(id, parameters);
+        Ok(index)
+    }
+
+    // All parameter users, including the initial queued write, must submit here.
+    // Keep encoding private: even &Buffer would let a client clone or destroy it.
+    // Each completion owns a separate hold, including if Gpu itself is dropped.
+    fn submit_parameters(
+        &self,
+        parameters: &Parameters,
+        encode: impl FnOnce(&Buffer, &mut CommandEncoder),
+    ) -> SubmissionIndex {
+        let mut encoder = self
+            .handles()
+            .device()
+            .create_command_encoder(&Default::default());
+        encode(parameters.buffer.resource(), &mut encoder);
+        let hold = Arc::clone(&parameters.buffer);
+        encoder.on_submitted_work_done(move || drop(hold));
+        self.handles().queue().submit([encoder.finish()])
+    }
+
+    pub fn asset_status(&self, id: AssetId) -> Result<AssetStatus, AssetError> {
+        let p = self
+            .assets
+            .parameters
+            .get(&id)
+            .ok_or(AssetError::Missing(id))?;
+        Ok(AssetStatus {
+            bytes: p.buffer.resource().size(),
+            references: self.assets.references(id),
+            retiring: p.retiring,
+            pending: p.pending(),
+        })
+    }
+
+    pub fn release_asset(&mut self, id: AssetId) -> Result<(), AssetError> {
+        self.assets.live(id)?;
+        if self.assets.references(id) != 0 {
+            return Err(AssetError::Referenced(id));
+        }
+        self.assets.retire_if_unused(id);
+        Ok(())
+    }
+
+    /// Call after polling or waiting on the registered device. A failed wait or
+    /// unrelated submission cannot release an outstanding completion's hold.
+    pub fn collect_assets(&mut self) -> usize {
+        let before = self.assets.parameters.len();
+        self.assets
+            .parameters
+            .retain(|_, p| !p.retiring || p.pending() != 0);
+        before - self.assets.parameters.len()
+    }
+
+    /// Admit a complete project atomically, including existing runs and instances.
+    pub fn add_scene(&mut self, project: Project) -> Result<(), AssetError> {
+        let id = project.scene_id();
+        if self.assets.scenes.contains_key(&id) {
+            return Err(AssetError::DuplicateScene(id));
+        }
+        for asset in project.referenced_assets() {
+            self.assets.live(asset)?;
+        }
+        self.assets.scenes.insert(id, project);
+        Ok(())
+    }
+
+    pub fn scene(&self, id: SceneId) -> Result<&Project, AssetError> {
+        self.assets
+            .scenes
+            .get(&id)
+            .ok_or(AssetError::MissingScene(id))
+    }
+
+    pub fn remove_scene(&mut self, id: SceneId) -> Result<Project, AssetError> {
+        let scene = self
+            .assets
+            .scenes
+            .remove(&id)
+            .ok_or(AssetError::MissingScene(id))?;
+        for asset in scene.referenced_assets().collect::<BTreeSet<_>>() {
+            self.assets.retire_if_unused(asset);
+        }
+        Ok(scene)
+    }
+
+    pub fn add_node(
+        &mut self,
+        scene: SceneId,
+        id: SceneNodeId,
+        node: SceneNode,
+    ) -> Result<(), AssetError> {
+        if let NodeKind::Instance(asset) = node.kind {
+            self.assets.live(asset)?;
+        }
+        self.assets.scene_mut(scene)?.add_node(id, node)?;
+        Ok(())
+    }
+
+    pub fn set_instance(
+        &mut self,
+        scene: SceneId,
+        id: SceneNodeId,
+        state: InstanceState,
+    ) -> Result<(), AssetError> {
+        self.assets.scene_mut(scene)?.set_instance(id, state)?;
+        Ok(())
+    }
+
+    pub fn remove_node(
+        &mut self,
+        scene: SceneId,
+        id: SceneNodeId,
+    ) -> Result<SceneNode, AssetError> {
+        let node = self.assets.scene_mut(scene)?.remove_node(id)?;
+        if let NodeKind::Instance(asset) = node.kind {
+            self.assets.retire_if_unused(asset);
+        }
+        Ok(node)
+    }
+
+    pub fn add_training_run(
+        &mut self,
+        scene: SceneId,
+        id: TrainingRunId,
+        dataset: DatasetId,
+        asset: AssetId,
+    ) -> Result<(), AssetError> {
+        self.assets.live(asset)?;
+        self.assets
+            .scene_mut(scene)?
+            .add_training_run(id, dataset, asset)?;
+        Ok(())
+    }
+
+    pub fn remove_training_run(
+        &mut self,
+        scene: SceneId,
+        id: TrainingRunId,
+    ) -> Result<(), AssetError> {
+        let run = self.assets.scene_mut(scene)?.remove_training_run(id)?;
+        self.assets.retire_if_unused(run.asset);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod metal;
