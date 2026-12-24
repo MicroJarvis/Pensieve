@@ -5390,6 +5390,8 @@ dependencies = [
  "glam",
  "naga",
  "pensieve-engine",
+ "pensieve-gpu",
+ "serde_json",
  "wgpu",
 ]
 
@@ -5436,6 +5438,14 @@ version = "0.1.0"
 [[package]]
 name = "pensieve-studio"
 version = "0.1.0"
+dependencies = [
+ "eframe",
+ "log",
+ "pensieve-brush",
+ "pensieve-engine",
+ "pensieve-gpu",
+ "pollster",
+]
 
 [[package]]
 name = "pensieve-ui"

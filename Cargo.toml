@@ -23,6 +23,11 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+pensieve-gpu = { path = "crates/pensieve-gpu" }
+pensieve-brush = { path = "crates/pensieve-brush" }
+log = "=0.4.34"
+pollster = "=1.0.1"
+serde_json = "=1.0.157"
 pensieve-core = { path = "crates/pensieve-core" }
 pensieve-engine = { path = "crates/pensieve-engine" }
 

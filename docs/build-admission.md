@@ -1,5 +1,30 @@
 # P0-E1-S4 验证构建准入
 
+## P0-E2-S1 同设备复验（#96）
+
+基线 `98348f1ca9eaafbdb4cfd7e13f5455bccd4eb443`。以下检查仍限内部工作区，沿用 S4 的主机、工具链和默认特性。未增加获准样例，`mock-11` 仍仅用于替换测试。Studio 的设备自检直接对整数常量 11 求平方，精确预期为 121。它不读样本文件，不加载权重，不训练模型。未放行发布或分发。
+
+相对下文 S4 历史记录，锁文件只变动两个本地包的边。Studio 引用 eframe 和三个项目库，测试使用 log 和 pollster。适配器引用 gpu，并通过 serde_json 解码 Brush 未重导出的 Burn 类型标签。三项 registry 库已在原锁与许可清单中。gpu 显式请求原已合并的 wgsl。外部编译单元和特性不变，新增单元均来自 Studio 库、二进制和 Metal 测试。清单只更新锁、工作区输入、两棵树及四组编译摘要。指定目标 check、all、test、clippy 四组分别为 592/666、611/685、610/1096、611/685（单元/文件）。
+
+先执行下文离线重放。普通 `cargo test` 会输出 SKIP，不能作为 GPU 证据。在有图形会话的 Mac 上，从本轮已通过扫描的 test 产物启动三个独立进程，保留标准错误和退出码。
+
+```sh
+set -e
+python3 -B tools/check_admission.py --purpose internal --sample mock-11
+probe=$(python3 -c 'import json
+p, = [m["executable"] for m in map(json.loads, open("target/admission/cargo-test.jsonl")) if m.get("target", {}).get("name") == "metal" and m.get("executable")]
+print(p)')
+for mode in positive device queue; do
+  PENSIEVE_METAL="$mode" "$probe" > "target/metal-$mode.log" 2>&1
+done
+```
+
+1. 正控要求一次设备请求。eframe 的 CreationContext 提供 RenderState。登记器用 wgpu 的相等比较核对 Instance、Adapter、Device、Queue，拒绝重复登记。哈希只作进程内分类标签。CubeCL 仅导入这组句柄，检查 Existing 设备、服务和 Burn CubeTensor。训练侧整数核调度后回读 4 字节核对结果。预览直接绑定同一分配，提交三角形绘制后等待对应序号，再释放借用。egui 注册同一张 3×5 RGBA8 纹理的视图。实际渲染通道上的完成回调触发后才能通过。
+2. 对照原始 wgpu-core 日志复查 dispatch、draw、用户纹理绑定和 draw_indexed 后各自成功的提交序号。单帧串行检查只归类含对应命令的提交。若窗口持续 Occluded，测试使用同一 RenderState 和 Studio UI 向离屏附件实绘，记录 `present=false`。要复验交换链呈现，保持窗口可见并确认没有走离屏路径。
+3. 两项负控均在原适配器上额外请求真实设备和队列，单独替换其中一个字段。预期分别出现 `GPU registration rejected: Device`、`GPU registration rejected: Queue`，原绑定继续有效。只有捕获预期拒绝并完成原路径，测试才返回 0。
+
+## S4 原始记录（#95）
+
 2026-12-25 按[共用验收协议](story-points.md#共用验收协议与本地依据)核对 #95，基线为 Pensieve `3c570706a36bb0c31dec68f6d0f801e6133261ba`。本次沿用 S2 锁和 S3 骨架。**仅放行下表内部检查及项目内直接构造的整数夹具。真实训练、外部样例、权重加载和随包分发均暂停。** [结构化清单](build-admission.toml)中的 false 表示本次无准入决定，不判断权利人是否永久禁止。项目内部测试任务与代码许可提供本次依据，未取得额外书面许可。独立审核按提交另记。
 
 ## 可运行范围

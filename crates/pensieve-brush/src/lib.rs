@@ -13,13 +13,20 @@ const _: fn(brush_render::camera::Camera) -> glam::Vec3 = |camera| camera.positi
 
 /// Assemble the validation build without creating a GPU or loading training weights.
 pub fn engine() -> Engine {
-    Engine::new(BrushBackend)
+    Engine::new(BrushBackend { device: None })
 }
 
-struct BrushBackend;
+struct BrushBackend {
+    device: Option<brush_cube::CubeDevice>,
+}
 
 impl DevicePort for BrushBackend {
     fn device(&self) -> Result<DeviceId, EngineError> {
+        if let Some(brush_cube::CubeDevice::Wgpu(d)) = &self.device
+            && let cubecl::wgpu::WgpuDeviceKind::Existing(index) = d.kind
+        {
+            return Ok(DeviceId(index.into()));
+        }
         Err(EngineError::Unavailable(Operation::Device))
     }
 }
@@ -35,3 +42,6 @@ impl RenderEngine for BrushBackend {
         Err(EngineError::Unavailable(Operation::Render))
     }
 }
+
+mod compute;
+pub use compute::attach;
