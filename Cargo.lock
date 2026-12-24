@@ -5389,6 +5389,7 @@ dependencies = [
  "eframe",
  "glam",
  "naga",
+ "pensieve-engine",
  "wgpu",
 ]
 

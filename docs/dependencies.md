@@ -1,6 +1,6 @@
 # P0-E1-S2 依赖复验
 
-以 [共用验收协议](story-points.md#共用验收协议与本地依据) 和 [架构 §3](architecture.md#3-代码仓库组织) 为准。使用 rustup 的 Rust 1.100.0（含 rustfmt、Clippy）、Edition 2024、Cargo resolver 3 和 Python 3.11+ 标准库。首次解析需要获取 Git 和 registry 源。根 `Cargo.lock` 必须随源码提交，日常检查使用 `--locked`。
+以 [共用验收协议](story-points.md#共用验收协议与本地依据) 和 [架构 §3](architecture.md#3-代码仓库组织) 为准。使用 rustup 的 Rust 1.100.0（含 rustfmt、Clippy）、Edition 2024、Cargo resolver 3 和 Python 3.11+ 标准库。首次在有网络的环境执行 `cargo fetch --locked` 缓存 Git 和 registry 源，审计脚本离线运行。根 `Cargo.lock` 必须随源码提交，日常检查使用 `--locked`。
 
 ## 来源及特性
 
@@ -40,6 +40,6 @@ git status --porcelain
 ```
 
 - `--brush` 只通过 git show 读取指定提交的两份文件，逐项对照补丁和全部外部包。允许上游工作区成员成为 Git 包、分支选择器改为同一提交的 rev。无本地 Brush 时可省略该选项，仍检查独立基线和四项 registry 校验值。
-- 两次 `cargo metadata --locked --format-version 1` 应匹配锁文件，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。预期 805 个包，wgpu 和 naga 各一个。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
+- 两次 `cargo metadata --locked --offline --format-version 1` 应匹配锁文件，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。预期 805 个包，wgpu 和 naga 各一个。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
 - 正常依赖路径从 pensieve-ui 经 eframe、egui-wgpu，以及从 pensieve-brush 经 Brush、Burn、CubeCL 进入同一 wgpu 和 naga。egui 由前两个 UI 包共享。常规编译检查 UI 入口、着色器 IR、Brush 设备与相机类型。shared_types 集成测试编译从 RenderState 到 WgpuSetup 的字段赋值，检查纹理视图和 Module 类型，无需初始化设备。
 - 负控在内存副本中注入 rev 缺失、源或校验值漂移、wgpu/naga 重复版本和同版本不同源、跨层改名依赖、断边和特性缺失。在临时工作区验证缺锁和过期锁，并分别向已能编译的 pensieve-core 注入局部 unsafe 块和只含 allow(unsafe_code) 的函数。预期前者被 forbid 拒绝，后者报 E0453。测试命令仅在所有预期拒绝均成立时返回 0。

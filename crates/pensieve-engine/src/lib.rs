@@ -1,1 +1,81 @@
-//! Backend-independent engine interfaces.
+//! One session owns one backend. All identifiers are scoped to that session.
+//! No native devices, tensors or frame buffers cross these ports.
+
+use std::num::NonZeroU32;
+
+/// Logical identity of the device already bound to the session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrainingSample(pub u64);
+
+/// Identifies a completed state that the renderer can consume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModelRevision(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RenderRequest {
+    pub revision: ModelRevision,
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
+}
+
+/// Reference to a backend-owned output, without copying pixels to the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    Device,
+    Train,
+    Render,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum EngineError {
+    Unavailable(Operation),
+    UnknownRevision(ModelRevision),
+}
+
+pub trait DevicePort {
+    /// Query the current binding without allocating a device.
+    fn device(&self) -> Result<DeviceId, EngineError>;
+}
+
+pub trait TrainingEngine {
+    fn train_step(&mut self, sample: TrainingSample) -> Result<ModelRevision, EngineError>;
+}
+
+pub trait RenderEngine {
+    fn render(&mut self, request: RenderRequest) -> Result<FrameId, EngineError>;
+}
+
+trait Backend: DevicePort + TrainingEngine + RenderEngine {}
+impl<T: DevicePort + TrainingEngine + RenderEngine> Backend for T {}
+
+/// The composition root supplies all three ports on the same object.
+pub struct Engine {
+    backend: Box<dyn Backend>,
+}
+
+impl Engine {
+    pub fn new(backend: impl DevicePort + TrainingEngine + RenderEngine + 'static) -> Self {
+        Self {
+            backend: Box::new(backend),
+        }
+    }
+
+    pub fn device(&self) -> Result<DeviceId, EngineError> {
+        self.backend.device()
+    }
+
+    pub fn train_step(&mut self, sample: TrainingSample) -> Result<ModelRevision, EngineError> {
+        self.backend.train_step(sample)
+    }
+
+    pub fn render(&mut self, request: RenderRequest) -> Result<FrameId, EngineError> {
+        self.backend.render(request)
+    }
+}

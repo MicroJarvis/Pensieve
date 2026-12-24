@@ -198,7 +198,7 @@ def check_graph(data, lock):
 
 
 def metadata():
-    cmd = ["cargo", "metadata", "--locked", "--format-version", "1"]
+    cmd = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"]
     print("+", *cmd, flush=True)
     return json.loads(subprocess.check_output(cmd, cwd=ROOT))
 

@@ -1,0 +1,9 @@
+# P0-E1-S3. The branch name is reserved only. No upstream branch or patch exists.
+upstream = "https://github.com/ArthurBrussee/brush"
+base = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
+branch = "pensieve/brush-maintenance"
+head = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
+rollback = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
+
+# Ordered by application, oldest first. See upstream.md for the schema.
+patches = []

@@ -7,3 +7,4 @@
 - [Architecture Design](docs/architecture.md)
 - [Story Points Breakdown](docs/story-points.md)
 - [Dependency Pins and Verification](docs/dependencies.md)
+- [Engine Boundary and Brush Maintenance](docs/upstream.md)

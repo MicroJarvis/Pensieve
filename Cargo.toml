@@ -24,6 +24,7 @@ publish = false
 
 [workspace.dependencies]
 pensieve-core = { path = "crates/pensieve-core" }
+pensieve-engine = { path = "crates/pensieve-engine" }
 
 egui = "=0.36.1"
 eframe = { version = "=0.36.1", default-features = false, features = ["wgpu", "wayland", "x11"] }
