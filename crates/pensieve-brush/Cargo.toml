@@ -21,3 +21,7 @@ naga.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-metal.workspace = true
+pollster.workspace = true

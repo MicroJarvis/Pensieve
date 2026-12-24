@@ -10,3 +10,4 @@
 - [Engine Boundary and Brush Maintenance](docs/upstream.md)
 - [Validation Build Admission](docs/build-admission.md)
 - [Dependency Attribution and Release Gate](docs/attribution.md)
+- [GPU Allocation Ledger and Metal Benchmark](docs/allocation-ledger.md)

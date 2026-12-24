@@ -12,6 +12,13 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// Import the exact eframe setup once. Exercise only the training-side
 /// arithmetic path, never an optimizer, dataset, or model.
 pub fn attach(gpu: Gpu) -> Result<(Engine, Preview), Error> {
+    attach_observed(&gpu, |_, _, _, _| {})
+}
+
+pub(crate) fn attach_observed(
+    gpu: &Gpu,
+    mut observe: impl FnMut(&str, &cubecl::client::Client, u64, Option<&Preview>),
+) -> Result<(Engine, Preview), Error> {
     let owner = gpu.handles();
     let setup = WgpuSetup {
         instance: owner.instance().clone(),
@@ -33,7 +40,14 @@ pub fn attach(gpu: Gpu) -> Result<(Engine, Preview), Error> {
     owner.record("compute begin");
     // Brush re-exports Burn's CubeTensor but not its DType. Use Burn's
     // serialized tag to preserve the sole, branch-pinned transitive Burn.
-    let tensor = create_tensor_from_slice(&[11u32], &device, serde_json::from_str(r#""U32""#)?);
+    let dtype = serde_json::from_str(r#""U32""#)?;
+    let values = [11u32];
+    // Charge the logical slice before entering CubeCL. Its backing pages can
+    // outlive the slice and are reported separately by the pool.
+    let allocation;
+    let pending = gpu.ledger().reserve(size_of_val(&values) as u64)?;
+    let tensor = create_tensor_from_slice(&values, &device, dtype);
+    allocation = pending.commit();
     if tensor.client.service_id() != client.service_id() || tensor.device != device {
         return Err("Burn tensor on unexpected service".into());
     }
@@ -54,8 +68,12 @@ pub fn attach(gpu: Gpu) -> Result<(Engine, Preview), Error> {
     }
     owner.wait(None)?;
     owner.record("compute complete 11^2=121 readback=4");
+    observe("scalar", &client, resource.size, None);
     let preview = buffer.render()?;
+    observe("preview", &client, resource.size, Some(&preview));
     drop(lease);
+    drop(allocation);
+    observe("retired_scalar", &client, 0, Some(&preview));
     Ok((
         Engine::new(BrushBackend {
             device: Some(device),

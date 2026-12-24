@@ -9,7 +9,13 @@ use std::{
     time::Duration,
 };
 
+mod layout;
+mod ledger;
+mod managed;
 mod preview;
+pub use layout::GaussianLayout;
+pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
+pub use managed::{AllocationError, Managed};
 pub use preview::Preview;
 
 /// A factory with no constructor accepting external adapters or instances.
@@ -158,17 +164,30 @@ impl Handles {
 /// One import right for the process lifetime, matching CubeCL Existing.
 pub struct Gpu(&'static Handles);
 
+static OWNER: OnceLock<(Handles, AllocationLedger)> = OnceLock::new();
+
 impl Gpu {
     pub fn register(handles: Handles) -> Result<Self, Rejection> {
-        static OWNER: OnceLock<Handles> = OnceLock::new();
-        if let Err(other) = OWNER.set(handles) {
-            OWNER.get().unwrap().verify(&other)?;
+        Self::register_with_budget(handles, Budget::default())
+    }
+
+    pub fn register_with_budget(handles: Handles, budget: Budget) -> Result<Self, Rejection> {
+        if let Err((other, _)) = OWNER.set((handles, AllocationLedger::new(budget))) {
+            OWNER.get().unwrap().0.verify(&other)?;
             return Err(Rejection::AlreadyRegistered);
         }
-        let owner = OWNER.get().unwrap();
-        owner.record("init owner=eframe");
+        let (owner, _) = OWNER.get().unwrap();
+        owner.record("init registered GPU");
         eprintln!("adapter_info={:?}", owner.adapter().get_info());
         Ok(Self(owner))
+    }
+
+    pub fn ledger(&self) -> &AllocationLedger {
+        Self::global_ledger().expect("registered GPU")
+    }
+
+    pub fn global_ledger() -> Option<&'static AllocationLedger> {
+        OWNER.get().map(|(_, ledger)| ledger)
     }
 
     pub fn handles(&self) -> &Handles {

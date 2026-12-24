@@ -1,10 +1,11 @@
-use super::{Gpu, label};
+use super::{Gpu, Managed, label};
 use wgpu::*;
 
 /// One immutable render target. Its view owns the underlying texture until
 /// the UI has unregistered it. The scalar buffer need only survive the draw.
 pub struct Preview {
     view: TextureView,
+    _target: Managed<Texture>,
 }
 
 impl Preview {
@@ -68,30 +69,18 @@ impl Drop for Scalar<'_> {
 impl Scalar<'_> {
     /// Render a full-screen triangle coloured by a single CubeCL u32. The
     /// resource lease is borrowed until the exact render submission finishes.
-    pub fn render(self) -> Result<Preview, PollError> {
+    pub fn render(self) -> Result<Preview, Box<dyn std::error::Error + Send + Sync>> {
         let gpu = self.gpu.handles();
         let buffer = self.buffer;
         let offset = self.offset;
         let device = gpu.device();
-        let texture = device.create_texture(&TextureDescriptor {
-            label: Some("device probe"),
-            size: Extent3d {
-                width: 3,
-                height: 5,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let target = self.gpu.create_target(3, 5)?;
+        let texture = target.resource();
         let view = texture.create_view(&Default::default());
-        assert_eq!(view.texture(), &texture);
+        assert_eq!(view.texture(), texture);
         eprintln!(
             "register creator=pensieve-gpu texture={:x} view={:x} size={:?} format={:?} usage={:?}",
-            label(&texture),
+            label(texture),
             label(&view),
             texture.size(),
             texture.format(),
@@ -162,6 +151,9 @@ impl Scalar<'_> {
         );
         gpu.wait(Some(index))?;
         gpu.record("render complete");
-        Ok(Preview { view })
+        Ok(Preview {
+            view,
+            _target: target,
+        })
     }
 }

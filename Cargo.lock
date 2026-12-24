@@ -5389,8 +5389,10 @@ dependencies = [
  "eframe",
  "glam",
  "naga",
+ "objc2-metal 0.3.2",
  "pensieve-engine",
  "pensieve-gpu",
+ "pollster",
  "serde_json",
  "wgpu",
 ]
@@ -5416,6 +5418,7 @@ name = "pensieve-gpu"
 version = "0.1.0"
 dependencies = [
  "naga",
+ "pollster",
  "wgpu",
 ]
 

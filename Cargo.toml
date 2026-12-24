@@ -26,6 +26,7 @@ publish = false
 pensieve-gpu = { path = "crates/pensieve-gpu" }
 pensieve-brush = { path = "crates/pensieve-brush" }
 log = "=0.4.34"
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["MTLDevice"] }
 pollster = "=1.0.1"
 serde_json = "=1.0.157"
 pensieve-core = { path = "crates/pensieve-core" }

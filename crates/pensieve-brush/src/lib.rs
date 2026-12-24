@@ -73,3 +73,7 @@ impl RenderEngine for BrushBackend {
 
 mod compute;
 pub use compute::attach;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../../../benchmarks/allocation.rs"]
+mod allocation;
