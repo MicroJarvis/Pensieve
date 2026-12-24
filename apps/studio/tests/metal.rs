@@ -1,4 +1,6 @@
-//! Explicitly opt in on a Mac with a graphical login. No mock fallback.
+//! Automatic offscreen Metal regression on macOS. Explicit modes use run_native.
+#[path = "metal/identity.rs"]
+mod identity;
 use eframe::{App, egui, egui_wgpu, wgpu};
 use pensieve_gpu::{Gpu, Rejection};
 use pensieve_studio::{Studio, handles};
@@ -7,7 +9,9 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 
-struct Trace;
+struct Trace(bool);
+static SUBMITS: AtomicUsize = AtomicUsize::new(0);
+static CHECKED: AtomicUsize = AtomicUsize::new(0);
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static COMPLETED: AtomicBool = AtomicBool::new(false);
 static OCCLUDED: AtomicBool = AtomicBool::new(false);
@@ -64,7 +68,12 @@ impl log::Log for Trace {
         if msg == "Adapter::request_device" {
             REQUESTS.fetch_add(1, SeqCst);
         }
-        eprintln!("{} {msg}", record.target());
+        if msg == "Queue::submit" {
+            SUBMITS.fetch_add(1, SeqCst);
+        }
+        if self.0 {
+            eprintln!("{} {msg}", record.target());
+        }
     }
     fn flush(&self) {}
 }
@@ -138,9 +147,14 @@ fn offscreen(studio: &mut Studio, frame: &mut eframe::Frame) {
     assert!(studio.completed() > 0);
 }
 
-struct Probe(Studio, usize);
+struct Probe(Studio, usize, Vec<identity::Case>);
 impl eframe::App for Probe {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if !self.2.is_empty() {
+            identity::check(&mut self.0, frame, &self.2);
+            CHECKED.store(self.2.len(), SeqCst);
+            self.2.clear();
+        }
         let state = frame.wgpu_render_state().unwrap();
         handles(state).wait(None).unwrap();
         if self.0.completed() == 0 && OCCLUDED.load(SeqCst) && self.1 >= 3 {
@@ -159,13 +173,54 @@ impl eframe::App for Probe {
     }
 }
 
+fn metal_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::METAL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    })
+}
+
+// Only the context and frame are fixtures. Use the real renderer, the
+// production Studio callback and three native devices, even without a GUI.
+fn headless() -> eframe::Result {
+    let state = pollster::block_on(egui_wgpu::RenderState::create(
+        &Default::default(),
+        &metal_instance(),
+        None,
+        Default::default(),
+    ))
+    .unwrap();
+    let cases = identity::cases(&state, "all");
+    assert_eq!(cases.len(), 4);
+    let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    cc.wgpu_render_state = Some(state.clone());
+    let mut frame = eframe::Frame::_new_kittest();
+    frame.wgpu_render_state = Some(state);
+    let mut studio = Studio::new(&cc).unwrap();
+    identity::check(&mut studio, &mut frame, &cases);
+    offscreen(&mut studio, &mut frame);
+    assert_eq!(REQUESTS.load(SeqCst), 3);
+    eprintln!("PASS headless Metal 4 replacement cases");
+    Ok(())
+}
+
 fn main() -> eframe::Result {
     let Ok(mode) = std::env::var("PENSIEVE_METAL") else {
-        eprintln!("SKIP Metal probe. Set PENSIEVE_METAL=positive, device or queue.");
+        if cfg!(target_os = "macos") {
+            log::set_logger(&Trace(false)).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+            return headless();
+        }
+        eprintln!("SKIP Metal regression outside macOS");
         return Ok(());
     };
-    assert!(matches!(mode.as_str(), "positive" | "device" | "queue"));
-    log::set_logger(&Trace).unwrap();
+    let (expected_cases, requests) = match mode.as_str() {
+        "positive" => (0, 1),
+        "device" | "queue" | "foreign-device" | "foreign-queue" => (1, 2),
+        "all" => (4, 3),
+        _ => panic!("unknown Metal mode {mode}"),
+    };
+    log::set_logger(&Trace(true)).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([320., 240.]),
@@ -188,38 +243,20 @@ fn main() -> eframe::Result {
             let state = cc.wgpu_render_state.as_ref().unwrap();
             assert_eq!(state.adapter.get_info().backend, wgpu::Backend::Metal);
             owner = Some(handles(state));
+            let cases = identity::cases(state, &mode);
             let studio = Studio::new(cc)?;
             assert_eq!(
                 Gpu::register(handles(state)).err(),
                 Some(Rejection::AlreadyRegistered)
             );
-            if mode != "positive" {
-                let (device, queue) =
-                    pollster::block_on(state.adapter.request_device(&Default::default()))?;
-                assert_ne!(device, state.device);
-                assert_ne!(queue, state.queue);
-                let mut candidate = handles(state);
-                let expected = if mode == "device" {
-                    candidate.device = device;
-                    Rejection::Device
-                } else {
-                    candidate.queue = queue;
-                    Rejection::Queue
-                };
-                let rejection = Gpu::register(candidate)
-                    .err()
-                    .expect("accepted a different GPU");
-                assert_eq!(rejection, expected);
-                eprintln!("negative={mode} {rejection}");
-            }
-            Ok(Box::new(Probe(studio, 0)))
+            handles(state).verify(&handles(state)).unwrap();
+            eprintln!("duplicate=AlreadyRegistered owner_clone=ok");
+            Ok(Box::new(Probe(studio, 0, cases)))
         }),
     )?;
     assert!(COMPLETED.load(SeqCst));
-    assert_eq!(
-        REQUESTS.load(SeqCst),
-        if mode == "positive" { 1 } else { 2 }
-    );
+    assert_eq!(CHECKED.load(SeqCst), expected_cases);
+    assert_eq!(REQUESTS.load(SeqCst), requests);
     let trace = SUBMISSIONS.lock().unwrap();
     assert!(
         matches!(trace.submitted.as_slice(),

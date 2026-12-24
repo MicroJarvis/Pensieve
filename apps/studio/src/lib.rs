@@ -113,11 +113,7 @@ impl egui_wgpu::CallbackTrait for Completion {
         _: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         self.owner
-            .verify(&Handles {
-                device: device.clone(),
-                queue: queue.clone(),
-                ..self.owner.clone()
-            })
+            .verify_pair(device, queue)
             .expect("egui GPU changed");
         Vec::new()
     }

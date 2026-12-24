@@ -6,15 +6,16 @@ const _: fn(naga::Module) -> wgpu::ShaderSource<'static> =
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
+    thread,
     time::Duration,
 };
 
 mod preview;
 pub use preview::Preview;
 
-/// A snapshot of the four handles from one RenderState. Native wgpu IDs are
-/// local to an Instance, so check the Instance as well as all three objects.
+/// Untrusted snapshot. The Instance and Adapter come from eframe. Neither
+/// their presence nor a matching local wgpu ID authenticates the other fields.
 #[derive(Clone)]
 pub struct Handles {
     pub instance: wgpu::Instance,
@@ -29,6 +30,8 @@ pub enum Rejection {
     Adapter,
     Device,
     Queue,
+    Unpaired,
+    PollFailed,
     AlreadyRegistered,
 }
 
@@ -39,12 +42,53 @@ impl std::fmt::Display for Rejection {
 }
 impl std::error::Error for Rejection {}
 
-// For compact, process-local log labels only. All checks use wgpu Eq.
+// For compact log labels only. Local IDs can repeat across Instances.
 fn label<T: Hash>(value: &T) -> u64 {
     let mut hash = DefaultHasher::new();
     std::any::type_name::<T>().hash(&mut hash);
     value.hash(&mut hash);
     hash.finish()
+}
+
+// Native wgpu-core fires a queue's deferred callbacks synchronously on the
+// polling thread (device/global.rs, device/life.rs). Each marker is one-shot.
+// A concurrent CubeCL poll on another thread cannot supply our proof. This
+// probe assumes serialized, non-reentrant polling on the Studio thread.
+fn witnessed_by(
+    queue: &wgpu::Queue,
+    poll: impl Fn() -> Result<(), wgpu::PollError>,
+) -> Result<bool, Rejection> {
+    // Drain earlier callbacks before arming the marker. An old callback
+    // could itself poll a different device on this very thread.
+    poll().map_err(|_| Rejection::PollFailed)?;
+    for _ in 0..3 {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        queue.on_submitted_work_done(move || {
+            let _ = sender.send(thread::current().id());
+        });
+        poll().map_err(|_| Rejection::PollFailed)?;
+        match receiver.try_recv() {
+            Ok(id) if id == thread::current().id() => return Ok(true),
+            Ok(_) => continue,
+            Err(_) => return Ok(false),
+        }
+    }
+    Err(Rejection::PollFailed)
+}
+
+fn paired(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool, Rejection> {
+    witnessed_by(queue, || wait(device, None))
+}
+
+fn wait(
+    device: &wgpu::Device,
+    submission_index: Option<wgpu::SubmissionIndex>,
+) -> Result<(), wgpu::PollError> {
+    device.poll(wgpu::PollType::Wait {
+        submission_index,
+        timeout: Some(Duration::from_secs(15)),
+    })?;
+    Ok(())
 }
 
 impl Handles {
@@ -63,27 +107,32 @@ impl Handles {
             Rejection::Instance
         } else if self.adapter != candidate.adapter {
             Rejection::Adapter
-        } else if self.device != candidate.device {
-            Rejection::Device
-        } else if self.queue != candidate.queue {
-            Rejection::Queue
         } else {
-            return Ok(());
+            return self.verify_pair(&candidate.device, &candidate.queue);
         };
         self.record("expected");
         candidate.record("rejected");
         Err(mismatch)
     }
 
+    /// Cross-check each borrowed handle against the *other* trusted handle.
+    /// Checking the candidate pair against itself would accept an entirely
+    /// different GPU. Native wgpu exposes one queue per device.
+    pub fn verify_pair(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), Rejection> {
+        if self.device != *device || !paired(device, &self.queue)? {
+            return Err(Rejection::Device);
+        }
+        if self.queue != *queue || !paired(&self.device, queue)? {
+            return Err(Rejection::Queue);
+        }
+        Ok(())
+    }
+
     pub fn wait(
         &self,
         submission_index: Option<wgpu::SubmissionIndex>,
     ) -> Result<(), wgpu::PollError> {
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index,
-            timeout: Some(Duration::from_secs(15)),
-        })?;
-        Ok(())
+        wait(&self.device, submission_index)
     }
 }
 
@@ -94,6 +143,28 @@ pub struct Gpu(&'static Handles);
 impl Gpu {
     pub fn register(handles: Handles) -> Result<Self, Rejection> {
         static OWNER: OnceLock<Handles> = OnceLock::new();
+        if let Some(owner) = OWNER.get() {
+            owner.verify(&handles)?;
+            return Err(Rejection::AlreadyRegistered);
+        }
+        // A failed first import must leave the registration slot untouched.
+        // At this point there is no trusted device to attribute a mismatch to.
+        if !paired(&handles.device, &handles.queue)? {
+            return Err(Rejection::Unpaired);
+        }
+        // A consistency check only. Identical adapter metadata does not
+        // identify a Device or a Queue across Instances.
+        if handles.device.adapter_info() != handles.adapter.get_info() {
+            return Err(Rejection::Adapter);
+        }
+        // The device is now idle. Verify even a coherent foreign pair against
+        // eframe's Instance, without blocking on unrelated devices.
+        if !witnessed_by(&handles.queue, || {
+            handles.instance.poll_all(false);
+            Ok(())
+        })? {
+            return Err(Rejection::Instance);
+        }
         if let Err(other) = OWNER.set(handles) {
             OWNER.get().unwrap().verify(&other)?;
             return Err(Rejection::AlreadyRegistered);

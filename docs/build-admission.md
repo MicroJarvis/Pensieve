@@ -6,7 +6,7 @@
 
 相对下文 S4 历史记录，锁文件只变动两个本地包的边。Studio 引用 eframe 和三个项目库，测试使用 log 和 pollster。适配器引用 gpu，并通过 serde_json 解码 Brush 未重导出的 Burn 类型标签。三项 registry 库已在原锁与许可清单中。gpu 显式请求原已合并的 wgsl。外部编译单元和特性不变，新增单元均来自 Studio 库、二进制和 Metal 测试。清单只更新锁、工作区输入、两棵树及四组编译摘要。指定目标 check、all、test、clippy 四组分别为 592/666、611/685、610/1096、611/685（单元/文件）。
 
-先执行下文离线重放。普通 `cargo test` 会输出 SKIP，不能作为 GPU 证据。在有图形会话的 Mac 上，从本轮已通过扫描的 test 产物启动三个独立进程，保留标准错误和退出码。
+先执行下文离线重放。在 macOS 上，普通 `cargo test` 自动执行四种替换回归。无窗口测试用 eframe 的测试上下文和 Frame，使用真实 Metal、egui-wgpu Renderer、Studio 及其绘制回调。其他平台跳过 Metal 测试。在有图形会话的 Mac 上，从已扫描的 test 产物分进程运行下列 `run_native` 实机检查，保留标准错误和退出码。
 
 ```sh
 set -e
@@ -14,14 +14,20 @@ python3 -B tools/check_admission.py --purpose internal --sample mock-11
 probe=$(python3 -c 'import json
 p, = [m["executable"] for m in map(json.loads, open("target/admission/cargo-test.jsonl")) if m.get("target", {}).get("name") == "metal" and m.get("executable")]
 print(p)')
-for mode in positive device queue; do
+for mode in positive device queue foreign-device foreign-queue all; do
   PENSIEVE_METAL="$mode" "$probe" > "target/metal-$mode.log" 2>&1
 done
 ```
 
-1. 正控要求一次设备请求。eframe 的 CreationContext 提供 RenderState。登记器用 wgpu 的相等比较核对 Instance、Adapter、Device、Queue，拒绝重复登记。哈希只作进程内分类标签。CubeCL 仅导入这组句柄，检查 Existing 设备、服务和 Burn CubeTensor。训练侧整数核调度后回读 4 字节核对结果。预览直接绑定同一分配，提交三角形绘制后等待对应序号，再释放借用。egui 注册同一张 3×5 RGBA8 纹理的视图。实际渲染通道上的完成回调触发后才能通过。
+1. 正控要求一次设备请求。eframe 的 CreationContext 提供 RenderState。登记器核对设备、队列归属后才占用唯一登记位。哈希只作进程内分类标签。CubeCL 仅导入这组句柄，检查 Existing 设备、服务和 Burn CubeTensor。训练侧整数核调度后回读 4 字节核对结果。预览直接绑定同一分配，提交三角形绘制后等待对应序号，再释放借用。egui 注册同一张 3×5 RGBA8 纹理的视图。实际渲染通道上的完成回调触发后才能通过。
 2. 对照原始 wgpu-core 日志复查 dispatch、draw、用户纹理绑定和 draw_indexed 后各自成功的提交序号。单帧串行检查只归类含对应命令的提交。若窗口持续 Occluded，测试使用同一 RenderState 和 Studio UI 向离屏附件实绘，记录 `present=false`。要复验交换链呈现，保持窗口可见并确认没有走离屏路径。
-3. 两项负控均在原适配器上额外请求真实设备和队列，单独替换其中一个字段。预期分别出现 `GPU registration rejected: Device`、`GPU registration rejected: Queue`，原绑定继续有效。只有捕获预期拒绝并完成原路径，测试才返回 0。
+3. `device`、`queue` 在原适配器请求第二对句柄，`foreign-device`、`foreign-queue` 在独立 Metal Instance 请求第一对句柄，断言跨实例的 Device 和 Queue 局部 ID 分别相等。保留原 Instance 和 Adapter，每次单换一个字段。首次登记须返回 `Unpaired`，再正常启动 Studio。已登记后，`verify`、再次登记和 Studio 的 `Completion::prepare` 均须按字段拒绝，只有原组重复登记返回 `AlreadyRegistered`。测试通过实际 `Renderer::update_buffers` 触发回调，捕获且核对预期断言，检查期间 `Queue::submit` 计数不变。合法克隆须继续可用并完成实绘。`all` 还在同一进程复跑四项，覆盖先前待处理的回调轮询另一设备的情形。
+
+### 设备与队列的归属核对
+
+锁定 wgpu 的 `wgpu/src/backend/wgpu_core.rs` 第 750–753 行中，Instance 按上下文地址判等，Adapter、Device、Queue 只比较实例内 ID。保留 eframe 的 Instance 和 Adapter 为初始来源。首次登记时先用传入 Device 轮询传入 Queue 上新设的一次性完成回调，再用 Instance 轮询该队列的另一个回调，另核对设备的适配器信息。单换 Device 或 Queue 时无法通过第一步，整对跨实例替换无法通过第二步。登记后用候选 Device 轮询原 Queue、原 Device 轮询候选 Queue。只有指定轮询线程实际收到相应回调才通过。其他线程抢先交付时有限重试，错误或缺失均拒绝。
+
+这依赖锁定版 wgpu-core 的原生单队列及同步派发行为，见 `device/life.rs` 的 `add_work_done_closure`、`device/global.rs` 的 `device_poll` 和 `device/queue.rs` 的 `on_submitted_work_done`。当前内部检查在 Studio 线程串行执行，先排空旧回调，验证期间要求不重入其他设备轮询。每次设备等待限 15 秒。回调登记可能刷新已有写入并占用序号，检查本身不编码命令或调用 `Queue::submit`。负控采用空闲候选，固定屏幕参数并先用原组准备 uniform，仅向候选传递回调任务。此项未验证多队列、其他后端、持续并发轮询或帧率，也不依据适配器元数据推断任意外部 Adapter 的唯一身份。
 
 ## S4 原始记录（#95）
 

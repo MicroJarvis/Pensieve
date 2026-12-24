@@ -4,7 +4,7 @@ bundle = false
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
 lock_sha256 = "7b38da3cfe6afd69daee587c9c09e1667826f10e4e542c915386e921e5008173"
-inputs_sha256 = "f5e38a12afda17ceb5c6e43ceb7076061ff1eb0a9f223e5c7312260dbe6e8a68"
+inputs_sha256 = "42c027fb0cfd313ff5b592de79e78c5c35ed33ec5184e273ecdc89d1d7a9f424"
 
 [trees]
 "normal,build" = "7bfcf678d78842d7229b5660ffc5bb3b69a5a7170c68ae0d5abf40234451bc5f"
