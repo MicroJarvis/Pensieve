@@ -18,8 +18,8 @@ pub enum CameraConversionError {
     UnsupportedModel,
     UnsupportedCoefficients,
     PrecisionLoss,
-    /// FP32 world coordinates or the actual view transform can exhaust
-    /// the pixel budget anywhere in the camera's visible depth interval.
+    /// FP32 view or projection arithmetic can exhaust the pixel budget
+    /// somewhere in the visible depth interval.
     ViewPrecisionLoss,
     InvalidFieldOfView,
     InvalidPose,
@@ -38,6 +38,9 @@ fn narrow(value: f64) -> Result<f32, CameraConversionError> {
     let result = value as f32;
     if !result.is_finite() || (value != 0.0 && result == 0.0) {
         return Err(CameraConversionError::PrecisionLoss);
+    }
+    if result.is_subnormal() {
+        return Err(CameraConversionError::ViewPrecisionLoss);
     }
     Ok(result)
 }
@@ -140,7 +143,8 @@ fn check_view_precision(
     let magnitude = linear + view.translation.abs() / near;
     let u = f64::from(f32::EPSILON) * 0.5;
     // Include absolute error for very small coordinates flushed to zero.
-    let mut error = bias + 16.0 * f64::from(f32::MIN_POSITIVE) / near;
+    let floor = f64::from(f32::MIN_POSITIVE);
+    let mut error = bias + 16.0 * floor / near;
     for axis in 0..3 {
         let row = view.matrix3.row(axis);
         let n = row.to_array().into_iter().filter(|&v| v != 0.0).count();
@@ -154,10 +158,23 @@ fn check_view_precision(
         error[axis] += gamma * linear[axis];
         error[axis] += u * (direction[axis] + error[axis]);
     }
+    // Metal can evaluate division via a reciprocal. Both Z and 1/Z must
+    // stay normal. A direct Z cast preserves the exact powers of two at
+    // these endpoints, so do not pad a pass-through Z with fictitious error.
+    let far = camera.clip.far();
+    let z_axis = glam::DVec3::Z;
+    let direct_z = inverse.matrix3.row(2) == z_axis
+        && inverse.translation.z == 0.0
+        && view.matrix3.row(2) == z_axis
+        && view.translation.z == 0.0;
+    let depth_error = if direct_z { 0.0 } else { error.z };
+    let min_z = near * (1.0 - depth_error);
     if !error.is_finite()
         || error.z >= 1.0
-        || near < f64::from(f32::MIN_POSITIVE)
-        || world.max(magnitude).max_element() * camera.clip.far() >= f64::from(f32::MAX)
+        || min_z < floor
+        || far * (1.0 + depth_error) > floor.recip()
+        || recovered.focal().min_element() < floor
+        || world.max(magnitude).max_element() * far >= f64::from(f32::MAX) * (1.0 - 32.0 * u)
     {
         return Err(ViewPrecisionLoss);
     }
@@ -168,9 +185,27 @@ fn check_view_precision(
     let focal = recovered.focal().max_element();
     // The pinhole kernel multiplies by focal before dividing by Z.
     // RT8 computes r^6 even when the high-order coefficients are zero.
-    let intermediate = match k.distortion() {
-        Distortion::None => focal * (radius + error.truncate().max_element()) * camera.clip.far(),
-        Distortion::OpenCv { .. } => r.powi(6).max(gain * r),
+    let (intermediate, flush_px) = match k.distortion() {
+        Distortion::None => (
+            focal * (radius + error.truncate().max_element()) * far,
+            // Flushing focal*X costs floor/Z per axis. Also cover
+            // a normalized X/Z flushed before multiplication by focal.
+            2.0 * floor * (min_z.recip() + focal + 1.0),
+        ),
+        Distortion::OpenCv { .. } => {
+            // Absolute errors from flush-to-zero are not relative rounding
+            // errors. In units of MIN_POSITIVE, losing x², y² or their sum
+            // costs <=3 in s and <=6r² in s², plus 1 if s² itself flushes.
+            let radial = r * (3.0 * k1.abs() + (1.0 + 6.0 * r * r) * k2.abs());
+            // Two normalized coordinates cost <=2*gain. Each tangential
+            // component loses <=(2+3+2+1)*p from xy, s, 2x² and their sum.
+            // Reserve 16 units each for radial scale and remaining adds/products.
+            let loss = radial + 2.0 * gain + 16.0 * (1.0 + r + p);
+            (
+                r.powi(6).max(gain).max(gain * r).max(2.0 * p),
+                focal * floor * loss,
+            )
+        }
     };
     if intermediate >= f64::from(f32::MAX) * (1.0 - 32.0 * u) {
         return Err(ViewPrecisionLoss);
@@ -179,7 +214,7 @@ fn check_view_precision(
         + (recovered.focal() - k.focal()).abs().max_element() * gain * r;
     // Reserve rounding headroom for the FP32 lens and pixel operations.
     let rounding = 32.0 * u * (focal * gain * r + recovered.center().length());
-    let pixels = shift * gain * focal + calibration + rounding;
+    let pixels = shift * gain * focal + calibration + rounding + flush_px * (1.0 + 32.0 * u);
     if !pixels.is_finite() || pixels > 0.5 {
         return Err(ViewPrecisionLoss);
     }
