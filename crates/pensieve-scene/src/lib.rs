@@ -32,6 +32,8 @@
 
 use std::collections::BTreeMap;
 
+pub mod camera;
+use camera::Camera;
 mod instance;
 pub use instance::{InstanceState, LocalTransform};
 pub use pensieve_core::{AnimationId, AssetId, DatasetId, SceneId, SceneNodeId, TrainingRunId};
@@ -118,6 +120,7 @@ pub struct Project {
     assets: BTreeMap<AssetId, Asset>,
     nodes: BTreeMap<SceneNodeId, SceneNode>,
     instances: BTreeMap<SceneNodeId, InstanceState>,
+    cameras: BTreeMap<SceneNodeId, Camera>,
     training_runs: BTreeMap<TrainingRunId, TrainingRun>,
     animations: BTreeMap<AnimationId, Animation>,
 }
@@ -130,6 +133,7 @@ impl Project {
             assets: BTreeMap::new(),
             nodes: BTreeMap::new(),
             instances: BTreeMap::new(),
+            cameras: BTreeMap::new(),
             training_runs: BTreeMap::new(),
             animations: BTreeMap::new(),
         }
@@ -149,6 +153,20 @@ impl Project {
 
     pub fn nodes(&self) -> &BTreeMap<SceneNodeId, SceneNode> {
         &self.nodes
+    }
+
+    /// A camera path can reference a placeholder before calibration is available.
+    pub fn camera(&self, id: SceneNodeId) -> Result<Option<&Camera>, GraphError> {
+        if self.require_node(id)?.kind != NodeKind::Camera {
+            return Err(GraphError::ExpectedCamera(id));
+        }
+        Ok(self.cameras.get(&id))
+    }
+
+    pub fn set_camera(&mut self, id: SceneNodeId, camera: Camera) -> Result<(), GraphError> {
+        self.camera(id)?;
+        self.cameras.insert(id, camera);
+        Ok(())
     }
 
     pub fn instance(&self, id: SceneNodeId) -> Result<&InstanceState, GraphError> {
@@ -322,9 +340,7 @@ impl Project {
             return Err(GraphError::EmptyCameraPath(id));
         }
         for &camera in &camera_path {
-            if self.require_node(camera)?.kind != NodeKind::Camera {
-                return Err(GraphError::ExpectedCamera(camera));
-            }
+            self.camera(camera)?;
         }
         self.animations.insert(id, Animation { camera_path });
         Ok(())
@@ -382,6 +398,7 @@ impl Project {
         }
         let node = self.nodes.remove(&id).ok_or(GraphError::Missing(target))?;
         self.instances.remove(&id);
+        self.cameras.remove(&id);
         Ok(node)
     }
 

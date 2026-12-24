@@ -1,0 +1,135 @@
+use super::*;
+use ProjectionError::*;
+use glam::{DQuat, UVec2};
+use pensieve_scene::camera::{ClipPlanes, Intrinsics, Pose};
+
+fn view(lens: Distortion) -> Frustum {
+    Frustum(Camera {
+        intrinsics: Intrinsics::new(
+            UVec2::new(1024, 512),
+            DVec2::new(512.0, 256.0),
+            DVec2::new(384.0, 256.0),
+            lens,
+        )
+        .unwrap(),
+        pose: Pose::new(DQuat::IDENTITY, DVec3::ZERO).unwrap(),
+        clip: ClipPlanes::new(1.0, 4.0).unwrap(),
+    })
+}
+
+#[test]
+fn axial_clipping_precedes_perspective_divide() {
+    let view = view(Distortion::None);
+    for (z, error) in [
+        (-4.0, BehindCamera),
+        (0.0, BehindCamera),
+        (1.0_f64.next_down(), BeforeNear),
+        (4.0_f64.next_up(), BeyondFar),
+    ] {
+        let world = DVec3::new(0.0, 0.0, z);
+        assert_eq!(view.project(world), Err(error));
+        assert_eq!(view.unproject(DVec2::ONE, z), Err(error));
+        assert!(!view.contains(world));
+    }
+    for (z, expected) in [(1.0, 0.0), (2.0, 2.0 / 3.0), (4.0, 1.0)] {
+        let point = view.project(DVec3::Z * z).unwrap();
+        assert_eq!(point.ndc, DVec3::new(-0.25, 0.0, expected));
+        assert_eq!(point.pixel, view.0.intrinsics.center());
+    }
+}
+
+#[test]
+fn depth_uses_camera_axes_after_pose() {
+    let mut view = view(Distortion::None);
+    // Cyclic permutation R(x,y,z)=(z,x,y), t=(0,-1,-2).
+    view.0.pose = Pose::from_colmap([0.5; 4], DVec3::new(0.0, -1.0, -2.0)).unwrap();
+    for (y, error) in [(1.0, BehindCamera), (2.5, BeforeNear), (7.0, BeyondFar)] {
+        assert_eq!(view.project(DVec3::new(1.0, y, 1.0)), Err(error));
+    }
+    let ray = view.ray(view.0.intrinsics.center()).unwrap();
+    assert_eq!(ray.origin, DVec3::new(1.0, 2.0, 0.0));
+    assert_eq!(ray.direction, DVec3::Y);
+    let near = view.unproject(view.0.intrinsics.center(), 1.0).unwrap();
+    assert_eq!(view.project(near).unwrap().camera, DVec3::Z);
+}
+
+#[test]
+fn half_open_edges_and_post_distortion_bounds() {
+    let pin = view(Distortion::None);
+    let top_left = DVec3::new(-0.75, -1.0, 1.0);
+    let p = pin.project(top_left).unwrap();
+    assert_eq!(p.pixel, DVec2::ZERO);
+    assert_eq!(p.normalized, top_left.truncate());
+    assert!(pin.contains(DVec3::new(1.249999, 0.999999, 1.0)));
+    for (x, y) in [(-0.750001, 0.0), (1.25, 0.0), (0.0, -1.000001), (0.0, 1.0)] {
+        let world = DVec3::new(x, y, 1.0);
+        assert_eq!(pin.project(world), Err(OutsideImage));
+        assert!(!pin.contains(world));
+    }
+    for (u, v) in [(-0.1, 1.0), (1024.0, 0.0), (0.0, -0.1), (0.0, 512.0)] {
+        let pixel = DVec2::new(u, v);
+        assert_eq!(pin.ray(pixel), Err(OutsideImage));
+        assert_eq!(pin.unproject(pixel, 1.0), Err(OutsideImage));
+    }
+    let radial = |k1| {
+        view(Distortion::OpenCv {
+            k1,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        })
+    };
+    assert!(radial(-0.1).contains(DVec3::new(1.26, 0.0, 1.0)));
+    assert_eq!(
+        radial(0.1).project(DVec3::new(1.22, 0.0, 1.0)),
+        Err(OutsideImage)
+    );
+    let folded = radial(-1.0);
+    assert_eq!(folded.project(DVec3::new(1.0, 0.0, 1.0)), Err(OutsideLens));
+    assert_eq!(
+        folded.ray(DVec2::new(900.0, 256.0)),
+        Err(InverseDidNotConverge)
+    );
+}
+
+#[test]
+fn reject_nonfinite_and_overflow() {
+    let view = view(Distortion::None);
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(view.project(DVec3::new(n, 0.0, 1.0)), Err(NonFinite));
+        assert_eq!(view.ray(DVec2::new(0.0, n)), Err(NonFinite));
+        assert_eq!(view.unproject(DVec2::ZERO, n), Err(NonFinite));
+    }
+    assert_eq!(view.project(DVec3::new(f64::MAX, 0.0, 1.0)), Err(NonFinite));
+}
+
+#[test]
+fn corners_and_interior_round_trip_at_multiple_depths() {
+    let mut view = view(Distortion::OpenCv {
+        k1: -0.06,
+        k2: 0.02,
+        p1: 0.001,
+        p2: -0.002,
+    });
+    view.0.pose = Pose::new(DQuat::from_rotation_x(0.63), DVec3::new(-3.0, 2.0, 5.0)).unwrap();
+    let mut maximum = 0.0_f64;
+    for x in 0..=16 {
+        for y in 0..=8 {
+            let pixel = DVec2::new(0.5 + 1023.0 * x as f64 / 16.0, 0.5 + 511.0 * y as f64 / 8.0);
+            let ray = view.ray(pixel).unwrap();
+            for depth in [1.1, 2.0, 3.9] {
+                let point = view.unproject(pixel, depth).unwrap();
+                assert!(ray.direction.distance((point - ray.origin).normalize()) < 1e-10);
+                let projected = view.project(point).unwrap();
+                let error = projected.pixel.distance(pixel);
+                println!(
+                    "grid={x},{y} z={depth} expected={pixel:?} pixel={:?} error_px={error:e}",
+                    projected.pixel
+                );
+                assert!(error < 1e-8);
+                maximum = maximum.max(error);
+            }
+        }
+    }
+    println!("459 distorted grid round trips max_px={maximum:e}");
+}

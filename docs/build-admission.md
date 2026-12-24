@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E2-S3 相机数学（#113）
+
+相对 `ea80f20c20fc118a0c30c9db3cd82521b50c64bc`，viewport 引用 scene 和锁内 glam，brush 引用 scene，测试另引用 viewport。复核两个清单、源码、[自建相机数值与误差协议](camera.md)、锁和两棵树，更新输入摘要与两个本地包的署名记录。外部包、特性、四组编译单元摘要和准入用途不变。仅内部检查，未引入上游训练器、权重或外部样例。
+
 ## P1-E1-S2 资产与实例（#108）
 
 相对 `a05857ea63b0fca0f70b6badf07c021e867b57c0`，锁文件增加 `pensieve-gpu → pensieve-scene` 和 `pensieve-scene → glam`。macOS 的 gpu 单测显式启用锁内 wgpu 的 metal 特性，工作区已合并该特性。复核两个清单、源码、测试、锁与两棵树，同步两个本地包的署名记录。外部包、四组编译单元和准入范围不变。

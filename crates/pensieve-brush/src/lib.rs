@@ -71,6 +71,8 @@ impl RenderEngine for BrushBackend {
     }
 }
 
+mod camera;
+pub use camera::{CameraConversionError, RenderCamera};
 mod compute;
 pub use compute::{Preview, attach};
 

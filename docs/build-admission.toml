@@ -3,8 +3,8 @@ target = "aarch64-apple-darwin"
 bundle = false
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
-lock_sha256 = "f0f2ff1b6e0be4c54c2998ccc32faf80909ad764ff59345eea5427e5b430c804"
-inputs_sha256 = "116f843a201260b4ea1c9c25b77023f32833658402309563558a3f0dee4abac5"
+lock_sha256 = "2795c6de169eef405b397d2c219bec1df40c60ca6a7901cc72ae8d82288c2739"
+inputs_sha256 = "97d1ca356e1fb0f2cfbe1bf7770cbf928909c385d080d523796cf096a4009453"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -14,8 +14,8 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "da42aed20dc74d6f4c0a8400f69fd0cca604e249445d38359728c4049ca9559f"
-"normal,build,dev" = "b259f6a32273ea65d0bdf04df683c48b22c65ba0c50dc87180c840ebf1046732"
+"normal,build" = "3a8a9b0512f40e17f0e2cad7149c29fdb5f2852b0396aa94945721c8125e0e98"
+"normal,build,dev" = "3f8e6c618343d65de10d5762bf03e50cbb477e8778173fe217be7fba76517961"
 
 [units]
 check = "2ebd7d8f675d6ecd95868f2c4796c34308a6fd17549d71a4a661179d4b9d75f0"
