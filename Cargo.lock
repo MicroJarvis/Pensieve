@@ -5388,6 +5388,7 @@ dependencies = [
  "cubek",
  "eframe",
  "glam",
+ "log",
  "naga",
  "objc2-metal 0.3.2",
  "pensieve-engine",

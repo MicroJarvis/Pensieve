@@ -23,5 +23,6 @@ naga.workspace = true
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+log.workspace = true
 objc2-metal.workspace = true
 pollster.workspace = true

@@ -40,7 +40,7 @@ diff -ru docs/attribution "$review/candidate"
 | x86_64-unknown-linux-gnu | Vulkan 候选 | 655 | 506 | 506 |
 | x86_64-pc-windows-msvc | DX12 候选 | 630 | 483 | 483 |
 
-- [packages.jsonl](attribution/packages.jsonl)逐行对应整个 Cargo.lock 和未过滤的 cargo metadata --locked --offline --format-version 1。805 包含 14 本地、711 crates.io、80 Git，合计 2732 条解析依赖边。按名称、版本和原始来源核对，保留 registry 索引与归档 SHA-256、Git URL、选择器和完整提交。本锁中 name@version 唯一，冲突即拒绝，dependencies 以此键回指。manifest 为检出根、归档或本地相对路径并附摘要。
+- [packages.jsonl](attribution/packages.jsonl)逐行对应整个 Cargo.lock 和未过滤的 cargo metadata --locked --offline --format-version 1。805 包含 14 本地、711 crates.io、80 Git，合计 2733 条解析依赖边。按名称、版本和原始来源核对，保留 registry 索引与归档 SHA-256、Git URL、选择器和完整提交。本锁中 name@version 唯一，冲突即拒绝，dependencies 以此键回指。manifest 为检出根、归档或本地相对路径并附摘要。
 - features 是跨平台解析全集。targets 以三元组为键，metadata 来自同一命令加 --filter-platform。每个目标另跑 cargo tree --workspace --locked --offline --target TRIPLE --edges EDGES --prefix none --format '{p}|{f}'。normal,build 和 normal,build,dev 分别存去重的特性组，同包多种编译组合分开保留。空组 [[]] 表示入树且没有特性，缺键表示不在对应解析中。三棵含 dev 树并集 566 包。其余包仍保留全局解析和许可义务。--all-targets 覆盖 Cargo 构建目标，不能代替跨平台解析。
 - 按 S4 四组实际编译记录逐包比较，主机 490 包及其特性组相符。过滤 metadata 可能包含实际未启用的传递包和特性。tree 包括主机上的构建依赖和过程宏，不证明每项均链接进安装包。最终须另核实际制品、源码和安装载荷。
 

@@ -143,7 +143,7 @@ impl Reservation {
             state.peak_active = state.peak_active.max(state.active);
             charge.active = true;
         }
-        Allocation { _charge: charge }
+        Allocation { charge }
     }
 }
 
@@ -154,7 +154,14 @@ impl Reservation {
 #[must_use]
 #[derive(Debug)]
 pub struct Allocation {
-    _charge: Charge,
+    charge: Charge,
+}
+
+impl Allocation {
+    /// A logical charge belongs to exactly one ledger and byte count.
+    pub fn matches(&self, ledger: &AllocationLedger, bytes: u64) -> bool {
+        Arc::ptr_eq(&self.charge.ledger.state, &ledger.state) && self.charge.bytes == bytes
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +176,9 @@ mod tests {
         }
         let ledger = AllocationLedger::new(Budget::Custom(u64::MAX));
         let first = ledger.reserve(1).unwrap().commit();
+        assert!(first.matches(&ledger.clone(), 1));
+        assert!(!first.matches(&ledger, 2));
+        assert!(!first.matches(&AllocationLedger::new(ledger.budget()), 1));
         let rest = ledger.reserve(u64::MAX - 1).unwrap();
         let full = ledger.snapshot();
         assert_eq!(ledger.reserve(u64::MAX).unwrap_err().available, 0);

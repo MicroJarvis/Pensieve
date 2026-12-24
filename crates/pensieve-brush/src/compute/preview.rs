@@ -1,5 +1,14 @@
-use super::{Gpu, Managed, label};
-use wgpu::*;
+use super::{Error as ProbeError, Scalar};
+use cubecl::wgpu::wgpu::*;
+use pensieve_gpu::Managed;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+fn label<T: Hash>(value: &T) -> u64 {
+    let mut hash = DefaultHasher::new();
+    std::any::type_name::<T>().hash(&mut hash);
+    value.hash(&mut hash);
+    hash.finish()
+}
 
 /// One immutable render target. Its view owns the underlying texture until
 /// the UI has unregistered it. The scalar buffer need only survive the draw.
@@ -32,48 +41,30 @@ impl Drop for Preview {
     }
 }
 
-/// The borrow keeps the registration tied to the live allocation.
-pub struct Scalar<'a> {
-    gpu: &'a Gpu,
-    buffer: &'a Buffer,
-    offset: u64,
-}
-
-impl Gpu {
-    pub fn register_scalar<'a>(&'a self, buffer: &'a Buffer, offset: u64) -> Scalar<'a> {
-        assert!(buffer.usage().contains(BufferUsages::STORAGE));
-        assert!(
-            offset
-                .checked_add(4)
-                .is_some_and(|end| end <= buffer.size())
-        );
+impl Scalar<'_> {
+    /// Derive both binding fields from the pinned CubeCL lease. No independent
+    /// buffer, offset, ledger or charge can be passed to this draw.
+    pub(crate) fn render(&self) -> Result<Preview, ProbeError> {
+        let gpu = self.gpu.handles();
+        let device = gpu.device();
+        let buffer = &self.resource.buffer;
+        let offset = self.resource.offset;
+        if !self.charge.matches(self.gpu.ledger(), 4)
+            || self.tensor.handle.size_in_used() != 4
+            || self.resource.size != 4
+            || !buffer.usage().contains(BufferUsages::STORAGE)
+            || !offset.is_multiple_of(u64::from(
+                device.limits().min_storage_buffer_offset_alignment,
+            ))
+            || offset.checked_add(4).is_none_or(|end| end > buffer.size())
+        {
+            return Err("invalid charged CubeCL scalar slice".into());
+        }
         eprintln!(
             "register creator=CubeCL buffer={:x} offset={offset} bytes=4 usage={:?}",
             label(buffer),
             buffer.usage()
         );
-        Scalar {
-            gpu: self,
-            buffer,
-            offset,
-        }
-    }
-}
-
-impl Drop for Scalar<'_> {
-    fn drop(&mut self) {
-        eprintln!("release scalar buffer={:x}", label(self.buffer));
-    }
-}
-
-impl Scalar<'_> {
-    /// Render a full-screen triangle coloured by a single CubeCL u32. The
-    /// resource lease is borrowed until the exact render submission finishes.
-    pub fn render(self) -> Result<Preview, Box<dyn std::error::Error + Send + Sync>> {
-        let gpu = self.gpu.handles();
-        let buffer = self.buffer;
-        let offset = self.offset;
-        let device = gpu.device();
         let target = self.gpu.create_target(3, 5)?;
         let texture = target.resource();
         let view = texture.create_view(&Default::default());

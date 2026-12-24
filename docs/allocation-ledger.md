@@ -7,7 +7,8 @@
 - Gpu::register_with_budget 将唯一设备凭证和 AllocationLedger 一起登记。重复登记不会替换账本。通过 gpu.ledger() 或 Gpu::global_ledger() 取同一账户。Studio 默认调用 Gpu::register。
 - 每笔申请先在互斥锁内比较 requested ≤ limit − active − reserved。通过才增加 reserved，释放锁后调用设备，成功才由 Reservation::commit 原子转入 active。直接丢弃预留即可取消。两个阶段的令牌都不能复制，离开作用域、错误返回或栈展开均按当前阶段扣回一次。处理多笔时用局部容器持有已完成项，整批成功后才移交。
 - Gpu::create_buffer 按描述符 size 记账，Gpu::create_target 限单层单采样单 mip 的 RGBA8，按宽 × 高 × 4 记账。计数器在直接调用 wgpu 创建函数前递增，包含实际失败的调用，排除预检拒绝。使用原生线程的 wgpu 错误作用域捕获验证、内部和内存不足错误。Managed 必须持有至队列完成、最后消费结束，退役时销毁资源再释放额度。Preview 由 Studio 保留至排空和注销纹理。
-- Brush 适配器在创建 CubeCL 标量前另预留 4 B，持有至 GPU 提交完成和资源租借归还。此上游调用不计入直接 wgpu 创建次数。CubeCL 可能按整页分配和延迟归还，池、驱动缓存、着色器、egui 与交换链等内部申请不受此逻辑额度约束。裸 wgpu 句柄仍用于互操作，新增受管申请必须走上述入口。实际设备内存仍可能不足。
+- Brush 适配器的私有 with_scalar 只从登记的 GPU 初始化 CubeCL。创建张量前预留 4 B，以同一张量的句柄取得租约。Scalar 同时借用该张量、租约里的资源、登记设备和已激活额度。绘制只从租约读取缓冲和偏移，先核对账本身份、4 B 额度、张量及切片长度、存储用途、对齐和范围，再申请 60 B 目标。借用持续到提交完成，退出作用域时依次释放租约、张量和额度。GPU 不再公开 register_scalar，裸句柄和另一份额度都不能用来构造 Scalar。预览类型随消费端迁至 pensieve_brush::Preview，Studio 沿用原来的持有和注销顺序。
+- CubeCL 创建不计入直接 wgpu 创建次数。CubeCL 可能按整页分配和延迟归还，池、驱动缓存、着色器、egui 与交换链等内部申请不受此逻辑额度约束。裸 wgpu 句柄仍用于互操作，新增受管申请必须走上述入口。实际设备内存仍可能不足。
 
 ## 静态公式
 
@@ -35,9 +36,14 @@ python3 -B tools/check_isolation.py --purpose internal --brush "$HOME/Projects/b
 cargo test --workspace --locked --offline
 python3 -B benchmarks/allocation.py run target/allocation
 python3 -B benchmarks/allocation.py verify target/allocation
+python3 -B benchmarks/test_allocation.py target/allocation/round-1.jsonl
 ```
 
-[采样与核验脚本](../benchmarks/allocation.py) 从准入日志取已扫描的 pensieve-brush 单元测试程序，启动三个独立进程。普通测试运行 64 B 小额控制。长测通过 [专用测试](../benchmarks/allocation.rs) 逐轮执行，保存 round-*.jsonl 和同名日志。每行记录进程 PID、设备及注册表 ID、阶段、进程内单调相对 ns 和父进程 UTC Unix ns，容量单位均为 B。核验可脱离 GPU 重放。三组数值存在交叠，不能跨组相加。
+普通测试在三个独立 Metal 进程中分别注入 63、64、65 B 限额。4 B 活跃时再预留 0、1、2 B，均只剩 59 B。拒绝 60 B 申请前后比较完整账本快照以及 wgpu-core 的缓冲创建、纹理创建和队列提交事件数。拒绝窗口之外回读同一张量再验 121。64、65 B 两组释放 1 B 额度后重试，检查只创建一张纹理、提交一次且活跃恰为 64 B。63 B 无法容纳这两项。
+
+[采样与核验脚本](../benchmarks/allocation.py) 从准入日志取已扫描的 pensieve-brush 单元测试程序，启动三个独立进程。长测通过 [专用测试](../benchmarks/allocation.rs) 逐轮执行，保存 round-*.jsonl 和同名日志。每行记录进程 PID、设备及注册表 ID、阶段、进程内单调相对 ns 和父进程 UTC Unix ns，容量单位均为 B。核验可脱离 GPU 重放。三组数值存在交叠，不能跨组相加。
+
+核验器按阶段的已知分配顺序逐行重算三项高水位，包含每次激活前的短暂预留。针对本探针的 100 ms 休眠，预热和持有窗口要求两种时钟相邻间隔均在 [95, 200) ms，含跨至下一阶段的末段。实测频率须在 8 至 10.1 Hz，时长允许比目标短 0.01 s 或长 0.2 s。长暂停、时钟跳变和缺样会使该轮无效，需保留原始记录并另起目录重测。[负控](../benchmarks/test_allocation.py) 在临时副本验证单样本窗口、缺样、时钟重复、阶段截断和中间高水位篡改。
 
 | 平台及实际受管资源采样 | 分配器、池和账本 | 静态估算 |
 | --- | --- | --- |

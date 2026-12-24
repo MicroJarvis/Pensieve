@@ -12,11 +12,9 @@ use std::{
 mod layout;
 mod ledger;
 mod managed;
-mod preview;
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
 pub use managed::{AllocationError, Managed};
-pub use preview::Preview;
 
 /// A factory with no constructor accepting external adapters or instances.
 pub struct Source {
@@ -162,6 +160,12 @@ impl Handles {
 }
 
 /// One import right for the process lifetime, matching CubeCL Existing.
+/// Raw buffers, including same-device clones, cannot be registered as scalars.
+/// ```compile_fail,E0599
+/// fn bypass(gpu: &pensieve_gpu::Gpu, raw: &wgpu::Buffer) {
+///     gpu.register_scalar(raw, 0);
+/// }
+/// ```
 pub struct Gpu(&'static Handles);
 
 static OWNER: OnceLock<(Handles, AllocationLedger)> = OnceLock::new();

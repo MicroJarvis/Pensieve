@@ -1,7 +1,8 @@
 //! Metal controls run in the workspace suite. Use allocation.py for the timed probe.
+use crate::Preview;
 use cubecl::{MemoryScope, client::Client};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
-use pensieve_gpu::{AllocationError, Budget, GaussianLayout, Gpu, Managed, Preview, Source};
+use pensieve_gpu::{AllocationError, Budget, GaussianLayout, Gpu, Managed, Source};
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -25,40 +26,127 @@ fn buffer(gpu: &Gpu, size: u64) -> Result<Managed<Buffer>, AllocationError> {
     })
 }
 
+// Observe actual wgpu-core API events independently of the managed counter.
+struct Trace;
+static EVENTS: std::sync::Mutex<[usize; 3]> = std::sync::Mutex::new([0; 3]);
+
+impl log::Log for Trace {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        meta.target().starts_with("wgpu_core")
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let message = record.args().to_string();
+        let index = if message.starts_with("Device::create_buffer(") {
+            0
+        } else if message.starts_with("Device::create_texture(") {
+            1
+        } else if message == "Queue::submit" {
+            2
+        } else {
+            return;
+        };
+        EVENTS.lock().unwrap()[index] += 1;
+        eprintln!("{} {message}", record.target());
+    }
+    fn flush(&self) {}
+}
+
+fn counts() -> [usize; 3] {
+    *EVENTS.lock().unwrap()
+}
+
 #[test]
 fn small_limit() {
-    let gpu = open(Budget::Custom(64));
-    let ledger = Gpu::global_ledger().unwrap();
-    let base = buffer(&gpu, 4).unwrap();
-    let pending = ledger.reserve(1).unwrap();
-    let before = ledger.snapshot();
-    assert_eq!(
-        (before.create_calls, before.active, before.reserved),
-        (1, 4, 1)
-    );
-    let error = gpu
-        .register_scalar(base.resource(), 0)
-        .render()
-        .err()
-        .unwrap();
-    let Some(AllocationError::Budget(reason)) = error.downcast_ref() else {
-        panic!("{error}")
+    // GPU and CubeCL registration are singletons. Never reset either for a test.
+    let Ok(value) = std::env::var("PENSIEVE_TEST_LIMIT") else {
+        for limit in [63, 64, 65] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "allocation::small_limit", "--nocapture"])
+                .env("PENSIEVE_TEST_LIMIT", limit.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{limit} B probe failed");
+        }
+        return;
     };
+    log::set_logger(&Trace).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let limit = value.parse().unwrap();
+    let gpu = open(Budget::Custom(limit));
+    let ledger = Gpu::global_ledger().unwrap();
+    crate::compute::with_scalar(&gpu, |scalar| {
+        // Leave exactly 59 bytes for a 60-byte preview. At 64 this recreates
+        // the review case with the actual charged, pinned CubeCL slice.
+        let pending = ledger.reserve(limit - 63)?;
+        let before = ledger.snapshot();
+        assert_eq!(
+            (before.active, before.reserved, before.create_calls),
+            (4, limit - 63, 0)
+        );
+        let start = counts();
+        assert!(start[0] > 0 && start[2] > 0);
+        let error = scalar.render().err().unwrap();
+        let Some(AllocationError::Budget(reason)) = error.downcast_ref() else {
+            panic!("{error}")
+        };
+        assert_eq!(
+            (reason.requested, reason.available, reason.limit),
+            (60, 59, limit)
+        );
+        assert!(matches!(buffer(&gpu, 60), Err(AllocationError::Budget(_))));
+        assert!(matches!(
+            gpu.create_target(u32::MAX, u32::MAX),
+            Err(AllocationError::Overflow)
+        ));
+        assert_eq!(before, ledger.snapshot());
+        assert_eq!(counts(), start);
+        eprintln!(
+            "{error} before={before:?} after={:?} core[buffer,texture,submit]={start:?}->{:?}",
+            ledger.snapshot(),
+            counts()
+        );
+        // This diagnostic read is deliberately outside the rejection window.
+        scalar.check()?;
+        assert!(counts()[2] > start[2]);
+        eprintln!(
+            "limit={limit} original scalar still 121 after rejection, core={:?}",
+            counts()
+        );
+        drop(pending);
+        if limit >= 64 {
+            let extra = ledger.reserve(limit - 64)?;
+            let [buffers, textures, submits] = counts();
+            let preview = scalar.render()?;
+            let live = ledger.snapshot();
+            assert_eq!(
+                (live.active, live.reserved, live.create_calls),
+                (64, limit - 64, 1)
+            );
+            assert_eq!(counts(), [buffers, textures + 1, submits + 1]);
+            eprintln!(
+                "limit={limit} admitted={live:?} core={:?}->{:?}",
+                [buffers, textures, submits],
+                counts()
+            );
+            drop(preview);
+            drop(extra);
+        }
+        assert_eq!(
+            (ledger.snapshot().active, ledger.snapshot().reserved),
+            (4, 0)
+        );
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
-        (reason.requested, reason.available, reason.limit),
-        (60, 59, 64)
+        (ledger.snapshot().active, ledger.snapshot().reserved),
+        (0, 0)
     );
-    assert!(matches!(buffer(&gpu, 60), Err(AllocationError::Budget(_))));
-    assert!(matches!(
-        gpu.create_target(u32::MAX, u32::MAX),
-        Err(AllocationError::Overflow)
-    ));
-    assert_eq!(before, ledger.snapshot());
-    eprintln!("{error} before={before:?} after={:?}", ledger.snapshot());
-    drop(pending);
-    let preview = gpu.register_scalar(base.resource(), 0).render().unwrap();
-    assert_eq!(ledger.snapshot().active, 64);
-    drop(preview);
+    let base = buffer(&gpu, 4).unwrap();
+    let baseline = ledger.snapshot();
     // Failed second member of a batch: the first active and second pending
     // charge must both unwind without releasing the unrelated base buffer.
     let batch = || -> Result<(), AllocationError> {
@@ -78,7 +166,7 @@ fn small_limit() {
     let after = ledger.snapshot();
     assert_eq!(
         (after.create_calls, after.active, after.reserved),
-        (4, 4, 0)
+        (baseline.create_calls + 2, 4, 0)
     );
     let stale = base.resource().clone();
     drop(base);

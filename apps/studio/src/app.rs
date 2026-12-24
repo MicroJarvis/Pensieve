@@ -1,6 +1,7 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
-use pensieve_gpu::{Gpu, Handles, Preview};
+use pensieve_brush::Preview;
+use pensieve_gpu::{Gpu, Handles};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
