@@ -1,0 +1,16 @@
+//! Application services, sessions and background jobs.
+
+use pensieve_core::{Cancellation, Config, Error};
+
+/// Check before dispatch and pass the same token to the job for cooperative checks.
+/// A late request cannot overwrite a completed result or a job's original error.
+pub fn run_job<T>(
+    config: &Config,
+    cancellation: &Cancellation,
+    job: impl FnOnce(&Config, &Cancellation) -> Result<T, Error>,
+) -> Result<T, Error> {
+    cancellation
+        .check()
+        .and_then(|()| job(config, cancellation))
+        .map_err(|error| error.context("running application job"))
+}

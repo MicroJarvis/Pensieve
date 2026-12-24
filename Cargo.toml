@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/studio",
+    "apps/cli",
+    "crates/pensieve-core",
+    "crates/pensieve-scene",
+    "crates/pensieve-project",
+    "crates/pensieve-application",
+    "crates/pensieve-engine",
+    "crates/pensieve-brush",
+    "crates/pensieve-gpu",
+    "crates/pensieve-editor",
+    "crates/pensieve-viewport",
+    "crates/pensieve-io",
+    "crates/pensieve-reconstruction",
+    "crates/pensieve-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+pensieve-core = { path = "crates/pensieve-core" }

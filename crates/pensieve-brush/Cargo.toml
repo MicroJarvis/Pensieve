@@ -1,0 +1,5 @@
+[package]
+name = "pensieve-brush"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
