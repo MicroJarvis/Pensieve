@@ -15,13 +15,14 @@ awk '
     END {if(n!=1) exit 1}
 ' "$cpp/src/engine/EngineOptim.cpp" > "$out/observed-optim.cpp"
 awk '
-    BEGIN {print "extern void r7_ssim(const float*);\nextern void r7_loss(const float*, const float*, int, float, int, bool);"}
+    BEGIN {print "extern void r7_render();\nextern void r7_ssim(const float*);\nextern void r7_loss(const float*, const float*, int, float, int, bool);"}
+    /const auto& s = std::get<2>\(render_rgb\);/ {print "    r7_render();"; ++r}
     /readout.issue\(ssim_buf\)/ {print "    r7_ssim(ssim_buf);"; ++s}
     /losses_readout.issue\(total_losses_ptr\)/ {
         print "    r7_loss(total_losses_ptr + (int)LossIndex::RgbLoss, loss_weights_0.data(), loss_weights_0.size(), w_ssim, num_loss_scales, has_mask);"; ++l
     }
     {print}
-    END {if(s!=1 || l!=1) exit 1}
+    END {if(s!=1 || l!=1 || r!=1) exit 1}
 ' "$cpp/src/backend/vulkan/kernels/PerPixelLoss.cpp" > "$out/observed-loss.cpp"
 for unit in optim loss; do
     /usr/bin/c++ "${flags[@]}" -c "$out/observed-$unit.cpp" -o "$out/observed-$unit.o"

@@ -88,4 +88,5 @@ check_source
 test "$(git log -1 --format='%H %T')" = "$(cat "$out/rust.source")"
 shasum -a 256 "$out"/{cpp.source,rust.source,cpp.inputs,build.log,readback-test,step-validator,step-contract,r7-build.h,observed-optim.cpp,observed-loss.cpp,capture.d,capture.map,capture.o,linkage,observed.inc,r7-observed.inc,cargo.jsonl,capture-cpp,capture-rust,release/spirula,build/release/spirula} \
     "$out/source"/tools/ae0102/{capture.cpp,capture.rs,raw.rs,raw_export.rs,raw_verify.rs,readback.h,readback-test.cpp,step-validator.rs,supervisor.rs,supervisor-tests.rs,paired.rs,first-step.sh,build-observers.sh,build-host.sh,review-cpu.sh,regress-entry.sh,regress-r7.sh,record-audit-receipts.sh,probe-interface.sh,probe-identity.sh,regress-interface.sh,r7-originals.sha256} \
+    "$out/source/crates"/{spirula-render/src/{staged_observation,gpu_tiles},spirula-train/src/native_model_owner_step}.rs \
     "$cpp"/src/{app/TrainerCore,data/DataManager,engine/EngineDataManager}.cpp > "$out/build.sha256"

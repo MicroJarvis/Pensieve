@@ -4028,6 +4028,8 @@ impl NativeModelOwnerStep {
                 } else {
                     cow_loss
                 };
+                #[cfg(feature = "staged-observation")]
+                spirula_render::staged_observation::image(&loss_hold, &frame.rgb)?;
                 let loss_live = Self::appearance_loss_stage_live_bytes(
                     forward.retained_host_bytes(),
                     loss_rgb_cap,

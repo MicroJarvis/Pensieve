@@ -236,6 +236,126 @@ fn verify_trace(side: &str, cpu: &Value, live: &Value) {
     }
 }
 
+fn check_curve(rows: &[Value], order: &Value, cpp: Option<&[Value]>) {
+    assert_eq!(rows.len(), 300);
+    assert_eq!(order.as_array().unwrap().len(), 300);
+    let mut seconds = 0.;
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["step"], i + 1);
+        assert_eq!(row["count"], 136029);
+        assert_eq!(row["name"], order[i]);
+        let hash = row["rgb"].as_str().unwrap();
+        assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(number(&row["seconds"]) > seconds && row["rss"].as_u64().unwrap() > 0);
+        seconds = number(&row["seconds"]);
+        assert!(number(&row["loss"]) >= 0.);
+        if let Some(reference) = cpp {
+            assert_eq!(
+                row["rgb"],
+                reference[i]["rgb"],
+                "different RGB at step {}",
+                i + 1
+            );
+            assert_eq!(row["name"], reference[i]["name"]);
+        }
+    }
+}
+
+#[test]
+fn require_300_distinct_commits_and_matched_frames() {
+    let rows:Vec<Value>=(1..=300).map(|i|json!({"step":i,"count":136029,"name":format!("{i}.jpg"),"rgb":"a".repeat(64),"seconds":i,"rss":1,"loss":0.25})).collect();
+    let order = json!(rows.iter().map(|r| &r["name"]).collect::<Vec<_>>());
+    let check = |v: &[Value]| check_curve(v, &order, Some(&rows));
+    check(&rows);
+    assert!(std::panic::catch_unwind(|| check(&rows[..299])).is_err());
+    for (key, bad) in [
+        ("step", json!(219)),
+        ("step", json!(301)),
+        ("name", json!("1.jpg")),
+        ("rgb", json!("b".repeat(64))),
+        ("loss", Value::Null),
+        ("count", json!(0)),
+        ("seconds", json!(1)),
+    ] {
+        let mut copy = rows.clone();
+        copy[219][key] = bad;
+        assert!(std::panic::catch_unwind(|| check(&copy)).is_err());
+    }
+}
+
+fn window(work: &Path, side: &str, live: &Value, lock: &mut Value, loss: &Value) {
+    let load = |ext: &str| read(work, &format!("r7/{side}.{ext}"));
+    let mut bind = |ext: &str| {
+        let data = load(ext);
+        lock[format!("r7/{side}.{ext}")] = json!(sha256_hex(&data));
+        data
+    };
+    let parse = |data: Vec<u8>| {
+        String::from_utf8(data)
+            .unwrap()
+            .lines()
+            .map(|s| object(s.as_bytes()))
+            .collect::<Vec<_>>()
+    };
+    let rows = parse(bind("curve"));
+    let cpp = (side == "rust").then(|| parse(read(work, "r7/cpp.curve")));
+    check_curve(&rows, &live["order300"], cpp.as_deref());
+    assert!((number(&rows[0]["loss"]) - number(&loss["total"])).abs() < 1e-12);
+    let initial = load("S0");
+    let finite = |data: &[u8]| {
+        data.chunks_exact(4)
+            .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite())
+    };
+    for n in [1, 10, 50, 100, 200, 300] {
+        let render = bind(&format!("render{n}"));
+        assert_eq!(render.len(), 979 * 546 * 3 * 4);
+        assert!(finite(&render));
+        let rgb = if n == 1 {
+            load("rgb")
+        } else {
+            bind(&format!("rgb{n}"))
+        };
+        assert_eq!(rgb.len(), 979 * 546 * 3);
+        assert_eq!(rows[n - 1]["rgb"], sha256_hex(&rgb));
+        if n != 1 {
+            let state = bind(&format!("S{n}"));
+            assert_eq!(state.len(), initial.len());
+            for (a, b) in initial.chunks_exact(ROW).zip(state.chunks_exact(ROW)) {
+                assert_eq!(&a[..8], &b[..8]);
+                assert!(finite(&b[8..]));
+            }
+            if side == "cpp" {
+                assert_eq!(
+                    bind(&format!("sh{n}")).len(),
+                    136029usize.div_ceil(256) * (256 * 46 * 2 + 8)
+                );
+            }
+        }
+    }
+    let projection = bind("projection");
+    if side == "cpp" {
+        let ids = bind("indices");
+        assert!(!ids.is_empty() && ids.len() % 4 == 0);
+        let mut seen = vec![false; 136029];
+        for id in ids.chunks_exact(4) {
+            let i = u32::from_le_bytes(id.try_into().unwrap()) as usize;
+            assert!(!std::mem::replace(&mut seen[i], true));
+        }
+        assert_eq!(projection.len(), ids.len() * 10);
+        let grad = bind("screen_gradient");
+        assert_eq!(grad.len(), projection.len());
+        assert!(finite(&projection) && finite(&grad));
+    } else {
+        assert_eq!(projection.len(), 136029 * 17 * 4);
+        for row in projection.chunks_exact(17 * 4) {
+            assert!(raw::word(row, 15) <= 1);
+            if raw::word(row, 15) == 1 {
+                assert!(finite(&row[..40]));
+            }
+        }
+    }
+}
+
 fn validate_step(
     work: &Path,
     side: &str,
@@ -274,6 +394,9 @@ fn validate_step(
     assert_eq!(event["count"], count);
     let loss = event.as_object_mut().unwrap().remove("loss").unwrap();
     loss_check(&loss);
+    if !cfg!(test) || count != 1 {
+        window(work, side, &live, lock, &loss);
+    }
     for field in [
         "means",
         "rotation",

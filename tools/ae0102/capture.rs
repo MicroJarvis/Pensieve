@@ -273,6 +273,40 @@ fn snapshot(
     Ok(rows)
 }
 
+fn image_step<T>(out: &Path, n: usize, run: impl FnOnce() -> T) -> T {
+    if !matches!(n, 1 | 10 | 50 | 100 | 200 | 300) {
+        return run();
+    }
+    let out = out.to_owned();
+    spirula_train::staged_observation::observe_image(
+        Box::new(move |image, rgb| {
+            if image.len() != 979 * 546 || rgb.len() != image.len() * 3 {
+                return Err(std::io::Error::other("invalid observed frame"));
+            }
+            if n != 1 {
+                File::create_new(out.join(format!("rust.rgb{n}")))?.write_all(rgb)?;
+            }
+            let mut file = BufWriter::new(File::create_new(out.join(format!("rust.render{n}")))?);
+            for value in image.iter().flatten() {
+                file.write_all(&value.to_le_bytes())?;
+            }
+            file.flush()
+        }),
+        run,
+    )
+}
+
+fn peak_rss() -> std::io::Result<i64> {
+    let mut r = std::mem::MaybeUninit::uninit();
+    // SAFETY: getrusage initializes the entire macOS rusage on success.
+    unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, r.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(r.assume_init().ru_maxrss)
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let mode = args
@@ -330,6 +364,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let width = owner.model().layout().basis().row_floats() + 14;
     let (schedule, view, _) = owner.sampler_snapshot(HOST_BYTES, &cancel)?.restore();
     let slot = view.peek().ok_or("empty schedule")?;
+    let (_, next) = schedule.prepare_next_epoch(HOST_BYTES, &cancel)?;
+    let order: Vec<_> = view
+        .frame_indices
+        .iter()
+        .chain(&next.frame_indices)
+        .take(300)
+        .map(|&i| owner.dataset().frames[i].name.clone())
+        .collect();
     let meta = owner.dataset().frames[slot].clone();
     let frames: Vec<_> = owner.dataset().split.train.iter().map(|&index| {
         let f = &owner.dataset().frames[index];
@@ -338,7 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(out.join("rust-schedule.txt"), format!("{schedule:?}\n"))?;
     let mut interface = json!({
         "mode":mode.trim_start_matches('-'), "requested_seed": null, "seed":view.seed,
-        "draws":schedule.rng_draws(), "order":view.frame_indices, "frames":frames,
+        "draws":schedule.rng_draws(), "order":view.frame_indices, "frames":frames, "order300":order,
         "production_entry":"ConfiguredNativeTrainRequest+NativeTrainingWorker",
         "count":ids.len(), "plan_digest":owner.plan().digest, "prepared_digest":owner.prepared_digest(),
         "requested_fused":requested.use_fused_proj_bwd_optim,
@@ -426,15 +468,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     worker.observe_first_delivery();
     worker.enable_gpu_optimizer_residency();
     worker.enable_deferred_optimizer_publication();
-    let (result, raw_sha) = raw_export::capture(work, &ids, || {
-        worker
-            .execute_step(
-                NativeTrainingWorkerBackend::Gpu,
-                Some(context),
-                None,
-                &cancel,
-            )
-            .map_err(Box::<dyn std::error::Error>::from)
+    let cpp: Vec<Value> = fs::read_to_string(work.join("attempt/cpp/cpp.curve"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let start = std::time::Instant::now();
+    let mut curve = File::create_new(out.join("rust.curve"))?;
+    let mut record =
+        |n: usize, name: &str, hash: &str, loss: f64, count: usize| -> ProbeResult<()> {
+            if !loss.is_finite()
+                || count != 136029
+                || cpp[n - 1]["name"] != name
+                || cpp[n - 1]["rgb"] != hash
+                || order[n - 1] != name
+            {
+                return Err(format!("step {n} delivery or measurement mismatch for {name}").into());
+            }
+            writeln!(
+                curve,
+                "{}",
+                json!({"step":n,"name":name,"rgb":hash,"loss":loss,"count":count,
+            "seconds":start.elapsed().as_secs_f64(),"rss":peak_rss()?})
+            )?;
+            Ok(())
+        };
+    let (result, raw_sha) = image_step(&out, 1, || {
+        raw_export::capture(work, &ids, || {
+            worker
+                .execute_step(
+                    NativeTrainingWorkerBackend::Gpu,
+                    Some(context),
+                    None,
+                    &cancel,
+                )
+                .map_err(Box::<dyn std::error::Error>::from)
+        })
     })?;
     let observed = result.first_delivery.ok_or("missing first delivery")?;
     if !observed.staged_gpu || observed.queued_projection {
@@ -546,6 +614,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         File::create_new(out.join("rust.measurement"))?,
         &measurement,
     )?;
+    record(1, &meta.name, &rgb, result.loss_value, ids.len())?;
+    drop((s0, s1, before, after));
+    for n in 2..=300 {
+        let step = image_step(&out, n, || {
+            worker.execute_step(
+                NativeTrainingWorkerBackend::Gpu,
+                Some(context),
+                None,
+                &cancel,
+            )
+        })?;
+        if step.lifecycle_logical_step != n as i32
+            || worker.committed_steps() != n as u64
+            || step.frame_indices != [step.frame_index]
+            || (step.frame_width, step.frame_height) != (979, 546)
+        {
+            return Err(format!("invalid B1 commit {n}").into());
+        }
+        if matches!(n, 10 | 50 | 100 | 200 | 300) {
+            worker.materialize_gpu_optimizer(context, &cancel)?;
+            let (actual, mut values) = flatten(worker.owner());
+            if actual != ids {
+                return Err("source row change".into());
+            }
+            let storage = worker
+                .owner()
+                .level1_storage()
+                .ok_or("missing Q1 storage")?;
+            for (i, row) in values.chunks_exact_mut(width).enumerate() {
+                for j in 0..45 {
+                    row[14 + j] = storage.decode_sh_value_cell(i, j)?;
+                }
+            }
+            rows(&out.join(format!("rust.S{n}")), &ids, &values, width)?;
+        }
+        let hash = step
+            .frame_rgb_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        record(
+            n,
+            &worker.owner().dataset().frames[step.frame_index].name,
+            &hash,
+            step.loss_value,
+            worker.owner().model().layout().count(),
+        )?;
+    }
+    curve.sync_all()?;
+    eprintln!("GPU accounting {:?}", context.resource_accounting());
     if !std::process::Command::new(build.join("step-validator"))
         .arg("finish-rust")
         .arg(work)

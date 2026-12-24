@@ -284,6 +284,9 @@ fn serial(work: &Path, mut command: impl FnMut(&str) -> Command, verify: impl Fn
 }
 
 pub(super) fn supervise(work: &Path, map: &Value) {
+    let inputs = binding(work);
+    assert!(inputs["entry_status"].is_string() && inputs["resource_status"].is_string());
+    assert!(inputs["release_artifact_summary"].is_string());
     serial(
         work,
         |side| {

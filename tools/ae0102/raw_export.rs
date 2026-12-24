@@ -170,7 +170,16 @@ pub fn capture<T, E: From<io::Error>>(
     assert_eq!(identity["point_id"], ids[row]);
     let export = Rc::new(RefCell::new(Export::open(&dir, ids)?));
     let sink = Rc::clone(&export);
-    let result = staged_observation::observe(Box::new(move |s| sink.borrow_mut().sample(s)), step)?;
+    let screen = dir.join("rust.projection");
+    let result = staged_observation::observe(
+        Box::new(move |s| match s {
+            Sample::Screen(data) if data.len() == n * 17 * 4 => {
+                File::create_new(&screen)?.write_all(data)
+            }
+            _ => sink.borrow_mut().sample(s),
+        }),
+        step,
+    )?;
     let export = Rc::into_inner(export).unwrap().into_inner();
     if export.phase != Phase::Done {
         return Err(io::Error::other("missing staged originals").into());

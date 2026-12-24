@@ -62,7 +62,7 @@ grep -q '^test result: ok. 1 passed; 0 failed' "$work/event.log"
 test "$(grep -c '^rejected ' "$work/negative.log")" = 36
 test "$(grep -c '^dual rejection ' "$work/regress.log")" = 28
 grep -Fxq 'relocation, isolated failure and retry passed' "$work/regress.log"
-grep -q '^test result: ok. 15 passed; 0 failed; 1 ignored' "$work/contract.log"
+grep -q '^test result: ok. 16 passed; 0 failed; 1 ignored' "$work/contract.log"
 grep -Fxq 'R7 isolated step contract passed' "$work/contract.log"
 jq -e '.paired_step.status == "blocked" and (.paired_step.missing|length)==12' \
     "$work/regress/ae0102/state-summary.json" >/dev/null
@@ -102,6 +102,9 @@ esac
 # allowed_signers as mandatory gates for this reproducible candidate.
 # CPU, identity, entry, resource, frame and completion gates remain active.
 if [[ $mode == --review ]]; then exit 0; fi
+for required in entry.status resource.status release-artifact-summary.sha256; do
+    test -f "$work/$required"
+done
 # Keep the native probe as the validator's direct parent. Only a living
 # supervisor may supply the per-child grant via the inherited stdin pipe.
 exec "$build/step-validator" "admit-$side" "$work"

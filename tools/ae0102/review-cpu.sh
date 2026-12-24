@@ -29,7 +29,7 @@ run event cargo test --locked --offline -p spirula-train --lib cpu_event_contrac
 grep -q '^test result: ok. 1 passed; 0 failed' "$work/event.log"
 run regress bash tools/ae0102/regress-r7.sh "$(dirname "$r7")" "$work/regress" "$work/replay"
 run contract "$build/step-contract"
-grep -q 'test result: ok. 15 passed; 0 failed; 1 ignored' "$work/contract.log"
+grep -q 'test result: ok. 16 passed; 0 failed; 1 ignored' "$work/contract.log"
 echo 'R7 isolated step contract passed' >> "$work/contract.log"
 bash tools/ae0102/first-step.sh "$PWD" "$build" --seal cpp "$build/capture-cpp" \
     "$r7/config.json" "$dataset" "$work/attempt/cpp"

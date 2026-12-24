@@ -599,6 +599,13 @@ fn execute(
             n,
         )?;
     }
+    #[cfg(feature = "staged-observation")]
+    if crate::staged_observation::enabled() {
+        // Capture projection output before the scan reuses the count lane.
+        let ticket = ctx.readback_buffer(&a, 0, record_bytes)?;
+        let raw = wait_map(ctx, &ticket)?;
+        crate::staged_observation::emit(crate::staged_observation::Sample::Screen(&raw))?;
+    }
     if let RenderInput::Resident(frame) = request
         && device_scan
     {

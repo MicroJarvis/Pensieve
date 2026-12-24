@@ -51,7 +51,29 @@ COLMAP image ID and filename. Both decoded payloads must match the pinned C++
 bytes. Append `--verify` to the interface command to check saved files offline.
 The negative suite uses private copies and never repeats a delivery.
 
-## Controlled first step
+## Controlled 300-step window
+
+The #84 window supersedes the standalone first update. Both probes retain the
+30,000-iteration Truck schedule, default seed 42 and B1. CPU admission compares
+219 names and the next 81 on copied sampler states. Each side checks the actual
+order, and Rust also checks all decoded frame hashes against C++. The supervisor
+requires successful entry and resource checks and the eight-file Release manifest
+before this window. Its one attempt covers both children. Do not launch a
+separate first step. The first-update strict comparison still controls the final
+seal, together with the 300-step evidence.
+
+Each curve line records the completed step, consumed filename, RGB SHA-256,
+current loss, active count, cumulative seconds and macOS peak RSS in bytes.
+S0 is the initial state. For updates 1, 10, 50, 100, 200 and 300, renderN holds
+the pre-update training loss input in interleaved little-endian float RGB,
+rgbN (rgb for step 1) holds its RGB8 target, and SN holds the post-update
+source rows. Use matching training views only. Diagnostic times include the
+readbacks. They cannot certify held-out quality or production performance.
+
+The first C++ projection and screen_gradient use 10 float lanes per packed
+row (xy, conic, opacity, depth, RGB) and indices maps to source rows as i32.
+Rust projection contains 17 words per source row before the scan, with
+visibility at word 15. The existing staged gradient streams remain separate.
 
 For a fresh review, build in `$WORK/build` as above, then run the following
 CPU suite once. It includes both delivery checks and their negative suite.
@@ -142,11 +164,11 @@ current audit SHA and audit-verify SHA. The accompanying
 `release-artifact-summary.sha256` and `receipt.sha256` are rechecked before the
 command exits. The source evidence directory is read-only to this command.
 
-Keep post-run receipts outside a fresh work directory. The live gate accepts
-optional entry and resource status files after CPU sealing only as regular
+Keep post-run receipts outside a fresh work directory. CPU review can precede
+entry and resource checks. The 300-step gate requires their statuses as regular
 files containing one zero and a newline. When present, `review.sha256` must
 match this work directory's CPU receipt, entry status and entry results in
-that order. An optional pre-device `release-artifact-summary.sha256` must
+that order. The required pre-device `release-artifact-summary.sha256` must
 match the ordered absolute paths and digests in `supervisor.rs::RELEASE`
 for this CPU receipt, build, sources, Release binaries and statuses. A
 historical audit summary cannot satisfy that check. The supervisor freezes

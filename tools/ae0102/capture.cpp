@@ -1,6 +1,9 @@
 // Link the candidate TrainerCore and engine. The private DataManager copy adds
 // read-only taps at issue, worker dequeue and ready publication.
 #include <atomic>
+#include <chrono>
+#include <sys/resource.h>
+#include "shaders/screen_layout.h"
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -113,6 +116,7 @@ struct ConsumedFrame {
     std::string frame_name;
     std::string rgb_sha256;
 };
+static std::vector<std::string> planned_frames;
 
 static void check_route(const DataManagerConfig& dm) {
     if (dm.cache_mode != CacheMode::DISK || dm.train_batch_size != 1 || dm.workers_rgb != 1 ||
@@ -181,6 +185,17 @@ static ConsumedFrame observe_delivery(DataManager& loader, const spirula::Traine
         for (int j=0; j<12; ++j) file << (j ? "," : "") << ds.c2w.at(12*i+j);
         file << "]}";
     }
+    // Forecast uniform single-group B1 on copies, never touch the live sampler.
+    auto group = impl._train_groups[0].indices;
+    auto rng = impl._rng;
+    std::shuffle(group.begin(), group.end(), rng);
+    std::shuffle(group.begin(), group.end(), rng);
+    file << "],\"order300\":[";
+    for (int i=0; i<300; ++i) {
+        int index = i<219 ? impl._train_schedule[i].at(0).picks.at(0) : group.at(i-219);
+        planned_frames.push_back(fs::path(ds.image_filenames.at(index)).filename().string());
+        file << (i ? "," : "") << json_string(planned_frames.back());
+    }
     file << "]}\n";
     file.close();
     if (first_issue != slot || first_dequeue != slot || first_complete != slot ||
@@ -212,22 +227,28 @@ static void check_first_delivery(spirula::TrainerSession& session, const fs::pat
 // the two current device scalars at issue, without changing gradients or weights.
 static struct {
     fs::path out;
+    const spirula::TrainerSession* session = nullptr;
     OptimConfig rates;
-    int updates = 0, losses = 0, similarities = 0;
+    int updates = 0, losses = 0, similarities = 0, renders = 0;
     float weighted_rgb, ssim, rgb_weight, ssim_weight;
     std::vector<float> before;
 } observed;
 
 void r7_ssim(const float* scalar) {
-    if (++observed.similarities != 1) throw std::runtime_error("unexpected SSIM count");
+    if (++observed.similarities != observed.updates + 1) throw std::runtime_error("unexpected SSIM count");
     observed.ssim = download("loss.ssim", scalar, 1).front();
 }
 
 void r7_loss(const float* rgb, const float* weights, int length, float ssim, int scales, bool mask) {
-    if (++observed.losses != 1 || scales != 1 || mask || ssim != 0.2f)
+    if (++observed.losses != observed.updates + 1 || scales != 1 || mask || ssim != 0.2f)
         throw std::runtime_error("unexpected R7 reduction");
+    // Later steps carry the normal warm-up coefficients even though Truck
+    // has no normal targets. Keep the first-update zero checks unchanged.
+    const auto expected = spirula::build_loss_weights(observed.session->cfg, observed.losses - 1);
+    if (length != expected.size()) throw std::runtime_error("unexpected weight count");
     for (int i = 0; i < length; ++i) {
-        if (weights[i] != (i == (int)LossWeightIndex::RgbSupL1 ? 0.8f : 0.0f))
+        if (weights[i] != expected[i] || (observed.losses == 1 &&
+            weights[i] != (i == (int)LossWeightIndex::RgbSupL1 ? 0.8f : 0.0f)))
             throw std::runtime_error("unexpected active loss term");
     }
     observed.rgb_weight = weights[(int)LossWeightIndex::RgbSupL1];
@@ -311,10 +332,48 @@ static void world(const std::vector<uint64_t>& ids, const char* name, std::ofstr
 }
 
 static std::vector<uint64_t> active_ids;
+static bool checkpoint(int n) {
+    return n == 1 || n == 10 || n == 50 || n == 100 || n == 200 || n == 300;
+}
+
+template<class T>
+static void save_array(const std::string& name, const std::vector<T>& values) {
+    auto file = binary(observed.out / ("cpp." + name));
+    file.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(T));
+    file.close();
+}
+
+// Before the backward pass can reuse the forward image storage.
+void r7_render() {
+    const int n = ++observed.renders;
+    if (n != observed.updates + 1) throw std::runtime_error("unexpected render count");
+    if (!checkpoint(n)) return;
+    const auto& f = engine().fwd;
+    const auto& rgb = std::get<0>(f.renders);
+    if (!rgb.data_ptr() || rgb.numel() != 979*546) throw std::runtime_error("wrong render extent");
+    std::vector<float> image(979*546*3);
+    engine_copy_render_to_host(TorchTensorView((uint64_t)image.data(), 4, {1,546,979,3}), {}, {}, {}, {});
+    check_backend("loss image");
+    save_array("render" + std::to_string(n), image);
+    if (n == 1) {
+        auto rows = f.gaussian_ids.size();
+        const auto& screen = f.splats_s.at(0);
+        if (!engine().packed || rows <= 0 || rows > 136029 || screen.numel() != rows*SCR2_STRIDE)
+            throw std::runtime_error("invalid packed forward projection");
+        save_array("indices", download("gaussian_ids", f.gaussian_ids.data_ptr(), rows));
+        save_array("projection", download("projection", screen.data_ptr(), screen.numel()));
+    }
+}
+
 void r7_before_update(int step, const OptimConfig& cfg) {
-    if (step || ++observed.updates != 1 || !cfg.use_fused_proj_bwd_optim || cfg.split_batch ||
+    if (step != observed.updates || ++observed.updates > 300 || !cfg.use_fused_proj_bwd_optim || cfg.split_batch ||
         cfg.quantization_level != 1 || active_ids.size() != engine().cur_num_splats)
         throw std::runtime_error("unexpected FPBO boundary");
+    if (step != 0) return;
+    const auto& v = engine().fwd.v_splats_s.at(0);
+    if (v.numel() != engine().fwd.gaussian_ids.size()*SCR2_STRIDE)
+        throw std::runtime_error("invalid screen gradient extent");
+    save_array("screen_gradient", download("screen gradient", v.data_ptr(), v.numel()));
     observed.rates = cfg;
     auto raw = binary(observed.out / "cpp.packed0");
     observed.before = moments(0, active_ids.size(), raw);
@@ -432,22 +491,48 @@ int main(int argc, char** argv, char** env) {
         if (engine_get_cur_num_splats() != ids.size() || engine_get_num_sh() != 15)
             throw std::runtime_error("production model identity mismatch");
         observed.out = out;
+        observed.session = &session;
         active_ids = ids;
-        int step = -1, iterations = 0;
+        auto curve = binary(out / "cpp.curve");
+        curve << std::setprecision(17);
+        const auto start = std::chrono::steady_clock::now();
         spirula::TrainerCallbacks callbacks;
         int completed = 0;
         callbacks.on_step = [&](const spirula::TrainerProgress& progress) {
             session.save_on_stop.store(false);
-            session.stop_requested.store(true);
-            if (++completed != 1 || progress.step != 0 || session.cur_step.load() != 1 || progress.total_steps != 30000)
+            const int n = ++completed;
+            if (n > 300 || progress.step != n-1 || session.cur_step.load() != n || progress.total_steps != 30000 ||
+                observed.updates != n || observed.losses != n || observed.similarities != n || observed.renders != n ||
+                progress.num_splats != 136029 || !std::isfinite(observed.weighted_rgb) || !std::isfinite(observed.ssim))
                 throw std::runtime_error("unexpected optimizer boundary");
-            step = progress.step;
-            iterations = progress.total_steps;
+            if (n == 300) session.stop_requested.store(true);
+            auto& loader = *engine().dm;
+            if (n == 1) finish_step(observe_delivery(loader, session, out, true), 0, 1, progress.total_steps);
+            const auto& batch = *loader._impl->_last_train_step_held->subs.at(0);
+            if (batch.indices.size()!=1 || batch.rgb_buffer.size()!=979*546*3)
+                throw std::runtime_error("bad B1 frame");
+            const auto name = fs::path(session.ds.image_filenames.at(batch.indices.at(0))).filename().string();
+            if (name != planned_frames.at(n-1)) throw std::runtime_error("unexpected camera order at " + std::to_string(n));
+            spirula::Sha256 hash;
+            hash.update(batch.rgb_buffer.data(), batch.rgb_buffer.size());
+            if (checkpoint(n) && n != 1) {
+                const auto suffix = std::to_string(n);
+                save_array("rgb" + suffix, batch.rgb_buffer);
+                auto raw = binary(out / ("cpp.sh" + suffix));
+                world(ids, ("cpp.S" + suffix).c_str(), raw);
+                raw.close();
+            }
+            check_before_seal();
+            struct rusage usage{};
+            if (getrusage(RUSAGE_SELF, &usage)) throw std::runtime_error("missing peak RSS");
+            const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+            curve << "{\"step\":" << n << ",\"name\":" << json_string(name) << ",\"rgb\":" << json_string(hash.hex())
+                  << ",\"loss\":" << observed.weighted_rgb + observed.ssim_weight*(1.0-observed.ssim)
+                  << ",\"count\":" << progress.num_splats << ",\"seconds\":" << elapsed << ",\"rss\":" << usage.ru_maxrss << "}" << std::endl;
         };
         session.train(callbacks);
-        if (completed != 1) throw std::runtime_error("missing production callback");
-        const auto frame = observe_delivery(*engine().dm, session, out, true);
-        finish_step(frame, step, completed, iterations);
+        if (completed != 300) throw std::runtime_error("incomplete training window");
+        curve.close();
         check_before_seal();
         run_checked({R7_BUILD "/step-validator", "finish-cpp", fs::path(R7_BUILD).parent_path().string()});
         return 0;

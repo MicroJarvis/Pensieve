@@ -4,6 +4,7 @@ use spirula_core::{DomainError, ErrorCode};
 use std::cell::RefCell;
 
 pub enum Sample<'a> {
+    Screen(&'a [u8]),
     Projection {
         input: &'a [u8],
         output: &'a [u8],
@@ -26,8 +27,37 @@ pub enum Sample<'a> {
 }
 
 type Sink = Box<dyn FnMut(Sample<'_>) -> std::io::Result<()>>;
+type ImageSink = Box<dyn FnMut(&[[f32; 3]], &[u8]) -> std::io::Result<()>>;
 thread_local! {
     static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+    static IMAGE: RefCell<Option<ImageSink>> = const { RefCell::new(None) };
+}
+
+// Image-only checkpoints must not enable the first update's extra mask output.
+pub fn observe_image<T>(sink: ImageSink, step: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IMAGE.set(None);
+        }
+    }
+    assert!(IMAGE.with_borrow(Option::is_none));
+    IMAGE.set(Some(sink));
+    let _reset = Reset;
+    step()
+}
+
+pub fn image(rgb: &[[f32; 3]], target: &[u8]) -> Result<(), DomainError> {
+    IMAGE.with_borrow_mut(|sink| {
+        if let Some(write) = sink {
+            write(rgb, target).map_err(|e| {
+                DomainError::try_new(ErrorCode::WriteFailed, "training image observation failed")
+                    .expect("message")
+                    .with_source(e)
+            })?;
+        }
+        Ok(())
+    })
 }
 
 pub fn enabled() -> bool {

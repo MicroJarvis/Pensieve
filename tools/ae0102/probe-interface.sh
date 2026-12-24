@@ -39,6 +39,9 @@ test -z "$changes"
 for file in build.sha256 cpp.inputs; do
     shasum -a 256 -c "$probe/$file" >/dev/null
 done
+for src in crates/{spirula-render/src/{staged_observation,gpu_tiles},spirula-train/src/native_model_owner_step}.rs; do
+    cmp "$src" "$probe/source/$src"
+done
 for src in capture.cpp capture.rs raw.rs raw_export.rs raw_verify.rs probe-interface.sh probe-identity.sh build-host.sh regress-interface.sh r7-originals.sha256 \
            build-observers.sh readback.h readback-test.cpp step-validator.rs supervisor.rs supervisor-tests.rs paired.rs first-step.sh review-cpu.sh regress-entry.sh regress-r7.sh record-audit-receipts.sh; do
     cmp "tools/ae0102/$src" "$probe/source/tools/ae0102/$src"
@@ -98,4 +101,9 @@ for side in cpp rust; do
 done
 cmp "$out/cpp/cpp.bin" "$out/rust/rust.bin"
 cmp "$out/cpp/cpp.rgb" "$out/rust/rust.rgb"
+jq -e --slurpfile cpp "$out/cpp/cpp-interface.json" '
+    .order300 == $cpp[0].order300 and (.order300|length)==300 and
+    (.order300[:219]|unique|length)==219 and (.order300[219:]|unique|length)==81 and
+    (.order300[:219]|sort)==(.frames|map(.name)|sort) and
+    (.order300[219:] - .order300[:219]|length)==0' "$out/rust/rust-interface.json" >/dev/null
 echo 'R7 CPU interface verified, training steps 0'
