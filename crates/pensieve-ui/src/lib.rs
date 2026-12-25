@@ -73,3 +73,6 @@ pub fn native_viewport(
 
 mod navigation;
 pub use navigation::CameraControls;
+
+mod scene;
+pub use scene::scene_panels;

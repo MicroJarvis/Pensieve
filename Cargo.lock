@@ -5896,6 +5896,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui-wgpu",
+ "pensieve-application",
  "pensieve-viewport",
 ]
 

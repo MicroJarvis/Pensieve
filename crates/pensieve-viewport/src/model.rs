@@ -27,6 +27,15 @@ impl ModelRequest {
             navigation: Navigation::default(),
         })
     }
+    /// Keep the physical extent when an ancestor gates this preview.
+    pub fn cleared(self) -> Self {
+        Self {
+            asset: None,
+            size: self.size,
+            navigation: Navigation::default(),
+        }
+    }
+
     pub fn asset(self) -> Option<AssetId> {
         self.asset
     }

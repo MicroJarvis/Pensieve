@@ -1,73 +1,242 @@
-//! Each successful import adds an independent scene. Failed/cancelled jobs
-//! never change the active scene or expose half an asset.
+//! A session previews one instance at a time. Group switches belong to the
+//! session, while each model keeps its own visibility on the live Project.
+use std::collections::BTreeSet;
+
 use pensieve_gpu::{AssetError, Gpu};
-use pensieve_scene::{NodeKind, PointVersion, Project, SceneId, SceneNode, SceneNodeId};
+use pensieve_scene::{GraphError, ObjectId, PointVersion, Project, SceneId, SceneNode};
+pub use pensieve_scene::{NodeKind, SceneNodeId};
 use pensieve_viewport::ModelRequest;
 
-const NODE: SceneNodeId = SceneNodeId(1);
+const ROOT: SceneNodeId = SceneNodeId(1);
+const IMPORTS: SceneNodeId = SceneNodeId(2);
 
 pub struct Viewer {
     gpu: Gpu,
     active: Option<SceneId>,
+    selected: Option<SceneNodeId>,
+    preview: Option<SceneNodeId>,
+    hidden_groups: BTreeSet<SceneNodeId>,
+}
+
+pub struct Row<'a> {
+    pub id: SceneNodeId,
+    pub node: &'a SceneNode,
+    pub depth: usize,
+    pub visible: bool,
+    pub effective: bool,
+}
+
+pub struct AssetInfo<'a> {
+    pub name: &'a str,
+    pub version: PointVersion,
+    pub points: usize,
+    pub sh_count: usize,
+    pub bytes: u64,
 }
 
 impl Viewer {
     pub fn new(gpu: Gpu) -> Self {
-        Self { gpu, active: None }
+        Self {
+            gpu,
+            active: None,
+            selected: None,
+            preview: None,
+            hidden_groups: BTreeSet::new(),
+        }
     }
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
     }
 
+    pub fn project(&self) -> Option<&Project> {
+        self.gpu.scene(self.active?).ok()
+    }
+
+    pub fn selected(&self) -> Option<SceneNodeId> {
+        self.selected
+    }
+
+    pub fn preview(&self) -> Option<SceneNodeId> {
+        self.preview
+    }
+
     pub fn activate(&mut self, version: PointVersion) -> Result<(), AssetError> {
-        let id = version.asset;
+        self.import(version, format!("PLY {}", version.asset.0))
+    }
+
+    /// Only commit selection after validating the published version and all
+    /// scene edges. Repeated progress polls must never reset a user's choice.
+    pub fn import(&mut self, version: PointVersion, name: String) -> Result<(), AssetError> {
+        let asset = version.asset;
         if self
             .gpu
             .asset_store()
-            .get(id)
+            .get(asset)
             .is_none_or(|h| h.points().version() != version)
         {
-            return Err(AssetError::Missing(id));
+            return Err(AssetError::Missing(asset));
         }
-        let scene = SceneId(id.0);
-        if self.active == Some(scene) {
-            return Ok(());
-        }
-        let mut project = Project::new(scene);
-        let name = format!("PLY {}", id.0);
-        project.add_asset(id, name.clone())?;
-        project.add_node(
-            NODE,
-            SceneNode {
-                name,
-                kind: NodeKind::Instance(id),
-                parent: None,
-            },
-        )?;
-        self.gpu.add_scene(project)?;
-        self.active = Some(scene);
-        Ok(())
+        let id = if let Some(scene) = self.active {
+            let project = self.gpu.scene(scene)?;
+            if project.assets().contains_key(&asset) {
+                return Ok(());
+            }
+            let (id, parent) = self.insertion(project);
+            self.gpu.add_model(scene, id, parent, asset, name)?;
+            id
+        } else {
+            let scene = SceneId(asset.0);
+            let mut project = Project::new(scene);
+            project.add_node(ROOT, group("Models", None))?;
+            project.add_node(IMPORTS, group("Imports", Some(ROOT)))?;
+            let id = SceneNodeId(3);
+            project.add_asset(asset, name.clone())?;
+            project.add_node(
+                id,
+                SceneNode {
+                    name,
+                    kind: NodeKind::Instance(asset),
+                    parent: Some(IMPORTS),
+                },
+            )?;
+            self.gpu.add_scene(project)?;
+            self.active = Some(scene);
+            id
+        };
+        self.select(id)
     }
-    pub fn visible(&self) -> Option<bool> {
-        Some(
-            self.gpu
-                .scene(self.active?)
-                .ok()?
-                .instance(NODE)
-                .ok()?
-                .visible,
-        )
+
+    // IDs are dense and session-owned. Insert into the selected group or
+    // alongside the selected model.
+    fn insertion(&self, project: &Project) -> (SceneNodeId, SceneNodeId) {
+        let selected = self.selected.expect("active scene has a selection");
+        let node = &project.nodes()[&selected];
+        let parent = if node.kind == NodeKind::Group {
+            selected
+        } else {
+            node.parent.unwrap_or(ROOT)
+        };
+        (SceneNodeId(project.nodes().len() as u64 + 1), parent)
     }
-    pub fn set_visible(&mut self, visible: bool) -> Result<(), AssetError> {
+
+    pub fn add_group(&mut self) -> Result<(), AssetError> {
         if let Some(scene) = self.active {
-            let mut state = *self.gpu.scene(scene)?.instance(NODE)?;
-            state.visible = visible;
-            self.gpu.set_instance(scene, NODE, state)?;
+            let (id, parent) = self.insertion(self.gpu.scene(scene)?);
+            self.gpu
+                .add_node(scene, id, group(&format!("Group {}", id.0), Some(parent)))?;
+            self.select(id)?;
         }
         Ok(())
     }
+
+    fn node(&self, id: SceneNodeId) -> Result<&SceneNode, AssetError> {
+        self.project()
+            .and_then(|p| p.nodes().get(&id))
+            .ok_or_else(|| GraphError::Missing(ObjectId::Node(id)).into())
+    }
+
+    pub fn select(&mut self, id: SceneNodeId) -> Result<(), AssetError> {
+        if matches!(self.node(id)?.kind, NodeKind::Instance(_)) {
+            self.preview = Some(id);
+        }
+        self.selected = Some(id);
+        Ok(())
+    }
+
+    pub fn set_node_visible(&mut self, id: SceneNodeId, visible: bool) -> Result<(), AssetError> {
+        match self.node(id)?.kind {
+            NodeKind::Group => {
+                if visible {
+                    self.hidden_groups.remove(&id);
+                } else {
+                    self.hidden_groups.insert(id);
+                }
+            }
+            _ => {
+                let scene = self.active.expect("validated node");
+                let mut state = *self.gpu.scene(scene)?.instance(id)?;
+                state.visible = visible;
+                self.gpu.set_instance(scene, id, state)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visible(&self) -> Option<bool> {
+        Some(self.project()?.instance(self.preview?).ok()?.visible)
+    }
+
+    pub fn set_visible(&mut self, visible: bool) -> Result<(), AssetError> {
+        if let Some(id) = self.preview {
+            self.set_node_visible(id, visible)?;
+        }
+        Ok(())
+    }
+
+    pub fn rows(&self) -> Vec<Row<'_>> {
+        let Some(project) = self.project() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::with_capacity(project.nodes().len());
+        let mut ancestors = Vec::<(SceneNodeId, bool)>::new();
+        for (id, node) in project.preorder() {
+            while ancestors.last().map(|a| a.0) != node.parent {
+                ancestors.pop();
+            }
+            let visible = match node.kind {
+                NodeKind::Instance(_) => project.instance(id).expect("instance state").visible,
+                _ => !self.hidden_groups.contains(&id),
+            };
+            let effective = visible && ancestors.last().is_none_or(|a| a.1);
+            rows.push(Row {
+                id,
+                node,
+                depth: ancestors.len(),
+                visible,
+                effective,
+            });
+            if node.kind == NodeKind::Group {
+                ancestors.push((id, effective));
+            }
+        }
+        rows
+    }
+
+    pub fn selected_asset(&self) -> Option<AssetInfo<'_>> {
+        let project = self.project()?;
+        let NodeKind::Instance(id) = project.nodes().get(&self.selected?)?.kind else {
+            return None;
+        };
+        let host = self.gpu.asset_store().get(id)?;
+        let points = host.points();
+        Some(AssetInfo {
+            name: &project.assets().get(&id)?.name,
+            version: points.version(),
+            points: points.parameters().len(),
+            sh_count: points.parameters().sh_count(),
+            bytes: self.gpu.asset_status(id).ok()?.bytes,
+        })
+    }
+
     pub fn request(&self, size: [u32; 2]) -> Option<ModelRequest> {
-        let scene = self.gpu.scene(self.active?).ok()?;
-        ModelRequest::from_scene(scene, NODE, size)
+        let project = self.project()?;
+        let id = self.preview?;
+        let request = ModelRequest::from_scene(project, id, size)?;
+        let mut parent = project.nodes().get(&id)?.parent;
+        while let Some(group) = parent {
+            if self.hidden_groups.contains(&group) {
+                return Some(request.cleared());
+            }
+            parent = project.nodes().get(&group)?.parent;
+        }
+        Some(request)
+    }
+}
+
+fn group(name: &str, parent: Option<SceneNodeId>) -> SceneNode {
+    SceneNode {
+        name: name.into(),
+        kind: NodeKind::Group,
+        parent,
     }
 }

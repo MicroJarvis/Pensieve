@@ -289,6 +289,33 @@ impl Gpu {
         Ok(scene)
     }
 
+    /// Add a published asset and its first instance as a single scene edit.
+    pub fn add_model(
+        &mut self,
+        scene: SceneId,
+        node: SceneNodeId,
+        parent: SceneNodeId,
+        asset: AssetId,
+        name: String,
+    ) -> Result<(), AssetError> {
+        self.assets.live(asset)?;
+        let project = self.assets.scene_mut(scene)?;
+        project.add_asset(asset, name.clone())?;
+        if let Err(error) = project.add_node(
+            node,
+            SceneNode {
+                name,
+                kind: NodeKind::Instance(asset),
+                parent: Some(parent),
+            },
+        ) {
+            // The new metadata had no inbound edges before this edit.
+            project.remove_asset(asset)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub fn add_node(
         &mut self,
         scene: SceneId,

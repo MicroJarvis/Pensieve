@@ -77,7 +77,23 @@ impl std::fmt::Display for LoadError {
                 b.requested - b.available
             ),
             Self::Read(e) => write!(f, "Cannot read PLY file. {e}"),
-            Self::Ply(e) => write!(f, "Invalid PLY. {e:?}"),
+            Self::Ply(e) => match e.as_ref() {
+                PlyError::Input {
+                    field,
+                    byte,
+                    problem,
+                    ..
+                } => {
+                    write!(f, "Invalid PLY. ")?;
+                    match problem {
+                        ply::Problem::Truncated => write!(f, "File ends early"),
+                        ply::Problem::NonFinite => write!(f, "Non-finite value"),
+                        other => write!(f, "{other:?}"),
+                    }?;
+                    write!(f, " ({field}, byte {byte})")
+                }
+                other => write!(f, "Invalid PLY. {other:?}"),
+            },
             Self::Upload(e) => write!(f, "GPU upload failed. {e}"),
             Self::Worker(e) => write!(f, "Load failed. {e}"),
         }

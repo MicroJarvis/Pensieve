@@ -311,6 +311,9 @@ impl Screen {
 #[path = "navigation.rs"]
 mod navigation;
 
+#[path = "scene.rs"]
+mod scene;
+
 fn offscreen(mode: &str) -> eframe::Result {
     let capture = !matches!(mode, "viewport" | "navigation");
     log::set_logger(if capture { &Trace(true) } else { &Trace(false) }).unwrap();
@@ -342,6 +345,10 @@ fn offscreen(mode: &str) -> eframe::Result {
         size: [420, 320],
     };
     let file = fixture();
+    if mode == "scene" {
+        scene::replay(&mut native, &mut frame, &h, &file.0);
+        return Ok(());
+    }
     // The only drop is on pass zero. Lose its painter, repeat prepare of
     // the retry, then verify one delivery on the first bound pass.
     let mut saved = egui::TexturesDelta::default();

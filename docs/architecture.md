@@ -267,6 +267,10 @@ Studio 为 #112 的同一资产表装配 Brush 存储。后台批次直接写入
 
 [导航控制](free-camera.md)由 UI 按逻辑点处理输入，viewport 按包围盒与物理画幅生成 #113 相机。Studio 将视角随 ModelRequest 交给 Brush，非默认视角追加深度裁剪和索引排序。常驻参数、双缓冲和提交完成租约沿用 #114。
 
+#### P1-E3-S3 场景树与属性联动（#116）
+
+[Studio](../apps/studio/src/app.rs) 把每次成功导入的实例加入同一个会话场景。[Viewer](../crates/pensieve-application/src/viewer.rs) 维护选中节点、预览实例与分组开关。[场景面板](../crates/pensieve-ui/src/scene.rs) 按 Project 前序展示实例和分组，属性区从同一选择和已发布资产取值。模型保持自身开关，预览请求还检查每一级父组。操作、单模型范围与 Metal 证据见[场景树复验](scene-inspector.md)。
+
 ## 5. 训练与实时渲染协同
 
 ```mermaid

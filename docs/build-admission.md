@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E3-S3 场景树与属性联动（#116）
+
+相对 `6fc41df44759bd4e2e6eab1e21c033d84c53799b`，工作区输入从 132 增至 134 项，新增 UI 面板与 Studio Metal 场景回放。锁文件、默认及内部两种构建的普通树与含 dev 的树仅增加 pensieve-ui → pensieve-application 本地依赖。[归属清单](attribution/packages.jsonl) 仅更新 UI 的直接依赖与清单摘要。外部包、解析特性、编译单元、上游源码、样本和许可边界不变。[复验命令](scene-inspector.md) 涵盖默认及事项 173 本机合成验证。
+
 ## P1-E3-S2 自由视角导航（#115）
 
 相对 `cb4ac62ac29682944cca2f76717991a4cd6b1b02`，macOS Studio 直接使用 eframe 已锁定的 winit 0.30.13 接收原生重复按键标记。工作区输入由 131 项增至 132 项。仅增加 Studio → winit 依赖边，禁用其默认特性，显式核验版本、来源、校验和与 Apache-2.0 声明。核对锁、工作区输入、双构建普通树与含 dev 的树及[归属清单](attribution/packages.jsonl)中 Studio 的清单摘要和直接依赖。外部包、解析特性、编译单元、许可总表、训练与分发限制均未改变。macOS 原生入口使用 create_native，仍由同一个 Studio 工厂独占 Existing 和渲染器校验。

@@ -73,6 +73,7 @@ pub(crate) struct Studio {
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
     guides: bool,
+    compact_scene: bool,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
@@ -112,6 +113,7 @@ impl Studio {
             pending: Default::default(),
             viewport: Default::default(),
             guides: false,
+            compact_scene: false,
             controls: Default::default(),
             active: None,
             #[cfg(test)]
@@ -141,38 +143,53 @@ impl Studio {
                 self.pending.push_back(path);
             }
         }
+        let busy = progress.as_ref().is_some_and(|p| p.result.is_none());
         if let Some(p) = &progress {
-            ui.label(format!(
-                "{:?}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
-                p.stage, p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
-            ));
-            match &p.result {
-                None => {
-                    if p.cancelling {
-                        ui.label("Cancelling…");
-                    } else if ui.button("Cancel (Esc)").clicked()
-                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
-                        self.load.as_ref().unwrap().cancel();
-                    }
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
-                    return;
-                }
-                Some(Ok(v)) => {
-                    match self.viewer.activate(*v) {
-                        Ok(()) => ui.label(format!("Loaded asset {}", v.asset.0)),
-                        Err(e) => ui.label(e.to_string()),
-                    };
-                }
-                Some(Err(e)) => {
-                    ui.label(e.to_string());
-                }
-            }
+            ui.add(
+                egui::Label::new(format!(
+                    "{:?}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
+                    p.stage, p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
+                ))
+                .truncate(),
+            );
+            let file = self
+                .path
+                .as_deref()
+                .and_then(|path| path.file_name())
+                .unwrap_or_default()
+                .to_string_lossy();
+            let status = match &p.result {
+                None => Ok(if p.cancelling {
+                    "Cancelling…".into()
+                } else {
+                    format!("Loading {file}")
+                }),
+                Some(Ok(v)) => self
+                    .viewer
+                    .import(*v, file.to_string())
+                    .map(|()| format!("Loaded asset {}", v.asset.0))
+                    .map_err(|e| e.to_string()),
+                Some(Err(e)) => Err(e.to_string()),
+            };
+            let text = match status {
+                Ok(message) => egui::RichText::new(message),
+                Err(error) => egui::RichText::new(format!("{file} — {error}"))
+                    .color(ui.visuals().error_fg_color),
+            };
+            ui.add(egui::Label::new(text).truncate());
         }
         if let Some(error) = &self.error {
-            ui.label(error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.label("Drop a 3DGS PLY here to load it");
+        if busy {
+            if ui.button("Cancel (Esc)").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.load.as_ref().unwrap().cancel();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            return;
+        }
         let dropped = self.pending.pop_front();
         let reopen = self.path.is_some()
             && (ui.button("Reopen (R)").clicked() || ui.input(|i| i.key_pressed(egui::Key::R)));
@@ -190,7 +207,10 @@ impl Studio {
                     self.load = Some(load);
                     self.error = None;
                 }
-                Err(e) => self.error = Some(e.to_string()),
+                Err(e) => {
+                    self.load = None;
+                    self.error = Some(e.to_string());
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -287,7 +307,11 @@ impl eframe::App for Studio {
         }
         self.import_ui(ui);
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
+            let compact = ui.available_width() < 720.;
             ui.horizontal(|ui| {
+                if compact {
+                    ui.toggle_value(&mut self.compact_scene, "Scene");
+                }
                 let clicked = ui.checkbox(&mut visible, "Visible (V)").changed();
                 let toggle = ui.input(|i| i.key_pressed(egui::Key::V));
                 if toggle && !clicked {
@@ -306,6 +330,11 @@ impl eframe::App for Studio {
                     self.guides = !self.guides;
                 }
             });
+            if let Err(error) =
+                pensieve_ui::scene_panels(ui, &mut self.viewer, &mut self.compact_scene)
+            {
+                self.error = Some(error);
+            }
             let ppp = ui.ctx().pixels_per_point();
             let rect = ui.available_rect_before_wrap();
             let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
