@@ -95,6 +95,17 @@ def number(label):
     return (epoch << 32) | i
 
 
+def check_ui_write(fid, write, model):
+    """A UI label cannot exempt a write to resident model bytes."""
+    buffer, offset, size = write
+    for resource, start, length in model:
+        if buffer != resource:
+            continue
+        first = max(offset, start)
+        end = min(offset + size, start + length)
+        require(first >= end, f"frame_id={fid} resource_id={buffer} UI/model overlap [{first},{end})")
+
+
 def startup_transfers(prefix, buffers):
     """Poll callbacks can interleave here. Compare each operation stream independently."""
     writes = re.findall(r"^hit queue_write_buffer \d+ (\d+) (\d+) (\d+)$", prefix, re.M)
@@ -157,6 +168,8 @@ class Trace:
         self.uniform, self.vertex, self.index = [
             one(rf'wgpu_event=Device::create_buffer\("egui_{k}_buffer"(?:, mapped_at_creation)?\) -> ({BUFFER})',
                 prefix) for k in ("uniform", "vertex", "index")]
+        for buffer in (self.uniform, self.vertex, self.index):
+            require(raw("Buffer", number(buffer)) == buffer, "invalid UI BufferId")
         self.uniform_group = one(rf'hit device_create_bind_group {self.device} 1 0:0:{number(self.uniform)}:0:0\n'
                                  rf'wgpu_event=Device::create_bind_group -> ({GROUP})', prefix)
         self.scalar = one(rf"viewport input binding=0 offset=0 bytes=4 buffer=.*?id: ({BUFFER}), .*", prefix)
@@ -174,6 +187,7 @@ class Trace:
         require(prefix.count("hit device_create_texture ") == prefix.count("hit texture_create_view ")
                 == prefix.count("hit command_encoder_begin_render_pass ") == int(self.training),
                 "unaccounted startup attachment")
+        self.model = []
         if self.training:
             self.model_setup(prefix)
         else:
@@ -192,7 +206,6 @@ class Trace:
         self.slices = one(r"after_step model_slices=(.*) distinct=3 delta=3", prefix)
         parts = re.findall(rf"id: ({BUFFER}), .*?size: (\d+), usage: BufferUsages\((.*?)\) \}}, "
                            r"(\d+), (\d+), (\d+)\)", self.slices)
-        self.model = []
         for buf, cap, usage, start, n, allocation in parts:
             require(buf in self.buffers and usage == STORAGE and int(start)+int(n) <= int(cap),
                     "invalid resident range")
@@ -386,10 +399,13 @@ class Trace:
             self.registrations[view] = (user, group)
         user, group = self.registrations[view]
         if fid in (1, 5):
-            require(self.write() == (self.uniform, 0, 16), "unexpected uniform")
+            uniform = self.write()
+            require(uniform == (self.uniform, 0, 16), "unexpected uniform")
+            check_ui_write(fid, uniform, self.model)
         for buffer, size in [(self.index, 24), (self.vertex, 80)]:
             self.exact(f"hit queue_validate_write_buffer {self.queue} {number(buffer)} 0 {size}")
             self.exact(f"hit queue_write_staging_buffer {self.queue} {number(buffer)} 0")
+            check_ui_write(fid, (buffer, 0, size), self.model)
         screen_view = self.view(row["screen"])
         self.exact(f"hit command_encoder_begin_render_pass 1 {number(screen_view)}")
         self.exact(f"hit render_pass_set_bind_group 0 {number(self.uniform_group)} 0")

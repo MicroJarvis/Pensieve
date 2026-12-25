@@ -9,7 +9,7 @@ import tempfile
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 from check_deps import require
-from check_zero_copy import verify
+from check_zero_copy import BUFFER, check_ui_write, number, verify
 
 CASES = {"direct": None, "texture": "texture_copy", "buffer": "buffer_relay",
          "cpu": "cpu_roundtrip", "write": "queue_write_texture",
@@ -69,12 +69,55 @@ def mutations(log):
         "wgpu_event=RenderPass::draw 3 1 0 0\n", "", 1)
 
 
-def cli(path, expected):
+def ui_alias(log, role, target):
+    """Keep creation IDs unique and redirect the complete UI event chain."""
+    label = rf'wgpu_event=Device::create_buffer\("egui_{role}_buffer".*?\) -> '
+    source, = re.findall(label + f"({BUFFER})", log)
+    anonymous = 'wgpu_event=Device::create_buffer("") -> '
+    require(log.count(anonymous + target) == 1, "missing resident creation")
+    changed = log.replace(anonymous + target, anonymous + source)
+    changed = re.sub(label + re.escape(source), lambda m: m[0].replace(source, target), changed)
+    if role == "uniform":
+        pattern = r"^(hit (?:device_create_bind_group \d+ 1 0:0:|queue_write_buffer \d+ ))"
+        expected = 3  # one binding and two writes
+    else:
+        pattern = r"^(hit queue_(?:validate_write_buffer|write_staging_buffer) \d+ )"
+        expected = 8  # validate and stage for each sampled frame
+    changed, count = re.subn(pattern + str(number(source)) + r"\b", rf"\g<1>{number(target)}", changed, flags=re.M)
+    require(count == expected, f"incomplete {role} alias")
+    return changed
+
+
+def overlap_controls(log, model, path):
+    for role, slot in [("uniform", 2), ("uniform", 0), ("index", 0), ("vertex", 2)]:
+        target, offset, length = model[slot]
+        require(offset == 0, "unexpected resident offset")
+        path.write_text(ui_alias(log, role, target))
+        cli(path, 2, f"frame_id=1 resource_id={target} UI/model overlap")
+        print("insufficient", role, target, "resident bytes", length)
+
+    resource = "BufferId(7,2)"
+    slices = [(resource, 96, 16)]
+    for size in (16, 24, 80):
+        check_ui_write(1, (resource, 112, size), slices)
+        check_ui_write(1, ("BufferId(7,1)", 96, size), slices)
+        check_ui_write(1, (resource, 96 - size, size), slices)
+        for offset in (100 - size, 108):
+            try:
+                check_ui_write(1, (resource, offset, size), slices)
+            except ValueError:
+                continue
+            raise ValueError("accepted partial UI overlap")
+    print("OK: UI interval boundaries and buffer generations")
+
+
+def cli(path, expected, reason=""):
     result = subprocess.run([sys.executable, "-B", TOOLS / "check_zero_copy.py", path],
                             text=True, capture_output=True)
     require(result.returncode == expected, f"expected exit {expected}, got {result.returncode}: {result.stderr}")
     if expected == 2:
         require(not result.stdout and json.loads(result.stderr)["result"] == "insufficient", "partial pass")
+    require(reason in result.stderr, f"missing diagnostic {reason}")
     return [json.loads(s) for s in result.stdout.splitlines()]
 
 
@@ -90,6 +133,9 @@ def suite(directory):
                 require(row["result"] == ("reject" if violation else "pass"), "wrong status")
                 require(row["bytes"] == {"texture": 1300, "buffer": 2600, "cpu": 2600,
                                          "write": 1300, "reupload": 224}.get(case, 0), "wrong transfer size")
+                if case == "reupload":
+                    require(row["resource_id"] == row["setup"]["model"][0][0]
+                            and row["frame_id"] in range(1, 6), "wrong model diagnostic")
                 print(json.dumps(row, sort_keys=True), file=dest)
                 print(case, row["result"], row["frame_id"], row["resource_id"], violation, row["bytes"])
         if not violation:
@@ -97,6 +143,7 @@ def suite(directory):
                 outstanding = Path(tmp) / "outstanding.log"
                 outstanding.write_text(log.replace("status=QueueEmpty", "status=Poll"))
                 cli(outstanding, 2)
+                overlap_controls(log, rows[0]["setup"]["model"], Path(tmp) / "alias.log")
             for name, damaged in mutations(log):
                 try:
                     verify(damaged)
