@@ -161,6 +161,20 @@ impl Handles {
         Ok(())
     }
 
+    /// Bind a lifetime guard to this batch itself, including every command
+    /// preceding the last one. Polling before submission cannot release it.
+    pub fn submit_tracked(
+        &self,
+        commands: Vec<wgpu::CommandBuffer>,
+        complete: impl FnOnce() + Send + 'static,
+    ) -> wgpu::SubmissionIndex {
+        commands
+            .last()
+            .expect("empty GPU batch")
+            .on_submitted_work_done(complete);
+        self.queue().submit(commands)
+    }
+
     /// Synchronize submitted work only. Identity checks never touch the GPU.
     pub fn wait(
         &self,

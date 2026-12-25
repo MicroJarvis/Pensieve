@@ -1,6 +1,6 @@
 //! Native final pass for the reviewed four-visible-splat fixture only.
 use super::*;
-use crate::compute::preview::{binding, draw};
+use crate::compute::preview::{binding, encode};
 use brush_cube::{CubeCount, CubeDim, create_tensor, create_tensor_from_slice};
 use brush_render::{
     camera::calculate_jacobian_clamp_limits,
@@ -37,13 +37,14 @@ impl Projection {
         })
     }
 
-    pub(super) fn draw(
+    pub(super) fn encode(
         &self,
+        image: &pensieve_viewport::NativeImage,
         gpu: &Gpu,
         params: [CubeTensor; 3],
         device: &CubeDevice,
         size: glam::UVec2,
-    ) -> Result<NativeImage, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<cubecl::wgpu::wgpu::CommandBuffer, Box<dyn std::error::Error + Send + Sync>> {
         let camera = camera();
         let pinhole_params = camera.build_pinhole_params(size);
         let uniforms = ProjectUniforms {
@@ -99,8 +100,7 @@ impl Projection {
             client.get_resource::<WgpuServer<AutoCompiler>>(self.projected.handle.clone())?;
         let positions =
             client.get_resource::<WgpuServer<AutoCompiler>>(transforms.handle.clone())?;
-        let image = NativeImage::new(gpu, size.x, size.y)?;
-        draw(
+        let command = encode(
             gpu.handles(),
             image.view(),
             "splats",
@@ -109,6 +109,9 @@ impl Projection {
                 binding(positions.resource(), 2, 160)?,
             ],
         )?;
-        Ok(image)
+        // Keep the exact CubeCL allocations pinned even when the producer
+        // advances or drops the resident model before the final pass finishes.
+        command.on_submitted_work_done(move || drop((projected, positions)));
+        Ok(command)
     }
 }

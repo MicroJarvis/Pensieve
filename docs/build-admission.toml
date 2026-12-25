@@ -5,7 +5,7 @@ pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee7582807
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
 lock_sha256 = "e089f00c26747f5490e7690ce4a89cdc93d5f63fa0b513af8c9c7350f4526fe9"
-inputs_sha256 = "b6d8f9250e8160daaec92c8d7e8ed310d1a5517906397105d681ca29a3bcd6c0"
+inputs_sha256 = "39cd616e342c00d934ccba56ece5780431e19d59d60a1a8e1ee311987468e2c3"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -137,7 +137,7 @@ source = "crates/pensieve-brush/src/training.rs"
 upstream_grant = false
 load_weights = false
 bundle = false
-sha256 = "5696eb7d35b981cbe13778bf021e23e951612c1e45d83c87dbd90973bacd8e82"
+sha256 = "5fb5ee4881e6cd5eb11eb5d95c9ac2ad1709fe8a3908437eb415539bf3172c80"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]

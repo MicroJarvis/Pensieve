@@ -9,7 +9,7 @@
 - [最终片元着色](../crates/pensieve-brush/src/compute/preview.wgsl) 在像素中心按常驻变换中的 Z 排序，前向累积覆盖率与颜色，采用 Brush 的 1/255 截止、0.999 上限和 1e-4 透射率阈值。透明清屏，最终写入关闭硬件混合。显示路径无逐像素图像缓冲。这个小样本验证没有实现通用视锥裁剪、分块排序或百万点路径。
 - 本样本的显示空间为 sRGB 原色、D65、sRGB 编码，alpha 为线性覆盖率。#97 的 L1 目标为归一化的编码值，SH 颜色已在该空间中，透明黑背景下按 alpha 与剩余透射率预乘累积。线性直通色卡在片元内按 0.0031308 分段做一次 sRGB 编码，随后预乘。两者 RGB 限制在 [0, alpha]。透明边没有残留 RGB。UNORM 读写不做自动 sRGB 转换。
 - [UI](../crates/pensieve-ui/src/lib.rs) 和 Studio 使用同一注册函数，取图像自身设备，将同一个视图交给 egui-wgpu。线性过滤、默认边缘钳制、白色顶点，采样已预乘的编码值。Metal 数值验证固定 Rgba8Unorm 合成目标、关闭抖动，按 `src + dst × (1 − src.a)` 合成。该约定针对 egui 的 gamma 合成，未验证线性帧缓冲、广色域、系统显示色彩管理或物理屏幕。实际离屏 render 和 draw_indexed 执行并等待完成，日志记 present=false。
-- Engine 只返回 FrameId。Preview::take_frame 只取匹配帧一次，图像所有者保活至 UI 提交完成并注销，之后销毁及归还预算。验证按槽 0 串行等待，尚未实现 S4 双缓冲、乱序完成或窗口调度。
+- Engine 只返回 FrameId。自 [#99 双缓冲](double-buffer.md) 起，提交后由真实队列回调发布，Preview::take_frame 只取匹配帧一次。六帧逐次变换尺寸，每代取槽 0，采样和诊断后显式挂起该代，检查先注销再释放两槽。另有固定尺寸长持槽 0、反复重写槽 1 的独立运行。
 
 ## 样本和测量
 
@@ -54,6 +54,6 @@ python3 -B tools/test_check_texture_transfers.py "$out/chart.log" "$out/model.lo
 ### 证据范围
 
 - [断点](../tools/texture_transfers.lldb)取 wgpu-core Global 入口，RawId 低 32 位为索引、高 32 位为代号。Texture::create_view 的输入 x1 与 API 日志配对，关联底层 TextureId 与 TextureViewId。render pass 描述符 x2 的 +8 指向附件数组、+16 为长度，首附件偏移 0 是实际写视图。egui 注册入口启用一次 bind group 创建断点，读取同布局的 entries，第一项标签 4 表示纹理视图，+8 是视图 ID。与返回的 BindGroupId、egui renderer.texture(user) 及 render_pass_set_bind_group 的 x2 组号、x3 ID 逐项核对，随后要求出现用户纹理绑定、索引绘制和对应提交。断点 1 在捕获后禁用，其位置的累计命中数仍须吻合。其余断点全程开启。ABI 或锁源变化须重新验证。
-- [检查器](../tools/check_texture_transfers.py)核对 LLDB 总数、底层成功创建、队列写入、暂存配对、映射和四种显式拷贝。拷贝方向、源、目标与范围取 wgpu-core API 事件。display begin 到 display end 包含最终着色、注册、采样及队列完成，正例必须同纹理同视图，除 UI 合成目标外只创建一张原生纹理。小缓冲写入包括投影参数、索引、egui uniform、顶点和索引。独立记录启动、训练及参考、UI 合成和诊断。日志通过 [删改测试](../tools/test_check_texture_transfers.py)复验。
+- [检查器](../tools/check_texture_transfers.py)核对 LLDB 总数、底层成功创建、队列写入、暂存配对、映射和四种显式拷贝。拷贝方向、源、目标与范围取 wgpu-core API 事件。display begin 到 display end 包含最终着色、注册、采样及队列完成，正例必须同纹理同视图，除 UI 合成目标外，色卡正例只创建一张原生纹理，训练正例每代恰好创建两个独立同规格槽。额外槽不参与该帧的写入、采样或拷贝。小缓冲写入包括投影参数、索引、egui uniform、顶点和索引。独立记录启动、训练及参考、UI 合成和诊断。日志通过 [删改测试](../tools/test_check_texture_transfers.py)复验。
 - 对照实际把 65×5 整帧复制到另一张纹理并让 UI 改采样。分别测试 texture→texture、texture→buffer→texture，另测队列写入同值 CPU 色卡。三者像素仍应正确，路径应分别判为 reject texture、reject buffer 和 reject write。脚本仅在全部正例通过且反例各自按预期被拒时成功。字节数按有效像素计，每跳 1300 B，另列诊断回读。
 - 这些探针不观测驱动私有内存、统一内存迁移、硬件流量、任意着色器内部读写或绕过 wgpu-core 的 HAL 调用。同一性限已固定的一组设备、单进程内带代号的 wgpu-core 资源。S5 的完整捕获、同卡新设备及整帧 CPU 回读再上传场景仍须单独验收。

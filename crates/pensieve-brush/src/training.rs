@@ -13,12 +13,12 @@ use brush_train::{config::TrainConfig, train::SplatTrainer};
 use glam::{Vec2, Vec3, uvec2};
 use pensieve_engine::StepMetrics;
 use pensieve_gpu::Gpu;
-use pensieve_viewport::NativeImage;
+use pensieve_viewport::DoubleBuffer;
 use std::{cell::RefCell, rc::Rc};
 
 mod direct;
 
-pub(crate) type Latest = Rc<RefCell<Option<(FrameId, NativeImage)>>>;
+pub(crate) type Latest = Rc<RefCell<DoubleBuffer>>;
 
 pub(super) struct Output {
     gpu: Rc<Gpu>,
@@ -166,21 +166,31 @@ impl RenderEngine for BrushBackend {
         if size != uvec2(SIDE, SIDE) && !matches!((size.x, size.y), (17, 13) | (65, 31)) {
             return Err(EngineError::InvalidExtent);
         }
-        let frame = FrameId(resident.frame.0 + 1);
+        let frame = FrameId(
+            resident
+                .frame
+                .0
+                .checked_add(1)
+                .ok_or(EngineError::InvalidOutput)?,
+        );
         let output = self.output.as_ref().ok_or(EngineError::DeviceMismatch)?;
         let params = direct::tensors(&resident.splats);
         #[cfg(test)]
         resident
             .allocations
             .check(&resident.splats, params.clone(), device, frame);
-        let image = resident
-            .projection
-            .draw(&output.gpu, params, device, size)
+        output
+            .latest
+            .borrow_mut()
+            .render(&output.gpu, size.into(), frame.0, |image| {
+                resident
+                    .projection
+                    .encode(image, &output.gpu, params, device, size)
+            })
             .map_err(|err| {
                 eprintln!("direct render failed: {err}");
                 EngineError::InvalidOutput
             })?;
-        *output.latest.borrow_mut() = Some((frame, image));
         resident.frame = frame;
         Ok(frame)
     }

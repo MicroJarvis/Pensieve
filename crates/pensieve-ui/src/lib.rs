@@ -18,3 +18,39 @@ pub fn register_viewport(
     eprintln!("viewport registered image={id:?} bind={binding:?} native={view:?}");
     id
 }
+
+struct Registration {
+    renderer: std::sync::Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
+    id: egui::TextureId,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut renderer = self.renderer.write();
+        renderer.free_texture(&self.id);
+        eprintln!("viewport unregister image={:?}", self.id);
+    }
+}
+
+/// Encode and submit one UI sample on the image owner's queue. Release the
+/// renderer lock before submission, which can itself deliver older callbacks.
+pub fn sample_viewport(
+    frame: pensieve_viewport::ReadFrame,
+    ui: &egui_wgpu::RenderState,
+    encode: impl FnOnce(&mut egui_wgpu::Renderer, egui::TextureId) -> Vec<eframe::wgpu::CommandBuffer>,
+) -> (egui::TextureId, eframe::wgpu::SubmissionIndex) {
+    frame.sample(
+        |image| {
+            assert_eq!(image.device(), &ui.device);
+            Registration {
+                renderer: ui.renderer.clone(),
+                id: register_viewport(&mut ui.renderer.write(), image),
+            }
+        },
+        |binding| {
+            assert!(std::sync::Arc::ptr_eq(&binding.renderer, &ui.renderer));
+            let commands = encode(&mut ui.renderer.write(), binding.id);
+            (commands, binding.id)
+        },
+    )
+}

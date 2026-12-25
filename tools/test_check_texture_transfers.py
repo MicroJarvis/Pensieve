@@ -38,6 +38,11 @@ if __name__ == "__main__":
         ("case=buffer", "case=chart"),
     ]:
         corrupt(lambda text: check(text, False), chart, pattern, replacement)
+    for pattern in [r"^viewport pair generation=1 slot=1 .*\n",
+                    r"^viewport notify generation=1 event=Render.*\n",
+                    r"^viewport notify generation=1 event=Release.*\n",
+                    r"^viewport unregister image=.*\n", r"^viewport read generation=1 .*\n"]:
+        corrupt(lambda text: check(text, True), training, pattern, "")
     corrupt(model, transfers, r"^probe_queue_write_staging_buffer .*\n", "")
     corrupt(model, transfers, r"^viewport complete binding=.*\n", "")
     corrupt(model, transfers, r"^frame=2 dispatches=", "frame=3 dispatches=")

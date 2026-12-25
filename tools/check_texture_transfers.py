@@ -123,7 +123,8 @@ def verify_frame(chunk, binding, previous):
     render = int(one(r"render submit=SubmissionIndex \{ index: (\d+) \}", block))
     display = int(one(rf"display submit=SubmissionIndex \{{ index: (\d+) \}} image=User\({user}\) "
                       rf"present=false {re.escape(binding)}", block))
-    require(previous < render < display and diagnostic.startswith(f"{frame} complete unregistered=User({user})\n"),
+    event = "sampled" if case == "model" else "unregistered"
+    require(previous < render < display and diagnostic.startswith(f"{frame} complete {event}=User({user})\n"),
             "submission or completion mismatch")
     ordered(block, "viewport write ", "hit command_encoder_begin_render_pass ", "RenderPass::draw 3 1 0 0",
             f"Queue::submit returned submit index {render}\n", "render complete " + binding,
@@ -157,11 +158,30 @@ def verify_frame(chunk, binding, previous):
             verdict = "reject buffer"
     else:
         require((src, write_view) == (dst, sample_view), "sampling a different image")
-        require(len(views) == 2 and block.count("hit device_create_texture ") == 1
-                and f"size: {size}, mip_level_count: 1, sample_count: 1, dimension: D2, "
-                    "format: Rgba8Unorm, usage: TextureUsages(TEXTURE_BINDING | RENDER_ATTACHMENT), "
-                    "view_formats: []" in block, "unexpected texture creation")
-        ordered(diagnostic, "diagnostic frame=", f"Texture::destroy {src}")
+        slots = 2 if case == "model" else 1
+        descriptor = (f"size: {size}, mip_level_count: 1, sample_count: 1, dimension: D2, "
+                      "format: Rgba8Unorm, usage: TextureUsages(TEXTURE_BINDING | RENDER_ATTACHMENT), "
+                      "view_formats: []")
+        require(len(views) == len(set(parents.values())) == slots + 1
+                and block.count("hit device_create_texture ") == slots
+                and sum(descriptor in line for line in block.splitlines()
+                        if line.startswith("wgpu_event=Device::create_texture(")) == slots,
+                "unexpected texture creation")
+        if case == "model":
+            pair = re.findall(rf"^viewport pair generation={frame} slot=(\d+) .*id: (TextureViewId\(\d+,\d+\)).*"
+                              r"id: (TextureId\(\d+,\d+\))", block, re.M)
+            require(pair == [(str(i), v, t) for i, (_, t, v) in enumerate(views[:2])]
+                    and views[0][2] == write_view and views[2][2] == attachments[1],
+                    "double buffer or screen identity changed")
+            ordered(block, f"viewport encode generation={frame} slot=0 frame={frame} ",
+                    "viewport write ", f"viewport notify generation={frame} event=Render(0, {frame})",
+                    f"viewport read generation={frame} slot=0 frame={frame}",
+                    "viewport registered ", f"viewport notify generation={frame} event=Release(0, {frame})")
+            require(diagnostic.count("viewport unregister image=") == 1, "unregister count")
+            ordered(diagnostic, "diagnostic frame=", f"viewport unregister image=User({user})",
+                    f"Texture::destroy {src}", f"Texture::destroy {views[1][1]}")
+        else:
+            ordered(diagnostic, "diagnostic frame=", f"Texture::destroy {src}")
         verdict = "pass"
     require(verdict == ("pass" if case in ("chart", "model") else "reject " + case),
             f"frame {frame} {src} -> {dst}: {verdict} unexpected for {case}")
@@ -195,7 +215,7 @@ def check(log, training):
     expected = ["model"]*6 if training else ["chart"]*4 + ["texture", "buffer", "write"]
     require(len(chunks) == len(expected), "missing frame")
     devices = re.findall(r"^hit device_create_texture (\d+)$", run, re.M)
-    require(len(devices) == (13 if training else 17) and len(set(devices)) == 1,
+    require(len(devices) == (19 if training else 17) and len(set(devices)) == 1,
             "unexpected texture allocation or device")
     require(run.count("hit command_encoder_copy_texture_to_buffer\n") == (6 if training else 8)
             and run.count("hit command_encoder_copy_texture_to_texture\n") == int(not training)

@@ -296,16 +296,23 @@ fn native_training() {
         let last = SUBMIT.load(SeqCst);
         let screen = display::Screen::begin(&handles, id, "model", size, 1, id > 3);
         assert_eq!(engine.render(request).unwrap(), FrameId(id));
+        handles.wait(None).unwrap();
         assert!(preview.take_frame(FrameId(id + 1)).is_none());
         let image = preview.take_frame(FrameId(id)).unwrap();
         assert!(preview.take_frame(FrameId(id)).is_none());
-        screen.sample(
-            &handles,
-            &ui,
-            display::Input::Direct(&image),
-            &reference[&size],
-        );
-        drop(image);
+        assert_eq!((image.generation(), image.slot(), image.id()), (id, 0, id));
+        let (texture, submit) = pensieve_ui::sample_viewport(image, &ui, |renderer, texture| {
+            screen.encode(&handles, renderer, texture)
+        });
+        handles.record(&format!(
+            "display submit={submit:?} image={texture:?} present=false"
+        ));
+        handles.wait(Some(submit)).unwrap();
+        eprintln!("display end frame={id} complete sampled={texture:?}");
+        screen.verify(&handles, &reference[&size]);
+        // End this extent explicitly to include retirement in each capture.
+        preview.suspend();
+        assert!(ui.renderer.read().texture(&texture).is_none());
         handles.wait(None).unwrap();
         handles.record("viewport complete");
         let dispatches = DISPATCHES.load(SeqCst) - start;
@@ -318,4 +325,71 @@ fn native_training() {
         assert_eq!(&ui.queue, handles.queue());
     }
     transfer_controls(&handles);
+}
+
+#[test]
+fn buffered_training() {
+    if std::env::var_os("PENSIEVE_BUFFER_TRAINING_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "training::probe::buffered_training",
+                "--nocapture",
+            ])
+            .env("PENSIEVE_BUFFER_TRAINING_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (handles, ui, gpu) = display::setup();
+    let ledger = gpu.ledger().clone();
+    let (mut engine, preview) = crate::attach(gpu).unwrap();
+    let size = uvec2(17, 13);
+    let request = RenderRequest {
+        revision: engine.train_step(SYNTHETIC_SAMPLE).unwrap(),
+        width: size.x.try_into().unwrap(),
+        height: size.y.try_into().unwrap(),
+    };
+    let reference = REFERENCE.lock().unwrap().take().unwrap();
+    assert_eq!(engine.render(request), Ok(FrameId(1)));
+    handles.wait(None).unwrap();
+    let first = preview.take_latest().unwrap();
+    let baseline = ledger.snapshot();
+    assert_eq!(baseline.active, 60 + 2 * 17 * 13 * 4);
+    for id in 2..=9 {
+        assert_eq!(engine.render(request), Ok(FrameId(id)));
+        handles.wait(None).unwrap();
+        assert!(preview.take_latest().is_none());
+        assert_eq!(ledger.snapshot(), baseline);
+    }
+    let sample = |frame: pensieve_viewport::ReadFrame| {
+        let screen = display::Screen::buffered(&handles, &frame, "slow_model", size);
+        let (image, index) = pensieve_ui::sample_viewport(frame, &ui, |renderer, texture| {
+            screen.encode(&handles, renderer, texture)
+        });
+        handles.record(&format!(
+            "slow model submit={index:?} image={image:?} present=false"
+        ));
+        handles.wait(Some(index)).unwrap();
+        screen.verify(&handles, &reference[&size]);
+        image
+    };
+    assert_eq!((first.id(), first.slot()), (1, 0));
+    let a = sample(first);
+    let latest = preview.take_latest().unwrap();
+    assert_eq!((latest.id(), latest.slot()), (9, 1));
+    let b = sample(latest);
+    assert_ne!(a, b);
+    assert!(preview.take_latest().is_none());
+    drop(preview);
+    for id in [a, b] {
+        assert!(ui.renderer.read().texture(&id).is_none());
+    }
+    assert_eq!(engine.render(request), Err(EngineError::InvalidOutput));
+    assert_eq!(
+        (ledger.snapshot().active, ledger.snapshot().reserved),
+        (0, 0)
+    );
+    eprintln!("slow model retired ledger={:?}", ledger.snapshot());
 }

@@ -1,5 +1,7 @@
 //! Projection and picking in physical pixels. See docs/camera.md.
 
+mod frames;
+pub use frames::{DoubleBuffer, ReadFrame};
 mod image;
 pub use image::NativeImage;
 

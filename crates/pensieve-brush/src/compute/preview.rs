@@ -17,16 +17,27 @@ impl Preview {
         self.startup.view()
     }
 
-    /// Take a completed render once. Holding the image keeps its ledger charge and
-    /// texture alive even after the next frame is produced.
     #[cfg(feature = "internal-training")]
-    pub fn take_frame(&self, id: pensieve_engine::FrameId) -> Option<NativeImage> {
-        let mut latest = self.latest.borrow_mut();
-        if latest.as_ref()?.0 == id {
-            latest.take().map(|(_, image)| image)
-        } else {
-            None
-        }
+    pub fn suspend(&self) {
+        self.latest.borrow_mut().suspend();
+    }
+
+    /// Match only completed frames. Poll the registered device before taking.
+    #[cfg(feature = "internal-training")]
+    pub fn take_frame(&self, id: pensieve_engine::FrameId) -> Option<pensieve_viewport::ReadFrame> {
+        self.latest.borrow_mut().take(Some(id.0))
+    }
+
+    #[cfg(feature = "internal-training")]
+    pub fn take_latest(&self) -> Option<pensieve_viewport::ReadFrame> {
+        self.latest.borrow_mut().take(None)
+    }
+}
+
+#[cfg(feature = "internal-training")]
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.latest.borrow_mut().close();
     }
 }
 
@@ -85,6 +96,21 @@ pub(crate) fn draw(
     fragment: &str,
     entries: &[BindGroupEntry<'_>],
 ) -> Result<(), ProbeError> {
+    let command = encode(gpu, view, fragment, entries)?;
+    gpu.record("render begin");
+    let index = gpu.queue().submit([command]);
+    eprintln!("render submit={index:?}");
+    gpu.wait(Some(index))?;
+    gpu.record("render complete");
+    Ok(())
+}
+
+pub(crate) fn encode(
+    gpu: &pensieve_gpu::Handles,
+    view: &TextureView,
+    fragment: &str,
+    entries: &[BindGroupEntry<'_>],
+) -> Result<CommandBuffer, ProbeError> {
     let device = gpu.device();
     for entry in entries {
         let BindingResource::Buffer(b) = &entry.resource else {
@@ -151,10 +177,5 @@ pub(crate) fn draw(
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
     }
-    gpu.record("render begin");
-    let index = gpu.queue().submit([encoder.finish()]);
-    eprintln!("render submit={index:?}");
-    gpu.wait(Some(index))?;
-    gpu.record("render complete");
-    Ok(())
+    Ok(encoder.finish())
 }

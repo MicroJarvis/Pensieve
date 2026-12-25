@@ -144,6 +144,27 @@ impl Screen {
         scale: u32,
         opaque: bool,
     ) -> Self {
+        Self::allocate(h, id, case, size, scale, opaque, 0)
+    }
+
+    pub(crate) fn buffered(
+        h: &Handles,
+        frame: &pensieve_viewport::ReadFrame,
+        case: &str,
+        size: UVec2,
+    ) -> Self {
+        Self::allocate(h, frame.id(), case, size, 1, false, frame.slot())
+    }
+
+    fn allocate(
+        h: &Handles,
+        id: u64,
+        case: &str,
+        size: UVec2,
+        scale: u32,
+        opaque: bool,
+        slot: usize,
+    ) -> Self {
         let output = target(
             h,
             size * scale,
@@ -152,7 +173,7 @@ impl Screen {
         );
         let background = if opaque { [31, 97, 211, 255] } else { [0; 4] };
         eprintln!(
-            "display begin frame={id} slot=0 case={case} width={} height={} scale={scale} bg={background:?}",
+            "display begin frame={id} slot={slot} case={case} width={} height={} scale={scale} bg={background:?}",
             size.x, size.y
         );
         Self {
@@ -185,6 +206,25 @@ impl Screen {
                 id
             }
         };
+        let commands = self.encode(h, &mut renderer, id);
+        let submit = h.queue().submit(commands);
+        h.record(&format!(
+            "display submit={submit:?} image={id:?} present=false"
+        ));
+        h.wait(Some(submit)).unwrap();
+        renderer.free_texture(&id);
+        assert!(renderer.texture(&id).is_none());
+        eprintln!("display end frame={} complete unregistered={id:?}", self.id);
+        assert_eq!(REQUESTS.load(SeqCst), 1);
+        self.verify(h, reference);
+    }
+
+    pub(crate) fn encode(
+        &self,
+        h: &Handles,
+        renderer: &mut egui_wgpu::Renderer,
+        id: egui::TextureId,
+    ) -> Vec<CommandBuffer> {
         let size = self.size * self.scale;
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: size.into(),
@@ -225,19 +265,10 @@ impl Screen {
         renderer.render(&mut pass, &jobs, &screen);
         drop(pass);
         commands.push(encoder.finish());
-        let submit = h.queue().submit(commands);
-        h.record(&format!(
-            "display submit={submit:?} image={id:?} present=false"
-        ));
-        h.wait(Some(submit)).unwrap();
-        renderer.free_texture(&id);
-        assert!(renderer.texture(&id).is_none());
-        eprintln!("display end frame={} complete unregistered={id:?}", self.id);
-        assert_eq!(REQUESTS.load(SeqCst), 1);
-        self.verify(h, reference);
+        commands
     }
 
-    fn verify(&self, h: &Handles, reference: &[[u8; 4]]) {
+    pub(crate) fn verify(&self, h: &Handles, reference: &[[u8; 4]]) {
         let size = self.size * self.scale;
         assert_eq!(reference.len(), (self.size.x * self.size.y) as usize);
         let (buffer, layout) = staging(h, size, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
@@ -418,3 +449,6 @@ fn native_chart() {
     })
     .unwrap();
 }
+
+#[cfg(not(feature = "internal-training"))]
+mod buffered;
