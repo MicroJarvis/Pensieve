@@ -23,6 +23,8 @@ impl log::Log for Trace {
         let msg = record.args().to_string();
         if [
             "Device::create_buffer",
+            "Device::poll",
+            "Buffer::unmap",
             "Adapter::request_device",
             "Device::create_texture",
             "Texture::",
@@ -39,7 +41,12 @@ impl log::Log for Trace {
         .iter()
         .any(|p| msg.starts_with(p))
         {
-            eprintln!("wgpu_event={msg}");
+            // Keep a polling thread and LLDB from splitting one API line.
+            std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("wgpu_event={msg}\n").as_bytes(),
+            )
+            .unwrap();
         }
         if msg == "Adapter::request_device" {
             REQUESTS.fetch_add(1, SeqCst);
@@ -83,6 +90,10 @@ pub(crate) fn setup() -> (Handles, egui_wgpu::RenderState, Gpu) {
     assert_eq!(&ui.queue, handles.queue());
     assert_eq!(ui.target_format, VIEWPORT_FORMAT);
     handles.record("eframe RenderState Existing");
+    eprintln!(
+        "existing adapter={:?} device={:?} queue={:?}",
+        ui.adapter, ui.device, ui.queue
+    );
     let gpu = Gpu::register(handles.clone()).unwrap();
     (handles, ui, gpu)
 }
@@ -171,6 +182,7 @@ impl Screen {
             "egui offscreen",
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         );
+        eprintln!("offscreen frame={id} target={output:?}");
         let background = if opaque { [31, 97, 211, 255] } else { [0; 4] };
         eprintln!(
             "display begin frame={id} slot={slot} case={case} width={} height={} scale={scale} bg={background:?}",
@@ -452,3 +464,19 @@ fn native_chart() {
 
 #[cfg(not(feature = "internal-training"))]
 mod buffered;
+
+#[cfg(not(feature = "internal-training"))]
+#[path = "../../../benchmarks/relay.rs"]
+mod controls;
+
+pub(crate) fn finish(h: &Handles) {
+    h.wait(None).unwrap();
+    let result = h.device().poll(PollType::Poll).unwrap();
+    assert!(result.is_queue_empty());
+    h.record(&format!(
+        "drained status={result:?} dispatches={} submit={} requests={}",
+        DISPATCHES.load(SeqCst),
+        SUBMIT.load(SeqCst),
+        REQUESTS.load(SeqCst)
+    ));
+}

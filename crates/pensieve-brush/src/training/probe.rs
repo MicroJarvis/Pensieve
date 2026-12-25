@@ -393,3 +393,6 @@ fn buffered_training() {
     );
     eprintln!("slow model retired ledger={:?}", ledger.snapshot());
 }
+
+#[path = "../../../../benchmarks/resident.rs"]
+mod evidence;
