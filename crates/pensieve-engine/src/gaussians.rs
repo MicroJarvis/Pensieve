@@ -8,6 +8,8 @@ pub enum LayoutError {
     TransformShape,
     ShShape,
     OpacityShape,
+    OutOfBounds(usize),
+    AllocationFailed,
 }
 
 /// A borrowed point. Rotation is scalar first, unlike scene instance transforms.
@@ -103,6 +105,71 @@ impl PackedGaussians {
         })
     }
 
+    /// Copy complete rows into output order. Repeated source rows are legal
+    /// here. Identity and uniqueness belong to the owning asset.
+    pub fn gather(&self, rows: &[usize]) -> Result<Self, LayoutError> {
+        for &i in rows {
+            self.check_index(i)?;
+        }
+        let gather = |src: &[f32], width: usize| {
+            let mut dst = Vec::new();
+            let count = rows
+                .len()
+                .checked_mul(width)
+                .ok_or(LayoutError::SizeOverflow)?;
+            dst.try_reserve_exact(count)
+                .map_err(|_| LayoutError::AllocationFailed)?;
+            for &i in rows {
+                dst.extend_from_slice(&src[i * width..(i + 1) * width]);
+            }
+            Ok(dst)
+        };
+        Ok(Self {
+            k: self.k,
+            transforms: gather(&self.transforms, 10)?,
+            sh: gather(&self.sh, self.k * 3)?,
+            opacity_logits: gather(&self.opacity_logits, 1)?,
+        })
+    }
+
+    fn check_index(&self, i: usize) -> Result<(), LayoutError> {
+        if i >= self.len() {
+            return Err(LayoutError::OutOfBounds(i));
+        }
+        Ok(())
+    }
+
+    pub fn swap(&mut self, a: usize, b: usize) -> Result<(), LayoutError> {
+        self.check_index(a)?;
+        self.check_index(b)?;
+        for (buffer, width) in [(&mut self.transforms, 10), (&mut self.sh, self.k * 3)] {
+            for j in 0..width {
+                buffer.swap(a * width + j, b * width + j);
+            }
+        }
+        self.opacity_logits.swap(a, b);
+        Ok(())
+    }
+
+    /// Reserve all three buffers before changing any row or length.
+    pub fn append(&mut self, other: &Self) -> Result<(), LayoutError> {
+        if self.k != other.k {
+            return Err(LayoutError::ShShape);
+        }
+        for (dst, src) in [
+            (&mut self.transforms, &other.transforms),
+            (&mut self.sh, &other.sh),
+            (&mut self.opacity_logits, &other.opacity_logits),
+        ] {
+            dst.try_reserve(src.len())
+                .map_err(|_| LayoutError::AllocationFailed)?;
+        }
+        self.transforms.extend_from_slice(&other.transforms);
+        self.sh.extend_from_slice(&other.sh);
+        self.opacity_logits.extend_from_slice(&other.opacity_logits);
+        Ok(())
+    }
+
     /// Return transforms, SH and opacity logits in storage order.
     pub fn into_parts(self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         (self.transforms, self.sh, self.opacity_logits)
@@ -112,6 +179,22 @@ impl PackedGaussians {
 #[cfg(test)]
 mod tests {
     use super::{LayoutError::*, PackedGaussians};
+
+    #[test]
+    fn row_edits_reject_invalid_sources_before_writing() {
+        let mut p =
+            PackedGaussians::from_parts(2, 1, vec![1.; 20], vec![2.; 6], vec![3., 4.]).unwrap();
+        let other =
+            PackedGaussians::from_parts(1, 16, vec![5.; 10], vec![6.; 48], vec![7.]).unwrap();
+        assert_eq!(p.gather(&[1, 0, 2]).unwrap_err(), OutOfBounds(2));
+        assert_eq!(p.swap(1, usize::MAX), Err(OutOfBounds(usize::MAX)));
+        assert_eq!(p.append(&other), Err(ShShape));
+        assert_eq!(
+            p.gather(&[1, 1, 0]).unwrap().opacity_logits(),
+            &[4., 4., 3.]
+        );
+        assert_eq!(p.into_parts(), (vec![1.; 20], vec![2.; 6], vec![3., 4.]));
+    }
 
     #[test]
     fn rejects_bad_dimensions_before_exposing_points() {

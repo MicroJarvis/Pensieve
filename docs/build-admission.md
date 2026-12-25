@@ -1,5 +1,19 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E1-S4 稳定点身份（#110）
+
+基线 `39d920c4166f813093b7ce1711116facf9ca645b`。复核[稳定点身份](architecture.md#p1-e1-s4-稳定点身份110)、引擎行操作、双位图和[逐 ID 对照](../crates/pensieve-scene/src/points/tests.rs)。更新工作区输入与锁摘要。两种构建各自的普通树和含 dev 的树仅新增 scene → engine 本地依赖，同步[署名记录](attribution/packages.jsonl)。外部包、特性、编译单元、训练源码和样本不变。默认构建禁入 brush-train、lpips 和已知权重。内部特性仅限事项 173 的本机合成验证，`lpips_loss_weight=0.0`，禁止外发、打包、安装与再分发。
+
+按下方两组准入和隔离流程通过后，可在对应配置复验。固定种子 110，逐轮核对全部存活 ID、参数位模式、两张位图和尾位，并验证退役、错误版本、跨资产与溢出拒绝。
+
+```sh
+cargo test --workspace --offline --locked --target aarch64-apple-darwin \
+  --lib -- points::tests gaussians::tests masks::tests splats::tests --nocapture
+cargo test --workspace --offline --locked --target aarch64-apple-darwin \
+  --target-dir target/internal-training --features pensieve-brush/internal-training \
+  --lib -- points::tests gaussians::tests masks::tests splats::tests --nocapture
+```
+
 ## P1-E1-S3 连续布局与编辑侧表（#109）
 
 基线 `425d0202672ca7d1803701f780cf83018e789d1f`。复核 engine、brush、scene 的[参数与位图契约](architecture.md#p1-e1-s3-连续参数与位图109)、三个模块入口和自建测试，更新工作区输入摘要。锁、依赖、两种构建的树与单元、#97 训练源码和全部既有样本保持不变。事项 173 的本机合成范围不变，LPIPS 禁用，含权重构建禁止外发、打包、安装与再分发。

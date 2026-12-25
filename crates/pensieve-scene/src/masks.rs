@@ -148,6 +148,39 @@ impl EditMasks {
         self.clear_tail(mask);
     }
 
+    /// Both rows have already been checked by the owning asset.
+    pub(crate) fn swap(&mut self, a: usize, b: usize) {
+        for mask in [Mask::Selection, Mask::Visibility] {
+            let words = self.words_mut(mask);
+            let left = 1 << (a % 32);
+            let right = 1 << (b % 32);
+            if (words[a / 32] & left != 0) != (words[b / 32] & right != 0) {
+                words[a / 32] ^= left;
+                words[b / 32] ^= right;
+            }
+        }
+    }
+
+    /// Preserve the old prefix, including a partial word, and leave the
+    /// appended range at the same defaults as a newly constructed mask.
+    pub(crate) fn extended(&self, additional: usize) -> Result<Self, MaskError> {
+        let len = self
+            .len
+            .checked_add(additional)
+            .ok_or(MaskError::AllocationFailed)?;
+        let mut result = Self::new(len)?;
+        for mask in [Mask::Selection, Mask::Visibility] {
+            let src = self.words(mask);
+            let dst = result.words_mut(mask);
+            let full = self.len / 32;
+            dst[..full].copy_from_slice(&src[..full]);
+            if let Some(&partial) = src.get(full) {
+                dst[full] = (dst[full] & !last_mask(self.len)) | partial;
+            }
+        }
+        Ok(result)
+    }
+
     /// Retain the same prefix in both masks. Growing is an error.
     pub fn truncate(&mut self, len: usize) -> Result<(), MaskError> {
         if len > self.len {
