@@ -14,7 +14,9 @@
 
 [输入层](../crates/pensieve-ui/src/navigation.rs)只在每帧首轮处理事件。egui 已将指针和视口换算为逻辑点，拖动量除以逻辑短边。换 DPI 时丢弃旧指针位置和拖动锚点，重新定位后再缩放，重新按下再拖。仅视口内可起拖和缩放。滚轮和捏合使用该事件之前最后一次有效的指针位置，同帧之后的移动不影响判定。失焦、指针消失、拖出、其他控件接管键盘、隐藏或挂起均清除连续输入。松开相应按键或鼠标按钮立即停止对应动作。按键按事件维护，不从残留键位重启运动。帧间隔上限 100 ms。
 
-Studio 在 eframe 的 raw_input_hook 中保存当前批次的导航事件，避免 egui 用 keys_down 重算 repeat 后丢失来源信息。按顺序处理焦点变化，忽略失焦期间的事件。中断后 repeat=true 不能重新启动，repeat=false 的新按下立即生效，即使之前的释放事件丢失。此保证以进入 RawInput 的事件为界。锁定的 egui-winit 0.36.1 将键盘事件统一标为 repeat=false，若后端已丢弃重复标记，应用无法从相同的事件区分物理长按和重新按下。
+macOS 版 Studio 用 [winit 事件处理器](../apps/studio/src/macos.rs) 驱动 eframe 的 create_native。egui-winit 0.36.1 转换按键时会丢弃来源的 repeat，egui 随后又会按 keys_down 重算。处理器在转换前依次保存 W、A、S、D、F、Home 的按下标记，跳过 winit 合成的焦点补键，按逻辑键映射，无法识别字符时回退到物理键。根窗口的 raw_input_hook 在转交 Studio 前按顺序还原标记，每批用完即清空。原事件仍完整转交 eframe。该适配只覆盖当前单窗口 macOS 入口，其他平台沿用 run_native。
+
+Studio 在 egui 重算前保存当批导航事件，按顺序处理焦点变化，忽略失焦期间的输入。中断后重复事件不能重启运动，新按下立即生效，即使此前的松键事件丢失。长按由控制器逐帧推进，不依赖系统重复频率。
 
 [视口](../crates/pensieve-viewport/src/navigation.rs)复用 [#113](camera.md) 的右手系 Pose、Intrinsics 和 ClipPlanes。包围盒中心 C、半最长边 r 沿用 #114，缺失包围盒或零半径取 r=1。局部到世界旋转 Q 为绕 Y 偏航乘绕 X 俯仰。世界转相机取 Q 的逆，平移为 (0,0,d) − Q⁻¹(C + r·p)。p 是相对模型中心的偏移，分量绝对值超过 10⁶ 时拒绝该步。眼距 d 默认 4r，限制在 [10⁻⁵r,10⁵r]。近远面为 d/4 和 d + (4 + |p|)r。焦距为物理短边，主点居中。无模型时 Studio 保留启动色卡。
 

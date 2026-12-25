@@ -18,6 +18,9 @@ pensieve-gpu.workspace = true
 pensieve-engine.workspace = true
 pensieve-brush.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+winit.workspace = true
+
 [dev-dependencies]
 log.workspace = true
 

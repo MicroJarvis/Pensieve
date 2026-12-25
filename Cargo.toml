@@ -34,6 +34,7 @@ rusqlite = { version = "=0.32.1", default-features = false }
 pensieve-core = { path = "crates/pensieve-core" }
 pensieve-engine = { path = "crates/pensieve-engine" }
 
+winit = { version = "=0.30.13", default-features = false }
 egui = "=0.36.1"
 eframe = { version = "=0.36.1", default-features = false, features = ["wgpu", "wayland", "x11"] }
 egui-wgpu = { version = "=0.36.1", default-features = false }

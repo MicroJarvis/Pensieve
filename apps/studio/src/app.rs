@@ -14,6 +14,9 @@ use std::{path::PathBuf, time::Duration};
 
 #[path = "existing.rs"]
 mod existing;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod macos;
 pub(crate) use existing::setup;
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
@@ -24,30 +27,40 @@ pub(crate) fn launch<A: eframe::App + 'static>(
     wrap: impl FnOnce(Studio) -> A,
 ) -> eframe::Result {
     options.wgpu_options.wgpu_setup = setup(&owner);
-    eframe::run_native(
-        "Pensieve",
-        options,
-        Box::new(move |cc| {
-            let state = cc
-                .wgpu_render_state
-                .as_ref()
-                .ok_or("eframe requires wgpu")?;
-            // Diagnostic only. The provenance is the closed Existing setup above,
-            // never equality of local IDs or an import from the public state.
-            if state.instance != *owner.instance()
-                || state.adapter != *owner.adapter()
-                || state.device != *owner.device()
-                || state.queue != *owner.queue()
-            {
-                return Err("unexpected eframe setup".into());
-            }
-            owner.record("eframe RenderState Existing");
-            eprintln!("eframe format={:?}", state.target_format);
-            let renderer = state.renderer.clone();
-            let studio = Studio::new(owner.clone(), renderer.clone())?;
-            Ok(Box::new(Native::new(owner, renderer, wrap(studio))))
-        }),
-    )
+    #[cfg(target_os = "macos")]
+    let presses = macos::Presses::default();
+    #[cfg(target_os = "macos")]
+    let pending = presses.clone();
+    let creator: eframe::AppCreator<'_> = Box::new(move |cc| {
+        let state = cc
+            .wgpu_render_state
+            .as_ref()
+            .ok_or("eframe requires wgpu")?;
+        // Diagnostic only. The provenance is the closed Existing setup above,
+        // never equality of local IDs or an import from the public state.
+        if state.instance != *owner.instance()
+            || state.adapter != *owner.adapter()
+            || state.device != *owner.device()
+            || state.queue != *owner.queue()
+        {
+            return Err("unexpected eframe setup".into());
+        }
+        owner.record("eframe RenderState Existing");
+        eprintln!("eframe format={:?}", state.target_format);
+        let renderer = state.renderer.clone();
+        let studio = Studio::new(owner.clone(), renderer.clone())?;
+        let native = Native::new(owner, renderer, wrap(studio));
+        #[cfg(target_os = "macos")]
+        let native = Native {
+            presses: pending,
+            ..native
+        };
+        Ok(Box::new(native))
+    });
+    #[cfg(target_os = "macos")]
+    return macos::run(options, creator, presses);
+    #[cfg(not(target_os = "macos"))]
+    eframe::run_native("Pensieve", options, creator)
 }
 
 type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
@@ -188,13 +201,15 @@ impl Studio {
     }
 }
 
-// Only launch() constructs this outer layer, directly inside run_native.
+// Only launch() constructs this outer layer, inside the eframe app creator.
 // Neither Studio nor a test wrapper can obtain or replay the startup job.
 pub(crate) struct Native<A> {
     owner: Handles,
     renderer: Renderer,
     pub(crate) app: A,
     startup: Vec<egui::DroppedFileHandle>,
+    #[cfg(target_os = "macos")]
+    presses: macos::Presses,
 }
 
 impl<A> Native<A> {
@@ -204,6 +219,8 @@ impl<A> Native<A> {
             renderer,
             app,
             startup: Vec::new(),
+            #[cfg(target_os = "macos")]
+            presses: Default::default(),
         }
     }
     fn ready(&self) -> bool {
@@ -216,6 +233,8 @@ impl<A> Native<A> {
 
 impl<A: eframe::App> eframe::App for Native<A> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        self.presses.restore(input);
         self.app.raw_input_hook(ctx, input);
         if !self.ready() || !self.startup.is_empty() {
             for file in input.dropped_files.drain(..) {

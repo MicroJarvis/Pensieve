@@ -20,6 +20,7 @@ GIT = {
     "wgpu": ("ArthurBrussee/wgpu", "de4d137a5303486913156e094ccf68491fe745af", "30.0.1"),
 }
 CRATES = {
+    "winit": ("0.30.13", "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"),
     "eframe": ("0.36.1", "2afc0cbcdb6896b7bfb1dbbebaf7b9af9635ff38fd01e89bdd0174c1717b1857"),
     "egui": ("0.36.1", "c977ac91dfaa651633fd9722e4ce9ccb32cda4c748b89a5cb57e504036e37c13"),
     "egui-wgpu": ("0.36.1", "2fc362cc6bc8c1d7169c9cb0e7741ff1e03063681373d6e55cc3b25fd21213f3"),
@@ -238,6 +239,7 @@ def check_graph(data, lock, *, training=True):
         "pensieve-gpu wgpu",
         "pensieve-gpu naga",
         "eframe egui",
+        "pensieve-studio winit",
         "egui-wgpu egui",
     ):
         names = chain.split()

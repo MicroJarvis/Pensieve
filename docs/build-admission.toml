@@ -4,8 +4,8 @@ bundle = false
 pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-lock_sha256 = "18bd3b6256997adc5bf7b1f2fc7940452452ca32ae21181ad19c89400fc2fb64"
-inputs_sha256 = "29f908a899624e917895c9ceeb91812265ea1b00849beb4d57b641e7cc8898ce"
+lock_sha256 = "8171d79f87062599013e65f40fa4d7137add14eb45f0dd64497507a07bc8826f"
+inputs_sha256 = "ed50b48a230dbe128839ee7855b86253a99d02276c8c131bfaae34ead60109bb"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -16,8 +16,8 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "fc3b453e53cf82ae1d8f350f47fd54e62c96df79e68986fd47dd4e3a3cdf0702"
-"normal,build,dev" = "82b72263f4807c64044bf0b6e05793457a4d4b7bc626f37e49e69a28f246da6f"
+"normal,build" = "6788c94d64d24db2d3d3ffb41eea6f0499be8628c0da3b69fc21f184771178cc"
+"normal,build,dev" = "94a182067c9300b9cf5fd10a7cbdeb93237c5a12b9ccb36a936ee4c79779b0a1"
 
 [units]
 check = "38ed87dc988a9b3ce8a305610b01277351b815a9130763c8d356aa7a4ff99eb7"
@@ -35,6 +35,7 @@ licenses_sha256 = "a086eac8c0a2963e7e123827fac098a504c98628bec9bf9a0fb1252c96325
 
 # Versions and exact sources checked against S2 GIT/CRATES, including patches.
 [code.declarations]
+winit = "Apache-2.0"
 brush-async = "Apache-2.0"
 brush-dataset = "Apache-2.0"
 brush-loss = "Apache-2.0"
@@ -141,8 +142,8 @@ sha256 = "9f783b69991108ee4e5b12269edd6f79fb205a0b125289bff1810a3041c2438a"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "acbc906666a9d7b7fb04ec4de9be400b0370b3273bdfa5ac3b5ce8f6fc42f8a3"
-"normal,build,dev" = "63b22b2c35a558643b967cd3645ccbb37b5de2f3252192a5c3a215d35250aac8"
+"normal,build" = "75721b21b58c3a80ece0632736fce752dc481dfec7eb18a112e95a2cc9dcb3b8"
+"normal,build,dev" = "ee5e6a735ee5945116a21963af91d1cadebe3d907019c5732635c3b4577fb7ab"
 
 [validation.units]
 check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"

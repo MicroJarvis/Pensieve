@@ -1,4 +1,4 @@
-//! Automatic offscreen Metal regression on macOS. Explicit modes use run_native.
+//! Automatic offscreen Metal regression on macOS. Explicit modes use the Studio event loop.
 #[path = "../src/app.rs"]
 mod app;
 #[path = "metal/identity.rs"]

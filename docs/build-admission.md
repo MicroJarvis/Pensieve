@@ -2,7 +2,9 @@
 
 ## P1-E3-S2 自由视角导航（#115）
 
-相对 `0c76ca1951ef1657111ad8fb208fbbaec003c894`，工作区输入从 127 项增至 131 项。相对首版 `f2002eb6b21e5cc2c3bf5de0388e184a728ae74f`，本次修改 UI 和 Studio 输入及测试，新增一份双 DPI 合成图回放，输入从 130 项增至 131 项。变更限视口、UI、Studio、Brush 适配器和合成测试。只更新 inputs_sha256，锁、清单、两种构建的依赖树与编译单元、上游源码和样本策略保持不变。见[操作、限制和复验命令](free-camera.md)。
+相对 `cb4ac62ac29682944cca2f76717991a4cd6b1b02`，macOS Studio 直接使用 eframe 已锁定的 winit 0.30.13 接收原生重复按键标记。工作区输入由 131 项增至 132 项。仅增加 Studio → winit 依赖边，禁用其默认特性，显式核验版本、来源、校验和与 Apache-2.0 声明。核对锁、工作区输入、双构建普通树与含 dev 的树及[归属清单](attribution/packages.jsonl)中 Studio 的清单摘要和直接依赖。外部包、解析特性、编译单元、许可总表、训练与分发限制均未改变。macOS 原生入口使用 create_native，仍由同一个 Studio 工厂独占 Existing 和渲染器校验。
+
+首版与第二版相对 `0c76ca1951ef1657111ad8fb208fbbaec003c894`，工作区输入从 127 项增至 131 项。相对首版 `f2002eb6b21e5cc2c3bf5de0388e184a728ae74f`，本次修改 UI 和 Studio 输入及测试，新增一份双 DPI 合成图回放，输入从 130 项增至 131 项。变更限视口、UI、Studio、Brush 适配器和合成测试。只更新 inputs_sha256，锁、清单、两种构建的依赖树与编译单元、上游源码和样本策略保持不变。见[操作、限制和复验命令](free-camera.md)。
 
 ## P1-E3-S1 单模型视口（#114）
 

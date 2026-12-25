@@ -29,10 +29,11 @@ class DependencyTests(unittest.TestCase):
             spec["rev"] = rev
 
     def test_registry_checksum(self):
-        lock = copy.deepcopy(self.lock)
-        next(p for p in lock if p["name"] == "egui")["checksum"] = "0" * 64
-        with self.assertRaisesRegex(ValueError, "egui: checksum drift"):
-            guard.check_packages(lock, locked=True)
+        for name in ("egui", "winit"):
+            lock = copy.deepcopy(self.lock)
+            next(p for p in lock if p["name"] == name)["checksum"] = "0" * 64
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + ": checksum drift"):
+                guard.check_packages(lock, locked=True)
 
     def test_sqlite_pins_and_system_link(self):
         for key in guard.SQLITE:
