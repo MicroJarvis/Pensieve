@@ -83,8 +83,20 @@ final class Receiver: NSObject, SCStreamOutput {
         if frames == 0 { first = time }
         let pts = CMTime(value: Int64(time - first), timescale: 1_000_000_000)
         // The sample stays immutable. The marker read lock is already released.
-        let readOnly = CVReadOnlyPixelBuffer(unsafeBuffer: buffer)
-        require((try? encoder.appendImmediately(readOnly, with: pts)) == true, "video encoder backpressure")
+        // Hold this sample on the serial callback queue until accepted. Do not
+        // advance the marker log or change its display timestamp on a retry.
+        var retries = 0
+        while true {
+            let readOnly = CVReadOnlyPixelBuffer(unsafeBuffer: buffer)
+            do {
+                if try encoder.appendImmediately(readOnly, with: pts) { break }
+            } catch {
+                require(false, "video encoder failed: \(error)")
+            }
+            retries += 1
+            require(retries <= 200, "sustained video encoder backpressure")
+            usleep(1000)
+        }
         log(["index": frames, "op": op, "ticks": ticks, "host": time, "status": status])
         last = time
         frames += 1
@@ -105,6 +117,8 @@ final class Receiver: NSObject, SCStreamOutput {
 
 @main struct Capture {
     @MainActor static func main() async throws {
+        // Initialize AppKit and the WindowServer connection before querying NSScreen.
+        _ = NSApplication.shared
         let pid = Int32(CommandLine.arguments[1])!
         let name = CommandLine.arguments[2]
         let nonce = UInt64(CommandLine.arguments[3])!
@@ -139,6 +153,7 @@ final class Receiver: NSObject, SCStreamOutput {
             guard let id = screen?.displayID, let mode = CGDisplayCopyDisplayMode(id) else {
                 require(false, "window must fit on one display"); return
             }
+            require(id == CGMainDisplayID(), "window is not on the primary display")
             require(CGDisplayIsAsleep(id) == 0, "display asleep")
             let maximum = NSScreen.screens.first {
                 ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32) == id

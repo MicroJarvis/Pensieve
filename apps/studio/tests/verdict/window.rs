@@ -9,6 +9,8 @@ use std::{path::Path, sync::Arc};
 pub(super) fn launch(run: Run, name: String, nonce: u32) -> eframe::Result {
     let owner = run.gpu.handles().clone();
     let mut options = eframe::NativeOptions {
+        // Use the primary display in every process, independent of pointer location.
+        centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960., 540.])
             .with_resizable(false)
