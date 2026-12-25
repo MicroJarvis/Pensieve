@@ -4,13 +4,12 @@ use super::{
     TrainingEngine, TrainingSample,
 };
 use brush_cube::{CubeDevice, CubeTensor};
-use brush_dataset::scene::SceneBatch;
 use brush_render::{
-    AlphaMode, Splats, bounding_box::BoundingBox, burn_glue::resolve_to_cube_float, camera::Camera,
+    Splats, bounding_box::BoundingBox, burn_glue::resolve_to_cube_float,
     gaussian_splats::SplatRenderMode,
 };
 use brush_train::{config::TrainConfig, train::SplatTrainer};
-use glam::{Vec2, Vec3, uvec2};
+use glam::{Vec3, uvec2};
 use pensieve_engine::StepMetrics;
 use pensieve_gpu::Gpu;
 use pensieve_viewport::DoubleBuffer;
@@ -36,31 +35,8 @@ mod probe;
 
 /// The only accepted input in the internal-training build. One step per attachment.
 pub const SYNTHETIC_SAMPLE: TrainingSample = TrainingSample(97);
-const SIDE: u32 = 32;
-
-fn camera() -> Camera {
-    Camera {
-        fov_x: 1.,
-        fov_y: 1.,
-        center_uv: Vec2::splat(0.5),
-        ..Default::default()
-    }
-}
-
-fn target() -> SceneBatch {
-    let mut pixels = [[0i32; SIDE as usize]; SIDE as usize];
-    for (y, row) in pixels.iter_mut().enumerate() {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            *pixel = i32::from_le_bytes([(x * 8) as u8, (y * 8) as u8, 64, 255]);
-        }
-    }
-    SceneBatch {
-        img_packed: pixels.into(),
-        has_alpha: false,
-        alpha_mode: AlphaMode::Transparent,
-        camera: camera(),
-    }
-}
+mod synthetic;
+use synthetic::{SIDE, camera, target};
 
 fn initialize(device: &CubeDevice) -> Splats {
     let mut splats = Splats::from_raw(

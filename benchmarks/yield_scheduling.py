@@ -17,7 +17,8 @@ S = 1_000_000_000
 MS = 1_000_000
 TEST = "training::probe::replay::million"
 REPEATS = {"fixed": 2, "fifo": 1, "A": 3, "B": 3, "C": 3}
-SOURCES = ["benchmarks/yield_scheduling.rs", "crates/pensieve-brush/src/training/probe.rs",
+SOURCES = ["benchmarks/million.rs", "crates/pensieve-brush/src/training/synthetic.rs",
+           "crates/pensieve-brush/src/compute/import.rs", "benchmarks/yield_scheduling.rs", "crates/pensieve-brush/src/training/probe.rs",
            "crates/pensieve-application/src/scheduling.rs", "crates/pensieve-brush/src/training.rs",
            "Cargo.lock"]
 
@@ -71,6 +72,10 @@ def read(out, case, repeat=1):
     return header, rows
 
 
+def integers(row, fields):
+    return all(type(row.get(k)) is int and row[k] >= 0 for k in fields.split())
+
+
 def verify(case, header, rows, end):
     scripted = case in ("fixed", "fifo")
     expected = dict(case=case, seed=105, model="synthetic-105", target="synthetic-97", backend="Metal",
@@ -79,6 +84,13 @@ def verify(case, header, rows, end):
                     end_ns=70*S, scripted=scripted)
     require(all(header[k] == v and isinstance(header[k], bool) == isinstance(v, bool)
                 for k, v in expected.items()) and header["adapter"], "unexpected run metadata")
+    require(integers(header, "seed budget active warm_ns drag_ns release_ns end_ns")
+            and all(type(n) is int for n in header["size"]), "invalid integer metadata")
+    verify_operations(case, rows, end)
+
+
+def verify_operations(case, rows, end, *, native=False):
+    scripted = case in ("fixed", "fifo")
     inputs = trajectory(case)
     arrivals = []
     latest = step = frame = telemetry = 0
@@ -86,6 +98,7 @@ def verify(case, header, rows, end):
     losses = []
     for i, row in enumerate(rows):
         where = f"{case} operation {i + 1}"
+        require(integers(row, "points degree visible camera skipped frame step latest pending"), f"{where}: integer")
         begin = row["begin"]
         require(type(begin) is int and type(row["done"]) is int and done < begin < row["done"]
                 and (scripted or begin < 70*S), f"{where}: time")
@@ -105,7 +118,8 @@ def verify(case, header, rows, end):
             frame += 1
             t = inputs[camera - 1]
             yaw = 0.55 * math.sin((t - 20*S) / (6*S) * math.tau)
-            require(row["input"] == (arrivals[camera - 1] if scripted else t)
+            require(integers(row, "input") and type(row["yaw"]) in (int, float)
+                    and row["input"] == (arrivals[camera - 1] if scripted else t)
                     and abs(row["yaw"] - yaw) < 1e-5 and row["loss"] is None, f"{where}: pose")
         else:
             step += 1
@@ -119,9 +133,10 @@ def verify(case, header, rows, end):
         if tick:
             telemetry = done + 125*MS
     elapsed = end["elapsed"]
-    # Only the final log write and loop exit remain (A can also idle for one 5 ms tick).
-    require(end == dict(frames=frame, inputs=latest, steps=step, elapsed=elapsed)
-            and type(elapsed) is int and 0 < elapsed - done <= 10*MS, "bad totals or missing tail")
+    # Native runs must also wait for the last UI submission and next repaint.
+    # The offline test has only the final log write or a single idle tick left.
+    require(integers(end, "frames inputs steps elapsed") and end == dict(frames=frame, inputs=latest, steps=step, elapsed=elapsed)
+            and type(elapsed) is int and 0 < elapsed - done <= (500 if native else 10)*MS, "bad totals or missing tail")
     if case != "A":
         require(len(set(losses)) > 1, "no change in loss")
     if scripted:

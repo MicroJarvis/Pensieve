@@ -40,6 +40,11 @@ class AdmissionTests(unittest.TestCase):
         for purpose in ("internal", "bundle", "training"):
             with self.assertRaises(ValueError):
                 gate.check_policy(self.policy, "synthetic-105", purpose)
+        for fixture in self.policy["validation"]["fixtures"]:
+            changed = self.policy["validation"]["fixtures"] | {fixture: "0" * 64}
+            validation = self.policy["validation"] | {"fixtures": changed}
+            with self.assertRaisesRegex(ValueError, "unreviewed synthetic fixtures"):
+                gate.check_policy(self.policy | {"validation": validation}, "synthetic-105", "internal-training")
         replay = self.policy["validation"]["replay"]
         for field, value in (("sha256", ""), ("sample", "garden"), ("source", "other"), ("bundle", True)):
             validation = self.policy["validation"] | {"replay": replay | {field: value}}

@@ -37,6 +37,16 @@ class ReplayTests(unittest.TestCase):
             with self.subTest(compare=key), self.assertRaisesRegex(ValueError, "fixed replay 4"):
                 replay.compare(rows, changed)
 
+    def test_integer_types(self):
+        header, rows, end = events("fixed")
+        for key in "frame camera latest skipped pending step visible degree points".split():
+            i = next((i for i, row in enumerate(rows) if row[key] in (0, 1)), 0)
+            for value in (bool(rows[i][key]), float(rows[i][key])):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    changed = rows.copy()
+                    changed[i] = rows[i] | {key: value}
+                    replay.verify("fixed", header, changed, end)
+
     def test_bad_evidence(self):
         header, rows, end = events("B")
         replay.verify("B", header, rows, end)

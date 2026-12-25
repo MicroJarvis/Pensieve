@@ -7,14 +7,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-pub(crate) fn setup(owner: &Handles) -> egui_wgpu::WgpuSetup {
-    egui_wgpu::WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting {
-        instance: owner.instance().clone(),
-        adapter: owner.adapter().clone(),
-        device: owner.device().clone(),
-        queue: owner.queue().clone(),
-    })
-}
+#[path = "existing.rs"]
+mod existing;
+pub(crate) use existing::setup;
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
 // NativeOptions or supply the CreationContext from which the renderer comes.

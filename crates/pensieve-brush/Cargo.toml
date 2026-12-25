@@ -38,3 +38,11 @@ log.workspace = true
 objc2-metal.workspace = true
 pollster.workspace = true
 pensieve-application = { path = "../pensieve-application" }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSProcessInfo"] }
+
+# AppKit needs the main thread. Keep the benchmark out of all product binaries.
+[[test]]
+name = "verdict"
+path = "../../benchmarks/verdict.rs"
+required-features = ["internal-training"]
+harness = false

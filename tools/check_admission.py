@@ -75,6 +75,10 @@ def check_policy(policy, sample, purpose):
             and training["units"].keys() == MODES.keys() and training["trees"].keys() == policy["trees"].keys()
             and set(training["brush"]) == TRAIN_BRUSH, "unreviewed local training exception")
     require(digest((ROOT / TRAIN_SAMPLE).read_bytes()) == training["sha256"], "training sample changed")
+    require(training["fixtures"] == {
+        path: digest((ROOT / path).read_bytes()) for path in
+        ("crates/pensieve-brush/src/training/synthetic.rs", "benchmarks/million.rs")
+    }, "unreviewed synthetic fixtures")
     replay = training["replay"]
     require(replay == {"sample": "synthetic-105", "source": "benchmarks/yield_scheduling.rs",
                        "sha256": digest((ROOT / "benchmarks/yield_scheduling.rs").read_bytes())},
@@ -256,13 +260,14 @@ def check_build(mode, expected, packages, payload, *, training=False):
         if not training:
             check_artifact(artifact, payload)
     if training and mode == "test":
-        with path.open() as log:
-            probe, = [Path(m["executable"]) for m in map(json.loads, log)
-                      if m.get("target", {}).get("name") == "pensieve_brush" and m.get("executable")]
-        with probe.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            offset = data.find(payload)
-            require(offset >= 0, "expected LPIPS positive control absent from training test")
-            print(f"OK: local only {probe} full BPK at {offset}, sha256={digest(data)}")
+        for name in ("pensieve_brush", "verdict"):
+            with path.open() as log:
+                probe, = [Path(m["executable"]) for m in map(json.loads, log)
+                          if m.get("target", {}).get("name") == name and m.get("executable")]
+            with probe.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                offset = data.find(payload)
+                require(offset >= 0, f"expected LPIPS positive control absent from {name}")
+                print(f"OK: local only {probe} full BPK at {offset}, sha256={digest(data)}")
     scope = "local training only" if training else "without reference payload"
     print(f"OK: {mode} {len(rows)} units {actual}, {len(paths)} files {scope}")
 

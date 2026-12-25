@@ -1,11 +1,12 @@
 use super::BrushBackend;
-use brush_cube::{CubeDevice, MainDevice, create_tensor_from_slice};
+use brush_cube::{CubeDevice, create_tensor_from_slice};
 use cubecl::{
     prelude::*,
-    wgpu::{AutoCompiler, RuntimeOptions, WgpuServer, WgpuSetup, try_init_device},
+    wgpu::{AutoCompiler, WgpuServer},
 };
 use pensieve_engine::Engine;
 use pensieve_gpu::{Allocation, Gpu};
+mod import;
 pub(crate) mod preview;
 pub use preview::Preview;
 
@@ -71,23 +72,8 @@ pub(crate) fn with_scalar<T>(
     consume: impl FnOnce(&Scalar<'_>) -> Result<T, Error>,
 ) -> Result<(CubeDevice, T), Error> {
     let owner = gpu.handles();
-    let setup = WgpuSetup {
-        instance: owner.instance().clone(),
-        adapter: owner.adapter().clone(),
-        device: owner.device().clone(),
-        queue: owner.queue().clone(),
-        backend: owner.adapter().get_info().backend,
-    };
-    let burn: MainDevice = try_init_device(setup, RuntimeOptions::try_default()?)?;
-    owner.record("import Burn/CubeCL");
-
-    let device = CubeDevice::from(burn);
+    let device = import::existing(owner)?;
     let client = device.client();
-    if client.service_id().device != cubecl::RuntimeId::strip(device.to_id()) {
-        return Err("CubeCL device mismatch".into());
-    }
-    eprintln!("device={device:?} service={:?}", client.service_id());
-
     owner.record("compute begin");
     // Brush re-exports Burn's CubeTensor but not its DType. Use Burn's
     // serialized tag to preserve the sole, branch-pinned transitive Burn.

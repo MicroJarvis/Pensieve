@@ -1,5 +1,11 @@
 # P0-E1-S4 验证构建准入
 
+## P0-E4-S3 Studio 实机裁决（#106）
+
+基线 `0e183cb114b3aa93b685287abf4d74c9717b7816`。沿用事项 173 的本机合成许可边界及 [#105](yield-scheduling.md) 数据。`synthetic-97` 的 32² 梯度目标与相机移入 training/synthetic.rs，`synthetic-105` 的模型、训练及轨迹移入 benchmarks/million.rs。两者逐文件锁定，原 #97 对外引擎仍只接受一步。锁文件与[署名清单](attribution/packages.jsonl)只多一条本地测试对已锁定 objc2-foundation 0.3.2 的依赖，读取 NSProcessInfo 单调时间。两棵带 dev 的树都只多这条边。外部包、特性、普通树、默认单元及内部 check 单元未变。内部 all、test、clippy 各多一个私有 verdict 测试单元，分别为 693、692、693。核对方法见[复验记录](p0-verdict.md)。
+
+仅在显式 internal-training、Apple Silicon Metal 调试测试中运行同一百万点合成输入。静态轮固定规模，另用同一输入做一次增密诊断。程序均令 lpips_loss_weight=0.0。准入分别确认 pensieve_brush 与 verdict 两个测试程序确实含完整 BPK，默认构建仍禁入训练器、lpips 和已知权重。未取得权重权利或新用途许可，禁止加载、转换、对外打包、安装和再分发。Swift 仅是本机系统框架的窗口录像工具，只接收本次测试进程的画面。
+
 ## P0-E4-S2 百万点重放（#105）
 
 基线 `b6c4976ae176c9b064b73b328f1866534cad344e`。事项 173 的本机合成验证在 #105 使用固定 `synthetic-105`，复用 #97 项目内生成的 32×32 目标与相机，新增本地生成的百万点 SH3、种子 105 和多步训练。仅 macOS arm64 的 Metal 调试测试进程可显式重放。见[输入、步骤、限制与重放命令](yield-scheduling.md)。原 `synthetic-97` 引擎只允许一步的限制保留。两者均禁用 LPIPS，禁止加载权重、外部输入、外发、打包、安装及再分发含权重构建。
