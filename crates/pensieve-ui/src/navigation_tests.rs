@@ -23,6 +23,7 @@ impl Replay {
             .get_mut(&raw.viewport_id)
             .unwrap()
             .native_pixels_per_point = Some(scale);
+        self.controls.capture(&raw);
         let mut output = self.ctx.run_ui(raw, |ui| {
             assert_eq!(ui.ctx().pixels_per_point(), scale);
             self.controls.update(ui.ctx(), rect);
@@ -165,17 +166,23 @@ fn navigation_dpi_trace() {
         8.,
         1.25,
     );
-    stage("zoom", vec![wheel(240.)], rotated(1., -0.5, 4.), 4., 1.25);
+    stage(
+        "zoom",
+        vec![Event::PointerMoved(pos2(140., 115.)), wheel(240.)],
+        rotated(1., -0.5, 4.),
+        4.,
+        1.25,
+    );
     stage(
         "reverse-zoom",
-        vec![wheel(-240.)],
+        vec![Event::PointerMoved(pos2(140., 115.)), wheel(-240.)],
         rotated(1., -0.5, 8.),
         8.,
         1.25,
     );
     stage(
         "pinch",
-        vec![Event::Zoom(2.)],
+        vec![Event::PointerMoved(pos2(140., 115.)), Event::Zoom(2.)],
         rotated(1., -0.5, 4.),
         4.,
         1.25,
@@ -299,4 +306,108 @@ fn navigation_interruptions_require_new_input() {
             ]
         )
     );
+}
+
+#[test]
+fn navigation_ordered_input() {
+    use Event::{PointerGone, PointerMoved, WindowFocused, Zoom};
+    let inside = PointerMoved(pos2(100., 180.));
+    let outside = PointerMoved(pos2(50., 10.));
+    for dpi in [1., 2.] {
+        for zoom in [wheel(240.), Zoom(2.)] {
+            let mut r = Replay::default();
+            let home = r.step(dpi, true, vec![outside.clone()]);
+            assert_eq!(home, r.step(dpi, true, vec![zoom.clone(), inside.clone()]));
+            let close = r.step(dpi, true, vec![zoom.clone(), outside.clone()]);
+            assert_ne!(home, close);
+            let reset = key(Key::Home, true);
+            assert_eq!(
+                close,
+                r.step(dpi, true, vec![reset.clone(), inside.clone(), zoom.clone()])
+            );
+            assert_eq!(
+                home,
+                r.step(
+                    dpi,
+                    true,
+                    vec![reset.clone(), outside.clone(), zoom.clone()]
+                )
+            );
+            for interrupt in [
+                vec![PointerGone],
+                vec![WindowFocused(false), WindowFocused(true)],
+            ] {
+                r.step(dpi, true, vec![inside.clone()]);
+                let mut events = interrupt;
+                events.extend([zoom.clone(), inside.clone()]);
+                assert_eq!(home, r.step(dpi, true, events));
+            }
+            assert_eq!(home, r.step(dpi, false, vec![]));
+            assert_eq!(
+                home,
+                r.step(
+                    dpi,
+                    true,
+                    vec![inside.clone(), zoom.clone(), WindowFocused(true)]
+                )
+            );
+            r.step(dpi, true, vec![inside.clone()]);
+            assert_eq!(
+                home,
+                r.step(3. - dpi, true, vec![zoom.clone(), inside.clone()])
+            );
+            assert_eq!(close, r.step(3. - dpi, true, vec![zoom]));
+        }
+        let mut r = Replay::default();
+        r.step(dpi, true, vec![]);
+        let mut repeat = key(Key::W, true);
+        if let Event::Key { repeat, .. } = &mut repeat {
+            *repeat = true;
+        }
+        let start = r.step(
+            dpi,
+            true,
+            vec![
+                key(Key::W, true),
+                button(PointerButton::Primary, pos2(110., 130.), true),
+                inside.clone(),
+            ],
+        );
+        assert_eq!(start, r.step(dpi, false, vec![WindowFocused(false)]));
+        assert_eq!(
+            start,
+            r.step(
+                dpi,
+                true,
+                vec![WindowFocused(true), PointerMoved(pos2(180., 130.))]
+            )
+        );
+        assert_eq!(start, r.step(dpi, true, vec![repeat.clone()]));
+        for _ in 0..10 {
+            assert_eq!(start, r.step(dpi, true, vec![]));
+        }
+        for (focused, events) in [(false, vec![]), (true, vec![PointerGone])] {
+            let held = r.step(dpi, true, vec![key(Key::W, true)]);
+            assert_eq!(held, r.step(dpi, focused, events));
+            let fresh = r.step(dpi, true, vec![key(Key::W, true)]);
+            assert_ne!(held, fresh);
+            let repeated = r.step(dpi, true, vec![repeat.clone()]);
+            assert_ne!(fresh, repeated);
+            assert_ne!(repeated, r.step(dpi, true, vec![]));
+        }
+        let d = r.step(dpi, true, vec![key(Key::D, true)]);
+        let next = r.step(
+            dpi,
+            true,
+            vec![
+                WindowFocused(false),
+                key(Key::W, true),
+                WindowFocused(true),
+                key(Key::D, true),
+            ],
+        );
+        assert_ne!(d, next);
+        assert_eq!(r.controls.held, [false, false, false, true]);
+        println!("ordered dpi_scale={dpi} repeat_idle=10 fresh=raw,gone rapid=D zoom=wheel,pinch");
+    }
 }

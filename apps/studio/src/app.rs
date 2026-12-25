@@ -64,6 +64,8 @@ pub(crate) struct Studio {
     active: Option<AssetId>,
     #[cfg(test)]
     pub(crate) sampled: Option<(egui::Rect, u64, u64, usize)>,
+    #[cfg(test)]
+    pub(crate) sampled_request: Option<ModelRequest>,
     preview: Preview,
     pub(crate) assets: pensieve_gpu::AssetStore,
     pub(crate) load: Option<Load>,
@@ -101,6 +103,8 @@ impl Studio {
             active: None,
             #[cfg(test)]
             sampled: None,
+            #[cfg(test)]
+            sampled_request: None,
             preview,
             assets,
             load: None,
@@ -247,6 +251,10 @@ impl<A: eframe::App> eframe::App for Native<A> {
 }
 
 impl eframe::App for Studio {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        self.controls.capture(input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let current = frame.wgpu_render_state().expect("wgpu frame");
         assert!(
@@ -256,6 +264,7 @@ impl eframe::App for Studio {
         #[cfg(test)]
         {
             self.sampled = None;
+            self.sampled_request = None;
         }
         self.import_ui(ui);
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
@@ -294,7 +303,7 @@ impl eframe::App for Studio {
                 egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
             let request = if let Some(asset) = request.asset() {
                 if self.active.replace(asset) != Some(asset) {
-                    self.controls = Default::default();
+                    self.controls.reset_view();
                 }
                 request.with_navigation(self.controls.update(ui.ctx(), rect))
             } else {
@@ -320,6 +329,7 @@ impl eframe::App for Studio {
             };
             #[cfg(test)]
             {
+                self.sampled_request = Some(displayed);
                 self.sampled = Some((rect, frame.id(), frame.generation(), frame.slot()));
             }
             let image = pensieve_ui::native_viewport(&frame, current);

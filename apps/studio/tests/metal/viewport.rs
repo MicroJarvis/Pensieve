@@ -138,8 +138,8 @@ fn read(
             if target.format() == TextureFormat::Bgra8Unorm {
                 actual.swap(0, 2);
             }
-            let expected = reference(w, height, x, y, visible, reverse);
             if !axes {
+                let expected = reference(w, height, x, y, visible, reverse);
                 for i in 0..4 {
                     worst[i] = worst[i].max(actual[i].abs_diff(expected[i]));
                 }
@@ -153,8 +153,6 @@ fn read(
             pixels.len()
         );
         assert!(worst.iter().all(|&v| v <= 2));
-    }
-    if !axes {
         assert_eq!(pixels.iter().any(|p| p[..3] != [0; 3]), visible);
     }
     pixels
@@ -309,6 +307,9 @@ impl Screen {
         texture
     }
 }
+
+#[path = "navigation.rs"]
+mod navigation;
 
 fn offscreen(mode: &str) -> eframe::Result {
     let capture = !matches!(mode, "viewport" | "navigation");
@@ -506,6 +507,9 @@ fn offscreen(mode: &str) -> eframe::Result {
                 changed == 0
             });
             assert_eq!(&snapshot(&native.app), baseline.as_ref().unwrap());
+        }
+        for scale in [1, 2] {
+            navigation::replay(&mut native, &mut frame, &h, &mut screen, scale);
         }
     }
     drop(native);

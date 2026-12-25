@@ -8,10 +8,48 @@ pub struct CameraControls {
     held: [bool; 4],
     drag: Option<(PointerButton, Pos2)>,
     scale: Option<f32>,
+    pointer: Option<Pos2>,
+    events: Vec<Event>,
+    unfocused: bool,
 }
 
 impl CameraControls {
+    /// Call from eframe's raw_input_hook, before egui rewrites Key::repeat
+    /// from its keys_down set. Only retain navigation events for this frame.
+    pub fn capture(&mut self, input: &egui::RawInput) {
+        self.events.clear();
+        self.events.extend(
+            input
+                .events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Event::WindowFocused(_)
+                            | Event::Key { .. }
+                            | Event::PointerButton { .. }
+                            | Event::PointerMoved(_)
+                            | Event::PointerGone
+                            | Event::Zoom(_)
+                            | Event::MouseWheel { .. }
+                    )
+                })
+                .cloned(),
+        );
+    }
+
+    /// Discard the previous asset's state, keeping this frame's input.
+    pub fn reset_view(&mut self) {
+        self.cancel();
+        self.view.reset();
+    }
+
     pub fn cancel(&mut self) {
+        self.pointer = None;
+        self.stop_motion();
+    }
+
+    fn stop_motion(&mut self) {
         self.held.fill(false);
         self.drag = None;
     }
@@ -24,30 +62,18 @@ impl CameraControls {
         if self.scale.replace(scale) != Some(scale) {
             // Absolute pointer positions can be rebased by a monitor switch.
             self.drag = None;
+            self.pointer = None;
         }
         let editing = ctx.egui_wants_keyboard_input();
         let moving = ctx.input(|input| {
-            if editing
-                || !input.focused
-                || !rect.is_positive()
-                || input.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        Event::WindowFocused(false)
-                            | Event::PointerGone
-                            | Event::Key {
-                                key: Key::Escape,
-                                pressed: true,
-                                ..
-                            }
-                    )
-                })
-            {
+            if editing || !input.focused || !rect.is_positive() {
+                self.unfocused = !input.focused;
                 self.cancel();
                 return false;
             }
             self.apply(input, rect)
         });
+        self.events.clear();
         if moving {
             ctx.request_repaint();
         }
@@ -55,9 +81,26 @@ impl CameraControls {
     }
 
     fn apply(&mut self, input: &egui::InputState, rect: Rect) -> bool {
-        let mut pointer = input.pointer.hover_pos();
-        for event in &input.events {
-            match *event {
+        // RawInput.focused is the final state. An explicit gain can occur
+        // partway through a batch. Ignore input in the unfocused interval.
+        if !self.events.contains(&Event::WindowFocused(true)) {
+            self.unfocused = false;
+        }
+        for i in 0..self.events.len() {
+            match self.events[i] {
+                Event::WindowFocused(focused) => {
+                    self.unfocused = !focused;
+                    if !focused {
+                        self.cancel();
+                    }
+                }
+                _ if self.unfocused => continue,
+                Event::PointerGone => self.cancel(),
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } => self.stop_motion(),
                 Event::Key {
                     key,
                     pressed,
@@ -75,11 +118,11 @@ impl CameraControls {
                     } else if pressed && !repeat && !modifiers.command && !modifiers.alt {
                         match key {
                             Key::F => {
-                                self.cancel();
+                                self.stop_motion();
                                 self.view.focus();
                             }
                             Key::Home => {
-                                self.cancel();
+                                self.stop_motion();
                                 self.view.reset();
                             }
                             _ => {}
@@ -92,7 +135,7 @@ impl CameraControls {
                     pressed,
                     ..
                 } => {
-                    pointer = Some(pos);
+                    self.pointer = Some(pos);
                     if pressed && !rect.contains(pos) {
                         self.cancel();
                     } else if pressed
@@ -109,7 +152,7 @@ impl CameraControls {
                     }
                 }
                 Event::PointerMoved(pos) => {
-                    pointer = Some(pos);
+                    self.pointer = Some(pos);
                     if !rect.contains(pos) && self.drag.is_some() {
                         self.cancel();
                     }
@@ -128,7 +171,7 @@ impl CameraControls {
                     }
                 }
                 Event::MouseWheel { unit, delta, .. }
-                    if pointer.is_some_and(|p| rect.contains(p)) =>
+                    if self.pointer.is_some_and(|p| rect.contains(p)) =>
                 {
                     let points = match unit {
                         MouseWheelUnit::Point => 1.,
@@ -137,7 +180,7 @@ impl CameraControls {
                     };
                     self.view.zoom(f64::from(delta.y * points) / 240.);
                 }
-                Event::Zoom(factor) if pointer.is_some_and(|p| rect.contains(p)) => {
+                Event::Zoom(factor) if self.pointer.is_some_and(|p| rect.contains(p)) => {
                     self.view.zoom(f64::from(factor).log2());
                 }
                 _ => {}
