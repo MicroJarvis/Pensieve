@@ -27,9 +27,31 @@ cargo test --workspace --locked --offline --target aarch64-apple-darwin \
 
 [样本与训练](../crates/pensieve-brush/src/training.rs)由本项目直接构造，源文件 SHA-256 固定在 validation 表。四个 SH0 高斯、单位旋转、对数尺度 −1.9、透明度 logit 0.5、32×32 目标像素为 (8x, 8y, 64, 255)，中心针孔相机双向视场角各 1 rad。训练种子 97，关闭背景与均值噪声、SSIM 和 LPIPS。每次挂接只接受一个指定样本和一个训练步。检查训练前渲染、未知样本、重复训练、错误修订和错误尺寸的拒绝结果。
 
-[Metal 探针](../crates/pensieve-brush/src/training/probe.rs)独立测试进程复用 #96 的 Existing 设备，保持真实 eframe 渲染器存活。仅此特性请求适配器报告的计算限额和受支持的子组、时间戳、浮点及整数能力。投影核已实测需 12 个存储绑定，默认 8 个不足。核查仅一次设备请求、各阶段同一组对象及 CubeCL 服务。检查 loss 有限且大于零、4 个可见点、56 项 FP32 参数有限且至少一个 SH 系数变化超过 1e-6。固定 revision 1 重绘六帧，每帧重新分派并完成提交。取实际栅格输入的三项 CubeCL 分配 ID 和 wgpu Buffer、偏移、长度，首次观察三项，逐帧集合增量为零且逐项相同。另计每帧图像及临时工作区，不能将模型零增长解读为所有分配零增长。
+[Metal 探针](../crates/pensieve-brush/src/training/probe.rs)独立测试进程复用 #96 的 Existing 设备，保持真实 eframe 渲染器存活。仅此特性请求适配器报告的计算限额和受支持的子组、时间戳、浮点及整数能力。投影核已实测需 12 个存储绑定，默认 8 个不足。核查仅一次设备请求、各阶段同一组对象及 CubeCL 服务。检查 loss 有限且大于零、4 个可见点、56 项 FP32 参数有限且至少一个 SH 系数变化超过 1e-6。固定 revision 1 重绘六帧，每帧重新分派并完成提交。取实际栅格输入的三项 CubeCL 分配 ID 和 wgpu Buffer、偏移、长度，首次观察三项，逐帧集合增量为零且逐项相同。这些标识用于核对常驻身份。模型写入和创建次数另按下方协议测量。
 
 仅在测试中回读一步前后参数、首帧 4096 个 FP32 分量及首帧像素和对 SH 的梯度 L1 范数。要求像素有限且在 [0, 1.0001] 内，红通道极差大于 0.1，alpha 大于 0.01 的像素数在 1–1023 之间，梯度范数有限且大于零。后续帧仅观察分配与执行信息。上游仍有光栅计数回读。输出驻留 GPU 缓冲，仅保留最新帧，尚未进行 S3 的同纹理写入、注册或 S5 零拷贝验收。
+
+### 复核模型写入和创建（事项 192）
+
+先完成上述隔离门禁，复用其核验的同一内部测试程序。以下命令仅适用本机 arm64、固定 Rust 和 wgpu、未优化调试构建与 Apple LLDB 2103。将 `shasum` 输出的 SHA-256 与隔离门禁的 `full BPK` 阳性记录核对。一致后才运行后续命令。测试子进程标志只用于让 LLDB 直接观察这个独立进程。
+
+```sh
+set -e
+out=target/admission-training
+probe=$(python3 -c 'import json, pathlib, sys
+p, = [pathlib.Path(m["executable"]).resolve() for m in map(json.loads, open(sys.argv[1]))
+      if m.get("target", {}).get("name") == "pensieve_brush" and m.get("executable")]
+assert p.is_relative_to(pathlib.Path("target/internal-training").resolve())
+print(p)' "$out/cargo-test.jsonl")
+shasum -a 256 "$probe"
+PENSIEVE_NATIVE_TRAINING_CHILD=1 lldb -b -x -s tools/model_transfers.lldb -- "$probe" \
+  --exact training::probe::native_training --nocapture > "$out/transfers.log" 2>&1
+python3 -B tools/check_model_transfers.py "$out/transfers.log" > "$out/transfers.jsonl"
+```
+
+[LLDB 脚本](../tools/model_transfers.lldb)在 wgpu-core Global 函数入口读取目标，按固定版本 RawId 的低 32 位索引和高 32 位代号解码。直接写取 x2、x3、x5。暂存写取验证时的 x2、x3、x4，与提交的 x2、x3 逐笔配对，只计提交。缓冲拷贝取 x4、x5、x6、x7，单独计数。创建入口总数与 wgpu 成功创建日志核对，按返回的 BufferId 归属到模型所在物理缓冲。写入按目标 BufferId 和字节区间相交计次，只累计相交字节。常驻缓冲没有 MAP_WRITE。此法针对本路径的队列写入和显式缓冲拷贝，不测着色器内部写入、驱动分配、总线流量或全部 CubeCL 子分配。
+
+[检查器](../tools/check_model_transfers.py)输出逐阶段增量。阶段 0 回溯初始化至训练结束，按最终三片地址统计历史命中，不能据此还原初始化全部张量的上传量。阶段 1–6 各覆盖一次实际重绘直至等待完成，模型上传、新建和拷贝均须为零，其他目标另列。阶段 7、8 分别直接和经暂存区原地重传三片相同参数，每次 224 B。阶段 9 在新临时缓冲写同样的 224 B，阶段 10 从它拷回三片，阶段 11 仅在首片偏移 4 处重传 4 B。阶段 12 结束采集。任一断点、配对、对照或日志校验失败均不能采信零增长。常规 cargo test 单独通过只说明样本及对照执行成功。
 
 ## P4-E2-S1 工程版本与索引（#167）
 

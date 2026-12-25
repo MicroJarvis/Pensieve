@@ -1,0 +1,13 @@
+breakpoint set -r 'transfer_phase$' -K false
+breakpoint command add -s python -o 'print("probe_transfer_phase", *[frame.FindRegister("x"+str(i)).unsigned for i in [0]], flush=True); return False' 1
+breakpoint set -r 'queue_write_buffer$' -K false
+breakpoint command add -s python -o 'print("probe_queue_write_buffer", *[frame.FindRegister("x"+str(i)).unsigned for i in [2,3,5]], flush=True); return False' 2
+breakpoint set -r 'queue_validate_write_buffer$' -K false
+breakpoint command add -s python -o 'print("probe_queue_validate_write_buffer", *[frame.FindRegister("x"+str(i)).unsigned for i in [2,3,4]], flush=True); return False' 3
+breakpoint set -r 'queue_write_staging_buffer$' -K false
+breakpoint command add -s python -o 'print("probe_queue_write_staging_buffer", *[frame.FindRegister("x"+str(i)).unsigned for i in [2,3]], flush=True); return False' 4
+breakpoint set -r 'command_encoder_copy_buffer_to_buffer$' -K false
+breakpoint command add -s python -o 'print("probe_command_encoder_copy_buffer_to_buffer", *[frame.FindRegister("x"+str(i)).unsigned for i in [4,5,6,7]], flush=True); return False' 5
+breakpoint set -r 'device_create_buffer$' -K false
+breakpoint command add -s python -o 'print("probe_create", flush=True); return False' 6
+run
