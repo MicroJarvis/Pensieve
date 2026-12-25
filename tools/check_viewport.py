@@ -30,9 +30,17 @@ def submissions(block):
     return [int(i) for i in re.findall(rf"^{SUBMIT}(\d+)$", block, re.M)]
 
 
-def check_core(run):
+def callback(queue):
+    return (f"wgpu_event=Queue::on_submitted_work_done {raw('Queue', queue)}\n"
+            "wgpu_event=Queue::on_submitted_work_done\n")
+
+
+def check_core(run, queue):
     device = number(one(r"wgpu_event=Created Device (DeviceId\(\d+,\d+\))", run))
-    queue = number(one(r"wgpu_event=Created Queue (QueueId\(\d+,\d+\))", run))
+    for actual in re.findall(r"^wgpu_event=Queue::on_submitted_work_done (.*)$", run, re.M):
+        require(actual == raw("Queue", queue), f"callback queue {actual}, expected {raw('Queue', queue)}")
+    require(run.count("wgpu_event=Queue::on_submitted_work_done") == 2 * run.count(callback(queue)),
+            f"callback queue or callback pair mismatch, expected {raw('Queue', queue)}")
     for line in run.splitlines():
         if not line.startswith(("hit device_", "hit queue_")):
             continue
@@ -60,7 +68,7 @@ def check_core(run):
     require(dispatch == [(1, 1, 1)] * 4 and
             hits(run, "render_pass_draw") == [(3, 1, 0, 0)] + [(6, 5, 0, 0)] * 3,
             "unexpected dispatch or draw dimensions")
-    return device, queue
+    return device
 
 
 def writes(block):
@@ -84,9 +92,13 @@ def writes(block):
 def check_writes(prefix, steps, model, queue, ui, reupload):
     # Completion fence for exactly the first three parameter writes. The next
     # 20-byte write is the separate order buffer, already inside the audit.
-    indices = submissions(prefix)
-    require(len(indices) == 6, "startup submission count")
-    fence = indices[4]
+    # Find the first submit after the last field even if later writes flush separately.
+    buffer, start, size = model[-1]
+    marker = f"hit queue_write_buffer {queue} {buffer} {start} {size}\n"
+    _, found, tail = prefix.partition(marker)
+    indices = submissions(tail)
+    require(found and indices, "missing initial model submission")
+    fence = indices[0]
     require(prefix.count(wait_for(fence)) == 1, f"missing or duplicate upload completion wait {fence}")
     initial, resident = prefix.split(wait_for(fence))
     setup = list(writes(initial))
@@ -98,11 +110,8 @@ def check_writes(prefix, steps, model, queue, ui, reupload):
     for i, (buffer, start, size) in enumerate(model):
         markers.extend([f"model field={i} offset={start} bytes={size} ",
                         f"hit queue_write_buffer {queue} {buffer} {start} {size}\n"])
-    ordered(initial, f"{SUBMIT}{indices[3]}\n", *markers, f"hit queue_submit {queue} 1\n",
-            f"{SUBMIT}{fence}\n", f"wgpu_event=Queue::on_submitted_work_done {raw('Queue', queue)}\n",
-            "hit device_poll ")
-    ordered(resident, f"{SUBMIT}{indices[5]}\n", wait_for(indices[5]),
-            "PASS startup early lost-paint replay duplicate prepare drops=1\n")
+    ordered(initial, *markers, f"hit queue_submit {queue} 1\n",
+            f"{SUBMIT}{fence}\n", callback(queue), "hit device_poll ")
 
     # Do this before interpreting any write as an order, camera or egui update.
     # Steps include the gaps through the next begin marker and the final tail.
@@ -133,7 +142,17 @@ def check_writes(prefix, steps, model, queue, ui, reupload):
                 staged[-1].append(write)
     control = [("direct", w) for w in model]
     expected = [control if reupload and i in (0, 2, 3) else [] for i in range(-1, 6)]
-    require(repeats == expected, f"unexpected resident model writes total={total} B\n" + "\n".join(details))
+    problems = []
+    if repeats != expected:
+        problems.extend([f"unexpected resident model writes total={total} B", *details])
+    # Report extra submissions separately, even when they flushed a write.
+    setup_indices, published = submissions(initial), submissions(resident)
+    if len(setup_indices) != 5 or len(published) != 1:
+        problems.append(f"unexpected startup submissions: through upload={setup_indices}, "
+                        f"after upload={published}, extra={published[1:]}")
+    require(not problems, "\n".join(problems))
+    ordered(initial, f"{SUBMIT}{setup_indices[-2]}\n", *markers)
+    ordered(resident, f"{SUBMIT}{published[0]}\n", "PASS startup early lost-paint replay duplicate prepare drops=1\n")
     require(len(direct[0]) == 1 and direct[0][0][1:] == (0, 20), "unexpected pre-frame direct writes")
     for i, transfers in enumerate(staged):
         require([b for b, _, _ in transfers] == [ui[2], ui[1]] * (2 if 1 <= i <= 4 else 1)
@@ -164,6 +183,33 @@ def check_leases(run):
         require(before.count(f"viewport read {tag}\n") == 1, f"missing or duplicate lease {tag}")
     for event, count in (("encode", 4), ("submitted", 4), ("notify", 8), ("collect", 6), ("read", 4)):
         require(run.count(f"\nviewport {event} ") == count, f"unexpected viewport {event} count")
+
+
+def check_images(run, registered):
+    # User(0) is the separate startup chart. The three registered slot
+    # views outlive their last reader, including redraws of the same frame.
+    for image in sorted({sample[3] for sample in FRAMES}):
+        uses = [i for i, sample in enumerate(FRAMES) if sample[3] == image]
+        first, last = uses[0], uses[-1]
+        fid, gen, slot, _ = FRAMES[last]
+        group, view, texture = registered[image]
+        release = f"viewport notify generation={gen} event=Release({slot}, {fid})\n"
+        unreg = f"viewport unregister image=User({image})\n"
+        drop = f"wgpu_event=BindGroup::drop {raw('BindGroup', group)}\n"
+        require(run.count(unreg) == 1 and run.count(drop) == 1,
+                f"missing or duplicate unregister or bind group drop for User({image})")
+        before, after = run.split(unreg)
+        require(release in before and drop in before,
+                f"unregister User({image}) before final release or bind group drop")
+        ordered(before, f"step begin {first}\n", f"viewport read generation={gen} slot={slot} ",
+                "hit register_native_texture_with_sampler_options\n",
+                f"wgpu_event=Device::create_bind_group -> {raw('BindGroup', group)}\n",
+                f"viewport registered image=User({image}) ", f"hit render_pass_set_bind_group 1 {group} 0\n",
+                f"step end {last} frame={fid} ", release, drop)
+        retire = one(rf"viewport retire target=.*?id: {re.escape(texture)}, .*", run)
+        ordered(after, retire, f"wgpu_event=TextureView::drop {view}\n",
+                f"wgpu_event=Texture::destroy {texture}\n", f"wgpu_event=Texture::drop {texture}\n")
+    require(run.count("\nviewport unregister ") == 3, "unexpected unregister")
 
 
 def check_formats(run):
@@ -199,9 +245,7 @@ def inspect(log, *, reupload=False):
     owner = one(rf"init registered GPU ({OWNER})", prefix)
     require(one(rf"import Burn/CubeCL ({OWNER})", prefix) == owner and
             set(re.findall(OWNER, run)) == {owner}, "inconsistent ownership")
-    device, queue = check_core(run)
-    check_formats(run)
-    check_leases(run)
+    queue = number(one(r"wgpu_event=Created Queue (QueueId\(\d+,\d+\))", run))
     require(run.count("hit buffer_map_async ") == 1 and
             len(hits(prefix, "buffer_map_async")) == 1 and
             len(hits(run, "command_encoder_copy_buffer_to_buffer")) == 1 and
@@ -209,9 +253,11 @@ def inspect(log, *, reupload=False):
             "unexpected map or buffer transfer")
     require(not hits(run, "command_encoder_copy_texture_to_buffer") and
             not hits(run, "command_encoder_copy_buffer_to_texture"), "texture staging")
+    # Repeated field declarations after publication are not part of the initial upload.
+    initial_fields = prefix[prefix.index("model field=0 "):].split("hit queue_submit ", 1)[0]
     model = []
     for i, size in enumerate((200, 60, 20)):
-        start, resource = one(rf"model field={i} offset=(\d+) bytes={size} buffer=.*?id: ({BUFFER}).*", prefix)
+        start, resource = one(rf"model field={i} offset=(\d+) bytes={size} buffer=.*?id: ({BUFFER}).*", initial_fields)
         model.append((number(resource), int(start), size))
     require(len({r for r, _, _ in model}) == 3 and
             all(0 < r < 2**64 and 0 <= start < start+n <= 2**64 for r, start, n in model),
@@ -219,6 +265,9 @@ def inspect(log, *, reupload=False):
     ui = [number(one(rf'wgpu_event=Device::create_buffer\("egui_{label}_buffer".*\) -> ({BUFFER})',
                      prefix)) for label in ("uniform", "vertex", "index")]
     fence, order, direct, repeated = check_writes(prefix, steps, model, queue, ui, reupload)
+    device = check_core(run, queue)
+    check_formats(run)
+    check_leases(run)
     require(len(set(ui)) == 3 and set(ui).isdisjoint(r for r, _, _ in model), "UI/model overlap")
     # A texture write must target the known, separately-created font atlas.
     font = one(r'wgpu_event=Device::create_texture\(.*"egui_texid_Managed\(0\)".*', prefix)
@@ -259,8 +308,15 @@ def inspect(log, *, reupload=False):
                 entries[1][:2] == (1, 2), "egui registration mismatch")
         require(int(image) not in registered, "duplicate registration")
         registered[int(image)] = (number(group), view, tex)
-    require(len(registered) == run.count("hit register_native_texture_with_sampler_options") == 4,
+    require(set(registered) == {0, 1, 2, 3} and run.count("hit register_native_texture_with_sampler_options") == 4,
             "registration count")
+    _, _, chart, _, _, startup_ui = submissions(prefix)
+    ordered(prefix, f"render begin {owner}\nhit queue_submit {queue} 1\n", f"{SUBMIT}{chart}\n",
+            f"render submit=SubmissionIndex {{ index: {chart} }}\n", wait_for(chart),
+            f"render complete {owner}\n", "viewport registered image=User(0) ",
+            f"ui paint image=User(0) {owner}\n", f"{SUBMIT}{startup_ui}\n", callback(queue),
+            wait_for(startup_ui), f"ui complete image=User(0) {owner}\n")
+    check_images(run, registered)
     rows = []
     for step, block in enumerate(steps):
         fid, gen, slot, image = FRAMES[step]
@@ -284,6 +340,11 @@ def inspect(log, *, reupload=False):
         require(renders == ([number(view)] if step < 4 else []) + [number(v) for v, _ in screens],
                 "wrong render target")
         require(block.count(f"descriptor: {screen}") == len(screens), "wrong UI texture descriptor")
+        render = None
+        for marker in ("render begin ", "render submit=", "render complete "):
+            require(block.count("\n" + marker) == int(step < 4),
+                    f"step {step} missing or duplicate {marker.strip()}")
+        require(block.count("\nviewport input ") == int(expected), "unexpected projection input count")
         if step < 4:
             render = submits[int(expected)]
             tag = f"generation={gen} slot={slot} frame={fid}"
@@ -292,12 +353,17 @@ def inspect(log, *, reupload=False):
             require(encoded == (view, tex), "wrong encoded attachment")
             actual = one(rf"model attachment visible=(true|false) native=.*?id: ({VIEW}).*?id: ({TEXTURE}).*", block)
             require(actual == (str(step != 1).lower(), view, tex), "incorrect visibility or attachment")
+            # The completion callback may run inside another submit. It must
+            # still follow publication and precede Render notification and read.
             ordered(block, f"viewport encode {tag} ", f"descriptor: {native}",
                     f"hit command_encoder_begin_render_pass 1 {number(view)}\n",
-                    "model attachment ", f"descriptor: {native}", "hit queue_submit ",
-                    f"{SUBMIT}{render}\n", f"viewport submitted {tag} index=SubmissionIndex {{ index: {render} }}\n",
-                    f"viewport notify {event}\n", f"viewport collect {event} slots=",
-                    f"viewport read {tag}\n", f"hit command_encoder_begin_render_pass 1 {number(screens[-1][0])}\n")
+                    "model attachment ", f"descriptor: {native}",
+                    f"render begin {owner}\nhit queue_submit {queue} 1\n", f"{SUBMIT}{render}\n",
+                    callback(queue), f"render submit=SubmissionIndex {{ index: {render} }}\n",
+                    f"viewport submitted {tag} index=SubmissionIndex {{ index: {render} }}\n",
+                    f"render complete {owner}\nviewport notify {event}\n",
+                    f"viewport collect {event} slots=", f"viewport read {tag}\n",
+                    f"hit command_encoder_begin_render_pass 1 {number(screens[-1][0])}\n")
             ordered(block, f"{SUBMIT}{submits[-2]}\n", wait_for(submits[-2]), f"viewport read {tag}\n")
         draws = hits(block, "render_pass_draw")
         computes = hits(block, "compute_pass_set_bind_group")
@@ -312,14 +378,22 @@ def inspect(log, *, reupload=False):
                     all(e[:2] == (i, 0) for i, e in enumerate(compute)) and
                     compute[3][2:] == model[2] and compute[4][2:] == order and compute[5][-1] == 4 and
                     compute[6][-1] == 180 and compute[7][-1] == 368, "projection slices changed")
+            projected, offset, size = compute[6][2:]
+            native_input = one(rf"viewport input binding=(\d+) offset=(\d+) bytes=(\d+) "
+                               rf"buffer=.*?id: ({BUFFER}), .*", block)
+            require(native_input == ("0", str(offset), str(size), raw("Buffer", projected)),
+                    "projection input binding or slice mismatch")
             fragment = hits(block, "render_pass_set_bind_group")[0][1]
             require(groups[fragment] == [(0, *compute[6][1:])], "draw not using Brush projection")
             ordered(block, f"hit compute_pass_set_bind_group 0 {computes[0][1]} 0\n",
-                    "hit compute_pass_dispatch_workgroups 1 1 1\n", "wgpu_event=ComputePass::dispatch [1, 1, 1]\n",
-                    "hit queue_submit ", f"{SUBMIT}{submits[0]}\n",
+                    "hit compute_pass_dispatch_workgroups 1 1 1\n",
+                    "wgpu_event=Pass::set_bind_group 0 BindGroup with '' label\n",
+                    "wgpu_event=ComputePass::dispatch [1, 1, 1]\n",
+                    "hit queue_submit ", f"{SUBMIT}{submits[0]}\n", "viewport input binding=0 ",
                     f"hit command_encoder_begin_render_pass 1 {number(view)}\n",
                     f"hit render_pass_set_bind_group 0 {fragment} 0\n", "hit render_pass_draw 6 5 0 0\n",
-                    "wgpu_event=RenderPass::draw 6 5 0 0\n", f"{SUBMIT}{render}\n")
+                    "wgpu_event=Pass::set_bind_group 0 BindGroup with 'PLY projection' label\n",
+                    "wgpu_event=RenderPass::draw 6 5 0 0\n", f"render begin {owner}\n", f"{SUBMIT}{render}\n")
             if step != 2:
                 allowed.append(compute[7][2:])
         if step == 3:
@@ -335,12 +409,14 @@ def inspect(log, *, reupload=False):
         require(hits(ui_pass, "render_pass_set_bind_group") ==
                 [(0, uniform, 0)] + [(1, font_group, 0)]*2 + [(1, group, 0)] + [(1, font_group, 0)]*(step == 4),
                 "wrong UI bindings")
+        require(ui_pass.count(callback(queue)) == 1 and len(submissions(ui_pass)) == 1,
+                f"step {step} UI callback queue or submission count")
         ordered(ui_pass, f"hit render_pass_set_bind_group 1 {group} 0\nhit render_pass_draw_indexed 6 1 0 0 0\n",
                 f"ui paint image=User({image}) {owner}\n",
                 f"wgpu_event=Pass::set_bind_group 1 BindGroup with 'egui_user_image_{image}' label\n",
                 "wgpu_event=RenderPass::draw_indexed 6 1 0 0 0\n",
                 f"hit queue_submit {queue} 1\n", f"{SUBMIT}{submits[-1]}\n",
-                f"hit device_poll {device}\n", wait_for(submits[-1]),
+                callback(queue), f"hit device_poll {device}\n", wait_for(submits[-1]),
                 f"ui complete image=User({image}) {owner}\n", end)
         require(block.count("\nui paint ") == block.count("\nui complete ") == 1,
                 "duplicate UI events")
@@ -352,7 +428,8 @@ def inspect(log, *, reupload=False):
                     f"{raw('Texture', dst)} {(w, h, layers)}\n" in block, "core relay parameters disagree")
         rows.append(dict(submits=submits, step=step, frame=fid, generation=gen, slot=slot, attachment=view,
                          texture=tex, sample_view=sampled, sample_texture=parent, ui_group=group,
-                         model=model, upload_submit=fence, ui_submit=submits[-1], reupload_bytes=repeated[step],
+                         model=model, upload_submit=fence, render_submit=render, ui_submit=submits[-1],
+                         image=image, callback_queue=raw("Queue", queue), reupload_bytes=repeated[step],
                          relay_bytes=sum(4*w*h for _, _, w, h, _ in copies)))
     require(not hits(prefix, "command_encoder_copy_texture_to_texture"), "setup transfer")
     return rows

@@ -39,7 +39,7 @@ def executable(manifest, target):
     return probe
 
 
-def repeat_upload(out):
+def control_build(out, case):
     # No mutation switch in the application. Build a separate, default-only
     # negative control in a fresh source copy. Keep the diff for review.
     import difflib
@@ -49,25 +49,70 @@ def repeat_upload(out):
         shutil.copytree(ROOT / directory, root / directory)
     for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
         shutil.copy(ROOT / name, root / name)
-    source = root / "crates/pensieve-brush/src/viewer.rs"
-    before = source.read_text()
-    call = "model.encode(&self.device, request, image)"
-    require(before.count(call) == 1, "review control injection site")
-    after = before.replace(call, """let host = gpu.asset_store().get(asset).unwrap();
+
+    def edit(path, before, after):
+        require(before != after, f"review {case} control injection in {path}")
+        with (out / "control.diff").open("a") as changes:
+            changes.writelines(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
+                                                   path, path))
+        (root / path).write_text(after)
+
+    viewer = "crates/pensieve-brush/src/viewer.rs"
+    before = (root / viewer).read_text()
+    if case == "reupload":
+        call = "model.encode(&self.device, request, image)"
+        require(before.count(call) == 1, "review control injection site")
+        after = before.replace(call, """let host = gpu.asset_store().get(asset).unwrap();
                     let p = host.points().parameters();
                     let data = [p.transforms(), p.sh(), p.opacity_logits()].map(|f| {
                         f.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>()
                     });
                     model.write(gpu.handles(), 0, data.each_ref().map(Vec::as_slice))?;
                     """ + call)
-    (out / "control.diff").write_text("".join(difflib.unified_diff(
-        before.splitlines(True), after.splitlines(True))))
-    source.write_text(after)
+    else:
+        # Trigger after publication, without a diagnostic readback. The
+        # existing diagnostic function already holds the three GPU slices.
+        test = "apps/studio/tests/metal/viewport.rs"
+        original = (root / test).read_text()
+        mark = "    let mut baseline = None;"
+        require(original.count(mark) == 1, "review startup control injection")
+        call = "    pensieve_brush::BrushViewer::check_parameters(native.app.viewer.gpu(), AssetId(1)).unwrap();\n"
+        edit(test, original, original.replace(mark, call + mark))
+        start = before.index("                let bytes = t.client.read_one")
+        end = before.index("            }\n            Ok(gpu", start)
+        after = before[:start] + """                let resource = t.client.get_resource::<WgpuServer<AutoCompiler>>(t.handle.clone())?;
+                let slice = resource.resource();
+                let bytes = values.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+                assert_eq!(bytes.len() as u64, slice.size);
+                let mut stage = gpu.handles().queue().write_buffer_with(
+                    &slice.buffer, slice.offset, BufferSize::new(slice.size).unwrap()
+                ).unwrap();
+                stage.copy_from_slice(&bytes);
+""" + before[end:]
+        if case == "staging-defer":
+            start = after.index("        let index = gpu.handles().queue().submit([command]);")
+            end = after.index("        Ok(())", start)
+            after = after[:start] + "        drop(command);\n" + after[end:]
+    edit(viewer, before, after)
     target = ROOT / "target/viewport-control"
     log = run(out, "control-build", "cargo", "test", "--workspace", "--offline", "--locked",
               "--target", TARGET, "--target-dir", target, "--no-run", "--test", "metal",
               "--message-format=json", cwd=root)
     return executable(log, target)
+
+
+def capture(out, script, name, program):
+    with program.open("rb") as binary:
+        (out / (name + ".sha256")).write_text(hashlib.file_digest(binary, "sha256").hexdigest())
+    run(out, name, "lldb", "-b", "-x", "-s", script, "--", program,
+        mode="relay" if name == "relay" else "capture")
+
+
+def capture_staging(out, script):
+    for case in ("staging-submit", "staging-defer"):
+        folder = out / case
+        folder.mkdir()
+        capture(out, script, case, control_build(folder, case))
 
 
 def main():
@@ -89,13 +134,10 @@ def main():
     script = out / "trace.lldb"
     script.write_text("\n".join(commands()) + "\n")
     for name in ("capture", "relay", "reupload"):
-        program = repeat_upload(out) if name == "reupload" else probe
-        with program.open("rb") as binary:
-            (out / (name + ".sha256")).write_text(hashlib.file_digest(binary, "sha256").hexdigest())
-        run(out, name, "lldb", "-b", "-x", "-s", script, "--", program,
-            mode="relay" if name == "relay" else "capture")
+        capture(out, script, name, control_build(out, name) if name == "reupload" else probe)
+    capture_staging(out, script)
     run(out, "audit", *py, "tools/check_viewport.py", out)
-    run(out, "mutations", *py, "tools/test_check_viewport.py", out)
+    run(out, "mutations", *py, "tools/test_check_viewport.py", out, "--staging")
     print((out / "audit.log").read_text())
     print((out / "mutations.log").read_text())
     print(out)

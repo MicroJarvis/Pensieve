@@ -8,7 +8,7 @@ import tempfile
 
 from check_deps import require
 from check_texture_transfers import raw
-from check_viewport import hits, submissions
+from check_viewport import hits, submissions, wait_for
 
 
 def replace(log, marker, replacement):
@@ -109,12 +109,90 @@ def additional(log):
     yield "generation", camera(log, buffer + (1 << 32), start), []
 
 
-def main(source):
+def lifecycle(log):
+    """One independent mutation per render, registered model image or UI sample."""
+    for step in range(6):
+        start = log.index(f"step begin {step}\n")
+        end = log.index(f"step end {step} ")
+        before, block, after = log[:start], log[start:end], log[end:]
+        if step < 4:
+            frame = step + 1
+            complete, = re.findall(r"^render complete .*\n", block, re.M)
+            removed = replace(block, complete, "")
+            yield f"missing-complete-{frame}", before + removed + after, ["render complete"]
+            read, = re.findall(r"^viewport read .*\n", block, re.M)
+            late = replace(removed, read, read + complete)
+            yield f"late-complete-{frame}", before + late + after, ["render complete"]
+            submit, = re.findall(r"^render submit=.*\n", block, re.M)
+            zero = replace(block, submit, "render submit=SubmissionIndex { index: 0 }\n")
+            yield f"render-zero-{frame}", before + zero + after, ["render submit"]
+        if step in (0, 2, 3):
+            slot = "Pass::set_bind_group 0 BindGroup with 'PLY projection' label"
+            changed = replace(block, slot, slot.replace("group 0", "group 1"))
+            yield f"projection-slot-{step+1}", before + changed + after, ["projection"]
+        # Alter only the callback registered for the final sampled UI submit.
+        paint = block.index("ui paint image=")
+        callback, = re.findall(r"^wgpu_event=Queue::on_submitted_work_done QueueId.*\n", block[paint:], re.M)
+        wrong = re.sub(r",(\d+)\)", lambda m: f",{int(m[1])+1})", callback)
+        changed = replace(block[paint:], callback, wrong)
+        yield f"ui-queue-{step}", before + block[:paint] + changed + after, ["callback queue"]
+
+    for image in (1, 2, 3):
+        unregister = f"viewport unregister image=User({image})\n"
+        removed = replace(log, unregister, "")
+        yield f"missing-unregister-{image}", removed, ["unregister", f"User({image})"]
+        last = removed.rindex(f"ui paint image=User({image})")
+        early = removed[:last] + unregister + removed[last:]
+        yield f"early-unregister-{image}", early, ["unregister", f"User({image})"]
+
+def binding_controls(log):
+    for image in (1, 2, 3):
+        token = f"viewport unregister image=User({image})\n"
+        yield f"duplicate-unregister-{image}", replace(log, token, token * 2), ["unregister", f"User({image})"]
+    for step in (0, 2, 3):
+        start = log.index(f"step begin {step}\n")
+        token = "viewport input binding=0 "
+        changed = replace(log[start:], token, "viewport input binding=1 ")
+        yield f"projection-input-{step+1}", log[:start] + changed, ["projection input"]
+
+
+def real_staging(source):
+    """The two default-only source controls must exercise distinct flush paths."""
+    for name in ("staging-submit", "staging-defer"):
+        log = (source / f"{name}.log").read_text()
+        prefix, steps = log.split("step begin 0\n")
+        published = prefix.split("PASS startup early lost-paint replay duplicate prepare drops=1\n")[1]
+        model = hits(prefix, "queue_write_buffer")[3:6]
+        require("PASS viewport capture" in steps and
+                hits(published, "queue_validate_write_buffer") == model and
+                hits(published, "queue_write_staging_buffer") == [w[:3] for w in model] and
+                published.count("wgpu_event=Queue::create_staging_buffer\n") == 3,
+                f"{name} did not stage all three model fields")
+        reasons = ["total=280 B"]
+        for _, buffer, offset, size in model:
+            interval = f"[{offset},{offset+size})"
+            reasons.append(f"pre-frame staging {raw('Buffer', buffer)} write={interval} "
+                           f"overlap={interval} bytes={size}")
+        if name == "staging-submit":
+            index, = submissions(published)
+            require(wait_for(index) in published and
+                    published.rindex("hit queue_write_staging_buffer ") < published.index("hit queue_submit ")
+                    < published.index(wait_for(index)), "staging submit/wait order")
+            reasons.append(f"extra=[{index}]")
+        else:
+            require(not submissions(published) and not hits(published, "device_poll") and
+                    "hit queue_submit " in steps.split("step end 0 ")[0], "expected deferred flush")
+        yield name, log, reasons
+
+
+def main(source, staging):
     output = Path(tempfile.mkdtemp(prefix="mutations-", dir=source))
     print(output, flush=True)
     checker = Path(__file__).with_name("check_viewport.py")
     log = (source / "capture.log").read_text()
-    cases = [*regressions(log), *additional(log)]
+    cases = [*regressions(log), *additional(log), *lifecycle(log), *binding_controls(log)]
+    if staging:
+        cases.extend(real_staging(source))
     # A bad final control must suppress success for all cases, even capture.
     last = (source / "reupload.log").read_text()
     cases.append(("late-failure", replace(last, "step end 5", "deleted"), ["incomplete sequence"]))
@@ -122,7 +200,10 @@ def main(source):
         dest = output / name
         result = run_case(source, dest, checker, changed, "reupload" if name == "late-failure" else "capture")
         if reasons:
-            require(result.returncode == 1 and not result.stdout and not list(dest.glob("*.jsonl")) and
+            if name == "staging-defer":
+                require(b"extra=" not in result.stderr, "unexpected deferred submission")
+            require(result.returncode == 1 and not result.stdout and b"PASS" not in result.stderr and
+                    not list(dest.glob("*.jsonl")) and
                     all(reason in result.stderr.decode() for reason in reasons), f"wrong rejection for {name}")
         else:
             require(result.returncode == 0 and not result.stderr and
@@ -132,4 +213,4 @@ def main(source):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), "--staging" in sys.argv[2:])
