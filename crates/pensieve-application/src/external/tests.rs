@@ -260,6 +260,51 @@ fn version_and_output_must_succeed() {
 }
 
 #[test]
+fn stop_racing_probe_and_run_exit_keeps_its_cause() {
+    for stage in [Stage::Version, Stage::Run] {
+        for problem in (0..12)
+            .map(|_| Problem::Cancelled)
+            .chain([Problem::TimedOut])
+        {
+            let mut job = Fixture::new("ok", true).job();
+            if problem == Problem::TimedOut {
+                job.timeout = Duration::from_millis(500);
+            }
+            let token = Cancellation::default();
+            let mut events = vec![];
+            let mut triggered = false;
+            let err = run(Some(&job), &token, |event| {
+                let last_probe_line = matches!(&event, Event::Log {
+                    stage: Stage::Version, stream: Stream::Stdout, text,
+                } if text == "fixture 1.0");
+                if (stage == Stage::Version && last_probe_line)
+                    || (stage == Stage::Run && event == Event::Progress(80))
+                {
+                    triggered = true;
+                    if problem == Problem::Cancelled {
+                        token.cancel();
+                    } else {
+                        // Let the process exit and the deadline expire in
+                        // the same callback, before the next try_wait.
+                        std::thread::sleep(job.timeout);
+                    }
+                }
+                events.push(event);
+            })
+            .unwrap_err();
+            assert_reaped(&events);
+            assert!(triggered);
+            assert_eq!(err, Failure { stage, problem });
+            assert!(!events.contains(&Event::Progress(100)));
+            assert_eq!(
+                events.iter().any(|e| matches!(e, Event::Version(_))),
+                stage == Stage::Run
+            );
+        }
+    }
+}
+
+#[test]
 fn unfinished_trees_never_publish_even_valid_partial_results() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Instant;
 
 const POLL: Duration = Duration::from_millis(5);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const LINE_LIMIT: usize = 8192;
 
 struct Monitor<'a> {
@@ -82,7 +83,7 @@ impl Monitor<'_> {
         let result = self.watch(&mut group);
         // Clean up on every return path, including early exit of the leader.
         // Drop is a second line of defence if an observer unwinds.
-        group.finish().map_err(|e| Problem::Cleanup(e.kind()))?;
+        group.finish()?;
         result
     }
 
@@ -93,11 +94,14 @@ impl Monitor<'_> {
             self.check()?;
             let active = out.pump(self)? | err.pump(self)?;
             if group.status.is_none() {
+                // A final progress or version callback may have cancelled
+                // while the leader was exiting.
+                self.check()?;
                 group.status = group.child.try_wait().map_err(io_problem)?;
                 if group.status.is_some() {
                     // Never wait for EOF from an inherited writer. A successful
                     // leader leaving a live worker cannot certify its output.
-                    group.finish().map_err(|e| Problem::Cleanup(e.kind()))?;
+                    group.finish()?;
                 }
             }
             if let Some(status) = group.status
@@ -198,7 +202,7 @@ struct Group {
     pid: Pid,
     status: Option<ExitStatus>,
     orphaned: bool,
-    finished: bool,
+    cleanup: Option<Result<(), io::ErrorKind>>,
 }
 
 impl Group {
@@ -208,64 +212,56 @@ impl Group {
             child,
             status: None,
             orphaned: false,
-            finished: false,
+            cleanup: None,
         }
     }
 
-    fn terminate(&self) -> io::Result<bool> {
-        match kill_process_group(self.pid, Signal::KILL) {
-            Ok(()) => Ok(true),
-            Err(Errno::SRCH) => Ok(false),
-            Err(e) => Err(e.into()),
+    fn finish(&mut self) -> Result<(), Problem> {
+        // The exit observer, invoke and Drop share one bounded cleanup attempt.
+        if let Some(result) = self.cleanup {
+            return result.map_err(Problem::Cleanup);
         }
+        let result = self.reap();
+        self.cleanup = Some(result);
+        result.map_err(Problem::Cleanup)
     }
 
-    fn finish(&mut self) -> io::Result<()> {
-        if self.finished {
-            return Ok(());
-        }
-        if self.status.is_none() {
-            let killed = self.terminate();
-            if !matches!(killed, Ok(true)) {
-                self.child.kill()?;
-            }
-            self.status = Some(self.child.wait()?);
-            killed?;
-        } else {
-            self.orphaned = self.terminate()?;
-        }
+    fn reap(&mut self) -> Result<(), io::ErrorKind> {
         let start = Instant::now();
+        let leader_already_reaped = self.status.is_some();
         loop {
-            match test_kill_process_group(self.pid) {
-                Err(Errno::SRCH) => {
-                    self.finished = true;
-                    return Ok(());
+            // Even the first killpg can return EPERM on Darwin while the
+            // leader exits. Signals are requests, never proof of cleanup.
+            let mut failure = io::ErrorKind::TimedOut;
+            match kill_process_group(self.pid, Signal::KILL) {
+                Ok(()) => self.orphaned |= leader_already_reaped,
+                Err(_) if self.status.is_none() => {
+                    let _ = self.child.kill();
                 }
-                // Darwin can briefly report EPERM while killed descendants
-                // are being reaped. Only ESRCH confirms an empty group.
-                Err(Errno::PERM) if start.elapsed() < Duration::from_secs(2) => thread::sleep(POLL),
-                Err(e) => return Err(e.into()),
-                Ok(()) if start.elapsed() >= Duration::from_secs(2) => {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                Ok(()) => {
-                    if let Err(e) = self.terminate()
-                        && e.kind() != io::ErrorKind::PermissionDenied
-                    {
-                        return Err(e);
-                    }
-                    thread::sleep(POLL);
+                Err(_) => {}
+            }
+            if self.status.is_none() {
+                match self.child.try_wait() {
+                    Ok(status) => self.status = status,
+                    Err(e) => failure = e.kind(),
                 }
             }
+            match test_kill_process_group(self.pid) {
+                Err(Errno::SRCH) if self.status.is_some() => return Ok(()),
+                Err(Errno::SRCH) | Ok(()) => {}
+                Err(e) => failure = io::Error::from(e).kind(),
+            }
+            if start.elapsed() >= CLEANUP_TIMEOUT {
+                return Err(failure);
+            }
+            thread::sleep(POLL);
         }
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.finish();
-        }
+        let _ = self.finish();
     }
 }
 
