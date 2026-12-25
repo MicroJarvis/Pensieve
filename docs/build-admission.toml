@@ -5,7 +5,7 @@ pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee7582807
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
 lock_sha256 = "67ee6784f3612d9e4dba7a0166bde22447b85cb40316dec4dc082ecf4cc9e8c2"
-inputs_sha256 = "d1ce34aece982b3c475c7babc55f4b9d41f2468478bf4c15b8419159f5f00812"
+inputs_sha256 = "190cd61fa44cb96395e8d374439e200cec46c618bb8615546fd45f234c8b44aa"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]

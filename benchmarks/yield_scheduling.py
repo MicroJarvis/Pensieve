@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from statistics import median
 import sys
 import tempfile
@@ -15,6 +16,7 @@ from zero_copy import ROOT, gate, require, run
 S = 1_000_000_000
 MS = 1_000_000
 TEST = "training::probe::replay::million"
+REPEATS = {"fixed": 2, "fifo": 1, "A": 3, "B": 3, "C": 3}
 SOURCES = ["benchmarks/yield_scheduling.rs", "crates/pensieve-brush/src/training/probe.rs",
            "crates/pensieve-application/src/scheduling.rs", "crates/pensieve-brush/src/training.rs",
            "Cargo.lock"]
@@ -54,13 +56,19 @@ def trajectory(case):
 
 
 def read(out, case, repeat=1):
-    lines = (out / f"{case}{repeat}.log").read_text().splitlines()
-    require(f"test {TEST} ... ok" in lines, "incomplete Metal test")
+    lines = [line.strip() for line in (out / f"{case}{repeat}.log").read_text().splitlines() if line.strip()]
+    require(lines[-2] == f"test {TEST} ... ok" and re.fullmatch(
+        r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in \d+(?:\.\d+)?s",
+        lines[-1]), "incomplete Metal test")
     bindings = [line.split("binding=")[1] for line in lines if "binding=" in line]
     require(len(bindings) == 5 and len(set(bindings)) == 1, "mixed or missing GPU binding")
     header, *rows, end = [json.loads(line) for line in lines if line.startswith("{")]
+    info, = [line for line in lines if line.startswith("adapter_info=")]
+    require(info.startswith(f'adapter_info=AdapterInfo {{ name: "{header["adapter"]}",')
+            and f'driver_info: "{header["driver"]}", backend: {header["backend"]},' in info,
+            "header does not match GPU adapter")
     verify(case, header, rows, end)
-    return rows
+    return header, rows
 
 
 def verify(case, header, rows, end):
@@ -69,15 +77,18 @@ def verify(case, header, rows, end):
                     budget=4 << 30, active=236000000 if case == "A" else 756125000, lpips_loss_weight=0,
                     size=[1920, 1080], present=False, warm_ns=10*S, drag_ns=20*S, release_ns=50*S,
                     end_ns=70*S, scripted=scripted)
-    require(all(header[k] == v for k, v in expected.items()) and header["adapter"], "unexpected run metadata")
+    require(all(header[k] == v and isinstance(header[k], bool) == isinstance(v, bool)
+                for k, v in expected.items()) and header["adapter"], "unexpected run metadata")
     inputs = trajectory(case)
     arrivals = []
-    latest = step = frame = done = telemetry = 0
+    latest = step = frame = telemetry = 0
+    done = -1
     losses = []
     for i, row in enumerate(rows):
         where = f"{case} operation {i + 1}"
         begin = row["begin"]
-        require(done <= begin < row["done"] and (scripted or begin < 70*S), f"{where}: time")
+        require(type(begin) is int and type(row["done"]) is int and done < begin < row["done"]
+                and (scripted or begin < 70*S), f"{where}: time")
         done = row["done"]
         require(row["points"] == 1_000_000 and row["degree"] == 3 and 0 < row["visible"] <= row["points"],
                 f"{where}: model")
@@ -99,27 +110,29 @@ def verify(case, header, rows, end):
         else:
             step += 1
             require(case != "A" and row["input"] is None and row["yaw"] is None
-                    and math.isfinite(row["loss"]), f"{where}: training")
+                    and type(row["loss"]) in (int, float) and math.isfinite(row["loss"]), f"{where}: training")
             losses.append(row["loss"])
         require((row["step"], row["frame"], row["pending"]) == (step, frame, due - frame if fifo else 0),
                 f"{where}: counters or backlog")
         tick = case != "A" and done >= telemetry
-        require(row["telemetry"] == tick, f"{where}: telemetry")
+        require(row["telemetry"] is tick, f"{where}: telemetry")
         if tick:
             telemetry = done + 125*MS
-    require(end == dict(frames=frame, inputs=latest, steps=step, elapsed=end["elapsed"])
-            and end["elapsed"] >= done, "bad totals")
+    elapsed = end["elapsed"]
+    # Only the final log write and loop exit remain (A can also idle for one 5 ms tick).
+    require(end == dict(frames=frame, inputs=latest, steps=step, elapsed=elapsed)
+            and type(elapsed) is int and 0 < elapsed - done <= 10*MS, "bad totals or missing tail")
     if case != "A":
         require(len(set(losses)) > 1, "no change in loss")
     if scripted:
         require((step, frame, latest) == (10, 64 if fifo else 16, 64), "incomplete fixed replay")
     else:
-        require(end["elapsed"] >= 70*S and done >= 69*S, "incomplete time window")
+        require(elapsed >= 70*S, "incomplete time window")
         if case == "B":
             require(latest == len(inputs) and any(r["skipped"] for r in rows), "missing drag")
             for a, b in [(10, 20), (20, 50), (50, 70)]:
-                require(sum(not r["camera"] and a*S <= r["begin"] < r["done"] < b*S for r in rows) >= 2,
-                        f"no training progress in {a}..{b}")
+                segment = {r["loss"] for r in rows if not r["camera"] and a*S <= r["begin"] < r["done"] < b*S}
+                require(len(segment) >= 2, f"no training progress in {a}..{b}")
 
 
 def percentiles(values):
@@ -176,12 +189,37 @@ def compare(first, second):
             require(a[field] == b[field], f"fixed replay {i}: different {field}")
 
 
-def summarize(out):
+def validate_capture(out):
     source = "".join(f"{hashlib.sha256(Path(path).read_bytes()).hexdigest()}  {path}\n" for path in SOURCES)
     require(source == (out / "sources.log").read_text(), "workload sources do not match this checkout")
-    first = read(out, "fixed")
-    compare(first, read(out, "fixed", 2))
-    fifo = read(out, "fifo")
+    runs = {}
+    adapters = set()
+    for name, label in (("cpu", "machdep.cpu.brand_string"), ("system", "Chipset Model")):
+        path = out / f"{name}.log"
+        if path.exists():
+            model, = [line.split(":", 1)[1].strip() for line in path.read_text().splitlines()
+                      if line.strip().startswith(label + ":")]
+            adapters.add(model)
+    for case, count in REPEATS.items():
+        seen = {}
+        for i in range(1, count + 1):
+            header, rows = read(out, case, i)
+            adapters.add(header["adapter"])
+            require(len(adapters) == 1, "inconsistent capture hardware")
+            # Compare all operation boundaries independently of JSON formatting and process metadata.
+            timing = tuple((row["begin"], row["done"]) for row in rows)
+            if timing in seen:
+                raise ValueError(f"duplicate timing: {case}{seen[timing]} and {case}{i}")
+            seen[timing] = i
+            runs[case, i] = rows
+    compare(runs["fixed", 1], runs["fixed", 2])
+    return runs
+
+
+def summarize(out):
+    runs = validate_capture(out)
+    first = runs["fixed", 1]
+    fifo = runs["fifo", 1]
     stale = sum(0 < r["camera"] < r["latest"] for r in fifo)
     require(stale > 0, "FIFO failed to expose stale camera")
     results = dict(fixed=dict(identical=True, frames=first[-1]["frame"], steps=first[-1]["step"],
@@ -190,7 +228,7 @@ def summarize(out):
                    fifo=dict(stale=stale, pending=max(r["pending"] for r in fifo),
                              latency_ms=percentiles([r["done"] - r["input"] for r in fifo if r["camera"]])))
     for i in range(1, 4):
-        a, b, c = (read(out, case, i) for case in "ABC")
+        a, b, c = (runs[case, i] for case in "ABC")
         results[i] = dict(A=report(a), B=report(b), C=report(c), recovery=recovery(b, c))
         require(all("completion_fps" in results[i][case] for case in "AB"), "missing drag frames")
     results["median"] = {}
