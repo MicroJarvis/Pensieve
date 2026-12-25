@@ -27,6 +27,7 @@ pub struct Metadata {
 #[derive(Debug)]
 pub enum ProjectError {
     Busy,
+    Overlap,
     UnsupportedVersion(u64),
     VersionMismatch {
         json: u64,
@@ -43,6 +44,7 @@ impl std::fmt::Display for ProjectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Busy => write!(f, "project already has a writer"),
+            Self::Overlap => write!(f, "overlapping project directories"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported project format version {v}"),
             Self::VersionMismatch { json, database } => write!(
                 f,
@@ -70,7 +72,7 @@ type Result<T> = std::result::Result<T, ProjectError>;
 
 #[derive(Debug)]
 pub struct Project {
-    root: PathBuf,
+    root: storage::Root,
     lock: File,
     metadata: Metadata,
 }
@@ -96,8 +98,13 @@ impl Project {
         Self::publish_new(root, stage, metadata)
     }
 
-    fn publish_new(root: PathBuf, stage: tempfile::TempDir, metadata: Metadata) -> Result<Self> {
+    fn publish_new(
+        root: storage::Root,
+        stage: tempfile::TempDir,
+        metadata: Metadata,
+    ) -> Result<Self> {
         let lock = storage::seal(stage.path(), &metadata)?;
+        root.verify_ancestors()?;
         storage::publish(stage.path(), &root, false)?;
         storage::sync_parent(&root)?;
         Ok(Self {
@@ -111,6 +118,7 @@ impl Project {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let root = storage::root(path.as_ref())?;
         let lock = storage::lock(&root)?;
+        storage::check_descendants(&root)?;
         let metadata = index::read(&root)?;
         Ok(Self {
             root,
@@ -124,7 +132,9 @@ impl Project {
     }
 
     fn revalidate(&self) -> Result<()> {
+        self.root.verify_ancestors()?;
         storage::verify_lock(&self.root, &self.lock)?;
+        storage::check_descendants(&self.root)?;
         if index::read(&self.root)? != self.metadata {
             return Err(ProjectError::Changed);
         }
@@ -133,10 +143,11 @@ impl Project {
 
     /// Restore a complete backup under a fresh path, retaining its original version.
     pub fn restore(backup: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<Self> {
-        let source = Self::open(backup)?;
         let root = storage::destination(destination.as_ref())?;
+        let source = Self::open(backup)?;
         let stage = storage::stage(&root)?;
         storage::copy_tree(&source.root, stage.path())?;
+        source.revalidate()?;
         Self::publish_new(root, stage, source.metadata)
     }
 
@@ -176,6 +187,10 @@ impl Project {
         let lock = storage::seal(stage.path(), &next)?;
         self.revalidate()?;
         // Both inodes are locked across the single publication point.
+        #[cfg(test)]
+        if tests::PROBE_EXCHANGE.take() {
+            tests::probe_exchange(&self.root, stage.path());
+        }
         storage::publish(stage.path(), &self.root, true)?;
         self.lock = lock;
         self.metadata = next;

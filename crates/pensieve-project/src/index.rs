@@ -1,7 +1,7 @@
 //! Only staged copies are ever opened read-write.
 
 use super::{DIRECTORIES, FORMAT_VERSION, Metadata, ProjectError, Result};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -9,6 +9,13 @@ use std::path::Path;
 
 const JSON: &str = "project.json";
 const DB: &str = "project.db";
+const V1_TABLE: &str = "CREATE TABLE project (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    project_id TEXT NOT NULL, name TEXT NOT NULL)";
+const V2_TABLE: &str = "CREATE TABLE project (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    project_id TEXT NOT NULL, name TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision>=0))";
 
 #[derive(Deserialize)]
 struct Header {
@@ -36,6 +43,41 @@ fn invalid_json(_: serde_json::Error) -> ProjectError {
 
 fn sqlite(error: rusqlite::Error) -> ProjectError {
     ProjectError::Io(std::io::Error::other(format!("project.db: {error}")))
+}
+
+// The format specifies a small, closed DDL grammar. Compare its tokens, not
+// column labels alone. SQLite retains whitespace in sqlite_master after ALTER.
+fn ddl_tokens(sql: &str) -> Vec<String> {
+    let mut spaced = String::new();
+    for ch in sql.chars() {
+        if "(),=>".contains(ch) {
+            spaced.extend([' ', ch, ' ']);
+        } else {
+            spaced.push(ch);
+        }
+    }
+    spaced
+        .split_ascii_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn check_schema(conn: &Connection, version: u64) -> Result<()> {
+    let ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='project' COLLATE NOCASE
+            AND NOT EXISTS (SELECT 1 FROM sqlite_master
+                            WHERE type='trigger' AND tbl_name='project' COLLATE NOCASE)",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite)?;
+    let expected = if version == 1 { V1_TABLE } else { V2_TABLE };
+    if !ddl.is_some_and(|sql| ddl_tokens(&sql) == ddl_tokens(expected)) {
+        return Err(ProjectError::Invalid("wrong project index schema"));
+    }
+    Ok(())
 }
 
 pub(super) fn read(root: &Path) -> Result<Metadata> {
@@ -91,6 +133,7 @@ pub(super) fn read(root: &Path) -> Result<Metadata> {
             return Err(ProjectError::Invalid("expected real project subdirectory"));
         }
     }
+    check_schema(&conn, json)?;
     let check: String = conn
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(sqlite)?;
@@ -134,20 +177,26 @@ pub(super) fn write(root: &Path, metadata: &Metadata, change: Change) -> Result<
     let tx = conn.transaction().map_err(sqlite)?;
     match change {
         Change::Create => {
-            tx.execute_batch("CREATE TABLE project (
-                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-                project_id TEXT NOT NULL, name TEXT NOT NULL,
-                revision INTEGER NOT NULL DEFAULT 0 CHECK (revision>=0)
-            )").map_err(sqlite)?;
-            tx.execute("INSERT INTO project VALUES(1,?1,?2,0)",
-                params![metadata.project_id, metadata.name]).map_err(sqlite)?;
+            tx.execute_batch(V2_TABLE).map_err(sqlite)?;
+            tx.execute(
+                "INSERT INTO project VALUES(1,?1,?2,0)",
+                params![metadata.project_id, metadata.name],
+            )
+            .map_err(sqlite)?;
         }
-        Change::Migrate => tx.execute_batch(
-            "ALTER TABLE project ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK (revision>=0)"
-        ).map_err(sqlite)?,
+        Change::Migrate => {
+            check_schema(&tx, 1)?;
+            tx.execute_batch(
+                "ALTER TABLE project ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK (revision>=0)"
+            ).map_err(sqlite)?;
+        }
         Change::Rename => {
-            tx.execute("UPDATE project SET name=?1, revision=?2 WHERE singleton=1",
-                params![metadata.name, metadata.revision]).map_err(sqlite)?;
+            check_schema(&tx, FORMAT_VERSION)?;
+            tx.execute(
+                "UPDATE project SET name=?1, revision=?2 WHERE singleton=1",
+                params![metadata.name, metadata.revision],
+            )
+            .map_err(sqlite)?;
         }
     }
     tx.pragma_update(None, "user_version", FORMAT_VERSION)

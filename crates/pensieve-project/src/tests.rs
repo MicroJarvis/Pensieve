@@ -6,6 +6,7 @@ use std::process::Command;
 thread_local! {
     pub(super) static FAIL_AFTER_DB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PROBE_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -278,6 +279,167 @@ fn failed_edit_and_nested_create_leave_current_version_untouched() {
         Err(ProjectError::Invalid(_))
     ));
     assert_eq!(snapshot(&path), wal);
+}
+
+#[test]
+fn project_aliases_and_unrelated_names_cannot_hide_an_ancestor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scene.pensieve");
+    let alternate = tmp.path().join("scene.penſieve");
+    let backup = tmp.path().join("backup.pensieve");
+    legacy(&backup);
+    drop(Project::create(&root, "id", "initial").unwrap());
+    fs::rename(&root, &alternate).unwrap();
+    let assert_denied = |outer: &Path| {
+        let before = snapshot(tmp.path());
+        let inner = outer.join("scenes/item.pensieve");
+        assert!(matches!(
+            Project::create(&inner, "p", "child"),
+            Err(ProjectError::Overlap)
+        ));
+        assert!(matches!(
+            Project::restore(&backup, &inner),
+            Err(ProjectError::Overlap)
+        ));
+        assert_eq!(snapshot(tmp.path()), before);
+    };
+    if root.exists() {
+        // APFS can resolve both names to one directory. Neither the requested
+        // path nor the spelling returned by canonicalize is an identity.
+        let mut held = Project::open(&root).unwrap();
+        assert_denied(&root);
+        assert_denied(&alternate);
+        PROBE_EXCHANGE.set(true);
+        held.rename("edited").unwrap();
+        assert!(!PROBE_EXCHANGE.get());
+    }
+    let arbitrary = tmp.path().join("arbitrary");
+    fs::rename(&alternate, &arbitrary).unwrap();
+    assert_denied(&arbitrary);
+    let inner = arbitrary.join("scenes/item.pensieve");
+    legacy(&inner);
+    let before = snapshot(tmp.path());
+    assert!(matches!(Project::open(inner), Err(ProjectError::Overlap)));
+    assert_eq!(snapshot(tmp.path()), before);
+}
+
+// Called after the final revalidation, while both directory inodes are locked.
+pub(super) fn probe_exchange(root: &Path, stage: &Path) {
+    let backup = root.parent().unwrap().join("backup.pensieve");
+    let before = snapshot(root.parent().unwrap());
+    std::thread::scope(|scope| {
+        for tree in [root, stage] {
+            let backup = &backup;
+            scope.spawn(move || {
+                let child = tree.join("scenes/inner.pensieve");
+                assert!(matches!(
+                    Project::create(&child, "p", "nested"),
+                    Err(ProjectError::Overlap)
+                ));
+                assert!(matches!(
+                    Project::restore(backup, &child),
+                    Err(ProjectError::Overlap)
+                ));
+            });
+        }
+    });
+    assert_eq!(snapshot(root.parent().unwrap()), before);
+}
+
+#[test]
+fn nested_confirmed_edits_and_restores_block_outer_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("scene.pensieve");
+    let backup = tmp.path().join("backup.pensieve");
+    legacy(&backup);
+    let mut outer = Project::create(&root, "outer", "initial").unwrap();
+    PROBE_EXCHANGE.set(true);
+    outer.rename("safe edit").unwrap();
+    assert!(!PROBE_EXCHANGE.get());
+    let inner = tmp.path().join("inner.pensieve");
+    let mut writer = Project::create(&inner, "inner", "first").unwrap();
+    writer.rename("confirmed").unwrap();
+    drop(writer);
+    let restored = tmp.path().join("restored.pensieve");
+    drop(Project::restore(&backup, &restored).unwrap());
+    // Simulate an existing overlap introduced by a legacy writer or file manager.
+    let nested = root.join("scenes/inner.pensieve");
+    fs::rename(inner, &nested).unwrap();
+    let before = snapshot(tmp.path());
+    assert!(matches!(
+        outer.rename("would lose edit"),
+        Err(ProjectError::Overlap)
+    ));
+    assert_eq!(snapshot(tmp.path()), before);
+    drop(outer);
+    assert!(matches!(Project::open(&nested), Err(ProjectError::Overlap)));
+    assert!(matches!(Project::open(&root), Err(ProjectError::Overlap)));
+    assert!(matches!(
+        Project::restore(&root, tmp.path().join("copy.pensieve")),
+        Err(ProjectError::Overlap)
+    ));
+    assert_eq!(snapshot(tmp.path()), before);
+    let saved = tmp.path().join("saved.pensieve");
+    fs::rename(&nested, &saved).unwrap();
+    assert_eq!(Project::open(saved).unwrap().metadata().name, "confirmed");
+    let mut outer = Project::open(&root).unwrap();
+    let nested = root.join("assets/unnamed");
+    fs::rename(restored, &nested).unwrap();
+    let before = snapshot(tmp.path());
+    assert!(matches!(
+        outer.rename("would lose restore"),
+        Err(ProjectError::Overlap)
+    ));
+    assert_eq!(snapshot(tmp.path()), before);
+    assert_eq!(snapshot(&nested), snapshot(&backup));
+}
+
+#[test]
+fn absent_leaf_holds_actual_ancestors_until_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("ordinary");
+    fs::create_dir(&parent).unwrap();
+    let destination = storage::destination(&parent.join("new.pensieve")).unwrap();
+    assert!(matches!(storage::lock(&parent), Err(ProjectError::Busy)));
+    fs::rename(&parent, tmp.path().join("moved")).unwrap();
+    fs::create_dir(&parent).unwrap();
+    assert!(matches!(
+        destination.verify_ancestors(),
+        Err(ProjectError::Changed)
+    ));
+}
+
+#[test]
+fn deceptive_schemas_and_triggers_cannot_run_during_edits() {
+    for sql in [
+        "ALTER TABLE project RENAME TO original; CREATE VIEW project AS SELECT * FROM original",
+        "ALTER TABLE project RENAME TO original; CREATE TABLE project AS SELECT * FROM original",
+        "ALTER TABLE project RENAME TO original;
+         CREATE TABLE project(singleton INTEGER PRIMARY KEY, project_id TEXT NOT NULL,
+            name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO project SELECT * FROM original",
+        "CREATE TRIGGER reset AFTER UPDATE ON project BEGIN DELETE FROM extra; END",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("test.pensieve");
+        let mut held = Project::create(&root, "id", "original").unwrap();
+        let conn = Connection::open(root.join("project.db")).unwrap();
+        conn.execute_batch("CREATE TABLE extra(value); INSERT INTO extra VALUES(7)")
+            .unwrap();
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        let before = snapshot(tmp.path());
+        assert!(matches!(
+            held.rename("unsafe edit"),
+            Err(ProjectError::Invalid(_))
+        ));
+        drop(held);
+        assert!(matches!(
+            Project::open(&root),
+            Err(ProjectError::Invalid(_))
+        ));
+        assert_eq!(snapshot(tmp.path()), before);
+    }
 }
 
 #[test]

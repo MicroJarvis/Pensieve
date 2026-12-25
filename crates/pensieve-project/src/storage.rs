@@ -10,7 +10,84 @@ fn parent(path: &Path) -> &Path {
     path.parent().expect("validated project path")
 }
 
-pub(super) fn root(path: &Path) -> Result<PathBuf> {
+/// Every writer holds shared locks up to the filesystem root. These are
+/// compatible for siblings, but conflict with an enclosing writer's exclusive
+/// directory lock even when the leaf being created doesn't exist yet.
+#[derive(Debug)]
+pub(super) struct Root {
+    path: PathBuf,
+    ancestors: Vec<File>,
+}
+
+impl std::ops::Deref for Root {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Root {
+    pub(super) fn verify_ancestors(&self) -> Result<()> {
+        for (dir, held) in parent(self).ancestors().zip(&self.ancestors) {
+            verify_lock(dir, held)?;
+            reject_project(dir)?;
+        }
+        Ok(())
+    }
+}
+
+// Look for the on-disk pair even under an unrelated name. A directory with
+// a reserved name also remains off limits while its contents are incomplete.
+fn reject_project(dir: &Path) -> Result<()> {
+    if reserved_root(dir)?
+        || dir
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b".pensieve-stage-"))
+        || (dir.join("project.json").try_exists()? && dir.join("project.db").try_exists()?)
+    {
+        return Err(ProjectError::Overlap);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn reserved_root(dir: &Path) -> Result<bool> {
+    let Some(ext) = dir.extension() else {
+        return Ok(false);
+    };
+    if ext.eq_ignore_ascii_case("pensieve") {
+        return Ok(true);
+    }
+    // Ask the filesystem about non-ASCII spellings, including empty or
+    // incomplete roots. A different sibling with the same stem is harmless.
+    match dir.with_extension("pensieve").symlink_metadata() {
+        Ok(alias) => Ok(same_directory(&alias, &dir.symlink_metadata()?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn reserved_root(_: &Path) -> Result<bool> {
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
+}
+
+pub(super) fn check_descendants(root: &Path) -> Result<()> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let path = entry.path();
+                reject_project(&path)?;
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn root(path: &Path) -> Result<Root> {
     if path.extension().is_none_or(|ext| ext != "pensieve") {
         return Err(ProjectError::Invalid("expected a .pensieve directory"));
     }
@@ -20,24 +97,31 @@ pub(super) fn root(path: &Path) -> Result<PathBuf> {
     } else {
         base.canonicalize()?
     };
-    // A nested root would permit a second, independent writer to the same tree.
-    if absolute.ancestors().any(|dir| {
-        dir.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pensieve"))
-    }) {
-        return Err(ProjectError::Invalid("nested project root"));
+    let mut ancestors = Vec::new();
+    for dir in absolute.ancestors() {
+        let file = File::open(dir)?;
+        file.try_lock_shared().map_err(|error| match error {
+            TryLockError::WouldBlock => ProjectError::Overlap,
+            TryLockError::Error(e) => ProjectError::Io(e),
+        })?;
+        ancestors.push(file);
     }
-    Ok(absolute.join(path.file_name().expect("extension checked")))
+    let root = Root {
+        path: absolute.join(path.file_name().expect("extension checked")),
+        ancestors,
+    };
+    root.verify_ancestors()?;
+    Ok(root)
 }
 
-pub(super) fn destination(path: &Path) -> Result<PathBuf> {
+pub(super) fn destination(path: &Path) -> Result<Root> {
     let path = root(path)?;
-    match fs::symlink_metadata(&path) {
+    match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path),
         Err(e) => Err(e.into()),
         Ok(_) => {
             // Report future formats even through create/restore. Never repair an existing path.
-            super::Project::open(&path)?;
+            super::Project::open(&*path)?;
             Err(io::Error::from(io::ErrorKind::AlreadyExists).into())
         }
     }
@@ -56,13 +140,16 @@ pub(super) fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn same_directory(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.is_dir() && b.is_dir() && (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
 // An opener may have obtained the old directory descriptor just before a swap.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn verify_lock(path: &Path, lock: &File) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let disk = fs::symlink_metadata(path)?;
-    let held = lock.metadata()?;
-    if (disk.dev(), disk.ino()) != (held.dev(), held.ino()) {
+    if !same_directory(&path.symlink_metadata()?, &lock.metadata()?) {
         return Err(ProjectError::Changed);
     }
     Ok(())
@@ -80,6 +167,7 @@ pub(super) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_dir() {
+            reject_project(&entry.path())?;
             fs::create_dir(&target)?;
             copy_tree(&entry.path(), &target)?;
         } else if kind.is_file() {
@@ -98,6 +186,7 @@ pub(super) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 
 pub(super) fn seal(path: &Path, expected: &Metadata) -> Result<File> {
     let held = lock(path)?;
+    check_descendants(path)?;
     if index::read(path)? != *expected {
         return Err(ProjectError::Invalid("staged metadata differs"));
     }
@@ -105,7 +194,7 @@ pub(super) fn seal(path: &Path, expected: &Metadata) -> Result<File> {
     Ok(held)
 }
 
-pub(super) fn backup(root: &Path, metadata: &Metadata) -> Result<PathBuf> {
+pub(super) fn backup(root: &Root, metadata: &Metadata) -> Result<PathBuf> {
     let copy = stage(root)?;
     copy_tree(root, copy.path())?;
     let _lock = seal(copy.path(), metadata)?;
@@ -114,6 +203,7 @@ pub(super) fn backup(root: &Path, metadata: &Metadata) -> Result<PathBuf> {
         "{}.v1-backup.pensieve",
         token.trim_start_matches('.')
     ));
+    root.verify_ancestors()?;
     publish(copy.path(), &path, false)?;
     File::open(parent(root))?.sync_all()?;
     Ok(path)
