@@ -10,6 +10,7 @@ import tempfile
 from check_deps import require
 from check_texture_transfers import raw
 from check_viewport import hits, submissions, wait_for
+from check_zero_copy import GROUP, number
 
 
 def replace(log, marker, replacement):
@@ -171,6 +172,41 @@ def binding_controls(log):
         yield f"projection-input-{step+1}", log[:start] + changed, ["projection input"]
 
 
+def pass_controls(log):
+    """Keep all events and totals. Change only the effective binding or its lifetime."""
+    font = "wgpu_event=Pass::set_bind_group 1 BindGroup with 'egui_texid_Managed(0)' label\n"
+    draw = "wgpu_event=RenderPass::draw_indexed 6 1 0 0 0\n"
+    for step in range(6):
+        start = log.index(f"step begin {step}\n")
+        end = log.index(f"step end {step} ")
+        before, block, after = log[:start], log[start:end], log[end:]
+        prior, rest = block.split(draw)
+        # Moving the toolbar bind leaves its draw unbound, then overwrites the model.
+        moved = "".join(prior.rsplit(font, 1))
+        yield f"{step}-core-font-overwrite", before + moved + font + draw + rest + after, [
+            "effective slot 1", "core None", "egui_texid_Managed(0)"]
+        if step == 4:
+            overlay = replace(rest, font, "")
+            yield "4-overlay-overwrite", before + prior + font + draw + overlay + after, [
+                "draw_indexed 6", "effective slot 1", "egui_user_image_3", "egui_texid_Managed(0)"]
+            bad = replace(rest, font, font.replace("egui_texid_Managed(0)", "egui_user_image_99"))
+            yield "4-wrong-core-label", before + prior + draw + bad + after, [
+                "effective slot 1", "egui_user_image_99", "egui_texid_Managed(0)"]
+        if step in (0, 3):
+            create = block.index("hit device_create_texture ")
+            encode = block.index("viewport encode ", create)
+            later = block.index("render begin ", encode)
+            late = block[:create] + block[encode:later] + block[create:encode] + block[later:]
+            yield f"{step}-late-targets", before + late + after, ["viewport encode", "TextureViewId(", "not live"]
+
+    for image in (1, 2, 3):
+        registration = log.split(f"viewport registered image=User({image}) ")[1].splitlines()[0]
+        group = re.search(GROUP, registration)[0]
+        wrong = re.sub(r"^hit compute_pass_set_bind_group 0 \d+ 0$",
+                       f"hit compute_pass_set_bind_group 0 {number(group)} 0", log, count=1, flags=re.M)
+        yield f"{image}-early-compute", wrong, ["compute slot 0", group, "before creation"]
+
+
 def real_staging(source):
     """The two default-only source controls must exercise distinct flush paths."""
     for name in ("staging-submit", "staging-defer"):
@@ -207,6 +243,7 @@ def main(source, staging):
     log = (source / "capture.log").read_text()
     cases = [*regressions(log), *additional(log), *lifecycle(log), *binding_controls(log)]
     cases.extend(registration_controls(log))
+    cases.extend(pass_controls(log))
     cases.append(("repeated-sampling", log, []))
     if staging:
         cases.extend(real_staging(source))

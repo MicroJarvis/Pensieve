@@ -5,6 +5,7 @@ import re
 import sys
 
 from check_deps import require
+from viewport_passes import check_passes
 from check_texture_transfers import one, ordered, raw
 from check_zero_copy import (BUFFER, GROUP, NATIVE, OWNER, SCREEN, TEXTURE, VIEW, VIEW_DESC,
                              descriptor, number, process)
@@ -313,7 +314,8 @@ def inspect(log, *, reupload=False):
     views = {}
     records = re.findall(rf"^wgpu_event=Texture::create_view\(({TEXTURE})\) -> ({VIEW})$", run, re.M)
     for (tex,), (parent, view) in zip(hits(run, "texture_create_view"), records, strict=True):
-        require(number(parent) == tex and view not in views, "wrong parent or duplicate view")
+        require(raw("Texture", tex) == parent and raw("TextureView", number(view)) == view
+                and view not in views, f"wrong parent {parent} or duplicate view {view}")
         views[view] = parent
     pairs = {}
     for gen, slot, view, tex in re.findall(
@@ -330,7 +332,8 @@ def inspect(log, *, reupload=False):
     names = re.findall(rf"^wgpu_event=Device::create_bind_group -> ({GROUP})$", run, re.M)
     for (count, fields), group in zip(bindings, names, strict=True):
         entries = [tuple(map(int, f.split(":"))) for f in fields.split()]
-        require(len(entries) == int(count) and number(group) not in groups, "duplicate group")
+        require(len(entries) == int(count) and number(group) not in groups and
+                raw("BindGroup", number(group)) == group, f"invalid or duplicate group {group}")
         groups[number(group)] = entries
     uniform, = [g for g, entries in groups.items() if entries == [(0, 0, ui[0], 0, 0)]]
     font_group, = [g for g, entries in groups.items() if entries[0][1] == 4
@@ -470,6 +473,9 @@ def inspect(log, *, reupload=False):
                          image=image, callback_queue=raw("Queue", queue), reupload_bytes=repeated[step],
                          relay_bytes=sum(4*w*h for _, _, w, h, _ in copies)))
     require(not hits(prefix, "command_encoder_copy_texture_to_texture"), "setup transfer")
+    startup = [buffer for _, buffer, _, _ in hits(prefix, "queue_write_buffer")[:2]]
+    first_line = log.partition("(lldb) run\n")[0].count("\n") + 2
+    check_passes(run, groups, registered, pairs, uniform, font_group, FRAMES, startup, first_line)
     return rows
 
 
