@@ -95,7 +95,9 @@ def main():
         run(out, name, "lldb", "-b", "-x", "-s", script, "--", program,
             mode="relay" if name == "relay" else "capture")
     run(out, "audit", *py, "tools/check_viewport.py", out)
+    run(out, "mutations", *py, "tools/test_check_viewport.py", out)
     print((out / "audit.log").read_text())
+    print((out / "mutations.log").read_text())
     print(out)
 
 
