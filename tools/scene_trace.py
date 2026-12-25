@@ -277,14 +277,20 @@ class SceneTrace:
         poll = WAIT + " { submission_index: None, timeout: Some(1s) }"
         waits = 0
         reads = 0
+        progressed = False
         while self.peek() in (poll, MAINTAIN + index, mapped):
             current = self.peek()
             self.expect(current)
             if current == mapped:
+                require(progressed, f"diagnostic read before mapping progress for submission {index}")
                 reads += 1
             else:
                 waits += 1 if current == poll else -1
                 require(0 <= waits <= 1, "unpaired diagnostic wait")
+                # Only a complete pair since this map_async advances the
+                # mapping. A subsequent poll may still be open at the read.
+                if waits == 0:
+                    progressed = True
         # A final background poll can straddle encoding the next parameter
         # copy. Its maintain must still match this index, before the next submit.
         if waits and reads == 1 and self.peek().startswith("CommandEncoder::copy_buffer_to_buffer "):
@@ -404,15 +410,17 @@ class SceneTrace:
                     if (ui[0] <= finish or ui[1] not in returns or ui[3] >= complete
                             or [block[i] for i in ui] != chain(ui[1])):
                         continue
-                    # A later submission on this queue can deliver the UI
-                    # callback before the painter reaches its own maintain.
-                    # Keep the painter's entire wait in screen() either way.
+                    # A later submit on this queue polls and fires callbacks
+                    # before logging its return. After that return, require
+                    # the upload's explicit maintain to prove progress.
                     remove = set(fields + loader)
                     early = None
                     if complete < ui[-1]:
                         upload_index = int(block[r][len(RETURN):])
                         ui_index = int(block[ui[1]][len(RETURN):])
-                        if loader[-1] >= complete or upload_index <= ui_index:
+                        during_submit = s < complete < r
+                        after_wait = loader[-1] < complete
+                        if upload_index <= ui_index or not (during_submit or after_wait):
                             continue
                         early = block[complete]
                         remove.add(complete)

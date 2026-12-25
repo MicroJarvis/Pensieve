@@ -104,7 +104,8 @@ def controls(out, raw, trace, nonce, pid, probe=None):
         for name, rule in CHANNELS.items():
             cases.append(channel_control(out, probe, name, rule))
     positives = ["original", "skipped indices", "overlap"]
-    for name, data, valid in (*lifetime_cases(trace), *schedule_cases(trace), *diagnostic_cases(trace)):
+    for name, data, valid in (*lifetime_cases(trace), *schedule_cases(trace), *diagnostic_cases(trace),
+                              *progress_cases(trace)):
         require(data != trace, f"ineffective {name}")
         if valid:
             check_trace(data, nonce)
@@ -218,8 +219,7 @@ def schedule_cases(trace):
     crossed = tail[:boundary+1] + [complete] + tail[boundary+1:]
     yield "completion crossed boundary", "".join(reverse[:i+10] + crossed), False
 
-    # Make the UI submit before the model fields, so only the upload's
-    # higher wait can deliver a callback before the UI's own wait.
+    # Put UI submission before the model fields to make the assignment unique.
     start, finish, _ = head[-3:]
     fields = [s for s in head if s.startswith("model field")]
     prefix = [s for s in head[:-3] if s not in fields] + [finish]
@@ -246,6 +246,25 @@ def schedule_cases(trace):
     lower = head[:-2] + [a] + pair[a] + head[-2:] + [b] + pair[b][:2] + [complete] + pair[b][2:]
     yield "lower wait cannot cover UI", "".join(lower + tail), False
 
+    # The loader can poll inside submit, but a bare return supplies no
+    # evidence of progress between that return and the explicit wait.
+    entered = ui + fields + [start]
+    returned = [b] + pair[b] + wait_ui
+    for name, chain, valid in [
+        ("completion inside upload submit", entered + [complete] + returned, True),
+        ("completion before upload submit", entered[:-1] + [complete, start] + returned, False),
+        ("completion after bare return", entered + [b, complete] + returned[1:], False),
+        ("completion before registration ends", ui[:-1] + fields + [start, complete, ui[-1]] + returned, False),
+        ("missing covering return", entered + [complete] + returned[1:], False),
+        ("wrong image inside submit", entered + [complete.replace("User(0)", "User(1)")] + returned, False),
+        ("wrong owner inside submit", entered + [complete.replace("queue=", "queue=9")] + returned, False),
+        ("duplicate inside submit", entered + [complete, complete] + returned, False),
+        ("missing upload wait inside submit", entered + [complete, b] + pair[b][:2] + wait_ui, False),
+        ("missing UI wait inside submit", entered + [complete, b] + pair[b], False),
+        ("wrong UI wait inside submit", entered + [complete, b] + pair[b] + pair[b][2:], False),
+    ]:
+        yield name, "".join(prefix + chain + tail), valid
+
 
 def diagnostic_cases(trace):
     """Straddle one parameter copy with the previous request's final poll."""
@@ -270,6 +289,36 @@ def diagnostic_cases(trace):
         yield "trailing maintain after submit", "".join(late), False
         return
     raise ValueError("no parameter copy control site")
+
+
+def progress_cases(trace):
+    """The first 60-byte parameter read needs its own poll after map_async."""
+    lines = trace.splitlines(keepends=True)
+    copy = next(i for i, line in enumerate(lines) if line.startswith("wgpu_event=CommandEncoder::copy_buffer_to_buffer ")
+                and line.endswith(" Some(60)bytes\n"))
+
+    def after(pos, prefix):
+        return next(i for i in range(pos+1, len(lines)) if lines[i].startswith("wgpu_event=" + prefix))
+
+    index = lines[after(copy, "Queue::submit returned submit index ")].split()[-1]
+    mapped = after(copy, "Buffer::map_async ")
+    read = after(mapped, "Buffer::get_mapped_range ")
+    unmap = after(read, "Buffer::unmap ")
+    poll = "wgpu_event=Device::poll Wait { submission_index: None, timeout: Some(1s) }\n"
+    maintain = f"wgpu_event=Device::maintain: waiting for submission index {index}\n"
+    prefix = lines[:mapped+1]
+    before = lines[mapped+1:read]
+    require(poll in before and maintain in before, "missing parameter progress control site")
+    stripped = [s for s in before if s not in (poll, maintain)]
+    yield "no-parameter-progress", "".join(prefix + stripped + lines[read:]), False
+    yield "progress before map", "".join(lines[:mapped] + before + [lines[mapped]] + lines[read:]), False
+    moved = [lines[read], lines[unmap]] + before + lines[read+1:unmap] + lines[unmap+1:]
+    yield "progress after unmap", "".join(prefix + moved), False
+    rest = before + lines[read+1:]
+    across = [poll, lines[read], maintain]
+    yield "first poll unfinished at read", "".join(prefix + across + rest), False
+    yield "extra poll across read", "".join(prefix + [poll, maintain] + across + rest), True
+    yield "repeated parameter poll", "".join(prefix + [poll, maintain] + lines[mapped+1:]), True
 
 
 def variants(raw, trace):
@@ -376,6 +425,10 @@ CHANNELS = {
                             r'/^wgpu_event=Device::create_buffer\("diagnostic UI only"\)/ && !started '
                             r'{started=1; dest=$NF} started && index($0,dest) '
                             r'{p=index($0,dest); $0=substr($0,1,p-1) model substr($0,p+length(dest))} {print}',
+    "no-parameter-progress": r'/^wgpu_event=CommandEncoder::copy_buffer_to_buffer .* Some\(60\)bytes/ '
+                             r'&& !done {param=1} param && /^wgpu_event=Buffer::map_async / {active=1} '
+                             r'active && /^wgpu_event=Buffer::get_mapped_range / {done=1;param=0;active=0} '
+                             r'!(active && /^wgpu_event=Device::(poll Wait|maintain:)/) {print}',
 }
 
 
@@ -399,7 +452,7 @@ def channel_control(out, probe, name, rule):
     check_trace(clean, nonce)
     expected = next((data for key, _, data in variants(raw, clean) if key == name), None)
     if expected is None:
-        expected = next(data for key, data, _ in lifetime_cases(clean) if key == name)
+        expected = next(data for key, data, _ in (*lifetime_cases(clean), *progress_cases(clean)) if key == name)
     require((path / "metal.log").read_text() == expected, "unexpected channel mutation")
     try:
         check_trace(expected, nonce)
