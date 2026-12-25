@@ -4,8 +4,8 @@ bundle = false
 pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
-lock_sha256 = "cfc3f0132bc41819b0b38fc4e098ee77bc9e624c5843a144b98ebd2e705d2771"
-inputs_sha256 = "7b5c6e7340f582430662adb1f7e8a005010aaf63e574b5811f7ebd5c9af9e654"
+lock_sha256 = "876efd0d8b57f80d2b0dcebf0459957aacfdb9a1005464f2c38bc2191439b2f1"
+inputs_sha256 = "0f15add658daac183150a2c39aeb2c213a8e36782ebfeac7c7403ddc9dc53e84"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -15,14 +15,14 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "debb279f2390caa08112e27f8bf734b0636af13cf7783cf6474c0a86dec8562c"
-"normal,build,dev" = "29c40c9076263652e60a3cca547a38e59755ebdf99b9a6da0131b6b95ff89d22"
+"normal,build" = "3a4e4b5020918f711fd8edb02207f0adb197746893d23526363f210da96ef8a7"
+"normal,build,dev" = "0402a05ca0aa7e8a6941a24562dd374fa2ddb747ae8ab2282cf57018acdb4e0a"
 
 [units]
-check = "cf8c1f6abab85bea7d59580578813fae92875bc7ad8b32983cc29d41895f1843"
-all = "8342d30dd2d4362e8eb215927294c62957fca631650c4a95049a1dd7332df104"
-test = "1a0ca5fe014af79cbb04217e95364ee54a70b1769196b335ea57bf9cd1b62382"
-clippy = "8342d30dd2d4362e8eb215927294c62957fca631650c4a95049a1dd7332df104"
+check = "e451ffcd163a707e8c6d81179a0571146eacde5a417e616164d1f267a4249169"
+all = "1264984b5bcae7656140665c707f854174c8334ceb0337e12449976f1da049af"
+test = "bbdae90c261fc8466a5fcf3465beb430bbff7fd5d0120ecea9879171e91e8d35"
+clippy = "1264984b5bcae7656140665c707f854174c8334ceb0337e12449976f1da049af"
 
 [code]
 internal = "workspace-checks"
@@ -30,10 +30,11 @@ bundle = false
 # Brush root LICENSE and normalized per-package Cargo declarations / license files.
 sources_sha256 = "eca080fa8fac3e91ec657a28059071277b47ff6d056757bc6b476d7490db51ed"
 apache_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-licenses_sha256 = "565ae4c761ecfaa155023330f59cde5fb11becbf7349f4aefe43aafb6e540650"
+licenses_sha256 = "1b2fedbf6656ea48190b8e1f64a77aeebc60ec3b657275541c0969c7b0606eee"
 
 # Versions and exact sources checked against S2 GIT/CRATES, including patches.
 [code.declarations]
+rusqlite = "MIT"
 brush-cube = "Apache-2.0"
 brush-render = "Apache-2.0"
 brush-scan = "Apache-2.0"

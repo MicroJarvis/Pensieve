@@ -26,7 +26,7 @@ def run(folder, reason=None):
                 and reason in result.stderr, f'expected {reason!r}, got {result}')
         print(f'exit=1 unchanged | {result.stderr.strip()}', flush=True)
     else:
-        require(result.returncode == 0 and '805 packages individually matched' in result.stdout,
+        require(result.returncode == 0 and '811 packages individually matched' in result.stdout,
                 f'positive control failed: {result}')
         print('exit=0 unchanged', result.stdout, flush=True)
 
@@ -68,7 +68,7 @@ def main():
                 count += 1
             else:
                 raise ValueError(f'accepted missing {i}')
-    require(count == 791, 'incomplete omission coverage')
+    require(count == 797, 'incomplete omission coverage')
     print(f'OK: {count} individual external package omissions rejected in memory')
     for name in ('Brush-LICENSE', 'Brush-ATTRIBUTION', 'Brush-CHANGES'):
         reject('missing or invalid ' + name, name)

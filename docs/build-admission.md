@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P4-E2-S1 工程版本与索引（#167）
+
+相对 #121 `32dfe8c23333aae6405fa26d5515646c80605de8`，复核[目录协议与夹具](project-format.md)、六个[新增依赖](attribution.md)、工作区输入、锁、许可、两棵树与四组单元。aarch64-apple-darwin 两树各 500 包，check、all、test、clippy 分别为 603、622、621、622 单元。新增六包及主机上的 pkg-config，libsqlite3-sys 含构建脚本。仅允许内部合成工程和本包测试进程核验。无外部工具、权重、自动下载、随包或发行授权。
+
 ## P2-E1-S4 外部任务生命周期（#121）
 
 相对 #119 `0b49e93fe199f27b80298db696d37764601a3074`，复核[任务边界与夹具](external-jobs.md)、工作区输入、锁、两棵树及四组单元。application 增加 reconstruction、tempfile、Unix 下的 rustix 和仅测试用的 image，reconstruction 用 sha2 固定 #120 原始台账。全部沿用锁内版本，805 包不变。三目标解析树均新增 sha2、digest、block-buffer，crypto-common 0.1.7 增加 std。署名清单复核这四条特性记录和两条本地记录。
@@ -107,7 +111,7 @@ Rust/Cargo 1.100.0，macOS 27.3，主机与目标 `aarch64-apple-darwin`。仅�
 
 ## 代码与数据分别取证
 
-[依赖锁源表](dependencies.md#来源及特性)列出各项精确版本和提交。根 Cargo.lock 共 805 包，14 个本地包均继承 unsafe_code forbid。审计把 791 个外部包的名称、版本、来源和 Cargo 许可声明逐包写入 licenses.jsonl。无 SPDX 字段的 cfg_block 0.1.1 以其 LICENSE 内的 Apache-2.0 声明及文件摘要核对。下面的使用范围只适用于上表，所有项均不放行随包分发。
+[依赖锁源表](dependencies.md#来源及特性)列出各项精确版本和提交。根 Cargo.lock 共 811 包，14 个本地包均继承 unsafe_code forbid。审计把 797 个外部包的名称、版本、来源和 Cargo 许可声明逐包写入 licenses.jsonl。无 SPDX 字段的 cfg_block 0.1.1 以其 LICENSE 内的 Apache-2.0 声明及文件摘要核对。下面的使用范围只适用于上表，所有项均不放行随包分发。
 
 | 对象与来源 | 内部依据与边界 | 随包前缺项 |
 | --- | --- | --- |

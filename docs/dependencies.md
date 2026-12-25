@@ -13,6 +13,9 @@
 | wgpu、naga | ArthurBrussee/wgpu 30.0.1 @ `de4d137a5303486913156e094ccf68491fe745af` | 根替换 crates.io 的 wgpu、wgpu-core、wgpu-hal、wgpu-types、naga。wgpu 直接关闭默认特性并开启 naga-ir，naga 保留默认 |
 | egui、eframe、egui-wgpu | crates.io 0.36.1 | egui 保留默认，eframe 关闭默认并开启 wgpu、wayland、x11，egui-wgpu 直接关闭默认 |
 | glam | crates.io 0.33.12 | 默认及 serde |
+| rusqlite | crates.io 0.32.1 | 仅 pensieve-project 直接使用，关闭默认特性，经 libsqlite3-sys 0.30.1 链接系统库 |
+
+[工程索引](project-format.md)使用本机 Cargo 预置的六个新增归档及稀疏索引，详情见[署名补录](attribution.md)。本机缓存为 rsproxy.cn 的 crates.io 替代源，逐项按锁内 registry SHA-256 核验。缺缓存即离线失败。libsqlite3-sys 启用 min_sqlite_version_3_14_0、pkg-config、vcpkg，使用本机开发库及链接器。macOS 实测系统 SQLite 3.54.0。禁用 bundled、SQLCipher 和扩展加载，不运行外部数据库命令或自动下载。
 
 Brush 在清单中以 `branch = "main"` 引用 Burn。Cargo 拒绝同一 Git 地址的自补丁，额外的 `rev` 依赖会产生不同的包身份。这里保留唯一的传递来源，在根 `[workspace.metadata.burn]` 记录完整提交，由锁文件固定全部 Burn 包，脚本逐包核验 URL、版本和实际提交。Cargo 自身不执行 metadata 中的约束。勿删除锁文件重新解析或绕过脚本升级。上游 wgpu、CubeCL 的分支选择器已在根补丁换成锁中完整 rev。
 
@@ -39,7 +42,7 @@ git diff --check 96fdb7308d0aff668680ace3d8cf291807f53d82 HEAD
 git status --porcelain
 ```
 
-- `--brush` 只通过 git show 读取指定提交的两份文件，逐项对照补丁和全部外部包。允许上游工作区成员成为 Git 包、分支选择器改为同一提交的 rev。无本地 Brush 时可省略该选项，仍检查独立基线和四项 registry 校验值。
-- 两次 `cargo metadata --locked --offline --format-version 1` 应匹配锁文件，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。预期 805 个包，wgpu 和 naga 各一个。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
+- `--brush` 只通过 git show 读取指定提交的两份文件，逐项对照补丁和原有 791 个外部包，差集必须恰为独立固定的六个 SQLite 相关包。允许上游工作区成员成为 Git 包、分支选择器改为同一提交的 rev。无本地 Brush 时可省略该选项，仍检查独立基线和原四项及新增六项 registry 校验值。
+- 两次 `cargo metadata --locked --offline --format-version 1` 应匹配锁文件，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。预期 811 个包，wgpu 和 naga 各一个。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
 - 正常依赖路径从 pensieve-ui 经 eframe、egui-wgpu，以及从 pensieve-brush 经 Brush、Burn、CubeCL 进入同一 wgpu 和 naga。egui 由前两个 UI 包共享。常规编译检查 UI 入口、着色器 IR、Brush 设备与相机类型。shared_types 集成测试编译从 RenderState 到 WgpuSetup 的字段赋值，检查纹理视图和 Module 类型，无需初始化设备。
 - 负控在内存副本中注入 rev 缺失、源或校验值漂移、wgpu/naga 重复版本和同版本不同源、跨层改名依赖、断边和特性缺失。在临时工作区验证缺锁和过期锁，并分别向已能编译的 pensieve-core 注入局部 unsafe 块和只含 allow(unsafe_code) 的函数。预期前者被 forbid 拒绝，后者报 E0453。测试命令仅在所有预期拒绝均成立时返回 0。

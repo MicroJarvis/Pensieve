@@ -24,6 +24,17 @@ CRATES = {
     "egui": ("0.36.1", "c977ac91dfaa651633fd9722e4ce9ccb32cda4c748b89a5cb57e504036e37c13"),
     "egui-wgpu": ("0.36.1", "2fc362cc6bc8c1d7169c9cb0e7741ff1e03063681373d6e55cc3b25fd21213f3"),
     "glam": ("0.33.12", "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"),
+    "rusqlite": ("0.32.1", "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"),
+}
+# P4-E2-S1 additions outside Brush's lock. Pin full identities, including
+# hashbrown's version (other versions are still checked against Brush).
+SQLITE = {
+    ("rusqlite", CRATES["rusqlite"][0]): CRATES["rusqlite"][1],
+    ("libsqlite3-sys", "0.30.1"): "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149",
+    ("hashlink", "0.9.1"): "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af",
+    ("hashbrown", "0.14.5"): "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1",
+    ("fallible-streaming-iterator", "0.1.9"): "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a",
+    ("vcpkg", "0.2.15"): "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
 }
 GPU_PATCH = {"wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"}
 CUBE_PATCH = {"cubecl"} | {"cubecl-" + suffix for suffix in (
@@ -90,11 +101,17 @@ def check_manifest(root):
 
 def check_packages(packages, *, locked):
     counts = Counter(p["name"] for p in packages)
+    sqlite = [(p["name"], p["version"]) for p in packages if (p["name"], p["version"]) in SQLITE]
+    require(len(sqlite) == len(SQLITE) and set(sqlite) == SQLITE.keys(), "SQLite dependency drift")
     for name in (*CRATES, "wgpu", "naga", "brush-render", "brush-cube", "burn", "burn-wgpu",
                  "burn-cubecl", "cubecl", "cubecl-wgpu", "cubek"):
         require(counts[name] == 1, f"{name}: expected one package, found {counts[name]}")
     for p in packages:
         name, src = p["name"], p.get("source")
+        pin = SQLITE.get((name, p["version"]))
+        if pin:
+            require(src == REGISTRY and (not locked or p.get("checksum") == pin),
+                    f"{name}: SQLite source/checksum drift")
         kind = family(name)
         if name in CRATES:
             version, checksum = CRATES[name]
@@ -139,9 +156,11 @@ def compare_brush(path, root, lock):
 
     expected = {identity(p) for p in upstream("Cargo.lock")["package"]}
     external = [p for p in lock if p.get("source")]
-    for p in external:
-        require(identity(p) in expected, f"{key(p)} differs from Brush lock")
-    print(f"OK: {len(external)} external packages match Brush {rev}")
+    additions = {(name, version, REGISTRY, "", sha) for (name, version), sha in SQLITE.items()}
+    actual = {identity(p) for p in external}
+    require(len(actual) == len(external) == 791 + len(additions) and actual - expected == additions,
+            f"drift from Brush lock plus SQLite pins: {(actual - expected) ^ additions}")
+    print(f"OK: {len(actual & expected)} packages match Brush {rev}, {len(additions)} SQLite pins")
 
 
 def check_graph(data, lock):
@@ -160,6 +179,9 @@ def check_graph(data, lock):
         # Also cover renamed, optional, target-specific, build and dev dependencies.
         for dep in p["dependencies"]:
             name = dep["name"]
+            if name in {"rusqlite", "libsqlite3-sys"}:
+                require(p["name"] == "pensieve-project" and name == "rusqlite",
+                        f'{p["name"]}: unexpected SQLite dependency')
             if family(name) == "brush" or "ArthurBrussee/brush" in (dep["source"] or ""):
                 require(p["name"] == "pensieve-brush", f'{p["name"]}: direct Brush dependency')
             if family(name) or name in CRATES:
@@ -170,6 +192,10 @@ def check_graph(data, lock):
                         f'{p["name"]}: {name} must inherit its workspace pin')
 
     ids = {p["name"]: p["id"] for p in packages}
+    require(not nodes[ids["rusqlite"]]["features"] and
+            set(nodes[ids["libsqlite3-sys"]]["features"]) ==
+            {"default", "min_sqlite_version_3_14_0", "pkg-config", "vcpkg"},
+            "unreviewed SQLite features")
     for name, expected in FEATURES.items():
         missing = expected.difference(nodes[ids[name]]["features"])
         require(not missing, f"{name}: missing features {missing}")
@@ -177,6 +203,7 @@ def check_graph(data, lock):
     # Require normal dependencies on both sides, even if the bridge test
     # independently introduces the same crates as dev-dependencies.
     for chain in (
+        "pensieve-project rusqlite libsqlite3-sys",
         "pensieve-brush brush-render burn cubecl cubecl-wgpu wgpu naga",
         "pensieve-brush brush-cube burn-wgpu cubecl",
         "brush-render burn-cubecl cubek cubecl",

@@ -33,6 +33,18 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "egui: checksum drift"):
             guard.check_packages(lock, locked=True)
 
+    def test_sqlite_pins_and_system_link(self):
+        for key in guard.SQLITE:
+            with self.subTest(package=key), self.assertRaisesRegex(ValueError, "SQLite source/checksum"):
+                lock = copy.deepcopy(self.lock)
+                next(p for p in lock if (p["name"], p["version"]) == key)["checksum"] = "0" * 64
+                guard.check_packages(lock, locked=True)
+        graph = copy.deepcopy(self.graph)
+        package = next(p for p in graph["packages"] if p["name"] == "libsqlite3-sys")
+        next(n for n in graph["resolve"]["nodes"] if n["id"] == package["id"])["features"].append("bundled")
+        with self.assertRaisesRegex(ValueError, "unreviewed SQLite features"):
+            guard.check_graph(graph, self.lock)
+
     def test_source_drift(self):
         for name in ["burn", "cubecl", "cubek", "brush-cube", "wgpu", "naga", "eframe"]:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + ": .*drift"):

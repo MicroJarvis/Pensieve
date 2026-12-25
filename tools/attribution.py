@@ -80,7 +80,7 @@ def audit_inputs():
     check_boundary(graph, lock)
     packages = {identifier(p): p for p in graph['packages']}
     # cargo tree abbreviates sources. Refuse ambiguous name+version keys before joining.
-    require(len(packages) == len(lock) == 805, 'ambiguous or unreviewed lock identity')
+    require(len(packages) == len(lock) == 811, 'ambiguous or unreviewed lock identity')
     ids = {p['id']: identifier(p) for p in packages.values()}
     nodes = {ids[n['id']]: n for n in graph['resolve']['nodes']}
     require(nodes.keys() == packages.keys(), 'incomplete resolution')
