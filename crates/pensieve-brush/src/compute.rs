@@ -6,7 +6,7 @@ use cubecl::{
 };
 use pensieve_engine::Engine;
 use pensieve_gpu::{Allocation, Gpu};
-mod preview;
+pub(crate) mod preview;
 pub use preview::Preview;
 
 /// Constructible only here. The resource borrow pins the exact slice returned
@@ -34,18 +34,18 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// Import the exact eframe setup once. Exercise only the training-side
 /// arithmetic path, never an optimizer, dataset, or model.
 pub fn attach(gpu: Gpu) -> Result<(Engine, Preview), Error> {
-    attach_observed(&gpu, |_, _, _, _| {})
+    attach_observed(std::rc::Rc::new(gpu), |_, _, _, _| {})
 }
 
 pub(crate) fn attach_observed(
-    gpu: &Gpu,
+    gpu: std::rc::Rc<Gpu>,
     mut observe: impl FnMut(&str, &cubecl::client::Client, u64, Option<&Preview>),
 ) -> Result<(Engine, Preview), Error> {
     #[cfg(feature = "internal-training")]
     if gpu.handles().adapter().get_info().backend != cubecl::wgpu::wgpu::Backend::Metal {
         return Err("internal-training requires Metal".into());
     }
-    let (device, preview) = with_scalar(gpu, |scalar| {
+    let (device, preview) = with_scalar(&gpu, |scalar| {
         let client = &scalar.tensor.client;
         observe("scalar", client, scalar.resource.size, None);
         let preview = scalar.render()?;
@@ -58,6 +58,8 @@ pub(crate) fn attach_observed(
             device: Some(device),
             #[cfg(feature = "internal-training")]
             resident: None,
+            #[cfg(feature = "internal-training")]
+            output: Some(super::training::Output::new(gpu, preview.latest.clone())),
         }),
         preview,
     ))

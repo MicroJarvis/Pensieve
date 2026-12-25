@@ -40,6 +40,11 @@ impl<T> Managed<T> {
     }
 }
 
+/// Gamma-encoded, premultiplied RGBA. No copy capabilities on display images.
+pub const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const VIEWPORT_USAGE: wgpu::TextureUsages =
+    wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING);
+
 impl Gpu {
     fn create<T>(
         &self,
@@ -99,8 +104,8 @@ impl Gpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            format: VIEWPORT_FORMAT,
+            usage: VIEWPORT_USAGE,
             view_formats: &[],
         };
         self.create(bytes, Texture::destroy, |device| {

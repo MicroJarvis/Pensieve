@@ -71,6 +71,8 @@ pub fn engine() -> Engine {
 struct BrushBackend {
     #[cfg(feature = "internal-training")]
     resident: Option<Box<training::Resident>>,
+    #[cfg(feature = "internal-training")]
+    output: Option<training::Output>,
     device: Option<brush_cube::CubeDevice>,
 }
 
@@ -107,3 +109,6 @@ pub use compute::{Preview, attach};
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../../../benchmarks/allocation.rs"]
 mod allocation;
+
+#[cfg(all(test, target_os = "macos"))]
+mod display;

@@ -4,8 +4,8 @@ bundle = false
 pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
-lock_sha256 = "af17b9268d29ffea80cb8d8cd902c805cd7ebc7d26f5aff57d295b0ab5c71ce0"
-inputs_sha256 = "7daed3fc51d6347ea22bdc011bcf4c5ec8313e0560829f90085fd7604aec9fbe"
+lock_sha256 = "e089f00c26747f5490e7690ce4a89cdc93d5f63fa0b513af8c9c7350f4526fe9"
+inputs_sha256 = "b6d8f9250e8160daaec92c8d7e8ed310d1a5517906397105d681ca29a3bcd6c0"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -16,8 +16,8 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "3a4e4b5020918f711fd8edb02207f0adb197746893d23526363f210da96ef8a7"
-"normal,build,dev" = "0402a05ca0aa7e8a6941a24562dd374fa2ddb747ae8ab2282cf57018acdb4e0a"
+"normal,build" = "371be54a82a44750b887c276c47b31c8430da3264175f2f897efce5671d954a2"
+"normal,build,dev" = "c937c75d6c5c575bdf3cb3ce8b4a1fe7d7368c232bbf323db86d80bfeb7046fb"
 
 [units]
 check = "e451ffcd163a707e8c6d81179a0571146eacde5a417e616164d1f267a4249169"
@@ -137,12 +137,12 @@ source = "crates/pensieve-brush/src/training.rs"
 upstream_grant = false
 load_weights = false
 bundle = false
-sha256 = "f0b9de6ef4f99fd4f85de96771c511ae6d8baf5cf6621e1786dc9af595f5a2fc"
+sha256 = "5696eb7d35b981cbe13778bf021e23e951612c1e45d83c87dbd90973bacd8e82"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "35da8737775d00ff23ce298820d1c2a96d9481bf984c2c635469c1edb1b37292"
-"normal,build,dev" = "39321f2d5605ead7861c7dcdf0fe5f79b1ec5497077c04e23508bb65b8509e9d"
+"normal,build" = "5eddf74883586e47ca90730d2c2584d5cce46617603364a13456d136e1a53ed9"
+"normal,build,dev" = "0038896d385e9e457b70d3387099b8072f63ddd200f964cb709209b0fda11530"
 
 [validation.units]
 check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"

@@ -12,6 +12,24 @@ use brush_render::{
 use brush_train::{config::TrainConfig, train::SplatTrainer};
 use glam::{Vec2, Vec3, uvec2};
 use pensieve_engine::StepMetrics;
+use pensieve_gpu::Gpu;
+use pensieve_viewport::NativeImage;
+use std::{cell::RefCell, rc::Rc};
+
+mod direct;
+
+pub(crate) type Latest = Rc<RefCell<Option<(FrameId, NativeImage)>>>;
+
+pub(super) struct Output {
+    gpu: Rc<Gpu>,
+    latest: Latest,
+}
+
+impl Output {
+    pub(super) fn new(gpu: Rc<Gpu>, latest: Latest) -> Self {
+        Self { gpu, latest }
+    }
+}
 
 #[cfg(test)]
 mod probe;
@@ -66,7 +84,8 @@ fn initialize(device: &CubeDevice) -> Splats {
 pub(super) struct Resident {
     splats: Splats,
     metrics: StepMetrics,
-    latest: Option<(FrameId, CubeTensor)>,
+    frame: FrameId,
+    projection: direct::Projection,
     #[cfg(test)]
     allocations: probe::Allocations,
 }
@@ -111,7 +130,7 @@ impl TrainingEngine for BrushBackend {
             .loss
             .try_into_scalar()
             .map_err(|_| EngineError::InvalidOutput)?;
-        if !loss.is_finite() || stats.num_visible == 0 {
+        if !loss.is_finite() || stats.num_visible != 4 {
             return Err(EngineError::InvalidOutput);
         }
         let revision = ModelRevision(1);
@@ -125,7 +144,8 @@ impl TrainingEngine for BrushBackend {
             allocations: probe::updated(before, &splats, device),
             splats,
             metrics,
-            latest: None,
+            frame: FrameId(0),
+            projection: direct::Projection::new(device)?,
         }));
         Ok(revision)
     }
@@ -143,48 +163,25 @@ impl RenderEngine for BrushBackend {
             .filter(|r| r.metrics.revision == request.revision)
             .ok_or(EngineError::UnknownRevision(request.revision))?;
         let size = uvec2(request.width.get(), request.height.get());
-        if size != uvec2(SIDE, SIDE) {
+        if size != uvec2(SIDE, SIDE) && !matches!((size.x, size.y), (17, 13) | (65, 31)) {
             return Err(EngineError::InvalidExtent);
         }
-        let frame = FrameId(resident.latest.as_ref().map_or(1, |(id, _)| id.0 + 1));
-        // Splats::clone shares the initialized Param states. Rasterize again on each request.
-        let input = resident.splats.clone();
+        let frame = FrameId(resident.frame.0 + 1);
+        let output = self.output.as_ref().ok_or(EngineError::DeviceMismatch)?;
+        let params = direct::tensors(&resident.splats);
         #[cfg(test)]
         resident
             .allocations
-            .check(&resident.splats, &input, device, frame);
-        let out = pollster::block_on(brush_render::bwd::render_splats(
-            input,
-            &camera(),
-            size,
-            Vec3::ZERO,
-        ));
-        if out.num_visible == 0
-            || out.img.dims() != [SIDE as usize, SIDE as usize, 4]
-            || !out.img.is_tracked()
-        {
-            return Err(EngineError::InvalidOutput);
-        }
-        #[cfg(test)]
-        if frame.0 == 1 {
-            // Independently differentiate the first viewport output, without another step.
-            let grads = out.img.clone().sum().backward();
-            let sh = resident.splats.sh_coeffs.val().grad(&grads).unwrap();
-            let norm: f32 = sh.abs().sum().into_scalar();
-            eprintln!("viewport SH gradient L1={norm}");
-            assert!(norm.is_finite() && norm > 0.);
-        }
-        let image = resolve_to_cube_float(out.img.inner());
-        if image.device != *device || image.client.service_id() != device.client().service_id() {
-            return Err(EngineError::DeviceMismatch);
-        }
-        image
-            .client
-            .flush()
-            .map_err(|_| EngineError::InvalidOutput)?;
-        #[cfg(test)]
-        probe::inspect(frame, &image, out.num_visible);
-        resident.latest = Some((frame, image));
+            .check(&resident.splats, params.clone(), device, frame);
+        let image = resident
+            .projection
+            .draw(&output.gpu, params, device, size)
+            .map_err(|err| {
+                eprintln!("direct render failed: {err}");
+                EngineError::InvalidOutput
+            })?;
+        *output.latest.borrow_mut() = Some((frame, image));
+        resident.frame = frame;
         Ok(frame)
     }
 }

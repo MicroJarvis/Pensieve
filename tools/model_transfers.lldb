@@ -11,3 +11,4 @@ breakpoint command add -s python -o 'print("probe_command_encoder_copy_buffer_to
 breakpoint set -r 'device_create_buffer$' -K false
 breakpoint command add -s python -o 'print("probe_create", flush=True); return False' 6
 run
+breakpoint list

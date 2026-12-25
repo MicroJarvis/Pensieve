@@ -2,6 +2,10 @@
 
 2026-12-25，基线 `9437a703abf1dba867061106cf72943f7d578ead`。按[架构 §10](architecture.md#10-brush-引入与合规策略)、[共用验收协议](story-points.md#共用验收协议与本地依据)、[锁源](dependencies.md)与[维护边界](upstream.md)盘点。**所有目标均禁止发布。** [S4](build-admission.md) 限定内部检查和指定样本。不得以清单核验成功替代构建或随包授权。
 
+## P0-E2-S3 原生纹理补录（#98）
+
+对照 #97，只变更四个本地包的清单摘要和五条依赖边。viewport 引入 gpu 和锁内 wgpu，ui 引入 viewport，studio 引入 ui。brush 把 viewport 从测试依赖移入正常依赖，并在测试中引入 ui。三平台和内部特性的外部包、特性、许可文本及义务均无变化。
+
 ## P0-E2-S2 本机训练补录（#97）
 
 相对 #167 的 811 包，显式特性多解析 10 个 Brush 仓库包和 35 个 registry 包。45 个新增包均逐项核对来源、声明和专属材料。两份本机原缺的 wasm-streams 归档 0.5.0 和 0.6.0 按固定 Brush 锁内 SHA-256 补入 Cargo 缓存，各有 Apache-2.0 与 MIT 文本，仅参与跨目标解析。ball-tree 0.5.2 的归档缺 LICENSE，按 .cargo_vcs_info.json 提交 `483255d896457d0cd9b8520eb088adf1246a9ec1` 补 Grant Slatton 的 MIT 原文，摘要 `05af51db83e03781ada04d47a3a7966b0499e1320e4a19db4552a692fd54cd7a`。材料归入离线输入和去重清单。colmap-reader 是上游 Rust 库，本次未调用外部工具或导入外部数据。lpips 的 Apache-2.0 记录仅覆盖代码，事项 173 的构建例外和权重用途另见 [VGG 台账](vgg-provenance.md)。
@@ -49,7 +53,7 @@ diff -ru docs/attribution "$review/candidate"
 | x86_64-unknown-linux-gnu | Vulkan 候选 | 661 | 521 | 521 |
 | x86_64-pc-windows-msvc | DX12 候选 | 636 | 499 | 499 |
 
-- [packages.jsonl](attribution/packages.jsonl)逐行对应整个 Cargo.lock 和未过滤的 cargo metadata --locked --offline --format-version 1 --features pensieve-brush/internal-training。856 包含 14 本地、752 crates.io、90 Git，合计 3027 条解析依赖边。按名称、版本和原始来源核对，保留 registry 索引与归档 SHA-256、Git URL、选择器和完整提交。本锁中 name@version 唯一，冲突即拒绝，dependencies 以此键回指。manifest 为检出根、归档或本地相对路径并附摘要。
+- [packages.jsonl](attribution/packages.jsonl)逐行对应整个 Cargo.lock 和未过滤的 cargo metadata --locked --offline --format-version 1 --features pensieve-brush/internal-training。856 包含 14 本地、752 crates.io、90 Git，合计 3032 条解析依赖边。按名称、版本和原始来源核对，保留 registry 索引与归档 SHA-256、Git URL、选择器和完整提交。本锁中 name@version 唯一，冲突即拒绝，dependencies 以此键回指。manifest 为检出根、归档或本地相对路径并附摘要。
 - features 是跨平台解析全集。targets 以三元组为键，metadata 来自同一命令加 --filter-platform。每个目标另跑 cargo tree --workspace --locked --offline --target TRIPLE --edges EDGES --prefix none --format '{p}|{f}'。normal,build 和 normal,build,dev 分别存去重的特性组，同包多种编译组合分开保留。空组 [[]] 表示入树且没有特性，缺键表示不在对应解析中。三个默认目标的含 dev 树并集 575 包。内部特性单独解析，仅将相对 macOS 默认值有变化的目标记录存入 aarch64-apple-darwin/internal-training，缺该键沿用 macOS 记录。其余包仍保留全局解析和许可义务。--all-targets 覆盖 Cargo 构建目标，不能代替跨平台解析。
 - 按 S4 四组实际编译记录逐包比较，主机默认 500 包、内部验证 563 包及其特性组相符。过滤 metadata 可能包含实际未启用的传递包和特性。tree 包括主机上的构建依赖和过程宏，不证明每项均链接进安装包。最终须另核实际制品、源码和安装载荷。
 

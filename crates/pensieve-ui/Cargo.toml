@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pensieve-viewport = { path = "../pensieve-viewport" }
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

@@ -1,5 +1,8 @@
 //! Projection and picking in physical pixels. See docs/camera.md.
 
+mod image;
+pub use image::NativeImage;
+
 use glam::{DMat2, DVec2, DVec3};
 use pensieve_scene::camera::{Camera, Distortion};
 

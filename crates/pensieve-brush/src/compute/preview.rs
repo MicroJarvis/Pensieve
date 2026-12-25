@@ -1,150 +1,160 @@
 use super::{Error as ProbeError, Scalar};
 use cubecl::wgpu::wgpu::*;
-use pensieve_gpu::Managed;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use pensieve_viewport::NativeImage;
 
-fn label<T: Hash>(value: &T) -> u64 {
-    let mut hash = DefaultHasher::new();
-    std::any::type_name::<T>().hash(&mut hash);
-    value.hash(&mut hash);
-    hash.finish()
-}
-
-/// One immutable render target. Its view owns the underlying texture until
-/// the UI has unregistered it. The scalar buffer need only survive the draw.
 pub struct Preview {
-    view: TextureView,
-    _target: Managed<Texture>,
+    startup: NativeImage,
+    #[cfg(feature = "internal-training")]
+    pub(super) latest: crate::training::Latest,
 }
 
 impl Preview {
+    pub fn startup(&self) -> &NativeImage {
+        &self.startup
+    }
+
     pub fn view(&self) -> &TextureView {
-        &self.view
+        self.startup.view()
     }
 
-    pub fn record_sample(&self) {
-        eprintln!(
-            "egui sample binding texture={:x} view={:x}",
-            label(self.view.texture()),
-            label(&self.view)
-        );
-    }
-}
-
-impl Drop for Preview {
-    fn drop(&mut self) {
-        eprintln!(
-            "release preview texture={:x} view={:x}",
-            label(self.view.texture()),
-            label(&self.view)
-        );
+    /// Take a completed render once. Holding the image keeps its ledger charge and
+    /// texture alive even after the next frame is produced.
+    #[cfg(feature = "internal-training")]
+    pub fn take_frame(&self, id: pensieve_engine::FrameId) -> Option<NativeImage> {
+        let mut latest = self.latest.borrow_mut();
+        if latest.as_ref()?.0 == id {
+            latest.take().map(|(_, image)| image)
+        } else {
+            None
+        }
     }
 }
 
 impl Scalar<'_> {
     /// Derive both binding fields from the pinned CubeCL lease. No independent
     /// buffer, offset, ledger or charge can be passed to this draw.
-    pub(crate) fn render(&self) -> Result<Preview, ProbeError> {
-        let gpu = self.gpu.handles();
-        let device = gpu.device();
-        let buffer = &self.resource.buffer;
-        let offset = self.resource.offset;
-        if !self.charge.matches(self.gpu.ledger(), 4)
-            || self.tensor.handle.size_in_used() != 4
-            || self.resource.size != 4
-            || !buffer.usage().contains(BufferUsages::STORAGE)
-            || !offset.is_multiple_of(u64::from(
-                device.limits().min_storage_buffer_offset_alignment,
-            ))
-            || offset.checked_add(4).is_none_or(|end| end > buffer.size())
-        {
+    pub(crate) fn chart_input(&self) -> Result<BindGroupEntry<'_>, ProbeError> {
+        if !self.charge.matches(self.gpu.ledger(), 4) || self.tensor.handle.size_in_used() != 4 {
             return Err("invalid charged CubeCL scalar slice".into());
         }
-        eprintln!(
-            "register creator=CubeCL buffer={:x} offset={offset} bytes=4 usage={:?}",
-            label(buffer),
-            buffer.usage()
-        );
-        let target = self.gpu.create_target(3, 5)?;
-        let texture = target.resource();
-        let view = texture.create_view(&Default::default());
-        assert_eq!(view.texture(), texture);
-        eprintln!(
-            "register creator=pensieve-gpu texture={:x} view={:x} size={:?} format={:?} usage={:?}",
-            label(texture),
-            label(&view),
-            texture.size(),
-            texture.format(),
-            texture.usage()
-        );
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("preview"),
-            source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
-        });
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("preview"),
-            layout: None,
-            vertex: VertexState {
-                module: &shader,
-                entry_point: None,
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: None,
-                compilation_options: Default::default(),
-                targets: &[Some(texture.format().into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let bind = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("compute result"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer(BufferBinding {
-                    buffer,
-                    offset,
-                    size: BufferSize::new(4),
-                }),
-            }],
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("preview"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        gpu.record("render begin");
-        let index = gpu.queue().submit([encoder.finish()]);
-        eprintln!(
-            "render submit={index:?} buffer={:x} view={:x}",
-            label(buffer),
-            label(&view)
-        );
-        gpu.wait(Some(index))?;
-        gpu.record("render complete");
+        binding(self.resource, 0, 4)
+    }
+
+    pub(crate) fn render(&self) -> Result<Preview, ProbeError> {
+        let gpu = self.gpu.handles();
+        let entry = self.chart_input()?;
+        let startup = NativeImage::new(self.gpu, 3, 5)?;
+        draw(gpu, startup.view(), "chart", &[entry])?;
         Ok(Preview {
-            view,
-            _target: target,
+            startup,
+            #[cfg(feature = "internal-training")]
+            latest: Default::default(),
         })
     }
+}
+
+pub(crate) fn binding(
+    resource: &cubecl::wgpu::WgpuResource,
+    binding: u32,
+    bytes: u64,
+) -> Result<BindGroupEntry<'_>, ProbeError> {
+    let buffer = &resource.buffer;
+    let offset = resource.offset;
+    if resource.size != bytes
+        || !buffer.usage().contains(BufferUsages::STORAGE)
+        || offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > buffer.size())
+    {
+        return Err("invalid CubeCL storage slice".into());
+    }
+    eprintln!("viewport input binding={binding} offset={offset} bytes={bytes} buffer={buffer:?}");
+    Ok(BindGroupEntry {
+        binding,
+        resource: BindingResource::Buffer(BufferBinding {
+            buffer,
+            offset,
+            size: BufferSize::new(bytes),
+        }),
+    })
+}
+
+pub(crate) fn draw(
+    gpu: &pensieve_gpu::Handles,
+    view: &TextureView,
+    fragment: &str,
+    entries: &[BindGroupEntry<'_>],
+) -> Result<(), ProbeError> {
+    let device = gpu.device();
+    for entry in entries {
+        let BindingResource::Buffer(b) = &entry.resource else {
+            return Err("expected storage slice".into());
+        };
+        if !b.offset.is_multiple_of(u64::from(
+            device.limits().min_storage_buffer_offset_alignment,
+        )) {
+            return Err("unaligned storage slice".into());
+        }
+    }
+    let texture = view.texture();
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("preview"),
+        source: ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
+    });
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("preview"),
+        layout: None,
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(texture.format().into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let bind = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("compute result"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let attachment = RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color::TRANSPARENT),
+                store: StoreOp::Store,
+            },
+        };
+        eprintln!(
+            "viewport write fragment={fragment} native={:?}",
+            attachment.view
+        );
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("preview"),
+            color_attachments: &[Some(attachment)],
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    gpu.record("render begin");
+    let index = gpu.queue().submit([encoder.finish()]);
+    eprintln!("render submit={index:?}");
+    gpu.wait(Some(index))?;
+    gpu.record("render complete");
+    Ok(())
 }

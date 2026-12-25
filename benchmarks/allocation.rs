@@ -189,7 +189,7 @@ fn texture_bytes(preview: &Preview) -> u64 {
 #[test]
 #[ignore = "requires a fresh process and the allocation.py sampler"]
 fn profile() {
-    let gpu = open(Budget::Standard);
+    let gpu = std::rc::Rc::new(open(Budget::Standard));
     let handles = gpu.handles();
     let metal = MTLCreateSystemDefaultDevice().unwrap();
     let adapter = handles.adapter().get_info();
@@ -224,7 +224,7 @@ fn profile() {
     sample("idle", None, 0);
     let mut pool = None;
     let (_engine, preview) =
-        crate::compute::attach_observed(&gpu, |stage, client, scalar, image| {
+        crate::compute::attach_observed(gpu.clone(), |stage, client, scalar, image| {
             sample(stage, Some(client), scalar + image.map_or(0, texture_bytes));
             pool = Some(client.clone());
         })

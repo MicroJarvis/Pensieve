@@ -1,0 +1,49 @@
+use pensieve_gpu::{AllocationError, Gpu, Handles, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
+use wgpu::{Texture, TextureAspect, TextureView, TextureViewDescriptor, TextureViewDimension};
+
+/// A single full-size attachment and its one sampling view. Keep this owner
+/// through the UI submission fence and unregistration.
+pub struct NativeImage {
+    owner: Handles,
+    view: TextureView,
+    target: Managed<Texture>,
+}
+
+impl NativeImage {
+    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self, AllocationError> {
+        let target = gpu.create_target(width, height)?;
+        let desc = TextureViewDescriptor {
+            label: Some("Pensieve final RGBA"),
+            format: Some(VIEWPORT_FORMAT),
+            dimension: Some(TextureViewDimension::D2),
+            usage: Some(VIEWPORT_USAGE),
+            aspect: TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        };
+        let view = target.resource().create_view(&desc);
+        assert_eq!(view.texture(), target.resource());
+        eprintln!("viewport create creator=pensieve-gpu desc={desc:?} native={view:?}");
+        Ok(Self {
+            owner: gpu.handles().clone(),
+            view,
+            target,
+        })
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        self.owner.device()
+    }
+
+    pub fn view(&self) -> &TextureView {
+        &self.view
+    }
+}
+
+impl Drop for NativeImage {
+    fn drop(&mut self) {
+        eprintln!("viewport retire target={:?}", self.target.resource());
+    }
+}

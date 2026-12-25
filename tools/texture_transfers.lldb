@@ -1,0 +1,35 @@
+breakpoint set -r 'device_create_bind_group$' -K false
+breakpoint command add -s python -o 'p=frame.GetThread().GetProcess(); d=frame.FindRegister("x2").unsigned; r=lambda a:p.ReadUnsignedFromMemory(a,8,lldb.SBError()); a=r(d+8); print("hit device_create_bind_group",r(d+16),r(a),r(a+8),flush=True); p.GetTarget().FindBreakpointByID(1).SetEnabled(False); return False' 1
+breakpoint disable 1
+breakpoint set -r 'register_native_texture_with_sampler_options$' -K false
+breakpoint command add -s python -o 'frame.GetThread().GetProcess().GetTarget().FindBreakpointByID(1).SetEnabled(True); print("hit register_native_texture_with_sampler_options",flush=True); return False' 2
+breakpoint set -r 'command_encoder_begin_render_pass$' -K false
+breakpoint command add -s python -o 'p=frame.GetThread().GetProcess(); d=frame.FindRegister("x2").unsigned; r=lambda a:p.ReadUnsignedFromMemory(a,8,lldb.SBError()); print("hit command_encoder_begin_render_pass",r(d+16),r(r(d+8)),flush=True); return False' 3
+breakpoint set -r 'render_pass_set_bind_group$' -K false
+breakpoint command add -s python -o 'print("hit render_pass_set_bind_group",*[frame.FindRegister("x"+str(i)).unsigned for i in [2,3]],flush=True); return False' 4
+breakpoint set -r 'device_create_texture$' -K false
+breakpoint command add -s python -o 'print("hit device_create_texture",*[frame.FindRegister("x"+str(i)).unsigned for i in [1]],flush=True); return False' 5
+breakpoint set -r 'texture_create_view$' -K false
+breakpoint command add -s python -o 'print("hit texture_create_view",*[frame.FindRegister("x"+str(i)).unsigned for i in [1]],flush=True); return False' 6
+breakpoint set -r 'queue_write_texture$' -K false
+breakpoint command add -s python -o 'p=frame.GetThread().GetProcess(); print("hit queue_write_texture",p.ReadUnsignedFromMemory(frame.FindRegister("x2").unsigned,8,lldb.SBError()),frame.FindRegister("x4").unsigned,flush=True); return False' 7
+breakpoint set -r 'command_encoder_copy_texture_to_texture$' -K false
+breakpoint command add -s python -o 'print("hit command_encoder_copy_texture_to_texture",flush=True); return False' 8
+breakpoint set -r 'command_encoder_copy_buffer_to_texture$' -K false
+breakpoint command add -s python -o 'print("hit command_encoder_copy_buffer_to_texture",flush=True); return False' 9
+breakpoint set -r 'command_encoder_copy_texture_to_buffer$' -K false
+breakpoint command add -s python -o 'print("hit command_encoder_copy_texture_to_buffer",flush=True); return False' 10
+breakpoint set -r 'device_create_buffer$' -K false
+breakpoint command add -s python -o 'print("hit device_create_buffer",flush=True); return False' 11
+breakpoint set -r 'queue_write_buffer$' -K false
+breakpoint command add -s python -o 'print("hit queue_write_buffer",*[frame.FindRegister("x"+str(i)).unsigned for i in [2,3,5]],flush=True); return False' 12
+breakpoint set -r 'queue_validate_write_buffer$' -K false
+breakpoint command add -s python -o 'print("hit queue_validate_write_buffer",*[frame.FindRegister("x"+str(i)).unsigned for i in [2,3,4]],flush=True); return False' 13
+breakpoint set -r 'queue_write_staging_buffer$' -K false
+breakpoint command add -s python -o 'print("hit queue_write_staging_buffer",*[frame.FindRegister("x"+str(i)).unsigned for i in [2,3]],flush=True); return False' 14
+breakpoint set -r 'command_encoder_copy_buffer_to_buffer$' -K false
+breakpoint command add -s python -o 'print("hit command_encoder_copy_buffer_to_buffer",*[frame.FindRegister("x"+str(i)).unsigned for i in [4,5,6,7]],flush=True); return False' 15
+breakpoint set -r 'buffer_map_async$' -K false
+breakpoint command add -s python -o 'print("hit buffer_map_async",*[frame.FindRegister("x"+str(i)).unsigned for i in [1]],flush=True); return False' 16
+run
+breakpoint list

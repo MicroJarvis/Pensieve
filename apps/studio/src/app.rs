@@ -80,12 +80,7 @@ impl Studio {
             "engine bound to {:?}",
             engine.device().map_err(|_| "missing engine device")?
         );
-        let image = renderer.write().register_native_texture(
-            owner.device(),
-            preview.view(),
-            wgpu::FilterMode::Nearest,
-        );
-        preview.record_sample();
+        let image = pensieve_ui::register_viewport(&mut renderer.write(), preview.startup());
         eprintln!("egui register image={image:?}");
         Ok(Self {
             owner,

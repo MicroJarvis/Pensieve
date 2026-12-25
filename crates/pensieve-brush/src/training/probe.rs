@@ -1,43 +1,18 @@
 //! Instrument the actual CubeCL leases. Keep this outside the frame path in normal builds.
+use super::direct::tensors;
 use super::*;
+use crate::display::{self, DISPATCHES, REQUESTS, SUBMIT};
 use cubecl::wgpu::{AutoCompiler, WgpuServer};
-use eframe::egui_wgpu;
-use pensieve_gpu::{Gpu, Handles, Source};
-use std::collections::HashSet;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use pensieve_gpu::Handles;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Mutex, atomic::Ordering::SeqCst},
+};
 use wgpu::Buffer;
 
-struct Trace;
-static REQUESTS: AtomicUsize = AtomicUsize::new(0);
-static SUBMIT: AtomicUsize = AtomicUsize::new(0);
-static DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+type References = HashMap<glam::UVec2, Vec<[u8; 4]>>;
 
-impl log::Log for Trace {
-    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
-        meta.target().starts_with("wgpu_core")
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let msg = record.args().to_string();
-        if msg.starts_with("Device::create_buffer")
-            || msg.starts_with("CommandEncoder::copy_buffer_to_buffer")
-            || msg == "Queue::write_buffer"
-        {
-            eprintln!("wgpu_event={msg}");
-        }
-        if msg == "Adapter::request_device" {
-            REQUESTS.fetch_add(1, SeqCst);
-        } else if let Some(index) = msg.strip_prefix("Queue::submit returned submit index ") {
-            SUBMIT.store(index.parse().unwrap(), SeqCst);
-        } else if msg.starts_with("ComputePass::dispatch ") {
-            DISPATCHES.fetch_add(1, SeqCst);
-        }
-    }
-    fn flush(&self) {}
-}
+static REFERENCE: Mutex<Option<References>> = Mutex::new(None);
 
 type Slice = (Buffer, u64, u64, usize);
 // Share the post-step destinations with the isolated test without exposing
@@ -47,14 +22,6 @@ static CONTROL: Mutex<Option<([Slice; 3], Vec<f32>)>> = Mutex::new(None);
 pub(super) struct Allocations {
     slices: [Slice; 3],
     observed: HashSet<usize>,
-}
-
-fn tensors(model: &Splats) -> [CubeTensor; 3] {
-    [
-        resolve_to_cube_float(model.transforms.val().inner()),
-        resolve_to_cube_float(model.sh_coeffs.val().inner()),
-        resolve_to_cube_float(model.raw_opacities.val().inner()),
-    ]
 }
 
 fn read(t: &CubeTensor) -> Vec<f32> {
@@ -94,7 +61,12 @@ pub(super) fn updated(before: Vec<f32>, model: &Splats, device: &CubeDevice) -> 
         "changed={changed}/56 max_delta={}",
         delta.into_iter().fold(0., f32::max)
     );
-    let slices = bindings(model, device);
+    let slices = bindings(tensors(model), device);
+    *REFERENCE.lock().unwrap() = Some(
+        [uvec2(32, 32), uvec2(17, 13), uvec2(65, 31)]
+            .map(|size| (size, reference(model, device, size)))
+            .into(),
+    );
     let observed = HashSet::from_iter(slices.iter().map(|s| s.3));
     assert_eq!(observed.len(), 3);
     assert_eq!(slices.each_ref().map(|s| s.2), [160, 48, 16]);
@@ -109,8 +81,8 @@ pub(super) fn updated(before: Vec<f32>, model: &Splats, device: &CubeDevice) -> 
     Allocations { slices, observed }
 }
 
-fn bindings(model: &Splats, device: &CubeDevice) -> [Slice; 3] {
-    tensors(model).map(|t| {
+fn bindings(input: [CubeTensor; 3], device: &CubeDevice) -> [Slice; 3] {
+    input.map(|t| {
         assert_eq!(t.device, *device);
         assert_eq!(t.client.service_id(), device.client().service_id());
         let allocation = t.handle.memory.clone().binding().id().value;
@@ -127,7 +99,7 @@ impl Allocations {
     pub(super) fn check(
         &mut self,
         model: &Splats,
-        input: &Splats,
+        input: [CubeTensor; 3],
         device: &CubeDevice,
         frame: FrameId,
     ) {
@@ -146,19 +118,29 @@ impl Allocations {
     }
 }
 
-pub(super) fn inspect(frame: FrameId, image: &CubeTensor, visible: u32) {
-    pollster::block_on(image.client.sync()).unwrap();
-    eprintln!(
-        "frame={} visible={visible} service={:?} image_bytes={}",
-        frame.0,
-        image.client.service_id(),
-        image.handle.size_in_used()
-    );
-    if frame.0 != 1 {
-        return;
+// Diagnostic-only differentiable oracle, before any display phases.
+fn reference(model: &Splats, device: &CubeDevice, size: glam::UVec2) -> Vec<[u8; 4]> {
+    let out = pollster::block_on(brush_render::bwd::render_splats(
+        model.clone(),
+        &camera(),
+        size,
+        Vec3::ZERO,
+    ));
+    assert_eq!(out.num_visible, 4);
+    assert_eq!(out.img.dims(), [size.y as usize, size.x as usize, 4]);
+    assert!(out.img.is_tracked());
+    if size == uvec2(SIDE, SIDE) {
+        let grads = out.img.clone().sum().backward();
+        let sh = model.sh_coeffs.val().grad(&grads).unwrap();
+        let norm: f32 = sh.abs().sum().into_scalar();
+        eprintln!("viewport SH gradient L1={norm}");
+        assert!(norm.is_finite() && norm > 0.);
     }
-    let rgba = read(image);
-    assert_eq!(rgba.len(), 32 * 32 * 4);
+    let image = resolve_to_cube_float(out.img.inner());
+    assert_eq!(&image.device, device);
+    assert_eq!(image.client.service_id(), device.client().service_id());
+    let rgba = read(&image);
+    assert_eq!(rgba.len(), (size.x * size.y * 4) as usize);
     let red: Vec<_> = rgba.iter().step_by(4).copied().collect();
     let min = red.iter().copied().fold(f32::INFINITY, f32::min);
     let max = red.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -168,9 +150,16 @@ pub(super) fn inspect(frame: FrameId, image: &CubeTensor, visible: u32) {
         .iter()
         .filter(|p| p[3] > 0.01)
         .count();
-    eprintln!("red_min={min} red_max={max} alpha_gt_0.01={covered} rgba={rgba:?}");
-    assert!(max - min > 0.1 && (1..1024).contains(&covered));
+    eprintln!(
+        "reference size={size:?} red_min={min} red_max={max} alpha_gt_0.01={covered} rgba={rgba:?}"
+    );
+    assert!(max - min > 0.1 && (1..rgba.len() / 4).contains(&covered));
     assert!(rgba.iter().all(|v| (0.0..=1.0001).contains(v)));
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p.map(|x| (x * 255.).round() as u8))
+        .collect()
 }
 
 // Observable in both the wgpu API log and the independent LLDB trace.
@@ -250,44 +239,8 @@ fn native_training() {
         assert!(result.success(), "isolated training probe failed");
         return;
     }
-    log::set_logger(&Trace).unwrap();
-    log::set_max_level(log::LevelFilter::Trace);
-    let source = pollster::block_on(Source::request(wgpu::Backends::METAL)).unwrap();
-    let handles = pollster::block_on(source.open()).unwrap();
-    assert_eq!(handles.adapter().get_info().backend, wgpu::Backend::Metal);
-    eprintln!(
-        "features={:?} storage_limit={}",
-        handles.device().features(),
-        handles
-            .device()
-            .limits()
-            .max_storage_buffers_per_shader_stage
-    );
-    // Mirror Studio's closed Existing setup. Keep the real renderer alive
-    // through training and viewport submissions, without opening a window.
-    let config = egui_wgpu::WgpuConfiguration {
-        wgpu_setup: egui_wgpu::WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting {
-            instance: handles.instance().clone(),
-            adapter: handles.adapter().clone(),
-            device: handles.device().clone(),
-            queue: handles.queue().clone(),
-        }),
-        ..Default::default()
-    };
-    let ui = pollster::block_on(egui_wgpu::RenderState::create(
-        &config,
-        handles.instance(),
-        None,
-        Default::default(),
-    ))
-    .unwrap();
-    assert_eq!(&ui.instance, handles.instance());
-    assert_eq!(&ui.adapter, handles.adapter());
-    assert_eq!(&ui.device, handles.device());
-    assert_eq!(&ui.queue, handles.queue());
-    handles.record("eframe RenderState Existing");
-    let gpu = Gpu::register(handles.clone()).unwrap();
-    let (mut engine, _preview) = crate::attach(gpu).unwrap();
+    let (handles, ui, gpu) = display::setup();
+    let (mut engine, preview) = crate::attach(gpu).unwrap();
     let device = engine.device().unwrap();
     handles.record("train");
     let mut request = RenderRequest {
@@ -333,11 +286,26 @@ fn native_training() {
         }),
         Err(EngineError::InvalidExtent)
     );
+    let reference = REFERENCE.lock().unwrap().take().unwrap();
     for id in 1..=6 {
+        let size = [uvec2(32, 32), uvec2(17, 13), uvec2(65, 31)][(id as usize - 1) % 3];
+        request.width = size.x.try_into().unwrap();
+        request.height = size.y.try_into().unwrap();
         transfer_phase(id);
         let start = DISPATCHES.load(SeqCst);
         let last = SUBMIT.load(SeqCst);
+        let screen = display::Screen::begin(&handles, id, "model", size, 1, id > 3);
         assert_eq!(engine.render(request).unwrap(), FrameId(id));
+        assert!(preview.take_frame(FrameId(id + 1)).is_none());
+        let image = preview.take_frame(FrameId(id)).unwrap();
+        assert!(preview.take_frame(FrameId(id)).is_none());
+        screen.sample(
+            &handles,
+            &ui,
+            display::Input::Direct(&image),
+            &reference[&size],
+        );
+        drop(image);
         handles.wait(None).unwrap();
         handles.record("viewport complete");
         let dispatches = DISPATCHES.load(SeqCst) - start;

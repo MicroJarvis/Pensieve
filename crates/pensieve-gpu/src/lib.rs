@@ -16,7 +16,7 @@ mod managed;
 pub use assets::{AssetError, AssetStatus};
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
-pub use managed::{AllocationError, Managed};
+pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 
 /// A factory with no constructor accepting external adapters or instances.
 pub struct Source {

@@ -5774,6 +5774,7 @@ dependencies = [
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-scene",
+ "pensieve-ui",
  "pensieve-viewport",
  "pollster 1.0.1",
  "serde_json",
@@ -5862,6 +5863,7 @@ dependencies = [
  "pensieve-brush",
  "pensieve-engine",
  "pensieve-gpu",
+ "pensieve-ui",
  "pollster 1.0.1",
 ]
 
@@ -5872,6 +5874,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui-wgpu",
+ "pensieve-viewport",
 ]
 
 [[package]]
@@ -5879,7 +5882,9 @@ name = "pensieve-viewport"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "pensieve-gpu",
  "pensieve-scene",
+ "wgpu",
 ]
 
 [[package]]

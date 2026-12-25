@@ -13,6 +13,7 @@ brush-dataset = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 
 [dependencies]
+pensieve-viewport = { path = "../pensieve-viewport" }
 pensieve-scene = { path = "../pensieve-scene" }
 pensieve-gpu.workspace = true
 serde_json.workspace = true
@@ -24,7 +25,7 @@ cubek.workspace = true
 glam.workspace = true
 
 [dev-dependencies]
-pensieve-viewport = { path = "../pensieve-viewport" }
+pensieve-ui = { path = "../pensieve-ui" }
 eframe.workspace = true
 wgpu.workspace = true
 naga.workspace = true
