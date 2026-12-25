@@ -186,29 +186,65 @@ def check_leases(run):
 
 
 def check_images(run, registered):
-    # User(0) is the separate startup chart. The three registered slot
-    # views outlive their last reader, including redraws of the same frame.
-    for image in sorted({sample[3] for sample in FRAMES}):
+    # Count every reference to the full packed ID (index and generation),
+    # including binds outside a UI pass. No later sample can stand in for one
+    # missing from its own step. User(0) is the separate startup chart.
+    binds = hits(run, "render_pass_set_bind_group")
+    require(hits(run, "render_pass_draw_indexed").count((6, 1, 0, 0, 0)) == len(FRAMES),
+            "unexpected sampled draw count")
+    for image, (group, view, texture) in registered.items():
         uses = [i for i, sample in enumerate(FRAMES) if sample[3] == image]
-        first, last = uses[0], uses[-1]
-        fid, gen, slot, _ = FRAMES[last]
-        group, view, texture = registered[image]
-        release = f"viewport notify generation={gen} event=Release({slot}, {fid})\n"
-        unreg = f"viewport unregister image=User({image})\n"
+        label = f"User({image}) {raw('BindGroup', group)}"
+        bind = f"hit render_pass_set_bind_group 1 {group} 0\n"
+        core = f"wgpu_event=Pass::set_bind_group 1 BindGroup with 'egui_user_image_{image}' label\n"
+        count = len(uses) if image else 1
+        require([b for b in binds if b[1] == group] == [(1, group, 0)] * count and
+                run.count(core) == count, f"unexpected bindings for {label}")
+
+        create = f"wgpu_event=Device::create_bind_group -> {raw('BindGroup', group)}\n"
+        app = f"viewport registered image=User({image}) "
+        first = f"step {uses[0]}" if image else "startup"
+        require(run.count(bind) == count and run.count(app) == 1,
+                f"malformed binding or registration for {label}")
+        prior = run[:run.index(bind)]
+        require(create in prior, f"{first} {label} bound before bind group creation")
+        require(app in prior, f"{first} {label} bound before application registration")
+        view_create = f"wgpu_event=Texture::create_view({texture}) -> {view}\n"
+        descriptor = one(rf"hit device_create_bind_group \d+ 2 0:4:{number(view)}:0:0 1:2:\d+:0:0", run)
+        creation = ["hit register_native_texture_with_sampler_options\n", descriptor + "\n", create, app]
+        ordered(prior, view_create, descriptor + "\n")
         drop = f"wgpu_event=BindGroup::drop {raw('BindGroup', group)}\n"
-        require(run.count(unreg) == 1 and run.count(drop) == 1,
-                f"missing or duplicate unregister or bind group drop for User({image})")
-        before, after = run.split(unreg)
-        require(release in before and drop in before,
-                f"unregister User({image}) before final release or bind group drop")
-        ordered(before, f"step begin {first}\n", f"viewport read generation={gen} slot={slot} ",
-                "hit register_native_texture_with_sampler_options\n",
-                f"wgpu_event=Device::create_bind_group -> {raw('BindGroup', group)}\n",
-                f"viewport registered image=User({image}) ", f"hit render_pass_set_bind_group 1 {group} 0\n",
-                f"step end {last} frame={fid} ", release, drop)
+        require(run.count(drop) == 1, f"missing or duplicate bind group drop for {label}")
+        if image:
+            fid, gen, slot, _ = FRAMES[uses[-1]]
+            release = f"viewport notify generation={gen} event=Release({slot}, {fid})\n"
+            unreg = f"viewport unregister image=User({image})\n"
+            require(run.count(unreg) == 1, f"missing or duplicate unregister for {label}")
+            before, after = run.split(unreg)
+            require(release in before and drop in before,
+                    f"unregister {label} before final release or bind group drop")
+            # Constrain each LLDB and core draw to its own step, even when
+            # two redraws share the same read lease after resize.
+            timeline = []
+            for step in uses:
+                timeline.append(f"step begin {step}\n")
+                if step == uses[0]:
+                    timeline.append(f"viewport read generation={gen} slot={slot} frame={FRAMES[step][0]}\n")
+                    timeline.extend(creation)
+                timeline.extend([bind + "hit render_pass_draw_indexed 6 1 0 0 0\n", core,
+                                 "wgpu_event=RenderPass::draw_indexed 6 1 0 0 0\n",
+                                 f"step end {step} frame={FRAMES[step][0]} "])
+            ordered(before, *timeline, release, drop)
+        else:
+            unreg = "egui unregister image=User(0) "
+            before, after = run.split(unreg)
+            ordered(before, *creation, bind, "hit render_pass_draw_indexed 30 1 0 0 0\n",
+                    core, "wgpu_event=RenderPass::draw_indexed 30 1 0 0 0\n", "step end 5 ", drop)
         retire = one(rf"viewport retire target=.*?id: {re.escape(texture)}, .*", run)
-        ordered(after, retire, f"wgpu_event=TextureView::drop {view}\n",
-                f"wgpu_event=Texture::destroy {texture}\n", f"wgpu_event=Texture::drop {texture}\n")
+        final = [f"wgpu_event=TextureView::drop {view}\n", f"wgpu_event=Texture::destroy {texture}\n",
+                 f"wgpu_event=Texture::drop {texture}\n"]
+        require(all(run.count(event) == 1 for event in final), f"missing or duplicate retirement for {label}")
+        ordered(after, retire, *final)
     require(run.count("\nviewport unregister ") == 3, "unexpected unregister")
 
 
@@ -303,12 +339,14 @@ def inspect(log, *, reupload=False):
     for image, group, view, tex in re.findall(
             rf"^viewport registered image=User\((\d+)\).*?id: ({GROUP}).*?id: ({VIEW}).*?id: ({TEXTURE}).*$",
             run, re.M):
+        require(group == raw("BindGroup", number(group)), f"invalid registered group {group}")
         entries = groups[number(group)]
-        require(views[view] == tex and entries[0] == (0, 4, number(view), 0, 0) and
+        require(len(entries) == 2 and views[view] == tex and entries[0] == (0, 4, number(view), 0, 0) and
                 entries[1][:2] == (1, 2), "egui registration mismatch")
         require(int(image) not in registered, "duplicate registration")
         registered[int(image)] = (number(group), view, tex)
-    require(set(registered) == {0, 1, 2, 3} and run.count("hit register_native_texture_with_sampler_options") == 4,
+    require(set(registered) == {0, 1, 2, 3} and run.count("hit register_native_texture_with_sampler_options") == 4
+            and run.count("\nviewport registered ") == 4,
             "registration count")
     _, _, chart, _, _, startup_ui = submissions(prefix)
     ordered(prefix, f"render begin {owner}\nhit queue_submit {queue} 1\n", f"{SUBMIT}{chart}\n",

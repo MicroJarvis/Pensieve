@@ -1,4 +1,5 @@
 """Black-box mutations of a real #114 capture. Never modify the input logs."""
+import json
 from pathlib import Path
 import re
 import shutil
@@ -145,6 +146,20 @@ def lifecycle(log):
         early = removed[:last] + unregister + removed[last:]
         yield f"early-unregister-{image}", early, ["unregister", f"User({image})"]
 
+
+def registration_controls(log):
+    # Keep subsequent valid samples, including both redraws after resize.
+    for image, first in ((1, 0), (3, 3)):
+        app = log.index(f"viewport registered image=User({image}) ")
+        create = log.rindex("hit register_native_texture_with_sampler_options\n", 0, app)
+        end = log.index("\n", app) + 1
+        after = log.index("\n", log.index(f"step end {first} ")) + 1
+        for label, start, reason in (("group", create, "before bind group creation"),
+                                     ("app", app, "before application registration")):
+            changed = log[:start] + log[end:after] + log[start:end] + log[after:]
+            yield f"late-{label}-{image}", changed, [f"step {first}", f"User({image})", reason]
+
+
 def binding_controls(log):
     for image in (1, 2, 3):
         token = f"viewport unregister image=User({image})\n"
@@ -191,6 +206,8 @@ def main(source, staging):
     checker = Path(__file__).with_name("check_viewport.py")
     log = (source / "capture.log").read_text()
     cases = [*regressions(log), *additional(log), *lifecycle(log), *binding_controls(log)]
+    cases.extend(registration_controls(log))
+    cases.append(("repeated-sampling", log, []))
     if staging:
         cases.extend(real_staging(source))
     # A bad final control must suppress success for all cases, even capture.
@@ -209,6 +226,13 @@ def main(source, staging):
             require(result.returncode == 0 and not result.stderr and
                     b"PASS capture samples=6 relay_bytes=0 reupload_bytes=[0, 0, 0, 0, 0, 0]" in result.stdout,
                     f"false positive for {name}")
+            if name == "repeated-sampling":
+                rows = [json.loads(line) for line in (dest / "capture.jsonl").read_text().splitlines()]
+                require([row["image"] for row in rows] == [1, 2, 1, 3, 3, 3], "missing repeated sample")
+                for image in (1, 3):
+                    resources = {(row["ui_group"], row["sample_view"], row["sample_texture"])
+                                 for row in rows if row["image"] == image}
+                    require(len(resources) == 1, f"changed resources for User({image})")
     print(f"PASS {len(cases)} viewport mutations")
 
 
