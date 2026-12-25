@@ -36,7 +36,9 @@ pub mod camera;
 pub mod reconstruction;
 use camera::Camera;
 mod instance;
+mod masks;
 pub use instance::{InstanceState, LocalTransform};
+pub use masks::{EditMasks, Mask, MaskError};
 pub use pensieve_core::{AnimationId, AssetId, DatasetId, SceneId, SceneNodeId, TrainingRunId};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

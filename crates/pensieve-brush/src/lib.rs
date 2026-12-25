@@ -101,6 +101,8 @@ impl RenderEngine for BrushBackend {
     }
 }
 
+mod splats;
+pub use splats::SplatFields;
 mod camera;
 pub use camera::{CameraConversionError, RenderCamera};
 mod compute;

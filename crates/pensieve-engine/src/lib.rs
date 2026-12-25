@@ -3,6 +3,9 @@
 
 use std::num::NonZeroU32;
 
+mod gaussians;
+pub use gaussians::{Gaussian, LayoutError, PackedGaussians};
+
 /// Logical identity of the device already bound to the session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceId(pub u64);

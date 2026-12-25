@@ -1,5 +1,19 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E1-S3 连续布局与编辑侧表（#109）
+
+基线 `425d0202672ca7d1803701f780cf83018e789d1f`。复核 engine、brush、scene 的[参数与位图契约](architecture.md#p1-e1-s3-连续参数与位图109)、三个模块入口和自建测试，更新工作区输入摘要。锁、依赖、两种构建的树与单元、#97 训练源码和全部既有样本保持不变。事项 173 的本机合成范围不变，LPIPS 禁用，含权重构建禁止外发、打包、安装与再分发。
+
+按下方准入和隔离步骤通过后，可在对应配置重放专项测试。主机端用独立列参考和布尔数组检查每次编辑。macOS 测试在独立进程将合成参数交给真实 `Splats::from_raw`，逐位核对三块张量，并在 Metal 调用 `read_quat_unorm` 验证四个分量。仅在已有 `SHADER_INT64` 的内部构建额外核对 Burn 切片访问器。测试只读写合成数据，不执行训练步骤。
+
+```sh
+cargo test --workspace --offline --locked --target aarch64-apple-darwin \
+  --lib -- splats::tests masks::tests gaussians::tests --nocapture
+cargo test --workspace --offline --locked --target aarch64-apple-darwin \
+  --target-dir target/internal-training --features pensieve-brush/internal-training \
+  --lib -- splats::tests masks::tests gaussians::tests --nocapture
+```
+
 ## P0-E4-S3 Studio 实机裁决（#106）
 
 基线 `0e183cb114b3aa93b685287abf4d74c9717b7816`。沿用事项 173 的本机合成许可边界及 [#105](yield-scheduling.md) 数据。`synthetic-97` 的 32² 梯度目标与相机移入 training/synthetic.rs，`synthetic-105` 的模型、训练及轨迹移入 benchmarks/million.rs。两者逐文件锁定，原 #97 对外引擎仍只接受一步。锁文件与[署名清单](attribution/packages.jsonl)只多一条本地测试对已锁定 objc2-foundation 0.3.2 的依赖，读取 NSProcessInfo 单调时间。两棵带 dev 的树都只多这条边。外部包、特性、普通树、默认单元及内部 check 单元未变。内部 all、test、clippy 各多一个私有 verdict 测试单元，分别为 693、692、693。核对方法见[复验记录](p0-verdict.md)。
