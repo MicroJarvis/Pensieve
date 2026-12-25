@@ -79,7 +79,7 @@ python3 -B benchmarks/test_verdict.py "$out"
 
 ## 2026-12-25 本机记录
 
-M5 Max 40 核 GPU、64 GiB 统一内存、Metal 4、macOS 27.3 (26C62)，wgpu 的 driver_info 为空，独立驱动版本缺失，平台组复测时继续锁定系统构建号并检查驱动信息。默认及内部两种配置的七组检查和控制通过。全目标测试分别 122、124 项通过，按设计忽略 2、3 项，文档测试各 9 项通过。#105 修复计数类型检查后重跑 12 个进程，8 项控制通过，复算逐字节相同。工作区 14/14 包继承 unsafe_code forbid，engine 零依赖，只有 pensieve-brush 直接依赖 Brush。准入输入 SHA-256 为 `70770abf7a373b7f06457743085aed8ba27988978fbc3d6fbf1905a0c114943c`。上述回归日志在本树 `target/p0/final-gates` 和 `target/yield-9t07ns88`，离屏记录不计入实机 FPS。
+M5 Max 40 核 GPU、64 GiB 统一内存、Metal 4、macOS 27.3 (26C62)，wgpu 的 driver_info 为空，独立驱动版本缺失，平台组复测时继续锁定系统构建号并检查驱动信息。默认及内部两种配置的七组检查和控制通过。按 serial.stdout 中无过滤的顶层测试结果计，全目标分别 117、118 项通过，忽略 2、3 项。若包含子进程重复执行的测试，则分别通过 122、124 次。文档测试各 9 项通过。内部训练调试链接有 ld 警告，__eh_frame 超过 16 MiB，异常展开可能变慢。两套 Clippy -D warnings 均通过。由构建组在获准发布构建后复查链接和异常路径。#105 修复计数类型检查后重跑 12 个进程，8 项控制通过，复算逐字节相同。工作区 14/14 包继承 unsafe_code forbid，engine 零依赖，只有 pensieve-brush 直接依赖 Brush。准入输入 SHA-256 为 `70770abf7a373b7f06457743085aed8ba27988978fbc3d6fbf1905a0c114943c`。上述回归日志在本树 `target/p0/final-gates` 和 `target/yield-9t07ns88`，离屏记录不计入实机 FPS。
 
 ### 独立压力诊断
 
