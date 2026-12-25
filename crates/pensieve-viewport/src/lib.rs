@@ -198,3 +198,6 @@ mod tests;
 
 mod model;
 pub use model::ModelRequest;
+
+mod navigation;
+pub use navigation::Navigation;

@@ -1,7 +1,8 @@
-use glam::{DQuat, DVec2, DVec3, UVec2};
+use crate::Navigation;
+use glam::DVec3;
 use pensieve_scene::{
     AssetId, NodeKind, Project, SceneNodeId,
-    camera::{Camera, CameraError, ClipPlanes, Distortion, Intrinsics, Pose},
+    camera::{Camera, CameraError},
 };
 
 /// Physical pixels. Hidden instances still request a new cleared attachment.
@@ -9,6 +10,7 @@ use pensieve_scene::{
 pub struct ModelRequest {
     asset: Option<AssetId>,
     size: [u32; 2],
+    navigation: Navigation,
 }
 
 impl ModelRequest {
@@ -22,6 +24,7 @@ impl ModelRequest {
         Some(Self {
             asset: project.instance(node).ok()?.visible.then_some(asset),
             size,
+            navigation: Navigation::default(),
         })
     }
     pub fn asset(self) -> Option<AssetId> {
@@ -30,22 +33,18 @@ impl ModelRequest {
     pub fn size(self) -> [u32; 2] {
         self.size
     }
-    /// Identity axes, fit the bounds with a margin along the shorter edge.
-    /// Changing aspect therefore preserves depth order and square pixels.
+    pub fn with_navigation(mut self, navigation: Navigation) -> Self {
+        if self.asset.is_some() {
+            self.navigation = navigation;
+        }
+        self
+    }
+
+    pub fn navigation(self) -> Navigation {
+        self.navigation
+    }
+
     pub fn camera(self, min: DVec3, max: DVec3) -> Result<Camera, CameraError> {
-        let size = UVec2::from(self.size);
-        let center = (min + max) * 0.5;
-        let radius = (max - min).max_element() * 0.5;
-        let distance = radius * 4.;
-        Ok(Camera {
-            pose: Pose::new(DQuat::IDENTITY, DVec3::Z * distance - center)?,
-            intrinsics: Intrinsics::new(
-                size,
-                DVec2::splat(size.min_element() as f64),
-                size.as_dvec2() * 0.5,
-                Distortion::None,
-            )?,
-            clip: ClipPlanes::new(radius, 8. * radius)?,
-        })
+        self.navigation.camera(self.size, Some((min, max)))
     }
 }

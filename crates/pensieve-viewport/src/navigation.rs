@@ -1,0 +1,175 @@
+//! Scene-relative orbit rig. The pivot and eye separation are measured in
+//! model radii, so input never needs to wait for an asset or query the GPU.
+use glam::{DQuat, DVec2, DVec3, UVec2};
+use pensieve_scene::camera::{Camera, CameraError, ClipPlanes, Distortion, Intrinsics, Pose};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Navigation {
+    yaw: f64,
+    pitch: f64,
+    pivot: DVec3,
+    distance: f64,
+}
+
+// All fields are private and only finite values are stored.
+impl Eq for Navigation {}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        Self {
+            yaw: 0.,
+            pitch: 0.,
+            pivot: DVec3::ZERO,
+            distance: 4.,
+        }
+    }
+}
+
+impl Navigation {
+    fn orientation(self) -> DQuat {
+        DQuat::from_rotation_y(self.yaw) * DQuat::from_rotation_x(self.pitch)
+    }
+
+    /// Radians about world Y, then local X. No look-at cross product at a pole.
+    pub fn orbit(&mut self, yaw: f64, pitch: f64) {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        if yaw.is_finite() && pitch.is_finite() {
+            self.yaw = (self.yaw + yaw) % TAU;
+            self.pitch = (self.pitch + pitch).clamp(-FRAC_PI_2, FRAC_PI_2);
+        }
+    }
+
+    /// Drag the image by fractions of the short side at the pivot depth.
+    pub fn pan(&mut self, x: f64, y: f64) {
+        self.translate(-DVec3::new(x, y, 0.) * self.distance);
+    }
+
+    /// Translate eye and pivot together in local axes, one eye distance/s.
+    pub fn fly(&mut self, right: f64, forward: f64, seconds: f64) {
+        if let Some(dir) = DVec3::new(right, 0., forward).try_normalize() {
+            self.translate(dir * self.distance * seconds);
+        }
+    }
+
+    fn translate(&mut self, delta: DVec3) {
+        let next = self.pivot + self.orientation() * delta;
+        if next.is_finite() && next.abs().max_element() <= 1e6 {
+            self.pivot = next;
+        }
+    }
+
+    /// Positive stops halve the distance. Bound it before building the pose.
+    pub fn zoom(&mut self, stops: f64) {
+        if stops.is_finite() {
+            self.distance = (self.distance * (-stops).exp2()).clamp(1e-5, 1e5);
+        }
+    }
+
+    /// Fit the current model without changing the viewing direction.
+    pub fn focus(&mut self) {
+        self.pivot = DVec3::ZERO;
+        self.distance = Self::default().distance;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Physical pinhole calibration and #113 world-to-camera pose. An empty
+    /// scene or a single position uses a unit radius.
+    pub fn camera(
+        self,
+        size: [u32; 2],
+        bounds: Option<(DVec3, DVec3)>,
+    ) -> Result<Camera, CameraError> {
+        let size = UVec2::from(size);
+        let (min, max) = bounds.unwrap_or_default();
+        let center = (min + max) * 0.5;
+        let radius = (max - min).max_element() * 0.5;
+        let radius = if radius == 0. { 1. } else { radius };
+        let rotation = self.orientation().conjugate();
+        let pivot = center + self.pivot * radius;
+        let distance = self.distance * radius;
+        Ok(Camera {
+            pose: Pose::new(rotation, DVec3::Z * distance - rotation * pivot)?,
+            intrinsics: Intrinsics::new(
+                size,
+                DVec2::splat(size.min_element() as f64),
+                size.as_dvec2() * 0.5,
+                Distortion::None,
+            )?,
+            clip: ClipPlanes::new(
+                distance * 0.25,
+                distance + (4. + self.pivot.length()) * radius,
+            )?,
+        })
+    }
+
+    /// World axes projected into screen coordinates for the UI overlay.
+    pub fn axes(self) -> [[f32; 2]; 3] {
+        [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| {
+            (self.orientation().conjugate() * axis)
+                .truncate()
+                .as_vec2()
+                .to_array()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{DMat4, DVec4};
+
+    #[test]
+    fn navigation_empty_and_extreme_distance_recover() {
+        for bounds in [
+            None,
+            Some((DVec3::ONE, DVec3::ONE)),
+            Some((-DVec3::ONE, DVec3::ONE)),
+        ] {
+            let mut view = Navigation::default();
+            let size = [640, 480];
+            let home = view.camera(size, bounds).unwrap();
+            for stops in [1e6, 1e6, -1e6, 1e6] {
+                view.zoom(stops);
+                view.orbit(1.3, stops);
+                view.pan(0.25, -0.125);
+                view.fly(1., 1., 0.01);
+                let camera = view.camera(size, bounds).unwrap();
+                let matrix = DMat4::from(camera.pose.world_to_camera());
+                let inverse = DMat4::from(camera.pose.camera_to_world());
+                assert!(matrix.is_finite() && inverse.is_finite());
+                assert!((matrix.determinant() - 1.).abs() < 1e-12);
+                assert!((matrix * inverse).abs_diff_eq(DMat4::IDENTITY, 1e-8));
+                let near = camera.clip.near();
+                let far = camera.clip.far();
+                let z = far / (far - near);
+                let k = camera.intrinsics;
+                let scale = 2. * k.focal() / k.size().as_dvec2();
+                let projection = DMat4::from_cols(
+                    DVec4::X * scale.x,
+                    -DVec4::Y * scale.y,
+                    DVec4::new(0., 0., z, 1.),
+                    -DVec4::Z * near * z,
+                );
+                assert!(projection.is_finite() && projection.inverse().is_finite());
+                assert!(projection.determinant().abs() > 1e-8);
+                println!(
+                    "bounds={bounds:?} near={near} far={far} det={} projection_det={}",
+                    matrix.determinant(),
+                    projection.determinant()
+                );
+            }
+            let previous = view;
+            view.pan(f64::INFINITY, 0.);
+            view.orbit(f64::NAN, 1.);
+            view.zoom(f64::NAN);
+            assert_eq!(view, previous);
+            view.focus();
+            assert_eq!(view.camera(size, bounds).unwrap().clip, home.clip);
+            view.reset();
+            assert_eq!(view.camera(size, bounds).unwrap(), home);
+        }
+    }
+}

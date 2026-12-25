@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E3-S2 自由视角导航（#115）
+
+相对 `0c76ca1951ef1657111ad8fb208fbbaec003c894`，工作区输入从 127 项增至 130 项。变更限视口、UI、Studio、Brush 适配器和合成测试。只更新 inputs_sha256，锁、清单、两种构建的依赖树与编译单元、上游源码和样本策略保持不变。见[操作、限制和复验命令](free-camera.md)。
+
 ## P1-E3-S1 单模型视口（#114）
 
 相对 `45a4f3ca0583f941e1160d573ed0b903f8cfb223`，更新工作区输入、锁摘要、默认和内部的普通树及含 dev 的树。[归属清单](attribution/packages.jsonl)仅变更 application 和 Studio 两项本地清单摘要及它们对 viewport 的直接依赖。外部包、特性、编译单元、Brush 修订、训练样本和许可边界保持原样。默认禁止 brush-train、lpips 及已知权重。含权重路径仅限事项 173 本机合成验证，`lpips_loss_weight=0.0`，禁止加载权重、外发、打包、安装和再分发。[复验命令与证据](single-model-viewport.md)区分仅默认构建的视口诊断、独立负控和显式双构建回归。

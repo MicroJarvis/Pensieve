@@ -235,7 +235,10 @@ fn main() -> eframe::Result {
         return Ok(());
     };
     #[cfg(debug_assertions)]
-    if matches!(mode.as_str(), "viewport" | "capture" | "relay" | "window") {
+    if matches!(
+        mode.as_str(),
+        "viewport" | "navigation" | "capture" | "relay" | "window"
+    ) {
         return viewport::run(&mode);
     }
     if mode == "load" {

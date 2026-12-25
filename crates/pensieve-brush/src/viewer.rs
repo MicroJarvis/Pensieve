@@ -93,7 +93,7 @@ impl BrushViewer {
         frames.render(gpu, request.size(), id, |image| {
             if let Some(asset) = request.asset() {
                 gpu.encode_asset(asset, |model: &Model| {
-                    model.encode(&self.device, request, image)
+                    model.encode(&self.device, request, image, gpu)
                 })
             } else {
                 draw(image, None)
@@ -180,7 +180,7 @@ impl PlyStorage for Model {
     }
 
     fn finish(&self, model: &PackedGaussians) -> Result<(), AssetError> {
-        // The viewer's fixed +Z pose keeps this order valid across resizes.
+        // Keep the initial +Z order for resizes and resets.
         // Never permute parameters or stable point IDs.
         let rows = model.transforms().as_chunks::<10>().0;
         let mut min = DVec3::splat(f64::INFINITY);
@@ -221,10 +221,46 @@ impl Model {
         device: &CubeDevice,
         request: ModelRequest,
         image: &NativeImage,
+        gpu: &Gpu,
     ) -> Result<CommandBuffer, Failure> {
         let order = self.order.get().ok_or("unfinished asset")?;
         let size = UVec2::from(request.size());
-        let camera = RenderCamera::try_from(request.camera(order.min, order.max)?)?.raw;
+        let scene = request.camera(order.min, order.max)?;
+        let camera = RenderCamera::try_from(scene)?.raw;
+        // project_visible expects pre-culled, depth-ordered indices. Keep the
+        // fit order immutable and only stream indices for a moving camera.
+        let (indices, visible, charge) = if request.navigation() == Default::default() {
+            (order.indices.clone(), self.n as u32, None)
+        } else {
+            let store = gpu.asset_store();
+            let host = store
+                .get(request.asset().ok_or("hidden asset")?)
+                .ok_or("missing asset")?;
+            let rows = host.points().parameters().transforms().as_chunks::<10>().0;
+            let _scratch = store.cpu_ledger().reserve(self.n as u64 * 4)?;
+            let view = scene.pose.world_to_camera();
+            let forward = view.matrix3.row(2);
+            let depth = |id: u32| {
+                let row = rows[id as usize];
+                forward.dot(DVec3::new(row[0].into(), row[1].into(), row[2].into()))
+                    + view.translation.z
+            };
+            let mut ids = Vec::with_capacity(self.n);
+            ids.extend((0..self.n as u32).filter(|&i| scene.clip.ndc_depth(depth(i)).is_some()));
+            if ids.is_empty() {
+                return draw(image, None);
+            }
+            ids.sort_unstable_by(|&a, &b| depth(b).total_cmp(&depth(a)).then(a.cmp(&b)));
+            let charge = Gpu::global_ledger()
+                .unwrap()
+                .reserve(ids.len() as u64 * 4)?;
+            let uint = serde_json::from_str(r#""U32""#)?;
+            (
+                create_tensor_from_slice(&ids, device, uint),
+                ids.len() as u32,
+                Some(charge.commit()),
+            )
+        };
         let pinhole = camera.build_pinhole_params(size);
         let degree = self.k.isqrt() as u32 - 1;
         let n = self.n as u32;
@@ -243,7 +279,7 @@ impl Model {
             tile_bounds: calc_tile_bounds(size).into(),
             sh_degree: degree,
             total_splats: n,
-            num_visible: n,
+            num_visible: visible,
             log_scale_offset: 0.,
         };
         let client = device.client();
@@ -251,7 +287,7 @@ impl Model {
             return Err("unexpected model device".into());
         }
         let [transforms, sh, opacity] = self.params.clone();
-        let groups = n.div_ceil(project_visible::WG_SIZE);
+        let groups = visible.div_ceil(project_visible::WG_SIZE);
         let limit = image.device().limits().max_compute_workgroups_per_dimension;
         let y = groups.div_ceil(limit);
         project_visible::project_visible_kernel::launch(
@@ -262,7 +298,7 @@ impl Model {
             sh.into_tensor_arg(),
             opacity.clone().into_tensor_arg(),
             opacity.into_tensor_arg(),
-            order.indices.clone().into_tensor_arg(),
+            indices.into_tensor_arg(),
             self.inverse.clone().into_tensor_arg(),
             self.projected.clone().into_tensor_arg(),
             uniforms.to_launch_object(),
@@ -277,9 +313,9 @@ impl Model {
             client.get_resource::<WgpuServer<AutoCompiler>>(self.projected.handle.clone())?;
         let command = draw(
             image,
-            Some((binding(lease.resource(), 0, 36 * u64::from(n))?, n)),
+            Some((binding(lease.resource(), 0, 36 * u64::from(n))?, visible)),
         )?;
-        command.on_submitted_work_done(move || drop(lease));
+        command.on_submitted_work_done(move || drop((lease, charge)));
         Ok(command)
     }
 }

@@ -56,12 +56,19 @@ fn fixture() -> Arc<File> {
 
 // Independent f64 pinhole Jacobian, closed-form covariance and SH0. No
 // production scene/camera, Brush projection or loaded model as reference.
-fn reference(w: usize, h: usize, x: usize, y: usize, visible: bool) -> [u8; 4] {
+fn reference(w: usize, h: usize, x: usize, y: usize, visible: bool, reverse: bool) -> [u8; 4] {
     let mut rgb = [0.; 3];
     if visible {
         let f = w.min(h) as f64;
-        for i in [3, 4, 0, 2, 1] {
+        // At 180 degrees around Y both the X coordinate and depth reverse.
+        let order = if reverse {
+            [1, 0, 2, 4, 3]
+        } else {
+            [3, 4, 0, 2, 1]
+        };
+        for i in order {
             let [px, py, z, r, g, b, o] = ROWS[i].map(f64::from);
+            let (px, z) = if reverse { (-px, -z) } else { (px, z) };
             let z = z + 4.;
             let u = px / z;
             let v = py / z;
@@ -93,6 +100,7 @@ fn read(
     ppp: f32,
     visible: bool,
     axes: bool,
+    reverse: bool,
 ) -> Vec<[u8; 4]> {
     let w = (rect.width() * ppp).round() as usize;
     let height = (rect.height() * ppp).round() as usize;
@@ -130,7 +138,7 @@ fn read(
             if target.format() == TextureFormat::Bgra8Unorm {
                 actual.swap(0, 2);
             }
-            let expected = reference(w, height, x, y, visible);
+            let expected = reference(w, height, x, y, visible, reverse);
             if !axes {
                 for i in 0..4 {
                     worst[i] = worst[i].max(actual[i].abs_diff(expected[i]));
@@ -303,7 +311,7 @@ impl Screen {
 }
 
 fn offscreen(mode: &str) -> eframe::Result {
-    let capture = mode != "viewport";
+    let capture = !matches!(mode, "viewport" | "navigation");
     log::set_logger(if capture { &Trace(true) } else { &Trace(false) }).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
     let (h, _) = setup("positive");
@@ -437,7 +445,7 @@ fn offscreen(mode: &str) -> eframe::Result {
                 );
                 if !capture {
                     eprintln!("diagnostic begin");
-                    let pixels = read(&h, &texture, rect, screen.ppp, step != 1, step == 4);
+                    let pixels = read(&h, &texture, rect, screen.ppp, step != 1, step == 4, false);
                     let now = snapshot(&native.app);
                     eprintln!("diagnostic {now}");
                     assert_eq!(&now, baseline.get_or_insert(now.clone()));
@@ -459,6 +467,45 @@ fn offscreen(mode: &str) -> eframe::Result {
                 break;
             }
             assert!(retry < 2, "missing Studio sample");
+        }
+    }
+    if mode == "navigation" {
+        // Input goes through the real Studio path. Sample the preceding frame
+        // during production and the new image after its completion callback.
+        let rect = native.app.sampled.unwrap().0;
+        let start = rect.min + egui::vec2(50., 100.);
+        let end = start + egui::vec2(rect.height(), 0.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        for (step, id, reverse) in [(0, 4, false), (1, 5, true), (2, 5, true), (3, 6, false)] {
+            let mut input = screen.input();
+            match step {
+                0 => input.events.extend([
+                    button(start, true),
+                    egui::Event::PointerMoved(end),
+                    button(end, false),
+                ]),
+                2 => press(&mut input, egui::Key::Home),
+                _ => {}
+            }
+            native.raw_input_hook(&screen.ctx, &mut input);
+            let output = screen.ctx.run_ui(input, |ui| native.ui(ui, &mut frame));
+            let texture = screen.paint(output, &frame, &h, false, false);
+            let (_, frame_id, generation, slot) = native.app.sampled.expect("continuous sampling");
+            assert_eq!((frame_id, generation, slot), (id, 2, (id % 2) as usize));
+            let pixels = read(&h, &texture, rect, screen.ppp, true, false, reverse);
+            let changed = pixels.iter().zip(&original).filter(|(a, b)| a != b).count();
+            eprintln!("navigation frame={id} reverse={reverse} changed={changed}");
+            assert!(if reverse {
+                changed > 1000
+            } else {
+                changed == 0
+            });
+            assert_eq!(&snapshot(&native.app), baseline.as_ref().unwrap());
         }
     }
     drop(native);
@@ -530,7 +577,7 @@ impl App for Window {
         let h = &self.studio.owner;
         let target = self.screen.paint(output, frame, h, false, false);
         eprintln!("window step={step} points={size:?} ppp={ppp} sample={sample:?}");
-        let pixels = read(h, &target, sample.0, ppp, step != 1, false);
+        let pixels = read(h, &target, sample.0, ppp, step != 1, false, false);
         match step {
             0 => {
                 self.first = Some(pixels);

@@ -263,6 +263,10 @@ let v = assets.import(Import::Reimport(v), replacement, &BrushPly)?;
 
 Studio 为 #112 的同一资产表装配 Brush 存储。后台批次直接写入常驻的变换、SH 和 logit 三段，发布后由 [Viewer](../crates/pensieve-application/src/viewer.rs) 建立活动实例。[ModelRequest](../crates/pensieve-viewport/src/model.rs) 携带可见资产和物理尺寸，隐藏走清屏，方向标记只在 UI 叠加。[BrushViewer](../crates/pensieve-brush/src/viewer.rs) 使用 #113 相机和真实 Brush 投影，在 #99 双缓冲上绘制。每次 egui 采样均由提交完成回调持有读租约。操作、附加计费、参考画面和传输复验见[单模型视口](single-model-viewport.md)。
 
+#### P1-E3-S2 自由视角导航（#115）
+
+[导航控制](free-camera.md)由 UI 按逻辑点处理输入，viewport 按包围盒与物理画幅生成 #113 相机。Studio 将视角随 ModelRequest 交给 Brush，非默认视角追加深度裁剪和索引排序。常驻参数、双缓冲和提交完成租约沿用 #114。
+
 ## 5. 训练与实时渲染协同
 
 ```mermaid

@@ -60,6 +60,8 @@ pub(crate) struct Studio {
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
     guides: bool,
+    controls: pensieve_ui::CameraControls,
+    active: Option<AssetId>,
     #[cfg(test)]
     pub(crate) sampled: Option<(egui::Rect, u64, u64, usize)>,
     preview: Preview,
@@ -95,6 +97,8 @@ impl Studio {
             pending: Default::default(),
             viewport: Default::default(),
             guides: false,
+            controls: Default::default(),
+            active: None,
             #[cfg(test)]
             sampled: None,
             preview,
@@ -267,6 +271,9 @@ impl eframe::App for Studio {
                     self.error = Some(e.to_string());
                 }
                 ui.checkbox(&mut self.guides, "Axes (G)");
+                ui.label("Navigation").on_hover_text(
+                    "Left drag to orbit, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop.",
+                );
                 if ui.input(|i| i.key_pressed(egui::Key::G)) {
                     self.guides = !self.guides;
                 }
@@ -275,6 +282,7 @@ impl eframe::App for Studio {
             let rect = ui.available_rect_before_wrap();
             let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
             let Some(request) = self.viewer.request(size) else {
+                self.controls.cancel();
                 self.viewport.suspend();
                 return;
             };
@@ -284,8 +292,23 @@ impl eframe::App for Studio {
             );
             let rect =
                 egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
-            let frame = match self.viewport.update(&self.viewer, &self.brush, request) {
-                Ok(Some(frame)) => frame,
+            let request = if let Some(asset) = request.asset() {
+                if self.active.replace(asset) != Some(asset) {
+                    self.controls = Default::default();
+                }
+                request.with_navigation(self.controls.update(ui.ctx(), rect))
+            } else {
+                self.controls.cancel();
+                request
+            };
+            let (frame, displayed) = match self.viewport.update(&self.viewer, &self.brush, request)
+            {
+                Ok(Some(sample)) => {
+                    if sample.1 != request {
+                        ui.ctx().request_repaint();
+                    }
+                    sample
+                }
                 Ok(None) => {
                     ui.ctx().request_repaint();
                     return;
@@ -310,9 +333,18 @@ impl eframe::App for Studio {
             );
             if self.guides {
                 let origin = rect.left_top() + egui::vec2(20., 20.);
-                painter.arrow(origin, egui::vec2(35., 0.), (2., egui::Color32::RED));
-                painter.arrow(origin, egui::vec2(0., 35.), (2., egui::Color32::GREEN));
-                painter.circle_filled(origin, 3., egui::Color32::LIGHT_BLUE);
+                for ([x, y], color) in displayed.navigation().axes().into_iter().zip([
+                    egui::Color32::RED,
+                    egui::Color32::GREEN,
+                    egui::Color32::LIGHT_BLUE,
+                ]) {
+                    let delta = egui::vec2(x, y) * 35.;
+                    if delta.length() < 3. {
+                        painter.circle_filled(origin, 3., color);
+                    } else {
+                        painter.arrow(origin, delta, (2., color));
+                    }
+                }
             }
             (rect, image, Some(frame))
         } else {
@@ -462,6 +494,8 @@ impl egui_wgpu::CallbackTrait for Completion {
     }
 }
 
+type Sample = (Arc<ReadFrame>, ModelRequest);
+
 #[derive(Default)]
 struct Viewport {
     frames: DoubleBuffer,
@@ -482,11 +516,11 @@ impl Viewport {
         viewer: &Viewer,
         brush: &BrushViewer,
         request: ModelRequest,
-    ) -> Result<Option<Arc<ReadFrame>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<Sample>, Box<dyn std::error::Error + Send + Sync>> {
         let gpu = viewer.gpu();
         gpu.handles().device().poll(wgpu::PollType::Poll)?;
         // At most one outstanding producer. Coalesce changes while the old
-        // submission or reader is in flight. Never display a stale result.
+        // submission or reader is in flight.
         if self.last.is_some() && self.shown.is_none() {
             let Some(frame) = self.frames.take(Some(self.id)) else {
                 return Ok(None);
@@ -496,10 +530,15 @@ impl Viewport {
         if self.last != Some(request) {
             let id = self.id.checked_add(1).ok_or("frame overflow")?;
             brush.render(gpu, &mut self.frames, id, request)?;
-            self.shown = None;
+            let completed = self.shown.take().zip(self.last);
             self.last = Some(request);
             self.id = id;
+            // During a continuous gesture show the last completed camera
+            // while producing its successor. Never cross a scene/size change.
+            return Ok(completed.filter(|(_, previous)| {
+                previous.asset() == request.asset() && previous.size() == request.size()
+            }));
         }
-        Ok(self.shown.clone())
+        Ok(self.shown.clone().zip(self.last))
     }
 }

@@ -60,7 +60,7 @@ def control_build(out, case):
     viewer = "crates/pensieve-brush/src/viewer.rs"
     before = (root / viewer).read_text()
     if case == "reupload":
-        call = "model.encode(&self.device, request, image)"
+        call = "model.encode(&self.device, request, image, gpu)"
         require(before.count(call) == 1, "review control injection site")
         after = before.replace(call, """let host = gpu.asset_store().get(asset).unwrap();
                     let p = host.points().parameters();
