@@ -152,9 +152,10 @@ def brush_documents(root, blobs):
     notice = f"""Pensieve attribution for Brush 1.0.0 (Apache-2.0)
 Arthur Brussee and the Brush contributors
 https://github.com/ArthurBrussee/brush/tree/{BRUSH_REV}
-Default: brush-cube, brush-render, brush-scan, brush-sort
-Local synthetic validation adds: brush-async, brush-dataset, brush-loss,
-brush-serde, brush-serde-macros, brush-train, brush-vfs, colmap-reader, lpips, rrfd
+Default: brush-async, brush-cube, brush-render, brush-scan, brush-serde,
+brush-serde-macros, brush-sort
+Local synthetic validation adds: brush-dataset, brush-loss, brush-train,
+brush-vfs, colmap-reader, lpips, rrfd
 The code license does not establish rights to bundled weights.
 
 No separate upstream NOTICE at this revision. Preserve the following credits.
@@ -171,7 +172,8 @@ From crates/brush-render/src/kernels/sh.rs and camera.rs
     changes = f"""Pensieve integration changes relative to Brush {BRUSH_REV}
 
 No upstream Brush files modified. No maintenance patches (docs/brush-maintenance.toml).
-Pensieve uses brush-cube and brush-render with transitive brush-scan and brush-sort.
+Pensieve uses brush-cube, brush-render and brush-serde with transitive
+brush-async, brush-scan, brush-serde-macros and brush-sort.
 Cargo.toml pins the upstream wgpu/naga and CubeCL patch branches to their locked
 commits. Cargo.lock fixes the transitive Burn main branch. These are dependency
 selections in Pensieve. The engine port, adapter and shared-device integration

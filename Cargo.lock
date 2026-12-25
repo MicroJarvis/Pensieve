@@ -5763,6 +5763,7 @@ dependencies = [
  "brush-cube",
  "brush-dataset",
  "brush-render",
+ "brush-serde",
  "brush-train",
  "cubecl",
  "cubek",
@@ -5775,6 +5776,7 @@ dependencies = [
  "pensieve-application",
  "pensieve-engine",
  "pensieve-gpu",
+ "pensieve-io",
  "pensieve-scene",
  "pensieve-ui",
  "pensieve-viewport",
@@ -5815,6 +5817,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "image",
+ "pensieve-engine",
  "pensieve-reconstruction",
  "pensieve-scene",
  "pensieve-viewport",

@@ -21,6 +21,7 @@ class DependencyTests(unittest.TestCase):
     def test_floating_brush_and_patch(self):
         root = guard.read_toml(guard.ROOT / "Cargo.toml")
         for spec in [root["workspace"]["dependencies"]["brush-render"],
+                     root["workspace"]["dependencies"]["brush-serde"],
                      root["patch"]["crates-io"]["naga"]]:
             with self.subTest(git=spec["git"]), self.assertRaisesRegex(ValueError, "git/rev"):
                 rev = spec.pop("rev")
@@ -46,7 +47,7 @@ class DependencyTests(unittest.TestCase):
             guard.check_graph(graph, self.lock)
 
     def test_source_drift(self):
-        for name in ["burn", "cubecl", "cubek", "brush-cube", "brush-train", "lpips", "wgpu", "naga", "eframe"]:
+        for name in ["burn", "cubecl", "cubek", "brush-cube", "brush-serde", "brush-train", "lpips", "wgpu", "naga", "eframe"]:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + ": .*drift"):
                 lock = copy.deepcopy(self.lock)
                 package = next(p for p in lock if p["name"] == name)
@@ -82,6 +83,16 @@ class DependencyTests(unittest.TestCase):
         core["dependencies"].append({"name": "brush-render", "rename": "hidden", "source": None})
         with self.assertRaisesRegex(ValueError, "direct Brush"):
             guard.check_graph(graph, self.lock)
+
+    def test_ply_reader_must_be_a_normal_adapter_dependency(self):
+        for training in (False, True):
+            graph = guard.metadata(training=training)
+            ids = {p["name"]: p["id"] for p in graph["packages"]}
+            node = next(n for n in graph["resolve"]["nodes"] if n["id"] == ids["pensieve-brush"])
+            reader = next(dep for dep in node["deps"] if dep["pkg"] == ids["brush-serde"])
+            reader["dep_kinds"] = [{"kind": "dev", "target": None}]
+            with self.assertRaisesRegex(ValueError, "missing edge pensieve-brush -> brush-serde"):
+                guard.check_graph(graph, self.lock, training=training)
 
     def test_disconnected_ui(self):
         graph = copy.deepcopy(self.graph)

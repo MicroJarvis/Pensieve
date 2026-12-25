@@ -2,6 +2,10 @@
 
 2026-12-25，基线 `9437a703abf1dba867061106cf72943f7d578ead`。按[架构 §10](architecture.md#10-brush-引入与合规策略)、[共用验收协议](story-points.md#共用验收协议与本地依据)、[锁源](dependencies.md)与[维护边界](upstream.md)盘点。**所有目标均禁止发布。** [S4](build-admission.md) 限定内部检查和指定样本。不得以清单核验成功替代构建或随包授权。
 
+## P1-E2-S1 PLY 解析补录（#111）
+
+相对 #110，锁内仍为 856 包。默认新增解析 brush-serde、brush-serde-macros、brush-async 和 serde-ply（Apache-2.0），以及 async-fn-stream、tokio-stream（MIT）。pollster 改为适配层普通依赖。更新两份本地清单及其依赖边、12 个外部包的目标记录和 Brush 归属、变更说明。三平台默认 metadata / normal+build / 含 dev 分别为 macOS 658 / 508 / 508、Linux 667 / 529 / 529、Windows 642 / 507 / 507。本机内部组合为 698 / 563 / 563。独立导出复核未改许可原文、义务、来源、权重决定和上游代码。
+
 ## P0-E4-S2 重放补录（#105）
 
 对照 #100，macOS 上 pensieve-brush 新增 pensieve-application 本地测试依赖，供私有合成重放测试调用调度器。独立导出复核只有 pensieve-brush 的清单摘要和本地依赖列表变化，外部包、许可和目标特性不变。含权重构建限[事项 173 本机合成验证](build-admission.md)。

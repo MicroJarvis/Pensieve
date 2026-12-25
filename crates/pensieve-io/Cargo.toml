@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pensieve-engine.workspace = true
 pensieve-reconstruction = { path = "../pensieve-reconstruction" }
 pensieve-scene = { path = "../pensieve-scene" }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "tiff"] }

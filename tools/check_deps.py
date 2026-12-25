@@ -89,7 +89,7 @@ def check_manifest(root):
         if isinstance(spec, dict) and "git" in spec:
             require(re.fullmatch("[a-f0-9]{40}", spec.get("rev", "")) and not {"branch", "tag"} & spec.keys(),
                     f"{name}: missing git/rev")
-    for name in ("brush-render", "brush-cube", "brush-train", "brush-dataset", "cubecl", "cubek"):
+    for name in ("brush-render", "brush-cube", "brush-serde", "brush-train", "brush-dataset", "cubecl", "cubek"):
         check_pin(name, deps[name])
     for name in (*CRATES, "wgpu", "naga"):
         version = CRATES[name][0] if name in CRATES else GIT["wgpu"][2]
@@ -107,7 +107,7 @@ def check_packages(packages, *, locked):
     counts = Counter(p["name"] for p in packages)
     sqlite = [(p["name"], p["version"]) for p in packages if (p["name"], p["version"]) in SQLITE]
     require(len(sqlite) == len(SQLITE) and set(sqlite) == SQLITE.keys(), "SQLite dependency drift")
-    for name in (*CRATES, "wgpu", "naga", "brush-render", "brush-cube", "burn", "burn-wgpu",
+    for name in (*CRATES, "wgpu", "naga", "brush-render", "brush-cube", "brush-serde", "burn", "burn-wgpu",
                  "burn-cubecl", "cubecl", "cubecl-wgpu", "cubek"):
         require(counts[name] == 1, f"{name}: expected one package, found {counts[name]}")
     for p in packages:
@@ -174,7 +174,7 @@ def check_graph(data, lock, *, training=True):
     if training:
         require(actual == locked, "metadata differs from Cargo.lock")
     else:
-        require(actual <= locked and len(packages) == 811, "default metadata differs from reviewed lock")
+        require(actual <= locked and len(packages) == 817, "default metadata differs from reviewed lock")
         require(not any(p["name"] in {"lpips", "brush-train", "brush-dataset"} for p in packages),
                 "training dependencies enabled by default")
     by_id = {p["id"]: p for p in packages}
@@ -204,7 +204,7 @@ def check_graph(data, lock, *, training=True):
     ids = {p["name"]: p["id"] for p in packages}
     adapter = by_id[ids["pensieve-brush"]]
     require(adapter["features"] == {"internal-training": [
-        "dep:brush-train", "dep:brush-dataset", "dep:pollster", "pensieve-gpu/compute-limits"]},
+        "dep:brush-train", "dep:brush-dataset", "pensieve-gpu/compute-limits"]},
         "training must be explicitly enabled")
     require(("internal-training" in nodes[adapter["id"]]["features"]) == training,
             "unexpected training feature resolution")
@@ -230,6 +230,7 @@ def check_graph(data, lock, *, training=True):
     for chain in (
         *(("pensieve-brush brush-train lpips", "pensieve-brush brush-dataset") if training else ()),
         "pensieve-project rusqlite libsqlite3-sys",
+        "pensieve-brush brush-serde serde-ply",
         "pensieve-brush brush-render burn cubecl cubecl-wgpu wgpu naga",
         "pensieve-brush brush-cube burn-wgpu cubecl",
         "brush-render burn-cubecl cubek cubecl",
@@ -279,7 +280,7 @@ def main():
             (args.output / f"default-snapshot-{i}.jsonl").write_text(
                 "".join(json.dumps(row) + "\n" for row in default[-1]))
     require(default[0] == default[1], "default graph drift between runs")
-    print("OK: default metadata 811 packages, no training feature or dependencies")
+    print("OK: default metadata 817 packages, no training feature or dependencies")
     snapshots = []
     for i in (1, 2):
         data = metadata()

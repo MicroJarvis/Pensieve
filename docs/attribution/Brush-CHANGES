@@ -1,7 +1,8 @@
 Pensieve integration changes relative to Brush f0c682ccd370c4d1b7fa6ef60c02531587de82d2
 
 No upstream Brush files modified. No maintenance patches (docs/brush-maintenance.toml).
-Pensieve uses brush-cube and brush-render with transitive brush-scan and brush-sort.
+Pensieve uses brush-cube, brush-render and brush-serde with transitive
+brush-async, brush-scan, brush-serde-macros and brush-sort.
 Cargo.toml pins the upstream wgpu/naga and CubeCL patch branches to their locked
 commits. Cargo.lock fixes the transitive Burn main branch. These are dependency
 selections in Pensieve. The engine port, adapter and shared-device integration

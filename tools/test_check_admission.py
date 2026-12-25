@@ -53,6 +53,9 @@ class AdmissionTests(unittest.TestCase):
 
     def test_training_and_default_graphs_are_disjoint_in_scope(self):
         gate.check_names(gate.BRUSH)
+        for name in ("brush-serde", "brush-async", "brush-serde-macros", "brush-dataset"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Brush package set changed"):
+                gate.check_names(gate.BRUSH ^ {name})
         gate.check_names(gate.TRAIN_BRUSH, training=True)
         with self.assertRaisesRegex(ValueError, "weight dependency"):
             gate.check_names(gate.TRAIN_BRUSH)

@@ -114,3 +114,6 @@ mod allocation;
 
 #[cfg(all(test, target_os = "macos"))]
 mod display;
+
+mod ply;
+pub use ply::BrushPly;

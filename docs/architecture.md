@@ -216,6 +216,38 @@ flowchart LR
 
 `permute` 要求完整排列，`compact` 只保留指定行。输入均按输出顺序列出互异的旧行号。先构造新映射、位图和三段参数，成功后整体替换。`swap` 原地同步交换，`append` 先检查批量分配范围和容量，新点默认未选、可见。参数搬移保持 FP32 位模式。训练分裂、父子继承和持久化另见[共用协议](story-points.md#p2-至-p4-身份事务与精确性)。
 
+#### P1-E2-S1 PLY 资产（#111）
+
+装配端给 [PlyAssets](../crates/pensieve-io/src/ply.rs) 传入 [BrushPly](../crates/pensieve-brush/src/ply.rs)。I/O 只依赖本地接口和主机参数。适配器用锁定的 `brush_serde::import::load_splat_from_ply` 读取每批，禁用抽样，经 `SplatFields` 转入 #109 的三块连续数组。整个过程不创建设备或张量。
+
+```rust
+use pensieve_brush::BrushPly;
+use pensieve_io::ply::{Import, PlyAssets};
+use pensieve_scene::AssetId;
+
+// bytes、more、replacement 分别是三个完整 PLY 文件的字节切片。
+let mut assets = PlyAssets::default();
+let v = assets.import(Import::New(AssetId(7)), bytes, &BrushPly)?;
+let v = assets.import(Import::Append(v), more, &BrushPly)?;
+let v = assets.import(Import::Reimport(v), replacement, &BrushPly)?;
+```
+
+[输入约定](../crates/pensieve-io/src/ply/parse.rs)限 PLY 1.0 的 `binary_little_endian` 与 `ascii`。头部最多 64 KiB，首两行依次是 `ply` 和 `format` 声明，接受 LF 或 CRLF。允许 `comment` 与 `obj_info`，忽略元数据（含 vertical axis）。只接收一个 `vertex` 元素，点数为正 u32，属性按名称匹配，允许乱序。仅支持有限的 `float` 或 `float32` 标量。拒绝大端、压缩、面或其他元素、列表、量化、双精度、RGB 替代色、重复列与未知列。ASCII 每点一行，末行可无换行，仅允许空白尾部。小端每标量四字节，严格到文件末尾。
+
+| 属性 | 导入规则 |
+|---|---|
+| `x y z` | 原样保留文件坐标、手性和单位，不交换轴或翻转符号 |
+| `rot_0..3` | WXYZ，保留非单位四元数 |
+| `scale_0..2` | XYZ 对数尺度，不取指数 |
+| `opacity` | 激活前 logit，不做 sigmoid |
+| `f_dc_0..2` | 首个 RGB 系数，不转颜色空间 |
+| `f_rest_0..` | 从零连续，允许 0、9、24、45、72 项，分别对应 SH0–4。文件按通道分组，通道 c、第 j 项（1 ≤ j < K）取下标 `c*(K-1)+j-1`，内存按系数交错 RGB |
+| `nx ny nz` | 各自可选，验证有限性后丢弃 |
+
+除法线和按阶数确定的高阶项外均必需。每批最多 4096 点，先校验再重建小端批次头，避免上游补默认值、覆盖颜色或按未经核实的总数分配。错误 `PlyError::Input` 给出问题类别、字段、从零开始的文件字节和数据顶点编号。头部和 ASCII 另带从一开始的行号。缺列定位到 `end_header`，二进制截断定位到不完整字段起点，尾部定位到首个非法字节。若一整个高阶带被删到另一个合法阶数，单凭文件无法推断原阶数。
+
+一个项目持有一份集合。新资产拒绝重复的调用方 ID。追加要求相同 K，保留原点和位图。重导入可换 K，退役全部旧号。两者校验快照并从原高水位继续发号，成功后拓扑和数据版本各加一。新点未选且可见，尾位清零。整份输入通过尾部校验才提交，坏批次、陈旧版本或发号失败均保留原状态。本故事接收内存中的完整文件并暂存完整新模型，后台 I/O、取消和上传见 P1-E2-S2。
+
 ## 5. 训练与实时渲染协同
 
 ```mermaid

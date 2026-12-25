@@ -1,9 +1,10 @@
 Pensieve attribution for Brush 1.0.0 (Apache-2.0)
 Arthur Brussee and the Brush contributors
 https://github.com/ArthurBrussee/brush/tree/f0c682ccd370c4d1b7fa6ef60c02531587de82d2
-Default: brush-cube, brush-render, brush-scan, brush-sort
-Local synthetic validation adds: brush-async, brush-dataset, brush-loss,
-brush-serde, brush-serde-macros, brush-train, brush-vfs, colmap-reader, lpips, rrfd
+Default: brush-async, brush-cube, brush-render, brush-scan, brush-serde,
+brush-serde-macros, brush-sort
+Local synthetic validation adds: brush-dataset, brush-loss, brush-train,
+brush-vfs, colmap-reader, lpips, rrfd
 The code license does not establish rights to bundled weights.
 
 No separate upstream NOTICE at this revision. Preserve the following credits.

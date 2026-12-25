@@ -1,5 +1,19 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E2-S1 PLY 解析（#111）
+
+相对 `7e628fdaa6d776a1e772bbb889da866c29d09ed8`，复核 [PLY 契约](architecture.md#p1-e2-s1-ply-资产111)、[自建参考输入及负控](../crates/pensieve-brush/src/ply/tests.rs) 和场景重导入。更新工作区输入、锁、两组普通及含 dev 的树、默认单元和[归属](attribution.md)。默认 check、all、test、clippy 依次为 611、630、629、630 单元。内部四组单元摘要未变。默认仍禁入 brush-train、lpips 及已知权重。内部构建仅限事项 173 本机合成验证，`lpips_loss_weight=0.0`，不加载权重，禁止外发、打包、安装和再分发。参考文件在测试内按公式生成，无外部样例，不进入训练。
+
+复验使用下方固定主机、工具链及离线缓存。脚本从自身路径定位工作区，从锁定的 Cargo 元数据定位 Brush。普通源码副本可直接运行，无需原工作树、Git 工作区或历史 target。两组分别写入 `target/ply/default` 和 `target/ply/internal-training`。省略 `--full` 仅执行准入、隔离和专项对照。完整模式另执行七组检查的全部正负控、全工作区全目标检查、测试、Clippy、文档测试和格式检查。
+
+```sh
+python3 -B tools/recheck_ply.py --full
+python3 -B tools/recheck_ply.py --full --internal-training
+git diff --check 7e628fdaa6d776a1e772bbb889da866c29d09ed8
+```
+
+最后一条只用于 Git 工作树。每种编码都用同一份原始文件直接调用 Brush，独立对照点数、所有通道及系数、XYZ、WXYZ、对数尺度、logit、位图与点号。负控覆盖缺列、属性类型、非有限数、截断、跨批次坏行、异常尾部和原子提交。
+
 ## P1-E1-S4 稳定点身份（#110）
 
 基线 `39d920c4166f813093b7ce1711116facf9ca645b`。复核[稳定点身份](architecture.md#p1-e1-s4-稳定点身份110)、引擎行操作、双位图和[逐 ID 对照](../crates/pensieve-scene/src/points/tests.rs)。更新工作区输入与锁摘要。两种构建各自的普通树和含 dev 的树仅新增 scene → engine 本地依赖，同步[署名记录](attribution/packages.jsonl)。外部包、特性、编译单元、训练源码和样本不变。默认构建禁入 brush-train、lpips 和已知权重。内部特性仅限事项 173 的本机合成验证，`lpips_loss_weight=0.0`，禁止外发、打包、安装与再分发。

@@ -341,6 +341,7 @@ fn rejects_stale_foreign_and_invalid_edits_atomically() {
         assert_eq!(p.permute(version, &[2, 0, 1]), Err(error));
         assert_eq!(p.compact(version, &[2]), Err(error));
         assert_eq!(p.append(version, &pack(1, 1, 0)), Err(error));
+        assert_eq!(p.reimport(version, pack(1, 1, 0)), Err(error));
         assert_eq!(p.replace_parameters(version, pack(1, 3, 0)), Err(error));
         assert_eq!(snapshot(&p), before);
     }
@@ -386,6 +387,7 @@ fn exhausted_versions_reject_changes_before_publication() {
         assert_eq!(p.permute(v, &[2, 0, 1]), Err(VersionExhausted));
         assert_eq!(p.compact(v, &[]), Err(VersionExhausted));
         assert_eq!(p.append(v, &pack(1, 1, 0)), Err(VersionExhausted));
+        assert_eq!(p.reimport(v, pack(1, 1, 0)), Err(VersionExhausted));
         if data == u64::MAX {
             let point = p.point_at(v, 0).unwrap();
             assert_eq!(
@@ -399,4 +401,24 @@ fn exhausted_versions_reject_changes_before_publication() {
         }
         assert_eq!(snapshot(&p), before);
     }
+}
+
+#[test]
+fn reimport_retires_deleted_and_live_ids_without_wraparound() {
+    let mut p = table(2, u64::MAX - 3);
+    p.compact(p.version(), &[0]).unwrap();
+    let first = p.point_at(p.version(), 0).unwrap();
+    p.set_mask(first, Mask::Selection, true).unwrap();
+    let before = snapshot(&p);
+    assert_eq!(
+        p.reimport(p.version(), pack(16, 2, 1)),
+        Err(PointError::IdExhausted)
+    );
+    assert_eq!(snapshot(&p), before);
+    p.reimport(p.version(), pack(16, 1, 1)).unwrap();
+    assert_eq!(
+        p.point_at(p.version(), 0).unwrap().id,
+        StablePointId(u64::MAX)
+    );
+    assert_eq!(p.masks(), &EditMasks::new(1).unwrap());
 }

@@ -255,6 +255,22 @@ impl AssetPoints {
         Ok(())
     }
 
+    /// Retire all live IDs, even for a same-size replacement. Publish the
+    /// new layout, clean masks and ID range as one topology change.
+    pub fn reimport(
+        &mut self,
+        version: PointVersion,
+        parameters: PackedGaussians,
+    ) -> Result<(), PointError> {
+        self.check(version)?;
+        let next = self.version.next(true)?;
+        let masks = EditMasks::new(parameters.len()).map_err(PointError::Masks)?;
+        let mut replacement = Self::new(version.asset, parameters, masks, self.last_issued)?;
+        replacement.version = next;
+        *self = replacement;
+        Ok(())
+    }
+
     /// New points start unselected and visible. Check the entire range and
     /// reserve all storage before committing even the first ID.
     pub fn append(

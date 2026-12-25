@@ -42,6 +42,7 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["naga-ir"] }
 naga = "=30.0.1"
 
 brush-render = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
+brush-serde = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
 brush-train = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
 brush-dataset = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
 brush-cube = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }

@@ -3,9 +3,9 @@ target = "aarch64-apple-darwin"
 bundle = false
 pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
-brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
-lock_sha256 = "f5494cdd39a0636a9ec9f2c0737c55529a8f0c471d2b040e6caaa66a6b7e15e1"
-inputs_sha256 = "9141414b6f7597a9d2028a3cd25bd963d4d679e7a69506134fb2a50a07052cae"
+brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
+lock_sha256 = "3c975c7c5c33f7d37bad8eb34c76eceaa2d78f543200d2bf7e161dfa0aef0151"
+inputs_sha256 = "3d59d39433f6c9804b791ee98afcf889c06488a8e1528055f812ec289a8ad03f"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -16,14 +16,14 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "f1438171b5089902391fab46947eaa9859e7277ed671f9fc6c2e3764db712e00"
-"normal,build,dev" = "2d4746e8737f4f76dcd0c719800c204f62ea6c464e608c664dd40f62883ea217"
+"normal,build" = "a63e5251381978061773928581f15da3c752931a6ba988512f7e563eab16d914"
+"normal,build,dev" = "aa24dc8ad9f7b58f33ad1046dccf0973caece26907dd0fd83279f09a5b296e37"
 
 [units]
-check = "e451ffcd163a707e8c6d81179a0571146eacde5a417e616164d1f267a4249169"
-all = "1264984b5bcae7656140665c707f854174c8334ceb0337e12449976f1da049af"
-test = "bbdae90c261fc8466a5fcf3465beb430bbff7fd5d0120ecea9879171e91e8d35"
-clippy = "1264984b5bcae7656140665c707f854174c8334ceb0337e12449976f1da049af"
+check = "cc737d13f8ab3f1d28f368179f945238296064de1c54447251af14f081e17001"
+all = "232959b87b19db6860ae66f4a51323763351de46695d602617a7478dec557950"
+test = "7ea61673fc4cd2cfe14ca1112ea2f64d34bbd5071bfa1a62e4b2c4ad81e0c18f"
+clippy = "232959b87b19db6860ae66f4a51323763351de46695d602617a7478dec557950"
 
 [code]
 internal = "workspace-checks"
@@ -141,8 +141,8 @@ sha256 = "9f783b69991108ee4e5b12269edd6f79fb205a0b125289bff1810a3041c2438a"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "d277b5d2be2fb711510f8e1fdcf8894db01b0047c04e16601b62c897241dcad4"
-"normal,build,dev" = "e52d032f993c486cf517a84c26addd5d38ee4c283edc7fd73162bb34d1110d4f"
+"normal,build" = "9f0b830fbecbef429850bad099f4c939d0c54af6e5a28ae5736f1ba1369e67ba"
+"normal,build,dev" = "fc9ce1e9f2b57d5c73634d6ab67e049e5170a594c12a640ef067c5a53fd0f504"
 
 [validation.units]
 check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"

@@ -5,12 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-internal-training = ["dep:brush-train", "dep:brush-dataset", "dep:pollster", "pensieve-gpu/compute-limits"]
+internal-training = ["dep:brush-train", "dep:brush-dataset", "pensieve-gpu/compute-limits"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 brush-train = { workspace = true, optional = true }
 brush-dataset = { workspace = true, optional = true }
-pollster = { workspace = true, optional = true }
 
 [dependencies]
 pensieve-viewport = { path = "../pensieve-viewport" }
@@ -20,6 +19,9 @@ serde_json.workspace = true
 pensieve-engine.workspace = true
 brush-cube.workspace = true
 brush-render.workspace = true
+brush-serde.workspace = true
+pollster.workspace = true
+pensieve-io = { path = "../pensieve-io" }
 cubecl.workspace = true
 cubek.workspace = true
 glam.workspace = true
@@ -36,7 +38,6 @@ workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 log.workspace = true
 objc2-metal.workspace = true
-pollster.workspace = true
 pensieve-application = { path = "../pensieve-application" }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSProcessInfo"] }
 
