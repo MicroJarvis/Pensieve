@@ -35,6 +35,17 @@ class AdmissionTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 gate.check_policy(policy, "synthetic-97", "internal-training")
 
+    def test_local_replay_only(self):
+        gate.check_policy(self.policy, "synthetic-105", "internal-training")
+        for purpose in ("internal", "bundle", "training"):
+            with self.assertRaises(ValueError):
+                gate.check_policy(self.policy, "synthetic-105", purpose)
+        replay = self.policy["validation"]["replay"]
+        for field, value in (("sha256", ""), ("sample", "garden"), ("source", "other"), ("bundle", True)):
+            validation = self.policy["validation"] | {"replay": replay | {field: value}}
+            with self.assertRaisesRegex(ValueError, "unreviewed replay"):
+                gate.check_policy(self.policy | {"validation": validation}, "synthetic-105", "internal-training")
+
     def test_training_and_default_graphs_are_disjoint_in_scope(self):
         gate.check_names(gate.BRUSH)
         gate.check_names(gate.TRAIN_BRUSH, training=True)

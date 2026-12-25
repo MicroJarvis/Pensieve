@@ -44,6 +44,7 @@ def main():
                 print("exit=0", result.stdout)
 
         run(original)
+        run(change(original, "local_exception", "replay", 'replay = "garden"'), "invalid local exception")
         for key in ("bundle", "load_weights", "upstream_grant"):
             run(change(original, "local_exception", key, key + " = true"), "invalid local exception")
         for purpose in gate.PURPOSES:

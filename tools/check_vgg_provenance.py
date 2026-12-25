@@ -13,7 +13,7 @@ from check_deps import GIT, ROOT, read_toml, require
 
 LEDGER = ROOT / "docs/vgg-provenance.toml"
 # Freeze the human-readable evidence too. Re-review any change to terms or conclusions.
-REVIEW_SHA = "f7aff73f741fd80603e485f187d4065371a489e7e7f9a643f0adf8d2173bb0b9"
+REVIEW_SHA = "35931caf45549cc52832fecce317f9eaabe3194816712697584edf5417447971"
 REV = GIT["brush"][1]
 PURPOSES = ("internal", "commercial", "bundle")
 ITEMS = ("code", "vgg", "lpips", "remapped", "conversion")
@@ -53,6 +53,7 @@ def check_review(raw, policy):
     require(data["local_exception"] == {
         "decision": "173/e3241/e3262", "feature": "pensieve-brush/internal-training",
         "sample": "synthetic-97", "scope": "local-synthetic-only",
+        "replay": "synthetic-105",
         "upstream_grant": False, "load_weights": False, "bundle": False,
     }, "invalid local exception")
     packed = data["conversion"]

@@ -396,3 +396,6 @@ fn buffered_training() {
 
 #[path = "../../../../benchmarks/resident.rs"]
 mod evidence;
+
+#[path = "../../../../benchmarks/yield_scheduling.rs"]
+mod replay;

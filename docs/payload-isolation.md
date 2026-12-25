@@ -9,7 +9,7 @@
 | --purpose | 当前决定 | 依据及解除条件 |
 | --- | --- | --- |
 | internal | 仅允许无权重验证 | 默认特性，dev 链接，Brush 仅 cube、render、scan、sort 四包。只做内部设备与适配验证和临时 ZIP 复核。样例仍限 S4 mock-11 替换测试。任何输入、单元或目的变更须重新评估 |
-| internal-training | 事项 173 仅准本机合成验证 | 须同时指定 `--sample synthetic-97 --contains-weights`。按 [#97 重放](build-admission.md#重放-97)核两树、四组实际单元及训练测试程序完整载荷阳性，不生成归档，不安装 |
+| internal-training | 事项 173 仅准本机合成验证 | 须显式指定 `--contains-weights` 及 `--sample synthetic-97` 或 [#105 重放](yield-scheduling.md)的 `--sample synthetic-105`。按 [#97 重放](build-admission.md#重放-97)核两树、四组实际单元及训练测试程序完整载荷阳性，不生成归档，不安装 |
 | training | 其余训练阻断，零损失权重也不放行 | 当前 brush-train 强依赖 lpips。须有上游支持的无此依赖和载荷的训练路径、明确获准的替代物或完整用途授权，并补合规样例，复审依赖和产物后回归基础训练 |
 | external | 即使无权重也阻断 | S4 bundle=false。[S1 待补材料](attribution.md#发布仍缺的证据)、许可选择、项目和 SDK 等义务需按实际分发范围补核。商业用途另核适用权限 |
 | installer | 即使无权重也阻断 | 同时满足外发条件及具体安装器、随包资源和实际安装结果复核后再审。模拟 ZIP 不取得分发资格 |

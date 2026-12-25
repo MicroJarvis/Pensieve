@@ -3,6 +3,7 @@
 use pensieve_core::{Cancellation, Config, Error};
 
 pub mod external;
+pub mod scheduling;
 
 /// Check before dispatch and pass the same token to the job for cooperative checks.
 /// A late request cannot overwrite a completed result or a job's original error.

@@ -38,7 +38,7 @@ def check_scope(policy, review, purpose, contains_weights):
         return
     if purpose == "training":
         raise ValueError("training: brush-train requires lpips even with zero loss weight. "
-                         "Only explicit internal-training on synthetic-97 is reviewed")
+                         "Only explicit internal-training on synthetic-97 or synthetic-105 is reviewed")
     if contains_weights:
         scope = "internal" if purpose == "internal" else "bundle"
         missing = [name for name in vgg.ITEMS if name != "code" and not review[name][scope]["approved"]]

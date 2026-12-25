@@ -37,3 +37,4 @@ workspace = true
 log.workspace = true
 objc2-metal.workspace = true
 pollster.workspace = true
+pensieve-application = { path = "../pensieve-application" }

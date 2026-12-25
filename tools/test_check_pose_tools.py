@@ -116,7 +116,7 @@ class PoseTests(unittest.TestCase):
         reject(lambda rows: rows[0].update(version="3.11.2"), "unreviewed pose tool evidence")
 
     def test_s4_and_e3_fail_before_build_or_archive(self):
-        for folder in ("tools", "docs", "crates"):
+        for folder in ("tools", "docs", "crates", "benchmarks"):
             shutil.copytree(ROOT / folder, self.root / folder)
         shutil.copyfile(ROOT / "Cargo.lock", self.root / "Cargo.lock")
         self.cli("--purpose", "internal", "--pose-tool", "FFmpeg",

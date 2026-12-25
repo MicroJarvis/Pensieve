@@ -33,9 +33,9 @@ def run(out, name, args, case=None):
         raise SystemExit(f"exit {result.returncode}, see {log.name}")
 
 
-def gate(out, training, regression):
+def gate(out, training, regression, *, training_sample="synthetic-97"):
     mode = "internal-training" if training else "internal"
-    options = ["--purpose", mode, "--sample", "synthetic-97" if training else "mock-11"]
+    options = ["--purpose", mode, "--sample", training_sample if training else "mock-11"]
     if regression:
         for tool in ("deps", "upstream", "pose_tools", "vgg_provenance", "attribution"):
             extra = ["--brush", Path.home() / "Projects/brush", "--output", out / "deps"] if tool == "deps" else []
