@@ -104,7 +104,7 @@ def controls(out, raw, trace, nonce, pid, probe=None):
         for name, rule in CHANNELS.items():
             cases.append(channel_control(out, probe, name, rule))
     positives = ["original", "skipped indices", "overlap"]
-    for name, data, valid in (*lifetime_cases(trace), *schedule_cases(trace)):
+    for name, data, valid in (*lifetime_cases(trace), *schedule_cases(trace), *diagnostic_cases(trace)):
         require(data != trace, f"ineffective {name}")
         if valid:
             check_trace(data, nonce)
@@ -215,8 +215,61 @@ def schedule_cases(trace):
     yield "completion after temporary view release", "".join(delayed), True
     yield "duplicate delayed completion", "".join(delayed).replace(complete, complete * 2, 1), False
     yield "missing delayed completion", "".join(delayed).replace(complete, "", 1), False
-    tail.insert(boundary+1, complete)
-    yield "completion crossed boundary", "".join(reverse[:i+10] + tail), False
+    crossed = tail[:boundary+1] + [complete] + tail[boundary+1:]
+    yield "completion crossed boundary", "".join(reverse[:i+10] + crossed), False
+
+    # Make the UI submit before the model fields, so only the upload's
+    # higher wait can deliver a callback before the UI's own wait.
+    start, finish, _ = head[-3:]
+    fields = [s for s in head if s.startswith("model field")]
+    prefix = [s for s in head[:-3] if s not in fields] + [finish]
+    ui = [start, a] + pair[a][:2]
+    upload = fields + [start, b] + pair[b]
+    wait_ui = pair[a][2:]
+    early = ui + upload + [complete]
+    for name, chain, valid in [
+        ("higher wait delivers UI completion", early + wait_ui, True),
+        ("delivery during UI wait", ui + upload + wait_ui[:1] + [complete, wait_ui[1]], True),
+        ("before UI submit", [complete] + ui + upload + wait_ui, False),
+        ("before UI registration", ui[:2] + upload + [complete] + ui[2:] + wait_ui, False),
+        ("before covering maintain", ui + upload[:-1] + [complete, upload[-1]] + wait_ui, False),
+        ("wrong early queue", ui + upload + [complete.replace("queue=", "queue=9")] + wait_ui, False),
+        ("wrong early image", ui + upload + [complete.replace("User(0)", "User(1)")] + wait_ui, False),
+        ("duplicate early completion", early + wait_ui + [complete], False),
+        ("missing early completion", ui + upload + wait_ui, False),
+        ("missing UI wait after delivery", early, False),
+        ("missing UI maintain after delivery", early + wait_ui[:1], False),
+        ("wrong UI wait after delivery", early + [pair[b][2], wait_ui[1]], False),
+        ("wrong upload wait before delivery", ui + upload[:-2] + wait_ui + [complete] + wait_ui, False),
+    ]:
+        yield name, "".join(prefix + chain + tail), valid
+    lower = head[:-2] + [a] + pair[a] + head[-2:] + [b] + pair[b][:2] + [complete] + pair[b][2:]
+    yield "lower wait cannot cover UI", "".join(lower + tail), False
+
+
+def diagnostic_cases(trace):
+    """Straddle one parameter copy with the previous request's final poll."""
+    lines = trace.splitlines(keepends=True)
+    poll = "wgpu_event=Device::poll Wait { submission_index: None, timeout: Some(1s) }\n"
+    for i, line in enumerate(lines):
+        if line.startswith("wgpu_event=Queue::submit returned submit index "):
+            index = line.split()[-1]
+        if not (line.startswith("wgpu_event=CommandEncoder::copy_buffer_to_buffer ")
+                and line.endswith(" Some(20)bytes\n")):
+            continue
+        submit = lines.index("wgpu_event=Queue::submit\n", i)
+        if any(s.startswith("wgpu_event=Device::maintain:") for s in lines[i:submit]):
+            continue
+        maintain = f"wgpu_event=Device::maintain: waiting for submission index {index}\n"
+        prefix, rest = lines[:i] + [poll, line], lines[i+1:]
+        yield "poll across parameter copy", "".join(prefix + [maintain] + rest), True
+        yield "missing trailing maintain", "".join(prefix + rest), False
+        yield "wrong trailing maintain", "".join(prefix + [maintain.replace(index, index+"0")] + rest), False
+        yield "duplicate trailing maintain", "".join(prefix + [maintain, maintain] + rest), False
+        late = prefix + lines[i+1:submit+1] + [maintain] + lines[submit+1:]
+        yield "trailing maintain after submit", "".join(late), False
+        return
+    raise ValueError("no parameter copy control site")
 
 
 def variants(raw, trace):

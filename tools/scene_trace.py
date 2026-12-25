@@ -285,6 +285,12 @@ class SceneTrace:
             else:
                 waits += 1 if current == poll else -1
                 require(0 <= waits <= 1, "unpaired diagnostic wait")
+        # A final background poll can straddle encoding the next parameter
+        # copy. Its maintain must still match this index, before the next submit.
+        if waits and reads == 1 and self.peek().startswith("CommandEncoder::copy_buffer_to_buffer "):
+            require(self.lines[self.pos+1:self.pos+2] == [MAINTAIN + index], "wrong trailing diagnostic wait")
+            del self.lines[self.pos+1]
+            waits = 0
         require(waits == 0 and reads == 1, "missing or duplicate diagnostic mapping")
         return src
 
@@ -368,7 +374,9 @@ class SceneTrace:
         if points == 5:
             self.amber = buffers
         finish = block.index(FINISH)
-        complete = next((i for i, line in enumerate(block) if line.startswith("ui complete")), -1)
+        completions = [i for i, line in enumerate(block) if line.startswith("ui complete")]
+        require(len(completions) == 1, "expected one UI completion during upload")
+        complete = completions[0]
         calls = [i for i, line in enumerate(block) if line.startswith((SUBMIT, CALLBACK, WAIT, MAINTAIN))]
         require(len(calls) == 12, "missing or extra upload/UI submission")
         starts = [i for i in calls if block[i] == SUBMIT]
@@ -393,11 +401,23 @@ class SceneTrace:
                 loader = [s, r, *tail]
                 if fields[-1] < s and loader == sorted(loader):
                     ui = [i for i in calls if i not in loader]
-                    if (finish < ui[0] and ui[-1] < complete and ui[1] in returns
-                            and [block[i] for i in ui] == chain(ui[1])):
-                        remove = set(fields + loader)
-                        self.lines[start:end] = [line for i, line in enumerate(block) if i not in remove]
-                        return str(max(first, second))  # screen() verifies the remaining UI chain.
+                    if (ui[0] <= finish or ui[1] not in returns or ui[3] >= complete
+                            or [block[i] for i in ui] != chain(ui[1])):
+                        continue
+                    # A later submission on this queue can deliver the UI
+                    # callback before the painter reaches its own maintain.
+                    # Keep the painter's entire wait in screen() either way.
+                    remove = set(fields + loader)
+                    early = None
+                    if complete < ui[-1]:
+                        upload_index = int(block[r][len(RETURN):])
+                        ui_index = int(block[ui[1]][len(RETURN):])
+                        if loader[-1] >= complete or upload_index <= ui_index:
+                            continue
+                        early = block[complete]
+                        remove.add(complete)
+                    self.lines[start:end] = [line for i, line in enumerate(block) if i not in remove]
+                    return str(max(first, second)), early
         raise ValueError("unmatched loader/UI queue events")
 
     def indexed(self, count=None):
@@ -406,7 +426,7 @@ class SceneTrace:
         indices, = self.take(r"RenderPass::draw_indexed ([1-9][0-9]*) 1 0 0 0")
         require(int(indices) % 3 == 0 and (count is None or int(indices) == count), "wrong indexed draw")
 
-    def screen(self, image, *, initial=False, pending=None, release=None):
+    def screen(self, image, *, initial=False, pending=None, release=None, early=None):
         tex, view, native = self.texture((1040, 576), SCREEN, "independent UI")
         self.expect("screen view=" + native)
         if initial:
@@ -448,7 +468,9 @@ class SceneTrace:
         drops = ["TextureView::drop " + view]
         if self.previous:
             drops.append("Texture::drop " + self.previous)
-        if image is not None:
+        if early is not None:
+            require(early == f"ui complete image=User({image}) " + self.owner, "wrong early UI completion")
+        elif image is not None:
             while drops and self.peek() == drops[0]:
                 self.expect(drops.pop(0))
             self.expect(f"ui complete image=User({image}) " + self.owner)
@@ -544,8 +566,8 @@ class SceneTrace:
             if step == 0:
                 self.screen(None, initial=True)
             if action in models:
-                latest = self.split_upload(6-asset)
-                self.screen(image)
+                latest, early = self.split_upload(6-asset)
+                self.screen(image, early=early)
                 self.last = latest
             if step == 0:
                 for _ in range(2):
