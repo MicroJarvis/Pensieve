@@ -65,6 +65,12 @@ pub struct AssetPoints {
 }
 
 impl AssetPoints {
+    /// Unpublished, fresh identity namespace with the default masks.
+    pub fn fresh(asset: AssetId, model: PackedGaussians) -> Result<Self, PointError> {
+        let masks = EditMasks::new(model.len()).map_err(PointError::Masks)?;
+        Self::new(asset, model, masks, 0)
+    }
+
     /// Start a fresh asset with the range 1..=last_issued already retired.
     /// Pass zero for a new namespace. Never recreate a live asset to edit it.
     pub fn new(

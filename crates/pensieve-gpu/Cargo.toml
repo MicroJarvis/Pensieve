@@ -8,6 +8,8 @@ publish.workspace = true
 compute-limits = []
 
 [dependencies]
+bytemuck = "=1.25.2"
+pensieve-engine.workspace = true
 pensieve-scene = { path = "../pensieve-scene" }
 wgpu = { workspace = true, features = ["wgsl"] }
 naga.workspace = true

@@ -13,7 +13,7 @@ mod assets;
 mod layout;
 mod ledger;
 mod managed;
-pub use assets::{AssetError, AssetStatus};
+pub use assets::{AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, StagedAsset};
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
@@ -198,6 +198,7 @@ impl Handles {
 pub struct Gpu {
     handles: &'static Handles,
     assets: assets::AssetManager,
+    host: AllocationLedger,
 }
 
 static OWNER: OnceLock<(Handles, AllocationLedger)> = OnceLock::new();
@@ -208,6 +209,14 @@ impl Gpu {
     }
 
     pub fn register_with_budget(handles: Handles, budget: Budget) -> Result<Self, Rejection> {
+        Self::register_with_budgets(handles, budget, 4 << 30)
+    }
+
+    pub fn register_with_budgets(
+        handles: Handles,
+        budget: Budget,
+        host_bytes: u64,
+    ) -> Result<Self, Rejection> {
         if let Err((other, _)) = OWNER.set((handles, AllocationLedger::new(budget))) {
             OWNER.get().unwrap().0.verify(&other)?;
             return Err(Rejection::AlreadyRegistered);
@@ -218,6 +227,7 @@ impl Gpu {
         Ok(Self {
             handles: owner,
             assets: Default::default(),
+            host: AllocationLedger::host(host_bytes),
         })
     }
 

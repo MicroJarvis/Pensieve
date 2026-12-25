@@ -28,9 +28,13 @@ fn balance(gpu: &Gpu, bytes: u64) {
 }
 
 fn resident(gpu: &Gpu, identity: u64, references: usize) {
-    assert_eq!(gpu.assets.parameters.len(), 1);
-    let p = &gpu.assets.parameters[&TREE];
-    assert_eq!(label(p.buffer.resource()), identity);
+    assert_eq!(gpu.assets.parameters.lock().unwrap().len(), 1);
+    let actual = label(
+        gpu.assets.parameters.lock().unwrap()[&TREE]
+            .buffer
+            .resource(),
+    );
+    assert_eq!(actual, identity);
     let status = gpu.asset_status(TREE).unwrap();
     assert_eq!(
         (status.bytes, status.references, status.retiring),
@@ -42,22 +46,31 @@ fn resident(gpu: &Gpu, identity: u64, references: usize) {
 
 // Readback staging is separately managed and exists only during this check.
 fn verify_bytes(gpu: &Gpu, expected: &[u8]) {
+    let size = expected.len() as u64;
     let staging = gpu
         .create_buffer(&BufferDescriptor {
             label: Some("diagnostic readback"),
-            size: BYTES,
+            size,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
         .unwrap();
-    balance(gpu, 2 * BYTES);
+    balance(gpu, 2 * size);
     let (send, receive) = mpsc::channel();
-    let index = gpu.submit_parameters(gpu.assets.live(TREE).unwrap(), |buffer, encoder| {
-        encoder.copy_buffer_to_buffer(buffer, 0, staging.resource(), 0, BYTES);
-        encoder.map_buffer_on_submit(staging.resource(), wgpu::MapMode::Read, .., move |result| {
-            send.send(result).unwrap();
-        });
-    });
+    let index = gpu.submit_parameters(
+        &gpu.assets.parameters.lock().unwrap()[&TREE],
+        |buffer, encoder| {
+            encoder.copy_buffer_to_buffer(buffer, 0, staging.resource(), 0, size);
+            encoder.map_buffer_on_submit(
+                staging.resource(),
+                wgpu::MapMode::Read,
+                ..,
+                move |result| {
+                    send.send(result).unwrap();
+                },
+            );
+        },
+    );
     gpu.handles().wait(Some(index.clone())).unwrap();
     receive.try_recv().unwrap().unwrap();
     let bytes = staging.resource().get_mapped_range(..).unwrap();
@@ -70,29 +83,32 @@ fn verify_bytes(gpu: &Gpu, expected: &[u8]) {
     drop(bytes);
     staging.resource().unmap();
     drop(staging);
-    balance(gpu, BYTES);
+    balance(gpu, size);
 }
 
 // Exercise the actual storage binding without a second allocation. Atomic add
 // of zero touches every word while preserving all bit patterns.
 fn dispatch(gpu: &Gpu, pipeline: &wgpu::ComputePipeline) -> SubmissionIndex {
-    gpu.submit_parameters(gpu.assets.live(TREE).unwrap(), |buffer, encoder| {
-        let group = gpu
-            .handles()
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(8192, 1, 1);
-    })
+    gpu.submit_parameters(
+        &gpu.assets.parameters.lock().unwrap()[&TREE],
+        |buffer, encoder| {
+            let group = gpu
+                .handles()
+                .device()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                });
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(8192, 1, 1);
+        },
+    )
 }
 
 fn forest(gpu: &mut Gpu, scenes: u64, pipeline: &wgpu::ComputePipeline) {
@@ -100,7 +116,11 @@ fn forest(gpu: &mut Gpu, scenes: u64, pipeline: &wgpu::ComputePipeline) {
     let before = gpu.ledger().snapshot().create_calls;
     let upload = gpu.upload_asset(TREE, &data).unwrap();
     gpu.handles().wait(Some(upload.clone())).unwrap();
-    let identity = label(gpu.assets.live(TREE).unwrap().buffer.resource());
+    let identity = label(
+        gpu.assets.parameters.lock().unwrap()[&TREE]
+            .buffer
+            .resource(),
+    );
     eprintln!("scenes={scenes} upload completed {upload:?} buffer={identity:x}");
     for s in 0..scenes {
         gpu.add_scene(project(SceneId(s))).unwrap();
@@ -223,7 +243,7 @@ fn forest(gpu: &mut Gpu, scenes: u64, pipeline: &wgpu::ComputePipeline) {
         gpu.release_asset(TREE),
         Err(AssetError::Missing(TREE))
     ));
-    assert!(gpu.assets.parameters.is_empty());
+    assert!(gpu.assets.parameters.lock().unwrap().is_empty());
     balance(gpu, 0);
     eprintln!(
         "completed {last:?} collected=1 ledger={:?}",
@@ -239,7 +259,7 @@ fn shared_parameters_on_metal() {
     let source = pollster::block_on(Source::request(wgpu::Backends::METAL)).unwrap();
     let handles = pollster::block_on(source.open()).unwrap();
     assert_eq!(handles.adapter().get_info().backend, wgpu::Backend::Metal);
-    let mut gpu = Gpu::register_with_budget(handles.clone(), Budget::Custom(2 * BYTES)).unwrap();
+    let mut gpu = Gpu::register_with_budget(handles.clone(), Budget::Custom(4 * BYTES)).unwrap();
     let shader = handles
         .device()
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -267,6 +287,7 @@ fn shared_parameters_on_metal() {
     forest(&mut gpu, 1, &pipeline);
     forest(&mut gpu, 2, &pipeline);
     controls(&mut gpu);
+    batched_upload(&mut gpu);
 
     // Shut down with real work outstanding and no diagnostic staging.
     let ledger = gpu.ledger().clone();
@@ -314,7 +335,7 @@ fn controls(gpu: &mut Gpu) {
             assert!(matches!(error, $error));
             assert_eq!(gpu.assets.scenes, graphs);
             assert_eq!(gpu.asset_status(TREE).unwrap(), status);
-            assert_eq!(gpu.assets.parameters.len(), 1);
+            assert_eq!(gpu.assets.parameters.lock().unwrap().len(), 1);
             assert_eq!(gpu.ledger().snapshot(), ledger);
         }};
     }
@@ -322,7 +343,7 @@ fn controls(gpu: &mut Gpu) {
     reject!(gpu.upload_asset(OTHER, &[0; 3]), AssetError::InvalidSize(3));
     reject!(gpu.upload_asset(OTHER, &[]), AssetError::InvalidSize(0));
     reject!(
-        gpu.upload_asset(OTHER, &[0; 60]),
+        gpu.upload_asset(OTHER, &[0; 172]),
         AssetError::Allocation(AllocationError::Budget(_))
     );
     reject!(gpu.add_scene(project(s)), AssetError::DuplicateScene(_));
@@ -405,4 +426,44 @@ fn reject_missing_metadata(gpu: &mut Gpu, scene: SceneId) {
     ));
     assert_eq!(gpu.scene(scene).unwrap(), &before);
     assert_eq!(gpu.asset_status(OTHER).unwrap().references, 0);
+}
+
+// Two one-row batches cross all three destination regions. The independent
+// staging copy checks the actual device contents, including the batch offsets.
+fn batched_upload(gpu: &mut Gpu) {
+    use pensieve_engine::PackedGaussians;
+    let store = gpu.asset_store();
+    let mut upload = store.begin(TREE, 2, 1, 1).unwrap();
+    let row = |base: u32| {
+        let values = |start, end| (start..end).map(|x: u32| (base + x) as f32).collect();
+        PackedGaussians::from_parts(1, 1, values(0, 10), values(10, 13), values(13, 14)).unwrap()
+    };
+    upload.write(&row(0), || {}).unwrap();
+    assert!(store.get(TREE).is_none());
+    assert!(matches!(
+        gpu.asset_status(TREE),
+        Err(AssetError::Missing(TREE))
+    ));
+    upload.write(&row(14), || {}).unwrap();
+    let ready = upload.finish().unwrap();
+    assert!(store.get(TREE).is_none());
+    ready.publish().unwrap();
+    let expected: Vec<u8> = (0..10)
+        .chain(14..24)
+        .chain(10..13)
+        .chain(24..27)
+        .chain([13, 27])
+        .flat_map(|i| (i as f32).to_le_bytes())
+        .collect();
+    verify_bytes(gpu, &expected);
+    gpu.release_asset(TREE).unwrap();
+    balance(gpu, 0);
+    let mut partial = store.begin(TREE, 2, 1, 1).unwrap();
+    partial.write(&row(0), || {}).unwrap();
+    assert!(partial.finish().is_err());
+    assert!(store.get(TREE).is_none());
+    balance(gpu, 0);
+    let cpu = store.cpu_ledger().snapshot();
+    assert_eq!((cpu.active, cpu.reserved), (0, 0));
+    eprintln!("PASS Metal two-batch readback 112 bytes and incomplete rejection");
 }

@@ -1,0 +1,388 @@
+//! Background import of regular PLY files. Only a complete, drained job can publish.
+use pensieve_gpu::{
+    AllocationError, AssetError, AssetStore, OverBudget, PendingUpload, Reservation, StagedAsset,
+};
+use pensieve_io::ply::{self, BATCH_ROWS, PlyDecoder, PlyError};
+use pensieve_scene::{AssetId, PointVersion};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, TrySendError},
+    },
+    thread,
+    time::Duration,
+};
+use tokio::{
+    fs::File,
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::Notify,
+};
+
+const CHUNK: usize = 64 * 1024;
+const QUEUE: usize = 2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Reading,
+    Converting,
+    Uploading,
+    Indexing,
+    Finalizing,
+    Finished,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: Stage,
+    pub bytes: u64,
+    pub file_bytes: u64,
+    pub points: usize,
+    pub converted: usize,
+    pub uploaded: usize,
+    pub in_flight: bool,
+    pub backpressure: usize,
+    pub cancelling: bool,
+    pub result: Option<Result<PointVersion, LoadError>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    Cancelled,
+    Read(String),
+    Ply(Arc<PlyError>),
+    Budget {
+        resource: &'static str,
+        detail: OverBudget,
+    },
+    Upload(String),
+    Worker(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Budget {
+                resource,
+                detail: b,
+            } => write!(
+                f,
+                "{resource} budget exceeded. Need {} bytes, {} available of {}. Close assets, reduce points or SH degree, or raise the {resource} budget by at least {} bytes.",
+                b.requested,
+                b.available,
+                b.limit,
+                b.requested - b.available
+            ),
+            Self::Read(e) => write!(f, "Cannot read PLY file. {e}"),
+            Self::Ply(e) => write!(f, "Invalid PLY. {e:?}"),
+            Self::Upload(e) => write!(f, "GPU upload failed. {e}"),
+            Self::Worker(e) => write!(f, "Load failed. {e}"),
+        }
+    }
+}
+impl std::error::Error for LoadError {}
+impl From<PlyError> for LoadError {
+    fn from(e: PlyError) -> Self {
+        Self::Ply(Arc::new(e))
+    }
+}
+impl From<AssetError> for LoadError {
+    fn from(e: AssetError) -> Self {
+        match e {
+            AssetError::HostBudget(detail) => Self::Budget {
+                resource: "CPU",
+                detail,
+            },
+            AssetError::Allocation(AllocationError::Budget(detail)) => Self::Budget {
+                resource: "GPU",
+                detail,
+            },
+            e => Self::Upload(e.to_string()),
+        }
+    }
+}
+impl From<io::Error> for LoadError {
+    fn from(e: io::Error) -> Self {
+        Self::Read(e.to_string())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    progress: Mutex<Progress>,
+    wake: Notify,
+}
+
+impl State {
+    fn check(&self) -> Result<(), LoadError> {
+        if self.progress.lock().unwrap().cancelling {
+            Err(LoadError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Drop requests cancellation without joining on the caller's thread.
+/// Poll until result is present before relying on reclaimed reservations.
+pub struct Load(Arc<State>);
+
+impl Load {
+    /// A nonzero interval rate-limits payload reads to one 64 KiB chunk per interval.
+    pub fn start(
+        store: AssetStore,
+        id: AssetId,
+        path: PathBuf,
+        decoder: impl PlyDecoder + Send + Sync + 'static,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::spawn(store, id, path, decoder, interval, |_| Ok(()))
+    }
+
+    fn spawn(
+        store: AssetStore,
+        id: AssetId,
+        path: PathBuf,
+        decoder: impl PlyDecoder + Send + Sync + 'static,
+        interval: Duration,
+        observe: impl Fn(Event) -> Result<(), LoadError> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let state = Arc::new(State::default());
+        let shared = state.clone();
+        thread::Builder::new()
+            .name("ply-load".into())
+            .spawn(move || {
+                let job = Job {
+                    state: &shared,
+                    store,
+                    id,
+                    observe: &observe,
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let prepared = job.prepare(path, decoder, interval)?;
+                    observe(Event::Publish)?;
+                    Ok(prepared)
+                }))
+                .unwrap_or_else(|_| Err(LoadError::Worker("background task panicked".into())));
+                // Seal under the same short lock as cancel, then release the
+                // lock before committing or dropping potentially large buffers.
+                let cancelled = {
+                    let mut p = shared.progress.lock().unwrap();
+                    p.stage = Stage::Finalizing;
+                    p.cancelling
+                };
+                let result = if cancelled {
+                    drop(outcome);
+                    Err(LoadError::Cancelled)
+                } else {
+                    outcome.and_then(|asset| asset.publish().map_err(LoadError::from))
+                };
+                let mut p = shared.progress.lock().unwrap();
+                p.in_flight = false;
+                p.stage = Stage::Finished;
+                p.result = Some(result);
+            })?;
+        Ok(Self(state))
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.0.progress.lock().unwrap().clone()
+    }
+
+    /// True exactly once if cancellation won against final publication.
+    pub fn cancel(&self) -> bool {
+        let mut p = self.0.progress.lock().unwrap();
+        if matches!(p.stage, Stage::Finalizing | Stage::Finished) || p.cancelling {
+            return false;
+        }
+        p.cancelling = true;
+        self.0.wake.notify_one();
+        true
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Event {
+    Read,
+    Full,
+    Submitted,
+    Publish,
+}
+
+struct Job<'a> {
+    state: &'a State,
+    store: AssetStore,
+    id: AssetId,
+    observe: &'a (dyn Fn(Event) -> Result<(), LoadError> + Sync),
+}
+
+struct ReadFile {
+    bytes: Vec<u8>,
+    upload: PendingUpload,
+    _file: Reservation,
+    _working: Reservation,
+}
+
+impl Job<'_> {
+    fn reserve_cpu(&self, bytes: u64) -> Result<Reservation, LoadError> {
+        self.store
+            .cpu_ledger()
+            .reserve(bytes)
+            .map_err(|detail| LoadError::Budget {
+                resource: "CPU",
+                detail,
+            })
+    }
+
+    fn prepare(
+        &self,
+        path: PathBuf,
+        decoder: impl PlyDecoder + Sync,
+        interval: Duration,
+    ) -> Result<StagedAsset, LoadError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let mut input = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.state.wake.notified() => Err(LoadError::Cancelled),
+                read = self.read(path, interval) => read,
+            }
+        })?;
+        drop(runtime);
+        self.state.check()?;
+        self.state.progress.lock().unwrap().stage = Stage::Converting;
+        self.pipeline(&input.bytes, &decoder, &mut input.upload)?;
+        self.state.check()?;
+        self.state.progress.lock().unwrap().stage = Stage::Indexing;
+        Ok(input.upload.finish()?)
+    }
+
+    async fn read(&self, path: PathBuf, interval: Duration) -> Result<ReadFile, LoadError> {
+        if !tokio::fs::metadata(&path).await?.is_file() {
+            return Err(LoadError::Read("Select a regular file".into()));
+        }
+        let file = File::open(path).await?;
+        let size = file.metadata().await?.len();
+        self.state.progress.lock().unwrap().file_bytes = size;
+        // Limit the input to the admitted length even if it grows during import.
+        let file_charge = self.reserve_cpu(size)?;
+        let length = usize::try_from(size).map_err(|_| LoadError::Read("File too large".into()))?;
+        // Keep the buffered reader (including any prefetch) across admission.
+        // The size cap also covers a missing delimiter or an overlong comment.
+        let mut file = BufReader::new(file);
+        let cap = length.min(ply::HEADER_LIMIT + 1);
+        let mut bytes = Vec::with_capacity(cap);
+        let mut header = (&mut file).take(cap as u64);
+        loop {
+            let start = bytes.len();
+            if header.read_until(b'\n', &mut bytes).await? == 0
+                || bytes[start..].trim_ascii() == b"end_header"
+            {
+                break;
+            }
+        }
+        self.state.progress.lock().unwrap().bytes = bytes.len() as u64;
+        let (count, k) = ply::dimensions(&bytes)?;
+        self.state.progress.lock().unwrap().points = count;
+        let n = count as u64;
+        let stride = 4 * (11 + 3 * k as u64);
+        // Two simultaneous decoders, the bounded queue and the consumer.
+        let working = self.reserve_cpu(
+            CHUNK as u64
+                + n.min(BATCH_ROWS as u64) * ((QUEUE as u64 + 1) * stride + 2 * 4 * (stride + 12)),
+        )?;
+        let upload = self.store.begin(self.id, count, k, BATCH_ROWS)?;
+        bytes
+            .try_reserve_exact(length - bytes.len())
+            .map_err(|e| LoadError::Read(e.to_string()))?;
+        while bytes.len() < length {
+            self.state.check()?;
+            if !interval.is_zero() {
+                tokio::time::sleep(interval).await;
+            }
+            let start = bytes.len();
+            bytes.resize(length.min(start + CHUNK), 0);
+            file.read_exact(&mut bytes[start..]).await?;
+            self.state.progress.lock().unwrap().bytes = bytes.len() as u64;
+            (self.observe)(Event::Read)?;
+        }
+        if file.read(&mut [0]).await? != 0 {
+            return Err(LoadError::Read("File changed. Reopen it.".into()));
+        }
+        Ok(ReadFile {
+            bytes,
+            upload,
+            _file: file_charge,
+            _working: working,
+        })
+    }
+
+    fn pipeline(
+        &self,
+        bytes: &[u8],
+        decoder: &(impl PlyDecoder + Sync),
+        upload: &mut PendingUpload,
+    ) -> Result<(), LoadError> {
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        thread::scope(|scope| {
+            let producer = scope.spawn(move || {
+                let mut batches = ply::Batches::new(bytes)?;
+                while let Some((a, b)) = batches.pair() {
+                    self.state.check()?;
+                    let (left, right) =
+                        rayon::join(|| a.decode(decoder), || b.map(|w| w.decode(decoder)));
+                    for rows in [Some(left), right].into_iter().flatten() {
+                        self.state.check()?;
+                        let rows = rows?;
+                        self.state.progress.lock().unwrap().converted += rows.len();
+                        match tx.try_send(rows) {
+                            Ok(()) => (),
+                            Err(TrySendError::Full(rows)) => {
+                                self.state.progress.lock().unwrap().backpressure += 1;
+                                (self.observe)(Event::Full)?;
+                                if tx.send(rows).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            Err(TrySendError::Disconnected(_)) => return Ok(()),
+                        }
+                    }
+                }
+                batches.finish()?;
+                Ok::<(), LoadError>(())
+            });
+            // Move the receiver into the consumer. All early returns disconnect
+            // a blocked send *before* scope joins the Rayon producer.
+            for rows in rx {
+                self.state.check()?;
+                self.state.progress.lock().unwrap().stage = Stage::Uploading;
+                let mut observed = Ok(());
+                upload.write(&rows, || {
+                    self.state.progress.lock().unwrap().in_flight = true;
+                    observed = (self.observe)(Event::Submitted);
+                })?;
+                self.state.progress.lock().unwrap().in_flight = false;
+                observed?;
+                self.state.check()?;
+                self.state.progress.lock().unwrap().uploaded += rows.len();
+            }
+            producer
+                .join()
+                .map_err(|_| LoadError::Worker("decoder panicked".into()))?
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

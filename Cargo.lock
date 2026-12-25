@@ -5750,10 +5750,19 @@ name = "pensieve-application"
 version = "0.1.0"
 dependencies = [
  "image",
+ "pensieve-brush",
  "pensieve-core",
+ "pensieve-engine",
+ "pensieve-gpu",
+ "pensieve-io",
  "pensieve-reconstruction",
+ "pensieve-scene",
+ "pollster 1.0.1",
+ "rayon",
  "rustix 1.1.4",
  "tempfile",
+ "tokio",
+ "wgpu",
 ]
 
 [[package]]
@@ -5805,7 +5814,9 @@ version = "0.1.0"
 name = "pensieve-gpu"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "naga",
+ "pensieve-engine",
  "pensieve-scene",
  "pollster 1.0.1",
  "wgpu",
@@ -5866,7 +5877,9 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "log",
+ "pensieve-application",
  "pensieve-brush",
+ "pensieve-core",
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-ui",

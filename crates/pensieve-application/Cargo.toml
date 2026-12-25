@@ -5,6 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pensieve-io = { path = "../pensieve-io" }
+pensieve-gpu.workspace = true
+pensieve-scene = { path = "../pensieve-scene" }
+tokio = { version = "=1.54.1", features = ["fs", "io-util", "rt", "time", "sync", "macros"] }
+rayon = "=1.12.0"
 pensieve-core.workspace = true
 pensieve-reconstruction = { path = "../pensieve-reconstruction" }
 tempfile = "=3.27.0"
@@ -14,6 +19,12 @@ rustix = { version = "=1.1.4", features = ["fs", "process"] }
 
 [dev-dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+pensieve-engine.workspace = true
+pensieve-brush.workspace = true
+pollster.workspace = true
+wgpu = { workspace = true, features = ["metal"] }
 
 [lints]
 workspace = true

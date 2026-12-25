@@ -5,7 +5,7 @@ const REQUIRED: [&str; 14] = [
     "x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3", "scale_0", "scale_1", "scale_2", "opacity",
     "f_dc_0", "f_dc_1", "f_dc_2",
 ];
-const HEADER_LIMIT: usize = 65536;
+pub const HEADER_LIMIT: usize = 65536;
 
 #[derive(Clone, Copy)]
 struct Location {
@@ -215,17 +215,109 @@ fn binary_row(
     Ok(byte)
 }
 
-pub(super) fn read(bytes: &[u8], decoder: &impl PlyDecoder) -> Result<PackedGaussians, PlyError> {
-    let header = header(bytes)?;
-    let mut at = header.start;
-    let mut batch = Vec::new();
-    let mut staged: Option<PackedGaussians> = None;
-    for first in (0..header.count).step_by(BATCH_ROWS) {
-        let start = at;
-        let count = BATCH_ROWS.min(header.count - first);
+/// Inspect at most HEADER_LIMIT + 1 bytes before admitting the payload.
+pub fn dimensions(prefix: &[u8]) -> Result<(usize, usize), PlyError> {
+    let header = header(prefix)?;
+    Ok((header.count, header.k))
+}
+
+/// Ordered, independently decodable windows. Only row boundaries are scanned
+/// here. Validation and field diagnostics remain in the shared batch decoder.
+pub struct Batches<'a> {
+    bytes: &'a [u8],
+    header: Header<'a>,
+    at: Location,
+}
+
+pub struct Window<'a> {
+    bytes: &'a [u8],
+    header: &'a Header<'a>,
+    start: Location,
+    count: usize,
+}
+
+impl<'a> Batches<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<Self, PlyError> {
+        let header = header(bytes)?;
+        Ok(Self {
+            bytes,
+            at: header.start,
+            header,
+        })
+    }
+
+    /// Return up to two independent batches for an ordered Rayon join.
+    pub fn pair(&mut self) -> Option<(Window<'_>, Option<Window<'_>>)> {
+        let mut advance = || {
+            let first = self.at.vertex.unwrap();
+            let count = BATCH_ROWS.min(self.header.count - first);
+            if count == 0 {
+                return None;
+            }
+            let start = self.at;
+            match self.header.encoding {
+                Encoding::Binary => {
+                    self.at.byte +=
+                        (count * self.header.fields.len() * 4).min(self.bytes.len() - self.at.byte);
+                }
+                Encoding::Ascii => {
+                    for _ in 0..count {
+                        let row = &self.bytes[self.at.byte..];
+                        self.at.byte += row
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map_or(row.len(), |n| n + 1);
+                    }
+                    self.at.line = self.at.line.map(|line| line + count);
+                }
+            }
+            self.at.vertex = Some(first + count);
+            Some(Window {
+                bytes: self.bytes,
+                header: &self.header,
+                start,
+                count,
+            })
+        };
+        Some((advance()?, advance()))
+    }
+
+    pub fn finish(self) -> Result<(), PlyError> {
+        let mut at = self.at;
+        let bytes = self.bytes;
+        let header = self.header;
+        if at.vertex != Some(header.count) {
+            return Err(at.error("vertex", Problem::Truncated));
+        }
+        let tail = &bytes[at.byte..];
+        let extra = match header.encoding {
+            Encoding::Ascii => tail.iter().position(|byte| !byte.is_ascii_whitespace()),
+            Encoding::Binary => (!tail.is_empty()).then_some(0),
+        };
+        if let Some(n) = extra {
+            at.byte += n;
+            at.line = at
+                .line
+                .map(|line| line + tail[..n].iter().filter(|&&b| b == b'\n').count());
+            return Err(at.error("end_of_file", Problem::TrailingData));
+        }
+        Ok(())
+    }
+}
+
+impl Window<'_> {
+    pub fn decode(self, decoder: &impl PlyDecoder) -> Result<PackedGaussians, PlyError> {
+        let Self {
+            bytes,
+            header,
+            start,
+            count,
+        } = self;
+        let first = start.vertex.unwrap();
+        let mut at = start;
+        let mut batch = Vec::new();
         // Rebuild a small, unambiguous header. Avoid forwarding comments,
         // unchecked counts or arbitrary metadata into a permissive reader.
-        batch.clear();
         writeln!(
             batch,
             "ply\nformat binary_little_endian 1.0\nelement vertex {count}"
@@ -253,25 +345,27 @@ pub(super) fn read(bytes: &[u8], decoder: &impl PlyDecoder) -> Result<PackedGaus
         if packed.len() != count || packed.sh_count() != header.k {
             return Err(failed(DecodeError::Shape));
         }
-        if let Some(model) = &mut staged {
-            model
-                .append(&packed)
-                .map_err(|e| failed(DecodeError::Layout(e)))?;
-        } else {
-            staged = Some(packed);
+        Ok(packed)
+    }
+}
+
+pub(super) fn read(bytes: &[u8], decoder: &impl PlyDecoder) -> Result<PackedGaussians, PlyError> {
+    let mut batches = Batches::new(bytes)?;
+    let mut staged: Option<PackedGaussians> = None;
+    while let Some((left, right)) = batches.pair() {
+        for window in [Some(left), right].into_iter().flatten() {
+            let start = window.start;
+            let packed = window.decode(decoder)?;
+            let failed = |error| start.error("vertex", Problem::Decoder(error));
+            if let Some(model) = &mut staged {
+                model
+                    .append(&packed)
+                    .map_err(|e| failed(DecodeError::Layout(e)))?;
+            } else {
+                staged = Some(packed);
+            }
         }
     }
-    let tail = &bytes[at.byte..];
-    let extra = match header.encoding {
-        Encoding::Ascii => tail.iter().position(|byte| !byte.is_ascii_whitespace()),
-        Encoding::Binary => (!tail.is_empty()).then_some(0),
-    };
-    if let Some(n) = extra {
-        at.byte += n;
-        at.line = at
-            .line
-            .map(|line| line + tail[..n].iter().filter(|&&b| b == b'\n').count());
-        return Err(at.error("end_of_file", Problem::TrailingData));
-    }
+    batches.finish()?;
     Ok(staged.expect("positive vertex count"))
 }

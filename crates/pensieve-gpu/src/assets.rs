@@ -7,7 +7,7 @@ use pensieve_scene::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, SubmissionIndex};
 
@@ -20,6 +20,9 @@ pub enum AssetError {
     InvalidSize(u64),
     Allocation(AllocationError),
     Map(wgpu::MapRangeError),
+    Upload(String),
+    HostBudget(crate::OverBudget),
+    Points(pensieve_scene::PointError),
     DuplicateScene(SceneId),
     MissingScene(SceneId),
     Graph(GraphError),
@@ -51,6 +54,7 @@ pub struct AssetStatus {
 struct Parameters {
     buffer: Arc<Managed<Buffer>>,
     retiring: bool,
+    host: Option<Arc<HostPoints>>,
 }
 
 impl Parameters {
@@ -63,15 +67,15 @@ impl Parameters {
 #[derive(Default)]
 pub(super) struct AssetManager {
     scenes: BTreeMap<SceneId, Project>,
-    parameters: BTreeMap<AssetId, Parameters>,
+    parameters: Table,
 }
 
 impl AssetManager {
-    fn live(&self, id: AssetId) -> Result<&Parameters, AssetError> {
-        match self.parameters.get(&id) {
+    fn live(&self, id: AssetId) -> Result<(), AssetError> {
+        match self.parameters.lock().unwrap().get(&id) {
             None => Err(AssetError::Missing(id)),
             Some(p) if p.retiring => Err(AssetError::Retiring(id)),
-            Some(p) => Ok(p),
+            Some(_) => Ok(()),
         }
     }
 
@@ -90,9 +94,10 @@ impl AssetManager {
 
     fn retire_if_unused(&mut self, id: AssetId) {
         if self.references(id) == 0 {
-            let parameters = self.parameters.get_mut(&id).expect("validated live edge");
+            let mut table = self.parameters.lock().unwrap();
+            let parameters = table.get_mut(&id).expect("validated live edge");
             if parameters.pending() == 0 {
-                self.parameters.remove(&id);
+                table.remove(&id);
             } else {
                 parameters.retiring = true;
             }
@@ -108,7 +113,7 @@ impl Gpu {
         id: AssetId,
         data: &[u8],
     ) -> Result<SubmissionIndex, AssetError> {
-        if self.assets.parameters.contains_key(&id) {
+        if self.assets.parameters.lock().unwrap().contains_key(&id) {
             return Err(AssetError::Duplicate(id));
         }
         let size = data.len() as u64;
@@ -132,9 +137,16 @@ impl Gpu {
         let parameters = Parameters {
             buffer: Arc::new(buffer),
             retiring: false,
+            host: None,
         };
+        // Queue submission can invoke callbacks. Never hold the catalog lock
+        // over a submit, including a concurrent insert of this same ID.
         let index = self.submit_parameters(&parameters, |_, _| {});
-        self.assets.parameters.insert(id, parameters);
+        let mut table = self.assets.parameters.lock().unwrap();
+        if table.contains_key(&id) {
+            return Err(AssetError::Duplicate(id));
+        }
+        table.insert(id, parameters);
         Ok(index)
     }
 
@@ -157,11 +169,8 @@ impl Gpu {
     }
 
     pub fn asset_status(&self, id: AssetId) -> Result<AssetStatus, AssetError> {
-        let p = self
-            .assets
-            .parameters
-            .get(&id)
-            .ok_or(AssetError::Missing(id))?;
+        let table = self.assets.parameters.lock().unwrap();
+        let p = table.get(&id).ok_or(AssetError::Missing(id))?;
         Ok(AssetStatus {
             bytes: p.buffer.resource().size(),
             references: self.assets.references(id),
@@ -182,11 +191,10 @@ impl Gpu {
     /// Call after polling or waiting on the registered device. A failed wait or
     /// unrelated submission cannot release an outstanding completion's hold.
     pub fn collect_assets(&mut self) -> usize {
-        let before = self.assets.parameters.len();
-        self.assets
-            .parameters
-            .retain(|_, p| !p.retiring || p.pending() != 0);
-        before - self.assets.parameters.len()
+        let mut table = self.assets.parameters.lock().unwrap();
+        let before = table.len();
+        table.retain(|_, p| !p.retiring || p.pending() != 0);
+        before - table.len()
     }
 
     /// Admit a complete project atomically, including existing runs and instances.
@@ -280,6 +288,10 @@ impl Gpu {
         Ok(())
     }
 }
+
+type Table = Arc<Mutex<BTreeMap<AssetId, Parameters>>>;
+mod upload;
+pub use upload::{AssetStore, HostPoints, PendingUpload, StagedAsset};
 
 #[cfg(all(test, target_os = "macos"))]
 mod metal;

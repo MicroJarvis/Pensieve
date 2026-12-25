@@ -1,10 +1,11 @@
 //! Strict 3DGS PLY import. See docs/architecture.md for the wire contract.
 //! The project owns one collection. No batch is published before EOF.
 use pensieve_engine::{LayoutError, PackedGaussians};
-use pensieve_scene::{AssetId, AssetPoints, EditMasks, PointError, PointVersion};
+use pensieve_scene::{AssetId, AssetPoints, PointError, PointVersion};
 use std::collections::HashMap;
 
 mod parse;
+pub use parse::{Batches, HEADER_LIMIT, Window, dimensions};
 
 /// Bound the temporary PLY supplied to the adapter independently of N.
 pub const BATCH_ROWS: usize = 4096;
@@ -99,9 +100,7 @@ impl PlyAssets {
                     return Err(PlyError::DuplicateAsset(id));
                 }
                 let model = parse::read(bytes, decoder)?;
-                let masks = EditMasks::new(model.len())
-                    .map_err(|e| PlyError::Points(PointError::Masks(e)))?;
-                let points = AssetPoints::new(id, model, masks, 0).map_err(PlyError::Points)?;
+                let points = AssetPoints::fresh(id, model).map_err(PlyError::Points)?;
                 let version = points.version();
                 self.assets
                     .try_reserve(1)

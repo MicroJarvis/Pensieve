@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Offline #111 replay on the reviewed host. Run in a source copy without Git or prior logs."""
+"""Offline #111 and #112 replay on the reviewed host. Run in a source copy without Git or prior logs."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -25,13 +26,19 @@ def main():
     logs.mkdir(parents=True, exist_ok=True)
     print(f"{profile} logs in {logs}", flush=True)
 
-    def run(name, *cmd):
+    def run(name, *cmd, window=False):
         command = shlex.join(map(str, cmd))
         print("+", command, flush=True)
         path = logs / (name + ".log")
         with path.open("w") as log:
             print("+", command, file=log, flush=True)
-            result = subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+            env = os.environ.copy()
+            env.pop("PENSIEVE_METAL", None)
+            if window:
+                env["PENSIEVE_METAL"] = "load"
+                print("PENSIEVE_METAL=load", file=log, flush=True)
+            result = subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                    env=env, timeout=120 if window else None)
             print(f"exit={result.returncode}", file=log)
         if result.returncode:
             sys.exit(f"{name} failed, see {path}")
@@ -67,13 +74,25 @@ def main():
             if not any(fmt + " n=" in line and f" k={k} raw Brush" in line
                        for line in evidence.splitlines()):
                 sys.exit(f"missing reference comparison for {fmt} K={k}")
+    if "minimal_columns_crlf_and_final_ascii_token_without_lf ... ok" not in evidence:
+        sys.exit("missing ASCII last token check")
+    run("loading", "cargo", "test", *flags, "--lib", "--", "loading::tests", "shared_parameters_on_metal",
+        "--nocapture", "--test-threads=1")
+    evidence = (logs / "loading.log").read_text()
+    for marker in ("PASS publication, cancellation", "PASS Metal two-batch readback",
+                   "CPU budget exceeded", "GPU budget exceeded", "backpressure fail=true"):
+        if marker not in evidence:
+            sys.exit(f"missing loader evidence: {marker}")
+    run("window", "cargo", "test", *flags, "--test", "metal", window=True)
+    if "PASS Studio slow read" not in (logs / "window.log").read_text():
+        sys.exit("missing native window evidence")
     if args.full:
         run("check", "cargo", "check", *flags, "--all-targets")
         run("test", "cargo", "test", *flags, "--all-targets")
         run("clippy", "cargo", "clippy", *flags, "--all-targets", "--", "-D", "warnings")
         run("doc", "cargo", "test", *flags, "--doc")
         run("fmt", "cargo", "fmt", "--all", "--check")
-    print(f"OK: {profile} #111 replay")
+    print(f"OK: {profile} #111/#112 replay")
 
 
 if __name__ == "__main__":

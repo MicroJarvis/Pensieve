@@ -60,6 +60,11 @@ pub struct AllocationLedger {
 }
 
 impl AllocationLedger {
+    /// Independent host account. GPU allocations always use the registered ledger.
+    pub(crate) fn host(limit: u64) -> Self {
+        Self::new(Budget::Custom(limit))
+    }
+
     pub(crate) fn new(budget: Budget) -> Self {
         Self {
             budget,
@@ -134,6 +139,16 @@ impl Drop for Charge {
 pub struct Reservation(Charge);
 
 impl Reservation {
+    /// Partition a single admission without opening a race for the remainder.
+    pub(crate) fn split_off(&mut self, bytes: u64) -> Self {
+        self.0.bytes -= bytes;
+        Self(Charge {
+            ledger: self.0.ledger.clone(),
+            bytes,
+            active: false,
+        })
+    }
+
     pub fn commit(self) -> Allocation {
         let mut charge = self.0;
         {

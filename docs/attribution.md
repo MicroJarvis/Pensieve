@@ -2,6 +2,10 @@
 
 2026-12-25，基线 `9437a703abf1dba867061106cf72943f7d578ead`。按[架构 §10](architecture.md#10-brush-引入与合规策略)、[共用验收协议](story-points.md#共用验收协议与本地依据)、[锁源](dependencies.md)与[维护边界](upstream.md)盘点。**所有目标均禁止发布。** [S4](build-admission.md) 限定内部检查和指定样本。不得以清单核验成功替代构建或随包授权。
 
+## P1-E2-S2 后台加载补录（#112）
+
+相对 #111 仍锁定 856 包。application 直接使用 Tokio 1.54.1、Rayon 1.12.0，gpu 直接使用 bytemuck 1.25.2。对照独立导出的归属清单，仅 application、gpu、studio 的清单与边，以及 rayon、rayon-core、crossbeam-deque 的目标记录变化。后三包均为 MIT OR Apache-2.0。原文、义务、来源和权重决定未变。三平台默认 metadata / normal+build / 含 dev 分别为 macOS 658 / 511 / 511、Linux 667 / 532 / 532、Windows 642 / 510 / 510。本机内部组合仍为 698 / 563 / 563。
+
 ## P1-E2-S1 PLY 解析补录（#111）
 
 相对 #110，锁内仍为 856 包。默认新增解析 brush-serde、brush-serde-macros、brush-async 和 serde-ply（Apache-2.0），以及 async-fn-stream、tokio-stream（MIT）。pollster 改为适配层普通依赖。更新两份本地清单及其依赖边、12 个外部包的目标记录和 Brush 归属、变更说明。三平台默认 metadata / normal+build / 含 dev 分别为 macOS 658 / 508 / 508、Linux 667 / 529 / 529、Windows 642 / 507 / 507。本机内部组合为 698 / 563 / 563。独立导出复核未改许可原文、义务、来源、权重决定和上游代码。

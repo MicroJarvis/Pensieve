@@ -56,13 +56,24 @@ impl Gpu {
             .ledger()
             .reserve(bytes)
             .map_err(AllocationError::Budget)?;
-        let device = self.handles().device();
+        Self::create_reserved(self.handles(), pending, destroy, create)
+    }
+
+    pub(crate) fn create_reserved<T>(
+        handles: &crate::Handles,
+        pending: crate::Reservation,
+        destroy: fn(&T),
+        create: impl FnOnce(&wgpu::Device) -> T,
+    ) -> Result<Managed<T>, AllocationError> {
+        let device = handles.device();
         // Native wgpu scopes are per thread. Invalid placeholder handles must
         // never escape or be committed as live allocations.
         let oom = device.push_error_scope(ErrorFilter::OutOfMemory);
         let internal = device.push_error_scope(ErrorFilter::Internal);
         let validation = device.push_error_scope(ErrorFilter::Validation);
-        self.ledger().count_create()?;
+        Self::global_ledger()
+            .expect("registered GPU")
+            .count_create()?;
         let resource = create(device);
         for scope in [validation, internal, oom] {
             if let Some(error) = pollster::block_on(scope.pop()) {

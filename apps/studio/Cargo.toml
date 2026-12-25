@@ -8,6 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pensieve-application = { path = "../../crates/pensieve-application" }
+pensieve-core.workspace = true
 pensieve-ui = { path = "../../crates/pensieve-ui" }
 eframe.workspace = true
 pollster.workspace = true

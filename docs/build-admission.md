@@ -1,5 +1,19 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E2-S2 后台加载与取消（#112）
+
+基线 `d27c600a3c8f2e0caf9950ef899805d3c1839bd2`。复核[后台加载协议](architecture.md#p1-e2-s2-后台加载与取消112)、锁、工作区、两组普通与含 dev 的树、[归属](attribution.md)和实际编译单元。默认 check、all、test、clippy 分别为 616、635、634、635。新增单元仅来自 rayon、rayon-core 和 crossbeam-deque。内部四组摘要不变。默认禁止 brush-train、lpips 和已知权重。internal-training 仅限事项 173 本机合成验证，`lpips_loss_weight=0.0`，禁止加载权重、外发、打包、安装及再分发。
+
+在下述主机、Rust 工具链和离线缓存下运行。需要 macOS 窗口会话和 Metal。脚本从自身路径定位根目录和锁定的 Brush 检出，支持无 Git、无旧 target 的源码副本。两组日志分别位于 `target/ply/default` 和 `target/ply/internal-training`。省略 `--full` 保留准入、隔离、#111 和 #112 专项测试。
+
+```sh
+python3 -B tools/recheck_ply.py --full
+python3 -B tools/recheck_ply.py --full --internal-training
+git diff --check d27c600a3c8f2e0caf9950ef899805d3c1839bd2
+```
+
+最后一条仅用于 Git 工作树。[窗口探针](../apps/studio/tests/metal/loading.rs) 走 Studio 原生装配和加载入口，用本机合成文件、egui 输入注入和真实窗口尺寸请求。限速每 100 ms 读一块。慢读期间至少观察 8 个字节进度，记录主线程查询耗时、循环间隔、尺寸变化、Esc 取消及 R 重开。遮挡状态另记，不据此判断屏幕呈现性能。[阶段测试](../crates/pensieve-application/src/loading/tests.rs) 覆盖真实文件截断、坏尾行、在途提交后注入故障、队列满、取消与提交竞态、重复 ID、两种超额和同路径重开。[Metal 读回](../crates/pensieve-gpu/src/assets/metal.rs) 用独立暂存核对两批三段的设备字节。
+
 ## P1-E2-S1 PLY 解析（#111）
 
 相对 `7e628fdaa6d776a1e772bbb889da866c29d09ed8`，复核 [PLY 契约](architecture.md#p1-e2-s1-ply-资产111)、[自建参考输入及负控](../crates/pensieve-brush/src/ply/tests.rs) 和场景重导入。更新工作区输入、锁、两组普通及含 dev 的树、默认单元和[归属](attribution.md)。默认 check、all、test、clippy 依次为 611、630、629、630 单元。内部四组单元摘要未变。默认仍禁入 brush-train、lpips 及已知权重。内部构建仅限事项 173 本机合成验证，`lpips_loss_weight=0.0`，不加载权重，禁止外发、打包、安装和再分发。参考文件在测试内按公式生成，无外部样例，不进入训练。

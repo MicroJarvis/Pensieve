@@ -3,6 +3,8 @@
 mod app;
 #[path = "metal/identity.rs"]
 mod identity;
+#[path = "metal/loading.rs"]
+mod loading;
 use app::Studio;
 use eframe::{App, egui, egui_wgpu, wgpu};
 use pensieve_gpu::{Gpu, Handles, Rejection, Source};
@@ -225,6 +227,9 @@ fn main() -> eframe::Result {
         eprintln!("SKIP Metal regression outside macOS");
         return Ok(());
     };
+    if mode == "load" {
+        return loading::run();
+    }
     let (expected_cases, requests) = match mode.as_str() {
         "positive" => (0, 1),
         "device" | "queue" | "foreign-device" | "foreign-queue" => (1, 2),

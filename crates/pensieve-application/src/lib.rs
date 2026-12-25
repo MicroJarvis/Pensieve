@@ -3,6 +3,7 @@
 use pensieve_core::{Cancellation, Config, Error};
 
 pub mod external;
+pub mod loading;
 pub mod scheduling;
 
 /// Check before dispatch and pass the same token to the job for cooperative checks.
