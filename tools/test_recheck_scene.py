@@ -1,13 +1,17 @@
 """Mutate copies of the current run only. Any accepted corruption fails the replay."""
 import json
 import re
+import shlex
 import shutil
+import subprocess
+import sys
 
+from check_admission import ROOT
 from check_deps import require
 from recheck_scene import IMAGES, capture, check_image, check_rows, check_trace
 
 
-def controls(out, raw, trace, nonce, pid):
+def controls(out, raw, trace, nonce, pid, probe=None):
     cases = []
 
     def reject(name, check, *args):
@@ -80,5 +84,185 @@ def controls(out, raw, trace, nonce, pid):
     check_rows(raw, nonce, pid)
     check_trace(trace, nonce)
     check_image(0, pixels, digest)
+    require(len(cases) == 64, "original controls changed")
+    for name, kind, data in variants(raw, trace):
+        if kind == "rows":
+            reject(name, check_rows, data, nonce, pid)
+        else:
+            reject(name, check_trace, data, nonce)
+    require(len(cases) == 90, "review controls changed")
+    for name, data in corruptions(trace):
+        reject(name, check_trace, data, nonce)
+
+    # Queue indices may skip. Renumber the whole causal chain consistently.
+    shifted = re.sub(r"(returned submit index |waiting for submission index |submission_index: Some\("
+                     r"|SubmissionIndex \{ index: )(\d+)", lambda m: m[1] + str(3*int(m[2])), trace)
+    require(shifted != trace, "no submission numbers")
+    check_trace(shifted, nonce)
+    check_trace(overlap(shifted), nonce)
+    if probe is not None:
+        for name, rule in CHANNELS.items():
+            cases.append(channel_control(out, probe, name, rule))
     (out / "controls.log").write_text("\n".join(cases) + "\n")
     print(f"PASS unmodified replay and {len(cases)} negative controls")
+
+
+def overlap(trace):
+    """Force a valid overlap even if this execution happened to serialize both submits."""
+    lines = trace.splitlines(keepends=True)
+    first = next(i for i, s in enumerate(lines) if s.startswith("ui paint image=User(0)"))
+    end = next(i for i, s in enumerate(lines) if s.startswith("viewport pair "))
+    begin = next(i for i in range(first-1, -1, -1) if lines[i].startswith("wgpu_event=TextureView::drop "))
+    block = lines[begin:end]
+    fields = [s for s in block if s.startswith("model field")]
+    calls = [s for s in block if s.startswith(("wgpu_event=Queue::submit", "wgpu_event=Queue::on_submitted",
+                                              "wgpu_event=Device::poll Wait", "wgpu_event=Device::maintain:"))]
+    returns = [s for s in calls if "returned submit index" in s]
+    require(len(returns) == 2 and len(calls) == 12 and len(fields) == 3, "invalid upload interval")
+    rest = [s for s in block if s not in fields and s not in calls]
+    finish = rest.index("wgpu_event=Finished encoding render pass (success)\n")
+    start = "wgpu_event=Queue::submit\n"
+    tail = []
+    for result in returns:
+        index = result.split()[-1]
+        tail.extend([next(s for s in calls if "work_done QueueId" in s),
+                     "wgpu_event=Queue::on_submitted_work_done\n",
+                     next(s for s in calls if f"index: Some({index})" in s),
+                     next(s for s in calls if s.endswith(f"index {index}\n") and "maintain:" in s)])
+    concurrent = fields + [start, rest[finish], start] + returns + tail
+    return "".join(lines[:begin] + rest[:finish] + concurrent + rest[finish+1:] + lines[end:])
+
+
+def variants(raw, trace):
+    """The 26 independent review cases, generated from this run only."""
+    repeat = r"\g<0>\n\g<0>"
+    for name, pattern, repl, count in [
+        ("extra-device", r"^wgpu_event=Adapter::request_device$", repeat, 1),
+        ("conflicting-adapter", r"^adapter=AdapterInfo .*$",
+         lambda m: m[0] + "\n" + m[0].replace("Metal", "Vulkan"), 1),
+        ("adapter-no-tail", r"^adapter=AdapterInfo .*$", "adapter=AdapterInfo backend: Metal,", 1),
+        ("all-indexed-draw-missing", r"^wgpu_event=RenderPass::draw_indexed .*\n", "", 0),
+        ("all-texture-readback-missing", r"^wgpu_event=CommandEncoder::copy_texture_to_buffer.*\n", "", 0),
+        ("missing-user-binding", r"^wgpu_event=Pass::set_bind_group .*egui_user_image_.*\n", "", 0),
+        ("wrong-user-binding", r"^wgpu_event=Pass::set_bind_group 1 BindGroup with 'egui_user_image_1' label$",
+         lambda m: m[0].replace("image_1", "image_2"), 1),
+        ("duplicate-encode", r"^viewport encode .+$", repeat, 1),
+        ("wrong-encode-frame", r"^viewport encode generation=1 slot=0 frame=1 ",
+         "viewport encode generation=1 slot=1 frame=999 ", 1),
+        ("omit-encodes", r"^viewport encode .*\n", "", 0),
+        ("missing-paint", r"^ui paint .*\n", "", 1),
+        ("repeat-end", r"^scene end .+$", repeat, 1),
+        ("wrong-index", r"^viewport submitted .*$", r"\g<0>1", 1),
+        ("truncated-dispatch", r"^wgpu_event=ComputePass::dispatch .*$", "wgpu_event=ComputePass::dispatch", 1),
+        ("missing-queue-single", r"^wgpu_event=Queue::submit\n", "", 1),
+        ("duplicate-draw", r"^wgpu_event=RenderPass::draw .*$", repeat, 1),
+        ("duplicate-trusted", r"^trusted request .*$", repeat, 1),
+        ("owner-conflict", r"^ui paint .*$", r"\g<0>0", 1),
+        ("duplicate-indexed-draw", r"^wgpu_event=RenderPass::draw_indexed 6 1 0 0 0$", repeat, 1),
+        ("orphan-last-queue", r"\Z", "wgpu_event=Queue::submit\nwgpu_event=Queue::submit returned submit index 999\n", 1),
+    ]:
+        changed, n = re.subn(pattern, repl, trace, count, flags=re.M)
+        require(n and changed != trace, "ineffective " + name)
+        yield name, "trace", changed
+
+    lines = trace.splitlines(keepends=True)
+    start = next(i for i, s in enumerate(lines) if s.startswith("scene begin ") and s.endswith(" 7 2\n"))
+    end = next(i for i in range(start, len(lines)) if lines[i].startswith("scene end "))
+    queues = [s for s in lines[start:end] if s.startswith("wgpu_event=Queue::submit")]
+    require(len(queues) == 8, "expected four step 7 submissions")
+    rest = [s for s in lines[start:end] if not s.startswith("wgpu_event=Queue::submit")]
+    for name, moved in [
+        ("all-step7-queues-missing", []),
+        ("start-return-reversed", [s for pair in zip(queues[1::2], queues[::2], strict=True) for s in pair]),
+        ("step7-no-queues-between-callbacks", queues),
+    ]:
+        yield name, "trace", "".join(lines[:start] + moved + rest + lines[end:])
+    rows = raw.splitlines()
+    yield "drop-step17", "rows", "\n".join(rows[:18] + rows[19:])
+    yield "duplicate-end", "rows", "\n".join(rows + rows[-1:])
+    yield "truncate-status", "rows", "\n".join(rows[:-2] + [rows[-2][:-5]] + rows[-1:])
+
+
+def corruptions(trace):
+    repeat = r"\g<0>\n\g<0>"
+    for name, pattern, change in [
+        ("wrong queue identity", r"^wgpu_event=Queue::on_submitted_work_done QueueId\(\d+,\d+\)", r"\g<0>0"),
+        ("wrong prepare device", r"^egui prepare native .*", r"\g<0>0"),
+        ("wrong producer device", r"^render begin .*", r"\g<0>0"),
+        ("wrong parent texture", r"^viewport pair .*?TextureId\(\d+,", r"\g<0>9"),
+        ("wrong encoded view", r"^viewport encode .*?TextureViewId\(\d+,", r"\g<0>9"),
+        ("wrong attachment", r"^model attachment .*?TextureId\(\d+,", r"\g<0>9"),
+        ("wrong registered group", r"^viewport registered .*?BindGroupId\(\d+,", r"\g<0>9"),
+        ("wrong registered texture", r"^viewport registered image=User\(1\).*?TextureId\(\d+,", r"\g<0>9"),
+        ("duplicate registration", r"^viewport registered .*", repeat),
+        ("wrong notification", r"^viewport notify .*Render\(0, ", r"\g<0>9"),
+        ("wrong collection", r"^viewport collect .*Ready\(", r"\g<0>9"),
+        ("wrong slot", r"^wgpu_event=Pass::set_bind_group 1 (?=.*egui_user_image_1)", "wgpu_event=Pass::set_bind_group 2 "),
+        ("rebind before draw", r"^wgpu_event=Pass::set_bind_group 1 .*egui_user_image_1.*",
+         r"\g<0>\nwgpu_event=Pass::set_bind_group 1 BindGroup with 'egui_texid_Managed(0)' label"),
+        ("missing pass end", r"^wgpu_event=Finished encoding render pass .*\n", ""),
+        ("missing one indexed draw", r"^wgpu_event=RenderPass::draw_indexed 6 .*\n", ""),
+        ("duplicate poll", r"^wgpu_event=Device::poll Wait .*Some\(\d+\).*", repeat),
+        ("wrong poll", r"^wgpu_event=Device::poll Wait .*Some\((?=\d+\))", r"\g<0>9"),
+        ("duplicate copy", r"^wgpu_event=CommandEncoder::copy_texture_to_buffer .*", repeat),
+        ("wrong readback source", r"^wgpu_event=CommandEncoder::copy_texture_to_buffer TextureId\(\d+,", r"\g<0>9"),
+        ("wrong readback buffer", r"^wgpu_event=CommandEncoder::copy_texture_to_buffer .*BufferId\(\d+,", r"\g<0>9"),
+        ("wrong mapping", r"^wgpu_event=Buffer::map_async BufferId\(\d+,(?=.*2506752)", r"\g<0>9"),
+        ("missing mapped range", r"^wgpu_event=Buffer::get_mapped_range .*2506752.*\n", ""),
+        ("missing copy submission", r"(^wgpu_event=CommandEncoder::copy_texture_to_buffer .*\n"
+         r"(?:[^\n]*\n)*?)wgpu_event=Queue::submit\nwgpu_event=Queue::submit returned .*?\n", r"\1"),
+        ("early complete", r"(^ui paint .*\n)((?:[^\n]*\n)*?)(ui complete .*\n)", r"\1\3\2"),
+        ("truncated teardown", r"^wgpu_event=Texture::drop .*\n\Z", ""),
+    ]:
+        changed, n = re.subn(pattern, change, trace, 1, flags=re.M)
+        require(n and changed != trace, "ineffective " + name)
+        yield name, changed
+
+
+# The launcher execs the same probe. PID, nonce, stdout and frames pass through
+# capture unchanged. Save stderr on both sides and check the exact transformation.
+CHANNELS = {
+    "all-step7-queues-missing": "/^scene begin .* 7 2$/ {active=1} /^scene end / {active=0} "
+                                "!(active && /^wgpu_event=Queue::submit/) {print}",
+    "wrong-user-binding": '{if (!done && /Pass::set_bind_group 1 .*egui_user_image_1/) '
+                          '{sub("egui_user_image_1","egui_user_image_2");done=1} print}',
+    "all-texture-readback-missing": "!/^wgpu_event=CommandEncoder::copy_texture_to_buffer/ {print}",
+    "extra-device": "{print} /^wgpu_event=Adapter::request_device$/ {print}",
+}
+
+
+def channel_control(out, probe, name, rule):
+    path = out / name
+    path.mkdir()
+    relative = path.relative_to(ROOT)
+    launcher = path / "channel.sh"
+    launcher.write_text("#!/bin/bash\nexec " + shlex.quote(str(probe.relative_to(ROOT)))
+                        + " 2> >(tee " + shlex.quote(str(relative / "unfiltered.log"))
+                        + " | LC_ALL=C awk " + shlex.quote(rule) + " >&2)\n")
+    launcher.chmod(0o700)
+    result = subprocess.run([sys.executable, "-B", "tools/test_recheck_scene.py", relative],
+                            cwd=ROOT, text=True, capture_output=True, timeout=150)
+    (path / "rejection.log").write_text(result.stdout + result.stderr)
+    require(result.returncode == 1 and not result.stdout and result.stderr.startswith("REJECT ")
+            and "PASS" not in result.stderr, f"invalid channel result for {name}")
+    raw = (path / "scene.jsonl").read_text()
+    _, nonce, _ = json.loads(raw.splitlines()[0])
+    clean = (path / "unfiltered.log").read_text()
+    check_trace(clean, nonce)
+    expected = next(data for key, _, data in variants(raw, clean) if key == name)
+    require((path / "metal.log").read_text() == expected, "unexpected channel mutation")
+    try:
+        check_trace(expected, nonce)
+    except ValueError as error:
+        require(result.stderr == f"REJECT {error}\n", "channel failed for a different reason")
+    else:
+        raise ValueError("accepted " + name)
+    return f"rejected live {name} exit=1 {result.stderr.strip()}"
+
+
+if __name__ == "__main__":
+    directory = ROOT / sys.argv[1]
+    try:
+        capture(directory, directory / "channel.sh")
+    except ValueError as failure:
+        sys.exit(f"REJECT {failure}")

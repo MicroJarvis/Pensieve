@@ -3,7 +3,6 @@ from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import subprocess
 import sys
@@ -12,6 +11,7 @@ import tempfile
 from check_admission import ROOT
 from check_deps import require
 from recheck_viewport import executable, run
+from scene_trace import SceneTrace
 
 # The test acts on the widgets. This separate oracle derives session state from
 # the user operations, without consulting the inspector or the sampled request.
@@ -94,59 +94,7 @@ def check_image(step, data, digest):
 
 
 def check_trace(trace, nonce):
-    require(len(re.findall(r"^adapter=AdapterInfo .*backend: Metal,", trace, re.M)) == 1 and "panicked" not in trace, "Metal run failed")
-    owners = re.findall(r"^trusted request (binding=0x[0-9a-f]+ instance=[0-9a-f]+ adapter=[0-9a-f]+ "
-                        r"device=[0-9a-f]+ queue=[0-9a-f]+)$", trace, re.M)
-    require(len(owners) == 1, "missing device owner")
-    owner = owners[0]
-    submit = "wgpu_event=Queue::submit returned submit index "
-    dispatch = "wgpu_event=ComputePass::dispatch [1, 1, 1]"
-    draw = "wgpu_event=RenderPass::draw "
-    selected = ("scene ", "wgpu_event=ComputePass::dispatch", draw, "render submit",
-                "viewport submitted", "viewport read", "ui paint", "ui complete", "egui unregister")
-    events, indices = [], []
-    for line in trace.splitlines():
-        if line.startswith(submit):
-            index = line[len(submit):]
-            require(re.fullmatch("[1-9][0-9]*", index) and
-                    (not indices or indices[-1] < int(index) < 2**64), "invalid submission order")
-            indices.append(int(index))
-        if line.startswith("render submit"):
-            require(indices and line == f"render submit=SubmissionIndex {{ index: {indices[-1]} }}",
-                    "producer and queue disagree")
-        if line.startswith(selected):
-            events.append(line)
-    require(len(indices) == trace.count("wgpu_event=Queue::submit\n"), "missing queue evidence")
-    submits = [event.split("=", 1)[1] for event in events if event.startswith("render submit=")]
-    require(len(submits) == len(set(submits)) == 19, "expected startup and 18 distinct frames")
-    want = [dispatch, draw + "3 1 0 0", "render submit=" + submits[0]]
-
-    def sample(image):
-        return [f"ui {stage} image=User({image}) {owner}" for stage in ("paint", "complete")]
-
-    image = 0
-    for row, _, changed in expected():
-        action, step = row[:2]
-        asset, frame, _, _, completed = row[9:]
-        want.append(f"scene begin {nonce} {step} {action}")
-        if action in MODELS:
-            want.extend(sample(image))
-        if changed:
-            if asset:
-                want.extend([dispatch, draw + f"6 {6-asset} 0 0"])
-            slot = (frame-1) % 2
-            target = f"generation=1 slot={slot} frame={frame}"
-            want.extend(["render submit=" + submits[frame],
-                         f"viewport submitted {target} index={submits[frame]}"])
-            if action == "zoom":
-                want.extend(sample(image))
-            want.append("viewport read " + target)
-            image = slot + 1
-        count = 3 - int(changed) - int(action in MODELS)
-        want.extend(sample(image) * count)
-        want.append(f"scene end {nonce} {step} {frame} {completed}")
-    want.append("egui unregister image=User(0) completed=88 size=(3, 5, 1)")
-    require(events == want, "unordered or missing Metal draws, frame reads or UI completions")
+    SceneTrace(trace).verify(nonce, expected(), MODELS, ERRORS)
 
 
 def capture(out, probe):
@@ -169,12 +117,12 @@ def capture(out, probe):
     require(frames.is_dir() and not frames.is_symlink(), "probe did not write frames")
     frames = frames.rename(out / "frames")
     check_rows(raw, nonce, child.pid)
-    check_trace(trace, nonce)
     require(len(list(frames.glob("*.rgba"))) == len(ACTIONS), "wrong frame count")
     for row, digest, _ in expected():
         path = frames / f"{row[1]}.rgba"
         require(path.is_file() and not path.is_symlink(), f"missing {path}")
         check_image(row[1], path.read_bytes(), digest)
+    check_trace(trace, nonce)
     return raw, trace, nonce, child.pid
 
 
@@ -191,7 +139,7 @@ def main():
     (out / "probe.sha256").write_text(f"{digest}  {probe.relative_to(ROOT)}\n")
     raw, trace, nonce, pid = capture(out, probe)
     from test_recheck_scene import controls
-    controls(out, raw, trace, nonce, pid)
+    controls(out, raw, trace, nonce, pid, probe)
     print("PASS #116 35 UI steps, 18 frames, 88 UI completions", out)
 
 
