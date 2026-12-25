@@ -1,9 +1,11 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
-use pensieve_application::loading::Load;
-use pensieve_brush::{BrushPly, Preview};
+use pensieve_application::{loading::Load, viewer::Viewer};
+use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
 use pensieve_gpu::{Gpu, Handles};
+use pensieve_viewport::{DoubleBuffer, ModelRequest, ReadFrame};
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -43,11 +45,7 @@ pub(crate) fn launch<A: eframe::App + 'static>(
             eprintln!("eframe format={:?}", state.target_format);
             let renderer = state.renderer.clone();
             let studio = Studio::new(owner.clone(), renderer.clone())?;
-            Ok(Box::new(Native {
-                owner,
-                renderer,
-                app: wrap(studio),
-            }))
+            Ok(Box::new(Native::new(owner, renderer, wrap(studio))))
         }),
     )
 }
@@ -57,7 +55,13 @@ type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 pub(crate) struct Studio {
     pub(crate) owner: Handles,
     renderer: Renderer,
-    engine: pensieve_engine::Engine,
+    brush: BrushViewer,
+    pub(crate) viewer: Viewer,
+    pending: VecDeque<PathBuf>,
+    viewport: Viewport,
+    guides: bool,
+    #[cfg(test)]
+    pub(crate) sampled: Option<(egui::Rect, u64, u64, usize)>,
     preview: Preview,
     pub(crate) assets: pensieve_gpu::AssetStore,
     pub(crate) load: Option<Load>,
@@ -79,18 +83,20 @@ impl Studio {
             .write()
             .callback_resources
             .insert(RendererOwner(owner.clone()));
-        let assets = gpu.asset_store();
-        let (engine, preview) = pensieve_brush::attach(gpu)?;
-        eprintln!(
-            "engine bound to {:?}",
-            engine.device().map_err(|_| "missing engine device")?
-        );
+        let (brush, preview) = BrushViewer::attach(&gpu)?;
+        let assets = brush.assets(&gpu);
         let image = pensieve_ui::register_viewport(&mut renderer.write(), preview.startup());
         eprintln!("egui register image={image:?}");
         Ok(Self {
             owner,
             renderer,
-            engine,
+            brush,
+            viewer: Viewer::new(gpu),
+            pending: Default::default(),
+            viewport: Default::default(),
+            guides: false,
+            #[cfg(test)]
+            sampled: None,
             preview,
             assets,
             load: None,
@@ -105,6 +111,15 @@ impl Studio {
 
     fn import_ui(&mut self, ui: &mut egui::Ui) {
         let progress = self.load.as_ref().map(Load::progress);
+        // Drain raw events once, even on an egui discard/re-layout pass.
+        for file in ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)) {
+            let path = file.path().to_owned();
+            let in_flight = progress.as_ref().is_some_and(|p| p.result.is_none())
+                && self.path.as_ref() == Some(&path);
+            if !in_flight && !self.pending.contains(&path) {
+                self.pending.push_back(path);
+            }
+        }
         if let Some(p) = &progress {
             ui.label(format!(
                 "{:?}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
@@ -123,7 +138,10 @@ impl Studio {
                     return;
                 }
                 Some(Ok(v)) => {
-                    ui.label(format!("Loaded asset {}", v.asset.0));
+                    match self.viewer.activate(*v) {
+                        Ok(()) => ui.label(format!("Loaded asset {}", v.asset.0)),
+                        Err(e) => ui.label(e.to_string()),
+                    };
                 }
                 Some(Err(e)) => {
                     ui.label(e.to_string());
@@ -134,12 +152,7 @@ impl Studio {
             ui.label(error);
         }
         ui.label("Drop a 3DGS PLY here to load it");
-        let dropped = ui.input(|i| {
-            i.raw
-                .dropped_files
-                .first()
-                .map(|file| file.path().to_owned())
-        });
+        let dropped = self.pending.pop_front();
         let reopen = self.path.is_some()
             && (ui.button("Reopen (R)").clicked() || ui.input(|i| i.key_pressed(egui::Key::R)));
         if let Some(path) = dropped.or_else(|| self.path.clone().filter(|_| reopen)) {
@@ -169,15 +182,40 @@ impl Studio {
 
 // Only launch() constructs this outer layer, directly inside run_native.
 // Neither Studio nor a test wrapper can obtain or replay the startup job.
-struct Native<A> {
+pub(crate) struct Native<A> {
     owner: Handles,
     renderer: Renderer,
-    app: A,
+    pub(crate) app: A,
+    startup: Vec<egui::DroppedFileHandle>,
+}
+
+impl<A> Native<A> {
+    pub(crate) fn new(owner: Handles, renderer: Renderer, app: A) -> Self {
+        Self {
+            owner,
+            renderer,
+            app,
+            startup: Vec::new(),
+        }
+    }
+    fn ready(&self) -> bool {
+        self.renderer
+            .read()
+            .callback_resources
+            .contains::<PainterSlots>()
+    }
 }
 
 impl<A: eframe::App> eframe::App for Native<A> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         self.app.raw_input_hook(ctx, input);
+        if !self.ready() || !self.startup.is_empty() {
+            for file in input.dropped_files.drain(..) {
+                if !self.startup.iter().any(|f| f.path() == file.path()) {
+                    self.startup.push(file);
+                }
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -189,12 +227,7 @@ impl<A: eframe::App> eframe::App for Native<A> {
         // The private winit Painter holds a separate, non-exported clone of
         // RenderState. Bind its field locations before emitting any jobs that
         // depend on them. No borrowed GPU objects are imported by this step.
-        if !self
-            .renderer
-            .read()
-            .callback_resources
-            .contains::<PainterSlots>()
-        {
+        if !self.ready() {
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                 ui.max_rect(),
                 PinPainter(self.owner.clone()),
@@ -202,6 +235,9 @@ impl<A: eframe::App> eframe::App for Native<A> {
             ui.ctx().request_repaint();
             return;
         }
+        // Check readiness here as well: prepare may run between the input
+        // hook and ui, or the previous paint job may have been discarded.
+        ui.input_mut(|i| i.raw.dropped_files.append(&mut self.startup));
         self.app.ui(ui, frame);
     }
 }
@@ -213,16 +249,86 @@ impl eframe::App for Studio {
             Arc::ptr_eq(&self.renderer, &current.renderer),
             "foreign renderer"
         );
-        let id = self.engine.device().expect("bound device");
-        ui.label(format!("GPU {id:?}"));
+        #[cfg(test)]
+        {
+            self.sampled = None;
+        }
         self.import_ui(ui);
-        let rect = ui.image((self.image, egui::vec2(60., 100.))).rect;
+        let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
+            ui.horizontal(|ui| {
+                let clicked = ui.checkbox(&mut visible, "Visible (V)").changed();
+                let toggle = ui.input(|i| i.key_pressed(egui::Key::V));
+                if toggle && !clicked {
+                    visible = !visible;
+                }
+                if (clicked || toggle)
+                    && let Err(e) = self.viewer.set_visible(visible)
+                {
+                    self.error = Some(e.to_string());
+                }
+                ui.checkbox(&mut self.guides, "Axes (G)");
+                if ui.input(|i| i.key_pressed(egui::Key::G)) {
+                    self.guides = !self.guides;
+                }
+            });
+            let ppp = ui.ctx().pixels_per_point();
+            let rect = ui.available_rect_before_wrap();
+            let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
+            let Some(request) = self.viewer.request(size) else {
+                self.viewport.suspend();
+                return;
+            };
+            let origin = egui::pos2(
+                (rect.left() * ppp).round() / ppp,
+                (rect.top() * ppp).round() / ppp,
+            );
+            let rect =
+                egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
+            let frame = match self.viewport.update(&self.viewer, &self.brush, request) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                Err(e) => {
+                    ui.label(e.to_string());
+                    return;
+                }
+            };
+            #[cfg(test)]
+            {
+                self.sampled = Some((rect, frame.id(), frame.generation(), frame.slot()));
+            }
+            let image = pensieve_ui::native_viewport(&frame, current);
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(rect, 0., egui::Color32::BLACK);
+            painter.image(
+                image,
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                egui::Color32::WHITE,
+            );
+            if self.guides {
+                let origin = rect.left_top() + egui::vec2(20., 20.);
+                painter.arrow(origin, egui::vec2(35., 0.), (2., egui::Color32::RED));
+                painter.arrow(origin, egui::vec2(0., 35.), (2., egui::Color32::GREEN));
+                painter.circle_filled(origin, 3., egui::Color32::LIGHT_BLUE);
+            }
+            (rect, image, Some(frame))
+        } else {
+            (
+                ui.image((self.image, egui::vec2(60., 100.))).rect,
+                self.image,
+                None,
+            )
+        };
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             Completion {
                 owner: self.owner.clone(),
                 completed: self.completed.clone(),
-                image: self.image,
+                image,
+                lease,
             },
         ));
     }
@@ -271,7 +377,16 @@ impl egui_wgpu::CallbackTrait for PinPainter {
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         verify_renderer(&self.0, resources);
-        assert!(!resources.contains::<PainterSlots>());
+        if let Some(slots) = resources.get::<PainterSlots>() {
+            assert_eq!(
+                (slots.0, slots.1),
+                (
+                    std::ptr::from_ref(device).addr(),
+                    std::ptr::from_ref(queue).addr()
+                )
+            );
+            return Vec::new();
+        }
         resources.insert(PainterSlots(
             std::ptr::from_ref(device).addr(),
             std::ptr::from_ref(queue).addr(),
@@ -290,6 +405,7 @@ impl egui_wgpu::CallbackTrait for PinPainter {
 }
 
 struct Completion {
+    lease: Option<Arc<ReadFrame>>,
     owner: Handles,
     completed: Arc<AtomicUsize>,
     image: egui::TextureId,
@@ -334,12 +450,56 @@ impl egui_wgpu::CallbackTrait for Completion {
         let completed = self.completed.clone();
         let owner = self.owner.clone();
         let image = self.image;
+        let lease = self.lease.clone();
         owner.record(&format!("ui paint image={image:?}"));
         // Deferred action on the actual egui pass. A discarded encoder or a
         // mere queue poll cannot produce this acknowledgement.
         pass.on_submitted_work_done(move || {
             owner.record(&format!("ui complete image={image:?}"));
+            drop(lease);
             completed.fetch_add(1, Ordering::Release);
         });
+    }
+}
+
+#[derive(Default)]
+struct Viewport {
+    frames: DoubleBuffer,
+    last: Option<ModelRequest>,
+    id: u64,
+    shown: Option<Arc<ReadFrame>>,
+}
+
+impl Viewport {
+    fn suspend(&mut self) {
+        self.shown = None;
+        self.last = None;
+        self.frames.suspend();
+    }
+
+    fn update(
+        &mut self,
+        viewer: &Viewer,
+        brush: &BrushViewer,
+        request: ModelRequest,
+    ) -> Result<Option<Arc<ReadFrame>>, Box<dyn std::error::Error + Send + Sync>> {
+        let gpu = viewer.gpu();
+        gpu.handles().device().poll(wgpu::PollType::Poll)?;
+        // At most one outstanding producer. Coalesce changes while the old
+        // submission or reader is in flight. Never display a stale result.
+        if self.last.is_some() && self.shown.is_none() {
+            let Some(frame) = self.frames.take(Some(self.id)) else {
+                return Ok(None);
+            };
+            self.shown = Some(Arc::new(frame));
+        }
+        if self.last != Some(request) {
+            let id = self.id.checked_add(1).ok_or("frame overflow")?;
+            brush.render(gpu, &mut self.frames, id, request)?;
+            self.shown = None;
+            self.last = Some(request);
+            self.id = id;
+        }
+        Ok(self.shown.clone())
     }
 }

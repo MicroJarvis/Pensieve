@@ -33,6 +33,7 @@ struct Window {
     previous: u64,
     max_gap: Duration,
     max_query: Duration,
+    dropped: bool,
     cancelled: bool,
     retried: bool,
     resized: bool,
@@ -41,7 +42,8 @@ struct Window {
 
 impl eframe::App for Window {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        if self.studio.load.is_none() {
+        if !self.dropped {
+            self.dropped = true;
             input.dropped_files.push(self.file.clone());
             return;
         }
@@ -189,6 +191,7 @@ pub fn run() -> eframe::Result {
             previous: 0,
             max_gap: Duration::ZERO,
             max_query: Duration::ZERO,
+            dropped: false,
             cancelled: false,
             retried: false,
             resized: false,

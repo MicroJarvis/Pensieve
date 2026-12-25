@@ -292,6 +292,18 @@ impl ReadFrame {
         self.slot
     }
 
+    /// Native eframe owns submission. Keep this lease alive in the actual
+    /// paint pass completion callback for each use of the registration.
+    pub fn registration<T: Send + Sync + 'static>(
+        &self,
+        register: impl FnOnce(&NativeImage) -> T,
+    ) -> &T {
+        self.pair.registrations[self.slot]
+            .get_or_init(|| Box::new(register(&self.pair.images[self.slot])))
+            .downcast_ref::<T>()
+            .expect("viewport registration type changed")
+    }
+
     /// Register once per slot and submit all sampling commands together.
     /// Use the same registration type for the life of the viewport. Do not
     /// submit separately or retain native handles beyond these closures.
@@ -300,10 +312,7 @@ impl ReadFrame {
         register: impl FnOnce(&NativeImage) -> T,
         encode: impl FnOnce(&T) -> (Vec<CommandBuffer>, R),
     ) -> (R, SubmissionIndex) {
-        let guard = self.pair.registrations[self.slot]
-            .get_or_init(|| Box::new(register(&self.pair.images[self.slot])))
-            .downcast_ref::<T>()
-            .expect("viewport registration type changed");
+        let guard = self.registration(register);
         let (commands, result) = encode(guard);
         let owner = self.pair.owner.clone();
         let index = owner.submit_tracked(commands, move || drop(self));

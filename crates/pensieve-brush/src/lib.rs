@@ -117,3 +117,6 @@ mod display;
 
 mod ply;
 pub use ply::BrushPly;
+
+mod viewer;
+pub use viewer::BrushViewer;

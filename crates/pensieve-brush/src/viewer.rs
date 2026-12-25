@@ -1,0 +1,356 @@
+//! Forward-only viewer. The loader writes the three private Cube slices once.
+//! Project the resident rows with Brush, then blend instanced footprints
+//! directly into the shared attachment. No frame-sized image buffer.
+use crate::{
+    Preview, RenderCamera,
+    compute::{preview::binding, with_scalar},
+};
+use brush_cube::{
+    CubeCount, CubeDevice, CubeDim, CubeTensor, create_tensor, create_tensor_from_slice,
+};
+use brush_render::{
+    camera::calculate_jacobian_clamp_limits,
+    kernels::{helpers::PROJECTED_LANES_USIZE, project_visible},
+    render::calc_tile_bounds,
+    shaders::helpers::ProjectUniforms,
+};
+use cubecl::wgpu::{AutoCompiler, WgpuServer, wgpu::*};
+use glam::{DVec3, Mat4, UVec2};
+use pensieve_engine::PackedGaussians;
+use pensieve_gpu::{Allocation, AssetError, AssetStore, Gpu, Handles, PlyStorage};
+use pensieve_viewport::{DoubleBuffer, ModelRequest, NativeImage};
+use std::sync::OnceLock;
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+fn upload(error: impl std::fmt::Display) -> AssetError {
+    AssetError::Upload(error.to_string())
+}
+
+pub struct BrushViewer {
+    device: CubeDevice,
+}
+
+impl BrushViewer {
+    pub fn attach(gpu: &Gpu) -> Result<(Self, Preview), Failure> {
+        #[cfg(feature = "internal-training")]
+        if gpu.handles().adapter().get_info().backend != Backend::Metal {
+            return Err("internal-training requires Metal".into());
+        }
+        let (device, preview) = with_scalar(gpu, |scalar| scalar.render())?;
+        Ok((Self { device }, preview))
+    }
+
+    pub fn assets(&self, gpu: &Gpu) -> AssetStore {
+        let device = self.device.clone();
+        let max = gpu
+            .handles()
+            .device()
+            .limits()
+            .max_storage_buffer_binding_size;
+        gpu.asset_store()
+            .with_storage(move |n, k| Ok(Box::new(Model::new(&device, n, k, max)?)))
+    }
+
+    /// Explicit diagnostics only. Compare all three device slices bit-for-bit
+    /// with the published immutable snapshot. Never a render input.
+    #[cfg(debug_assertions)]
+    pub fn check_parameters(gpu: &Gpu, id: pensieve_scene::AssetId) -> Result<(), Failure> {
+        let host = gpu.asset_store().get(id).ok_or("missing asset")?;
+        let p = host.points().parameters();
+        let command = gpu.encode_asset(id, |model: &Model| {
+            for (t, values) in model
+                .params
+                .iter()
+                .zip([p.transforms(), p.sh(), p.opacity_logits()])
+            {
+                let bytes = t.client.read_one(t.handle.clone())?;
+                if !bytes
+                    .iter()
+                    .copied()
+                    .eq(values.iter().flat_map(|v| v.to_ne_bytes()))
+                {
+                    return Err("resident parameters differ from host".into());
+                }
+            }
+            Ok(gpu
+                .handles()
+                .device()
+                .create_command_encoder(&Default::default())
+                .finish())
+        })?;
+        let index = gpu.handles().queue().submit([command]);
+        gpu.handles().wait(Some(index))?;
+        Ok(())
+    }
+
+    pub fn render(
+        &self,
+        gpu: &Gpu,
+        frames: &mut DoubleBuffer,
+        id: u64,
+        request: ModelRequest,
+    ) -> Result<SubmissionIndex, Failure> {
+        frames.render(gpu, request.size(), id, |image| {
+            if let Some(asset) = request.asset() {
+                gpu.encode_asset(asset, |model: &Model| {
+                    model.encode(&self.device, request, image)
+                })
+            } else {
+                draw(image, None)
+            }
+        })
+    }
+}
+
+struct Order {
+    min: DVec3,
+    max: DVec3,
+    indices: CubeTensor,
+}
+
+struct Model {
+    n: usize,
+    k: usize,
+    params: [CubeTensor; 3],
+    order: OnceLock<Order>,
+    inverse: CubeTensor,
+    projected: CubeTensor,
+    _scratch: Allocation,
+}
+
+impl Model {
+    fn new(device: &CubeDevice, n: usize, k: usize, max: u64) -> Result<Self, AssetError> {
+        const _: () = assert!(PROJECTED_LANES_USIZE == 9);
+        if n as u64 * 4 * 10.max(3 * k as u64) > max {
+            return Err(upload(format!(
+                "Storage binding limit {max} bytes. Reduce points or SH degree."
+            )));
+        }
+        let float = serde_json::from_str(r#""F32""#).map_err(upload)?;
+        let uint = serde_json::from_str(r#""U32""#).map_err(upload)?;
+        let charge = Gpu::global_ledger()
+            .unwrap()
+            .reserve(40 * n as u64 + 4)
+            .map_err(|e| AssetError::Allocation(pensieve_gpu::AllocationError::Budget(e)))?;
+        Ok(Self {
+            n,
+            k,
+            params: [
+                create_tensor([n, 10], device, float),
+                create_tensor([n, k, 3], device, float),
+                create_tensor([n], device, float),
+            ],
+            order: OnceLock::new(),
+            inverse: create_tensor([1], device, uint),
+            projected: create_tensor([n, 9], device, float),
+            _scratch: charge.commit(),
+        })
+    }
+}
+
+impl PlyStorage for Model {
+    fn write(&self, owner: &Handles, first: usize, fields: [&[u8]; 3]) -> Result<(), AssetError> {
+        for (i, ((param, width), bytes)) in self
+            .params
+            .iter()
+            .zip([10, 3 * self.k, 1])
+            .zip(fields)
+            .enumerate()
+        {
+            let lease = param
+                .client
+                .get_resource::<WgpuServer<AutoCompiler>>(param.handle.clone())
+                .map_err(upload)?;
+            let r = lease.resource();
+            let start = (first * width * 4) as u64;
+            if r.size != (self.n * width * 4) as u64 || start + bytes.len() as u64 > r.size {
+                return Err(upload("invalid parameter slice"));
+            }
+            eprintln!(
+                "model field={i} offset={} bytes={} buffer={:?}",
+                r.offset + start,
+                bytes.len(),
+                r.buffer
+            );
+            owner
+                .queue()
+                .write_buffer(&r.buffer, r.offset + start, bytes);
+        }
+        Ok(())
+    }
+
+    fn finish(&self, model: &PackedGaussians) -> Result<(), AssetError> {
+        // The viewer's fixed +Z pose keeps this order valid across resizes.
+        // Never permute parameters or stable point IDs.
+        let rows = model.transforms().as_chunks::<10>().0;
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = -min;
+        for t in rows {
+            let p = DVec3::new(t[0].into(), t[1].into(), t[2].into());
+            let radius = 2. * f64::from(t[7].max(t[8]).max(t[9])).exp();
+            let norm = t[3..7].iter().map(|v| v * v).sum::<f32>();
+            if !radius.is_finite()
+                || radius > 1e18
+                || !norm.is_finite()
+                || norm <= f32::MIN_POSITIVE
+            {
+                return Err(upload("invalid Gaussian scale or rotation"));
+            }
+            min = min.min(p - radius);
+            max = max.max(p + radius);
+        }
+        let mut ids: Vec<u32> = (0..self.n as u32).collect();
+        ids.sort_unstable_by(|&a, &b| {
+            rows[b as usize][2]
+                .total_cmp(&rows[a as usize][2])
+                .then(a.cmp(&b))
+        });
+        let device = &self.params[0].device;
+        let uint = serde_json::from_str(r#""U32""#).map_err(upload)?;
+        let indices = create_tensor_from_slice(&ids, device, uint);
+        indices.client.flush().map_err(upload)?;
+        self.order
+            .set(Order { min, max, indices })
+            .map_err(|_| upload("duplicate indexing"))
+    }
+}
+
+impl Model {
+    fn encode(
+        &self,
+        device: &CubeDevice,
+        request: ModelRequest,
+        image: &NativeImage,
+    ) -> Result<CommandBuffer, Failure> {
+        let order = self.order.get().ok_or("unfinished asset")?;
+        let size = UVec2::from(request.size());
+        let camera = RenderCamera::try_from(request.camera(order.min, order.max)?)?.raw;
+        let pinhole = camera.build_pinhole_params(size);
+        let degree = self.k.isqrt() as u32 - 1;
+        let n = self.n as u32;
+        let uniforms = ProjectUniforms {
+            viewmat: Mat4::from(camera.world_to_local()).to_cols_array_2d(),
+            camera_model: camera.camera_model,
+            camera_position: camera.position.extend(0.).to_array(),
+            half_max_render_fov: 0.525 * (camera.fov_x as f32).hypot(camera.fov_y as f32),
+            pinhole_params: pinhole,
+            jacobian_clamp_limits: calculate_jacobian_clamp_limits(
+                size,
+                pinhole,
+                camera.camera_model,
+            ),
+            img_size: size.into(),
+            tile_bounds: calc_tile_bounds(size).into(),
+            sh_degree: degree,
+            total_splats: n,
+            num_visible: n,
+            log_scale_offset: 0.,
+        };
+        let client = device.client();
+        if self.params[0].device != *device {
+            return Err("unexpected model device".into());
+        }
+        let [transforms, sh, opacity] = self.params.clone();
+        let groups = n.div_ceil(project_visible::WG_SIZE);
+        let limit = image.device().limits().max_compute_workgroups_per_dimension;
+        let y = groups.div_ceil(limit);
+        project_visible::project_visible_kernel::launch(
+            &client,
+            CubeCount::new_3d(groups.div_ceil(y), y, 1),
+            CubeDim::new_1d(project_visible::WG_SIZE),
+            transforms.into_tensor_arg(),
+            sh.into_tensor_arg(),
+            opacity.clone().into_tensor_arg(),
+            opacity.into_tensor_arg(),
+            order.indices.clone().into_tensor_arg(),
+            self.inverse.clone().into_tensor_arg(),
+            self.projected.clone().into_tensor_arg(),
+            uniforms.to_launch_object(),
+            false,
+            false,
+            false,
+            degree,
+            camera.camera_model,
+        );
+        client.flush()?;
+        let lease =
+            client.get_resource::<WgpuServer<AutoCompiler>>(self.projected.handle.clone())?;
+        let command = draw(
+            image,
+            Some((binding(lease.resource(), 0, 36 * u64::from(n))?, n)),
+        )?;
+        command.on_submitted_work_done(move || drop(lease));
+        Ok(command)
+    }
+}
+
+fn draw(
+    image: &NativeImage,
+    splats: Option<(BindGroupEntry<'_>, u32)>,
+) -> Result<CommandBuffer, Failure> {
+    let device = image.device();
+    let view = image.view();
+    let size = view.texture().size();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some("PLY viewport"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color::TRANSPARENT),
+                store: StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    eprintln!(
+        "model attachment visible={} native={view:?}",
+        splats.is_some()
+    );
+    if let Some((entry, n)) = splats {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("PLY footprints"),
+            source: ShaderSource::Wgsl(include_str!("viewer.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("PLY footprints"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: None,
+                buffers: &[],
+                compilation_options: PipelineCompilationOptions {
+                    constants: &[("width", size.width.into()), ("height", size.height.into())],
+                    ..Default::default()
+                },
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState {
+                    format: view.texture().format(),
+                    blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("PLY projection"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[entry],
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..6, 0..n);
+    }
+    drop(pass);
+    Ok(encoder.finish())
+}

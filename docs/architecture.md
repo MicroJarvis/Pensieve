@@ -250,7 +250,7 @@ let v = assets.import(Import::Reimport(v), replacement, &BrushPly)?;
 
 #### P1-E2-S2 后台加载与取消（#112）
 
-在 [Studio](../apps/studio/src/app.rs) 窗口拖入普通 PLY 文件，用 Esc 或 Cancel 取消。终态后按 R 或 Reopen 以新资产 ID 重开。此入口只添加新模型，已有模型保持原样。场景实例和渲染接线留给 P1-E3-S1。应用持有注册设备的 `asset_store()` 和 [Load](../crates/pensieve-application/src/loading.rs)，装配时传入 `BrushPly`。每帧只查 `progress()`，可见阶段、已读字节、转换和上传点数、背压及终态。并行转换与上传可能重叠。
+在 [Studio](../apps/studio/src/app.rs) 窗口拖入普通 PLY 文件，用 Esc 或 Cancel 取消。终态后按 R 或 Reopen 以新资产 ID 重开。此入口只添加新模型，已有模型保持原样。场景实例和渲染接线见 [P1-E3-S1](single-model-viewport.md)。应用持有注册设备的 `asset_store()` 和 [Load](../crates/pensieve-application/src/loading.rs)，装配时传入 `BrushPly`。每帧只查 `progress()`，可见阶段、已读字节、转换和上传点数、背压及终态。并行转换与上传可能重叠。
 
 1. 工作线程运行 Tokio，先按元数据预留文件额度。带缓冲读取有上限的头部并复用 #111 校验，再预留转换、常驻模型及 GPU 额度。读完声明长度后检查 EOF。读取期间增长或截断会失败，不检测等长并发改写。按 64 KiB 读取，正常使用零间隔。内存中保留整份输入至转换完成。
 2. `Batches::pair` 定位两段最多各 4096 点的窗口。Rayon 并行校验和解码，按原序送入容量 2 的同步通道。消费失败先断开接收端，再等待生产者退出。文件尾错误也会撤销已上传的批次。
@@ -258,6 +258,10 @@ let v = assets.import(Import::Reimport(v), replacement, &BrushPly)?;
 4. 取消和进入 Finalizing 共用进度锁。取消赢则丢弃暂存，进入 Finalizing 后取消返回 false。最终插入在 #104 资产表锁内复核 ID 唯一性，主机点表和设备缓冲共用一个条目。可以用 `AssetStore::get` 获取稳定只读视图。最后一份读者引用释放时回收 CPU 额度。放弃任务句柄会请求取消，确认回收时应保留句柄并等待 result。运行中的文件系统调用、单批解码、索引构建和已提交 GPU 工作在安全点结束。
 
 `register_with_budgets` 允许分别配置两本账。默认 CPU 和 GPU 各 4 GiB。沿用 #104 逻辑字节口径。每点参数 S = 4 × (11 + 3K)，N 点、B = min(N, 4096)。CPU 常驻计 N × (S + 64) + 8 × ceil(N / 32)，含 ID 和反向索引估算及双位图。临时计文件长度 + 65536 + B × (3S + 8 × (S + 12))，覆盖队列、消费批和两路解码的逻辑工作量。GPU 同时准入 (N + B) × S，发布后只留 N × S。物理 RSS、驱动池和框架开销另计。独立复验见[准入说明](build-admission.md)。
+
+#### P1-E3-S1 单模型视口（#114）
+
+Studio 为 #112 的同一资产表装配 Brush 存储。后台批次直接写入常驻的变换、SH 和 logit 三段，发布后由 [Viewer](../crates/pensieve-application/src/viewer.rs) 建立活动实例。[ModelRequest](../crates/pensieve-viewport/src/model.rs) 携带可见资产和物理尺寸，隐藏走清屏，方向标记只在 UI 叠加。[BrushViewer](../crates/pensieve-brush/src/viewer.rs) 使用 #113 相机和真实 Brush 投影，在 #99 双缓冲上绘制。每次 egui 采样均由提交完成回调持有读租约。操作、附加计费、参考画面和传输复验见[单模型视口](single-model-viewport.md)。
 
 ## 5. 训练与实时渲染协同
 

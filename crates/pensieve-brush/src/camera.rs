@@ -8,7 +8,7 @@ use pensieve_scene::camera::{Camera, ClipPlanes, Distortion, Intrinsics, Pose};
 /// The adapter retains resolution and clip planes. The upstream camera has
 /// neither. Apply viewport clipping separately before submitting geometry.
 pub struct RenderCamera {
-    raw: UpstreamCamera,
+    pub(crate) raw: UpstreamCamera,
     size: UVec2,
     clip: ClipPlanes,
 }

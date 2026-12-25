@@ -1,6 +1,7 @@
 //! Unpublished writes on the registered queue. No device or buffer escapes.
 use super::{
-    AssetError, AssetId, Buffer, BufferDescriptor, BufferUsages, Gpu, Managed, Parameters, Table,
+    AssetError, AssetId, Buffer, BufferDescriptor, BufferUsages, Gpu, Parameters, PlyStorage,
+    Storage, Table,
 };
 use crate::{Allocation, AllocationError, Handles, Reservation};
 use pensieve_engine::PackedGaussians;
@@ -19,18 +20,22 @@ impl HostPoints {
     }
 }
 
+type Factory = dyn Fn(usize, usize) -> Result<Box<dyn PlyStorage>, AssetError> + Send + Sync;
+
 /// Clones insert into the same table consulted by the scene manager.
 #[derive(Clone)]
 pub struct AssetStore {
     owner: &'static Handles,
     table: Table,
     host: crate::AllocationLedger,
+    factory: Option<Arc<Factory>>,
 }
 
 impl Gpu {
     pub fn asset_store(&self) -> AssetStore {
         AssetStore {
             host: self.host.clone(),
+            factory: None,
             owner: self.handles,
             table: self.assets.parameters.clone(),
         }
@@ -38,6 +43,18 @@ impl Gpu {
 }
 
 impl AssetStore {
+    /// Select an adapter destination before starting a job. The packed
+    /// fallback and adapter path share admission, batching and publication.
+    pub fn with_storage(
+        mut self,
+        factory: impl Fn(usize, usize) -> Result<Box<dyn PlyStorage>, AssetError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.factory = Some(Arc::new(factory));
+        self
+    }
     pub fn cpu_ledger(&self) -> &crate::AllocationLedger {
         &self.host
     }
@@ -71,9 +88,10 @@ impl AssetStore {
         let staging = batch.min(count) as u64 * stride;
         // Charge stable IDs, the reverse lookup with table slack, and both masks.
         let n = count as u64;
+        let order_bytes = if self.factory.is_some() { n * 4 } else { 0 };
         let host = self
             .host
-            .reserve(size + 64 * n + 8 * n.div_ceil(32))
+            .reserve(size + 64 * n + 8 * n.div_ceil(32) + order_bytes)
             .map_err(AssetError::HostBudget)?;
         let mut reservation = Gpu::global_ledger()
             .unwrap()
@@ -96,16 +114,30 @@ impl AssetStore {
         };
         let model = PackedGaussians::from_parts(0, k, empty(10)?, empty(3 * k)?, empty(1)?)
             .map_err(|_| AssetError::InvalidSize(size))?;
+        let mut host = host;
+        let order = host.split_off(order_bytes);
         let scratch = Arc::new(reservation.split_off(staging));
-        let buffer = Gpu::create_reserved(self.owner, reservation, Buffer::destroy, |device| {
-            device.create_buffer(&BufferDescriptor {
-                label: Some("PLY transforms, SH, opacity"),
-                size,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        })
-        .map_err(AssetError::Allocation)?;
+        let buffer = if let Some(factory) = &self.factory {
+            Storage::Adapter {
+                data: factory(count, k)?,
+                bytes: size,
+                _charge: reservation.commit(),
+            }
+        } else {
+            Storage::Packed(
+                Gpu::create_reserved(self.owner, reservation, Buffer::destroy, |device| {
+                    device.create_buffer(&BufferDescriptor {
+                        label: Some("PLY transforms, SH, opacity"),
+                        size,
+                        usage: BufferUsages::STORAGE
+                            | BufferUsages::COPY_SRC
+                            | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                })
+                .map_err(AssetError::Allocation)?,
+            )
+        };
         Ok(PendingUpload {
             store: self.clone(),
             buffer: Arc::new(buffer),
@@ -116,14 +148,16 @@ impl AssetStore {
             model,
             host,
             scratch,
+            _order: order,
         })
     }
 }
 
 pub struct PendingUpload {
     store: AssetStore,
-    buffer: Arc<Managed<Buffer>>,
+    buffer: Arc<Storage>,
     scratch: Arc<Reservation>,
+    _order: Reservation,
     id: AssetId,
     count: usize,
     k: usize,
@@ -154,17 +188,22 @@ impl PendingUpload {
         let n = self.count as u64;
         let i = self.model.len() as u64;
         let sh = self.k as u64 * 3;
-        for (offset, values) in [
-            (10 * i, rows.transforms()),
-            (10 * n + sh * i, rows.sh()),
-            ((10 + sh) * n + i, rows.opacity_logits()),
-        ] {
-            owner.queue().write_buffer(
-                self.buffer.resource(),
-                offset * 4,
-                bytemuck::cast_slice(values),
-            );
-        }
+        let fields =
+            [rows.transforms(), rows.sh(), rows.opacity_logits()].map(bytemuck::cast_slice);
+        let result = match &*self.buffer {
+            Storage::Packed(buffer) => {
+                for (offset, bytes) in [10 * i, 10 * n + sh * i, (10 + sh) * n + i]
+                    .into_iter()
+                    .zip(fields)
+                {
+                    owner
+                        .queue()
+                        .write_buffer(buffer.resource(), offset * 4, bytes);
+                }
+                Ok(())
+            }
+            Storage::Adapter { data, .. } => data.write(owner, i as usize, fields),
+        };
         let hold = (self.buffer.clone(), self.scratch.clone());
         let command = device.create_command_encoder(&Default::default()).finish();
         let index = owner.submit_tracked(vec![command], move || drop(hold));
@@ -176,6 +215,7 @@ impl PendingUpload {
             }
         }
         wait.map_err(|e| AssetError::Upload(e.to_string()))?;
+        result?;
         self.model
             .append(rows)
             .map_err(|e| AssetError::Points(pensieve_scene::PointError::Layout(e)))
@@ -185,6 +225,9 @@ impl PendingUpload {
     pub fn finish(self) -> Result<StagedAsset, AssetError> {
         if self.model.len() != self.count {
             return Err(AssetError::InvalidSize(self.model.len() as u64));
+        }
+        if let Storage::Adapter { data, .. } = &*self.buffer {
+            data.finish(&self.model)?;
         }
         let points = AssetPoints::fresh(self.id, self.model).map_err(AssetError::Points)?;
         Ok(StagedAsset {
@@ -199,7 +242,7 @@ impl PendingUpload {
 /// All decoding, queue waits, masks and indexing are complete before commit.
 pub struct StagedAsset {
     table: Table,
-    buffer: Arc<Managed<Buffer>>,
+    buffer: Arc<Storage>,
     points: AssetPoints,
     host: Reservation,
 }

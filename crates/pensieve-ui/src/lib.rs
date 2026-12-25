@@ -54,3 +54,19 @@ pub fn sample_viewport(
         },
     )
 }
+
+/// Register an eframe frame once. The caller pins the lease through each paint.
+pub fn native_viewport(
+    frame: &pensieve_viewport::ReadFrame,
+    ui: &egui_wgpu::RenderState,
+) -> egui::TextureId {
+    let binding = frame.registration(|image| {
+        assert_eq!(image.device(), &ui.device);
+        Registration {
+            renderer: ui.renderer.clone(),
+            id: register_viewport(&mut ui.renderer.write(), image),
+        }
+    });
+    assert!(std::sync::Arc::ptr_eq(&binding.renderer, &ui.renderer));
+    binding.id
+}

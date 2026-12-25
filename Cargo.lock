@@ -5757,6 +5757,7 @@ dependencies = [
  "pensieve-io",
  "pensieve-reconstruction",
  "pensieve-scene",
+ "pensieve-viewport",
  "pollster 1.0.1",
  "rayon",
  "rustix 1.1.4",
@@ -5883,6 +5884,7 @@ dependencies = [
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-ui",
+ "pensieve-viewport",
  "pollster 1.0.1",
 ]
 

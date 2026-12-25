@@ -36,14 +36,19 @@ def run(out, name, args, case=None):
 def gate(out, training, regression, *, training_sample="synthetic-97"):
     mode = "internal-training" if training else "internal"
     options = ["--purpose", mode, "--sample", training_sample if training else "mock-11"]
+    graph = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--offline", "--locked", "--format-version", "1"], cwd=ROOT))
+    manifest, = [p["manifest_path"] for p in graph["packages"] if p["name"] == "brush-serde"]
+    brush = ["--brush", Path(manifest).parents[2]]
     if regression:
         for tool in ("deps", "upstream", "pose_tools", "vgg_provenance", "attribution"):
-            extra = ["--brush", Path.home() / "Projects/brush", "--output", out / "deps"] if tool == "deps" else []
+            extra = {"deps": [*brush, "--output", out / "deps"], "vgg_provenance": brush}.get(tool, [])
             run(out, tool, [*PYTHON, f"tools/check_{tool}.py", *extra])
         for tool in ("deps", "upstream", "pose_tools", "vgg_provenance", "attribution", "admission", "isolation"):
-            run(out, "test_" + tool, [*PYTHON, f"tools/test_check_{tool}.py"])
+            extra = brush if tool in ("isolation", "vgg_provenance") else []
+            run(out, "test_" + tool, [*PYTHON, f"tools/test_check_{tool}.py", *extra])
     run(out, "admission", [*PYTHON, "tools/check_admission.py", *options])
-    run(out, "isolation", [*PYTHON, "tools/check_isolation.py", *options,
+    run(out, "isolation", [*PYTHON, "tools/check_isolation.py", *brush, *options,
                            *(["--contains-weights"] if training else [])])
     if regression:
         flags = ["--workspace", "--locked", "--offline", "--target", TARGET]
@@ -72,13 +77,14 @@ def gate(out, training, regression, *, training_sample="synthetic-97"):
 def capture(regression):
     out = Path(tempfile.mkdtemp(prefix="zero-copy-", dir=ROOT / "target"))
     print(out, flush=True)
-    (out / "replay.sh").write_text("set -e\ncd " + shlex.quote(str(ROOT)) + "\n"
-                                   + shlex.join([*PYTHON, *sys.argv]) + "\n")
+    (out / "replay.sh").write_text('set -e\ncd "$(dirname "$0")/../.."\n'
+                                   + shlex.join(["python3", "-B", "benchmarks/zero_copy.py", *sys.argv[1:]]) + "\n")
     script = out / "trace.lldb"
     script.write_text("\n".join(commands()) + "\n")
     for name, args in (("head", ["git", "rev-parse", "HEAD"]), ("status", ["git", "status", "--short"]),
                        ("rust", ["rustc", "-vV"]), ("lldb", ["lldb", "--version"]), ("os", ["sw_vers"])):
-        run(out, name, args)
+        if args[0] != "git" or (ROOT / ".git").exists():
+            run(out, name, args)
     for training in (False, True):
         directory = out / ("training" if training else "default")
         directory.mkdir()
@@ -97,7 +103,8 @@ def capture(regression):
                                    "display::buffered::ownership_on_metal", "--nocapture"])
     if regression:
         run(out, "fmt", ["cargo", "fmt", "--all", "--", "--check"])
-        run(out, "diff", ["git", "diff", "--check"])
+        if (ROOT / ".git").exists():
+            run(out, "diff", ["git", "diff", "--check"])
     run(out, "suite", [*PYTHON, "tests/rendering/test_zero_copy.py", out])
     with (out / "SHA256SUMS").open("w") as sums:
         for path in sorted(out.rglob("*")):

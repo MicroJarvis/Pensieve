@@ -195,3 +195,6 @@ fn distort(lens: Distortion, x: DVec2) -> Result<(DVec2, DMat2), ProjectionError
 
 #[cfg(test)]
 mod tests;
+
+mod model;
+pub use model::ModelRequest;

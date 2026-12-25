@@ -1,6 +1,6 @@
 # P0-E2-S5 零拷贝复核（#100）
 
-基线 `c10eb3fe7187a0b192d64308267a9a71a57fc0b7`。复用 [#97 合成训练与准入](build-admission.md)、[#98 显示参考](direct-texture.md) 和 [#99 双缓冲](double-buffer.md)。只在本机 Apple M5 Max、Metal、arm64 macOS、Rust 1.100.0 调试构建、Apple LLDB 2103、Python 3.11+ 验证。需要已经审查的离线 Cargo 缓存、`~/Projects/brush` 固定对象和本机调试权限。日志含本地路径和进程身份，仅保存在本机。
+基线 `c10eb3fe7187a0b192d64308267a9a71a57fc0b7`。复用 [#97 合成训练与准入](build-admission.md)、[#98 显示参考](direct-texture.md) 和 [#99 双缓冲](double-buffer.md)。只在本机 Apple M5 Max、Metal、arm64 macOS、Rust 1.100.0 调试构建、Apple LLDB 2103、Python 3.11+ 验证。需要已经审查的离线 Cargo 缓存、Cargo 元数据定位的 Brush 固定对象和本机调试权限。[单模型视口](single-model-viewport.md)另验真实 PLY 路径。日志含本地路径和进程身份，仅保存在本机。
 
 ## 重新捕获
 

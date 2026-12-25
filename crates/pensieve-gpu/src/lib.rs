@@ -13,7 +13,9 @@ mod assets;
 mod layout;
 mod ledger;
 mod managed;
-pub use assets::{AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, StagedAsset};
+pub use assets::{
+    AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
+};
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};

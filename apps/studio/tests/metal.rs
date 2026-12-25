@@ -5,6 +5,9 @@ mod app;
 mod identity;
 #[path = "metal/loading.rs"]
 mod loading;
+#[cfg(debug_assertions)]
+#[path = "metal/viewport.rs"]
+mod viewport;
 use app::Studio;
 use eframe::{App, egui, egui_wgpu, wgpu};
 use pensieve_gpu::{Gpu, Handles, Rejection, Source};
@@ -80,7 +83,11 @@ impl log::Log for Trace {
             SUBMITS.fetch_add(1, SeqCst);
         }
         if self.0 {
-            eprintln!("{} {msg}", record.target());
+            std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("wgpu_event={msg}\n").as_bytes(),
+            )
+            .unwrap();
         }
     }
     fn flush(&self) {}
@@ -227,6 +234,10 @@ fn main() -> eframe::Result {
         eprintln!("SKIP Metal regression outside macOS");
         return Ok(());
     };
+    #[cfg(debug_assertions)]
+    if matches!(mode.as_str(), "viewport" | "capture" | "relay" | "window") {
+        return viewport::run(&mode);
+    }
     if mode == "load" {
         return loading::run();
     }

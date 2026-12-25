@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E3-S1 单模型视口（#114）
+
+相对 `45a4f3ca0583f941e1160d573ed0b903f8cfb223`，更新工作区输入、锁摘要、默认和内部的普通树及含 dev 的树。[归属清单](attribution/packages.jsonl)仅变更 application 和 Studio 两项本地清单摘要及它们对 viewport 的直接依赖。外部包、特性、编译单元、Brush 修订、训练样本和许可边界保持原样。默认禁止 brush-train、lpips 及已知权重。含权重路径仅限事项 173 本机合成验证，`lpips_loss_weight=0.0`，禁止加载权重、外发、打包、安装和再分发。[复验命令与证据](single-model-viewport.md)区分仅默认构建的视口诊断、独立负控和显式双构建回归。
+
 ## P1-E2-S2 后台加载与取消（#112）
 
 基线 `d27c600a3c8f2e0caf9950ef899805d3c1839bd2`。复核[后台加载协议](architecture.md#p1-e2-s2-后台加载与取消112)、锁、工作区、两组普通与含 dev 的树、[归属](attribution.md)和实际编译单元。默认 check、all、test、clippy 分别为 616、635、634、635。新增单元仅来自 rayon、rayon-core 和 crossbeam-deque。内部四组摘要不变。默认禁止 brush-train、lpips 和已知权重。internal-training 仅限事项 173 本机合成验证，`lpips_loss_weight=0.0`，禁止加载权重、外发、打包、安装及再分发。

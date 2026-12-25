@@ -18,3 +18,5 @@ pub fn run_job<T>(
         .and_then(|()| job(config, cancellation))
         .map_err(|error| error.context("running application job"))
 }
+
+pub mod viewer;

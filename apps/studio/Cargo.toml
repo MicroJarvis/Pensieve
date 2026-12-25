@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pensieve-viewport = { path = "../../crates/pensieve-viewport" }
 pensieve-application = { path = "../../crates/pensieve-application" }
 pensieve-core.workspace = true
 pensieve-ui = { path = "../../crates/pensieve-ui" }

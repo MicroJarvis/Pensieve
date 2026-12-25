@@ -51,8 +51,44 @@ pub struct AssetStatus {
     pub pending: usize,
 }
 
+/// The loader can write directly into the renderer's allocation. The adapter
+/// owns its private layout. Only the manager can recover a published instance.
+pub trait PlyStorage: std::any::Any + Send + Sync {
+    fn write(
+        &self,
+        owner: &crate::Handles,
+        first: usize,
+        fields: [&[u8]; 3],
+    ) -> Result<(), AssetError>;
+    fn finish(&self, model: &pensieve_engine::PackedGaussians) -> Result<(), AssetError>;
+}
+
+enum Storage {
+    Packed(Managed<Buffer>),
+    Adapter {
+        data: Box<dyn PlyStorage>,
+        bytes: u64,
+        _charge: crate::Allocation,
+    },
+}
+impl Storage {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Packed(buffer) => buffer.resource().size(),
+            Self::Adapter { bytes, .. } => *bytes,
+        }
+    }
+
+    fn resource(&self) -> &Buffer {
+        let Self::Packed(buffer) = self else {
+            unreachable!("packed path only")
+        };
+        buffer.resource()
+    }
+}
+
 struct Parameters {
-    buffer: Arc<Managed<Buffer>>,
+    buffer: Arc<Storage>,
     retiring: bool,
     host: Option<Arc<HostPoints>>,
 }
@@ -135,7 +171,7 @@ impl Gpu {
             .copy_from_slice(data);
         buffer.resource().unmap();
         let parameters = Parameters {
-            buffer: Arc::new(buffer),
+            buffer: Arc::new(Storage::Packed(buffer)),
             retiring: false,
             host: None,
         };
@@ -168,11 +204,35 @@ impl Gpu {
         self.handles().queue().submit([encoder.finish()])
     }
 
+    /// Keep the private adapter allocation and its budget charge through
+    /// completion, without holding the catalog lock during GPU calls.
+    pub fn encode_asset<T: PlyStorage>(
+        &self,
+        id: AssetId,
+        encode: impl FnOnce(&T) -> Result<wgpu::CommandBuffer, Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Result<wgpu::CommandBuffer, Box<dyn std::error::Error + Send + Sync>> {
+        let hold = {
+            let table = self.assets.parameters.lock().unwrap();
+            let p = table.get(&id).ok_or(AssetError::Missing(id))?;
+            if p.retiring {
+                return Err(AssetError::Retiring(id).into());
+            }
+            p.buffer.clone()
+        };
+        let Storage::Adapter { data, .. } = &*hold else {
+            return Err("not an adapter asset".into());
+        };
+        let data: &dyn std::any::Any = data.as_ref();
+        let command = encode(data.downcast_ref::<T>().ok_or("wrong asset backend")?)?;
+        command.on_submitted_work_done(move || drop(hold));
+        Ok(command)
+    }
+
     pub fn asset_status(&self, id: AssetId) -> Result<AssetStatus, AssetError> {
         let table = self.assets.parameters.lock().unwrap();
         let p = table.get(&id).ok_or(AssetError::Missing(id))?;
         Ok(AssetStatus {
-            bytes: p.buffer.resource().size(),
+            bytes: p.buffer.size(),
             references: self.assets.references(id),
             retiring: p.retiring,
             pending: p.pending(),

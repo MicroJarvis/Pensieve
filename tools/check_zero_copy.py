@@ -30,7 +30,7 @@ EVENTS = {**API, "adapter_request_device": "Adapter::request_device",
           "queue_submit": "Queue::submit returned submit index "}
 
 
-def process(log):
+def process(log, *, redundant_binds=0):
     before, run = log.split("(lldb) run\n")
     run, summary = run.split("(lldb) breakpoint list\n")
     require(not re.search(r"^(hit |wgpu_event=|produce |drained )", before + summary, re.M),
@@ -52,7 +52,7 @@ def process(log):
     for key, event in EVENTS.items():
         require(hits[key] == run.count("wgpu_event=" + event), f"API and LLDB disagree: {key}")
     require(hits["compute_pass_set_bind_group"] + hits["render_pass_set_bind_group"]
-            == run.count("wgpu_event=Pass::set_bind_group "), "missing bind command")
+            == run.count("wgpu_event=Pass::set_bind_group ") + redundant_binds, "missing bind command")
     return run
 
 
