@@ -1,4 +1,5 @@
 """Replay the ordered Metal evidence emitted by the #116 Studio scene probe."""
+from dataclasses import dataclass
 from itertools import product
 import re
 
@@ -44,30 +45,146 @@ def view_record(texture, view, desc):
             "descriptor: " + desc + " } }")
 
 
+# The probe pads each 1040-pixel RGBA row to a 256-byte copy pitch.
+READBACK_BYTES = ((1040 * 4 + 255) // 256) * 256 * 576
+DIAGNOSTIC = "diagnostic UI only"
+
+
+@dataclass
+class Allocation:
+    label: str
+    capacity: int | None = None
+    mapping: tuple[int, int] | None = None
+    destroyed: bool = False
+    read: bool = False
+    copied: bool = False
+
+    def bounds(self, size, offset=0):
+        require(0 < size and offset + size <= (self.capacity if self.capacity is not None else 2**64-1),
+                f"out of bounds {self.label} buffer access")
+
+
+class Buffers:
+    """Observe raw buffer events before projecting the scene protocol.
+
+    Native create records include a label and handle but no byte count. Learn
+    capacities from resource descriptors or the probe's fixed readback layout.
+    """
+    def __init__(self):
+        self.live = {}
+        self.generation = {}
+
+    def get(self, key):
+        require(key in self.live and not self.live[key].destroyed, f"inactive buffer {key}")
+        return self.live[key]
+
+    def create(self, line):
+        match = re.fullmatch(r'Device::create_buffer\("([^"]*)"(, mapped_at_creation)?\) -> '
+                             r'(BufferId\((0|[1-9][0-9]*),([1-9][0-9]*)\))', line)
+        require(match, "invalid buffer allocation")
+        label, mapped, key, slot, generation = match.groups()
+        prev = self.generation.get(slot, 0)
+        require(int(generation) > prev and f"BufferId({slot},{prev})" not in self.live,
+                f"duplicate or conflicting buffer allocation {key}")
+        self.generation[slot] = int(generation)
+        buf = self.live[key] = Allocation(label)
+        if label == DIAGNOSTIC:
+            require(not mapped, "readback allocated mapped")
+            buf.capacity = READBACK_BYTES
+        if mapped:
+            buf.mapping = (0, 2**64-1)
+
+    def resource(self, line):
+        match = re.search(r"offset=(\d+) bytes=(\d+) .*?id: (" + BUFFER + r"), .*?, size: (\d+), usage:", line)
+        require(match, "invalid buffer descriptor")
+        offset, size, key, capacity = match.groups()
+        buf = self.get(key)
+        require(buf.label == "" and not buf.mapping and buf.capacity in (None, int(capacity)),
+                f"wrong or inconsistent model buffer {key}")
+        buf.capacity = int(capacity)
+        buf.bounds(int(size), int(offset))
+
+    def copy(self, line):
+        if line.startswith("CommandEncoder::copy_texture_to_buffer"):
+            match = re.search(r" -> (" + BUFFER + r") \(1040, 576, 1\)$", line)
+            require(match, "invalid texture readback")
+            dest = self.get(match[1])
+            require(dest.label == DIAGNOSTIC and not dest.copied, "invalid readback buffer")
+            size = READBACK_BYTES
+        else:
+            match = re.fullmatch(rf"CommandEncoder::copy_buffer_to_buffer ({BUFFER}) -> ({BUFFER}) Some\((\d+)\)bytes", line)
+            require(match, "invalid parameter readback")
+            src, dest, size = self.get(match[1]), self.get(match[2]), int(match[3])
+            require(not src.mapping and src.label == dest.label == "", "wrong parameter buffers")
+            src.bounds(size)
+        require(not dest.mapping, "copy into mapped buffer")
+        dest.bounds(size)
+        dest.copied = True
+
+    def event(self, line):
+        """Return whether a mapping belongs to the scene's ordered evidence."""
+        match = re.fullmatch(rf"Buffer::(\w+) ({BUFFER})(.*)", line)
+        require(match, "invalid buffer event")
+        op, key, args = match.groups()
+        if op == "drop":
+            require(not args and key in self.live, f"invalid drop {key}")
+            buf = self.live.pop(key)
+            require(buf.label != DIAGNOSTIC or buf.read, f"premature drop {key}")
+            return False
+        buf = self.get(key)
+        if op in ("unmap", "destroy"):
+            require(not args and (op == "destroy" or buf.mapping), f"invalid {op} {key}")
+            require(buf.label != DIAGNOSTIC or buf.read, f"premature {op} {key}")
+            buf.mapping = None
+            buf.destroyed = op == "destroy"
+            return False
+        region = re.fullmatch(r" offset (\d+) size Some\((\d+)\)(.*)", args)
+        require(region, f"invalid mapping {key}")
+        offset, size = int(region[1]), int(region[2])
+        buf.bounds(size, offset)
+        if op == "map_async":
+            require(not buf.mapping and region[3].startswith(" op: BufferMapOperation "), f"invalid map {key}")
+            buf.mapping = (offset, offset + size)
+        else:
+            require(op == "get_mapped_range" and not region[3] and buf.mapping and
+                    buf.mapping[0] <= offset and offset + size <= buf.mapping[1], f"unmapped range {key}")
+            buf.read = True
+        return buf.copied or buf.label in (DIAGNOSTIC, "egui_uniform_buffer")
+
+
 def events(trace):
     """Keep every scene marker and relevant API call, including malformed and surplus calls."""
     require(trace.endswith("\n") and "panicked" not in trace, "missing or truncated Metal run")
-    last = 0
+    buffers = Buffers()
     for number, line in enumerate(trace.splitlines(), 1):
         if line.startswith("wgpu_event="):
             line = line.removeprefix("wgpu_event=")
+            if line.startswith("Device::create_buffer("):
+                buffers.create(line)
+            elif line.startswith("Buffer::") and not buffers.event(line):
+                continue
+            elif line.startswith(("CommandEncoder::copy_texture_to_buffer", "CommandEncoder::copy_buffer_to_buffer")):
+                buffers.copy(line)
             if not line.startswith(WGPU):
                 continue
         else:
             require(line and not line.startswith(WGPU), f"invalid Metal channel at line {number}")
+            if line.startswith(("model field=", "viewport input ")):
+                buffers.resource(line)
         if line.startswith(RETURN):
             index = line[len(RETURN):]
-            require(re.fullmatch("[1-9][0-9]{0,19}", index) and last < int(index) < 2**64,
+            require(re.fullmatch("[1-9][0-9]{0,19}", index) and int(index) < 2**64,
                     f"invalid submission order at line {number}")
-            last = int(index)
         # A concurrent upload can hold the debug error sink. This field carries no ID.
         yield line.replace("error_sink: Mutex { data: <locked> }", "error_sink: Mutex { data: ErrorSink }")
+    require(all(buf.label != DIAGNOSTIC for buf in buffers.live.values()), "missing readback buffer drop")
 
 
 class SceneTrace:
     def __init__(self, trace):
         self.lines = list(events(trace))
         self.pos = 0
+        self.last = "0"
         self.ids = set()
         self.images = []
         self.groups = {}
@@ -131,6 +248,7 @@ class SceneTrace:
     def submit(self, callbacks=0):
         self.expect(SUBMIT)
         index, = self.take(RETURN + "([0-9]+)")
+        require(int(index) > int(self.last), "out of order serial submission")
         self.last = index
         for _ in range(callbacks):
             self.expect(CALLBACK + " " + self.queue)
@@ -257,6 +375,12 @@ class SceneTrace:
         returns = [i for i in calls if block[i].startswith(RETURN)]
         require(len(starts) == len(returns) == 2, "unpaired upload/UI submission")
 
+        # A return can overtake its peer only while *both* calls are
+        # outstanding. Both indices must still follow the prior serial work.
+        first, second = (int(block[i][len(RETURN):]) for i in returns)
+        require(min(first, second) > int(self.last) and first != second and
+                (first < second or starts[1] < returns[0]), "invalid upload submission order")
+
         def chain(result):
             index = block[result][len(RETURN):]
             return [SUBMIT, RETURN + index, CALLBACK + " " + self.queue, CALLBACK,
@@ -273,7 +397,7 @@ class SceneTrace:
                             and [block[i] for i in ui] == chain(ui[1])):
                         remove = set(fields + loader)
                         self.lines[start:end] = [line for i, line in enumerate(block) if i not in remove]
-                        return  # screen() consumes and verifies the remaining chain.
+                        return str(max(first, second))  # screen() verifies the remaining UI chain.
         raise ValueError("unmatched loader/UI queue events")
 
     def indexed(self, count=None):
@@ -319,13 +443,19 @@ class SceneTrace:
         self.waited(self.submit(int(image is not None)))
         if pending:
             require(done <= self.pos, "late render completion")
+        # A later poll may deliver the completion after the temporary
+        # attachment is released. Consume it before leaving this pass.
+        drops = ["TextureView::drop " + view]
+        if self.previous:
+            drops.append("Texture::drop " + self.previous)
         if image is not None:
+            while drops and self.peek() == drops[0]:
+                self.expect(drops.pop(0))
             self.expect(f"ui complete image=User({image}) " + self.owner)
         if release:
             self.expect("viewport notify generation=1 event=" + release)
-        self.expect("TextureView::drop " + view)
-        if self.previous:
-            self.expect("Texture::drop " + self.previous)
+        for event in drops:
+            self.expect(event)
         self.previous = tex
 
     def produce(self, asset, frame, zoom):
@@ -376,7 +506,7 @@ class SceneTrace:
         self.fresh(dest)
         self.expect(f"CommandEncoder::copy_texture_to_buffer {self.previous} -> {dest} (1040, 576, 1)")
         index = self.submit()
-        mapped = self.mapping(dest, 2506752)
+        mapped = self.mapping(dest, READBACK_BYTES)
         self.waited(index)
         self.expect(mapped)
         self.expect("Texture::drop " + self.previous)
@@ -414,8 +544,9 @@ class SceneTrace:
             if step == 0:
                 self.screen(None, initial=True)
             if action in models:
-                self.split_upload(6-asset)
+                latest = self.split_upload(6-asset)
                 self.screen(image)
+                self.last = latest
             if step == 0:
                 for _ in range(2):
                     self.create((600, 480))

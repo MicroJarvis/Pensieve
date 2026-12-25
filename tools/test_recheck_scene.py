@@ -103,6 +103,15 @@ def controls(out, raw, trace, nonce, pid, probe=None):
     if probe is not None:
         for name, rule in CHANNELS.items():
             cases.append(channel_control(out, probe, name, rule))
+    positives = ["original", "skipped indices", "overlap"]
+    for name, data, valid in (*lifetime_cases(trace), *schedule_cases(trace)):
+        require(data != trace, f"ineffective {name}")
+        if valid:
+            check_trace(data, nonce)
+            positives.append(name)
+        else:
+            reject(name, check_trace, data, nonce)
+    (out / "positives.log").write_text("\n".join(positives) + "\n")
     (out / "controls.log").write_text("\n".join(cases) + "\n")
     print(f"PASS unmodified replay and {len(cases)} negative controls")
 
@@ -115,11 +124,12 @@ def overlap(trace):
     begin = next(i for i in range(first-1, -1, -1) if lines[i].startswith("wgpu_event=TextureView::drop "))
     block = lines[begin:end]
     fields = [s for s in block if s.startswith("model field")]
+    allocations = [s for s in block if s.startswith('wgpu_event=Device::create_buffer("")')]
     calls = [s for s in block if s.startswith(("wgpu_event=Queue::submit", "wgpu_event=Queue::on_submitted",
                                               "wgpu_event=Device::poll Wait", "wgpu_event=Device::maintain:"))]
     returns = [s for s in calls if "returned submit index" in s]
     require(len(returns) == 2 and len(calls) == 12 and len(fields) == 3, "invalid upload interval")
-    rest = [s for s in block if s not in fields and s not in calls]
+    rest = [s for s in block if s not in fields and s not in calls and s not in allocations]
     finish = rest.index("wgpu_event=Finished encoding render pass (success)\n")
     start = "wgpu_event=Queue::submit\n"
     tail = []
@@ -129,8 +139,84 @@ def overlap(trace):
                      "wgpu_event=Queue::on_submitted_work_done\n",
                      next(s for s in calls if f"index: Some({index})" in s),
                      next(s for s in calls if s.endswith(f"index {index}\n") and "maintain:" in s)])
-    concurrent = fields + [start, rest[finish], start] + returns + tail
+    concurrent = allocations + fields + [start, rest[finish], start] + returns + tail
     return "".join(lines[:begin] + rest[:finish] + concurrent + rest[finish+1:] + lines[end:])
+
+
+
+def lifetime_cases(trace):
+    """One changed lifetime at a time, preserving the actual generation."""
+    match = re.search(r"^wgpu_event=Buffer::get_mapped_range (BufferId\((\d+),(\d+)\)) "
+                      r"offset 0 size Some\(2506752\)\n(?=wgpu_event=Buffer::drop \1\n)", trace, re.M)
+    require(match, "missing readback site")
+    read, key = match[0], match[1]
+    drop = f"wgpu_event=Buffer::drop {key}\n"
+    unmap = f"wgpu_event=Buffer::unmap {key}\n"
+    destroy = f"wgpu_event=Buffer::destroy {key}\n"
+    require(read + drop in trace, "unexpected readback teardown")
+    before, after = trace.split(read + drop, 1)
+    model = re.search(r"^model field=0 .*?id: (BufferId\(\d+,\d+\))", trace, re.M)[1]
+    aliased, count = re.subn(r"(?<!\w)" + re.escape(key), model, trace)
+    require(count == 5, "wrong readback handle use count")
+    yield "model-readback-alias", aliased, False
+    yield "model overrun", re.sub(r"(^model field=0 .*?, size: )\d+", r"\g<1>16", trace, 1, flags=re.M), False
+    create = 'wgpu_event=Device::create_buffer("") -> '
+    next_id = f"BufferId({match[2]},{int(match[3])+1})"
+    for name, replacement in [
+        ("unmap-before-read", unmap + read + drop),
+        ("drop-before-read", drop + read),
+        ("destroy before read", destroy + read + drop),
+        ("missing diagnostic drop", read),
+        ("same generation reallocation", read + drop + create + key + "\n"),
+        ("overlapping generations", create + next_id + "\n" + read + drop),
+        ("mapped range overrun", read.replace("offset 0", "offset 4") + drop),
+        ("double unmap", read + unmap + unmap + drop),
+    ]:
+        yield name, before + replacement + after, False
+    yield "unmap after read", before + read + unmap + drop + after, True
+    yield "destroy after read", before + read + destroy + drop + after, True
+    slot = max(map(int, re.findall(r"BufferId\((\d+),", trace))) + 1
+    unrelated = (f'wgpu_event=Device::create_buffer("other", mapped_at_creation) -> BufferId({slot},1)\n'
+                 f'wgpu_event=Buffer::unmap BufferId({slot},1)\nwgpu_event=Buffer::drop BufferId({slot},1)\n'
+                 f'{create}BufferId({slot},2)\nwgpu_event=Buffer::drop BufferId({slot},2)\n')
+    yield "unrelated and recycled buffers", before + unrelated + read + drop + after, True
+
+
+def schedule_cases(trace):
+    lines = overlap(trace).splitlines(keepends=True)
+    marker = "wgpu_event=Queue::submit returned submit index "
+    i = next(i for i, line in enumerate(lines) if line.startswith(marker) and lines[i+1].startswith(marker))
+    a, b = sorted(lines[i:i+2], key=lambda line: int(line[len(marker):]))
+    first, second = a.split()[-1], b.split()[-1]
+    # The starts already straddle the UI pass end. Interleave callback
+    # registrations and waits so a globally sorted parser cannot pass.
+    events = lines[i+2:i+10]
+    mixed = [events[j] for j in (0, 4, 1, 5, 6, 2, 7, 3)]
+    head, tail = lines[:i], lines[i+10:]
+    reverse = head + [b, a] + mixed + tail
+    yield "overlapping returns", "".join(reverse), True
+    yield "duplicate index", "".join(head + [a, a] + mixed + tail), False
+    yield "missing callback", "".join(head + [b, a] + mixed[1:] + tail), False
+    yield "return before call", "".join(head[:-3] + [b] + head[-3:] + [a] + mixed + tail), False
+    wrong = "".join(reverse).replace(f"submission_index: Some({first})", f"submission_index: Some({second})", 1)
+    yield "wrong overlap wait", wrong, False
+
+    # Fully serialize both complete chains with the larger index first.
+    pair = {ret: events[j:j+4] for ret, j in zip(lines[i:i+2], (0, 4), strict=True)}
+    serial = head[:-2] + [b] + pair[b] + head[-2:] + [a] + pair[a] + tail
+    yield "serial order", "".join(serial), False
+    valid = head[:-2] + [a] + pair[a] + head[-2:] + [b] + pair[b] + tail
+    yield "serial upload", "".join(valid), True
+
+    complete = next(line for line in tail if line.startswith("ui complete image=User(0)"))
+    tail.remove(complete)
+    boundary = next(j for j, line in enumerate(tail) if line.startswith("wgpu_event=Device::create_texture"))
+    delayed = reverse[:i+10] + tail[:boundary] + ["wgpu_event=Device::poll Poll\n", complete] + tail[boundary:]
+    yield "completion after temporary view release", "".join(delayed), True
+    yield "duplicate delayed completion", "".join(delayed).replace(complete, complete * 2, 1), False
+    yield "missing delayed completion", "".join(delayed).replace(complete, "", 1), False
+    tail.insert(boundary+1, complete)
+    yield "completion crossed boundary", "".join(reverse[:i+10] + tail), False
 
 
 def variants(raw, trace):
@@ -228,6 +314,15 @@ CHANNELS = {
                           '{sub("egui_user_image_1","egui_user_image_2");done=1} print}',
     "all-texture-readback-missing": "!/^wgpu_event=CommandEncoder::copy_texture_to_buffer/ {print}",
     "extra-device": "{print} /^wgpu_event=Adapter::request_device$/ {print}",
+    "unmap-before-read": r'/^wgpu_event=Buffer::get_mapped_range .*2506752/ && !done '
+                         '{print "wgpu_event=Buffer::unmap " $2; done=1} {print}',
+    "drop-before-read": r'/^wgpu_event=Buffer::get_mapped_range .*2506752/ && !done '
+                        '{held=$0; done=1; next} {print} held {print held;held=""}',
+    "model-readback-alias": r'/^model field=0 / && !model {match($0,/BufferId\([0-9]+,[0-9]+\)/); '
+                            r'model=substr($0,RSTART,RLENGTH)} '
+                            r'/^wgpu_event=Device::create_buffer\("diagnostic UI only"\)/ && !started '
+                            r'{started=1; dest=$NF} started && index($0,dest) '
+                            r'{p=index($0,dest); $0=substr($0,1,p-1) model substr($0,p+length(dest))} {print}',
 }
 
 
@@ -249,7 +344,9 @@ def channel_control(out, probe, name, rule):
     _, nonce, _ = json.loads(raw.splitlines()[0])
     clean = (path / "unfiltered.log").read_text()
     check_trace(clean, nonce)
-    expected = next(data for key, _, data in variants(raw, clean) if key == name)
+    expected = next((data for key, _, data in variants(raw, clean) if key == name), None)
+    if expected is None:
+        expected = next(data for key, data, _ in lifetime_cases(clean) if key == name)
     require((path / "metal.log").read_text() == expected, "unexpected channel mutation")
     try:
         check_trace(expected, nonce)
