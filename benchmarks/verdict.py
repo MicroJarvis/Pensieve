@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from yield_scheduling import (S, MS, SOURCES, integers, verify_operations, recovery, percentiles, trajectory)
+from yield_scheduling import (S, MS, SOURCES, integers, loads, verify_operations, recovery, percentiles, trajectory)
 from zero_copy import ROOT, TARGET, gate, require, run
 
 ORDER = [f"{case}{i}" for i, order in enumerate(("ABC", "BCA", "CAB"), 1) for case in order]
@@ -35,17 +35,6 @@ def sha(path):
 
 def sources():
     return {path: sha(ROOT / path) for path in WORKLOAD}
-
-
-def loads(data):
-    def unique(pairs):
-        require(len(dict(pairs)) == len(pairs), "duplicate key")
-        return dict(pairs)
-
-    def reject(token):
-        raise ValueError(f"invalid number {token}")
-
-    return json.loads(data, object_pairs_hook=unique, parse_constant=reject)
 
 
 def read(path):
@@ -70,6 +59,31 @@ def fixed(actual, expected):
     if isinstance(actual, list):
         for a, b in zip(actual, expected, strict=True):
             fixed(a, b)
+
+
+def binding_identity(lines, head):
+    # The pointer and wgpu handle hashes are local to this process. Validate
+    # registration -> import -> service -> optional eframe attachment in order.
+    require(0 < head["registry"] < 2**64 and type(head["driver"]) is str, "invalid Metal registry or driver")
+    log = [s for s in lines if "binding=" in s or not s.startswith(("{", "viewport ", "surface="))]
+    window = head["run"] != "D"
+    require(len(log) == (6 if window else 5)
+            and log[0] == f'run={head["run"]} nonce={head["nonce"]} pid={head["pid"]}', "device log identity or binding")
+    _, registered, info, imported, service, *ui = log
+    binding = re.fullmatch(r"init registered GPU binding=0x([0-9a-f]{1,16}) instance=([0-9a-f]{1,16}) "
+                           r"adapter=([0-9a-f]{1,16}) device=([0-9a-f]{1,16}) queue=([0-9a-f]{1,16})", registered)
+    require(binding and all(int(value, 16) for value in binding.groups()), "invalid GPU registration")
+    suffix = registered.removeprefix("init registered GPU")
+    require(imported == "import Burn/CubeCL" + suffix
+            and (not window or ui == ["eframe RenderState Existing" + suffix]), "GPU binding mismatch")
+    require(info.startswith(f'adapter_info=AdapterInfo {{ name: "{head["adapter"]}",')
+            and f'driver_info: "{head["driver"]}", backend: {head["backend"]},' in info, "adapter mismatch")
+    # This single-device probe imports exactly one Existing device per process.
+    match = re.fullmatch(r"device=Wgpu\(WgpuDevice \{ kind: Existing\(0\), backend: Auto \}\) "
+                         r"service=ServiceId \{ device: DeviceId \{ type_id: 5, index_id: 0 \}, "
+                         r"service: TypeId\(0x([0-9a-f]{32})\) \}", service)
+    require(match and int(match[1], 16), "invalid Existing service")
+    return head["registry"], info, match[1]
 
 
 def process(folder, name):
@@ -145,18 +159,37 @@ def process(folder, name):
     require(painted.get(END, 0) >= base + end["elapsed"], "premature end marker")
     require(set(painted) == {0, END, *range(1, len(rows)+1)}, "missing UI paint")
     device = (folder / "device.log").read_text()
-    require(device.startswith(f'run={name} nonce={head["nonce"]} pid={head["pid"]}\n'), "device log identity")
-    bindings = [line.split("binding=") for line in device.splitlines() if "binding=" in line]
-    require([p.strip() for p, _ in bindings] == ["init registered GPU", "import Burn/CubeCL",
-            "eframe RenderState Existing"] and len({v for _, v in bindings}) == 1
-            and 'name: "Apple M5 Max"' in device and 'backend: Metal' in device
-            and 'viewport registered image=User(' in device and 'kind: Existing(' in device
-            and 'size: (1920, 1080, 1)' in device, "device binding")
+    binding_identity(device.splitlines(), head)
+    require('viewport registered image=User(' in device and 'size: (1920, 1080, 1)' in device, "viewport attachment")
     require(all(int(t) < base for t in re.findall(r"surface=.* at (\d+)", device)), "occluded surface")
     return head, start, rows, memory, painted
 
 
-def movie(path, nonce, frames):
+# Synthetic-105 projects a bright sheet on a dark background. Area averaging
+# into 12x10 cells also preserves each of the 64 marker bits in row zero.
+LIT = bytes(int(y >= 40) for y in range(256))
+DARK = bytes(int(y <= 15) for y in range(256))
+
+
+def viewport(image, index):
+    # Exclude the entire HUD. Check the sheet's area, width and vertical
+    # contrast independently of any change in the per-operation overlay.
+    body = image[7*80:52*80]
+    lit = body.translate(LIT)
+    upper, lower = (sum(sum(image[y*80+30:y*80+50]) for y in range(top, top+8))
+                    for top in (10, 37))
+    require(1450 <= lit.count(1) <= 2200 and body.translate(DARK).count(1) >= 1250
+            and lower - upper > 15*160, f"invalid viewport content {index}")
+    total = 0
+    for y in range(3, 35):
+        row = lit[y*80:(y+1)*80]
+        left, right = row.find(1), row.rfind(1)
+        require(32 <= right-left <= 49 and row.count(1) >= 32, f"invalid viewport shape {index}")
+        total += left + right
+    return total / 64
+
+
+def movie(path, nonce, frames, rows, case):
     # Independent of container-reported FPS, frame count and the recorder's decoder.
     probe = loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
         "stream=codec_name,width,height:packet=pts_time", "-of", "json", path]))
@@ -165,15 +198,35 @@ def movie(path, nonce, frames):
     packets = probe["packets"]
     require(len(packets) == len(frames), "movie packet count")
     data = subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-i", path, "-vf",
-            "crop=960:2:0:10,format=gray", "-fps_mode", "passthrough", "-enc_time_base", "demux", "-f", "rawvideo", "-"])
-    require(len(data) == len(frames)*1920, "incomplete decoded video")
+            "scale=80:54:flags=area,format=gray", "-fps_mode", "passthrough",
+            "-enc_time_base", "demux", "-f", "rawvideo", "-"])
+    size = 80*54
+    require(len(data) == len(frames)*size, "incomplete decoded video")
+    # A training operation keeps the previous camera attachment. The initial
+    # model and the stationary C control use the unrotated camera throughout.
+    poses = [(0., None)]
+    for row in rows:
+        poses.append((row["yaw"], row["input"]) if row["camera"] else poses[-1])
+    sweeps = [([], []) for _ in range(5)]
     for i, frame in enumerate(frames):
         pts = float(packets[i]["pts_time"])
         require(abs(pts - (frame["host"]-frames[0]["host"])/S) < 0.00005, f"movie timestamp {i}")
-        pixels = data[i*1920+102:i*1920+870:12]
+        image = data[i*size:(i+1)*size]
+        pixels = image[8:72]
         require(all(p < 65 or p > 190 for p in pixels), f"unreadable marker {i}")
         code = sum((p > 128) << (63-j) for j, p in enumerate(pixels))
         require(code == (0xa5 << 56 | nonce << 24 | frame["op"]), f"movie identity {i}")
+        center = viewport(image, i)
+        op = frame["op"]
+        yaw, t = poses[-1 if op == END else op]
+        # Empirical projection envelope for this fixture, in grid cells.
+        require(abs(center - (39.5 - 7.5*yaw)) <= 1.25, f"viewport pose mismatch {i}")
+        if 0 < op < END and rows[op-1]["camera"] and 20*S <= t < 50*S and abs(yaw) >= 0.45:
+            sweeps[(t-20*S)//(6*S)][int(yaw < 0)].append(center)
+    if case in ("A", "B"):
+        for cycle, (left, right) in enumerate(sweeps):
+            require(left and right and median(right)-median(left) > 6,
+                    f"missing viewport motion in drag cycle {cycle}")
 
 
 def screen(folder, head, start, rows, painted):
@@ -311,7 +364,7 @@ def validate(out):
         ]:
             require((label, value) not in identities, f"{name} reused {label}")
             identities.add((label, value))
-        recordings.append((folder / "window.mp4", head["nonce"], frames))
+        recordings.append((folder / "window.mp4", head["nonce"], frames, rows, name[0]))
         runs[name] = rows, metrics(head, start, rows, memory, shown)
     for args in recordings:
         movie(*args)
@@ -367,20 +420,33 @@ def measure(out, probe, name):
                 app.wait()
     head, start, rows, memory, painted = process(folder, name)
     _, frames, shown = screen(folder, head, start, rows, painted)
-    movie(folder / "window.mp4", nonce, frames)
+    movie(folder / "window.mp4", nonce, frames, rows, name[0])
     metrics(head, start, rows, memory, shown)
     return dict(nonce=nonce, pid=app.pid, files=digest(folder))
 
 
-def pressure(out):
+def match_windows(out, windows, identity, binary):
+    require(binary == check_host(windows), "different verdict binaries")
+    for name in ("cpu.log", "os.log"):
+        require(sha(out / name) == sha(windows / name), "different capture hosts")
+    for name in ORDER:
+        folder = windows / name
+        head = next(read(folder / "raw.jsonl"))
+        device = (folder / "device.log").read_text().splitlines()
+        require(identity == binding_identity(device, head), f"{name} pressure device mismatch")
+
+
+def pressure(out, windows=None):
     manifest = loads((out / "pressure-manifest.json").read_bytes())
     require(manifest["sources"] == sources() and manifest["files"] ==
             {file: sha(out / file) for file in ("D.log", *PLATFORM)}, "pressure sources")
-    check_host(out)
+    binary = check_host(out)
     raw = (out / "D.log").read_text()
     require(raw.endswith("\n"), "truncated pressure log")
     lines = raw.splitlines()
     head, *events, tail = [loads(line) for line in lines if line.startswith("{")]
+    keys(head, "run nonce pid adapter backend driver registry baseline host seed model target size lpips_loss_weight budget times")
+    keys(tail, "exit samples released")
     numbers(head, "pid nonce host baseline seed budget registry")
     numbers(tail, "exit samples released")
     fixed(head["size"], [1920, 1080])
@@ -388,12 +454,20 @@ def pressure(out):
     require(head["run"] == "D" and head["times"] is None and head["adapter"] == "Apple M5 Max"
             and head["model"] == "synthetic-105" and head["target"] == "synthetic-97"
             and head["seed"] == 105 and head["backend"] == "Metal" and head["budget"] == 4 << 30
-            and f'run=D nonce={head["nonce"]} pid={head["pid"]}' in lines, "pressure workload")
+            and head["pid"] > 0 and 0 < head["nonce"] < 2**32, "pressure workload")
+    identity = binding_identity(lines, head)
+    require(lines[0].startswith("run=") and lines[1].startswith("init registered GPU ")
+            and lines[2].startswith("adapter_info=") and lines[3].startswith("{") and lines[-1].startswith("{")
+            and next(i for i, s in enumerate(lines) if s.startswith("device="))
+            < next(i for i, s in enumerate(lines) if '"begin"' in s), "pressure registration order")
+    if windows is not None:
+        match_windows(out, windows, identity, binary)
     samples = [r for r in events if "sample" in r]
     *rows, refine = [r for r in events if "sample" not in r]
     require(len(rows) == 200 and tail["released"] == 0 and len(samples) == tail["samples"], "pressure totals")
     last = head["host"]
     for i, sample in enumerate(samples):
+        keys(sample, "sample host metal")
         numbers(sample, "sample host metal")
         require(sample["sample"] == i and 0 < sample["host"]-last < 250*MS and sample["metal"] > 0,
                 "pressure memory gap")
@@ -401,6 +475,8 @@ def pressure(out):
     require(0 < tail["exit"]-last < 250*MS, "pressure tail")
     telemetry = 0
     for i, row in enumerate(rows, 1):
+        keys(row, "begin done frame step camera input yaw latest skipped pending points degree visible "
+                  "loss telemetry hits offscreen pool")
         numbers(row, "begin done step points degree frame visible camera hits latest skipped pending")
         require(all(row[key] == 0 for key in ("camera", "hits", "latest", "skipped", "pending"))
                 and all(row[key] is None for key in ("input", "yaw", "offscreen"))
@@ -413,13 +489,19 @@ def pressure(out):
         require((row["step"], row["points"], row["degree"], row["frame"]) == (i, 1_000_000, 3, 0)
                 and 0 < row["visible"] <= row["points"] and row["begin"] < row["done"]
                 and (i == 1 or rows[i-2]["done"] < row["begin"])
-                and type(row["loss"]) is float and math.isfinite(row["loss"]), "pressure training")
+                and type(row["loss"]) is float and math.isfinite(row["loss"]) and row["loss"] > 0, "pressure training")
+    losses = [row["loss"] for row in rows]
+    require(all(len(set(losses[i:i+50])) > 1 for i in range(0, 200, 50))
+            and median(losses[-50:]) < median(losses[:50]), "no pressure training progress")
+    keys(refine, "start refine refined rendered resumed active points added pruned visible hits loss")
     numbers(refine, "start refine refined rendered resumed active points added pruned visible hits")
     require(head["host"] < refine["start"] < refine["start"]+rows[-1]["done"] < refine["refine"]
             < refine["refined"] < refine["rendered"] < refine["resumed"] < tail["exit"]
             and refine["points"] == 1_000_000 + refine["added"] - refine["pruned"]
+            and refine["added"] > refine["pruned"]
             and 0 < refine["visible"] <= refine["points"] <= 1_250_000 and refine["hits"] > 0
-            and type(refine["loss"]) is float and math.isfinite(refine["loss"]), "pressure refine")
+            and type(refine["loss"]) is float and math.isfinite(refine["loss"]) and refine["loss"] > 0,
+            "pressure refine")
     peak = max(samples, key=lambda m: m["metal"])
     during = [m["metal"] for m in samples if refine["refine"] <= m["host"] < refine["refined"]]
     require(during and head["baseline"] > 0 and refine["active"] == 1709575650, "missing pressure evidence")
@@ -455,7 +537,7 @@ def capture(regression, pressure_only):
     require(f"sha256={binary}" in (directory / "isolation.log").read_text(), "unscanned binary")
     (directory / "verdict.sha256").write_text(f"{binary}  {probe}\n")
     if pressure_only:
-        run(out, "D", ["env", "PENSIEVE_RUN=D", f"PENSIEVE_NONCE={secrets.randbits(32)}", probe])
+        run(out, "D", ["env", "PENSIEVE_RUN=D", f"PENSIEVE_NONCE={secrets.randbelow(2**32 - 1) + 1}", probe])
         files = {file: sha(out / file) for file in ("D.log", *PLATFORM)}
         (out / "pressure-manifest.json").write_text(json.dumps(dict(sources=sources(), files=files), indent=2))
         return out
@@ -476,12 +558,15 @@ if __name__ == "__main__":
     mode.add_argument("--purpose", choices=["internal-training"])
     mode.add_argument("--verify", type=Path)
     parser.add_argument("--pressure", action="store_true", help="separate offscreen refinement diagnostic")
+    parser.add_argument("--windows", type=Path, help="compare pressure device and binary with a window archive")
     parser.add_argument("--regression", action="store_true")
     args = parser.parse_args()
     if args.verify and args.regression:
         parser.error("--regression requires capture")
+    if args.windows and not (args.verify and args.pressure):
+        parser.error("--windows requires --verify and --pressure")
     folder = args.verify or capture(args.regression, args.pressure)
-    data = json.dumps(pressure(folder) if args.pressure else summarize(folder), indent=2, allow_nan=False)
+    data = json.dumps(pressure(folder, args.windows) if args.pressure else summarize(folder), indent=2, allow_nan=False)
     if not args.verify:
         (folder / "results.json").write_text(data + "\n")
     print(data)

@@ -150,17 +150,56 @@ python3 -B tools/recheck_p0.py target/verdict-7fg76omo target/verdict-3yd_9cdh
 
 已执行九轮正控、不同轮次码、单文件替换、整组复用、删除中间记录、截断、非法类型及布尔冒充整数等反例。篡改时可同时更新清单摘要，验证器仍须拒绝。独立时钟、短标记片和 D 记录反例不参与性能统计。九轮 controls.log、原始命令 commands.txt 及各轮 launch.txt 均在九轮归档下。完整复核输出和编解码检查见 `target/p0/resume/verified.json`、`recheck.log` 和 `video-check.log`。另在临时副本只把保存的 A 中位数改为 100，复核退出 1，标准输出为空，详见同目录 report-control.log。
 
-从各自命令的首行取目录。复算只需要工作区源码、Python 与 ffmpeg / ffprobe，不执行训练程序。日志保存在目录内，勿在同一目录补写别轮结果。任何校验失败均终止，保留失败目录，重采另起目录。
+### 事项 203 二审复验（R2）
+
+在 `f6f225d4ee8249129b0e1d8196f005c835304b0e` 先复现，再用同一批副本复测。所有变异均在隔离副本上执行，表中 #106 的变更文件均同步重算清单摘要。下表每格为「退出码 / 标准输出字节数」。完整命令、退出码、标准输出与标准错误分别保存在本树 `target/p0/R2/{before,after}/` 下的 `.cmd`、`.exit`、`.stdout`、`.stderr` 文件中。
+
+| 副本与入口 | 修前 | 修后 |
+| --- | ---: | ---: |
+| A1 保留 HUD、时间戳与操作码，y ≥ 56 遮黑，独立窗口复算 | 0 / 14896 | 1 / 0 |
+| 同上，一键复核 | 0 / 18651 | 1 / 0 |
+| D 删除注册、导入两行 binding，独立压力复算 | 0 / 506 | 1 / 0 |
+| 同上，一键复核 | 0 / 18651 | 1 / 0 |
+| #105 fixed1 的同一对象先写 `"step":true` 再写 `"step":1` | 0 / 8453 | 1 / 0 |
+
+**主视口。** 修前只解码标记带，A1 下方 960×484 区域的 10,996 帧平均亮度 Y 全为 16 仍获通过。现在逐帧做 12×10 像素面积平均，生成 80×54 灰度网格。首行读标记，另取第 7 至 51 行（从 0 起算）检查暗背景、亮前景面积和上下亮度差。第 10 至 41 行分别检查投影宽度，取亮度 ≥ 40 的左右边界中点再求均值。相机动作对应的中心应在 `39.5 − 7.5 × yaw` 左右 1.25 格内，训练步沿用上次姿态，初始及 C 为零角。A/B 在 [20,50) 秒按已显示的相机操作的输入时间分成五个 6 秒周期，每个周期都要求 yaw ≥ 0.45 和 ≤ −0.45 两组的中心中位数按预期方向相差超过 6 格。
+
+九轮共 80,002 个样本，中心与预期最大偏差 0.558 格以内。30 个拖动周期实测位移 7.898–8.219 格，C 每轮中心极差不超过 0.063 格。仅 HUD 的副本在第 0 帧失败，冻结 A1 主视口及冻结后叠加时变噪声均在第 7 帧失败，仅在 B1 拖动阶段冻结的副本在第 1988 帧失败。全黑录像在首帧标记处失败。判据按 synthetic-105 及当前构图校准，能识别这些错配，不能认证拍摄来源或证明每个细微像素变化均与渲染一致。换模型、镜头或布局后由视口组重新校准和复测。FPS 仍按首次出现的不同完成帧计算。
+
+**设备和进展。** 每个进程内依次核对 GPU 注册、适配器、Burn/CubeCL 导入、Existing(0) 与服务设备类型 5、索引 0。绑定地址、实例、适配器、设备与队列指纹须非零且完整一致，窗口还核对 eframe。跨进程比较 CPU、系统构建、非零 Metal registryID（本批 4294968638）、适配器信息和同一程序的服务类型标识，并核对两批隔离记录所指的程序 SHA-256。指针和 wgpu 句柄只在进程内比较。单独运行 `--pressure` 仅能证明 D 内部一致，配对须加 `--windows` 或用一键复核。Metal 默认设备与 wgpu 的关联仍受原探针按名称匹配的限制，多 GPU 主机须另取适配器原生标识复验。
+
+D 要求 200 个有限正损失，每 50 步内有变化，最后一组中位数低于首组。实测四组中位数为 0.180954、0.118198、0.061519、0.014544。要求新增大于剪去、总数守恒且不超过 125 万，随后渲染有效、再训练损失为有限正数。删除绑定、修改队列或服务、零 registryID、200 步全零或恒定正值、无净增密都应失败。错换非零 registryID 或将 D 程序摘要与隔离日志一起改写也须在配对检查失败。#105 和 #106 共用拒绝 JSON 重复键的解析器。
+
+R2 证据均在 `target/p0/R2/`。见 `comparison.log`（修后 23 次反例均退出 1 且标准输出为空）、`before/hud-luma.txt`（帧数、Y 均值不为 16 的帧数）、`motion.log`（逐轮样本数、最大偏差、中心最小值与最大值、周期位移）及 `verified.json`、`recheck.log`。复算沿用原始归档，未重新采集或更改性能裁决。
+
+复算输出与 `target/p0/resume/verified.json` 逐字节一致，SHA-256 为 `c821efc583043e5c2c1acff352850f4016db12967df60d4e96f4727541990a7d`。九轮、D 和 `target/p0/resume/` 三处归档的 236 个文件按路径、大小与 SHA-256 生成 `before.jsonl` 和 `after.jsonl`。两份清单的 SHA-256 均为 `f308fd4449fa805c04405cb4d1bbdf8d23e86de7219c1915003e8b40ff5da489`。在本树复查可执行以下命令。
+
+```sh
+set -e
+r=target/p0/R2
+cmp "$r/before.jsonl" "$r/after.jsonl"
+python3 -B "$r/inventory.py" | cmp "$r/before.jsonl" -
+cmp "$r/verified.json" target/p0/resume/verified.json
+python3 -B "$r/compare.py"
+```
+
+R2 的准入清单只变更了五个 benchmark Python 文件，输入 SHA-256 为 `c4f54189134c53941bbc882d456de93cf1e1177e6474cb8f88357e8ab1a6e226`。负载、依赖和事项 173 的授权范围未改。复验命令与日志保留在 `target/p0/R2/gates/{default,training}/`，边界核对见 `boundaries.log`，独立复算与 #105 控制见 `independent.log`。
+
+### 单独复算
+
+复算需要工作区源码、Python 与 ffmpeg / ffprobe，不执行训练程序。输出另存临时目录，保留原始归档。重采另起目录。
 
 ```sh
 set -e
 pressure=target/verdict-3yd_9cdh
 out=target/verdict-7fg76omo
-python3 -B benchmarks/verdict.py --verify "$pressure" --pressure > "$pressure/recomputed.json"
-cmp "$pressure/results.json" "$pressure/recomputed.json"
-python3 -B benchmarks/verdict.py --verify "$out" > "$out/recomputed.json"
-cmp "$out/results.json" "$out/recomputed.json"
-python3 -B benchmarks/test_verdict.py "$out"
+scratch=$(mktemp -d target/p0-replay.XXXXXXXX)
+python3 -B benchmarks/verdict.py --verify "$pressure" --pressure > "$scratch/pressure.json"
+cmp "$pressure/results.json" "$scratch/pressure.json"
+python3 -B benchmarks/verdict.py --verify "$out" > "$scratch/windows.json"
+cmp "$out/results.json" "$scratch/windows.json"
+python3 -B benchmarks/test_verdict.py "$out" --pressure "$pressure"
+python3 -B benchmarks/test_verdict_units.py --pressure "$pressure" --windows "$out"
 ```
 
 九轮目录下按 A1、B1、C1 至 A3、B3、C3 分目录，分别保留 raw.jsonl、screen.jsonl、window.mp4、device.log、power.log 和启动命令。manifest.json 记录逐文件摘要、编译输入与程序身份。每个测试的默认及训练准入日志均在 default、training 子目录。增密诊断单独保存 D.log 及 pressure-manifest.json。
@@ -178,7 +217,7 @@ python3 -B benchmarks/test_verdict.py "$out"
 
 ## 2026-12-25 本机记录
 
-M5 Max 40 核 GPU、64 GiB 统一内存、Metal 4、macOS 27.3 (26C62)，wgpu 的 driver_info 为空，独立驱动版本缺失，平台组复测时继续锁定系统构建号并检查驱动信息。默认及内部两种配置的七组检查和控制通过。按 serial.stdout 中无过滤的顶层测试结果计，全目标分别 117、118 项通过，忽略 2、3 项。若包含子进程重复执行的测试，则分别通过 122、124 次。文档测试各 9 项通过。内部训练调试链接有 ld 警告，__eh_frame 超过 16 MiB，异常展开可能变慢。两套 Clippy -D warnings 均通过。由构建组在获准发布构建后复查链接和异常路径。#105 修复计数类型检查后重跑 12 个进程，8 项控制通过，复算逐字节相同。工作区 14/14 包继承 unsafe_code forbid，engine 零依赖，只有 pensieve-brush 直接依赖 Brush。准入输入 SHA-256 为 `55f6ecffaa8641550778ccbe5142f8c577ce686e36590001f443ac2446abf30f`。上述回归日志在本树 `target/verdict-3yd_9cdh` 和 `target/yield-9t07ns88`，离屏记录不计入实机 FPS。
+M5 Max 40 核 GPU、64 GiB 统一内存、Metal 4、macOS 27.3 (26C62)，wgpu 的 driver_info 为空，独立驱动版本缺失，平台组复测时继续锁定系统构建号并检查驱动信息。默认及内部两种配置的七组检查和控制通过。按 serial.stdout 中无过滤的顶层测试结果计，全目标分别 117、118 项通过，忽略 2、3 项。若包含子进程重复执行的测试，则分别通过 122、124 次。文档测试各 9 项通过。内部训练调试链接有 ld 警告，__eh_frame 超过 16 MiB，异常展开可能变慢。两套 Clippy -D warnings 均通过。由构建组在获准发布构建后复查链接和异常路径。#105 修复计数类型检查后重跑 12 个进程，8 项控制通过，复算逐字节相同。工作区 14/14 包继承 unsafe_code forbid，engine 零依赖，只有 pensieve-brush 直接依赖 Brush。采集时准入输入 SHA-256 为 `55f6ecffaa8641550778ccbe5142f8c577ce686e36590001f443ac2446abf30f`。上述回归日志在本树 `target/verdict-3yd_9cdh` 和 `target/yield-9t07ns88`，离屏记录不计入实机 FPS。
 
 ### 独立压力诊断
 
@@ -198,8 +237,9 @@ M5 Max 40 核 GPU、64 GiB 统一内存、Metal 4、macOS 27.3 (26C62)，wgpu �
 ```sh
 set -e
 y=target/yield-9t07ns88
-python3 -B benchmarks/yield_scheduling.py --verify "$y" > "$y/recomputed.json"
-cmp "$y/results.json" "$y/recomputed.json"
+scratch=$(mktemp -d target/yield-replay.XXXXXXXX)
+python3 -B benchmarks/yield_scheduling.py --verify "$y" > "$scratch/recomputed.json"
+cmp "$y/results.json" "$scratch/recomputed.json"
 python3 -B benchmarks/test_yield_scheduling.py "$y"
 ```
 

@@ -57,8 +57,8 @@ def main():
     parser.add_argument("windows", type=Path)
     parser.add_argument("pressure", type=Path)
     args = parser.parse_args()
+    pressure = recompute(args.pressure, "--pressure", "--windows", args.windows)
     summary = recompute(args.windows)
-    pressure = recompute(args.pressure, "--pressure")
     counts = {}
     for case in "ABC":
         values = []
@@ -68,8 +68,8 @@ def main():
             values.append(counts[name]["displayed"])
         if median(values)/30 != summary["median"][case].get("fps", 0):
             raise ValueError(f"{case} median differs")
-    run("test_verdict.py", args.windows)
-    run("test_verdict_units.py", "--pressure", args.pressure)
+    run("test_verdict.py", args.windows, "--pressure", args.pressure)
+    run("test_verdict_units.py", "--pressure", args.pressure, "--windows", args.windows)
     print(json.dumps(dict(counts=counts, windows=summary, pressure=pressure), indent=2, allow_nan=False))
 
 

@@ -56,6 +56,17 @@ def trajectory(case):
     return [(i + 4000) * 5 * MS for i in ticks if not 80 <= i % 200 < 100]
 
 
+def loads(data):
+    def unique(pairs):
+        require(len(dict(pairs)) == len(pairs), "duplicate key")
+        return dict(pairs)
+
+    def reject(token):
+        raise ValueError(f"invalid number {token}")
+
+    return json.loads(data, object_pairs_hook=unique, parse_constant=reject)
+
+
 def read(out, case, repeat=1):
     lines = [line.strip() for line in (out / f"{case}{repeat}.log").read_text().splitlines() if line.strip()]
     require(lines[-2] == f"test {TEST} ... ok" and re.fullmatch(
@@ -63,7 +74,7 @@ def read(out, case, repeat=1):
         lines[-1]), "incomplete Metal test")
     bindings = [line.split("binding=")[1] for line in lines if "binding=" in line]
     require(len(bindings) == 5 and len(set(bindings)) == 1, "mixed or missing GPU binding")
-    header, *rows, end = [json.loads(line) for line in lines if line.startswith("{")]
+    header, *rows, end = [loads(line) for line in lines if line.startswith("{")]
     info, = [line for line in lines if line.startswith("adapter_info=")]
     require(info.startswith(f'adapter_info=AdapterInfo {{ name: "{header["adapter"]}",')
             and f'driver_info: "{header["driver"]}", backend: {header["backend"]},' in info,

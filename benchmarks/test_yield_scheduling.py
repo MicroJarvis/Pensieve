@@ -117,6 +117,10 @@ class ReplayTests(unittest.TestCase):
                 for name in changes:
                     shutil.copyfile(OUT / name, folder / name)
 
+            original = (OUT / "fixed1.log").read_text()
+            duplicate = original.replace('"step":1,', '"step":true,"step":1,', 1)
+            self.assertNotEqual(original, duplicate)
+            reject({"fixed1.log": duplicate}, "duplicate key")
             for case, count in replay.REPEATS.items():
                 for i, j in combinations(range(1, count + 1), 2):
                     with self.subTest(case=case, pair=(i, j)):

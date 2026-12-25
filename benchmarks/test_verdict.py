@@ -1,4 +1,5 @@
 """Recheck the real nine-run archive, then corrupt local copies, including re-sealed cases."""
+import argparse
 import json
 from pathlib import Path
 import shutil
@@ -21,18 +22,24 @@ class Controls(unittest.TestCase):
             dest.parent.mkdir(exist_ok=True)
             shutil.copyfile(OUT / name, dest)
 
-    def reject(self, changes, *, reseal=True, reason=""):
+    def reject(self, changes, *, reseal=True, reason="", paired=False):
         # Exercise the public command. It may not emit partial results for earlier rounds.
         manifest = v.loads((OUT / "manifest.json").read_bytes())
         try:
             for name, data in changes.items():
                 path = self.folder / name
-                path.write_bytes(data)
+                if isinstance(data, Path):
+                    shutil.copyfile(data, path)
+                else:
+                    path.write_bytes(data)
                 run, file = name.split("/")
                 if reseal:
                     manifest["runs"][run]["files"][file] = v.sha(path)
             (self.folder / "manifest.json").write_text(json.dumps(manifest))
-            proc = subprocess.run([sys.executable, "-B", v.__file__, "--verify", self.folder],
+            command = [v.__file__, "--verify", self.folder]
+            if paired and pressure_dir:
+                command = [v.ROOT / "tools/recheck_p0.py", self.folder, pressure_dir]
+            proc = subprocess.run([sys.executable, "-B", *command],
                                   capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(proc.stdout, "")
@@ -54,7 +61,26 @@ class Controls(unittest.TestCase):
         frames = list(v.read(OUT / "A2/screen.jsonl"))[1:-1]
         nonce = v.loads((OUT / "manifest.json").read_bytes())["runs"]["A1"]["nonce"]
         with self.assertRaisesRegex(ValueError, "movie identity"):
-            v.movie(source, nonce, frames)
+            v.movie(source, nonce, frames, v.process(OUT / "A2", "A2")[2], "A")
+
+    def test_viewport(self):
+        # Retain original PTS, HUD and changing operation markers except in the
+        # all-black control. Freeze just the sheet, including a drag-only case.
+        freeze = ("[0:v]split=2[orig][still];[still]trim=end_frame=1,crop=960:484:0:56[view];"
+                  "[orig][view]overlay=0:56:repeatlast=1")
+        for name, effect, reason in (
+                ("A1", "drawbox=color=black:t=fill", "movie identity"),
+                ("A1", "drawbox=y=56:w=iw:h=ih-56:color=black:t=fill", "invalid viewport content"),
+                ("A1", freeze, "viewport pose mismatch"),
+                ("A1", freeze + ",noise=alls=5:allf=t", "viewport pose mismatch"),
+                ("B1", freeze + ":enable='between(t,20.2,50)'", "viewport pose mismatch")):
+            with self.subTest(name=name, effect=effect):
+                source = f"{name}/window.mp4"
+                dest = self.folder / "control.mp4"
+                subprocess.run(["ffmpeg", "-v", "error", "-i", OUT / source, "-filter_complex", effect,
+                                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-bf", "0",
+                                "-enc_time_base", "demux", "-fps_mode", "passthrough", "-y", dest], check=True)
+                self.reject({source: dest}, reason=reason, paired=True)
 
     def test_truncation(self):
         for file in ("raw.jsonl", "screen.jsonl", "window.mp4"):
@@ -95,6 +121,10 @@ class Controls(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    OUT = Path(sys.argv.pop(1))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("windows", type=Path)
+    parser.add_argument("--pressure", type=Path)
+    args, other = parser.parse_known_args()
+    OUT, pressure_dir = args.windows, args.pressure
     v.summarize(OUT)
-    unittest.main(verbosity=2)
+    unittest.main(argv=[sys.argv[0], *other], verbosity=2)
