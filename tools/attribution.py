@@ -6,8 +6,9 @@ import re
 import subprocess
 import tarfile
 
-from check_admission import BRUSH, POLICY, TARGET, check_names, check_policy, digest, local_inputs
-from check_deps import (GIT, REGISTRY, ROOT, check_manifest, check_packages, key, metadata,
+from check_admission import (POLICY, TARGET, TRAIN_BRUSH as BRUSH, check_lock_names,
+                             check_policy, digest, local_inputs)
+from check_deps import (GIT, REGISTRY, ROOT, TRAIN_FEATURE, check_manifest, check_packages, key, metadata,
                         read_toml, require)
 from check_upstream import LEDGER, check_boundary, check_ledger
 
@@ -16,7 +17,7 @@ MODES = ("normal,build", "normal,build,dev")
 RAW = "https://raw.githubusercontent.com/"
 SPDX = RAW + "spdx/license-list-data/31ba1a50e5397e00a304dbadc76531740e89ee48/text/"
 SOURCES = ROOT / "tools/attribution_sources.jsonl"
-REFERENCE_SHA = "2c1f1d83e2a5b340621171346cc0b02ac9158ab36ca801383fffcb280afb2fc6"
+REFERENCE_SHA = "3f58a746886f6232b37227476a97accab6d9e1add7865899fa6937021aa9e32b"
 BRUSH_REV = GIT["brush"][1]
 CANDIDATE = ROOT / "docs/attribution"
 
@@ -31,9 +32,11 @@ def identifier(p):
 
 def target_facts(packages):
     facts = {i: {} for i in packages}
-    for target in TARGETS:
+    for target in (*TARGETS, TARGET + "/internal-training"):
+        platform, _, profile = target.partition("/")
+        opt = ["--features", TRAIN_FEATURE] if profile else []
         cmd = ['cargo', 'metadata', '--format-version', '1', '--locked', '--offline',
-               '--filter-platform', target]
+               '--filter-platform', platform, *opt]
         graph = json.loads(subprocess.check_output(cmd, cwd=ROOT))
         ids = {p['id']: identifier(p) for p in graph['packages']}
         for p in graph['packages']:
@@ -42,7 +45,7 @@ def target_facts(packages):
             facts[ids[node['id']]][target] = {'metadata': sorted(node['features'])}
         counts = []
         for mode in MODES:
-            cmd = ['cargo', 'tree', '--workspace', '--locked', '--offline', '--target', target,
+            cmd = ['cargo', 'tree', '--workspace', '--locked', '--offline', '--target', platform, *opt,
                    '--edges', mode, '--prefix', 'none', '--format', '{p}|{f}']
             tree = subprocess.check_output(cmd, cwd=ROOT, text=True)
             for row in tree.splitlines():
@@ -60,6 +63,12 @@ def target_facts(packages):
                     groups.sort()
             counts.append(sum(mode in f.get(target, {}) for f in facts.values()))
         print(f'{target} metadata={len(ids)} normal+build={counts[0]} with-dev={counts[1]}')
+    # Preserve the three default inventories and store only differences for
+    # the fourth resolution. An absent override inherits the macOS facts.
+    profile = TARGET + "/internal-training"
+    for targets in facts.values():
+        if profile in targets and targets[profile] == targets.get(TARGET):
+            del targets[profile]
     return facts
 
 
@@ -74,13 +83,13 @@ def audit_inputs():
     require(digest(inputs.encode()) == policy['inputs_sha256'], 'workspace changes need review')
     lock = read_toml(ROOT / 'Cargo.lock')['package']
     check_manifest(read_toml(ROOT / 'Cargo.toml'))
-    check_names({p['name'] for p in lock})
+    check_lock_names(lock)
     check_packages(lock, locked=True)
     graph = metadata()
     check_boundary(graph, lock)
     packages = {identifier(p): p for p in graph['packages']}
     # cargo tree abbreviates sources. Refuse ambiguous name+version keys before joining.
-    require(len(packages) == len(lock) == 811, 'ambiguous or unreviewed lock identity')
+    require(len(packages) == len(lock) == 856, 'ambiguous or unreviewed lock identity')
     ids = {p['id']: identifier(p) for p in packages.values()}
     nodes = {ids[n['id']]: n for n in graph['resolve']['nodes']}
     require(nodes.keys() == packages.keys(), 'incomplete resolution')
@@ -143,7 +152,10 @@ def brush_documents(root, blobs):
     notice = f"""Pensieve attribution for Brush 1.0.0 (Apache-2.0)
 Arthur Brussee and the Brush contributors
 https://github.com/ArthurBrussee/brush/tree/{BRUSH_REV}
-brush-cube, brush-render, brush-scan, brush-sort
+Default: brush-cube, brush-render, brush-scan, brush-sort
+Local synthetic validation adds: brush-async, brush-dataset, brush-loss,
+brush-serde, brush-serde-macros, brush-train, brush-vfs, colmap-reader, lpips, rrfd
+The code license does not establish rights to bundled weights.
 
 No separate upstream NOTICE at this revision. Preserve the following credits.
 From README.md, Acknowledgements and Disclaimer
@@ -164,7 +176,9 @@ Cargo.toml pins the upstream wgpu/naga and CubeCL patch branches to their locked
 commits. Cargo.lock fixes the transitive Burn main branch. These are dependency
 selections in Pensieve. The engine port, adapter and shared-device integration
 live in crates/pensieve-engine, crates/pensieve-brush, crates/pensieve-gpu and
-apps/studio. The training and LPIPS packages are excluded from this graph.
+apps/studio. The default graph excludes brush-train and lpips. The separate
+internal-training feature includes both only for local synthetic validation.
+No distribution of the embedded weights is authorized.
 
 Before distributing any future modifications, mark each changed file prominently,
 retain applicable copyright, patent, trademark and attribution notices and update
@@ -304,6 +318,8 @@ def obligations(p, record):
         actions.append('缺包专属许可材料，仅有声明与标准文本')
     if p['name'] in BRUSH:
         actions.extend(['Brush-LICENSE', 'Brush-ATTRIBUTION', 'Brush-CHANGES'])
+    if p['name'] == 'lpips':
+        actions.append('BPK 仅按事项 173 用于本机合成验证构建，权重来源和使用许可待核，禁止外发')
     if p['name'] == 'epaint_default_fonts':
         actions.append('逐字体复核 Hack、DejaVu、Bitstream Vera 保留名及 emoji 字体声明')
     if 'github.com/madsmtm/objc2' in (p['repository'] or ''):

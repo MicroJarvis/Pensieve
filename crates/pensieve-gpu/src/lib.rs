@@ -45,6 +45,19 @@ impl Source {
             .adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Pensieve shared device"),
+                // The native rasterizer needs more storage bindings than the
+                // WebGPU default of eight, including in its first projection.
+                #[cfg(feature = "compute-limits")]
+                required_limits: self.adapter.limits(),
+                #[cfg(feature = "compute-limits")]
+                required_features: self.adapter.features()
+                    & (wgpu::Features::SUBGROUP
+                        | wgpu::Features::TIMESTAMP_QUERY
+                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+                        | wgpu::Features::SHADER_INT64
+                        | wgpu::Features::SHADER_F16
+                        | wgpu::Features::SHADER_FLOAT32_ATOMIC),
                 ..Default::default()
             })
             .await?;

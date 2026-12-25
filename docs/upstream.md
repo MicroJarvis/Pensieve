@@ -9,6 +9,8 @@
 - `crates/pensieve-brush/tests/substitution.rs` 中的同一个 `probe` 查询设备、训练并传递修订号给渲染。模拟后端两轮返回设备 7、修订 11 和 22、帧 26 和 37，拒绝过期修订 11。
 - Brush 骨架逐端口返回 `Unavailable`，不创建设备、不运行训练或渲染。S3 不引入 brush-train、lpips 或权重。构建准入和实际 GPU 共享分别留给 P0-E1-S4 与 P0-E2-S1。
 
+[#97](build-admission.md#重放-97) 沿用上述未绑定替换测试。仅显式内部验证构建通过 `pensieve_brush::attach` 装配共享 Metal 设备后能训练固定样本。引擎以 `latest_step()` 返回修订号、损失和可见数，所有上游模型和渲染存储由适配器持有。未修改上游或增加维护补丁。
+
 ## 维护分支差异与回合并
 
 [台账](brush-maintenance.toml)是唯一记录。S3 仅预留分支名，未创建维护分支或修改上游。基线、当前头和整体回退点相同，差异与待回合并项均为空。根清单已有的图形和计算依赖补丁见 [S2](dependencies.md)。

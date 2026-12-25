@@ -9,7 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from check_deps import CRATES, GIT, ROOT, check_manifest, check_packages, metadata, read_toml, require
+from check_deps import (BRUSH_AUX, CRATES, GIT, ROOT, TRAIN_FEATURE, check_manifest,
+                        check_packages, metadata, read_toml, require)
 from check_upstream import LEDGER, check_boundary, check_ledger
 import check_pose_tools
 
@@ -17,6 +18,13 @@ POLICY = ROOT / "docs/build-admission.toml"
 OUTPUT = ROOT / "target/admission"
 TARGET = "aarch64-apple-darwin"
 BRUSH = {"brush-cube", "brush-render", "brush-scan", "brush-sort"}
+TRAIN_BRUSH = BRUSH | BRUSH_AUX | {
+    "brush-train", "brush-async", "brush-serde", "brush-serde-macros", "brush-loss",
+    "brush-dataset", "brush-vfs",
+}
+TRAIN_SAMPLE = "crates/pensieve-brush/src/training.rs"
+TRAIN_TARGET = ROOT / "target/internal-training"
+TRAIN_OUTPUT = ROOT / "target/admission-training"
 FORBIDDEN = {"brush-train", "lpips", "lpips-convert"}
 SAMPLE = "crates/pensieve-brush/tests/substitution.rs"
 WEIGHT = "crates/lpips/burn_mapped.bpk"
@@ -40,7 +48,8 @@ def snapshot(path, rows):
 
 
 def check_policy(policy, sample, purpose):
-    require(purpose == "internal" and policy["bundle"] is False, "distribution or unknown use denied")
+    require(purpose in ("internal", "internal-training") and policy["bundle"] is False,
+            "distribution or unknown use denied")
     require(policy["target"] == TARGET and policy["units"].keys() == MODES.keys(),
             "unreviewed target or build combination")
     require(sorted(policy["brush"]) == sorted(BRUSH) and policy["revision"] == GIT["brush"][1],
@@ -57,7 +66,17 @@ def check_policy(policy, sample, purpose):
         require(item["internal"] is False and item["bundle"] is False and item["source"].strip()
                 and item["reason"].strip(), f"{name}: unapproved input or missing exclusion evidence")
     fixture = policy["sample"]
-    require(sample == "mock-11" and fixture["id"] == sample, f"sample {sample!r} not cleared")
+    training = policy["validation"]
+    require(policy["isolation"]["internal-training"] == "local-synthetic-only"
+            and training["decision"] == "173/e3241/e3262" and training["feature"] == TRAIN_FEATURE
+            and training["sample"] == "synthetic-97" and training["source"] == TRAIN_SAMPLE
+            and training["scope"] == "local-synthetic-only" and training["bundle"] is False
+            and training["upstream_grant"] is False and training["load_weights"] is False
+            and training["units"].keys() == MODES.keys() and training["trees"].keys() == policy["trees"].keys()
+            and set(training["brush"]) == TRAIN_BRUSH, "unreviewed local training exception")
+    require(digest((ROOT / TRAIN_SAMPLE).read_bytes()) == training["sha256"], "training sample changed")
+    allowed = training["sample"] if purpose == "internal-training" else "mock-11"
+    require(sample == allowed and fixture["id"] == "mock-11", f"sample {sample!r} not cleared")
     require(fixture["internal"] == "substitution" and fixture["bundle"] is False
             and fixture.get("basis") == "project-inline-integers" and fixture["source"] == SAMPLE,
             "sample requires local provenance and substitution-only approval")
@@ -65,10 +84,22 @@ def check_policy(policy, sample, purpose):
     return check_pose_tools.check_review(policy)
 
 
-def check_names(names):
-    banned = FORBIDDEN.intersection(names)
+def check_names(names, *, training=False):
+    denied = {"lpips-convert"} if training else FORBIDDEN
+    banned = denied.intersection(names)
     require(not banned, f"unapproved weight dependency: {sorted(banned)}")
-    require({n for n in names if n.startswith("brush-")} == BRUSH, "Brush package set changed")
+    expected = TRAIN_BRUSH if training else BRUSH
+    require({n for n in names if n.startswith("brush-") or n in BRUSH_AUX} == expected,
+            "Brush package set changed")
+
+
+def check_lock_names(lock):
+    # The lock covers both profiles. Never use its union to admit default build artifacts.
+    names = [p["name"] for p in lock]
+    for name in sorted(FORBIDDEN):
+        require(names.count(name) == int(name in TRAIN_BRUSH),
+                f"unapproved weight dependency: {[name]}")
+    check_names(set(names), training=True)
 
 
 def local_inputs(root):
@@ -115,7 +146,7 @@ def check_artifact(path, payload):
 
 def preflight(policy):
     lock = read_toml(ROOT / "Cargo.lock")["package"]
-    check_names({p["name"] for p in lock})
+    check_lock_names(lock)
     check_packages(lock, locked=True)
     check_manifest(read_toml(ROOT / "Cargo.toml"))
     ledger = read_toml(LEDGER)
@@ -132,7 +163,7 @@ def preflight(policy):
     graph = metadata()
     check_boundary(graph, lock)
     packages = {p["id"]: p for p in graph["packages"]}
-    required = BRUSH | CRATES.keys() | {"burn", "cubecl", "cubek", "wgpu", "naga"}
+    required = TRAIN_BRUSH | CRATES.keys() | {"burn", "cubecl", "cubek", "wgpu", "naga"}
     declarations = {p["name"]: p["license"] for p in packages.values() if p["name"] in required}
     require(declarations.keys() == required and declarations == policy["code"]["declarations"],
             "missing or changed dependency license declaration")
@@ -143,7 +174,7 @@ def preflight(policy):
     require(digest((checkout / "LICENSE").read_bytes()) == policy["code"]["apache_sha256"],
             "Brush license mismatch")
     sources = [(str(p.relative_to(checkout)), digest(p.read_bytes()))
-               for name in BRUSH for p in (checkout / "crates" / name).rglob("*") if p.is_file()]
+               for name in TRAIN_BRUSH for p in (checkout / "crates" / name).rglob("*") if p.is_file()]
     actual = snapshot(OUTPUT / "brush.jsonl", sources)
     require(actual == policy["code"]["sources_sha256"], f"unreviewed Brush sources: {actual}")
     payload = verify_payload((checkout / WEIGHT).read_bytes())
@@ -151,8 +182,14 @@ def preflight(policy):
     return packages, payload
 
 
-def cargo(args, log):
+def cargo(args, log, *, training=False):
     cmd = ["cargo", *args, "--locked", "--offline", "--workspace", "--target", TARGET]
+    if training:
+        cmd.extend(["--features", TRAIN_FEATURE])
+    if args[0] != "tree":
+        directory = TRAIN_TARGET if training else ROOT / "target"
+        require(directory.resolve() == directory and not directory.is_symlink(), "redirected output")
+        cmd.extend(["--target-dir", str(directory)])
     if args[0] == "clippy":
         cmd.extend(["--", "-D", "warnings"])
     print("+", *cmd, flush=True)
@@ -162,21 +199,21 @@ def cargo(args, log):
     result.check_returncode()
 
 
-def verify_tree(tree, edges, expected):
+def verify_tree(tree, edges, expected, *, training=False):
     # --prefix depth prints the depth immediately before the real package name.
     names = {line.split()[0].lstrip("0123456789") for line in tree.splitlines() if line.strip()}
-    check_names(names)
+    check_names(names, training=training)
     actual = digest(tree.replace(str(ROOT), "$ROOT").encode())
     require(actual == expected, f"{edges} target graph or feature drift: {actual}")
 
 
-def check_tree(edges, expected):
-    path = OUTPUT / f"tree-{edges}.txt"
-    cargo(["tree", "--prefix", "depth", "--edges", edges, "--format", "{p} {f}"], path)
-    verify_tree(path.read_text(), edges, expected)
+def check_tree(edges, expected, *, training=False):
+    path = (TRAIN_OUTPUT if training else OUTPUT) / f"tree-{edges}.txt"
+    cargo(["tree", "--prefix", "depth", "--edges", edges, "--format", "{p} {f}"], path, training=training)
+    verify_tree(path.read_text(), edges, expected, training=training)
 
 
-def compiled_units(messages, packages, *, require_executables=False):
+def compiled_units(messages, packages, *, require_executables=False, training=False):
     rows, paths = [], set()
     for message in messages:
         if message["reason"] != "compiler-artifact":
@@ -191,21 +228,51 @@ def compiled_units(messages, packages, *, require_executables=False):
         paths.update(map(Path, message["filenames"]))
         if message["executable"]:
             paths.add(Path(message["executable"]))
-    check_names({row[0] for row in rows})
+    check_names({row[0] for row in rows}, training=training)
+    for row in rows:
+        if row[0] == "pensieve-brush":
+            require(("internal-training" in row[-1]) == training, "unexpected training feature")
     require(paths, "no actual build output")
     return rows, paths
 
 
-def check_build(mode, expected, packages, payload):
-    path = OUTPUT / f"cargo-{mode}.jsonl"
-    cargo([*MODES[mode], "--message-format=json"], path)
+def check_build(mode, expected, packages, payload, *, training=False):
+    output = TRAIN_OUTPUT if training else OUTPUT
+    path = output / f"cargo-{mode}.jsonl"
+    cargo([*MODES[mode], "--message-format=json"], path, training=training)
     with path.open() as log:
-        rows, paths = compiled_units(map(json.loads, log), packages, require_executables=mode == "test")
-    actual = snapshot(OUTPUT / f"units-{mode}.jsonl", rows)
+        rows, paths = compiled_units(map(json.loads, log), packages, require_executables=mode == "test",
+                                     training=training)
+    actual = snapshot(output / f"units-{mode}.jsonl", rows)
     require(actual == expected, f"{mode}: unreviewed packages, targets or features: {actual}")
     for artifact in sorted(paths):
-        check_artifact(artifact, payload)
-    print(f"OK: {mode} {len(rows)} units {actual}, {len(paths)} files without reference payload")
+        real = artifact.resolve(strict=True)
+        require(real.is_relative_to(ROOT / "target") and real.is_relative_to(TRAIN_TARGET) == training,
+                f"mixed output directories: {artifact}")
+        if not training:
+            check_artifact(artifact, payload)
+    if training and mode == "test":
+        with path.open() as log:
+            probe, = [Path(m["executable"]) for m in map(json.loads, log)
+                      if m.get("target", {}).get("name") == "pensieve_brush" and m.get("executable")]
+        with probe.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            offset = data.find(payload)
+            require(offset >= 0, "expected LPIPS positive control absent from training test")
+            print(f"OK: local only {probe} full BPK at {offset}, sha256={digest(data)}")
+    scope = "local training only" if training else "without reference payload"
+    print(f"OK: {mode} {len(rows)} units {actual}, {len(paths)} files {scope}")
+
+
+def audit_build(policy, training):
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    if training:
+        TRAIN_OUTPUT.mkdir(parents=True, exist_ok=True)
+    profile = policy["validation"] if training else policy
+    packages, payload = preflight(policy)
+    for edges in ("normal,build", "normal,build,dev"):
+        check_tree(edges, profile["trees"][edges], training=training)
+    for mode in MODES:
+        check_build(mode, profile["units"][mode], packages, payload, training=training)
 
 
 def main():
@@ -215,13 +282,12 @@ def main():
     args = parser.parse_args()
     policy = read_toml(POLICY)
     check_policy(policy, args.sample, args.purpose)
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    packages, payload = preflight(policy)
-    for edges in ("normal,build", "normal,build,dev"):
-        check_tree(edges, policy["trees"][edges])
-    for mode in MODES:
-        check_build(mode, policy["units"][mode], packages, payload)
-    print(f"OK: {TARGET} internal workspace checks and mock-11 only. No training or distribution.")
+    training = args.purpose == "internal-training"
+    if training:
+        import check_vgg_provenance as vgg
+        vgg.check_review(vgg.LEDGER.read_bytes(), policy)
+    audit_build(policy, training)
+    print(f"OK: {TARGET} {args.purpose} {args.sample} only. No distribution.")
 
 
 if __name__ == "__main__":

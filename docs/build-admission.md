@@ -1,5 +1,36 @@
 # P0-E1-S4 验证构建准入
 
+## P0-E2-S2 本机合成训练验证（#97）
+
+2026-12-25，基线 `2e326cf2f6739684918229882ba87bf6885819a4`。本节与 [validation 表](build-admission.toml)记录事项 173（e3241、e3262）及 [#97 群主确认](https://github.com/MicroJarvis/Pensieve/issues/97#issuecomment-8051222362)的唯一例外。下文各节保留原阶段判断。**仅本机 Apple Silicon macOS、Metal、显式特性、固定合成样本和隔离的开发构建可执行一步训练。** 内部裁定允许编译并在该验证中使用含 BPK 的程序。权重本身的[上游使用依据](vgg-provenance.md)仍未核实，禁止加载 LPIPS、转换、外部样本、真实位姿工具调用、外发、安装与再分发。不得提交或复制含载荷的产物。
+
+| 构建 | 输入与约束 | macOS 两树各自包数 | check / all / test / clippy 单元 |
+| --- | --- | ---: | --- |
+| 默认 | 沿用 #167，训练不可用，无 LPIPS 载荷 | 500 | 603 / 622 / 621 / 622 |
+| `pensieve-brush/internal-training` | 仅 `synthetic-97`，原生 brush-train 强依赖 lpips | 563 | 673 / 692 / 691 / 692 |
+
+默认两树和四组编译单元摘要与 #167 一致。锁和[署名](attribution.md)覆盖两组并集。默认编译物须通过[完整载荷与片段扫描](payload-isolation.md)。内部特性使用独立 `target/internal-training`，验收测试程序须能检出完整 29,435,648 B 作为阳性对照。全特性构建也会启用训练，超出默认验证范围。Cargo 特性用于编译选择，不能代替准入脚本或对产物的访问控制。
+
+### 重放 #97
+
+先按下方离线重放及 E3 文档执行默认检查。使用 Rust 1.100.0、Python 3.11+，已校验的 Cargo 缓存及固定 Brush Git 对象。在工作区根执行，任一失败即停。两种用途输出原始编译日志与快照至 `target/admission` 和 `target/admission-training`。载荷扫描仅记录身份、命中位置和结论。
+
+```sh
+set -e
+python3 -B tools/check_isolation.py --purpose internal
+python3 -B tools/check_admission.py --purpose internal-training --sample synthetic-97
+python3 -B tools/check_isolation.py --purpose internal-training --sample synthetic-97 --contains-weights
+cargo test --workspace --locked --offline --target aarch64-apple-darwin \
+  --target-dir target/internal-training --features pensieve-brush/internal-training \
+  --lib training::probe::native_training -- --exact --nocapture
+```
+
+[样本与训练](../crates/pensieve-brush/src/training.rs)由本项目直接构造，源文件 SHA-256 固定在 validation 表。四个 SH0 高斯、单位旋转、对数尺度 −1.9、透明度 logit 0.5、32×32 目标像素为 (8x, 8y, 64, 255)，中心针孔相机双向视场角各 1 rad。训练种子 97，关闭背景与均值噪声、SSIM 和 LPIPS。每次挂接只接受一个指定样本和一个训练步。检查训练前渲染、未知样本、重复训练、错误修订和错误尺寸的拒绝结果。
+
+[Metal 探针](../crates/pensieve-brush/src/training/probe.rs)独立测试进程复用 #96 的 Existing 设备，保持真实 eframe 渲染器存活。仅此特性请求适配器报告的计算限额和受支持的子组、时间戳、浮点及整数能力。投影核已实测需 12 个存储绑定，默认 8 个不足。核查仅一次设备请求、各阶段同一组对象及 CubeCL 服务。检查 loss 有限且大于零、4 个可见点、56 项 FP32 参数有限且至少一个 SH 系数变化超过 1e-6。固定 revision 1 重绘六帧，每帧重新分派并完成提交。取实际栅格输入的三项 CubeCL 分配 ID 和 wgpu Buffer、偏移、长度，首次观察三项，逐帧集合增量为零且逐项相同。另计每帧图像及临时工作区，不能将模型零增长解读为所有分配零增长。
+
+仅在测试中回读一步前后参数、首帧 4096 个 FP32 分量及首帧像素和对 SH 的梯度 L1 范数。要求像素有限且在 [0, 1.0001] 内，红通道极差大于 0.1，alpha 大于 0.01 的像素数在 1–1023 之间，梯度范数有限且大于零。后续帧仅观察分配与执行信息。上游仍有光栅计数回读。输出驻留 GPU 缓冲，仅保留最新帧，尚未进行 S3 的同纹理写入、注册或 S5 零拷贝验收。
+
 ## P4-E2-S1 工程版本与索引（#167）
 
 相对 #121 `32dfe8c23333aae6405fa26d5515646c80605de8`，复核[目录协议与夹具](project-format.md)、六个[新增依赖](attribution.md)、工作区输入、锁、许可、两棵树与四组单元。aarch64-apple-darwin 两树各 500 包，check、all、test、clippy 分别为 603、622、621、622 单元。新增六包及主机上的 pkg-config，libsqlite3-sys 含构建脚本。仅允许内部合成工程和本包测试进程核验。无外部工具、权重、自动下载、随包或发行授权。

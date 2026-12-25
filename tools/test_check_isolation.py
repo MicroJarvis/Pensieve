@@ -34,6 +34,7 @@ def fixture(case, root):
     policy = read_toml(gate.s4.POLICY)
     review = gate.vgg.check_review(gate.vgg.LEDGER.read_bytes(), policy)
     gate.check_scope(policy, review, "internal", False)
+    gate.check_scope(policy, review, "internal-training", True)
     if case == "approval":
         policy["isolation"]["installer"] = "approved"
         return gate.check_scope(policy, review, "internal", False)
@@ -103,6 +104,10 @@ def controls(brush):
     for purpose, reason in [("training", "brush-train requires lpips"),
                             ("external", "blocked-distribution"), ("installer", "blocked-bundle")]:
         run([*cmd, purpose], reason)
+    run([*cmd, "internal-training", "--sample", "synthetic-97"], "explicit weight declaration")
+    run([*cmd, "internal-training", "--contains-weights"], "sample 'mock-11' not cleared")
+    run([*cmd, "internal-training", "--sample", "garden.ply", "--contains-weights"], "not cleared")
+    run([*cmd, "external", "--sample", "synthetic-97", "--contains-weights"], "not cleared")
     for purpose in ("internal", "external", "installer"):
         run([*cmd, purpose, "--contains-weights"], "weight grants for vgg, lpips")
 

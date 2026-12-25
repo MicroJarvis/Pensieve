@@ -26,7 +26,7 @@ def run(folder, reason=None):
                 and reason in result.stderr, f'expected {reason!r}, got {result}')
         print(f'exit=1 unchanged | {result.stderr.strip()}', flush=True)
     else:
-        require(result.returncode == 0 and '811 packages individually matched' in result.stdout,
+        require(result.returncode == 0 and '856 packages individually matched' in result.stdout,
                 f'positive control failed: {result}')
         print('exit=0 unchanged', result.stdout, flush=True)
 
@@ -68,7 +68,7 @@ def main():
                 count += 1
             else:
                 raise ValueError(f'accepted missing {i}')
-    require(count == 797, 'incomplete omission coverage')
+    require(count == 842, 'incomplete omission coverage')
     print(f'OK: {count} individual external package omissions rejected in memory')
     for name in ('Brush-LICENSE', 'Brush-ATTRIBUTION', 'Brush-CHANGES'):
         reject('missing or invalid ' + name, name)
@@ -86,6 +86,8 @@ def main():
     reject('targets', file, lambda rows: rows[i]['targets']['x86_64-pc-windows-msvc']
            .update({'normal,build': [['fake']]}))
     reject('dependencies', file, lambda rows: rows['brush-render@1.0.0'].update(dependencies=[]))
+    reject('targets', file, lambda rows: rows['lpips@1.0.0'].update(targets={}))
+    reject('materials', file, lambda rows: rows['ball-tree@0.5.2'].update(materials={}))
     reject('obligation', 'terms.jsonl', lambda rows: rows['Apache-2.0'].update(obligation=''))
     sha = packages['cfg_block@0.1.1']['materials']['LICENSE']
     reject('cfg_block@0.1.1: missing license text LICENSE', 'texts.jsonl', lambda rows: rows.pop(sha))

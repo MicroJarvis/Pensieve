@@ -5,12 +5,12 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 source = "https://github.com/ArthurBrussee/brush/tree/f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 version = "1.0.0"
 rights = "根 LICENSE Apache-2.0 和下列三包继承的代码声明。§2 允许复制、修改、分发，§3 专利范围有限。未单列权重授权。"
-internal = { approved = true, basis = "§2 仅核查源码。构建仍限 S4 workspace-checks 的四包，不含这三个包。" }
+internal = { approved = true, basis = "§2 核查源码。默认四包，另按 local_exception 在本机验证 brush-train 与 lpips，排除转换器。" }
 commercial = { approved = false, basis = "代码许可无非商业限制。本次未审准含训练依赖的商业组合。" }
 bundle = { approved = false, basis = "§4 要求附许可、保留声明、标记修改并按需带 NOTICE。S1 和 S4 未放行分发。" }
 reviewer = "Codex (Orca task_01129bd3ebab，技术核查)"
 reviewed_on = 2026-12-25
-decision = "仅源码核查获准。禁止从代码许可推定任何参数授权。"
+decision = "本机合成验证构建按事项 173 单列。禁止从代码许可推定任何参数授权。"
 
 [code.files]
 "LICENSE" = { bytes = 11358, sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }
@@ -124,3 +124,13 @@ sha256 = "5a1cd0ca3a37c1bf6012004af9e172157ec5dac6a360cc35fdbc428f760eb24f"
 url = "https://raw.githubusercontent.com/richzhang/PerceptualSimilarity/082bb24f84c091ea94de2867d34c4544f68e0963/LICENSE"
 bytes = 1357
 sha256 = "59d091d66b48f09a8a5107216f2007d9e775ffb4cc467a25733ec25f7c5c8fa1"
+
+# Internal decision only. Every upstream rights field remains independent.
+[local_exception]
+decision = "173/e3241/e3262"
+scope = "local-synthetic-only"
+feature = "pensieve-brush/internal-training"
+sample = "synthetic-97"
+upstream_grant = false
+load_weights = false
+bundle = false

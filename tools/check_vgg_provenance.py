@@ -8,12 +8,12 @@ import subprocess
 import sys
 import tomllib
 
-from check_admission import POLICY, WEIGHT, WEIGHT_SHA, check_names, check_policy, digest
+from check_admission import POLICY, WEIGHT, WEIGHT_SHA, check_lock_names, check_policy, digest
 from check_deps import GIT, ROOT, read_toml, require
 
 LEDGER = ROOT / "docs/vgg-provenance.toml"
 # Freeze the human-readable evidence too. Re-review any change to terms or conclusions.
-REVIEW_SHA = "0a7cdaa27df30f92bff2f4abbf1db5a5288c643fb59ec081618a7093129ca2d0"
+REVIEW_SHA = "f7aff73f741fd80603e485f187d4065371a489e7e7f9a643f0adf8d2173bb0b9"
 REV = GIT["brush"][1]
 PURPOSES = ("internal", "commercial", "bundle")
 ITEMS = ("code", "vgg", "lpips", "remapped", "conversion")
@@ -50,6 +50,11 @@ def check_review(raw, policy):
             require(row.get("references"), f"{name}: missing written references")
             for ref in row["references"]:
                 evidence(data.get("references", {}).get(ref, {}), "url", ref)
+    require(data["local_exception"] == {
+        "decision": "173/e3241/e3262", "feature": "pensieve-brush/internal-training",
+        "sample": "synthetic-97", "scope": "local-synthetic-only",
+        "upstream_grant": False, "load_weights": False, "bundle": False,
+    }, "invalid local exception")
     packed = data["conversion"]
     require(packed.get("artifact") == WEIGHT, "conversion: artifact path mismatch")
     require(packed.get("bytes") == 29435648, "conversion: bytes mismatch")
@@ -140,7 +145,7 @@ def main():
     args = parser.parse_args()
     policy = read_toml(POLICY)
     check_policy(policy, "mock-11", "internal")
-    check_names({p["name"] for p in read_toml(ROOT / "Cargo.lock")["package"]})
+    check_lock_names(read_toml(ROOT / "Cargo.lock")["package"])
     data = check_review(args.ledger.read_bytes(), policy)
     if args.references:
         check_references(args.references, data["references"])

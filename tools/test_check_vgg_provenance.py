@@ -44,6 +44,8 @@ def main():
                 print("exit=0", result.stdout)
 
         run(original)
+        for key in ("bundle", "load_weights", "upstream_grant"):
+            run(change(original, "local_exception", key, key + " = true"), "invalid local exception")
         for purpose in gate.PURPOSES:
             run(original, f"{purpose}: weight use denied", "--purpose", purpose)
         run(original, "bundle: weight use denied", "--release")

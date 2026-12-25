@@ -46,7 +46,7 @@ class DependencyTests(unittest.TestCase):
             guard.check_graph(graph, self.lock)
 
     def test_source_drift(self):
-        for name in ["burn", "cubecl", "cubek", "brush-cube", "wgpu", "naga", "eframe"]:
+        for name in ["burn", "cubecl", "cubek", "brush-cube", "brush-train", "lpips", "wgpu", "naga", "eframe"]:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + ": .*drift"):
                 lock = copy.deepcopy(self.lock)
                 package = next(p for p in lock if p["name"] == name)
@@ -60,6 +60,21 @@ class DependencyTests(unittest.TestCase):
                     duplicate = next(p for p in self.lock if p["name"] == name).copy()
                     duplicate[key] = value
                     guard.check_packages(self.lock + [duplicate], locked=True)
+
+    def test_only_explicit_native_training(self):
+        guard.check_graph(guard.metadata(training=False), self.lock, training=False)
+        for package, dependency, optional in [("pensieve-brush", "brush-train", False),
+                                               ("brush-train", "lpips", True)]:
+            graph = copy.deepcopy(self.graph)
+            owner = next(p for p in graph["packages"] if p["name"] == package)
+            next(d for d in owner["dependencies"] if d["name"] == dependency)["optional"] = optional
+            with self.assertRaisesRegex(ValueError, "guard missing|mandatory lpips"):
+                guard.check_graph(graph, self.lock)
+        graph = copy.deepcopy(self.graph)
+        adapter = next(p for p in graph["packages"] if p["name"] == "pensieve-brush")
+        adapter["features"]["default"] = ["internal-training"]
+        with self.assertRaisesRegex(ValueError, "explicitly enabled"):
+            guard.check_graph(graph, self.lock)
 
     def test_renamed_brush_dependency(self):
         graph = copy.deepcopy(self.graph)

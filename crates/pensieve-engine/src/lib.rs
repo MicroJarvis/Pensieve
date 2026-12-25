@@ -37,6 +37,10 @@ pub enum Operation {
 pub enum EngineError {
     Unavailable(Operation),
     UnknownRevision(ModelRevision),
+    InvalidSample(TrainingSample),
+    InvalidExtent,
+    InvalidOutput,
+    DeviceMismatch,
 }
 
 pub trait DevicePort {
@@ -44,7 +48,19 @@ pub trait DevicePort {
     fn device(&self) -> Result<DeviceId, EngineError>;
 }
 
+/// Telemetry from a completed optimizer step. No model data leaves the backend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepMetrics {
+    pub revision: ModelRevision,
+    pub loss: f32,
+    pub visible: u32,
+}
+
 pub trait TrainingEngine {
+    fn latest_step(&self) -> Option<StepMetrics> {
+        None
+    }
+
     fn train_step(&mut self, sample: TrainingSample) -> Result<ModelRevision, EngineError>;
 }
 
@@ -69,6 +85,10 @@ impl Engine {
 
     pub fn device(&self) -> Result<DeviceId, EngineError> {
         self.backend.device()
+    }
+
+    pub fn latest_step(&self) -> Option<StepMetrics> {
+        self.backend.latest_step()
     }
 
     pub fn train_step(&mut self, sample: TrainingSample) -> Result<ModelRevision, EngineError> {

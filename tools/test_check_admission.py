@@ -20,7 +20,29 @@ class AdmissionTests(unittest.TestCase):
     def test_reviewed_sample_and_lock(self):
         self.check()
         lock = gate.read_toml(gate.ROOT / "Cargo.lock")
-        gate.check_names({p["name"] for p in lock["package"]})
+        gate.check_lock_names(lock["package"])
+
+    def test_scoped_training_cannot_expand(self):
+        gate.check_policy(self.policy, "synthetic-97", "internal-training")
+        for purpose, sample in [("internal", "synthetic-97"), ("internal-training", "mock-11"),
+                                ("internal-training", "garden.ply"), ("training", "synthetic-97")]:
+            with self.subTest(purpose=purpose, sample=sample), self.assertRaises(ValueError):
+                gate.check_policy(self.policy, sample, purpose)
+        for key, value in [("scope", "training"), ("decision", "self"), ("bundle", True),
+                           ("upstream_grant", True), ("load_weights", True), ("sha256", "0" * 64),
+                           ("feature", "default"), ("sample", "garden"), ("brush", list(gate.BRUSH))]:
+            policy = self.policy | {"validation": self.policy["validation"] | {key: value}}
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                gate.check_policy(policy, "synthetic-97", "internal-training")
+
+    def test_training_and_default_graphs_are_disjoint_in_scope(self):
+        gate.check_names(gate.BRUSH)
+        gate.check_names(gate.TRAIN_BRUSH, training=True)
+        with self.assertRaisesRegex(ValueError, "weight dependency"):
+            gate.check_names(gate.TRAIN_BRUSH)
+        for names in (gate.BRUSH, gate.TRAIN_BRUSH - {"lpips"}, gate.TRAIN_BRUSH | {"lpips-convert"}):
+            with self.assertRaises(ValueError):
+                gate.check_names(names, training=True)
 
     def test_internal_only(self):
         for purpose in ("bundle", "train", "unknown"):

@@ -1,5 +1,16 @@
 //! Brush backend adapter. Only this crate may depend on upstream Brush.
 
+#[cfg(all(
+    feature = "internal-training",
+    not(all(target_os = "macos", target_arch = "aarch64"))
+))]
+compile_error!("internal-training is only reviewed on Apple Silicon macOS");
+
+#[cfg(feature = "internal-training")]
+mod training;
+#[cfg(feature = "internal-training")]
+pub use training::SYNTHETIC_SAMPLE;
+
 use pensieve_engine::{
     DeviceId, DevicePort, Engine, EngineError, FrameId, ModelRevision, Operation, RenderEngine,
     RenderRequest, TrainingEngine, TrainingSample,
@@ -22,7 +33,13 @@ pub struct Capabilities {
 /// Query before opening a device or accepting training data.
 pub fn capabilities() -> Capabilities {
     Capabilities {
+        #[cfg(feature = "internal-training")]
+        lpips: Err("LPIPS 已禁用。仅限本机合成样本验证，构建含 VGG 权重，使用授权未核实。"),
+        #[cfg(feature = "internal-training")]
+        training: Ok(()),
+        #[cfg(not(feature = "internal-training"))]
         lpips: Err("LPIPS 已禁用，VGG 和校准权重的使用授权未核实，本构建不含这些权重。"),
+        #[cfg(not(feature = "internal-training"))]
         training: Err(
             "训练已禁用，当前 brush-train 强制依赖 LPIPS，将损失权重设为零也无法移除依赖。",
         ),
@@ -33,18 +50,27 @@ pub fn capabilities() -> Capabilities {
 fn validation_capabilities() {
     let status = capabilities();
     let lpips = status.lpips.unwrap_err();
-    let training = status.training.unwrap_err();
-    println!("{lpips}\n{training}");
+    println!("{status:?}");
     assert!(lpips.contains("VGG") && lpips.contains("授权"));
-    assert!(training.contains("brush-train") && training.contains("LPIPS"));
+    #[cfg(not(feature = "internal-training"))]
+    assert!(
+        status
+            .training
+            .is_err_and(|s| s.contains("brush-train") && s.contains("LPIPS"))
+    );
+    #[cfg(feature = "internal-training")]
+    assert!(status.training.is_ok() && lpips.contains("构建含"));
 }
 
 /// Assemble the validation build without creating a GPU or loading training weights.
 pub fn engine() -> Engine {
-    Engine::new(BrushBackend { device: None })
+    Engine::new(BrushBackend::default())
 }
 
+#[derive(Default)]
 struct BrushBackend {
+    #[cfg(feature = "internal-training")]
+    resident: Option<Box<training::Resident>>,
     device: Option<brush_cube::CubeDevice>,
 }
 
@@ -59,12 +85,14 @@ impl DevicePort for BrushBackend {
     }
 }
 
+#[cfg(not(feature = "internal-training"))]
 impl TrainingEngine for BrushBackend {
     fn train_step(&mut self, _: TrainingSample) -> Result<ModelRevision, EngineError> {
         Err(EngineError::Unavailable(Operation::Train))
     }
 }
 
+#[cfg(not(feature = "internal-training"))]
 impl RenderEngine for BrushBackend {
     fn render(&mut self, _: RenderRequest) -> Result<FrameId, EngineError> {
         Err(EngineError::Unavailable(Operation::Render))

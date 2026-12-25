@@ -4,13 +4,14 @@ bundle = false
 pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-cube", "brush-render", "brush-scan", "brush-sort"]
-lock_sha256 = "876efd0d8b57f80d2b0dcebf0459957aacfdb9a1005464f2c38bc2191439b2f1"
-inputs_sha256 = "157ffdb2a95aacb243dfd043f628608c8ba18ba09065234a8aa4ba3a568600ab"
+lock_sha256 = "af17b9268d29ffea80cb8d8cd902c805cd7ebc7d26f5aff57d295b0ab5c71ce0"
+inputs_sha256 = "1f6d40eaa9146279bb0ec6f1222e07be558c13882e5475d02bc928828496b3f1"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
 internal = "weight-free-validation"
 training = "blocked-mandatory-lpips"
+internal-training = "local-synthetic-only"
 external = "blocked-distribution"
 installer = "blocked-bundle"
 
@@ -28,12 +29,22 @@ clippy = "1264984b5bcae7656140665c707f854174c8334ceb0337e12449976f1da049af"
 internal = "workspace-checks"
 bundle = false
 # Brush root LICENSE and normalized per-package Cargo declarations / license files.
-sources_sha256 = "eca080fa8fac3e91ec657a28059071277b47ff6d056757bc6b476d7490db51ed"
+sources_sha256 = "6c51298a115f69031728253cab191819942564c4cc926475257ebc2d449f4f30"
 apache_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-licenses_sha256 = "1b2fedbf6656ea48190b8e1f64a77aeebc60ec3b657275541c0969c7b0606eee"
+licenses_sha256 = "a086eac8c0a2963e7e123827fac098a504c98628bec9bf9a0fb1252c96325275"
 
 # Versions and exact sources checked against S2 GIT/CRATES, including patches.
 [code.declarations]
+brush-async = "Apache-2.0"
+brush-dataset = "Apache-2.0"
+brush-loss = "Apache-2.0"
+brush-serde = "Apache-2.0"
+brush-serde-macros = "Apache-2.0"
+brush-train = "Apache-2.0"
+brush-vfs = "Apache-2.0"
+colmap-reader = "Apache-2.0"
+lpips = "Apache-2.0"
+rrfd = "Apache-2.0"
 rusqlite = "MIT"
 brush-cube = "Apache-2.0"
 brush-render = "Apache-2.0"
@@ -57,7 +68,8 @@ basis = "project-inline-integers"
 internal = "substitution"
 bundle = false
 
-# Paths below refer to the pinned Brush commit, never to runnable inputs.
+# General exclusions. Only the explicit local build below may compile trainer
+# and its embedded BPK. No LPIPS runtime load, external input or distribution.
 [excluded.trainer]
 source = "crates/brush-train/Cargo.toml:16 -> crates/lpips/src/lib.rs:154"
 reason = "lpips is mandatory even at zero loss weight"
@@ -114,3 +126,26 @@ source = "CHANGELOG.md:267 mushroom_centered.ply"
 reason = "capture attribution only, no verified version or use rights"
 internal = false
 bundle = false
+
+# P0-E2-S2. This local decision provides no upstream rights.
+[validation]
+decision = "173/e3241/e3262"
+scope = "local-synthetic-only"
+feature = "pensieve-brush/internal-training"
+sample = "synthetic-97"
+source = "crates/pensieve-brush/src/training.rs"
+upstream_grant = false
+load_weights = false
+bundle = false
+sha256 = "f0b9de6ef4f99fd4f85de96771c511ae6d8baf5cf6621e1786dc9af595f5a2fc"
+brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
+
+[validation.trees]
+"normal,build" = "35da8737775d00ff23ce298820d1c2a96d9481bf984c2c635469c1edb1b37292"
+"normal,build,dev" = "39321f2d5605ead7861c7dcdf0fe5f79b1ec5497077c04e23508bb65b8509e9d"
+
+[validation.units]
+check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"
+all = "cc412f8b60bfdc0b270275d5dcda6bafcb7a8495c8b20f95da2e2bcbc8b1d7bd"
+test = "5046b9afc38940bdd41c14a51289c43e2266c7f33c7b348f094450dab42cc8b6"
+clippy = "cc412f8b60bfdc0b270275d5dcda6bafcb7a8495c8b20f95da2e2bcbc8b1d7bd"

@@ -1,6 +1,10 @@
 # P0-E3-S1 依赖、署名与发布阻断（#101）
 
-2026-12-25，基线 `9437a703abf1dba867061106cf72943f7d578ead`。按[架构 §10](architecture.md#10-brush-引入与合规策略)、[共用验收协议](story-points.md#共用验收协议与本地依据)、[锁源](dependencies.md)与[维护边界](upstream.md)盘点。**所有目标均禁止发布。** [S4](build-admission.md) 只准许指定的内部工作区检查和替换测试夹具。不得以清单核验成功替代构建或随包授权。
+2026-12-25，基线 `9437a703abf1dba867061106cf72943f7d578ead`。按[架构 §10](architecture.md#10-brush-引入与合规策略)、[共用验收协议](story-points.md#共用验收协议与本地依据)、[锁源](dependencies.md)与[维护边界](upstream.md)盘点。**所有目标均禁止发布。** [S4](build-admission.md) 限定内部检查和指定样本。不得以清单核验成功替代构建或随包授权。
+
+## P0-E2-S2 本机训练补录（#97）
+
+相对 #167 的 811 包，显式特性多解析 10 个 Brush 仓库包和 35 个 registry 包。45 个新增包均逐项核对来源、声明和专属材料。两份本机原缺的 wasm-streams 归档 0.5.0 和 0.6.0 按固定 Brush 锁内 SHA-256 补入 Cargo 缓存，各有 Apache-2.0 与 MIT 文本，仅参与跨目标解析。ball-tree 0.5.2 的归档缺 LICENSE，按 .cargo_vcs_info.json 提交 `483255d896457d0cd9b8520eb088adf1246a9ec1` 补 Grant Slatton 的 MIT 原文，摘要 `05af51db83e03781ada04d47a3a7966b0499e1320e4a19db4552a692fd54cd7a`。材料归入离线输入和去重清单。colmap-reader 是上游 Rust 库，本次未调用外部工具或导入外部数据。lpips 的 Apache-2.0 记录仅覆盖代码，事项 173 的构建例外和权重用途另见 [VGG 台账](vgg-provenance.md)。
 
 ## P4-E2-S1 工程索引补录（#167）
 
@@ -8,14 +12,14 @@
 
 ## 离线复核
 
-在根目录用 Python 3.11+、Rust/Cargo 1.100.0、S4 主机和默认特性。需要 S2 完整 Cargo 缓存，保留 .crate 归档、解压目录和 Git 检出及其对象。复核不联网，不依赖先前生成的 target 文件。
+在根目录用 Python 3.11+、Rust/Cargo 1.100.0、S4 主机及两种受审组合。需要 S2 完整 Cargo 缓存，保留 .crate 归档、解压目录和 Git 检出及其对象。复核不联网，不依赖先前生成的 target 文件。
 
 ```sh
 python3 -B tools/check_attribution.py
 python3 -B tools/test_check_attribution.py
 ```
 
-现有清单和控制套件均应退出 0。套件逐个移除 797 条外部记录进行覆盖检查，另用 23 份独立临时副本验证删改候选文件、依赖字段、目标特性、条款和文本的实际退出码与拒绝原因，并核对核验前后所有候选文件摘要。
+现有清单和控制套件均应退出 0。套件逐个移除 842 条外部记录进行覆盖检查，另用 25 份独立临时副本验证删改候选文件、依赖字段、目标特性、条款和文本的实际退出码与拒绝原因，并核对核验前后所有候选文件摘要。
 
 发布流水线在任何打包或上传前必须单独执行下列命令并在非零时停止。当前应退出 1，先检查所有材料，再报告 S4 的 bundle=false 和分发依据缺失。该命令不会打包或上传。
 
@@ -41,23 +45,24 @@ diff -ru docs/attribution "$review/candidate"
 | Rust 目标 | 依据 | 过滤 metadata | normal + build | 再含 dev |
 | --- | --- | ---: | ---: | ---: |
 | aarch64-apple-darwin | S4 内部 Metal 主机 | 652 | 500 | 500 |
+| aarch64-apple-darwin/internal-training | #97 本机合成验证 | 698 | 563 | 563 |
 | x86_64-unknown-linux-gnu | Vulkan 候选 | 661 | 521 | 521 |
 | x86_64-pc-windows-msvc | DX12 候选 | 636 | 499 | 499 |
 
-- [packages.jsonl](attribution/packages.jsonl)逐行对应整个 Cargo.lock 和未过滤的 cargo metadata --locked --offline --format-version 1。811 包含 14 本地、717 crates.io、80 Git，合计 2775 条解析依赖边。按名称、版本和原始来源核对，保留 registry 索引与归档 SHA-256、Git URL、选择器和完整提交。本锁中 name@version 唯一，冲突即拒绝，dependencies 以此键回指。manifest 为检出根、归档或本地相对路径并附摘要。
-- features 是跨平台解析全集。targets 以三元组为键，metadata 来自同一命令加 --filter-platform。每个目标另跑 cargo tree --workspace --locked --offline --target TRIPLE --edges EDGES --prefix none --format '{p}|{f}'。normal,build 和 normal,build,dev 分别存去重的特性组，同包多种编译组合分开保留。空组 [[]] 表示入树且没有特性，缺键表示不在对应解析中。三棵含 dev 树并集 575 包。其余包仍保留全局解析和许可义务。--all-targets 覆盖 Cargo 构建目标，不能代替跨平台解析。
-- 按 S4 四组实际编译记录逐包比较，主机 500 包及其特性组相符。过滤 metadata 可能包含实际未启用的传递包和特性。tree 包括主机上的构建依赖和过程宏，不证明每项均链接进安装包。最终须另核实际制品、源码和安装载荷。
+- [packages.jsonl](attribution/packages.jsonl)逐行对应整个 Cargo.lock 和未过滤的 cargo metadata --locked --offline --format-version 1 --features pensieve-brush/internal-training。856 包含 14 本地、752 crates.io、90 Git，合计 3027 条解析依赖边。按名称、版本和原始来源核对，保留 registry 索引与归档 SHA-256、Git URL、选择器和完整提交。本锁中 name@version 唯一，冲突即拒绝，dependencies 以此键回指。manifest 为检出根、归档或本地相对路径并附摘要。
+- features 是跨平台解析全集。targets 以三元组为键，metadata 来自同一命令加 --filter-platform。每个目标另跑 cargo tree --workspace --locked --offline --target TRIPLE --edges EDGES --prefix none --format '{p}|{f}'。normal,build 和 normal,build,dev 分别存去重的特性组，同包多种编译组合分开保留。空组 [[]] 表示入树且没有特性，缺键表示不在对应解析中。三个默认目标的含 dev 树并集 575 包。内部特性单独解析，仅将相对 macOS 默认值有变化的目标记录存入 aarch64-apple-darwin/internal-training，缺该键沿用 macOS 记录。其余包仍保留全局解析和许可义务。--all-targets 覆盖 Cargo 构建目标，不能代替跨平台解析。
+- 按 S4 四组实际编译记录逐包比较，主机默认 500 包、内部验证 563 包及其特性组相符。过滤 metadata 可能包含实际未启用的传递包和特性。tree 包括主机上的构建依赖和过程宏，不证明每项均链接进安装包。最终须另核实际制品、源码和安装载荷。
 
 ## 取证与义务
 
 1. Brush 1.0.0 固定在 [f0c682ccd370c4d1b7fa6ef60c02531587de82d2](https://github.com/ArthurBrussee/brush/tree/f0c682ccd370c4d1b7fa6ef60c02531587de82d2)。[完整 Apache-2.0](attribution/Brush-LICENSE)逐字保留上游 LICENSE 和附录，SHA-256 为 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30。全树无独立 NOTICE。[归属](attribution/Brush-ATTRIBUTION)由 Pensieve 汇集，保留 README 的致谢、Google 项目免责声明、排序及渲染出处。按 §4 保留适用声明，复核引用实现与第三方权利，不据致谢推断素材授权。
-2. [改动标识](attribution/Brush-CHANGES)与[台账](brush-maintenance.toml)一致。逐文件对照 Git，brush-cube、brush-render、brush-scan、brush-sort 共 48 文件无改动。Pensieve 在本仓锁定 wgpu/naga 与 CubeCL 补丁来源、Burn 提交，增加隔离适配和设备共享。将来修改上游文件须逐文件显著标记、更新归属与台账再复验。未引入 brush-train、lpips、lpips-convert。缓存可能含未准权重，禁止打包缓存，样例、训练、转换和分发继续受限。
+2. [改动标识](attribution/Brush-CHANGES)与[台账](brush-maintenance.toml)一致。逐文件对照 Git，两组合计 14 个 Brush 包共 102 文件无改动。Pensieve 在本仓锁定 wgpu/naga 与 CubeCL 补丁来源、Burn 提交，增加隔离适配和设备共享。将来修改上游文件须逐文件显著标记、更新归属与台账再复验。默认排除 brush-train、lpips，两个组合均排除 lpips-convert。缓存可能含未准权重，禁止打包缓存，样例、训练、转换和分发继续受限。
 3. cargo_license 保留原始表达式。唯一无该字段的外部包 cfg_block 0.1.1 在 LICENSE 中有 Trevor Gross 的版权与 Apache-2.0 声明。license 是核对后的标识。terms 及 obligations 指向[条款与义务](attribution/terms.jsonl)，覆盖全部 19 种标识和例外。保留括号、AND 的累计义务、WITH 的例外范围、OR 及旧式斜线的可选关系，尚未替发布者选择分支。通用署名与修改记录是项目审查要求，具体法律条件以原文为准。
-4. materials 以归档内路径、Git 根相对路径或固定 URL 关联 [texts.jsonl](attribution/texts.jsonl) 的 sha256。477 份去重文本包括许可、声明、专利、作者、源码头和标准条款。以 text.encode(encoding) 复原原字节，rav1e 的 PATENTS 用 cp1252。#L 标记含端点的行段。authors 仅为 Cargo 作者字段，不能替代版权声明。归档先验锁内 SHA-256，再对照所读文件。Git 核 HEAD、对象、清单、根及包内许可文件，含真实符号链接。保留 Burn NOTICES.md、CubeCL NOTICE.md 等整份原文，逐条适用性待核。
-5. 633 个 registry 包有归档内材料。另按 .cargo_vcs_info.json 的干净提交和 repository 补查上游根文件，79 包匹配，其中 77 包仅此途径补到材料。[离线输入](../tools/attribution_sources.jsonl)每行是固定 URL 和 UTF-8 原文，含 52 份上游材料与 [SPDX v3.29.0](https://github.com/spdx/license-list-data/tree/31ba1a50e5397e00a304dbadc76531740e89ee48/text) 的 19 份标准文本，整体摘要固定在工具内。复查可逐 URL 取原始字节比对。仓库级证据、标准模板、单个文件或声明都不能单独证明逐包权利齐全。
+4. materials 以归档内路径、Git 根相对路径或固定 URL 关联 [texts.jsonl](attribution/texts.jsonl) 的 sha256。500 份去重文本包括许可、声明、专利、作者、源码头和标准条款。以 text.encode(encoding) 复原原字节，rav1e 的 PATENTS 用 cp1252。#L 标记含端点的行段。authors 仅为 Cargo 作者字段，不能替代版权声明。归档先验锁内 SHA-256，再对照所读文件。Git 核 HEAD、对象、清单、根及包内许可文件，含真实符号链接。保留 Burn NOTICES.md、CubeCL NOTICE.md 等整份原文，逐条适用性待核。
+5. 667 个 registry 包有归档内材料。另按 .cargo_vcs_info.json 的干净提交和 repository 补查上游根文件，80 包匹配，其中 78 包仅此途径补到材料。[离线输入](../tools/attribution_sources.jsonl)每行是固定 URL 和 UTF-8 原文，含 53 份上游材料与 [SPDX v3.29.0](https://github.com/spdx/license-list-data/tree/31ba1a50e5397e00a304dbadc76531740e89ee48/text) 的 19 份标准文本，整体摘要固定在工具内。复查可逐 URL 取原始字节比对。仓库级证据、标准模板、单个文件或声明都不能单独证明逐包权利齐全。
 
 ## 发布仍缺的证据
 
-- 797 个外部包全部关联条款，790 包另有来源特定材料。assoc 0.1.3、dispatch 0.2.0、genawaiter 和 genawaiter-macro 0.99.1、pack1 1.1.0、simd_helpers 0.1.0、utf8-chars 3.0.7 缺包专属材料。buildid、void、zune-inflate 及两项 winapi 架构包只找到说明或源码头。补核权利人、许可原文、署名和文件级条件后再审。
+- 842 个外部包全部关联条款，835 包另有来源特定材料。assoc 0.1.3、dispatch 0.2.0、genawaiter 和 genawaiter-macro 0.99.1、pack1 1.1.0、simd_helpers 0.1.0、utf8-chars 3.0.7 缺包专属材料。buildid、void、zune-inflate 及两项 winapi 架构包只找到说明或源码头。补核权利人、许可原文、署名和文件级条件后再审。
 - 重点复核 buildid 的 MPL 与 constparse.rs 改编许可、objc2 系列 Apple SDK 派生条件、epaint_default_fonts 各字体及保留名、Wayland 嵌套协议、ring 等第三方代码。文件名扫描覆盖常见 LICENSE、COPYING、NOTICE、AUTHORS、版权与专利文件和已识别的例外，不能排除未命名的嵌入内容或其他源码头。需结合实际发行物核对授权、必要声明、修改记录、源码提供和目标许可选择。
 - 清单仅覆盖锁定的 Rust 包及所列材料。项目本身的发行条款、系统 SDK、工具、数据与权重、二进制资源及解包结果仍需分别取证。按 P0-E3-S2、S3 与 P5-E4-S1 继续处理，缺证据即阻断。

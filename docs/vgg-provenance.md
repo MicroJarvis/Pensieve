@@ -1,6 +1,6 @@
 # P0-E3-S2 · Brush 内嵌权重溯源（#102）
 
-**结论：VGG 骨干、LPIPS 线性校准、重映射输入和 BPK 均未获准。** 内部验证、商业使用和随包再分发逐项阻断。只读核对摘要和排除扫描不运行模型。继续执行 [S4](build-admission.md) 的四包内部检查与 mock-11 替换测试，禁止引入 brush-train、lpips、lpips-convert。未签发任何发布许可。
+**上游权重使用与再分发依据仍未核实。** 默认路径排除 brush-train、lpips、lpips-convert。事项 173（e3241、e3262）仅允许 [#97 本机合成验证](build-admission.md#重放-97)显式编译并运行含 BPK 的训练程序，`lpips_loss_weight=0.0`，不加载权重。台账 local_exception 单列内部裁定，未改变 VGG、校准头、重映射输入或 BPK 的各项授权字段。一般权重使用、转换、商业用途、外发、安装和再分发继续阻断。
 
 2026-12-25（上海），Codex（Orca task_01129bd3ebab）完成技术核查。独立审核与权利人授权仍待取得。[结构化台账](vgg-provenance.toml)逐项记录日期、审核人、范围、依据和决定。approved 表示本项目在该范围的准入决定。unknown 表示无法确认实际输入，不能用候选文件或整个 BPK 的指纹填充。依据见[架构 §10](architecture.md)、[共用核验协议第 2–3 条](story-points.md#p0-依赖与授权)。
 

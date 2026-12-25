@@ -41,6 +41,10 @@ pub(crate) fn attach_observed(
     gpu: &Gpu,
     mut observe: impl FnMut(&str, &cubecl::client::Client, u64, Option<&Preview>),
 ) -> Result<(Engine, Preview), Error> {
+    #[cfg(feature = "internal-training")]
+    if gpu.handles().adapter().get_info().backend != cubecl::wgpu::wgpu::Backend::Metal {
+        return Err("internal-training requires Metal".into());
+    }
     let (device, preview) = with_scalar(gpu, |scalar| {
         let client = &scalar.tensor.client;
         observe("scalar", client, scalar.resource.size, None);
@@ -52,6 +56,8 @@ pub(crate) fn attach_observed(
     Ok((
         Engine::new(BrushBackend {
             device: Some(device),
+            #[cfg(feature = "internal-training")]
+            resident: None,
         }),
         preview,
     ))

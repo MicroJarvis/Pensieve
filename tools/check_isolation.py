@@ -21,6 +21,7 @@ OUTPUT = ROOT / "target/isolation"
 DECISIONS = {
     "internal": "weight-free-validation",
     "training": "blocked-mandatory-lpips",
+    "internal-training": "local-synthetic-only",
     "external": "blocked-distribution",
     "installer": "blocked-bundle",
 }
@@ -31,9 +32,13 @@ INSTALLED_BINARIES = {f"bin/{name}" for name in BINARIES}
 def check_scope(policy, review, purpose, contains_weights):
     require(policy["isolation"] == DECISIONS, "unreviewed isolation decision")
     require(purpose in DECISIONS, "unknown purpose")
+    if purpose == "internal-training":
+        require(contains_weights and review["local_exception"]["scope"] == DECISIONS[purpose],
+                "internal-training requires explicit weight declaration")
+        return
     if purpose == "training":
         raise ValueError("training: brush-train requires lpips even with zero loss weight. "
-                         "No approved training path or dataset")
+                         "Only explicit internal-training on synthetic-97 is reviewed")
     if contains_weights:
         scope = "internal" if purpose == "internal" else "bundle"
         missing = [name for name in vgg.ITEMS if name != "code" and not review[name][scope]["approved"]]
@@ -154,18 +159,24 @@ def check_install(install, expected, probes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--purpose", required=True, choices=DECISIONS)
-    parser.add_argument("--contains-weights", action="store_true", help="declare weighted input (denied)")
+    parser.add_argument("--contains-weights", action="store_true", help="declare weighted input")
+    parser.add_argument("--sample", default="mock-11")
     parser.add_argument("--pose-tool", help="declare a requested tool payload (denied)")
     parser.add_argument("--brush", type=Path, default=Path.home() / "Projects/brush")
     args = parser.parse_args()
     policy = read_toml(s4.POLICY)
-    pose_review = s4.check_policy(policy, "mock-11", "internal")
+    training = args.purpose == "internal-training"
+    pose_review = s4.check_policy(policy, args.sample, args.purpose if training else "internal")
     if args.pose_tool is not None:
         check_pose_tools.authorize(pose_review, args.pose_tool, "bundle")
     review = vgg.check_review(vgg.LEDGER.read_bytes(), policy)
     vgg.check_brush(args.brush, review, policy)
     check_scope(policy, review, args.purpose, args.contains_weights)
     attribution.verify(attribution.CANDIDATE)
+    if training:
+        s4.audit_build(policy, training=True)
+        print("OK: isolated local synthetic validation. No archive or installation.")
+        return
     s4.OUTPUT.mkdir(parents=True, exist_ok=True)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     packages, payload = s4.preflight(policy)
@@ -182,7 +193,7 @@ def main():
         s4.snapshot(OUTPUT / "archive.jsonl", inventory)
         actual = check_install(install, expected, probes)
         s4.snapshot(OUTPUT / "installed.jsonl", [(name, *entry) for name, entry in actual.items()])
-    print("OK: internal validation only. LPIPS, training, external distribution and installers blocked.")
+    print("OK: default weight-free build. General training, external distribution and installers blocked.")
 
 
 if __name__ == "__main__":
