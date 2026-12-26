@@ -130,14 +130,18 @@ def check_labels(lines):
 
 def check_window(out, theme, panel):
     lines = (out / f"studio-{theme}.log").read_text().splitlines()
-    expected = [f"handoff step={i} viewport={str(i in (0, 6, 15)).lower()} "
-                f"receipt={str(i == 14).lower()}" for i in range(16)]
+    expected = [f"handoff step={i} viewport={str(i in (0, 6, 15, 22)).lower()} "
+                f"receipt={str(i in (14, 21)).lower()}" for i in range(23)]
     require([s for s in lines if s.startswith("handoff ")] == expected and
             lines.count("PASS Studio handoff") == 1, "missing Studio window replay")
+    require([s for s in lines if s.startswith("native ")] == [
+        "native Received review 1 · synthetic-122 · 4 images · no training",
+        "native Received review 1 · synthetic-v1 · 3 images · no training",
+    ], "wrong native handoff receipts")
     check_labels(lines)
     require(lines.count("overview disjoint_visible=true residual=true") == 1,
             "missing residual or clipped/overlapping camera labels")
-    for name in ["training", "mask", "camera", "receipt"]:
+    for name in ["training", "mask", "camera", "receipt", "frontend"]:
         row, = [s.split() for s in lines if s.startswith(f"crop {name} ")]
         raw = (out / f"{theme}-{name}.rgba").read_bytes()
         width, height = map(int, row[2:4])
@@ -380,7 +384,7 @@ def main():
     args = parser.parse_args()
     out = args.verify
     if out is None:
-        root = ROOT / "target/126/R2"
+        root = ROOT / "target/126/R3"
         root.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(dir=root, prefix="handoff-"))
         print(out, flush=True)

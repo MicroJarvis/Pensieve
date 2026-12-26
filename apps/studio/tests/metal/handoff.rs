@@ -12,6 +12,7 @@ const FRONT: &str = "Folder containing fixture.json and original PNGs";
 const TABLES: &str = "Existing · three tables";
 const FOLDER: &str = "Folder containing sparse/0, images and masks · unknown scale allowed";
 const RECEIPT: &str = "Received review 1 · synthetic-122 · 4 images · no training";
+const FRONT_RECEIPT: &str = "Received review 1 · synthetic-v1 · 3 images · no training";
 
 struct Host {
     studio: Studio,
@@ -110,9 +111,9 @@ impl Host {
         });
         let find = |name| labels.iter().find(|(s, _)| s == name).map(|(_, r)| *r);
         let button = |name| find(name).map(|r| r.center()).ok_or(name);
-        let idle = matches!(self.step, 0 | 6 | 15);
+        let idle = matches!(self.step, 0 | 6 | 15 | 22);
         if idle != viewport || idle != find(ENTRY).is_some() || self.studio.load.is_some() {
-            return Err(if self.step == 1 || self.step == 7 {
+            return Err(if matches!(self.step, 1 | 7 | 16) {
                 "Studio entry did not open"
             } else {
                 "unexpected Studio viewport"
@@ -122,7 +123,7 @@ impl Host {
             return Err("missing wizard");
         }
         match self.step {
-            0 | 6 => self.click(button(ENTRY)?),
+            0 | 6 | 15 => self.click(button(ENTRY)?),
             1 | 7 => {
                 button(FRONT)?;
                 if self.step == 1 {
@@ -132,20 +133,21 @@ impl Host {
                 }
                 self.click(button(TABLES)?);
             }
-            2 | 8 => {
-                let label = find(FOLDER).ok_or(FOLDER)?;
+            2 | 8 | 16 => {
+                let prompt = if self.step == 16 { FRONT } else { FOLDER };
+                let label = find(prompt).ok_or(prompt)?;
                 self.click(label.left_bottom() + egui::vec2(12., 14.));
             }
-            3 | 9 => {
-                let dir = if self.step == 3 {
-                    "bad-mask"
-                } else {
-                    "outlier"
+            3 | 9 | 17 => {
+                let dir = match self.step {
+                    3 => "bad-mask",
+                    9 => "outlier",
+                    _ => "frontend",
                 };
                 self.events
                     .push(Event::Text(self.root.join(dir).display().to_string()));
             }
-            4 | 10 => self.click(button("Inspect")?),
+            4 | 10 | 18 => self.click(button("Inspect")?),
             5 => {
                 let error =
                     find("Inspection blocked · Unreviewed").ok_or("bad Mask not rejected")?;
@@ -191,15 +193,27 @@ impl Host {
                 self.capture(ui, "camera", *camera);
                 self.click(button("Confirm this review")?);
             }
-            13 => self.click(button("Send to local receiver")?),
-            14 => {
-                self.capture(ui, "receipt", find(RECEIPT).ok_or(RECEIPT)?);
+            19 => {
+                for image in ["Image 42", "Image 7", "Image 99"] {
+                    button(image)?;
+                }
+                self.click(button("Confirm this review")?);
+            }
+            13 | 20 => self.click(button("Send to local receiver")?),
+            14 | 21 => {
+                let (name, message) = if self.step == 14 {
+                    ("receipt", RECEIPT)
+                } else {
+                    ("frontend", FRONT_RECEIPT)
+                };
+                self.capture(ui, name, find(message).ok_or(message)?);
+                eprintln!("native {message}");
                 if find("Send to local receiver").is_some() {
                     return Err("receipt replay enabled");
                 }
                 self.click(button("Cancel")?);
             }
-            15 => {
+            22 => {
                 self.done.store(true, SeqCst);
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -208,7 +222,7 @@ impl Host {
         eprintln!(
             "handoff step={} viewport={viewport} receipt={}",
             self.step,
-            find(RECEIPT).is_some()
+            find(RECEIPT).is_some() || find(FRONT_RECEIPT).is_some()
         );
         self.step += 1;
         self.delay = 3;

@@ -78,13 +78,18 @@ def check_policy(policy, sample, purpose):
     require(digest((ROOT / TRAIN_SAMPLE).read_bytes()) == training["sha256"], "training sample changed")
     require(training["fixtures"] == {
         path: digest((ROOT / path).read_bytes()) for path in
-        ("crates/pensieve-brush/src/training/synthetic.rs", "benchmarks/million.rs")
+        ("crates/pensieve-brush/src/training/synthetic.rs", "benchmarks/million.rs",
+         "crates/pensieve-brush/src/full_step/synthetic.rs", "crates/pensieve-brush/src/full_step/tests.rs")
     }, "unreviewed synthetic fixtures")
     replay = training["replay"]
     require(replay == {"sample": "synthetic-105", "source": "benchmarks/yield_scheduling.rs",
                        "sha256": digest((ROOT / "benchmarks/yield_scheduling.rs").read_bytes())},
             "unreviewed replay sample")
-    allowed = (training["sample"], replay["sample"]) if purpose == "internal-training" else ("mock-11",)
+    steps = training["steps"]
+    require(steps == {"sample": "synthetic-128", "source": "crates/pensieve-brush/src/full_step.rs",
+                      "sha256": digest((ROOT / "crates/pensieve-brush/src/full_step.rs").read_bytes())},
+            "unreviewed training steps")
+    allowed = (training["sample"], replay["sample"], steps["sample"]) if purpose == "internal-training" else ("mock-11",)
     require(sample in allowed and fixture["id"] == "mock-11", f"sample {sample!r} not cleared")
     require(fixture["internal"] == "substitution" and fixture["bundle"] is False
             and fixture.get("basis") == "project-inline-integers" and fixture["source"] == SAMPLE,

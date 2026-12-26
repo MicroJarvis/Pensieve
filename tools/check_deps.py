@@ -86,11 +86,16 @@ def check_manifest(root):
     require(ws["lints"]["rust"]["unsafe_code"] == "forbid", "unsafe_code must be forbidden")
     check_pin("burn", ws["metadata"]["burn"])
     deps = ws["dependencies"]
+    # Same package identity as Brush. check_packages enforces the single
+    # resolved commit across both the lockfile and Cargo's actual graph.
+    require(deps.get("burn") == {"git": ws["metadata"]["burn"]["git"], "branch": "main",
+                                 "version": "=" + GIT["burn"][2], "default-features": False},
+            "burn: expected Brush source selector and exact version")
     for name, spec in deps.items():
-        if isinstance(spec, dict) and "git" in spec:
+        if name != "burn" and isinstance(spec, dict) and "git" in spec:
             require(re.fullmatch("[a-f0-9]{40}", spec.get("rev", "")) and not {"branch", "tag"} & spec.keys(),
                     f"{name}: missing git/rev")
-    for name in ("brush-render", "brush-cube", "brush-serde", "brush-train", "brush-dataset", "cubecl", "cubek"):
+    for name in ("brush-render", "brush-cube", "brush-serde", "brush-train", "brush-dataset", "brush-loss", "cubecl", "cubek"):
         check_pin(name, deps[name])
     for name in (*CRATES, "wgpu", "naga"):
         version = CRATES[name][0] if name in CRATES else GIT["wgpu"][2]
@@ -176,7 +181,7 @@ def check_graph(data, lock, *, training=True):
         require(actual == locked, "metadata differs from Cargo.lock")
     else:
         require(actual <= locked and len(packages) == 817, "default metadata differs from reviewed lock")
-        require(not any(p["name"] in {"lpips", "brush-train", "brush-dataset"} for p in packages),
+        require(not any(p["name"] in {"lpips", "brush-train", "brush-loss", "brush-dataset"} for p in packages),
                 "training dependencies enabled by default")
     by_id = {p["id"]: p for p in packages}
     nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
@@ -205,11 +210,11 @@ def check_graph(data, lock, *, training=True):
     ids = {p["name"]: p["id"] for p in packages}
     adapter = by_id[ids["pensieve-brush"]]
     require(adapter["features"] == {"internal-training": [
-        "dep:brush-train", "dep:brush-dataset", "pensieve-gpu/compute-limits"]},
+        "dep:brush-train", "dep:brush-dataset", "dep:brush-loss", "dep:burn", "pensieve-gpu/compute-limits"]},
         "training must be explicitly enabled")
     require(("internal-training" in nodes[adapter["id"]]["features"]) == training,
             "unexpected training feature resolution")
-    for name in ("brush-train", "brush-dataset"):
+    for name in ("brush-train", "brush-dataset", "brush-loss", "burn"):
         deps = [dep for dep in adapter["dependencies"] if dep["name"] == name]
         require(len(deps) == 1 and deps[0]["optional"] and deps[0]["kind"] is None
                 and deps[0]["target"] == 'cfg(all(target_os = "macos", target_arch = "aarch64"))',
@@ -229,7 +234,8 @@ def check_graph(data, lock, *, training=True):
     # Require normal dependencies on both sides, even if the bridge test
     # independently introduces the same crates as dev-dependencies.
     for chain in (
-        *(("pensieve-brush brush-train lpips", "pensieve-brush brush-dataset") if training else ()),
+        *(("pensieve-brush brush-train lpips", "pensieve-brush brush-dataset",
+           "pensieve-brush brush-loss", "pensieve-brush burn") if training else ()),
         "pensieve-project rusqlite libsqlite3-sys",
         "pensieve-brush brush-serde serde-ply",
         "pensieve-brush brush-render burn cubecl cubecl-wgpu wgpu naga",

@@ -20,7 +20,13 @@ class DependencyTests(unittest.TestCase):
 
     def test_floating_brush_and_patch(self):
         root = guard.read_toml(guard.ROOT / "Cargo.toml")
+        for key, value in (("branch", "other"), ("version", "*"), ("default-features", True)):
+            changed = copy.deepcopy(root)
+            changed["workspace"]["dependencies"]["burn"][key] = value
+            with self.assertRaisesRegex(ValueError, "burn: expected Brush"):
+                guard.check_manifest(changed)
         for spec in [root["workspace"]["dependencies"]["brush-render"],
+                     root["workspace"]["dependencies"]["brush-loss"],
                      root["workspace"]["dependencies"]["brush-serde"],
                      root["patch"]["crates-io"]["naga"]]:
             with self.subTest(git=spec["git"]), self.assertRaisesRegex(ValueError, "git/rev"):
@@ -66,6 +72,8 @@ class DependencyTests(unittest.TestCase):
     def test_only_explicit_native_training(self):
         guard.check_graph(guard.metadata(training=False), self.lock, training=False)
         for package, dependency, optional in [("pensieve-brush", "brush-train", False),
+                                               ("pensieve-brush", "brush-loss", False),
+                                               ("pensieve-brush", "burn", False),
                                                ("brush-train", "lpips", True)]:
             graph = copy.deepcopy(self.graph)
             owner = next(p for p in graph["packages"] if p["name"] == package)
