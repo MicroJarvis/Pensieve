@@ -5761,6 +5761,8 @@ dependencies = [
  "pollster 1.0.1",
  "rayon",
  "rustix 1.1.4",
+ "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "wgpu",

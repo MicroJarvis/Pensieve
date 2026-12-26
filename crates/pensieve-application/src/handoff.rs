@@ -1,0 +1,339 @@
+//! One live inspection and one single-use local handoff. No training grant.
+use crate::external::{self, Job};
+use pensieve_core::Cancellation;
+use pensieve_io::colmap::{self, Masks};
+pub use pensieve_reconstruction::external::Frontend;
+use pensieve_reconstruction::{Reconstruction, Scale, ScalePolicy, admission::import_reviewed};
+use pensieve_viewport::inspection::Overlay;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    ReviewedFrontend,
+    Existing,
+    Tool(Frontend),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    LocalFixture,
+    Training,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Input(String),
+    Process(external::Failure),
+    Unreviewed,
+    Stale,
+    Unconfirmed,
+    Denied,
+}
+
+/// Identity survives moves but cannot be recreated from a displayed number
+/// or even identical input bytes in a second window.
+#[derive(Clone)]
+pub struct Revision(Arc<Identity>);
+
+struct Identity {
+    generation: u64,
+    source: Source,
+    digest: String,
+}
+
+impl Revision {
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+    pub fn source(&self) -> Source {
+        self.0.source
+    }
+    pub fn digest(&self) -> &str {
+        &self.0.digest
+    }
+}
+
+pub struct Inspection {
+    root: PathBuf,
+    revision: Revision,
+    model: Reconstruction,
+    views: Vec<Overlay>,
+    pixels: Vec<Vec<u8>>,
+    checked: Instant,
+    confirmed: bool,
+}
+
+impl Inspection {
+    pub fn revision(&self) -> &Revision {
+        &self.revision
+    }
+    pub fn model(&self) -> &Reconstruction {
+        &self.model
+    }
+    pub fn views(&self) -> &[Overlay] {
+        &self.views
+    }
+    pub fn rgb(&self, index: usize) -> &[u8] {
+        &self.pixels[index]
+    }
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+}
+
+pub struct Wizard {
+    generation: u64,
+    current: Option<Box<Inspection>>,
+    lifetime: Duration,
+}
+
+// Only tiny, project-generated fixtures are admitted. Use original files
+// (including every mask and table), not just paths or normalized metadata.
+const V1: &[&str] = &["a.png", "b.png", "c.png", "fixture.json", "mask.png"];
+const TABLES: &[&str] = &[
+    "images/b.png",
+    "images/c.png",
+    "images/sub/a.png",
+    "images/图 4.png",
+    "masks/b.png.png",
+    "masks/c.png.png",
+    "masks/sub/a.png.png",
+    "masks/图 4.png.png",
+    "sparse/0/cameras.bin",
+    "sparse/0/images.bin",
+    "sparse/0/points3D.bin",
+];
+
+fn input(e: impl std::fmt::Display) -> Error {
+    Error::Input(e.to_string())
+}
+
+fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<String, Error> {
+    let names = match source {
+        Source::ReviewedFrontend => V1,
+        Source::Existing => TABLES,
+        Source::Tool(_) => return Err(Error::Denied),
+    };
+    let mut hash = Sha256::new();
+    for name in names {
+        let path = root.join(name);
+        if !path.canonicalize().map_err(input)?.starts_with(root)
+            || !path.symlink_metadata().map_err(input)?.is_file()
+        {
+            return Err(Error::Input(name.to_string()));
+        }
+        let mut data = Vec::new();
+        fs::File::open(&path)
+            .map_err(input)?
+            .take(65537)
+            .read_to_end(&mut data)
+            .map_err(input)?;
+        if data.len() > 65536 {
+            return Err(Error::Unreviewed);
+        }
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update((data.len() as u64).to_le_bytes());
+        hash.update(&data);
+        if let Some(dir) = copy {
+            let out = dir.join(name);
+            fs::create_dir_all(out.parent().unwrap()).map_err(input)?;
+            fs::write(out, data).map_err(input)?;
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+impl Wizard {
+    pub fn new(lifetime: Duration) -> Self {
+        Self {
+            generation: 0,
+            current: None,
+            lifetime,
+        }
+    }
+
+    pub fn current(&self) -> Option<&Inspection> {
+        self.current.as_deref()
+    }
+
+    /// Back, cancellation, source changes and field edits all revoke immediately.
+    pub fn reset(&mut self) {
+        self.current = None;
+    }
+
+    /// A process failure must revoke even if it left a valid partial result.
+    /// A successful job still requires exactly the reviewed result and rasters.
+    pub fn run_frontend(
+        &mut self,
+        job: &Job,
+        cancel: &Cancellation,
+        root: &Path,
+    ) -> Result<(), Error> {
+        self.reset();
+        let candidate = external::run(Some(job), cancel, |_| {})
+            .map_err(Error::Process)?
+            .ok_or(Error::Denied)?;
+        let result = fs::read(candidate.output()).map_err(input)?;
+        self.load(Source::ReviewedFrontend, root, Some(&result))?;
+        if cancel.check().is_err() {
+            self.reset();
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    pub fn inspect(&mut self, source: Source, root: &Path) -> Result<(), Error> {
+        if let Source::Tool(tool) = source {
+            self.reset();
+            // No discovery, executable or format grant from the UI.
+            tool.authorize(None).map_err(|denial| {
+                Error::Process(external::Failure {
+                    stage: external::Stage::Admission,
+                    problem: external::Problem::Denied(denial),
+                })
+            })?;
+            return Err(Error::Denied);
+        }
+        self.load(source, root, None)
+    }
+
+    fn load(&mut self, source: Source, root: &Path, candidate: Option<&[u8]>) -> Result<(), Error> {
+        self.reset();
+        let root = root.canonicalize().map_err(input)?;
+        // Parse and render the same isolated bytes. Never reopen mutable user
+        // files to draw an overlay or pass their paths to the receiver.
+        let copy = tempfile::tempdir().map_err(input)?;
+        let dir = copy.path();
+        let digest = fingerprint(&root, source, Some(dir))?;
+        let model = match source {
+            Source::Tool(_) => return Err(Error::Denied),
+            Source::ReviewedFrontend => {
+                let bytes = fs::read(dir.join("fixture.json")).map_err(input)?;
+                if candidate.is_some_and(|data| data != bytes) {
+                    return Err(Error::Unreviewed);
+                }
+                import_reviewed(&bytes, dir, ScalePolicy::RequireMetric).map_err(input)?
+            }
+            Source::Existing => {
+                // tools/recheck_handoff.py: #122 masked and its off-axis control.
+                if !matches!(
+                    digest.as_str(),
+                    "5109aab1d51bda8d9e6ee25f479999c222d9fd4265a7fa8bdc15c1280bd20319"
+                        | "c519745a41a117f3200ab9351c4583b94df98c24d25928a6e30b3ce90bdc51bb"
+                ) {
+                    return Err(Error::Unreviewed);
+                }
+                colmap::read(
+                    &dir.join("sparse/0"),
+                    dir,
+                    Masks::Required,
+                    "synthetic-122",
+                    Scale::Unknown,
+                    ScalePolicy::AllowUnknown,
+                )
+                .map_err(input)?
+            }
+        };
+        let manifest = model.manifest();
+        let mut views = Vec::new();
+        let mut pixels = Vec::new();
+        for image in &manifest.images {
+            // Reconstruction guarantees both joins and all track indices.
+            let frame = manifest
+                .frames
+                .iter()
+                .find(|f| f.image_id == image.id)
+                .unwrap();
+            let camera = manifest
+                .cameras
+                .iter()
+                .find(|c| c.id == frame.camera_id)
+                .unwrap();
+            let mut view = Overlay::new(
+                image.id.0,
+                camera.id.0,
+                camera.calibration.intrinsics().map_err(input)?,
+                frame.world_to_camera.pose().map_err(input)?,
+            );
+            for point in &manifest.points {
+                for obs in point.observations.iter().filter(|o| o.image_id == image.id) {
+                    view.observe(
+                        point.id.0,
+                        point.xyz,
+                        obs.keypoint_index,
+                        image.keypoints[obs.keypoint_index as usize],
+                    );
+                }
+            }
+            views.push(view);
+            pixels.push(
+                image::open(dir.join(&image.original.path))
+                    .map_err(input)?
+                    .into_rgb8()
+                    .into_raw(),
+            );
+        }
+        self.generation = self.generation.checked_add(1).ok_or(Error::Stale)?;
+        self.current = Some(Box::new(Inspection {
+            revision: Revision(Arc::new(Identity {
+                generation: self.generation,
+                source,
+                digest,
+            })),
+            root,
+            model,
+            views,
+            pixels,
+            checked: Instant::now(),
+            confirmed: false,
+        }));
+        Ok(())
+    }
+
+    fn validate(&mut self, revision: &Revision) -> Result<&mut Inspection, Error> {
+        let current = self.current.as_ref().ok_or(Error::Stale)?;
+        if !Arc::ptr_eq(&revision.0, &current.revision.0)
+            || fingerprint(&current.root, revision.source(), None).as_deref()
+                != Ok(revision.digest())
+            || current.checked.elapsed() >= self.lifetime
+        {
+            self.reset();
+            return Err(Error::Stale);
+        }
+        Ok(self.current.as_mut().unwrap())
+    }
+
+    pub fn confirm(&mut self, revision: &Revision) -> Result<(), Error> {
+        self.validate(revision)?.confirmed = true;
+        Ok(())
+    }
+
+    /// Consume before the callback, including when it unwinds. A training
+    /// request has no permission in either build profile.
+    pub fn deliver(
+        &mut self,
+        revision: &Revision,
+        purpose: Option<Purpose>,
+        receive: impl FnOnce(&Revision, &Reconstruction),
+    ) -> Result<(), Error> {
+        if !self.validate(revision)?.confirmed {
+            return Err(Error::Unconfirmed);
+        }
+        let inspected = self.current.take().unwrap();
+        if purpose != Some(Purpose::LocalFixture) {
+            return Err(Error::Denied);
+        }
+        receive(&inspected.revision, &inspected.model);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

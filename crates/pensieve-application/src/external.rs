@@ -145,3 +145,6 @@ pub fn run(
         })
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) use tests::fixture_job;

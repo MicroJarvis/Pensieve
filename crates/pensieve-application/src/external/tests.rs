@@ -400,3 +400,7 @@ fn unfinished_trees_never_publish_even_valid_partial_results() {
         assert_eq!(fs::read(&entry).unwrap(), b"previous generation");
     }
 }
+
+pub(crate) fn fixture_job(mode: &str) -> Job {
+    Fixture::new(mode, true).job()
+}

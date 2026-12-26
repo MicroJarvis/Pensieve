@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+sha2 = "=0.10.9"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 pensieve-brush.workspace = true
 pollster.workspace = true
@@ -27,6 +28,9 @@ wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 pensieve-engine.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

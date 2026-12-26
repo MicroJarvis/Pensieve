@@ -1,0 +1,286 @@
+"""#126 local synthetic wizard replay. Python 3.11+, no solver or training."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from recheck_colmap import (ROOT, IMG, MASK, PHOTO, PTS, expected, fixture, pack,
+                            patch, require, strict_object)
+
+BIG = 2**64 - 17
+
+
+def tables(outlier):
+    files = fixture(BIG)
+    if outlier:
+        # Link the unmatched, off-axis measurement on image 7 to the second point.
+        files[IMG] = files[IMG].replace(pack("Q", 2**64 - 1), pack("Q", BIG))
+        files[PTS] = patch(files[PTS], len(files[PTS]) - 24, "Q", 3) + pack("II", 7, 0)
+    return files
+
+
+def fingerprint(files):
+    h = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        h.update(name.encode() + b"\0" + pack("Q", len(data)) + data)
+    return h.hexdigest()
+
+
+def inputs(out):
+    for name in ["masked", "outlier", "bad-mask", "bad-map"]:
+        files = tables(name == "outlier")
+        if name == "bad-mask":
+            files[MASK] = files[PHOTO]
+        if name == "bad-map":
+            files[IMG] = patch(files[IMG], 68, "I", 44)
+        for path, data in files.items():
+            target = out / name / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+
+def capture(out):
+    inputs(out)
+    for package, test in [("application", "handoff::tests::handoff_capture"),
+                          ("ui", "inspection::tests::click_replay")]:
+        command = ["cargo", "test", "--offline", "--locked", "--target", "aarch64-apple-darwin",
+                   "--lib", "--workspace", "--", "--exact", test, "--ignored",
+                   "--nocapture", "--test-threads=1"]
+        log = out / (package + ".log")
+        with log.open("wb") as f:
+            result = subprocess.run(command, env={**os.environ, "PENSIEVE_REPLAY_126": str(out)},
+                                    cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
+        require(result.returncode == 0 and "test result: ok. 1 passed; 0 failed; 0 ignored;"
+                in log.read_text(), f"missing or failed {test}, see {log}")
+
+
+def references(out):
+    raw = (ROOT / "crates/pensieve-reconstruction/src/fixture.json").read_bytes()
+    front = {p.name: p.read_bytes() for p in (out / "frontend").iterdir()}
+    require(front["fixture.json"] == raw and fingerprint(front) ==
+            "d36b86a83d23380ebac24038bdedf56619e97595902a117cd8fd6229a869cc13",
+            "wrong #118 manifest or rasters")
+    for name in ["masked", "outlier"]:
+        require({str(p.relative_to(out / name)): p.read_bytes()
+                 for p in (out / name).rglob("*") if p.is_file()} == tables(name == "outlier"),
+                f"changed {name} inputs")
+    direct = expected(BIG, "masked")
+    control = expected(BIG, "masked")
+    control["points"][1]["observations"].append(dict(image_id=7, keypoint_index=0))
+    models = [json.loads(raw), direct, control]
+    hashes = [fingerprint(front), fingerprint(tables(False)), fingerprint(tables(True))]
+    return [dict(id=dict(route="ReviewedFrontend" if i == 1 else "Existing", generation=i,
+                         sha256=hashes[i - 1]), model=m) for i, m in enumerate(models, 1)]
+
+
+def events(refs):
+    rows = []
+
+    def event(action, active, confirmed=False):
+        rows.append(dict(case=case, action=action, requested=request, active=active,
+                         confirmed=confirmed, received=count))
+
+    count = 0
+    for case, ref in zip(["frontend", "masked", "outlier"], refs, strict=True):
+        request = ref["id"]
+        event("inspect", request)
+        event("Unconfirmed", request)
+        event("confirm", request, True)
+        count += 1
+        event("deliver", None)
+        event("Stale", None)
+    generation = count
+    for case in ["back", "cancel", "switch", "reload", "expired", "process",
+                 "bad-mask", "bad-map", "edited", "no-permission", "training"]:
+        generation += 1
+        request = dict(refs[0]["id"], generation=generation)
+        event("confirm", request, True)
+        if case in ("switch", "reload"):
+            generation += 1
+            event(case, dict(refs[int(case == "switch")]["id"], generation=generation))
+        elif case in ("back", "cancel", "process", "bad-mask", "bad-map"):
+            event(case, None)
+        else:
+            event(case, request, True)
+        event("Denied" if case in ("no-permission", "training") else "Stale", None)
+    return rows
+
+
+def pose(frame):
+    q = frame["rotation_wxyz"]
+    w, x, y, z = (v / math.hypot(*q) for v in q)
+    # Independent Hamilton rotation matrix. Rows also express the local
+    # right/down/forward axes in world coordinates.
+    r = [[1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y)],
+         [2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x)],
+         [2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)]]
+    t = frame["translation"]
+    center = [-sum(a*b for a, b in zip(col, t, strict=True)) for col in zip(*r)]
+    return r, t, center
+
+
+def project(k, r, t, xyz):
+    a, b, c = [d + sum(x*y for x, y in zip(row, xyz, strict=True))
+               for row, d in zip(r, t, strict=True)]
+    require(c > 0, "behind camera")
+    x, y = a / c, b / c
+    p = k["parameters"]
+    if k["model"] == "SIMPLE_PINHOLE":
+        p = [p[0], *p]
+    fx, fy, cx, cy, *dist = p
+    if dist:
+        k1, k2, p1, p2 = dist
+        radius = x*x + y*y
+        scale = 1 + k1*radius + k2*radius**2
+        x, y = (x*scale + 2*p1*x*y + p2*(radius+2*x*x),
+                y*scale + 2*p2*x*y + p1*(radius+2*y*y))
+    return fx*x + cx, fy*y + cy
+
+
+HEADER = "generation route sha256 image camera center axes rgb_sha256 point index x y u v residual warning".split()
+
+
+def geometry(refs):
+    for ref in refs:
+        m, version = ref["model"], ref["id"]
+        for im in m["images"]:
+            i = im["id"]
+            f, = [f for f in m["frames"] if f["image_id"] == i]
+            k, = [c["calibration"] for c in m["cameras"] if c["id"] == f["camera_id"]]
+            r, t, center = pose(f["world_to_camera"])
+            rgb = b"".join(bytes([0 if version["generation"] == 1 else y+1]) * (k["width"]*3)
+                           for y in range(k["height"]))
+            prefix = [str(version["generation"]), version["route"], version["sha256"],
+                      str(i), str(f["camera_id"]), center, r, hashlib.sha256(rgb).hexdigest()]
+            found = False
+            for point in m["points"]:
+                for obs in point["observations"]:
+                    if obs["image_id"] != i:
+                        continue
+                    found = True
+                    j = obs["keypoint_index"]
+                    x, y = im["keypoints"][j]
+                    u, v = project(k, r, t, point["xyz"])
+                    error = math.hypot(x-u, y-v)
+                    yield prefix + [str(point["id"]), str(j), x, y, u, v, error, str(error > 2).lower()]
+            if not found:
+                yield prefix + [""]*7 + ["true"]
+
+
+def compare_number(a, b):
+    if isinstance(b, list):
+        require(isinstance(a, list) and len(a) == len(b), "wrong vector shape")
+        for x, y in zip(a, b, strict=True):
+            compare_number(x, y)
+    else:
+        require(type(a) in (float, int) and math.isfinite(a) and abs(a-b) <= 1e-12,
+                f"geometry differs: {a} vs {b}")
+
+
+def verify(files, refs):
+    def parse(raw):
+        return json.loads(raw, object_pairs_hook=strict_object)
+
+    def exact(actual, expected):
+        def encode(obj):
+            return json.dumps(obj, sort_keys=True, allow_nan=False)
+        require(encode(actual) == encode(expected), "wrong trace, receipt or diagnostics")
+
+    exact([parse(s) for s in files["wizard.jsonl"].splitlines()], events(refs))
+    exact(parse(files["handoff.json"]), dict(count=3, receipts=refs))
+    exact(parse(files["diagnostics.json"]), [
+        dict(id=ref["id"], warning_images=warnings)
+        for ref, warnings in zip(refs, [[], [33], [7, 33]], strict=True)])
+    rows = csv.reader(io.StringIO(files["overlay-reference.csv"]), strict=True)
+    require(next(rows, None) == HEADER, "wrong overlay schema")
+    for row, want in zip(rows, geometry(refs), strict=True):
+        for key, value, item in zip(HEADER, row, want, strict=True):
+            if isinstance(item, str):
+                require(value == item, f"wrong {key}")
+            else:
+                compare_number(parse(value), item)
+
+
+NAMES = ("wizard.jsonl", "overlay-reference.csv", "diagnostics.json", "handoff.json")
+
+
+def controls(files, refs):
+    wizard, overlay, diagnostic, handoff = NAMES
+    rejected = []
+
+    def reject(name, label, raw):
+        try:
+            verify(dict(files, **{name: raw}), refs)
+        except (ValueError, csv.Error):
+            rejected.append(name + " " + label)
+        else:
+            raise ValueError(f"accepted forged {name} {label}")
+
+    for name, data in files.items():
+        reject(name, "short", data[:len(data)//2])
+        reject(name, "extra", data + data)
+        reject(name, "empty", "")
+    for name, keys, value in [
+        (handoff, ["count"], 4), (handoff, ["receipts", 1, "id", "generation"], True),
+        (handoff, ["receipts", 0, "model", "source_version"], "real"),
+        (handoff, ["receipts", 2, "model", "cameras", 0, "calibration", "parameters", 5], 0),
+        (handoff, ["receipts", 0, "model", "frames", 0, "world_to_camera", "translation", 0], 0),
+        (handoff, ["receipts", 1, "model", "images", 1, "mask"], None),
+        (handoff, ["receipts", 1, "model", "points", 0, "observations", 2, "image_id"], 7),
+        (diagnostic, [2, "warning_images"], [33]), (diagnostic, [1, "id", "route"], "real")
+    ]:
+        obj = target = json.loads(files[name])
+        for key in keys[:-1]:
+            target = target[key]
+        target[keys[-1]] = value
+        reject(name, str(keys), json.dumps(obj))
+    reject(handoff, "duplicate field", '{"count":3,' + files[handoff][1:])
+    trace = files[wizard].splitlines()
+    for i in range(len(trace)):
+        reject(wizard, f"missing event {i}", "\n".join(trace[:i] + trace[i+1:]))
+    for field, value in [("confirmed", False), ("active", None), ("received", 1), ("action", "deliver")]:
+        event = json.loads(trace[2])
+        event[field] = value
+        reject(wizard, field, "\n".join(trace[:2] + [json.dumps(event)] + trace[3:]))
+    rows = list(csv.reader(io.StringIO(files[overlay])))
+    for j, key in enumerate(HEADER):
+        stream = io.StringIO()
+        new = rows[1].copy()
+        new[j] = "true" if key == "warning" else "123456"
+        csv.writer(stream).writerows([rows[0], new, *rows[2:]])
+        reject(overlay, key, stream.getvalue())
+    for invalid in ["NaN", "Infinity", "true", "1e1000"]:
+        reject(overlay, "bad residual " + invalid, files[overlay].replace(",0,false", f",{invalid},false", 1))
+    return rejected
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", type=Path, help="read-only replay of saved captures")
+    args = parser.parse_args()
+    out = args.verify
+    if out is None:
+        root = ROOT / "target/126"
+        root.mkdir(parents=True, exist_ok=True)
+        out = Path(tempfile.mkdtemp(dir=root, prefix="handoff-"))
+        print(out, flush=True)
+        capture(out)
+    refs = references(out)
+    files = {name: (out / name).read_text() for name in NAMES}
+    verify(files, refs)
+    negative = controls(files, refs)
+    if not args.verify:
+        (out / "rejected.txt").write_text("\n".join(negative) + "\n")
+    print(f"OK: {len(events(refs))} events, 11 images, 16 observations, "
+          f"3 single-use local receipts, {len(negative)} rejected mutations")
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

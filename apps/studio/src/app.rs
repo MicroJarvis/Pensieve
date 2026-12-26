@@ -74,6 +74,7 @@ pub(crate) struct Studio {
     viewport: Viewport,
     guides: bool,
     compact_scene: bool,
+    inspection: Option<pensieve_ui::ReconstructionPanel>,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
@@ -114,6 +115,7 @@ impl Studio {
             viewport: Default::default(),
             guides: false,
             compact_scene: false,
+            inspection: None,
             controls: Default::default(),
             active: None,
             #[cfg(test)]
@@ -181,7 +183,23 @@ impl Studio {
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        ui.label("Drop a 3DGS PLY here to load it");
+        // Keep the same single text row above the physical-pixel viewport.
+        ui.allocate_ui_with_layout(
+            egui::vec2(
+                ui.available_width(),
+                ui.text_style_height(&egui::TextStyle::Body),
+            ),
+            egui::Layout::left_to_right(egui::Align::Min),
+            |ui| {
+                ui.label("Drop a 3DGS PLY");
+                if ui
+                    .add_enabled(!busy, egui::Link::new("Inspect reconstruction"))
+                    .clicked()
+                {
+                    self.inspection = Some(Default::default());
+                }
+            },
+        );
         if busy {
             if ui.button("Cancel (Esc)").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -304,6 +322,14 @@ impl eframe::App for Studio {
         {
             self.sampled = None;
             self.sampled_request = None;
+        }
+        if let Some(panel) = &mut self.inspection {
+            self.controls.cancel();
+            self.viewport.suspend();
+            if !panel.show(ui) {
+                self.inspection = None;
+            }
+            return;
         }
         self.import_ui(ui);
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
