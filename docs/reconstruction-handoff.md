@@ -2,16 +2,16 @@
 
 ## 本机复验
 
-在有离线缓存的 Apple Silicon 主机上，从工作区根执行。无需 Git、原始照片或外部求解器。
+在有离线缓存的 Apple Silicon 主机上，从工作区根执行。无需 Git、原始照片或外部求解器。完整采集会在 macOS 桌面打开真实 Studio 窗口并使用 Metal，须先取得独占时段。仅做 CPU 预检可运行 `python3 -B tools/recheck_handoff.py --cpu-only`，该模式不启动 Studio，也不输出整套通过标志。
 
 ```sh
 python3 -B tools/recheck_handoff.py
-python3 -B tools/recheck_handoff.py --verify target/126/handoff-<本次目录后缀>
+python3 -B tools/recheck_handoff.py --verify target/126/R2/handoff-<本次目录后缀>
 python3 -B tools/recheck_colmap.py
 cargo test --workspace --lib --offline --locked --target aarch64-apple-darwin -- handoff:: colmap::tests point_links --nocapture --test-threads=1
 ```
 
-第一条命令输出独立目录。第二条用该目录重算四份证据和篡改负控。完整回归沿用 [#122 末尾的串行命令](colmap-import.md#复验)，Git 树差异起点用 `d7f99dc62d474fec7479633180b14e4e65e9754a`。事项 173 仅限既定本机合成验证，`lpips_loss_weight=0.0`。默认构建禁入训练依赖和已知权重，含权重产物禁止外发、打包、安装和再分发。
+第一条命令输出独立目录。第二条用该目录重算四份证据和 94 个篡改负控，并核对固定坏输入、拒收清单和运行日志。首轮证据保留原格式，使用对应版本 `4369330f` 的脚本复验。完整回归沿用 [#122 末尾的串行命令](colmap-import.md#复验)，Git 树差异起点用 `d7f99dc62d474fec7479633180b14e4e65e9754a`。事项 173 仅限既定本机合成验证，`lpips_loss_weight=0.0`。默认构建禁入训练依赖和已知权重，含权重产物禁止外发、打包、安装和再分发。
 
 ## 在 Studio 中检查
 
@@ -44,4 +44,18 @@ cargo test --workspace --lib --offline --locked --target aarch64-apple-darwin --
 | diagnostics.json | 逐版本比较完整异常图号列表。 |
 | handoff.json | 按三次接收顺序逐字段比较完整模型、版本和输入指纹，包括高位 u64、浮点类型及有符号零。 |
 
-`application.log` 和 `ui.log` 记录测试及真实控件点击。坏 Mask、错相机映射先由夹具指纹阻断，再独立调用 #122 校验精确报错。另在确认前后改原图、Mask，或整体替换为另一份可接受的三表，要求旧版本失效。`rejected.txt` 列出证据负控。界面回放检查 egui 绘制指令，非实体屏幕截图。
+`application.log` 和 `ui.log` 记录测试及真实控件点击。坏 Mask、错相机映射先由夹具指纹阻断，再独立调用 #122 校验精确报错。另在确认前后改原图、Mask，或整体替换为另一份可接受的三表，要求旧版本失效。`rejected.txt` 列出证据负控。界面回放直接核验 egui 绘制指令。在偏轴图 7 上，按夹具世界坐标和已绘制的总览背景推算两个白色点、四个相机和前向箭头、选中环的位置。按原图的已绘制矩形与独立像素参考核对红线两端。容差为 0.01 个 egui 逻辑点。
+
+`identity.log` 必须有定向单测实际执行的记录。同内容、同代次、不同实例的确认及交付都返回 Stale，接收为零。另用已确认的独立实例单测外来交付。
+
+`studio.log` 由[原生窗口探针](../apps/studio/tests/metal/handoff.rs)产生。沿用 Studio 工厂、Metal 设备和原生事件循环，向 egui 注入指针和文本。检查 12 步绘制记录，覆盖空闲视口、打开、切至已有重建、取消回到视口、重开后选源、输入偏轴夹具目录、检查、确认、接收以及关闭后回到视口。两个空闲返回点均须重新出现视口绘制回调和入口。此证据不证明屏幕实际可见像素或人工操作。原生回放的一次回执和面板回放的两次回执各自独立于模型证据的三次接收。
+
+## 漏检复验
+
+在隔离源码副本中逐次只做一项修改，每次运行完整采集。先对 `4369330f` 运行，再对修改后的版本运行。每次还原源码后重跑正控并校验源码摘要。
+
+1. 将 `Wizard::validate` 的实例判定替换为仅比较代次。检查 `identity.log` 中外来确认、交付和计数。
+2. 将 `overview` 的白色稀疏点绘制替换为仅计算位置。检查 `ui.log` 中实际 0、预期 2。
+3. 在 Studio 中将打开向导的赋值包进 `if false`。检查 `studio.log` 中点击后的入口失败。
+
+首轮三个故障均会误报成功。当前版本每项都必须因相应断言非零退出，且无 `OK: 48 events`。还原后完整采集应退出 0。

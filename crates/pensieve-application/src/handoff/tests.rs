@@ -37,8 +37,25 @@ fn identity_is_local_and_expiry_revokes_even_after_confirmation() {
     let id = reviewed(&mut other, &root);
     assert_eq!(old.digest(), id.digest());
     assert_eq!(old.generation(), id.generation());
-    assert_eq!(w.confirm(&id), Err(Error::Stale));
+    assert_eq!(old.source(), id.source());
+    let mut received = 0;
+    let confirmation = w.confirm(&id);
+    let delivery = w.deliver(&id, Some(Purpose::LocalFixture), |_, _| received += 1);
+    println!("foreign confirmation={confirmation:?} delivery={delivery:?} received={received}");
+    assert_eq!(confirmation, Err(Error::Stale), "foreign confirmation");
+    assert_eq!(delivery, Err(Error::Stale));
+    assert_eq!(received, 0);
     assert!(w.current().is_none());
+    // Also reject the foreign token directly on an already confirmed snapshot.
+    let mut third = Wizard::new(Duration::from_secs(60));
+    let local = reviewed(&mut third, &root);
+    assert_eq!(local.generation(), id.generation());
+    assert_eq!(
+        third.deliver(&id, Some(Purpose::LocalFixture), |_, _| received += 1),
+        Err(Error::Stale)
+    );
+    assert_eq!(received, 0);
+    assert!(third.current().is_none());
     other.lifetime = Duration::ZERO;
     assert_eq!(
         other.deliver(&id, Some(Purpose::LocalFixture), |_, _| panic!()),

@@ -94,13 +94,7 @@ fn click_replay() {
     replay.click("! Image 7");
     assert_eq!(replay.panel.selected, 1);
     let output = replay.frame(vec![]);
-    assert!(
-        output
-            .shapes
-            .iter()
-            .any(|s| matches!(&s.shape, Shape::LineSegment {points,stroke}
-        if stroke.color == Color32::LIGHT_RED && points[0].distance(points[1]) > 100.))
-    );
+    check_drawing(&output);
     replay.click("Confirm this review");
     replay.click("Send to local receiver");
     assert!(replay.panel.message.contains("synthetic-122 · 4 images"));
@@ -116,4 +110,97 @@ fn click_replay() {
     replay.click("Confirm this review");
     replay.click("Cancel");
     assert!(replay.closed && replay.panel.wizard.current().is_none());
+}
+
+// Independent #122 off-axis fixture coordinates. Read the actual paint list,
+// never the panel's internal overlays or its projection helpers.
+fn check_drawing(output: &FullOutput) {
+    let shapes = &output.shapes;
+    let map = shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == Color32::from_gray(22) && r.rect.height() == 130. => {
+                assert!(s.clip_rect.contains_rect(r.rect));
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("world overview");
+    // X spans [-3, 0.625], Z spans [-0.25, 5]. Height limits the scale.
+    let world = |x: f32, z: f32| map.center() + vec2(x + 1.1875, 2.375 - z) * (80. / 5.25);
+    let near = |a: Pos2, b: Pos2| a.distance(b) < 0.01;
+    let mut white = vec![];
+    let mut cameras = vec![];
+    let mut ring = vec![];
+    let mut arrows = vec![];
+    let mut red = vec![];
+    for s in shapes {
+        match &s.shape {
+            Shape::Circle(c) if map.contains(c.center) && s.clip_rect.contains(c.center) => {
+                if c.stroke.color == Color32::YELLOW && c.radius == 6. {
+                    ring.push(c.center);
+                } else if c.radius == 3. && c.fill == Color32::WHITE {
+                    white.push(c.center);
+                } else if c.radius == 3. {
+                    cameras.push((c.center, c.fill));
+                }
+            }
+            Shape::LineSegment { points, stroke }
+                if map.contains(points[0]) && stroke.width == 1.5 =>
+            {
+                assert!(points.iter().all(|p| s.clip_rect.contains(*p)));
+                arrows.push((*points, stroke.color));
+            }
+            Shape::LineSegment { points, stroke }
+                if stroke.color == Color32::LIGHT_RED && stroke.width == 2. =>
+            {
+                assert!(points.iter().all(|p| s.clip_rect.contains(*p)));
+                red.push(*points);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(white.len(), 2, "white sparse points");
+    for expected in [world(0., 5.), world(0.625, 5.)] {
+        assert!(
+            white.iter().any(|&p| near(p, expected)),
+            "sparse point {expected:?}"
+        );
+    }
+    assert_eq!(ring.len(), 1);
+    assert!(near(ring[0], world(0., -0.25)), "image 7 selection");
+    assert_eq!(cameras.len(), 4);
+    assert_eq!(arrows.len(), 12);
+    let blue = Color32::LIGHT_BLUE;
+    let alert = Color32::LIGHT_RED;
+    for (i, (origin, direction, color)) in [
+        (world(0., 0.), vec2(0., -18.), blue),
+        (world(0., -0.25), vec2(0., -18.), alert),
+        (world(-1., 0.), vec2(0., -18.), blue),
+        (world(-3., 2.), vec2(18., 0.), alert),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ([a, b], stroke) = arrows[3 * i];
+        assert_eq!((cameras[i].1, stroke), (color, color));
+        assert!(near(cameras[i].0, origin) && near(a, origin) && near(b, origin + direction));
+    }
+    // Measured and distorted pixels in the original 12 x 8 raster.
+    let photo = shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.brush.is_some() && r.rect.size() == vec2(450., 300.) => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("image 7 raster");
+    assert_eq!(red.len(), 1);
+    let pixel = |x, y| photo.min + vec2(x, y) * 37.5;
+    assert!(near(red[0][0], pixel(1., 2.)));
+    assert!(near(red[0][1], pixel(4.797_461_5, 5.098_353_4)));
+    println!(
+        "paint sparse={white:?} cameras={cameras:?} arrows={arrows:?} ring={ring:?} residual={red:?}"
+    );
 }

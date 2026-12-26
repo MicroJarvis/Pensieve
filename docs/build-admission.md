@@ -2,6 +2,8 @@
 
 ## P2-E1-S9 重建检查与交接（#126）
 
+相对 `4369330f`，测试加入跨实例身份、绘制几何和原生 Studio 窗口回放。构建输入从 142 项增至 143 项，仅更新 inputs_sha256。依赖、编译单元和许可边界不变。
+
 相对 `d7f99dc62d474fec7479633180b14e4e65e9754a`，137 个构建输入增加至 142 个。Studio、UI、viewport、application 接入[夹具检查和单次交接](reconstruction-handoff.md)。application 直接使用已锁定的 sha2 和测试用 serde_json。更新锁、输入、两种配置的普通与含 dev 的树及 application 署名记录。未增加外部包、编译单元、前端或训练授权。事项 173 仅限既定本机合成验证。
 
 ## P2-E1-S5 已有重建导入（#122）

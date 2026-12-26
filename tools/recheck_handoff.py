@@ -32,32 +32,75 @@ def fingerprint(files):
     return h.hexdigest()
 
 
-def inputs(out):
+def fixtures():
     for name in ["masked", "outlier", "bad-mask", "bad-map"]:
         files = tables(name == "outlier")
         if name == "bad-mask":
             files[MASK] = files[PHOTO]
         if name == "bad-map":
             files[IMG] = patch(files[IMG], 68, "I", 44)
+        yield name, files
+
+
+TESTS = {
+    "identity": "handoff::tests::identity_is_local_and_expiry_revokes_even_after_confirmation",
+    "application": "handoff::tests::handoff_capture",
+    "ui": "inspection::tests::click_replay",
+}
+
+
+def capture(out, cpu_only):
+    for name, files in fixtures():
         for path, data in files.items():
             target = out / name / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
 
-
-def capture(out):
-    inputs(out)
-    for package, test in [("application", "handoff::tests::handoff_capture"),
-                          ("ui", "inspection::tests::click_replay")]:
-        command = ["cargo", "test", "--offline", "--locked", "--target", "aarch64-apple-darwin",
-                   "--lib", "--workspace", "--", "--exact", test, "--ignored",
-                   "--nocapture", "--test-threads=1"]
-        log = out / (package + ".log")
+    cargo = ["cargo", "test", "--offline", "--locked", "--target", "aarch64-apple-darwin",
+             "--workspace"]
+    env = {**os.environ, "PENSIEVE_REPLAY_126": str(out)}
+    env.pop("PENSIEVE_METAL", None)
+    for name, test in TESTS.items():
+        flags = [] if name == "identity" else ["--ignored"]
+        cmd = [*cargo, "--lib", "--", "--exact", test, *flags, "--nocapture", "--test-threads=1"]
+        log = out / (name + ".log")
         with log.open("wb") as f:
-            result = subprocess.run(command, env={**os.environ, "PENSIEVE_REPLAY_126": str(out)},
-                                    cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
-        require(result.returncode == 0 and "test result: ok. 1 passed; 0 failed; 0 ignored;"
-                in log.read_text(), f"missing or failed {test}, see {log}")
+            result = subprocess.run(cmd, env=env, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
+        require(result.returncode == 0, f"failed {test}, see {log}")
+        check_test(log, test)
+    if cpu_only:
+        return
+    # The harness-free target owns the macOS main thread and launches Studio.
+    log = out / "studio.log"
+    with log.open("wb") as f:
+        result = subprocess.run([*cargo, "--test", "metal"], cwd=ROOT, timeout=240,
+                                env={**env, "PENSIEVE_METAL": "handoff"},
+                                stdout=f, stderr=subprocess.STDOUT)
+    require(result.returncode == 0, f"failed Studio handoff, see {log}")
+
+
+def check_test(log, test):
+    text = log.read_text()
+    require(text.count(f"test {test} ... ") == 1 and
+            text.count("test result: ok. 1 passed; 0 failed; 0 ignored;") == 1 and
+            "test result: FAILED" not in text, f"missing or failed {test}, see {log}")
+
+
+def check_probes(out, cpu_only):
+    for name, test in TESTS.items():
+        check_test(out / (name + ".log"), test)
+    identity = (out / "identity.log").read_text()
+    require("foreign confirmation=Err(Stale) delivery=Err(Stale) received=0" in identity,
+            "missing cross-instance refusal")
+    ui = (out / "ui.log").read_text()
+    require(ui.count("paint sparse=") == 1 and ui.count("clicked Send to local receiver") == 2,
+            "missing paint or panel replay")
+    if not cpu_only:
+        lines = (out / "studio.log").read_text().splitlines()
+        expected = [f"handoff step={i} viewport={str(i in (0, 3, 11)).lower()} "
+                    f"receipt={str(i == 10).lower()}" for i in range(12)]
+        require([s for s in lines if s.startswith("handoff ")] == expected and
+                lines.count("PASS Studio handoff") == 1, "missing Studio window replay")
 
 
 def references(out):
@@ -66,9 +109,9 @@ def references(out):
     require(front["fixture.json"] == raw and fingerprint(front) ==
             "d36b86a83d23380ebac24038bdedf56619e97595902a117cd8fd6229a869cc13",
             "wrong #118 manifest or rasters")
-    for name in ["masked", "outlier"]:
+    for name, files in fixtures():
         require({str(p.relative_to(out / name)): p.read_bytes()
-                 for p in (out / name).rglob("*") if p.is_file()} == tables(name == "outlier"),
+                 for p in (out / name).rglob("*") if p.is_file()} == files,
                 f"changed {name} inputs")
     direct = expected(BIG, "masked")
     control = expected(BIG, "masked")
@@ -262,21 +305,30 @@ def controls(files, refs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify", type=Path, help="read-only replay of saved captures")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cpu-only", action="store_true", help="partial run without Studio or GPU")
+    mode.add_argument("--verify", type=Path, help="read-only replay of saved captures")
     args = parser.parse_args()
     out = args.verify
     if out is None:
-        root = ROOT / "target/126"
+        root = ROOT / "target/126/R2"
         root.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(dir=root, prefix="handoff-"))
         print(out, flush=True)
-        capture(out)
+        capture(out, args.cpu_only)
+    check_probes(out, args.cpu_only)
     refs = references(out)
     files = {name: (out / name).read_text() for name in NAMES}
     verify(files, refs)
     negative = controls(files, refs)
+    require(len(negative) == 94, "incomplete negative controls")
+    rejected = "\n".join(negative) + "\n"
     if not args.verify:
-        (out / "rejected.txt").write_text("\n".join(negative) + "\n")
+        (out / "rejected.txt").write_text(rejected)
+    require((out / "rejected.txt").read_text() == rejected, "changed rejection list")
+    if args.cpu_only:
+        print("CPU ONLY: no Studio window, full handoff pending")
+        return
     print(f"OK: {len(events(refs))} events, 11 images, 16 observations, "
           f"3 single-use local receipts, {len(negative)} rejected mutations")
     print(out)

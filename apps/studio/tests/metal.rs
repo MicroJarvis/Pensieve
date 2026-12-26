@@ -1,6 +1,8 @@
 //! Automatic offscreen Metal regression on macOS. Explicit modes use the Studio event loop.
 #[path = "../src/app.rs"]
 mod app;
+#[path = "metal/handoff.rs"]
+mod handoff;
 #[path = "metal/identity.rs"]
 mod identity;
 #[path = "metal/loading.rs"]
@@ -240,6 +242,9 @@ fn main() -> eframe::Result {
         "viewport" | "scene" | "reference" | "navigation" | "capture" | "relay" | "window"
     ) {
         return viewport::run(&mode);
+    }
+    if mode == "handoff" {
+        return handoff::run();
     }
     if mode == "load" {
         return loading::run();
