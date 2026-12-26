@@ -1,6 +1,7 @@
 //! Host-side dataset boundary. This does not attach a device or allow a
 //! caller to supply data to the synthetic-only training step.
-use crate::{CameraConversionError, RenderCamera};
+use crate::RenderCamera;
+use pensieve_engine::{BatchError, BatchLoader, HostBatch};
 use pensieve_io::{dataset::View, media::MediaError};
 use pensieve_scene::camera::Camera;
 #[cfg(feature = "internal-training")]
@@ -9,15 +10,13 @@ use {
     brush_render::AlphaMode,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum BatchError {
-    Camera(CameraConversionError),
-    Media(MediaError),
-}
+/// Select this adapter at the composition root. The packed representation
+/// stays private even when the upstream dataset feature is enabled.
+pub struct BrushLoader;
 
 /// One CPU batch, including any mask in the fourth channel. No tensor or
 /// backend handle crosses the adapter boundary.
-pub struct DatasetBatch {
+struct DatasetBatch {
     camera: Camera,
     #[cfg(feature = "internal-training")]
     batch: SceneBatch,
@@ -29,10 +28,11 @@ pub struct DatasetBatch {
     has_alpha: bool,
 }
 
-impl DatasetBatch {
-    pub fn load(view: &View) -> Result<Self, BatchError> {
+impl BatchLoader<View, Camera, MediaError> for BrushLoader {
+    fn load(&mut self, view: &View) -> Result<Box<dyn HostBatch<Camera>>, BatchError<MediaError>> {
         let camera = view.camera();
-        let converted = RenderCamera::try_from(camera).map_err(BatchError::Camera)?;
+        let converted =
+            RenderCamera::try_from(camera).map_err(|e| BatchError::Camera(e.to_string()))?;
         let image = view.decode().map_err(BatchError::Media)?;
         let masked = view.masked();
         #[cfg(feature = "internal-training")]
@@ -49,7 +49,7 @@ impl DatasetBatch {
                 alpha_mode,
                 camera: converted.raw,
             };
-            Ok(Self { camera, batch })
+            Ok(Box::new(DatasetBatch { camera, batch }))
         }
         #[cfg(not(feature = "internal-training"))]
         {
@@ -66,34 +66,36 @@ impl DatasetBatch {
                     }
                 }
             }
-            Ok(Self {
+            Ok(Box::new(DatasetBatch {
                 camera,
                 pixels: rgba.into_raw(),
                 masked,
                 has_alpha,
-            })
+            }))
         }
     }
+}
 
-    pub fn camera(&self) -> Camera {
+impl HostBatch<Camera> for DatasetBatch {
+    fn camera(&self) -> Camera {
         self.camera
     }
 
-    pub fn rgba(&self) -> &[u8] {
+    fn rgba(&self) -> &[u8] {
         #[cfg(feature = "internal-training")]
         return self.batch.img_packed.as_bytes();
         #[cfg(not(feature = "internal-training"))]
         &self.pixels
     }
 
-    pub fn masked(&self) -> bool {
+    fn masked(&self) -> bool {
         #[cfg(feature = "internal-training")]
         return self.batch.alpha_mode == AlphaMode::Masked;
         #[cfg(not(feature = "internal-training"))]
         self.masked
     }
 
-    pub fn has_alpha(&self) -> bool {
+    fn has_alpha(&self) -> bool {
         #[cfg(feature = "internal-training")]
         return self.batch.has_alpha;
         #[cfg(not(feature = "internal-training"))]

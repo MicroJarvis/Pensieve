@@ -122,4 +122,4 @@ mod viewer;
 pub use viewer::BrushViewer;
 
 mod dataset;
-pub use dataset::{BatchError, DatasetBatch};
+pub use dataset::BrushLoader;

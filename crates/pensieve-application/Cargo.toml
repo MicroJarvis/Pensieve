@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 pensieve-brush.workspace = true
+pensieve-engine.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 pensieve-viewport = { path = "../pensieve-viewport" }
@@ -24,9 +25,6 @@ rustix = { version = "=1.1.4", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-pensieve-engine.workspace = true
 
 [lints]
 workspace = true

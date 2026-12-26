@@ -1,9 +1,10 @@
 //! Deterministic, bounded host prefetch. The consumer owns the committed
 //! cursor. The producer may run ahead but never commits a sampling decision.
-use pensieve_brush::{BatchError, DatasetBatch};
+use pensieve_engine::{BatchError, BatchLoader, HostBatch};
 use pensieve_io::dataset::{View, ViewError, synthetic_views};
+use pensieve_io::media::MediaError;
 use pensieve_reconstruction::{ImageId, Reconstruction};
-use pensieve_scene::camera::ClipPlanes;
+use pensieve_scene::camera::{Camera, ClipPlanes};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ pub enum LoadError {
     NoTrainingViews,
     InvalidCapacity,
     Spawn(std::io::ErrorKind),
-    Batch(ImageId, BatchError),
+    Batch(ImageId, BatchError<MediaError>),
     WorkerPanicked,
 }
 
@@ -28,6 +29,9 @@ impl std::fmt::Display for LoadError {
     }
 }
 impl std::error::Error for LoadError {}
+
+/// The composition root chooses an implementation for each producer.
+pub type Loader = dyn BatchLoader<View, Camera, MediaError>;
 
 pub struct Dataset {
     training: Arc<[View]>,
@@ -74,7 +78,12 @@ impl Dataset {
 
     /// Capacity counts complete samples and reservations for in-flight
     /// decodes together. A returned sample belongs to the consumer.
-    pub fn prefetch(&self, cursor: Cursor, capacity: usize) -> Result<Prefetch, LoadError> {
+    pub fn prefetch(
+        &self,
+        cursor: Cursor,
+        capacity: usize,
+        loader: Box<Loader>,
+    ) -> Result<Prefetch, LoadError> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&capacity) {
             return Err(LoadError::InvalidCapacity);
         }
@@ -82,7 +91,7 @@ impl Dataset {
         let (sender, receiver) = mpsc::channel(capacity);
         let worker = thread::Builder::new()
             .name("training-views".into())
-            .spawn(move || produce(&views, cursor, sender))
+            .spawn(move || produce(&views, cursor, sender, loader))
             .map_err(|e| LoadError::Spawn(e.kind()))?;
         Ok(Prefetch {
             cursor,
@@ -120,10 +129,15 @@ fn permutation(order: &mut [usize], seed: u64, epoch: u64) {
 
 pub struct Sample {
     pub id: ImageId,
-    pub batch: DatasetBatch,
+    pub batch: Box<dyn HostBatch<Camera>>,
 }
 
-fn produce(views: &[View], cursor: Cursor, sender: mpsc::Sender<Result<Sample, LoadError>>) {
+fn produce(
+    views: &[View],
+    cursor: Cursor,
+    sender: mpsc::Sender<Result<Sample, LoadError>>,
+    mut loader: Box<Loader>,
+) {
     let mut order = vec![0; views.len()];
     let len = views.len() as u64;
     for position in cursor.position..u64::MAX {
@@ -138,7 +152,7 @@ fn produce(views: &[View], cursor: Cursor, sender: mpsc::Sender<Result<Sample, L
         }
         let view = &views[order[offset]];
         let id = view.id();
-        match DatasetBatch::load(view) {
+        match loader.load(view) {
             Ok(batch) => permit.send(Ok(Sample { id, batch })),
             Err(e) => {
                 permit.send(Err(LoadError::Batch(id, e)));
