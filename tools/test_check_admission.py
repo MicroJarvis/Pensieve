@@ -36,6 +36,15 @@ class AdmissionTests(unittest.TestCase):
                 gate.check_policy(policy, "synthetic-97", "internal-training")
 
     def test_local_replay_only(self):
+        gate.check_policy(self.policy, "synthetic-128", "internal-training")
+        for purpose in ("internal", "bundle", "training"):
+            with self.assertRaises(ValueError):
+                gate.check_policy(self.policy, "synthetic-128", purpose)
+        steps = self.policy["validation"]["steps"]
+        for field, value in (("sha256", ""), ("sample", "garden"), ("source", "other"), ("bundle", True)):
+            validation = self.policy["validation"] | {"steps": steps | {field: value}}
+            with self.assertRaisesRegex(ValueError, "unreviewed training steps"):
+                gate.check_policy(self.policy | {"validation": validation}, "synthetic-128", "internal-training")
         gate.check_policy(self.policy, "synthetic-105", "internal-training")
         for purpose in ("internal", "bundle", "training"):
             with self.assertRaises(ValueError):

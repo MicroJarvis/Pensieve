@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P2-E2-S2 完整训练步（#128）
+
+相对 `85dddb62463f81c0593ebac16be224915ce83275`，[完整训练步](full-training-step.md)新增主机训练契约、内部适配器和自建 synthetic-128。默认普通树不变，含 dev 的两棵树增加适配器到 image、tempfile 和 reconstruction 的测试边。内部两棵树增加适配器到既有 brush-loss 和 Burn 的可选边。锁只改变 pensieve-brush 的五条边，无新增外部包。保留事项 173 和 265 限制，无权重加载及分发授权。
+
 ## P2-E2-S1 有界数据加载（#127）
 
 相对 `9b79aec93d18bea9e22a3e46b32ce5cd95e14c75`，构建输入从 137 增至 141 项。新增应用层划分与预取、应用测试、IO 视图解码、Brush 主机批次适配，另更新三个模块入口。只更新 inputs_sha256。工作区清单、锁、编译单元、训练端口和许可范围保持不变。[专项复验](bounded-data-loading.md) 仅用本地生成的合成数据，未改变事项 173 和 265 的限制。

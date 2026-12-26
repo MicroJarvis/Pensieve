@@ -45,6 +45,10 @@ naga = "=30.0.1"
 brush-render = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
 brush-serde = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
 brush-train = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
+brush-loss = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
+# Use the identical Cargo source identity as brush-render. check_deps verifies
+# the exact commit below for every package, including this optional edge.
+burn = { git = "https://github.com/tracel-ai/burn", branch = "main", version = "=0.23.0-pre.2", default-features = false }
 brush-dataset = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
 brush-cube = { git = "https://github.com/ArthurBrussee/brush", rev = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2" }
 cubecl = { git = "https://github.com/ArthurBrussee/cubecl", rev = "303a491e6901907e5310fb84fb67b42d287630fd", default-features = false, features = ["wgpu"] }

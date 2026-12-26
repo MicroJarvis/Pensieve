@@ -106,6 +106,8 @@ def controls(brush):
         run([*cmd, purpose], reason)
     run([*cmd, "internal-training", "--sample", "synthetic-97"], "explicit weight declaration")
     run([*cmd, "internal-training", "--sample", "synthetic-105"], "explicit weight declaration")
+    run([*cmd, "internal-training", "--sample", "synthetic-128"], "explicit weight declaration")
+    run([*cmd, "external", "--sample", "synthetic-128", "--contains-weights"], "not cleared")
     run([*cmd, "external", "--sample", "synthetic-105", "--contains-weights"], "not cleared")
     run([*cmd, "internal-training", "--contains-weights"], "sample 'mock-11' not cleared")
     run([*cmd, "internal-training", "--sample", "garden.ply", "--contains-weights"], "not cleared")

@@ -132,6 +132,7 @@ scope = "local-synthetic-only"
 feature = "pensieve-brush/internal-training"
 sample = "synthetic-97"
 replay = "synthetic-105"
+steps = "synthetic-128"
 upstream_grant = false
 load_weights = false
 bundle = false

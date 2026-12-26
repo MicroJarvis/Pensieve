@@ -4,8 +4,8 @@ bundle = false
 pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-lock_sha256 = "6153cb66a139d12ad954b75716b19e615f35791e81ad1bf84e5238f955967de0"
-inputs_sha256 = "49161c310ad3bdbfb012e3e2596b1ed1c11f48aa68f285132e2d67c7001d1a87"
+lock_sha256 = "f6ac7f8fe5111cb55aa59e2af41d6586f798e16a9d3ccb75f7d637926c41b668"
+inputs_sha256 = "b3c9722aae6311bb48e491ca4855a562833c3ddbd20fc3663ee7ed3237ea6b32"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -17,7 +17,7 @@ installer = "blocked-bundle"
 
 [trees]
 "normal,build" = "5cd21f54bfd47e4ebc2c5a28c6606f4360b9e8bc2169eff731c3432fce11a0a7"
-"normal,build,dev" = "8fc9da4ee5b7dc0cb6342fbfb3138b30dbfc9f401752a8b1765a70182e0e1275"
+"normal,build,dev" = "cf9dd4d238cf1f407bcd6a5ab7df40872cfaed464bd3531e8d73ae2ccc5c3b3b"
 
 [units]
 check = "38ed87dc988a9b3ce8a305610b01277351b815a9130763c8d356aa7a4ff99eb7"
@@ -142,8 +142,8 @@ sha256 = "9f783b69991108ee4e5b12269edd6f79fb205a0b125289bff1810a3041c2438a"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "f7fc0b4f7384786a1e376519a4896c1ca1a3d37c0ab40626542fb01fa1a19abf"
-"normal,build,dev" = "03f10cb9f3cb35e4727b208b7ba9edfa2f4bfac1c2627b50101b78e729dccde4"
+"normal,build" = "06965ef37c325d2a3dd70617786072f354ccb208c2ce6bf3fb01834d1c520a6c"
+"normal,build,dev" = "b710638d590a6aadd0a9bfecdae583c8e2b157ed803cc018983478ea04967384"
 
 [validation.units]
 check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"
@@ -156,6 +156,13 @@ sample = "synthetic-105"
 source = "benchmarks/yield_scheduling.rs"
 sha256 = "be0d574a7bb51693c04af51cc1d0d0c2ef8316d68d916494035910f9cf4500f1"
 
+[validation.steps]
+sample = "synthetic-128"
+source = "crates/pensieve-brush/src/full_step.rs"
+sha256 = "72f52f4cb7497ad1f7ddc86385ba2d10c2155ac903de95d66a0115332957f1f4"
+
 [validation.fixtures]
+"crates/pensieve-brush/src/full_step/synthetic.rs" = "80f642dc85f6e3e105488112c0e0c0e91a332be8d36a93f7dd138d8d01ff02e1"
+"crates/pensieve-brush/src/full_step/tests.rs" = "95b907993839986a7dc0fec57bb65fe366e13f8d48641474214ed78b50217199"
 "benchmarks/million.rs" = "06ee6c42db06b2baccff664599f942debd27120498d77788ef369269321b4e57"
 "crates/pensieve-brush/src/training/synthetic.rs" = "4b95d61f6c1f5e06e0b21c72045cb0f6a2d80e0be73dc2553a371289080f722b"

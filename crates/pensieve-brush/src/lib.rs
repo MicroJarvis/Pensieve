@@ -11,6 +11,9 @@ mod training;
 #[cfg(feature = "internal-training")]
 pub use training::SYNTHETIC_SAMPLE;
 
+#[cfg(feature = "internal-training")]
+pub mod full_step;
+
 use pensieve_engine::{
     DeviceId, DevicePort, Engine, EngineError, FrameId, ModelRevision, Operation, RenderEngine,
     RenderRequest, TrainingEngine, TrainingSample,

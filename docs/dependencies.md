@@ -17,7 +17,7 @@
 
 [工程索引](project-format.md)使用本机 Cargo 预置的六个新增归档及稀疏索引，详情见[署名补录](attribution.md)。本机缓存为 rsproxy.cn 的 crates.io 替代源，逐项按锁内 registry SHA-256 核验。缺缓存即离线失败。libsqlite3-sys 启用 min_sqlite_version_3_14_0、pkg-config、vcpkg，使用本机开发库及链接器。macOS 实测系统 SQLite 3.54.0。禁用 bundled、SQLCipher 和扩展加载，不运行外部数据库命令或自动下载。
 
-Brush 在清单中以 `branch = "main"` 引用 Burn。Cargo 拒绝同一 Git 地址的自补丁，额外的 `rev` 依赖会产生不同的包身份。这里保留唯一的传递来源，在根 `[workspace.metadata.burn]` 记录完整提交，由锁文件固定全部 Burn 包，脚本逐包核验 URL、版本和实际提交。Cargo 自身不执行 metadata 中的约束。勿删除锁文件重新解析或绕过脚本升级。上游 wgpu、CubeCL 的分支选择器已在根补丁换成锁中完整 rev。
+Brush 在清单中以 `branch = "main"` 引用 Burn。Cargo 拒绝同一 Git 地址的自补丁，额外的 `rev` 依赖会产生不同的包身份。保留唯一来源，在根 `[workspace.metadata.burn]` 记录完整提交，由锁文件固定全部 Burn 包，脚本逐包核验 URL、版本和实际提交。[#128](full-training-step.md) 仅在适配器内部训练特性中直接使用同一来源的 Burn 张量和 brush-loss。根清单的 Burn 声明限定相同分支、精确版本和关闭默认特性。Cargo 自身不执行 metadata 中的约束。勿删除锁文件重新解析或绕过脚本升级。上游 wgpu、CubeCL 的分支选择器已在根补丁换成锁中完整 rev。
 
 表中直接设置与合并结果分开记录。eframe 等传递依赖可重新启用 wgpu 和 egui-wgpu 默认特性。脚本输出跨目标解析的特性全集，当前主机的实际特性见下方 cargo tree。S1 基线 `96fdb7308d0aff668680ace3d8cf291807f53d82` 只有 14 个本地包。S2 引入 791 个外部包，包含 4 个 Brush 包。未接入 brush-train、lpips 或权重。S2 只验证依赖与类型，不作训练、运行时设备身份、授权或发布结论。
 
