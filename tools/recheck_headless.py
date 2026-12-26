@@ -8,6 +8,7 @@ import re
 import secrets
 import subprocess
 import sys
+from zlib import crc32
 
 from PIL import Image, ImageChops
 from check_admission import ROOT, TARGET, WEIGHT, verify_payload
@@ -43,21 +44,63 @@ def desktop(stdout, stderr, status, nonce, pid):
     check_upload(stderr)
 
 
+UPLOAD = re.compile(
+    r"model field=(?P<field>[0-2]) offset=(?P<offset>0|[1-9][0-9]*) bytes=(?P<size>[1-9][0-9]*) "
+    + re.escape('buffer=Buffer { inner: Core(CoreBuffer { context: ContextWgpuCore { type: "Native" }, id: ')
+    + r"BufferId\((?:0|[1-9][0-9]*),[1-9][0-9]*\)"
+    + re.escape(", error_sink: Mutex { data: ErrorSink } }), map_context: Mutex { data: MapContext "
+                "{ mapped_range: None, sub_ranges: [] } }, size: ")
+    + r"(?P<capacity>[1-9][0-9]*)"
+    + re.escape(", usage: BufferUsages(COPY_SRC | COPY_DST | STORAGE | INDIRECT) }")
+)
+
+
 def check_upload(trace):
-    require(re.findall(r"^model field=(\d+) offset=\d+ bytes=(\d+)", trace, re.M)
-            == [("0", "200"), ("1", "60"), ("2", "20")], "wrong upload evidence")
+    fields = [line for line in trace.splitlines() if line.startswith("model field")]
+    require(len(fields) == 3, "expected three upload fields")
+    for index, size in enumerate((200, 60, 20)):
+        match = UPLOAD.fullmatch(fields[index])
+        require(match and match["field"] == str(index) and match["size"] == str(size),
+                f"wrong upload field {index}")
+        offset, capacity = int(match["offset"]), int(match["capacity"])
+        require(offset + size <= capacity < 2**64, f"upload field {index} outside buffer")
+
+
+def check_png(png):
+    # Pillow stops verification at the IEND header. Check the entire chunk stream.
+    require(png.startswith(b"\x89PNG\r\n\x1a\n"), "wrong PNG signature")
+    pos = 8
+    seen_data = False
+    while pos < len(png):
+        require(pos + 12 <= len(png), "truncated PNG chunk")
+        size = int.from_bytes(png[pos:pos+4])
+        kind = png[pos+4:pos+8]
+        end = pos + 8 + size
+        require(size < 2**31 and end + 4 <= len(png), f"invalid PNG {kind!r} length")
+        require(crc32(png[pos+4:end]) == int.from_bytes(png[end:end+4]),
+                f"wrong PNG {kind!r} CRC")
+        if pos == 8:
+            require(kind == b"IHDR" and size == 13, "invalid PNG header")
+        elif kind == b"IEND":
+            require(seen_data and size == 0 and end + 4 == len(png), "invalid PNG terminator")
+            return
+        else:
+            require(kind != b"IHDR", "duplicate PNG header")
+            if kind == b"IDAT":
+                seen_data = True
+        pos = end + 4
+    raise ValueError("missing PNG terminator")
 
 
 def compare(yaw, raw, png):
     require(sha256(raw).hexdigest() == REFERENCE[yaw], "Studio reference changed")
     ref = Image.frombytes("RGBA", SIZE, raw).convert("RGB")
-    with BytesIO(png) as data:
-        with Image.open(data, formats=["PNG"]) as image:
-            require(image.size == SIZE and image.mode == "RGB" and image.n_frames == 1,
-                    "wrong PNG geometry or format")
-            image.verify()
-        require(data.read() == bytes.fromhex("ae426082"), "missing PNG IEND CRC or trailing bytes")
-    with Image.open(BytesIO(png)) as image:
+    check_png(png)
+    with Image.open(BytesIO(png), formats=["PNG"]) as image:
+        require(image.size == SIZE and image.mode == "RGB" and image.n_frames == 1,
+                "wrong PNG geometry or format")
+        image.verify()
+    with Image.open(BytesIO(png), formats=["PNG"]) as image:
         worst = [maximum for _, maximum in ImageChops.difference(ref, image).getextrema()]
     require(max(worst) <= 2, f"RGB difference {worst} exceeds 2")
     return worst
@@ -76,8 +119,17 @@ def cases(out):
     yield "missing", ["inspect", str(out / "missing.ply")], ("load", "Cannot read PLY file")
     yield "broken", render("bad.png", source=str(out / "broken.ply")), ("load", "File ends early")
     yield "invalid", ["inspect", str(out / "invalid.ply")], ("load", "Non-finite value")
-    for i, camera in enumerate(("NaN 0 0", "0 -91 0", "0 0 inf", "0 0 13", "361 0 0", "A 0 0")):
-        yield f"camera-{i}", render("bad.png", camera), ("camera", "camera")
+    finite = "camera requires finite yaw, pitch and zoom"
+    limits = "camera requires yaw [-360,360], pitch [-90,90] degrees and zoom [-12,12] stops"
+    for i, (camera, reason) in enumerate([
+        ("NaN 0 0", finite), ("0 -91 0", limits), ("0 0 inf", finite),
+        ("0 0 13", limits), ("361 0 0", limits),
+    ]):
+        yield f"camera-{i}", render("bad.png", camera), ("camera", f"{reason}, got {camera}")
+    for i, bad in enumerate(("A", "B", "C")):
+        angles = ["0", "0", "0"]
+        angles[i] = bad
+        yield f"camera-{5+i}", render("bad.png", " ".join(angles)), ("camera", f"invalid camera value {bad}")
     for i, size in enumerate(("0 1", "1 -1", "8193 1", "8192 8192", "4294967296 2")):
         yield f"size-{i}", render("bad.png", size=size), ("size", "dimension" if i in (1, 4) else "size")
     yield "extra", ["inspect", model, "extra"], ("usage", "inspect INPUT")
@@ -96,7 +148,10 @@ def diagnostic(raw, trace, status, args, error):
     if error:
         code, fragment = error
         message = value.get("message")
-        require(isinstance(message, str) and fragment in message, "wrong diagnostic")
+        if code == "camera":
+            require(message == fragment, f"wrong camera diagnostic for {args[3:6]}")
+        else:
+            require(isinstance(message, str) and fragment in message, "wrong diagnostic")
         if code in ("render", "load"):
             path = args[-1] if code == "render" else args[1]
             require(message.startswith(path + ": "), "wrong error path")
@@ -240,14 +295,18 @@ def main():
                                 max_abs=worst, tolerance=2, sha256=sha256(png).hexdigest()))
         require(before == after, f"{name} changed existing files or left partial output")
     from test_recheck_headless import controls
-    controls(logs, studio, nonce, first["pid"], evidence,
-             (out / "studio.0.rgba").read_bytes(), (out / "0.png").read_bytes())
+    rejected = controls(logs, studio, nonce, first["pid"], evidence)
     require((logs / "processes.jsonl").read_text() == "".join(map(canonical, records)), "process log mismatch")
     for record in records:
         for channel in ("stdout", "stderr"):
             data = (logs / f"{record['name']}.{channel}").read_bytes()
             require(sha256(data).hexdigest() == record[channel], "capture changed")
+    for metric in metrics:
+        path = out / f"{metric['yaw']}.png"
+        require(not path.is_symlink() and sha256(path.read_bytes()).hexdigest() == metric["sha256"],
+                "PNG changed after comparison")
     (logs / "metrics.jsonl").write_text("".join(map(canonical, metrics)))
+    print(f"PASS {rejected} negative mutations, 3 tolerance and 6 upload boundary controls")
     print(*metrics, sep="\n")
     print(f"PASS #117 Studio and {len(evidence)} CLI runs", out)
 

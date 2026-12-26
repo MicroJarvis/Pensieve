@@ -1,13 +1,33 @@
 """Exercise the #117 verifier with mutations of this run's real captures."""
 from io import BytesIO
 import json
+import re
+from zlib import crc32
 
 from PIL import Image
 from check_deps import require
 
 
-def controls(logs, studio, nonce, pid, evidence, raw, png):
-    from recheck_headless import canonical, compare, desktop, diagnostic
+def png_mutations(png):
+    require(png[-12:] == bytes.fromhex("0000000049454e44ae426082"), "missing IEND mutation site")
+    yield "IEND length=1", png[:-9] + b"\x01" + png[-8:]
+    yield "missing IEND", png[:-12]
+    yield "duplicate IEND", png + png[-12:]
+    extra = b"IENDx"
+    yield "nonempty IEND valid CRC", png[:-12] + (1).to_bytes(4) + extra + crc32(extra).to_bytes(4)
+    yield "short PNG", png[:-1]
+    yield "trailing PNG", png + b"x"
+    pos = 8
+    while pos < len(png):
+        kind = png[pos+4:pos+8].decode("ascii")
+        end = pos + 12 + int.from_bytes(png[pos:pos+4])
+        yield f"{kind} CRC", png[:end-1] + bytes([png[end-1] ^ 1]) + png[end:]
+        yield f"{kind} oversized", png[:pos] + b"\xff" * 4 + png[pos+4:]
+        pos = end
+
+
+def controls(logs, studio, nonce, pid, evidence):
+    from recheck_headless import canonical, check_upload, compare, desktop, diagnostic
 
     rejected = []
 
@@ -36,6 +56,39 @@ def controls(logs, studio, nonce, pid, evidence, raw, png):
     for name, (text, log, code, args, error) in evidence.items():
         reject(name + " exit", diagnostic, text, log, 1-code, args, error)
         reject(name + " truncated", diagnostic, text[:-1], log, code, args, error)
+    cameras = {k: v for k, v in evidence.items() if k.startswith("camera-")}
+    for name, (text, log, code, args, error) in cameras.items():
+        for other, (replacement, *_) in cameras.items():
+            if name != other:
+                reject(f"{name} with {other}", diagnostic, replacement, log, code, args, error)
+        obj = json.loads(text)
+        obj["message"] += "x"
+        reject(name + " suffix", diagnostic, canonical(obj), log, code, args, error)
+
+    for source, upload in (("Studio", trace), ("CLI", evidence["render-180"][1])):
+        fields = [line for line in upload.splitlines() if line.startswith("model field=")]
+        reject(source + " reordered", check_upload, "\n".join(reversed(fields)))
+        reject(source + " missing field", check_upload, "\n".join(fields[:2]))
+        reject(source + " duplicate field", check_upload, "\n".join(fields + fields[:1]))
+        for i, line in enumerate(fields):
+            start, length, capacity = map(int, re.search(
+                r"offset=(\d+) bytes=(\d+) .*size: (\d+),", line).groups())
+            edge = capacity - length
+            label = f"{source} field {i}"
+            for offset in (edge, edge + 1, 99999999, -1):
+                changed = line.replace(f"offset={start} ", f"offset={offset} ")
+                sample = upload.replace(line, changed)
+                if offset == edge:
+                    check_upload(sample)
+                else:
+                    reject(f"{label} offset={offset}", check_upload, sample)
+            for defect, changed in [
+                ("undersized", line.replace(f"size: {capacity},", f"size: {length-1},")),
+                ("overflow", line.replace(f"size: {capacity},", f"size: {2**64},")),
+                ("missing capacity", line.split(", size:")[0]),
+                ("trailing", line + " size: 99999999"),
+            ]:
+                reject(f"{label} {defect}", check_upload, upload.replace(line, changed))
     text, log, code, args, error = evidence["render-0"]
     for name, changed in [
         ("empty", ""), ("fake", '{"status":"ok"}' + "\n"), ("multiple", text+text),
@@ -57,10 +110,16 @@ def controls(logs, studio, nonce, pid, evidence, raw, png):
     reject("missing draw", diagnostic, text, log.replace("visible=true", "visible=false"), code, args, error)
     reject("duplicate draw", diagnostic, text, log + log, code, args, error)
     reject("upload", diagnostic, text, log.replace("bytes=200 ", "bytes=201 "), code, args, error)
+    raw = (logs.parent / "studio.0.rgba").read_bytes()
+    png = (logs.parent / "0.png").read_bytes()
+    other_raw = (logs.parent / "studio.180.rgba").read_bytes()
+    other_png = (logs.parent / "180.png").read_bytes()
+    for yaw, frame, original in ((0, raw, png), (180, other_raw, other_png)):
+        for defect, changed in png_mutations(original):
+            reject(f"{yaw}.png {defect}", compare, yaw, frame, changed)
+
     reject("other frame", compare, 180, raw, png)
     reject("short frame", compare, 0, raw[:-1], png)
-    reject("short PNG", compare, 0, raw, png[:-1])
-    reject("trailing PNG", compare, 0, raw, png+b"x")
 
     def encode(image):
         data = BytesIO()
@@ -80,4 +139,4 @@ def controls(logs, studio, nonce, pid, evidence, raw, png):
                 else:
                     reject(f"last pixel channel {channel}", compare, 0, raw, encode(image))
     (logs / "controls.log").write_text("\n".join(rejected) + "\n")
-    print(f"PASS {len(rejected)} negative mutations and 3 tolerance boundary controls")
+    return len(rejected)

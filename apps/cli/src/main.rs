@@ -27,8 +27,21 @@ fn run(args: &[String]) -> Result<Value, Error> {
             let camera = [angle(yaw)?, angle(pitch)?, angle(zoom)?];
             let size = [side(width)?, side(height)?];
             let shot = Shot::new(size, camera).map_err(|err| match err {
-                ShotError::Camera => ("camera","camera requires yaw [-360,360], pitch [-90,90] degrees and zoom [-12,12] stops".into()),
-                ShotError::Size => ("size","size must be 1..8192 per side and at most 16777216 pixels".into()),
+                ShotError::Camera => {
+                    let requirement = if camera.iter().all(|v| v.is_finite()) {
+                        "yaw [-360,360], pitch [-90,90] degrees and zoom [-12,12] stops"
+                    } else {
+                        "finite yaw, pitch and zoom"
+                    };
+                    (
+                        "camera",
+                        format!("camera requires {requirement}, got {yaw} {pitch} {zoom}"),
+                    )
+                }
+                ShotError::Size => (
+                    "size",
+                    "size must be 1..8192 per side and at most 16777216 pixels".into(),
+                ),
             })?;
             Some((shot, camera, size, output))
         }

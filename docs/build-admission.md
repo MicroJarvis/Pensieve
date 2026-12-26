@@ -2,6 +2,8 @@
 
 ## P1-E3-S4 无头查看（#117）
 
+复审相对 `dfb5e26b36c62e0f4600ed262086fb858afb2d49`，135 个构建输入中仅 `apps/cli/src/main.rs` 的相机错误消息变化。更新 inputs_sha256。锁文件、依赖树、编译单元和训练限制不变。
+
 相对 `ff588065fa067232d574ab3ebfc69a7f6bf3499d`，工作区输入从 134 增至 135 项。CLI 新增 application 和 serde_json，application 将已锁定的 image、pollster、wgpu 和 pensieve-brush 用于默认服务。更新锁、输入、两种构建的普通树和含 dev 的树，以及[归属清单](attribution/packages.jsonl)中两个本地包的记录。外部依赖、编译单元摘要、训练样本和许可范围不变。[专项和回归](headless-viewer.md)覆盖同场景同相机对照、错误路径和事项 173 本机合成限制。
 
 ## P1-E3-S3 场景树与属性联动（#116）
