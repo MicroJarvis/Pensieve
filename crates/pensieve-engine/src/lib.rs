@@ -9,6 +9,8 @@ pub use dataset::{BatchError, BatchLoader, HostBatch};
 mod training;
 pub use training::{LearningRates, MaskPolicy, StepError, StepReport, TrainingStep};
 
+pub mod refinement;
+
 mod gaussians;
 pub use gaussians::{Gaussian, LayoutError, PackedGaussians};
 

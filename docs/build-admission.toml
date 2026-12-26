@@ -5,7 +5,7 @@ pose_tools_sha256 = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee7582807
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 lock_sha256 = "f6ac7f8fe5111cb55aa59e2af41d6586f798e16a9d3ccb75f7d637926c41b668"
-inputs_sha256 = "b3c9722aae6311bb48e491ca4855a562833c3ddbd20fc3663ee7ed3237ea6b32"
+inputs_sha256 = "59eaf59cb7eacd661bf109abc51af2a10c41c3dac4d2c096ac12b7aaf7b8bccd"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -159,10 +159,12 @@ sha256 = "be0d574a7bb51693c04af51cc1d0d0c2ef8316d68d916494035910f9cf4500f1"
 [validation.steps]
 sample = "synthetic-128"
 source = "crates/pensieve-brush/src/full_step.rs"
-sha256 = "72f52f4cb7497ad1f7ddc86385ba2d10c2155ac903de95d66a0115332957f1f4"
+sha256 = "f37edd36803500fcea831bd6d70dcd4fad457e70e689ae5cf8ec55d7be1c60f7"
 
 [validation.fixtures]
+"crates/pensieve-brush/src/full_step/refinement/tests.rs" = "b0894b001c44d178a81182925536c13f539afc4edd0cb5322af7e2834474485c"
+"crates/pensieve-brush/src/full_step/refinement.rs" = "8588822aabcbbf7e82620a9d3785cbc2884b36e8f1f44730a8a7f33f7e9c82e4"
 "crates/pensieve-brush/src/full_step/synthetic.rs" = "80f642dc85f6e3e105488112c0e0c0e91a332be8d36a93f7dd138d8d01ff02e1"
-"crates/pensieve-brush/src/full_step/tests.rs" = "95b907993839986a7dc0fec57bb65fe366e13f8d48641474214ed78b50217199"
+"crates/pensieve-brush/src/full_step/tests.rs" = "50851c396a1fde886c5734efe3f00d9c9b3938968d53ae210e1614c020fd0759"
 "benchmarks/million.rs" = "06ee6c42db06b2baccff664599f942debd27120498d77788ef369269321b4e57"
 "crates/pensieve-brush/src/training/synthetic.rs" = "4b95d61f6c1f5e06e0b21c72045cb0f6a2d80e0be73dc2553a371289080f722b"

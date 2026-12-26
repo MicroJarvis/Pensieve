@@ -54,7 +54,7 @@ pub(super) fn inject_moment<const D: usize>(mut m: adam::Moments<D>) -> adam::Mo
     m
 }
 
-fn fixture(target: Target) -> (TempDir, Prefetch) {
+pub(super) fn fixture(target: Target) -> (TempDir, Prefetch) {
     let dir = tempfile::tempdir().unwrap();
     let mut manifest = Manifest {
         version: VERSION,
@@ -143,7 +143,7 @@ fn input_boundary() {
     queue.cancel().unwrap();
 }
 
-fn flat(parameters: &PackedGaussians) -> Vec<f32> {
+pub(super) fn flat(parameters: &PackedGaussians) -> Vec<f32> {
     [
         parameters.transforms(),
         parameters.sh(),

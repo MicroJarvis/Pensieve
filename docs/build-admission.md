@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P2-E2-S3 增密拓扑事件（#129）
+
+相对 `d7ca7e45285257dd25a6fb00484c60bfef01e4cd`，[逐行回放](refinement-topology.md)新增 engine 事件、Brush 原生细化与两组测试。工作区输入由 147 项增至 151 项。更新步骤入口与共享测试摘要，新增细化适配器和专项测试两项指纹。固定 synthetic-128 的输入公式、样本白名单、上游、清单、锁、依赖树、编译单元和许可范围不变。未开放新的数据入口。
+
 ## P2-E2-S2 完整训练步（#128）
 
 相对 `85dddb62463f81c0593ebac16be224915ce83275`，[完整训练步](full-training-step.md)新增主机训练契约、内部适配器和自建 synthetic-128。默认普通树不变，含 dev 的两棵树增加适配器到 image、tempfile 和 reconstruction 的测试边。内部两棵树增加适配器到既有 brush-loss 和 Burn 的可选边。锁只改变 pensieve-brush 的五条边，无新增外部包。保留事项 173 和 265 限制，无权重加载及分发授权。

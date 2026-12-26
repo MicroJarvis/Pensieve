@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#128. Internal synthetic Metal replay only. Never package its test executable."""
+"""#128 and #129. Internal synthetic Metal replay only. Never package its test executable."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 import check_admission as gate
+import refinement_trace
 from check_deps import ROOT, require
 from recheck_dataset import epoch, verify_tests
 
@@ -151,7 +152,11 @@ def replay(folder, probe, digest):
                 and b"panicked at" in result.stderr, f"{fault}: unexpected exit or diagnosis")
         print("REJECT", fault, result.returncode, reason, flush=True)
         clean("restored-" + fault)
+    result = capture("refinement", [*options, "--ignored", "--nocapture", refinement_trace.CASE])
+    refinement_trace.verify(names, result)
     require(file_digest(probe) == digest, "probe changed during replay")
+    print("PASS #129 native refinement, bidirectional replay and",
+          len(refinement_trace.CONTROLS), "restored controls", flush=True)
 
 
 def file_digest(path):
