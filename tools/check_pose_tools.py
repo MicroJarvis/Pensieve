@@ -37,6 +37,8 @@ def check_decisions(row):
     fmt = "internal-raster" if name in LIBRARIES else "pending"
     if name == "Pensieve":
         fmt = "synthetic-v1"
+    if name == "LoopMap":
+        invocation, fmt = "personal-offline-125", "same-job-npz-125"
     for action, state in (("invoke", invocation), ("format", fmt),
                           ("bundle", "pending"), ("download", "denied")):
         require(actions[action] == state, f"{name}.{action}: no verified grant for change")
@@ -85,7 +87,8 @@ def check_review(policy, ledger=LEDGER, references=None):
         for field in sorted(FIELDS):
             require(isinstance(row.get(field), str) and row[field].strip(), f"{name}: missing {field}")
         require(row.keys() == FIELDS | {"actions"}, f"{name}: unexpected or missing fields")
-        require(row["reviewed"] == "2026-12-25", f"{name}: unreviewed date")
+        date = "2026-12-26" if name == "LoopMap" else "2026-12-25"
+        require(row["reviewed"] == date, f"{name}: unreviewed date")
         check_decisions(row)
         rows[name] = row
     require(rows.keys() == COMPONENTS, f"missing entries: {sorted(COMPONENTS - rows.keys())}")
@@ -103,6 +106,20 @@ def check_review(policy, ledger=LEDGER, references=None):
                     f"{name}: upstream license changed")
         print("OK: four archived upstream license texts matched")
     return rows
+
+
+def research_review(action, local):
+    """Additional host, runtime and same-job checks belong to the #125 supervisor."""
+    require(action in ("invoke", "format"), "restricted action")
+    policy = read_toml(ROOT / "docs/build-admission.toml")
+    require(policy["pose_tools_sha256"] ==
+            "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57",
+            "unreviewed research register")
+    rows = check_review(policy)
+    require(len(local) == 32 and sha256(local).hexdigest() ==
+            "bd94fcbff712d17a4c39bfdb4fd7791a413df3974c1588764186de8647c44533",
+            "local research permission required")
+    return rows["LoopMap"]["actions"][action]
 
 
 def authorize(rows, name, action, path=None):
@@ -131,7 +148,7 @@ def main():
         scope = authorize(rows, args.component, args.action, args.path)
         print(f"OK: {args.component}.{args.action} limited to {scope}")
     else:
-        print(f"OK: {len(rows)} reviewed entries. No executable, download or bundle grants.")
+        print(f"OK: {len(rows)} reviewed entries. No generic executable, download or bundle grants.")
 
 
 if __name__ == "__main__":

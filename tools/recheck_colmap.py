@@ -203,17 +203,17 @@ def verify(records, big):
                     "wrong reverse links")
 
 
-def build(out):
+def build(out, source="tools/colmap_probe.rs", extra=()):
     log = subprocess.check_output(["cargo", "build", "--offline", "--locked", "-p", "pensieve-io",
                                    "--message-format=json"], cwd=ROOT)
     (out / "build.jsonl").write_bytes(log)
     rows = list(map(json.loads, log.splitlines()))
     probe = out / "probe"
-    args = ["rustc", "--edition=2024", "-Dwarnings", "tools/colmap_probe.rs", "-o", probe]
+    args = ["rustc", "--edition=2024", "-Dwarnings", source, "-o", probe]
     for directory in sorted({Path(f).parent for row in rows for f in row.get("filenames", [])}):
         require(directory.resolve(strict=True).is_relative_to(ROOT / "target/debug"), "unexpected library")
         args.extend(["-L", f"dependency={directory}"])
-    for name in ("pensieve_io", "pensieve_reconstruction"):
+    for name in ("pensieve_io", "pensieve_reconstruction", *extra):
         lib, = [Path(f) for row in rows if row.get("target", {}).get("name") == name
                 for f in row["filenames"] if f.endswith(".rlib")]
         require(lib.resolve(strict=True).is_relative_to(ROOT / "target/debug"), "unexpected library")

@@ -19,10 +19,14 @@ impl Frontend {
         let (component, name) = match self {
             Self::Colmap => (Component::Colmap, "colmap"),
             Self::Glomap => (Component::Glomap, "glomap"),
-            Self::LoopMap => (Component::LoopMap, "loopmap"),
+            Self::LoopMap => (Component::LoopMap, "loopmap-infer"),
             Self::Ffmpeg => (Component::Ffmpeg, "ffmpeg"),
         };
         admission::authorize(component, Action::Invoke(manual.map(Path::to_owned)))?;
+        if self == Self::LoopMap {
+            // A grant to start the interpreter alone would not authorize NPZ output.
+            admission::authorize(component, Action::Format)?;
+        }
         Ok(name)
     }
 }

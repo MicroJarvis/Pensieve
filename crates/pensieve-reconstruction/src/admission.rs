@@ -91,7 +91,7 @@ type Review = BTreeMap<Component, Option<Scope>>;
 fn parse(raw: &str) -> Option<Review> {
     // Pin the same reviewed bytes as check_pose_tools.py before serde can
     // collapse duplicate evidence keys or accept drift in a nonempty field.
-    const REVIEWED: &str = "0f717fd47c8ac6ebf5ceef4b6691913ccf29ebb1ad1bb0bd56ee75828071373b";
+    const REVIEWED: &str = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57";
     if format!("{:x}", Sha256::digest(raw)) != REVIEWED {
         return None;
     }
@@ -103,9 +103,12 @@ fn parse(raw: &str) -> Option<Review> {
         // A missing approval anywhere in the linked decoder stack must also
         // disable the top-level raster reader.
         let scope = match id {
-            Component::Colmap | Component::Glomap | Component::LoopMap | Component::Ffmpeg
-                if a.format == "pending" =>
+            Component::LoopMap
+                if a.invoke == "personal-offline-125" && a.format == "same-job-npz-125" =>
             {
+                None
+            }
+            Component::Colmap | Component::Glomap | Component::Ffmpeg if a.format == "pending" => {
                 None
             }
             Component::Pensieve if a.format == "synthetic-v1" => Some(Scope::SyntheticV1),
@@ -141,7 +144,7 @@ fn parse(raw: &str) -> Option<Review> {
             || !keys
                 .iter()
                 .all(|k| entry.evidence.get(*k).is_some_and(|s| !s.trim().is_empty()))
-            || !matches!(a.invoke.as_str(), "pending" | "denied")
+            || (id != Component::LoopMap && !matches!(a.invoke.as_str(), "pending" | "denied"))
             || a.bundle != "pending"
             || a.download != "denied"
             || review.insert(id, scope).is_some()
@@ -151,6 +154,49 @@ fn parse(raw: &str) -> Option<Review> {
     }
     // Closed Component enum, one unique row per component.
     (review.len() == 15).then_some(review)
+}
+
+/// Necessary, never sufficient. Generic discovery and result import remain
+/// denied. Only the fixed #125 supervisor may check the rest of this scope.
+pub fn research_review(action: Action, local: &[u8]) -> Result<(), Denial> {
+    let component = Component::LoopMap;
+    let reason = match action {
+        Action::Invoke(None) | Action::Format
+            if local.len() == 32
+                && format!("{:x}", Sha256::digest(local))
+                    == "bd94fcbff712d17a4c39bfdb4fd7791a413df3974c1588764186de8647c44533"
+                && parse(include_str!("pose-tools.json")).is_some() =>
+        {
+            return Ok(());
+        }
+        Action::Invoke(_) => Reason::NoInvocationGrant,
+        Action::Format => Reason::NoFormatGrant,
+        Action::Bundle | Action::Download => Reason::NoRedistributionGrant,
+    };
+    Err(Denial {
+        component,
+        action,
+        reason,
+    })
+}
+
+pub fn reviewed_supervisor(bytes: &[u8]) -> bool {
+    format!("{:x}", Sha256::digest(bytes))
+        == "94a5f331b4d73cbabad9998057013f4d4b6ab2c2d1c3042a1a6e4e56d94773a6"
+}
+
+#[test]
+fn admission_research_denies_unbound_operations() {
+    assert!(!reviewed_supervisor(b"unreviewed"));
+    for action in [
+        Action::Invoke(None),
+        Action::Invoke(Some("manual".into())),
+        Action::Format,
+        Action::Download,
+        Action::Bundle,
+    ] {
+        assert!(research_review(action, &[0; 32]).is_err());
+    }
 }
 
 /// Only return the exact scope usable by the caller. A path or a source

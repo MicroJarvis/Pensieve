@@ -278,6 +278,8 @@ fn resolve(job: &Job, name: &str, manual: Option<&Path>) -> Result<PathBuf, Prob
         path.to_owned()
     } else {
         let search = match &job.source {
+            #[cfg(target_os = "macos")]
+            Source::Research(_) => return Err(Problem::UnsupportedProtocol),
             Source::Tool(..) => std::env::var_os("PATH").unwrap_or_default(),
             #[cfg(test)]
             Source::Fixture(fixture) => fixture.search_path(),
@@ -347,6 +349,44 @@ fn prepare_and_run(
     let work = root.join("run");
     fs::create_dir(&probe).map_err(io_problem)?;
     fs::create_dir(&work).map_err(io_problem)?;
+    #[cfg(target_os = "macos")]
+    if let Source::Research(_) = job.source {
+        monitor.stage = Stage::Version;
+        if !pensieve_reconstruction::admission::reviewed_supervisor(
+            &fs::read(&executable).map_err(io_problem)?,
+        ) {
+            return Err(Problem::InvalidVersion);
+        }
+        let version = "loopmap-infer 1.0.0".to_owned();
+        monitor.stage = Stage::Run;
+        monitor.invoke(
+            Command::new(&executable)
+                .current_dir(&work)
+                .args(["-I", "-S", "-B", "-c", include_str!("loopmap.py")])
+                .arg(input),
+        )?;
+        monitor.stage = Stage::Output;
+        let output = work.join("scene.npz");
+        for (path, limit) in [
+            (&output, 20 * 1024 * 1024),
+            (&root.join("launch.json"), 32768),
+        ] {
+            if !fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_file() && (1..=limit).contains(&m.len()))
+            {
+                return Err(Problem::InvalidOutput);
+            }
+        }
+        monitor.check()?;
+        (monitor.observe)(Event::Version(version.clone()));
+        (monitor.observe)(Event::Progress(100));
+        return Ok(Candidate {
+            executable,
+            version,
+            output,
+            _workspace: workspace,
+        });
+    }
     let output = work.join("candidate output");
 
     monitor.stage = Stage::Version;

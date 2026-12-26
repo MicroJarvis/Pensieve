@@ -1,11 +1,33 @@
 #!/usr/bin/perl
-# Project-authored protocol fixture. No commands, modules or network.
+# Project-authored protocol fixture. The isolated mode uses macOS sandbox-exec
+# and checks a denied connection to loopback only. No external destinations.
 use strict;
 use warnings;
 $| = 1;
 my ($mode) = $0 =~ /fixture ([a-z-]+)$/ or die "fixture name";
 my $leader = $$;
 die "not a private group" unless getpgrp(0) == $leader;
+
+if ($mode =~ s/^isolated-//) {
+    if ($ARGV[0] ne '--inside') {
+        require Cwd;
+        my $profile = '(version 1)(allow default)(deny network*)(deny file-write*)'
+                    . '(allow file-write* (subpath (param "WORK")))';
+        exec '/usr/bin/sandbox-exec', '-D', 'WORK='.Cwd::getcwd(), '-p', $profile,
+            '/usr/bin/perl', $0, '--inside', @ARGV or die "sandbox required";
+    }
+    shift @ARGV;
+    require Socket;
+    socket(my $test, Socket::AF_INET(), Socket::SOCK_STREAM(), 0) or die "socket";
+    my $address = Socket::sockaddr_in(1, Socket::inet_aton('127.0.0.1'));
+    die "network allowed" if connect($test, $address) || !$!{EPERM};
+    print STDERR "network EPERM\n";
+    if (@ARGV == 4) {
+        die "input writable" if open(my $write, '>>', $ARGV[1]) || !$!{EPERM};
+        die "escape writable" if open(my $outside, '>', '../escape') || !$!{EPERM};
+        print STDERR "input and parent EPERM\n";
+    }
+}
 
 sub tree {
     # Wait for both descendants before allowing the leader to exit.

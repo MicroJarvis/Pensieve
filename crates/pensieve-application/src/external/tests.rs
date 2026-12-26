@@ -134,6 +134,87 @@ fn assert_reaped(events: &[Event]) {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn loopmap_isolation_control() {
+    let job = Job::loopmap_research(PathBuf::new(), [0; 32]);
+    let error = run(Some(&job), &Cancellation::default(), |_| {
+        panic!("unapproved discovery")
+    })
+    .unwrap_err();
+    assert_eq!(error.stage, Stage::Admission);
+    assert!(matches!(error.problem, Problem::Denied(_)));
+    for (mode, expected) in [
+        ("isolated-ok", None),
+        (
+            "isolated-exit",
+            Some(Problem::Exit {
+                code: Some(23),
+                signal: None,
+            }),
+        ),
+        ("isolated-timeout", Some(Problem::TimedOut)),
+        ("isolated-cancel", Some(Problem::Cancelled)),
+    ] {
+        let mut job = Fixture::new(mode, true).job();
+        if expected == Some(Problem::TimedOut) {
+            job.timeout = Duration::from_secs(1);
+        }
+        let token = Cancellation::default();
+        let mut events = Vec::new();
+        let mut output = None;
+        let result = run(Some(&job), &token, |event| {
+            if let Event::Log { text, .. } = &event {
+                if text.starts_with("tree=") && expected == Some(Problem::Cancelled) {
+                    token.cancel();
+                }
+                if let Some(path) = text.strip_prefix("output=") {
+                    let path = PathBuf::from(path);
+                    let root = path.parent().unwrap().parent().unwrap();
+                    assert_eq!(
+                        fs::metadata(root).unwrap().permissions().mode() & 0o777,
+                        0o700
+                    );
+                    assert_eq!(fs::read(&path).unwrap(), INPUT);
+                    output = Some(path);
+                }
+            }
+            events.push(event);
+        });
+        assert_eq!(fs::read(&job.input).unwrap(), INPUT);
+        assert_reaped(&events);
+        for (stage, message) in [
+            (Stage::Version, "network EPERM"),
+            (Stage::Run, "network EPERM"),
+            (Stage::Run, "input and parent EPERM"),
+        ] {
+            assert!(
+                events.contains(&Event::Log {
+                    stage,
+                    stream: Stream::Stderr,
+                    text: message.into()
+                }),
+                "{mode} {result:?} {events:?}"
+            );
+        }
+        let path = output.unwrap();
+        if let Some(problem) = expected {
+            assert_eq!(
+                result.unwrap_err(),
+                Failure {
+                    stage: Stage::Run,
+                    problem
+                }
+            );
+            assert!(!events.contains(&Event::Progress(100)));
+        } else {
+            assert_eq!(result.unwrap().unwrap().output(), path);
+        }
+        assert!(!path.parent().unwrap().parent().unwrap().exists());
+        println!("{mode} network/input/parent EPERM, private 0700, input intact, output removed");
+    }
+}
+
+#[test]
 fn spaced_paths_version_streams_progress_and_isolated_candidates() {
     let mut candidates = vec![];
     for manual in [true, false] {

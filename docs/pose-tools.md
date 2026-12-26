@@ -1,12 +1,15 @@
 # P2-E1-S3 位姿工具与解码准入（#120）
 
+2026-12-26 更新。事项 265 仅针对 [#125 固定的个人本机离线研究任务](loopmap.md)分别有条件放行调用和同次结果处理。通用入口、历史结果、自动下载和分发继续拒绝。以下为 #120 初审记录。
+
 2026-12-25（上海），Codex 按[架构 §7、§10](architecture.md)及[共用核验协议第 4 条](story-points.md)完成技术核查。**三种求解器和 FFmpeg 均停用。禁止自动获取工具或权重，禁止随包。** 仅放行内部验证所需的图像头检查、测试夹具生成、[#119 自建媒体预处理](media.md)和 #118 自建结果导入。独立复核、实际二进制审核与发布授权仍待完成。
 
 [机器台账](../crates/pensieve-reconstruction/src/pose-tools.json)逐项列出核查人、日期、来源、文本版本、输入、主要运行依赖、许可、证据及 SHA-256、缺口和四项动作。外部项目版本标识所读的书面材料，具体可执行文件、构建和依赖版本均待核。库版本以 Cargo.lock 为准。pending 表示依据未齐，denied 表示本次策略明确禁用，两者都不能执行。库的 invoke 表示启动外部程序，进程内用途仅按 format 的限定范围核准。
 
 | 对象 | 本机调用 invoke | 格式或已有结果 format | 自动下载 download | 二进制随包 bundle |
 | --- | --- | --- | --- | --- |
-| COLMAP、GLOMAP、LoopMap、FFmpeg（逐项） | 待核 | 真实数据和原生格式待核 | 禁止 | 待核 |
+| COLMAP、GLOMAP、FFmpeg（逐项） | 待核 | 真实数据和原生格式待核 | 禁止 | 待核 |
+| LoopMap（#125 更新） | personal-offline-125 | same-job-npz-125 | 禁止 | 待核 |
 | 锁内十个图像与压缩组件（逐项） | 禁止 | internal-raster | 禁止 | 待核 |
 | Pensieve v1 | 禁止 | synthetic-v1 | 禁止 | 待核 |
 

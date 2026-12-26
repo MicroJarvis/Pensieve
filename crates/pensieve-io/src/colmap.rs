@@ -336,6 +336,17 @@ pub fn read(
     };
     let links = images(model, masks, &mut manifest)?;
     manifest.points = points(model)?;
+    import_linked(manifest, links, root, policy)
+}
+
+/// Common final validation for existing-data adapters with reverse links.
+/// Verifies the graph and decodes the original rasters. No solver is run.
+pub fn import_linked(
+    manifest: Manifest,
+    links: Vec<Vec<Option<PointId>>>,
+    root: &Path,
+    policy: ScalePolicy,
+) -> Result<Reconstruction, Error> {
     let result = Reconstruction::new_with_point_links(manifest, links, root, policy)
         .map_err(Error::Contract)?;
     // Contract checks paths and stored dimensions. Decode one raster at a

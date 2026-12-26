@@ -74,11 +74,14 @@ class PoseTests(unittest.TestCase):
             ("bundle", [], "no redistribution grant"),
             ("download", [], "no redistribution grant"),
         ]:
-            for component in ("COLMAP", "FFmpeg"):
+            for component in ("COLMAP", "FFmpeg", "LoopMap"):
                 self.cli("--component", component, "--action", action, *args, reason=reason)
         self.assertEqual(list(self.root.iterdir()), [manual])
 
     def test_mutations(self):
+        for action in sorted(gate.ACTIONS):
+            with self.assertRaises(ValueError):
+                gate.research_review(action, bytes(32))
         file = self.root / "candidate.json"
 
         def reject(change, reason):
@@ -97,6 +100,9 @@ class PoseTests(unittest.TestCase):
 
             reject(downgrade, f"{name}.format: no verified grant")
         reject(lambda rows: rows.pop(2), "missing entries: ['LoopMap']")
+        for action in ("invoke", "format"):
+            reject(lambda rows: rows[2]["actions"].update({action: "approved"}),
+                   f"LoopMap.{action}: no verified grant")
         reject(lambda rows: rows.append(rows[0]), "duplicate component COLMAP")
         reject(lambda rows: rows[0]["actions"].pop("invoke"), "incomplete action register")
         for field in ("version", "inputs", "runtime", "license", "evidence", "pending",
