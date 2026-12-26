@@ -1,5 +1,6 @@
 """Mutate copies of the current run only. Any accepted corruption fails the replay."""
 import json
+import os
 import re
 import shlex
 import shutil
@@ -101,6 +102,7 @@ def controls(out, raw, trace, nonce, pid, probe=None):
     check_trace(shifted, nonce)
     check_trace(overlap(shifted), nonce)
     if probe is not None:
+        check_alias_boundaries()
         for name, rule in CHANNELS.items():
             cases.append(channel_control(out, probe, name, rule))
     positives = ["original", "skipped indices", "overlap"]
@@ -112,6 +114,8 @@ def controls(out, raw, trace, nonce, pid, probe=None):
             positives.append(name)
         else:
             reject(name, check_trace, data, nonce)
+    if probe is not None:
+        require(len(cases) == 171, "scene controls changed")
     (out / "positives.log").write_text("\n".join(positives) + "\n")
     (out / "controls.log").write_text("\n".join(cases) + "\n")
     print(f"PASS unmodified replay and {len(cases)} negative controls")
@@ -420,16 +424,42 @@ CHANNELS = {
                          '{print "wgpu_event=Buffer::unmap " $2; done=1} {print}',
     "drop-before-read": r'/^wgpu_event=Buffer::get_mapped_range .*2506752/ && !done '
                         '{held=$0; done=1; next} {print} held {print held;held=""}',
-    "model-readback-alias": r'/^model field=0 / && !model {match($0,/BufferId\([0-9]+,[0-9]+\)/); '
-                            r'model=substr($0,RSTART,RLENGTH)} '
-                            r'/^wgpu_event=Device::create_buffer\("diagnostic UI only"\)/ && !started '
-                            r'{started=1; dest=$NF} started && index($0,dest) '
-                            r'{p=index($0,dest); $0=substr($0,1,p-1) model substr($0,p+length(dest))} {print}',
+    "model-readback-alias": r'''
+        /^model field=0 / && !model {
+            match($0, /BufferId\([0-9]+,[0-9]+\)/)
+            model = substr($0, RSTART, RLENGTH)
+        }
+        /^wgpu_event=Device::create_buffer\("diagnostic UI only"\)/ && !dest {dest = $NF}
+        {
+            # Match the left boundary in lifetime_cases, even after a CommandBufferId.
+            while (dest && (p = index($0, dest))) {
+                prefix = substr($0, 1, p-1)
+                printf "%s%s", prefix, (prefix ~ /[[:alnum:]_]$/ ? dest : model)
+                $0 = substr($0, p+length(dest))
+            }
+            print
+        }''',
     "no-parameter-progress": r'/^wgpu_event=CommandEncoder::copy_buffer_to_buffer .* Some\(60\)bytes/ '
                              r'&& !done {param=1} param && /^wgpu_event=Buffer::map_async / {active=1} '
                              r'active && /^wgpu_event=Buffer::get_mapped_range / {done=1;param=0;active=0} '
                              r'!(active && /^wgpu_event=Device::(poll Wait|maintain:)/) {print}',
 }
+
+
+def check_alias_boundaries():
+    """Exercise both ID assignments regardless of the live allocator's choices."""
+    for command in ("CommandBufferId(1,2)", "CommandBufferId(9,2)"):
+        trace = ("model field=0 id: BufferId(3,1)\n"
+                 'wgpu_event=Device::create_buffer("diagnostic UI only") -> BufferId(1,2)\n'
+                 "wgpu_event=CommandEncoder::copy_texture_to_buffer TextureId(0,1) -> BufferId(1,2) (1040, 576, 1)\n"
+                 f"wgpu_event=CommandBuffer::drop {command}\n"
+                 "wgpu_event=Buffer::map_async BufferId(1,2) offset 0 size Some(2506752)\n"
+                 "wgpu_event=Buffer::get_mapped_range BufferId(1,2) offset 0 size Some(2506752)\n"
+                 "wgpu_event=Buffer::drop BufferId(1,2)\n")
+        expected = next(data for name, data, _ in lifetime_cases(trace) if name == "model-readback-alias")
+        result = subprocess.run(["awk", CHANNELS["model-readback-alias"]], input=trace.encode(),
+                                env=dict(os.environ, LC_ALL="C"), stdout=subprocess.PIPE, check=True)
+        require(result.stdout == expected.encode(), f"unexpected channel mutation with {command}")
 
 
 def channel_control(out, probe, name, rule):
