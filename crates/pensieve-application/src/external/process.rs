@@ -13,6 +13,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Instant;
 
+mod sparse;
+
 const POLL: Duration = Duration::from_millis(5);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const LINE_LIMIT: usize = 8192;
@@ -347,6 +349,14 @@ fn prepare_and_run(
     let work = root.join("run");
     fs::create_dir(&probe).map_err(io_problem)?;
     fs::create_dir(&work).map_err(io_problem)?;
+    let use_colmap = match &job.source {
+        Source::Tool(frontend, _) => *frontend == Frontend::Colmap,
+        #[cfg(test)]
+        Source::Fixture(fixture) => fixture.is_sparse(),
+    };
+    if use_colmap {
+        return sparse::solve(monitor, executable, input, workspace, &probe, &work);
+    }
     let output = work.join("candidate output");
 
     monitor.stage = Stage::Version;
@@ -379,6 +389,7 @@ fn prepare_and_run(
         executable,
         version,
         output,
+        reconstruction: None,
         _workspace: workspace,
     })
 }

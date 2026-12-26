@@ -66,6 +66,10 @@ impl Fixture {
         }
     }
 
+    pub(super) fn is_sparse(&self) -> bool {
+        self.program().0.starts_with("fixture sparse-")
+    }
+
     fn job(self) -> Job {
         let input = self.dir.path().join("input with spaces $(literal)");
         fs::write(&input, INPUT).unwrap();
@@ -399,4 +403,96 @@ fn unfinished_trees_never_publish_even_valid_partial_results() {
         assert_eq!(stored, old);
         assert_eq!(fs::read(&entry).unwrap(), b"previous generation");
     }
+}
+
+#[test]
+fn sparse_pipeline() {
+    use colmap::Error::*;
+    use pensieve_io::colmap::{Error as ImportError, Failure as TableError};
+    let data = tempfile::tempdir().unwrap();
+    let images = data.path().join("images");
+    fs::create_dir(&images).unwrap();
+    let frame = image::GrayImage::new(800, 600);
+    for name in (0..8)
+        .map(|i| format!("view {i:02}.png"))
+        .chain(["extra.png".into()])
+    {
+        frame.save(images.join(name)).unwrap();
+    }
+    let exit = |code| Problem::Exit {
+        code: Some(code),
+        signal: None,
+    };
+    let missing = Problem::Import(Box::new(ImportError::Table {
+        name: "points3D.bin",
+        offset: 0,
+        cause: TableError::Read(io::ErrorKind::NotFound),
+    }));
+    let failures = [
+        ("version", Stage::Version, Problem::InvalidVersion),
+        ("extract", Stage::Extract, exit(13)),
+        ("no-db", Stage::Extract, Problem::InvalidOutput),
+        ("match", Stage::Match, exit(14)),
+        ("map", Stage::Map, exit(15)),
+        ("no-model", Stage::Output, Problem::InvalidOutput),
+        ("multiple", Stage::Output, Problem::InvalidOutput),
+        ("missing", Stage::Import, missing),
+        ("empty", Stage::Import, Problem::Colmap(Empty)),
+        ("behind", Stage::Import, Problem::Colmap(Projection)),
+        ("mapping", Stage::Import, Problem::Colmap(Mapping)),
+        ("orphan", Stage::Import, Problem::Colmap(Track)),
+        ("reported", Stage::Import, Problem::Colmap(ReportedError)),
+        ("quality", Stage::Import, Problem::Colmap(Quality)),
+    ];
+    let job = |mode: &str| Job {
+        source: Source::Fixture(Fixture::new(&format!("sparse-{mode}"), true)),
+        input: data.path().into(),
+        timeout: Duration::from_secs(5),
+    };
+    let token = Cancellation::default();
+    for (mode, stage, problem) in failures {
+        let error = run(Some(&job(mode)), &token, |e| {
+            assert_ne!(e, Event::Progress(100))
+        })
+        .unwrap_err();
+        assert_eq!(error, Failure { stage, problem }, "{mode}");
+    }
+    let mut progress = Vec::new();
+    let candidate = run(Some(&job("ok")), &token, |e| {
+        if let Event::Progress(p) = e {
+            progress.push(p)
+        }
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(progress, [30, 60, 90, 100]);
+    let (_, metrics) = candidate.reconstruction.as_ref().unwrap();
+    assert_eq!(
+        *metrics,
+        colmap::Metrics {
+            registered: 8,
+            points: 1,
+            observations: 8,
+            mean_px: 0.25,
+            rms_px: 0.25,
+            max_px: 0.25
+        }
+    );
+    let output = candidate.output().to_owned();
+    assert!(output.is_dir());
+    drop(candidate);
+    assert!(!output.exists());
+    let error = run(Some(&job("ok")), &token, |e| {
+        if e == Event::Progress(60) {
+            token.cancel();
+        }
+    })
+    .unwrap_err();
+    assert_eq!(
+        error,
+        Failure {
+            stage: Stage::Map,
+            problem: Problem::Cancelled
+        }
+    );
 }

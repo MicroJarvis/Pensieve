@@ -3,8 +3,12 @@
 //! format review and import. No project or reconstruction is mutated here.
 
 use pensieve_core::Cancellation;
-use pensieve_reconstruction::admission::Denial;
 use pensieve_reconstruction::external::Frontend;
+use pensieve_reconstruction::{
+    Reconstruction,
+    admission::{self, Action, Component, Denial},
+    colmap,
+};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -49,6 +53,10 @@ pub enum Stage {
     Prepare,
     Version,
     Run,
+    Extract,
+    Match,
+    Map,
+    Import,
     Output,
 }
 
@@ -75,6 +83,8 @@ pub enum Problem {
     Cancelled,
     TimedOut,
     InvalidOutput,
+    Colmap(colmap::Error),
+    Import(Box<pensieve_io::colmap::Error>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +110,7 @@ pub enum Event {
 pub struct Candidate {
     pub executable: PathBuf,
     pub version: String,
+    pub reconstruction: Option<(Reconstruction, colmap::Metrics)>,
     output: PathBuf,
     _workspace: tempfile::TempDir,
 }
@@ -127,6 +138,14 @@ pub fn run(
                     stage: Stage::Admission,
                     problem: Problem::Denied(denial),
                 })?;
+            if *frontend == Frontend::Colmap {
+                admission::authorize(Component::Colmap, Action::Format).map_err(|denial| {
+                    Failure {
+                        stage: Stage::Admission,
+                        problem: Problem::Denied(denial),
+                    }
+                })?;
+            }
             (name, manual.as_deref())
         }
         #[cfg(all(test, unix))]
