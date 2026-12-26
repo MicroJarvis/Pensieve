@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import struct
 import subprocess
 import sys
-from zlib import crc32
+import zlib
 
 from PIL import Image, ImageChops
 from check_admission import ROOT, TARGET, WEIGHT, verify_payload
@@ -67,27 +68,49 @@ def check_upload(trace):
 
 
 def check_png(png):
-    # Pillow stops verification at the IEND header. Check the entire chunk stream.
+    # Pillow can expose RGB16 as RGB and return pixels before the zlib trailer.
     require(png.startswith(b"\x89PNG\r\n\x1a\n"), "wrong PNG signature")
+    stride = 1 + 3 * SIZE[0]  # filter byte followed by RGB8 samples
+    budget = stride * SIZE[1]
+    rows = bytearray()
+    stream = zlib.decompressobj()
+    view = memoryview(png)
     pos = 8
     seen_data = False
+    data_closed = False
     while pos < len(png):
         require(pos + 12 <= len(png), "truncated PNG chunk")
         size = int.from_bytes(png[pos:pos+4])
         kind = png[pos+4:pos+8]
         end = pos + 8 + size
         require(size < 2**31 and end + 4 <= len(png), f"invalid PNG {kind!r} length")
-        require(crc32(png[pos+4:end]) == int.from_bytes(png[end:end+4]),
+        require(zlib.crc32(view[pos+4:end]) == int.from_bytes(png[end:end+4]),
                 f"wrong PNG {kind!r} CRC")
+        payload = view[pos+8:end]
         if pos == 8:
             require(kind == b"IHDR" and size == 13, "invalid PNG header")
+            header = struct.unpack(">IIBBBBB", payload)
+            require(header == (*SIZE, 8, 2, 0, 0, 0), f"unexpected PNG IHDR {header}")
+        elif kind == b"IDAT":
+            require(not data_closed, "nonconsecutive PNG IDAT chunks")
+            seen_data = True
+            # A one-byte overrun is detectable even when only the trailer is
+            # outstanding. A max_length of zero would disable the output limit.
+            try:
+                rows.extend(stream.decompress(payload, budget - len(rows) + 1))
+            except zlib.error as exc:
+                raise ValueError(f"invalid PNG zlib stream or Adler-32: {exc}") from exc
+            require(len(rows) <= budget and not stream.unconsumed_tail, "PNG scanline budget exceeded")
+            require(not stream.unused_data, "trailing data in PNG IDAT")
         elif kind == b"IEND":
             require(seen_data and size == 0 and end + 4 == len(png), "invalid PNG terminator")
+            require(stream.eof, "incomplete PNG zlib stream")
+            require(len(rows) == budget, "wrong PNG scanline length")
+            require(all(f <= 4 for f in rows[::stride]), "invalid PNG scanline filter")
             return
         else:
             require(kind != b"IHDR", "duplicate PNG header")
-            if kind == b"IDAT":
-                seen_data = True
+            data_closed = seen_data
         pos = end + 4
     raise ValueError("missing PNG terminator")
 
@@ -306,7 +329,7 @@ def main():
         require(not path.is_symlink() and sha256(path.read_bytes()).hexdigest() == metric["sha256"],
                 "PNG changed after comparison")
     (logs / "metrics.jsonl").write_text("".join(map(canonical, metrics)))
-    print(f"PASS {rejected} negative mutations, 3 tolerance and 6 upload boundary controls")
+    print(f"PASS {rejected} negative mutations, 2 split IDAT, 6 tolerance and 6 upload boundary controls")
     print(*metrics, sep="\n")
     print(f"PASS #117 Studio and {len(evidence)} CLI runs", out)
 
