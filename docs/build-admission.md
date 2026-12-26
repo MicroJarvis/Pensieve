@@ -1,5 +1,9 @@
 # P0-E1-S4 验证构建准入
 
+## P1-E3-S4 无头查看（#117）
+
+相对 `ff588065fa067232d574ab3ebfc69a7f6bf3499d`，工作区输入从 134 增至 135 项。CLI 新增 application 和 serde_json，application 将已锁定的 image、pollster、wgpu 和 pensieve-brush 用于默认服务。更新锁、输入、两种构建的普通树和含 dev 的树，以及[归属清单](attribution/packages.jsonl)中两个本地包的记录。外部依赖、编译单元摘要、训练样本和许可范围不变。[专项和回归](headless-viewer.md)覆盖同场景同相机对照、错误路径和事项 173 本机合成限制。
+
 ## P1-E3-S3 场景树与属性联动（#116）
 
 相对 `6fc41df44759bd4e2e6eab1e21c033d84c53799b`，工作区输入从 132 增至 134 项，新增 UI 面板与 Studio Metal 场景回放。锁文件、默认及内部两种构建的普通树与含 dev 的树仅增加 pensieve-ui → pensieve-application 本地依赖。[归属清单](attribution/packages.jsonl) 仅更新 UI 的直接依赖与清单摘要。外部包、解析特性、编译单元、上游源码、样本和许可边界不变。[复验命令](scene-inspector.md) 涵盖默认及事项 173 本机合成验证。

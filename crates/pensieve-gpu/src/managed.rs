@@ -102,6 +102,28 @@ impl Gpu {
         width: u32,
         height: u32,
     ) -> Result<Managed<Texture>, AllocationError> {
+        self.rgba_target(width, height, VIEWPORT_USAGE)
+    }
+
+    /// Separate offline attachment. Display slots never acquire COPY_SRC.
+    pub fn create_export_target(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<Managed<Texture>, AllocationError> {
+        self.rgba_target(
+            width,
+            height,
+            VIEWPORT_USAGE | wgpu::TextureUsages::COPY_SRC,
+        )
+    }
+
+    fn rgba_target(
+        &self,
+        width: u32,
+        height: u32,
+        usage: wgpu::TextureUsages,
+    ) -> Result<Managed<Texture>, AllocationError> {
         let bytes = (u64::from(width) * u64::from(height))
             .checked_mul(4)
             .ok_or(AllocationError::Overflow)?;
@@ -116,7 +138,7 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: VIEWPORT_FORMAT,
-            usage: VIEWPORT_USAGE,
+            usage,
             view_formats: &[],
         };
         self.create(bytes, Texture::destroy, |device| {

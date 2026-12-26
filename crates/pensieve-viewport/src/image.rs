@@ -11,7 +11,17 @@ pub struct NativeImage {
 
 impl NativeImage {
     pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self, AllocationError> {
-        let target = gpu.create_target(width, height)?;
+        Ok(Self::from_target(gpu, gpu.create_target(width, height)?))
+    }
+
+    pub fn export(gpu: &Gpu, width: u32, height: u32) -> Result<Self, AllocationError> {
+        Ok(Self::from_target(
+            gpu,
+            gpu.create_export_target(width, height)?,
+        ))
+    }
+
+    fn from_target(gpu: &Gpu, target: Managed<Texture>) -> Self {
         let desc = TextureViewDescriptor {
             label: Some("Pensieve final RGBA"),
             format: Some(VIEWPORT_FORMAT),
@@ -26,11 +36,11 @@ impl NativeImage {
         let view = target.resource().create_view(&desc);
         assert_eq!(view.texture(), target.resource());
         eprintln!("viewport create creator=pensieve-gpu desc={desc:?} native={view:?}");
-        Ok(Self {
+        Self {
             owner: gpu.handles().clone(),
             view,
             target,
-        })
+        }
     }
 
     pub fn device(&self) -> &wgpu::Device {

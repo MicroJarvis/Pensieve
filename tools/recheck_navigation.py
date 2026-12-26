@@ -81,9 +81,10 @@ def check_interruptions_and_bounds(log):
                 "invalid clipping range or determinant")
 
 
-def check_frames(log):
-    require("backend: Metal" in log and log.splitlines()[-1] == "PASS viewport navigation"
-            and log.count("PASS viewport navigation") == 1, "missing Metal completion")
+def check_frames(log, mode="navigation"):
+    marker = f"PASS viewport {mode}"
+    require("backend: Metal" in log and log.splitlines()[-1] == marker
+            and log.count(marker) == 1, "missing Metal completion")
     lines = log.splitlines()
     comparisons = [line for line in lines if line.startswith("compare size=")]
     require(len(comparisons) == 9, "missing per-frame pixels")

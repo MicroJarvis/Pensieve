@@ -5798,6 +5798,10 @@ dependencies = [
 [[package]]
 name = "pensieve-cli"
 version = "0.1.0"
+dependencies = [
+ "pensieve-application",
+ "serde_json",
+]
 
 [[package]]
 name = "pensieve-core"

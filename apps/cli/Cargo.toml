@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+pensieve-application = { path = "../../crates/pensieve-application" }
+serde_json.workspace = true
+
 [lints]
 workspace = true

@@ -3,6 +3,7 @@
 use pensieve_core::{Cancellation, Config, Error};
 
 pub mod external;
+pub mod headless;
 pub mod loading;
 pub mod scheduling;
 

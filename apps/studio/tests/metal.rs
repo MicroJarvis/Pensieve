@@ -237,7 +237,7 @@ fn main() -> eframe::Result {
     #[cfg(debug_assertions)]
     if matches!(
         mode.as_str(),
-        "viewport" | "scene" | "navigation" | "capture" | "relay" | "window"
+        "viewport" | "scene" | "reference" | "navigation" | "capture" | "relay" | "window"
     ) {
         return viewport::run(&mode);
     }

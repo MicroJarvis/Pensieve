@@ -8,7 +8,7 @@ use std::{
     io,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         mpsc::{self, TrySendError},
     },
     thread,
@@ -130,6 +130,7 @@ impl From<io::Error> for LoadError {
 struct State {
     progress: Mutex<Progress>,
     wake: Notify,
+    finished: Condvar,
 }
 
 impl State {
@@ -200,8 +201,20 @@ impl Load {
                 p.in_flight = false;
                 p.stage = Stage::Finished;
                 p.result = Some(result);
+                shared.finished.notify_all();
             })?;
         Ok(Self(state))
+    }
+
+    /// Block a headless caller until publication or a terminal error.
+    pub fn wait(self) -> Result<PointVersion, LoadError> {
+        let p = self.0.progress.lock().unwrap();
+        let p = self
+            .0
+            .finished
+            .wait_while(p, |p| p.result.is_none())
+            .unwrap();
+        p.result.clone().expect("terminal load")
     }
 
     pub fn progress(&self) -> Progress {

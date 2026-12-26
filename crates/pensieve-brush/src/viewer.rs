@@ -91,14 +91,72 @@ impl BrushViewer {
         request: ModelRequest,
     ) -> Result<SubmissionIndex, Failure> {
         frames.render(gpu, request.size(), id, |image| {
-            if let Some(asset) = request.asset() {
-                gpu.encode_asset(asset, |model: &Model| {
-                    model.encode(&self.device, request, image, gpu)
-                })
-            } else {
-                draw(image, None)
-            }
+            self.encode(gpu, request, image)
         })
+    }
+
+    fn encode(
+        &self,
+        gpu: &Gpu,
+        request: ModelRequest,
+        image: &NativeImage,
+    ) -> Result<CommandBuffer, Failure> {
+        if let Some(asset) = request.asset() {
+            gpu.encode_asset(asset, |model: &Model| {
+                model.encode(&self.device, request, image, gpu)
+            })
+        } else {
+            draw(image, None)
+        }
+    }
+
+    /// One-shot offline export only. Composite premultiplied RGBA on the
+    /// same black background as Studio and remove row alignment padding.
+    pub fn export_rgb(&self, gpu: &Gpu, request: ModelRequest) -> Result<Vec<u8>, Failure> {
+        let [width, height] = request.size();
+        let handles = gpu.handles();
+        let image = NativeImage::export(gpu, width, height)?;
+        let texture = image.view().texture();
+        let pitch = (width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = gpu.create_buffer(&BufferDescriptor {
+            label: Some("offline RGB export"),
+            size: u64::from(pitch) * u64::from(height),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+        let buffer = staging.resource();
+        let render = self.encode(gpu, request, &image)?;
+        let mut copy = handles.device().create_command_encoder(&Default::default());
+        copy.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        let index = handles.queue().submit([render, copy.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.map_async(MapMode::Read, .., move |result| {
+            let _ = tx.send(result);
+        });
+        handles.wait(Some(index))?;
+        rx.try_recv()??;
+        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+        {
+            let data = buffer.get_mapped_range(..)?;
+            for row in data.chunks_exact(pitch as usize) {
+                for pixel in row[..width as usize * 4].as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&pixel[..3]);
+                }
+            }
+        }
+        buffer.unmap();
+        Ok(rgb)
     }
 }
 

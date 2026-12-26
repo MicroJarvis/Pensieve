@@ -315,7 +315,7 @@ mod navigation;
 mod scene;
 
 fn offscreen(mode: &str) -> eframe::Result {
-    let capture = !matches!(mode, "viewport" | "navigation");
+    let capture = !matches!(mode, "viewport" | "navigation" | "reference");
     log::set_logger(if capture { &Trace(true) } else { &Trace(false) }).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
     let (h, _) = setup("positive");
@@ -345,6 +345,18 @@ fn offscreen(mode: &str) -> eframe::Result {
         size: [420, 320],
     };
     let file = fixture();
+    let file = if mode == "reference" {
+        let run = std::env::var("PENSIEVE_REFERENCE_RUN").unwrap();
+        assert!(run.len() == 32 && run.bytes().all(|b| b.is_ascii_hexdigit()));
+        let path = Path::new("target/117")
+            .join(format!("headless-{run}"))
+            .join("studio.ply");
+        std::fs::copy(&file.0, &path).unwrap();
+        println!(r#"["start","{run}",{}]"#, std::process::id());
+        Arc::new(File(path))
+    } else {
+        file
+    };
     if mode == "scene" {
         scene::replay(&mut native, &mut frame, &h, &file.0);
         return Ok(());
@@ -477,7 +489,7 @@ fn offscreen(mode: &str) -> eframe::Result {
             assert!(retry < 2, "missing Studio sample");
         }
     }
-    if mode == "navigation" {
+    if matches!(mode, "navigation" | "reference") {
         // Input goes through the real Studio path. Sample the preceding frame
         // during production and the new image after its completion callback.
         let rect = native.app.sampled.unwrap().0;
@@ -506,6 +518,24 @@ fn offscreen(mode: &str) -> eframe::Result {
             let (_, frame_id, generation, slot) = native.app.sampled.expect("continuous sampling");
             assert_eq!((frame_id, generation, slot), (id, 2, (id % 2) as usize));
             let pixels = read(&h, &texture, rect, screen.ppp, true, false, reverse);
+            if mode == "reference" && matches!(step, 1 | 3) {
+                // Read the actual composed viewport after Studio handles drag/Home.
+                let request = native.app.sampled_request.unwrap();
+                let mut expected = pensieve_viewport::Navigation::default();
+                let yaw = if reverse { 180 } else { 0 };
+                expected.orbit(f64::from(yaw).to_radians(), 0.);
+                assert_eq!(request.navigation(), expected);
+                let [w, height] = request.size();
+                assert_eq!(pixels.len(), (w * height) as usize);
+                let asset = native.app.viewer.selected_asset().unwrap();
+                assert_eq!(Some(asset.version.asset), request.asset());
+                std::fs::write(
+                    file.0.with_extension(format!("{yaw}.rgba")),
+                    pixels.as_flattened(),
+                )
+                .unwrap();
+                println!(r#"["frame",{id},{yaw},{w},{height},{}]"#, asset.points);
+            }
             let changed = pixels.iter().zip(&original).filter(|(a, b)| a != b).count();
             eprintln!("navigation frame={id} reverse={reverse} changed={changed}");
             assert!(if reverse {
@@ -515,12 +545,20 @@ fn offscreen(mode: &str) -> eframe::Result {
             });
             assert_eq!(&snapshot(&native.app), baseline.as_ref().unwrap());
         }
-        for scale in [1, 2] {
-            navigation::replay(&mut native, &mut frame, &h, &mut screen, scale);
+        if mode == "navigation" {
+            for scale in [1, 2] {
+                navigation::replay(&mut native, &mut frame, &h, &mut screen, scale);
+            }
         }
     }
     drop(native);
     h.wait(None).unwrap();
+    if mode == "reference" {
+        println!(
+            r#"["finish","{}"]"#,
+            std::env::var("PENSIEVE_REFERENCE_RUN").unwrap()
+        );
+    }
     eprintln!("PASS viewport {mode}");
     Ok(())
 }
