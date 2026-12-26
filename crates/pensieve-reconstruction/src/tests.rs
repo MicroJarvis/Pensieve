@@ -27,6 +27,36 @@ fn fixture() -> (TempDir, Reconstruction) {
 }
 
 #[test]
+fn point_links_must_cover_each_keypoint_and_agree_in_both_directions() {
+    let (root, model) = fixture();
+    let a = Some(PointId(1234));
+    let b = Some(PointId(9007199254740993));
+    let import = |links| {
+        Reconstruction::new_with_point_links(
+            model.manifest().clone(),
+            links,
+            root.path(),
+            RequireMetric,
+        )
+    };
+    let valid = vec![vec![a, b], vec![a], vec![a, b]];
+    assert_eq!(import(valid.clone()).unwrap(), model);
+    for links in [
+        vec![],
+        vec![vec![a], vec![a], vec![a, b]],
+        vec![vec![a, b], vec![a, None], vec![a, b]],
+        vec![vec![a, b], vec![None], vec![a, b]],
+        vec![vec![a, b], vec![b], vec![a, b]],
+    ] {
+        assert_eq!(import(links).unwrap_err().code, Code::PointLinkMismatch);
+    }
+    let mut sparse = model.manifest().clone();
+    sparse.points.pop();
+    let attempt = Reconstruction::new_with_point_links(sparse, valid, root.path(), RequireMetric);
+    assert_eq!(attempt.unwrap_err().code, Code::PointLinkMismatch);
+}
+
+#[test]
 fn admission_denies_before_discovery_launch_download_or_packaging() {
     use admission::{Action, Component, Denial, Reason, authorize};
     let root = tempfile::tempdir().unwrap();

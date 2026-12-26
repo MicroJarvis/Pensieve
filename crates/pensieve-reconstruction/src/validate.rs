@@ -42,6 +42,7 @@ pub enum Code {
     EmptyTrack,
     KeypointOutOfBounds,
     DuplicateObservation,
+    PointLinkMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

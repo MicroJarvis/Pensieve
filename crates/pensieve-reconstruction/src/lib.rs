@@ -112,6 +112,54 @@ pub enum ScalePolicy {
 pub struct Reconstruction(Manifest);
 
 impl Reconstruction {
+    /// For formats that also store the point at each image keypoint. Both
+    /// dimensions follow manifest order. None denotes an unmatched keypoint.
+    /// Only discard those redundant links after proving exact agreement.
+    pub fn new_with_point_links(
+        input: Manifest,
+        mut links: Vec<Vec<Option<PointId>>>,
+        root: &Path,
+        policy: ScalePolicy,
+    ) -> Result<Self, Diagnostic> {
+        let model = Self::new(input, root, policy)?;
+        let images = &model.0.images;
+        if links.len() != images.len() {
+            return Err(Diagnostic::new("images", Code::PointLinkMismatch));
+        }
+        let mut indices = std::collections::BTreeMap::new();
+        for (i, image) in images.iter().enumerate() {
+            if links[i].len() != image.keypoints.len() {
+                return Err(Diagnostic::new(
+                    format!("images[{i}].keypoints"),
+                    Code::PointLinkMismatch,
+                ));
+            }
+            indices.insert(image.id, i);
+        }
+        let mismatch = |i: usize, k: usize| {
+            Diagnostic::new(
+                format!("images[{i}].keypoints[{k}].point_id"),
+                Code::PointLinkMismatch,
+            )
+        };
+        // Validation above guarantees unique observations and valid indices.
+        for point in &model.0.points {
+            for obs in &point.observations {
+                let i = indices[&obs.image_id];
+                let k = obs.keypoint_index as usize;
+                if links[i][k].take() != Some(point.id) {
+                    return Err(mismatch(i, k));
+                }
+            }
+        }
+        for (i, row) in links.iter().enumerate() {
+            if let Some(k) = row.iter().position(Option::is_some) {
+                return Err(mismatch(i, k));
+            }
+        }
+        Ok(model)
+    }
+
     pub fn new(input: Manifest, root: &Path, policy: ScalePolicy) -> Result<Self, Diagnostic> {
         input.validate(root, policy)?;
         Ok(Self(input))

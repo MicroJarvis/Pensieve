@@ -328,7 +328,7 @@ fn require_raster(component: Component) -> Result<(), Failure> {
     }
 }
 
-fn decode(path: &Path) -> Result<(DynamicImage, Orientation), Failure> {
+pub(crate) fn decode(path: &Path) -> Result<(DynamicImage, Orientation), Failure> {
     require_raster(Component::Image)?;
     const MAX_BYTES: u64 = 256 * 1024 * 1024;
     let mut bytes = Vec::new();
