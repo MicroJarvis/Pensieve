@@ -1,5 +1,6 @@
 """#126 local synthetic wizard replay. Python 3.11+, no solver or training."""
 import argparse
+from collections import Counter
 import csv
 import hashlib
 import io
@@ -14,6 +15,7 @@ from recheck_colmap import (ROOT, IMG, MASK, PHOTO, PTS, expected, fixture, pack
                             patch, require, strict_object)
 
 BIG = 2**64 - 17
+THEMES = {"Light": 248, "Dark": 27}
 
 
 def tables(outlier):
@@ -71,12 +73,82 @@ def capture(out, cpu_only):
     if cpu_only:
         return
     # The harness-free target owns the macOS main thread and launches Studio.
-    log = out / "studio.log"
-    with log.open("wb") as f:
-        result = subprocess.run([*cargo, "--test", "metal"], cwd=ROOT, timeout=240,
-                                env={**env, "PENSIEVE_METAL": "handoff"},
-                                stdout=f, stderr=subprocess.STDOUT)
-    require(result.returncode == 0, f"failed Studio handoff, see {log}")
+    for theme in THEMES:
+        log = out / f"studio-{theme}.log"
+        with log.open("wb") as f:
+            result = subprocess.run([*cargo, "--test", "metal"], cwd=ROOT, timeout=240,
+                                    env={**env, "PENSIEVE_METAL": "handoff",
+                                         "PENSIEVE_THEME_126": theme},
+                                    stdout=f, stderr=subprocess.STDOUT)
+        require(result.returncode == 0, f"failed Studio handoff, see {log}")
+
+
+def luminance(rgb):
+    def linear(x):
+        x /= 255
+        return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055)**2.4
+    return sum(linear(x)*k for x, k in zip(rgb[:3], (0.2126, 0.7152, 0.0722), strict=True))
+
+
+def contrast(pixels, panel):
+    # egui-wgpu returns premultiplied gamma-space RGBA. Compare the modal
+    # background with the 99th percentile of contrast, not an isolated outlier.
+    counts = Counter(pixels)
+    bg = counts.most_common(1)[0][0]
+
+    def ratio(a, b):
+        lo, hi = sorted((luminance(a), luminance(b)))
+        return (hi+0.05)/(lo+0.05)
+
+    def over(pixel):
+        return [min(255, x + panel * (1-pixel[3]/255)) for x in pixel[:3]]
+
+    target = math.ceil(0.99 * counts.total())
+    for fg, count in sorted(counts.items(), key=lambda pair: ratio(pair[0], bg)):
+        target -= count
+        if target <= 0:
+            return bg, fg, ratio(fg, bg), ratio(over(fg), over(bg))
+
+
+def check_labels(lines):
+    def rectangle(prefix):
+        line, = [s for s in lines if s.startswith(prefix)]
+        left, top, right, bottom = map(float, line.removeprefix(prefix).split())
+        require(all(math.isfinite(v) for v in (left, top, right, bottom)) and
+                left < right and top < bottom, "invalid overview bounds")
+        return left, top, right, bottom
+
+    x0, y0, x1, y1 = rectangle("map ")
+    boxes = []
+    for name in ["42", "7", "99", "33"]:
+        x, y, r, b = rectangle(f"label {name} ")
+        require(x0 <= x and y0 <= y and r <= x1 and b <= y1, f"clipped label {name}")
+        require(all(r < l or x > right or b < t or y > bottom
+                    for l, t, right, bottom in boxes), f"overlapping label {name}")
+        boxes.append((x, y, r, b))
+
+
+def check_window(out, theme, panel):
+    lines = (out / f"studio-{theme}.log").read_text().splitlines()
+    expected = [f"handoff step={i} viewport={str(i in (0, 6, 15)).lower()} "
+                f"receipt={str(i == 14).lower()}" for i in range(16)]
+    require([s for s in lines if s.startswith("handoff ")] == expected and
+            lines.count("PASS Studio handoff") == 1, "missing Studio window replay")
+    check_labels(lines)
+    require(lines.count("overview disjoint_visible=true residual=true") == 1,
+            "missing residual or clipped/overlapping camera labels")
+    for name in ["training", "mask", "camera", "receipt"]:
+        row, = [s.split() for s in lines if s.startswith(f"crop {name} ")]
+        raw = (out / f"{theme}-{name}.rgba").read_bytes()
+        width, height = map(int, row[2:4])
+        w, h = map(int, row[4].removeprefix("root=").split("x"))
+        x, y = (int(s.split("=")[1]) for s in row[6:8])
+        require(len(raw) == 4 * width * height and 0 <= x < x + width <= w and
+                0 <= y < y + height <= h, "incomplete root crop")
+        bg, fg, direct, blended = contrast(zip(*[iter(raw)]*4, strict=True), panel)
+        print(f"{theme} {name} bg={bg} fg={fg} RGB={direct:.3f} composite={blended:.3f}")
+        require(all(abs(c-panel) <= 2 for c in bg[:3]) and min(raw[3::4]) == 255 and
+                min(direct, blended) >= 4.5, f"poor contrast: {theme} {name}")
 
 
 def check_test(log, test):
@@ -96,11 +168,8 @@ def check_probes(out, cpu_only):
     require(ui.count("paint sparse=") == 1 and ui.count("clicked Send to local receiver") == 2,
             "missing paint or panel replay")
     if not cpu_only:
-        lines = (out / "studio.log").read_text().splitlines()
-        expected = [f"handoff step={i} viewport={str(i in (0, 3, 11)).lower()} "
-                    f"receipt={str(i == 10).lower()}" for i in range(12)]
-        require([s for s in lines if s.startswith("handoff ")] == expected and
-                lines.count("PASS Studio handoff") == 1, "missing Studio window replay")
+        for theme, panel in THEMES.items():
+            check_window(out, theme, panel)
 
 
 def references(out):

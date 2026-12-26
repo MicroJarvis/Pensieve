@@ -15,7 +15,10 @@ const RECEIPT: &str = "Received review 1 · synthetic-122 · 4 images · no trai
 
 struct Host {
     studio: Studio,
-    path: String,
+    root: std::path::PathBuf,
+    theme: egui::Theme,
+    shot: Option<(&'static str, egui::Rect, f32)>,
+    started: std::time::Instant,
     step: usize,
     delay: usize,
     events: Vec<Event>,
@@ -35,9 +38,47 @@ impl Host {
         }
     }
 
+    fn capture(&mut self, ui: &egui::Ui, name: &'static str, rect: egui::Rect) {
+        self.shot = Some((name, rect, ui.ctx().pixels_per_point()));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+    }
+
+    // Capture only the requested label. Keep the premultiplied root RGBA bytes.
+    fn save(&mut self, image: &egui::ColorImage) {
+        let (name, r, scale) = self.shot.take().unwrap();
+        let [w, h] = image.size;
+        let x = (r.left() * scale).floor() as usize..(r.right() * scale).ceil() as usize;
+        let y = (r.top() * scale).floor() as usize..(r.bottom() * scale).ceil() as usize;
+        assert!(x.end <= w && y.end <= h && !x.is_empty() && !y.is_empty());
+        let mut bytes = Vec::new();
+        for row in y.clone() {
+            for col in x.clone() {
+                bytes.extend(image.pixels[row * w + col].to_array());
+            }
+        }
+        eprintln!(
+            "crop {name} {} {} root={w}x{h} scale={scale} x={} y={}",
+            x.len(),
+            y.len(),
+            x.start,
+            y.start
+        );
+        std::fs::write(
+            self.root.join(format!("{:?}-{name}.rgba", self.theme)),
+            bytes,
+        )
+        .unwrap();
+    }
+
     fn advance(&mut self, ui: &egui::Ui) -> Result<(), &'static str> {
+        if ui.visuals().dark_mode != (self.theme == egui::Theme::Dark) {
+            return Err("wrong theme");
+        }
         let mut labels = vec![];
         let mut viewport = false;
+        let mut overview = None;
+        let mut residual = false;
         ui.ctx().graphics(|g| {
             for entry in g
                 .get(ui.layer_id())
@@ -51,6 +92,17 @@ impl Host {
                             labels.push((t.galley.text().to_owned(), r));
                         }
                     }
+                    Shape::Rect(r)
+                        if r.fill == egui::Color32::from_gray(22) && r.rect.height() == 130. =>
+                    {
+                        overview = Some(r.rect.intersect(entry.clip_rect));
+                    }
+                    Shape::LineSegment { points, stroke }
+                        if stroke.color == egui::Color32::LIGHT_RED
+                            && points[0].distance(points[1]) > 100. =>
+                    {
+                        residual = true
+                    }
                     Shape::Callback(_) => viewport = true,
                     _ => {}
                 }
@@ -58,9 +110,9 @@ impl Host {
         });
         let find = |name| labels.iter().find(|(s, _)| s == name).map(|(_, r)| *r);
         let button = |name| find(name).map(|r| r.center()).ok_or(name);
-        let idle = matches!(self.step, 0 | 3 | 11);
+        let idle = matches!(self.step, 0 | 6 | 15);
         if idle != viewport || idle != find(ENTRY).is_some() || self.studio.load.is_some() {
-            return Err(if self.step == 1 || self.step == 4 {
+            return Err(if self.step == 1 || self.step == 7 {
                 "Studio entry did not open"
             } else {
                 "unexpected Studio viewport"
@@ -70,35 +122,84 @@ impl Host {
             return Err("missing wizard");
         }
         match self.step {
-            0 | 3 => self.click(button(ENTRY)?),
-            1 | 4 => {
+            0 | 6 => self.click(button(ENTRY)?),
+            1 | 7 => {
                 button(FRONT)?;
+                if self.step == 1 {
+                    let hint = find("Project fixtures only · local receiver · training disabled")
+                        .ok_or("training disabled")?;
+                    self.capture(ui, "training", hint);
+                }
                 self.click(button(TABLES)?);
             }
-            2 => {
-                button(FOLDER)?;
-                self.click(button("Cancel")?);
-            }
-            5 => {
+            2 | 8 => {
                 let label = find(FOLDER).ok_or(FOLDER)?;
                 self.click(label.left_bottom() + egui::vec2(12., 14.));
             }
-            6 => self.events.push(Event::Text(self.path.clone())),
-            7 => self.click(button("Inspect")?),
-            8 => {
-                button("! Image 7")?;
+            3 | 9 => {
+                let dir = if self.step == 3 {
+                    "bad-mask"
+                } else {
+                    "outlier"
+                };
+                self.events
+                    .push(Event::Text(self.root.join(dir).display().to_string()));
+            }
+            4 | 10 => self.click(button("Inspect")?),
+            5 => {
+                let error =
+                    find("Inspection blocked · Unreviewed").ok_or("bad Mask not rejected")?;
+                if find("Confirm this review").is_some() {
+                    return Err("bad Mask confirmation enabled");
+                }
+                self.capture(ui, "mask", error);
+                self.click(button("Cancel")?);
+            }
+            11 => {
                 button("! Image 33")?;
+                self.click(button("! Image 7")?);
+            }
+            12 => {
+                let (_, camera) = labels
+                    .iter()
+                    .find(|(name, _)| name.contains("camera 20 · OPENCV"))
+                    .ok_or("wrong camera")?;
+                let map = overview.ok_or("missing overview")?;
+                eprintln!(
+                    "map {} {} {} {}",
+                    map.left(),
+                    map.top(),
+                    map.right(),
+                    map.bottom()
+                );
+                let mut boxes = Vec::new();
+                for id in ["42", "7", "99", "33"] {
+                    let r = find(id).ok_or("missing camera label")?;
+                    eprintln!(
+                        "label {id} {} {} {} {}",
+                        r.left(),
+                        r.top(),
+                        r.right(),
+                        r.bottom()
+                    );
+                    boxes.push(r);
+                }
+                let visible = boxes.iter().enumerate().all(|(i, r)| {
+                    map.contains_rect(*r) && boxes[..i].iter().all(|b| !b.intersects(*r))
+                });
+                eprintln!("overview disjoint_visible={visible} residual={residual}");
+                self.capture(ui, "camera", *camera);
                 self.click(button("Confirm this review")?);
             }
-            9 => self.click(button("Send to local receiver")?),
-            10 => {
-                button(RECEIPT)?;
+            13 => self.click(button("Send to local receiver")?),
+            14 => {
+                self.capture(ui, "receipt", find(RECEIPT).ok_or(RECEIPT)?);
                 if find("Send to local receiver").is_some() {
                     return Err("receipt replay enabled");
                 }
                 self.click(button("Cancel")?);
             }
-            11 => {
+            15 => {
                 self.done.store(true, SeqCst);
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -117,23 +218,42 @@ impl Host {
 
 impl eframe::App for Host {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        self.delay = self.delay.saturating_sub(1);
-        input.events.clear();
+        for event in input.events.drain(..) {
+            if let Event::Screenshot {
+                viewport_id, image, ..
+            } = event
+            {
+                assert_eq!(viewport_id, egui::ViewportId::ROOT);
+                self.save(&image);
+            }
+        }
         input.dropped_files.clear();
-        input.events.append(&mut self.events);
+        if self.shot.is_none() {
+            self.delay = self.delay.saturating_sub(1);
+            input.events.append(&mut self.events);
+        }
         self.studio.raw_input_hook(ctx, input);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.step == 0 && ui.visuals().dark_mode != (self.theme == egui::Theme::Dark) {
+            ui.ctx().set_theme(self.theme);
+        }
         self.studio.ui(ui, frame);
         if self.done.load(SeqCst) {
             return;
         }
-        if self.step == 0 {
-            ui.ctx().set_zoom_factor(0.65);
+        if self.started.elapsed().as_secs() > 30 {
+            eprintln!("handoff failed timeout step={}", self.step);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.step == 0 && ui.max_rect().height() < 800. {
+            ui.ctx().set_zoom_factor(0.75);
         }
         ui.ctx().request_repaint();
         if self.delay == 0
+            && self.shot.is_none()
             && !ui.ctx().will_discard()
             && let Err(problem) = self.advance(ui)
         {
@@ -145,16 +265,22 @@ impl eframe::App for Host {
 
 pub fn run() -> eframe::Result {
     let (owner, _) = setup("positive");
-    let path =
-        std::path::PathBuf::from(std::env::var_os("PENSIEVE_REPLAY_126").unwrap()).join("outlier");
+    let root = std::path::PathBuf::from(std::env::var_os("PENSIEVE_REPLAY_126").unwrap());
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([800., 700.]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([960., 831.]),
         ..Default::default()
     };
     let done = Arc::new(AtomicBool::default());
     app::launch(options, owner, |studio| Host {
         studio,
-        path: path.display().to_string(),
+        root,
+        theme: match std::env::var("PENSIEVE_THEME_126").unwrap().as_str() {
+            "Light" => egui::Theme::Light,
+            "Dark" => egui::Theme::Dark,
+            _ => panic!("expected Light or Dark"),
+        },
+        shot: None,
+        started: std::time::Instant::now(),
         step: 0,
         delay: 5,
         events: vec![],

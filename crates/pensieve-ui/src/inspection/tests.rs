@@ -129,6 +129,8 @@ fn check_drawing(output: &FullOutput) {
     // X spans [-3, 0.625], Z spans [-0.25, 5]. Height limits the scale.
     let world = |x: f32, z: f32| map.center() + vec2(x + 1.1875, 2.375 - z) * (80. / 5.25);
     let near = |a: Pos2, b: Pos2| a.distance(b) < 0.01;
+    let mut labels = vec![];
+    let mut leaders = vec![];
     let mut white = vec![];
     let mut cameras = vec![];
     let mut ring = vec![];
@@ -136,6 +138,17 @@ fn check_drawing(output: &FullOutput) {
     let mut red = vec![];
     for s in shapes {
         match &s.shape {
+            Shape::Text(t) if map.contains(t.visual_bounding_rect().center()) => {
+                let r = t.visual_bounding_rect();
+                assert!(map.contains_rect(r) && s.clip_rect.contains_rect(r));
+                assert!(labels.iter().all(|(_, b): &(u64, Rect)| !b.intersects(r)));
+                labels.push((t.galley.text().parse::<u64>().unwrap(), r));
+            }
+            Shape::LineSegment { points, stroke }
+                if map.contains(points[0]) && stroke.width == 1. =>
+            {
+                leaders.push((*points, stroke.color));
+            }
             Shape::Circle(c) if map.contains(c.center) && s.clip_rect.contains(c.center) => {
                 if c.stroke.color == Color32::YELLOW && c.radius == 6. {
                     ring.push(c.center);
@@ -169,6 +182,8 @@ fn check_drawing(output: &FullOutput) {
     }
     assert_eq!(ring.len(), 1);
     assert!(near(ring[0], world(0., -0.25)), "image 7 selection");
+    assert_eq!(labels.len(), 4);
+    assert_eq!(leaders.len(), 4);
     assert_eq!(cameras.len(), 4);
     assert_eq!(arrows.len(), 12);
     let blue = Color32::LIGHT_BLUE;
@@ -182,6 +197,11 @@ fn check_drawing(output: &FullOutput) {
     .into_iter()
     .enumerate()
     {
+        let id = [42, 7, 99, 33][i];
+        let (_, label) = labels.iter().find(|(n, _)| *n == id).unwrap();
+        assert!(leaders.iter().any(|([from, to], tint)| near(*from, origin)
+            && *tint == color
+            && label.distance_to_pos(*to) < 5.));
         let ([a, b], stroke) = arrows[3 * i];
         assert_eq!((cameras[i].1, stroke), (color, color));
         assert!(near(cameras[i].0, origin) && near(a, origin) && near(b, origin + direction));

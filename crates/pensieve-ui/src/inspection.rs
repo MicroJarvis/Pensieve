@@ -36,6 +36,9 @@ impl ReconstructionPanel {
 
     /// Return false on cancel so the host can close the panel.
     pub fn show(&mut self, ui: &mut Ui) -> bool {
+        // The native root clears to translucent charcoal even in light mode.
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0., ui.visuals().panel_fill);
         let mut close = false;
         ui.horizontal(|ui| {
             ui.heading("Reconstruction");
@@ -46,7 +49,7 @@ impl ReconstructionPanel {
             return false;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.weak("Project fixtures only · local receiver · training disabled");
+            ui.label("Project fixtures only · local receiver · training disabled");
             ui.horizontal_wrapped(|ui| {
                 let previous = self.source;
                 ui.selectable_value(
@@ -218,8 +221,13 @@ fn draw(ui: &mut Ui, data: &Inspection, index: usize, texture: &mut Option<Textu
     ui.label(format!(
         "Ring = measured · dot = projected · ! = no tracks, failed projection or > {WARNING_PX} px"
     ));
+    let warning = if ui.visuals().dark_mode {
+        Color32::LIGHT_RED
+    } else {
+        Color32::from_rgb(155, 32, 32)
+    };
     if view.tracks.is_empty() {
-        ui.colored_label(Color32::LIGHT_RED, "No tracked points");
+        ui.colored_label(warning, "No tracked points");
     }
     for track in &view.tracks {
         let error = match track.projected {
@@ -231,14 +239,16 @@ fn draw(ui: &mut Ui, data: &Inspection, index: usize, texture: &mut Option<Textu
             track.point, track.keypoint
         );
         if track.warning() {
-            ui.colored_label(Color32::LIGHT_RED, label);
+            ui.colored_label(warning, label);
         } else {
             ui.label(label);
         }
     }
     ui.label("World X / Z · cameras and forward axes · sparse points");
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 130.), egui::Sense::hover());
-    overview(ui, rect, data, index);
+    egui::ScrollArea::horizontal().show(ui, |ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(width.max(160.), 130.), egui::Sense::hover());
+        overview(ui, rect, data, index);
+    });
 }
 
 fn overview(ui: &Ui, rect: Rect, data: &Inspection, selected: usize) {
@@ -273,13 +283,38 @@ fn overview(ui: &Ui, rect: Rect, data: &Inspection, selected: usize) {
         if selected == i {
             painter.circle_stroke(center, 6., (1., Color32::YELLOW));
         }
-        painter.text(
-            center + vec2(6., 2.),
-            egui::Align2::LEFT_TOP,
-            v.image.to_string(),
-            egui::FontId::monospace(11.),
-            color,
-        );
+    }
+
+    // The admitted fixtures have three or four views. Split by X, then order
+    // each side by height so leaders from nearby centers do not cross.
+    let mut labels: Vec<_> = data.views().iter().map(|v| (pos(v.center), v)).collect();
+    labels.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    let mid = labels.len() / 2;
+    let (left, right) = labels.split_at_mut(mid);
+    for (side, group) in [(-1., left), (1., right)] {
+        group.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        let mut top = rect.top() + 12.;
+        let mut bottom = rect.bottom() - 12. - 18. * group.len().saturating_sub(1) as f32;
+        for (center, view) in group {
+            let color = if view.warning() {
+                Color32::LIGHT_RED
+            } else {
+                Color32::LIGHT_BLUE
+            };
+            let y = center.y.clamp(top, bottom);
+            top = y + 18.;
+            bottom += 18.;
+            let x = rect.center().x + side * 56.;
+            let label = painter.text(
+                pos2(x, y),
+                egui::Align2::CENTER_CENTER,
+                view.image.to_string(),
+                egui::FontId::monospace(11.),
+                color,
+            );
+            let end = label.center() - vec2(side * (label.width() / 2. + 2.), 0.);
+            painter.line_segment([*center, end], (1., color));
+        }
     }
 }
 
