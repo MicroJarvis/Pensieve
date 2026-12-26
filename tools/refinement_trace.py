@@ -11,7 +11,7 @@ CONTROLS = {
     "split": "InvalidSplit", "prune": "Deletion", "row": "MissingRow", "parent": "InvalidParent",
     "swap": "InvalidIdentity", "id": "DuplicateId", "target": "DuplicateTarget",
     "order": "Reorder", "before": "Version", "after": "Version", "asset": "Version",
-    "update": "InvalidRole", "reverse": "ReverseMap", "parameter": "Parameters",
+    "child-as-survivor": "InvalidRole", "update": "InvalidRole", "reverse": "ReverseMap", "parameter": "Parameters",
     "child": "Parameters", "source": "InvalidSource",
 }
 

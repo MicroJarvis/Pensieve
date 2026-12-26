@@ -92,6 +92,9 @@ fn controls(trace: &Refinement) {
     reject("before", Error::Version, |e| e.before.data += 1);
     reject("after", Error::Version, |e| e.after.topology -= 1);
     reject("asset", Error::Version, |e| e.after.asset += 1);
+    reject("child-as-survivor", Error::InvalidRole, |e| {
+        e.rows[2].role = Role::Survivor
+    });
     reject("update", Error::InvalidRole, |e| {
         e.rows[1].role = Role::Survivor
     });
