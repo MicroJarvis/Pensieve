@@ -16,6 +16,7 @@ from check_deps import ROOT, require
 from loopmap_npz import samples
 from recheck_colmap import build
 from test_recheck_loopmap import boundary_controls, controls, scene_controls, verify
+from test_loopmap_research import cancellation_control, quality_controls
 
 # Deliberately inserted out of order. Capture order is lexicographic, not numeric.
 PHOTOS = {"图 3.png": ((48, 27), (30, 40, 255)),
@@ -150,12 +151,13 @@ def capture(out, probe, label):
 
 def main():
     require(len(sys.argv) == 1, "only fresh synthetic controls")
-    parent = ROOT / "target/125"
+    parent = ROOT / "target/125/R2"
     parent.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="geometry-", dir=parent))
     print(out, flush=True)
     (out / "empty").mkdir()
-    probe = build(out, "tools/loopmap_probe.rs", ("glam", "serde", "serde_json"))
+    probe = build(out, "tools/loopmap_probe.rs", ("glam", "serde", "serde_json"),
+                  flags=("--cfg", "loopmap_controls"))
     labels = ("original rescaled missing extra wrong-type wrong-shape empty truncated order duplicate "
               "renamed photos steps nan zero untracked focal bounds skew reflection last-row reference "
               "no-tracks single repeat reused orphan mismatch shift wrong-depth zero-baseline "
@@ -167,7 +169,10 @@ def main():
     controls(records)
     scene_controls()
     boundary_controls(out, (out / "original/scene.npz").read_bytes(), probe)
-    print(f"PASS #125 synthetic geometry only, NumPy {np.__version__}, 2 valid, {len(labels)-2} rejected", out)
+    quality_controls(out, probe)
+    cancellation_control(out)
+    print(f"PASS #125 synthetic geometry only, NumPy {np.__version__}, 2 valid, {len(labels)-2} rejected,"
+          " 12 boundary cases, interrupted publication and CLI cancellation", out)
 
 
 if __name__ == "__main__":

@@ -157,14 +157,18 @@ def boundary_controls(root, payload, probe):
     info = dict(job=job.name, pins=guard.PINS, frames=guard.FRAMES, matches=guard.MATCHES,
                 argv=guard.command(job, work), env=guard.environment(work))
 
-    def frame(record):
+    def frame(record, body=payload):
         header = json.dumps(record).encode()
-        return (f"{len(header)} {sha256(header).hexdigest()} {sha256(payload).hexdigest()}\n".encode()
-                + header + payload)
+        return (f"{len(header)} {sha256(header).hexdigest()} {sha256(body).hexdigest()} "
+                f"{sha256(header + body).hexdigest()}\n".encode() + header + body)
 
     raw = frame(info)
     require(bound(raw, job)[1] == payload, "bound control")
     denied("job mismatch", bound, raw, root / ("job-" + "2"*32))
+    # Graft a different job's payload together with its matching output digest.
+    foreign = frame(info | {"job": "job-" + "3"*32}, payload + b"other")
+    graft = raw.replace(raw.split()[2], foreign.split()[2], 1) + b"other"
+    denied("digest mismatch", bound, graft, job)
     denied("digest mismatch", bound, raw[:-1] + b"\x01", job)
     denied("digest mismatch", bound, raw.replace(b"job-", b"bad-", 1), job)
     for key, value in (("pins", guard.PINS | {"checkpoint": "x"}), ("frames", "x"), ("matches", "x")):
@@ -187,7 +191,7 @@ def boundary_controls(root, payload, probe):
         denied(error, samples, data, PHOTOS, MATCHES, 32)
     result = subprocess.run([probe, "personal", root], input=bytes(32), capture_output=True, timeout=5)
     require((result.returncode, result.stdout, result.stderr) == (2, b"", b"format\n"), "unbound Rust format")
-    print("PASS fingerprint, job, model, input, output, protocol, NPZ limits and unbound format controls")
+    print("checked fingerprint, job, model, input, output, protocol, NPZ limits and unbound format controls")
 
 
 def scene_controls():
@@ -239,4 +243,4 @@ def scene_controls():
     _, u, v = matches[0][0]
     depth[0, v, u] *= 2
     reject("depth lookup", audit, matches, data, report)
-    print("PASS fixed plan, 580 visible samples, 464 held-out projections, scale, occlusion and tampering")
+    print("checked fixed plan, 580 visible samples, 464 held-out projections, scale, occlusion and tampering")

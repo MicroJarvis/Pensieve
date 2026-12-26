@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ from recheck_colmap import build
 
 guard = SimpleNamespace(**runpy.run_path(str(ROOT / "crates/pensieve-application/src/external/loopmap.py")))
 
-PRIVATE = ROOT / "target/125/private"
+PRIVATE = ROOT / "target/125/R2/private"
 TARGET = "aarch64-apple-darwin"
 
 
@@ -46,14 +47,16 @@ def driver(out):
 
 def bound(raw, job):
     header, data = raw.split(b"\n", 1)
-    length, launch_hash, output_hash = header.decode("ascii").split()
+    length, launch_hash, output_hash, pair_hash = header.decode("ascii").split()
     n = int(length)
     require(0 < n <= 32768 and 0 < len(data)-n <= 20*1024**2, "invalid length")
     info, payload = data[:n], data[n:]
-    require(sha256(info).hexdigest() == launch_hash and sha256(payload).hexdigest() == output_hash,
+    require(sha256(info).hexdigest() == launch_hash and sha256(payload).hexdigest() == output_hash
+            and sha256(data).hexdigest() == pair_hash,
             "digest mismatch")
     record = json.loads(info, object_pairs_hook=unique)
-    require(record["job"] == job.name and record["pins"] == guard.PINS
+    require(record.keys() == {"job", "pins", "frames", "matches", "env", "argv"}
+            and record["job"] == job.name and record["pins"] == guard.PINS
             and record["frames"] == guard.FRAMES and record["matches"] == guard.MATCHES, "job mismatch")
     work = Path(record["env"]["HOME"])
     require(record["argv"] == guard.command(job, work) and record["env"] == guard.environment(work)
@@ -61,17 +64,63 @@ def bound(raw, job):
     return info, payload
 
 
+def launch(command, job, local):
+    """Keep the owner pipe open until completion. EOF cancels the #121 token."""
+    read_fd, write_fd = os.pipe()
+    child = None
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as owner, \
+            (job / "process.log").open("xb") as log:
+        try:
+            require(len(local) == 32 and owner.write(local) == 32, "owner permission")
+            child = subprocess.Popen(command, cwd=job, stdin=reader, stdout=subprocess.PIPE,
+                                     stderr=log, start_new_session=True)
+            output, _ = child.communicate()
+        finally:
+            owner.close()
+            if child is not None and child.poll() is None:
+                # Preserve the supervisor so it can reap the separate solver
+                # group and drop its private workspace even on Ctrl-C.
+                child.communicate()
+    require(child.returncode == 0, "private job failed, inspect local process log")
+    return output
+
+
+def cli(action):
+    def interrupt(*_):
+        # A second terminal signal must not interrupt supervisor cleanup.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        action()
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
 def main():
-    require(len(sys.argv) == 2 and sys.argv[1] == "--personal-offline", "explicit scope required")
     os.umask(0o077)
+    if sys.argv[1:] == ["--cancel-control"]:
+        # Built-in test fixture only, no path, credentials or model.
+        from test_loopmap_research import cancellation_fixture
+        job, command = cancellation_fixture()
+        print(job, flush=True)
+        launch(command, job, bytes(32))
+        raise ValueError("expected user cancellation")
+    require(sys.argv[1:] == ["--personal-offline"], "explicit scope required")
     authority = PRIVATE / "authority"
     require(PRIVATE.resolve() == PRIVATE and PRIVATE.stat().st_mode & 0o077 == 0, "private root")
     guard.owner(authority)
     local = authority.read_bytes()
     research_review("invoke", local)
     research_review("format", local)
+    require(not subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT), "dirty source")
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT)
     job = PRIVATE / ("job-" + secrets.token_hex(16))
     job.mkdir(mode=0o700)
+    (job / "revision.txt").write_bytes(revision)
     frames, matches = prepare(job)
     truth(matches)
     guard.preflight(job, guard.inventory())
@@ -79,16 +128,14 @@ def main():
     launcher = driver(job)
     probe = build(job, "tools/loopmap_probe.rs", ("glam", "serde", "serde_json"))
     print("private preflight passed", flush=True)
-    with (job / "process.log").open("xb") as log:
-        run = subprocess.run([launcher, job], cwd=job, input=local, stdout=subprocess.PIPE, stderr=log)
-    require(run.returncode == 0, "private job failed, inspect local process log")
+    raw = launch([launcher, job], job, local)
     research_review("format", local)
     guard.owner(authority)
     guard.inputs(job)
-    info, payload = bound(run.stdout, job)
+    info, payload = bound(raw, job)
     (job / "launch.json").write_bytes(info)
     (job / "scene.npz").write_bytes(payload)
-    (job / "receipt").write_bytes(run.stdout.split(b"\n", 1)[0])
+    (job / "receipt").write_bytes(raw.split(b"\n", 1)[0])
     print("same-job receipt verified", flush=True)
     photos = {f"{i:03d}.png": ((384, 256), frame) for i, frame in enumerate(frames)}
     request, data = decode(payload, photos, matches, 384)
@@ -126,7 +173,16 @@ print("offline, readonly, confined, CPU", torch.__version__, numpy.__version__, 
                 and (work / "ok").is_file(), "isolation failed")
 
 
-def validate(job, request, probe, data, matches):
+def publish(job, payload):
+    # No visible partial manifest and no silent replacement of an old result.
+    with tempfile.NamedTemporaryFile(dir=job, prefix=".candidate-") as stage:
+        require(stage.write(payload) == len(payload), "short candidate write")
+        stage.flush()
+        os.fsync(stage.fileno())
+        os.link(stage.name, job / "normalized.json")
+
+
+def validate(job, request, probe, data, matches, *, control=False):
     # Independent inverse using a general linear solve, without the Rust
     # quaternion conversion. Retain every destination, excluding self hits.
     report, errors, distances = [], [], []
@@ -148,18 +204,27 @@ def validate(job, request, probe, data, matches):
                    p95=float(np.percentile(errors, 95)), maximum=max(errors), relative=max(distances))
     (job / "independent.json").write_text(json.dumps([metrics, report], allow_nan=False))
     (job / "diagnosis.json").write_text(json.dumps(audit(matches, data, report), allow_nan=False))
-    print(json.dumps(metrics, allow_nan=False), flush=True)
-    local = (PRIVATE / "authority").read_bytes()
-    run = subprocess.run([probe, "personal", job], cwd=job, env={"PATH": ""},
+    if not control:
+        print(json.dumps(metrics, allow_nan=False), flush=True)
+    local = b"" if control else (PRIVATE / "authority").read_bytes()
+    mode = "research-control" if control else "personal"
+    run = subprocess.run([probe, mode, job], cwd=job, env={"PATH": ""},
                          input=local + json.dumps(request, allow_nan=False).encode(),
                          capture_output=True, timeout=30)
     (job / "conversion.log").write_bytes(run.stderr)
-    require(metrics["median"] <= 3 and metrics["p95"] <= 8 and max(errors) <= 12
-            and max(distances) <= .25, "independent quality rejection")
+    failed = [key for key, limit in (("median", 3), ("p95", 8), ("maximum", 12), ("relative", .25))
+              if metrics[key] > limit]
+    verdict = dict(failed=failed, rust_exit=run.returncode, rust_bytes=len(run.stdout))
+    (job / "verdict.json").write_text(json.dumps(verdict))
+    require(not failed, "independent quality rejection: " + ", ".join(failed))
     require(run.returncode == 0 and not run.stderr, "Rust conversion rejected")
     manifest = json.loads(run.stdout, object_pairs_hook=unique)
-    require(manifest["version"] == 1 and manifest["source"] == "LoopMap"
-            and manifest["source_version"] == "loopmap-infer-1.0.0/551a64e4ec9ec6f1b6e22516589888ed719cee05/cpu/steps-8"
+    source_version = ("synthetic-125/loopmap-infer-1.0.0/steps-8" if control else
+                      "loopmap-infer-1.0.0/551a64e4ec9ec6f1b6e22516589888ed719cee05/cpu/steps-8")
+    require(manifest.keys() == {"version", "source", "source_version", "world_frame", "scale",
+                                "images", "cameras", "frames", "points"}
+            and type(manifest["version"]) is int and manifest["version"] == 1 and manifest["source"] == "LoopMap"
+            and manifest["source_version"] == source_version
             and manifest["world_frame"] == "RightHandedXRightYDownZForward"
             and manifest["scale"] == "Unknown", "provenance")
     for i, (view, camera, frame, image) in enumerate(zip(request["views"], manifest["cameras"],
@@ -175,7 +240,8 @@ def validate(job, request, probe, data, matches):
         rotation = [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
                     [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
                     [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
-        require(np.allclose(np.column_stack((rotation, pose["translation"])),
+        require(abs(w*w+x*x+y*y+z*z-1) <= 1e-8
+                and np.allclose(np.column_stack((rotation, pose["translation"])),
                             np.linalg.inv(view["camera_to_world"])[:3], rtol=0, atol=1e-5), "pose")
     for i, (track, point) in enumerate(zip(request["tracks"], manifest["points"], strict=True)):
         rms = np.sqrt(sum(e*e for e in errors[4*i:4*i+4])/5)
@@ -184,9 +250,10 @@ def validate(job, request, probe, data, matches):
         for j, (sample, obs) in enumerate(zip(track, point["observations"], strict=True)):
             require(obs == dict(image_id=j+1, keypoint_index=i)
                     and manifest["images"][j]["keypoints"][i] == [p+.5 for p in sample["pixel"]], "links")
-    (job / "normalized.json").write_bytes(run.stdout)
-    print("PASS private conversion and independent cross-view checks")
+    publish(job, run.stdout)
+    if not control:
+        print("PASS private conversion and independent cross-view checks")
 
 
 if __name__ == "__main__":
-    main()
+    cli(main)

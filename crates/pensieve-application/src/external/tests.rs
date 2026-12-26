@@ -14,6 +14,40 @@ use std::time::Instant;
 const SCRIPT: &[u8] = include_bytes!("fixture.pl");
 const INPUT: &[u8] = include_bytes!("../../../pensieve-reconstruction/src/fixture.json");
 
+#[cfg(target_os = "macos")]
+#[path = "owner.rs"]
+mod owner;
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "driven through the #125 Python CLI with a live stdin pipe"]
+fn loopmap_owner_disconnect() {
+    let (key, token) = owner::receive().unwrap();
+    assert_eq!(key, [0; 32]);
+    let mut job = Fixture::new("isolated-cancel", true).job();
+    job.timeout = Duration::from_secs(15);
+    let mut events = Vec::new();
+    let mut output = None;
+    let error = run(Some(&job), &token, |event| {
+        if let Event::Log { text, .. } = &event {
+            if let Some(path) = text.strip_prefix("output=") {
+                output = Some(PathBuf::from(path));
+            }
+            if text.starts_with("tree=") {
+                eprintln!("{text}");
+            }
+        }
+        events.push(event);
+    })
+    .unwrap_err();
+    assert_eq!(error.problem, Problem::Cancelled);
+    assert_eq!(error.stage, Stage::Run);
+    assert_reaped(&events);
+    assert!(!output.unwrap().parent().unwrap().parent().unwrap().exists());
+    assert!(!events.contains(&Event::Progress(100)));
+    eprintln!("owner cancelled, process group absent, workspace absent");
+}
+
 // Only the executable we create in a fresh private directory can be resolved.
 // No public fixture selector, Cargo feature, PATH entry or caller-supplied script.
 pub(super) struct Fixture {

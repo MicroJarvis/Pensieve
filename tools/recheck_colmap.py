@@ -203,13 +203,13 @@ def verify(records, big):
                     "wrong reverse links")
 
 
-def build(out, source="tools/colmap_probe.rs", extra=()):
+def build(out, source="tools/colmap_probe.rs", extra=(), *, flags=()):
     log = subprocess.check_output(["cargo", "build", "--offline", "--locked", "-p", "pensieve-io",
                                    "--message-format=json"], cwd=ROOT)
     (out / "build.jsonl").write_bytes(log)
     rows = list(map(json.loads, log.splitlines()))
     probe = out / "probe"
-    args = ["rustc", "--edition=2024", "-Dwarnings", source, "-o", probe]
+    args = ["rustc", "--edition=2024", "-Dwarnings", *flags, source, "-o", probe]
     for directory in sorted({Path(f).parent for row in rows for f in row.get("filenames", [])}):
         require(directory.resolve(strict=True).is_relative_to(ROOT / "target/debug"), "unexpected library")
         args.extend(["-L", f"dependency={directory}"])

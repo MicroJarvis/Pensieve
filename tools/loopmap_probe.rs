@@ -91,8 +91,9 @@ fn convert(
     input: Input,
     root: &Path,
     policy: ScalePolicy,
-    research: bool,
+    mode: &str,
 ) -> Result<Reconstruction, String> {
+    let research = matches!(mode, "personal" | "research-control");
     let Input {
         grid,
         views,
@@ -116,7 +117,7 @@ fn convert(
     let mut result = Manifest {
         version: VERSION,
         source: Source::LoopMap,
-        source_version: if research {
+        source_version: if mode == "personal" {
             "loopmap-infer-1.0.0/551a64e4ec9ec6f1b6e22516589888ed719cee05/cpu/steps-8".into()
         } else {
             "synthetic-125/loopmap-infer-1.0.0/steps-8".into()
@@ -246,6 +247,10 @@ fn run() -> Result<Vec<u8>, String> {
             ScalePolicy::AllowUnknown
         }
         Some("synthetic") => ScalePolicy::AllowUnknown,
+        // Only compiled in the synthetic test binary. It always emits
+        // synthetic provenance, including when using the research limits.
+        #[cfg(loopmap_controls)]
+        Some("research-control") => ScalePolicy::AllowUnknown,
         Some("metric") => ScalePolicy::RequireMetric,
         _ => {
             admission::authorize(Component::LoopMap, Action::Format)
@@ -255,7 +260,7 @@ fn run() -> Result<Vec<u8>, String> {
     };
     let root = args.get(2).ok_or("missing root")?;
     let input = serde_json::from_reader(stdin.take(1024 * 1024)).map_err(|e| e.to_string())?;
-    convert(input, Path::new(root), policy, mode == Some("personal"))?
+    convert(input, Path::new(root), policy, mode.ok_or("missing mode")?)?
         .to_json()
         .map_err(|e| e.to_string())
 }
