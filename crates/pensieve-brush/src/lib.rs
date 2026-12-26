@@ -120,3 +120,6 @@ pub use ply::BrushPly;
 
 mod viewer;
 pub use viewer::BrushViewer;
+
+mod dataset;
+pub use dataset::BrushLoader;

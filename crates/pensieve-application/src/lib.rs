@@ -2,6 +2,7 @@
 
 use pensieve_core::{Cancellation, Config, Error};
 
+pub mod dataset;
 pub mod external;
 pub mod headless;
 pub mod loading;

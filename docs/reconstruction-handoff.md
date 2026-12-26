@@ -11,7 +11,7 @@ python3 -B tools/recheck_colmap.py
 cargo test --workspace --lib --offline --locked --target aarch64-apple-darwin -- handoff:: colmap::tests point_links --nocapture --test-threads=1
 ```
 
-第一条命令输出独立目录。第二条用该目录重算四份证据和 94 个篡改负控，并核对固定坏输入、拒收清单和运行日志。首轮证据保留原格式，使用对应版本 `4369330f` 的脚本复验。完整回归沿用 [#122 末尾的串行命令](colmap-import.md#复验)，Git 树差异起点用 `d7f99dc62d474fec7479633180b14e4e65e9754a`。事项 173 仅限既定本机合成验证，`lpips_loss_weight=0.0`。默认构建禁入训练依赖和已知权重，含权重产物禁止外发、打包、安装和再分发。
+第一条命令输出独立目录。第二条用该目录重算四份证据和 94 个篡改负控，并核对固定坏输入、拒收清单和运行日志。首轮证据保留原格式，使用对应版本 `4369330f` 的脚本复验。完整回归沿用 [#122 末尾的串行命令](colmap-import.md#复验)，Git 树差异起点用 `85dddb62463f81c0593ebac16be224915ce83275`。事项 173 仅限既定本机合成验证，`lpips_loss_weight=0.0`。默认构建禁入训练依赖和已知权重，含权重产物禁止外发、打包、安装和再分发。
 
 ## 在 Studio 中检查
 
