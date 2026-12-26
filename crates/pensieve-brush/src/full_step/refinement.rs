@@ -47,7 +47,7 @@ fn tag(model: &mut Splats) -> Result<(), RefineError> {
 fn untag(model: Splats, limit: usize) -> Result<(Splats, Vec<usize>), RefineError> {
     let data = checked(&model.sh_coeffs.val(), StepError::NonFiniteParameter)?;
     let mut sources = Vec::new();
-    for row in data.chunks_exact(27) {
+    for row in data.as_chunks::<27>().0 {
         let id = row[12] as usize;
         if id == 0 || id > limit || row[12..].iter().any(|&x| x != id as f32) {
             return Err(RefineError::Trace);
