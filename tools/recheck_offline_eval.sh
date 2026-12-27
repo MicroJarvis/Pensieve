@@ -36,6 +36,10 @@ record release-metal cargo test --offline --locked --release -p pensieve-applica
 # An empty platform-gated test target must never count as a Metal pass.
 for mode in debug release; do
     record "$mode-coverage" grep -F 'test shared_metal_session_rejects_stale_declaration_and_preserves_state ... ok' "$out/$mode-metal/output"
+    for field in session data asset; do
+        record "$mode-$field" grep -F "transfer=$field rejected=SnapshotChanged same_source=ok identical_archive=false" "$out/$mode-metal/output"
+    done
+    record "$mode-engine" grep -F 'EngineWorker direct published=Some(ModelRevision(3)) render=ok' "$out/$mode-metal/output"
 done
 record debug-workspace cargo test --offline --locked --workspace --all-targets
 record release-workspace cargo test --offline --locked --workspace --all-targets --release

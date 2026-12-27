@@ -2,27 +2,33 @@
 #![cfg(target_os = "macos")]
 
 use pensieve_application::{
-    ConfigPatch, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession, TrainingWorker,
+    ConfigPatch, EngineWorker, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
+    TrainingWorker,
     dataset::Dataset,
     loading::Load,
     offline_eval::{
-        BrushHeldOutRenderer, EvaluationConfig, EvaluationError, EvaluationModel, HeldOutRenderer,
-        Metric, ModelSnapshot, RenderedFrame, evaluate,
+        BrushHeldOutRenderer, EvaluationArchive, EvaluationConfig, EvaluationError,
+        EvaluationModel, EvaluationRun, HeldOutRenderer, Metric, ModelSnapshot, RenderedFrame,
+        evaluate,
     },
 };
 use pensieve_brush::{BrushPly, BrushViewer};
 use pensieve_core::Cancellation;
-use pensieve_engine::{ModelRevision, PackedGaussians};
+use pensieve_engine::{
+    CommittedModel, DeviceId, DevicePort, Engine, EngineError, FrameId, ModelRevision, Operation,
+    PackedGaussians, RenderEngine, RenderRequest, TrainingEngine, TrainingSample,
+    refinement::Version,
+};
 use pensieve_gpu::{Gpu, Source};
 use pensieve_io::dataset::View;
 use pensieve_reconstruction::{
     Calibration, Camera, CameraId, Frame, Image, ImageId, Manifest, Raster, Reconstruction, Scale,
     ScalePolicy, VERSION, WorldFrame, WorldToCamera,
 };
-use pensieve_scene::{AssetId, AssetPoints, camera::ClipPlanes};
+use pensieve_scene::{AssetId, AssetPoints, PointVersion, camera::ClipPlanes};
 use std::{cell::Cell, io::Write, path::Path, time::Duration};
 
-const ASSET: AssetId = AssetId(134);
+const ASSET: AssetId = AssetId(1);
 
 fn splat(x: f32) -> PackedGaussians {
     PackedGaussians::from_parts(
@@ -116,11 +122,19 @@ fn publish(root: &Path, viewer: &BrushViewer, gpu: &Gpu, model: &PackedGaussians
         }
     }
     drop(file);
-    let version = Load::start(viewer.assets(gpu), ASSET, path, BrushPly, Duration::ZERO)
+    for asset in [ASSET, AssetId(2)] {
+        let version = Load::start(
+            viewer.assets(gpu),
+            asset,
+            path.clone(),
+            BrushPly,
+            Duration::ZERO,
+        )
         .unwrap()
         .wait()
         .unwrap();
-    assert_eq!(version.asset, ASSET);
+        assert_eq!(version.asset, asset);
+    }
 }
 
 fn dataset(root: &Path) -> Dataset {
@@ -227,17 +241,27 @@ fn bits(p: &PackedGaussians) -> Vec<u32> {
         .collect()
 }
 
-fn session_at_77(x: f32) -> TrainingSession<Worker> {
+fn worker(asset: AssetId, x: f32, extra: bool) -> Worker {
+    let mut points = AssetPoints::fresh(asset, splat(x)).unwrap();
+    if extra {
+        points
+            .replace_parameters(points.version(), points.parameters().clone())
+            .unwrap();
+    }
+    Worker {
+        points,
+        samples: 0,
+        updates: 0,
+    }
+}
+
+fn session_at_77(asset: AssetId, x: f32, extra: bool) -> TrainingSession<Worker> {
     let mut session = TrainingSession::new(
         TrainingConfig {
             max_steps: 100,
             ..Default::default()
         },
-        Worker {
-            points: AssetPoints::fresh(ASSET, splat(x)).unwrap(),
-            samples: 0,
-            updates: 0,
-        },
+        worker(asset, x, extra),
     )
     .unwrap();
     session.start().unwrap();
@@ -246,6 +270,245 @@ fn session_at_77(x: f32) -> TrainingSession<Worker> {
         session.run_step().unwrap();
     }
     session
+}
+
+fn archive_bytes(
+    run: &EvaluationRun,
+    config: &EvaluationConfig,
+    session_id: u64,
+    version: PointVersion,
+) -> Vec<u8> {
+    let archive = run.archive(
+        config.clone(),
+        vec!["offline".into()],
+        0,
+        Default::default(),
+    );
+    let bytes = serde_json::to_vec(&archive).unwrap();
+    let decoded: EvaluationArchive = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(decoded.schema, 2);
+    for snapshot in [
+        &run.snapshot_before,
+        &run.snapshot_after,
+        &decoded.snapshot_before,
+        &decoded.snapshot_after,
+    ] {
+        assert_eq!(snapshot.session_id, Some(session_id));
+        assert_eq!(snapshot.point_version, Some(version));
+    }
+    eprintln!("source archive {}", String::from_utf8_lossy(&bytes));
+    bytes
+}
+
+fn check_sources(
+    viewer: &BrushViewer,
+    gpu: &Gpu,
+    original: &TrainingSession<Worker>,
+    views: &[View],
+    config: &EvaluationConfig,
+    matched: &EvaluationRun,
+) {
+    let expected = original.evaluation_snapshot().unwrap();
+    let version = PointVersion {
+        asset: ASSET,
+        topology: 4,
+        data: 13,
+    };
+    let original_bytes = archive_bytes(matched, config, original.session_id(), version);
+
+    // Use real sessions and two distinct GPU assets with identical FP32 bits.
+    // Also isolate each changed version field by keeping the session ID fixed.
+    for (case, asset, extra) in [
+        ("session", ASSET, false),
+        ("data", ASSET, true),
+        ("asset", AssetId(2), false),
+    ] {
+        let other = session_at_77(asset, 0., extra);
+        let own = other.evaluation_snapshot().unwrap();
+        let other_version = PointVersion {
+            asset,
+            data: if extra { 14 } else { 13 },
+            ..version
+        };
+        assert_ne!(other.session_id(), original.session_id());
+        assert_eq!(
+            own,
+            ModelSnapshot {
+                session_id: Some(other.session_id()),
+                point_version: Some(other_version),
+                ..expected.clone()
+            }
+        );
+        assert_eq!(
+            bits(other.evaluation_points().unwrap().parameters()),
+            bits(original.evaluation_points().unwrap().parameters())
+        );
+        assert!(matches!(
+            BrushHeldOutRenderer::from_session(viewer, gpu, &other, expected.clone()),
+            Err(EvaluationError::SnapshotChanged)
+        ));
+        if other_version != version {
+            let wrong_version = ModelSnapshot {
+                session_id: own.session_id,
+                ..expected.clone()
+            };
+            assert!(matches!(
+                BrushHeldOutRenderer::from_session(viewer, gpu, &other, wrong_version),
+                Err(EvaluationError::SnapshotChanged)
+            ));
+        }
+        let mut renderer =
+            BrushHeldOutRenderer::from_session(viewer, gpu, &other, own.clone()).unwrap();
+        let run = evaluate(config, views, &mut renderer, &Cancellation::default()).unwrap();
+        assert_eq!(run.frames, matched.frames);
+        assert_eq!(run.summary, matched.summary);
+        let bytes = archive_bytes(&run, config, other.session_id(), other_version);
+        assert_ne!(bytes, original_bytes);
+        assert_eq!(other.evaluation_snapshot().unwrap(), own);
+        assert_eq!(original.evaluation_snapshot().unwrap(), expected);
+        eprintln!(
+            "transfer={case} rejected=SnapshotChanged same_source=ok identical_archive=false"
+        );
+    }
+
+    for invalid in [
+        ModelSnapshot {
+            session_id: None,
+            ..expected.clone()
+        },
+        ModelSnapshot {
+            point_version: None,
+            ..expected.clone()
+        },
+        ModelSnapshot {
+            point_version: Some(PointVersion {
+                topology: 5,
+                ..version
+            }),
+            ..expected.clone()
+        },
+    ] {
+        assert!(matches!(
+            BrushHeldOutRenderer::from_session(viewer, gpu, original, invalid),
+            Err(EvaluationError::SnapshotChanged)
+        ));
+    }
+
+    // A standalone import has its own namespace and starts at version 0.
+    let standalone =
+        ModelSnapshot::for_revision(ModelRevision(0), expected.parameter_digest.clone());
+    let renderer = BrushHeldOutRenderer::new(viewer, gpu, ASSET, standalone);
+    let import = renderer.checked_snapshot().unwrap();
+    assert_eq!(import.session_id, None);
+    assert_eq!(
+        import.point_version,
+        Some(PointVersion {
+            asset: ASSET,
+            topology: 0,
+            data: 0
+        })
+    );
+    assert!(matches!(
+        BrushHeldOutRenderer::from_session(viewer, gpu, original, import),
+        Err(EvaluationError::SnapshotChanged)
+    ));
+}
+
+// Exercise the public EngineWorker, including the absence of a published
+// model and a backend publishing a different revision from the completed step.
+struct Backend {
+    worker: Worker,
+    published: Option<ModelRevision>,
+}
+
+impl DevicePort for Backend {
+    fn device(&self) -> Result<DeviceId, EngineError> {
+        Err(EngineError::Unavailable(Operation::Device))
+    }
+}
+impl RenderEngine for Backend {
+    fn render(&mut self, _: RenderRequest) -> Result<FrameId, EngineError> {
+        Err(EngineError::Unavailable(Operation::Render))
+    }
+}
+impl TrainingEngine for Backend {
+    fn train_step(&mut self, _: TrainingSample) -> Result<ModelRevision, EngineError> {
+        let outcome = self.worker.step(TrainingConfig::default()).unwrap();
+        Ok(outcome.revision.unwrap())
+    }
+
+    fn committed_model(&self) -> Option<CommittedModel<'_>> {
+        let version = self.worker.points.version();
+        Some(CommittedModel {
+            revision: self.published?,
+            version: Version {
+                asset: version.asset.0,
+                topology: version.topology,
+                data: version.data,
+            },
+            optimizer_generation: self.worker.updates,
+            parameters: self.worker.points.parameters(),
+        })
+    }
+}
+
+fn check_engine_worker(
+    viewer: &BrushViewer,
+    gpu: &Gpu,
+    config: &EvaluationConfig,
+    views: &[View],
+    matched: &EvaluationRun,
+) {
+    for published in [None, Some(ModelRevision(2)), Some(ModelRevision(3))] {
+        let engine = Engine::new(Backend {
+            worker: worker(ASSET, 0., false),
+            published,
+        });
+        let mut session: TrainingSession<EngineWorker> = TrainingSession::from_engine(
+            TrainingConfig {
+                max_steps: 100,
+                ..Default::default()
+            },
+            engine,
+        )
+        .unwrap();
+        session.start().unwrap();
+        for _ in 0..77 {
+            session.run_step().unwrap();
+        }
+        let expected = ModelSnapshot {
+            session_id: Some(session.session_id()),
+            ..matched.snapshot_before.clone()
+        };
+        let result = BrushHeldOutRenderer::from_session(viewer, gpu, &session, expected.clone());
+        if published == Some(ModelRevision(3)) {
+            let model = session.evaluation_model().unwrap();
+            assert_eq!(model.revision, ModelRevision(3));
+            assert_eq!(
+                bits(model.parameters),
+                bits(gpu.asset_store().get(ASSET).unwrap().points().parameters())
+            );
+            let mut renderer = result.unwrap();
+            let run = evaluate(config, views, &mut renderer, &Cancellation::default()).unwrap();
+            assert_eq!(run.frames, matched.frames);
+            assert_eq!(run.snapshot_before, expected);
+            assert_eq!(run.snapshot_after, expected);
+            assert_eq!(session.evaluation_snapshot().unwrap(), expected);
+            eprintln!("EngineWorker direct published={published:?} render=ok");
+        } else {
+            assert!(matches!(result, Err(EvaluationError::SnapshotChanged)));
+            assert!(matches!(
+                session.evaluation_model(),
+                Err(EvaluationError::SnapshotChanged)
+            ));
+            assert!(matches!(
+                session.evaluation_snapshot(),
+                Err(EvaluationError::SnapshotChanged)
+            ));
+            eprintln!("EngineWorker direct published={published:?} rejected=SnapshotChanged");
+        }
+        assert_eq!(session.completed_steps(), 77);
+    }
 }
 
 #[test]
@@ -258,7 +521,7 @@ fn shared_metal_session_rejects_stale_declaration_and_preserves_state() {
     let root = tempfile::tempdir().unwrap();
     let dataset = dataset(root.path());
     assert!(dataset.training_ids().eq([ImageId(1)]));
-    let mut session = session_at_77(0.);
+    let mut session = session_at_77(ASSET, 0., false);
     let pending = session.dispatch_step().unwrap();
     session
         .update(ConfigPatch::new().with("opacity_rate", 0.75))
@@ -351,6 +614,8 @@ fn shared_metal_session_rejects_stale_declaration_and_preserves_state() {
                 assert_ne!(run.frames[0].1, run.frames[1].1);
                 assert!(run.frames[0].1.rgb.iter().flatten().any(|v| *v > 0.));
                 eprintln!("Brush summary={:?}", run.summary);
+                check_sources(&viewer, &gpu, &session, pair, &config, &run);
+                check_engine_worker(&viewer, &gpu, &config, pair, &run);
             }
         }
         let after = state();
@@ -360,7 +625,7 @@ fn shared_metal_session_rejects_stale_declaration_and_preserves_state() {
 
     // Same asset ID and all four counters, but the actual session rows
     // differ from the published Metal model even with a truthful digest.
-    let other = session_at_77(0.5);
+    let other = session_at_77(ASSET, 0.5, false);
     let mismatch = other.evaluation_snapshot().unwrap();
     assert_ne!(mismatch.parameter_digest, current.parameter_digest);
     assert!(matches!(

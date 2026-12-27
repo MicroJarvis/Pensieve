@@ -4,13 +4,20 @@
 //! model snapshot before and after each run, and the evaluator rejects a run
 //! when that identity changes. Rendered frames are compared with the authored
 //! [`View`] raster at the view's calibrated dimensions.
+//!
+//! Schema 2 records the session ID and full source point version in both
+//! snapshots. Schema 1 archives can still be read, but cannot authorize a
+//! session render. A standalone PLY has an import version and no session.
+//! [`crate::EngineWorker`] uses [`pensieve_engine::TrainingEngine::committed_model`]
+//! and rejects missing or stale backend rows with [`EvaluationError::SnapshotChanged`].
 
 mod brush;
-pub use brush::{BrushHeldOutRenderer, EvaluationModel};
+pub use brush::{BrushHeldOutRenderer, EvaluationModel, EvaluationSource};
 
 use pensieve_core::Cancellation;
 use pensieve_engine::ModelRevision;
 use pensieve_io::dataset::View;
+use pensieve_scene::PointVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, fs, io, path::Path};
@@ -155,6 +162,13 @@ impl EvaluationConfig {
 /// is only an expectation, never evidence of what Brush rendered.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelSnapshot {
+    /// Absent for standalone assets and legacy archives.
+    #[serde(default)]
+    pub session_id: Option<u64>,
+    /// The worker's version for a session, the import version for an asset.
+    /// Legacy archives and renderers without a point model have no version.
+    #[serde(default)]
+    pub point_version: Option<PointVersion>,
     pub revision: u64,
     pub training_step: u64,
     pub optimizer_generation: u64,
@@ -165,6 +179,8 @@ pub struct ModelSnapshot {
 impl ModelSnapshot {
     pub fn for_revision(revision: ModelRevision, parameter_digest: impl Into<String>) -> Self {
         Self {
+            session_id: None,
+            point_version: None,
             revision: revision.0,
             training_step: 0,
             optimizer_generation: 0,
@@ -237,7 +253,7 @@ pub struct EvaluationArchive {
 }
 
 impl EvaluationArchive {
-    pub const SCHEMA: u32 = 1;
+    pub const SCHEMA: u32 = 2;
 
     pub fn write_json(&self, path: &Path) -> Result<(), EvaluationError> {
         self.validate()?;

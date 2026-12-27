@@ -1,11 +1,11 @@
 //! Bind the session's last committed worker step to the exact model drawn by Brush.
 use super::{EvaluationError, HeldOutRenderer, ModelSnapshot, RenderedFrame};
-use crate::{TrainingSession, TrainingWorker};
+use crate::{EngineWorker, TrainingSession, TrainingWorker};
 use pensieve_brush::BrushViewer;
-use pensieve_engine::{ModelRevision, PackedGaussians};
+use pensieve_engine::{CommittedModel, ModelRevision, PackedGaussians, refinement::Version};
 use pensieve_gpu::Gpu;
 use pensieve_io::dataset::View;
-use pensieve_scene::{AssetId, AssetPoints};
+use pensieve_scene::{AssetId, AssetPoints, PointVersion};
 use pensieve_viewport::ModelRequest;
 use sha2::{Digest, Sha256};
 
@@ -14,6 +14,37 @@ use sha2::{Digest, Sha256};
 pub trait EvaluationModel: TrainingWorker {
     fn points(&self) -> &AssetPoints;
     fn optimizer_generation(&self) -> u64;
+}
+
+/// Adapter for workers with scene rows and engines with an optional
+/// read-only model port. The session supplies the committed revision.
+pub trait EvaluationSource: TrainingWorker {
+    fn model_at(&self, revision: ModelRevision) -> Option<CommittedModel<'_>>;
+}
+
+impl<W: EvaluationModel> EvaluationSource for W {
+    fn model_at(&self, revision: ModelRevision) -> Option<CommittedModel<'_>> {
+        let points = self.points();
+        let version = points.version();
+        Some(CommittedModel {
+            revision,
+            version: Version {
+                asset: version.asset.0,
+                topology: version.topology,
+                data: version.data,
+            },
+            optimizer_generation: self.optimizer_generation(),
+            parameters: points.parameters(),
+        })
+    }
+}
+
+impl EvaluationSource for EngineWorker {
+    fn model_at(&self, revision: ModelRevision) -> Option<CommittedModel<'_>> {
+        self.engine()
+            .committed_model()
+            .filter(|model| model.revision == revision)
+    }
 }
 
 fn digest(model: &PackedGaussians) -> String {
@@ -31,43 +62,69 @@ fn digest(model: &PackedGaussians) -> String {
 // A shared borrow pins the session and prevents the next step or config
 // update for the renderer lifetime. Re-read the model on each observation.
 struct CommittedStep<'a> {
-    worker: &'a dyn EvaluationModel,
+    worker: &'a dyn EvaluationSource,
+    session_id: u64,
     revision: ModelRevision,
     step: u32,
 }
 
-impl CommittedStep<'_> {
-    fn snapshot(&self) -> ModelSnapshot {
-        let points = self.worker.points();
-        ModelSnapshot {
+impl<'a> CommittedStep<'a> {
+    fn model(&self) -> Result<CommittedModel<'a>, EvaluationError> {
+        self.worker
+            .model_at(self.revision)
+            .filter(|model| model.revision == self.revision)
+            .ok_or(EvaluationError::SnapshotChanged)
+    }
+
+    fn snapshot(&self) -> Result<ModelSnapshot, EvaluationError> {
+        let model = self.model()?;
+        Ok(ModelSnapshot {
+            session_id: Some(self.session_id),
+            point_version: Some(PointVersion {
+                asset: AssetId(model.version.asset),
+                topology: model.version.topology,
+                data: model.version.data,
+            }),
             revision: self.revision.0,
             training_step: self.step.into(),
-            optimizer_generation: self.worker.optimizer_generation(),
-            refinement_generation: points.version().topology,
-            parameter_digest: digest(points.parameters()),
-        }
+            optimizer_generation: model.optimizer_generation,
+            refinement_generation: model.version.topology,
+            parameter_digest: digest(model.parameters),
+        })
     }
 }
 
 impl<W: EvaluationModel> TrainingSession<W> {
+    /// The immutable rows to publish to the renderer for this step.
+    pub fn evaluation_points(&self) -> Result<&AssetPoints, EvaluationError> {
+        let (worker, _) = self
+            .committed_worker()
+            .ok_or(EvaluationError::SnapshotChanged)?;
+        Ok(worker.points())
+    }
+}
+
+impl<W: EvaluationSource> TrainingSession<W> {
     fn committed_step(&self) -> Result<CommittedStep<'_>, EvaluationError> {
         let (worker, revision) = self
             .committed_worker()
             .ok_or(EvaluationError::SnapshotChanged)?;
         Ok(CommittedStep {
             worker,
+            session_id: self.session_id(),
             revision,
             step: self.completed_steps(),
         })
     }
 
-    /// The immutable rows to publish to the renderer for this step.
-    pub fn evaluation_points(&self) -> Result<&AssetPoints, EvaluationError> {
-        Ok(self.committed_step()?.worker.points())
+    /// Borrow the rows for publication without advancing the training worker.
+    /// An EngineWorker requires a backend that publishes a matching commit.
+    pub fn evaluation_model(&self) -> Result<CommittedModel<'_>, EvaluationError> {
+        self.committed_step()?.model()
     }
 
     pub fn evaluation_snapshot(&self) -> Result<ModelSnapshot, EvaluationError> {
-        Ok(self.committed_step()?.snapshot())
+        self.committed_step()?.snapshot()
     }
 }
 
@@ -86,8 +143,17 @@ impl<'a> BrushHeldOutRenderer<'a> {
         viewer: &'a BrushViewer,
         gpu: &'a Gpu,
         asset: AssetId,
-        expected: ModelSnapshot,
+        mut expected: ModelSnapshot,
     ) -> Self {
+        // Legacy standalone callers pass the asset separately. A session
+        // expectation must always supply its own full point version.
+        if expected.session_id.is_none() && expected.point_version.is_none() {
+            expected.point_version = Some(PointVersion {
+                asset,
+                topology: 0,
+                data: expected.revision,
+            });
+        }
         Self {
             viewer,
             gpu,
@@ -99,14 +165,14 @@ impl<'a> BrushHeldOutRenderer<'a> {
 
     /// Derive the rendered asset and step from the session. A saved snapshot
     /// may constrain a job queued earlier but cannot supply its identity.
-    pub fn from_session<W: EvaluationModel>(
+    pub fn from_session<W: EvaluationSource>(
         viewer: &'a BrushViewer,
         gpu: &'a Gpu,
         session: &'a TrainingSession<W>,
         expected: ModelSnapshot,
     ) -> Result<Self, EvaluationError> {
         let step = session.committed_step()?;
-        let asset = step.worker.points().version().asset;
+        let asset = AssetId(step.model()?.version.asset);
         let renderer = Self {
             viewer,
             gpu,
@@ -127,18 +193,23 @@ impl<'a> BrushHeldOutRenderer<'a> {
         let points = host.points();
         let resident = digest(points.parameters());
         if let Some(step) = &self.step {
-            let observed = step.snapshot();
-            if step.worker.points().version().asset != self.asset
+            // Importing a PLY starts a fresh storage namespace. The worker
+            // owns the source generations, while the published copy must
+            // match the asset and every parameter byte.
+            let observed = step.snapshot()?;
+            if observed.point_version.map(|v| v.asset) != Some(self.asset)
                 || observed.parameter_digest != resident
             {
                 return Err(EvaluationError::SnapshotChanged);
             }
             Ok(observed)
         } else {
-            Ok(ModelSnapshot::for_revision(
-                ModelRevision(points.version().data),
-                resident,
-            ))
+            let version = points.version();
+            Ok(ModelSnapshot {
+                point_version: Some(version),
+                refinement_generation: version.topology,
+                ..ModelSnapshot::for_revision(ModelRevision(version.data), resident)
+            })
         }
     }
 }
