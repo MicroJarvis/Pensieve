@@ -1,18 +1,20 @@
 //! One photo-to-model job. Both front ends own the registered GPU and choose
 //! what to do with the published version (import into Studio or release).
+mod config;
 mod solver;
 use crate::{
     RunState, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
     offline_eval::{self, BrushHeldOutRenderer, EvaluationConfig, EvaluationSummary, Metric},
     scheduling::TrainingScheduler,
 };
+pub use config::{BatchConfig, JobConfig, read_config};
 use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
 use pensieve_core::Cancellation;
 use pensieve_engine::ModelRevision;
 use pensieve_gpu::{Gpu, Source};
 use pensieve_scene::{AssetId, PointVersion};
 use pensieve_viewport::{Navigation, live::Telemetry};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 pub use solver::{LocalSolver, Solver};
 use std::{
     fs,
@@ -21,43 +23,6 @@ use std::{
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct JobConfig {
-    pub photos: PathBuf,
-    pub output_dir: PathBuf,
-    pub steps: u32,
-    #[serde(default)]
-    pub export_path: Option<PathBuf>,
-    /// An external controller may touch this file to cancel one queue entry.
-    #[serde(default)]
-    pub cancel_file: Option<PathBuf>,
-}
-
-impl JobConfig {
-    pub fn destination(&self) -> PathBuf {
-        self.output_dir.join(
-            self.export_path
-                .as_deref()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("model.ply")),
-        )
-    }
-
-    fn validate(&self) -> Result<TrainingConfig, Error> {
-        let config = TrainingConfig {
-            max_steps: self.steps,
-            ..Default::default()
-        };
-        config.validate().map_err(|e| format!("steps: {e:?}"))?;
-        if self.output_dir.as_os_str().is_empty() || self.photos.as_os_str().is_empty() {
-            return Err("photos and output_dir are required".into());
-        }
-        check_format(&self.destination())?;
-        Ok(config)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -516,13 +481,6 @@ impl Pipeline<'_> {
     }
 }
 
-/// Decode each entry separately so a malformed job cannot reject its siblings.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BatchConfig {
-    pub jobs: Vec<serde_json::Value>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct QueueEntry {
     pub index: usize,
@@ -540,20 +498,21 @@ pub struct QueueReport {
     pub exit_code: u8,
 }
 
-pub fn run_queue(batch: BatchConfig) -> Result<QueueReport, Error> {
+pub fn run_queue(batch: BatchConfig<'_>) -> Result<QueueReport, Error> {
     if batch.jobs.is_empty() {
         return Err("empty batch".into());
     }
     let mut jobs = Vec::new();
     let mut backend = None;
-    for (index, value) in batch.jobs.into_iter().enumerate() {
+    for (index, raw) in batch.jobs.into_iter().enumerate() {
         eprintln!("job {index}");
-        let path = |key: &str| value.get(key).and_then(|s| s.as_str()).map(PathBuf::from);
-        let photos = path("photos");
-        let output_dir = path("output_dir");
+        let mut photos = None;
+        let mut output_dir = None;
         let run = || -> Result<Report, Error> {
-            let config: JobConfig = serde_json::from_value(value)?;
+            let config: JobConfig = serde_json::from_str(raw.get())?;
             config.validate()?;
+            photos = Some(config.photos.clone());
+            output_dir = Some(config.output_dir.clone());
             let (gpu, brush) = backend
                 .get_or_insert_with(|| headless().map_err(|e| e.to_string()))
                 .as_ref()
@@ -640,13 +599,9 @@ mod tests {
 
     #[test]
     fn bad_entries_stay_in_order_without_starting_a_gpu() {
-        let batch = BatchConfig {
-            jobs: vec![
-                json!(null),
-                json!({"photos":"p","output_dir":"o","steps":0}),
-                json!(17),
-            ],
-        };
+        let batch =
+            BatchConfig::parse(br#"{"jobs":[null,{"photos":"p","output_dir":"o","steps":0},17]}"#)
+                .unwrap();
         let report = run_queue(batch).unwrap();
         assert_eq!((report.exit_code, report.failed), (1, 3));
         for (i, entry) in report.jobs.iter().enumerate() {

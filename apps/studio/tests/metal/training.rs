@@ -472,6 +472,9 @@ pub fn pipeline() -> eframe::Result {
                 serde_json::to_vec(report).unwrap(),
             )
             .unwrap();
+            ui.navigate(Some(egui::PointerButton::Primary));
+            ui.navigate(Some(egui::PointerButton::Secondary));
+            ui.navigate(None);
             ui.click("Dismiss");
         } else {
             ui.until(|u| u.labels.keys().any(|t| t.starts_with("Cancelled")));
@@ -483,5 +486,51 @@ pub fn pipeline() -> eframe::Result {
     eprintln!(
         "PASS photos -> Metal live telemetry, pause, resume, stop, cancel, direct viewport orbit, pan and zoom"
     );
+    Ok(())
+}
+
+/// The replay driver supplies a disposable HOME and a synthetic LoopMapper.
+/// Launch a fresh process per case, without mutating the test runner's HOME.
+pub fn pipeline_home() -> eframe::Result {
+    use pensieve_application::pipeline::{JobConfig, Status};
+    use std::{fs, path::PathBuf};
+    let root = PathBuf::from(std::env::var_os("PENSIEVE_PIPELINE_TEST").unwrap());
+    let case = std::env::var("PENSIEVE_DISCOVERY_CASE").unwrap();
+    let path = root.join(format!("studio-{case}.json"));
+    let job: JobConfig = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut ui = setup_replay();
+    ui.size = egui::vec2(690., 440.);
+    ui.draw(vec![]);
+    ui.drop_path(root.join("positional.json"));
+    ui.until(|u| u.labels.keys().any(|s| s.contains("job JSON object")));
+    ui.drop_path(path);
+    ui.click("Solve and train");
+    let error = match case.as_str() {
+        "missing" => Some("~/Projects/loopmap-local"),
+        "invalid" => Some("model.safetensors"),
+        "default" | "explicit" => None,
+        _ => panic!("unknown discovery case"),
+    };
+    if let Some(message) = error {
+        ui.until(|u| {
+            u.labels
+                .keys()
+                .any(|s| s.contains(message) && s.contains("PENSIEVE_LOOPMAP_HOME"))
+        });
+        assert!(!job.output_dir.exists());
+        assert!(ui.studio.result.is_none());
+    } else {
+        ui.until(|u| u.studio.result.is_some() && u.studio.sampled_request.is_some());
+        let result = ui.studio.result.as_ref().unwrap();
+        assert_eq!(result.status, Status::Succeeded);
+        assert_eq!(result.solver, Some("loopmap-local"));
+        assert_eq!(result.export, Some(job.destination()));
+        fs::write(
+            root.join(format!("studio-{case}-result.json")),
+            serde_json::to_vec(result).unwrap(),
+        )
+        .unwrap();
+    }
+    eprintln!("PASS Studio loopmap-local {case} and rejection of positional job");
     Ok(())
 }

@@ -131,12 +131,118 @@ class LoopMapper:
     @classmethod
     def from_checkpoint(cls, path, *, device, accelerate, memory_efficient):
         assert path.is_file() and device == 'cpu' and accelerate == memory_efficient == 'off'
+        print("synthetic install", path.parent)
         return cls()
     def loop(self, paths, *, max_steps, adaptive_stopping):
         assert max_steps == 8 and adaptive_stopping is False and len(paths) == 3
         return SimpleNamespace(primary=SimpleNamespace(
             to_numpy=runpy.run_path({str(Path(__file__).resolve())!r})['dense_arrays']))
 """)
+
+
+def isolation(root, job, invoke):
+    """Keep invalid numbers intact and check ownership of both publications."""
+    rejected = job("rejected", steps=1)
+    photos = rejected["photos"]
+
+    def positional(target):
+        return [photos, target, 1, "cloud.ply", None]
+
+    seq = positional(rejected["output_dir"])
+    for value, name in [(seq, "positional"), (False, "scalar")]:
+        refusal = invoke(name, "run", value, 1)["jobs"][0]
+        assert refusal["stage"] == "config" and "job JSON object" in refusal["reason"]
+        assert refusal["solver"] is None and not (root / "rejected").exists()
+
+    text = json.dumps(rejected)
+    deep = "[" * 135 + "1" + "]" * 135
+    for case, middle in [
+        ("overflow", text.replace('"steps": 1', '"steps": 1e400')),
+        ("deep", deep),
+        ("deep-field", text.replace('"steps": 1', '"steps": ' + deep)),
+        ("wrong-type", json.dumps(dict(rejected, steps="1"))),
+        ("sequence", json.dumps(seq)),
+        ("stolen", json.dumps(positional(str(root / "stolen-after")))),
+        ("duplicate", text.replace('"steps": 1', '"steps": 0, "steps": 1')),
+    ]:
+        first, last = job(case + "-before", steps=2), job(case + "-after", steps=3)
+        raw = '{"jobs":[' + json.dumps(first) + ',' + middle + ',' + json.dumps(last) + ']}'
+        result = invoke(case, "batch", raw, 1)
+        assert (result["succeeded"], result["failed"], result["cancelled"]) == (2, 1, 0)
+        entries = result["jobs"]
+        assert [e["index"] for e in entries] == [0, 1, 2]
+        assert [e["status"] for e in entries] == ["succeeded", "failed", "succeeded"]
+        bad = entries[1]
+        assert bad["reason"] and bad["stage"] == "config" and bad["step"] == 0
+        assert all(bad[k] is None for k in ("solver", "version", "export", "archive"))
+        assert not (root / "rejected").exists()
+        for row, expected in [(entries[0], first), (entries[2], last)]:
+            for key in ("photos", "output_dir"):
+                assert row[key] == expected[key] and row[key]
+            assert row["step"] == expected["steps"] and row["version"]["asset"] == row["index"] + 1
+            folder = Path(expected["output_dir"])
+            assert Path(row["export"]) == folder / "cloud.ply"
+            assert Path(row["archive"]) == folder / "evaluation.json"
+            saved = json.loads(Path(row["archive"]).read_text())["config"]["external"]["job"]
+            assert saved == {**expected, "cancel_file": None}
+            assert len(check_ply(row)) == 450
+        print("PASS isolation", case, "exit=1 steps=2,0,3 final asset=3", bad["reason"])
+
+    prefix = '{"jobs":[' + json.dumps(rejected)
+    for case, raw in [("truncated", prefix), ("trailing", prefix + ']}x'),
+                      ("syntax", prefix + ',{"steps":1e}]}'), ("empty", '{"jobs":[]}'),
+                      ("oversized-count", prefix + ',null' * 4096 + ']}')]:
+        error = invoke(case, "batch", raw, 1)
+        assert error["code"] == "config" and "jobs" not in error and error["message"]
+        assert not (root / "rejected").exists()
+    print("PASS malformed and oversized envelopes rejected before execution")
+
+
+def discovery(root, job, invoke, flags, env, dense_points):
+    # Launch the compiled Metal probe directly to isolate HOME from Cargo.
+    build = subprocess.run(["cargo", "test", "-p", "pensieve-studio", "--test", "metal",
+                            *flags, "--no-run", "--message-format=json-render-diagnostics"],
+                           stdout=subprocess.PIPE, check=True, env=env)
+    metal, = [a["executable"] for a in map(json.loads, build.stdout.splitlines())
+              if a.get("executable") and a["target"]["name"] == "metal"]
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        default = home / "Projects/loopmap-local"
+        explicit = home / "chosen"
+        for case, override, message in [
+            ("missing", None, "~/Projects/loopmap-local"),
+            ("default", None, None),
+            ("invalid", home / "absent", "model.safetensors"),
+            ("explicit", explicit, None),
+        ]:
+            if case == "default":
+                stub_install(default)
+            if case == "explicit":
+                stub_install(explicit)
+            options = dict(HOME=tmp, PENSIEVE_LOOPMAP_SOLVER=None,
+                           PENSIEVE_LOOPMAP_HOME=str(override) if override else None)
+            name = "home-" + case
+            cli = invoke(name, "run", job(name, steps=1), int(bool(message)), **options)["jobs"][0]
+            studio = "studio-" + case
+            (root / f"{studio}.json").write_text(json.dumps(job(studio, steps=1)))
+            child = {k: v for k, v in {**env, **options}.items() if v is not None}
+            probe = subprocess.run([metal], env=dict(child, PENSIEVE_METAL="pipeline-home",
+                                   PENSIEVE_PIPELINE_TEST=str(root), PENSIEVE_DISCOVERY_CASE=case),
+                                   capture_output=True, timeout=120)
+            (root / f"{studio}.stderr").write_bytes(probe.stderr)
+            (root / f"{studio}.stdout").write_bytes(probe.stdout)
+            assert probe.returncode == 0, (case, probe.stderr[-2000:])
+            assert f"PASS Studio loopmap-local {case}".encode() in probe.stderr
+            if message:
+                assert message in cli["reason"] and "PENSIEVE_LOOPMAP_HOME" in cli["reason"]
+                assert not (root / name).exists() and not (root / studio).exists()
+            else:
+                desktop = json.loads((root / f"{studio}-result.json").read_text())
+                for item, run in [(cli, name), (desktop, studio)]:
+                    assert item["solver"] == "loopmap-local" and item["points"] == dense_points
+                    assert f"synthetic install {override or default}" in (root / f"{run}.stderr").read_text()
+                    check_ply(item)
+            print("PASS Studio and CLI loopmap-local", case, "with synthetic installation")
 
 
 def recheck(profile, root):
@@ -147,7 +253,9 @@ def recheck(profile, root):
     studio = dict(config, output_dir=str(root / "studio"))
     (root / "studio.json").write_text(json.dumps(studio))
     flags = ["--locked", "--offline"] + (["--release"] if profile == "release" else [])
-    env = dict(os.environ, PENSIEVE_LOOPMAP_SOLVER=str(root / "solver"))
+    # An injected solver must win even when an installation is also configured.
+    env = dict(os.environ, PENSIEVE_LOOPMAP_SOLVER=str(root / "solver"),
+               PENSIEVE_LOOPMAP_HOME=str(root / "unused-install"))
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "PENSIEVE_METAL"):
         env.pop(key, None)
     subprocess.run(["cargo", "build", "-p", "pensieve-cli", *flags], check=True, env=env)
@@ -161,7 +269,7 @@ def recheck(profile, root):
             args = [command, payload]
         else:
             path = root / f"{name}.json"
-            path.write_text(json.dumps(payload))
+            path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
             args = [command, "--config", path]
         print(name, *args, flush=True)
         child = {k: v for k, v in {**env, **extra}.items() if v is not None}
@@ -169,9 +277,13 @@ def recheck(profile, root):
                                 timeout=120)
         (root / f"{name}.stderr").write_bytes(result.stderr)
         (root / f"{name}.stdout").write_bytes(result.stdout)
+        (root / f"{name}.exit").write_text(str(result.returncode) + "\n")
         assert result.returncode == code, (result.returncode, result.stdout, result.stderr[-1024:])
         assert len(result.stdout.splitlines()) == 1
         data = json.loads(result.stdout)
+        if data.get("code") == "config":
+            assert code == 1 and data["status"] == "error"
+            return data
         assert data["command"] == command
         if command in ("run", "batch"):
             assert data["exit_code"] == code
@@ -212,13 +324,8 @@ def recheck(profile, root):
     def job(name, **options):
         return {**config, "output_dir": str(root / name), **options}
 
-    with tempfile.TemporaryDirectory() as home:
-        stub_install(Path(home))
-        dense = invoke("dense-stub", "run", job("dense", steps=1),
-                       PENSIEVE_LOOPMAP_SOLVER=None, PENSIEVE_LOOPMAP_HOME=home)["jobs"][0]
-        assert dense["solver"] == "loopmap-local" and dense["points"] == dense_points
-        check_ply(dense)
-        print("PASS loopmap-local subprocess with synthetic inference stub")
+    isolation(root, job, invoke)
+    discovery(root, job, invoke, flags, env, dense_points)
     bad = job("bad", photos=str(root / "absent"))
     batch = invoke("batch", "batch", {"jobs": [job("first"), bad, job("last")]}, 1)
     assert [j["index"] for j in batch["jobs"]] == [0, 1, 2]

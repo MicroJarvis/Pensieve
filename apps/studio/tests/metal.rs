@@ -260,6 +260,9 @@ fn main() -> eframe::Result {
     if mode == "handoff" {
         return handoff::run();
     }
+    if mode == "pipeline-home" {
+        return training::pipeline_home();
+    }
     if mode == "pipeline" {
         return training::pipeline();
     }

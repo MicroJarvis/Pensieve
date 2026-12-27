@@ -1,6 +1,6 @@
 //! One JSON line on stdout. Backend tracing is confined to stderr.
 use pensieve_application::headless::{Headless, Shot, ShotError};
-use pensieve_application::pipeline::{BatchConfig, run_queue};
+use pensieve_application::pipeline::{BatchConfig, read_config, run_queue};
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
 
@@ -17,15 +17,13 @@ fn run(args: &[String]) -> Result<Value, Error> {
         if input != "--config" {
             return Err(usage());
         }
-        let bytes = std::fs::read(path).map_err(|e| ("config", format!("{path}: {e}")))?;
-        let decode = |e: serde_json::Error| ("config", format!("{path}: {e}"));
+        let bytes = read_config(Path::new(path)).map_err(|e| ("config", format!("{path}: {e}")))?;
         let batch = if command == "run" {
-            BatchConfig {
-                jobs: vec![serde_json::from_slice(&bytes).map_err(decode)?],
-            }
+            BatchConfig::single(&bytes)
         } else {
-            serde_json::from_slice(&bytes).map_err(decode)?
-        };
+            BatchConfig::parse(&bytes)
+        }
+        .map_err(|e| ("config", format!("{path}: {e}")))?;
         let queue = run_queue(batch).map_err(|e| ("config", e.to_string()))?;
         let mut value = serde_json::to_value(&queue).map_err(|e| ("summary", e.to_string()))?;
         value["schema"] = json!(1);

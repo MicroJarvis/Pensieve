@@ -41,18 +41,21 @@ impl Solver for LocalSolver {
             }
             Command::new(path)
         } else {
-            // #125's private research installation is never auto-selected.
-            // The trusted operator, not a dropped JSON file, selects the solver.
-            let base = std::env::var_os("PENSIEVE_LOOPMAP_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .ok_or("Set PENSIEVE_LOOPMAP_HOME to an authorized loopmap-local installation or PENSIEVE_LOOPMAP_SOLVER to a trusted executable (absolute paths)")?;
+            let base = match std::env::var_os("PENSIEVE_LOOPMAP_HOME") {
+                Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+                Some(_) => return Err("PENSIEVE_LOOPMAP_HOME must be an absolute path".into()),
+                None => std::env::home_dir()
+                    .filter(|home| home.is_absolute())
+                    .map(|home| home.join("Projects/loopmap-local"))
+                    .filter(|path| path.is_dir())
+                    .ok_or("No loopmap-local installation at ~/Projects/loopmap-local. Set PENSIEVE_LOOPMAP_HOME to an authorized installation or PENSIEVE_LOOPMAP_SOLVER to a trusted executable (absolute paths).")?,
+            };
             let python = base.join(".venv/bin/python");
             if !python.is_file()
                 || !base.join("model.safetensors").is_file()
                 || !base.join("repo/loopmap").is_dir()
             {
-                return Err("loopmap-local requires .venv, repo and model.safetensors in PENSIEVE_LOOPMAP_HOME".into());
+                return Err(format!("loopmap-local at {} requires .venv/bin/python, repo/loopmap and model.safetensors. Check PENSIEVE_LOOPMAP_HOME.", base.display()).into());
             }
             let mut cmd = Command::new(python);
             cmd.args(["-I", "-B", "-c", include_str!("loopmap_local.py")])

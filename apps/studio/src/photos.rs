@@ -3,7 +3,9 @@
 use super::{AssetId, Handles, Studio, egui, egui_wgpu};
 use pensieve_application::{
     offline_eval::MetricResult,
-    pipeline::{Control, Error, JobConfig, LocalSolver, Observer, Pipeline, Report, Stage},
+    pipeline::{
+        Control, Error, JobConfig, LocalSolver, Observer, Pipeline, Report, Stage, read_config,
+    },
 };
 use pensieve_core::Cancellation;
 use pensieve_ui::training::TrainingImage;
@@ -174,10 +176,7 @@ impl Workspace {
                 self.output = path.join("pensieve").display().to_string();
             }
         } else {
-            match std::fs::read(path)
-                .map_err(Error::from)
-                .and_then(|v| Ok(serde_json::from_slice::<JobConfig>(&v)?))
-            {
+            match read_config(path).and_then(|v| Ok(serde_json::from_slice::<JobConfig>(&v)?)) {
                 Ok(job) => {
                     self.photos = job.photos.display().to_string();
                     self.output = job.output_dir.display().to_string();
