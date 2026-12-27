@@ -1,6 +1,6 @@
 //! A session previews one instance at a time. Group switches belong to the
 //! session, while each model keeps its own visibility on the live Project.
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use pensieve_gpu::{AssetError, Gpu};
 use pensieve_scene::{GraphError, ObjectId, PointVersion, Project, SceneId, SceneNode};
@@ -11,7 +11,7 @@ const ROOT: SceneNodeId = SceneNodeId(1);
 const IMPORTS: SceneNodeId = SceneNodeId(2);
 
 pub struct Viewer {
-    gpu: Gpu,
+    gpu: Arc<Gpu>,
     active: Option<SceneId>,
     selected: Option<SceneNodeId>,
     preview: Option<SceneNodeId>,
@@ -37,7 +37,7 @@ pub struct AssetInfo<'a> {
 impl Viewer {
     pub fn new(gpu: Gpu) -> Self {
         Self {
-            gpu,
+            gpu: Arc::new(gpu),
             active: None,
             selected: None,
             preview: None,
@@ -48,6 +48,14 @@ impl Viewer {
         &self.gpu
     }
 
+    /// A training worker may render and publish but cannot mutate the scene.
+    pub fn share_gpu(&self) -> Arc<Gpu> {
+        self.gpu.clone()
+    }
+    fn edit(&mut self) -> Result<&mut Gpu, AssetError> {
+        Arc::get_mut(&mut self.gpu)
+            .ok_or_else(|| AssetError::Upload("training still active".into()))
+    }
     pub fn project(&self) -> Option<&Project> {
         self.gpu.scene(self.active?).ok()
     }
@@ -82,7 +90,7 @@ impl Viewer {
                 return Ok(());
             }
             let (id, parent) = self.insertion(project);
-            self.gpu.add_model(scene, id, parent, asset, name)?;
+            self.edit()?.add_model(scene, id, parent, asset, name)?;
             id
         } else {
             let scene = SceneId(asset.0);
@@ -99,7 +107,7 @@ impl Viewer {
                     parent: Some(IMPORTS),
                 },
             )?;
-            self.gpu.add_scene(project)?;
+            self.edit()?.add_scene(project)?;
             self.active = Some(scene);
             id
         };
@@ -122,7 +130,7 @@ impl Viewer {
     pub fn add_group(&mut self) -> Result<(), AssetError> {
         if let Some(scene) = self.active {
             let (id, parent) = self.insertion(self.gpu.scene(scene)?);
-            self.gpu
+            self.edit()?
                 .add_node(scene, id, group(&format!("Group {}", id.0), Some(parent)))?;
             self.select(id)?;
         }
@@ -156,7 +164,7 @@ impl Viewer {
                 let scene = self.active.expect("validated node");
                 let mut state = *self.gpu.scene(scene)?.instance(id)?;
                 state.visible = visible;
-                self.gpu.set_instance(scene, id, state)?;
+                self.edit()?.set_instance(scene, id, state)?;
             }
         }
         Ok(())

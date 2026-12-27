@@ -11,6 +11,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 mod process;
+#[cfg(unix)]
+pub(crate) use process::monitor_solver;
 #[cfg(all(test, unix))]
 mod tests;
 

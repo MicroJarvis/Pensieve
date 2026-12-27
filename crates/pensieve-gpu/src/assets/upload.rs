@@ -223,13 +223,18 @@ impl PendingUpload {
 
     /// Only rows that were actually uploaded can receive IDs and be published.
     pub fn finish(self) -> Result<StagedAsset, AssetError> {
+        self.finish_at(0)
+    }
+
+    /// Preserve the training step in the published point version.
+    pub fn finish_at(self, step: u32) -> Result<StagedAsset, AssetError> {
         if self.model.len() != self.count {
             return Err(AssetError::InvalidSize(self.model.len() as u64));
         }
         if let Storage::Adapter { data, .. } = &*self.buffer {
             data.finish(&self.model)?;
         }
-        let points = AssetPoints::fresh(self.id, self.model).map_err(AssetError::Points)?;
+        let points = AssetPoints::trained(self.id, self.model, step).map_err(AssetError::Points)?;
         Ok(StagedAsset {
             table: self.store.table,
             buffer: self.buffer,

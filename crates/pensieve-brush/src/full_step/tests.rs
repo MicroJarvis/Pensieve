@@ -43,7 +43,7 @@ pub(super) fn inject_parameter(mut model: Splats) -> Splats {
     model
 }
 
-pub(super) fn inject_moment<const D: usize>(mut m: adam::Moments<D>) -> adam::Moments<D> {
+pub(crate) fn inject_moment<const D: usize>(mut m: adam::Moments<D>) -> adam::Moments<D> {
     // The SH variance has just one lane per point.
     if D == 3 && fault("first") {
         m.first = corrupt(&m.first);

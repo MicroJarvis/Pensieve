@@ -14,6 +14,7 @@ struct Replay {
     ctx: egui::Context,
     labels: HashMap<String, Pos2>,
     target: Option<wgpu::Texture>,
+    size: egui::Vec2,
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -27,13 +28,18 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 
 impl Replay {
     fn draw(&mut self, events: Vec<Event>) -> Option<std::sync::Arc<Request>> {
+        self.draw_input(events, vec![])
+    }
+    fn draw_input(
+        &mut self,
+        events: Vec<Event>,
+        dropped_files: Vec<egui::DroppedFileHandle>,
+    ) -> Option<std::sync::Arc<Request>> {
         let mut input = egui::RawInput {
+            dropped_files,
             events,
             focused: true,
-            screen_rect: Some(egui::Rect::from_min_size(
-                Pos2::ZERO,
-                egui::vec2(320., 240.),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
             ..Default::default()
         };
         self.studio.raw_input_hook(&self.ctx, &mut input);
@@ -90,9 +96,14 @@ impl Replay {
         });
         let mut encoder = owner.device().create_command_encoder(&Default::default());
         let mut src = self.target.as_ref().unwrap().as_image_copy();
+        let center = self
+            .studio
+            .sampled
+            .map(|s| s.0.center())
+            .unwrap_or(Pos2::new(self.size.x / 2., self.size.y * 0.7));
         src.origin = Origin3d {
-            x: 128,
-            y: 144,
+            x: center.x as u32 - 32,
+            y: center.y as u32 - 24,
             z: 0,
         };
         encoder.copy_texture_to_buffer(
@@ -154,7 +165,7 @@ impl Replay {
     }
 }
 
-pub fn run() -> eframe::Result {
+fn setup_replay() -> Replay {
     let (owner, _) = setup("training");
     let config = egui_wgpu::WgpuConfiguration {
         wgpu_setup: app::setup(&owner),
@@ -168,16 +179,22 @@ pub fn run() -> eframe::Result {
     ))
     .unwrap();
     let studio = Studio::new(owner, state.renderer.clone()).unwrap();
-    let initial = studio.viewer.gpu().ledger().snapshot().active;
+
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(state);
-    let mut ui = Replay {
+    Replay {
         studio,
         frame,
         ctx: Default::default(),
         labels: Default::default(),
         target: None,
-    };
+        size: egui::vec2(320., 240.),
+    }
+}
+
+pub fn run() -> eframe::Result {
+    let mut ui = setup_replay();
+    let initial = ui.studio.viewer.gpu().ledger().snapshot().active;
     ui.click("Training");
     ui.click("Start");
     if pensieve_brush::capabilities().training.is_err() {
@@ -311,6 +328,160 @@ pub fn run() -> eframe::Result {
     eprintln!(
         "PASS live Metal sessions={session},{} ledger={initial}",
         next.session()
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        panic!("path only")
+    }
+}
+
+impl Replay {
+    fn until(&mut self, ready: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.draw(vec![]);
+            if ready(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timeout {:?}", self.labels);
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
+    fn drop_path(&mut self, path: std::path::PathBuf) {
+        self.draw_input(vec![], vec![std::sync::Arc::new(Dropped(path))]);
+    }
+    fn navigate(&mut self, kind: Option<egui::PointerButton>) {
+        let before = self.studio.sampled_request.unwrap();
+        let old = self.patch();
+        let pos = self.studio.sampled.unwrap().0.center();
+        let events = if let Some(button) = kind {
+            let end = pos + egui::vec2(45., 18.);
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button,
+                modifiers: Default::default(),
+            };
+            vec![
+                Event::PointerMoved(pos),
+                press(pos, true),
+                Event::PointerMoved(end),
+                press(end, false),
+            ]
+        } else {
+            vec![Event::PointerMoved(pos), Event::Zoom(1.2)]
+        };
+        self.draw(events);
+        self.until(|ui| {
+            ui.studio
+                .sampled_request
+                .is_some_and(|r| r.navigation() != before.navigation())
+        });
+        assert_eq!(self.studio.sampled_request.unwrap().asset(), before.asset());
+        assert_ne!(self.patch(), old);
+        eprintln!("verified camera {kind:?} changed request and painted pixels");
+    }
+}
+
+pub fn pipeline() -> eframe::Result {
+    use pensieve_application::pipeline::{JobConfig, Status};
+    use std::{fs, path::PathBuf};
+    let root = PathBuf::from(std::env::var_os("PENSIEVE_PIPELINE_TEST").unwrap());
+    let mut ui = setup_replay();
+    ui.size = egui::vec2(640., 480.);
+    let config: JobConfig =
+        serde_json::from_slice(&fs::read(root.join("studio.json")).unwrap()).unwrap();
+    ui.draw(vec![]);
+    ui.drop_path(config.photos.clone());
+    ui.until(|u| u.labels.contains_key("Solve and train"));
+    assert!(ui.labels.contains_key(&config.photos.display().to_string()));
+    ui.drop_path(root.join("studio.json"));
+    ui.click("Solve and train");
+    ui.until(|u| u.studio.result.is_some() && u.studio.sampled_request.is_some());
+    let result = ui.studio.result.as_ref().unwrap();
+    assert_eq!(result.status, Status::Succeeded);
+    assert_eq!(result.step, config.steps);
+    assert_eq!(result.export, Some(config.destination()));
+    let asset = ui.studio.viewer.selected_asset().unwrap();
+    assert_eq!(Some(asset.version), result.version);
+    assert_eq!(asset.version.data, config.steps as u64);
+    assert_eq!(
+        ui.studio.sampled_request.unwrap().asset(),
+        Some(asset.version.asset)
+    );
+    assert!(ui.studio.load.is_none());
+    for label in ["PSNR ", "SSIM ", "LPIPS unavailable", "Exported "] {
+        assert!(
+            ui.labels.keys().any(|text| text.starts_with(label)),
+            "{:?}",
+            ui.labels
+        );
+    }
+    fs::write(
+        root.join("studio-result.json"),
+        serde_json::to_vec(result).unwrap(),
+    )
+    .unwrap();
+    ui.navigate(Some(egui::PointerButton::Primary));
+    ui.navigate(Some(egui::PointerButton::Secondary));
+    ui.navigate(None);
+    ui.click("Export PLY");
+    assert_eq!(
+        fs::read(config.destination()).unwrap(),
+        fs::read(config.output_dir.join("step-3.ply")).unwrap()
+    );
+    ui.click("Dismiss");
+    for action in ["Stop", "Cancel"] {
+        let mut long = config.clone();
+        long.output_dir = root.join(action);
+        long.steps = 10000;
+        let path = root.join(format!("{action}.json"));
+        fs::write(&path, serde_json::to_vec(&long).unwrap()).unwrap();
+        ui.drop_path(path);
+        ui.click("Solve and train");
+        let initial = ui.wait(|s| s.sample().step >= 1);
+        ui.click("Pause");
+        ui.until(|u| u.labels.contains_key("Paused"));
+        let paused = ui.wait(|s| s.sample().step >= initial.sample().step);
+        ui.click("Resume");
+        let resumed = ui.wait(|s| s.sample().step > paused.sample().step);
+        assert_eq!(resumed.session(), paused.session());
+        assert!(resumed.sample().elapsed > paused.sample().elapsed);
+        ui.click(action);
+        if action == "Stop" {
+            ui.until(|u| u.studio.result.is_some() && u.studio.sampled_request.is_some());
+            let report = ui.studio.result.as_ref().unwrap();
+            assert_eq!(report.status, Status::Stopped);
+            assert!(report.step >= resumed.sample().step && report.step < long.steps);
+            assert_eq!(
+                report.version,
+                Some(ui.studio.viewer.selected_asset().unwrap().version)
+            );
+            assert_eq!(report.version.unwrap().data, report.step as u64);
+            assert!(long.destination().is_file());
+            fs::write(
+                root.join("stop-result.json"),
+                serde_json::to_vec(report).unwrap(),
+            )
+            .unwrap();
+            ui.click("Dismiss");
+        } else {
+            ui.until(|u| u.labels.keys().any(|t| t.starts_with("Cancelled")));
+            assert!(!long.destination().exists());
+            assert!(!long.output_dir.join("evaluation.json").exists());
+            ui.click("Close");
+        }
+    }
+    eprintln!(
+        "PASS photos -> Metal live telemetry, pause, resume, stop, cancel, direct viewport orbit, pan and zoom"
     );
     Ok(())
 }

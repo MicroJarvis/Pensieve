@@ -134,6 +134,7 @@ pub struct BrushHeldOutRenderer<'a> {
     asset: AssetId,
     step: Option<CommittedStep<'a>>,
     expected: ModelSnapshot,
+    terminal: Option<&'a TrainingSession<()>>,
 }
 
 impl<'a> BrushHeldOutRenderer<'a> {
@@ -160,6 +161,7 @@ impl<'a> BrushHeldOutRenderer<'a> {
             asset,
             step: None,
             expected,
+            terminal: None,
         }
     }
 
@@ -179,9 +181,46 @@ impl<'a> BrushHeldOutRenderer<'a> {
             asset,
             step: Some(step),
             expected,
+            terminal: None,
         };
         renderer.checked_snapshot()?;
         Ok(renderer)
+    }
+
+    /// Bind the final optimizer readback to the completed scheduler and
+    /// verify the published copy independently on every snapshot check.
+    pub(crate) fn terminal(
+        viewer: &'a BrushViewer,
+        gpu: &'a Gpu,
+        session: &'a TrainingSession<()>,
+        version: PointVersion,
+        rows: &PackedGaussians,
+    ) -> Result<Self, EvaluationError> {
+        if !matches!(
+            session.state(),
+            crate::RunState::Completed | crate::RunState::Stopped
+        ) || version.data == 0
+            || version.data != u64::from(session.completed_steps())
+        {
+            return Err(EvaluationError::SnapshotChanged);
+        }
+        let expected = ModelSnapshot {
+            session_id: Some(session.session_id()),
+            point_version: Some(version),
+            revision: version.data,
+            training_step: version.data,
+            optimizer_generation: version.data,
+            refinement_generation: version.topology,
+            parameter_digest: digest(rows),
+        };
+        Ok(Self {
+            viewer,
+            gpu,
+            asset: version.asset,
+            step: None,
+            terminal: Some(session),
+            expected,
+        })
     }
 
     fn observe(&self) -> Result<ModelSnapshot, EvaluationError> {
@@ -192,6 +231,19 @@ impl<'a> BrushHeldOutRenderer<'a> {
             .ok_or(EvaluationError::SnapshotChanged)?;
         let points = host.points();
         let resident = digest(points.parameters());
+        if let Some(session) = self.terminal {
+            let version = points.version();
+            let step = u64::from(session.completed_steps());
+            return Ok(ModelSnapshot {
+                session_id: Some(session.session_id()),
+                point_version: Some(version),
+                revision: version.data,
+                training_step: step,
+                optimizer_generation: step,
+                refinement_generation: version.topology,
+                parameter_digest: resident,
+            });
+        }
         if let Some(step) = &self.step {
             // Importing a PLY starts a fresh storage namespace. The worker
             // owns the source generations, while the published copy must

@@ -5900,6 +5900,7 @@ dependencies = [
  "pensieve-ui",
  "pensieve-viewport",
  "pollster 1.0.1",
+ "serde_json",
  "winit",
 ]
 

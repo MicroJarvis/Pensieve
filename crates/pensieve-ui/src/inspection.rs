@@ -82,7 +82,7 @@ impl ReconstructionPanel {
                 }
             });
             ui.label(match self.source {
-                Source::Tool(_) => {
+                Source::PhotoJob | Source::Tool(_) => {
                     "No execution grant. Choose the reviewed fixture or existing tables."
                 }
                 Source::ReviewedFrontend => "Folder containing fixture.json and original PNGs",

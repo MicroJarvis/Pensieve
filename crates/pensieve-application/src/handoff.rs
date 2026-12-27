@@ -1,4 +1,4 @@
-//! One live inspection and one single-use local handoff. No training grant.
+//! Single-use handoff. Only private, same-job photo inspections can enter training.
 use crate::external::{self, Job};
 use pensieve_core::Cancellation;
 use pensieve_io::colmap::{self, Masks};
@@ -17,6 +17,7 @@ pub enum Source {
     #[default]
     ReviewedFrontend,
     LoopMapFixture,
+    PhotoJob,
     Existing,
     Tool(Frontend),
 }
@@ -126,7 +127,7 @@ fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<Strin
         Source::ReviewedFrontend => V1,
         Source::LoopMapFixture => LOOPMAP,
         Source::Existing => TABLES,
-        Source::Tool(_) => return Err(Error::Denied),
+        Source::PhotoJob | Source::Tool(_) => return Err(Error::Denied),
     };
     let mut hash = Sha256::new();
     for name in names {
@@ -154,6 +155,17 @@ fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<Strin
             fs::create_dir_all(out.parent().unwrap()).map_err(input)?;
             fs::write(out, data).map_err(input)?;
         }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn job_digest(root: &Path, model: &Reconstruction) -> Result<String, Error> {
+    let mut hash = Sha256::new();
+    hash.update(model.to_json().map_err(input)?);
+    for image in &model.manifest().images {
+        hash.update(Sha256::digest(
+            fs::read(root.join(&image.original.path)).map_err(input)?,
+        ));
     }
     Ok(format!("{:x}", hash.finalize()))
 }
@@ -225,7 +237,7 @@ impl Wizard {
         let dir = copy.path();
         let digest = fingerprint(&root, source, Some(dir))?;
         let model = match source {
-            Source::Tool(_) => return Err(Error::Denied),
+            Source::PhotoJob | Source::Tool(_) => return Err(Error::Denied),
             Source::ReviewedFrontend => {
                 let bytes = fs::read(dir.join("fixture.json")).map_err(input)?;
                 if candidate.is_some_and(|data| data != bytes) {
@@ -270,6 +282,34 @@ impl Wizard {
                 .map_err(input)?
             }
         };
+        self.install(root, source, digest, model, dir)
+    }
+
+    pub(crate) fn inspect_job(&mut self, root: &Path, model: &Reconstruction) -> Result<(), Error> {
+        self.reset();
+        if model.manifest().source != pensieve_reconstruction::Source::LoopMap
+            || model.manifest().source_version != pensieve_reconstruction::loopmap::LOCAL_VERSION
+        {
+            return Err(Error::Denied);
+        }
+        let digest = job_digest(root, model)?;
+        self.install(
+            root.to_owned(),
+            Source::PhotoJob,
+            digest,
+            model.clone(),
+            root,
+        )
+    }
+
+    fn install(
+        &mut self,
+        root: PathBuf,
+        source: Source,
+        digest: String,
+        model: Reconstruction,
+        dir: &Path,
+    ) -> Result<(), Error> {
         let manifest = model.manifest();
         let mut views = Vec::new();
         let mut pixels = Vec::new();
@@ -329,7 +369,12 @@ impl Wizard {
     fn validate(&mut self, revision: &Revision) -> Result<&mut Inspection, Error> {
         let current = self.current.as_ref().ok_or(Error::Stale)?;
         if !Arc::ptr_eq(&revision.0, &current.revision.0)
-            || fingerprint(&current.root, revision.source(), None).as_deref()
+            || (if revision.source() == Source::PhotoJob {
+                job_digest(&current.root, &current.model)
+            } else {
+                fingerprint(&current.root, revision.source(), None)
+            })
+            .as_deref()
                 != Ok(revision.digest())
             || current.checked.elapsed() >= self.lifetime
         {
@@ -344,8 +389,8 @@ impl Wizard {
         Ok(())
     }
 
-    /// Consume before the callback, including when it unwinds. A training
-    /// request has no permission in either build profile.
+    /// Consume before the callback, including when it unwinds. Fixture reviews
+    /// can never authorize training.
     pub fn deliver(
         &mut self,
         revision: &Revision,
@@ -356,7 +401,12 @@ impl Wizard {
             return Err(Error::Unconfirmed);
         }
         let inspected = self.current.take().unwrap();
-        if purpose != Some(Purpose::LocalFixture) {
+        let expected = if revision.source() == Source::PhotoJob {
+            Purpose::Training
+        } else {
+            Purpose::LocalFixture
+        };
+        if purpose != Some(expected) {
             return Err(Error::Denied);
         }
         receive(&inspected.revision, &inspected.model);

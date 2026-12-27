@@ -112,6 +112,15 @@ impl AssetPoints {
         Self::new(asset, model, masks, 0)
     }
 
+    /// A terminal, fixed-topology training result starts its edit history at
+    /// the committed step. Earlier training steps are not editable versions.
+    pub fn trained(asset: AssetId, model: PackedGaussians, step: u32) -> Result<Self, PointError> {
+        let mut points = Self::fresh(asset, model)?;
+        points.version.data = u64::from(step);
+        points.history[0].version = points.version;
+        Ok(points)
+    }
+
     /// Start a fresh asset with the range 1..=last_issued already retired.
     /// Pass zero for a new namespace. Never recreate a live asset to edit it.
     pub fn new(

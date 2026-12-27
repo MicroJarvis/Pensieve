@@ -82,6 +82,8 @@ fn camera(view: &View, first: bool, grid: UVec2) -> Result<(Calibration, WorldTo
     ))
 }
 
+pub const LOCAL_VERSION: &str = "loopmap-local/job-v1";
+
 pub const VERSION_ID: &str =
     "loopmap-infer-1.0.0/551a64e4ec9ec6f1b6e22516589888ed719cee05/cpu/steps-8";
 
@@ -89,6 +91,9 @@ pub enum Profile<'a> {
     Personal(&'a [u8]),
     SyntheticFiveView,
     SyntheticExact,
+    /// Same-job samples from an explicitly selected local solver. Unlike the
+    /// fixed #125 plan, each track can cover a different subset of cameras.
+    LocalJob,
 }
 
 #[derive(Debug, Serialize)]
@@ -194,11 +199,14 @@ pub struct Prepared {
 }
 
 pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
-    let research = !matches!(profile, Profile::SyntheticExact);
+    let research = matches!(profile, Profile::Personal(_) | Profile::SyntheticFiveView);
+    let local = matches!(profile, Profile::LocalJob);
     if let Profile::Personal(local) = profile {
         admission::research_review(Action::Format, local).map_err(|_| "format")?;
     }
-    if bytes.len() > 1024 * 1024 {
+    let max_bytes = if local { 16 * 1024 * 1024 } else { 1024 * 1024 };
+    let tolerance = if local { 0.01 } else { 0.001 };
+    if bytes.len() > max_bytes {
         return Err("geometry limit".into());
     }
     let input: Input = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -209,6 +217,15 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
     } = input;
     if grid.min_element() == 0 || views.len() < 2 || tracks.is_empty() {
         return Err("empty geometry".into());
+    }
+    if local
+        && (views.len() > 64
+            || views
+                .iter()
+                .enumerate()
+                .any(|(i, v)| v.name != format!("{i:03}.png") || v.size != grid))
+    {
+        return Err("invalid job photo binding".into());
     }
     if research
         && (grid != UVec2::new(384, 256)
@@ -231,7 +248,9 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
     let mut result = Manifest {
         version: VERSION,
         source: Source::LoopMap,
-        source_version: if matches!(profile, Profile::Personal(_)) {
+        source_version: if local {
+            LOCAL_VERSION.into()
+        } else if matches!(profile, Profile::Personal(_)) {
             VERSION_ID.into()
         } else {
             "synthetic-125/loopmap-infer-1.0.0/steps-8".into()
@@ -318,13 +337,13 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
             if !px.is_finite() || !relative.is_finite() || !project(own).is_finite() {
                 return Err("invalid cross-view errors".into());
             }
-            if research && project(own) > 0.001 {
+            if (research || local) && project(own) > tolerance {
                 return Err("inconsistent sample".into());
             }
-            if !research && px > 0.05 {
+            if !research && !local && px > 0.05 {
                 return Err("cross-view reprojection".into());
             }
-            if !research && relative > 1e-4 {
+            if !research && !local && relative > 1e-4 {
                 return Err("inconsistent world point".into());
             }
             if index > 0 {

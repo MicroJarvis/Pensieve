@@ -127,3 +127,7 @@ pub use dataset::BrushLoader;
 
 mod live;
 pub use live::{LiveTrainer, SYNTHETIC_SAMPLE};
+
+mod adam;
+mod photo;
+pub use photo::PhotoTrainer;

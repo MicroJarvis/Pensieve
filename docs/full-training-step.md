@@ -8,7 +8,7 @@
 
 - 每次按 TrainConfig 计算均值学习率，其余组使用固定值。第 t 步的均值学习率为 `lr_mean × (lr_mean_end / lr_mean)^((t-1)/8) × median_size`。高阶 SH 使用 DC 学习率除以 lr_coeffs_sh_scale。
 - 可微前向调用 brush_render::bwd::render_splats，brush_loss::image_loss 在黑底上使用 RGB L1。Apply 模式将逐像素损失乘 Mask/255，Ignore 模式保留全部 RGB，二者都不做 alpha 匹配。归一化分母保持整张图的 RGB 元素数。SSIM、背景噪声、位置噪声、尺度下限和 LPIPS 均关闭。
-- Splats::bwd_validate 反传到三组叶子。锁定版 SplatTrainer 的优化器和步号私有。[适配器 Adam](../crates/pensieve-brush/src/full_step/adam.rs)持有并直接使用 Burn 设备上的一二阶矩，β₁=0.9、β₂=0.999、ε=1e-15。SH 二阶矩来自可微渲染反向输出的逐点平方均值，形状 [N,1,1]，其余组逐元素。先校验候选状态再提交。为小样本在每步同步读回完整的参数与矩。模型常驻设备，[#110](architecture.md#p1-e1-s4-稳定点身份110) 的 AssetPoints::replace_parameters 只替换同序主机参数，数据版本递增，拓扑、双位图及点号不变。
+- Splats::bwd_validate 反传到三组叶子。锁定版 SplatTrainer 的优化器和步号私有。[适配器 Adam](../crates/pensieve-brush/src/adam.rs)持有并直接使用 Burn 设备上的一二阶矩，β₁=0.9、β₂=0.999、ε=1e-15。SH 二阶矩来自可微渲染反向输出的逐点平方均值，形状 [N,1,1]，其余组逐元素。先校验候选状态再提交。为小样本在每步同步读回完整的参数与矩。模型常驻设备，[#110](architecture.md#p1-e1-s4-稳定点身份110) 的 AssetPoints::replace_parameters 只替换同序主机参数，数据版本递增，拓扑、双位图及点号不变。
 - [原生参考](../crates/pensieve-brush/src/full_step/tests.rs)独立构造相机、打包像素和模型，单独持有 SplatTrainer::new_seeded，逐次调用未经修改的 SplatTrainer::step。初始值逐项相等，参考步号按成功调用次数记。参考侧和适配器共享固定生成输入、配置与交付样本号，各自持有模型与优化器。脚本独立验证批次顺序和学习率，不读取原生私有字段。
 
 ## 样本与范围

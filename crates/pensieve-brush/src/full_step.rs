@@ -23,12 +23,12 @@ use pensieve_gpu::Gpu;
 use pensieve_scene::{AssetId, AssetPoints, EditMasks, camera::Camera};
 use pollster::block_on;
 
-mod adam;
+use crate::adam::{self, checked, snapshot};
 mod refinement;
 pub use refinement::RefineError;
 mod synthetic;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Initial {
@@ -141,29 +141,6 @@ impl Trainer<'_> {
     }
 }
 
-// Deliberate synchronous audit of every lane for the tiny validation model.
-fn checked<const D: usize>(tensor: &Tensor<D>, error: StepError) -> Result<Vec<f32>, StepError> {
-    let data = block_on(tensor.clone().into_data_async()).map_err(|_| StepError::Readback)?;
-    let values = data.try_to_vec::<f32>().map_err(|_| StepError::Readback)?;
-    if values.is_empty() || !values.iter().all(|v| v.is_finite()) {
-        return Err(error);
-    }
-    Ok(values)
-}
-
-fn snapshot(splats: &Splats) -> Result<PackedGaussians, StepError> {
-    let [n, k, _] = splats.sh_coeffs.val().dims();
-    let error = StepError::NonFiniteParameter;
-    PackedGaussians::from_parts(
-        n,
-        k,
-        checked(&splats.transforms.val(), error)?,
-        checked(&splats.sh_coeffs.val(), error)?,
-        checked(&splats.raw_opacities.val(), error)?,
-    )
-    .map_err(|_| StepError::InvalidModel)
-}
-
 impl TrainingStep<Camera> for Trainer<'_> {
     fn step(
         &mut self,
@@ -214,7 +191,7 @@ impl TrainingStep<Camera> for Trainer<'_> {
             .without_autodiff();
         let (model, adam) =
             self.adam
-                .update(self.model.clone(), gradients, sh_square, rates, step)?;
+                .update::<true>(self.model.clone(), gradients, sh_square, rates, step)?;
         #[cfg(test)]
         let model = tests::inject_parameter(model);
         let parameters = snapshot(&model)?;

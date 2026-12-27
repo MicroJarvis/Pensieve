@@ -130,14 +130,24 @@ impl AssetManager {
 
     fn retire_if_unused(&mut self, id: AssetId) {
         if self.references(id) == 0 {
-            let mut table = self.parameters.lock().unwrap();
-            let parameters = table.get_mut(&id).expect("validated live edge");
-            if parameters.pending() == 0 {
-                table.remove(&id);
-            } else {
-                parameters.retiring = true;
-            }
+            self.retire(id).expect("validated live edge");
         }
+    }
+
+    /// A worker can release an unreferenced training upload via a shared
+    /// GPU borrow. Check and retire under one lock, even on competing drops.
+    fn retire(&self, id: AssetId) -> Result<(), AssetError> {
+        let mut table = self.parameters.lock().unwrap();
+        let parameters = table.get_mut(&id).ok_or(AssetError::Missing(id))?;
+        if parameters.retiring {
+            return Err(AssetError::Retiring(id));
+        }
+        if parameters.pending() == 0 {
+            table.remove(&id);
+        } else {
+            parameters.retiring = true
+        }
+        Ok(())
     }
 }
 
@@ -239,13 +249,11 @@ impl Gpu {
         })
     }
 
-    pub fn release_asset(&mut self, id: AssetId) -> Result<(), AssetError> {
-        self.assets.live(id)?;
+    pub fn release_asset(&self, id: AssetId) -> Result<(), AssetError> {
         if self.assets.references(id) != 0 {
             return Err(AssetError::Referenced(id));
         }
-        self.assets.retire_if_unused(id);
-        Ok(())
+        self.assets.retire(id)
     }
 
     /// Call after polling or waiting on the registered device. A failed wait or
