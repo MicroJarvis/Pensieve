@@ -19,6 +19,8 @@ pensieve-scene = { path = "../pensieve-scene" }
 pensieve-gpu.workspace = true
 serde_json.workspace = true
 pensieve-engine.workspace = true
+pensieve-core = { path = "../pensieve-core" }
+burn.workspace = true
 brush-cube.workspace = true
 brush-render.workspace = true
 brush-serde.workspace = true

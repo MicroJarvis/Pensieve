@@ -5804,6 +5804,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "pensieve-application",
+ "pensieve-core",
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-io",
