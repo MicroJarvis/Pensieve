@@ -88,6 +88,8 @@ def fixture(label):
         data["refinement_steps"] = 7
     elif label == "nan":
         points[2, 15, 31, 1] = np.nan
+    elif label == "infinity":
+        depth[0, 1, 1] = np.inf
     elif label == "zero":
         depth[0, 1, 1] = 0
     elif label == "untracked":
@@ -156,10 +158,10 @@ def main():
     out = Path(tempfile.mkdtemp(prefix="geometry-", dir=parent))
     print(out, flush=True)
     (out / "empty").mkdir()
-    probe = build(out, "tools/loopmap_probe.rs", ("glam", "serde", "serde_json"),
+    probe = build(out, "tools/loopmap_probe.rs", ("serde_json",),
                   flags=("--cfg", "loopmap_controls"))
     labels = ("original rescaled missing extra wrong-type wrong-shape empty truncated order duplicate "
-              "renamed photos steps nan zero untracked focal bounds skew reflection last-row reference "
+              "renamed photos steps nan infinity zero untracked focal bounds skew reflection last-row reference "
               "no-tracks single repeat reused orphan mismatch shift wrong-depth zero-baseline "
               "require-metric no-format").split()
     records = [capture(out, probe, key) for key in labels]

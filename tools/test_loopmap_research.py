@@ -159,15 +159,16 @@ def quality_controls(out, probe):
     passing = (out / "median-3.0/normalized.json").read_bytes()
     scores = json.loads((out / "median-3.0/diagnosis.json").read_bytes())["quality"]
     original_request, original_arrays, matches = plane(out / "source-control", "median", 3.)
-    for path, wrong, cause in [
+    for case_id, (path, wrong, cause) in enumerate([
         (("source_version",), "real", "provenance"),
         (("images", 4, "original", "path"), "images/000.png", "mapping"),
         (("cameras", 2, "calibration", "parameters", 2), 192., "pixel centers"),
         (("frames", 2, "world_to_camera", "translation", 0), 0., "pose"),
         (("points", 115, "error_px"), 0., "point"),
         (("points", 115, "observations", 4, "image_id"), 3, "links"),
-    ]:
-        job = out / ("altered-" + cause)
+        (("frames", 3, "world_to_camera", "rotation_wxyz"), [0., 0., 0., 0.], "pose"),
+    ]):
+        job = out / f"altered-{case_id}-{cause}"
         job.mkdir()
         data = obj = json.loads(passing)
         for key in path[:-1]:
@@ -182,7 +183,26 @@ def quality_controls(out, probe):
             else:
                 raise ValueError("accepted altered candidate")
         require(not (job / "normalized.json").exists(), "published altered candidate")
-    print("rejected six altered five-view candidates before publication", flush=True)
+    valid = json.dumps([scores, json.loads(passing)]).encode()
+    forged = json.dumps([scores | {"inliers": 463}, json.loads(passing)]).encode()
+    for case, response, reason in [
+        ("timeout", subprocess.TimeoutExpired("control", 30, output=valid), "Rust conversion timed out"),
+        ("exit", subprocess.CompletedProcess([], 23, valid, b""), "Rust conversion rejected"),
+        ("truncated", subprocess.CompletedProcess([], 0, valid[:-1], b""), None),
+        ("counts", subprocess.CompletedProcess([], 0, forged, b""), "quality counts"),
+    ]:
+        job = out / ("conversion-" + case)
+        job.mkdir()
+        with patch("loopmap_research.subprocess.run", side_effect=[response]):
+            try:
+                validate(job, original_request, probe, original_arrays, matches, control=True)
+            except ValueError as error:
+                require(isinstance(error, json.JSONDecodeError) if reason is None else str(error) == reason,
+                        "wrong conversion failure")
+            else:
+                raise ValueError("accepted invalid conversion")
+        require(not (job / "normalized.json").exists(), "published incomplete or failed result")
+    print("rejected altered candidates, invalid counts, partial outputs, timeout and nonzero exit", flush=True)
 
 
 def cancellation_fixture():

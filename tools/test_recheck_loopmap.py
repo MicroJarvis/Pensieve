@@ -9,7 +9,7 @@ NPZ_ERRORS = {
     "missing": "members", "extra": "members", "wrong-type": "images schema",
     "wrong-shape": "points schema", "empty": "depth length", "truncated": "invalid archive",
     "order": "frame order", "duplicate": "frame order", "renamed": "frame order",
-    "photos": "image binding", "steps": "refinement steps", "nan": "points finite",
+    "photos": "image binding", "steps": "refinement steps", "nan": "points finite", "infinity": "depth finite",
     "zero": "nonpositive depth", "untracked": "dense geometry", "focal": "focal length",
     "bounds": "observation bounds",
 }

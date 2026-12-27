@@ -126,7 +126,7 @@ def main():
     guard.preflight(job, guard.inventory())
     isolation(job)
     launcher = driver(job)
-    probe = build(job, "tools/loopmap_probe.rs", ("glam", "serde", "serde_json"))
+    probe = build(job, "tools/loopmap_probe.rs", ("serde_json",))
     print("private preflight passed", flush=True)
     raw = launch([launcher, job], job, local)
     research_review("format", local)
@@ -211,6 +211,10 @@ def validate(job, request, probe, data, matches, *, control=False, slots=(0, 1, 
         guard.owner(PRIVATE / "authority")
         research_review("format", (PRIVATE / "authority").read_bytes())
         require(sha256(json.dumps(matches).encode()).hexdigest() == guard.MATCHES, "fixed matches")
+    for j, view in enumerate(request["views"]):
+        require(view["intrinsics"] == data["intrinsics"][j].tolist()
+                and view["camera_to_world"] == data["camera_to_world"][j].tolist()
+                and view["name"] == data["frames"][j], "camera binding")
     report, errors, distances = [], [], []
     for i, track in enumerate(request["tracks"]):
         require(len(track) == len(matches[i]) == 5, "incomplete track")
@@ -245,19 +249,28 @@ def validate(job, request, probe, data, matches, *, control=False, slots=(0, 1, 
         print(json.dumps(metrics, allow_nan=False), flush=True)
     local = b"" if control else (PRIVATE / "authority").read_bytes()
     mode = "research-control" if control else "personal"
-    run = subprocess.run([probe, mode, job], cwd=job, env={"PATH": ""},
-                         input=local + json.dumps(request, allow_nan=False).encode(),
-                         capture_output=True, timeout=30)
-    (job / "conversion.log").write_bytes(run.stderr)
     failed = failures(scores)
-    verdict = dict(failed=failed, rust_exit=run.returncode, rust_bytes=len(run.stdout))
+    try:
+        run = subprocess.run([probe, mode, job], cwd=job, env={"PATH": ""},
+                             input=local + json.dumps(request, allow_nan=False).encode(),
+                             capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as error:
+        (job / "verdict.json").write_text(json.dumps(dict(failed=failed + ["conversion_timeout"])))
+        raise ValueError("Rust conversion timed out") from error
+    (job / "conversion.log").write_bytes(run.stderr)
+    reasons = failed or (["conversion"] if run.returncode or run.stderr else [])
+    verdict = dict(failed=reasons, rust_exit=run.returncode, rust_bytes=len(run.stdout))
     (job / "verdict.json").write_text(json.dumps(verdict))
     require(not failed, "independent quality rejection: " + ", ".join(failed))
     require(run.returncode == 0 and not run.stderr, "Rust conversion rejected")
     rust, manifest = json.loads(run.stdout, object_pairs_hook=unique)
-    require(rust.keys() == scores.keys() and all(
-        rust[k] == v if type(v) is int else abs(rust[k]-v) < (1e-5 if k.startswith("relative") else 1e-3)
-        for k, v in scores.items()), "quality disagreement")
+    require(rust.keys() == scores.keys(), "quality fields")
+    for key, value in scores.items():
+        if type(value) is int or key.endswith("_rate"):
+            require(type(rust[key]) is type(value) and rust[key] == value, "quality counts")
+        else:
+            tolerance = 1e-5 if key.startswith("relative") else 1e-3
+            require(abs(rust[key]-value) < tolerance, "quality disagreement")
     source_version = ("synthetic-125/loopmap-infer-1.0.0/steps-8" if control else
                       "loopmap-infer-1.0.0/551a64e4ec9ec6f1b6e22516589888ed719cee05/cpu/steps-8")
     require(manifest.keys() == {"version", "source", "source_version", "world_frame", "scale",
