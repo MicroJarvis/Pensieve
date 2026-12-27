@@ -305,6 +305,7 @@ impl Studio {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_sog_export_path(&mut self, path: String) {
         self.save_sog_as = path;
     }
