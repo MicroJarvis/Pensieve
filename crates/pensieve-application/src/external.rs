@@ -23,11 +23,23 @@ pub struct Job {
 
 enum Source {
     Tool(Frontend, Option<PathBuf>),
+    #[cfg(target_os = "macos")]
+    Research([u8; 32]),
     #[cfg(all(test, unix))]
     Fixture(tests::Fixture),
 }
 
 impl Job {
+    /// #125 private job root. No caller-supplied executable or options.
+    #[cfg(target_os = "macos")]
+    pub fn loopmap_research(input: PathBuf, local: [u8; 32]) -> Self {
+        Self {
+            input,
+            source: Source::Research(local),
+            timeout: Duration::from_secs(600),
+        }
+    }
+
     pub fn new(
         frontend: Frontend,
         manual_path: Option<PathBuf>,
@@ -62,6 +74,7 @@ pub struct Failure {
 pub enum Problem {
     Denied(Denial),
     UnsupportedPlatform,
+    UnsupportedProtocol,
     MissingExecutable(PathBuf),
     NotExecutable(PathBuf),
     Io(io::ErrorKind),
@@ -127,10 +140,34 @@ pub fn run(
                     stage: Stage::Admission,
                     problem: Problem::Denied(denial),
                 })?;
+            // loopmap-infer has neither --version nor --input. Never send
+            // the generic protocol, even if the review changes independently.
+            if *frontend == Frontend::LoopMap {
+                return Err(Failure {
+                    stage: Stage::Admission,
+                    problem: Problem::UnsupportedProtocol,
+                });
+            }
             (name, manual.as_deref())
         }
         #[cfg(all(test, unix))]
         Source::Fixture(fixture) => fixture.program(),
+        #[cfg(target_os = "macos")]
+        Source::Research(local) => {
+            use pensieve_reconstruction::admission::{Action, research_review};
+            for action in [Action::Invoke(None), Action::Format] {
+                research_review(action, local).map_err(|denial| Failure {
+                    stage: Stage::Admission,
+                    problem: Problem::Denied(denial),
+                })?;
+            }
+            (
+                "python3.11",
+                Some(Path::new(
+                    "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11",
+                )),
+            )
+        }
     };
     #[cfg(unix)]
     {

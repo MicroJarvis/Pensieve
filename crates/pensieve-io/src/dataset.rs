@@ -34,6 +34,16 @@ pub fn synthetic_views(
     if !matches!(&m.source, Source::External(name) if name == "pensieve-synthetic") {
         return Err(ViewError::UnsupportedSource);
     }
+    views(model, root, clip)
+}
+
+// Entry points enforce their respective provenance and usage restrictions.
+pub(crate) fn views(
+    model: &Reconstruction,
+    root: &Path,
+    clip: ClipPlanes,
+) -> Result<Vec<View>, ViewError> {
+    let m = model.manifest();
     let root = root
         .canonicalize()
         .map_err(|_| ViewError::InvalidPath(root.into()))?;

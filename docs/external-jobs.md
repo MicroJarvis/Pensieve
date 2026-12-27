@@ -1,5 +1,7 @@
 # P2-E1-S4 外部任务生命周期（#121）
 
+[#125 的受限本机任务](loopmap.md)单独使用 `Job::loopmap_research`，复用此执行器。固定协议在执行前验证专用权限与指纹，使用沙箱。下文的通用发现及版本探测均不会用于该路径。
+
 [架构 §7](architecture.md)把位姿求解和训练引擎分开。调用方在后台线程用 [application::external::run](../crates/pensieve-application/src/external.rs) 同步运行一次任务，传入共享的 `Cancellation` 和非阻塞事件接收函数。未选前端传 `None`，返回 `Ok(None)`，已有结果仍走 [#120 受审导入](pose-tools.md)。选定后不会回退到其他工具。
 
 ## 调用边界
