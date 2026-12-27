@@ -119,7 +119,7 @@ mod allocation;
 mod display;
 
 mod ply;
-pub use ply::BrushPly;
+pub use ply::{BrushPly, BrushPlyExportError};
 
 mod viewer;
 pub use viewer::BrushViewer;
