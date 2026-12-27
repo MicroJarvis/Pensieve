@@ -9,6 +9,8 @@ pub use dataset::{BatchError, BatchLoader, HostBatch};
 mod training;
 pub use training::{LearningRates, MaskPolicy, StepError, StepReport, TrainingStep};
 
+pub mod refinement;
+
 mod gaussians;
 pub use gaussians::{Gaussian, LayoutError, PackedGaussians};
 
@@ -71,6 +73,20 @@ pub trait TrainingEngine {
     }
 
     fn train_step(&mut self, sample: TrainingSample) -> Result<ModelRevision, EngineError>;
+
+    /// Run a step with the configuration selected at the step boundary.
+    ///
+    /// Existing backends may ignore the rates until their optimizer exposes
+    /// them. Keeping this as a default preserves the original training port
+    /// while allowing the application session to pass one immutable snapshot
+    /// to every step.
+    fn train_step_with_config(
+        &mut self,
+        sample: TrainingSample,
+        _rates: LearningRates,
+    ) -> Result<ModelRevision, EngineError> {
+        self.train_step(sample)
+    }
 }
 
 pub trait RenderEngine {
@@ -102,6 +118,14 @@ impl Engine {
 
     pub fn train_step(&mut self, sample: TrainingSample) -> Result<ModelRevision, EngineError> {
         self.backend.train_step(sample)
+    }
+
+    pub fn train_step_with_config(
+        &mut self,
+        sample: TrainingSample,
+        rates: LearningRates,
+    ) -> Result<ModelRevision, EngineError> {
+        self.backend.train_step_with_config(sample, rates)
     }
 
     pub fn render(&mut self, request: RenderRequest) -> Result<FrameId, EngineError> {

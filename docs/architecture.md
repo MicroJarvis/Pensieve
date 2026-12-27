@@ -275,6 +275,8 @@ Studio 为 #112 的同一资产表装配 Brush 存储。后台批次直接写入
 
 [#128 完整训练步](full-training-step.md)在 #127 主机批次与 #110 稳定身份之间加入零依赖 TrainingStep 端口。适配器使用锁定的 Brush 初始化、可微渲染、损失和反传，持有逐步受检的 Adam 张量。仅在内部本机合成验证中开放，独立原生 SplatTrainer 负责对照。固定拓扑期间只推进资产数据版本。
 
+[#129 增密拓扑](refinement-topology.md)在原生细化和设备重排时携带来源行标记。engine 交付带版本的两个实际模型、幸存与删除、父点更新与子点追加、重排和双向行映射，支持从任一端逐位重放。沿用 #128 的本机合成准入。
+
 ```mermaid
 flowchart TB
     UI["UI 主线程"] -->|相机与操作请求| Scheduler

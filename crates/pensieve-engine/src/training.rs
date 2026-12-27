@@ -47,6 +47,17 @@ pub enum StepError {
 }
 
 impl LearningRates {
+    pub fn named(self) -> [(&'static str, f64); 6] {
+        [
+            ("position_rate", self.position),
+            ("rotation_rate", self.rotation),
+            ("scale_rate", self.scale),
+            ("color_dc_rate", self.color_dc),
+            ("color_rest_rate", self.color_rest),
+            ("opacity_rate", self.opacity),
+        ]
+    }
+
     pub fn validate(self) -> Result<(), StepError> {
         let rates = [
             self.position,

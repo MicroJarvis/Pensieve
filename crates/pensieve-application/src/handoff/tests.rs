@@ -27,6 +27,39 @@ fn reviewed(w: &mut Wizard, root: &Path) -> Revision {
 }
 
 #[test]
+fn restricted_frontend_cannot_reuse_a_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("frontend");
+    frontend(&root);
+    let mut w = Wizard::new(Duration::from_secs(60));
+    let old = reviewed(&mut w, &root);
+    assert!(matches!(
+        w.inspect(Source::Tool(Frontend::LoopMap), &root),
+        Err(Error::Process(external::Failure {
+            stage: external::Stage::Admission,
+            problem: external::Problem::Denied(_),
+        }))
+    ));
+    assert_eq!(
+        w.deliver(&old, Some(Purpose::LocalFixture), |_, _| panic!()),
+        Err(Error::Stale)
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let old = reviewed(&mut w, &root);
+        let job = Job::loopmap_research(root.clone(), [0; 32]);
+        assert_eq!(
+            w.run_frontend(&job, &Cancellation::default(), &root),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            w.deliver(&old, Some(Purpose::LocalFixture), |_, _| panic!()),
+            Err(Error::Stale)
+        );
+    }
+}
+
+#[test]
 fn identity_is_local_and_expiry_revokes_even_after_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("frontend");
@@ -106,6 +139,13 @@ fn identity(id: &Revision) -> Value {
 }
 
 impl Capture {
+    fn new() -> Self {
+        Self {
+            overlays: "generation,route,sha256,image,camera,center,axes,rgb_sha256,point,index,x,y,u,v,residual,warning\n".into(),
+            ..Self::default()
+        }
+    }
+
     fn event(&mut self, case: &str, action: &str, w: &Wizard, id: &Revision) {
         let entry = json!({"case":case, "action":action, "requested":identity(id),
             "active":w.current().map(|s| identity(s.revision())),
@@ -167,6 +207,24 @@ impl Capture {
         })
     }
 
+    fn review_and_receive(&mut self, name: &str, w: &mut Wizard) {
+        let local = Some(Purpose::LocalFixture);
+        let data = w.current().unwrap();
+        let model = std::ptr::from_ref(data.model());
+        let id = data.revision().clone();
+        self.event(name, "inspect", w, &id);
+        self.overlays(data);
+        assert_eq!(self.deliver(w, &id, local), Err(Error::Unconfirmed));
+        self.event(name, "Unconfirmed", w, &id);
+        w.confirm(&id).unwrap();
+        assert!(std::ptr::eq(model, w.current().unwrap().model()));
+        self.event(name, "confirm", w, &id);
+        self.deliver(w, &id, local).unwrap();
+        self.event(name, "deliver", w, &id);
+        assert_eq!(self.deliver(w, &id, local), Err(Error::Stale));
+        self.event(name, "Stale", w, &id);
+    }
+
     fn save(&self, root: &Path) {
         for (name, data) in [
             ("wizard.jsonl", self.events.as_str()),
@@ -190,8 +248,7 @@ fn handoff_capture() {
     let front = out.join("frontend");
     frontend(&front);
     let mut w = Wizard::new(Duration::from_secs(60));
-    let mut trace = Capture::default();
-    trace.overlays.push_str("generation,route,sha256,image,camera,center,axes,rgb_sha256,point,index,x,y,u,v,residual,warning\n");
+    let mut trace = Capture::new();
     let local = Some(Purpose::LocalFixture);
     for (name, source) in [
         ("frontend", Source::ReviewedFrontend),
@@ -199,20 +256,7 @@ fn handoff_capture() {
         ("outlier", Source::Existing),
     ] {
         w.inspect(source, &out.join(name)).unwrap();
-        let data = w.current().unwrap();
-        let model = std::ptr::from_ref(data.model());
-        let id = data.revision().clone();
-        trace.event(name, "inspect", &w, &id);
-        trace.overlays(data);
-        assert_eq!(trace.deliver(&mut w, &id, local), Err(Error::Unconfirmed));
-        trace.event(name, "Unconfirmed", &w, &id);
-        w.confirm(&id).unwrap();
-        assert!(std::ptr::eq(model, w.current().unwrap().model()));
-        trace.event(name, "confirm", &w, &id);
-        trace.deliver(&mut w, &id, local).unwrap();
-        trace.event(name, "deliver", &w, &id);
-        assert_eq!(trace.deliver(&mut w, &id, local), Err(Error::Stale));
-        trace.event(name, "Stale", &w, &id);
+        trace.review_and_receive(name, &mut w);
     }
     for case in [
         "back",
@@ -326,4 +370,62 @@ fn handoff_capture() {
         }
     }
     trace.save(&out);
+    loopmap_capture(&out);
+}
+
+// Keep the original three-receipt oracle intact. Drive a second session
+// through the same receiver with the #125 and #122 adapters in sequence.
+fn loopmap_capture(out: &Path) {
+    let root = out.join("loopmap");
+    let mut trace = Capture::new();
+    let mut w = Wizard::new(Duration::from_secs(60));
+    let local = Some(Purpose::LocalFixture);
+    let inspect = |w: &mut Wizard| {
+        w.inspect(Source::LoopMapFixture, &root).unwrap();
+        w.current().unwrap().revision().clone()
+    };
+    for (case, purpose) in [
+        ("no-permission", None),
+        ("training", Some(Purpose::Training)),
+    ] {
+        let id = inspect(&mut w);
+        w.confirm(&id).unwrap();
+        trace.event(case, "confirm", &w, &id);
+        assert_eq!(trace.deliver(&mut w, &id, purpose), Err(Error::Denied));
+        trace.event(case, "Denied", &w, &id);
+        assert!(w.current().is_none());
+    }
+    for name in ["samples.json", "images/10.png"] {
+        let id = inspect(&mut w);
+        w.confirm(&id).unwrap();
+        let file = root.join(name);
+        let original = fs::read(&file).unwrap();
+        fs::write(&file, b"unreviewed").unwrap();
+        assert_eq!(trace.deliver(&mut w, &id, local), Err(Error::Stale));
+        trace.event(name, "Stale", &w, &id);
+        assert_eq!(
+            w.inspect(Source::LoopMapFixture, &root),
+            Err(Error::Unreviewed)
+        );
+        trace.event(name, "Unreviewed", &w, &id);
+        fs::write(file, original).unwrap();
+    }
+    assert!(trace.received.is_empty());
+    let id = inspect(&mut w);
+    w.confirm(&id).unwrap();
+    w.inspect(Source::Existing, &out.join("outlier")).unwrap();
+    trace.event("switch", "replace", &w, &id);
+    assert_eq!(trace.deliver(&mut w, &id, local), Err(Error::Stale));
+    trace.event("switch", "Stale", &w, &id);
+    for (name, source) in [
+        ("loopmap", Source::LoopMapFixture),
+        ("outlier", Source::Existing),
+    ] {
+        w.inspect(source, &out.join(name)).unwrap();
+        trace.review_and_receive(name, &mut w);
+    }
+    assert_eq!(trace.received.len(), 2);
+    let evidence = out.join("loopmap-handoff");
+    fs::create_dir(&evidence).unwrap();
+    trace.save(&evidence);
 }

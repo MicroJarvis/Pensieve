@@ -13,6 +13,8 @@ import tempfile
 
 from recheck_colmap import (ROOT, IMG, MASK, PHOTO, PTS, expected, fixture, pack,
                             patch, require, strict_object)
+from recheck_loopmap import PHOTOS, fixture as analytic_scene, png, samples
+from test_recheck_loopmap import compare as compare_model, expected as expected_loopmap
 
 BIG = 2**64 - 17
 THEMES = {"Light": 248, "Dark": 27}
@@ -35,6 +37,10 @@ def fingerprint(files):
 
 
 def fixtures():
+    payload, matches = analytic_scene("original")
+    files = {"images/" + name: png(*photo) for name, photo in PHOTOS.items()}
+    files["samples.json"] = json.dumps(samples(payload, PHOTOS, matches, 32), allow_nan=False).encode()
+    yield "loopmap", files
     for name in ["masked", "outlier", "bad-mask", "bad-map"]:
         files = tables(name == "outlier")
         if name == "bad-mask":
@@ -51,15 +57,17 @@ TESTS = {
 }
 
 
-def capture(out, cpu_only):
+def capture(out, cpu_only, release):
     for name, files in fixtures():
         for path, data in files.items():
             target = out / name / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
 
-    cargo = ["cargo", "test", "--offline", "--locked", "--target", "aarch64-apple-darwin",
-             "--workspace"]
+    cargo = ["cargo", "test", "--offline", "--locked", "--target", "aarch64-apple-darwin"]
+    cargo.extend(["-p", "pensieve-application", "-p", "pensieve-ui"] if cpu_only else ["--workspace"])
+    if release:
+        cargo.append("--release")
     env = {**os.environ, "PENSIEVE_REPLAY_126": str(out)}
     env.pop("PENSIEVE_METAL", None)
     for name, test in TESTS.items():
@@ -169,7 +177,8 @@ def check_probes(out, cpu_only):
     require("foreign confirmation=Err(Stale) delivery=Err(Stale) received=0" in identity,
             "missing cross-instance refusal")
     ui = (out / "ui.log").read_text()
-    require(ui.count("paint sparse=") == 1 and ui.count("clicked Send to local receiver") == 2,
+    require(ui.count("paint sparse=") == 1 and ui.count("clicked Send to local receiver") == 3
+            and ui.count("synthetic-125/loopmap-infer-1.0.0/steps-8 · 3 images") == 1,
             "missing paint or panel replay")
     if not cpu_only:
         for theme, panel in THEMES.items():
@@ -272,6 +281,8 @@ def geometry(refs):
             r, t, center = pose(f["world_to_camera"])
             rgb = b"".join(bytes([0 if version["generation"] == 1 else y+1]) * (k["width"]*3)
                            for y in range(k["height"]))
+            if version["route"] == "LoopMapFixture":
+                rgb = bytes(PHOTOS[Path(im["original"]["path"]).name][1]) * (k["width"]*k["height"])
             prefix = [str(version["generation"]), version["route"], version["sha256"],
                       str(i), str(f["camera_id"]), center, r, hashlib.sha256(rgb).hexdigest()]
             found = False
@@ -313,17 +324,92 @@ def verify(files, refs):
     exact(parse(files["diagnostics.json"]), [
         dict(id=ref["id"], warning_images=warnings)
         for ref, warnings in zip(refs, [[], [33], [7, 33]], strict=True)])
-    rows = csv.reader(io.StringIO(files["overlay-reference.csv"]), strict=True)
+    verify_geometry(files["overlay-reference.csv"], refs)
+
+
+def verify_geometry(raw, refs):
+    rows = csv.reader(io.StringIO(raw), strict=True)
     require(next(rows, None) == HEADER, "wrong overlay schema")
     for row, want in zip(rows, geometry(refs), strict=True):
         for key, value, item in zip(HEADER, row, want, strict=True):
             if isinstance(item, str):
                 require(value == item, f"wrong {key}")
             else:
-                compare_number(parse(value), item)
+                compare_number(json.loads(value, object_pairs_hook=strict_object), item)
 
 
 NAMES = ("wizard.jsonl", "overlay-reference.csv", "diagnostics.json", "handoff.json")
+
+
+def loopmap_reference(direct):
+    digest = fingerprint(dict(fixtures())["loopmap"])
+    require(digest == "78f0f52662ae8fc170b9ef0111e0909953f66a3ee8a5622ebfcb91cfc9c45a1e",
+            "unreviewed synthetic LoopMap scene")
+    trace = []
+
+    def identity(n):
+        if n in (6, 8):
+            return dict(direct["id"], generation=n)
+        return dict(route="LoopMapFixture", generation=n, sha256=digest)
+
+    def event(case, action, request, active=None, confirmed=False, received=0):
+        trace.append(dict(case=case, action=action, requested=identity(request),
+                          active=identity(active) if active else None,
+                          confirmed=confirmed, received=received))
+
+    for n, case in enumerate(["no-permission", "training"], 1):
+        event(case, "confirm", n, n, True)
+        event(case, "Denied", n)
+    for n, name in enumerate(["samples.json", "images/10.png"], 3):
+        event(name, "Stale", n)
+        event(name, "Unreviewed", n)
+    event("switch", "replace", 5, 6)
+    event("switch", "Stale", 5)
+    for received, case in enumerate(["loopmap", "outlier"]):
+        n = 7 + received
+        event(case, "inspect", n, n, received=received)
+        event(case, "Unconfirmed", n, n, received=received)
+        event(case, "confirm", n, n, True, received)
+        event(case, "deliver", n, received=received+1)
+        event(case, "Stale", n, received=received+1)
+    refs = [dict(id=identity(7), model=expected_loopmap(1.0)), dict(direct, id=identity(8))]
+    return trace, refs
+
+
+def verify_loopmap(out, direct):
+    folder = out / "loopmap-handoff"
+    files = {name: (folder / name).read_text() for name in NAMES}
+    trace, refs = loopmap_reference(direct)
+    diagnostics = [dict(id=ref["id"], warning_images=warnings)
+                   for ref, warnings in zip(refs, [[], [7, 33]], strict=True)]
+
+    def check(data):
+        def parse(raw):
+            return json.loads(raw, object_pairs_hook=strict_object)
+        compare_model([parse(row) for row in data["wizard.jsonl"].splitlines()], trace)
+        compare_model(parse(data["handoff.json"]), dict(count=2, receipts=refs))
+        compare_model(parse(data["diagnostics.json"]), diagnostics)
+        verify_geometry(data["overlay-reference.csv"], refs)
+
+    check(files)
+    for name, old, new in [
+        ("wizard.jsonl", '"confirmed":true', '"confirmed":false'),
+        ("wizard.jsonl", '"action":"Denied"', '"action":"deliver"'),
+        ("wizard.jsonl", '"action":"Stale"', '"action":"confirm"'),
+        ("handoff.json", '"count":2', '"count":3'),
+        ("handoff.json", 'LoopMapFixture', 'Existing'),
+        ("handoff.json", 'synthetic-125/', 'personal/'),
+        ("handoff.json", '"generation":7', '"generation":6'),
+        ("overlay-reference.csv", ',LoopMapFixture,', ',Existing,'),
+        ("diagnostics.json", '[7,33]', '[33]'),
+    ]:
+        require(old in files[name], f"missing control: {old}")
+        try:
+            check(dict(files, **{name: files[name].replace(old, new, 1)}))
+        except ValueError:
+            continue
+        raise ValueError(f"accepted altered LoopMap record: {old}")
+    print("LoopMap + existing: 20 events, 2 single-use receipts, 9 rejected mutations")
 
 
 def controls(files, refs):
@@ -381,26 +467,33 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cpu-only", action="store_true", help="partial run without Studio or GPU")
     mode.add_argument("--verify", type=Path, help="read-only replay of saved captures")
+    mode.add_argument("--verify-cpu", type=Path, help="read-only replay without native window evidence")
+    parser.add_argument("--release", action="store_true", help="use optimized tests for a fresh capture")
     args = parser.parse_args()
-    out = args.verify
+    out = args.verify or args.verify_cpu
+    if out is not None and args.release:
+        parser.error("--release requires a fresh capture")
+    cpu_only = args.cpu_only or args.verify_cpu is not None
     if out is None:
-        root = ROOT / "target/126/R3"
+        root = ROOT / "target/126/R4"
         root.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(dir=root, prefix="handoff-"))
         print(out, flush=True)
-        capture(out, args.cpu_only)
-    check_probes(out, args.cpu_only)
+        capture(out, cpu_only, args.release)
+    check_probes(out, cpu_only)
     refs = references(out)
+    verify_loopmap(out, refs[2])
     files = {name: (out / name).read_text() for name in NAMES}
     verify(files, refs)
     negative = controls(files, refs)
     require(len(negative) == 94, "incomplete negative controls")
     rejected = "\n".join(negative) + "\n"
-    if not args.verify:
+    if args.verify is None and args.verify_cpu is None:
         (out / "rejected.txt").write_text(rejected)
     require((out / "rejected.txt").read_text() == rejected, "changed rejection list")
-    if args.cpu_only:
-        print("CPU ONLY: no Studio window, full handoff pending")
+    if cpu_only:
+        print(f"CPU ONLY: {len(events(refs))} events, 3 single-use local receipts, "
+              f"{len(negative)} rejected mutations, no Studio window")
         return
     print(f"OK: {len(events(refs))} events, 11 images, 16 observations, "
           f"3 single-use local receipts, {len(negative)} rejected mutations")

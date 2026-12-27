@@ -14,6 +14,40 @@ use std::time::Instant;
 const SCRIPT: &[u8] = include_bytes!("fixture.pl");
 const INPUT: &[u8] = include_bytes!("../../../pensieve-reconstruction/src/fixture.json");
 
+#[cfg(target_os = "macos")]
+#[path = "owner.rs"]
+mod owner;
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "driven through the #125 Python CLI with a live stdin pipe"]
+fn loopmap_owner_disconnect() {
+    let (key, token) = owner::receive().unwrap();
+    assert_eq!(key, [0; 32]);
+    let mut job = Fixture::new("isolated-cancel", true).job();
+    job.timeout = Duration::from_secs(15);
+    let mut events = Vec::new();
+    let mut output = None;
+    let error = run(Some(&job), &token, |event| {
+        if let Event::Log { text, .. } = &event {
+            if let Some(path) = text.strip_prefix("output=") {
+                output = Some(PathBuf::from(path));
+            }
+            if text.starts_with("tree=") {
+                eprintln!("{text}");
+            }
+        }
+        events.push(event);
+    })
+    .unwrap_err();
+    assert_eq!(error.problem, Problem::Cancelled);
+    assert_eq!(error.stage, Stage::Run);
+    assert_reaped(&events);
+    assert!(!output.unwrap().parent().unwrap().parent().unwrap().exists());
+    assert!(!events.contains(&Event::Progress(100)));
+    eprintln!("owner cancelled, process group absent, workspace absent");
+}
+
 // Only the executable we create in a fresh private directory can be resolved.
 // No public fixture selector, Cargo feature, PATH entry or caller-supplied script.
 pub(super) struct Fixture {
@@ -130,6 +164,87 @@ fn assert_reaped(events: &[Event]) {
             }
             println!("reaped {text}, group absent");
         }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn loopmap_isolation_control() {
+    let job = Job::loopmap_research(PathBuf::new(), [0; 32]);
+    let error = run(Some(&job), &Cancellation::default(), |_| {
+        panic!("unapproved discovery")
+    })
+    .unwrap_err();
+    assert_eq!(error.stage, Stage::Admission);
+    assert!(matches!(error.problem, Problem::Denied(_)));
+    for (mode, expected) in [
+        ("isolated-ok", None),
+        (
+            "isolated-exit",
+            Some(Problem::Exit {
+                code: Some(23),
+                signal: None,
+            }),
+        ),
+        ("isolated-timeout", Some(Problem::TimedOut)),
+        ("isolated-cancel", Some(Problem::Cancelled)),
+    ] {
+        let mut job = Fixture::new(mode, true).job();
+        if expected == Some(Problem::TimedOut) {
+            job.timeout = Duration::from_secs(1);
+        }
+        let token = Cancellation::default();
+        let mut events = Vec::new();
+        let mut output = None;
+        let result = run(Some(&job), &token, |event| {
+            if let Event::Log { text, .. } = &event {
+                if text.starts_with("tree=") && expected == Some(Problem::Cancelled) {
+                    token.cancel();
+                }
+                if let Some(path) = text.strip_prefix("output=") {
+                    let path = PathBuf::from(path);
+                    let root = path.parent().unwrap().parent().unwrap();
+                    assert_eq!(
+                        fs::metadata(root).unwrap().permissions().mode() & 0o777,
+                        0o700
+                    );
+                    assert_eq!(fs::read(&path).unwrap(), INPUT);
+                    output = Some(path);
+                }
+            }
+            events.push(event);
+        });
+        assert_eq!(fs::read(&job.input).unwrap(), INPUT);
+        assert_reaped(&events);
+        for (stage, message) in [
+            (Stage::Version, "network EPERM"),
+            (Stage::Run, "network EPERM"),
+            (Stage::Run, "input and parent EPERM"),
+        ] {
+            assert!(
+                events.contains(&Event::Log {
+                    stage,
+                    stream: Stream::Stderr,
+                    text: message.into()
+                }),
+                "{mode} {result:?} {events:?}"
+            );
+        }
+        let path = output.unwrap();
+        if let Some(problem) = expected {
+            assert_eq!(
+                result.unwrap_err(),
+                Failure {
+                    stage: Stage::Run,
+                    problem
+                }
+            );
+            assert!(!events.contains(&Event::Progress(100)));
+        } else {
+            assert_eq!(result.unwrap().unwrap().output(), path);
+        }
+        assert!(!path.parent().unwrap().parent().unwrap().exists());
+        println!("{mode} network/input/parent EPERM, private 0700, input intact, output removed");
     }
 }
 

@@ -59,6 +59,11 @@ impl ReconstructionPanel {
                 );
                 ui.selectable_value(
                     &mut self.source,
+                    Source::LoopMapFixture,
+                    "LoopMap · synthetic",
+                );
+                ui.selectable_value(
+                    &mut self.source,
                     Source::Existing,
                     "Existing · three tables",
                 );
@@ -70,7 +75,7 @@ impl ReconstructionPanel {
                 ui.selectable_value(
                     &mut self.source,
                     Source::Tool(Frontend::LoopMap),
-                    "LoopMap · blocked",
+                    "LoopMap run · blocked",
                 );
                 if previous != self.source {
                     self.reset();
@@ -81,6 +86,9 @@ impl ReconstructionPanel {
                     "No execution grant. Choose the reviewed fixture or existing tables."
                 }
                 Source::ReviewedFrontend => "Folder containing fixture.json and original PNGs",
+                Source::LoopMapFixture => {
+                    "Synthetic samples.json and images · unknown scale allowed"
+                }
                 Source::Existing => {
                     "Folder containing sparse/0, images and masks · unknown scale allowed"
                 }

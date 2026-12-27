@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 pub enum Source {
     #[default]
     ReviewedFrontend,
+    LoopMapFixture,
     Existing,
     Tool(Frontend),
 }
@@ -96,6 +97,12 @@ pub struct Wizard {
 // Only tiny, project-generated fixtures are admitted. Use original files
 // (including every mask and table), not just paths or normalized metadata.
 const V1: &[&str] = &["a.png", "b.png", "c.png", "fixture.json", "mask.png"];
+const LOOPMAP: &[&str] = &[
+    "images/10.png",
+    "images/2.png",
+    "images/图 3.png",
+    "samples.json",
+];
 const TABLES: &[&str] = &[
     "images/b.png",
     "images/c.png",
@@ -117,6 +124,7 @@ fn input(e: impl std::fmt::Display) -> Error {
 fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<String, Error> {
     let names = match source {
         Source::ReviewedFrontend => V1,
+        Source::LoopMapFixture => LOOPMAP,
         Source::Existing => TABLES,
         Source::Tool(_) => return Err(Error::Denied),
     };
@@ -177,6 +185,10 @@ impl Wizard {
         root: &Path,
     ) -> Result<(), Error> {
         self.reset();
+        #[cfg(target_os = "macos")]
+        if job.is_research() {
+            return Err(Error::Denied);
+        }
         let candidate = external::run(Some(job), cancel, |_| {})
             .map_err(Error::Process)?
             .ok_or(Error::Denied)?;
@@ -220,6 +232,23 @@ impl Wizard {
                     return Err(Error::Unreviewed);
                 }
                 import_reviewed(&bytes, dir, ScalePolicy::RequireMetric).map_err(input)?
+            }
+            Source::LoopMapFixture => {
+                // #125's analytic three-view scene, including all three PNGs.
+                // No user NPZ, personal job output or executable is authorized.
+                if digest != "78f0f52662ae8fc170b9ef0111e0909953f66a3ee8a5622ebfcb91cfc9c45a1e" {
+                    return Err(Error::Unreviewed);
+                }
+                let samples = fs::read(dir.join("samples.json")).map_err(input)?;
+                pensieve_io::loopmap::import(
+                    &samples,
+                    dir,
+                    ScalePolicy::AllowUnknown,
+                    pensieve_reconstruction::loopmap::Profile::SyntheticExact,
+                )
+                .map_err(input)?
+                .model()
+                .clone()
             }
             Source::Existing => {
                 // tools/recheck_handoff.py: #122 masked and its off-axis control.

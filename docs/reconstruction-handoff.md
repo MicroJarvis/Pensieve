@@ -2,16 +2,18 @@
 
 ## 本机复验
 
-在有离线缓存的 Apple Silicon 主机上，从工作区根执行。无需 Git、原始照片或外部求解器。完整采集会在 macOS 桌面打开真实 Studio 窗口并使用 Metal，须先取得独占时段。仅做 CPU 预检可运行 `python3 -B tools/recheck_handoff.py --cpu-only`，该模式不启动 Studio，也不输出整套通过标志。
+在有 Python 3.11、NumPy 1.26.4 和离线缓存的 Apple Silicon 主机上，从工作区根执行。无需 Git、原始照片或外部求解器。完整采集会在 macOS 桌面打开真实 Studio 窗口并使用 Metal，须先取得独占时段。仅做 CPU 预检可运行 `python3 -B tools/recheck_handoff.py --cpu-only`，该模式不启动 Studio，也不输出整套通过标志。
 
 ```sh
 python3 -B tools/recheck_handoff.py
-python3 -B tools/recheck_handoff.py --verify target/126/R3/handoff-<本次目录后缀>
+python3 -B tools/recheck_handoff.py --verify target/126/R4/handoff-<本次目录后缀>
 python3 -B tools/recheck_colmap.py
 cargo test --workspace --lib --offline --locked --target aarch64-apple-darwin -- handoff:: colmap::tests point_links --nocapture --test-threads=1
 ```
 
-第一条命令输出独立目录。第二条用该目录重算四份证据和 94 个篡改负控，并核对固定坏输入、拒收清单和运行日志。首轮与第二轮证据保留原格式，分别使用 `4369330f` 和 `15885d1a` 的脚本复验。完整回归沿用 [#122 末尾的串行命令](colmap-import.md#复验)，Git 树差异起点用 `d7ca7e45285257dd25a6fb00484c60bfef01e4cd`。事项 173 仅限既定本机合成验证，`lpips_loss_weight=0.0`。默认构建禁入训练依赖和已知权重，含权重产物禁止外发、打包、安装和再分发。
+原树单独验证应用和 egui 面板时，运行 `python3 -B tools/recheck_handoff.py --cpu-only` 及加 `--release` 的优化版。用 `python3 -B tools/recheck_handoff.py --verify-cpu <目录>` 只读重判，不能据此声称实窗通过。
+
+第一条命令输出独立目录。第二条用该目录重算四份证据和 94 个篡改负控，并核对固定坏输入、拒收清单和运行日志。首轮与第二轮证据保留原格式，分别使用 `4369330f` 和 `15885d1a` 的脚本复验。完整回归沿用 [#122 末尾的串行命令](colmap-import.md#复验)，Git 树差异起点用 `4bc76c2b65c44e4a9dd225d9e6b53a459a30c7cf`。事项 173 仅限既定本机合成验证，`lpips_loss_weight=0.0`。默认构建禁入训练依赖和已知权重，含权重产物禁止外发、打包、安装和再分发。
 
 ## 在 Studio 中检查
 
@@ -20,16 +22,17 @@ cargo test --workspace --lib --offline --locked --target aarch64-apple-darwin --
 | 选择 | 子目录 | 核对 |
 | --- | --- | --- |
 | Frontend · reviewed v1 | frontend | [#118](reconstruction.md) 的三张原图、一张 Mask、两个相机和五条观测，走 [受审导入](pose-tools.md)。 |
+| LoopMap · synthetic | loopmap | [#125](loopmap.md) 三视图自建解析场景，固定 samples.json 及三张 PNG，经公共导入器核对四条点轨、十二次观测和未知尺度。 |
 | Existing · three tables | masked | [#122](colmap-import.md) 四张图及四张 Mask、三台相机，显式允许未知尺度。图 33 没有观测。 |
 | Existing · three tables | outlier | 在上一组上给图 7 的未匹配特征添加双向点轨，检查偏轴 OPENCV 畸变和大残差。 |
 
 点击 **Inspect**。图号前的 ! 可直接选中异常图，选择会更新同一张原图上的观测环、投影点和残差线、逐点编号及世界 X/Z 视图中的相机选中环。原图用未经 EXIF 旋转的栅格坐标。相机是 Hamilton WXYZ 世界到相机，视图箭头表示世界系中的相机前向在 X/Z 平面的投影。无轨迹、投影失败、残差超过 2 原图像素会提示。该阈值只用于显示，不能判定训练质量。图 33 可定位空轨迹，图 7 可定位具体异常点和关键点。
 
-点击 **Confirm this review** 后才能 **Send to local receiver**。应用层传递同一只读 `Reconstruction` 引用与同一版本标识，回调前即消耗确认。Studio 只显示本机接收摘要。**Back to source**、取消、换源、编辑目录都会撤销。GLOMAP 和 LoopMap 只查询准入，当前都被拒绝。向导不启动真实前端。另以 [#121](external-jobs.md) 测试专用进程核验成功后重新确认、写出部分结果后退出 23 时旧确认失效。
+点击 **Confirm this review** 后才能 **Send to local receiver**。应用层传递同一只读 `Reconstruction` 引用与同一版本标识，回调前即消耗确认。Studio 只显示本机接收摘要。**Back to source**、取消、换源、编辑目录都会撤销。GLOMAP 和 LoopMap 的执行按钮只查询准入，当前都被拒绝。LoopMap 合成入口只读固定夹具。向导不启动真实前端。另以 [#121](external-jobs.md) 测试专用进程核验成功后重新确认、写出部分结果后退出 23 时旧确认失效。
 
 ## 快照和边界
 
-- [应用层](../crates/pensieve-application/src/handoff.rs) 在受信、隔离的自建目录中读取固定文件集。按 UTF-8 路径、零分隔、长度 u64 小端及内容计算 SHA-256。每文件上限 64 KiB，私有副本用于解析、完整校验及绘制。#118 经原字节与空白 PNG 核验。#122 仅放行上述两套字节，包括三表、原图和 Mask。输入是本机固定夹具，PNG 编码变化需重新审查。无通用外部结果或实拍数据授权。
+- [应用层](../crates/pensieve-application/src/handoff.rs) 在受信、隔离的自建目录中读取固定文件集。按 UTF-8 路径、零分隔、长度 u64 小端及内容计算 SHA-256。每文件上限 64 KiB，私有副本用于解析、完整校验及绘制。#118 经原字节与空白 PNG 核验。#125 复用自建三视图 NPZ 生成和有界解析器，固定几何及三张图的联合指纹后经 `pensieve_io::loopmap::import` 的 SyntheticExact 路径导入。不能选择任意 NPZ 或个人研究作业。#122 仅放行上述两套字节，包括三表、原图和 Mask。输入是本机固定夹具，PNG 编码变化需重新审查。无通用外部结果或实拍数据授权。
 - 版本在单个会话递增，附来源、内容摘要和不可重建的实例标识。确认、交付两次重新检查版本、原文件和检查年龄。Studio 采用 15 分钟有效期，超时需重新检查。进程失败、已撤销、无许可、重复回放或真实训练请求不能进入回调。没有监听文件系统瞬时变动，检查间被修改又完全还原的字节视为同一内容。回调只读内存中的原快照。
 - 本地接收回调只验证接口和次数。#125 的真实结果须按原样本和门限复验，另核格式、导入、数据与输出权利、训练构建许可，再接 #127 和真实训练会话。本项未使用 #125 拒收数据、事项 265 受限输出，未运行 COLMAP 求解、训练或加载权重。
 
@@ -44,13 +47,15 @@ cargo test --workspace --lib --offline --locked --target aarch64-apple-darwin --
 | diagnostics.json | 逐版本比较完整异常图号列表。 |
 | handoff.json | 按三次接收顺序逐字段比较完整模型、版本和输入指纹，包括高位 u64、浮点类型及有符号零。 |
 
+另在 `loopmap-handoff/` 独立记录同一接收端的一轮 20 个事件。分别拒绝缺使用依据、训练请求、几何或照片变动和换源后的旧确认。随后按 LoopMap 合成和已有偏轴三表的次序分别检查、确认并单次交付，核对代次 7 和 8、接收 1 和 2 及重放拒绝。使用 #125 独立手算内外参和点轨参考，另对照投影、RGB、异常定位及 9 项篡改。此轮独立于上表三次接收。
+
 `application.log` 和 `ui.log` 记录测试及真实控件点击。坏 Mask、错相机映射先由夹具指纹阻断，再独立调用 #122 校验精确报错。另在确认前后改原图、Mask，或整体替换为另一份可接受的三表，要求旧版本失效。`rejected.txt` 列出证据负控。界面回放直接核验 egui 绘制指令。在偏轴图 7 上，按夹具世界坐标和已绘制的总览背景推算两个白色点、四个相机和前向箭头、选中环的位置。按原图的已绘制矩形与独立像素参考核对红线两端。容差为 0.01 个 egui 逻辑点。
 
 `identity.log` 必须有定向单测实际执行的记录。同内容、同代次、不同实例的确认及交付都返回 Stale，接收为零。另用已确认的独立实例单测外来交付。
 
 总览将相机编号按横坐标分到两侧，每侧按纵坐标排列并预留下一行空间。用同色引线将编号连到相机中心。窄窗口可横向滚动。绘制回放检查每个编号完整位于绘图区与裁剪区内，文字框两两分离，引线起点、颜色和终点对应同一相机。
 
-`studio-Light.log` 和 `studio-Dark.log` 由[原生窗口探针](../apps/studio/tests/metal/handoff.rs)产生。沿用 Studio 工厂、Metal 设备和原生事件循环，向 egui 注入指针和文本。每种主题检查 23 步记录，覆盖空闲视口、打开、切至已有重建、输入坏 Mask 目录并拒绝、取消回到视口、重开后选源、输入偏轴夹具目录、检查、选中异常图 7、确认、接收以及关闭后回到视口。再从视口打开前端入口，输入自建 v1 目录，核对三张图号、确认并接收，关闭回视口。三个空闲返回点均须重新出现视口绘制回调和入口。脚本从日志中的裁剪后总览边界和四个编号的实际文字框独立复算包含关系和重叠。每主题两次原生回执和面板回放的两次回执各自独立于模型证据的三次接收。
+`studio-Light.log` 和 `studio-Dark.log` 由[原生窗口探针](../apps/studio/tests/metal/handoff.rs)产生。沿用 Studio 工厂、Metal 设备和原生事件循环，向 egui 注入指针和文本。每种主题检查 23 步记录，覆盖空闲视口、打开、切至已有重建、输入坏 Mask 目录并拒绝、取消回到视口、重开后选源、输入偏轴夹具目录、检查、选中异常图 7、确认、接收以及关闭后回到视口。再从视口打开前端入口，输入自建 v1 目录，核对三张图号、确认并接收，关闭回视口。三个空闲返回点均须重新出现视口绘制回调和入口。脚本从日志中的裁剪后总览边界和四个编号的实际文字框独立复算包含关系和重叠。原生回放每主题两次回执，覆盖三表和 v1。面板回放另覆盖 LoopMap 合成，共三次回执。两者各自独立于模型证据。
 
 窗口按实际像素倍率向外取整文字框，只保存训练禁用提示、坏 Mask 拒绝、相机参数和两路接收回执的根视口截图区域，文件名如 `Light-training.rgba`。日志记录帧宽高、倍率、裁切起点和尺寸。字节为预乘 RGBA。背景取最频繁像素，按原始 RGB 的 sRGB 相对亮度对比排序取第 99 百分位像素作为笔画样本，避免单个极值。对比取较亮与较暗相对亮度各加 0.05 后的比。对同一对样本另按预乘通道加背景通道乘以剩余透明度，计算主题面板底上的合成对比。面板底为浅色 248 或深色 27 等灰度，允许采样偏差 2。修复后要求整个裁片不透明，两种比值均至少 4.5，最终底色不再依赖窗口外背景。旧透明帧按相同底色合成只作对照估算。未采集桌面最终显示效果。禁用训练始终以明确的静态文字提示，交接权限不变。
 

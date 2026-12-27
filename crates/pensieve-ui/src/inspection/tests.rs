@@ -67,7 +67,7 @@ fn click_replay() {
     assert!(replay.panel.wizard.current().is_none());
     replay.click("Inspect");
     replay.click("Confirm this review");
-    replay.click("LoopMap · blocked");
+    replay.click("LoopMap run · blocked");
     assert!(replay.panel.wizard.current().is_none());
     replay.click("Inspect");
     assert!(replay.panel.message.contains("NoInvocationGrant"));
@@ -80,9 +80,53 @@ fn click_replay() {
     replay.click("Send to local receiver");
     assert!(replay.panel.message.contains("synthetic-v1 · 3 images"));
     assert!(replay.panel.wizard.current().is_none());
+    replay.click("LoopMap · synthetic");
+    replay.panel.path = out.join("loopmap").display().to_string();
+    replay.click("Inspect");
+    replay.click("Image 2");
+    let output = replay.frame(vec![]);
+    let data = replay.panel.wizard.current().unwrap();
+    assert_eq!(data.revision().source(), Source::LoopMapFixture);
+    assert_eq!(data.views().len(), 3);
+    assert!(
+        data.views()
+            .iter()
+            .all(|v| !v.warning() && v.tracks.len() == 4)
+    );
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text().contains("camera 2 · PINHOLE")))
+    );
+    for color in [Color32::WHITE, Color32::LIGHT_GREEN] {
+        let count = output.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Circle(c) if c.radius == 3. && c.fill == color && s.clip_rect.contains(c.center)
+        )).count();
+        assert_eq!(count, 4);
+    }
+    replay.click("Confirm this review");
+    replay.click("Back to source");
+    assert!(replay.panel.wizard.current().is_none());
+    replay.click("Inspect");
+    assert!(!replay.panel.wizard.current().unwrap().confirmed());
+    replay.click("Confirm this review");
+    replay.click("Send to local receiver");
+    assert!(
+        replay
+            .panel
+            .message
+            .contains("synthetic-125/loopmap-infer-1.0.0/steps-8 · 3 images")
+    );
+    assert!(replay.panel.wizard.current().is_none());
+    replay.click("Inspect");
+    replay.click("Confirm this review");
     replay.click("Existing · three tables");
+    assert!(replay.panel.wizard.current().is_none());
     replay.panel.path = out.join("outlier").display().to_string();
     replay.click("Inspect");
+    assert!(!replay.panel.wizard.current().unwrap().confirmed());
     replay.click("! Image 33");
     let output = replay.frame(vec![]);
     assert!(

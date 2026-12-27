@@ -79,7 +79,8 @@ def check_policy(policy, sample, purpose):
     require(training["fixtures"] == {
         path: digest((ROOT / path).read_bytes()) for path in
         ("crates/pensieve-brush/src/training/synthetic.rs", "benchmarks/million.rs",
-         "crates/pensieve-brush/src/full_step/synthetic.rs", "crates/pensieve-brush/src/full_step/tests.rs")
+         "crates/pensieve-brush/src/full_step/synthetic.rs", "crates/pensieve-brush/src/full_step/tests.rs",
+         "crates/pensieve-brush/src/full_step/refinement.rs", "crates/pensieve-brush/src/full_step/refinement/tests.rs")
     }, "unreviewed synthetic fixtures")
     replay = training["replay"]
     require(replay == {"sample": "synthetic-105", "source": "benchmarks/yield_scheduling.rs",
