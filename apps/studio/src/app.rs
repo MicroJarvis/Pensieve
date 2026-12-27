@@ -21,6 +21,8 @@ mod existing;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod macos;
+#[path = "training.rs"]
+mod training;
 pub(crate) use existing::setup;
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
@@ -79,12 +81,15 @@ pub(crate) struct Studio {
     guides: bool,
     compact_scene: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
+    training: Option<training::Workspace>,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
     pub(crate) sampled: Option<(egui::Rect, u64, u64, usize)>,
     #[cfg(test)]
     pub(crate) sampled_request: Option<ModelRequest>,
+    #[cfg(test)]
+    pub(crate) sampled_training: Option<Arc<pensieve_viewport::live::Request>>,
     preview: Preview,
     pub(crate) assets: pensieve_gpu::AssetStore,
     pub(crate) load: Option<Load>,
@@ -120,12 +125,15 @@ impl Studio {
             guides: false,
             compact_scene: false,
             inspection: None,
+            training: None,
             controls: Default::default(),
             active: None,
             #[cfg(test)]
             sampled: None,
             #[cfg(test)]
             sampled_request: None,
+            #[cfg(test)]
+            sampled_training: None,
             preview,
             assets,
             load: None,
@@ -202,8 +210,15 @@ impl Studio {
                 {
                     self.inspection = Some(Default::default());
                 }
+                if ui.add_enabled(!busy, egui::Link::new("Training")).clicked() {
+                    self.training = Some(Default::default());
+                    ui.ctx().request_repaint();
+                }
             },
         );
+        if self.training.is_some() {
+            return;
+        }
         if busy {
             if ui.button("Cancel (Esc)").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -313,7 +328,11 @@ impl<A: eframe::App> eframe::App for Native<A> {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        self.controls.capture(input);
+        if let Some(training) = &mut self.training {
+            training.capture(input);
+        } else {
+            self.controls.capture(input);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -326,6 +345,34 @@ impl eframe::App for Studio {
         {
             self.sampled = None;
             self.sampled_request = None;
+            self.sampled_training = None;
+        }
+        if let Some(training) = &mut self.training {
+            self.controls.cancel();
+            self.viewport.suspend();
+            match training.show(ui, current, self.viewer.gpu(), &self.brush) {
+                Err(()) => {
+                    self.training = None;
+                    ui.ctx().request_repaint();
+                }
+                Ok(None) => {}
+                Ok(Some((rect, image, lease))) => {
+                    #[cfg(test)]
+                    {
+                        self.sampled_training = training.shown_request().cloned();
+                    }
+                    ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                        rect,
+                        Completion {
+                            owner: self.owner.clone(),
+                            completed: self.completed.clone(),
+                            image,
+                            lease: Some(lease),
+                        },
+                    ));
+                }
+            }
+            return;
         }
         if let Some(panel) = &mut self.inspection {
             self.controls.cancel();
@@ -448,7 +495,7 @@ impl eframe::App for Studio {
                 owner: self.owner.clone(),
                 completed: self.completed.clone(),
                 image,
-                lease,
+                lease: lease.map(|frame| frame as Arc<dyn Send + Sync>),
             },
         ));
     }
@@ -456,6 +503,7 @@ impl eframe::App for Studio {
 
 impl Drop for Studio {
     fn drop(&mut self) {
+        self.training = None;
         if let Some(load) = self.load.take() {
             load.cancel();
         }
@@ -525,7 +573,7 @@ impl egui_wgpu::CallbackTrait for PinPainter {
 }
 
 struct Completion {
-    lease: Option<Arc<ReadFrame>>,
+    lease: Option<Arc<dyn Send + Sync>>,
     owner: Handles,
     completed: Arc<AtomicUsize>,
     image: egui::TextureId,

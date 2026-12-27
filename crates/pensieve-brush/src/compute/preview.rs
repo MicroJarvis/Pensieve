@@ -139,7 +139,10 @@ pub(crate) fn encode(
         fragment: Some(FragmentState {
             module: &shader,
             entry_point: Some(fragment),
-            compilation_options: Default::default(),
+            compilation_options: PipelineCompilationOptions {
+                constants: &[("preview_width", texture.width().into())],
+                ..Default::default()
+            },
             targets: &[Some(texture.format().into())],
         }),
         primitive: Default::default(),

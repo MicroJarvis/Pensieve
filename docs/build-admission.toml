@@ -4,8 +4,8 @@ bundle = false
 pose_tools_sha256 = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-lock_sha256 = "a20e4839940c82f9dc195d946613d2cca9c2810d132e5d2a91ac8e8c415f05c2"
-inputs_sha256 = "fecc39fcde78b01e890400d23f5cce92e34777225914a14aefe5ad6d3d59e1c3"
+lock_sha256 = "68a8d24dfd43856bc842dccc69fcc157ed08bceeec2af5420d92ef8b58b628b7"
+inputs_sha256 = "32f5f9b89e5a4d8237b62b09b62ba9994a5744296b2d60b2754c33bd30941458"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -21,9 +21,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "38ed87dc988a9b3ce8a305610b01277351b815a9130763c8d356aa7a4ff99eb7"
-all = "b4fcfdad01ef39b0a99029d5f3245cc873a0c97b08ce8b760330863c4de628f3"
-test = "e91b22e4765b7dc3f6a1d535d17a70d5c993c666c52d9187e8bc29fc772018e7"
-clippy = "b4fcfdad01ef39b0a99029d5f3245cc873a0c97b08ce8b760330863c4de628f3"
+all = "d227573a4ad3cdd7b4a3862cb7fa9d0a286a00b21d3bcfbc0b5c4ded86c1701c"
+test = "62f50c466806a875f9ed0c2d5135e3cf9977c5616145d57fcbbef3c8c205ecbe"
+clippy = "d227573a4ad3cdd7b4a3862cb7fa9d0a286a00b21d3bcfbc0b5c4ded86c1701c"
 
 [code]
 internal = "workspace-checks"
@@ -138,7 +138,7 @@ source = "crates/pensieve-brush/src/training.rs"
 upstream_grant = false
 load_weights = false
 bundle = false
-sha256 = "9f783b69991108ee4e5b12269edd6f79fb205a0b125289bff1810a3041c2438a"
+sha256 = "ddcfac42bb4ab2e94fba8d157d22c29f4b5464ac9c092e1f5cfef280f7ea3ac2"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
@@ -147,14 +147,14 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"
-all = "601f98d3cd6a7845247f5f61c2883fe283ee94009a957977a78ca61e7fcbee72"
-test = "ff0832975b261e93c7b3ce95a10d19bb0fba7be5961534e78db15fd64f2752b7"
-clippy = "601f98d3cd6a7845247f5f61c2883fe283ee94009a957977a78ca61e7fcbee72"
+all = "20c4112093985e431994ac162b93a990b7e4bf21a485930a0e576bda337ead76"
+test = "42010cc7f9c3314accd2a6fab128c69804f87540c882e511e06e42684c9c3580"
+clippy = "20c4112093985e431994ac162b93a990b7e4bf21a485930a0e576bda337ead76"
 
 [validation.replay]
 sample = "synthetic-105"
 source = "benchmarks/yield_scheduling.rs"
-sha256 = "be0d574a7bb51693c04af51cc1d0d0c2ef8316d68d916494035910f9cf4500f1"
+sha256 = "e961dc0a0dee518e6b9c1446f165959232e0fa781120e1f26bfdd403404843e9"
 
 [validation.steps]
 sample = "synthetic-128"

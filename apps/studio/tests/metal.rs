@@ -7,6 +7,8 @@ mod handoff;
 mod identity;
 #[path = "metal/loading.rs"]
 mod loading;
+#[path = "metal/training.rs"]
+mod training;
 #[cfg(debug_assertions)]
 #[path = "metal/viewport.rs"]
 mod viewport;
@@ -106,7 +108,17 @@ fn offscreen(studio: &mut Studio, frame: &mut eframe::Frame) {
         )),
         ..Default::default()
     };
-    let mut output = ctx.run_ui(input, |ui| studio.ui(ui, frame));
+    let output = ctx.run_ui(input, |ui| studio.ui(ui, frame));
+    paint(studio, frame, &ctx, output);
+    assert!(studio.completed() > 0);
+}
+
+fn paint(
+    studio: &Studio,
+    frame: &eframe::Frame,
+    ctx: &egui::Context,
+    mut output: egui::FullOutput,
+) -> wgpu::Texture {
     let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
     let state = frame.wgpu_render_state().unwrap();
     let device = studio.owner.device();
@@ -126,7 +138,7 @@ fn offscreen(studio: &mut Studio, frame: &mut eframe::Frame) {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: state.target_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -156,13 +168,14 @@ fn offscreen(studio: &mut Studio, frame: &mut eframe::Frame) {
     renderer.render(&mut pass, &jobs, &screen);
     drop(pass);
     commands.push(encoder.finish());
+    drop(renderer);
     let index = queue.submit(commands);
     eprintln!("ui offscreen submit={index:?} present=false");
     studio.owner.wait(Some(index)).unwrap();
     for id in output.textures_delta.free.drain() {
-        renderer.free_texture(&id);
+        state.renderer.write().free_texture(&id);
     }
-    assert!(studio.completed() > 0);
+    texture
 }
 
 struct Probe(Studio, usize, Vec<identity::Case>);
@@ -245,6 +258,9 @@ fn main() -> eframe::Result {
     }
     if mode == "handoff" {
         return handoff::run();
+    }
+    if mode == "training" {
+        return training::run();
     }
     if mode == "load" {
         return loading::run();
