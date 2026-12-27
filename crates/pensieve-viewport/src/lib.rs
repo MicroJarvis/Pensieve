@@ -201,3 +201,5 @@ pub use model::ModelRequest;
 
 mod navigation;
 pub use navigation::Navigation;
+
+pub mod inspection;

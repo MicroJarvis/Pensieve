@@ -4,8 +4,8 @@ bundle = false
 pose_tools_sha256 = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-lock_sha256 = "f6ac7f8fe5111cb55aa59e2af41d6586f798e16a9d3ccb75f7d637926c41b668"
-inputs_sha256 = "1c1c32eba2272d6710cf821b16ebdcc30b10d81e9f3005ee6db463eabbc88b5e"
+lock_sha256 = "a20e4839940c82f9dc195d946613d2cca9c2810d132e5d2a91ac8e8c415f05c2"
+inputs_sha256 = "fecc39fcde78b01e890400d23f5cce92e34777225914a14aefe5ad6d3d59e1c3"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -16,8 +16,8 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "5cd21f54bfd47e4ebc2c5a28c6606f4360b9e8bc2169eff731c3432fce11a0a7"
-"normal,build,dev" = "cf9dd4d238cf1f407bcd6a5ab7df40872cfaed464bd3531e8d73ae2ccc5c3b3b"
+"normal,build" = "6ee7f89d866e0a322d35b99500a608cdf309042ad42ffd73091e5f6660154514"
+"normal,build,dev" = "bd5af5055ae3730ec601266e69933d026bbdf3c187eb1c1813847cd8b9dd8438"
 
 [units]
 check = "38ed87dc988a9b3ce8a305610b01277351b815a9130763c8d356aa7a4ff99eb7"
@@ -142,8 +142,8 @@ sha256 = "9f783b69991108ee4e5b12269edd6f79fb205a0b125289bff1810a3041c2438a"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "06965ef37c325d2a3dd70617786072f354ccb208c2ce6bf3fb01834d1c520a6c"
-"normal,build,dev" = "b710638d590a6aadd0a9bfecdae583c8e2b157ed803cc018983478ea04967384"
+"normal,build" = "f66a3a31e50d89d06ca178c540b65552ae367351f9e519be0cacbee3d2a8c579"
+"normal,build,dev" = "74b0147beaee200dcb8266c45561f611a99faeb0f6d026ff4f0dc7730bc36616"
 
 [validation.units]
 check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"

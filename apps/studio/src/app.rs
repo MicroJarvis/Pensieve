@@ -1,6 +1,10 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
-use pensieve_application::{loading::Load, viewer::Viewer};
+use pensieve_application::{
+    loading::Load,
+    scheduling::{Scheduler, Work},
+    viewer::Viewer,
+};
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
 use pensieve_gpu::{Gpu, Handles};
@@ -74,6 +78,7 @@ pub(crate) struct Studio {
     viewport: Viewport,
     guides: bool,
     compact_scene: bool,
+    inspection: Option<pensieve_ui::ReconstructionPanel>,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
@@ -114,6 +119,7 @@ impl Studio {
             viewport: Default::default(),
             guides: false,
             compact_scene: false,
+            inspection: None,
             controls: Default::default(),
             active: None,
             #[cfg(test)]
@@ -181,7 +187,23 @@ impl Studio {
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        ui.label("Drop a 3DGS PLY here to load it");
+        // Keep the same single text row above the physical-pixel viewport.
+        ui.allocate_ui_with_layout(
+            egui::vec2(
+                ui.available_width(),
+                ui.text_style_height(&egui::TextStyle::Body),
+            ),
+            egui::Layout::left_to_right(egui::Align::Min),
+            |ui| {
+                ui.label("Drop a 3DGS PLY");
+                if ui
+                    .add_enabled(!busy, egui::Link::new("Inspect reconstruction"))
+                    .clicked()
+                {
+                    self.inspection = Some(Default::default());
+                }
+            },
+        );
         if busy {
             if ui.button("Cancel (Esc)").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -304,6 +326,14 @@ impl eframe::App for Studio {
         {
             self.sampled = None;
             self.sampled_request = None;
+        }
+        if let Some(panel) = &mut self.inspection {
+            self.controls.cancel();
+            self.viewport.suspend();
+            if !panel.show(ui) {
+                self.inspection = None;
+            }
+            return;
         }
         self.import_ui(ui);
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
@@ -557,15 +587,21 @@ type Sample = (Arc<ReadFrame>, ModelRequest);
 #[derive(Default)]
 struct Viewport {
     frames: DoubleBuffer,
+    scheduler: Scheduler<ModelRequest>,
     last: Option<ModelRequest>,
+    last_id: Option<u64>,
     id: u64,
     shown: Option<Arc<ReadFrame>>,
+    shown_request: Option<ModelRequest>,
 }
 
 impl Viewport {
     fn suspend(&mut self) {
         self.shown = None;
+        self.shown_request = None;
         self.last = None;
+        self.last_id = None;
+        self.scheduler = Scheduler::default();
         self.frames.suspend();
     }
 
@@ -577,26 +613,59 @@ impl Viewport {
     ) -> Result<Option<Sample>, Box<dyn std::error::Error + Send + Sync>> {
         let gpu = viewer.gpu();
         gpu.handles().device().poll(wgpu::PollType::Poll)?;
-        // At most one outstanding producer. Coalesce changes while the old
-        // submission or reader is in flight.
-        if self.last.is_some() && self.shown.is_none() {
-            let Some(frame) = self.frames.take(Some(self.id)) else {
+        // The scheduler owns the producer slot. A completion only frees the
+        // exact camera sequence that was submitted, so an old callback cannot
+        // unlock or overwrite a newer request.
+        if let (Some(last_id), Some(pose)) = (self.last_id, self.last)
+            && self.frames.ready() == Some(last_id)
+        {
+            let completed = Work::Render {
+                sequence: last_id,
+                pose,
+            };
+            self.scheduler.complete(&completed, true);
+        }
+        if let Some(last_id) = self.last_id
+            && self.last.is_some()
+            && self.shown.is_none()
+        {
+            let Some(frame) = self.frames.take(Some(last_id)) else {
                 return Ok(None);
             };
+            self.shown_request = self.last;
             self.shown = Some(Arc::new(frame));
         }
-        if self.last != Some(request) {
+        let queued = self
+            .scheduler
+            .pending_camera()
+            .is_some_and(|(_, pose)| *pose == request);
+        if self.last != Some(request) && !queued {
             let id = self.id.checked_add(1).ok_or("frame overflow")?;
-            brush.render(gpu, &mut self.frames, id, request)?;
-            let completed = self.shown.take().zip(self.last);
-            self.last = Some(request);
-            self.id = id;
+            self.scheduler.request_camera(id, request);
+        }
+        if let Some(Work::Render { sequence, pose }) = self.scheduler.dispatch_boundary() {
+            let work = Work::Render { sequence, pose };
+            if let Err(error) = brush.render(gpu, &mut self.frames, sequence, pose) {
+                self.scheduler.complete(&work, false);
+                self.id = sequence;
+                return Err(error);
+            }
+            let previous = self
+                .shown
+                .take()
+                .zip(self.shown_request.take())
+                .filter(|(_, previous_request)| *previous_request == request);
+            self.last = Some(pose);
+            self.last_id = Some(sequence);
+            self.id = sequence;
             // During a continuous gesture show the last completed camera
             // while producing its successor. Never cross a scene/size change.
-            return Ok(completed.filter(|(_, previous)| {
-                previous.asset() == request.asset() && previous.size() == request.size()
-            }));
+            return Ok(previous);
         }
-        Ok(self.shown.clone().zip(self.last))
+        Ok(self
+            .shown
+            .clone()
+            .zip(self.shown_request)
+            .filter(|(_, shown_request)| *shown_request == request))
     }
 }

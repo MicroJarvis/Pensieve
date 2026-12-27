@@ -358,6 +358,12 @@ impl<W> TrainingSession<W> {
         self.in_flight.is_some()
     }
 
+    pub(crate) fn task_is_current(&self, task: TaskHandle) -> bool {
+        task.session_id == self.session_id
+            && task.generation == self.generation
+            && self.in_flight == Some(task)
+    }
+
     pub fn start(&mut self) -> Result<(), SessionError> {
         if self.state != RunState::Configured {
             return Err(self.transition(RunOperation::Start));
@@ -472,16 +478,13 @@ impl<W> TrainingSession<W> {
         task: TaskHandle,
         result: Result<StepOutcome, TrainingFailure>,
     ) -> Result<StepRecord, SessionError> {
-        let Some(active) = self.in_flight else {
+        if self.in_flight.is_none() {
             if self.invalidated_task == Some(task) {
                 return Err(SessionError::StaleTask);
             }
             return Err(SessionError::NoTask);
-        };
-        if task.session_id != self.session_id
-            || active != task
-            || task.generation != self.generation
-        {
+        }
+        if !self.task_is_current(task) {
             return Err(SessionError::StaleTask);
         }
         self.in_flight = None;
@@ -512,6 +515,25 @@ impl<W> TrainingSession<W> {
         W: TrainingWorker,
     {
         let task = self.dispatch_step()?;
+        self.run_dispatched_step(task)
+    }
+
+    /// Execute the task currently owned by the session's slot.
+    ///
+    /// The caller supplies the handle it received from `dispatch_step`, so a
+    /// callback from another session or generation is rejected before the
+    /// worker runs and before any session state changes.
+    pub fn run_dispatched_step(&mut self, task: TaskHandle) -> Result<StepRecord, SessionError>
+    where
+        W: TrainingWorker,
+    {
+        if !self.task_is_current(task) {
+            return if self.invalidated_task == Some(task) {
+                Err(SessionError::StaleTask)
+            } else {
+                Err(SessionError::NoTask)
+            };
+        }
         let result = match self.worker.as_mut() {
             Some(worker) => worker.step(task.config),
             None => return Err(SessionError::WorkerReleased),

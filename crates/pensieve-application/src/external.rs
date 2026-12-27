@@ -30,6 +30,12 @@ enum Source {
 }
 
 impl Job {
+    /// Personal research is supervised separately and cannot enter the fixture wizard.
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_research(&self) -> bool {
+        matches!(self.source, Source::Research(_))
+    }
+
     /// #125 private job root. No caller-supplied executable or options.
     #[cfg(target_os = "macos")]
     pub fn loopmap_research(input: PathBuf, local: [u8; 32]) -> Self {
@@ -182,3 +188,6 @@ pub fn run(
         })
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) use tests::fixture_job;

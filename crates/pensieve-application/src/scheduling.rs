@@ -1,75 +1,244 @@
-//! Cooperative scheduling on one GPU owner. Poll only between completed operations.
+//! Application-facing GPU scheduling entry points.
+//!
+//! The queue lives with the registered GPU owner so Studio, headless jobs and
+//! future editor operations cannot silently invent separate priority rules.
+use crate::{
+    SessionError, StepOutcome, StepRecord, TaskHandle, TrainingFailure, TrainingSession,
+    TrainingWorker,
+};
+pub use pensieve_gpu::scheduling::{
+    Dispatch, DispatchToken, Priority, QueueState, Scheduler, Work,
+};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Work<T> {
-    Render { sequence: u64, pose: T },
-    Train,
-    Idle,
+/// A product dispatch owns the GPU admission token and, for training, the
+/// corresponding TrainingSession task handle.
+#[derive(Debug, PartialEq)]
+pub struct ScheduledWork<T> {
+    dispatch: Dispatch<T>,
+    training_task: Option<TaskHandle>,
 }
 
-/// One pending camera, ordered by input sequence even across late deliveries.
-pub struct Scheduler<T> {
-    newest: Option<u64>,
-    pending: Option<T>,
+impl<T> ScheduledWork<T> {
+    pub fn work(&self) -> &Work<T> {
+        self.dispatch.work()
+    }
+
+    pub fn training_task(&self) -> Option<TaskHandle> {
+        self.training_task
+    }
 }
 
-impl<T> Default for Scheduler<T> {
-    fn default() -> Self {
+/// Application entry point that binds the cooperative GPU scheduler to the
+/// TrainingSession task-slot and lifecycle.
+pub struct TrainingScheduler<T, W> {
+    scheduler: Scheduler<T>,
+    session: TrainingSession<W>,
+}
+
+impl<T, W> TrainingScheduler<T, W> {
+    pub fn new(session: TrainingSession<W>) -> Self {
         Self {
-            newest: None,
-            pending: None,
+            scheduler: Scheduler::default(),
+            session,
         }
+    }
+
+    pub fn session(&self) -> &TrainingSession<W> {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut TrainingSession<W> {
+        &mut self.session
+    }
+
+    pub fn state(&self) -> QueueState {
+        self.scheduler.state()
+    }
+
+    pub fn request_camera(&mut self, sequence: u64, pose: T) -> Option<u64> {
+        self.scheduler.request_camera(sequence, pose)
+    }
+
+    pub fn request_edit(&mut self, sequence: u64) {
+        self.scheduler.request_edit(sequence);
+    }
+
+    pub fn request_training(&mut self) {
+        self.scheduler.request_training();
+    }
+
+    pub fn request_save(&mut self, batch: u64) {
+        self.scheduler.request_save(batch);
+    }
+
+    pub fn request_background(&mut self, task: u64) {
+        self.scheduler.request_background(task);
+    }
+
+    pub fn cancel_pending(&mut self, priority: Priority) -> usize {
+        self.scheduler.cancel_pending(priority)
+    }
+
+    /// Dispatch at a legal GPU boundary and, for training, reserve the
+    /// TrainingSession task slot before exposing the work to a worker.
+    pub fn dispatch_boundary(&mut self) -> Option<ScheduledWork<T>> {
+        let dispatch = self.scheduler.dispatch_ticket()?;
+        let training_task = if matches!(dispatch.work(), Work::Train) {
+            match self.session.dispatch_step() {
+                Ok(task) => Some(task),
+                Err(_) => {
+                    let _ = self.scheduler.complete_ticket_checked(&dispatch, false);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        Some(ScheduledWork {
+            dispatch,
+            training_task,
+        })
+    }
+
+    pub fn complete(&mut self, work: &ScheduledWork<T>, success: bool) -> bool {
+        if work.training_task.is_some() {
+            return false;
+        }
+        self.scheduler.complete_ticket(&work.dispatch, success)
+    }
+
+    // A caller can advance or replace the session through session_mut while
+    // the original GPU ticket is still live. Validate both owners together.
+    fn current_task(&self, work: &ScheduledWork<T>) -> Result<TaskHandle, SessionError> {
+        let task = work.training_task.ok_or(SessionError::StaleTask)?;
+        if !self.scheduler.ticket_is_current(&work.dispatch) || !self.session.task_is_current(task)
+        {
+            return Err(SessionError::StaleTask);
+        }
+        Ok(task)
+    }
+
+    /// Apply a worker callback only when both the scheduler ticket and the
+    /// TrainingSession task handle are current. Stale callbacks leave both
+    /// slots untouched, so a later valid callback can still complete.
+    pub fn complete_training(
+        &mut self,
+        work: &ScheduledWork<T>,
+        task: TaskHandle,
+        result: Result<StepOutcome, TrainingFailure>,
+    ) -> Result<StepRecord, SessionError> {
+        if self.current_task(work)? != task {
+            return Err(SessionError::StaleTask);
+        }
+        match self.session.complete_step(task, result) {
+            Ok(record) => {
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, true)
+                    .ok_or(SessionError::StaleTask)?;
+                Ok(record)
+            }
+            Err(error) if matches!(error, SessionError::StepFailed(_)) => {
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, false)
+                    .ok_or(SessionError::StaleTask)?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Run the deterministic or engine-backed worker owned by the session and
+    /// complete the same product dispatch through the callback boundary.
+    pub fn run_training_step(&mut self, work: &ScheduledWork<T>) -> Result<StepRecord, SessionError>
+    where
+        W: TrainingWorker,
+    {
+        let task = self.current_task(work)?;
+        match self.session.run_dispatched_step(task) {
+            Ok(record) => {
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, true)
+                    .ok_or(SessionError::StaleTask)?;
+                Ok(record)
+            }
+            Err(error) if matches!(error, SessionError::StepFailed(_)) => {
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, false)
+                    .ok_or(SessionError::StaleTask)?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn cancel_training(&mut self, work: &ScheduledWork<T>) -> Result<(), SessionError> {
+        self.current_task(work)?;
+        self.session.cancel()?;
+        self.scheduler
+            .complete_ticket_checked(&work.dispatch, false)
+            .ok_or(SessionError::StaleTask)?;
+        Ok(())
+    }
+
+    pub fn stop_training(&mut self, work: &ScheduledWork<T>) -> Result<(), SessionError> {
+        self.current_task(work)?;
+        self.session.stop()?;
+        self.scheduler
+            .complete_ticket_checked(&work.dispatch, false)
+            .ok_or(SessionError::StaleTask)?;
+        Ok(())
+    }
+
+    pub fn fail_training(
+        &mut self,
+        work: &ScheduledWork<T>,
+        failure: TrainingFailure,
+    ) -> Result<(), SessionError> {
+        self.current_task(work)?;
+        let result = self.session.fail(failure);
+        self.scheduler
+            .complete_ticket_checked(&work.dispatch, false)
+            .ok_or(SessionError::StaleTask)?;
+        result
     }
 }
 
-impl<T> Scheduler<T> {
-    /// Returns the sequence discarded, including a stale incoming request.
-    pub fn request(&mut self, sequence: u64, pose: T) -> Option<u64> {
-        if self.newest.is_some_and(|last| last >= sequence) {
-            return Some(sequence);
-        }
-        let previous = self.newest.replace(sequence);
-        self.pending.replace(pose).and(previous)
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// Call after draining inputs due at this boundary. Never queue future steps.
-    pub fn dispatch(&mut self, training: bool) -> Work<T> {
-        match self.pending.take() {
-            Some(pose) => Work::Render {
-                sequence: self.newest.unwrap(),
-                pose,
-            },
-            None if training => Work::Train,
-            None => Work::Idle,
-        }
+    #[test]
+    fn mixed_arrival_and_batch_resume_are_deterministic() {
+        let mut scheduler = Scheduler::default();
+        scheduler.request_training();
+        scheduler.request_save(10);
+        scheduler.request_background(20);
+        assert_eq!(scheduler.dispatch_boundary(), Some(Work::Train));
+        scheduler.request_edit(30);
+        scheduler.request_camera(1, "camera");
+        let train = Work::Train;
+        assert!(scheduler.complete(&train, true));
+        assert_eq!(
+            scheduler.dispatch_boundary(),
+            Some(Work::Render {
+                sequence: 1,
+                pose: "camera"
+            })
+        );
+        let camera = Work::Render {
+            sequence: 1,
+            pose: "camera",
+        };
+        assert!(scheduler.complete(&camera, true));
+        assert_eq!(
+            scheduler.dispatch_boundary(),
+            Some(Work::Edit { sequence: 30 })
+        );
+        let edit = Work::Edit { sequence: 30 };
+        assert!(scheduler.complete(&edit, true));
+        assert_eq!(
+            scheduler.dispatch_boundary(),
+            Some(Work::Save { batch: 10 })
+        );
     }
-}
-
-#[test]
-fn latest_at_step_boundary_then_resume() {
-    let mut scheduler = Scheduler::default();
-    assert_eq!(scheduler.dispatch(false), Work::Idle);
-    assert_eq!(scheduler.dispatch(true), Work::Train);
-    assert_eq!(scheduler.request(0, "first"), None);
-    assert_eq!(scheduler.request(2, "last"), Some(0));
-    assert_eq!(scheduler.request(1, "late"), Some(1));
-    assert_eq!(
-        scheduler.dispatch(true),
-        Work::Render {
-            sequence: 2,
-            pose: "last"
-        }
-    );
-    assert_eq!(scheduler.request(2, "duplicate"), Some(2));
-    assert_eq!(scheduler.dispatch(true), Work::Train);
-    assert_eq!(scheduler.dispatch(true), Work::Train);
-    assert_eq!(scheduler.request(u64::MAX, "browse"), None);
-    assert_eq!(
-        scheduler.dispatch(false),
-        Work::Render {
-            sequence: u64::MAX,
-            pose: "browse"
-        }
-    );
-    assert_eq!(scheduler.dispatch(false), Work::Idle);
 }
