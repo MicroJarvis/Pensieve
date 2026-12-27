@@ -101,10 +101,17 @@ impl<T, W> TrainingScheduler<T, W> {
     }
 
     pub fn complete(&mut self, work: &ScheduledWork<T>, success: bool) -> bool {
+        self.complete_checked(work, success).unwrap_or(false)
+    }
+
+    /// Distinguish an accepted render error from a stale callback. Only the
+    /// former may update the preview's retry state and diagnostic.
+    pub fn complete_checked(&mut self, work: &ScheduledWork<T>, success: bool) -> Option<bool> {
         if work.training_task.is_some() {
-            return false;
+            return None;
         }
-        self.scheduler.complete_ticket(&work.dispatch, success)
+        self.scheduler
+            .complete_ticket_checked(&work.dispatch, success)
     }
 
     // A caller can advance or replace the session through session_mut while

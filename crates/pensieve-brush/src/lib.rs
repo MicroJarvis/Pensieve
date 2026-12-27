@@ -8,8 +8,6 @@ compile_error!("internal-training is only reviewed on Apple Silicon macOS");
 
 #[cfg(feature = "internal-training")]
 mod training;
-#[cfg(feature = "internal-training")]
-pub use training::SYNTHETIC_SAMPLE;
 
 #[cfg(feature = "internal-training")]
 pub mod full_step;
@@ -126,3 +124,6 @@ pub use viewer::BrushViewer;
 
 mod dataset;
 pub use dataset::BrushLoader;
+
+mod live;
+pub use live::{LiveTrainer, SYNTHETIC_SAMPLE};

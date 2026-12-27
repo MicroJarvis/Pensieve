@@ -79,3 +79,5 @@ pub use scene::scene_panels;
 
 mod inspection;
 pub use inspection::ReconstructionPanel;
+
+pub mod training;

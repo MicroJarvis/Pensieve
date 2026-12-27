@@ -54,3 +54,10 @@ fn finish(rgb: vec3f, alpha: f32) -> vec4f {
     }
     return finish(rgb,1.0-t);
 }
+
+// Brush Packed writes little-endian RGBA8, already composited on black.
+override preview_width: u32 = 1u;
+@group(0) @binding(3) var<storage, read> pixels: array<u32>;
+@fragment fn live(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    return vec4f(unpack4x8unorm(pixels[u32(p.y)*preview_width + u32(p.x)]).rgb, 1);
+}

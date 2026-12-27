@@ -104,6 +104,9 @@ fn run(gpu: &Gpu, device: &CubeDevice, case: &str) {
                 step += 1;
                 (0, None, None, result.1, Some(result.2))
             }
+            Work::Edit { .. } | Work::Save { .. } | Work::Background { .. } => {
+                unreachable!("camera and training only")
+            }
             Work::Idle => {
                 let next = path.peek().map_or(END, |p| p.input);
                 std::thread::sleep(Duration::from_nanos(next.saturating_sub(now())));
