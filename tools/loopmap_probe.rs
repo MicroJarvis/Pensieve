@@ -37,14 +37,15 @@ fn run() -> Result<Vec<u8>, String> {
         .take(1024 * 1024 + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
-    let (model, quality) = pensieve_io::loopmap::import(&data, root, policy, profile)?;
-    let bytes = model.to_json().map_err(|e| e.to_string())?;
+    let imported = pensieve_io::loopmap::import(&data, root, policy, profile)?;
+    let bytes = imported.model().to_json().map_err(|e| e.to_string())?;
     let read = Reconstruction::from_json(&bytes, root, policy).map_err(|e| e.to_string())?;
-    if read != model {
+    if &read != imported.model() {
         return Err("roundtrip".into());
     }
     if args[1] == "personal" || args[1] == "research-control" {
-        return serde_json::to_vec(&(&quality, read.manifest())).map_err(|e| e.to_string());
+        return serde_json::to_vec(&(imported.quality(), read.manifest()))
+            .map_err(|e| e.to_string());
     }
     Ok(bytes)
 }

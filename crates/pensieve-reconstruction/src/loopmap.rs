@@ -109,6 +109,13 @@ pub struct Quality {
     pub relative: f64,
 }
 
+struct Measurement {
+    xy: DVec2,
+    residual: f64,
+    keep: bool,
+    baseline: bool,
+}
+
 fn statistics(mut values: Vec<f64>) -> (f64, f64, f64) {
     values.sort_by(f64::total_cmp);
     let percentile = |percent: usize| {
@@ -215,6 +222,12 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
     {
         return Err("unreviewed geometry".into());
     }
+    if research {
+        let order: Vec<_> = tracks[0].iter().map(|s| s.view).collect();
+        if order != [0, 1, 2, 3, 4] && order != [2, 1, 0, 3, 4] {
+            return Err("invalid physical anchor or slot order".into());
+        }
+    }
     let mut result = Manifest {
         version: VERSION,
         source: Source::LoopMap,
@@ -317,14 +330,14 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
             if index > 0 {
                 pairs.push((px, relative));
             }
-            values.push((
+            values.push(Measurement {
                 xy,
-                px,
-                index == 0 || !outlier(px, relative),
-                pose.center().distance(center) > 1e-5 * p.z,
-            ));
+                residual: px,
+                keep: index == 0 || !outlier(px, relative),
+                baseline: pose.center().distance(center) > 1e-5 * p.z,
+            });
         }
-        if !values.iter().any(|v| v.3) {
+        if !values.iter().any(|v| v.baseline) {
             return Err("zero baseline".into());
         }
         measured.push(values);
@@ -334,17 +347,17 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
     let mut links = vec![Vec::new(); views.len()];
     for (i, (track, values)) in tracks.iter().zip(measured).enumerate() {
         // Keep stable point IDs, but never emit an anchor without a partner.
-        if values.iter().skip(1).all(|v| !v.2) {
+        if values.iter().skip(1).all(|v| !v.keep) {
             continue;
         }
-        if !values.iter().any(|v| v.2 && v.3) {
+        if !values.iter().any(|v| v.keep && v.baseline) {
             return Err("zero retained baseline".into());
         }
         let id = PointId(i as u64 + 1);
         let mut observations = Vec::new();
         let mut squared = 0.;
-        for (sample, (xy, px, keep, _)) in track.iter().zip(values) {
-            if !keep {
+        for (sample, measurement) in track.iter().zip(values) {
+            if !measurement.keep {
                 continue;
             }
             let image = &mut result.images[sample.view];
@@ -356,9 +369,9 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
                     .try_into()
                     .map_err(|_| "too many keypoints")?,
             });
-            image.keypoints.push(xy.to_array());
+            image.keypoints.push(measurement.xy.to_array());
             links[sample.view].push(Some(id));
-            squared += px * px;
+            squared += measurement.residual.powi(2);
         }
         result.points.push(SparsePoint {
             id,
@@ -367,6 +380,9 @@ pub fn prepare(bytes: &[u8], profile: Profile<'_>) -> Result<Prepared, String> {
             error_px: (squared / observations.len() as f64).sqrt(),
             observations,
         });
+    }
+    if research && result.points.len() < 32 {
+        return Err("insufficient retained support".into());
     }
     if links.iter().any(Vec::is_empty) {
         return Err("unobserved view".into());
