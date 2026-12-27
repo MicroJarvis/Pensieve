@@ -59,6 +59,7 @@ struct Flight {
     scheduler_id: u64,
     priority: Priority,
     token: u64,
+    work_token: u64,
 }
 
 /// Opaque identity for a dispatched operation.
@@ -98,6 +99,7 @@ impl<T> Dispatch<T> {
 /// Other operations retain FIFO order within their own priority.
 pub struct Scheduler<T> {
     scheduler_id: u64,
+    next_token: Option<u64>,
     newest_camera: Option<u64>,
     pending_camera: Option<(u64, T)>,
     edits: VecDeque<u64>,
@@ -112,9 +114,10 @@ impl<T> Default for Scheduler<T> {
         Self {
             scheduler_id: NEXT_SCHEDULER_ID
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    current.checked_add(1).or(Some(1))
+                    current.checked_add(1)
                 })
-                .unwrap_or(1),
+                .expect("GPU scheduler identity exhausted"),
+            next_token: Some(1),
             newest_camera: None,
             pending_camera: None,
             edits: VecDeque::new(),
@@ -202,6 +205,7 @@ impl<T> Scheduler<T> {
         if self.in_flight.is_some() {
             return None;
         }
+        let token = self.next_token?;
         let work = if let Some((sequence, pose)) = self.pending_camera.take() {
             Work::Render { sequence, pose }
         } else if let Some(sequence) = self.edits.pop_front() {
@@ -215,7 +219,8 @@ impl<T> Scheduler<T> {
             let task = self.background.pop_front()?;
             Work::Background { task }
         };
-        self.in_flight = Some(Flight::from_work(&work, self.scheduler_id));
+        self.next_token = token.checked_add(1);
+        self.in_flight = Some(Flight::from_work(&work, self.scheduler_id, token));
         Some(work)
     }
 
@@ -244,8 +249,11 @@ impl<T> Scheduler<T> {
         let Some(expected) = self.in_flight else {
             return false;
         };
-        let actual = Flight::from_work(work, expected.scheduler_id);
-        if expected != actual {
+        let actual = Flight::from_legacy_work(work, expected.scheduler_id);
+        if expected.scheduler_id != actual.scheduler_id
+            || expected.priority != actual.priority
+            || expected.work_token != actual.work_token
+        {
             return false;
         }
         self.in_flight = None;
@@ -254,21 +262,31 @@ impl<T> Scheduler<T> {
 
     /// Return whether a callback token still owns this scheduler's slot.
     pub fn ticket_is_current(&self, dispatch: &Dispatch<T>) -> bool {
-        self.in_flight
-            == Some(Flight {
-                scheduler_id: dispatch.token.scheduler_id,
-                priority: dispatch.token.priority,
-                token: dispatch.token.token,
-            })
+        self.in_flight.is_some_and(|flight| {
+            flight.scheduler_id == dispatch.token.scheduler_id
+                && flight.priority == dispatch.token.priority
+                && flight.token == dispatch.token.token
+        })
     }
 
     /// Complete only the instance-bound operation represented by `dispatch`.
     pub fn complete_ticket(&mut self, dispatch: &Dispatch<T>, success: bool) -> bool {
+        self.complete_ticket_checked(dispatch, success)
+            .unwrap_or(false)
+    }
+
+    /// Complete an instance-bound ticket and distinguish an accepted failure
+    /// from a stale ticket. The returned value is the worker result.
+    pub fn complete_ticket_checked(
+        &mut self,
+        dispatch: &Dispatch<T>,
+        success: bool,
+    ) -> Option<bool> {
         if !self.ticket_is_current(dispatch) {
-            return false;
+            return None;
         }
         self.in_flight = None;
-        success
+        Some(success)
     }
 
     pub fn cancel_pending(&mut self, priority: Priority) -> usize {
@@ -295,35 +313,60 @@ impl<T> Scheduler<T> {
 }
 
 impl Flight {
-    fn from_work<T>(work: &Work<T>, scheduler_id: u64) -> Self {
+    fn from_work<T>(work: &Work<T>, scheduler_id: u64, token: u64) -> Self {
+        Self {
+            scheduler_id,
+            priority: work.priority().expect("idle work cannot be in flight"),
+            token,
+            work_token: legacy_token(work),
+        }
+    }
+
+    fn from_legacy_work<T>(work: &Work<T>, scheduler_id: u64) -> Self {
         match work {
             Work::Render { sequence, .. } => Self {
                 scheduler_id,
                 priority: Priority::Camera,
                 token: *sequence,
+                work_token: *sequence,
             },
             Work::Edit { sequence } => Self {
                 scheduler_id,
                 priority: Priority::Edit,
                 token: *sequence,
+                work_token: *sequence,
             },
             Work::Train => Self {
                 scheduler_id,
                 priority: Priority::Training,
                 token: 0,
+                work_token: 0,
             },
             Work::Save { batch } => Self {
                 scheduler_id,
                 priority: Priority::Save,
                 token: *batch,
+                work_token: *batch,
             },
             Work::Background { task } => Self {
                 scheduler_id,
                 priority: Priority::Background,
                 token: *task,
+                work_token: *task,
             },
             Work::Idle => panic!("idle work cannot be in flight"),
         }
+    }
+}
+
+fn legacy_token<T>(work: &Work<T>) -> u64 {
+    match work {
+        Work::Render { sequence, .. } => *sequence,
+        Work::Edit { sequence } => *sequence,
+        Work::Train => 0,
+        Work::Save { batch } => *batch,
+        Work::Background { task } => *task,
+        Work::Idle => panic!("idle work cannot be in flight"),
     }
 }
 
@@ -427,5 +470,19 @@ mod tests {
         assert!(second.ticket_is_current(&second_train));
         assert!(first.complete_ticket(&first_train, true));
         assert!(second.complete_ticket(&second_train, true));
+    }
+
+    #[test]
+    fn training_tickets_are_unique_within_one_scheduler() {
+        let mut scheduler = Scheduler::<()>::default();
+        scheduler.request_training();
+        let first = scheduler.dispatch_ticket().unwrap();
+        assert!(scheduler.complete_ticket(&first, true));
+        scheduler.request_training();
+        let second = scheduler.dispatch_ticket().unwrap();
+        assert_ne!(first.token().token, second.token().token);
+        assert!(!scheduler.complete_ticket(&first, true));
+        assert!(scheduler.ticket_is_current(&second));
+        assert!(scheduler.complete_ticket(&second, true));
     }
 }

@@ -233,6 +233,25 @@ fn product_entry_cancel_failure_and_reschedule_release_only_current_slot() {
 }
 
 #[test]
+fn product_entry_stop_releases_training_slot_and_rejects_late_callback() {
+    let mut stopped = product_scheduler(false);
+    stopped.request_training();
+    let active = stopped.dispatch_boundary().unwrap();
+    let task = active.training_task().unwrap();
+    stopped.request_edit(10);
+    assert_eq!(stopped.stop_training(&active), Ok(()));
+    assert_eq!(stopped.session().state(), RunState::Stopped);
+    assert!(!stopped.session().task_slot_occupied());
+    assert_eq!(
+        stopped.complete_training(&active, task, Ok(StepOutcome::empty())),
+        Err(SessionError::StaleTask)
+    );
+    let edit = stopped.dispatch_boundary().unwrap();
+    assert_eq!(edit.work(), &Work::Edit { sequence: 10 });
+    assert!(stopped.complete(&edit, true));
+}
+
+#[test]
 fn mixed_arrival_and_stale_callback_trace() {
     let mut scheduler = Scheduler::<&'static str>::default();
     scheduler.request_background(40);

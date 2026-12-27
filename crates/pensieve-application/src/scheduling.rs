@@ -87,7 +87,7 @@ impl<T, W> TrainingScheduler<T, W> {
             match self.session.dispatch_step() {
                 Ok(task) => Some(task),
                 Err(_) => {
-                    self.scheduler.complete_ticket(&dispatch, false);
+                    let _ = self.scheduler.complete_ticket_checked(&dispatch, false);
                     return None;
                 }
             }
@@ -121,11 +121,15 @@ impl<T, W> TrainingScheduler<T, W> {
         }
         match self.session.complete_step(task, result) {
             Ok(record) => {
-                debug_assert!(self.scheduler.complete_ticket(&work.dispatch, true));
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, true)
+                    .ok_or(SessionError::StaleTask)?;
                 Ok(record)
             }
             Err(error) if matches!(error, SessionError::StepFailed(_)) => {
-                debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, false)
+                    .ok_or(SessionError::StaleTask)?;
                 Err(error)
             }
             Err(error) => Err(error),
@@ -144,11 +148,15 @@ impl<T, W> TrainingScheduler<T, W> {
         }
         match self.session.run_dispatched_step(task) {
             Ok(record) => {
-                debug_assert!(self.scheduler.complete_ticket(&work.dispatch, true));
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, true)
+                    .ok_or(SessionError::StaleTask)?;
                 Ok(record)
             }
             Err(error) if matches!(error, SessionError::StepFailed(_)) => {
-                debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+                self.scheduler
+                    .complete_ticket_checked(&work.dispatch, false)
+                    .ok_or(SessionError::StaleTask)?;
                 Err(error)
             }
             Err(error) => Err(error),
@@ -160,7 +168,20 @@ impl<T, W> TrainingScheduler<T, W> {
             return Err(SessionError::StaleTask);
         }
         self.session.cancel()?;
-        debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+        self.scheduler
+            .complete_ticket_checked(&work.dispatch, false)
+            .ok_or(SessionError::StaleTask)?;
+        Ok(())
+    }
+
+    pub fn stop_training(&mut self, work: &ScheduledWork<T>) -> Result<(), SessionError> {
+        if work.training_task.is_none() || !self.scheduler.ticket_is_current(&work.dispatch) {
+            return Err(SessionError::StaleTask);
+        }
+        self.session.stop()?;
+        self.scheduler
+            .complete_ticket_checked(&work.dispatch, false)
+            .ok_or(SessionError::StaleTask)?;
         Ok(())
     }
 
@@ -173,7 +194,9 @@ impl<T, W> TrainingScheduler<T, W> {
             return Err(SessionError::StaleTask);
         }
         let result = self.session.fail(failure);
-        debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+        self.scheduler
+            .complete_ticket_checked(&work.dispatch, false)
+            .ok_or(SessionError::StaleTask)?;
         result
     }
 }

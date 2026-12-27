@@ -563,14 +563,18 @@ struct Viewport {
     frames: DoubleBuffer,
     scheduler: Scheduler<ModelRequest>,
     last: Option<ModelRequest>,
+    last_id: Option<u64>,
     id: u64,
     shown: Option<Arc<ReadFrame>>,
+    shown_request: Option<ModelRequest>,
 }
 
 impl Viewport {
     fn suspend(&mut self) {
         self.shown = None;
+        self.shown_request = None;
         self.last = None;
+        self.last_id = None;
         self.scheduler = Scheduler::default();
         self.frames.suspend();
     }
@@ -586,19 +590,23 @@ impl Viewport {
         // The scheduler owns the producer slot. A completion only frees the
         // exact camera sequence that was submitted, so an old callback cannot
         // unlock or overwrite a newer request.
-        if self.frames.ready() == Some(self.id)
-            && let Some(pose) = self.last
+        if let (Some(last_id), Some(pose)) = (self.last_id, self.last)
+            && self.frames.ready() == Some(last_id)
         {
             let completed = Work::Render {
-                sequence: self.id,
+                sequence: last_id,
                 pose,
             };
             self.scheduler.complete(&completed, true);
         }
-        if self.last.is_some() && self.shown.is_none() {
-            let Some(frame) = self.frames.take(Some(self.id)) else {
+        if let Some(last_id) = self.last_id
+            && self.last.is_some()
+            && self.shown.is_none()
+        {
+            let Some(frame) = self.frames.take(Some(last_id)) else {
                 return Ok(None);
             };
+            self.shown_request = self.last;
             self.shown = Some(Arc::new(frame));
         }
         let queued = self
@@ -613,16 +621,25 @@ impl Viewport {
             let work = Work::Render { sequence, pose };
             if let Err(error) = brush.render(gpu, &mut self.frames, sequence, pose) {
                 self.scheduler.complete(&work, false);
+                self.id = sequence;
                 return Err(error);
             }
+            let previous = self
+                .shown
+                .take()
+                .zip(self.shown_request.take())
+                .filter(|(_, previous_request)| *previous_request == request);
             self.last = Some(pose);
+            self.last_id = Some(sequence);
             self.id = sequence;
             // During a continuous gesture show the last completed camera
             // while producing its successor. Never cross a scene/size change.
-            return Ok(self.shown.take().zip(self.last).filter(|(_, previous)| {
-                previous.asset() == request.asset() && previous.size() == request.size()
-            }));
+            return Ok(previous);
         }
-        Ok(self.shown.clone().zip(self.last))
+        Ok(self
+            .shown
+            .clone()
+            .zip(self.shown_request)
+            .filter(|(_, shown_request)| *shown_request == request))
     }
 }
