@@ -54,7 +54,6 @@ impl BrushViewer {
 
     /// Explicit diagnostics only. Compare all three device slices bit-for-bit
     /// with the published immutable snapshot. Never a render input.
-    #[cfg(debug_assertions)]
     pub fn check_parameters(gpu: &Gpu, id: pensieve_scene::AssetId) -> Result<(), Failure> {
         let host = gpu.asset_store().get(id).ok_or("missing asset")?;
         let p = host.points().parameters();

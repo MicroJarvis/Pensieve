@@ -5,13 +5,12 @@
 //! when that identity changes. Rendered frames are compared with the authored
 //! [`View`] raster at the view's calibrated dimensions.
 
-use pensieve_brush::BrushViewer;
-use pensieve_core::{Cancellation, ErrorCode};
+mod brush;
+pub use brush::{BrushHeldOutRenderer, EvaluationModel};
+
+use pensieve_core::Cancellation;
 use pensieve_engine::ModelRevision;
-use pensieve_gpu::Gpu;
 use pensieve_io::dataset::View;
-use pensieve_scene::AssetId;
-use pensieve_viewport::ModelRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, fs, io, path::Path};
@@ -135,6 +134,12 @@ impl EvaluationConfig {
                 )));
             }
             let status = self.licenses.status(*metric);
+            if *metric == Metric::Lpips && status.available {
+                return Err(EvaluationError::UnlicensedMetric {
+                    metric: *metric,
+                    reason: LicenseManifest::default().lpips.reason,
+                });
+            }
             if !status.available {
                 return Err(EvaluationError::UnlicensedMetric {
                     metric: *metric,
@@ -146,9 +151,8 @@ impl EvaluationConfig {
     }
 }
 
-/// The immutable identity observed around a run. Applications can populate
-/// these fields from a committed model/step snapshot and include any external
-/// generation or parameter digest they use for their own model owner.
+/// An observation of the committed model. An externally supplied snapshot
+/// is only an expectation, never evidence of what Brush rendered.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelSnapshot {
     pub revision: u64,
@@ -304,51 +308,13 @@ pub trait HeldOutRenderer {
     type Error: fmt::Display;
 
     fn snapshot(&self) -> ModelSnapshot;
+
+    /// Fallible validation for renderers with a separate resident copy.
+    fn checked_snapshot(&self) -> Result<ModelSnapshot, EvaluationError> {
+        Ok(self.snapshot())
+    }
+
     fn render(&mut self, view: &View) -> Result<RenderedFrame, Self::Error>;
-}
-
-/// Brush adapter that renders a view's authored camera without mutating its
-/// host parameter snapshot or any training/session counters.
-pub struct BrushHeldOutRenderer<'a> {
-    viewer: &'a BrushViewer,
-    gpu: &'a Gpu,
-    asset: AssetId,
-    snapshot: ModelSnapshot,
-}
-
-impl<'a> BrushHeldOutRenderer<'a> {
-    pub fn new(
-        viewer: &'a BrushViewer,
-        gpu: &'a Gpu,
-        asset: AssetId,
-        snapshot: ModelSnapshot,
-    ) -> Self {
-        Self {
-            viewer,
-            gpu,
-            asset,
-            snapshot,
-        }
-    }
-}
-
-impl HeldOutRenderer for BrushHeldOutRenderer<'_> {
-    type Error = String;
-
-    fn snapshot(&self) -> ModelSnapshot {
-        self.snapshot.clone()
-    }
-
-    fn render(&mut self, view: &View) -> Result<RenderedFrame, Self::Error> {
-        let camera = view.camera();
-        let size = camera.intrinsics.size().to_array();
-        let request = ModelRequest::from_camera(self.asset, camera);
-        let bytes = self
-            .viewer
-            .export_rgb(self.gpu, request)
-            .map_err(|error| error.to_string())?;
-        RenderedFrame::from_rgb8(size, &bytes).map_err(|error| error.to_string())
-    }
 }
 
 #[derive(Debug)]
@@ -509,10 +475,34 @@ pub fn evaluate<R: HeldOutRenderer>(
     if views.is_empty() {
         return Err(EvaluationError::EmptyHeldOut);
     }
-    cancellation
-        .check()
-        .map_err(|error| map_cancel(error.code()))?;
-    let before = renderer.snapshot();
+    let before = renderer.checked_snapshot()?;
+    // Defer propagation until the closing read, even on cancellation, decode
+    // failure or a renderer error. A changed model invalidates every outcome.
+    let result = evaluate_views(config, views, renderer, cancellation, &before);
+    let after = renderer.checked_snapshot()?;
+    if before != after {
+        return Err(EvaluationError::SnapshotChanged);
+    }
+    check_cancel(cancellation)?;
+    let (summary, frames) = result?;
+    Ok(EvaluationRun {
+        summary,
+        snapshot_before: before,
+        snapshot_after: after,
+        frames,
+    })
+}
+
+type EvaluatedViews = (EvaluationSummary, Vec<(u64, RenderedFrame)>);
+
+fn evaluate_views<R: HeldOutRenderer>(
+    config: &EvaluationConfig,
+    views: &[View],
+    renderer: &mut R,
+    cancellation: &Cancellation,
+    before: &ModelSnapshot,
+) -> Result<EvaluatedViews, EvaluationError> {
+    check_cancel(cancellation)?;
     if before.revision != config.model_revision {
         return Err(EvaluationError::InvalidConfig(format!(
             "config revision {} does not match snapshot {}",
@@ -525,9 +515,7 @@ pub fn evaluate<R: HeldOutRenderer>(
     let mut ssim = Vec::with_capacity(views.len());
 
     for view in views {
-        cancellation
-            .check()
-            .map_err(|error| map_cancel(error.code()))?;
+        check_cancel(cancellation)?;
         let id = view.id().0;
         let camera_size = view.camera().intrinsics.size().to_array();
         let reference = view
@@ -555,12 +543,13 @@ pub fn evaluate<R: HeldOutRenderer>(
                 ]
             })
             .collect::<Vec<_>>();
-        let rendered = renderer
-            .render(view)
-            .map_err(|error| EvaluationError::Render {
-                view: id,
-                message: error.to_string(),
-            })?;
+        check_cancel(cancellation)?;
+        let rendered = renderer.render(view);
+        check_cancel(cancellation)?;
+        let rendered = rendered.map_err(|error| EvaluationError::Render {
+            view: id,
+            message: error.to_string(),
+        })?;
         if rendered.size != camera_size {
             return Err(EvaluationError::SizeMismatch {
                 view: Some(id),
@@ -579,6 +568,7 @@ pub fn evaluate<R: HeldOutRenderer>(
         check_finite(id, "rendered", &rendered.rgb)?;
         let view_psnr = psnr_value(&rendered.rgb, &target)?;
         let view_ssim = ssim_value(&rendered.rgb, &target)?;
+        check_cancel(cancellation)?;
         psnr.push(view_psnr);
         ssim.push(view_ssim);
         view_metrics.push(ViewMetrics {
@@ -596,10 +586,6 @@ pub fn evaluate<R: HeldOutRenderer>(
         frames.push((id, rendered));
     }
 
-    let after = renderer.snapshot();
-    if before != after {
-        return Err(EvaluationError::SnapshotChanged);
-    }
     let mut summary_metrics = BTreeMap::new();
     for metric in &config.metrics {
         let result = match metric {
@@ -613,21 +599,19 @@ pub fn evaluate<R: HeldOutRenderer>(
         };
         summary_metrics.insert(metric.as_str().into(), result);
     }
-    Ok(EvaluationRun {
-        summary: EvaluationSummary {
+    Ok((
+        EvaluationSummary {
             view_count: views.len(),
             metrics: summary_metrics,
             per_view: view_metrics,
             licenses: config.licenses.statuses(),
         },
-        snapshot_before: before,
-        snapshot_after: after,
         frames,
-    })
+    ))
 }
 
-fn map_cancel(_code: ErrorCode) -> EvaluationError {
-    EvaluationError::Cancelled
+fn check_cancel(cancellation: &Cancellation) -> Result<(), EvaluationError> {
+    cancellation.check().map_err(|_| EvaluationError::Cancelled)
 }
 
 fn pixel_count(size: [u32; 2]) -> Result<usize, EvaluationError> {
@@ -884,6 +868,9 @@ mod tests {
             .sum::<f64>()
             / views.len() as f64;
         let actual_ssim = run.summary.metrics["SSIM"].as_available().as_f64();
+        eprintln!(
+            "PSNR={actual} reference={expected_psnr} SSIM={actual_ssim} reference={expected_ssim} tolerance=1e-6"
+        );
         assert!((actual_ssim - expected_ssim).abs() < 1e-6);
     }
 
@@ -901,6 +888,11 @@ mod tests {
             Err(EvaluationError::EmptyHeldOut)
         ));
         let mut bad = EvaluationConfig::new(ModelRevision(3), [Metric::Lpips]);
+        assert!(matches!(
+            evaluate(&bad, &views, &mut renderer, &Cancellation::default()),
+            Err(EvaluationError::UnlicensedMetric { .. })
+        ));
+        bad.licenses.lpips = LicenseStatus::available("caller claim", "unverified");
         assert!(matches!(
             evaluate(&bad, &views, &mut renderer, &Cancellation::default()),
             Err(EvaluationError::UnlicensedMetric { .. })
@@ -939,8 +931,6 @@ mod tests {
             evaluate(&config, &views, &mut renderer, &Cancellation::default()),
             Err(EvaluationError::NonFinitePixels { .. })
         ));
-        bad.external
-            .insert("nan".into(), Value::Number(serde_json::Number::from(1)));
     }
 
     #[test]
@@ -998,6 +988,87 @@ mod tests {
         assert_eq!(decoded.config.external["source_digest"], "fixture-redacted");
         assert!(!decoded.summary.licenses["LPIPS"].available);
         assert!(decoded.snapshot_unchanged);
+    }
+
+    #[test]
+    fn final_render_cancellation_and_snapshot_change_priority() {
+        use std::cell::Cell;
+        struct Probe {
+            reads: Cell<usize>,
+            rendered: usize,
+            cancel: Cancellation,
+            cancel_at: &'static str,
+            mutate: bool,
+            fail: bool,
+        }
+
+        impl HeldOutRenderer for Probe {
+            type Error = &'static str;
+
+            fn snapshot(&self) -> ModelSnapshot {
+                self.reads.set(self.reads.get() + 1);
+                if self.reads.get() == 2 && self.cancel_at == "closing read" {
+                    self.cancel.cancel();
+                }
+                let mut current = snapshot();
+                if self.rendered == 2 && self.mutate {
+                    current.training_step += 1;
+                }
+                current
+            }
+
+            fn render(&mut self, _: &View) -> Result<RenderedFrame, Self::Error> {
+                self.rendered += 1;
+                if self.rendered == 2 {
+                    if self.cancel_at == "final render" {
+                        self.cancel.cancel();
+                    }
+                    if self.fail {
+                        return Err("render failed");
+                    }
+                }
+                Ok(frame([2, 1], 0.5))
+            }
+        }
+
+        let (_root, views) = views();
+        let config = EvaluationConfig::new(ModelRevision(3), [Metric::Psnr]);
+        for (cancel_at, fail) in [
+            ("never", false),
+            ("never", true),
+            ("final render", false),
+            ("closing read", false),
+        ] {
+            for mutate in [false, true] {
+                let cancel = Cancellation::default();
+                let mut probe = Probe {
+                    reads: Cell::new(0),
+                    rendered: 0,
+                    cancel: cancel.clone(),
+                    cancel_at,
+                    mutate,
+                    fail,
+                };
+                let result = evaluate(&config, &views, &mut probe, &cancel);
+                assert_eq!((probe.rendered, probe.reads.get()), (2, 2));
+                eprintln!(
+                    "cancel_at={cancel_at} fail={fail} mutate={mutate} result={:?}",
+                    result.as_ref().err()
+                );
+                if mutate {
+                    assert!(matches!(result, Err(EvaluationError::SnapshotChanged)));
+                } else if fail {
+                    assert!(matches!(
+                        result,
+                        Err(EvaluationError::Render { view: 8, .. })
+                    ));
+                } else if cancel_at != "never" {
+                    assert!(matches!(result, Err(EvaluationError::Cancelled)));
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
     }
 
     trait MetricResultExt {
