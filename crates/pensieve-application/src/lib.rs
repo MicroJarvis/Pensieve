@@ -7,6 +7,13 @@ pub mod external;
 pub mod headless;
 pub mod loading;
 pub mod scheduling;
+pub mod training_session;
+
+pub use training_session::{
+    ConfigError, ConfigPatch, EngineWorker, RunOperation, RunState, SessionError, StepOutcome,
+    StepRecord, TaskHandle, TrainingConfig, TrainingFailure, TrainingSession, TrainingWorker,
+    TunableField,
+};
 
 /// Check before dispatch and pass the same token to the job for cooperative checks.
 /// A late request cannot overwrite a completed result or a job's original error.
