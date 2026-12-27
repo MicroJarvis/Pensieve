@@ -3,6 +3,12 @@
 
 use std::num::NonZeroU32;
 
+mod dataset;
+pub use dataset::{BatchError, BatchLoader, HostBatch};
+
+mod training;
+pub use training::{LearningRates, MaskPolicy, StepError, StepReport, TrainingStep};
+
 mod gaussians;
 pub use gaussians::{Gaussian, LayoutError, PackedGaussians};
 

@@ -4,8 +4,8 @@ bundle = false
 pose_tools_sha256 = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-lock_sha256 = "6153cb66a139d12ad954b75716b19e615f35791e81ad1bf84e5238f955967de0"
-inputs_sha256 = "62b193425b87036fb0715ce18cd96f8641d1fa01ced66ea836ab95b0ab88e55c"
+lock_sha256 = "f6ac7f8fe5111cb55aa59e2af41d6586f798e16a9d3ccb75f7d637926c41b668"
+inputs_sha256 = "a030c7dfbe30402fa4211de34fc92e8b8c2b88834be58b808f5b5d1b08bae9c9"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -16,8 +16,8 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "f4812b55414e54693b77d055b13e3021dd82755722f611caf8db6eeb2ab45823"
-"normal,build,dev" = "86f302ea0c5ea9a34d41d386591aeff2c588c095cfb4d4e51cf29eb01bb4c5fe"
+"normal,build" = "5cd21f54bfd47e4ebc2c5a28c6606f4360b9e8bc2169eff731c3432fce11a0a7"
+"normal,build,dev" = "cf9dd4d238cf1f407bcd6a5ab7df40872cfaed464bd3531e8d73ae2ccc5c3b3b"
 
 [units]
 check = "38ed87dc988a9b3ce8a305610b01277351b815a9130763c8d356aa7a4ff99eb7"
@@ -142,8 +142,8 @@ sha256 = "9f783b69991108ee4e5b12269edd6f79fb205a0b125289bff1810a3041c2438a"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "3bcdad94e9361ddc15e5a9eef710fa59aad382ff5f1835f4e43e533c11046b9c"
-"normal,build,dev" = "4cd34af7ff264704ea9550a2d81ff6885f6ecbe862c9adfadb1b80c341534959"
+"normal,build" = "06965ef37c325d2a3dd70617786072f354ccb208c2ce6bf3fb01834d1c520a6c"
+"normal,build,dev" = "b710638d590a6aadd0a9bfecdae583c8e2b157ed803cc018983478ea04967384"
 
 [validation.units]
 check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"
@@ -156,6 +156,13 @@ sample = "synthetic-105"
 source = "benchmarks/yield_scheduling.rs"
 sha256 = "be0d574a7bb51693c04af51cc1d0d0c2ef8316d68d916494035910f9cf4500f1"
 
+[validation.steps]
+sample = "synthetic-128"
+source = "crates/pensieve-brush/src/full_step.rs"
+sha256 = "72f52f4cb7497ad1f7ddc86385ba2d10c2155ac903de95d66a0115332957f1f4"
+
 [validation.fixtures]
+"crates/pensieve-brush/src/full_step/synthetic.rs" = "80f642dc85f6e3e105488112c0e0c0e91a332be8d36a93f7dd138d8d01ff02e1"
+"crates/pensieve-brush/src/full_step/tests.rs" = "95b907993839986a7dc0fec57bb65fe366e13f8d48641474214ed78b50217199"
 "benchmarks/million.rs" = "06ee6c42db06b2baccff664599f942debd27120498d77788ef369269321b4e57"
 "crates/pensieve-brush/src/training/synthetic.rs" = "4b95d61f6c1f5e06e0b21c72045cb0f6a2d80e0be73dc2553a371289080f722b"
