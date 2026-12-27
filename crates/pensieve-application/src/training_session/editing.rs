@@ -1,0 +1,624 @@
+//! An editable run exclusively owns the product queue and its resident worker.
+//! Only immutable session access escapes. In particular, external StepOutcome
+//! callbacks cannot certify resident rows or bypass the refinement fence.
+use super::*;
+use crate::{
+    offline_eval::{EvaluationModel, parameter_digest},
+    scheduling::{Priority, QueueState, ScheduledWork, TrainingScheduler, Work},
+};
+use pensieve_core::Cancellation;
+use pensieve_engine::editing::{Optimized, RowError, TrainingRows};
+use pensieve_scene::{AssetPoints, PointError, PointRef, PointVersion};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditSnapshot {
+    pub session_id: u64,
+    pub training_step: u32,
+    pub revision: ModelRevision,
+    pub parameter_digest: String,
+    pub optimizer_generation: u64,
+    pub statistics_generation: u64,
+    pub refinement_generation: u64,
+    pub point_version: PointVersion,
+    pub last_issued: u64,
+    pub id_digest: [u8; 32],
+}
+
+/// Results must return the frame supplied at launch, even for a second
+/// preview of the same version. Observation frames never carry a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditFrame {
+    serial: u64,
+    lease: Option<EditLease>,
+    camera: Option<u64>,
+    pub snapshot: EditSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditKind {
+    Delete,
+    Reorder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseRequest {
+    session_id: u64,
+    epoch: u64,
+    kind: EditKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditLease(PauseRequest);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditPhase {
+    Observing,
+    PauseRequested,
+    Paused,
+    Locked,
+    Committed,
+    Terminal,
+}
+
+enum Gate {
+    Observing,
+    Requested(PauseRequest),
+    Paused(PauseRequest, EditSnapshot),
+    Locked(EditLease, EditSnapshot),
+    Committed(EditLease),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditError {
+    Session(SessionError),
+    Busy,
+    InFlight,
+    NotPaused,
+    StaleRequest,
+    StaleLease,
+    StaleFrame,
+    SnapshotChanged,
+    AlreadyPrepared,
+    NotPrepared,
+    InvalidSelection,
+    Cancelled,
+    Rows(RowError),
+    Points(PointError),
+    Exhausted,
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "edit rejected: {self:?}")
+    }
+}
+
+impl std::error::Error for EditError {}
+
+impl From<SessionError> for EditError {
+    fn from(value: SessionError) -> Self {
+        Self::Session(value)
+    }
+}
+
+impl From<PointError> for EditError {
+    fn from(value: PointError) -> Self {
+        Self::Points(value)
+    }
+}
+
+pub struct EditWorker<A, S> {
+    points: AssetPoints,
+    state: TrainingRows<A, S>,
+    prepared: Option<Optimized<A, S>>,
+}
+
+impl<A: Clone + Default, S: Clone + Default> EvaluationModel for EditWorker<A, S> {
+    fn points(&self) -> &AssetPoints {
+        &self.points
+    }
+
+    fn optimizer_generation(&self) -> u64 {
+        self.state.optimizer_generation
+    }
+}
+
+impl<A: Clone + Default, S: Clone + Default> TrainingWorker for EditWorker<A, S> {
+    fn step(&mut self, _: TrainingConfig) -> Result<StepOutcome, TrainingFailure> {
+        let failure = TrainingFailure::Message;
+        let update = self
+            .prepared
+            .take()
+            .ok_or_else(|| failure("missing optimizer step".into()))?;
+        let refinement = update
+            .refinement
+            .map(|join| join())
+            .transpose()
+            .map_err(|e| failure(format!("refinement failed: {e:?}")))?;
+        let state = self
+            .state
+            .after_step(update.rows, refinement.as_ref())
+            .map_err(|e| failure(format!("invalid training state: {e:?}")))?;
+        // No observer can borrow the worker during this commit. Any error
+        // terminates the task and drops the unpublished worker as a unit.
+        self.points
+            .replace_parameters(self.points.version(), update.parameters)
+            .map_err(|e| failure(format!("optimizer parameters: {e:?}")))?;
+        if let Some(refinement) = refinement {
+            self.points
+                .apply_refinement(&refinement)
+                .map_err(|e| failure(format!("refinement source: {e:?}")))?;
+        }
+        self.state = state;
+        Ok(StepOutcome {
+            revision: Some(ModelRevision(self.points.version().data)),
+            ..StepOutcome::empty()
+        })
+    }
+}
+
+/// The only mutable entry point for this session. A pause request stops
+/// admission immediately, but the task and GPU ticket survive through join.
+pub struct EditScheduler<T, A, S> {
+    queue: TrainingScheduler<T, EditWorker<A, S>>,
+    gate: Gate,
+    epoch: u64,
+    frame: u64,
+    camera: Option<u64>,
+}
+
+impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
+    pub fn start(
+        config: TrainingConfig,
+        points: AssetPoints,
+        state: TrainingRows<A, S>,
+    ) -> Result<Self, EditError> {
+        if points.parameters().len() != state.rows.len() {
+            return Err(EditError::Rows(RowError::InvalidSource));
+        }
+        let worker = EditWorker {
+            points,
+            state,
+            prepared: None,
+        };
+        let mut session = TrainingSession::new(config, worker)?;
+        session.start()?;
+        Ok(Self {
+            queue: TrainingScheduler::new(session),
+            gate: Gate::Observing,
+            epoch: 0,
+            frame: 0,
+            camera: None,
+        })
+    }
+
+    pub fn session(&self) -> &TrainingSession<EditWorker<A, S>> {
+        self.queue.session()
+    }
+
+    pub fn state(&self) -> QueueState {
+        self.queue.state()
+    }
+
+    pub fn phase(&self) -> EditPhase {
+        if !self.session().resources_held() {
+            return EditPhase::Terminal;
+        }
+        match self.gate {
+            Gate::Observing => EditPhase::Observing,
+            Gate::Requested(_) => EditPhase::PauseRequested,
+            Gate::Paused(..) => EditPhase::Paused,
+            Gate::Locked(..) => EditPhase::Locked,
+            Gate::Committed(_) => EditPhase::Committed,
+        }
+    }
+
+    fn worker(&self) -> Result<&EditWorker<A, S>, EditError> {
+        self.session()
+            .worker
+            .as_ref()
+            .ok_or(SessionError::WorkerReleased.into())
+    }
+
+    pub fn points(&self) -> Result<&AssetPoints, EditError> {
+        Ok(&self.worker()?.points)
+    }
+
+    pub fn training_rows(&self) -> Result<&TrainingRows<A, S>, EditError> {
+        Ok(&self.worker()?.state)
+    }
+
+    pub fn update(&mut self, patch: ConfigPatch) -> Result<(), EditError> {
+        Ok(self.queue.session_mut().update(patch)?)
+    }
+
+    pub fn request_camera(&mut self, sequence: u64, pose: T) -> Option<u64> {
+        let discarded = self.queue.request_camera(sequence, pose);
+        if discarded != Some(sequence) {
+            self.camera = Some(sequence);
+        }
+        discarded
+    }
+
+    pub fn request_save(&mut self, batch: u64) {
+        self.queue.request_save(batch);
+    }
+
+    pub fn request_background(&mut self, task: u64) {
+        self.queue.request_background(task);
+    }
+
+    pub fn request_training(&mut self) -> Result<(), EditError> {
+        if self.phase() != EditPhase::Observing {
+            return Err(EditError::Busy);
+        }
+        self.queue.request_training();
+        Ok(())
+    }
+
+    /// Structural work is consumed only by acquire(). Keep queued training
+    /// intact across a pause; cameras can still preempt the pending edit.
+    pub fn dispatch_boundary(&mut self) -> Option<ScheduledWork<T>> {
+        if self.phase() != EditPhase::Observing && !self.state().camera {
+            return None;
+        }
+        self.queue.dispatch_boundary()
+    }
+
+    pub fn complete_preview_or_io(
+        &mut self,
+        work: &ScheduledWork<T>,
+        success: bool,
+    ) -> Result<bool, EditError> {
+        let accepted = self
+            .queue
+            .complete_checked(work, success)
+            .ok_or(SessionError::StaleTask)?;
+        if matches!(work.work(),Work::Render { sequence, .. } if Some(*sequence) != self.camera) {
+            return Err(EditError::StaleFrame);
+        }
+        Ok(accepted)
+    }
+
+    /// Run the optimizer against this task's immutable input. Only its
+    /// private output (possibly including a pending refinement) is staged.
+    pub fn prepare_step(
+        &mut self,
+        work: &ScheduledWork<T>,
+        optimize: impl FnOnce(
+            TaskHandle,
+            &AssetPoints,
+            &TrainingRows<A, S>,
+        ) -> Result<Optimized<A, S>, TrainingFailure>,
+    ) -> Result<(), EditError> {
+        let task = self.queue.current_task(work)?;
+        let worker = self
+            .queue
+            .session_mut()
+            .worker
+            .as_mut()
+            .ok_or(SessionError::WorkerReleased)?;
+        if worker.prepared.is_some() {
+            return Err(EditError::AlreadyPrepared);
+        }
+        match optimize(task, &worker.points, &worker.state) {
+            Ok(update) => worker.prepared = Some(update),
+            Err(failure) => {
+                self.gate = Gate::Observing;
+                self.queue.cancel_pending(Priority::Training);
+                return self
+                    .queue
+                    .fail_training(work, failure)
+                    .map_err(EditError::Session);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish_step(&mut self, work: &ScheduledWork<T>) -> Result<StepRecord, EditError> {
+        self.queue.current_task(work)?;
+        if self.worker()?.prepared.is_none() {
+            return Err(EditError::NotPrepared);
+        }
+        let result = self.queue.run_training_step(work);
+        if !self.session().resources_held() {
+            self.gate = Gate::Observing;
+            self.queue.cancel_pending(Priority::Training);
+        }
+        Ok(result?)
+    }
+
+    fn snapshot(&self) -> Result<EditSnapshot, EditError> {
+        let worker = self.worker()?;
+        let points = &worker.points;
+        let version = points.version();
+        let revision = ModelRevision(version.data);
+        if worker.state.rows.len() != points.parameters().len()
+            || (self.session().completed_steps() > 0
+                && self.session().worker_revision != Some(revision))
+        {
+            return Err(EditError::SnapshotChanged);
+        }
+        let mut hash = Sha256::new();
+        for row in 0..points.parameters().len() {
+            hash.update(points.point_at(version, row)?.id.0.to_le_bytes());
+        }
+        Ok(EditSnapshot {
+            session_id: self.session().session_id(),
+            training_step: self.session().completed_steps(),
+            revision,
+            parameter_digest: parameter_digest(points.parameters()),
+            optimizer_generation: worker.state.optimizer_generation,
+            statistics_generation: worker.state.statistics_generation,
+            refinement_generation: version.topology,
+            point_version: version,
+            last_issued: points.last_issued(),
+            id_digest: hash.finalize().into(),
+        })
+    }
+
+    pub fn request_edit(&mut self, kind: EditKind) -> Result<PauseRequest, EditError> {
+        if self.phase() != EditPhase::Observing {
+            return Err(EditError::Busy);
+        }
+        self.epoch = self.epoch.checked_add(1).ok_or(EditError::Exhausted)?;
+        let request = PauseRequest {
+            session_id: self.session().session_id(),
+            epoch: self.epoch,
+            kind,
+        };
+        self.queue.session_mut().edit_pending = true;
+        self.gate = Gate::Requested(request);
+        Ok(request)
+    }
+
+    pub fn confirm_pause(&mut self, request: PauseRequest) -> Result<EditSnapshot, EditError> {
+        if !matches!(self.gate, Gate::Requested(r) if r == request) {
+            return Err(EditError::StaleRequest);
+        }
+        if self.session().task_slot_occupied() || self.state().in_flight.is_some() {
+            return Err(EditError::InFlight);
+        }
+        let snapshot = self.snapshot()?;
+        self.queue.session_mut().pause()?;
+        self.queue.request_edit(request.epoch);
+        self.gate = Gate::Paused(request, snapshot.clone());
+        Ok(snapshot)
+    }
+
+    pub fn cancel_request(&mut self, request: PauseRequest) -> Result<(), EditError> {
+        match self.gate {
+            Gate::Requested(r) if r == request => {}
+            Gate::Paused(r, _) if r == request => {
+                self.queue.cancel_pending(Priority::Edit);
+            }
+            _ => return Err(EditError::StaleRequest),
+        }
+        self.end_edit();
+        Ok(())
+    }
+
+    pub fn acquire(&mut self, request: PauseRequest) -> Result<EditLease, EditError> {
+        let Gate::Paused(current, snapshot) = &self.gate else {
+            return Err(
+                if matches!(self.gate, Gate::Locked(..) | Gate::Committed(_)) {
+                    EditError::Busy
+                } else {
+                    EditError::NotPaused
+                },
+            );
+        };
+        if request != *current {
+            return Err(EditError::StaleRequest);
+        }
+        if self.state().camera || self.state().in_flight.is_some() {
+            return Err(EditError::InFlight);
+        }
+        if self.session().state() != RunState::Paused || self.snapshot()? != *snapshot {
+            return Err(EditError::SnapshotChanged);
+        }
+        let ticket = self.queue.dispatch_boundary().ok_or(EditError::InFlight)?;
+        let valid = matches!(ticket.work(), Work::Edit { sequence } if *sequence == request.epoch);
+        if self.queue.complete_checked(&ticket, valid) != Some(true) {
+            return Err(EditError::StaleRequest);
+        }
+        let lease = EditLease(request);
+        self.gate = Gate::Locked(lease, snapshot.clone());
+        Ok(lease)
+    }
+
+    pub fn preview(&mut self) -> Result<EditFrame, EditError> {
+        let snapshot = self.snapshot()?;
+        if self.state().camera {
+            return Err(EditError::InFlight);
+        }
+        let lease = match &self.gate {
+            Gate::Locked(lease, locked) => {
+                if *locked != snapshot {
+                    return Err(EditError::SnapshotChanged);
+                }
+                Some(*lease)
+            }
+            _ => None,
+        };
+        self.frame = self.frame.checked_add(1).ok_or(EditError::Exhausted)?;
+        Ok(EditFrame {
+            serial: self.frame,
+            lease,
+            camera: self.camera,
+            snapshot,
+        })
+    }
+
+    /// Common acceptance gate for both asynchronous selection callbacks and
+    /// the eventual write. A rejected result does not consume the lease.
+    pub fn validate_result(&self, lease: EditLease, frame: &EditFrame) -> Result<(), EditError> {
+        let Gate::Locked(active, snapshot) = &self.gate else {
+            return Err(EditError::StaleLease);
+        };
+        if *active != lease {
+            return Err(EditError::StaleLease);
+        }
+        if frame.serial != self.frame || frame.lease != Some(lease) || frame.camera != self.camera {
+            return Err(EditError::StaleFrame);
+        }
+        if frame.snapshot != *snapshot || self.snapshot()? != *snapshot {
+            return Err(EditError::SnapshotChanged);
+        }
+        Ok(())
+    }
+
+    /// One atomic topology change per lease. Delete takes the IDs to
+    /// retire; Reorder takes a complete permutation. No raw row indices.
+    pub fn commit(
+        &mut self,
+        lease: EditLease,
+        frame: &EditFrame,
+        selection: &[PointRef],
+        cancel: &Cancellation,
+    ) -> Result<(), EditError> {
+        self.validate_result(lease, frame)?;
+        if self.state().in_flight.is_some() {
+            return Err(EditError::InFlight);
+        }
+        if cancel.is_cancelled() {
+            self.end_edit();
+            return Err(EditError::Cancelled);
+        }
+        let worker = self.worker()?;
+        let n = worker.state.rows.len();
+        if selection.is_empty() || selection.len() > n {
+            return Err(EditError::InvalidSelection);
+        }
+        let mut selected = vec![false; n];
+        let mut keep = Vec::with_capacity(n);
+        for &point in selection {
+            let i = worker.points.index_of(point)?;
+            if std::mem::replace(&mut selected[i], true) {
+                return Err(EditError::InvalidSelection);
+            }
+            if lease.0.kind == EditKind::Reorder {
+                keep.push(i);
+            }
+        }
+        match lease.0.kind {
+            EditKind::Delete => keep.extend((0..n).filter(|&i| !selected[i])),
+            EditKind::Reorder if keep.len() != n || keep.iter().copied().eq(0..n) => {
+                return Err(EditError::InvalidSelection);
+            }
+            EditKind::Reorder => {}
+        }
+        let state = worker.state.gather(&keep).map_err(EditError::Rows)?;
+        if cancel.is_cancelled() {
+            self.end_edit();
+            return Err(EditError::Cancelled);
+        }
+        let session = self.queue.session_mut();
+        let worker = session
+            .worker
+            .as_mut()
+            .ok_or(SessionError::WorkerReleased)?;
+        // compact stages all scene tables before swapping them. Only
+        // infallible moves follow that publication under this exclusive borrow.
+        worker.points.compact(frame.snapshot.point_version, &keep)?;
+        worker.state = state;
+        session.worker_revision = Some(ModelRevision(worker.points.version().data));
+        self.gate = Gate::Committed(lease);
+        Ok(())
+    }
+
+    /// Releasing before commit aborts the edit. No writes have escaped.
+    pub fn release(&mut self, lease: EditLease) -> Result<(), EditError> {
+        match self.gate {
+            Gate::Locked(active, _) | Gate::Committed(active) if active == lease => {}
+            _ => return Err(EditError::StaleLease),
+        }
+        self.end_edit();
+        Ok(())
+    }
+
+    fn end_edit(&mut self) {
+        let session = self.queue.session_mut();
+        session.edit_pending = false;
+        if session.completed_steps == session.config.max_steps {
+            session.release(RunState::Completed);
+            self.queue.cancel_pending(Priority::Training);
+        } else if session.state == RunState::Paused {
+            session.state = RunState::Running;
+        }
+        self.gate = Gate::Observing;
+    }
+
+    pub fn stop(&mut self) -> Result<(), EditError> {
+        if self.session().task_slot_occupied() {
+            return Err(EditError::InFlight);
+        }
+        self.queue.session_mut().stop()?;
+        self.queue.cancel_pending(Priority::Edit);
+        self.queue.cancel_pending(Priority::Training);
+        self.gate = Gate::Observing;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pensieve_engine::{PackedGaussians, editing::TrainingRow};
+    use pensieve_scene::AssetId;
+
+    #[test]
+    fn rechecks_resident_generations_before_grant_and_commit() {
+        let model = PackedGaussians::from_parts(1, 1, vec![0.; 10], vec![0.; 3], vec![0.]).unwrap();
+        let mut run = EditScheduler::<(), u32, u32>::start(
+            TrainingConfig::default(),
+            AssetPoints::fresh(AssetId(1), model).unwrap(),
+            TrainingRows {
+                optimizer_generation: 1,
+                statistics_generation: 2,
+                rows: vec![TrainingRow::default()],
+            },
+        )
+        .unwrap();
+        let request = run.request_edit(EditKind::Delete).unwrap();
+        let snapshot = run.confirm_pause(request).unwrap();
+        run.queue
+            .session_mut()
+            .worker
+            .as_mut()
+            .unwrap()
+            .state
+            .optimizer_generation += 1;
+        assert_eq!(run.acquire(request), Err(EditError::SnapshotChanged));
+        assert_eq!(run.state().edits, 1);
+        run.queue
+            .session_mut()
+            .worker
+            .as_mut()
+            .unwrap()
+            .state
+            .optimizer_generation -= 1;
+        let lease = run.acquire(request).unwrap();
+        let frame = run.preview().unwrap();
+        let point = run
+            .points()
+            .unwrap()
+            .point_at(snapshot.point_version, 0)
+            .unwrap();
+        run.queue
+            .session_mut()
+            .worker
+            .as_mut()
+            .unwrap()
+            .state
+            .statistics_generation += 1;
+        assert_eq!(
+            run.commit(lease, &frame, &[point], &Cancellation::default()),
+            Err(EditError::SnapshotChanged)
+        );
+        assert_eq!(run.points().unwrap().version(), snapshot.point_version);
+        assert_eq!(run.phase(), EditPhase::Locked);
+        run.stop().unwrap();
+    }
+}

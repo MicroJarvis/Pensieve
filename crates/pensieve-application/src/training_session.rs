@@ -4,6 +4,8 @@
 //! configuration in [`TaskHandle`], so updates accepted while that step is in
 //! flight can only become visible at the following boundary.
 
+pub mod editing;
+
 use pensieve_engine::{Engine, EngineError, LearningRates, ModelRevision, TrainingSample};
 use std::{
     collections::BTreeMap,
@@ -313,6 +315,9 @@ pub struct TrainingSession<W> {
     generation: u64,
     in_flight: Option<TaskHandle>,
     invalidated_task: Option<TaskHandle>,
+    // A request arriving during the final step must retain that commit
+    // until the edit owner releases it or cancels the request.
+    edit_pending: bool,
 }
 
 impl<W> TrainingSession<W> {
@@ -330,6 +335,7 @@ impl<W> TrainingSession<W> {
             generation: 0,
             in_flight: None,
             invalidated_task: None,
+            edit_pending: false,
         })
     }
 
@@ -444,7 +450,7 @@ impl<W> TrainingSession<W> {
     }
 
     pub fn dispatch_step(&mut self) -> Result<TaskHandle, SessionError> {
-        if self.state != RunState::Running {
+        if self.state != RunState::Running || self.edit_pending {
             return Err(self.transition(RunOperation::DispatchStep));
         }
         if self.worker.is_none() {
@@ -514,7 +520,7 @@ impl<W> TrainingSession<W> {
             config: task.config,
             outcome,
         };
-        if task.step == self.config.max_steps {
+        if task.step == self.config.max_steps && !self.edit_pending {
             self.release(RunState::Completed);
         }
         Ok(record)
@@ -564,6 +570,7 @@ impl<W> TrainingSession<W> {
     }
 
     fn release(&mut self, state: RunState) {
+        self.edit_pending = false;
         self.invalidated_task = self.in_flight.take();
         self.pending = None;
         self.worker.take();

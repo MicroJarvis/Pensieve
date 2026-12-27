@@ -10,6 +10,7 @@ pub mod offline_eval;
 pub mod scheduling;
 pub mod training_session;
 
+pub use training_session::editing;
 pub use training_session::{
     ConfigError, ConfigPatch, EngineWorker, RunOperation, RunState, SessionError, StepOutcome,
     StepRecord, TaskHandle, TrainingConfig, TrainingFailure, TrainingSession, TrainingWorker,

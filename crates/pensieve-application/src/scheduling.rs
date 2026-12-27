@@ -116,7 +116,7 @@ impl<T, W> TrainingScheduler<T, W> {
 
     // A caller can advance or replace the session through session_mut while
     // the original GPU ticket is still live. Validate both owners together.
-    fn current_task(&self, work: &ScheduledWork<T>) -> Result<TaskHandle, SessionError> {
+    pub(crate) fn current_task(&self, work: &ScheduledWork<T>) -> Result<TaskHandle, SessionError> {
         let task = work.training_task.ok_or(SessionError::StaleTask)?;
         if !self.scheduler.ticket_is_current(&work.dispatch) || !self.session.task_is_current(task)
         {

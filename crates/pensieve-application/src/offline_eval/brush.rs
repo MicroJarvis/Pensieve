@@ -47,7 +47,7 @@ impl EvaluationSource for EngineWorker {
     }
 }
 
-fn digest(model: &PackedGaussians) -> String {
+pub(crate) fn digest(model: &PackedGaussians) -> String {
     let mut hash = Sha256::new();
     hash.update((model.len() as u64).to_le_bytes());
     hash.update((model.sh_count() as u64).to_le_bytes());

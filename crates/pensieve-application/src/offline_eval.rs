@@ -12,6 +12,7 @@
 //! and rejects missing or stale backend rows with [`EvaluationError::SnapshotChanged`].
 
 mod brush;
+pub(crate) use brush::digest as parameter_digest;
 pub use brush::{BrushHeldOutRenderer, EvaluationModel, EvaluationSource};
 
 use pensieve_core::Cancellation;
