@@ -6,6 +6,7 @@ pub mod dataset;
 pub mod external;
 pub mod headless;
 pub mod loading;
+pub mod offline_eval;
 pub mod scheduling;
 pub mod training_session;
 

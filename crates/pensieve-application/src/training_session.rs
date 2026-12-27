@@ -308,6 +308,8 @@ pub struct TrainingSession<W> {
     pending: Option<TrainingConfig>,
     state: RunState,
     completed_steps: u32,
+    // Only a step run on our own worker can attest its resident model.
+    worker_revision: Option<ModelRevision>,
     generation: u64,
     in_flight: Option<TaskHandle>,
     invalidated_task: Option<TaskHandle>,
@@ -324,6 +326,7 @@ impl<W> TrainingSession<W> {
             pending: None,
             state: RunState::Configured,
             completed_steps: 0,
+            worker_revision: None,
             generation: 0,
             in_flight: None,
             invalidated_task: None,
@@ -348,6 +351,10 @@ impl<W> TrainingSession<W> {
 
     pub fn completed_steps(&self) -> u32 {
         self.completed_steps
+    }
+
+    pub(crate) fn committed_worker(&self) -> Option<(&W, ModelRevision)> {
+        Some((self.worker.as_ref()?, self.worker_revision?))
     }
 
     pub fn resources_held(&self) -> bool {
@@ -495,6 +502,9 @@ impl<W> TrainingSession<W> {
                 return Err(SessionError::StepFailed(error));
             }
         };
+        // An external callback advances the session but cannot certify that
+        // the session-owned worker now holds this version of the parameters.
+        self.worker_revision = None;
         self.completed_steps = task.step;
         if let Some(config) = self.pending.take() {
             self.config = config;
@@ -538,7 +548,9 @@ impl<W> TrainingSession<W> {
             Some(worker) => worker.step(task.config),
             None => return Err(SessionError::WorkerReleased),
         };
-        self.complete_step(task, result)
+        let record = self.complete_step(task, result)?;
+        self.worker_revision = record.outcome.revision;
+        Ok(record)
     }
 
     fn terminate(&mut self, operation: RunOperation, state: RunState) -> Result<(), SessionError> {

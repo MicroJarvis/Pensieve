@@ -2,14 +2,20 @@
 
 use crate::{AssetId, EditMasks, Mask, MaskError};
 use pensieve_engine::{LayoutError, PackedGaussians};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StablePointId(pub u64);
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AssetId")]
+struct AssetIdRepr(u64);
+
 /// Both generations are checked, even for a lookup by stable ID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PointVersion {
+    #[serde(with = "AssetIdRepr")]
     pub asset: AssetId,
     pub topology: u64,
     pub data: u64,

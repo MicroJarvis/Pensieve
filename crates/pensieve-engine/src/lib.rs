@@ -67,7 +67,21 @@ pub struct StepMetrics {
     pub visible: u32,
 }
 
+/// An immutable view of one backend commit. The version and the rows
+/// belong to the same observation. Device handles remain private.
+pub struct CommittedModel<'a> {
+    pub revision: ModelRevision,
+    pub version: refinement::Version,
+    pub optimizer_generation: u64,
+    pub parameters: &'a PackedGaussians,
+}
+
 pub trait TrainingEngine {
+    /// Backends without a published CPU model cannot attest offline renders.
+    fn committed_model(&self) -> Option<CommittedModel<'_>> {
+        None
+    }
+
     fn latest_step(&self) -> Option<StepMetrics> {
         None
     }
@@ -110,6 +124,10 @@ impl Engine {
 
     pub fn device(&self) -> Result<DeviceId, EngineError> {
         self.backend.device()
+    }
+
+    pub fn committed_model(&self) -> Option<CommittedModel<'_>> {
+        self.backend.committed_model()
     }
 
     pub fn latest_step(&self) -> Option<StepMetrics> {

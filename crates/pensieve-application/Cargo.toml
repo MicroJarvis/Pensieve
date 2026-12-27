@@ -20,6 +20,8 @@ rayon = "=1.12.0"
 pensieve-core.workspace = true
 pensieve-reconstruction = { path = "../pensieve-reconstruction" }
 tempfile = "=3.27.0"
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.4", features = ["fs", "process"] }
@@ -28,7 +30,6 @@ rustix = { version = "=1.1.4", features = ["fs", "process"] }
 wgpu = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
-serde_json.workspace = true
 
 [lints]
 workspace = true
