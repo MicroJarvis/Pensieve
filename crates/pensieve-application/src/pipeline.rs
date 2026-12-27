@@ -351,7 +351,18 @@ pub fn export_model_version(
             cancel,
         )?;
     } else {
-        brush.export_ply(&snapshot, path, Default::default(), cancel)?;
+        // Brush's exporter publishes with rename, which can replace a foreign
+        // destination. Stage in the destination directory and commit with the
+        // same no-clobber publication used by pipeline exports.
+        let tmp = prepare_export(
+            gpu,
+            brush,
+            version,
+            path,
+            SogWriteOptions::default(),
+            cancel,
+        )?;
+        commit_export(tmp, path, cancel)?;
     }
     Ok(())
 }
@@ -765,6 +776,21 @@ mod tests {
         token.cancel();
         assert!(commit_export(tmp, &target, &token).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn manual_ply_commit_never_replaces_a_foreign_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("manual.ply");
+        fs::write(&target, b"foreign-PLY-sentinel").unwrap();
+        let tmp = tempfile::NamedTempFile::new_in(root.path())
+            .unwrap()
+            .into_temp_path();
+        fs::write(&tmp, b"new export").unwrap();
+        let token = Cancellation::default();
+        assert!(commit_export(tmp, &target, &token).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"foreign-PLY-sentinel");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }

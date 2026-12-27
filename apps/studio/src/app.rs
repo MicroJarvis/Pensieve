@@ -309,6 +309,12 @@ impl Studio {
     pub(crate) fn set_sog_export_path(&mut self, path: String) {
         self.save_sog_as = path;
     }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_ply_export_path(&mut self, path: String) {
+        self.save_as = path;
+    }
 }
 
 // Only launch() constructs this outer layer, inside the eframe app creator.

@@ -266,6 +266,9 @@ fn main() -> eframe::Result {
     if mode == "pipeline" {
         return training::pipeline();
     }
+    if mode == "pipeline-invalid" {
+        return training::pipeline_invalid();
+    }
     if mode == "training" {
         return training::run();
     }

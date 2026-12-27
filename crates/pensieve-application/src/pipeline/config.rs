@@ -87,7 +87,7 @@ impl JobConfig {
             .map_err(|e| format!("sog_version: {e}").into())
     }
 
-    pub(super) fn validate(&self) -> Result<TrainingConfig, Error> {
+    pub fn validate(&self) -> Result<TrainingConfig, Error> {
         let config = TrainingConfig {
             max_steps: self.steps,
             ..Default::default()

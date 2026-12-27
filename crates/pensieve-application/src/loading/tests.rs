@@ -1,9 +1,11 @@
 //! Real Metal, one process owner. The last ASCII token has no trailing whitespace.
 use super::*;
 use pensieve_brush::BrushPly;
+use pensieve_core::Cancellation;
 use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{Budget, Gpu, Source};
 use pensieve_io::ply::{DecodeError, PlyBatch};
+use pensieve_io::sog::{self, SogVersion, SogWriteOptions};
 use pensieve_scene::StablePointId;
 use std::{
     fs,
@@ -31,6 +33,48 @@ fn fixture(n: usize) -> String {
         s.push_str(&format!("\n{i} 2 3 1 0 0 0 -1 -2 -3 -4 5 6 7"));
     }
     s
+}
+
+fn sog_upload_batches_preserve_4097_rows_for_both_versions(gpu: &Gpu) {
+    let root = tempfile::tempdir().unwrap();
+    let n = BATCH_ROWS + 1;
+    let mut transforms = Vec::with_capacity(n * 10);
+    let mut sh = Vec::with_capacity(n * 3);
+    let mut opacity = Vec::with_capacity(n);
+    for i in 0..n {
+        transforms.extend_from_slice(&[i as f32, 2., 3., 1., 0., 0., 0., -1., -2., -3.]);
+        sh.extend_from_slice(&[0.1, 0.2, 0.3]);
+        opacity.push(-0.5);
+    }
+    let model = PackedGaussians::from_parts(n, 1, transforms, sh, opacity).unwrap();
+    for (offset, version) in [(101, SogVersion::V2), (102, SogVersion::V3)] {
+        let path = root.path().join(format!("rows-{version:?}.sog"));
+        sog::write(
+            &path,
+            &model,
+            SogWriteOptions { version },
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let id = AssetId(offset);
+        let job = Load::start_sog(gpu.asset_store(), id, path, Duration::ZERO).unwrap();
+        let loaded = wait(&job).unwrap();
+        assert_eq!(loaded.asset, id);
+        let points = gpu.asset_store().get(id).unwrap();
+        assert_eq!(points.points().last_issued(), n as u64);
+        for (index, expected) in [
+            (0, 0.),
+            (BATCH_ROWS - 1, (BATCH_ROWS - 1) as f32),
+            (BATCH_ROWS, BATCH_ROWS as f32),
+        ] {
+            let row = points.points().parameters().point(index).unwrap();
+            assert!((row.position[0] - expected).abs() < 0.25);
+            assert_eq!(row.sh[0], [0.1, 0.2, 0.3]);
+        }
+        gpu.release_asset(id).unwrap();
+        drop(points);
+        assert!(gpu.asset_store().get(id).is_none());
+    }
 }
 
 fn wait(job: &Load) -> Result<PointVersion, LoadError> {
@@ -153,6 +197,7 @@ fn cancellation_failures_and_publication_on_metal() {
     let data = fixture(N);
     fs::write(&path, &data).unwrap();
     let empty = [(0, 0); 2];
+    sog_upload_batches_preserve_4097_rows_for_both_versions(&gpu);
 
     for (resource, ledger) in [
         ("CPU", store.cpu_ledger().clone()),

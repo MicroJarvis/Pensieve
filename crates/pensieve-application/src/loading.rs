@@ -361,8 +361,21 @@ impl Job<'_> {
             self.store
                 .begin(self.id, decoded.count, decoded.model.sh_count(), BATCH_ROWS)?;
         self.state.progress.lock().unwrap().stage = Stage::Uploading;
-        upload.write(&decoded.model, || {})?;
-        self.state.progress.lock().unwrap().uploaded = decoded.count;
+        for first in (0..decoded.count).step_by(BATCH_ROWS) {
+            self.state.check()?;
+            let end = (first + BATCH_ROWS).min(decoded.count);
+            let indexes: Vec<usize> = (first..end).collect();
+            let rows = decoded
+                .model
+                .gather(&indexes)
+                .map_err(|e| LoadError::Upload(format!("SOG batch {first}..{end}: {e:?}")))?;
+            upload.write(&rows, || {})?;
+            let mut progress = self.state.progress.lock().unwrap();
+            progress.converted = end;
+            progress.uploaded = end;
+            drop(progress);
+            self.state.check()?;
+        }
         self.state.check()?;
         Ok(upload.finish()?)
     }

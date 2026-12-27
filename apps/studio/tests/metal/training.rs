@@ -4,6 +4,7 @@ use egui::{Event, Pos2, Shape};
 use pensieve_viewport::live::Request;
 use std::{
     collections::HashMap,
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -391,6 +392,28 @@ impl Replay {
     }
 }
 
+fn write_large_sog_fixture(path: &Path, version: pensieve_io::sog::SogVersion) {
+    use pensieve_core::Cancellation;
+    use pensieve_engine::PackedGaussians;
+    let n = pensieve_io::ply::BATCH_ROWS + 1;
+    let mut transforms = Vec::with_capacity(n * 10);
+    let mut sh = Vec::with_capacity(n * 3);
+    let mut opacity = Vec::with_capacity(n);
+    for i in 0..n {
+        transforms.extend_from_slice(&[i as f32, 2., 3., 1., 0., 0., 0., -1., -2., -3.]);
+        sh.extend_from_slice(&[0.1, 0.2, 0.3]);
+        opacity.push(-0.5);
+    }
+    let model = PackedGaussians::from_parts(n, 1, transforms, sh, opacity).unwrap();
+    pensieve_io::sog::write(
+        path,
+        &model,
+        pensieve_io::sog::SogWriteOptions { version },
+        &Cancellation::default(),
+    )
+    .unwrap();
+}
+
 pub fn pipeline() -> eframe::Result {
     use pensieve_application::pipeline::{JobConfig, Status};
     use std::{fs, path::PathBuf};
@@ -436,10 +459,31 @@ pub fn pipeline() -> eframe::Result {
     ui.navigate(Some(egui::PointerButton::Primary));
     ui.navigate(Some(egui::PointerButton::Secondary));
     ui.navigate(None);
+    let manual_ply = config.output_dir.join("step-3.ply");
+    fs::write(&manual_ply, b"foreign-PLY-sentinel").unwrap();
     ui.click("Export PLY");
-    assert_eq!(
-        fs::read(config.destination()).unwrap(),
-        fs::read(config.output_dir.join("step-3.ply")).unwrap()
+    assert_eq!(fs::read(&manual_ply).unwrap(), b"foreign-PLY-sentinel");
+    assert!(
+        ui.labels
+            .keys()
+            .any(|text| text.starts_with("Export failed") && text.contains("step-3.ply"))
+    );
+    assert!(!fs::read_dir(&config.output_dir).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".pensieve-")
+    }));
+    let manual_success = config.output_dir.join("manual-export.ply");
+    ui.studio
+        .set_ply_export_path(manual_success.display().to_string());
+    ui.click("Export PLY");
+    assert!(manual_success.is_file());
+    assert!(
+        ui.labels
+            .keys()
+            .any(|text| text.starts_with("Saved ") && text.contains("manual-export.ply"))
     );
     ui.click("Export SOG");
     let exported_sog = config.output_dir.join("step-3.sog");
@@ -492,6 +536,48 @@ pub fn pipeline() -> eframe::Result {
     ui.navigate(Some(egui::PointerButton::Primary));
     ui.navigate(Some(egui::PointerButton::Secondary));
     ui.navigate(None);
+    if let Ok(extra) = std::env::var("PENSIEVE_EXTRA_SOGS") {
+        for raw in extra.split('|').filter(|path| !path.is_empty()) {
+            let path = PathBuf::from(raw);
+            if !path.exists() {
+                let version = if path.to_string_lossy().contains("v2") {
+                    pensieve_io::sog::SogVersion::V2
+                } else {
+                    pensieve_io::sog::SogVersion::V3
+                };
+                write_large_sog_fixture(&path, version);
+            }
+            let expected = pensieve_io::sog::read(&path).unwrap().count;
+            let prior = ui.studio.sampled_request.unwrap().asset();
+            let before = ui.patch();
+            ui.drop_path(path.clone());
+            ui.until(|u| {
+                u.studio
+                    .load
+                    .as_ref()
+                    .is_some_and(|load| load.progress().result.is_some())
+                    && u.studio
+                        .sampled_request
+                        .is_some_and(|request| request.asset().is_some_and(|id| Some(id) != prior))
+                    && u.studio.viewer.selected_asset().is_some_and(|asset| {
+                        Some(asset.version.asset) != prior && asset.points == expected
+                    })
+            });
+            let loaded = ui.studio.viewer.selected_asset().unwrap();
+            let loaded_points = loaded.points;
+            let loaded_asset = loaded.version.asset;
+            assert_eq!(loaded_points, expected);
+            assert_ne!(before, ui.patch(), "large SOG did not repaint the viewport");
+            ui.navigate(Some(egui::PointerButton::Primary));
+            ui.navigate(Some(egui::PointerButton::Secondary));
+            ui.navigate(None);
+            eprintln!(
+                "PASS Studio SOG drop {} points={} asset={loaded_asset:?} viewport navigation",
+                path.display(),
+                expected
+            );
+        }
+    }
     let bad_sog = root.join("bad-ui.sog");
     fs::write(&bad_sog, b"not a sog").unwrap();
     let visible_asset = ui.studio.sampled_request.unwrap().asset();
@@ -549,6 +635,30 @@ pub fn pipeline() -> eframe::Result {
     eprintln!(
         "PASS photos -> Metal live telemetry, pause, resume, stop, cancel, direct viewport orbit, pan and zoom"
     );
+    Ok(())
+}
+
+/// Studio rejects unsupported SOG versions before launching solver or export work.
+pub fn pipeline_invalid() -> eframe::Result {
+    use pensieve_application::pipeline::JobConfig;
+    use std::{fs, path::PathBuf};
+    let root = PathBuf::from(std::env::var_os("PENSIEVE_PIPELINE_TEST").unwrap());
+    let path = root.join("studio-invalid.json");
+    let job: JobConfig = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut ui = setup_replay();
+    ui.size = egui::vec2(690., 440.);
+    ui.draw(vec![]);
+    ui.drop_path(path);
+    ui.until(|u| u.labels.contains_key("Solve and train"));
+    ui.click("Solve and train");
+    ui.until(|u| {
+        u.labels
+            .keys()
+            .any(|text| text.contains("unsupported SOG version 4"))
+    });
+    assert!(ui.studio.result.is_none());
+    assert!(!job.output_dir.exists());
+    eprintln!("PASS Studio rejects unsupported SOG version 4 before solver/export");
     Ok(())
 }
 

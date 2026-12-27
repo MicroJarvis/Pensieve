@@ -92,6 +92,9 @@ struct Worker {
 
 impl Worker {
     fn start(studio: &mut Studio, config: JobConfig) -> Result<Self, Error> {
+        // Validate before creating the worker or touching solver/output state.
+        // This is the same JobConfig contract used by CLI run and batch.
+        config.validate()?;
         let gpu = studio.viewer.share_gpu();
         let slot =
             || NativeImage::new(&gpu, SIZE[0], SIZE[1]).map(|i| Arc::new(TrainingImage::new(i)));
@@ -246,7 +249,12 @@ impl Workspace {
             });
             ui.horizontal(|ui| {
                 ui.label("SOG version");
-                ui.add(egui::DragValue::new(&mut self.sog_version).range(2..=3));
+                let supported = (2..=3).contains(&self.sog_version);
+                let mut version = egui::DragValue::new(&mut self.sog_version);
+                if supported {
+                    version = version.range(2..=3);
+                }
+                ui.add(version);
             });
             ui.label("Relative export paths use the output folder. Existing files are preserved.");
             if let Some(path) = &self.cancel_file {
@@ -452,7 +460,12 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
             );
         }
         ui.label("SOG version");
-        ui.add(egui::DragValue::new(&mut studio.sog_version).range(2..=3));
+        let supported = (2..=3).contains(&studio.sog_version);
+        let mut version = egui::DragValue::new(&mut studio.sog_version);
+        if supported {
+            version = version.range(2..=3);
+        }
+        ui.add(version);
         ui.add(egui::TextEdit::singleline(&mut studio.save_sog_as).desired_width(240.));
     });
     if let Some(text) = &studio.export_status {
