@@ -1,7 +1,7 @@
 use pensieve_application::{
-    RunState, SessionError, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
-    TrainingWorker,
-    scheduling::{Scheduler, TrainingScheduler, Work},
+    ConfigPatch, RunOperation, RunState, SessionError, StepOutcome, TrainingConfig,
+    TrainingFailure, TrainingSession, TrainingWorker,
+    scheduling::{Priority, Scheduler, TrainingScheduler, Work},
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -291,4 +291,118 @@ fn mixed_arrival_and_stale_callback_trace() {
     println!(
         "mixed_trace=[camera_latest=2, stale_callback_rejected, edit=20, train, save=30(error), background=40]"
     );
+}
+
+fn reject_detached_task(replace_session: bool, action: RunOperation) {
+    let mut scheduler = product_scheduler(false);
+    scheduler.request_training();
+    let old = scheduler.dispatch_boundary().unwrap();
+    let first = old.training_task().unwrap();
+    let mut other = product_scheduler(false);
+    if replace_session {
+        std::mem::swap(scheduler.session_mut(), other.session_mut());
+    } else {
+        scheduler
+            .session_mut()
+            .complete_step(first, Ok(StepOutcome::empty()))
+            .unwrap();
+    }
+    let live = scheduler.session_mut().dispatch_step().unwrap();
+    assert_eq!(live.config(), first.config());
+    assert_eq!(live.session_id() != first.session_id(), replace_session);
+    assert_eq!(live.step(), if replace_session { 1 } else { 2 });
+    scheduler
+        .session_mut()
+        .update(ConfigPatch::new().with("position_rate", 0.1))
+        .unwrap();
+    let pending = scheduler.session().pending_config().unwrap();
+    assert_ne!(pending, live.config());
+    scheduler.request_edit(41);
+    let queued = scheduler.state();
+    assert_eq!(queued.edits, 1);
+    assert_eq!(queued.in_flight, Some(Priority::Training));
+
+    let failure = TrainingFailure::Message("late failure".into());
+    let result = match action {
+        RunOperation::Cancel => scheduler.cancel_training(&old),
+        RunOperation::Stop => scheduler.stop_training(&old),
+        RunOperation::Fail => scheduler.fail_training(&old, failure.clone()),
+        _ => unreachable!(),
+    };
+    assert_eq!(result, Err(SessionError::StaleTask));
+    assert_eq!(
+        scheduler.run_training_step(&old),
+        Err(SessionError::StaleTask)
+    );
+    for task in [first, live] {
+        for outcome in [Ok(StepOutcome::empty()), Err(failure.clone())] {
+            assert_eq!(
+                scheduler.complete_training(&old, task, outcome),
+                Err(SessionError::StaleTask)
+            );
+        }
+    }
+    assert!(scheduler.dispatch_boundary().is_none());
+    assert_eq!(scheduler.state(), queued);
+    let session = scheduler.session();
+    assert_eq!(session.state(), RunState::Running);
+    assert_eq!(session.session_id(), live.session_id());
+    assert_eq!(session.completed_steps(), live.step() - 1);
+    assert_eq!(session.config(), live.config());
+    assert_eq!(session.pending_config(), Some(pending));
+    assert!(session.task_slot_occupied());
+    assert!(session.resources_held());
+    println!(
+        "debug_assertions={} {action:?} replace_session={replace_session} old_step={} live_step={} result={result:?} state={:?} completed={} queued={queued:?}",
+        cfg!(debug_assertions),
+        first.step(),
+        live.step(),
+        session.state(),
+        session.completed_steps()
+    );
+
+    // Only the session issued this handle. Its exact task must still complete.
+    let record = scheduler.session_mut().run_dispatched_step(live).unwrap();
+    assert_eq!(record.step, live.step());
+    assert_eq!(record.config, live.config());
+    assert_eq!(scheduler.session().config(), pending);
+    assert_eq!(scheduler.session().completed_steps(), live.step());
+    if replace_session {
+        // Restoring the original session also restores the valid ticket pair.
+        std::mem::swap(scheduler.session_mut(), other.session_mut());
+        scheduler.run_training_step(&old).unwrap();
+        let edit = scheduler.dispatch_boundary().unwrap();
+        assert_eq!(edit.work(), &Work::Edit { sequence: 41 });
+        assert!(scheduler.complete(&edit, true));
+    }
+}
+
+#[test]
+fn detached_step_rejects_cancel() {
+    reject_detached_task(false, RunOperation::Cancel);
+}
+
+#[test]
+fn detached_step_rejects_stop() {
+    reject_detached_task(false, RunOperation::Stop);
+}
+
+#[test]
+fn detached_step_rejects_fail() {
+    reject_detached_task(false, RunOperation::Fail);
+}
+
+#[test]
+fn detached_session_rejects_cancel() {
+    reject_detached_task(true, RunOperation::Cancel);
+}
+
+#[test]
+fn detached_session_rejects_stop() {
+    reject_detached_task(true, RunOperation::Stop);
+}
+
+#[test]
+fn detached_session_rejects_fail() {
+    reject_detached_task(true, RunOperation::Fail);
 }

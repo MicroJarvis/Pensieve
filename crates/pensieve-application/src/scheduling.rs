@@ -107,6 +107,17 @@ impl<T, W> TrainingScheduler<T, W> {
         self.scheduler.complete_ticket(&work.dispatch, success)
     }
 
+    // A caller can advance or replace the session through session_mut while
+    // the original GPU ticket is still live. Validate both owners together.
+    fn current_task(&self, work: &ScheduledWork<T>) -> Result<TaskHandle, SessionError> {
+        let task = work.training_task.ok_or(SessionError::StaleTask)?;
+        if !self.scheduler.ticket_is_current(&work.dispatch) || !self.session.task_is_current(task)
+        {
+            return Err(SessionError::StaleTask);
+        }
+        Ok(task)
+    }
+
     /// Apply a worker callback only when both the scheduler ticket and the
     /// TrainingSession task handle are current. Stale callbacks leave both
     /// slots untouched, so a later valid callback can still complete.
@@ -116,7 +127,7 @@ impl<T, W> TrainingScheduler<T, W> {
         task: TaskHandle,
         result: Result<StepOutcome, TrainingFailure>,
     ) -> Result<StepRecord, SessionError> {
-        if work.training_task != Some(task) || !self.scheduler.ticket_is_current(&work.dispatch) {
+        if self.current_task(work)? != task {
             return Err(SessionError::StaleTask);
         }
         match self.session.complete_step(task, result) {
@@ -142,10 +153,7 @@ impl<T, W> TrainingScheduler<T, W> {
     where
         W: TrainingWorker,
     {
-        let task = work.training_task.ok_or(SessionError::StaleTask)?;
-        if !self.scheduler.ticket_is_current(&work.dispatch) {
-            return Err(SessionError::StaleTask);
-        }
+        let task = self.current_task(work)?;
         match self.session.run_dispatched_step(task) {
             Ok(record) => {
                 self.scheduler
@@ -164,9 +172,7 @@ impl<T, W> TrainingScheduler<T, W> {
     }
 
     pub fn cancel_training(&mut self, work: &ScheduledWork<T>) -> Result<(), SessionError> {
-        if work.training_task.is_none() || !self.scheduler.ticket_is_current(&work.dispatch) {
-            return Err(SessionError::StaleTask);
-        }
+        self.current_task(work)?;
         self.session.cancel()?;
         self.scheduler
             .complete_ticket_checked(&work.dispatch, false)
@@ -175,9 +181,7 @@ impl<T, W> TrainingScheduler<T, W> {
     }
 
     pub fn stop_training(&mut self, work: &ScheduledWork<T>) -> Result<(), SessionError> {
-        if work.training_task.is_none() || !self.scheduler.ticket_is_current(&work.dispatch) {
-            return Err(SessionError::StaleTask);
-        }
+        self.current_task(work)?;
         self.session.stop()?;
         self.scheduler
             .complete_ticket_checked(&work.dispatch, false)
@@ -190,9 +194,7 @@ impl<T, W> TrainingScheduler<T, W> {
         work: &ScheduledWork<T>,
         failure: TrainingFailure,
     ) -> Result<(), SessionError> {
-        if work.training_task.is_none() || !self.scheduler.ticket_is_current(&work.dispatch) {
-            return Err(SessionError::StaleTask);
-        }
+        self.current_task(work)?;
         let result = self.session.fail(failure);
         self.scheduler
             .complete_ticket_checked(&work.dispatch, false)

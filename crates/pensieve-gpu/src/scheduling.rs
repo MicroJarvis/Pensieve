@@ -55,11 +55,9 @@ pub struct QueueState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Flight {
-    scheduler_id: u64,
-    priority: Priority,
-    token: u64,
-    work_token: u64,
+enum Flight {
+    Legacy { priority: Priority, work_token: u64 },
+    Ticket(DispatchToken),
 }
 
 /// Opaque identity for a dispatched operation.
@@ -175,53 +173,46 @@ impl<T> Scheduler<T> {
             training: self.training,
             saves: self.saves.len(),
             background: self.background.len(),
-            in_flight: self.in_flight.map(|flight| flight.priority),
+            in_flight: self.in_flight.map(|flight| match flight {
+                Flight::Legacy { priority, .. } => priority,
+                Flight::Ticket(token) => token.priority,
+            }),
         }
     }
 
-    /// Select the strict priority order at a legal GPU boundary. The returned
-    /// operation owns the in-flight slot until `complete` accepts its token.
+    /// Reserve a legacy slot for synchronous completion with `complete`.
     pub fn dispatch_boundary(&mut self) -> Option<Work<T>> {
-        self.dispatch_work()
+        let Dispatch { work, token } = self.take_next()?;
+        self.in_flight = Some(Flight::Legacy {
+            priority: token.priority,
+            work_token: legacy_token(&work),
+        });
+        Some(work)
     }
 
-    /// Select work and return its instance-bound callback token.
+    /// Reserve a slot that can only be released with its instance-bound ticket.
     pub fn dispatch_ticket(&mut self) -> Option<Dispatch<T>> {
-        let work = self.dispatch_work()?;
-        let flight = self
-            .in_flight
-            .expect("dispatch_work always records an in-flight operation");
-        Some(Dispatch {
-            work,
-            token: DispatchToken {
-                scheduler_id: flight.scheduler_id,
-                priority: flight.priority,
-                token: flight.token,
-            },
-        })
+        let dispatch = self.take_next()?;
+        self.in_flight = Some(Flight::Ticket(dispatch.token));
+        Some(dispatch)
     }
 
-    fn dispatch_work(&mut self) -> Option<Work<T>> {
+    fn take_next(&mut self) -> Option<Dispatch<T>> {
         if self.in_flight.is_some() {
             return None;
         }
         let token = self.next_token?;
-        let work = if let Some((sequence, pose)) = self.pending_camera.take() {
-            Work::Render { sequence, pose }
-        } else if let Some(sequence) = self.edits.pop_front() {
-            Work::Edit { sequence }
-        } else if self.training {
-            self.training = false;
-            Work::Train
-        } else if let Some(batch) = self.saves.pop_front() {
-            Work::Save { batch }
-        } else {
-            let task = self.background.pop_front()?;
-            Work::Background { task }
-        };
+        let work = self.dispatch(false);
+        let priority = work.priority()?;
         self.next_token = token.checked_add(1);
-        self.in_flight = Some(Flight::from_work(&work, self.scheduler_id, token));
-        Some(work)
+        Some(Dispatch {
+            work,
+            token: DispatchToken {
+                scheduler_id: self.scheduler_id,
+                priority,
+                token,
+            },
+        })
     }
 
     /// Preserve the original camera/training probe API for callers that do
@@ -243,17 +234,17 @@ impl<T> Scheduler<T> {
         }
     }
 
-    /// Complete a task only if the callback still belongs to the active slot.
-    /// A stale callback cannot unlock a newer operation.
+    /// Complete only a legacy dispatch. A bare work value carries no ticket
+    /// identity, even when borrowed from the currently active dispatch.
     pub fn complete(&mut self, work: &Work<T>, success: bool) -> bool {
-        let Some(expected) = self.in_flight else {
+        let Some(Flight::Legacy {
+            priority,
+            work_token,
+        }) = self.in_flight
+        else {
             return false;
         };
-        let actual = Flight::from_legacy_work(work, expected.scheduler_id);
-        if expected.scheduler_id != actual.scheduler_id
-            || expected.priority != actual.priority
-            || expected.work_token != actual.work_token
-        {
+        if work.priority() != Some(priority) || legacy_token(work) != work_token {
             return false;
         }
         self.in_flight = None;
@@ -262,11 +253,7 @@ impl<T> Scheduler<T> {
 
     /// Return whether a callback token still owns this scheduler's slot.
     pub fn ticket_is_current(&self, dispatch: &Dispatch<T>) -> bool {
-        self.in_flight.is_some_and(|flight| {
-            flight.scheduler_id == dispatch.token.scheduler_id
-                && flight.priority == dispatch.token.priority
-                && flight.token == dispatch.token.token
-        })
+        self.in_flight == Some(Flight::Ticket(dispatch.token))
     }
 
     /// Complete only the instance-bound operation represented by `dispatch`.
@@ -308,53 +295,6 @@ impl<T> Scheduler<T> {
                 self.background.clear();
                 count
             }
-        }
-    }
-}
-
-impl Flight {
-    fn from_work<T>(work: &Work<T>, scheduler_id: u64, token: u64) -> Self {
-        Self {
-            scheduler_id,
-            priority: work.priority().expect("idle work cannot be in flight"),
-            token,
-            work_token: legacy_token(work),
-        }
-    }
-
-    fn from_legacy_work<T>(work: &Work<T>, scheduler_id: u64) -> Self {
-        match work {
-            Work::Render { sequence, .. } => Self {
-                scheduler_id,
-                priority: Priority::Camera,
-                token: *sequence,
-                work_token: *sequence,
-            },
-            Work::Edit { sequence } => Self {
-                scheduler_id,
-                priority: Priority::Edit,
-                token: *sequence,
-                work_token: *sequence,
-            },
-            Work::Train => Self {
-                scheduler_id,
-                priority: Priority::Training,
-                token: 0,
-                work_token: 0,
-            },
-            Work::Save { batch } => Self {
-                scheduler_id,
-                priority: Priority::Save,
-                token: *batch,
-                work_token: *batch,
-            },
-            Work::Background { task } => Self {
-                scheduler_id,
-                priority: Priority::Background,
-                token: *task,
-                work_token: *task,
-            },
-            Work::Idle => panic!("idle work cannot be in flight"),
         }
     }
 }
@@ -484,5 +424,40 @@ mod tests {
         assert!(!scheduler.complete_ticket(&first, true));
         assert!(scheduler.ticket_is_current(&second));
         assert!(scheduler.complete_ticket(&second, true));
+    }
+
+    #[test]
+    fn legacy_work_cannot_release_a_training_ticket() {
+        let mut scheduler = Scheduler::<()>::default();
+        scheduler.request_training();
+        let old = scheduler.dispatch_ticket().unwrap();
+        assert!(scheduler.complete_ticket(&old, true));
+        scheduler.request_training();
+        let current = scheduler.dispatch_ticket().unwrap();
+        scheduler.request_edit(41);
+        let queued = scheduler.state();
+        for work in [old.work(), current.work()] {
+            for success in [true, false] {
+                assert!(!scheduler.complete(work, success));
+                assert!(scheduler.ticket_is_current(&current));
+                assert!(scheduler.dispatch_boundary().is_none());
+                assert_eq!(scheduler.state(), queued);
+            }
+        }
+        assert_eq!(scheduler.complete_ticket_checked(&old, false), None);
+        assert_eq!(
+            scheduler.complete_ticket_checked(&current, true),
+            Some(true)
+        );
+
+        let edit = scheduler.dispatch_boundary().unwrap();
+        assert_eq!(edit, Work::Edit { sequence: 41 });
+        assert!(!scheduler.complete_ticket(&current, true));
+        assert!(scheduler.complete(&edit, true));
+        scheduler.request_training();
+        let legacy = scheduler.dispatch_boundary().unwrap();
+        assert!(!scheduler.complete_ticket(&old, true));
+        assert!(scheduler.complete(&legacy, true));
+        assert_eq!(scheduler.state(), QueueState::default());
     }
 }
