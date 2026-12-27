@@ -35,12 +35,17 @@ def truth(matches):
     return np.array(layers)
 
 
-def audit(matches, arrays, report):
+def audit(matches, arrays, report, *, slots=(0, 1, 2, 3, 4)):
     """Recompute from axial depth instead of exported world points."""
     layers = truth(matches)
     require(len(report) == 464, "audit count")
-    poses = arrays["camera_to_world"].astype(float)
-    k = arrays["intrinsics"].astype(float)
+    require(sorted(slots) == list(range(5)), "slot mapping")
+    poses = arrays["camera_to_world"][list(slots)].astype(float)
+    k = arrays["intrinsics"][list(slots)].astype(float)
+    # The native first slot may not be physical view 0. Change basis for
+    # audit only. Scoring and publication use the original camera frame.
+    left = np.linalg.inv(poses[0]) if slots[0] else np.eye(4)
+    poses = left @ poses
     k[:, :2, 2] += .5
     require(np.all(k[:, :2, 2] == [192.5, 128.5]), "truth centers")
     rotation, centers = poses[:, :3, :3], poses[:, :3, 3]
@@ -52,9 +57,9 @@ def audit(matches, arrays, report):
         points = []
         for j, x, y in track:
             ray = np.linalg.inv(k[j]) @ [x+.5, y+.5, 1.]
-            depth = float(arrays["depth"][j, y, x])
+            depth = float(arrays["depth"][slots[j], y, x])
             p = rotation[j] @ (ray * depth) + centers[j]
-            require(np.allclose(p, arrays["points"][j, y, x], atol=1e-6, rtol=1e-5), "depth lookup")
+            require(np.allclose(p, left[:3, :3] @ arrays["points"][slots[j], y, x] + left[:3, 3], atol=1e-6, rtol=1e-5), "depth lookup")
             points.append(p)
         for j, x, y in track[1:]:
             a, b, measured, projected, error, relative = report[i*4+j-1]

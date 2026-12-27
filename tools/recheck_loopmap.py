@@ -151,7 +151,7 @@ def capture(out, probe, label):
 
 def main():
     require(len(sys.argv) == 1, "only fresh synthetic controls")
-    parent = ROOT / "target/125/R2"
+    parent = ROOT / "target/125/controls"
     parent.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="geometry-", dir=parent))
     print(out, flush=True)

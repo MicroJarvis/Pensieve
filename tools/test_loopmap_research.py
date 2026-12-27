@@ -15,7 +15,7 @@ import numpy as np
 
 from check_deps import ROOT, require
 from loopmap_npz import decode
-from loopmap_research import TARGET, validate
+from loopmap_research import TARGET, failures, quality, validate
 from loopmap_stills import png
 
 
@@ -41,6 +41,14 @@ def plane(job, metric, value):
     elif metric == "relative":
         # Destination ray (0,-3/4,1) has norm 5/4. Divide by anchor Z=20.
         z[4, 32, 192] += 16 * value
+    elif metric in ("count", "overlap"):
+        # Complete four-endpoint losses, then a partial track. IDs must
+        # remain stable even when the first several points disappear.
+        for i in range(value):
+            j, x, y = tracks[i//4][1+i%4]
+            z[j, y, x] *= 2
+        if metric == "overlap":
+            z[0, 32, 117] = 40
     y, x = np.indices((256, 384))
     points = np.stack(((x-192)*z/fx + poses[:, 0, 3, None, None],
                        (y-128)*z/128, z), axis=-1).astype("<f4")
@@ -73,7 +81,7 @@ def quality_controls(out, probe):
                 validate(job, request, probe, arrays, matches, control=True)
             except ValueError as error:
                 reason = str(error)
-            want = "independent quality rejection: " + metric if offset > 0 else ""
+            want = "independent quality rejection: " + metric if offset > 0 and metric in ("median", "p95") else ""
             require(reason == want, f"{job.name}: expected {want!r}, got {reason!r}")
             metrics, report = json.loads((job / "independent.json").read_bytes())
             require(len(report) == 464 and metrics[metric] == value, f"{job.name}: wrong statistic")
@@ -86,25 +94,52 @@ def quality_controls(out, probe):
             rust = (job / "conversion.log").read_text()
             verdict = json.loads((job / "verdict.json").read_bytes())
             diagnostic = json.loads((job / "diagnosis.json").read_bytes())
-            rejection = {"maximum": "cross-view reprojection\n",
-                         "relative": "inconsistent world point\n"}.get(metric, "") if offset > 0 else ""
+            rejection = f"quality rejection: {metric}\n" if want else ""
+            removed = int(offset > 0 and metric in ("maximum", "relative"))
             require(verdict["failed"] == ([metric] if want else []), "wrong aggregate reason")
             require(rust == rejection and verdict["rust_exit"] == (2 if rejection else 0)
                     and (verdict["rust_bytes"] == 0) == bool(rejection),
                     f"{job.name}: Rust limit or reason changed")
-            require(len(diagnostic["violations"]) == int(bool(rejection)), "wrong outlier count")
+            require(len(diagnostic["violations"]) == removed, "wrong outlier count")
             candidate = job / "normalized.json"
             require(candidate.exists() == (not want), f"{job.name}: publication")
             if not want:
                 scene = json.loads(candidate.read_bytes())
                 require(len(scene["points"]) == 116 and scene["scale"] == "Unknown"
                         and scene["source_version"].startswith("synthetic-125/")
-                        and all(len(p["observations"]) == 5 for p in scene["points"]),
+                        and sum(len(p["observations"]) for p in scene["points"]) == 580-removed,
                         "invalid successful candidate")
             results.append([job.name, metrics, reason, rust, verdict, candidate.exists()])
             (out / "quality.json").write_text(json.dumps(results, indent=1))
             print("quality", job.name, reason or "accepted", "rust", verdict["rust_exit"],
                   "published", candidate.exists(), flush=True)
+
+    for n, count in [(10, 1), (100, 10), (99, 10), (464, 46), (464, 47)]:
+        scores = quality([0.] * n, [.26] * count + [.25] * (n-count))
+        require(bool(failures(scores)) == (count*10 > n), "integer boundary")
+    for case, count in [("count", 46), ("count", 47), ("count", 464), ("overlap", 0)]:
+        job = out / f"{case}-{count}"
+        request, data, matches = plane(job, case, count)
+        try:
+            validate(job, request, probe, data, matches, control=True)
+        except ValueError as error:
+            require(count > 46 and str(error) == "independent quality rejection: outlier_rate", "outlier gate")
+        scores = json.loads((job / "diagnosis.json").read_bytes())["quality"]
+        verdict = json.loads((job / "verdict.json").read_bytes())
+        target = job / "normalized.json"
+        if case == "overlap":
+            require([scores[k] for k in ("pixel_outliers", "spatial_outliers", "both", "outliers")] ==
+                    [2, 4, 2, 4] and target.exists(), "overlap")
+        elif count > 46:
+            require(not target.exists() and verdict["rust_exit"] == 2 and verdict["rust_bytes"] == 0
+                    and (job / "conversion.log").read_text().strip() == "quality rejection: outlier_rate",
+                    "Rust outlier rejection")
+        else:
+            points = json.loads(target.read_bytes())["points"]
+            require(len(points) == 105 and points[0]["id"] == 12
+                    and [v["image_id"] for v in points[0]["observations"]] == [1, 4, 5], "filtered links")
+        require(scores["held_out"] == 464 and scores["outliers"] == (count or 4), "full denominator")
+    print("checked exact 10%, 46/464, 47/464, complete mismatch, overlap and sparse IDs")
 
     job = out / "interrupted"
     request, arrays, matches = plane(job, "median", 0.)
@@ -122,6 +157,7 @@ def quality_controls(out, probe):
     # Corrupt the actual passing response between Rust and the independent
     # verifier. Each altered candidate must fail for its own reason.
     passing = (out / "median-3.0/normalized.json").read_bytes()
+    scores = json.loads((out / "median-3.0/diagnosis.json").read_bytes())["quality"]
     original_request, original_arrays, matches = plane(out / "source-control", "median", 3.)
     for path, wrong, cause in [
         (("source_version",), "real", "provenance"),
@@ -137,7 +173,7 @@ def quality_controls(out, probe):
         for key in path[:-1]:
             obj = obj[key]
         obj[path[-1]] = wrong
-        response = subprocess.CompletedProcess([], 0, json.dumps(data).encode(), b"")
+        response = subprocess.CompletedProcess([], 0, json.dumps([scores, data]).encode(), b"")
         with patch("loopmap_research.subprocess.run", return_value=response):
             try:
                 validate(job, original_request, probe, original_arrays, matches, control=True)
@@ -158,7 +194,7 @@ def cancellation_fixture():
     binary, = [Path(m["executable"]).resolve(strict=True) for m in map(json.loads, meta.splitlines())
                if m.get("target", {}).get("name") == "pensieve_application" and m.get("executable")]
     require(binary.is_relative_to(ROOT / "target" / TARGET / "debug"), "unexpected test executable")
-    directory = ROOT / "target/125/R2"
+    directory = ROOT / "target/125/controls"
     directory.mkdir(parents=True, exist_ok=True)
     job = Path(tempfile.mkdtemp(prefix="cancel-", dir=directory))
     return job, [binary, "--ignored", "--nocapture", "--exact",
