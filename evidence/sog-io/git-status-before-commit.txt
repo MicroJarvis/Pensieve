@@ -1,0 +1,8 @@
+ M Cargo.lock
+ M crates/pensieve-io/Cargo.toml
+ M crates/pensieve-io/src/lib.rs
+ M docs/architecture.md
+?? crates/pensieve-io/src/sog.rs
+?? docs/sog.md
+?? evidence/
+?? tools/recheck_sog.py

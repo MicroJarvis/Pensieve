@@ -5,10 +5,13 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pensieve-core = { path = "../pensieve-core" }
 pensieve-engine.workspace = true
+serde_json.workspace = true
 pensieve-reconstruction = { path = "../pensieve-reconstruction" }
 pensieve-scene = { path = "../pensieve-scene" }
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "tiff"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "tiff", "webp"] }
+zip = { version = "=6.0.0", default-features = false, features = ["deflate"] }
 serde.workspace = true
 
 [dev-dependencies]

@@ -448,7 +448,7 @@ SceneName.pensieve/
 |---|---|
 | Project（`.pensieve`） | 完整场景树、编辑历史、资产与工作流状态 |
 | Checkpoint | 可精确恢复的训练快照 |
-| PLY / SOG | 对外交换与成果交付格式 |
+| PLY / SOG | 对外交换与成果交付格式，SOG 读写契约见 [docs/sog.md](sog.md) |
 
 本地 Brush `f0c682cc` 的 `export_checkpoint` 仅导出 PLY，因此 Pensieve 需自主建设完整断点恢复能力，持久化高斯参数、Adam 一阶矩与二阶矩、当前训练步数、学习率调度状态、增密与裁剪统计、随机数状态、数据采样顺序以及引擎版本与训练配置。
 

@@ -1,0 +1,13 @@
+Archive:  evidence/sog-io/generated-v3.sog
+  Length      Date    Time    Name
+---------  ---------- -----   ----
+    16513  01-01-1980 00:00   meta.json
+       88  01-01-1980 00:00   means_l.webp
+       88  01-01-1980 00:00   means_u.webp
+      162  01-01-1980 00:00   scales.webp
+       78  01-01-1980 00:00   quats.webp
+      206  01-01-1980 00:00   sh0.webp
+      242  01-01-1980 00:00   shN_centroids.webp
+      122  01-01-1980 00:00   shN_labels.webp
+---------                     -------
+    17499                     8 files
