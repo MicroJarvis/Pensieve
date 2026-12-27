@@ -24,7 +24,7 @@ pub struct Gaussian<'a> {
 }
 
 /// Three contiguous buffers. Empty models retain their SH count.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PackedGaussians {
     k: usize,
     transforms: Vec<f32>,

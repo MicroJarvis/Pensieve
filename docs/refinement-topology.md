@@ -40,3 +40,18 @@ git diff --check d7ca7e45285257dd25a6fb00484c60bfef01e4cd HEAD
 [脚本](../tools/recheck_training.py)保留 #128 的轨迹及负控，另在同一准入程序的新进程运行 [Metal 专项](../crates/pensieve-brush/src/full_step/refinement/tests.rs)。保留 target/128/steps-*/refinement 的 JSON 命令、摘要、退出码和原始双流。独立的无标记原生运行按相同配置重做训练与细化，逐元素绝对差限 2e-4。事件对本次实际前后版的回放要求逐位相同。[Python](../tools/refinement_trace.py)独立重建每个旧行与新行，核对角色、双向映射、点号、分裂槽、原生对照、收缩和父子位移方向。
 
 逐案修改实际事件，要求从任一端重放都因对应错误拒收，恢复原事件后两向逐位复核。覆盖漏分裂、漏剪、漏行、错父、父子点号互换、重复点号、重复目标、漏重排、前版或后版错误、跨资产、误报子点为旧行幸存、漏父更新、错反查、父变换或子透明度差一位、错幸存来源。另有[主机测试](../crates/pensieve-engine/src/refinement/tests.rs)覆盖相同参数、非单调点号、退役高水位、双父逆序追加、纯删除、纯重排及非法操作输入。完整快照和同步读回仅用于小规模验证，不作大模型吞吐或内存保证。
+
+## P2-E2-S4 场景同步
+
+`AssetPoints::apply_refinement` 消费 `Refinement` 的完整端点和事件。它先核对资产、拓扑代次、数据代次、稳定 ID 和高水位，再调用 #129 的双向 `replay` 验证事件。用回放的参数、逐行 ID、逆索引、选择和可见位图、父系、编辑属性构造候选版本。暂存历史快照和双向版本映射，预留两表空间后，最后用 `verify_parameters` 将事件前版与当前资产三段参数逐位核对。通过后在独占借用内移动两表并写入预留槽，整体替换资产。`sync_refinement` 是同一入口的语义别名。
+
+幸存行沿用原稳定 ID、父系、位图和属性。子行从事件标出的直接父行复制位图和属性，并取得严格高于旧高水位的新 ID。删除只移除当前索引，历史快照保留已发布状态，所以退役父点仍可由子点引用而不会指向同槽的新点。`PointSnapshot` 保留版本、ID、父系、属性、位图和参数，`VersionMapping` 保留事件两端的双向行映射。
+
+场景专项测试覆盖两轮 `ABCD → DCEA → DCEAF → FADEC → FADC → FAC`，逐 ID 检查父系、属性、位图、历史和高水位。另有掩码反例令初始 C 为未选中且可见，编辑后 E 为选中且不可见，验证 FADC 为 `(1,10)`、FAC 为 `(1,6)`，从而拒绝追加默认位。每次删除后验证旧命令被拒，旧选择仍属于原 ID。另从 FAC 退役最高号 F 后由 C 分裂 G，确认不复用点号。
+
+[主机专项](../crates/pensieve-scene/src/points/tests.rs)用合成观察值调用 #129 的 `Refinement::capture`。重复目标、错父和反查缺失由 `replay` 拒绝。场景入口仅接收封装好的 `Refinement`，验证错误资产、过期版本及提交前失败。`refinement_sync_late_parameter_mismatch_rolls_back_and_retries` 将第二轮源 E 的透明度 logit 改动一位，使引擎内部两向回放通过、场景最后校验失败。逐项比较失败前后的版本、ID、行索引、参数位、位图、属性、父系、全部历史及映射。用正确源重试只增加一个版本记录，发号从 E 进到 F。此处历史为内存中的版本快照，保存完整参数，尚未实现编辑器撤销栈或持久化。
+
+```sh
+cargo test -p pensieve-engine -p pensieve-scene --offline --locked
+cargo test -p pensieve-scene --offline --locked --lib refinement_sync -- --nocapture --test-threads=1
+```

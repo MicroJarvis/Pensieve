@@ -41,7 +41,10 @@ mod points;
 pub use instance::{InstanceState, LocalTransform};
 pub use masks::{EditMasks, Mask, MaskError};
 pub use pensieve_core::{AnimationId, AssetId, DatasetId, SceneId, SceneNodeId, TrainingRunId};
-pub use points::{AssetPoints, PointError, PointRef, PointVersion, StablePointId};
+pub use points::{
+    AssetPoints, PointAttributes, PointError, PointRef, PointSnapshot, PointVersion, StablePointId,
+    VersionMapping,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dataset {
