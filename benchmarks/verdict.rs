@@ -233,6 +233,9 @@ impl Run {
         }
         let (camera, input, visible, loss, hits, offscreen) =
             match self.scheduler.dispatch(self.trainer.is_some()) {
+                Work::Edit { .. } | Work::Save { .. } | Work::Background { .. } => {
+                    unreachable!("camera and training only")
+                }
                 Work::Idle => return,
                 Work::Render { sequence, pose } => {
                     self.yaw = pose.yaw;

@@ -26,8 +26,9 @@ fn upload(error: impl std::fmt::Display) -> AssetError {
     AssetError::Upload(error.to_string())
 }
 
+#[derive(Clone)]
 pub struct BrushViewer {
-    device: CubeDevice,
+    pub(crate) device: CubeDevice,
 }
 
 impl BrushViewer {

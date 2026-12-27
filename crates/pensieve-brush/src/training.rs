@@ -16,6 +16,7 @@ use pensieve_viewport::DoubleBuffer;
 use std::{cell::RefCell, rc::Rc};
 
 mod direct;
+pub(crate) mod live;
 
 pub(crate) type Latest = Rc<RefCell<DoubleBuffer>>;
 
@@ -33,8 +34,7 @@ impl Output {
 #[cfg(test)]
 mod probe;
 
-/// The only accepted input in the internal-training build. One step per attachment.
-pub const SYNTHETIC_SAMPLE: TrainingSample = TrainingSample(97);
+use crate::SYNTHETIC_SAMPLE;
 mod synthetic;
 use synthetic::{SIDE, camera, target};
 
