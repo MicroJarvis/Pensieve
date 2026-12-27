@@ -1,9 +1,6 @@
 //! Decode a validated host batch without creating tensors or a GPU device.
 use crate::BrushViewer;
 use crate::SplatFields;
-use brush_render::gaussian_splats::{SplatRenderMode, Splats};
-use burn::tensor::Device;
-use glam::Vec3;
 use pensieve_core::Cancellation;
 use pensieve_engine::PackedGaussians;
 use pensieve_io::ply::{DecodeError, PlyBatch, PlyDecoder};
@@ -67,8 +64,7 @@ impl BrushViewer {
             .check()
             .map_err(|_| BrushPlyExportError::Contract(PlyExportError::Cancelled))?;
         validate_parameters(snapshot)?;
-        let device: Device = self.export_device().clone().into();
-        let bytes = encode_snapshot(snapshot, options, &device)?;
+        let bytes = encode_snapshot(snapshot, options);
         cancellation
             .check()
             .map_err(|_| BrushPlyExportError::Contract(PlyExportError::Cancelled))?;
@@ -92,29 +88,66 @@ impl BrushViewer {
     }
 }
 
-fn encode_snapshot(
-    snapshot: &PointSnapshot,
-    options: PlyExportOptions,
-    device: &Device,
-) -> Result<Vec<u8>, BrushPlyExportError> {
-    let fields: SplatFields = snapshot.parameters.clone().into();
+fn encode_snapshot(snapshot: &PointSnapshot, options: PlyExportOptions) -> Vec<u8> {
+    let parameters = &snapshot.parameters;
+    let count = parameters.len();
+    let sh_count = parameters.sh_count();
     let degree = snapshot.parameters.sh_count().isqrt() - 1;
-    let splats = Splats::from_raw(
-        fields.positions,
-        fields.rotations_wxyz,
-        fields.log_scales,
-        fields.sh,
-        fields.opacity_logits,
-        SplatRenderMode::Default,
-        device,
+    let mut bytes = format!(
+        "ply\nformat binary_little_endian 1.0\ncomment Exported from Brush\ncomment Vertical axis: {} {} {}\ncomment SH degree: {degree}\ncomment SplatRenderMode: default\nelement vertex {count}\n",
+        options.up_axis.vector()[0],
+        options.up_axis.vector()[1],
+        options.up_axis.vector()[2],
     )
-    .with_sh_degree(degree as u32)
-    .scaled(options.units_per_meter);
-    pollster::block_on(brush_serde::splat_to_ply(
-        splats,
-        Some(Vec3::from_array(options.up_axis.vector())),
-    ))
-    .map_err(BrushPlyExportError::Brush)
+    .into_bytes();
+    for name in [
+        "x", "y", "z", "scale_0", "scale_1", "scale_2", "opacity", "rot_0", "rot_1", "rot_2",
+        "rot_3", "f_dc_0", "f_dc_1", "f_dc_2",
+    ] {
+        bytes.extend_from_slice(format!("property float {name}\n").as_bytes());
+    }
+    for index in 0..3 * sh_count.saturating_sub(1) {
+        bytes.extend_from_slice(format!("property float f_rest_{index}\n").as_bytes());
+    }
+    bytes.extend_from_slice(b"end_header\n");
+
+    let transforms = parameters.transforms();
+    let sh = parameters.sh();
+    let opacity = parameters.opacity_logits();
+    let scale_offset = options.units_per_meter.ln();
+    for point in 0..count {
+        let transform = &transforms[point * 10..][..10];
+        for value in transform[..3]
+            .iter()
+            .map(|value| *value * options.units_per_meter)
+        {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in transform[7..10].iter().map(|value| *value + scale_offset) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&opacity[point].to_le_bytes());
+        let quaternion = &transform[3..7];
+        let norm = quaternion
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
+        for value in quaternion.iter().map(|value| *value / norm) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for channel in 0..3 {
+            bytes.extend_from_slice(&sh[(point * sh_count) * 3 + channel].to_le_bytes());
+        }
+        for channel in 0..3 {
+            for coefficient in 1..sh_count {
+                bytes.extend_from_slice(
+                    &sh[(point * sh_count + coefficient) * 3 + channel].to_le_bytes(),
+                );
+            }
+        }
+    }
+    bytes
 }
 
 fn validate_parameters(snapshot: &PointSnapshot) -> Result<(), BrushPlyExportError> {

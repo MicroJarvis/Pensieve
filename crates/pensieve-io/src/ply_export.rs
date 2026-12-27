@@ -21,6 +21,15 @@ pub const LOST_FIELDS: &str =
     "stable IDs, editing-side tables, optimizer state, densification topology history";
 pub const RESUME_FORBIDDEN: &str = "Pensieve exact training resume: forbidden";
 
+fn format_units_per_meter(value: f32) -> String {
+    let fixed = format!("{value:.9}");
+    if fixed == "0.000000000" || fixed == "-0.000000000" {
+        format!("{value:?}")
+    } else {
+        fixed
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpAxis {
     X,
@@ -204,8 +213,8 @@ pub fn decorate_ply(
         return Err(PlyExportError::InvalidPlyHeader);
     };
     let comments = format!(
-        "comment Pensieve format: {FORMAT_VERSION}\ncomment Pensieve target units per metre: {:.9}\ncomment Pensieve world frame: {}\ncomment Pensieve up axis: {}\ncomment Pensieve snapshot: asset={} topology={} data={}\ncomment Pensieve external fields lost: {LOST_FIELDS}\ncomment {RESUME_FORBIDDEN}\n",
-        options.units_per_meter,
+        "comment Pensieve format: {FORMAT_VERSION}\ncomment Pensieve target units per metre: {}\ncomment Pensieve world frame: {}\ncomment Pensieve up axis: {}\ncomment Pensieve snapshot: asset={} topology={} data={}\ncomment Pensieve external fields lost: {LOST_FIELDS}\ncomment {RESUME_FORBIDDEN}\n",
+        format_units_per_meter(options.units_per_meter),
         match options.world_frame {
             WorldFrame::RightHandedXRightYDownZForward =>
                 "right-handed, X right, Y down, Z forward",
@@ -296,7 +305,10 @@ fn write_atomically_observed_with(
     cancellation
         .check()
         .map_err(|_| PlyExportError::Cancelled)?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
         return Err(PlyExportError::Io(io::Error::new(
             io::ErrorKind::NotFound,
@@ -337,10 +349,18 @@ mod tests {
     use super::*;
     use pensieve_engine::PackedGaussians;
     use pensieve_scene::{AssetId, EditMasks, PointAttributes, StablePointId};
-    use std::{collections::BTreeMap, fs, sync::Mutex};
+    use std::{collections::BTreeMap, fs, path::PathBuf, sync::Mutex};
     use tempfile::tempdir;
 
     static IO_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CurrentDirectory(PathBuf);
+
+    impl Drop for CurrentDirectory {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
 
     fn snapshot(n: usize) -> PointSnapshot {
         PointSnapshot {
@@ -387,6 +407,22 @@ mod tests {
             validate_for_exact_training_resume(&bytes),
             Err(PlyResumeError::ExactTrainingResumeForbidden)
         );
+    }
+
+    #[test]
+    fn metadata_preserves_positive_subnanometer_units() {
+        let bytes = decorate_ply(
+            b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nend_header\n".to_vec(),
+            &snapshot(1),
+            PlyExportOptions {
+                units_per_meter: 1e-10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Pensieve target units per metre: 1e-10"));
+        assert!(!text.contains("Pensieve target units per metre: 0"));
     }
 
     #[test]
@@ -451,6 +487,25 @@ mod tests {
         let token = Cancellation::default();
         write_atomically(&path, b"complete", &token).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn relative_output_path_uses_the_current_directory() {
+        let _lock = IO_TEST_LOCK.lock().unwrap();
+        let dir = tempdir().unwrap();
+        let previous = std::env::current_dir().unwrap();
+        let _restore = CurrentDirectory(previous);
+        std::env::set_current_dir(dir.path()).unwrap();
+
+        write_atomically(
+            Path::new("cloud.ply"),
+            b"relative",
+            &Cancellation::default(),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read("cloud.ply").unwrap(), b"relative");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

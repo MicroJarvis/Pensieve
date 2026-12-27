@@ -5,11 +5,12 @@ use pensieve_engine::LayoutError;
 use pensieve_io::ply::{BATCH_ROWS, Import, PlyAssets, PlyError, Problem};
 use pensieve_io::ply_export::{PlyExportOptions, decorate_ply};
 use pensieve_scene::{
-    AssetId, EditMasks, Mask, PointAttributes, PointError, PointRef, PointSnapshot, PointVersion,
-    StablePointId,
+    AssetId, AssetPoints, EditMasks, Mask, PointAttributes, PointError, PointRef, PointSnapshot,
+    PointVersion, StablePointId,
 };
-use std::collections::BTreeMap;
 use std::io::Write;
+use std::{collections::BTreeMap, fs, process::Command};
+use tempfile::tempdir;
 
 const A: AssetId = AssetId(4);
 const B: AssetId = AssetId(5);
@@ -114,13 +115,7 @@ fn brush_serde_export_reimports_through_the_project_ply_chain() {
         units_per_meter: 2.0,
         ..Default::default()
     };
-    let device: burn::tensor::Device = brush_cube::MainDevice::default().into();
-    let bytes = decorate_ply(
-        encode_snapshot(&snapshot, options, &device).unwrap(),
-        &snapshot,
-        options,
-    )
-    .unwrap();
+    let bytes = decorate_ply(encode_snapshot(&snapshot, options), &snapshot, options).unwrap();
     let mut assets = PlyAssets::default();
     assets.import(Import::New(A), &bytes, &BrushPly).unwrap();
     let model = assets.get(A).unwrap().parameters();
@@ -131,6 +126,83 @@ fn brush_serde_export_reimports_through_the_project_ply_chain() {
     let header = String::from_utf8_lossy(&bytes);
     assert!(header.contains("Pensieve exact training resume: forbidden"));
     assert!(header.contains("Pensieve external fields lost:"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn default_public_exports_roundtrip_on_existing_metal() {
+    if std::env::var_os("PENSIEVE_PLY_PUBLIC_EXPORT_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ply::tests::default_public_exports_roundtrip_on_existing_metal",
+                "--nocapture",
+            ])
+            .env("PENSIEVE_PLY_PUBLIC_EXPORT_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "public PLY export child failed");
+        return;
+    }
+
+    let (_handles, _ui, gpu) = crate::display::setup();
+    let (viewer, _preview) = BrushViewer::attach(&gpu).unwrap();
+    let n = 2;
+    let parameters = PackedGaussians::from_parts(
+        n,
+        4,
+        vec![
+            1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0, -1.0, -2.0, -3.0, 0.5, -1.0, 0.5, 0.5, 0.5, 0.5,
+            0.1, 0.2, 0.3, 0.4,
+        ],
+        (0..n * 4 * 3).map(|i| i as f32 * 0.125).collect(),
+        vec![-0.25, 0.75],
+    )
+    .unwrap();
+    let snapshot = PointSnapshot {
+        version: PointVersion {
+            asset: A,
+            topology: 2,
+            data: 9,
+        },
+        last_issued: n as u64,
+        ids: vec![StablePointId(1), StablePointId(2)],
+        parents: vec![None; n],
+        attributes: vec![PointAttributes::default(); n],
+        masks: EditMasks::new(n).unwrap(),
+        parameters,
+    };
+    let options = PlyExportOptions {
+        units_per_meter: 2.0,
+        ..Default::default()
+    };
+    let dir = tempdir().unwrap();
+    let direct_path = dir.path().join("direct.ply");
+    let token = pensieve_core::Cancellation::default();
+    let direct_report = viewer
+        .export_ply(&snapshot, &direct_path, options, &token)
+        .unwrap();
+    assert_eq!(direct_report.points, n);
+    let direct_bytes = fs::read(&direct_path).unwrap();
+
+    let points = AssetPoints::fresh(A, snapshot.parameters.clone()).unwrap();
+    let asset_path = dir.path().join("asset.ply");
+    let asset_report = viewer
+        .export_asset(&points, points.version(), &asset_path, options, &token)
+        .unwrap();
+    assert_eq!(asset_report.points, n);
+    let asset_bytes = fs::read(&asset_path).unwrap();
+
+    for bytes in [direct_bytes, asset_bytes] {
+        let mut assets = PlyAssets::default();
+        let version = assets.import(Import::New(A), &bytes, &BrushPly).unwrap();
+        let model = assets.get(A).unwrap().parameters();
+        assert_eq!(version, assets.get(A).unwrap().version());
+        assert_eq!(model.len(), n);
+        bits(&model.transforms()[..6], &[2.0, 4.0, 6.0, 1.0, 0.0, 0.0]);
+        bits(model.opacity_logits(), &[-0.25, 0.75]);
+        bits(model.sh(), snapshot.parameters.sh());
+    }
 }
 
 #[test]

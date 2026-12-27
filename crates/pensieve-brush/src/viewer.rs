@@ -31,12 +31,6 @@ pub struct BrushViewer {
 }
 
 impl BrushViewer {
-    pub(crate) fn export_device(&self) -> &CubeDevice {
-        &self.device
-    }
-}
-
-impl BrushViewer {
     pub fn attach(gpu: &Gpu) -> Result<(Self, Preview), Failure> {
         #[cfg(feature = "internal-training")]
         if gpu.handles().adapter().get_info().backend != Backend::Metal {
