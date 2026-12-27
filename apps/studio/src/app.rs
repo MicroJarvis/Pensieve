@@ -1,6 +1,10 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
-use pensieve_application::{loading::Load, viewer::Viewer};
+use pensieve_application::{
+    loading::Load,
+    scheduling::{Scheduler, Work},
+    viewer::Viewer,
+};
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
 use pensieve_gpu::{Gpu, Handles};
@@ -557,6 +561,7 @@ type Sample = (Arc<ReadFrame>, ModelRequest);
 #[derive(Default)]
 struct Viewport {
     frames: DoubleBuffer,
+    scheduler: Scheduler<ModelRequest>,
     last: Option<ModelRequest>,
     id: u64,
     shown: Option<Arc<ReadFrame>>,
@@ -566,6 +571,7 @@ impl Viewport {
     fn suspend(&mut self) {
         self.shown = None;
         self.last = None;
+        self.scheduler = Scheduler::default();
         self.frames.suspend();
     }
 
@@ -577,23 +583,43 @@ impl Viewport {
     ) -> Result<Option<Sample>, Box<dyn std::error::Error + Send + Sync>> {
         let gpu = viewer.gpu();
         gpu.handles().device().poll(wgpu::PollType::Poll)?;
-        // At most one outstanding producer. Coalesce changes while the old
-        // submission or reader is in flight.
+        // The scheduler owns the producer slot. A completion only frees the
+        // exact camera sequence that was submitted, so an old callback cannot
+        // unlock or overwrite a newer request.
+        if self.frames.ready() == Some(self.id)
+            && let Some(pose) = self.last
+        {
+            let completed = Work::Render {
+                sequence: self.id,
+                pose,
+            };
+            self.scheduler.complete(&completed, true);
+        }
         if self.last.is_some() && self.shown.is_none() {
             let Some(frame) = self.frames.take(Some(self.id)) else {
                 return Ok(None);
             };
             self.shown = Some(Arc::new(frame));
         }
-        if self.last != Some(request) {
+        let queued = self
+            .scheduler
+            .pending_camera()
+            .is_some_and(|(_, pose)| *pose == request);
+        if self.last != Some(request) && !queued {
             let id = self.id.checked_add(1).ok_or("frame overflow")?;
-            brush.render(gpu, &mut self.frames, id, request)?;
-            let completed = self.shown.take().zip(self.last);
-            self.last = Some(request);
-            self.id = id;
+            self.scheduler.request_camera(id, request);
+        }
+        if let Some(Work::Render { sequence, pose }) = self.scheduler.dispatch_boundary() {
+            let work = Work::Render { sequence, pose };
+            if let Err(error) = brush.render(gpu, &mut self.frames, sequence, pose) {
+                self.scheduler.complete(&work, false);
+                return Err(error);
+            }
+            self.last = Some(pose);
+            self.id = sequence;
             // During a continuous gesture show the last completed camera
             // while producing its successor. Never cross a scene/size change.
-            return Ok(completed.filter(|(_, previous)| {
+            return Ok(self.shown.take().zip(self.last).filter(|(_, previous)| {
                 previous.asset() == request.asset() && previous.size() == request.size()
             }));
         }

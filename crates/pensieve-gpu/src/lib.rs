@@ -13,12 +13,14 @@ mod assets;
 mod layout;
 mod ledger;
 mod managed;
+pub mod scheduling;
 pub use assets::{
     AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
 };
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
+pub use scheduling::{Priority, Scheduler, Work};
 
 /// A factory with no constructor accepting external adapters or instances.
 pub struct Source {

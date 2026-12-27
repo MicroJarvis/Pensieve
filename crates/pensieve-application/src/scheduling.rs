@@ -1,75 +1,45 @@
-//! Cooperative scheduling on one GPU owner. Poll only between completed operations.
+//! Application-facing GPU scheduling entry points.
+//!
+//! The queue lives with the registered GPU owner so Studio, headless jobs and
+//! future editor operations cannot silently invent separate priority rules.
+pub use pensieve_gpu::scheduling::{Priority, QueueState, Scheduler, Work};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Work<T> {
-    Render { sequence: u64, pose: T },
-    Train,
-    Idle,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// One pending camera, ordered by input sequence even across late deliveries.
-pub struct Scheduler<T> {
-    newest: Option<u64>,
-    pending: Option<T>,
-}
-
-impl<T> Default for Scheduler<T> {
-    fn default() -> Self {
-        Self {
-            newest: None,
-            pending: None,
-        }
+    #[test]
+    fn mixed_arrival_and_batch_resume_are_deterministic() {
+        let mut scheduler = Scheduler::default();
+        scheduler.request_training();
+        scheduler.request_save(10);
+        scheduler.request_background(20);
+        assert_eq!(scheduler.dispatch_boundary(), Some(Work::Train));
+        scheduler.request_edit(30);
+        scheduler.request_camera(1, "camera");
+        let train = Work::Train;
+        assert!(scheduler.complete(&train, true));
+        assert_eq!(
+            scheduler.dispatch_boundary(),
+            Some(Work::Render {
+                sequence: 1,
+                pose: "camera"
+            })
+        );
+        let camera = Work::Render {
+            sequence: 1,
+            pose: "camera",
+        };
+        assert!(scheduler.complete(&camera, true));
+        assert_eq!(
+            scheduler.dispatch_boundary(),
+            Some(Work::Edit { sequence: 30 })
+        );
+        let edit = Work::Edit { sequence: 30 };
+        assert!(scheduler.complete(&edit, true));
+        assert_eq!(
+            scheduler.dispatch_boundary(),
+            Some(Work::Save { batch: 10 })
+        );
     }
-}
-
-impl<T> Scheduler<T> {
-    /// Returns the sequence discarded, including a stale incoming request.
-    pub fn request(&mut self, sequence: u64, pose: T) -> Option<u64> {
-        if self.newest.is_some_and(|last| last >= sequence) {
-            return Some(sequence);
-        }
-        let previous = self.newest.replace(sequence);
-        self.pending.replace(pose).and(previous)
-    }
-
-    /// Call after draining inputs due at this boundary. Never queue future steps.
-    pub fn dispatch(&mut self, training: bool) -> Work<T> {
-        match self.pending.take() {
-            Some(pose) => Work::Render {
-                sequence: self.newest.unwrap(),
-                pose,
-            },
-            None if training => Work::Train,
-            None => Work::Idle,
-        }
-    }
-}
-
-#[test]
-fn latest_at_step_boundary_then_resume() {
-    let mut scheduler = Scheduler::default();
-    assert_eq!(scheduler.dispatch(false), Work::Idle);
-    assert_eq!(scheduler.dispatch(true), Work::Train);
-    assert_eq!(scheduler.request(0, "first"), None);
-    assert_eq!(scheduler.request(2, "last"), Some(0));
-    assert_eq!(scheduler.request(1, "late"), Some(1));
-    assert_eq!(
-        scheduler.dispatch(true),
-        Work::Render {
-            sequence: 2,
-            pose: "last"
-        }
-    );
-    assert_eq!(scheduler.request(2, "duplicate"), Some(2));
-    assert_eq!(scheduler.dispatch(true), Work::Train);
-    assert_eq!(scheduler.dispatch(true), Work::Train);
-    assert_eq!(scheduler.request(u64::MAX, "browse"), None);
-    assert_eq!(
-        scheduler.dispatch(false),
-        Work::Render {
-            sequence: u64::MAX,
-            pose: "browse"
-        }
-    );
-    assert_eq!(scheduler.dispatch(false), Work::Idle);
 }
