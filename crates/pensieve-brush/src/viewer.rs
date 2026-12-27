@@ -287,7 +287,9 @@ impl Model {
         let camera = RenderCamera::try_from(scene)?.raw;
         // project_visible expects pre-culled, depth-ordered indices. Keep the
         // fit order immutable and only stream indices for a moving camera.
-        let (indices, visible, charge) = if request.navigation() == Default::default() {
+        let (indices, visible, charge) = if request.navigation() == Default::default()
+            && !request.uses_authored_camera()
+        {
             (order.indices.clone(), self.n as u32, None)
         } else {
             let store = gpu.asset_store();

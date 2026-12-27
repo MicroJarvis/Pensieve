@@ -11,6 +11,7 @@ pub struct ModelRequest {
     asset: Option<AssetId>,
     size: [u32; 2],
     navigation: Navigation,
+    camera: Option<Camera>,
 }
 
 impl ModelRequest {
@@ -25,7 +26,20 @@ impl ModelRequest {
             asset: project.instance(node).ok()?.visible.then_some(asset),
             size,
             navigation: Navigation::default(),
+            camera: None,
         })
+    }
+
+    /// Construct an immutable render request for an authored camera. Offline
+    /// evaluation uses this path so the held-out view is rendered at its own
+    /// calibrated pose and extent instead of being fitted to the viewport.
+    pub fn from_camera(asset: AssetId, camera: Camera) -> Self {
+        Self {
+            asset: Some(asset),
+            size: camera.intrinsics.size().to_array(),
+            navigation: Navigation::default(),
+            camera: Some(camera),
+        }
     }
     /// Keep the physical extent when an ancestor gates this preview.
     pub fn cleared(self) -> Self {
@@ -33,6 +47,7 @@ impl ModelRequest {
             asset: None,
             size: self.size,
             navigation: Navigation::default(),
+            camera: None,
         }
     }
 
@@ -45,6 +60,7 @@ impl ModelRequest {
     pub fn with_navigation(mut self, navigation: Navigation) -> Self {
         if self.asset.is_some() {
             self.navigation = navigation;
+            self.camera = None;
         }
         self
     }
@@ -53,7 +69,14 @@ impl ModelRequest {
         self.navigation
     }
 
+    pub fn uses_authored_camera(self) -> bool {
+        self.camera.is_some()
+    }
+
     pub fn camera(self, min: DVec3, max: DVec3) -> Result<Camera, CameraError> {
-        self.navigation.camera(self.size, Some((min, max)))
+        match self.camera {
+            Some(camera) => Ok(camera),
+            None => self.navigation.camera(self.size, Some((min, max))),
+        }
     }
 }
