@@ -1,5 +1,6 @@
 use super::*;
 use crate::SceneNodeId;
+use pensieve_engine::refinement::{Error, Model, Operation, Refinement, Version};
 use std::collections::BTreeMap;
 
 const ASSET: AssetId = AssetId(7);
@@ -44,10 +45,10 @@ fn simple_pack(n: usize, seed: f32) -> PackedGaussians {
     PackedGaussians::from_parts(n, 1, transforms, vec![seed; n * 3], vec![seed; n]).unwrap()
 }
 
-fn model(points: &AssetPoints) -> pensieve_engine::refinement::Model {
+fn model(points: &AssetPoints) -> Model {
     let version = points.version();
-    pensieve_engine::refinement::Model {
-        version: pensieve_engine::refinement::Version {
+    Model {
+        version: Version {
             asset: version.asset.0,
             topology: version.topology,
             data: version.data,
@@ -60,55 +61,46 @@ fn model(points: &AssetPoints) -> pensieve_engine::refinement::Model {
     }
 }
 
-fn split_once(
-    points: &AssetPoints,
-    kept: &[usize],
-    parent: usize,
-    order: &[usize],
-) -> pensieve_engine::refinement::Refinement {
-    use pensieve_engine::refinement::{Operation, Refinement, Version};
-
-    let before = model(points);
-    let mut intermediate = points
-        .parameters()
-        .gather(
-            &kept
-                .iter()
-                .copied()
-                .chain(std::iter::once(parent))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-    let (mut transforms, sh, opacity) = intermediate.into_parts();
-    let parent_slot = kept.iter().position(|&row| row == parent).unwrap();
-    transforms[parent_slot * 10] += 0.5;
-    intermediate = PackedGaussians::from_parts(
-        kept.len() + 1,
-        points.parameters().sh_count(),
+// Only the backend observation is synthetic. Capture, replay and scene
+// publication all use the production paths, including pure row edits.
+fn capture(before: Model, kept: &[usize], parents: &[usize], order: &[usize]) -> Refinement {
+    let sources = [kept, parents].concat();
+    let (mut transforms, sh, opacity) = before.parameters.gather(&sources).unwrap().into_parts();
+    for parent in parents {
+        let slot = kept.iter().position(|row| row == parent).unwrap();
+        transforms[slot * 10] += 0.5;
+    }
+    let intermediate = PackedGaussians::from_parts(
+        sources.len(),
+        before.parameters.sh_count(),
         transforms,
         sh,
         opacity,
     )
     .unwrap();
-    let after_parameters = intermediate.gather(order).unwrap();
-    let mut slot_ids = kept.iter().map(|&row| before.ids[row]).collect::<Vec<_>>();
-    slot_ids.push(before.last_issued + 1);
-    let after_ids = order.iter().map(|&slot| slot_ids[slot]).collect::<Vec<_>>();
-    let after = pensieve_engine::refinement::Model {
+    let mut slots = kept.iter().map(|&row| before.ids[row]).collect::<Vec<_>>();
+    let last_issued = before.last_issued + parents.len() as u64;
+    slots.extend((before.last_issued..last_issued).map(|id| id + 1));
+    let topology_steps = if kept.len() < before.ids.len() && !parents.is_empty() {
+        3
+    } else {
+        1
+    };
+    let after = Model {
         version: Version {
             asset: before.version.asset,
-            topology: before.version.topology + 1,
-            data: before.version.data + 2,
+            topology: before.version.topology + topology_steps,
+            data: before.version.data + topology_steps + u64::from(!parents.is_empty()),
         },
-        ids: after_ids,
-        last_issued: before.last_issued + 1,
-        parameters: after_parameters,
+        ids: order.iter().map(|&slot| slots[slot]).collect(),
+        last_issued,
+        parameters: intermediate.gather(order).unwrap(),
     };
     Refinement::capture(
         before,
         Operation {
             kept,
-            parents: &[parent],
+            parents,
             parameters: &intermediate,
             order,
         },
@@ -509,159 +501,370 @@ fn reimport_retires_deleted_and_live_ids_without_wraparound() {
     assert_eq!(p.masks(), &EditMasks::new(1).unwrap());
 }
 
-#[test]
-fn refinement_sync_inherits_direct_parent_state_and_keeps_history() {
-    let mut masks = EditMasks::new(4).unwrap();
-    masks.set(Mask::Selection, 1, true).unwrap();
-    masks.set(Mask::Selection, 2, true).unwrap();
-    masks.set(Mask::Visibility, 2, false).unwrap();
-    masks.set(Mask::Visibility, 3, false).unwrap();
-    let mut points = AssetPoints::new(ASSET, simple_pack(4, 10.), masks, u32::MAX as u64).unwrap();
-    let version = points.version();
+fn id(name: char) -> StablePointId {
+    StablePointId((1 << 32) + u64::from(name as u8 - b'A'))
+}
+
+fn attributes(name: char) -> PointAttributes {
+    let (local, values): (_, &[(u64, i64)]) = match name {
+        'A' => (11, &[(11, 101)]),
+        'B' => (22, &[(12, 202)]),
+        'C' | 'G' => (33, &[(11, 103), (12, 203)]),
+        'D' => (44, &[]),
+        'E' | 'F' => (55, &[(11, 105)]),
+        _ => unreachable!(),
+    };
+    PointAttributes {
+        local,
+        overrides: values.iter().map(|&(n, v)| (SceneNodeId(n), v)).collect(),
+    }
+}
+
+fn initial(inverted: bool) -> AssetPoints {
+    let (selected, visible) = if inverted { (2, 7) } else { (6, 3) };
+    let masks = EditMasks::from_words(4, vec![selected], vec![visible]).unwrap();
+    let mut points =
+        AssetPoints::new(AssetId(129), simple_pack(4, 10.), masks, u32::MAX as u64).unwrap();
+    for (i, name) in "ABCD".chars().enumerate() {
+        points
+            .set_attributes(
+                points.point_at(points.version(), i).unwrap(),
+                attributes(name),
+            )
+            .unwrap();
+    }
     points
-        .set_attributes(
-            points.point_at(version, 2).unwrap(),
-            PointAttributes {
-                local: 33,
-                overrides: [(SceneNodeId(11), 103), (SceneNodeId(12), 203)]
-                    .into_iter()
-                    .collect(),
-            },
-        )
-        .unwrap();
+}
 
-    // ABCD -> DCEA, with E inheriting C's state and a fresh high-water ID.
-    let first = split_once(&points, &[0, 2, 3], 2, &[2, 1, 3, 0]);
-    points.apply_refinement(&first).unwrap();
-    let current = points.version();
-    let e = points.point_at(current, 2).unwrap();
-    assert_eq!(points.parent_of(e), Ok(Some(StablePointId(0x1_0000_0002))));
-    assert_eq!(points.attributes_of(e).unwrap().local, 33);
-    assert_eq!(points.masks().get(Mask::Selection, 2), Ok(true));
-    assert_eq!(points.masks().get(Mask::Visibility, 2), Ok(false));
-
-    // Edit E only. C remains unchanged and E's instance override is distinct.
+fn edit_e(points: &mut AssetPoints, inverted: bool) {
+    let e = |p: &AssetPoints| PointRef {
+        version: p.version(),
+        id: id('E'),
+    };
+    points.set_attributes(e(points), attributes('E')).unwrap();
     points
-        .set_attributes(
-            e,
-            PointAttributes {
-                local: 55,
-                overrides: [(SceneNodeId(11), 105)].into_iter().collect(),
-            },
-        )
+        .set_mask(e(points), Mask::Selection, inverted)
         .unwrap();
-    let e = points.point_at(points.version(), 2).unwrap();
-    points.set_mask(e, Mask::Selection, false).unwrap();
-    let e = points.point_at(points.version(), 2).unwrap();
-    points.set_mask(e, Mask::Visibility, true).unwrap();
-    let e = points.point_at(points.version(), 2).unwrap();
-    assert_eq!(points.attributes_of(e).unwrap().local, 55);
+    points
+        .set_mask(e(points), Mask::Visibility, !inverted)
+        .unwrap();
+}
+
+fn check_stage(
+    p: &AssetPoints,
+    order: &str,
+    high: char,
+    generations: (u64, u64),
+    words: (u32, u32),
+) {
+    let (topology, data) = generations;
+    let version = PointVersion {
+        asset: AssetId(129),
+        topology,
+        data,
+    };
+    assert_eq!(p.version(), version);
+    assert_eq!(p.last_issued(), id(high).0);
+    assert_eq!(p.parameters().len(), order.len());
+    assert_eq!(p.rows.len(), order.len());
+    assert_eq!(p.masks().words(Mask::Selection), &[words.0]);
+    assert_eq!(p.masks().words(Mask::Visibility), &[words.1]);
+    let h = p.history().last().unwrap();
+    assert_eq!(h.version, version);
+    assert_eq!(h.last_issued, id(high).0);
+    assert_eq!(h.ids, order.chars().map(id).collect::<Vec<_>>());
+    assert_eq!(h.masks, *p.masks());
+    model(p).verify_parameters(&h.parameters).unwrap();
+    for (i, name) in order.chars().enumerate() {
+        let point = PointRef {
+            version,
+            id: id(name),
+        };
+        assert_eq!(p.point_at(version, i), Ok(point));
+        assert_eq!(p.index_of(point), Ok(i));
+        let parent = match name {
+            'E' | 'G' => Some(id('C')),
+            'F' => Some(id('E')),
+            _ => None,
+        };
+        let attr = attributes(if name == 'E' && data == 8 { 'C' } else { name });
+        assert_eq!(p.attributes_of(point), Ok(&attr));
+        assert_eq!(p.parent_of(point), Ok(parent));
+        assert_eq!(h.attributes[i], attr);
+        assert_eq!(h.parents[i], parent);
+        for (mask, word) in [(Mask::Selection, words.0), (Mask::Visibility, words.1)] {
+            assert_eq!(p.masks().get(mask, i), Ok(word & (1 << i) != 0));
+        }
+    }
+    println!("{order} topology={topology} data={data} masks={words:?} high={high}");
+}
+
+fn publish(p: &mut AssetPoints, trace: &Refinement, sources: &[usize]) {
+    let before = p.version();
+    let (h, m) = (p.history().len(), p.mappings().len());
+    let mut reverse = vec![vec![]; p.parameters().len()];
+    for (target, &source) in sources.iter().enumerate() {
+        reverse[source].push(target);
+    }
+    p.apply_refinement(trace).unwrap();
+    trace.after().verify(&model(p)).unwrap();
+    assert_eq!(p.history().len(), h + 1);
+    assert_eq!(p.mappings().len(), m + 1);
     assert_eq!(
-        points.attributes_of(e).unwrap().overrides,
-        [(SceneNodeId(11), 105)].into_iter().collect()
+        p.mappings()[m],
+        VersionMapping {
+            before,
+            after: p.version(),
+            old_to_new: reverse,
+            new_to_old: sources.to_vec(),
+        }
+    );
+}
+
+// Each deletion moves C into the retired point's slot. Check it before
+// the next operation changes the row indices again.
+fn check_retired(p: &mut AssetPoints, old: PointRef, slot: usize, name: char, selected: bool) {
+    assert_eq!(old.id, id(name));
+    assert_eq!(p.point_at(p.version(), slot).unwrap().id, id('C'));
+    let original = snapshot(p);
+    let history = p.history().to_vec();
+    let maps = p.mappings().to_vec();
+    let h = p
+        .history()
+        .iter()
+        .find(|h| h.version == old.version)
+        .unwrap();
+    assert_eq!(h.ids[slot], id(name));
+    assert_eq!(h.attributes[slot], attributes(name));
+    assert_eq!(h.masks.get(Mask::Selection, slot), Ok(selected));
+    assert_eq!(
+        p.set_mask(old, Mask::Selection, !selected),
+        Err(PointError::WrongVersion)
+    );
+    assert_eq!(
+        p.set_attributes(old, attributes('A')),
+        Err(PointError::WrongVersion)
+    );
+    let current = PointRef {
+        version: p.version(),
+        ..old
+    };
+    assert_eq!(p.index_of(current), Err(PointError::UnknownId(old.id)));
+    assert_eq!(
+        p.set_mask(current, Mask::Visibility, false),
+        Err(PointError::UnknownId(old.id))
     );
 
-    // DCEA -> DCEAF, and F inherits edited E rather than ancestor C.
-    let second = split_once(&points, &[0, 1, 2, 3], 2, &[0, 1, 2, 3, 4]);
-    points.sync_refinement(&second).unwrap();
-    let f = points.point_at(points.version(), 4).unwrap();
-    assert_eq!(points.parent_of(f), Ok(Some(StablePointId(0x1_0000_0004))));
-    assert_eq!(points.attributes_of(f).unwrap().local, 55);
-    assert_eq!(
-        points.attributes_of(f).unwrap().overrides,
-        [(SceneNodeId(11), 105)].into_iter().collect()
-    );
-    assert_eq!(points.masks().get(Mask::Selection, 4), Ok(false));
-    assert_eq!(points.masks().get(Mask::Visibility, 4), Ok(true));
-    assert_ne!(
-        points.attributes_of(f),
-        points.attributes_of(points.point_at(points.version(), 1).unwrap())
-    );
+    assert_eq!(snapshot(p), original);
+    assert_eq!(p.attributes(), history.last().unwrap().attributes);
+    assert_eq!(p.parents(), history.last().unwrap().parents);
+    assert_eq!(p.mappings(), maps);
+    assert_history(p.history(), &history);
+}
 
-    // Reorder FADEC, then retire E and D in separate publications.
-    points.permute(points.version(), &[4, 3, 0, 2, 1]).unwrap();
-    assert_eq!(
-        (0..points.parameters().len())
-            .map(|i| points.point_at(points.version(), i).unwrap().id.0)
-            .collect::<Vec<_>>(),
+fn two_rounds(inverted: bool) {
+    let words = if inverted {
         [
-            0x1_0000_0005,
-            0x1_0000_0000,
-            0x1_0000_0003,
-            0x1_0000_0004,
-            0x1_0000_0002
+            (2, 7),
+            (0, 14),
+            (4, 10),
+            (20, 10),
+            (9, 18),
+            (1, 10),
+            (1, 6),
+            (0, 7),
         ]
-    );
-    points.compact(points.version(), &[0, 1, 2, 4]).unwrap();
-    assert_eq!(points.masks().words(Mask::Selection), &[8]);
-    assert_eq!(points.masks().words(Mask::Visibility), &[3]);
-    let f = points.point_at(points.version(), 0).unwrap();
-    assert_eq!(points.parent_of(f), Ok(Some(StablePointId(0x1_0000_0004))));
-    points.compact(points.version(), &[0, 1, 3]).unwrap();
-    assert_eq!(points.last_issued(), 0x1_0000_0005);
-    assert_eq!(points.masks().words(Mask::Selection), &[4]);
-    assert_eq!(points.masks().words(Mask::Visibility), &[3]);
-    assert_eq!(
-        points.parent_of(points.point_at(points.version(), 0).unwrap()),
-        Ok(Some(StablePointId(0x1_0000_0004)))
-    );
-    assert_eq!(points.history().len(), 10);
-    assert!(points.history().iter().any(|snapshot| {
-        snapshot.ids.contains(&StablePointId(0x1_0000_0004))
-            && snapshot.attributes.iter().any(|a| {
-                a.local == 55 && a.overrides == [(SceneNodeId(11), 105)].into_iter().collect()
-            })
-    }));
-    assert_eq!(points.mappings().len(), 2);
-    let last = points.mappings().last().unwrap();
-    assert_eq!(last.old_to_new, vec![vec![0], vec![1], vec![2, 4], vec![3]]);
+    } else {
+        [
+            (6, 3),
+            (6, 8),
+            (2, 12),
+            (2, 28),
+            (16, 11),
+            (8, 3),
+            (4, 3),
+            (6, 1),
+        ]
+    };
+    let mut p = initial(inverted);
+    check_stage(&p, "ABCD", 'D', (0, 4), words[0]);
+    let b = p.point_at(p.version(), 1).unwrap();
+    let first = capture(model(&p), &[0, 2, 3], &[2], &[2, 1, 3, 0]);
+    publish(&mut p, &first, &[3, 2, 2, 0]);
+    check_stage(&p, "DCEA", 'E', (3, 8), words[1]);
+    check_retired(&mut p, b, 1, 'B', true);
+    edit_e(&mut p, inverted);
+    check_stage(&p, "DCEA", 'E', (3, 11), words[2]);
+    let second = capture(model(&p), &[0, 1, 2, 3], &[2], &[0, 1, 2, 3, 4]);
+    publish(&mut p, &second, &[0, 1, 2, 3, 2]);
+    check_stage(&p, "DCEAF", 'F', (4, 13), words[3]);
+
+    let reorder = capture(model(&p), &[0, 1, 2, 3, 4], &[], &[4, 3, 0, 2, 1]);
+    publish(&mut p, &reorder, &[4, 3, 0, 2, 1]);
+    check_stage(&p, "FADEC", 'F', (5, 14), words[4]);
+    let e = p.point_at(p.version(), 3).unwrap();
+    let remove_e = capture(model(&p), &[0, 1, 2, 4], &[], &[0, 1, 2, 3]);
+    publish(&mut p, &remove_e, &[0, 1, 2, 4]);
+    check_stage(&p, "FADC", 'F', (6, 15), words[5]);
+    check_retired(&mut p, e, 3, 'E', inverted);
+    let d = p.point_at(p.version(), 2).unwrap();
+    let remove_d = capture(model(&p), &[0, 1, 3], &[], &[0, 1, 2]);
+    publish(&mut p, &remove_d, &[0, 1, 3]);
+    check_stage(&p, "FAC", 'F', (7, 16), words[6]);
+    check_retired(&mut p, d, 2, 'D', false);
+    if inverted {
+        assert_ne!(
+            (
+                p.masks().words(Mask::Selection)[0],
+                p.masks().words(Mask::Visibility)[0]
+            ),
+            (0, 7)
+        );
+    }
+
+    let split = p.history().iter().find(|h| h.version.data == 8).unwrap();
+    assert_eq!(split.ids[2], id('E'));
+    assert_eq!(split.attributes[2], attributes('C'));
+    assert_eq!(split.masks.get(Mask::Selection, 2), Ok(!inverted));
+
+    // Retire the highest ID before allocating G from C.
+    p.compact(p.version(), &[1, 2]).unwrap();
+    assert_eq!(p.last_issued(), id('F').0);
+    let third = capture(model(&p), &[0, 1], &[1], &[0, 1, 2]);
+    publish(&mut p, &third, &[0, 1, 1]);
+    check_stage(&p, "ACG", 'G', (9, 19), words[7]);
 }
 
 #[test]
-fn refinement_sync_rejects_stale_asset_and_bad_event_atomically() {
-    let mut points = AssetPoints::fresh(ASSET, simple_pack(2, 1.)).unwrap();
-    let before = snapshot(&points);
-    let first = split_once(&points, &[0], 0, &[0, 1]);
-    let stale = split_once(&points, &[0], 0, &[0, 1]);
-    assert_eq!(points.apply_refinement(&first), Ok(()));
-    let after = snapshot(&points);
-    assert_eq!(
-        points.apply_refinement(&stale),
-        Err(PointError::WrongVersion)
-    );
-    assert_eq!(snapshot(&points), after);
-    assert_ne!(before.version, after.version);
-
-    let foreign = AssetPoints::fresh(AssetId(8), simple_pack(2, 2.)).unwrap();
-    let foreign_event = split_once(&foreign, &[0], 0, &[0, 1]);
-    assert_eq!(
-        points.apply_refinement(&foreign_event),
-        Err(PointError::WrongAsset)
-    );
-    assert_eq!(snapshot(&points), after);
+fn refinement_sync_inherits_direct_parent_state_and_keeps_history() {
+    two_rounds(false);
 }
 
 #[test]
 fn refinement_sync_inherits_both_mask_bits_when_defaults_would_match_neither() {
-    let mut masks = EditMasks::new(4).unwrap();
-    masks.set(Mask::Selection, 1, true).unwrap();
-    masks.set(Mask::Visibility, 3, false).unwrap();
-    let mut points = AssetPoints::new(ASSET, simple_pack(4, 1.), masks, u32::MAX as u64).unwrap();
+    two_rounds(true);
+}
 
-    let first = split_once(&points, &[0, 2, 3], 2, &[2, 1, 3, 0]);
-    points.apply_refinement(&first).unwrap();
-    let e = points.point_at(points.version(), 2).unwrap();
-    points.set_mask(e, Mask::Selection, true).unwrap();
-    let e = points.point_at(points.version(), 2).unwrap();
-    points.set_mask(e, Mask::Visibility, false).unwrap();
+// Compare every historical entry, including unused mask bits and raw FP32 bits.
+fn assert_history(actual: &[PointSnapshot], expected: &[PointSnapshot]) {
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        assert_eq!(a.version, b.version);
+        assert_eq!(a.last_issued, b.last_issued);
+        assert_eq!(a.ids, b.ids);
+        assert_eq!(a.masks, b.masks);
+        assert_eq!(a.parents, b.parents);
+        assert_eq!(a.attributes, b.attributes);
+        assert_eq!(a.parameters.sh_count(), b.parameters.sh_count());
+        for (x, y) in [
+            (a.parameters.transforms(), b.parameters.transforms()),
+            (a.parameters.sh(), b.parameters.sh()),
+            (a.parameters.opacity_logits(), b.parameters.opacity_logits()),
+        ] {
+            assert!(
+                x.iter()
+                    .map(|v| v.to_bits())
+                    .eq(y.iter().map(|v| v.to_bits()))
+            );
+        }
+    }
+}
 
-    let second = split_once(&points, &[0, 1, 2, 3], 2, &[0, 1, 2, 3, 4]);
-    points.apply_refinement(&second).unwrap();
-    points.permute(points.version(), &[4, 3, 0, 2, 1]).unwrap();
-    points.compact(points.version(), &[0, 1, 2, 4]).unwrap();
-    assert_eq!(points.masks().words(Mask::Selection), &[1]);
-    assert_eq!(points.masks().words(Mask::Visibility), &[10]);
-    points.compact(points.version(), &[0, 1, 3]).unwrap();
-    assert_eq!(points.masks().words(Mask::Selection), &[1]);
-    assert_eq!(points.masks().words(Mask::Visibility), &[6]);
+#[test]
+fn refinement_sync_rejects_stale_asset_and_bad_event_atomically() {
+    let mut p = initial(true);
+    let first = capture(model(&p), &[0, 2, 3], &[2], &[2, 1, 3, 0]);
+    publish(&mut p, &first, &[3, 2, 2, 0]);
+    let split = |m| capture(m, &[0, 1, 2, 3], &[2], &[0, 1, 2, 3, 4]);
+    let stale_data = split(model(&p));
+    edit_e(&mut p, true);
+
+    let mut foreign = model(&p);
+    foreign.version.asset += 1;
+    let valid = split(model(&p));
+    let event = valid.event();
+    // The public scene API accepts only a sealed Refinement. Test malformed
+    // event copies at the engine replay boundary used by that API.
+    let mut duplicate = event.clone();
+    duplicate.rows[4].target.row = 2;
+    let mut ancestor = event.clone();
+    ancestor.rows[4].source = event.rows[1].source;
+    let mut missing = event.clone();
+    missing.old_to_new[2].pop();
+    for (bad, error) in [
+        (duplicate, Error::DuplicateTarget),
+        (ancestor, Error::InvalidParent),
+        (missing, Error::ReverseMap),
+    ] {
+        assert_eq!(valid.replay(&bad, event.before).unwrap_err(), error);
+    }
+
+    let old = snapshot(&p);
+    let history = p.history().to_vec();
+    let maps = p.mappings().to_vec();
+    for (trace, error) in [
+        (&first, PointError::WrongVersion),
+        (&stale_data, PointError::WrongVersion),
+        (&split(foreign), PointError::WrongAsset),
+    ] {
+        assert_eq!(p.apply_refinement(trace), Err(error));
+        assert_eq!(snapshot(&p), old);
+        assert_history(p.history(), &history);
+        assert_eq!(p.mappings(), maps);
+        check_stage(&p, "DCEA", 'E', (3, 11), (4, 10));
+    }
+    p.sync_refinement(&valid).unwrap();
+    check_stage(&p, "DCEAF", 'F', (4, 13), (20, 10));
+    // Keep the ordinary scene permutation and compaction paths covered too.
+    p.permute(p.version(), &[4, 3, 0, 2, 1]).unwrap();
+    check_stage(&p, "FADEC", 'F', (5, 14), (9, 18));
+    p.compact(p.version(), &[0, 1, 2, 4]).unwrap();
+    check_stage(&p, "FADC", 'F', (6, 15), (1, 10));
+    p.compact(p.version(), &[0, 1, 3]).unwrap();
+    check_stage(&p, "FAC", 'F', (7, 16), (1, 6));
+}
+
+#[test]
+fn refinement_sync_late_parameter_mismatch_rolls_back_and_retries() {
+    let mut p = initial(true);
+    let first = capture(model(&p), &[0, 2, 3], &[2], &[2, 1, 3, 0]);
+    publish(&mut p, &first, &[3, 2, 2, 0]);
+    edit_e(&mut p, true);
+    let old = snapshot(&p);
+    let history = p.history().to_vec();
+    let maps = p.mappings().to_vec();
+    let e = p.point_at(p.version(), 2).unwrap();
+
+    // A valid, independently replayable observation of the same generation
+    // and IDs, with one source bit different in the edited parent's opacity.
+    let mut other = model(&p);
+    let (t, sh, mut a) = other.parameters.into_parts();
+    a[2] = f32::from_bits(a[2].to_bits() ^ 1);
+    other.parameters = PackedGaussians::from_parts(4, 1, t, sh, a).unwrap();
+    let wrong = capture(other, &[0, 1, 2, 3], &[2], &[0, 1, 2, 3, 4]);
+    let candidate = wrong.replay(wrong.event(), wrong.before().version).unwrap();
+    assert_eq!(candidate.ids[4], id('F').0);
+    assert_eq!(candidate.last_issued, id('F').0);
+    assert_eq!(
+        p.apply_refinement(&wrong),
+        Err(PointError::Refinement(Error::Parameters))
+    );
+    assert_eq!(snapshot(&p), old);
+    assert_eq!(p.mappings(), maps);
+    assert_history(p.history(), &history);
+    check_stage(&p, "DCEA", 'E', (3, 11), (4, 10));
+    assert_eq!(p.index_of(e), Ok(2));
+    let f = PointRef {
+        version: e.version,
+        id: id('F'),
+    };
+    assert_eq!(p.index_of(f), Err(PointError::UnknownId(f.id)));
+
+    let valid = capture(model(&p), &[0, 1, 2, 3], &[2], &[0, 1, 2, 3, 4]);
+    publish(&mut p, &valid, &[0, 1, 2, 3, 2]);
+    assert_history(&p.history()[..history.len()], &history);
+    assert_eq!(&p.mappings()[..maps.len()], maps);
+    check_stage(&p, "DCEAF", 'F', (4, 13), (20, 10));
+    assert_eq!(p.last_issued(), old.last + 1);
+    assert_eq!(p.point_at(p.version(), 4).unwrap().id, f.id);
 }

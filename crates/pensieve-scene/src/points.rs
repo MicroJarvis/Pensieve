@@ -198,8 +198,8 @@ impl AssetPoints {
         &self.mappings
     }
 
-    fn record_history(&mut self) {
-        self.history.push(PointSnapshot {
+    fn snapshot(&self) -> PointSnapshot {
+        PointSnapshot {
             version: self.version,
             last_issued: self.last_issued,
             ids: self.ids.clone(),
@@ -207,7 +207,11 @@ impl AssetPoints {
             attributes: self.attributes.clone(),
             masks: self.masks.clone(),
             parameters: self.parameters.clone(),
-        });
+        }
+    }
+
+    fn record_history(&mut self) {
+        self.history.push(self.snapshot());
     }
 
     fn check(&self, version: PointVersion) -> Result<(), PointError> {
@@ -441,7 +445,7 @@ impl AssetPoints {
         &mut self,
         refinement: &pensieve_engine::refinement::Refinement,
     ) -> Result<(), PointError> {
-        use pensieve_engine::refinement::{Model, Role};
+        use pensieve_engine::refinement::{Error, Role};
 
         let before = refinement.before();
         if before.version.asset != self.version.asset.0 {
@@ -455,35 +459,21 @@ impl AssetPoints {
         if before.ids.len() != self.ids.len() || before.last_issued != self.last_issued {
             return Err(PointError::InvalidRefinement);
         }
-        let actual = Model {
-            version: before.version,
-            ids: self.ids.iter().map(|id| id.0).collect(),
-            last_issued: self.last_issued,
-            parameters: self.parameters.clone(),
-        };
-        before.verify(&actual).map_err(PointError::Refinement)?;
-        refinement
-            .replay(refinement.event(), before.version)
-            .map_err(PointError::Refinement)?;
+        if !before
+            .ids
+            .iter()
+            .copied()
+            .eq(self.ids.iter().map(|id| id.0))
+        {
+            return Err(PointError::Refinement(Error::InvalidIdentity));
+        }
 
-        let after = refinement.after();
+        // Replay checks both endpoints, roles, append order, high water and
+        // both directions of the row map against the captured operation.
         let event = refinement.event();
-        if after.version.asset != self.version.asset.0
-            || event.before.asset != before.version.asset
-            || event.after.asset != after.version.asset
-            || event.rows.len() != after.ids.len()
-            || event.old_to_new.len() != self.ids.len()
-        {
-            return Err(PointError::InvalidRefinement);
-        }
-        if after.last_issued < self.last_issued
-            || after
-                .ids
-                .iter()
-                .any(|&id| id == 0 || id > after.last_issued)
-        {
-            return Err(PointError::InvalidRefinement);
-        }
+        let after = refinement
+            .replay(event, before.version)
+            .map_err(PointError::Refinement)?;
 
         let mut ids = Vec::new();
         let mut rows = HashMap::new();
@@ -541,13 +531,8 @@ impl AssetPoints {
         {
             return Err(PointError::InvalidRefinement);
         }
-        let parameters = after.parameters.clone();
         let mapping = VersionMapping {
-            before: PointVersion {
-                asset: AssetId(before.version.asset),
-                topology: before.version.topology,
-                data: before.version.data,
-            },
+            before: self.version,
             after: PointVersion {
                 asset: AssetId(after.version.asset),
                 topology: after.version.topology,
@@ -556,17 +541,38 @@ impl AssetPoints {
             old_to_new: event.old_to_new.clone(),
             new_to_old,
         };
+        let mut candidate = Self {
+            version: mapping.after,
+            last_issued: after.last_issued,
+            ids,
+            rows,
+            parents,
+            attributes,
+            masks,
+            parameters: after.parameters,
+            mappings: Vec::new(),
+            history: Vec::new(),
+        };
+        let snapshot = candidate.snapshot();
+        self.mappings
+            .try_reserve(1)
+            .map_err(|_| PointError::AllocationFailed)?;
+        self.history
+            .try_reserve(1)
+            .map_err(|_| PointError::AllocationFailed)?;
 
-        self.version = mapping.after;
-        self.last_issued = after.last_issued;
-        self.ids = ids;
-        self.rows = rows;
-        self.parents = parents;
-        self.attributes = attributes;
-        self.masks = masks;
-        self.parameters = parameters;
-        self.mappings.push(mapping);
-        self.record_history();
+        // Replay verifies the engine's own snapshots. Bind the staged result
+        // to the live source bits too, even when IDs and versions match.
+        before
+            .verify_parameters(&self.parameters)
+            .map_err(PointError::Refinement)?;
+
+        // Exclusive access, reserved pushes and moves only from here on.
+        candidate.mappings = std::mem::take(&mut self.mappings);
+        candidate.history = std::mem::take(&mut self.history);
+        candidate.mappings.push(mapping);
+        candidate.history.push(snapshot);
+        *self = candidate;
         Ok(())
     }
 
