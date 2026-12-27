@@ -19,7 +19,9 @@ const LINE_LIMIT: usize = 8192;
 
 struct Monitor<'a> {
     started: Instant,
-    job: &'a Job,
+    timeout: Duration,
+    #[cfg(test)]
+    source: Option<&'a Source>,
     cancellation: &'a Cancellation,
     observe: &'a mut dyn FnMut(Event),
     stage: Stage,
@@ -31,7 +33,7 @@ impl Monitor<'_> {
     fn check(&self) -> Result<(), Problem> {
         if self.cancellation.is_cancelled() {
             Err(Problem::Cancelled)
-        } else if self.started.elapsed() >= self.job.timeout {
+        } else if self.started.elapsed() >= self.timeout {
             Err(Problem::TimedOut)
         } else {
             Ok(())
@@ -68,7 +70,7 @@ impl Monitor<'_> {
     fn invoke(&mut self, command: &mut Command) -> Result<(), Problem> {
         self.check()?;
         #[cfg(test)]
-        if let Source::Fixture(fixture) = &self.job.source {
+        if let Some(Source::Fixture(fixture)) = self.source {
             fixture.verify(Path::new(command.get_program()))?;
         }
         let child = command
@@ -314,26 +316,28 @@ pub(super) fn execute(
     );
     let mut monitor = Monitor {
         started: Instant::now(),
-        job,
+        timeout: job.timeout,
+        #[cfg(test)]
+        source: Some(&job.source),
         cancellation,
         observe,
         stage: Stage::Discovery,
         version: None,
         progress: 0,
     };
-    prepare_and_run(name, manual, &mut monitor).map_err(|problem| Failure {
+    prepare_and_run(job, name, manual, &mut monitor).map_err(|problem| Failure {
         stage: monitor.stage,
         problem,
     })
 }
 
 fn prepare_and_run(
+    job: &Job,
     name: &str,
     manual: Option<&Path>,
     monitor: &mut Monitor<'_>,
 ) -> Result<Candidate, Problem> {
     monitor.check()?;
-    let job = monitor.job;
     let executable = resolve(job, name, manual)?;
     (monitor.observe)(Event::Resolved(executable.clone()));
     monitor.stage = Stage::Prepare;
@@ -421,4 +425,28 @@ fn prepare_and_run(
         output,
         _workspace: workspace,
     })
+}
+
+/// Reuse the same bounded pipes, process group cleanup and deadline for the
+/// application-owned local photo adapter. No executable comes from job JSON.
+pub(crate) fn monitor_solver(
+    command: &mut Command,
+    cancellation: &Cancellation,
+) -> Result<(), Problem> {
+    Monitor {
+        started: Instant::now(),
+        timeout: Duration::from_secs(1200),
+        #[cfg(test)]
+        source: None,
+        cancellation,
+        observe: &mut |event| {
+            if let Event::Log { text, .. } = event {
+                eprintln!("solver: {text}")
+            }
+        },
+        stage: Stage::Run,
+        version: None,
+        progress: 0,
+    }
+    .invoke(command)
 }

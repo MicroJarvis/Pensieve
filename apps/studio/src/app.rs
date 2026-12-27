@@ -21,6 +21,8 @@ mod existing;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod macos;
+#[path = "photos.rs"]
+mod photos;
 #[path = "training.rs"]
 mod training;
 pub(crate) use existing::setup;
@@ -81,6 +83,10 @@ pub(crate) struct Studio {
     guides: bool,
     compact_scene: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
+    photos: Option<photos::Workspace>,
+    pub(crate) result: Option<pensieve_application::pipeline::Report>,
+    save_as: String,
+    export_status: Option<String>,
     training: Option<training::Workspace>,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
@@ -125,6 +131,10 @@ impl Studio {
             guides: false,
             compact_scene: false,
             inspection: None,
+            photos: None,
+            result: None,
+            save_as: String::new(),
+            export_status: None,
             training: None,
             controls: Default::default(),
             active: None,
@@ -203,7 +213,16 @@ impl Studio {
             ),
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
-                ui.label("Drop a 3DGS PLY");
+                if ui.available_width() > 480. {
+                    ui.label("Drop a 3DGS PLY or photo folder");
+                }
+                if ui
+                    .add_enabled(!busy, egui::Link::new("Train photos"))
+                    .clicked()
+                {
+                    self.photos = Some(Default::default());
+                    ui.ctx().request_repaint();
+                }
                 if ui
                     .add_enabled(!busy, egui::Link::new("Inspect reconstruction"))
                     .clicked()
@@ -216,7 +235,10 @@ impl Studio {
                 }
             },
         );
-        if self.training.is_some() {
+        if photos::summary(ui, self) {
+            self.result = None;
+        }
+        if self.training.is_some() || self.photos.is_some() {
             return;
         }
         if busy {
@@ -229,8 +251,21 @@ impl Studio {
         }
         let dropped = self.pending.pop_front();
         let reopen = self.path.is_some()
-            && (ui.button("Reopen (R)").clicked() || ui.input(|i| i.key_pressed(egui::Key::R)));
+            && (ui.button("Reopen (R)").clicked()
+                || (!ui.ctx().egui_wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::R))));
         if let Some(path) = dropped.or_else(|| self.path.clone().filter(|_| reopen)) {
+            if path.is_dir()
+                || path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+            {
+                let mut photos = photos::Workspace::default();
+                photos.drop_path(&path);
+                self.photos = Some(photos);
+                ui.ctx().request_repaint();
+                return;
+            }
             self.path = Some(path.clone());
             match Load::start(
                 self.assets.clone(),
@@ -328,7 +363,9 @@ impl<A: eframe::App> eframe::App for Native<A> {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        if let Some(training) = &mut self.training {
+        if let Some(photos) = &mut self.photos {
+            photos.controls.capture(input)
+        } else if let Some(training) = &mut self.training {
             training.capture(input);
         } else {
             self.controls.capture(input);
@@ -346,6 +383,14 @@ impl eframe::App for Studio {
             self.sampled = None;
             self.sampled_request = None;
             self.sampled_training = None;
+        }
+        if let Some(mut photos) = self.photos.take() {
+            self.controls.cancel();
+            self.viewport.suspend();
+            if photos.show(ui, current, self) {
+                self.photos = Some(photos);
+            }
+            return;
         }
         if let Some(training) = &mut self.training {
             self.controls.cancel();
@@ -390,7 +435,7 @@ impl eframe::App for Studio {
                     ui.toggle_value(&mut self.compact_scene, "Scene");
                 }
                 let clicked = ui.checkbox(&mut visible, "Visible (V)").changed();
-                let toggle = ui.input(|i| i.key_pressed(egui::Key::V));
+                let toggle = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::V));
                 if toggle && !clicked {
                     visible = !visible;
                 }
@@ -403,7 +448,7 @@ impl eframe::App for Studio {
                 ui.label("Navigation").on_hover_text(
                     "Left drag to orbit, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop.",
                 );
-                if ui.input(|i| i.key_pressed(egui::Key::G)) {
+                if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::G)) {
                     self.guides = !self.guides;
                 }
             });
@@ -503,6 +548,7 @@ impl eframe::App for Studio {
 
 impl Drop for Studio {
     fn drop(&mut self) {
+        self.photos = None;
         self.training = None;
         if let Some(load) = self.load.take() {
             load.cancel();

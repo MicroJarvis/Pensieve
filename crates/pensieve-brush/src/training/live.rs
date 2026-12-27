@@ -1,12 +1,8 @@
 use super::*;
-use crate::{
-    LiveTrainer, RenderCamera,
-    compute::preview::{binding, encode},
-    live::Error,
-};
-use brush_render::{TextureMode, render_splats};
-use cubecl::wgpu::{AutoCompiler, WgpuServer, wgpu::CommandBuffer};
-use glam::{DVec3, UVec2};
+use crate::LiveTrainer;
+use crate::live::Error;
+use cubecl::wgpu::wgpu::CommandBuffer;
+use glam::DVec3;
 use pensieve_engine::LearningRates;
 use pensieve_gpu::{Allocation, GaussianLayout, Handles};
 use pensieve_viewport::{NativeImage, live::Request};
@@ -111,51 +107,14 @@ impl LiveTrainer for Run {
         {
             return Err("stale model or foreign attachment".into());
         }
-        let size = UVec2::new(
-            image.view().texture().width(),
-            image.view().texture().height(),
-        );
         let center = DVec3::Z * 2.;
-        let camera = RenderCamera::try_from(
-            request
-                .camera()
-                .camera(size.into(), Some((center - 0.5, center + 0.5)))?,
-        )?;
-        // A shallow, non-differentiable view of the committed GPU parameters.
-        let mut view = self.model.as_ref().ok_or("missing model")?.clone();
-        view.transforms = view.transforms.map(|v| v.inner());
-        view.sh_coeffs = view.sh_coeffs.map(|v| v.inner());
-        view.raw_opacities = view.raw_opacities.map(|v| v.inner());
-        let (packed, aux) = block_on(render_splats(
-            view,
-            &camera.raw,
-            size,
-            Vec3::ZERO,
-            None,
-            TextureMode::Packed,
-        ));
-        let pixels = resolve_to_cube_float(packed);
-        if pixels.device != self.device
-            || pixels.client.service_id() != self.device.client().service_id()
-            || aux.img_size != size
-        {
-            return Err("invalid live render output".into());
-        }
-        pixels.client.flush()?;
-        let lease = pixels
-            .client
-            .get_resource::<WgpuServer<AutoCompiler>>(pixels.handle.clone())?;
-        let command = encode(
+        crate::live::encode_splats(
+            self.model.as_ref().ok_or("missing model")?,
+            &self.device,
             owner,
-            image.view(),
-            "live",
-            &[binding(
-                lease.resource(),
-                3,
-                u64::from(size.element_product()) * 4,
-            )?],
-        )?;
-        command.on_submitted_work_done(move || drop(lease));
-        Ok(command)
+            image,
+            request,
+            (center - 0.5, center + 0.5),
+        )
     }
 }

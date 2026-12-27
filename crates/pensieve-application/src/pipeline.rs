@@ -1,0 +1,655 @@
+//! One photo-to-model job. Both front ends own the registered GPU and choose
+//! what to do with the published version (import into Studio or release).
+mod config;
+mod solver;
+use crate::{
+    RunState, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
+    offline_eval::{self, BrushHeldOutRenderer, EvaluationConfig, EvaluationSummary, Metric},
+    scheduling::TrainingScheduler,
+};
+pub use config::{BatchConfig, JobConfig, read_config};
+use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
+use pensieve_core::Cancellation;
+use pensieve_engine::ModelRevision;
+use pensieve_gpu::{Gpu, Source};
+use pensieve_scene::{AssetId, PointVersion};
+use pensieve_viewport::{Navigation, live::Telemetry};
+use serde::Serialize;
+pub use solver::{LocalSolver, Solver};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Config,
+    Preparing,
+    Solving,
+    Inspecting,
+    Training,
+    Paused,
+    Evaluating,
+    Exporting,
+    Finished,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Succeeded,
+    Stopped,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub status: Status,
+    pub stage: Stage,
+    pub reason: Option<String>,
+    pub step: u32,
+    pub loss: Option<f32>,
+    pub elapsed_ms: u128,
+    pub solver: Option<&'static str>,
+    pub inspection: Option<String>,
+    pub version: Option<PointVersion>,
+    pub points: usize,
+    pub evaluation: Option<EvaluationSummary>,
+    pub archive: Option<PathBuf>,
+    pub export: Option<PathBuf>,
+}
+
+impl Report {
+    pub fn failed(reason: String) -> Self {
+        Self {
+            status: Status::Failed,
+            stage: Stage::Config,
+            reason: Some(reason),
+            step: 0,
+            loss: None,
+            elapsed_ms: 0,
+            solver: None,
+            inspection: None,
+            version: None,
+            points: 0,
+            evaluation: None,
+            archive: None,
+            export: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Control {
+    #[default]
+    Run,
+    Pause,
+    Stop,
+}
+
+/// All callbacks run on the job thread. Preview implementations must retain
+/// the attachment and telemetry as one lease, including on camera changes.
+pub trait Observer {
+    fn stage(&mut self, stage: Stage) {
+        eprintln!("{stage:?}")
+    }
+    fn control(&self) -> Control {
+        Control::Run
+    }
+    fn camera(&self) -> Option<Navigation> {
+        None
+    }
+    fn preview(
+        &mut self,
+        _: &PhotoTrainer,
+        _: u64,
+        _: Navigation,
+        _: Telemetry,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    fn step(&mut self, sample: Telemetry) {
+        if sample.step == 1 || sample.step.is_multiple_of(100) {
+            eprintln!("step={} loss={:?}", sample.step, sample.loss)
+        }
+    }
+}
+impl Observer for () {}
+
+pub struct Pipeline<'a> {
+    pub gpu: &'a Gpu,
+    pub brush: &'a BrushViewer,
+    pub solver: &'a dyn Solver,
+}
+
+pub fn headless() -> Result<(Gpu, BrushViewer), Error> {
+    let source = pollster::block_on(Source::request(wgpu::Backends::PRIMARY))?;
+    let gpu = Gpu::register(pollster::block_on(source.open())?)?;
+    let (brush, _) = BrushViewer::attach(&gpu)?;
+    Ok((gpu, brush))
+}
+
+struct Job<'a> {
+    config: &'a JobConfig,
+    cancel: &'a Cancellation,
+    observer: &'a mut dyn Observer,
+    report: Report,
+}
+
+impl Job<'_> {
+    fn stage(&mut self, stage: Stage) {
+        self.report.stage = stage;
+        self.observer.stage(stage);
+    }
+    fn check(&self) -> Result<(), Error> {
+        if let Some(path) = &self.config.cancel_file
+            && path.try_exists()?
+        {
+            self.cancel.cancel()
+        }
+        self.cancel.check()?;
+        Ok(())
+    }
+}
+
+fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
+    let points = &model.manifest().points;
+    let n = points.len();
+    let mut positions = Vec::with_capacity(3 * n);
+    let mut sh = Vec::with_capacity(3 * n);
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in points {
+        for (i, x) in p.xyz.into_iter().enumerate() {
+            let x = x as f32;
+            lo[i] = lo[i].min(x);
+            hi[i] = hi[i].max(x);
+            positions.push(x);
+        }
+        sh.extend(p.rgb.map(|v| (v as f32 / 255. - 0.5) / 0.2820948));
+    }
+    let extent = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
+    let radius = (extent / (n as f32).sqrt() * 0.6).max(1e-5);
+    SplatFields {
+        positions,
+        rotations_wxyz: [1., 0., 0., 0.].repeat(n),
+        // As in #128, break spherical symmetry without changing volume so
+        // the rotation gradient is identifiable from the first update.
+        log_scales: [radius.ln() - 0.125, radius.ln(), radius.ln() + 0.125].repeat(n),
+        sh,
+        opacity_logits: vec![0.; n],
+        sh_count: 1,
+    }
+}
+
+type Queue = TrainingScheduler<Navigation, ()>;
+fn train(
+    brush: &BrushViewer,
+    data: &solver::Dataset,
+    config: TrainingConfig,
+    job: &mut Job<'_>,
+) -> Result<(Queue, PhotoTrainer), Error> {
+    let mut session = TrainingSession::new(config, ())?;
+    let id = session.session_id();
+    let mut trainer = brush.photo_trainer(id, seed(&data.model))?;
+    session.start()?;
+    let mut queue = Queue::new(session);
+    let started = Instant::now();
+    let mut rendered = None;
+    let mut next = started;
+    let mut last = None;
+    let mut sequence = 0;
+    // The last image is held out of every optimizer update.
+    let train_views = &data.views[..data.views.len() - 1];
+    job.stage(Stage::Training);
+    loop {
+        if let Err(error) = job.check() {
+            if matches!(
+                queue.session().state(),
+                RunState::Running | RunState::Paused
+            ) {
+                queue.session_mut().cancel()?
+            }
+            return Err(error);
+        }
+        let completed = queue.session().state() == RunState::Completed;
+        if !completed {
+            match (job.observer.control(), queue.session().state()) {
+                (Control::Stop, _) if last.is_some() => {
+                    queue.session_mut().stop()?;
+                    break;
+                }
+                (Control::Pause, RunState::Running) => {
+                    queue.session_mut().pause()?;
+                    job.stage(Stage::Paused);
+                }
+                (Control::Run | Control::Stop, RunState::Paused) => {
+                    queue.session_mut().resume()?;
+                    job.stage(Stage::Training);
+                }
+                _ => {}
+            }
+        }
+        let paused = queue.session().state() == RunState::Paused;
+        if let (Some(sample), Some(camera)) = (last, job.observer.camera()) {
+            let changed = rendered != Some((sample, camera));
+            if changed && (completed || paused || Instant::now() >= next) {
+                sequence += 1;
+                queue.request_camera(sequence, camera);
+                let work = queue.dispatch_boundary().ok_or("missing camera ticket")?;
+                let result = job.observer.preview(&trainer, id, camera, sample);
+                queue.complete(&work, result.is_ok());
+                result?;
+                rendered = Some((sample, camera));
+                next = Instant::now() + Duration::from_millis(125);
+            }
+        }
+        if completed {
+            break;
+        }
+        if paused {
+            std::thread::park_timeout(Duration::from_millis(16));
+            continue;
+        }
+        queue.request_training();
+        let work = queue
+            .dispatch_boundary()
+            .ok_or("missing optimizer ticket")?;
+        let task = work.training_task().ok_or("wrong training dispatch")?;
+        let view = &train_views[(task.step() as usize - 1) % train_views.len()];
+        let result = trainer
+            .step(view, task.config().rates)
+            .and_then(|m| {
+                if m.revision.0 != u64::from(task.step()) || !m.loss.is_finite() {
+                    return Err("invalid step telemetry".into());
+                }
+                Ok(StepOutcome {
+                    revision: Some(m.revision),
+                    loss: Some(m.loss),
+                    visible: Some(m.visible),
+                })
+            })
+            .map_err(|e| TrainingFailure::Message(e.to_string()));
+        let record = queue.complete_training(&work, task, result)?;
+        let sample = Telemetry {
+            step: record.step,
+            revision: record.outcome.revision.ok_or("missing revision")?.0,
+            loss: record.outcome.loss,
+            elapsed: started.elapsed(),
+        };
+        job.report.step = sample.step;
+        job.report.loss = sample.loss;
+        last = Some(sample);
+        job.observer.step(sample);
+    }
+    Ok((queue, trainer))
+}
+
+fn check_format(path: &Path) -> Result<(), Error> {
+    match path.extension().and_then(|s| s.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("ply") => Ok(()),
+        // #136 can register the SOG writer here and in prepare_export.
+        Some(ext) if ext.eq_ignore_ascii_case("sog") => {
+            Err("SOG export unavailable in this build".into())
+        }
+        _ => Err("export_path must end in .ply".into()),
+    }
+}
+
+pub fn export_model(
+    gpu: &Gpu,
+    brush: &BrushViewer,
+    version: PointVersion,
+    path: &Path,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let prepared = prepare_export(gpu, brush, version, path, cancel)?;
+    commit_export(prepared, path, cancel)
+}
+
+fn prepare_export(
+    gpu: &Gpu,
+    brush: &BrushViewer,
+    version: PointVersion,
+    path: &Path,
+    cancel: &Cancellation,
+) -> Result<tempfile::TempPath, Error> {
+    cancel.check()?;
+    check_format(path)?;
+    let host = gpu
+        .asset_store()
+        .get(version.asset)
+        .ok_or("missing trained asset")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = tempfile::Builder::new()
+        .suffix(".ply")
+        .tempfile_in(parent)?
+        .into_temp_path();
+    brush.export_asset(host.points(), version, &tmp, Default::default(), cancel)?;
+    Ok(tmp)
+}
+
+fn commit_export(tmp: tempfile::TempPath, path: &Path, cancel: &Cancellation) -> Result<(), Error> {
+    cancel.check()?;
+    tmp.persist_noclobber(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
+impl Pipeline<'_> {
+    /// The caller owns every returned version, including when an export
+    /// failed after publication. Import it into a scene or release it.
+    pub fn run(
+        &self,
+        config: &JobConfig,
+        asset: AssetId,
+        cancel: &Cancellation,
+        observer: &mut dyn Observer,
+    ) -> Report {
+        let start = Instant::now();
+        let mut job = Job {
+            config,
+            cancel,
+            observer,
+            report: Report::failed(String::new()),
+        };
+        let mut execute = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.execute(asset, &mut job)
+            }))
+            .unwrap_or_else(|_| Err("job panicked".into()))
+        };
+        // Keep observing cancellation during the long external solver call.
+        let result = if let Some(path) = &config.cancel_file {
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                scope.spawn(move || {
+                    while rx.recv_timeout(Duration::from_millis(50))
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        if path.exists() {
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                });
+                let result = execute();
+                drop(tx);
+                result
+            })
+        } else {
+            execute()
+        };
+        let mut report = job.report;
+        report.elapsed_ms = start.elapsed().as_millis();
+        if let Err(e) = result {
+            // A failed save does not invalidate the in-memory trained model.
+            if (cancel.is_cancelled() || report.stage != Stage::Exporting)
+                && let Some(version) = report.version.take()
+            {
+                let _ = self.gpu.release_asset(version.asset);
+            }
+            report.status = if cancel.is_cancelled() {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            };
+            report.reason = Some(e.to_string());
+        }
+        report
+    }
+
+    fn execute(&self, asset: AssetId, job: &mut Job<'_>) -> Result<(), Error> {
+        job.check()?;
+        let config = job.config.validate()?;
+        job.report.solver = Some(self.solver.name());
+        job.stage(Stage::Preparing);
+        let data = solver::prepare(&job.config.photos, self.solver, job.cancel, |s| {
+            job.stage(s)
+        })?;
+        job.report.inspection = Some(data.digest.clone());
+        let (queue, trainer) = train(self.brush, &data, config, job)?;
+        job.check()?;
+        let session = queue.session();
+        let rows = trainer.snapshot(session.completed_steps())?;
+        drop(trainer);
+        let mut upload =
+            self.brush
+                .assets(self.gpu)
+                .begin(asset, rows.len(), rows.sh_count(), rows.len())?;
+        upload.write(&rows, || {})?;
+        let version = upload.finish_at(session.completed_steps())?.publish()?;
+        job.report.version = Some(version);
+        job.report.points = rows.len();
+        job.stage(Stage::Evaluating);
+        job.check()?;
+        let mut renderer =
+            BrushHeldOutRenderer::terminal(self.brush, self.gpu, session, version, &rows)?;
+        let mut eval =
+            EvaluationConfig::new(ModelRevision(version.data), [Metric::Psnr, Metric::Ssim]);
+        eval.external
+            .insert("job".into(), serde_json::to_value(job.config)?);
+        eval.external
+            .insert("solver".into(), self.solver.name().into());
+        eval.external
+            .insert("inspection".into(), data.digest.into());
+        let run = offline_eval::evaluate(
+            &eval,
+            &data.views[data.views.len() - 1..],
+            &mut renderer,
+            job.cancel,
+        )?;
+        job.check()?;
+        job.report.evaluation = Some(run.summary.clone());
+        job.stage(Stage::Exporting);
+        let archive = job.config.output_dir.join("evaluation.json");
+        fs::create_dir_all(&job.config.output_dir)?;
+        let stage = tempfile::NamedTempFile::new_in(&job.config.output_dir)?.into_temp_path();
+        run.archive(eval, vec!["pipeline".into()], 0, Default::default())
+            .write_json(&stage)?;
+
+        job.check()?;
+        let path = job.config.destination();
+        let prepared = prepare_export(self.gpu, self.brush, version, &path, job.cancel)?;
+        job.check()?;
+        // Only the archive created by this job may be rolled back.
+        stage
+            .persist_noclobber(&archive)
+            .map_err(|e| format!("{}: {e}", archive.display()))?;
+        if let Err(e) = commit_export(prepared, &path, job.cancel) {
+            let _ = fs::remove_file(&archive);
+            return Err(e);
+        }
+        job.report.status = if session.state() == RunState::Stopped {
+            Status::Stopped
+        } else {
+            Status::Succeeded
+        };
+        job.report.reason = None;
+        job.report.export = Some(path);
+        job.report.archive = Some(archive);
+        job.report.stage = Stage::Finished;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct QueueEntry {
+    pub index: usize,
+    pub photos: Option<PathBuf>,
+    pub output_dir: Option<PathBuf>,
+    #[serde(flatten)]
+    pub report: Report,
+}
+#[derive(Debug, Serialize)]
+pub struct QueueReport {
+    pub jobs: Vec<QueueEntry>,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub exit_code: u8,
+}
+
+pub fn run_queue(batch: BatchConfig<'_>) -> Result<QueueReport, Error> {
+    if batch.jobs.is_empty() {
+        return Err("empty batch".into());
+    }
+    let mut jobs = Vec::new();
+    let mut backend = None;
+    for (index, raw) in batch.jobs.into_iter().enumerate() {
+        eprintln!("job {index}");
+        let mut photos = None;
+        let mut output_dir = None;
+        let run = || -> Result<Report, Error> {
+            let config: JobConfig = serde_json::from_str(raw.get())?;
+            config.validate()?;
+            photos = Some(config.photos.clone());
+            output_dir = Some(config.output_dir.clone());
+            let (gpu, brush) = backend
+                .get_or_insert_with(|| headless().map_err(|e| e.to_string()))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let pipeline = Pipeline {
+                gpu,
+                brush,
+                solver: &LocalSolver,
+            };
+            let report = pipeline.run(
+                &config,
+                AssetId(index as u64 + 1),
+                &Cancellation::default(),
+                &mut (),
+            );
+            if let Some(version) = report.version {
+                gpu.release_asset(version.asset)?
+            }
+            Ok(report)
+        };
+        let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err("queue entry panicked".into()))
+            .unwrap_or_else(|e| Report::failed(e.to_string()));
+        eprintln!("job {index} {:?} {:?}", report.status, report.reason);
+        jobs.push(QueueEntry {
+            index,
+            photos,
+            output_dir,
+            report,
+        });
+    }
+    let count = |status| jobs.iter().filter(|j| j.report.status == status).count();
+    let failed = count(Status::Failed);
+    let cancelled = count(Status::Cancelled);
+    Ok(QueueReport {
+        succeeded: jobs.len() - failed - cancelled,
+        failed,
+        cancelled,
+        exit_code: if failed > 0 {
+            1
+        } else if cancelled > 0 {
+            2
+        } else {
+            0
+        },
+        jobs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn same_job_config_and_destination_rules_for_both_front_ends() {
+        let mut job: JobConfig =
+            serde_json::from_value(json!({"photos":"photos","output_dir":"out","steps":1}))
+                .unwrap();
+        assert_eq!(job.destination(), Path::new("out/model.ply"));
+        for (path, expected) in [
+            ("nested/scene.PLY", "out/nested/scene.PLY"),
+            ("/tmp/cloud.ply", "/tmp/cloud.ply"),
+        ] {
+            job.export_path = Some(path.into());
+            assert_eq!(job.destination(), Path::new(expected));
+            job.validate().unwrap();
+            let back: JobConfig =
+                serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+            assert_eq!(back, job);
+        }
+        job.export_path = Some("scene.sog".into());
+        assert!(job.validate().unwrap_err().to_string().contains("SOG"));
+        job.export_path = None;
+        job.steps = 0;
+        assert!(job.validate().is_err());
+        assert!(
+            serde_json::from_value::<JobConfig>(
+                json!({"photos":"p","output_dir":"o","steps":1,"command":"untrusted"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bad_entries_stay_in_order_without_starting_a_gpu() {
+        let batch =
+            BatchConfig::parse(br#"{"jobs":[null,{"photos":"p","output_dir":"o","steps":0},17]}"#)
+                .unwrap();
+        let report = run_queue(batch).unwrap();
+        assert_eq!((report.exit_code, report.failed), (1, 3));
+        for (i, entry) in report.jobs.iter().enumerate() {
+            assert_eq!(entry.index, i);
+            assert!(entry.report.reason.is_some());
+            assert!(entry.report.export.is_none() && entry.report.archive.is_none());
+        }
+    }
+
+    #[test]
+    fn changed_photos_cannot_be_delivered_or_reused() {
+        struct Edit;
+        impl Solver for Edit {
+            fn solve(&self, images: &Path, _: &Cancellation) -> Result<Vec<u8>, Error> {
+                fs::write(images.join("000.png"), b"changed")?;
+                Ok(vec![])
+            }
+        }
+        let photos = tempfile::tempdir().unwrap();
+        for name in ["a.png", "b.png"] {
+            image::RgbImage::new(384, 256)
+                .save(photos.path().join(name))
+                .unwrap();
+        }
+        let err = solver::prepare(photos.path(), &Edit, &Cancellation::default(), |_| {})
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "solver modified a photo");
+        assert!(image::open(photos.path().join("a.png")).is_ok());
+        let mut wizard = crate::handoff::Wizard::new(Duration::from_secs(60));
+        assert_eq!(
+            wizard.inspect(crate::handoff::Source::PhotoJob, photos.path()),
+            Err(crate::handoff::Error::Denied)
+        );
+    }
+
+    #[test]
+    fn cancellation_before_final_commit_drops_staging_and_preserves_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("old.ply");
+        fs::write(&target, b"previous").unwrap();
+        let tmp = tempfile::NamedTempFile::new_in(root.path())
+            .unwrap()
+            .into_temp_path();
+        let token = Cancellation::default();
+        token.cancel();
+        assert!(commit_export(tmp, &target, &token).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}

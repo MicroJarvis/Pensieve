@@ -1,7 +1,12 @@
 //! The pinned trainer keeps its moments private. Keep the actual state used
 //! by our update here. SH variance comes directly from the raster backward.
-use super::*;
-use burn::{module::Param, tensor::Gradients};
+use brush_render::Splats;
+use burn::{
+    module::Param,
+    tensor::{Gradients, Tensor, TensorData},
+};
+use pensieve_engine::{LearningRates, PackedGaussians, StepError};
+use pollster::block_on;
 
 #[derive(Default)]
 pub(super) struct Adam {
@@ -24,7 +29,7 @@ fn average<const D: usize>(old: Option<&Tensor<D>>, value: Tensor<D>, beta: f32)
 }
 
 impl<const D: usize> Moments<D> {
-    fn advance(
+    fn advance<const AUDIT: bool>(
         previous: Option<&Self>,
         gradient: Tensor<D>,
         squared: Option<Tensor<D>>,
@@ -34,10 +39,13 @@ impl<const D: usize> Moments<D> {
             first: average(previous.map(|m| &m.first), gradient, 0.9),
             second: average(previous.map(|m| &m.second), square, 0.999),
         };
-        #[cfg(test)]
-        let next = tests::inject_moment(next);
-        checked(&next.first, StepError::NonFiniteFirstMoment)?;
-        checked(&next.second, StepError::NonFiniteSecondMoment)?;
+        #[cfg(all(test, feature = "internal-training"))]
+        let next = crate::full_step::tests::inject_moment(next);
+        // #128 audits every lane. Live training keeps moments resident.
+        if AUDIT {
+            checked(&next.first, StepError::NonFiniteFirstMoment)?;
+            checked(&next.second, StepError::NonFiniteSecondMoment)?;
+        }
         Ok(next)
     }
 
@@ -53,7 +61,7 @@ impl<const D: usize> Moments<D> {
 }
 
 impl Adam {
-    pub(super) fn update(
+    pub(super) fn update<const AUDIT: bool>(
         &self,
         mut model: Splats,
         mut gradients: Gradients,
@@ -66,7 +74,7 @@ impl Adam {
         if sh_square.dims() != [n, 1, 1] {
             return Err(StepError::MissingGradient);
         }
-        let transform = Moments::advance(
+        let transform = Moments::advance::<AUDIT>(
             self.transform.as_ref(),
             model
                 .transforms
@@ -74,7 +82,7 @@ impl Adam {
                 .ok_or(StepError::MissingGradient)?,
             None,
         )?;
-        let color = Moments::advance(
+        let color = Moments::advance::<AUDIT>(
             self.color.as_ref(),
             model
                 .sh_coeffs
@@ -82,7 +90,7 @@ impl Adam {
                 .ok_or(StepError::MissingGradient)?,
             Some(sh_square),
         )?;
-        let opacity = Moments::advance(
+        let opacity = Moments::advance::<AUDIT>(
             self.opacity.as_ref(),
             model
                 .raw_opacities
@@ -120,4 +128,29 @@ impl Adam {
             },
         ))
     }
+}
+// Full readbacks are reserved for final publication and validation probes.
+pub(crate) fn checked<const D: usize>(
+    tensor: &Tensor<D>,
+    error: StepError,
+) -> Result<Vec<f32>, StepError> {
+    let data = block_on(tensor.clone().into_data_async()).map_err(|_| StepError::Readback)?;
+    let values = data.try_to_vec::<f32>().map_err(|_| StepError::Readback)?;
+    if values.is_empty() || !values.iter().all(|v| v.is_finite()) {
+        return Err(error);
+    }
+    Ok(values)
+}
+
+pub(crate) fn snapshot(splats: &Splats) -> Result<PackedGaussians, StepError> {
+    let [n, k, _] = splats.sh_coeffs.val().dims();
+    let error = StepError::NonFiniteParameter;
+    PackedGaussians::from_parts(
+        n,
+        k,
+        checked(&splats.transforms.val(), error)?,
+        checked(&splats.sh_coeffs.val(), error)?,
+        checked(&splats.raw_opacities.val(), error)?,
+    )
+    .map_err(|_| StepError::InvalidModel)
 }

@@ -123,15 +123,16 @@ fn paint(
     let state = frame.wgpu_render_state().unwrap();
     let device = studio.owner.device();
     let queue = studio.owner.queue();
+    let size = ctx.input(|i| i.viewport_rect().size()) * output.pixels_per_point;
     let screen = egui_wgpu::ScreenDescriptor {
-        size_in_pixels: [320, 240],
+        size_in_pixels: [size.x as u32, size.y as u32],
         pixels_per_point: output.pixels_per_point,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen UI"),
         size: wgpu::Extent3d {
-            width: 320,
-            height: 240,
+            width: screen.size_in_pixels[0],
+            height: screen.size_in_pixels[1],
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -258,6 +259,12 @@ fn main() -> eframe::Result {
     }
     if mode == "handoff" {
         return handoff::run();
+    }
+    if mode == "pipeline-home" {
+        return training::pipeline_home();
+    }
+    if mode == "pipeline" {
+        return training::pipeline();
     }
     if mode == "training" {
         return training::run();

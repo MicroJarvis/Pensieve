@@ -16,7 +16,7 @@ burn = { workspace = true, optional = true }
 [dependencies]
 pensieve-viewport = { path = "../pensieve-viewport" }
 pensieve-scene = { path = "../pensieve-scene" }
-pensieve-gpu.workspace = true
+pensieve-gpu = { workspace = true, features = ["compute-limits"] }
 serde_json.workspace = true
 pensieve-engine.workspace = true
 pensieve-core = { path = "../pensieve-core" }

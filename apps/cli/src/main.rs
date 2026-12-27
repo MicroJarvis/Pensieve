@@ -1,9 +1,10 @@
 //! One JSON line on stdout. Backend tracing is confined to stderr.
 use pensieve_application::headless::{Headless, Shot, ShotError};
+use pensieve_application::pipeline::{BatchConfig, read_config, run_queue};
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
 
-const USAGE: &str = "inspect INPUT.ply | render INPUT.ply --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
+const USAGE: &str = "run --config job.json | batch --config batch.json | inspect INPUT.ply | render INPUT.ply --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
 type Error = (&'static str, String);
 
 fn run(args: &[String]) -> Result<Value, Error> {
@@ -11,6 +12,29 @@ fn run(args: &[String]) -> Result<Value, Error> {
     let [command, input, rest @ ..] = args else {
         return Err(usage());
     };
+    if matches!(command.as_str(), "run" | "batch") {
+        let [path] = rest else { return Err(usage()) };
+        if input != "--config" {
+            return Err(usage());
+        }
+        let bytes = read_config(Path::new(path)).map_err(|e| ("config", format!("{path}: {e}")))?;
+        let batch = if command == "run" {
+            BatchConfig::single(&bytes)
+        } else {
+            BatchConfig::parse(&bytes)
+        }
+        .map_err(|e| ("config", format!("{path}: {e}")))?;
+        let queue = run_queue(batch).map_err(|e| ("config", e.to_string()))?;
+        let mut value = serde_json::to_value(&queue).map_err(|e| ("summary", e.to_string()))?;
+        value["schema"] = json!(1);
+        value["command"] = json!(command);
+        value["status"] = json!(match queue.exit_code {
+            0 => "ok",
+            2 => "cancelled",
+            _ => "error",
+        });
+        return Ok(value);
+    }
     let render = match (command.as_str(), rest) {
         ("inspect", []) => None,
         ("render", [c, yaw, pitch, zoom, s, width, height, o, output])
@@ -75,11 +99,11 @@ fn main() -> ExitCode {
         Ok(args) => run(&args),
         Err(_) => Err(("usage", "arguments must be UTF-8".to_owned())),
     })
-    .unwrap_or_else(|_| Err(("internal", "viewer panicked".to_owned())));
+    .unwrap_or_else(|_| Err(("internal", "command panicked".to_owned())));
     match result {
         Ok(value) => {
             println!("{value}");
-            ExitCode::SUCCESS
+            ExitCode::from(value["exit_code"].as_u64().unwrap_or(0) as u8)
         }
         Err((code, message)) => {
             println!(
