@@ -269,6 +269,9 @@ fn main() -> eframe::Result {
     if mode == "pipeline-invalid" {
         return training::pipeline_invalid();
     }
+    if mode == "pipeline-large-sog" {
+        return training::pipeline_large_sog();
+    }
     if mode == "training" {
         return training::run();
     }

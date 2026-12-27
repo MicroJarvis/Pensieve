@@ -10,3 +10,10 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+pensieve-core.workspace = true
+pensieve-engine.workspace = true
+pensieve-io = { path = "../../crates/pensieve-io" }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+tempfile = "=3.27.0"

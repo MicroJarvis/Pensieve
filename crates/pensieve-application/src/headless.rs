@@ -49,7 +49,15 @@ impl Shot {
 
 impl Headless {
     pub fn open(path: &Path) -> Result<Self, Failure> {
-        let source = pollster::block_on(Source::request(wgpu::Backends::PRIMARY))?;
+        let backends = if cfg!(target_os = "macos") {
+            // MoltenVK can be selected ahead of native Metal by PRIMARY on macOS.
+            // Headless rendering shares the native brush path with Studio, so use
+            // the same backend deterministically on the supported desktop host.
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::PRIMARY
+        };
+        let source = pollster::block_on(Source::request(backends))?;
         let gpu = Gpu::register(pollster::block_on(source.open())?)?;
         let (brush, _preview) = BrushViewer::attach(&gpu)?;
         let load = if path

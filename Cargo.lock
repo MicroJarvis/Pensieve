@@ -5823,8 +5823,13 @@ dependencies = [
 name = "pensieve-cli"
 version = "0.1.0"
 dependencies = [
+ "image",
  "pensieve-application",
+ "pensieve-core",
+ "pensieve-engine",
+ "pensieve-io",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

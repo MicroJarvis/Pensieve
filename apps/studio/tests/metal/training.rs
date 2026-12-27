@@ -638,6 +638,61 @@ pub fn pipeline() -> eframe::Result {
     Ok(())
 }
 
+/// Self-contained large-SOG drag/drop regression for both 4097-row versions and the
+/// repository's 23,261-row external fixture. No external SOG paths are required.
+pub fn pipeline_large_sog() -> eframe::Result {
+    use std::{fs, path::PathBuf};
+    let root = PathBuf::from(std::env::var_os("PENSIEVE_PIPELINE_TEST").unwrap());
+    fs::create_dir_all(&root).unwrap();
+    let v2 = root.join("studio-large-4097-v2.sog");
+    let v3 = root.join("studio-large-4097-v3.sog");
+    write_large_sog_fixture(&v2, pensieve_io::sog::SogVersion::V2);
+    write_large_sog_fixture(&v3, pensieve_io::sog::SogVersion::V3);
+    let toy = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/pensieve-io/tests/fixtures/sog/external-toy-cat.sog");
+    let cases = [
+        ("4097-v2", v2, 4097),
+        ("4097-v3", v3, 4097),
+        ("23261-toy-cat", toy, 23261),
+    ];
+    let mut ui = setup_replay();
+    ui.size = egui::vec2(640., 480.);
+    ui.draw(vec![]);
+    for (name, path, expected) in cases {
+        let before = ui.studio.sampled_request.as_ref().map(|_| ui.patch());
+        let prior = ui.studio.sampled_request.as_ref().and_then(|r| r.asset());
+        ui.drop_path(path.clone());
+        ui.until(|u| {
+            u.studio
+                .load
+                .as_ref()
+                .is_some_and(|load| load.progress().result.is_some())
+                && u.studio.viewer.selected_asset().is_some_and(|asset| {
+                    asset.points == expected && prior.is_none_or(|old| asset.version.asset != old)
+                })
+                && u.studio
+                    .sampled_request
+                    .as_ref()
+                    .and_then(|r| r.asset())
+                    .is_some_and(|id| prior.is_none_or(|old| id != old))
+        });
+        let asset = ui.studio.viewer.selected_asset().unwrap();
+        let loaded_points = asset.points;
+        let loaded_asset = asset.version.asset;
+        assert_eq!(loaded_points, expected, "{name}");
+        if let Some(before) = before {
+            assert_ne!(before, ui.patch(), "{name} did not repaint the viewport");
+        }
+        ui.navigate(Some(egui::PointerButton::Primary));
+        ui.navigate(Some(egui::PointerButton::Secondary));
+        ui.navigate(None);
+        eprintln!(
+            "PASS Studio large SOG {name} points={loaded_points} asset={loaded_asset:?} navigation"
+        );
+    }
+    Ok(())
+}
+
 /// Studio rejects unsupported SOG versions before launching solver or export work.
 pub fn pipeline_invalid() -> eframe::Result {
     use pensieve_application::pipeline::JobConfig;
