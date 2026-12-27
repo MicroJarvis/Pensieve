@@ -200,6 +200,17 @@ impl AssetPoints {
         &self.history
     }
 
+    /// Clone one published state for a consistent read-only operation.
+    /// The returned snapshot owns all parameter and editing-side buffers, so
+    /// callers can export it without observing a later edit or training step.
+    pub fn snapshot_at(&self, version: PointVersion) -> Result<PointSnapshot, PointError> {
+        self.history
+            .iter()
+            .find(|snapshot| snapshot.version == version)
+            .cloned()
+            .ok_or(PointError::WrongVersion)
+    }
+
     pub fn mappings(&self) -> &[VersionMapping] {
         &self.mappings
     }

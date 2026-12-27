@@ -12,3 +12,4 @@
 - [Dependency Attribution and Release Gate](docs/attribution.md)
 - [GPU Allocation Ledger and Metal Benchmark](docs/allocation-ledger.md)
 - [Headless PLY Inspection and Camera Rendering](docs/headless-viewer.md)
+- [PLY Export Contract](docs/export-ply.md)

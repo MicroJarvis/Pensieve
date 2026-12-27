@@ -248,6 +248,12 @@ let v = assets.import(Import::Reimport(v), replacement, &BrushPly)?;
 
 一个项目持有一份集合。新资产拒绝重复的调用方 ID。追加要求相同 K，保留原点和位图。重导入可换 K，退役全部旧号。两者校验快照并从原高水位继续发号，成功后拓扑和数据版本各加一。新点未选且可见，尾位清零。整份输入通过尾部校验才提交，坏批次、陈旧版本或发号失败均保留原状态。本故事接收内存中的完整文件并暂存完整新模型，后台 I/O、取消和上传见 P1-E2-S2。
 
+#### P2-E4-S2 PLY 导出（#135）
+
+导出使用 `AssetPoints::snapshot_at` 克隆一致的 `PointSnapshot`，再由 [BrushViewer](../crates/pensieve-brush/src/viewer.rs) 通过锁定版 `brush_serde::splat_to_ply` 生成标准二进制小端 PLY。`PlyExportOptions` 明确写入目标单位比例、带符号竖直轴和右手世界轴约定。头部还写入资产及快照代次、格式版本和外部字段损失声明。稳定点 ID、编辑侧表、优化器状态和增密拓扑历史不会进入 PLY，文件不能作为精确续训输入。
+
+导出先检查快照、单位和有限参数，再在目标目录写唯一临时文件。每个写入块和发布前均检查 `Cancellation`，同步后用同目录重命名原子替换。取消、序列化失败、路径失败或替换失败都会清理临时文件并保留已有目标。`BrushPly` 重新读入导出文件，核对点数、位置、SH 系数和透明度，四元数按 Brush 导出器约定归一化。详见[PLY 导出契约](export-ply.md)。
+
 #### P1-E2-S2 后台加载与取消（#112）
 
 在 [Studio](../apps/studio/src/app.rs) 窗口拖入普通 PLY 文件，用 Esc 或 Cancel 取消。终态后按 R 或 Reopen 以新资产 ID 重开。此入口只添加新模型，已有模型保持原样。场景实例和渲染接线见 [P1-E3-S1](single-model-viewport.md)。应用持有注册设备的 `asset_store()` 和 [Load](../crates/pensieve-application/src/loading.rs)，装配时传入 `BrushPly`。每帧只查 `progress()`，可见阶段、已读字节、转换和上传点数、背压及终态。并行转换与上传可能重叠。
