@@ -5,7 +5,12 @@
 //! training-step and edit ordering explicit while leaving GPU completion
 //! callbacks free to arrive later or be stale.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_SCHEDULER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Priority {
@@ -51,13 +56,48 @@ pub struct QueueState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Flight {
+    scheduler_id: u64,
     priority: Priority,
     token: u64,
+}
+
+/// Opaque identity for a dispatched operation.
+///
+/// The legacy [`Work`] value remains available for Studio and callers that
+/// already complete synchronously. Product paths that receive callbacks use
+/// [`Dispatch`], which also carries the scheduler instance identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DispatchToken {
+    scheduler_id: u64,
+    priority: Priority,
+    token: u64,
+}
+
+/// A work item together with the scheduler identity that admitted it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dispatch<T> {
+    work: Work<T>,
+    token: DispatchToken,
+}
+
+impl<T> Dispatch<T> {
+    pub fn work(&self) -> &Work<T> {
+        &self.work
+    }
+
+    pub fn into_work(self) -> Work<T> {
+        self.work
+    }
+
+    pub fn token(&self) -> DispatchToken {
+        self.token
+    }
 }
 
 /// One pending camera is retained, and it is always the newest sequence.
 /// Other operations retain FIFO order within their own priority.
 pub struct Scheduler<T> {
+    scheduler_id: u64,
     newest_camera: Option<u64>,
     pending_camera: Option<(u64, T)>,
     edits: VecDeque<u64>,
@@ -70,6 +110,11 @@ pub struct Scheduler<T> {
 impl<T> Default for Scheduler<T> {
     fn default() -> Self {
         Self {
+            scheduler_id: NEXT_SCHEDULER_ID
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    current.checked_add(1).or(Some(1))
+                })
+                .unwrap_or(1),
             newest_camera: None,
             pending_camera: None,
             edits: VecDeque::new(),
@@ -134,6 +179,26 @@ impl<T> Scheduler<T> {
     /// Select the strict priority order at a legal GPU boundary. The returned
     /// operation owns the in-flight slot until `complete` accepts its token.
     pub fn dispatch_boundary(&mut self) -> Option<Work<T>> {
+        self.dispatch_work()
+    }
+
+    /// Select work and return its instance-bound callback token.
+    pub fn dispatch_ticket(&mut self) -> Option<Dispatch<T>> {
+        let work = self.dispatch_work()?;
+        let flight = self
+            .in_flight
+            .expect("dispatch_work always records an in-flight operation");
+        Some(Dispatch {
+            work,
+            token: DispatchToken {
+                scheduler_id: flight.scheduler_id,
+                priority: flight.priority,
+                token: flight.token,
+            },
+        })
+    }
+
+    fn dispatch_work(&mut self) -> Option<Work<T>> {
         if self.in_flight.is_some() {
             return None;
         }
@@ -150,7 +215,7 @@ impl<T> Scheduler<T> {
             let task = self.background.pop_front()?;
             Work::Background { task }
         };
-        self.in_flight = Some(Flight::from_work(&work));
+        self.in_flight = Some(Flight::from_work(&work, self.scheduler_id));
         Some(work)
     }
 
@@ -179,8 +244,27 @@ impl<T> Scheduler<T> {
         let Some(expected) = self.in_flight else {
             return false;
         };
-        let actual = Flight::from_work(work);
+        let actual = Flight::from_work(work, expected.scheduler_id);
         if expected != actual {
+            return false;
+        }
+        self.in_flight = None;
+        success
+    }
+
+    /// Return whether a callback token still owns this scheduler's slot.
+    pub fn ticket_is_current(&self, dispatch: &Dispatch<T>) -> bool {
+        self.in_flight
+            == Some(Flight {
+                scheduler_id: dispatch.token.scheduler_id,
+                priority: dispatch.token.priority,
+                token: dispatch.token.token,
+            })
+    }
+
+    /// Complete only the instance-bound operation represented by `dispatch`.
+    pub fn complete_ticket(&mut self, dispatch: &Dispatch<T>, success: bool) -> bool {
+        if !self.ticket_is_current(dispatch) {
             return false;
         }
         self.in_flight = None;
@@ -211,25 +295,30 @@ impl<T> Scheduler<T> {
 }
 
 impl Flight {
-    fn from_work<T>(work: &Work<T>) -> Self {
+    fn from_work<T>(work: &Work<T>, scheduler_id: u64) -> Self {
         match work {
             Work::Render { sequence, .. } => Self {
+                scheduler_id,
                 priority: Priority::Camera,
                 token: *sequence,
             },
             Work::Edit { sequence } => Self {
+                scheduler_id,
                 priority: Priority::Edit,
                 token: *sequence,
             },
             Work::Train => Self {
+                scheduler_id,
                 priority: Priority::Training,
                 token: 0,
             },
             Work::Save { batch } => Self {
+                scheduler_id,
                 priority: Priority::Save,
                 token: *batch,
             },
             Work::Background { task } => Self {
+                scheduler_id,
                 priority: Priority::Background,
                 token: *task,
             },
@@ -320,5 +409,23 @@ mod tests {
         assert_eq!(scheduler.cancel_pending(Priority::Save), 0);
         assert!(scheduler.complete(&save, true));
         assert_eq!(scheduler.dispatch_boundary(), None);
+    }
+
+    #[test]
+    fn instance_bound_tickets_cannot_cross_scheduler_slots() {
+        let mut first = Scheduler::<()>::default();
+        let mut second = Scheduler::<()>::default();
+        first.request_training();
+        second.request_training();
+        let first_train = first.dispatch_ticket().unwrap();
+        let second_train = second.dispatch_ticket().unwrap();
+        assert_eq!(first_train.work(), &Work::Train);
+        assert_eq!(second_train.work(), &Work::Train);
+        assert_ne!(first_train.token(), second_train.token());
+
+        assert!(!second.complete_ticket(&first_train, true));
+        assert!(second.ticket_is_current(&second_train));
+        assert!(first.complete_ticket(&first_train, true));
+        assert!(second.complete_ticket(&second_train, true));
     }
 }

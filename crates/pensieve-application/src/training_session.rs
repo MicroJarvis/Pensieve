@@ -512,6 +512,25 @@ impl<W> TrainingSession<W> {
         W: TrainingWorker,
     {
         let task = self.dispatch_step()?;
+        self.run_dispatched_step(task)
+    }
+
+    /// Execute the task currently owned by the session's slot.
+    ///
+    /// The caller supplies the handle it received from `dispatch_step`, so a
+    /// callback from another session or generation is rejected before the
+    /// worker runs and before any session state changes.
+    pub fn run_dispatched_step(&mut self, task: TaskHandle) -> Result<StepRecord, SessionError>
+    where
+        W: TrainingWorker,
+    {
+        if self.in_flight != Some(task) {
+            return if self.invalidated_task == Some(task) {
+                Err(SessionError::StaleTask)
+            } else {
+                Err(SessionError::NoTask)
+            };
+        }
         let result = match self.worker.as_mut() {
             Some(worker) => worker.step(task.config),
             None => return Err(SessionError::WorkerReleased),

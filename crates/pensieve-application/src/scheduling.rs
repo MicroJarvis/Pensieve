@@ -2,7 +2,181 @@
 //!
 //! The queue lives with the registered GPU owner so Studio, headless jobs and
 //! future editor operations cannot silently invent separate priority rules.
-pub use pensieve_gpu::scheduling::{Priority, QueueState, Scheduler, Work};
+use crate::{
+    SessionError, StepOutcome, StepRecord, TaskHandle, TrainingFailure, TrainingSession,
+    TrainingWorker,
+};
+pub use pensieve_gpu::scheduling::{
+    Dispatch, DispatchToken, Priority, QueueState, Scheduler, Work,
+};
+
+/// A product dispatch owns the GPU admission token and, for training, the
+/// corresponding TrainingSession task handle.
+#[derive(Debug, PartialEq)]
+pub struct ScheduledWork<T> {
+    dispatch: Dispatch<T>,
+    training_task: Option<TaskHandle>,
+}
+
+impl<T> ScheduledWork<T> {
+    pub fn work(&self) -> &Work<T> {
+        self.dispatch.work()
+    }
+
+    pub fn training_task(&self) -> Option<TaskHandle> {
+        self.training_task
+    }
+}
+
+/// Application entry point that binds the cooperative GPU scheduler to the
+/// TrainingSession task-slot and lifecycle.
+pub struct TrainingScheduler<T, W> {
+    scheduler: Scheduler<T>,
+    session: TrainingSession<W>,
+}
+
+impl<T, W> TrainingScheduler<T, W> {
+    pub fn new(session: TrainingSession<W>) -> Self {
+        Self {
+            scheduler: Scheduler::default(),
+            session,
+        }
+    }
+
+    pub fn session(&self) -> &TrainingSession<W> {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut TrainingSession<W> {
+        &mut self.session
+    }
+
+    pub fn state(&self) -> QueueState {
+        self.scheduler.state()
+    }
+
+    pub fn request_camera(&mut self, sequence: u64, pose: T) -> Option<u64> {
+        self.scheduler.request_camera(sequence, pose)
+    }
+
+    pub fn request_edit(&mut self, sequence: u64) {
+        self.scheduler.request_edit(sequence);
+    }
+
+    pub fn request_training(&mut self) {
+        self.scheduler.request_training();
+    }
+
+    pub fn request_save(&mut self, batch: u64) {
+        self.scheduler.request_save(batch);
+    }
+
+    pub fn request_background(&mut self, task: u64) {
+        self.scheduler.request_background(task);
+    }
+
+    pub fn cancel_pending(&mut self, priority: Priority) -> usize {
+        self.scheduler.cancel_pending(priority)
+    }
+
+    /// Dispatch at a legal GPU boundary and, for training, reserve the
+    /// TrainingSession task slot before exposing the work to a worker.
+    pub fn dispatch_boundary(&mut self) -> Option<ScheduledWork<T>> {
+        let dispatch = self.scheduler.dispatch_ticket()?;
+        let training_task = if matches!(dispatch.work(), Work::Train) {
+            match self.session.dispatch_step() {
+                Ok(task) => Some(task),
+                Err(_) => {
+                    self.scheduler.complete_ticket(&dispatch, false);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        Some(ScheduledWork {
+            dispatch,
+            training_task,
+        })
+    }
+
+    pub fn complete(&mut self, work: &ScheduledWork<T>, success: bool) -> bool {
+        if work.training_task.is_some() {
+            return false;
+        }
+        self.scheduler.complete_ticket(&work.dispatch, success)
+    }
+
+    /// Apply a worker callback only when both the scheduler ticket and the
+    /// TrainingSession task handle are current. Stale callbacks leave both
+    /// slots untouched, so a later valid callback can still complete.
+    pub fn complete_training(
+        &mut self,
+        work: &ScheduledWork<T>,
+        task: TaskHandle,
+        result: Result<StepOutcome, TrainingFailure>,
+    ) -> Result<StepRecord, SessionError> {
+        if work.training_task != Some(task) || !self.scheduler.ticket_is_current(&work.dispatch) {
+            return Err(SessionError::StaleTask);
+        }
+        match self.session.complete_step(task, result) {
+            Ok(record) => {
+                debug_assert!(self.scheduler.complete_ticket(&work.dispatch, true));
+                Ok(record)
+            }
+            Err(error) if matches!(error, SessionError::StepFailed(_)) => {
+                debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Run the deterministic or engine-backed worker owned by the session and
+    /// complete the same product dispatch through the callback boundary.
+    pub fn run_training_step(&mut self, work: &ScheduledWork<T>) -> Result<StepRecord, SessionError>
+    where
+        W: TrainingWorker,
+    {
+        let task = work.training_task.ok_or(SessionError::StaleTask)?;
+        if !self.scheduler.ticket_is_current(&work.dispatch) {
+            return Err(SessionError::StaleTask);
+        }
+        match self.session.run_dispatched_step(task) {
+            Ok(record) => {
+                debug_assert!(self.scheduler.complete_ticket(&work.dispatch, true));
+                Ok(record)
+            }
+            Err(error) if matches!(error, SessionError::StepFailed(_)) => {
+                debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn cancel_training(&mut self, work: &ScheduledWork<T>) -> Result<(), SessionError> {
+        if work.training_task.is_none() || !self.scheduler.ticket_is_current(&work.dispatch) {
+            return Err(SessionError::StaleTask);
+        }
+        self.session.cancel()?;
+        debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+        Ok(())
+    }
+
+    pub fn fail_training(
+        &mut self,
+        work: &ScheduledWork<T>,
+        failure: TrainingFailure,
+    ) -> Result<(), SessionError> {
+        if work.training_task.is_none() || !self.scheduler.ticket_is_current(&work.dispatch) {
+            return Err(SessionError::StaleTask);
+        }
+        let result = self.session.fail(failure);
+        debug_assert!(!self.scheduler.complete_ticket(&work.dispatch, false));
+        result
+    }
+}
 
 #[cfg(test)]
 mod tests {
