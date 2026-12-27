@@ -12,6 +12,7 @@ use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
 use pensieve_core::Cancellation;
 use pensieve_engine::ModelRevision;
 use pensieve_gpu::{Gpu, Source};
+use pensieve_io::sog::{self, SogWriteOptions};
 use pensieve_scene::{AssetId, PointVersion};
 use pensieve_viewport::{Navigation, live::Telemetry};
 use serde::Serialize;
@@ -61,6 +62,7 @@ pub struct Report {
     pub evaluation: Option<EvaluationSummary>,
     pub archive: Option<PathBuf>,
     pub export: Option<PathBuf>,
+    pub sog_export: Option<PathBuf>,
 }
 
 impl Report {
@@ -79,6 +81,7 @@ impl Report {
             evaluation: None,
             archive: None,
             export: None,
+            sog_export: None,
         }
     }
 }
@@ -292,11 +295,7 @@ fn train(
 fn check_format(path: &Path) -> Result<(), Error> {
     match path.extension().and_then(|s| s.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("ply") => Ok(()),
-        // #136 can register the SOG writer here and in prepare_export.
-        Some(ext) if ext.eq_ignore_ascii_case("sog") => {
-            Err("SOG export unavailable in this build".into())
-        }
-        _ => Err("export_path must end in .ply".into()),
+        _ => Err("export_path must end in .ply (SOG uses sog_path)".into()),
     }
 }
 
@@ -307,8 +306,41 @@ pub fn export_model(
     path: &Path,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
-    let prepared = prepare_export(gpu, brush, version, path, cancel)?;
-    commit_export(prepared, path, cancel)
+    export_model_version(gpu, brush, version, path, None, cancel)
+}
+
+pub fn export_model_version(
+    gpu: &Gpu,
+    brush: &BrushViewer,
+    version: PointVersion,
+    path: &Path,
+    sog_version: Option<pensieve_io::sog::SogVersion>,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let host = gpu
+        .asset_store()
+        .get(version.asset)
+        .ok_or("missing trained asset")?;
+    let snapshot = host
+        .points()
+        .snapshot_at(version)
+        .map_err(|e| format!("snapshot lookup failed: {e:?}"))?;
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+    {
+        sog::write_noclobber(
+            path,
+            &snapshot.parameters,
+            SogWriteOptions {
+                version: sog_version.unwrap_or(pensieve_io::sog::SogVersion::V3),
+            },
+            cancel,
+        )?;
+    } else {
+        brush.export_ply(&snapshot, path, Default::default(), cancel)?;
+    }
+    Ok(())
 }
 
 fn prepare_export(
@@ -316,10 +348,16 @@ fn prepare_export(
     brush: &BrushViewer,
     version: PointVersion,
     path: &Path,
+    sog_options: SogWriteOptions,
     cancel: &Cancellation,
 ) -> Result<tempfile::TempPath, Error> {
     cancel.check()?;
-    check_format(path)?;
+    if !path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ply") || s.eq_ignore_ascii_case("sog"))
+    {
+        return Err("export path must end in .ply or .sog".into());
+    }
     let host = gpu
         .asset_store()
         .get(version.asset)
@@ -329,11 +367,27 @@ fn prepare_export(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
+    let suffix = if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+    {
+        ".sog"
+    } else {
+        ".ply"
+    };
     let tmp = tempfile::Builder::new()
-        .suffix(".ply")
+        .suffix(suffix)
         .tempfile_in(parent)?
         .into_temp_path();
-    brush.export_asset(host.points(), version, &tmp, Default::default(), cancel)?;
+    let snapshot = host
+        .points()
+        .snapshot_at(version)
+        .map_err(|e| format!("snapshot lookup failed: {e:?}"))?;
+    if suffix == ".sog" {
+        sog::write(&tmp, &snapshot.parameters, sog_options, cancel)?;
+    } else {
+        brush.export_ply(&snapshot, &tmp, Default::default(), cancel)?;
+    }
     Ok(tmp)
 }
 
@@ -457,16 +511,44 @@ impl Pipeline<'_> {
             .write_json(&stage)?;
 
         job.check()?;
-        let path = job.config.destination();
-        let prepared = prepare_export(self.gpu, self.brush, version, &path, job.cancel)?;
+        let outputs = [job.config.ply_destination(), job.config.sog_destination()];
+        let sog_options = SogWriteOptions {
+            version: job
+                .config
+                .sog_destination()
+                .map(|_| job.config.sog_version())
+                .transpose()?
+                .unwrap_or(pensieve_io::sog::SogVersion::V3),
+        };
+        let mut prepared = Vec::new();
+        for path in outputs.into_iter().flatten() {
+            prepared.push((
+                path.to_owned(),
+                prepare_export(
+                    self.gpu,
+                    self.brush,
+                    version,
+                    &path,
+                    sog_options,
+                    job.cancel,
+                )?,
+            ));
+        }
         job.check()?;
-        // Only the archive created by this job may be rolled back.
+        // Only the archive and outputs created by this job may be rolled back.
         stage
             .persist_noclobber(&archive)
             .map_err(|e| format!("{}: {e}", archive.display()))?;
-        if let Err(e) = commit_export(prepared, &path, job.cancel) {
-            let _ = fs::remove_file(&archive);
-            return Err(e);
+        let mut committed = Vec::new();
+        for (path, tmp) in prepared {
+            if let Err(e) = commit_export(tmp, &path, job.cancel) {
+                for committed_path in &committed {
+                    let _ = fs::remove_file(committed_path);
+                }
+                let _ = fs::remove_file(&archive);
+                return Err(e);
+            }
+            committed.push(path);
         }
         job.report.status = if session.state() == RunState::Stopped {
             Status::Stopped
@@ -474,7 +556,11 @@ impl Pipeline<'_> {
             Status::Succeeded
         };
         job.report.reason = None;
-        job.report.export = Some(path);
+        job.report.export = job
+            .config
+            .ply_destination()
+            .or_else(|| job.config.sog_destination());
+        job.report.sog_export = job.config.sog_destination();
         job.report.archive = Some(archive);
         job.report.stage = Stage::Finished;
         Ok(())
@@ -587,6 +673,22 @@ mod tests {
         job.export_path = Some("scene.sog".into());
         assert!(job.validate().unwrap_err().to_string().contains("SOG"));
         job.export_path = None;
+        job.sog_path = Some("scene.sog".into());
+        assert_eq!(job.ply_destination(), None);
+        assert_eq!(
+            job.sog_destination(),
+            Some(Path::new("out/scene.sog").into())
+        );
+        assert_eq!(job.sog_version().unwrap().number(), 3);
+        job.sog_version = Some(2);
+        assert_eq!(job.sog_version().unwrap().number(), 2);
+        job.export_path = Some("scene.ply".into());
+        assert!(job.ply_destination().is_some() && job.sog_destination().is_some());
+        job.sog_version = Some(4);
+        assert!(job.validate().is_err());
+        job.export_path = None;
+        job.sog_path = None;
+        job.sog_version = None;
         job.steps = 0;
         assert!(job.validate().is_err());
         assert!(

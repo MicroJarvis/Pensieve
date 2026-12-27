@@ -143,6 +143,8 @@ pub(super) struct Workspace {
     output: String,
     steps: u32,
     export: String,
+    sog_export: String,
+    sog_version: u32,
     cancel_file: Option<PathBuf>,
     error: Option<String>,
     worker: Option<Worker>,
@@ -157,6 +159,8 @@ impl Default for Workspace {
             output: String::new(),
             steps: 1000,
             export: "model.ply".into(),
+            sog_export: String::new(),
+            sog_version: 3,
             cancel_file: None,
             error: None,
             worker: None,
@@ -185,6 +189,11 @@ impl Workspace {
                         .export_path
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    self.sog_export = job
+                        .sog_path
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    self.sog_version = job.sog_version.unwrap_or(3);
                     self.cancel_file = job.cancel_file;
                 }
                 Err(e) => {
@@ -202,6 +211,8 @@ impl Workspace {
             output_dir: self.output.clone().into(),
             steps: self.steps,
             export_path: (!self.export.is_empty()).then(|| self.export.clone().into()),
+            sog_path: (!self.sog_export.is_empty()).then(|| self.sog_export.clone().into()),
+            sog_version: Some(self.sog_version),
             cancel_file: self.cancel_file.clone(),
         }
     }
@@ -222,6 +233,7 @@ impl Workspace {
                 ("Photos", &mut self.photos),
                 ("Output folder", &mut self.output),
                 ("PLY path", &mut self.export),
+                ("SOG path", &mut self.sog_export),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -232,7 +244,11 @@ impl Workspace {
                 ui.label("Steps");
                 ui.add(egui::DragValue::new(&mut self.steps));
             });
-            ui.label("Relative PLY paths use the output folder. Existing files are preserved.");
+            ui.horizontal(|ui| {
+                ui.label("SOG version");
+                ui.add(egui::DragValue::new(&mut self.sog_version).range(2..=3));
+            });
+            ui.label("Relative export paths use the output folder. Existing files are preserved.");
             if let Some(path) = &self.cancel_file {
                 ui.label(format!("Cancel file {}", path.display()));
             }
@@ -279,6 +295,13 @@ impl Workspace {
                     .with_file_name(format!("step-{}.ply", report.step))
                     .display()
                     .to_string();
+                studio.save_sog_as = self
+                    .config()
+                    .output_dir
+                    .join(format!("step-{}.sog", report.step))
+                    .display()
+                    .to_string();
+                studio.sog_version = self.sog_version;
                 studio.export_status = None;
                 studio.result = Some(report);
                 return false;
@@ -406,6 +429,29 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
             );
         }
         ui.add(egui::TextEdit::singleline(&mut studio.save_as).desired_width(f32::INFINITY));
+        if ui.button("Export SOG").clicked() {
+            let path = Path::new(&studio.save_sog_as);
+            studio.export_status = Some(
+                match pensieve_application::pipeline::export_model_version(
+                    studio.viewer.gpu(),
+                    &studio.brush,
+                    version,
+                    path,
+                    Some(if studio.sog_version == 2 {
+                        pensieve_io::sog::SogVersion::V2
+                    } else {
+                        pensieve_io::sog::SogVersion::V3
+                    }),
+                    &Cancellation::default(),
+                ) {
+                    Ok(()) => format!("Saved {}", path.display()),
+                    Err(e) => format!("Export failed · {e}"),
+                },
+            );
+        }
+        ui.label("SOG version");
+        ui.add(egui::DragValue::new(&mut studio.sog_version).range(2..=3));
+        ui.add(egui::TextEdit::singleline(&mut studio.save_sog_as).desired_width(f32::INFINITY));
     });
     if let Some(text) = &studio.export_status {
         ui.add(egui::Label::new(text).truncate())

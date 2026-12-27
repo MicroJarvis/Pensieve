@@ -18,6 +18,7 @@ pollster.workspace = true
 pensieve-gpu.workspace = true
 pensieve-engine.workspace = true
 pensieve-brush.workspace = true
+pensieve-io = { path = "../../crates/pensieve-io" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit.workspace = true

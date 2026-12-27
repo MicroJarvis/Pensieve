@@ -86,6 +86,8 @@ pub(crate) struct Studio {
     photos: Option<photos::Workspace>,
     pub(crate) result: Option<pensieve_application::pipeline::Report>,
     save_as: String,
+    save_sog_as: String,
+    sog_version: u32,
     export_status: Option<String>,
     training: Option<training::Workspace>,
     controls: pensieve_ui::CameraControls,
@@ -134,6 +136,8 @@ impl Studio {
             photos: None,
             result: None,
             save_as: String::new(),
+            save_sog_as: String::new(),
+            sog_version: 3,
             export_status: None,
             training: None,
             controls: Default::default(),
@@ -214,7 +218,7 @@ impl Studio {
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
                 if ui.available_width() > 480. {
-                    ui.label("Drop a 3DGS PLY or photo folder");
+                    ui.label("Drop a 3DGS PLY, SOG, or photo folder");
                 }
                 if ui
                     .add_enabled(!busy, egui::Link::new("Train photos"))
@@ -267,13 +271,21 @@ impl Studio {
                 return;
             }
             self.path = Some(path.clone());
-            match Load::start(
-                self.assets.clone(),
-                AssetId(self.next),
-                path,
-                BrushPly,
-                self.interval,
-            ) {
+            let load = if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+            {
+                Load::start_sog(self.assets.clone(), AssetId(self.next), path, self.interval)
+            } else {
+                Load::start(
+                    self.assets.clone(),
+                    AssetId(self.next),
+                    path,
+                    BrushPly,
+                    self.interval,
+                )
+            };
+            match load {
                 Ok(load) => {
                     self.next += 1;
                     self.load = Some(load);

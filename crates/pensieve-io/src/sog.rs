@@ -1084,6 +1084,21 @@ pub fn write(
     write_atomically(path, &bytes, cancellation)
 }
 
+/// Encode and atomically publish a bundled SOG without replacing a destination.
+/// A same-directory hard-link commit makes the collision check part of the
+/// publication operation, so an external writer cannot be overwritten.
+pub fn write_noclobber(
+    path: &Path,
+    model: &PackedGaussians,
+    options: SogWriteOptions,
+    cancellation: &Cancellation,
+) -> Result<(), SogError> {
+    cancellation.check().map_err(|_| SogError::Cancelled)?;
+    let bytes = encode(model, options)?;
+    cancellation.check().map_err(|_| SogError::Cancelled)?;
+    write_atomically_noclobber(path, &bytes, cancellation)
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     let seq = TEMP_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sog");
@@ -1108,6 +1123,44 @@ fn write_atomically(
     write_atomically_with(path, bytes, cancellation, |file, chunk| {
         file.write_all(chunk)
     })
+}
+
+fn write_atomically_noclobber(
+    path: &Path,
+    bytes: &[u8],
+    cancellation: &Cancellation,
+) -> Result<(), SogError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(SogError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "SOG output directory is missing",
+        )));
+    }
+    let temporary = temporary_path(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let mut guard = TemporaryFile {
+        path: temporary.clone(),
+        committed: false,
+    };
+    for chunk in bytes.chunks(64 * 1024) {
+        cancellation.check().map_err(|_| SogError::Cancelled)?;
+        file.write_all(chunk)?;
+    }
+    cancellation.check().map_err(|_| SogError::Cancelled)?;
+    file.sync_all()?;
+    drop(file);
+    cancellation.check().map_err(|_| SogError::Cancelled)?;
+    fs::hard_link(&temporary, path)?;
+    fs::remove_file(&temporary)?;
+    guard.committed = true;
+    Ok(())
 }
 
 fn write_atomically_with(
@@ -1572,6 +1625,25 @@ mod tests {
             write(&path, &model(2, 1), Default::default(), &token),
             Err(SogError::Cancelled)
         ));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn noclobber_publish_preserves_existing_target() {
+        let _guard = LOCK.lock().unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("model.sog");
+        fs::write(&path, b"old").unwrap();
+        let result = write_noclobber(
+            &path,
+            &model(2, 1),
+            Default::default(),
+            &Cancellation::default(),
+        );
+        assert!(
+            matches!(result, Err(SogError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+        );
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }

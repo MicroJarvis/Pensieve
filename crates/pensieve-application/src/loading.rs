@@ -3,6 +3,7 @@ use pensieve_gpu::{
     AllocationError, AssetError, AssetStore, OverBudget, PendingUpload, Reservation, StagedAsset,
 };
 use pensieve_io::ply::{self, BATCH_ROWS, PlyDecoder, PlyError};
+use pensieve_io::sog;
 use pensieve_scene::{AssetId, PointVersion};
 use std::{
     io,
@@ -53,6 +54,7 @@ pub enum LoadError {
     Cancelled,
     Read(String),
     Ply(Arc<PlyError>),
+    Sog(String),
     Budget {
         resource: &'static str,
         detail: OverBudget,
@@ -94,6 +96,7 @@ impl std::fmt::Display for LoadError {
                 }
                 other => write!(f, "Invalid PLY. {other:?}"),
             },
+            Self::Sog(e) => write!(f, "Invalid SOG. {e}"),
             Self::Upload(e) => write!(f, "GPU upload failed. {e}"),
             Self::Worker(e) => write!(f, "Load failed. {e}"),
         }
@@ -157,6 +160,49 @@ impl Load {
         interval: Duration,
     ) -> io::Result<Self> {
         Self::spawn(store, id, path, decoder, interval, |_| Ok(()))
+    }
+
+    /// Background import for a complete bundled or directory SOG package.
+    /// SOG is decoded and validated before any GPU asset is published.
+    pub fn start_sog(
+        store: AssetStore,
+        id: AssetId,
+        path: PathBuf,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        let state = Arc::new(State::default());
+        let shared = state.clone();
+        thread::Builder::new()
+            .name("sog-load".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Job {
+                        state: &shared,
+                        store,
+                        id,
+                        observe: &|_| Ok(()),
+                    }
+                    .prepare_sog(path, interval)
+                }))
+                .unwrap_or_else(|_| Err(LoadError::Worker("background task panicked".into())));
+                let cancelled = {
+                    let mut p = shared.progress.lock().unwrap();
+                    p.stage = Stage::Finalizing;
+                    p.cancelling
+                };
+                let result = if cancelled {
+                    drop(outcome);
+                    Err(LoadError::Cancelled)
+                } else {
+                    outcome.and_then(|asset| asset.publish().map_err(LoadError::from))
+                };
+                let mut p = shared.progress.lock().unwrap();
+                p.in_flight = false;
+                p.stage = Stage::Finished;
+                p.result = Some(result);
+                shared.finished.notify_all();
+            })?;
+        Ok(Self(state))
     }
 
     fn spawn(
@@ -295,6 +341,30 @@ impl Job<'_> {
         self.state.check()?;
         self.state.progress.lock().unwrap().stage = Stage::Indexing;
         Ok(input.upload.finish()?)
+    }
+
+    fn prepare_sog(&self, path: PathBuf, interval: Duration) -> Result<StagedAsset, LoadError> {
+        if !interval.is_zero() {
+            std::thread::sleep(interval);
+        }
+        self.state.check()?;
+        let decoded = if path.is_dir() {
+            sog::read(&path).map_err(|e| LoadError::Sog(e.to_string()))?
+        } else {
+            let bytes = std::fs::read(&path).map_err(LoadError::from)?;
+            self.state.progress.lock().unwrap().bytes = bytes.len() as u64;
+            self.state.progress.lock().unwrap().file_bytes = bytes.len() as u64;
+            sog::read_bytes(&bytes).map_err(|e| LoadError::Sog(e.to_string()))?
+        };
+        self.state.progress.lock().unwrap().points = decoded.count;
+        let mut upload =
+            self.store
+                .begin(self.id, decoded.count, decoded.model.sh_count(), BATCH_ROWS)?;
+        self.state.progress.lock().unwrap().stage = Stage::Uploading;
+        upload.write(&decoded.model, || {})?;
+        self.state.progress.lock().unwrap().uploaded = decoded.count;
+        self.state.check()?;
+        Ok(upload.finish()?)
     }
 
     async fn read(&self, path: PathBuf, interval: Duration) -> Result<ReadFile, LoadError> {

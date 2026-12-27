@@ -5913,6 +5913,7 @@ dependencies = [
  "pensieve-core",
  "pensieve-engine",
  "pensieve-gpu",
+ "pensieve-io",
  "pensieve-ui",
  "pensieve-viewport",
  "pollster 1.0.1",

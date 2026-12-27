@@ -4,7 +4,7 @@ use pensieve_application::pipeline::{BatchConfig, read_config, run_queue};
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
 
-const USAGE: &str = "run --config job.json | batch --config batch.json | inspect INPUT.ply | render INPUT.ply --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
+const USAGE: &str = "run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
 type Error = (&'static str, String);
 
 fn run(args: &[String]) -> Result<Value, Error> {

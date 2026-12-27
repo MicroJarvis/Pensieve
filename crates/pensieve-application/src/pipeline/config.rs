@@ -39,6 +39,13 @@ pub struct JobConfig {
     pub steps: u32,
     #[serde(default)]
     pub export_path: Option<PathBuf>,
+    /// Optional SOG destination. Supplying this with no `export_path` makes a
+    /// SOG-only job. Supplying both writes both formats from one snapshot.
+    #[serde(default, alias = "export_sog", alias = "export_sog_path")]
+    pub sog_path: Option<PathBuf>,
+    /// SOG wire version. Version 3 is the default and supports SH degree 4.
+    #[serde(default)]
+    pub sog_version: Option<u32>,
     /// An external controller may touch this file to cancel one queue entry.
     #[serde(default)]
     pub cancel_file: Option<PathBuf>,
@@ -46,12 +53,38 @@ pub struct JobConfig {
 
 impl JobConfig {
     pub fn destination(&self) -> PathBuf {
-        self.output_dir.join(
-            self.export_path
-                .as_deref()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("model.ply")),
-        )
+        self.ply_destination()
+            .or_else(|| self.sog_destination())
+            .unwrap_or_else(|| self.output_dir.join("model.ply"))
+    }
+
+    pub fn ply_destination(&self) -> Option<PathBuf> {
+        if self.sog_path.is_some() && self.export_path.is_none() {
+            None
+        } else {
+            Some(
+                self.output_dir.join(
+                    self.export_path
+                        .as_deref()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("model.ply")),
+                ),
+            )
+        }
+    }
+
+    pub fn sog_destination(&self) -> Option<PathBuf> {
+        self.sog_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| self.output_dir.join(p))
+    }
+
+    pub fn sog_version(&self) -> Result<pensieve_io::sog::SogVersion, Error> {
+        self.sog_version
+            .unwrap_or(pensieve_io::sog::CURRENT_VERSION)
+            .try_into()
+            .map_err(|e| format!("sog_version: {e}").into())
     }
 
     pub(super) fn validate(&self) -> Result<TrainingConfig, Error> {
@@ -63,7 +96,21 @@ impl JobConfig {
         if self.output_dir.as_os_str().is_empty() || self.photos.as_os_str().is_empty() {
             return Err("photos and output_dir are required".into());
         }
-        check_format(&self.destination())?;
+        if let Some(path) = self.ply_destination() {
+            check_format(&path)?;
+        }
+        if let Some(path) = self.sog_destination() {
+            if !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+            {
+                return Err("sog_path must end in .sog".into());
+            }
+            self.sog_version()?;
+        }
+        if self.ply_destination().is_none() && self.sog_destination().is_none() {
+            return Err("at least one export path is required".into());
+        }
         Ok(config)
     }
 }

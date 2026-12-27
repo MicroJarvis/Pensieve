@@ -52,13 +52,25 @@ impl Headless {
         let source = pollster::block_on(Source::request(wgpu::Backends::PRIMARY))?;
         let gpu = Gpu::register(pollster::block_on(source.open())?)?;
         let (brush, _preview) = BrushViewer::attach(&gpu)?;
-        let load = Load::start(
-            brush.assets(&gpu),
-            AssetId(1),
-            path.to_owned(),
-            BrushPly,
-            Duration::ZERO,
-        )?;
+        let load = if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+        {
+            Load::start_sog(
+                brush.assets(&gpu),
+                AssetId(1),
+                path.to_owned(),
+                Duration::ZERO,
+            )?
+        } else {
+            Load::start(
+                brush.assets(&gpu),
+                AssetId(1),
+                path.to_owned(),
+                BrushPly,
+                Duration::ZERO,
+            )?
+        };
         let mut viewer = Viewer::new(gpu);
         viewer.import(
             load.wait()?,
