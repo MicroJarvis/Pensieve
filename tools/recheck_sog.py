@@ -16,8 +16,8 @@ from PIL import Image
 FIXTURES = Path(__file__).resolve().parents[1] / "crates/pensieve-io/tests/fixtures/sog"
 MAX_COUNT = 16_777_216
 LIMITS = {
-    2: dict(rotation_deg=1.2, scale=0.5, ac=0.5, dc=0.02, alpha=1/255),
-    3: dict(rotation_deg=1.2, scale=0.5, ac=0.5, dc=0.02, alpha=0.012),
+    2: dict(rotation_deg=1.2, scale=0.5, ac=0.5, dc_coeff=0.5, dc_linear=0.02, alpha=1/255),
+    3: dict(rotation_deg=1.2, scale=0.5, ac=0.5, dc_coeff=0.5, dc_linear=0.02, alpha=0.012),
 }
 
 
@@ -112,7 +112,7 @@ def decode(path):
             q = quaternion(version, quats.getpixel(xy))
             scale = [meta["scales"]["codebook"][v] for v in scales.getpixel(xy)[:3]]
             rgb = dc.getpixel(xy)
-            sh = [0.5 + meta["sh0"]["codebook"][v] / math.sqrt(4*math.pi) for v in rgb[:3]]
+            sh = [meta["sh0"]["codebook"][v] for v in rgb[:3]]
             alpha = rgb[3] / 255 if version == 2 else (rgb[3] / 204)**2
             if shn:
                 label = int.from_bytes(bytes(labels.getpixel(xy)[:version]), "little")
@@ -125,6 +125,11 @@ def decode(path):
     return meta, low.size, rows()
 
 
+def linear_dc(coefficient):
+    srgb = 0.5 + coefficient / math.sqrt(4 * math.pi)
+    return srgb / 12.92 if srgb <= 0.04045 else ((srgb + 0.055) / 1.055)**2.4
+
+
 def verify(path, reference=None):
     meta, size, rows = decode(path)
     version, count = meta["version"], meta["count"]
@@ -132,13 +137,18 @@ def verify(path, reference=None):
     if not reference:
         check(sum(1 for _ in rows) == count, "row count mismatch")
         return report
-    external = path.name.startswith("playcanvas-")
-    check(count == (257 if external else 261), "reference count mismatch")
+    if path.name.startswith("upstream-"):
+        expected, k = 128, 16
+    elif path.name.startswith("playcanvas-"):
+        expected, k = 257, 4
+    else:
+        expected, k = 261, {2: 16, 3: 25}[version]
+    check(count == expected, "reference count mismatch")
     check(path.stem.endswith(f"v{version}"), "reference version mismatch")
     data = json.loads(reference.read_text())
-    transforms, colors, logits = (data[k] for k in ("transforms", "sh", "logits"))
-    stride = 3 * (4 if external else {2: 16, 3: 25}[version])
-    check((len(transforms), len(colors), len(logits)) == (10*count, stride*count, count),
+    transforms, coefficients, logits = (data[k] for k in ("transforms", "sh", "logits"))
+    stride = 3 * k
+    check((len(transforms), len(coefficients), len(logits)) == (10*count, stride*count, count),
           "reference shape mismatch")
     limits = LIMITS[version].copy()
     means = meta["means"]
@@ -147,14 +157,21 @@ def verify(path, reference=None):
     maxima = dict.fromkeys(limits, 0.0)
     for i, (xyz, q, scale, sh, alpha) in enumerate(rows):
         t = transforms[i*10:(i+1)*10]
-        color = colors[i*stride:(i+1)*stride]
+        reference_sh = coefficients[i*stride:(i+1)*stride]
         check(len(sh) == stride, "SH coefficient count")
         cosine = abs(sum(x*y for x, y in zip(t[3:7], q))) / (math.hypot(*t[3:7])*math.hypot(*q))
         errors = dict(zip("xyz", (abs(x-y) for x, y in zip(t, xyz))))
         errors["rotation_deg"] = 2*math.degrees(math.acos(min(1, cosine)))
         errors["scale"] = max(abs(x-y) for x, y in zip(t[7:], scale))
-        diffs = [abs(x-y) for x, y in zip(color, sh)]
-        errors["dc"], errors["ac"] = max(diffs[:3]), max(diffs[3:])
+        if i == 0:
+            report.update(host_dc=reference_sh[:3], wire_dc=sh[:3])
+            if expected in (128, 261):
+                first = [-0.875, -0.625, -0.375] if expected == 128 else [0.35, 0.47, 0.59]
+                check(max(abs(x-y) for x, y in zip(reference_sh, first)) < 1e-6, "first DC")
+        diffs = [abs(x-y) for x, y in zip(reference_sh, sh)]
+        errors["dc_coeff"], errors["ac"] = max(diffs[:3]), max(diffs[3:])
+        errors["dc_linear"] = max(abs(linear_dc(x)-linear_dc(y))
+                                  for x, y in zip(reference_sh[:3], sh[:3]))
         errors["alpha"] = abs(alpha - 1/(1+math.exp(-logits[i])))
         for name, value in errors.items():
             check(value <= limits[name], f"{path.name} row {i} {name} {value} > {limits[name]}")
@@ -232,7 +249,8 @@ def main():
         negatives(args.prepare / "negative")
     if args.verify:
         for version in (2, 3):
-            for root, stem in [(args.verify, f"v{version}"), (FIXTURES, f"playcanvas-v{version}")]:
+            for root, stem in [(args.verify, f"v{version}"), (FIXTURES, f"upstream-v{version}"),
+                               (FIXTURES, f"playcanvas-v{version}")]:
                 print(json.dumps(verify(root / f"{stem}.sog", args.verify / f"{stem}.json")))
         args.files.append(FIXTURES / "external-toy-cat.sog")
     if not args.prepare and not args.files:

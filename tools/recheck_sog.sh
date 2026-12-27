@@ -49,11 +49,15 @@ for profile in debug release; do
     if [[ $profile == release ]]; then set -- "$@" --release; fi
     run "test-$profile" env PENSIEVE_SOG_RUN="$dir" "$@" -- --nocapture
     run "reader-$profile" python3 tools/recheck_sog.py --verify "$dir"
+    if [[ -n ${SOG_PLAYCANVAS_MODULE:-} ]]; then
+        run "playcanvas-$profile" node tools/recheck_sog_playcanvas.mjs "$SOG_PLAYCANVAS_MODULE" "$dir"
+    fi
 done
 for version in v2 v3; do
     run "compare-$version" cmp "$out/debug/$version.sog" "$out/release/$version.sog"
 done
 run workspace cargo test --workspace --offline --locked
+run workspace-release cargo test --workspace --offline --locked --release
 run clippy cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 run residuals find "$out" -name '*.tmp' -print
 test ! -s "$out/residuals.log"

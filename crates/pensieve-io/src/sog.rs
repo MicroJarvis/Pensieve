@@ -7,8 +7,9 @@
 //!
 //! Positions use the SOG symmetric-log transform in the same coordinate frame
 //! as a 3DGS PLY. Scales are stored as log-scales in the SOG codebook and are
-//! restored to Pensieve's log-scale representation. DC and AC SH values use
-//! the standard SOG gamma-space codebooks. SOG is quantized and therefore lossy.
+//! restored to Pensieve's log-scale representation. Both SH codebooks hold
+//! raw coefficients in the same units as PackedGaussians. Only a renderer
+//! evaluates the DC term as color. SOG is quantized and therefore lossy.
 
 use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use pensieve_core::Cancellation;
@@ -36,7 +37,6 @@ pub const OPACITY_LOGIT_LIMIT: f32 = 32.0;
 pub const MAX_COUNT: usize = 16_777_216;
 pub const MAX_TEXTURE_DIM: u32 = 16_384;
 pub const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
-const SH_C0: f32 = 0.282_094_8;
 const MIN_POSITIVE: f32 = 1.0e-30;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -415,7 +415,7 @@ fn decode_model(
                     index: channel,
                 });
             }
-            sh.push(0.5 + c * SH_C0);
+            sh.push(c);
         }
         if let Some((s, centroids, labels)) = &shn {
             let label = if version == SogVersion::V2 {
@@ -810,8 +810,7 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
             scales.push(row[7 + axis]);
         }
         for channel in 0..3 {
-            let value = model.sh()[i * model.sh_count() * 3 + channel];
-            let coefficient = (value - 0.5) / SH_C0;
+            let coefficient = model.sh()[i * model.sh_count() * 3 + channel];
             if !coefficient.is_finite() || coefficient.abs() > SH_ABS_LIMIT {
                 return Err(SogError::InvalidValue {
                     field: "sh",
