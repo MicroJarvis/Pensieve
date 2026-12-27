@@ -217,15 +217,29 @@ pub fn read(path: &Path) -> Result<SogRead, SogError> {
 /// Read a standard bundled SOG ZIP from memory.
 pub fn read_bytes(bytes: &[u8]) -> Result<SogRead, SogError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut names = BTreeSet::new();
+    // zip 6 indexes entries by name, silently replacing earlier duplicates.
+    // Compare the physical end-of-central-directory counts before using that
+    // index. SOG uses a single disk with far fewer than 65535 texture files.
+    let end = bytes
+        .len()
+        .checked_sub(22 + archive.comment().len())
+        .ok_or(SogError::Truncated)?;
+    let footer = &bytes[end..];
+    if !footer.starts_with(b"PK\x05\x06") || footer[4..8] != [0; 4] {
+        return Err(SogError::InvalidMetadata("ZIP directory"));
+    }
+    let count = u16::from_le_bytes([footer[10], footer[11]]);
+    if count == u16::MAX || footer[8..10] != footer[10..12] {
+        return Err(SogError::InvalidMetadata("ZIP entry counts"));
+    }
+    if usize::from(count) != archive.len() {
+        return Err(SogError::DuplicateFile("ZIP directory".into()));
+    }
     let mut files = Vec::new();
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         let name = entry.name().to_owned();
         validate_name(&name)?;
-        if !names.insert(name.clone()) {
-            return Err(SogError::DuplicateFile(name));
-        }
         if entry.is_dir() {
             continue;
         }
@@ -549,9 +563,14 @@ fn ensure_lossless_webp(file: &str, bytes: &[u8]) -> Result<(), SogError> {
         if tag == b"VP8 " {
             return Err(SogError::LossyWebp(file.into()));
         }
-        pos += len & 1;
+        if len & 1 != 0 {
+            if bytes.get(pos) != Some(&0) {
+                return Err(SogError::Truncated);
+            }
+            pos += 1;
+        }
     }
-    if pos != bytes.len() && pos + 1 != bytes.len() {
+    if pos != bytes.len() {
         return Err(SogError::Truncated);
     }
     if !lossless {
@@ -594,7 +613,7 @@ fn referenced_files(meta: &Meta) -> Result<Vec<String>, SogError> {
     Ok(refs)
 }
 fn validate_meta(meta: &Meta, version: SogVersion) -> Result<(), SogError> {
-    if meta.count > MAX_COUNT as u64 {
+    if meta.count == 0 || meta.count > MAX_COUNT as u64 {
         return Err(SogError::CountOutOfRange);
     }
     if meta
@@ -661,8 +680,13 @@ fn validate_meta(meta: &Meta, version: SogVersion) -> Result<(), SogError> {
     Ok(())
 }
 fn validate_codebook(values: &[f64], field: &'static str) -> Result<(), SogError> {
+    let limit = if field == "scales" {
+        LOG_SCALE_ABS_LIMIT
+    } else {
+        SH_ABS_LIMIT
+    };
     for (i, value) in values.iter().enumerate() {
-        if !value.is_finite() || value.abs() > SH_ABS_LIMIT as f64 + LOG_SCALE_ABS_LIMIT as f64 {
+        if !value.is_finite() || value.abs() > f64::from(limit) {
             return Err(SogError::InvalidValue { field, index: i });
         }
     }
@@ -700,8 +724,8 @@ fn symmetric_unlog(value: f64) -> Result<f64, SogError> {
     }
     Ok(value.signum() * value.abs().exp_m1())
 }
-fn symmetric_log(value: f32) -> f32 {
-    value.signum() * value.abs().ln_1p()
+fn symmetric_log(value: f32) -> f64 {
+    f64::from(value.signum()) * f64::from(value.abs()).ln_1p()
 }
 fn check_position(value: f32, index: usize) -> Result<(), SogError> {
     if !value.is_finite() || value.abs() > POSITION_ABS_LIMIT {
@@ -787,13 +811,14 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
         }
         for channel in 0..3 {
             let value = model.sh()[i * model.sh_count() * 3 + channel];
-            if !value.is_finite() || value.abs() > SH_ABS_LIMIT {
+            let coefficient = (value - 0.5) / SH_C0;
+            if !coefficient.is_finite() || coefficient.abs() > SH_ABS_LIMIT {
                 return Err(SogError::InvalidValue {
                     field: "sh",
                     index: i * model.sh_count() * 3 + channel,
                 });
             }
-            dc.push((value - 0.5) / SH_C0);
+            dc.push(coefficient);
         }
         let logit = model.opacity_logits()[i];
         if !logit.is_finite() || logit.abs() > OPACITY_LOGIT_LIMIT {
@@ -809,33 +834,33 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
         positions
             .iter()
             .step_by(3)
-            .fold(f32::INFINITY, |a, &b| a.min(b)),
+            .fold(f64::INFINITY, |a, &b| a.min(b)),
         positions
             .iter()
             .skip(1)
             .step_by(3)
-            .fold(f32::INFINITY, |a, &b| a.min(b)),
+            .fold(f64::INFINITY, |a, &b| a.min(b)),
         positions
             .iter()
             .skip(2)
             .step_by(3)
-            .fold(f32::INFINITY, |a, &b| a.min(b)),
+            .fold(f64::INFINITY, |a, &b| a.min(b)),
     ];
     let maxs = [
         positions
             .iter()
             .step_by(3)
-            .fold(f32::NEG_INFINITY, |a, &b| a.max(b)),
+            .fold(f64::NEG_INFINITY, |a, &b| a.max(b)),
         positions
             .iter()
             .skip(1)
             .step_by(3)
-            .fold(f32::NEG_INFINITY, |a, &b| a.max(b)),
+            .fold(f64::NEG_INFINITY, |a, &b| a.max(b)),
         positions
             .iter()
             .skip(2)
             .step_by(3)
-            .fold(f32::NEG_INFINITY, |a, &b| a.max(b)),
+            .fold(f64::NEG_INFINITY, |a, &b| a.max(b)),
     ];
     let means_l = encode_rgba(width, height, |i| {
         if i >= n {
@@ -1005,8 +1030,8 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
         count: n as u64,
         model: None,
         means: MeansMeta {
-            mins: mins.map(f64::from),
-            maxs: maxs.map(f64::from),
+            mins,
+            maxs,
             files: [String::from("means_l.webp"), String::from("means_u.webp")],
         },
         scales: CodebookMeta {
@@ -1035,7 +1060,7 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
     let meta_json = serde_json::to_vec_pretty(&meta)?;
     let mut output = Cursor::new(Vec::new());
     let mut zip = ZipWriter::new(&mut output);
-    let file_options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let file_options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     zip.start_file("meta.json", file_options)?;
     zip.write_all(&meta_json)?;
     for (name, bytes) in assets {
@@ -1092,7 +1117,10 @@ fn write_atomically_with(
     cancellation: &Cancellation,
     mut write_chunk: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<(), SogError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
         return Err(SogError::Io(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1181,21 +1209,18 @@ fn normalize_quaternion(values: &[f32]) -> Option<[f32; 4]> {
     if !norm.is_finite() || norm < MIN_POSITIVE {
         return None;
     }
-    let mut q = [
+    Some([
         values[0] / norm,
         values[1] / norm,
         values[2] / norm,
         values[3] / norm,
-    ];
-    if q[0] < 0.0 {
-        for v in &mut q {
-            *v = -*v;
-        }
-    }
-    Some(q)
+    ])
 }
-fn encode_quaternion(version: SogVersion, q: [f32; 4]) -> [u8; 4] {
+fn encode_quaternion(version: SogVersion, mut q: [f32; 4]) -> [u8; 4] {
     if version == SogVersion::V3 {
+        if q[0] < 0.0 {
+            q = q.map(|v| -v);
+        }
         let v = [q[1], q[2], q[3]];
         let r = (v.iter().map(|x| x * x).sum::<f32>()).sqrt();
         let k = if r > 0.0 {
@@ -1215,6 +1240,11 @@ fn encode_quaternion(version: SogVersion, q: [f32; 4]) -> [u8; 4] {
             if q[i].abs() > q[largest].abs() {
                 largest = i;
             }
+        }
+        // The decoder reconstructs the missing component as a positive
+        // square root. Choose the equivalent hemisphere before packing.
+        if q[largest] < 0.0 {
+            q = q.map(|v| -v);
         }
         let scale = std::f32::consts::SQRT_2;
         let mut out = [0u8; 4];
@@ -1307,9 +1337,6 @@ mod tests {
     fn v3_round_trip_preserves_shape_and_bounds() {
         let m = model(17, 16);
         let bytes = encode(&m, Default::default()).unwrap();
-        if let Ok(path) = std::env::var("PENSIEVE_SOG_FIXTURE") {
-            fs::write(path, &bytes).unwrap();
-        }
         let got = read_bytes(&bytes).unwrap();
         assert_eq!(got.version, SogVersion::V3);
         assert_eq!(got.count, 17);
@@ -1344,11 +1371,9 @@ mod tests {
         ));
     }
     #[test]
-    fn reads_the_external_standard_fixture_when_provided() {
-        let Ok(path) = std::env::var("PENSIEVE_SOG_EXTERNAL_FIXTURE") else {
-            return;
-        };
-        let got = read(Path::new(&path)).unwrap();
+    fn reads_external_toy_cat() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sog");
+        let got = read(&root.join("external-toy-cat.sog")).unwrap();
         assert_eq!(got.version, SogVersion::V2);
         assert_eq!(got.count, 23_261);
         assert_eq!(got.model.sh_count(), 16);
@@ -1462,7 +1487,11 @@ mod tests {
             vec![0.0],
         )
         .unwrap();
-        assert!(encode(&accepted, Default::default()).is_ok());
+        let bytes = encode(&accepted, Default::default()).unwrap();
+        assert_eq!(
+            read_bytes(&bytes).unwrap().model.transforms()[0],
+            POSITION_ABS_LIMIT
+        );
         let rejected = PackedGaussians::from_parts(
             1,
             1,
@@ -1489,6 +1518,47 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn rejects_orphan_riff_tail_and_invalid_chunk_padding() {
+        let valid = encode_rgba(1, 1, |_| [0, 0, 0, 255]).unwrap();
+        for suffix in [
+            &[0][..],
+            b"JUNK\x01\x00\x00\x00x",
+            b"JUNK\x01\x00\x00\x00xy",
+            b"JUNK\x02\x00\x00\x00x",
+        ] {
+            let mut data = valid.clone();
+            data.extend(suffix);
+            let len = (data.len() - 8) as u32;
+            data[4..8].copy_from_slice(&len.to_le_bytes());
+            assert!(ensure_lossless_webp("bad.webp", &data).is_err());
+        }
+    }
+
+    #[test]
+    fn mid_write_cancellation_removes_only_owned_file_and_allows_retry() {
+        let _guard = LOCK.lock().unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("model.sog");
+        let token = Cancellation::default();
+        let result = write_atomically_with(&path, &[1; 1024], &token, |file, chunk| {
+            file.write_all(chunk)?;
+            token.cancel();
+            Ok(())
+        });
+        assert!(matches!(result, Err(SogError::Cancelled)));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        write(
+            &path,
+            &model(2, 1),
+            Default::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(read(&path).unwrap().count, 2);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -1,85 +1,245 @@
 #!/usr/bin/env python3
-"""Independent structural and formula checker for a standard bundled SOG."""
+"""Decode bundled SOG independently via zipfile and Pillow. See docs/sog.md."""
 from __future__ import annotations
-import json, math, struct, sys, zipfile
+
+import argparse
+import io
+import json
+import math
+import struct
+import warnings
+import zipfile
 from pathlib import Path
-try:
-    from PIL import Image
-except Exception as exc:
-    raise SystemExit(f"Pillow is required: {exc}")
 
+from PIL import Image
+
+FIXTURES = Path(__file__).resolve().parents[1] / "crates/pensieve-io/tests/fixtures/sog"
 MAX_COUNT = 16_777_216
-MAX_DIM = 16_384
-LOSSLESS = {"VP8L"}
+LIMITS = {
+    2: dict(rotation_deg=1.2, scale=0.5, ac=0.5, dc=0.02, alpha=1/255),
+    3: dict(rotation_deg=1.2, scale=0.5, ac=0.5, dc=0.02, alpha=0.012),
+}
 
-def fail(msg: str) -> None:
-    raise SystemExit(f"FAIL: {msg}")
 
-def webp_info(name: str, data: bytes):
-    if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-        fail(f"{name}: invalid RIFF/WEBP")
-    if struct.unpack_from("<I", data, 4)[0] + 8 != len(data):
-        fail(f"{name}: truncated or trailing bytes")
-    p, lossless = 12, False
-    while p + 8 <= len(data):
-        tag = data[p:p+4].decode("ascii", "replace")
-        n = struct.unpack_from("<I", data, p + 4)[0]
-        p += 8 + n + (n & 1)
-        if p > len(data): fail(f"{name}: truncated chunk")
-        if tag == "VP8 ": fail(f"{name}: lossy VP8 is forbidden")
-        lossless |= tag == "VP8L"
-    if p != len(data) or not lossless: fail(f"{name}: no lossless VP8L payload")
-    with Image.open(__import__("io").BytesIO(data)) as img:
-        img.load()
-        if img.width == 0 or img.height == 0 or img.width > MAX_DIM or img.height > MAX_DIM:
-            fail(f"{name}: invalid dimensions")
-        return img.convert("RGBA")
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
 
-def require(meta, key):
-    value = meta.get(key)
-    if value is None: fail(f"missing metadata field {key}")
-    return value
 
-def main(path: str) -> int:
-    with zipfile.ZipFile(path) as z:
-        names = z.namelist()
-        if len(names) != len(set(names)): fail("duplicate ZIP names")
-        if "meta.json" not in names: fail("missing meta.json")
-        meta = json.loads(z.read("meta.json"))
-        version = require(meta, "version")
-        if version not in (2, 3): fail(f"unsupported version {version}")
-        count = int(require(meta, "count"))
-        if count < 0 or count > MAX_COUNT: fail("count out of range")
-        means = require(meta, "means")
-        required = list(means["files"]) + list(require(meta, "scales")["files"]) + list(require(meta, "quats")["files"]) + list(require(meta, "sh0")["files"])
-        if "shN" in meta:
-            required += list(meta["shN"]["files"])
-        if len(required) != len(set(required)): fail("duplicate referenced files")
-        images = {}
-        for name in required:
-            if name not in names or "/" in name or name.startswith("."): fail(f"invalid or missing referenced file {name}")
-            images[name] = webp_info(name, z.read(name))
-        dims = {(img.width, img.height) for img in images.values()}
-        if len(dims) < 1: fail("no images")
-        width, height = images[means["files"][0]].size
-        if any(img.size != (width, height) for img in [images[n] for n in means["files"] + require(meta, "scales")["files"] + require(meta, "quats")["files"] + require(meta, "sh0")["files"]]): fail("base image dimensions disagree")
-        if count > width * height: fail("count exceeds image capacity")
-        for key in ("scales", "sh0"):
-            cb = require(meta, key)["codebook"]
-            if len(cb) != 256 or any(not math.isfinite(float(x)) for x in cb): fail(f"bad {key} codebook")
-        for x in means["mins"] + means["maxs"]:
-            if not math.isfinite(float(x)): fail("non-finite means range")
-        if meta.get("blind") is not None: fail("blind data is unsupported by Pensieve")
-        if "shN" in meta:
-            shn = meta["shN"]
-            max_bands = 3 if version == 2 else 4
-            if not 1 <= int(shn["bands"]) <= max_bands: fail("invalid SH bands")
-            limit = 65536 if version == 2 else 16_777_216
-            if not 1 <= int(shn["count"]) <= limit: fail("invalid SH palette count")
-            if len(shn["codebook"]) != 256 or any(not math.isfinite(float(x)) for x in shn["codebook"]): fail("bad SH codebook")
-        print(json.dumps({"path": str(Path(path).resolve()), "version": version, "count": count, "dimensions": [width, height], "files": required, "status": "ok"}, sort_keys=True))
-    return 0
+def webp(name, data):
+    check(data[:4] == b"RIFF" and data[8:12] == b"WEBP", f"{name} header")
+    check(struct.unpack_from("<I", data, 4)[0] + 8 == len(data), f"{name} size")
+    offset, lossless = 12, False
+    while offset < len(data):
+        check(offset + 8 <= len(data), f"{name} short chunk header")
+        tag, size = struct.unpack_from("<4sI", data, offset)
+        offset += 8 + size
+        check(offset <= len(data), f"{name} short payload")
+        if size % 2:
+            check(data[offset:offset+1] == b"\0", f"{name} missing padding")
+            offset += 1
+        check(tag != b"VP8 ", f"{name} lossy")
+        lossless |= tag == b"VP8L"
+    check(lossless, f"{name} missing VP8L")
+    with Image.open(io.BytesIO(data)) as image:
+        check(max(image.size) <= 16384, f"{name} dimensions")
+        return image.convert("RGBA")
+
+
+def quaternion(version, pixel):
+    if version == 2:
+        index = pixel[3] - 252
+        check(0 <= index <= 3, "bad quaternion mode")
+        q = [(v / 255 - 0.5) * math.sqrt(2) for v in pixel[:3]]
+        q.insert(index, math.sqrt(max(0, 1 - sum(x*x for x in q))))
+        return q
+    p = [(v - 128) / 127 for v in pixel[:3]]
+    radius = math.hypot(*p)
+    angle = math.pi / 2 * radius
+    scale = math.sin(angle) / radius if radius else 0
+    return [math.cos(angle), *(v * scale for v in p)]
+
+
+def decode(path):
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        check(len(names) == len(set(names)), "duplicate ZIP entry")
+        check(all("/" not in n and "\\" not in n for n in names), "unsafe entry")
+        meta = json.loads(archive.read("meta.json"))
+        version, count = meta["version"], meta["count"]
+        check(version in LIMITS, "unsupported version")
+        check(type(count) is int and 0 < count <= MAX_COUNT, "invalid count")
+        check(meta.get("blind") is None, "blind data")
+        means = meta["means"]
+        lo, hi = means["mins"], means["maxs"]
+        bound = math.log1p(1e6)
+        check(len(lo) == len(hi) == 3 and all(-bound <= a <= b <= bound
+              for a, b in zip(lo, hi)), "invalid position range")
+        shn = meta.get("shN")
+        fields = ["means", "scales", "quats", "sh0"]
+        if shn:
+            fields.append("shN")
+            check(1 <= shn["bands"] <= version + 1, "bad SH bands")
+            check(1 <= shn["count"] <= 256**version, "bad SH palette")
+        refs = [n for key in fields for n in meta[key]["files"]]
+        check(len(refs) == len(set(refs)), "duplicate reference")
+        check(all(n in names for n in refs), "missing file")
+        for key in ("scales", "sh0", "shN"):
+            if key in meta:
+                cb = meta[key]["codebook"]
+                limit = 20 if key == "scales" else 64
+                check(len(cb) == 256 and all(abs(x) <= limit for x in cb), f"bad {key}")
+        images = [webp(n, archive.read(n)) for n in refs]
+
+    low, high, scales, quats, dc, *other = images
+    width, height = low.size
+    check(count <= width * height, "count exceeds capacity")
+    check(all(im.size == low.size for im in images[:5]), "dimension mismatch")
+    coeffs = 0
+    if shn:
+        centroids, labels = other
+        coeffs = (shn["bands"] + 1)**2 - 1
+        check(labels.size == low.size, "label dimensions")
+        check(centroids.size == (64 * coeffs, (shn["count"] + 63)//64), "palette dimensions")
+
+    def rows():
+        for i in range(count):
+            xy = i % width, i // width
+            xyz = []
+            for a, b, lower, upper in zip(lo, hi, low.getpixel(xy), high.getpixel(xy)):
+                t = a + (b-a) * (lower + 256*upper) / 65535
+                xyz.append(math.copysign(math.expm1(abs(t)), t))
+            q = quaternion(version, quats.getpixel(xy))
+            scale = [meta["scales"]["codebook"][v] for v in scales.getpixel(xy)[:3]]
+            rgb = dc.getpixel(xy)
+            sh = [0.5 + meta["sh0"]["codebook"][v] / math.sqrt(4*math.pi) for v in rgb[:3]]
+            alpha = rgb[3] / 255 if version == 2 else (rgb[3] / 204)**2
+            if shn:
+                label = int.from_bytes(bytes(labels.getpixel(xy)[:version]), "little")
+                check(label < shn["count"], "invalid label")
+                for j in range(coeffs):
+                    pixel = centroids.getpixel(((label % 64)*coeffs + j, label//64))
+                    sh.extend(shn["codebook"][v] for v in pixel[:3])
+            yield xyz, q, scale, sh, alpha
+
+    return meta, low.size, rows()
+
+
+def verify(path, reference=None):
+    meta, size, rows = decode(path)
+    version, count = meta["version"], meta["count"]
+    report = dict(file=path.name, version=version, count=count, dimensions=size)
+    if not reference:
+        check(sum(1 for _ in rows) == count, "row count mismatch")
+        return report
+    external = path.name.startswith("playcanvas-")
+    check(count == (257 if external else 261), "reference count mismatch")
+    check(path.stem.endswith(f"v{version}"), "reference version mismatch")
+    data = json.loads(reference.read_text())
+    transforms, colors, logits = (data[k] for k in ("transforms", "sh", "logits"))
+    stride = 3 * (4 if external else {2: 16, 3: 25}[version])
+    check((len(transforms), len(colors), len(logits)) == (10*count, stride*count, count),
+          "reference shape mismatch")
+    limits = LIMITS[version].copy()
+    means = meta["means"]
+    for axis, a, b in zip("xyz", means["mins"], means["maxs"]):
+        limits[axis] = math.exp(max(abs(a), abs(b))) * math.expm1((b-a)/65535) + 1e-5
+    maxima = dict.fromkeys(limits, 0.0)
+    for i, (xyz, q, scale, sh, alpha) in enumerate(rows):
+        t = transforms[i*10:(i+1)*10]
+        color = colors[i*stride:(i+1)*stride]
+        check(len(sh) == stride, "SH coefficient count")
+        cosine = abs(sum(x*y for x, y in zip(t[3:7], q))) / (math.hypot(*t[3:7])*math.hypot(*q))
+        errors = dict(zip("xyz", (abs(x-y) for x, y in zip(t, xyz))))
+        errors["rotation_deg"] = 2*math.degrees(math.acos(min(1, cosine)))
+        errors["scale"] = max(abs(x-y) for x, y in zip(t[7:], scale))
+        diffs = [abs(x-y) for x, y in zip(color, sh)]
+        errors["dc"], errors["ac"] = max(diffs[:3]), max(diffs[3:])
+        errors["alpha"] = abs(alpha - 1/(1+math.exp(-logits[i])))
+        for name, value in errors.items():
+            check(value <= limits[name], f"{path.name} row {i} {name} {value} > {limits[name]}")
+            maxima[name] = max(maxima[name], value)
+    report.update(max_errors=maxima, limits=limits)
+    return report
+
+
+def negatives(folder):
+    """Use externally encoded data so malformed-input tests don't depend on our writer."""
+    folder.mkdir()
+    with zipfile.ZipFile(FIXTURES / "playcanvas-v2.sog") as archive:
+        base = {n: archive.read(n) for n in archive.namelist()}
+
+    def package(name, changes, duplicate=None):
+        with zipfile.ZipFile(folder / f"{name}.sog", "w", zipfile.ZIP_DEFLATED) as z:
+            for key, data in (base | changes).items():
+                if data is not None:
+                    z.writestr(key, data)
+            if duplicate:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", "Duplicate name")
+                    z.writestr(duplicate, base[duplicate])
+
+    for name, keys, value in [
+        ("version", ["version"], 99), ("count", ["count"], MAX_COUNT + 1),
+        ("capacity", ["count"], 9999), ("zero", ["count"], 0), ("blind", ["blind"], []),
+        ("bad-path", ["means","files",0], "../evil.webp"), ("bands", ["shN","bands"], 5),
+        ("range", ["means","maxs",0], -10), ("bounds", ["means","maxs",0], 1e9),
+        ("nonfinite", ["sh0","codebook",0], math.nan), ("scale", ["scales","codebook",255], 21),
+        ("sh", ["shN","codebook",255], 65), ("short-codebook", ["sh0","codebook"], [0]),
+    ]:
+        meta = json.loads(base["meta.json"])
+        obj = meta
+        for key in keys[:-1]:
+            obj = obj[key]
+        obj[keys[-1]] = value
+        package(name, {"meta.json": json.dumps(meta)})
+    package("missing", {"sh0.webp": None})
+    package("duplicate-meta", {}, "meta.json")
+    package("duplicate-texture", {}, "quats.webp")
+    package("truncated-webp", {"sh0.webp": base["sh0.webp"][:-1]})
+    package("bad-header", {"sh0.webp": b"BAD!" + base["sh0.webp"][4:]})
+    for name, tail in [("orphan", b"x"), ("missing-pad", b"JUNK\x01\0\0\0x"),
+                       ("short-chunk", b"JUNK\x04\0\0\0xy")]:
+        raw = bytearray(base["sh0.webp"] + tail)
+        struct.pack_into("<I", raw, 4, len(raw)-8)
+        package(name, {"sh0.webp": raw})
+    for name, key, pixel in [("quat", "quats.webp", (128,128,128,1)),
+                             ("label", "shN_labels.webp", (255,255,255,255)),
+                             ("lossy", "sh0.webp", None)]:
+        image = webp(key, base[key])
+        if pixel:
+            image.putpixel((0,0), pixel)
+        buf = io.BytesIO()
+        image.save(buf, format="WEBP", lossless=bool(pixel))
+        package(name, {key: buf.getvalue()})
+    (folder / "truncated.sog").write_bytes((FIXTURES / "playcanvas-v2.sog").read_bytes()[:-1])
+    for path in sorted(folder.glob("*.sog")):
+        try:
+            verify(path)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            print(json.dumps(dict(rejected=path.name, reason=str(exc))))
+        else:
+            raise ValueError(f"negative accepted: {path.name}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", nargs="*", type=Path)
+    parser.add_argument("--prepare", type=Path, help="create negative fixtures in a fresh run directory")
+    parser.add_argument("--verify", type=Path, help="compare Rust test outputs to independent decoding")
+    args = parser.parse_args()
+    if args.prepare:
+        negatives(args.prepare / "negative")
+    if args.verify:
+        for version in (2, 3):
+            for root, stem in [(args.verify, f"v{version}"), (FIXTURES, f"playcanvas-v{version}")]:
+                print(json.dumps(verify(root / f"{stem}.sog", args.verify / f"{stem}.json")))
+        args.files.append(FIXTURES / "external-toy-cat.sog")
+    if not args.prepare and not args.files:
+        parser.error("specify files, --prepare or --verify")
+    for path in args.files:
+        print(json.dumps(verify(path)))
+
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2: fail("usage: recheck_sog.py FILE.sog")
-    raise SystemExit(main(sys.argv[1]))
+    main()
