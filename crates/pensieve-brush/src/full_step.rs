@@ -1,4 +1,4 @@
-//! Fixed-topology, local synthetic validation only (decision 173). This
+//! Local synthetic validation only (decision 173). This
 //! attachment owns the existing GPU import instead of the #97 preview port.
 use crate::{RenderCamera, SplatFields};
 use brush_cube::CubeDevice;
@@ -24,6 +24,8 @@ use pensieve_scene::{AssetId, AssetPoints, EditMasks, camera::Camera};
 use pollster::block_on;
 
 mod adam;
+mod refinement;
+pub use refinement::RefineError;
 mod synthetic;
 #[cfg(test)]
 mod tests;
