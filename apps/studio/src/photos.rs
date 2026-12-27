@@ -412,7 +412,7 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
     if let Some(error) = &report.reason {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("Export PLY").clicked() {
             let path = Path::new(&studio.save_as);
             studio.export_status = Some(
@@ -428,7 +428,9 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
                 },
             );
         }
-        ui.add(egui::TextEdit::singleline(&mut studio.save_as).desired_width(f32::INFINITY));
+        ui.add(egui::TextEdit::singleline(&mut studio.save_as).desired_width(240.));
+    });
+    ui.horizontal_wrapped(|ui| {
         if ui.button("Export SOG").clicked() {
             let path = Path::new(&studio.save_sog_as);
             studio.export_status = Some(
@@ -451,7 +453,7 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
         }
         ui.label("SOG version");
         ui.add(egui::DragValue::new(&mut studio.sog_version).range(2..=3));
-        ui.add(egui::TextEdit::singleline(&mut studio.save_sog_as).desired_width(f32::INFINITY));
+        ui.add(egui::TextEdit::singleline(&mut studio.save_sog_as).desired_width(240.));
     });
     if let Some(text) = &studio.export_status {
         ui.add(egui::Label::new(text).truncate())

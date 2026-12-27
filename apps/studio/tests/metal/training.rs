@@ -410,7 +410,10 @@ pub fn pipeline() -> eframe::Result {
     assert_eq!(result.status, Status::Succeeded);
     assert_eq!(result.step, config.steps);
     assert_eq!(result.export, Some(config.destination()));
+    assert_eq!(result.sog_export, config.sog_destination());
+    assert!(config.sog_destination().unwrap().is_file());
     let asset = ui.studio.viewer.selected_asset().unwrap();
+    let previous_asset = asset.version.asset;
     assert_eq!(Some(asset.version), result.version);
     assert_eq!(asset.version.data, config.steps as u64);
     assert_eq!(
@@ -438,7 +441,67 @@ pub fn pipeline() -> eframe::Result {
         fs::read(config.destination()).unwrap(),
         fs::read(config.output_dir.join("step-3.ply")).unwrap()
     );
+    ui.click("Export SOG");
+    let exported_sog = config.output_dir.join("step-3.sog");
+    assert!(exported_sog.is_file());
+    assert!(
+        ui.labels
+            .keys()
+            .any(|text| text.starts_with("Saved ") && text.contains("step-3.sog"))
+    );
+    let original_sog = fs::read(&exported_sog).unwrap();
+    ui.click("Export SOG");
+    assert_eq!(fs::read(&exported_sog).unwrap(), original_sog);
+    assert!(
+        ui.labels
+            .keys()
+            .any(|text| text.starts_with("Export failed"))
+    );
+    let invalid_sog = root.join("invalid-export.ply");
+    ui.studio
+        .set_sog_export_path(invalid_sog.display().to_string());
+    ui.click("Export SOG");
+    assert!(!invalid_sog.exists());
+    assert!(
+        ui.labels
+            .keys()
+            .any(|text| text.starts_with("Export failed") && text.contains("must end in .sog"))
+    );
+    ui.studio
+        .set_sog_export_path(exported_sog.display().to_string());
     ui.click("Dismiss");
+    let before_sog = ui.patch();
+    ui.drop_path(exported_sog.clone());
+    ui.until(|u| {
+        u.studio
+            .load
+            .as_ref()
+            .is_some_and(|load| load.progress().result.is_some())
+            && u.studio
+                .sampled_request
+                .is_some_and(|request| request.asset().is_some_and(|id| id != previous_asset))
+    });
+    let loaded_asset = ui.studio.viewer.selected_asset().unwrap();
+    assert_ne!(loaded_asset.version.asset, previous_asset);
+    assert_eq!(loaded_asset.points, 450);
+    assert_ne!(
+        before_sog,
+        ui.patch(),
+        "SOG drop did not repaint the viewport"
+    );
+    ui.navigate(Some(egui::PointerButton::Primary));
+    ui.navigate(Some(egui::PointerButton::Secondary));
+    ui.navigate(None);
+    let bad_sog = root.join("bad-ui.sog");
+    fs::write(&bad_sog, b"not a sog").unwrap();
+    let visible_asset = ui.studio.sampled_request.unwrap().asset();
+    ui.drop_path(bad_sog.clone());
+    ui.until(|u| {
+        u.labels
+            .keys()
+            .any(|text| text.contains("bad-ui.sog") && text.contains("Invalid SOG"))
+    });
+    assert_eq!(ui.studio.sampled_request.unwrap().asset(), visible_asset);
     for action in ["Stop", "Cancel"] {
         let mut long = config.clone();
         long.output_dir = root.join(action);

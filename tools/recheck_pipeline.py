@@ -184,7 +184,12 @@ def isolation(root, job, invoke):
             assert Path(row["export"]) == folder / "cloud.ply"
             assert Path(row["archive"]) == folder / "evaluation.json"
             saved = json.loads(Path(row["archive"]).read_text())["config"]["external"]["job"]
-            assert saved == {**expected, "cancel_file": None}
+            assert saved == {
+                **expected,
+                "cancel_file": None,
+                "sog_path": expected.get("sog_path"),
+                "sog_version": expected.get("sog_version"),
+            }
             assert len(check_ply(row)) == 450
         print("PASS isolation", case, "exit=1 steps=2,0,3 final asset=3", bad["reason"])
 
@@ -250,7 +255,13 @@ def recheck(profile, root):
     root = root.resolve()
     config = fixture(root)
     dense_points = check_adapter(Path(config["photos"]))
-    studio = dict(config, output_dir=str(root / "studio"))
+    studio = dict(
+        config,
+        output_dir=str(root / "studio"),
+        export_path="cloud.ply",
+        sog_path="cloud.sog",
+        sog_version=3,
+    )
     (root / "studio.json").write_text(json.dumps(studio))
     flags = ["--locked", "--offline"] + (["--release"] if profile == "release" else [])
     # An injected solver must win even when an installation is also configured.

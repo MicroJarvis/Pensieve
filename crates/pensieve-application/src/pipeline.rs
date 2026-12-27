@@ -306,6 +306,12 @@ pub fn export_model(
     path: &Path,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
+    if !path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ply"))
+    {
+        return Err("PLY export path must end in .ply".into());
+    }
     export_model_version(gpu, brush, version, path, None, cancel)
 }
 
@@ -317,6 +323,13 @@ pub fn export_model_version(
     sog_version: Option<pensieve_io::sog::SogVersion>,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
+    if sog_version.is_some()
+        && !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+    {
+        return Err("SOG export path must end in .sog".into());
+    }
     let host = gpu
         .asset_store()
         .get(version.asset)

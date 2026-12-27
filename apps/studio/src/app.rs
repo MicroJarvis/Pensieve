@@ -303,6 +303,11 @@ impl Studio {
     pub(crate) fn completed(&self) -> usize {
         self.completed.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_sog_export_path(&mut self, path: String) {
+        self.save_sog_as = path;
+    }
 }
 
 // Only launch() constructs this outer layer, inside the eframe app creator.
