@@ -2,7 +2,7 @@
 
 use crate::{AssetId, EditMasks, Mask, MaskError};
 use pensieve_engine::{LayoutError, PackedGaussians};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StablePointId(pub u64);
@@ -37,6 +37,35 @@ pub struct PointRef {
     pub id: StablePointId,
 }
 
+/// Editing-side values that must follow a stable point through row changes.
+/// Training parameters remain in `PackedGaussians` and are not copied here.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PointAttributes {
+    pub local: i64,
+    pub overrides: BTreeMap<crate::SceneNodeId, i64>,
+}
+
+/// A published asset state retained for history and old selection lookups.
+#[derive(Clone, Debug)]
+pub struct PointSnapshot {
+    pub version: PointVersion,
+    pub last_issued: u64,
+    pub ids: Vec<StablePointId>,
+    pub parents: Vec<Option<StablePointId>>,
+    pub attributes: Vec<PointAttributes>,
+    pub masks: EditMasks,
+    pub parameters: PackedGaussians,
+}
+
+/// Row correspondence between two published versions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionMapping {
+    pub before: PointVersion,
+    pub after: PointVersion,
+    pub old_to_new: Vec<Vec<usize>>,
+    pub new_to_old: Vec<usize>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PointError {
     WrongAsset,
@@ -50,6 +79,8 @@ pub enum PointError {
     AllocationFailed,
     Layout(LayoutError),
     Masks(MaskError),
+    Refinement(pensieve_engine::refinement::Error),
+    InvalidRefinement,
 }
 
 /// Single owner of the parameters, masks and index for an asset. Instances
@@ -62,6 +93,10 @@ pub struct AssetPoints {
     rows: HashMap<StablePointId, usize>,
     parameters: PackedGaussians,
     masks: EditMasks,
+    parents: Vec<Option<StablePointId>>,
+    attributes: Vec<PointAttributes>,
+    history: Vec<PointSnapshot>,
+    mappings: Vec<VersionMapping>,
 }
 
 impl AssetPoints {
@@ -93,9 +128,16 @@ impl AssetPoints {
             rows: HashMap::new(),
             parameters,
             masks,
+            parents: Vec::new(),
+            attributes: Vec::new(),
+            history: Vec::new(),
+            mappings: Vec::new(),
         };
         let end = points.reserve_ids(points.parameters.len())?;
         points.issue_through(end);
+        points.parents = vec![None; points.ids.len()];
+        points.attributes = vec![PointAttributes::default(); points.ids.len()];
+        points.record_history();
         Ok(points)
     }
 
@@ -140,6 +182,34 @@ impl AssetPoints {
         &self.masks
     }
 
+    pub fn parents(&self) -> &[Option<StablePointId>] {
+        &self.parents
+    }
+
+    pub fn attributes(&self) -> &[PointAttributes] {
+        &self.attributes
+    }
+
+    pub fn history(&self) -> &[PointSnapshot] {
+        &self.history
+    }
+
+    pub fn mappings(&self) -> &[VersionMapping] {
+        &self.mappings
+    }
+
+    fn record_history(&mut self) {
+        self.history.push(PointSnapshot {
+            version: self.version,
+            last_issued: self.last_issued,
+            ids: self.ids.clone(),
+            parents: self.parents.clone(),
+            attributes: self.attributes.clone(),
+            masks: self.masks.clone(),
+            parameters: self.parameters.clone(),
+        });
+    }
+
     fn check(&self, version: PointVersion) -> Result<(), PointError> {
         if version.asset != self.version.asset {
             return Err(PointError::WrongAsset);
@@ -164,6 +234,32 @@ impl AssetPoints {
             .ok_or(PointError::UnknownId(point.id))
     }
 
+    pub fn parent_of(&self, point: PointRef) -> Result<Option<StablePointId>, PointError> {
+        let index = self.index_of(point)?;
+        Ok(self.parents[index])
+    }
+
+    pub fn attributes_of(&self, point: PointRef) -> Result<&PointAttributes, PointError> {
+        let index = self.index_of(point)?;
+        Ok(&self.attributes[index])
+    }
+
+    pub fn set_attributes(
+        &mut self,
+        point: PointRef,
+        attributes: PointAttributes,
+    ) -> Result<(), PointError> {
+        let index = self.index_of(point)?;
+        if self.attributes[index] == attributes {
+            return Ok(());
+        }
+        let next = self.version.next(false)?;
+        self.attributes[index] = attributes;
+        self.version = next;
+        self.record_history();
+        Ok(())
+    }
+
     pub fn set_mask(&mut self, point: PointRef, mask: Mask, value: bool) -> Result<(), PointError> {
         let index = self.index_of(point)?;
         if self.masks.get(mask, index).map_err(PointError::Masks)? != value {
@@ -172,6 +268,7 @@ impl AssetPoints {
                 .set(mask, index, value)
                 .map_err(PointError::Masks)?;
             self.version = next;
+            self.record_history();
         }
         Ok(())
     }
@@ -191,6 +288,7 @@ impl AssetPoints {
         }
         self.version = self.version.next(false)?;
         self.parameters = parameters;
+        self.record_history();
         Ok(())
     }
 
@@ -205,9 +303,12 @@ impl AssetPoints {
         self.parameters.swap(a, b).map_err(PointError::Layout)?;
         self.masks.swap(a, b);
         self.ids.swap(a, b);
+        self.parents.swap(a, b);
+        self.attributes.swap(a, b);
         self.rows.insert(left.id, b);
         self.rows.insert(right.id, a);
         self.version = next;
+        self.record_history();
         Ok(())
     }
 
@@ -238,6 +339,14 @@ impl AssetPoints {
         rows.try_reserve(keep.len())
             .map_err(|_| PointError::AllocationFailed)?;
         let mut masks = EditMasks::new(keep.len()).map_err(PointError::Masks)?;
+        let mut parents = Vec::new();
+        let mut attributes = Vec::new();
+        parents
+            .try_reserve_exact(keep.len())
+            .map_err(|_| PointError::AllocationFailed)?;
+        attributes
+            .try_reserve_exact(keep.len())
+            .map_err(|_| PointError::AllocationFailed)?;
         for (dst, &src) in keep.iter().enumerate() {
             let &id = self.ids.get(src).ok_or(PointError::InvalidIndex(src))?;
             if rows.insert(id, dst).is_some() {
@@ -248,6 +357,8 @@ impl AssetPoints {
                 let bit = self.masks.get(mask, src).map_err(PointError::Masks)?;
                 masks.set(mask, dst, bit).map_err(PointError::Masks)?;
             }
+            parents.push(self.parents[src]);
+            attributes.push(self.attributes[src].clone());
         }
         let parameters = self.parameters.gather(keep).map_err(PointError::Layout)?;
         *self = Self {
@@ -257,7 +368,12 @@ impl AssetPoints {
             rows,
             parameters,
             masks,
+            parents,
+            attributes,
+            history: std::mem::take(&mut self.history),
+            mappings: std::mem::take(&mut self.mappings),
         };
+        self.record_history();
         Ok(())
     }
 
@@ -273,7 +389,10 @@ impl AssetPoints {
         let masks = EditMasks::new(parameters.len()).map_err(PointError::Masks)?;
         let mut replacement = Self::new(version.asset, parameters, masks, self.last_issued)?;
         replacement.version = next;
+        replacement.history = std::mem::take(&mut self.history);
+        replacement.mappings = std::mem::take(&mut self.mappings);
         *self = replacement;
+        self.record_history();
         Ok(())
     }
 
@@ -297,13 +416,165 @@ impl AssetPoints {
             .masks
             .extended(parameters.len())
             .map_err(PointError::Masks)?;
+        let mut parents = self.parents.clone();
+        let mut attributes = self.attributes.clone();
+        parents.extend(std::iter::repeat_n(None, parameters.len()));
+        attributes.extend(std::iter::repeat_n(
+            PointAttributes::default(),
+            parameters.len(),
+        ));
         self.parameters
             .append(parameters)
             .map_err(PointError::Layout)?;
         self.masks = masks;
+        self.parents = parents;
+        self.attributes = attributes;
         self.issue_through(end);
         self.version = next;
+        self.record_history();
         Ok(())
+    }
+
+    /// Publish one complete #129 refinement event and all scene-side tables
+    /// together. The event's direct source row determines child inheritance.
+    pub fn apply_refinement(
+        &mut self,
+        refinement: &pensieve_engine::refinement::Refinement,
+    ) -> Result<(), PointError> {
+        use pensieve_engine::refinement::{Model, Role};
+
+        let before = refinement.before();
+        if before.version.asset != self.version.asset.0 {
+            return Err(PointError::WrongAsset);
+        }
+        if before.version.topology != self.version.topology
+            || before.version.data != self.version.data
+        {
+            return Err(PointError::WrongVersion);
+        }
+        if before.ids.len() != self.ids.len() || before.last_issued != self.last_issued {
+            return Err(PointError::InvalidRefinement);
+        }
+        let actual = Model {
+            version: before.version,
+            ids: self.ids.iter().map(|id| id.0).collect(),
+            last_issued: self.last_issued,
+            parameters: self.parameters.clone(),
+        };
+        before.verify(&actual).map_err(PointError::Refinement)?;
+        refinement
+            .replay(refinement.event(), before.version)
+            .map_err(PointError::Refinement)?;
+
+        let after = refinement.after();
+        let event = refinement.event();
+        if after.version.asset != self.version.asset.0
+            || event.before.asset != before.version.asset
+            || event.after.asset != after.version.asset
+            || event.rows.len() != after.ids.len()
+            || event.old_to_new.len() != self.ids.len()
+        {
+            return Err(PointError::InvalidRefinement);
+        }
+        if after.last_issued < self.last_issued
+            || after
+                .ids
+                .iter()
+                .any(|&id| id == 0 || id > after.last_issued)
+        {
+            return Err(PointError::InvalidRefinement);
+        }
+
+        let mut ids = Vec::new();
+        let mut rows = HashMap::new();
+        let mut parents = Vec::new();
+        let mut attributes = Vec::new();
+        let mut masks = EditMasks::new(after.ids.len()).map_err(PointError::Masks)?;
+        ids.try_reserve_exact(after.ids.len())
+            .map_err(|_| PointError::AllocationFailed)?;
+        rows.try_reserve(after.ids.len())
+            .map_err(|_| PointError::AllocationFailed)?;
+        parents
+            .try_reserve_exact(after.ids.len())
+            .map_err(|_| PointError::AllocationFailed)?;
+        attributes
+            .try_reserve_exact(after.ids.len())
+            .map_err(|_| PointError::AllocationFailed)?;
+        let mut new_to_old = Vec::with_capacity(after.ids.len());
+        for row in &event.rows {
+            let source = row.source.row;
+            let target = row.target.row;
+            if source >= self.ids.len()
+                || target >= after.ids.len()
+                || self.ids[source].0 != row.source.id
+                || after.ids[target] != row.target.id
+                || row.role == Role::Child && row.target.id <= self.last_issued
+            {
+                return Err(PointError::InvalidRefinement);
+            }
+            if rows
+                .insert(StablePointId(after.ids[target]), target)
+                .is_some()
+            {
+                return Err(PointError::InvalidRefinement);
+            }
+            ids.push(StablePointId(after.ids[target]));
+            parents.push(if row.role == Role::Child {
+                Some(StablePointId(row.source.id))
+            } else {
+                self.parents[source]
+            });
+            attributes.push(self.attributes[source].clone());
+            for mask in [Mask::Selection, Mask::Visibility] {
+                let bit = self.masks.get(mask, source).map_err(PointError::Masks)?;
+                masks.set(mask, target, bit).map_err(PointError::Masks)?;
+            }
+            new_to_old.push(source);
+        }
+        if ids.len() != after.ids.len()
+            || rows.len() != ids.len()
+            || after.last_issued
+                != self
+                    .last_issued
+                    .checked_add(event.splits.len() as u64)
+                    .ok_or(PointError::IdExhausted)?
+        {
+            return Err(PointError::InvalidRefinement);
+        }
+        let parameters = after.parameters.clone();
+        let mapping = VersionMapping {
+            before: PointVersion {
+                asset: AssetId(before.version.asset),
+                topology: before.version.topology,
+                data: before.version.data,
+            },
+            after: PointVersion {
+                asset: AssetId(after.version.asset),
+                topology: after.version.topology,
+                data: after.version.data,
+            },
+            old_to_new: event.old_to_new.clone(),
+            new_to_old,
+        };
+
+        self.version = mapping.after;
+        self.last_issued = after.last_issued;
+        self.ids = ids;
+        self.rows = rows;
+        self.parents = parents;
+        self.attributes = attributes;
+        self.masks = masks;
+        self.parameters = parameters;
+        self.mappings.push(mapping);
+        self.record_history();
+        Ok(())
+    }
+
+    pub fn sync_refinement(
+        &mut self,
+        refinement: &pensieve_engine::refinement::Refinement,
+    ) -> Result<(), PointError> {
+        self.apply_refinement(refinement)
     }
 }
 

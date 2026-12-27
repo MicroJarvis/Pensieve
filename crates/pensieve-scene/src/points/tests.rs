@@ -1,4 +1,5 @@
 use super::*;
+use crate::SceneNodeId;
 use std::collections::BTreeMap;
 
 const ASSET: AssetId = AssetId(7);
@@ -29,6 +30,91 @@ fn pack(k: usize, n: usize, seed: u32) -> PackedGaussians {
 
 fn table(n: usize, last: u64) -> AssetPoints {
     AssetPoints::new(ASSET, pack(1, n, 1), EditMasks::new(n).unwrap(), last).unwrap()
+}
+
+fn simple_pack(n: usize, seed: f32) -> PackedGaussians {
+    let transforms = (0..n)
+        .flat_map(|i| {
+            let mut row = [0.; 10];
+            row[0] = seed + i as f32;
+            row[3] = 1.;
+            row
+        })
+        .collect();
+    PackedGaussians::from_parts(n, 1, transforms, vec![seed; n * 3], vec![seed; n]).unwrap()
+}
+
+fn model(points: &AssetPoints) -> pensieve_engine::refinement::Model {
+    let version = points.version();
+    pensieve_engine::refinement::Model {
+        version: pensieve_engine::refinement::Version {
+            asset: version.asset.0,
+            topology: version.topology,
+            data: version.data,
+        },
+        ids: (0..points.parameters().len())
+            .map(|row| points.point_at(version, row).unwrap().id.0)
+            .collect(),
+        last_issued: points.last_issued(),
+        parameters: points.parameters().clone(),
+    }
+}
+
+fn split_once(
+    points: &AssetPoints,
+    kept: &[usize],
+    parent: usize,
+    order: &[usize],
+) -> pensieve_engine::refinement::Refinement {
+    use pensieve_engine::refinement::{Operation, Refinement, Version};
+
+    let before = model(points);
+    let mut intermediate = points
+        .parameters()
+        .gather(
+            &kept
+                .iter()
+                .copied()
+                .chain(std::iter::once(parent))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let (mut transforms, sh, opacity) = intermediate.into_parts();
+    let parent_slot = kept.iter().position(|&row| row == parent).unwrap();
+    transforms[parent_slot * 10] += 0.5;
+    intermediate = PackedGaussians::from_parts(
+        kept.len() + 1,
+        points.parameters().sh_count(),
+        transforms,
+        sh,
+        opacity,
+    )
+    .unwrap();
+    let after_parameters = intermediate.gather(order).unwrap();
+    let mut slot_ids = kept.iter().map(|&row| before.ids[row]).collect::<Vec<_>>();
+    slot_ids.push(before.last_issued + 1);
+    let after_ids = order.iter().map(|&slot| slot_ids[slot]).collect::<Vec<_>>();
+    let after = pensieve_engine::refinement::Model {
+        version: Version {
+            asset: before.version.asset,
+            topology: before.version.topology + 1,
+            data: before.version.data + 2,
+        },
+        ids: after_ids,
+        last_issued: before.last_issued + 1,
+        parameters: after_parameters,
+    };
+    Refinement::capture(
+        before,
+        Operation {
+            kept,
+            parents: &[parent],
+            parameters: &intermediate,
+            order,
+        },
+        after,
+    )
+    .unwrap()
 }
 
 #[derive(Debug, PartialEq)]
@@ -421,4 +507,161 @@ fn reimport_retires_deleted_and_live_ids_without_wraparound() {
         StablePointId(u64::MAX)
     );
     assert_eq!(p.masks(), &EditMasks::new(1).unwrap());
+}
+
+#[test]
+fn refinement_sync_inherits_direct_parent_state_and_keeps_history() {
+    let mut masks = EditMasks::new(4).unwrap();
+    masks.set(Mask::Selection, 1, true).unwrap();
+    masks.set(Mask::Selection, 2, true).unwrap();
+    masks.set(Mask::Visibility, 2, false).unwrap();
+    masks.set(Mask::Visibility, 3, false).unwrap();
+    let mut points = AssetPoints::new(ASSET, simple_pack(4, 10.), masks, u32::MAX as u64).unwrap();
+    let version = points.version();
+    points
+        .set_attributes(
+            points.point_at(version, 2).unwrap(),
+            PointAttributes {
+                local: 33,
+                overrides: [(SceneNodeId(11), 103), (SceneNodeId(12), 203)]
+                    .into_iter()
+                    .collect(),
+            },
+        )
+        .unwrap();
+
+    // ABCD -> DCEA, with E inheriting C's state and a fresh high-water ID.
+    let first = split_once(&points, &[0, 2, 3], 2, &[2, 1, 3, 0]);
+    points.apply_refinement(&first).unwrap();
+    let current = points.version();
+    let e = points.point_at(current, 2).unwrap();
+    assert_eq!(points.parent_of(e), Ok(Some(StablePointId(0x1_0000_0002))));
+    assert_eq!(points.attributes_of(e).unwrap().local, 33);
+    assert_eq!(points.masks().get(Mask::Selection, 2), Ok(true));
+    assert_eq!(points.masks().get(Mask::Visibility, 2), Ok(false));
+
+    // Edit E only. C remains unchanged and E's instance override is distinct.
+    points
+        .set_attributes(
+            e,
+            PointAttributes {
+                local: 55,
+                overrides: [(SceneNodeId(11), 105)].into_iter().collect(),
+            },
+        )
+        .unwrap();
+    let e = points.point_at(points.version(), 2).unwrap();
+    points.set_mask(e, Mask::Selection, false).unwrap();
+    let e = points.point_at(points.version(), 2).unwrap();
+    points.set_mask(e, Mask::Visibility, true).unwrap();
+    let e = points.point_at(points.version(), 2).unwrap();
+    assert_eq!(points.attributes_of(e).unwrap().local, 55);
+    assert_eq!(
+        points.attributes_of(e).unwrap().overrides,
+        [(SceneNodeId(11), 105)].into_iter().collect()
+    );
+
+    // DCEA -> DCEAF, and F inherits edited E rather than ancestor C.
+    let second = split_once(&points, &[0, 1, 2, 3], 2, &[0, 1, 2, 3, 4]);
+    points.sync_refinement(&second).unwrap();
+    let f = points.point_at(points.version(), 4).unwrap();
+    assert_eq!(points.parent_of(f), Ok(Some(StablePointId(0x1_0000_0004))));
+    assert_eq!(points.attributes_of(f).unwrap().local, 55);
+    assert_eq!(
+        points.attributes_of(f).unwrap().overrides,
+        [(SceneNodeId(11), 105)].into_iter().collect()
+    );
+    assert_eq!(points.masks().get(Mask::Selection, 4), Ok(false));
+    assert_eq!(points.masks().get(Mask::Visibility, 4), Ok(true));
+    assert_ne!(
+        points.attributes_of(f),
+        points.attributes_of(points.point_at(points.version(), 1).unwrap())
+    );
+
+    // Reorder FADEC, then retire E and D in separate publications.
+    points.permute(points.version(), &[4, 3, 0, 2, 1]).unwrap();
+    assert_eq!(
+        (0..points.parameters().len())
+            .map(|i| points.point_at(points.version(), i).unwrap().id.0)
+            .collect::<Vec<_>>(),
+        [
+            0x1_0000_0005,
+            0x1_0000_0000,
+            0x1_0000_0003,
+            0x1_0000_0004,
+            0x1_0000_0002
+        ]
+    );
+    points.compact(points.version(), &[0, 1, 2, 4]).unwrap();
+    assert_eq!(points.masks().words(Mask::Selection), &[8]);
+    assert_eq!(points.masks().words(Mask::Visibility), &[3]);
+    let f = points.point_at(points.version(), 0).unwrap();
+    assert_eq!(points.parent_of(f), Ok(Some(StablePointId(0x1_0000_0004))));
+    points.compact(points.version(), &[0, 1, 3]).unwrap();
+    assert_eq!(points.last_issued(), 0x1_0000_0005);
+    assert_eq!(points.masks().words(Mask::Selection), &[4]);
+    assert_eq!(points.masks().words(Mask::Visibility), &[3]);
+    assert_eq!(
+        points.parent_of(points.point_at(points.version(), 0).unwrap()),
+        Ok(Some(StablePointId(0x1_0000_0004)))
+    );
+    assert_eq!(points.history().len(), 10);
+    assert!(points.history().iter().any(|snapshot| {
+        snapshot.ids.contains(&StablePointId(0x1_0000_0004))
+            && snapshot.attributes.iter().any(|a| {
+                a.local == 55 && a.overrides == [(SceneNodeId(11), 105)].into_iter().collect()
+            })
+    }));
+    assert_eq!(points.mappings().len(), 2);
+    let last = points.mappings().last().unwrap();
+    assert_eq!(last.old_to_new, vec![vec![0], vec![1], vec![2, 4], vec![3]]);
+}
+
+#[test]
+fn refinement_sync_rejects_stale_asset_and_bad_event_atomically() {
+    let mut points = AssetPoints::fresh(ASSET, simple_pack(2, 1.)).unwrap();
+    let before = snapshot(&points);
+    let first = split_once(&points, &[0], 0, &[0, 1]);
+    let stale = split_once(&points, &[0], 0, &[0, 1]);
+    assert_eq!(points.apply_refinement(&first), Ok(()));
+    let after = snapshot(&points);
+    assert_eq!(
+        points.apply_refinement(&stale),
+        Err(PointError::WrongVersion)
+    );
+    assert_eq!(snapshot(&points), after);
+    assert_ne!(before.version, after.version);
+
+    let foreign = AssetPoints::fresh(AssetId(8), simple_pack(2, 2.)).unwrap();
+    let foreign_event = split_once(&foreign, &[0], 0, &[0, 1]);
+    assert_eq!(
+        points.apply_refinement(&foreign_event),
+        Err(PointError::WrongAsset)
+    );
+    assert_eq!(snapshot(&points), after);
+}
+
+#[test]
+fn refinement_sync_inherits_both_mask_bits_when_defaults_would_match_neither() {
+    let mut masks = EditMasks::new(4).unwrap();
+    masks.set(Mask::Selection, 1, true).unwrap();
+    masks.set(Mask::Visibility, 3, false).unwrap();
+    let mut points = AssetPoints::new(ASSET, simple_pack(4, 1.), masks, u32::MAX as u64).unwrap();
+
+    let first = split_once(&points, &[0, 2, 3], 2, &[2, 1, 3, 0]);
+    points.apply_refinement(&first).unwrap();
+    let e = points.point_at(points.version(), 2).unwrap();
+    points.set_mask(e, Mask::Selection, true).unwrap();
+    let e = points.point_at(points.version(), 2).unwrap();
+    points.set_mask(e, Mask::Visibility, false).unwrap();
+
+    let second = split_once(&points, &[0, 1, 2, 3], 2, &[0, 1, 2, 3, 4]);
+    points.apply_refinement(&second).unwrap();
+    points.permute(points.version(), &[4, 3, 0, 2, 1]).unwrap();
+    points.compact(points.version(), &[0, 1, 2, 4]).unwrap();
+    assert_eq!(points.masks().words(Mask::Selection), &[1]);
+    assert_eq!(points.masks().words(Mask::Visibility), &[10]);
+    points.compact(points.version(), &[0, 1, 3]).unwrap();
+    assert_eq!(points.masks().words(Mask::Selection), &[1]);
+    assert_eq!(points.masks().words(Mask::Visibility), &[6]);
 }
