@@ -8,7 +8,7 @@
 use pensieve_core::Cancellation;
 use pensieve_scene::{PointSnapshot, PointVersion, reconstruction::WorldFrame};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -247,11 +247,15 @@ pub fn write_atomically(
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    temporary_path_for_sequence(path, sequence)
+}
+
+fn temporary_path_for_sequence(path: &Path, sequence: u64) -> PathBuf {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("ply");
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(
         ".{name}.pensieve-{pid}-{sequence}.tmp",
         pid = std::process::id()
@@ -275,7 +279,19 @@ fn write_atomically_observed(
     path: &Path,
     bytes: &[u8],
     cancellation: &Cancellation,
+    after_chunk: impl FnMut(usize),
+) -> Result<(), PlyExportError> {
+    write_atomically_observed_with(path, bytes, cancellation, after_chunk, |file, chunk| {
+        file.write_all(chunk)
+    })
+}
+
+fn write_atomically_observed_with(
+    path: &Path,
+    bytes: &[u8],
+    cancellation: &Cancellation,
     mut after_chunk: impl FnMut(usize),
+    mut write_chunk: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<(), PlyExportError> {
     cancellation
         .check()
@@ -288,19 +304,19 @@ fn write_atomically_observed(
         )));
     }
     let temporary = temporary_path(path);
-    let mut guard = TemporaryFile {
-        path: temporary.clone(),
-        committed: false,
-    };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)?;
+    let mut guard = TemporaryFile {
+        path: temporary.clone(),
+        committed: false,
+    };
     for (index, chunk) in bytes.chunks(64 * 1024).enumerate() {
         cancellation
             .check()
             .map_err(|_| PlyExportError::Cancelled)?;
-        file.write_all(chunk)?;
+        write_chunk(&mut file, chunk)?;
         after_chunk(index);
     }
     cancellation
@@ -321,8 +337,10 @@ mod tests {
     use super::*;
     use pensieve_engine::PackedGaussians;
     use pensieve_scene::{AssetId, EditMasks, PointAttributes, StablePointId};
-    use std::{collections::BTreeMap, fs};
+    use std::{collections::BTreeMap, fs, sync::Mutex};
     use tempfile::tempdir;
+
+    static IO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn snapshot(n: usize) -> PointSnapshot {
         PointSnapshot {
@@ -401,6 +419,7 @@ mod tests {
 
     #[test]
     fn cancellation_and_rename_failures_leave_no_temp_or_partial_target() {
+        let _lock = IO_TEST_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         let path = dir.path().join("cloud.ply");
         fs::write(&path, b"old").unwrap();
@@ -426,6 +445,7 @@ mod tests {
 
     #[test]
     fn replacement_is_atomic_after_sync() {
+        let _lock = IO_TEST_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         let path = dir.path().join("cloud.ply");
         let token = Cancellation::default();
@@ -435,6 +455,7 @@ mod tests {
 
     #[test]
     fn cancellation_between_chunks_removes_the_temporary_file() {
+        let _lock = IO_TEST_LOCK.lock().unwrap();
         let dir = tempdir().unwrap();
         let path = dir.path().join("cloud.ply");
         let token = Cancellation::default();
@@ -447,6 +468,58 @@ mod tests {
         assert!(matches!(result, Err(PlyExportError::Cancelled)));
         assert!(!path.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn temporary_collision_preserves_unowned_temp_and_existing_target() {
+        let _lock = IO_TEST_LOCK.lock().unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cloud.ply");
+        let temporary = temporary_path_for_sequence(&path, TEMP_SEQUENCE.load(Ordering::Relaxed));
+        fs::write(&path, b"existing-target").unwrap();
+        fs::write(&temporary, b"preexisting-unowned-temp").unwrap();
+
+        let result = write_atomically(&path, b"new", &Cancellation::default());
+        match result {
+            Err(PlyExportError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            }
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        assert_eq!(fs::read(&temporary).unwrap(), b"preexisting-unowned-temp");
+        assert_eq!(fs::read(&path).unwrap(), b"existing-target");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn write_failure_removes_the_owned_temporary_file_and_preserves_target() {
+        let _lock = IO_TEST_LOCK.lock().unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cloud.ply");
+        fs::write(&path, b"existing-target").unwrap();
+        let bytes = vec![7u8; 64 * 1024 + 1];
+        let mut writes = 0;
+        let result = write_atomically_observed_with(
+            &path,
+            &bytes,
+            &Cancellation::default(),
+            |_| {},
+            |file, chunk| {
+                if writes == 1 {
+                    return Err(io::Error::other("injected write failure"));
+                }
+                writes += 1;
+                file.write_all(chunk)
+            },
+        );
+        match result {
+            Err(PlyExportError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+            }
+            other => panic!("expected injected write failure, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"existing-target");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
