@@ -5,10 +5,17 @@
 //! flight can only become visible at the following boundary.
 
 use pensieve_engine::{Engine, EngineError, LearningRates, ModelRevision, TrainingSample};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 pub const MAX_RUN_STEPS: u32 = 100_000_000;
 pub const MAX_LEARNING_RATE: f64 = 1.0;
+
+// Zero is reserved as the exhausted marker. The maximum session ID can be
+// allocated once, after which every later allocation fails without wrapping.
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrainingConfig {
@@ -184,6 +191,7 @@ pub enum SessionError {
     StaleTask,
     NoTask,
     WorkerReleased,
+    IdentityExhausted,
 }
 
 impl std::fmt::Display for SessionError {
@@ -197,6 +205,7 @@ impl std::fmt::Display for SessionError {
             Self::StaleTask => f.write_str("step result belongs to an inactive task"),
             Self::NoTask => f.write_str("no step is in flight"),
             Self::WorkerReleased => f.write_str("training worker has been released"),
+            Self::IdentityExhausted => f.write_str("training session identity space exhausted"),
         }
     }
 }
@@ -222,6 +231,7 @@ impl StepOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaskHandle {
+    session_id: u64,
     generation: u64,
     step: u32,
     config: TrainingConfig,
@@ -230,6 +240,10 @@ pub struct TaskHandle {
 impl TaskHandle {
     pub fn step(self) -> u32 {
         self.step
+    }
+
+    pub fn session_id(self) -> u64 {
+        self.session_id
     }
 
     pub fn config(self) -> TrainingConfig {
@@ -288,6 +302,7 @@ impl TrainingWorker for EngineWorker {
 }
 
 pub struct TrainingSession<W> {
+    session_id: u64,
     worker: Option<W>,
     config: TrainingConfig,
     pending: Option<TrainingConfig>,
@@ -301,7 +316,9 @@ pub struct TrainingSession<W> {
 impl<W> TrainingSession<W> {
     pub fn new(config: TrainingConfig, worker: W) -> Result<Self, SessionError> {
         config.validate().map_err(SessionError::InvalidConfig)?;
+        let session_id = allocate_session_id()?;
         Ok(Self {
+            session_id,
             worker: Some(worker),
             config,
             pending: None,
@@ -315,6 +332,10 @@ impl<W> TrainingSession<W> {
 
     pub fn state(&self) -> RunState {
         self.state
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub fn config(&self) -> TrainingConfig {
@@ -344,7 +365,10 @@ impl<W> TrainingSession<W> {
         if self.worker.is_none() {
             return Err(SessionError::WorkerReleased);
         }
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(SessionError::IdentityExhausted)?;
         self.state = RunState::Running;
         Ok(())
     }
@@ -433,6 +457,7 @@ impl<W> TrainingSession<W> {
             });
         }
         let task = TaskHandle {
+            session_id: self.session_id,
             generation: self.generation,
             step,
             config: self.config,
@@ -453,7 +478,10 @@ impl<W> TrainingSession<W> {
             }
             return Err(SessionError::NoTask);
         };
-        if active != task || task.generation != self.generation {
+        if task.session_id != self.session_id
+            || active != task
+            || task.generation != self.generation
+        {
             return Err(SessionError::StaleTask);
         }
         self.in_flight = None;
@@ -505,7 +533,7 @@ impl<W> TrainingSession<W> {
         self.invalidated_task = self.in_flight.take();
         self.pending = None;
         self.worker.take();
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation = self.generation.saturating_add(1);
         self.state = state;
     }
 
@@ -534,6 +562,22 @@ fn validate_rate(field: &'static str, value: f64) -> Result<(), ConfigError> {
         return Err(ConfigError::OutOfRange(field));
     }
     Ok(())
+}
+
+fn allocate_session_id() -> Result<u64, SessionError> {
+    NEXT_SESSION_ID
+        .try_update(Ordering::AcqRel, Ordering::Acquire, next_session_id)
+        .map_err(|_| SessionError::IdentityExhausted)
+}
+
+fn next_session_id(current: u64) -> Option<u64> {
+    if current == 0 {
+        None
+    } else if current == u64::MAX {
+        Some(0)
+    } else {
+        Some(current + 1)
+    }
 }
 
 fn apply_patch(
@@ -692,6 +736,156 @@ mod tests {
         assert_eq!(failed.state(), RunState::Failed);
         assert!(!failed.resources_held());
         assert!(failed.resume().is_err());
+    }
+
+    #[test]
+    fn r1_cross_session_old_callback_must_be_rejected() {
+        let mut old = TrainingSession::new(config(), MockWorker::default()).unwrap();
+        old.start().unwrap();
+        let old_task = old.dispatch_step().unwrap();
+        old.stop().unwrap();
+
+        let mut new = TrainingSession::new(config(), MockWorker::default()).unwrap();
+        new.start().unwrap();
+        let new_task = new.dispatch_step().unwrap();
+        assert_ne!(old_task, new_task);
+        assert_ne!(old_task.session_id(), new_task.session_id());
+        assert_eq!(old_task.step(), new_task.step());
+        assert_eq!(old_task.config(), new_task.config());
+        assert_eq!(
+            new.complete_step(old_task, Ok(StepOutcome::empty())),
+            Err(SessionError::StaleTask)
+        );
+        assert_eq!(new.state(), RunState::Running);
+        assert_eq!(new.completed_steps(), 0);
+        assert_eq!(new.config(), config());
+        assert_eq!(new.pending_config(), None);
+        assert!(new.task_slot_occupied());
+        assert!(new.resources_held());
+        assert_eq!(
+            new.complete_step(new_task, Ok(StepOutcome::empty()))
+                .unwrap()
+                .step,
+            1
+        );
+        assert_eq!(new.state(), RunState::Running);
+    }
+
+    #[test]
+    fn cross_session_callbacks_are_rejected_after_every_terminal_path() {
+        for terminal in [
+            RunState::Stopped,
+            RunState::Cancelled,
+            RunState::Failed,
+            RunState::Completed,
+        ] {
+            let terminal_config = TrainingConfig {
+                max_steps: 1,
+                ..config()
+            };
+            let mut old = TrainingSession::new(terminal_config, MockWorker::default()).unwrap();
+            old.start().unwrap();
+            let old_task = old.dispatch_step().unwrap();
+            match terminal {
+                RunState::Stopped => old.stop().unwrap(),
+                RunState::Cancelled => old.cancel().unwrap(),
+                RunState::Failed => assert_eq!(
+                    old.complete_step(
+                        old_task,
+                        Err(TrainingFailure::Message("old failure".into()))
+                    ),
+                    Err(SessionError::StepFailed(TrainingFailure::Message(
+                        "old failure".into()
+                    )))
+                ),
+                RunState::Completed => {
+                    assert_eq!(
+                        old.complete_step(old_task, Ok(StepOutcome::empty()))
+                            .unwrap()
+                            .step,
+                        1
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(old.state(), terminal);
+            assert!(!old.resources_held());
+            assert!(!old.task_slot_occupied());
+
+            let mut new = TrainingSession::new(terminal_config, MockWorker::default()).unwrap();
+            new.start().unwrap();
+            let new_task = new.dispatch_step().unwrap();
+            assert_ne!(old_task.session_id(), new_task.session_id());
+            assert_eq!(old_task.step(), new_task.step());
+            assert_eq!(old_task.config(), new_task.config());
+
+            let current = new.config();
+            let pending = TrainingConfig {
+                rates: LearningRates {
+                    position: 0.5,
+                    ..current.rates
+                },
+                ..current
+            };
+            new.update(ConfigPatch::new().with_tunable(TunableField::PositionRate, 0.5))
+                .unwrap();
+            assert_eq!(new.config(), current);
+            assert_eq!(new.pending_config(), Some(pending));
+
+            for result in [
+                Ok(StepOutcome::empty()),
+                Err(TrainingFailure::Message("late old callback".into())),
+            ] {
+                assert_eq!(
+                    new.complete_step(old_task, result),
+                    Err(SessionError::StaleTask)
+                );
+                assert_eq!(new.state(), RunState::Running);
+                assert_eq!(new.completed_steps(), 0);
+                assert_eq!(new.config(), current);
+                assert_eq!(new.pending_config(), Some(pending));
+                assert_eq!(new.in_flight, Some(new_task));
+                assert!(new.task_slot_occupied());
+                assert!(new.resources_held());
+            }
+
+            let record = new
+                .complete_step(new_task, Ok(StepOutcome::empty()))
+                .unwrap();
+            assert_eq!(record.step, 1);
+            assert_eq!(record.config, current);
+            assert_eq!(new.state(), RunState::Completed);
+            assert_eq!(new.completed_steps(), 1);
+            assert_eq!(new.config(), pending);
+            assert_eq!(new.pending_config(), None);
+            assert!(!new.task_slot_occupied());
+            assert!(!new.resources_held());
+        }
+    }
+
+    #[test]
+    fn session_identity_allocation_is_monotonic_and_exhausts_without_wrap() {
+        assert_eq!(next_session_id(0), None);
+        assert_eq!(next_session_id(1), Some(2));
+        assert_eq!(next_session_id(u64::MAX - 1), Some(u64::MAX));
+        assert_eq!(next_session_id(u64::MAX), Some(0));
+        assert_eq!(next_session_id(next_session_id(u64::MAX).unwrap()), None);
+    }
+
+    #[test]
+    fn concurrent_session_creation_allocates_unique_ids() {
+        let mut joins = Vec::new();
+        for _ in 0..32 {
+            joins.push(std::thread::spawn(|| {
+                TrainingSession::new(config(), ()).unwrap().session_id()
+            }));
+        }
+        let mut ids = joins
+            .into_iter()
+            .map(|join| join.join().unwrap())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
