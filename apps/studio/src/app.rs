@@ -504,26 +504,29 @@ impl eframe::App for Studio {
                 self.controls.cancel();
                 request
             };
-            let (frame, displayed) = match self.viewport.update(&self.viewer, &self.brush, request)
-            {
-                Ok(Some(sample)) => {
-                    if sample.1 != request {
-                        ui.ctx().request_repaint();
+            let (frame, displayed) =
+                match self
+                    .viewport
+                    .update(&self.viewer, &self.brush, request.clone())
+                {
+                    Ok(Some(sample)) => {
+                        if sample.1 != request {
+                            ui.ctx().request_repaint();
+                        }
+                        sample
                     }
-                    sample
-                }
-                Ok(None) => {
-                    ui.ctx().request_repaint();
-                    return;
-                }
-                Err(e) => {
-                    ui.label(e.to_string());
-                    return;
-                }
-            };
+                    Ok(None) => {
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+                    Err(e) => {
+                        ui.label(e.to_string());
+                        return;
+                    }
+                };
             #[cfg(test)]
             {
-                self.sampled_request = Some(displayed);
+                self.sampled_request = Some(displayed.clone());
                 self.sampled = Some((rect, frame.id(), frame.generation(), frame.slot()));
             }
             let image = pensieve_ui::native_viewport(&frame, current);
@@ -734,7 +737,7 @@ impl Viewport {
         // The scheduler owns the producer slot. A completion only frees the
         // exact camera sequence that was submitted, so an old callback cannot
         // unlock or overwrite a newer request.
-        if let (Some(last_id), Some(pose)) = (self.last_id, self.last)
+        if let (Some(last_id), Some(pose)) = (self.last_id, self.last.clone())
             && self.frames.ready() == Some(last_id)
         {
             let completed = Work::Render {
@@ -750,20 +753,23 @@ impl Viewport {
             let Some(frame) = self.frames.take(Some(last_id)) else {
                 return Ok(None);
             };
-            self.shown_request = self.last;
+            self.shown_request = self.last.clone();
             self.shown = Some(Arc::new(frame));
         }
         let queued = self
             .scheduler
             .pending_camera()
             .is_some_and(|(_, pose)| *pose == request);
-        if self.last != Some(request) && !queued {
+        if self.last != Some(request.clone()) && !queued {
             let id = self.id.checked_add(1).ok_or("frame overflow")?;
-            self.scheduler.request_camera(id, request);
+            self.scheduler.request_camera(id, request.clone());
         }
         if let Some(Work::Render { sequence, pose }) = self.scheduler.dispatch_boundary() {
-            let work = Work::Render { sequence, pose };
-            if let Err(error) = brush.render(gpu, &mut self.frames, sequence, pose) {
+            let work = Work::Render {
+                sequence,
+                pose: pose.clone(),
+            };
+            if let Err(error) = brush.render(gpu, &mut self.frames, sequence, pose.clone()) {
                 self.scheduler.complete(&work, false);
                 self.id = sequence;
                 return Err(error);
@@ -783,7 +789,7 @@ impl Viewport {
         Ok(self
             .shown
             .clone()
-            .zip(self.shown_request)
+            .zip(self.shown_request.clone())
             .filter(|(_, shown_request)| *shown_request == request))
     }
 }

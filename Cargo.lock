@@ -5806,6 +5806,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "pensieve-application",
  "pensieve-core",
+ "pensieve-editor",
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-io",
@@ -5840,7 +5841,11 @@ version = "0.1.0"
 name = "pensieve-editor"
 version = "0.1.0"
 dependencies = [
+ "pensieve-engine",
+ "pensieve-scene",
  "pensieve-viewport",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,104 @@
+use crate::{AssetId, AssetPoints, PointError, PointSnapshot, PointVersion, StablePointId};
+use pensieve_engine::PackedGaussians;
+use std::sync::Arc;
+
+impl PointSnapshot {
+    /// A detached snapshot has public fields. Check the complete published
+    /// state, including signed zero and NaN payloads, before trusting its key.
+    pub fn matches(&self, points: &AssetPoints) -> bool {
+        let a = &self.parameters;
+        let b = points.parameters();
+        self.version == points.version()
+            && self.last_issued == points.last_issued()
+            && self.ids.len() == b.len()
+            && self
+                .ids
+                .iter()
+                .enumerate()
+                .all(|(i, id)| points.point_at(self.version, i).is_ok_and(|p| p.id == *id))
+            && self.parents == points.parents()
+            && self.attributes == points.attributes()
+            && &self.masks == points.masks()
+            && a.sh_count() == b.sh_count()
+            && [
+                (a.transforms(), b.transforms()),
+                (a.sh(), b.sh()),
+                (a.opacity_logits(), b.opacity_logits()),
+            ]
+            .into_iter()
+            .all(|(x, y)| {
+                x.iter()
+                    .map(|v| v.to_bits())
+                    .eq(y.iter().map(|v| v.to_bits()))
+            })
+    }
+}
+
+/// A stack changes parameters only. Stable IDs and editing side tables are
+/// shared with the immutable source observation. Bypass has no override.
+#[derive(Clone, Debug)]
+pub struct EvaluatedScene {
+    source: Arc<PointSnapshot>,
+    stack_version: u64,
+    evaluated: Option<Arc<PackedGaussians>>,
+}
+
+impl EvaluatedScene {
+    pub fn new(
+        source: Arc<PointSnapshot>,
+        stack_version: u64,
+        evaluated: Option<Arc<PackedGaussians>>,
+    ) -> Result<Self, PointError> {
+        if source.ids.len() != source.parameters.len()
+            || evaluated.as_ref().is_some_and(|p| {
+                p.len() != source.ids.len() || p.sh_count() != source.parameters.sh_count()
+            })
+        {
+            return Err(PointError::LengthMismatch);
+        }
+        Ok(Self {
+            source,
+            stack_version,
+            evaluated,
+        })
+    }
+
+    pub fn asset(&self) -> AssetId {
+        self.source.version.asset
+    }
+    pub fn source_version(&self) -> PointVersion {
+        self.source.version
+    }
+    pub fn snapshot_version(&self) -> PointVersion {
+        self.source.version
+    }
+    pub fn stack_version(&self) -> u64 {
+        self.stack_version
+    }
+    pub fn ids(&self) -> &[StablePointId] {
+        &self.source.ids
+    }
+    pub fn parameters(&self) -> &PackedGaussians {
+        self.evaluated.as_deref().unwrap_or(&self.source.parameters)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.parameters().is_empty()
+    }
+    pub fn is_bypassed(&self) -> bool {
+        self.evaluated.is_none()
+    }
+    pub fn matches_source(&self, points: &AssetPoints) -> bool {
+        self.source.matches(points)
+    }
+
+    /// Exact renderer storage bytes in transform, SH, opacity order.
+    pub fn parameter_bytes(&self) -> Vec<u8> {
+        let p = self.parameters();
+        p.transforms()
+            .iter()
+            .chain(p.sh())
+            .chain(p.opacity_logits())
+            .flat_map(|v| v.to_ne_bytes())
+            .collect()
+    }
+}

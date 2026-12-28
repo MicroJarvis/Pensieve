@@ -3,7 +3,9 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use pensieve_gpu::{AssetError, Gpu};
-use pensieve_scene::{GraphError, ObjectId, PointVersion, Project, SceneId, SceneNode};
+use pensieve_scene::{
+    EvaluatedScene, GraphError, ObjectId, PointVersion, Project, SceneId, SceneNode,
+};
 pub use pensieve_scene::{NodeKind, SceneNodeId};
 use pensieve_viewport::ModelRequest;
 
@@ -238,6 +240,14 @@ impl Viewer {
             parent = project.nodes().get(&group)?.parent;
         }
         Some(request)
+    }
+
+    pub fn request_with_evaluated(
+        &self,
+        size: [u32; 2],
+        evaluated: Arc<EvaluatedScene>,
+    ) -> Option<ModelRequest> {
+        self.request(size)?.with_evaluated(evaluated).ok()
     }
 }
 

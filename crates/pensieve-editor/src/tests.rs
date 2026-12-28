@@ -1,0 +1,331 @@
+use super::*;
+use ModifierError::*;
+use pensieve_scene::AssetId;
+
+fn points() -> AssetPoints {
+    let p = PackedGaussians::from_parts(
+        2,
+        1,
+        vec![
+            1., -0., 3., 1., 0., 0., 0., -1., -2., -3., -2., 5., 4., 0., 1., 0., 0., -4., -5., -6.,
+        ],
+        vec![1., -0., 3., 4., 5., 6.],
+        vec![-0., -2.],
+    )
+    .unwrap();
+    AssetPoints::fresh(AssetId(151), p).unwrap()
+}
+fn bytes(p: &PackedGaussians) -> Vec<u8> {
+    let (t, s, o) = p.clone().into_parts();
+    t.into_iter()
+        .chain(s)
+        .chain(o)
+        .flat_map(f32::to_ne_bytes)
+        .collect()
+}
+const A: ModifierId = ModifierId(1);
+const B: ModifierId = ModifierId(2);
+const C: ModifierId = ModifierId(3);
+const OFFSET: [f32; 3] = [1., -2., 4.];
+const SCALE: [f32; 3] = [2., 4., 0.5];
+fn translate(id: ModifierId) -> ModifierNode {
+    ModifierNode::new(id, Modifier::translate(OFFSET).unwrap())
+}
+fn stack(p: &AssetPoints) -> ModifierEvaluator {
+    let mut s = ModifierEvaluator::new(p);
+    s.add(translate(A)).unwrap();
+    s.add(ModifierNode::new(B, Modifier::scale(SCALE).unwrap()))
+        .unwrap();
+    s
+}
+
+// Check the live and history copies around every successful evaluation.
+fn evaluate(
+    s: &mut ModifierEvaluator,
+    p: &AssetPoints,
+    reused: usize,
+    computed: usize,
+) -> EvaluatedScene {
+    let original = p.snapshot_at(p.version()).unwrap();
+    let raw = bytes(&original.parameters);
+    let result = s.evaluate(p).unwrap();
+    assert!(original.matches(p));
+    assert_eq!(bytes(p.parameters()), raw);
+    assert_eq!(
+        bytes(&p.snapshot_at(original.version).unwrap().parameters),
+        raw
+    );
+    assert_eq!(result.ids(), original.ids());
+    assert_eq!(result.source_version(), original.version);
+    assert_eq!(result.snapshot_version(), original.version);
+    assert_eq!(result.stack_version(), s.stack_version());
+    assert_eq!(
+        s.cache_stats(),
+        CacheStats {
+            reused_nodes: reused,
+            recomputed_nodes: computed,
+            invalidated_from: (computed != 0).then_some(reused)
+        }
+    );
+    if result.is_bypassed() {
+        assert_eq!(result.parameter_bytes(), raw);
+    }
+    result
+}
+
+#[test]
+fn noncommuting_orders_match_independent_row_formulas() {
+    let p = points();
+    let original = p.snapshot_at(p.version()).unwrap();
+    let mut s = stack(&p);
+    let ab = evaluate(&mut s, &p, 0, 2);
+    s.reorder_at(1, 0).unwrap();
+    let ba = evaluate(&mut s, &p, 0, 2);
+    let mut expected_ab = original.parameters.clone();
+    let mut expected_ba = original.parameters.clone();
+    for (i, row) in original
+        .parameters
+        .transforms()
+        .as_chunks::<10>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        for c in 0..3 {
+            let j = i * 10 + c;
+            expected_ab.transforms_mut()[j] = (row[c] + OFFSET[c]) * SCALE[c];
+            expected_ba.transforms_mut()[j] = row[c] * SCALE[c] + OFFSET[c];
+            let log_scale = row[7 + c] + SCALE[c].ln();
+            expected_ab.transforms_mut()[j + 7] = log_scale;
+            expected_ba.transforms_mut()[j + 7] = log_scale;
+        }
+    }
+    assert_eq!(ab.parameter_bytes(), bytes(&expected_ab));
+    assert_eq!(ba.parameter_bytes(), bytes(&expected_ba));
+    assert_ne!(ab.parameter_bytes(), ba.parameter_bytes());
+    assert!(original.matches(&p));
+}
+
+#[test]
+fn suffix_invalidation_and_shared_prefix() {
+    let p = points();
+    let mut s = stack(&p);
+    evaluate(&mut s, &p, 0, 2);
+    let first = s.cache[0].clone().unwrap();
+    s.add(translate(C)).unwrap();
+    evaluate(&mut s, &p, 2, 1);
+    s.set_modifier(B, Modifier::scale([3.; 3]).unwrap())
+        .unwrap();
+    let changed = evaluate(&mut s, &p, 1, 2);
+    assert_eq!(changed.parameters().transforms()[0], 7.);
+    s.set_scope(B, ModifierScope::ids([StablePointId(2)]))
+        .unwrap();
+    assert_eq!(evaluate(&mut s, &p, 1, 2).parameters().transforms()[0], 3.);
+    s.reorder_at(1, 2).unwrap();
+    evaluate(&mut s, &p, 1, 2);
+    s.reorder(B, 1).unwrap();
+    evaluate(&mut s, &p, 1, 2);
+    s.set_enabled_at(1, false).unwrap();
+    evaluate(&mut s, &p, 1, 2);
+    assert!(Arc::ptr_eq(&first, s.cache[1].as_ref().unwrap()));
+    s.remove(B).unwrap();
+    evaluate(&mut s, &p, 1, 1);
+    assert!(Arc::ptr_eq(&first, s.cache[0].as_ref().unwrap()));
+    evaluate(&mut s, &p, 2, 0);
+}
+
+#[test]
+fn empty_stack_global_switch_individual_bypass_and_clear_are_bit_exact() {
+    let p = points();
+    let original = p.snapshot_at(p.version()).unwrap();
+    let mut s = ModifierEvaluator::new(&p);
+    assert!(evaluate(&mut s, &p, 0, 0).is_bypassed());
+    s.add(translate(A)).unwrap();
+    s.add(translate(B)).unwrap();
+    s.set_enabled(A, false).unwrap();
+    let nodes = s.nodes().to_vec();
+    let active = evaluate(&mut s, &p, 0, 2);
+    assert_ne!(active.parameter_bytes(), bytes(p.parameters()));
+    s.set_stack_enabled(false).unwrap();
+    assert!(evaluate(&mut s, &p, 0, 0).is_bypassed());
+    s.set_stack_enabled(true).unwrap();
+    assert_eq!(s.nodes(), nodes);
+    assert_eq!(
+        evaluate(&mut s, &p, 2, 0).parameter_bytes(),
+        active.parameter_bytes()
+    );
+    s.set_enabled(B, false).unwrap();
+    assert!(evaluate(&mut s, &p, 1, 1).is_bypassed());
+    s.set_enabled(A, true).unwrap();
+    assert!(!evaluate(&mut s, &p, 0, 2).is_bypassed());
+    s.clear().unwrap();
+    assert!(evaluate(&mut s, &p, 0, 0).is_bypassed());
+    assert!(original.matches(&p));
+}
+
+#[test]
+fn live_evaluation_automatically_rebuilds_but_edit_locks_reject_advances() {
+    let mut p = points();
+    let mut live = stack(&p);
+    let old = evaluate(&mut live, &p, 0, 2);
+    let original = p.snapshot_at(p.version()).unwrap();
+    let mut pinned = ModifierEvaluator::from_snapshot(original.clone());
+    pinned.add(translate(A)).unwrap();
+    evaluate(&mut pinned, &p, 0, 1);
+    let mut modified = original.clone();
+    modified.parameters.transforms_mut()[1] = 0.; // same numeric value, different bits
+    assert_eq!(
+        ModifierEvaluator::from_snapshot(modified)
+            .evaluate(&p)
+            .unwrap_err(),
+        InvalidSnapshot
+    );
+    let mut next = original.parameters.clone();
+    next.transforms_mut()[0] = 11.;
+    p.replace_parameters(p.version(), next).unwrap();
+    let updated = evaluate(&mut live, &p, 0, 2);
+    assert_eq!(updated.parameters().transforms()[0], 24.);
+    assert_eq!(updated.stack_version(), old.stack_version());
+    assert!(!old.matches_source(&p));
+    assert_eq!(
+        bytes(&p.snapshot_at(original.version).unwrap().parameters),
+        bytes(&original.parameters)
+    );
+    assert!(matches!(pinned.evaluate(&p), Err(SourceChanged { .. })));
+    assert!(matches!(
+        live.evaluate(&points()),
+        Err(SourceChanged { .. })
+    ));
+    let other = AssetPoints::fresh(AssetId(999), original.parameters).unwrap();
+    assert!(matches!(live.evaluate(&other), Err(SourceChanged { .. })));
+    assert_eq!(
+        evaluate(&mut live, &p, 2, 0).parameter_bytes(),
+        updated.parameter_bytes()
+    );
+    eprintln!(
+        "live auto advance {:?} -> {:?} reused=0 recomputed=2 x=24 stale/locked/wrong-asset=rejected",
+        old.source_version(),
+        updated.source_version()
+    );
+}
+
+#[test]
+fn masks_and_stable_ids_follow_rows_and_retirement_invalidates_all() {
+    let mut p = points();
+    let point = p.point_at(p.version(), 0).unwrap();
+    let mut s = ModifierEvaluator::new(&p);
+    s.add(translate(A)).unwrap();
+    s.set_scope(A, ModifierScope::Mask(ModifierMask::Selection))
+        .unwrap();
+    assert_eq!(
+        evaluate(&mut s, &p, 0, 1).parameter_bytes(),
+        bytes(p.parameters())
+    );
+    p.set_mask(point, Mask::Selection, true).unwrap();
+    let mut expected = p.parameters().clone();
+    expected.transforms_mut()[..3].copy_from_slice(&[2., -2., 7.]);
+    assert_eq!(
+        evaluate(&mut s, &p, 0, 1).parameter_bytes(),
+        bytes(&expected)
+    );
+    s.set_scope(A, ModifierScope::ids([point.id])).unwrap();
+    assert_eq!(
+        evaluate(&mut s, &p, 0, 1).parameter_bytes(),
+        bytes(&expected)
+    );
+    p.swap(p.version(), 0, 1).unwrap();
+    expected.swap(0, 1).unwrap();
+    assert_eq!(
+        evaluate(&mut s, &p, 0, 1).parameter_bytes(),
+        bytes(&expected)
+    );
+    s.add(translate(B)).unwrap();
+    s.reorder(B, 0).unwrap();
+    let before = evaluate(&mut s, &p, 0, 2);
+    p.compact(p.version(), &[0]).unwrap();
+    let snapshot = p.snapshot_at(p.version()).unwrap();
+    assert_eq!(s.evaluate(&p).unwrap_err(), UnknownPoint(point.id));
+    assert!(!before.matches_source(&p));
+    assert!(s.cache.is_empty());
+    assert_eq!(s.source_version(), p.version());
+    assert!(snapshot.matches(&p));
+    s.set_scope(A, ModifierScope::All).unwrap();
+    assert_eq!(evaluate(&mut s, &p, 0, 2).parameters().transforms()[0], 0.);
+}
+
+#[test]
+fn invalid_indices_ids_and_deserialized_parameters_leave_cache_intact() {
+    let p = points();
+    let mut s = stack(&p);
+    s.set_scope(B, ModifierScope::ids([StablePointId(1)]))
+        .unwrap();
+    let before = evaluate(&mut s, &p, 0, 2);
+    let encoded = serde_json::to_vec(s.nodes()).unwrap();
+    let nodes: Vec<ModifierNode> = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(s.nodes(), nodes);
+    let bad: Modifier = serde_json::from_str(r#"{"Scale":{"factor":[1,0,1]}}"#).unwrap();
+    assert_eq!(s.set_modifier(B, bad.clone()), Err(InvalidScale));
+    assert_eq!(s.add(ModifierNode::new(C, bad)), Err(InvalidScale));
+    assert_eq!(Modifier::translate([f32::NAN; 3]), Err(NonFiniteParameter));
+    for v in [-1., 0., f32::INFINITY, f32::NAN, 1_000_001.] {
+        assert_eq!(Modifier::scale([v; 3]), Err(InvalidScale));
+    }
+    assert_eq!(s.add(translate(A)), Err(DuplicateId(A)));
+    assert_eq!(s.set_enabled_at(2, true), Err(InvalidIndex(2)));
+    assert_eq!(s.reorder_at(2, 0), Err(InvalidIndex(2)));
+    assert_eq!(s.reorder_at(0, 2), Err(InvalidIndex(2)));
+    assert_eq!(s.set_enabled(C, false), Err(UnknownModifier(C)));
+    assert_eq!(s.reorder(C, 0), Err(UnknownModifier(C)));
+    assert_eq!(s.remove(C), Err(UnknownModifier(C)));
+    for id in [StablePointId(0), StablePointId(999)] {
+        assert_eq!(
+            s.set_scope(A, ModifierScope::ids([id])),
+            Err(UnknownPoint(id))
+        );
+    }
+    assert_eq!(s.nodes(), nodes);
+    assert_eq!(s.stack_version(), before.stack_version());
+    assert_eq!(
+        evaluate(&mut s, &p, 2, 0).parameter_bytes(),
+        before.parameter_bytes()
+    );
+}
+
+#[test]
+fn failed_suffix_does_not_publish_partial_outputs() {
+    let p = points();
+    let original = p.snapshot_at(p.version()).unwrap();
+    let mut s = ModifierEvaluator::new(&p);
+    s.add(translate(A)).unwrap();
+    evaluate(&mut s, &p, 0, 1);
+    s.add(ModifierNode::new(
+        B,
+        Modifier::translate([f32::MAX; 3]).unwrap(),
+    ))
+    .unwrap();
+    s.add(ModifierNode::new(C, Modifier::scale(SCALE).unwrap()))
+        .unwrap();
+    assert_eq!(s.evaluate(&p).unwrap_err(), EvaluationFailed);
+    assert_eq!(s.cache.len(), 1);
+    assert!(original.matches(&p));
+    s.set_enabled(C, false).unwrap();
+    evaluate(&mut s, &p, 1, 2);
+}
+
+#[test]
+fn empty_asset_supports_evaluation_and_rejects_nonempty_scope() {
+    let p = AssetPoints::fresh(
+        AssetId(152),
+        PackedGaussians::from_parts(0, 1, vec![], vec![], vec![]).unwrap(),
+    )
+    .unwrap();
+    let mut s = stack(&p);
+    assert!(evaluate(&mut s, &p, 0, 2).is_empty());
+    let id = StablePointId(1);
+    assert_eq!(
+        s.set_scope(A, ModifierScope::ids([id])),
+        Err(UnknownPoint(id))
+    );
+    s.clear().unwrap();
+    assert!(evaluate(&mut s, &p, 0, 0).is_empty());
+}

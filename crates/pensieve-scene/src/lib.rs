@@ -33,11 +33,13 @@
 use std::collections::BTreeMap;
 
 pub mod camera;
+mod evaluated;
 pub mod reconstruction;
 use camera::Camera;
 mod instance;
 mod masks;
 mod points;
+pub use evaluated::EvaluatedScene;
 pub use instance::{InstanceState, LocalTransform};
 pub use masks::{EditMasks, Mask, MaskError};
 pub use pensieve_core::{AnimationId, AssetId, DatasetId, SceneId, SceneNodeId, TrainingRunId};

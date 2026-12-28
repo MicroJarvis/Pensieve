@@ -520,7 +520,7 @@ fn offscreen(mode: &str) -> eframe::Result {
             let pixels = read(&h, &texture, rect, screen.ppp, true, false, reverse);
             if mode == "reference" && matches!(step, 1 | 3) {
                 // Read the actual composed viewport after Studio handles drag/Home.
-                let request = native.app.sampled_request.unwrap();
+                let request = native.app.sampled_request.clone().unwrap();
                 let mut expected = pensieve_viewport::Navigation::default();
                 let yaw = if reverse { 180 } else { 0 };
                 expected.orbit(f64::from(yaw).to_radians(), 0.);

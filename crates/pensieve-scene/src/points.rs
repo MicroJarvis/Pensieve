@@ -5,7 +5,7 @@ use pensieve_engine::{LayoutError, PackedGaussians};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct StablePointId(pub u64);
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +61,18 @@ pub struct PointSnapshot {
     pub attributes: Vec<PointAttributes>,
     pub masks: EditMasks,
     pub parameters: PackedGaussians,
+}
+
+impl PointSnapshot {
+    pub fn ids(&self) -> &[StablePointId] {
+        &self.ids
+    }
+    pub fn masks(&self) -> &EditMasks {
+        &self.masks
+    }
+    pub fn parameters(&self) -> &PackedGaussians {
+        &self.parameters
+    }
 }
 
 /// Row correspondence between two published versions.

@@ -167,13 +167,13 @@ pub(super) fn replay(
         let completed = studio.completed();
         assert!(completed > before);
         let (rect, frame_id, _, _) = studio.sampled.unwrap();
-        let request = studio.sampled_request.unwrap();
+        let request = studio.sampled_request.clone().unwrap();
         assert_eq!(request.size(), [600, 480]);
-        if last_request != Some(request) {
+        if last_request != Some(request.clone()) {
             last_frame += 1;
         }
         assert_eq!(frame_id, last_frame);
-        last_request = Some(request);
+        last_request = Some(request.clone());
         let viewer = &studio.viewer;
         let scene = viewer.project().unwrap();
         let selected = viewer.selected().unwrap();

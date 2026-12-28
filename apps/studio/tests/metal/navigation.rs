@@ -40,7 +40,7 @@ pub(super) fn replay(
             }
 
             let (rect, id, _, _) = native.app.sampled.expect("completed camera");
-            let request = native.app.sampled_request.unwrap();
+            let request = native.app.sampled_request.clone().unwrap();
             assert_eq!(request.size(), [480 * scale, 240 * scale]);
             let view = request
                 .navigation()

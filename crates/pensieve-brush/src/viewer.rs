@@ -106,6 +106,33 @@ impl BrushViewer {
     ) -> Result<CommandBuffer, Failure> {
         if let Some(asset) = request.asset() {
             gpu.encode_asset(asset, |model: &Model| {
+                if let Some(scene) = request.evaluated() {
+                    let store = gpu.asset_store();
+                    let host = store.get(asset).ok_or("missing asset")?;
+                    if !scene.matches_source(host.points()) {
+                        return Err("evaluated scene source is stale".into());
+                    }
+                    if !scene.is_bypassed() {
+                        // Never write into a resident asset, even for one frame.
+                        // The transient model owns its projections and depth order too.
+                        let p = scene.parameters();
+                        let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
+                        let charge = gpu.ledger().reserve(bytes * 2)?.commit(); // parameters + staging
+                        let _order = store.cpu_ledger().reserve(model.n as u64 * 4)?;
+                        let max = image.device().limits().max_storage_buffer_binding_size;
+                        let preview = Model::new(&self.device, model.n, model.k, max)?;
+                        preview.finish(p)?;
+                        let fields = [p.transforms(), p.sh(), p.opacity_logits()];
+                        preview.write(
+                            gpu.handles(),
+                            0,
+                            fields.map(brush_cube::bytemuck::cast_slice),
+                        )?;
+                        let command = preview.encode(&self.device, request, image, gpu)?;
+                        command.on_submitted_work_done(move || drop((preview, charge)));
+                        return Ok(command);
+                    }
+                }
                 model.encode(&self.device, request, image, gpu)
             })
         } else {
@@ -299,7 +326,10 @@ impl Model {
             let host = store
                 .get(request.asset().ok_or("hidden asset")?)
                 .ok_or("missing asset")?;
-            let rows = host.points().parameters().transforms().as_chunks::<10>().0;
+            let parameters = request
+                .evaluated()
+                .map_or_else(|| host.points().parameters(), |scene| scene.parameters());
+            let rows = parameters.transforms().as_chunks::<10>().0;
             let _scratch = store.cpu_ledger().reserve(self.n as u64 * 4)?;
             let z = axial_depth(scene);
             let depth = |id: u32| z(&rows[id as usize]);
