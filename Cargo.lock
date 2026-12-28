@@ -5841,6 +5841,7 @@ version = "0.1.0"
 name = "pensieve-editor"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "pensieve-engine",
  "pensieve-scene",
  "serde",
@@ -5949,6 +5950,8 @@ name = "pensieve-viewport"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "pensieve-editor",
+ "pensieve-engine",
  "pensieve-gpu",
  "pensieve-scene",
  "wgpu",

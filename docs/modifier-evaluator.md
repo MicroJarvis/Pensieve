@@ -42,3 +42,68 @@ for profile in '' '--release'; do
   cargo test -p pensieve-brush --lib --offline --locked $profile -- --exact display::modifiers::evaluated_viewport --nocapture || exit 1
 done
 ```
+
+## P3-E3-S2 Transform
+
+Give each instance its own evaluator, even for shared assets. A node such as
+
+~~~json
+{"Transform":{"translation":[0.25,-0.5,1.25],"rotation_xyzw":[0.2,0.4,0.4,0.8],"scale":[2,0.5,1.5]}}
+~~~
+
+operates on the preceding node's output in asset space. With column vectors,
+the pivot is the asset origin, the order is T R S and the center becomes
+R diag(scale) p + translation. The legacy Translate and Scale nodes keep their
+original storage semantics. Transform preserves every SH coefficient (including
+SH0) and opacity logit bit for bit. Higher-order viewing lobes stay in the
+original basis. Appearance rotation and baking are outside this preview.
+
+Transform uses Hamilton XYZW like LocalTransform. Serde, add and set_modifier
+require finite parameters, absolute translation up to 1e6 scene units, each
+scale in [1e-6, 1e6] and squared quaternion norm within 1e-6 of unity. The
+rotation matrix constructor checks RᵀR and det R against I and +1 with absolute
+tolerance 1e-6, then converts to XYZW. Matrices with scale or shear have no
+wire representation. A half turn with two negative diagonal entries is valid.
+
+Packed WXYZ source quaternions can be non-unit. Evaluation normalizes finite
+nonzero inputs in f64. Log radii must encode finite positive normal FP32
+radii before and after storage. Invalid rows, overflow or failure to converge
+abort the candidate. For uniform scaling keep the source axis order, rotate
+and add log(scale). Otherwise let Q be the input frame and r the exponential
+of the stored log radii. Orthogonalize the columns of F = diag(scale) Q diag(r)
+by one-sided Jacobi SVD in f64. Right plane rotations preserve F Fᵀ. Column
+lengths give the new radii, normalized columns rotated by R give the axes of
+R F Fᵀ Rᵀ. Descending lengths, fixed sweep order, stable ties, a final handedness
+correction and nonnegative quaternion W give reproducible output. At repeated
+or nearly repeated eigenvalues individual directions may vary within the
+cluster. Compare the full covariance and radii there.
+
+### Viewport interaction
+
+Use pensieve_viewport::gizmo::Handle::geometry for the selected tool's segment
+or ring. Pass pointer-down and motion through Frustum::ray in the asset frame.
+Drag::begin binds a Transform node by ID. Drag::update returns an EvaluatedScene
+for ModelRequest::with_evaluated. Drop the drag on release. Translation uses
+closest approach along asset axes, rotation uses the signed angle in the ring
+plane around the translated pivot, and scale uses the signed ratio along a
+rotated local axis or the local XY diagonal. Updates use the initial pointer
+and node values. Ambiguous rays, invalid edits and failed evaluations leave the
+last accepted stack intact. The host supplies handle selection and drawing.
+The tests run without a window or overlays.
+
+~~~sh
+for profile in '' '--release'; do
+  cargo test -p pensieve-editor --lib --offline --locked $profile tests::transform:: -- --nocapture || exit 1
+  cargo test -p pensieve-viewport --lib --offline --locked $profile gizmo::tests:: -- --nocapture || exit 1
+  cargo test -p pensieve-brush --lib --offline --locked $profile -- --exact display::modifiers::transform::gizmo_metal --nocapture || exit 1
+done
+~~~
+
+The editor oracle expands Hamilton products, applies a literal affine matrix
+and solves the symmetric characteristic cubic independently. Axis errors use
+the sine of the angle, independent of sign. The Metal capture variable above
+also saves source bytes and 24 pairs of .bin and .rgba files for the edited
+instance, a shared-source control and a distinct-asset control. Compare each
+frame with that instance's unmounted frame. Every pixel and all four channels
+must match on bypass, clear and both controls. Each drag must change the
+nonempty edited frame, and re-enabling must reproduce the last active frame.

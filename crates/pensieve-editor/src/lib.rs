@@ -2,6 +2,9 @@
 //! snapshots. The evaluator owns no source asset memory and never mutates the
 //! `AssetPoints` supplied to it.
 
+mod transform;
+pub use transform::Transform;
+
 use pensieve_engine::PackedGaussians;
 use pensieve_scene::{
     AssetPoints, EvaluatedScene, Mask, PointSnapshot, PointVersion, StablePointId,
@@ -72,6 +75,7 @@ impl ModifierScope {
 pub enum Modifier {
     Translate { offset: [f32; 3] },
     Scale { factor: [f32; 3] },
+    Transform(Transform),
 }
 
 impl Modifier {
@@ -88,6 +92,7 @@ impl Modifier {
 
     pub fn validate(&self) -> Result<(), ModifierError> {
         match self {
+            Self::Transform(value) => value.validate(),
             Self::Translate { offset } if offset.iter().all(|v| v.is_finite()) => Ok(()),
             Self::Scale { factor }
                 if factor
@@ -107,6 +112,7 @@ impl Modifier {
             .get_mut(row * 10..row * 10 + 10)
             .ok_or(ModifierError::InvalidIndex(row))?;
         match self {
+            Self::Transform(value) => value.apply(transform)?,
             Self::Translate { offset } => {
                 for (dst, delta) in transform[..3].iter_mut().zip(offset) {
                     *dst += *delta;
@@ -173,6 +179,11 @@ pub enum ModifierError {
     UnknownPoint(StablePointId),
     NonFiniteParameter,
     InvalidScale,
+    InvalidTranslation,
+    InvalidRotation,
+    InvalidRotationMatrix,
+    InvalidGaussian,
+    DecompositionFailed,
     EvaluationFailed,
     VersionExhausted,
     InvalidSnapshot,

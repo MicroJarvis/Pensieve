@@ -1,6 +1,7 @@
 //! Projection and picking in physical pixels. See docs/camera.md.
 
 mod frames;
+pub mod gizmo;
 pub mod live;
 pub use frames::{DoubleBuffer, ReadFrame};
 mod image;
