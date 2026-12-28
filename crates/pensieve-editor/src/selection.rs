@@ -1,5 +1,6 @@
 //! One selection per instance. Only a scheduler-issued LockedInstance can
 //! publish changes. Its shared borrow excludes release, preview and commit.
+use crate::outlier::{self, NeighborhoodStat, OutlierQuery, OutlierSelection};
 use pensieve_application::{
     editing::{EditError, EditFrame},
     picking::{EditPicks, LockedInstance},
@@ -29,6 +30,7 @@ struct Entry {
     frame: EditFrame,
     ids: Ids,
     bitmap: Bitmap,
+    outlier: Option<OutlierSelection>,
 }
 
 #[derive(Clone, Default)]
@@ -75,6 +77,17 @@ impl SelectionSet {
 
     pub fn selected(&self, source: &LockedInstance<'_>) -> Result<&Ids, EditError> {
         Ok(&self.current(source)?.ids)
+    }
+
+    pub fn outlier_stats(&self, node: SceneNodeId) -> Option<&[NeighborhoodStat]> {
+        self.instances
+            .get(&node)
+            .and_then(|entry| entry.outlier.as_ref())
+            .map(OutlierSelection::stats)
+    }
+
+    pub fn outlier_selection(&self, node: SceneNodeId) -> Option<&OutlierSelection> {
+        self.instances.get(&node)?.outlier.as_ref()
     }
 
     /// Explicitly bind a new current frame. Transfer only live stable IDs
@@ -148,6 +161,8 @@ impl SelectionSet {
         let words = pack(source.input(), points.iter().copied())?;
         let ids = combine(&entry.ids, op, points.iter().map(|p| p.id).collect());
         let next = stage(gpu, source, Some(&entry.bitmap), op, words, ids)?;
+        let mut next = next;
+        next.outlier = None;
         self.instances.insert(source.input().node, next);
         Ok(())
     }
@@ -183,8 +198,72 @@ impl SelectionSet {
             }),
         )?;
         let next = stage(gpu, source, previous, Operation::Replace, words, ids)?;
+        let mut next = next;
+        next.outlier = None;
         self.instances.insert(input.node, next);
         Ok(())
+    }
+
+    /// Select visible points with fewer than `query.min_neighbors` other
+    /// visible points within `query.radius`, then publish the result through
+    /// the real GPU bitmap and requested set operation. Coordinates are from
+    /// the evaluated scene when present, otherwise the source asset.
+    pub fn apply_outlier_select(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        query: OutlierQuery,
+        op: Operation,
+    ) -> Result<OutlierSelection, Failure> {
+        outlier::validate(query)?;
+        let entry = self.current(source)?;
+        let input = source.input();
+        let evaluated = source.evaluated();
+        if evaluated.is_some_and(|scene| !scene.matches_source(input.points)) {
+            return Err(EditError::StaleFrame.into());
+        }
+        let parameters =
+            evaluated.map_or_else(|| input.points.parameters(), |scene| scene.parameters());
+        let visible: Vec<bool> = (0..parameters.len())
+            .map(|row| {
+                input.points.masks().get(Mask::Visibility, row) == Ok(true)
+                    && evaluated.is_none_or(|scene| scene.is_visible(row))
+            })
+            .collect();
+        let ids: Vec<StablePointId> = (0..parameters.len())
+            .map(|row| {
+                input
+                    .points
+                    .point_at(input.version, row)
+                    .map(|point| point.id)
+            })
+            .collect::<Result<_, _>>()
+            .map_err(EditError::Points)?;
+        let selection = outlier::select_cpu(parameters, &visible, &ids, query)?;
+        let selected_ids = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(row, id)| {
+                selection
+                    .words()
+                    .get(row / 32)
+                    .is_some_and(|word| word & (1 << (row % 32)) != 0)
+                    .then_some(*id)
+            })
+            .collect::<Ids>();
+        let ids_after = combine(&entry.ids, op, selected_ids);
+        let next = stage(
+            gpu,
+            source,
+            Some(&entry.bitmap),
+            op,
+            selection.words().to_vec(),
+            ids_after,
+        )?;
+        let mut next = next;
+        next.outlier = Some(selection.clone());
+        self.instances.insert(input.node, next);
+        Ok(selection)
     }
 
     /// Operate on the query's exact instance domain. A miss is an empty
@@ -339,6 +418,7 @@ fn stage(
         frame: source.frame().clone(),
         ids,
         bitmap,
+        outlier: None,
     })
 }
 

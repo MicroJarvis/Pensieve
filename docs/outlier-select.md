@@ -1,0 +1,37 @@
+# Spatial outlier selection
+
+`pensieve_editor::selection::SelectionSet::apply_outlier_select` evaluates a
+replayable spatial query against one locked instance and publishes the result
+through the existing GPU `SelectionSet` bitmap.
+
+## Query contract
+
+`OutlierQuery` contains a finite, strictly positive `radius` and a finite,
+non-negative integer `min_neighbors`. A point is selected when it has fewer
+than `min_neighbors` other visible points whose Euclidean distance is less than
+or equal to `radius`. The point itself is excluded by row identity. Different
+stable IDs at the same coordinate are counted independently. A zero-neighbor
+point is selected whenever `min_neighbors` is greater than zero.
+
+The coordinate source is the attached `EvaluatedScene` parameters when one is
+present. The source asset parameters are used when no evaluation is attached.
+The query domain is the conjunction of the source `Mask::Visibility` bit and
+the evaluated scene visibility. Hidden, logically deleted, and cropped rows
+therefore cannot be hits or neighbors. Non-finite coordinates are omitted from
+the spatial index and receive no hit.
+
+The implementation uses a radius-sized spatial hash and checks only the 27
+neighboring cells. Distances use `f64` squared arithmetic, with the inclusive
+boundary `distance_squared <= radius_squared`. Cell coordinates saturate at
+the `i64` limits so legal extreme floating-point inputs do not overflow an
+integer conversion.
+
+## Results and replay
+
+`OutlierSelection::words()` contains row-order operand bits and
+`OutlierSelection::stats()` contains stable-ID neighborhood counts for visible
+finite-coordinate rows. `OutlierSelection::replay()` stores the exact radius
+and threshold bit patterns, row count, and operand words. Applying the query
+uses the same `Replace`, `Union`, `Subtract`, `Intersect`, and `Clear` bitmap
+semantics as other editor selections. Validation completes before GPU work, so
+an invalid query leaves the previous bitmap and statistics unchanged.
