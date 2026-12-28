@@ -5846,8 +5846,6 @@ dependencies = [
  "pensieve-gpu",
  "pensieve-scene",
  "pensieve-viewport",
- "serde",
- "serde_json",
  "wgpu",
 ]
 
@@ -5916,6 +5914,7 @@ dependencies = [
  "pensieve-core",
  "pensieve-engine",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5960,6 +5959,7 @@ name = "pensieve-viewport"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "pensieve-engine",
  "pensieve-gpu",
  "pensieve-scene",
  "wgpu",

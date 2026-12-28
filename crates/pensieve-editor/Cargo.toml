@@ -8,13 +8,11 @@ publish.workspace = true
 pensieve-application = { path = "../pensieve-application" }
 pensieve-gpu.workspace = true
 wgpu.workspace = true
-pensieve-engine.workspace = true
 pensieve-scene = { path = "../pensieve-scene" }
 pensieve-viewport = { path = "../pensieve-viewport" }
-serde.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+pensieve-engine.workspace = true
 
 [lints]
 workspace = true

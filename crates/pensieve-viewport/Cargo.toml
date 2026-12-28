@@ -12,3 +12,6 @@ pensieve-scene = { path = "../pensieve-scene" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+pensieve-engine.workspace = true

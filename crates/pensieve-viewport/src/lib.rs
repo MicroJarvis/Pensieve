@@ -2,6 +2,7 @@
 
 pub mod click;
 mod frames;
+pub mod gizmo;
 pub mod live;
 pub use frames::{DoubleBuffer, ReadFrame};
 mod image;

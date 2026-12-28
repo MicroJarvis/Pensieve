@@ -10,5 +10,8 @@ serde.workspace = true
 pensieve-core.workspace = true
 pensieve-engine.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
