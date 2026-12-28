@@ -55,6 +55,12 @@ impl SelectionSet {
         self.instances.values().map(|entry| entry.ids.len()).sum()
     }
 
+    /// Return a copy of one instance's stable selection IDs for transaction
+    /// checkpoints and application diagnostics.
+    pub fn selected_ids(&self, node: SceneNodeId) -> Option<BTreeSet<StablePointId>> {
+        self.instances.get(&node).map(|entry| entry.ids.clone())
+    }
+
     fn current(&self, source: &LockedInstance<'_>) -> Result<&Entry, EditError> {
         let input = source.input();
         self.instances
@@ -148,6 +154,37 @@ impl SelectionSet {
 
     pub fn clear(&mut self, gpu: &Gpu, source: &LockedInstance<'_>) -> Result<(), Failure> {
         self.apply(gpu, source, Operation::Clear, &[])
+    }
+
+    /// Publish a complete selection for a currently locked instance. The
+    /// prior bitmap is reused when possible, and all IDs are resolved against
+    /// the same locked point version before the new GPU handle is published.
+    /// A new frame with the same snapshot is accepted so a caller can refresh
+    /// its lock frame without making a selection edit look stale.
+    pub fn replace_ids(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        ids: impl IntoIterator<Item = StablePointId>,
+    ) -> Result<(), Failure> {
+        let input = source.input();
+        let previous = self.instances.get(&input.node).and_then(|entry| {
+            (entry.frame.snapshot == source.frame().snapshot).then_some(&entry.bitmap)
+        });
+        if self.instances.contains_key(&input.node) && previous.is_none() {
+            return Err(EditError::StaleFrame.into());
+        }
+        let ids: Ids = ids.into_iter().collect();
+        let words = pack(
+            input,
+            ids.iter().map(|&id| PointRef {
+                version: input.version,
+                id,
+            }),
+        )?;
+        let next = stage(gpu, source, previous, Operation::Replace, words, ids)?;
+        self.instances.insert(input.node, next);
+        Ok(())
     }
 
     /// Operate on the query's exact instance domain. A miss is an empty

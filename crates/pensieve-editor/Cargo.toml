@@ -12,7 +12,9 @@ pensieve-scene = { path = "../pensieve-scene" }
 pensieve-viewport = { path = "../pensieve-viewport" }
 
 [dev-dependencies]
+pensieve-core.workspace = true
 pensieve-engine.workspace = true
+pollster.workspace = true
 
 [lints]
 workspace = true

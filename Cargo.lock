@@ -5842,10 +5842,12 @@ name = "pensieve-editor"
 version = "0.1.0"
 dependencies = [
  "pensieve-application",
+ "pensieve-core",
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-scene",
  "pensieve-viewport",
+ "pollster 1.0.1",
  "wgpu",
 ]
 

@@ -178,6 +178,12 @@ impl<S: 'static> CommandHistory<S> {
             .map_or(0, |entry| entry.record.version)
     }
 
+    /// The next monotonic version that will be assigned to a successful
+    /// command. It is observable for branch and allocation diagnostics.
+    pub fn next_version(&self) -> u64 {
+        self.next_version
+    }
+
     pub fn records(&self) -> Vec<HistoryRecord> {
         self.entries
             .iter()
