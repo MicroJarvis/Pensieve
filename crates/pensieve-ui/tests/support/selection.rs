@@ -31,7 +31,7 @@ pub fn click(pos: Pos2) -> Vec<Event> {
         button(pos, false),
     ]
 }
-fn label(output: &FullOutput, name: &str) -> Pos2 {
+pub fn label(output: &FullOutput, name: &str) -> Pos2 {
     output
         .shapes
         .iter()
@@ -54,6 +54,7 @@ pub struct Harness {
     pub focal: f64,
     pub size: [u32; 2],
     pub node: SceneNodeId,
+    pub request: Option<ModelRequest>,
 }
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -93,14 +94,18 @@ impl Harness {
         let mut output = self.ctx.run_ui(input, |ui| {
             assert_eq!(ui.ctx().pixels_per_point(), self.scale);
             self.tool.controls(ui, self.node);
-            result = Some(self.tool.show(
-                ui,
-                &self.gpu,
-                &self.brush,
-                self.node,
-                ModelRequest::from_camera(ASSET, camera),
-                rect,
-            ));
+            result = Some(
+                self.tool.show(
+                    ui,
+                    &self.gpu,
+                    &self.brush,
+                    self.node,
+                    self.request
+                        .clone()
+                        .unwrap_or_else(|| ModelRequest::from_camera(ASSET, camera)),
+                    rect,
+                ),
+            );
         });
         output.textures_delta.clear();
         Ok((output, result.unwrap()?.map(|(image, _)| image)))
@@ -188,6 +193,7 @@ impl Harness {
             focal: 128.,
             size: SMALL,
             node: A,
+            request: None,
         }
     }
     pub fn finish(self) {

@@ -8,8 +8,8 @@ use pensieve_application::{
     scheduling::{ScheduledWork, Work},
 };
 use pensieve_brush::BrushViewer;
-use pensieve_gpu::{Gpu, HostPoints};
-use pensieve_scene::{SceneNodeId, camera::Camera};
+use pensieve_gpu::{Gpu, HostPoints, SphereSelectQuery};
+use pensieve_scene::{InstanceState, SceneNodeId, camera::Camera};
 use pensieve_viewport::{
     DoubleBuffer, ModelRequest, ReadFrame,
     click::{PixelBrush, PixelPolygon, PixelRect, PixelViewport},
@@ -56,6 +56,11 @@ pub enum ClickAction {
         mode: PickingMode,
         operation: Operation,
     },
+    Sphere {
+        query: SphereSelectQuery,
+        state: InstanceState,
+        operation: Operation,
+    },
     Clear,
 }
 
@@ -98,6 +103,9 @@ pub struct ClickViewport {
     pending: Option<Pending>,
     shown: Option<Display>,
     panel: SelectionPanel,
+    sphere: SphereSelectQuery,
+    wireframe: bool,
+    apply_sphere: bool,
     selection: SelectionSet,
     hover: Option<Pos2>,
     skip_pointer: bool,
@@ -108,6 +116,17 @@ pub struct ClickViewport {
     path: Vec<Pos2>,
     dirty: bool,
     last: Option<ClickRecord>,
+}
+
+// DragValue clamps parsed NaN and infinities to finite endpoints before
+// returning them. Reject those inputs first, preserving egui's minus sign
+// and whitespace handling for ordinary numbers.
+fn sphere_number(text: &str) -> Option<f64> {
+    text.replace(char::is_whitespace, "")
+        .replace('−', "-")
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 impl ClickViewport {
@@ -121,6 +140,12 @@ impl ClickViewport {
             pending: None,
             shown: None,
             panel: Default::default(),
+            sphere: SphereSelectQuery {
+                center: [0.; 3],
+                radius: 1.,
+            },
+            wireframe: false,
+            apply_sphere: false,
             selection: Default::default(),
             hover: None,
             skip_pointer: false,
@@ -145,6 +170,8 @@ impl ClickViewport {
     pub fn suspend(&mut self) {
         self.cancel_gesture();
         self.clear = false;
+        self.wireframe = false;
+        self.apply_sphere = false;
         self.shown = None;
         self.frames.suspend();
         if let Some(lease) = self.lease.take() {
@@ -168,8 +195,18 @@ impl ClickViewport {
         if self.locked != locked {
             self.cancel_gesture();
             self.clear = false;
+            self.wireframe = false;
+            self.apply_sphere = false;
             self.locked = locked;
         }
+    }
+
+    pub fn set_sphere(
+        &mut self,
+        query: SphereSelectQuery,
+    ) -> Result<(), pensieve_gpu::SphereSelectError> {
+        self.sphere = query.normalized()?;
+        Ok(())
     }
 
     pub fn controls(&mut self, ui: &mut Ui, node: SceneNodeId) {
@@ -178,7 +215,51 @@ impl ClickViewport {
             .published(node)
             .map_or(0, |(_, ids)| ids.len());
         let before = self.panel;
-        let controls = ui.scope(|ui| self.panel.controls(ui, count));
+        let controls = ui.scope(|ui| self.panel.toolbar(ui, count, true));
+        self.apply_sphere = false;
+        if self.panel.tool == SelectionTool::Sphere {
+            let mut draft = self.sphere;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("World center");
+                for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(&mut draft.center) {
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .prefix(axis)
+                            .speed(0.01)
+                            .range(-f32::MAX..=f32::MAX)
+                            .custom_parser(sphere_number),
+                    );
+                }
+                ui.label("Radius");
+                ui.add(
+                    egui::DragValue::new(&mut draft.radius)
+                        .speed(0.01)
+                        .range(0.0..=f32::MAX)
+                        .custom_parser(sphere_number),
+                );
+                ui.checkbox(&mut self.wireframe, "Wireframe");
+                self.apply_sphere = ui
+                    .add_enabled(
+                        !self.locked && self.shown.is_some(),
+                        egui::Button::new("Apply sphere"),
+                    )
+                    .clicked();
+                if ui.button("Cancel").clicked()
+                    || ui.input(|i| {
+                        i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed()
+                    })
+                {
+                    self.panel.tool = SelectionTool::Click;
+                    self.apply_sphere = false;
+                }
+            });
+            if let Ok(valid) = draft.normalized() {
+                self.sphere = valid;
+            }
+        }
+        if self.panel.tool != SelectionTool::Sphere || self.locked {
+            self.wireframe = false;
+        }
         self.clear = controls.inner;
         // Do not reinterpret a toolbar press as an outside brush sample,
         // even when the selected radius reaches into the viewport.
@@ -237,7 +318,40 @@ impl ClickViewport {
             record.instance,
         )?;
         self.selection.selected(&active)?;
+        // The screen tools that only project original rows cannot replay
+        // against an evaluated or instance-transformed sphere preview.
+        if !matches!(
+            record.action,
+            ClickAction::Sphere { .. } | ClickAction::Clear
+        ) && (shown.request.preview_state() != InstanceState::default()
+            || (shown.request.evaluated().is_some()
+                && !matches!(record.action, ClickAction::Brush { .. })))
+        {
+            return Err(EditError::InvalidSelection.into());
+        }
+        let mut normalized = record.clone();
         match record.action {
+            ClickAction::Sphere {
+                query,
+                state,
+                operation,
+            } => {
+                if state != shown.request.instance().1 || state != shown.request.preview_state() {
+                    return Err(EditError::StaleFrame.into());
+                }
+                let active = match shown.request.evaluated() {
+                    Some(scene) => active.with_evaluated(scene.clone())?,
+                    None => active,
+                };
+                let hits = self
+                    .selection
+                    .apply_sphere_select(gpu, &active, state, query, operation)?;
+                normalized.action = ClickAction::Sphere {
+                    query: hits.query,
+                    state,
+                    operation,
+                };
+            }
             ClickAction::Clear => self.selection.clear(gpu, &active)?,
             ClickAction::Pick {
                 logical,
@@ -326,7 +440,7 @@ impl ClickViewport {
         }
         self.cancel_gesture();
         self.dirty = true;
-        self.last = Some(record.clone());
+        self.last = Some(normalized);
         Ok(())
     }
 
@@ -341,7 +455,12 @@ impl ClickViewport {
         self.sequence = self.sequence.checked_add(1).ok_or(EditError::Exhausted)?;
         self.run.request_camera(self.sequence, request.clone());
         let work = self.run.dispatch_boundary().ok_or(EditError::InFlight)?;
-        match brush.render_pickable(gpu, &mut self.frames, self.sequence, request) {
+        let render = if self.panel.tool == SelectionTool::Sphere || request.evaluated().is_some() {
+            BrushViewer::render_selection
+        } else {
+            BrushViewer::render_pickable
+        };
+        match render(brush, gpu, &mut self.frames, self.sequence, request) {
             Ok(camera) => {
                 self.pending = Some(Pending {
                     work,
@@ -406,6 +525,10 @@ impl ClickViewport {
                     &frame,
                     node,
                 )?;
+                let active = match request.evaluated() {
+                    Some(scene) => active.with_evaluated(scene.clone())?,
+                    None => active,
+                };
                 self.selection.sync(gpu, &active)?;
                 if !self.selection.selected(&active)?.is_empty() {
                     image.overlay(|target| {
@@ -413,7 +536,7 @@ impl ClickViewport {
                             gpu,
                             target,
                             camera,
-                            &[(&active, Default::default())],
+                            &[(&active, request.preview_state())],
                             true,
                         )
                     })?;
@@ -431,7 +554,10 @@ impl ClickViewport {
             }
             // Keep navigation moving during a continuous drag. A completed
             // but superseded pose may be painted, never used for selection.
-            if compatible {
+            if compatible
+                && pose.sphere_overlay() == request.sphere_overlay()
+                && pose.preview_state() == request.preview_state()
+            {
                 transient = Some((Arc::new(image), pose.clone()));
             }
         }
@@ -450,6 +576,18 @@ impl ClickViewport {
         request: ModelRequest,
         rect: Rect,
     ) -> Result<Option<Sample>, Failure> {
+        if request.instance().0.is_some_and(|id| id != node) {
+            return Err(EditError::StaleFrame.into());
+        }
+        let sphere = self.panel.tool == SelectionTool::Sphere && !self.locked;
+        if sphere {
+            self.sphere = self.sphere.normalized()?;
+        }
+        let request = request.with_sphere_tool(
+            self.panel.tool == SelectionTool::Sphere,
+            (sphere && self.wireframe).then_some(self.sphere),
+        )?;
+        let apply = std::mem::take(&mut self.apply_sphere) && sphere;
         let clear = std::mem::take(&mut self.clear) && !self.locked;
         let viewport = PixelViewport {
             min: rect.min.into(),
@@ -468,13 +606,21 @@ impl ClickViewport {
         }
         let skip_pointer = std::mem::take(&mut self.skip_pointer);
         let was_ready = self.shown.is_some();
-        let sample = self.update(gpu, brush, request, node, viewport)?;
+        let mut sample = self.update(gpu, brush, request, node, viewport)?;
+        // The caller compares its scene request for navigation freshness.
+        // The guide is owned solely by this tool.
+        if let Some((_, pose)) = &mut sample {
+            *pose = pose.clone().with_sphere_tool(false, None)?;
+        }
         let Some(display) = self.shown.as_ref() else {
             ui.ctx().request_repaint();
             return Ok(sample);
         };
+        if sphere && !was_ready {
+            ui.ctx().request_repaint();
+        }
         if was_ready && ui.ctx().current_pass_index() == 0 {
-            let clicked = if skip_pointer || self.locked {
+            let clicked = if skip_pointer || self.locked || sphere {
                 None
             } else {
                 if self.panel.tool == SelectionTool::Brush {
@@ -506,6 +652,12 @@ impl ClickViewport {
             };
             let action = if clear {
                 Some(ClickAction::Clear)
+            } else if apply {
+                Some(ClickAction::Sphere {
+                    query: self.sphere.normalized()?,
+                    operation: self.panel.operation(),
+                    state: display.request.instance().1,
+                })
             } else {
                 clicked.and_then(|gesture| match gesture {
                     PointerGesture::Click { logical, pixel } => Some(ClickAction::Pick {
@@ -688,7 +840,9 @@ fn pointer_click(
                                         path: path.iter().map(|p| (*p).into()).collect(),
                                     })
                                 }
-                                SelectionTool::Click | SelectionTool::Lasso => None,
+                                SelectionTool::Click
+                                | SelectionTool::Lasso
+                                | SelectionTool::Sphere => None,
                             };
                         } else if clicked && tool == SelectionTool::Click {
                             release = view.pixel(pos.into()).map(|pixel| PointerGesture::Click {

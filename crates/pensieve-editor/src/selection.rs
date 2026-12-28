@@ -2,7 +2,7 @@
 //! publish changes. Its shared borrow excludes release, preview and commit.
 use crate::outlier::{self, NeighborhoodStat, OutlierQuery, OutlierSelection};
 use pensieve_application::{
-    editing::{EditError, EditFrame},
+    editing::{EditError, EditFrame, EditKind},
     picking::{EditPicks, LockedInstance},
 };
 pub use pensieve_gpu::selection::Operation;
@@ -11,6 +11,7 @@ use pensieve_gpu::{
     color_select::{self, ColorSelectQuery, ColorSelection},
     opacity_select::{self, OpacitySelectQuery, OpacitySelection},
     selection::{self, Bitmap, Layer},
+    sphere_select::{self, SphereSelectQuery, SphereSelection},
 };
 use pensieve_scene::{
     InstanceState, Mask, PointError, PointRef, SceneNodeId, StablePointId, camera::Camera,
@@ -295,6 +296,57 @@ impl SelectionSet {
         )?;
         self.instances.insert(input.node, next);
         Ok(selection)
+    }
+
+    /// Classify final visible centers in world space. Publish only after the
+    /// lock, source and evaluated snapshot have all been validated.
+    pub fn apply_sphere_select(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        state: InstanceState,
+        query: SphereSelectQuery,
+        op: Operation,
+    ) -> Result<SphereSelection, Failure> {
+        let query = query.normalized()?;
+        if source.frame().edit_kind() != Some(EditKind::Select) {
+            return Err(EditError::StaleLease.into());
+        }
+        if op == Operation::Clear {
+            return Err(EditError::InvalidSelection.into());
+        }
+        let entry = self.current(source)?;
+        source.validate_publication(gpu)?;
+        let input = source.input();
+        let evaluated = source.evaluated();
+        if evaluated.is_some_and(|scene| !scene.matches_source(input.points)) {
+            return Err(EditError::StaleFrame.into());
+        }
+        let parameters =
+            evaluated.map_or_else(|| input.points.parameters(), |scene| scene.parameters());
+        let visible: Vec<bool> = (0..parameters.len())
+            .map(|row| {
+                input.points.masks().get(Mask::Visibility, row) == Ok(true)
+                    && evaluated.is_none_or(|scene| scene.is_visible(row))
+            })
+            .collect();
+        let hits = sphere_select::select_gpu(gpu, parameters, &visible, state, query)?;
+        let operand = (0..parameters.len())
+            .filter(|&row| hits.words()[row / 32] & (1 << (row % 32)) != 0)
+            .map(|row| input.points.point_at(input.version, row).map(|p| p.id))
+            .collect::<Result<Ids, _>>()
+            .map_err(EditError::Points)?;
+        let ids = combine(&entry.ids, op, operand);
+        let next = stage(
+            gpu,
+            source,
+            Some(&entry.bitmap),
+            op,
+            hits.words().to_vec(),
+            ids,
+        )?;
+        self.instances.insert(input.node, next);
+        Ok(hits)
     }
 
     /// Publish a complete selection for a currently locked instance. The

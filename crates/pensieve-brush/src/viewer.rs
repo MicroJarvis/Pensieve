@@ -109,17 +109,24 @@ impl BrushViewer {
         id: u64,
         request: ModelRequest,
     ) -> Result<pensieve_scene::camera::Camera, Failure> {
-        let asset = request.asset().ok_or("hidden asset")?;
         if request.evaluated().is_some() {
             return Err("selection requires the original point table".into());
         }
+        self.render_selection(gpu, frames, id, request)
+    }
+
+    /// A world-space tool can select against the evaluated source itself.
+    /// Retain the exact camera used for this particular preview.
+    pub fn render_selection(
+        &self,
+        gpu: &Gpu,
+        frames: &mut DoubleBuffer,
+        id: u64,
+        request: ModelRequest,
+    ) -> Result<pensieve_scene::camera::Camera, Failure> {
         let mut camera = None;
         frames.render(gpu, request.size(), id, |image| {
-            gpu.encode_asset(asset, |model: &Model| {
-                let (command, scene) = model.encode(&self.device, request, image, gpu)?;
-                camera = Some(scene);
-                Ok(command)
-            })
+            self.encode_visible(gpu, request, image, &mut camera)
         })?;
         camera.ok_or_else(|| "missing viewport camera".into())
     }
@@ -130,40 +137,72 @@ impl BrushViewer {
         request: ModelRequest,
         image: &NativeImage,
     ) -> Result<CommandBuffer, Failure> {
-        if let Some(asset) = request.asset() {
-            gpu.encode_asset(asset, |model: &Model| {
-                if let Some(scene) = request.evaluated() {
-                    let store = gpu.asset_store();
-                    let host = store.get(asset).ok_or("missing asset")?;
-                    if !scene.matches_source(host.points()) {
-                        return Err("evaluated scene source is stale".into());
-                    }
-                    if scene.has_parameter_override() {
-                        // Never write into a resident asset, even for one frame.
-                        // The transient model owns its projections and depth order too.
-                        let p = scene.parameters();
-                        let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
-                        let charge = gpu.ledger().reserve(bytes * 2)?.commit(); // parameters + staging
-                        let _order = store.cpu_ledger().reserve(model.n as u64 * 4)?;
-                        let max = image.device().limits().max_storage_buffer_binding_size;
-                        let preview = Model::new(&self.device, model.n, model.k, max)?;
-                        preview.finish(p)?;
-                        let fields = [p.transforms(), p.sh(), p.opacity_logits()];
-                        preview.write(
-                            gpu.handles(),
-                            0,
-                            fields.map(brush_cube::bytemuck::cast_slice),
-                        )?;
-                        let (command, _) = preview.encode(&self.device, request, image, gpu)?;
-                        command.on_submitted_work_done(move || drop((preview, charge)));
-                        return Ok(command);
-                    }
-                }
-                Ok(model.encode(&self.device, request, image, gpu)?.0)
-            })
+        if request.asset().is_some() {
+            self.encode_visible(gpu, request, image, &mut None)
         } else {
             draw(gpu, image, None, &[])
         }
+    }
+
+    fn encode_visible(
+        &self,
+        gpu: &Gpu,
+        request: ModelRequest,
+        image: &NativeImage,
+        camera: &mut Option<pensieve_scene::camera::Camera>,
+    ) -> Result<CommandBuffer, Failure> {
+        let asset = request.asset().ok_or("hidden asset")?;
+        gpu.encode_asset(asset, |model: &Model| {
+            let store = gpu.asset_store();
+            let host = store.get(asset).ok_or("missing asset")?;
+            let evaluated = request.evaluated();
+            if evaluated.is_some_and(|scene| !scene.matches_source(host.points())) {
+                return Err("evaluated scene source is stale".into());
+            }
+            let local = request.preview_state().local;
+            let transformed = local != Default::default();
+            let (command, scene) =
+                if transformed || evaluated.is_some_and(|s| s.has_parameter_override()) {
+                    // Never write into a resident asset, even for one frame.
+                    let source =
+                        evaluated.map_or_else(|| host.points().parameters(), |s| s.parameters());
+                    let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
+                    let charge = gpu.ledger().reserve(bytes * 2)?.commit();
+                    let _order = store
+                        .cpu_ledger()
+                        .reserve(model.n as u64 * 4 + if transformed { bytes } else { 0 })?;
+                    let mut world;
+                    let p = if transformed {
+                        world = source.clone();
+                        local.transform_preview(&mut world)?;
+                        &world
+                    } else {
+                        source
+                    };
+                    let max = image.device().limits().max_storage_buffer_binding_size;
+                    let preview = Model::new(&self.device, model.n, model.k, max)?;
+                    preview.finish(p)?;
+                    let fields = [p.transforms(), p.sh(), p.opacity_logits()];
+                    preview.write(
+                        gpu.handles(),
+                        0,
+                        fields.map(brush_cube::bytemuck::cast_slice),
+                    )?;
+                    let (command, scene) = preview.encode(&self.device, &request, image, gpu, p)?;
+                    command.on_submitted_work_done(move || drop((preview, charge)));
+                    (command, scene)
+                } else {
+                    model.encode(
+                        &self.device,
+                        &request,
+                        image,
+                        gpu,
+                        host.points().parameters(),
+                    )?
+                };
+            *camera = Some(scene);
+            Ok(command)
+        })
     }
 
     /// One-shot offline export only. Composite premultiplied RGBA on the
@@ -333,15 +372,16 @@ impl Model {
     fn encode(
         &self,
         device: &CubeDevice,
-        request: ModelRequest,
+        request: &ModelRequest,
         image: &NativeImage,
         gpu: &Gpu,
+        parameters: &PackedGaussians,
     ) -> Result<(CommandBuffer, pensieve_scene::camera::Camera), Failure> {
         let order = self.order.get().ok_or("unfinished asset")?;
         let size = UVec2::from(request.size());
         let scene = request.camera(order.min, order.max)?;
         let camera = RenderCamera::try_from(scene)?.raw;
-        let lines = request.crop_lines(scene);
+        let lines = request.guide_lines(scene);
         let asset = request.asset().ok_or("hidden asset")?;
         let store = gpu.asset_store();
         let host = store.get(asset).ok_or("missing asset")?;
@@ -364,9 +404,6 @@ impl Model {
         {
             (order.indices.clone(), self.n as u32, None)
         } else {
-            let parameters = request
-                .evaluated()
-                .map_or_else(|| host.points().parameters(), |scene| scene.parameters());
             let rows = parameters.transforms().as_chunks::<10>().0;
             let _scratch = store.cpu_ledger().reserve(self.n as u64 * 4)?;
             let z = axial_depth(scene);

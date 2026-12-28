@@ -92,33 +92,57 @@ impl CropGeometry {
                 ];
                 Self { vertices, edges }
             }
-            CropShape::Sphere { radius } => {
-                const SEGMENTS: usize = 32;
-                let radius = f64::from(radius);
-                let mut vertices = Vec::with_capacity(SEGMENTS * 3);
-                for ring in 0..3 {
-                    for segment in 0..SEGMENTS {
-                        let angle = std::f64::consts::TAU * segment as f64 / SEGMENTS as f64;
-                        let point = match ring {
-                            0 => DVec3::new(radius * angle.cos(), radius * angle.sin(), 0.),
-                            1 => DVec3::new(radius * angle.cos(), 0., radius * angle.sin()),
-                            _ => DVec3::new(0., radius * angle.cos(), radius * angle.sin()),
-                        };
-                        vertices.push(world(point));
-                    }
-                }
-                let mut edges = Vec::with_capacity(SEGMENTS * 3);
-                for ring in 0..3 {
-                    let start = (ring * SEGMENTS) as u32;
-                    for segment in 0..SEGMENTS {
-                        let a = start + segment as u32;
-                        let b = start + ((segment + 1) % SEGMENTS) as u32;
-                        edges.push([a, b]);
-                    }
-                }
-                Self { vertices, edges }
+            CropShape::Sphere { radius } => Self::rings(radius, world),
+        }
+    }
+
+    pub(crate) fn append_sphere(
+        query: pensieve_gpu::SphereSelectQuery,
+        camera: pensieve_scene::camera::Camera,
+        lines: &mut Vec<[f32; 2]>,
+    ) {
+        let center = DVec3::from_array(query.center.map(f64::from));
+        if query.radius > 0. {
+            Self::rings(query.radius, |p| (center + p).to_array()).append_lines(camera, lines);
+        }
+        // A fixed-size cross keeps even a point sphere visible.
+        if let Ok(p) = crate::Frustum(camera).project(center) {
+            let [x, y] = p.ndc.truncate().as_vec2().to_array();
+            let [w, h] = camera.intrinsics.size().as_vec2().to_array();
+            lines.extend([
+                [x - 8. / w, y],
+                [x + 8. / w, y],
+                [x, y - 8. / h],
+                [x, y + 8. / h],
+            ]);
+        }
+    }
+
+    fn rings(radius: f32, world: impl Fn(DVec3) -> [f64; 3]) -> Self {
+        const SEGMENTS: usize = 32;
+        let radius = f64::from(radius);
+        let mut vertices = Vec::with_capacity(SEGMENTS * 3);
+        for ring in 0..3 {
+            for segment in 0..SEGMENTS {
+                let angle = std::f64::consts::TAU * segment as f64 / SEGMENTS as f64;
+                let point = match ring {
+                    0 => DVec3::new(radius * angle.cos(), radius * angle.sin(), 0.),
+                    1 => DVec3::new(radius * angle.cos(), 0., radius * angle.sin()),
+                    _ => DVec3::new(0., radius * angle.cos(), radius * angle.sin()),
+                };
+                vertices.push(world(point));
             }
         }
+        let mut edges = Vec::with_capacity(SEGMENTS * 3);
+        for ring in 0..3 {
+            let start = (ring * SEGMENTS) as u32;
+            for segment in 0..SEGMENTS {
+                let a = start + segment as u32;
+                let b = start + ((segment + 1) % SEGMENTS) as u32;
+                edges.push([a, b]);
+            }
+        }
+        Self { vertices, edges }
     }
 }
 
