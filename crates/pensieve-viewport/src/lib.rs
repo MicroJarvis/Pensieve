@@ -1,6 +1,7 @@
 //! Projection and picking in physical pixels. See docs/camera.md.
 
 pub mod click;
+pub mod crop;
 mod frames;
 pub mod gizmo;
 pub mod live;

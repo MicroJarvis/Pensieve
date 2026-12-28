@@ -14,6 +14,7 @@ pub struct ModelRequest {
     navigation: Navigation,
     camera: Option<Camera>,
     evaluated: Option<Arc<EvaluatedScene>>,
+    crop_overlay: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +34,7 @@ impl PartialEq for ModelRequest {
     fn eq(&self, other: &Self) -> bool {
         self.asset == other.asset
             && self.size == other.size
+            && self.crop_overlay == other.crop_overlay
             && self.navigation == other.navigation
             && self.camera == other.camera
             // Independent stacks may have identical generation counters.
@@ -60,6 +62,7 @@ impl ModelRequest {
             navigation: Navigation::default(),
             camera: None,
             evaluated: None,
+            crop_overlay: false,
         })
     }
 
@@ -73,6 +76,7 @@ impl ModelRequest {
             navigation: Navigation::default(),
             camera: Some(camera),
             evaluated: None,
+            crop_overlay: false,
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -83,6 +87,7 @@ impl ModelRequest {
             navigation: Navigation::default(),
             camera: None,
             evaluated: None,
+            crop_overlay: false,
         }
     }
 
@@ -104,6 +109,24 @@ impl ModelRequest {
         }
         self.evaluated = Some(evaluated);
         Ok(self)
+    }
+    /// Display outlines from this publication only. Export and ordinary
+    /// previews omit editor guides by default.
+    pub fn with_crop_overlay(mut self, show: bool) -> Self {
+        self.crop_overlay = show;
+        self
+    }
+
+    pub fn crop_lines(&self, camera: Camera) -> Vec<[f32; 2]> {
+        let mut lines = Vec::new();
+        if self.crop_overlay
+            && let Some(scene) = self.evaluated()
+        {
+            for &volume in scene.crops() {
+                crate::crop::CropGeometry::validated(volume).append_lines(camera, &mut lines);
+            }
+        }
+        lines
     }
     pub fn size(&self) -> [u32; 2] {
         self.size

@@ -247,6 +247,35 @@ fn pixels(gpu: &Gpu, viewer: &BrushViewer) {
     }
     assert!(diff[0] > 0);
     assert_eq!(diff[1], 0);
+    // A cropped selection remains selected but contributes no highlight.
+    {
+        use pensieve_editor::{
+            CropKeep, CropVolume, Modifier, ModifierEvaluator, ModifierId, ModifierNode, Transform,
+        };
+        let points = sources[0].input().points;
+        let mut stack = ModifierEvaluator::new(points);
+        let crop = CropVolume::sphere(Transform::default(), 0.5, CropKeep::KeepInside).unwrap();
+        stack
+            .add(ModifierNode::new(ModifierId(153), Modifier::Crop(crop)))
+            .unwrap();
+        let cropped = [
+            run.pick_instance(lease, &frame, A)
+                .unwrap()
+                .with_evaluated(stack.evaluate(points).unwrap().into())
+                .unwrap(),
+            run.pick_instance(lease, &frame, B).unwrap(),
+        ];
+        let hidden = draw(gpu, &base, &set, &cropped);
+        for (i, rgba) in hidden.as_chunks::<4>().0.iter().enumerate() {
+            if i % 256 < 128 {
+                assert_eq!(rgba[3], 0);
+            } else {
+                assert_eq!(rgba, &after.as_chunks::<4>().0[i]);
+            }
+        }
+        assert_eq!(set.read_words(gpu, A).unwrap(), [1]);
+        assert_eq!(draw(gpu, &base, &set, &sources), after);
+    }
     // Drive Clear through the same egui panel that accepted the real pick.
     let ctx = egui::Context::default();
     let mut show = |events| {

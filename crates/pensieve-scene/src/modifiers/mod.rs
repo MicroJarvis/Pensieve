@@ -2,10 +2,13 @@
 //! snapshots. The evaluator owns no source asset memory and never mutates the
 //! `AssetPoints` supplied to it.
 
+mod crop;
 mod transform;
+pub use crop::{CropKeep, CropShape, CropVolume};
 pub use transform::Transform;
 
 use crate::{AssetPoints, EvaluatedScene, Mask, PointSnapshot, PointVersion, StablePointId};
+use glam::DVec3;
 use pensieve_engine::PackedGaussians;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -33,7 +36,12 @@ impl ModifierScope {
         Self::Ids(ids.into_iter().collect())
     }
 
-    fn includes(&self, snapshot: &PointSnapshot, row: usize) -> Result<bool, ModifierError> {
+    fn includes(
+        &self,
+        snapshot: &PointSnapshot,
+        row: usize,
+        visibility: Option<&[bool]>,
+    ) -> Result<bool, ModifierError> {
         match self {
             Self::All => Ok(true),
             Self::Ids(ids) => Ok(ids.contains(
@@ -43,6 +51,12 @@ impl ModifierScope {
                     .ok_or(ModifierError::InvalidIndex(row))?,
             )),
             Self::Mask(mask) => {
+                if let (ModifierMask::Visibility, Some(values)) = (mask, visibility) {
+                    return values
+                        .get(row)
+                        .copied()
+                        .ok_or(ModifierError::InvalidIndex(row));
+                }
                 let mask = match mask {
                     ModifierMask::Selection => Mask::Selection,
                     ModifierMask::Visibility => Mask::Visibility,
@@ -74,6 +88,7 @@ pub enum Modifier {
     Translate { offset: [f32; 3] },
     Scale { factor: [f32; 3] },
     Transform(Transform),
+    Crop(CropVolume),
 }
 
 impl Modifier {
@@ -91,6 +106,7 @@ impl Modifier {
     pub fn validate(&self) -> Result<(), ModifierError> {
         match self {
             Self::Transform(value) => value.validate(),
+            Self::Crop(value) => value.validate(),
             Self::Translate { offset } if offset.iter().all(|v| v.is_finite()) => Ok(()),
             Self::Scale { factor }
                 if factor
@@ -111,6 +127,7 @@ impl Modifier {
             .ok_or(ModifierError::InvalidIndex(row))?;
         match self {
             Self::Transform(value) => value.apply(transform)?,
+            Self::Crop(_) => unreachable!("crop only writes visibility"),
             Self::Translate { offset } => {
                 for (dst, delta) in transform[..3].iter_mut().zip(offset) {
                     *dst += *delta;
@@ -177,6 +194,7 @@ pub enum ModifierError {
     UnknownPoint(StablePointId),
     NonFiniteParameter,
     InvalidScale,
+    InvalidVolume,
     InvalidTranslation,
     InvalidRotation,
     InvalidRotationMatrix,
@@ -194,6 +212,53 @@ impl std::fmt::Display for ModifierError {
 }
 impl std::error::Error for ModifierError {}
 
+#[derive(Clone, Debug, Default)]
+struct Prefix {
+    parameters: Option<Arc<PackedGaussians>>,
+    visibility: Option<Arc<[bool]>>,
+}
+
+impl Prefix {
+    fn apply(&mut self, node: &ModifierNode, source: &PointSnapshot) -> Result<(), ModifierError> {
+        node.validate(source)?;
+        let input = self.parameters.as_deref().unwrap_or(&source.parameters);
+        let mask = self.visibility.as_deref();
+        if let Modifier::Crop(volume) = node.modifier {
+            let keeps = volume.predicate();
+            let mut output = Vec::with_capacity(input.len());
+            for (row, values) in input.transforms().as_chunks::<10>().0.iter().enumerate() {
+                let visible = match mask {
+                    Some(v) => v[row],
+                    None => source
+                        .masks()
+                        .get(Mask::Visibility, row)
+                        .map_err(|_| ModifierError::InvalidIndex(row))?,
+                };
+                let keep = if visible && node.scope.includes(source, row, mask)? {
+                    let center = DVec3::new(values[0].into(), values[1].into(), values[2].into());
+                    if !center.is_finite() {
+                        return Err(ModifierError::InvalidGaussian);
+                    }
+                    keeps(center)
+                } else {
+                    visible
+                };
+                output.push(keep);
+            }
+            self.visibility = Some(output.into());
+        } else {
+            let mut output = input.clone();
+            for row in 0..input.len() {
+                if node.scope.includes(source, row, mask)? {
+                    node.modifier.apply(&mut output, row)?;
+                }
+            }
+            self.parameters = Some(Arc::new(output));
+        }
+        Ok(())
+    }
+}
+
 /// A contiguous prefix of completed nodes. Disabled steps share their input.
 #[derive(Clone, Debug)]
 pub struct ModifierEvaluator {
@@ -202,7 +267,7 @@ pub struct ModifierEvaluator {
     enabled: bool,
     nodes: Vec<ModifierNode>,
     stack_version: u64,
-    cache: Vec<Option<Arc<PackedGaussians>>>,
+    cache: Vec<Option<Arc<Prefix>>>,
     last_stats: CacheStats,
 }
 
@@ -382,21 +447,30 @@ impl ModifierEvaluator {
             output = self.cache.last().cloned().flatten();
             for node in &self.nodes[prefix..] {
                 if node.enabled {
-                    node.validate(&self.source)?;
-                    let mut candidate =
-                        output.as_deref().unwrap_or(&self.source.parameters).clone();
-                    for row in 0..candidate.len() {
-                        if node.scope.includes(&self.source, row)? {
-                            node.modifier.apply(&mut candidate, row)?;
-                        }
-                    }
+                    let mut candidate = output.as_deref().cloned().unwrap_or_default();
+                    candidate.apply(node, &self.source)?;
                     output = Some(Arc::new(candidate));
                 }
                 staged.push(output.clone());
             }
         }
-        let result = EvaluatedScene::new(self.source.clone(), self.stack_version, output)
-            .map_err(|_| ModifierError::InvalidSnapshot)?;
+        let mut result = EvaluatedScene::new(
+            self.source.clone(),
+            self.stack_version,
+            output.as_ref().and_then(|p| p.parameters.clone()),
+        )
+        .map_err(|_| ModifierError::InvalidSnapshot)?;
+        if let Some(output) = output {
+            result.visibility = output.visibility.clone();
+            result.crops = self
+                .nodes
+                .iter()
+                .filter_map(|node| match node.modifier {
+                    Modifier::Crop(volume) if node.enabled => Some(volume),
+                    _ => None,
+                })
+                .collect();
+        }
         self.last_stats = CacheStats {
             recomputed_nodes: staged.len(),
             reused_nodes: if self.enabled { prefix } else { 0 },

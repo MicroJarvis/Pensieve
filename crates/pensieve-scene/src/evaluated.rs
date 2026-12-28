@@ -34,13 +34,15 @@ impl PointSnapshot {
     }
 }
 
-/// A stack changes parameters only. Stable IDs and editing side tables are
+/// A stack can change parameters and visibility. Stable IDs and editing side tables are
 /// shared with the immutable source observation. Bypass has no override.
 #[derive(Clone, Debug)]
 pub struct EvaluatedScene {
     source: Arc<PointSnapshot>,
     stack_version: u64,
     evaluated: Option<Arc<PackedGaussians>>,
+    pub(crate) visibility: Option<Arc<[bool]>>,
+    pub(crate) crops: Vec<crate::modifiers::CropVolume>,
 }
 
 impl EvaluatedScene {
@@ -60,6 +62,8 @@ impl EvaluatedScene {
             source,
             stack_version,
             evaluated,
+            visibility: None,
+            crops: Vec::new(),
         })
     }
 
@@ -85,7 +89,46 @@ impl EvaluatedScene {
         self.parameters().is_empty()
     }
     pub fn is_bypassed(&self) -> bool {
-        self.evaluated.is_none()
+        self.evaluated.is_none() && !self.has_visibility()
+    }
+    pub fn crops(&self) -> &[crate::modifiers::CropVolume] {
+        &self.crops
+    }
+    pub fn has_parameter_override(&self) -> bool {
+        self.evaluated.is_some()
+    }
+    pub fn has_visibility(&self) -> bool {
+        self.visibility.is_some()
+    }
+    /// Reuse the original fit order when no row can be hidden.
+    pub fn all_visible(&self) -> bool {
+        self.visibility.as_ref().map_or_else(
+            || {
+                self.source
+                    .masks()
+                    .words(crate::Mask::Visibility)
+                    .iter()
+                    .map(|v| v.count_ones() as usize)
+                    .sum::<usize>()
+                    == self.ids().len()
+            },
+            |mask| mask.iter().all(|&v| v),
+        )
+    }
+    pub fn is_visible(&self, row: usize) -> bool {
+        self.visibility
+            .as_ref()
+            .and_then(|visible| visible.get(row))
+            .copied()
+            .unwrap_or_else(|| {
+                self.source
+                    .masks()
+                    .get(crate::Mask::Visibility, row)
+                    .unwrap_or(false)
+            })
+    }
+    pub fn visibility(&self) -> Option<&[bool]> {
+        self.visibility.as_deref()
     }
     pub fn matches_source(&self, points: &AssetPoints) -> bool {
         self.source.matches(points)

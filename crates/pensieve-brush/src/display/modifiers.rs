@@ -174,4 +174,5 @@ fn evaluated_viewport() {
     eprintln!("modifier Metal PASS stale=rejected");
 }
 
+mod crop;
 mod transform;
