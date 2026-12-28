@@ -14,8 +14,10 @@ struct Identity {
 }
 struct Hit {
     id: Identity,
-    transmittance: f32,
-    contribution: f32,
+    // T and T*alpha are nonnegative. Their sign bits carry separate flags
+    // without growing the 36-byte record, even when both values underflow.
+    occupied_and_t: u32,
+    cutoff_and_contribution: u32,
 }
 
 @group(0) @binding(0) var<storage, read> splats: array<f32>;
@@ -73,11 +75,12 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
             let sigma = 0.5*dot(d*d,q.xz) + d.x*d.y*q.y;
             let a = min(0.999, splats[b+5u]*exp(-sigma));
             if sigma >= 0. && a >= 1./255. {
-                // Keep the complete bounded candidate list. VisibleOnly and
-                // Dominant apply their threshold after this local readback.
-                // Through must retain points behind a fully opaque front point.
+                // Brush stops before the crossing sample. Mark it and all
+                // later samples, but keep traversing for Through.
                 let next_t = t * (1. - a);
-                hits[first+n] = Hit(identities[i], t, t*a);
+                let cutoff = select(0u, 0x80000000u, next_t <= 1.e-4);
+                hits[first+n] = Hit(identities[i], bitcast<u32>(t) | 0x80000000u,
+                                    bitcast<u32>(t*a) | cutoff);
                 n++;
                 if n == region.slots { return; }
                 t = next_t;

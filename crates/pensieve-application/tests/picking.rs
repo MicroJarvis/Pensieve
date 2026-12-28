@@ -19,8 +19,13 @@ use pensieve_scene::{
 };
 use pensieve_viewport::{
     ModelRequest,
-    picking::{PickInstance, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD, select},
+    picking::{
+        PickInstance, PickPoint, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD, select,
+    },
 };
+
+#[path = "picking/modes.rs"]
+mod modes;
 
 const A: AssetId = AssetId(0x1_0000_0001);
 const B: AssetId = AssetId(0x2_0000_0001);
@@ -185,6 +190,7 @@ fn reference(fixtures: &[&Fixture], [x, y]: [u32; 2], k: usize) -> Vec<Hit> {
             id,
             transmittance: t as f32,
             contribution: (t * alpha) as f32,
+            occluded: remaining <= 1e-4,
         });
         t = remaining;
     }
@@ -230,6 +236,7 @@ fn compare(
         hits += actual.len();
         for (a, e) in actual.iter().zip(expected) {
             assert_eq!(a.id, e.id, "pixel {pixel:?}");
+            assert_eq!(a.occluded, e.occluded, "pixel {pixel:?}");
             for error in [
                 (a.transmittance - e.transmittance).abs(),
                 (a.contribution - e.contribution).abs(),
@@ -257,6 +264,7 @@ fn headless_metal_matches_cpu_per_pixel() {
         wgpu::Backend::Metal
     );
     let (viewer, _preview) = BrushViewer::attach(&gpu).unwrap();
+    modes::check(&viewer, &gpu);
     let mut layers = vec![
         (4., 0., 0.35),
         (2., 0., 0.99),
@@ -304,26 +312,15 @@ fn headless_metal_matches_cpu_per_pixel() {
     assert!((front[3].transmittance - 0.219375).abs() < 1e-6);
     assert!(front[4].contribution < VISIBLE_CONTRIBUTION_THRESHOLD);
     assert!(front[5].contribution < VISIBLE_CONTRIBUTION_THRESHOLD);
-    let source = [&a, &b];
-    let sources: Vec<_> = source.iter().map(|f| f.source()).collect();
-    let picked = pick(&viewer, &gpu, query(CENTER, [1, 1], 10), &sources)
-        .unwrap()
-        .accept(query(CENTER, [1, 1], 10), &sources)
-        .unwrap();
-    assert_eq!(
-        select(&picked, PickingMode::VisibleOnly).per_pixel[0]
-            .iter()
-            .map(|id| id.stable_id)
-            .collect::<Vec<_>>(),
-        [front[0].id.stable_id]
-    );
-    assert_eq!(select(&picked, PickingMode::Through).per_pixel[0].len(), 6);
-    assert_eq!(
-        select(&picked, PickingMode::Dominant).per_pixel[0]
-            .first()
-            .map(|id| id.stable_id),
-        Some(front[1].id.stable_id)
-    );
+    let all = [
+        modes::id(A, LEFT, 3),
+        modes::id(B, RIGHT, 1),
+        modes::id(A, LEFT, 1),
+        modes::id(B, RIGHT, 3),
+        modes::id(A, LEFT, 5),
+        modes::id(B, RIGHT, 4),
+    ];
+    modes::expect("overlap", &center, [&all[..1], &all, &all[1..2]]);
     let short = compare(&viewer, &gpu, &both, CENTER, [1, 1], 2);
     assert_eq!(short.pixels[0], front[..2]);
     let empty = compare(&viewer, &gpu, &both, [639, 479], [1, 1], 4);

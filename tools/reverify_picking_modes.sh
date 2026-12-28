@@ -1,47 +1,63 @@
 #!/usr/bin/env bash
+# The archived copy is pinned by the adjacent REVISION file.
 set -euo pipefail
-
-ROOT=${1:?usage: $0 CLEAN_WORKTREE [EVIDENCE_DIR]}
-EVIDENCE=${2:-"$(cd "$(dirname "$ROOT")" && pwd)/p3-e1-s3-picking-modes-evidence"}
-ROOT=$(cd "$ROOT" && pwd)
-mkdir -p "$EVIDENCE"
-
-if [[ -n $(git -C "$ROOT" status --porcelain) ]]; then
-  echo "worktree is not clean: $ROOT" >&2
-  exit 2
+root=$(cd "${1:?usage: $0 CLEAN_WORKTREE [OUTPUT_PARENT]}" && pwd -P)
+parent=$(cd "${2:-${TMPDIR:-/tmp}}" && pwd -P)
+script_dir=$(cd "$(dirname "$0")" && pwd -P)
+base=7f93042e8e39e3aa1ee8d22431701c470e4d944d
+cd "$root"
+[[ $(git rev-parse --show-toplevel) == "$root" ]] || { echo 'Expected a worktree root' >&2; exit 2; }
+sha=$(git rev-parse HEAD)
+if [[ -f "$script_dir/REVISION" && $(cat "$script_dir/REVISION") != "$sha" ]]; then
+    echo 'HEAD differs from archived REVISION' >&2
+    exit 2
 fi
-
-run() {
-  local name=$1
-  shift
-  printf '\n== %s ==\n' "$name" | tee "$EVIDENCE/$name.log"
-  printf '$'
-  printf ' %q' "$@"
-  printf '\n' | tee -a "$EVIDENCE/$name.log"
-  (cd "$ROOT" && "$@") 2>&1 | tee -a "$EVIDENCE/$name.log"
+check_tree() {
+    local changes
+    changes=$(git status --porcelain --untracked-files=all)
+    [[ -z $changes && $(git rev-parse HEAD) == "$sha" ]] || { echo 'Dirty or changed worktree' >&2; exit 2; }
 }
-
-run diff-check git diff --check 7f93042e..HEAD
+check_tree
+[[ $(uname -s) == Darwin ]] || { echo 'Requires macOS Metal' >&2; exit 2; }
+[[ "$parent/" != "$root/"* ]] || { echo 'Output must be outside the worktree' >&2; exit 2; }
+out=$(mktemp -d "$parent/picking-140.XXXXXXXX")
+echo "$out"
+printf '%s\n' "$sha" > "$out/REVISION"
+cp "$script_dir/reverify_picking_modes.sh" "$out/"
+export CARGO_NET_OFFLINE=true
+run() {
+    local name=$1 rc=0
+    shift
+    printf '%s\n' "$name"
+    "$@" > "$out/$name.log" 2>&1 || rc=$?
+    {
+        printf '%s.log\t%s\t' "$name" "$rc"
+        printf '%q ' "$@"
+        printf '\n'
+    } >> "$out/commands.tsv"
+    if (( rc != 0 )); then
+        tail -n 30 "$out/$name.log" >&2
+        exit "$rc"
+    fi
+}
+run revision git show -s --format='%H %P %s' HEAD
+run system sw_vers
+run rustc rustc -Vv
+run cargo cargo -V
+run diff-check git diff --check "$base..HEAD"
 run fmt cargo fmt --all -- --check
-run clippy cargo clippy --workspace --all-targets -- -D warnings
-run test-debug cargo test --workspace
-run test-release cargo test --workspace --release
-if [[ "$(uname -s)" == Darwin ]]; then
-  run metal-debug cargo test -p pensieve-application --test picking -- --nocapture
-  run metal-release cargo test -p pensieve-application --test picking --release -- --nocapture
-fi
-
-(
-  cd "$ROOT"
-  git rev-parse HEAD
-  git rev-list --left-right --count origin/main...HEAD
-) | tee "$EVIDENCE/revision.log"
-
-find "$EVIDENCE" -type d -name target -prune -exec sh -c 'echo "evidence contains target: $1" >&2; exit 1' _ {} \;
-(
-  cd "$EVIDENCE"
-  find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.self -print | LC_ALL=C sort | while IFS= read -r file; do
-    shasum -a 256 "$file"
-  done
-) > "$EVIDENCE/SHA256SUMS"
-shasum -a 256 "$EVIDENCE/SHA256SUMS" | tee "$EVIDENCE/SHA256SUMS.self"
+run clippy cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+run test-debug cargo test --workspace --offline --locked
+run test-release cargo test --workspace --offline --locked --release
+run metal-debug cargo test -p pensieve-application --test picking --offline --locked -- --nocapture
+run metal-release cargo test -p pensieve-application --test picking --offline --locked --release -- --nocapture
+for profile in debug release; do
+    grep -q 'backend: Metal' "$out/metal-$profile.log"
+    grep -q 'deep projected=64 retained=64' "$out/metal-$profile.log"
+    grep -q 'test headless_metal_matches_cpu_per_pixel ... ok' "$out/metal-$profile.log"
+done
+check_tree
+cd "$out"
+shasum -a 256 REVISION reverify_picking_modes.sh commands.tsv *.log > SHA256SUMS
+shasum -a 256 -c SHA256SUMS
+shasum -a 256 SHA256SUMS

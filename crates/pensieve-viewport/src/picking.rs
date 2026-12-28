@@ -83,18 +83,14 @@ pub fn select(picks: &Picks, mode: PickingMode) -> PickSelection {
 }
 
 fn select_pixel(hits: &[Hit], mode: PickingMode) -> Vec<Hit> {
+    let visible = hits
+        .iter()
+        .copied()
+        .filter(|hit| !hit.occluded && hit.contribution >= VISIBLE_CONTRIBUTION_THRESHOLD);
     match mode {
-        PickingMode::VisibleOnly => hits
-            .iter()
-            .copied()
-            .find(|hit| hit.contribution >= VISIBLE_CONTRIBUTION_THRESHOLD)
-            .into_iter()
-            .collect(),
+        PickingMode::VisibleOnly => visible.take(1).collect(),
         PickingMode::Through => hits.to_vec(),
-        PickingMode::Dominant => hits
-            .iter()
-            .copied()
-            .filter(|hit| hit.contribution >= VISIBLE_CONTRIBUTION_THRESHOLD)
+        PickingMode::Dominant => visible
             .min_by(|a, b| dominant_order(*a, *b))
             .into_iter()
             .collect(),
@@ -153,7 +149,7 @@ pub fn axial_depth(camera: Camera) -> impl Fn(&[f32; 10]) -> f64 {
 }
 
 /// Premultiplied color draws far to near, lower row first at equal Z.
-/// Front-to-back compositing reverses the entire order, including ties.
+/// Edit picking uses its own near-first order with stable identities for ties.
 pub fn draw_order<T: Ord>((az, a): (f64, T), (bz, b): (f64, T)) -> Ordering {
     bz.total_cmp(&az).then_with(|| a.cmp(&b))
 }
@@ -173,6 +169,7 @@ mod tests {
             },
             transmittance: 1.,
             contribution,
+            occluded: false,
         }
     }
 
@@ -188,28 +185,47 @@ mod tests {
     }
 
     #[test]
-    fn modes_apply_threshold_and_deterministic_ties() {
-        let at = hit(10, 3., VISIBLE_CONTRIBUTION_THRESHOLD);
+    fn threshold_is_inclusive_and_cutoff_excludes_the_crossing_sample() {
+        assert_eq!(VISIBLE_CONTRIBUTION_THRESHOLD, 1.0 / 255.0);
+        let at = hit(10, 2., VISIBLE_CONTRIBUTION_THRESHOLD);
         let below = hit(11, 1., VISIBLE_CONTRIBUTION_THRESHOLD.next_down());
-        let thick = hit(12, 2., 0.9);
-        let table = picks(vec![vec![below, at, thick], vec![]]);
-
-        let visible = select(&table, PickingMode::VisibleOnly);
-        assert_eq!(visible.points, [PickPoint::from(at.id)]);
-        assert_eq!(visible.per_pixel[1], []);
-
-        let through = select(&table, PickingMode::Through);
+        let mut crossing = hit(12, 3., 0.00999);
+        crossing.transmittance = 0.01;
+        crossing.occluded = true;
+        let table = picks(vec![
+            vec![below, at, crossing],
+            vec![below],
+            vec![crossing],
+            vec![],
+        ]);
+        for mode in [PickingMode::VisibleOnly, PickingMode::Dominant] {
+            let selected = select(&table, mode);
+            assert_eq!(selected.points, [PickPoint::from(at.id)]);
+            assert_eq!(
+                selected.per_pixel,
+                [selected.points.clone(), vec![], vec![], vec![]]
+            );
+        }
         assert_eq!(
-            through.per_pixel[0],
-            [
-                PickPoint::from(below.id),
-                PickPoint::from(at.id),
-                PickPoint::from(thick.id)
-            ]
+            select(&table, PickingMode::Through).points,
+            [below, at, crossing].map(|h| PickPoint::from(h.id))
         );
+    }
 
-        let tied = picks(vec![vec![hit(3, 2., 0.5), hit(2, 1., 0.5)]]);
-        let dominant = select(&tied, PickingMode::Dominant);
-        assert_eq!(dominant.points, [PickPoint::from(tied.pixels[0][1].id)]);
+    #[test]
+    fn dominant_breaks_exact_ties_independently_of_input_order() {
+        let winner = hit(3, 1., 0.2);
+        let mut other_instance = hit(1, 1., 0.2);
+        other_instance.id.instance = SceneNodeId(3);
+        for other in [
+            hit(1, 2., 0.2),
+            other_instance,
+            hit(4, 1., 0.2),
+            hit(1, 0.5, 0.2f32.next_down()),
+        ] {
+            for order in [[winner, other], [other, winner]] {
+                assert_eq!(select_pixel(&order, PickingMode::ByContribution), [winner]);
+            }
+        }
     }
 }

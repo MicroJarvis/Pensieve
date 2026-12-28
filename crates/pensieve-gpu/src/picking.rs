@@ -5,6 +5,8 @@ use pensieve_scene::{AssetId, SceneNodeId, StablePointId};
 use wgpu::*;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
+// picking.wgsl packs occupancy into T and the Brush cutoff into T*alpha.
+const FLAG: u32 = 1 << 31;
 const HIT_BYTES: u64 = 9 * 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +87,10 @@ pub struct Hit {
     pub id: Identity,
     /// Incoming transmittance, before this Gaussian.
     pub transmittance: f32,
+    /// Raw T*alpha, including samples excluded from color compositing.
     pub contribution: f32,
+    /// This sample or an earlier one reached the Brush cutoff (next T <= 1e-4).
+    pub occluded: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -204,7 +209,7 @@ pub fn composite(
         },
     ];
     let mut encoder = device.create_command_encoder(&Default::default());
-    // Unused slots have zero contribution. A real hit is strictly positive.
+    // Each pixel writes a contiguous prefix. Clear the occupancy bits of unused slots.
     encoder.clear_buffer(output.resource(), 0, None);
     for (pipeline, bindings, nx, ny) in [
         (bounds, 3, groups, 1),
@@ -243,7 +248,7 @@ pub fn composite(
     {
         for record in bytes.as_chunks::<{ HIT_BYTES as usize }>().0 {
             let [a, ah, i, ih, p, ph, z, t, c] = bytemuck::pod_read_unaligned::<[u32; 9]>(record);
-            if c == 0 {
+            if t & FLAG == 0 {
                 break;
             }
             let join = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
@@ -254,8 +259,9 @@ pub fn composite(
                     stable_id: StablePointId(join(p, ph)),
                     depth: f32::from_bits(z),
                 },
-                transmittance: f32::from_bits(t),
-                contribution: f32::from_bits(c),
+                transmittance: f32::from_bits(t & !FLAG),
+                contribution: f32::from_bits(c & !FLAG),
+                occluded: c & FLAG != 0,
             });
         }
     }
