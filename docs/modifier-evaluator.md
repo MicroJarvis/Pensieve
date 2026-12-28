@@ -148,3 +148,32 @@ for profile in '' '--release'; do
   RUST_TEST_THREADS=1 cargo test -p pensieve-brush --offline --locked $profile --lib display::modifiers::crop::crop_volume_viewport -- --exact --nocapture || exit 1
 done
 ~~~
+
+## P3-E3-S5 Noise Removal
+
+Create a node with `Modifier::noise_removal(radius, min_neighbors)?` and
+change its parameters with `set_modifier`. The wire form is
+`{"NoiseRemoval":{"radius":0.75,"min_neighbors":2.0}}`. The query uses
+the same f32 input limits and inclusive f64 distance test as
+[spatial outlier selection](outlier-select.md). Both operations use the
+spatial index in `pensieve_scene::modifiers::outlier`. The editor retains
+its public query, replay and selection paths.
+
+Every visible, finite center entering the node participates, including
+points outside the write scope. The modifier counts other stable IDs at
+the current evaluated coordinates and hides in-scope rows below the
+threshold. It completes all counts before applying the mask. A second
+cleanup node sees the first one's output. Zero preserves incoming visibility.
+Selection bits and packed parameters are unchanged. Disabling or removing
+the node restores its input subject to the rest of the stack. Publish the
+result to both the render request and the locked pick instance as for Crop.
+
+The scene tests compare against all pairs. The dedicated macOS test checks
+the same asset in two instances against independent shorter Metal uploads.
+
+~~~sh
+for profile in '' '--release'; do
+  RUST_TEST_THREADS=1 cargo test -p pensieve-scene --lib --offline --locked $profile modifiers::tests::noise_removal:: -- --nocapture || exit 1
+  RUST_TEST_THREADS=1 cargo test -p pensieve-ui --test noise_removal_metal --offline --locked $profile -- noise_removal_metal --exact --nocapture || exit 1
+done
+~~~

@@ -9,7 +9,7 @@ through the existing GPU `SelectionSet` bitmap.
 `OutlierQuery` contains a finite, strictly positive `radius` and a finite,
 non-negative integer `min_neighbors` representable as a `u32`. A point is
 selected when fewer than `min_neighbors` other visible points lie within
-Euclidean distance `<= radius`. The point itself is excluded by row identity. Different
+Euclidean distance `<= radius`. The point itself is excluded by stable ID. Different
 stable IDs at the same coordinate are counted independently. A zero-neighbor
 point is selected whenever `min_neighbors` is greater than zero.
 
