@@ -19,8 +19,6 @@ pub struct ModelRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelRequestError {
     WrongAsset,
-    WrongPointCount,
-    WrongShCount,
 }
 
 impl std::fmt::Display for ModelRequestError {
@@ -37,7 +35,12 @@ impl PartialEq for ModelRequest {
             && self.size == other.size
             && self.navigation == other.navigation
             && self.camera == other.camera
-            && self.evaluation_key() == other.evaluation_key()
+            // Independent stacks may have identical generation counters.
+            && match (&self.evaluated, &other.evaluated) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
     }
 }
 
@@ -126,11 +129,5 @@ impl ModelRequest {
             Some(camera) => Ok(camera),
             None => self.navigation.camera(self.size, Some((min, max))),
         }
-    }
-
-    fn evaluation_key(&self) -> Option<(pensieve_scene::PointVersion, u64)> {
-        self.evaluated
-            .as_ref()
-            .map(|scene| (scene.source_version(), scene.stack_version()))
     }
 }

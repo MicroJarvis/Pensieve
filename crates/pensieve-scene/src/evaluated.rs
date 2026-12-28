@@ -1,66 +1,104 @@
-use crate::{AssetId, PointVersion, StablePointId};
+use crate::{AssetId, AssetPoints, PointError, PointSnapshot, PointVersion, StablePointId};
 use pensieve_engine::PackedGaussians;
+use std::sync::Arc;
 
-/// An immutable, renderer-ready result produced from one published source
-/// snapshot. Source identity and versions remain attached to the result.
+impl PointSnapshot {
+    /// A detached snapshot has public fields. Check the complete published
+    /// state, including signed zero and NaN payloads, before trusting its key.
+    pub fn matches(&self, points: &AssetPoints) -> bool {
+        let a = &self.parameters;
+        let b = points.parameters();
+        self.version == points.version()
+            && self.last_issued == points.last_issued()
+            && self.ids.len() == b.len()
+            && self
+                .ids
+                .iter()
+                .enumerate()
+                .all(|(i, id)| points.point_at(self.version, i).is_ok_and(|p| p.id == *id))
+            && self.parents == points.parents()
+            && self.attributes == points.attributes()
+            && &self.masks == points.masks()
+            && a.sh_count() == b.sh_count()
+            && [
+                (a.transforms(), b.transforms()),
+                (a.sh(), b.sh()),
+                (a.opacity_logits(), b.opacity_logits()),
+            ]
+            .into_iter()
+            .all(|(x, y)| {
+                x.iter()
+                    .map(|v| v.to_bits())
+                    .eq(y.iter().map(|v| v.to_bits()))
+            })
+    }
+}
+
+/// A stack changes parameters only. Stable IDs and editing side tables are
+/// shared with the immutable source observation. Bypass has no override.
 #[derive(Clone, Debug)]
 pub struct EvaluatedScene {
-    source: PointVersion,
-    snapshot: PointVersion,
+    source: Arc<PointSnapshot>,
     stack_version: u64,
-    ids: Vec<StablePointId>,
-    parameters: PackedGaussians,
+    evaluated: Option<Arc<PackedGaussians>>,
 }
 
 impl EvaluatedScene {
     pub fn new(
-        source: PointVersion,
-        snapshot: PointVersion,
+        source: Arc<PointSnapshot>,
         stack_version: u64,
-        ids: Vec<StablePointId>,
-        parameters: PackedGaussians,
-    ) -> Self {
-        debug_assert_eq!(source.asset, snapshot.asset);
-        debug_assert_eq!(ids.len(), parameters.len());
-        Self {
-            source,
-            snapshot,
-            stack_version,
-            ids,
-            parameters,
+        evaluated: Option<Arc<PackedGaussians>>,
+    ) -> Result<Self, PointError> {
+        if source.ids.len() != source.parameters.len()
+            || evaluated.as_ref().is_some_and(|p| {
+                p.len() != source.ids.len() || p.sh_count() != source.parameters.sh_count()
+            })
+        {
+            return Err(PointError::LengthMismatch);
         }
+        Ok(Self {
+            source,
+            stack_version,
+            evaluated,
+        })
     }
 
     pub fn asset(&self) -> AssetId {
-        self.source.asset
+        self.source.version.asset
     }
     pub fn source_version(&self) -> PointVersion {
-        self.source
+        self.source.version
     }
     pub fn snapshot_version(&self) -> PointVersion {
-        self.snapshot
+        self.source.version
     }
     pub fn stack_version(&self) -> u64 {
         self.stack_version
     }
     pub fn ids(&self) -> &[StablePointId] {
-        &self.ids
+        &self.source.ids
     }
     pub fn parameters(&self) -> &PackedGaussians {
-        &self.parameters
+        self.evaluated.as_deref().unwrap_or(&self.source.parameters)
     }
     pub fn is_empty(&self) -> bool {
-        self.parameters.is_empty()
+        self.parameters().is_empty()
+    }
+    pub fn is_bypassed(&self) -> bool {
+        self.evaluated.is_none()
+    }
+    pub fn matches_source(&self, points: &AssetPoints) -> bool {
+        self.source.matches(points)
     }
 
     /// Exact renderer storage bytes in transform, SH, opacity order.
     pub fn parameter_bytes(&self) -> Vec<u8> {
-        let (transforms, sh, opacity) = self.parameters.clone().into_parts();
-        transforms
-            .into_iter()
-            .chain(sh)
-            .chain(opacity)
-            .flat_map(f32::to_ne_bytes)
+        let p = self.parameters();
+        p.transforms()
+            .iter()
+            .chain(p.sh())
+            .chain(p.opacity_logits())
+            .flat_map(|v| v.to_ne_bytes())
             .collect()
     }
 }

@@ -103,6 +103,33 @@ impl BrushViewer {
     ) -> Result<CommandBuffer, Failure> {
         if let Some(asset) = request.asset() {
             gpu.encode_asset(asset, |model: &Model| {
+                if let Some(scene) = request.evaluated() {
+                    let store = gpu.asset_store();
+                    let host = store.get(asset).ok_or("missing asset")?;
+                    if !scene.matches_source(host.points()) {
+                        return Err("evaluated scene source is stale".into());
+                    }
+                    if !scene.is_bypassed() {
+                        // Never write into a resident asset, even for one frame.
+                        // The transient model owns its projections and depth order too.
+                        let p = scene.parameters();
+                        let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
+                        let charge = gpu.ledger().reserve(bytes * 2)?.commit(); // parameters + staging
+                        let _order = store.cpu_ledger().reserve(model.n as u64 * 4)?;
+                        let max = image.device().limits().max_storage_buffer_binding_size;
+                        let preview = Model::new(&self.device, model.n, model.k, max)?;
+                        preview.finish(p)?;
+                        let fields = [p.transforms(), p.sh(), p.opacity_logits()];
+                        preview.write(
+                            gpu.handles(),
+                            0,
+                            fields.map(brush_cube::bytemuck::cast_slice),
+                        )?;
+                        let command = preview.encode(&self.device, request, image, gpu)?;
+                        command.on_submitted_work_done(move || drop((preview, charge)));
+                        return Ok(command);
+                    }
+                }
                 model.encode(&self.device, request, image, gpu)
             })
         } else {
@@ -174,25 +201,6 @@ struct Model {
     inverse: CubeTensor,
     projected: CubeTensor,
     _scratch: Allocation,
-}
-
-fn bounds(parameters: &PackedGaussians) -> (DVec3, DVec3) {
-    let mut min = DVec3::splat(f64::INFINITY);
-    let mut max = -min;
-    for row in parameters.transforms().as_chunks::<10>().0 {
-        let point = DVec3::new(row[0].into(), row[1].into(), row[2].into());
-        let radius = 2.0 * f64::from(row[7].max(row[8]).max(row[9])).exp();
-        min = min.min(point - radius);
-        max = max.max(point + radius);
-    }
-    (min, max)
-}
-
-fn parameter_bytes(values: &[f32]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|value| value.to_ne_bytes())
-        .collect()
 }
 
 impl Model {
@@ -301,60 +309,24 @@ impl Model {
         gpu: &Gpu,
     ) -> Result<CommandBuffer, Failure> {
         let order = self.order.get().ok_or("unfinished asset")?;
-        let store = gpu.asset_store();
-        let host = store
-            .get(request.asset().ok_or("hidden asset")?)
-            .ok_or("missing asset")?;
-        let parameters = match request.evaluated() {
-            Some(evaluated) => {
-                if evaluated.source_version() != host.points().version() {
-                    return Err("evaluated scene source version is stale".into());
-                }
-                evaluated.parameters()
-            }
-            None => host.points().parameters(),
-        };
-        if parameters.len() != self.n || parameters.sh_count() != self.k {
-            return Err("evaluated scene layout does not match resident asset".into());
-        }
-        let fields = [
-            parameter_bytes(parameters.transforms()),
-            parameter_bytes(parameters.sh()),
-            parameter_bytes(parameters.opacity_logits()),
-        ];
-        for (tensor, bytes) in self.params.iter().zip(fields.iter()) {
-            let lease = tensor
-                .client
-                .get_resource::<WgpuServer<AutoCompiler>>(tensor.handle.clone())
-                .map_err(upload)?;
-            if bytes.len() as u64 != lease.resource().size {
-                return Err("evaluated scene byte length does not match resident asset".into());
-            }
-            gpu.handles().queue().write_buffer(
-                &lease.resource().buffer,
-                lease.resource().offset,
-                bytes,
-            );
-        }
         let size = UVec2::from(request.size());
-        let (min, max) = request
-            .evaluated()
-            .map(|evaluated| bounds(evaluated.parameters()))
-            .unwrap_or((order.min, order.max));
-        let scene = request.camera(min, max)?;
+        let scene = request.camera(order.min, order.max)?;
         let camera = RenderCamera::try_from(scene)?.raw;
         // project_visible expects pre-culled, depth-ordered indices. Keep the
         // fit order immutable and only stream indices for a moving camera.
         let (indices, visible, charge) = if request.navigation() == Default::default()
             && !request.uses_authored_camera()
-            && request.evaluated().is_none()
         {
             (order.indices.clone(), self.n as u32, None)
         } else {
-            let rows = request
+            let store = gpu.asset_store();
+            let host = store
+                .get(request.asset().ok_or("hidden asset")?)
+                .ok_or("missing asset")?;
+            let parameters = request
                 .evaluated()
-                .map(|evaluated| evaluated.parameters().transforms().as_chunks::<10>().0)
-                .unwrap_or_else(|| host.points().parameters().transforms().as_chunks::<10>().0);
+                .map_or_else(|| host.points().parameters(), |scene| scene.parameters());
+            let rows = parameters.transforms().as_chunks::<10>().0;
             let _scratch = store.cpu_ledger().reserve(self.n as u64 * 4)?;
             let view = scene.pose.world_to_camera();
             let forward = view.matrix3.row(2);

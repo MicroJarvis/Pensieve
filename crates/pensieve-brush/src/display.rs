@@ -283,29 +283,11 @@ impl Screen {
     pub(crate) fn verify(&self, h: &Handles, reference: &[[u8; 4]]) {
         let size = self.size * self.scale;
         assert_eq!(reference.len(), (self.size.x * self.size.y) as usize);
-        let (buffer, layout) = staging(h, size, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
-        let mut encoder = h.device().create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            self.output.as_image_copy(),
-            TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout,
-            },
-            self.output.size(),
-        );
-        let index = h.queue().submit([encoder.finish()]);
-        buffer.map_async(MapMode::Read, .., |result| result.unwrap());
-        h.wait(Some(index)).unwrap();
-        let data = buffer.slice(..).get_mapped_range().unwrap();
-        let pitch = layout.bytes_per_row.unwrap() as usize;
+        let data = self.pixels(h);
+        let pitch = (size.x * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
         let mut worst = [0; 4];
-        for (y, row) in data.chunks_exact(pitch).enumerate() {
-            for (x, pixel) in row[..4 * size.x as usize]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-            {
+        for (y, row) in data.chunks_exact(size.x as usize).enumerate() {
+            for (x, pixel) in row.iter().enumerate() {
                 let expected = self.expected(reference, x, y);
                 let error: [u8; 4] = std::array::from_fn(|c| pixel[c].abs_diff(expected[c]));
                 worst = std::array::from_fn(|c| worst[c].max(error[c]));
@@ -322,6 +304,34 @@ impl Screen {
             size.x * size.y
         );
         assert!(worst.into_iter().all(|e| e <= 1));
+    }
+
+    fn pixels(&self, h: &Handles) -> Vec<[u8; 4]> {
+        let size = self.size * self.scale;
+        let (buffer, layout) = staging(h, size, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+        let mut encoder = h.device().create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            self.output.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout,
+            },
+            self.output.size(),
+        );
+        let index = h.queue().submit([encoder.finish()]);
+        buffer.map_async(MapMode::Read, .., |result| result.unwrap());
+        h.wait(Some(index)).unwrap();
+        let data = buffer.slice(..).get_mapped_range().unwrap();
+        let pitch = layout.bytes_per_row.unwrap() as usize;
+        data.chunks_exact(pitch)
+            .flat_map(|row| {
+                row[..4 * size.x as usize]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+            })
+            .collect()
     }
 
     fn expected(&self, reference: &[[u8; 4]], x: usize, y: usize) -> [u8; 4] {
@@ -464,6 +474,8 @@ fn native_chart() {
 
 #[cfg(not(feature = "internal-training"))]
 mod buffered;
+
+mod modifiers;
 
 #[cfg(not(feature = "internal-training"))]
 #[path = "../../../benchmarks/relay.rs"]

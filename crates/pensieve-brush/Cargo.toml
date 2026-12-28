@@ -40,6 +40,7 @@ naga.workspace = true
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+pensieve-editor = { path = "../pensieve-editor" }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 tempfile = "=3.27.0"
 pensieve-reconstruction = { path = "../pensieve-reconstruction" }
