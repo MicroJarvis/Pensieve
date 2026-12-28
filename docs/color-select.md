@@ -9,9 +9,15 @@
 The only distance metric is `ColorDistance::Euclidean`. Selection uses squared RGB distance and owns the boundary with
 
 ```text
-distance² <= threshold² + tolerance
-tolerance = 0                         when threshold == 0
-tolerance = 4 * f32::EPSILON * max(1, threshold²) otherwise
+distance <= threshold + tolerance
+tolerance = 8 * f32::EPSILON * (1 + threshold)
+
+The implementation squares the right-hand side for the GPU and CPU comparison.
+The tolerance is linear-color-space and remains small for sub-millithresholds.
+For example, a threshold of `0.0001` cannot accept a point at distance `0.0005`.
+At threshold zero the allowance is the documented 8-ULP hardware allowance so
+Metal `pow`, `inverseSqrt`, and fused multiply-add results agree with the CPU
+reference without turning unrelated colors into matches.
 ```
 
 Negative, NaN, and infinite thresholds are rejected. NaN and infinite target channels are rejected. The rejection happens before allocation or queue writes, so the GPU ledger and prior selection remain unchanged.
@@ -28,4 +34,4 @@ The editor path requires the current `LockedInstance`. It rejects a stale select
 
 The low-level GPU path returns a bitmap and a `ReplayRecord` containing the query bit patterns, selected mode, row count, and output words. Replaying the same parameters and view produces the same words. `SelectionSet` publishes through `Replace`, `Union`, `Subtract`, `Intersect`, and `Clear` using the existing #141 bitmap semantics. Replace and Intersect clear on an empty hit set. Union and Subtract preserve the prior set. The final bitmap tail word is masked to live rows.
 
-The no-window Metal integration binary is `crates/pensieve-gpu/tests/color_select_metal.rs`. It compares GPU and CPU words across both color spaces, DC and SH degrees 0 through 3, repeats replay, exercises 4,097 rows and tail masking, checks invalid-query zero-write behavior, and covers all five bitmap operations.
+The no-window Metal integration binaries are `crates/pensieve-gpu/tests/color_select_metal.rs` and `crates/pensieve-editor/tests/color_select_metal.rs`. They compare GPU and CPU words across both color spaces, DC and SH degrees 0 through 3, repeat replay, exercise 4,097 rows and tail masking, check invalid-query zero-write behavior, cover all five bitmap operations, assert `SelectionSet::selected()` against `read_words()` bit by bit, and cover visibility, modifier, stale evaluated-scene, and shared-instance isolation.

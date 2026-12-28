@@ -9,10 +9,12 @@
 //! forward transfer function before comparing it.
 //!
 //! The distance metric is explicitly Euclidean in the selected color space.
-//! A point is selected when `distance² <= threshold² + tolerance`, where
-//! `tolerance` is zero for threshold zero and otherwise
-//! `4 * f32::EPSILON * max(1, threshold²)`. This owns an exact boundary while
-//! keeping zero-threshold queries exact.
+//! A point is selected when `distance <= threshold + tolerance`, implemented
+//! as the equivalent squared comparison. `tolerance` is a small linear-space
+//! allowance of `8 * f32::EPSILON * (1 + threshold)` for Metal's 1-2 ULP
+//! `pow`, `inverseSqrt`, and fused multiply-add differences. This keeps a
+//! `0.0001` threshold from becoming a large absolute squared-distance radius
+//! while making threshold-zero replay stable across CPU and Metal.
 
 use crate::{Gpu, Managed};
 use pensieve_engine::PackedGaussians;
@@ -115,11 +117,9 @@ impl ColorSelectQuery {
             return Err(ColorSelectError::UnsupportedDistance);
         }
         let threshold_squared = self.threshold * self.threshold;
-        let tolerance = if self.threshold == 0. {
-            0.
-        } else {
-            4. * f32::EPSILON * threshold_squared.max(1.)
-        };
+        let linear_tolerance = 8. * f32::EPSILON * (1. + self.threshold);
+        let radius = self.threshold + linear_tolerance;
+        let tolerance = radius * radius - threshold_squared;
         Ok(ValidatedQuery {
             query: self,
             threshold_squared,
@@ -205,10 +205,12 @@ fn finite_clamp(value: f32) -> f32 {
 }
 
 fn srgb(value: f32) -> f32 {
-    if value <= 0.003_130_8 {
-        12.92 * value
+    if value >= 1. {
+        1.
+    } else if value <= 0.003_130_8 {
+        (12.92 * value).clamp(0., 1.)
     } else {
-        1.055 * value.powf(1. / 2.4) - 0.055
+        (1.055 * value.powf(1. / 2.4) - 0.055).clamp(0., 1.)
     }
 }
 
@@ -403,8 +405,38 @@ pub fn select_gpu(
     if rows == 0 {
         return Ok(make_result(query, 0, Vec::new()));
     }
-    let transforms_bytes = parameters.transforms().len() as u64 * std::mem::size_of::<f32>() as u64;
-    let sh_bytes = parameters.sh().len() as u64 * std::mem::size_of::<f32>() as u64;
+    let rows_u32 = u32::try_from(rows).map_err(|_| ColorSelectError::StorageLimit)?;
+    let sh_count_u32 =
+        u32::try_from(parameters.sh_count()).map_err(|_| ColorSelectError::StorageLimit)?;
+    let bytes_for = |elements: usize| {
+        u64::try_from(elements)
+            .ok()
+            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>() as u64))
+    };
+    let transforms_bytes =
+        bytes_for(parameters.transforms().len()).ok_or(ColorSelectError::StorageLimit)?;
+    let sh_bytes = bytes_for(parameters.sh().len()).ok_or(ColorSelectError::StorageLimit)?;
+    let visibility_bytes = u64::from(rows_u32)
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .ok_or(ColorSelectError::StorageLimit)?;
+    let output_bytes = u64::from(rows_u32.div_ceil(32))
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .ok_or(ColorSelectError::StorageLimit)?;
+    let groups = rows_u32.div_ceil(WORKGROUP_SIZE);
+    let limits = gpu.handles().device().limits();
+    if groups > limits.max_compute_workgroups_per_dimension
+        || [
+            transforms_bytes,
+            sh_bytes,
+            visibility_bytes,
+            output_bytes,
+            64,
+        ]
+        .into_iter()
+        .any(|bytes| bytes > limits.max_storage_buffer_binding_size)
+    {
+        return Err(ColorSelectError::StorageLimit.into());
+    }
     let transforms = buffer(
         gpu,
         "color select transforms",
@@ -420,10 +452,9 @@ pub fn select_gpu(
     let visibility = buffer(
         gpu,
         "color select visibility",
-        (rows * 4) as u64,
+        visibility_bytes,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     )?;
-    let output_bytes = rows.div_ceil(32) as u64 * 4;
     let output = buffer(
         gpu,
         "color select output",
@@ -451,22 +482,22 @@ pub fn select_gpu(
         bytemuck::cast_slice(&visible_words),
     );
     let params = [
-        validated.query.target[0],
-        validated.query.target[1],
-        validated.query.target[2],
-        0.,
-        validated.query.camera_pos[0],
-        validated.query.camera_pos[1],
-        validated.query.camera_pos[2],
-        0.,
-        validated.threshold_squared,
-        validated.tolerance,
-        f32::from(validated.query.sh.degree() as u8),
-        f32::from(validated.query.color_space as u8),
-        rows as f32,
-        parameters.sh_count() as f32,
-        0.,
-        0.,
+        validated.query.target[0].to_bits(),
+        validated.query.target[1].to_bits(),
+        validated.query.target[2].to_bits(),
+        0_u32,
+        validated.query.camera_pos[0].to_bits(),
+        validated.query.camera_pos[1].to_bits(),
+        validated.query.camera_pos[2].to_bits(),
+        0_u32,
+        validated.threshold_squared.to_bits(),
+        validated.tolerance.to_bits(),
+        validated.query.sh.degree() as u32,
+        validated.query.color_space as u32,
+        rows_u32,
+        sh_count_u32,
+        0_u32,
+        0_u32,
     ];
     let params_buffer = buffer(
         gpu,
@@ -521,7 +552,7 @@ pub fn select_gpu(
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups((rows as u32).div_ceil(WORKGROUP_SIZE), 1, 1);
+        pass.dispatch_workgroups(groups, 1, 1);
     }
     encoder.copy_buffer_to_buffer(output.resource(), 0, staging.resource(), 0, output_bytes);
     let submission = gpu.handles().submit_tracked(vec![encoder.finish()], || {});

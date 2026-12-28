@@ -195,6 +195,7 @@ impl SelectionSet {
                 );
             }
         }
+        let ids = combine(&entry.ids, op, ids);
         let next = stage(
             gpu,
             source,
