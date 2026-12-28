@@ -10,6 +10,7 @@ use std::{
 };
 
 mod assets;
+pub mod color_select;
 mod layout;
 mod ledger;
 mod managed;
@@ -18,6 +19,10 @@ pub mod scheduling;
 pub mod selection;
 pub use assets::{
     AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
+};
+pub use color_select::{
+    ColorDistance, ColorSelectError, ColorSelectQuery, ColorSelection, ColorSpace, ReplayRecord,
+    ShDegree, ShEvaluation,
 };
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
@@ -209,6 +214,7 @@ pub struct Gpu {
     rectangle: OnceLock<wgpu::ComputePipeline>,
     lasso: OnceLock<wgpu::ComputePipeline>,
     selection: OnceLock<wgpu::ComputePipeline>,
+    color_select: OnceLock<wgpu::ComputePipeline>,
     highlights: OnceLock<wgpu::RenderPipeline>,
 }
 
@@ -243,6 +249,7 @@ impl Gpu {
             rectangle: OnceLock::new(),
             lasso: OnceLock::new(),
             selection: OnceLock::new(),
+            color_select: OnceLock::new(),
             highlights: OnceLock::new(),
         })
     }

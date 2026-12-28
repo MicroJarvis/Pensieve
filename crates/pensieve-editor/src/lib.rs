@@ -15,4 +15,8 @@ pub use pensieve_application::editing::{
     CoalesceResult, Command, CommandHistory, HistoryError, HistoryMove, HistoryOperation,
     HistoryRecord,
 };
+pub use pensieve_gpu::color_select::{
+    ColorDistance, ColorSelectError, ColorSelectQuery, ColorSelection, ColorSpace, ReplayRecord,
+    ShDegree, ShEvaluation,
+};
 pub use pensieve_scene::modifiers::*;

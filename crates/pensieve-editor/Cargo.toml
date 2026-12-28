@@ -15,6 +15,7 @@ pensieve-viewport = { path = "../pensieve-viewport" }
 [dev-dependencies]
 pensieve-core.workspace = true
 pollster.workspace = true
+wgpu = { workspace = true, features = ["metal"] }
 
 [lints]
 workspace = true
