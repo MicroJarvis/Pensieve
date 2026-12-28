@@ -26,6 +26,13 @@ pub type PickMode = PickingMode;
 
 impl PickingMode {
     #[allow(non_upper_case_globals)]
+    pub const VisibleFrontmost: Self = Self::VisibleOnly;
+    /// Depth-ordered compositing and contribution cutoff, as in #140.
+    #[allow(non_upper_case_globals)]
+    pub const DepthFiltered: Self = Self::Dominant;
+    #[allow(non_upper_case_globals)]
+    pub const AllProjected: Self = Self::Through;
+    #[allow(non_upper_case_globals)]
     pub const XRay: Self = Self::Through;
     #[allow(non_upper_case_globals)]
     pub const ByContribution: Self = Self::Dominant;
@@ -222,43 +229,7 @@ impl PickInstance<'_> {
     }
 
     pub fn lasso_points(self, camera: Camera) -> Result<Vec<LassoPoint>, &'static str> {
-        if self.version != self.points.version() {
-            return Err("stale point table");
-        }
-        let mut points = Vec::new();
-        for (row, t) in self
-            .points
-            .parameters()
-            .transforms()
-            .as_chunks::<10>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            if !self
-                .points
-                .masks()
-                .get(Mask::Visibility, row)
-                .map_err(|_| "invalid visibility mask")?
-            {
-                continue;
-            }
-            let world = DVec3::new(t[0].into(), t[1].into(), t[2].into());
-            let Ok(projected) = Frustum(camera).project(world) else {
-                continue;
-            };
-            points.push(LassoPoint {
-                pixel: projected.pixel.as_vec2().to_array(),
-                depth: projected.camera.z as f32,
-                id: self
-                    .points
-                    .point_at(self.version, row)
-                    .map_err(|_| "invalid lasso row")?
-                    .id,
-                row,
-            });
-        }
-        Ok(points)
+        self.project_centers(camera, None, lasso_point)
     }
 
     pub fn lasso_points_evaluated(
@@ -266,12 +237,51 @@ impl PickInstance<'_> {
         camera: Camera,
         scene: &EvaluatedScene,
     ) -> Result<Vec<LassoPoint>, &'static str> {
-        if self.version != self.points.version() || !scene.matches_source(self.points) {
-            return Err("stale evaluated point table");
+        self.project_centers(camera, Some(scene), lasso_point)
+    }
+
+    /// Preserve every depth in a cell until compositing, including occluders
+    /// with centers outside the stroke. Bin before narrowing to f32.
+    pub fn brush_points(
+        self,
+        camera: Camera,
+        scene: Option<&EvaluatedScene>,
+        brush: &crate::click::PixelBrush,
+    ) -> Result<Vec<(RectanglePoint, bool)>, &'static str> {
+        if camera.intrinsics.size().to_array() != brush.size() {
+            return Err("brush viewport mismatch");
+        }
+        self.project_centers(camera, scene, |projected, row, id| {
+            (
+                RectanglePoint {
+                    pixel: projected.pixel.floor().as_uvec2().to_array(),
+                    depth: projected.camera.z as f32,
+                    id,
+                    row,
+                },
+                brush.contains(projected.pixel.to_array()),
+            )
+        })
+    }
+
+    fn project_centers<T>(
+        self,
+        camera: Camera,
+        scene: Option<&EvaluatedScene>,
+        pack: impl Fn(crate::Projection, usize, StablePointId) -> T,
+    ) -> Result<Vec<T>, &'static str> {
+        if self.version != self.points.version()
+            || scene.is_some_and(|s| !s.matches_source(self.points))
+        {
+            return Err(if scene.is_some() {
+                "stale evaluated point table"
+            } else {
+                "stale point table"
+            });
         }
         let mut points = Vec::new();
         for (row, t) in scene
-            .parameters()
+            .map_or_else(|| self.points.parameters(), |s| s.parameters())
             .transforms()
             .as_chunks::<10>()
             .0
@@ -283,7 +293,7 @@ impl PickInstance<'_> {
                 .masks()
                 .get(Mask::Visibility, row)
                 .map_err(|_| "invalid visibility mask")?
-                || !scene.is_visible(row)
+                || scene.is_some_and(|s| !s.is_visible(row))
             {
                 continue;
             }
@@ -291,18 +301,23 @@ impl PickInstance<'_> {
             let Ok(projected) = Frustum(camera).project(world) else {
                 continue;
             };
-            points.push(LassoPoint {
-                pixel: projected.pixel.as_vec2().to_array(),
-                depth: projected.camera.z as f32,
-                id: self
-                    .points
-                    .point_at(self.version, row)
-                    .map_err(|_| "invalid lasso row")?
-                    .id,
-                row,
-            });
+            let id = self
+                .points
+                .point_at(self.version, row)
+                .map_err(|_| "invalid lasso row")?
+                .id;
+            points.push(pack(projected, row, id));
         }
         Ok(points)
+    }
+}
+
+fn lasso_point(projected: crate::Projection, row: usize, id: StablePointId) -> LassoPoint {
+    LassoPoint {
+        pixel: projected.pixel.as_vec2().to_array(),
+        depth: projected.camera.z as f32,
+        id,
+        row,
     }
 }
 

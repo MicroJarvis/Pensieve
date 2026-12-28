@@ -20,6 +20,7 @@ fn combine(@builtin(global_invocation_id) gid: vec3u) {
         case 1u: { result = a | b; }
         case 2u: { result = a & b; }
         case 3u: { result = a & ~b; }
+        case 5u: { result = a ^ b; }
         default: {} // Clear
     }
     if i == n - 1u { result &= edit.tail; }

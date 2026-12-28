@@ -99,6 +99,8 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
 struct RectangleCells {
     dominant: u32,
     threshold: f32,
+    count: u32,
+    brush: u32,
     cells: array<vec4u>,
 }
 @group(0) @binding(5) var<storage, read> bins: RectangleCells;
@@ -107,7 +109,7 @@ struct RectangleCells {
 @compute @workgroup_size(64)
 fn rectangle(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
     let index = id.y * groups.x * 64u + id.x;
-    if index >= arrayLength(&bins.cells) { return; }
+    if index >= bins.count { return; }
     let cell = bins.cells[index];
     let pixel = vec2f(cell.xy) + 0.5;
     var t = 1.;
@@ -120,14 +122,21 @@ fn rectangle(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
         if next_t <= 1.e-4 { break; }
         let contribution = t * a;
         // Strict comparison preserves the earlier depth/ID on ties.
-        if contribution >= bins.threshold && contribution > best {
+        var eligible = true;
+        if bins.brush != 0u {
+            let bits = bins.cells[bins.count + i / 128u];
+            eligible = (bits[(i / 32u) % 4u] & (1u << (i % 32u))) != 0u;
+        }
+        if eligible && contribution >= bins.threshold && contribution > best {
             winner = i;
             best = contribution;
             if bins.dominant == 0u { break; }
         }
         t = next_t;
     }
-    if winner < cell.w {
+    if bins.brush != 0u {
+        atomicStore(&winners[index], winner);
+    } else if winner < cell.w {
         atomicOr(&winners[winner / 32u], 1u << (winner % 32u));
     }
 }

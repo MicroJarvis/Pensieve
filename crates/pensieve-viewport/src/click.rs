@@ -1,5 +1,8 @@
 //! Logical coordinates of a pixel-aligned, one-to-one framebuffer image.
 //! The right and bottom edges belong to the surrounding UI.
+mod brush;
+pub use brush::PixelBrush;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PixelViewport {
     pub min: [f32; 2],
