@@ -415,3 +415,63 @@ fn hide_scope_rejects_unknown_ids_atomically_and_preserves_cache() {
     assert_eq!(current.visibility(), previous.visibility());
     assert_eq!(current.parameter_bytes(), previous.parameter_bytes());
 }
+
+#[test]
+fn hide_delete_large_overlapping_ids_preserve_locked_publication() {
+    const N: usize = 65_537;
+    let model =
+        PackedGaussians::from_parts(N, 1, vec![0.; N * 10], vec![0.; N * 3], vec![1.; N]).unwrap();
+    let mut p = AssetPoints::new(
+        AssetId(154),
+        model,
+        crate::EditMasks::new(N).unwrap(),
+        u32::MAX.into(),
+    )
+    .unwrap();
+    let snapshot = p.snapshot_at(p.version()).unwrap();
+    let mut stack = ModifierEvaluator::from_snapshot(snapshot.clone());
+    for (id, modifier, stride) in [(A, Modifier::Hide, 2), (B, Modifier::LogicalDelete, 3)] {
+        let mut node = ModifierNode::new(id, modifier);
+        node.scope = ModifierScope::ids(snapshot.ids().iter().copied().step_by(stride));
+        stack.add(node).unwrap();
+    }
+    let published = evaluate(&mut stack, &p, 0, 2);
+    let cached = stack.cache.clone();
+    let unchanged = |current: &ModifierEvaluator| {
+        assert_eq!(current.source_version(), snapshot.version);
+        assert_eq!(current.stack_version(), published.stack_version());
+        assert_eq!(current.cache.len(), cached.len());
+        for (a, b) in current.cache.iter().zip(&cached) {
+            assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        }
+    };
+    let retired = StablePointId(u32::MAX.into());
+    assert_eq!(
+        stack.set_scope(B, ModifierScope::ids([snapshot.ids()[N - 1], retired])),
+        Err(UnknownPoint(retired))
+    );
+    unchanged(&stack);
+    stack.set_enabled(A, false).unwrap();
+    let restored = evaluate(&mut stack, &p, 0, 2);
+    for row in 0..N {
+        assert_eq!(published.is_visible(row), row % 2 != 0 && row % 3 != 0);
+        assert_eq!(restored.is_visible(row), row % 3 != 0);
+    }
+    assert_eq!(published.parameter_bytes(), bytes(p.parameters()));
+    let cache = stack.cache.clone();
+    p.swap(p.version(), 0, N - 1).unwrap();
+    assert_eq!(
+        stack.evaluate(&p).unwrap_err(),
+        SourceChanged {
+            expected: snapshot.version,
+            actual: p.version()
+        }
+    );
+    assert_eq!(stack.stack_version(), restored.stack_version());
+    assert_eq!(stack.source_version(), snapshot.version);
+    assert!(Arc::ptr_eq(
+        stack.cache[1].as_ref().unwrap(),
+        cache[1].as_ref().unwrap()
+    ));
+    assert_eq!(restored.ids(), snapshot.ids());
+}
