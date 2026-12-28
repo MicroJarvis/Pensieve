@@ -5,13 +5,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-glam.workspace = true
-pensieve-engine.workspace = true
+pensieve-application = { path = "../pensieve-application" }
+pensieve-gpu.workspace = true
+wgpu.workspace = true
 pensieve-scene = { path = "../pensieve-scene" }
-serde.workspace = true
+pensieve-viewport = { path = "../pensieve-viewport" }
 
 [dev-dependencies]
-serde_json.workspace = true
+pensieve-engine.workspace = true
 
 [lints]
 workspace = true

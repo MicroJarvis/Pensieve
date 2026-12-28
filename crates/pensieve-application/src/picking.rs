@@ -4,11 +4,22 @@ use crate::editing::{EditError, EditFrame, EditLease, EditScheduler};
 use pensieve_brush::BrushViewer;
 use pensieve_gpu::{Gpu, picking::Picks};
 use pensieve_scene::SceneNodeId;
-use pensieve_viewport::picking::{PickInstance, PickQuery};
+use pensieve_viewport::picking::{PickInstance, PickQuery, PickSelection, PickingMode, select};
 
 pub struct LockedInstance<'a> {
     input: PickInstance<'a>,
     frame: &'a EditFrame,
+}
+
+impl LockedInstance<'_> {
+    /// Read-only views of the same scheduler borrow used for pick acceptance.
+    pub fn input(&self) -> PickInstance<'_> {
+        self.input
+    }
+
+    pub fn frame(&self) -> &EditFrame {
+        self.frame
+    }
 }
 
 impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
@@ -69,10 +80,24 @@ impl EditPicks {
                 .sources
                 .iter()
                 .zip(current)
-                .any(|((node, frame), source)| *node != source.input.node || frame != source.frame)
+                .any(|((node, frame), source)| {
+                    *node != source.input.node
+                        || frame != source.frame
+                        || frame.snapshot.point_version != source.input.version
+                        || source.input.points.version() != source.input.version
+                })
         {
             return Err(EditError::StaleFrame);
         }
         Ok(self.picks)
+    }
+
+    pub fn accept_mode(
+        self,
+        query: PickQuery,
+        current: &[LockedInstance<'_>],
+        mode: PickingMode,
+    ) -> Result<PickSelection, EditError> {
+        Ok(select(&self.accept(query, current)?, mode))
     }
 }

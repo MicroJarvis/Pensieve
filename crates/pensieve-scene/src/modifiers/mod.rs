@@ -1,0 +1,425 @@
+//! Non-destructive, deterministic modifier evaluation over immutable point
+//! snapshots. The evaluator owns no source asset memory and never mutates the
+//! `AssetPoints` supplied to it.
+
+mod transform;
+pub use transform::Transform;
+
+use crate::{AssetPoints, EvaluatedScene, Mask, PointSnapshot, PointVersion, StablePointId};
+use pensieve_engine::PackedGaussians;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct ModifierId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ModifierMask {
+    Selection,
+    Visibility,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ModifierScope {
+    #[default]
+    All,
+    Ids(BTreeSet<StablePointId>),
+    Mask(ModifierMask),
+}
+
+impl ModifierScope {
+    pub fn ids(ids: impl IntoIterator<Item = StablePointId>) -> Self {
+        Self::Ids(ids.into_iter().collect())
+    }
+
+    fn includes(&self, snapshot: &PointSnapshot, row: usize) -> Result<bool, ModifierError> {
+        match self {
+            Self::All => Ok(true),
+            Self::Ids(ids) => Ok(ids.contains(
+                snapshot
+                    .ids()
+                    .get(row)
+                    .ok_or(ModifierError::InvalidIndex(row))?,
+            )),
+            Self::Mask(mask) => {
+                let mask = match mask {
+                    ModifierMask::Selection => Mask::Selection,
+                    ModifierMask::Visibility => Mask::Visibility,
+                };
+                snapshot
+                    .masks()
+                    .get(mask, row)
+                    .map_err(|_| ModifierError::InvalidIndex(row))
+            }
+        }
+    }
+
+    fn validate(&self, snapshot: &PointSnapshot) -> Result<(), ModifierError> {
+        if let Self::Ids(ids) = self {
+            let mut missing = ids.clone();
+            for id in &snapshot.ids {
+                missing.remove(id);
+            }
+            if let Some(id) = missing.first() {
+                return Err(ModifierError::UnknownPoint(*id));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Modifier {
+    Translate { offset: [f32; 3] },
+    Scale { factor: [f32; 3] },
+    Transform(Transform),
+}
+
+impl Modifier {
+    pub fn translate(offset: [f32; 3]) -> Result<Self, ModifierError> {
+        let value = Self::Translate { offset };
+        value.validate()?;
+        Ok(value)
+    }
+    pub fn scale(factor: [f32; 3]) -> Result<Self, ModifierError> {
+        let value = Self::Scale { factor };
+        value.validate()?;
+        Ok(value)
+    }
+
+    pub fn validate(&self) -> Result<(), ModifierError> {
+        match self {
+            Self::Transform(value) => value.validate(),
+            Self::Translate { offset } if offset.iter().all(|v| v.is_finite()) => Ok(()),
+            Self::Scale { factor }
+                if factor
+                    .iter()
+                    .all(|v| v.is_finite() && *v > 0.0 && *v <= 1_000_000.0) =>
+            {
+                Ok(())
+            }
+            Self::Translate { .. } => Err(ModifierError::NonFiniteParameter),
+            Self::Scale { .. } => Err(ModifierError::InvalidScale),
+        }
+    }
+
+    fn apply(&self, parameters: &mut PackedGaussians, row: usize) -> Result<(), ModifierError> {
+        let transform = parameters
+            .transforms_mut()
+            .get_mut(row * 10..row * 10 + 10)
+            .ok_or(ModifierError::InvalidIndex(row))?;
+        match self {
+            Self::Transform(value) => value.apply(transform)?,
+            Self::Translate { offset } => {
+                for (dst, delta) in transform[..3].iter_mut().zip(offset) {
+                    *dst += *delta;
+                }
+            }
+            Self::Scale { factor } => {
+                for (dst, scale) in transform[..3].iter_mut().zip(factor) {
+                    *dst *= *scale;
+                }
+                for (dst, scale) in transform[7..10].iter_mut().zip(factor) {
+                    *dst += scale.ln();
+                }
+            }
+        }
+        if transform[..3].iter().all(|v| v.is_finite())
+            && transform[7..10].iter().all(|v| v.is_finite())
+        {
+            Ok(())
+        } else {
+            Err(ModifierError::EvaluationFailed)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModifierNode {
+    pub id: ModifierId,
+    pub enabled: bool,
+    pub scope: ModifierScope,
+    pub modifier: Modifier,
+}
+
+impl ModifierNode {
+    pub fn new(id: ModifierId, modifier: Modifier) -> Self {
+        Self {
+            id,
+            enabled: true,
+            scope: ModifierScope::All,
+            modifier,
+        }
+    }
+    fn validate(&self, snapshot: &PointSnapshot) -> Result<(), ModifierError> {
+        self.modifier.validate()?;
+        self.scope.validate(snapshot)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheStats {
+    pub recomputed_nodes: usize,
+    pub reused_nodes: usize,
+    pub invalidated_from: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModifierError {
+    SourceChanged {
+        expected: PointVersion,
+        actual: PointVersion,
+    },
+    DuplicateId(ModifierId),
+    UnknownModifier(ModifierId),
+    InvalidIndex(usize),
+    UnknownPoint(StablePointId),
+    NonFiniteParameter,
+    InvalidScale,
+    InvalidTranslation,
+    InvalidRotation,
+    InvalidRotationMatrix,
+    InvalidGaussian,
+    DecompositionFailed,
+    EvaluationFailed,
+    VersionExhausted,
+    InvalidSnapshot,
+}
+
+impl std::fmt::Display for ModifierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "modifier evaluator error: {self:?}")
+    }
+}
+impl std::error::Error for ModifierError {}
+
+/// A contiguous prefix of completed nodes. Disabled steps share their input.
+#[derive(Clone, Debug)]
+pub struct ModifierEvaluator {
+    source: Arc<PointSnapshot>,
+    locked: bool,
+    enabled: bool,
+    nodes: Vec<ModifierNode>,
+    stack_version: u64,
+    cache: Vec<Option<Arc<PackedGaussians>>>,
+    last_stats: CacheStats,
+}
+
+impl ModifierEvaluator {
+    /// Follow new publications of the same asset on each evaluate call.
+    pub fn new(points: &AssetPoints) -> Self {
+        let mut stack = Self::from_snapshot(
+            points
+                .snapshot_at(points.version())
+                .expect("current snapshot"),
+        );
+        stack.locked = false;
+        stack
+    }
+
+    /// Pin an edit observation. A new lock needs a new snapshot.
+    pub fn from_snapshot(source: PointSnapshot) -> Self {
+        Self {
+            source: Arc::new(source),
+            locked: true,
+            enabled: true,
+            nodes: Vec::new(),
+            stack_version: 0,
+            cache: Vec::new(),
+            last_stats: CacheStats::default(),
+        }
+    }
+    pub fn source_version(&self) -> PointVersion {
+        self.source.version
+    }
+    pub fn stack_version(&self) -> u64 {
+        self.stack_version
+    }
+    pub fn nodes(&self) -> &[ModifierNode] {
+        &self.nodes
+    }
+    pub fn cache_stats(&self) -> CacheStats {
+        self.last_stats
+    }
+
+    pub fn refresh_source(&mut self, points: &AssetPoints) -> Result<(), ModifierError> {
+        let expected = self.source.version;
+        let actual = points.version();
+        if actual == expected {
+            return self
+                .source
+                .matches(points)
+                .then_some(())
+                .ok_or(ModifierError::InvalidSnapshot);
+        }
+        if self.locked
+            || actual.asset != expected.asset
+            || actual.data <= expected.data
+            || actual.topology < expected.topology
+        {
+            return Err(ModifierError::SourceChanged { expected, actual });
+        }
+        // Publish the new input with an empty cache even if a node subsequently
+        // fails, e.g. because its stable point has been retired.
+        let source = points
+            .snapshot_at(actual)
+            .map_err(|_| ModifierError::InvalidSnapshot)?;
+        self.source = Arc::new(source);
+        self.cache.clear();
+        self.last_stats = CacheStats::default();
+        Ok(())
+    }
+
+    pub fn set_stack_enabled(&mut self, enabled: bool) -> Result<(), ModifierError> {
+        if self.enabled != enabled {
+            self.bump_version()?;
+            self.enabled = enabled;
+        }
+        Ok(())
+    }
+
+    pub fn set_enabled_at(&mut self, index: usize, enabled: bool) -> Result<(), ModifierError> {
+        let node = self
+            .nodes
+            .get(index)
+            .ok_or(ModifierError::InvalidIndex(index))?;
+        self.set_enabled(node.id, enabled)
+    }
+
+    pub fn reorder_at(&mut self, from: usize, to: usize) -> Result<(), ModifierError> {
+        let node = self
+            .nodes
+            .get(from)
+            .ok_or(ModifierError::InvalidIndex(from))?;
+        self.reorder(node.id, to)
+    }
+
+    pub fn add(&mut self, node: ModifierNode) -> Result<(), ModifierError> {
+        node.validate(&self.source)?;
+        if self.nodes.iter().any(|existing| existing.id == node.id) {
+            return Err(ModifierError::DuplicateId(node.id));
+        }
+        self.bump_version()?;
+        self.nodes.push(node);
+        self.cache.truncate(self.nodes.len() - 1);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: ModifierId) -> Result<ModifierNode, ModifierError> {
+        let index = self.index(id)?;
+        self.bump_version()?;
+        let node = self.nodes.remove(index);
+        self.cache.truncate(index);
+        Ok(node)
+    }
+
+    pub fn clear(&mut self) -> Result<(), ModifierError> {
+        if self.nodes.is_empty() {
+            return Ok(());
+        }
+        self.bump_version()?;
+        self.nodes.clear();
+        self.cache.clear();
+        Ok(())
+    }
+
+    pub fn set_enabled(&mut self, id: ModifierId, enabled: bool) -> Result<(), ModifierError> {
+        let index = self.index(id)?;
+        if self.nodes[index].enabled != enabled {
+            self.bump_version()?;
+            self.nodes[index].enabled = enabled;
+            self.cache.truncate(index);
+        }
+        Ok(())
+    }
+
+    pub fn set_scope(&mut self, id: ModifierId, scope: ModifierScope) -> Result<(), ModifierError> {
+        scope.validate(&self.source)?;
+        let index = self.index(id)?;
+        if self.nodes[index].scope != scope {
+            self.bump_version()?;
+            self.nodes[index].scope = scope;
+            self.cache.truncate(index);
+        }
+        Ok(())
+    }
+
+    pub fn set_modifier(
+        &mut self,
+        id: ModifierId,
+        modifier: Modifier,
+    ) -> Result<(), ModifierError> {
+        modifier.validate()?;
+        let index = self.index(id)?;
+        self.bump_version()?;
+        self.nodes[index].modifier = modifier;
+        self.cache.truncate(index);
+        Ok(())
+    }
+
+    pub fn reorder(&mut self, id: ModifierId, new_index: usize) -> Result<(), ModifierError> {
+        let old_index = self.index(id)?;
+        if new_index >= self.nodes.len() {
+            return Err(ModifierError::InvalidIndex(new_index));
+        }
+        if old_index == new_index {
+            return Ok(());
+        }
+        self.bump_version()?;
+        let node = self.nodes.remove(old_index);
+        self.nodes.insert(new_index, node);
+        self.cache.truncate(old_index.min(new_index));
+        Ok(())
+    }
+
+    pub fn evaluate(&mut self, points: &AssetPoints) -> Result<EvaluatedScene, ModifierError> {
+        self.refresh_source(points)?;
+        let prefix = self.cache.len();
+        let mut output = None;
+        let mut staged = Vec::new();
+        if self.enabled {
+            output = self.cache.last().cloned().flatten();
+            for node in &self.nodes[prefix..] {
+                if node.enabled {
+                    node.validate(&self.source)?;
+                    let mut candidate =
+                        output.as_deref().unwrap_or(&self.source.parameters).clone();
+                    for row in 0..candidate.len() {
+                        if node.scope.includes(&self.source, row)? {
+                            node.modifier.apply(&mut candidate, row)?;
+                        }
+                    }
+                    output = Some(Arc::new(candidate));
+                }
+                staged.push(output.clone());
+            }
+        }
+        let result = EvaluatedScene::new(self.source.clone(), self.stack_version, output)
+            .map_err(|_| ModifierError::InvalidSnapshot)?;
+        self.last_stats = CacheStats {
+            recomputed_nodes: staged.len(),
+            reused_nodes: if self.enabled { prefix } else { 0 },
+            invalidated_from: (!staged.is_empty()).then_some(prefix),
+        };
+        self.cache.extend(staged);
+        Ok(result)
+    }
+
+    fn index(&self, id: ModifierId) -> Result<usize, ModifierError> {
+        self.nodes
+            .iter()
+            .position(|node| node.id == id)
+            .ok_or(ModifierError::UnknownModifier(id))
+    }
+    fn bump_version(&mut self) -> Result<(), ModifierError> {
+        self.stack_version = self
+            .stack_version
+            .checked_add(1)
+            .ok_or(ModifierError::VersionExhausted)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

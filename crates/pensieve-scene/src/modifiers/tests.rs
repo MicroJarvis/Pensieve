@@ -1,6 +1,6 @@
 use super::*;
+use crate::AssetId;
 use ModifierError::*;
-use pensieve_scene::AssetId;
 
 fn points() -> AssetPoints {
     let p = PackedGaussians::from_parts(

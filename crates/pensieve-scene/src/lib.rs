@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 
 pub mod camera;
 mod evaluated;
+pub mod modifiers;
 pub mod reconstruction;
 use camera::Camera;
 mod instance;

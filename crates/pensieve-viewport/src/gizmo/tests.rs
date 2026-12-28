@@ -1,7 +1,7 @@
 use super::*;
-use pensieve_editor::ModifierNode;
 use pensieve_engine::PackedGaussians;
 use pensieve_scene::AssetId;
+use pensieve_scene::modifiers::ModifierNode;
 
 const ID: ModifierId = ModifierId(152);
 fn setup(log: f32) -> (AssetPoints, ModifierEvaluator) {

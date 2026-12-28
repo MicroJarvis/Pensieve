@@ -19,8 +19,13 @@ use pensieve_scene::{
 };
 use pensieve_viewport::{
     ModelRequest,
-    picking::{PickInstance, PickQuery},
+    picking::{
+        PickInstance, PickPoint, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD, select,
+    },
 };
+
+#[path = "picking/modes.rs"]
+mod modes;
 
 const A: AssetId = AssetId(0x1_0000_0001);
 const B: AssetId = AssetId(0x2_0000_0001);
@@ -71,14 +76,30 @@ impl Fixture {
         hidden: &[usize],
     ) -> Self {
         // Each layer gives camera Z, projected horizontal offset and alpha.
+        Self::from_world_y(
+            asset,
+            node,
+            layers.iter().map(|&(z, dx, alpha)| (z - 0.5, dx, alpha)),
+            hidden,
+        )
+    }
+
+    // Allow adjacent world Y values whose camera Z would round to the same f32.
+    fn from_world_y(
+        asset: AssetId,
+        node: SceneNodeId,
+        layers: impl IntoIterator<Item = (f32, f32, f32)>,
+        hidden: &[usize],
+    ) -> Self {
         // Insert then retire row 1, reversing the other rows so stable IDs
         // cannot accidentally be reconstructed from depth or buffer offsets.
         let mut transforms = Vec::new();
         let mut logits = Vec::new();
-        for &(z, dx, alpha) in layers {
+        for (wy, dx, alpha) in layers {
+            let z = wy + 0.5;
             transforms.extend([
                 0.25,
-                z - 0.5,
+                wy,
                 z * dx / 256. - 0.125,
                 0.9238795,
                 0.,
@@ -90,7 +111,7 @@ impl Fixture {
             ]);
             logits.push((alpha / (1. - alpha)).ln());
         }
-        let n = layers.len();
+        let n = logits.len();
         let model = PackedGaussians::from_parts(n, 1, transforms, vec![0.; 3 * n], logits).unwrap();
         let mut masks = EditMasks::new(n).unwrap();
         masks.set_many(Mask::Visibility, hidden, false).unwrap();
@@ -173,20 +194,19 @@ fn reference(fixtures: &[&Fixture], [x, y]: [u32; 2], k: usize) -> Vec<Hit> {
     samples.sort_by(|(a, i, _), (b, j, _)| {
         a.depth
             .total_cmp(&b.depth)
-            .then(b.instance.cmp(&a.instance))
-            .then(j.cmp(i))
+            .then(a.instance.cmp(&b.instance))
+            .then(a.stable_id.cmp(&b.stable_id))
+            .then(i.cmp(j))
     });
     let mut hits = vec![];
     let mut t = 1.;
     for (id, _, alpha) in samples.into_iter().take(k) {
         let remaining = t * (1. - alpha);
-        if remaining <= 1e-4 {
-            break;
-        }
         hits.push(Hit {
             id,
             transmittance: t as f32,
             contribution: (t * alpha) as f32,
+            occluded: remaining <= 1e-4,
         });
         t = remaining;
     }
@@ -232,6 +252,7 @@ fn compare(
         hits += actual.len();
         for (a, e) in actual.iter().zip(expected) {
             assert_eq!(a.id, e.id, "pixel {pixel:?}");
+            assert_eq!(a.occluded, e.occluded, "pixel {pixel:?}");
             for error in [
                 (a.transmittance - e.transmittance).abs(),
                 (a.contribution - e.contribution).abs(),
@@ -259,6 +280,7 @@ fn headless_metal_matches_cpu_per_pixel() {
         wgpu::Backend::Metal
     );
     let (viewer, _preview) = BrushViewer::attach(&gpu).unwrap();
+    modes::check(&viewer, &gpu);
     let mut layers = vec![
         (4., 0., 0.35),
         (2., 0., 0.99),
@@ -294,15 +316,27 @@ fn headless_metal_matches_cpu_per_pixel() {
     );
     assert_eq!(center.pixels[0], rect.pixels[71]);
     let front = &center.pixels[0];
-    // T before depth 6 is 0.219375. Depth 8 crosses the cutoff and
-    // neither it nor the far-plane layer may be reported.
+    // Through keeps candidates behind the local transmittance cutoff. Mode
+    // selection later excludes them when their contribution is below the
+    // public threshold.
     assert_eq!(
         front.iter().map(|h| h.id.depth).collect::<Vec<_>>(),
-        [1., 2., 4., 6.]
+        [1., 2., 4., 6., 8., 10.]
     );
     assert_eq!(front[0].id.stable_id, StablePointId(RETIRED + 3));
     assert_eq!(front[2].id.stable_id, StablePointId(RETIRED + 1));
     assert!((front[3].transmittance - 0.219375).abs() < 1e-6);
+    assert!(front[4].contribution < VISIBLE_CONTRIBUTION_THRESHOLD);
+    assert!(front[5].contribution < VISIBLE_CONTRIBUTION_THRESHOLD);
+    let all = [
+        modes::id(A, LEFT, 3),
+        modes::id(B, RIGHT, 1),
+        modes::id(A, LEFT, 1),
+        modes::id(B, RIGHT, 3),
+        modes::id(A, LEFT, 5),
+        modes::id(B, RIGHT, 4),
+    ];
+    modes::expect("overlap", &center, [&all[..1], &all, &all[1..2]]);
     let short = compare(&viewer, &gpu, &both, CENTER, [1, 1], 2);
     assert_eq!(short.pixels[0], front[..2]);
     let empty = compare(&viewer, &gpu, &both, [639, 479], [1, 1], 4);
@@ -314,8 +348,8 @@ fn headless_metal_matches_cpu_per_pixel() {
     assert_eq!(none.metrics.projected, 0);
     assert!(none.pixels[0].is_empty());
 
-    // More than two candidate words. At equal Z the highest row is
-    // foremost, exactly reversing the viewer's drawing order.
+    // More than two candidate words. Equal depth uses instance ID and then
+    // stable point ID in ascending order.
     let tied = Fixture::new(A, LEFT, &[(2., 0., 0.01); 70], &[]);
     let full = compare(&viewer, &gpu, &[&tied], CENTER, [1, 1], 64);
     assert_eq!(full.metrics.projected, 69);
@@ -332,7 +366,7 @@ fn headless_metal_matches_cpu_per_pixel() {
         .accept(q, &shared)
         .unwrap();
     let first = &repeated.pixels[0][..2];
-    assert_eq!([first[0].id.instance, first[1].id.instance], [RIGHT, LEFT]);
+    assert_eq!([first[0].id.instance, first[1].id.instance], [LEFT, RIGHT]);
     assert_eq!(first[0].id.stable_id, first[1].id.stable_id);
     assert!((first[1].transmittance - 0.75).abs() < 1e-6);
     let different = tied

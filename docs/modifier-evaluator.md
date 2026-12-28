@@ -38,7 +38,7 @@ buffers. The test selects Metal directly.
 
 ```sh
 for profile in '' '--release'; do
-  cargo test -p pensieve-editor --lib --offline --locked $profile -- --nocapture || exit 1
+  cargo test -p pensieve-scene --lib --offline --locked $profile modifiers::tests:: -- --nocapture || exit 1
   cargo test -p pensieve-brush --lib --offline --locked $profile -- --exact display::modifiers::evaluated_viewport --nocapture || exit 1
 done
 ```
@@ -93,7 +93,7 @@ The tests run without a window or overlays.
 
 ~~~sh
 for profile in '' '--release'; do
-  cargo test -p pensieve-editor --lib --offline --locked $profile tests::transform:: -- --nocapture || exit 1
+  cargo test -p pensieve-scene --lib --offline --locked $profile modifiers::tests::transform:: -- --nocapture || exit 1
   cargo test -p pensieve-viewport --lib --offline --locked $profile gizmo::tests:: -- --nocapture || exit 1
   cargo test -p pensieve-brush --lib --offline --locked $profile -- --exact display::modifiers::transform::gizmo_metal --nocapture || exit 1
 done

@@ -2,7 +2,9 @@
 //! the same asset frame. The caller selects the handle and draws its geometry.
 use crate::Ray;
 use glam::{DQuat, DVec3};
-use pensieve_editor::{Modifier, ModifierError, ModifierEvaluator, ModifierId, Transform};
+use pensieve_scene::modifiers::{
+    Modifier, ModifierError, ModifierEvaluator, ModifierId, Transform,
+};
 use pensieve_scene::{AssetPoints, EvaluatedScene};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
