@@ -1,18 +1,47 @@
 use crate::Navigation;
 use glam::DVec3;
 use pensieve_scene::{
-    AssetId, NodeKind, Project, SceneNodeId,
+    AssetId, EvaluatedScene, NodeKind, Project, SceneNodeId,
     camera::{Camera, CameraError},
 };
+use std::sync::Arc;
 
 /// Physical pixels. Hidden instances still request a new cleared attachment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ModelRequest {
     asset: Option<AssetId>,
     size: [u32; 2],
     navigation: Navigation,
     camera: Option<Camera>,
+    evaluated: Option<Arc<EvaluatedScene>>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelRequestError {
+    WrongAsset,
+    WrongPointCount,
+    WrongShCount,
+}
+
+impl std::fmt::Display for ModelRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "model request error: {self:?}")
+    }
+}
+
+impl std::error::Error for ModelRequestError {}
+
+impl PartialEq for ModelRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.asset == other.asset
+            && self.size == other.size
+            && self.navigation == other.navigation
+            && self.camera == other.camera
+            && self.evaluation_key() == other.evaluation_key()
+    }
+}
+
+impl Eq for ModelRequest {}
 
 impl ModelRequest {
     pub fn from_scene(project: &Project, node: SceneNodeId, size: [u32; 2]) -> Option<Self> {
@@ -27,6 +56,7 @@ impl ModelRequest {
             size,
             navigation: Navigation::default(),
             camera: None,
+            evaluated: None,
         })
     }
 
@@ -39,6 +69,7 @@ impl ModelRequest {
             size: camera.intrinsics.size().to_array(),
             navigation: Navigation::default(),
             camera: Some(camera),
+            evaluated: None,
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -48,13 +79,30 @@ impl ModelRequest {
             size: self.size,
             navigation: Navigation::default(),
             camera: None,
+            evaluated: None,
         }
     }
 
-    pub fn asset(self) -> Option<AssetId> {
+    pub fn asset(&self) -> Option<AssetId> {
         self.asset
     }
-    pub fn size(self) -> [u32; 2] {
+
+    pub fn evaluated(&self) -> Option<&Arc<EvaluatedScene>> {
+        self.evaluated.as_ref()
+    }
+
+    pub fn with_evaluated(
+        mut self,
+        evaluated: Arc<EvaluatedScene>,
+    ) -> Result<Self, ModelRequestError> {
+        let asset = self.asset.ok_or(ModelRequestError::WrongAsset)?;
+        if evaluated.asset() != asset {
+            return Err(ModelRequestError::WrongAsset);
+        }
+        self.evaluated = Some(evaluated);
+        Ok(self)
+    }
+    pub fn size(&self) -> [u32; 2] {
         self.size
     }
     pub fn with_navigation(mut self, navigation: Navigation) -> Self {
@@ -65,18 +113,24 @@ impl ModelRequest {
         self
     }
 
-    pub fn navigation(self) -> Navigation {
+    pub fn navigation(&self) -> Navigation {
         self.navigation
     }
 
-    pub fn uses_authored_camera(self) -> bool {
+    pub fn uses_authored_camera(&self) -> bool {
         self.camera.is_some()
     }
 
-    pub fn camera(self, min: DVec3, max: DVec3) -> Result<Camera, CameraError> {
+    pub fn camera(&self, min: DVec3, max: DVec3) -> Result<Camera, CameraError> {
         match self.camera {
             Some(camera) => Ok(camera),
             None => self.navigation.camera(self.size, Some((min, max))),
         }
+    }
+
+    fn evaluation_key(&self) -> Option<(pensieve_scene::PointVersion, u64)> {
+        self.evaluated
+            .as_ref()
+            .map(|scene| (scene.source_version(), scene.stack_version()))
     }
 }

@@ -198,7 +198,7 @@ fn distort(lens: Distortion, x: DVec2) -> Result<(DVec2, DMat2), ProjectionError
 mod tests;
 
 mod model;
-pub use model::ModelRequest;
+pub use model::{ModelRequest, ModelRequestError};
 
 mod navigation;
 pub use navigation::Navigation;

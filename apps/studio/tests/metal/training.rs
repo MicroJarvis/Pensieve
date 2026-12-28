@@ -360,7 +360,7 @@ impl Replay {
         self.draw_input(vec![], vec![std::sync::Arc::new(Dropped(path))]);
     }
     fn navigate(&mut self, kind: Option<egui::PointerButton>) {
-        let before = self.studio.sampled_request.unwrap();
+        let before = self.studio.sampled_request.clone().unwrap();
         let old = self.patch();
         let pos = self.studio.sampled.unwrap().0.center();
         let events = if let Some(button) = kind {
@@ -384,9 +384,13 @@ impl Replay {
         self.until(|ui| {
             ui.studio
                 .sampled_request
+                .as_ref()
                 .is_some_and(|r| r.navigation() != before.navigation())
         });
-        assert_eq!(self.studio.sampled_request.unwrap().asset(), before.asset());
+        assert_eq!(
+            self.studio.sampled_request.clone().unwrap().asset(),
+            before.asset()
+        );
         assert_ne!(self.patch(), old);
         eprintln!("verified camera {kind:?} changed request and painted pixels");
     }
@@ -440,7 +444,7 @@ pub fn pipeline() -> eframe::Result {
     assert_eq!(Some(asset.version), result.version);
     assert_eq!(asset.version.data, config.steps as u64);
     assert_eq!(
-        ui.studio.sampled_request.unwrap().asset(),
+        ui.studio.sampled_request.clone().unwrap().asset(),
         Some(asset.version.asset)
     );
     assert!(ui.studio.load.is_none());
@@ -523,6 +527,7 @@ pub fn pipeline() -> eframe::Result {
             .is_some_and(|load| load.progress().result.is_some())
             && u.studio
                 .sampled_request
+                .as_ref()
                 .is_some_and(|request| request.asset().is_some_and(|id| id != previous_asset))
     });
     let loaded_asset = ui.studio.viewer.selected_asset().unwrap();
@@ -548,7 +553,7 @@ pub fn pipeline() -> eframe::Result {
                 write_large_sog_fixture(&path, version);
             }
             let expected = pensieve_io::sog::read(&path).unwrap().count;
-            let prior = ui.studio.sampled_request.unwrap().asset();
+            let prior = ui.studio.sampled_request.clone().unwrap().asset();
             let before = ui.patch();
             ui.drop_path(path.clone());
             ui.until(|u| {
@@ -558,6 +563,7 @@ pub fn pipeline() -> eframe::Result {
                     .is_some_and(|load| load.progress().result.is_some())
                     && u.studio
                         .sampled_request
+                        .as_ref()
                         .is_some_and(|request| request.asset().is_some_and(|id| Some(id) != prior))
                     && u.studio.viewer.selected_asset().is_some_and(|asset| {
                         Some(asset.version.asset) != prior && asset.points == expected
@@ -580,14 +586,17 @@ pub fn pipeline() -> eframe::Result {
     }
     let bad_sog = root.join("bad-ui.sog");
     fs::write(&bad_sog, b"not a sog").unwrap();
-    let visible_asset = ui.studio.sampled_request.unwrap().asset();
+    let visible_asset = ui.studio.sampled_request.clone().unwrap().asset();
     ui.drop_path(bad_sog.clone());
     ui.until(|u| {
         u.labels
             .keys()
             .any(|text| text.contains("bad-ui.sog") && text.contains("Invalid SOG"))
     });
-    assert_eq!(ui.studio.sampled_request.unwrap().asset(), visible_asset);
+    assert_eq!(
+        ui.studio.sampled_request.clone().unwrap().asset(),
+        visible_asset
+    );
     for action in ["Stop", "Cancel"] {
         let mut long = config.clone();
         long.output_dir = root.join(action);

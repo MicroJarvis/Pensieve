@@ -176,6 +176,25 @@ struct Model {
     _scratch: Allocation,
 }
 
+fn bounds(parameters: &PackedGaussians) -> (DVec3, DVec3) {
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = -min;
+    for row in parameters.transforms().as_chunks::<10>().0 {
+        let point = DVec3::new(row[0].into(), row[1].into(), row[2].into());
+        let radius = 2.0 * f64::from(row[7].max(row[8]).max(row[9])).exp();
+        min = min.min(point - radius);
+        max = max.max(point + radius);
+    }
+    (min, max)
+}
+
+fn parameter_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect()
+}
+
 impl Model {
     fn new(device: &CubeDevice, n: usize, k: usize, max: u64) -> Result<Self, AssetError> {
         const _: () = assert!(PROJECTED_LANES_USIZE == 9);
@@ -282,21 +301,60 @@ impl Model {
         gpu: &Gpu,
     ) -> Result<CommandBuffer, Failure> {
         let order = self.order.get().ok_or("unfinished asset")?;
+        let store = gpu.asset_store();
+        let host = store
+            .get(request.asset().ok_or("hidden asset")?)
+            .ok_or("missing asset")?;
+        let parameters = match request.evaluated() {
+            Some(evaluated) => {
+                if evaluated.source_version() != host.points().version() {
+                    return Err("evaluated scene source version is stale".into());
+                }
+                evaluated.parameters()
+            }
+            None => host.points().parameters(),
+        };
+        if parameters.len() != self.n || parameters.sh_count() != self.k {
+            return Err("evaluated scene layout does not match resident asset".into());
+        }
+        let fields = [
+            parameter_bytes(parameters.transforms()),
+            parameter_bytes(parameters.sh()),
+            parameter_bytes(parameters.opacity_logits()),
+        ];
+        for (tensor, bytes) in self.params.iter().zip(fields.iter()) {
+            let lease = tensor
+                .client
+                .get_resource::<WgpuServer<AutoCompiler>>(tensor.handle.clone())
+                .map_err(upload)?;
+            if bytes.len() as u64 != lease.resource().size {
+                return Err("evaluated scene byte length does not match resident asset".into());
+            }
+            gpu.handles().queue().write_buffer(
+                &lease.resource().buffer,
+                lease.resource().offset,
+                bytes,
+            );
+        }
         let size = UVec2::from(request.size());
-        let scene = request.camera(order.min, order.max)?;
+        let (min, max) = request
+            .evaluated()
+            .map(|evaluated| bounds(evaluated.parameters()))
+            .unwrap_or((order.min, order.max));
+        let scene = request.camera(min, max)?;
         let camera = RenderCamera::try_from(scene)?.raw;
         // project_visible expects pre-culled, depth-ordered indices. Keep the
         // fit order immutable and only stream indices for a moving camera.
         let (indices, visible, charge) = if request.navigation() == Default::default()
             && !request.uses_authored_camera()
+            && request.evaluated().is_none()
         {
             (order.indices.clone(), self.n as u32, None)
         } else {
-            let store = gpu.asset_store();
-            let host = store
-                .get(request.asset().ok_or("hidden asset")?)
-                .ok_or("missing asset")?;
-            let rows = host.points().parameters().transforms().as_chunks::<10>().0;
+            let rows = request
+                .evaluated()
+                .map(|evaluated| evaluated.parameters().transforms().as_chunks::<10>().0)
+                .unwrap_or_else(|| host.points().parameters().transforms().as_chunks::<10>().0);
             let _scratch = store.cpu_ledger().reserve(self.n as u64 * 4)?;
             let view = scene.pose.world_to_camera();
             let forward = view.matrix3.row(2);

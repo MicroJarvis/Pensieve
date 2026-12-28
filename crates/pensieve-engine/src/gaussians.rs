@@ -81,6 +81,10 @@ impl PackedGaussians {
         &self.transforms
     }
 
+    pub fn transforms_mut(&mut self) -> &mut [f32] {
+        &mut self.transforms
+    }
+
     /// `[N, K, 3]`, RGB innermost.
     pub fn sh(&self) -> &[f32] {
         &self.sh
