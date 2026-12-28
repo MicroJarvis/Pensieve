@@ -377,4 +377,28 @@ mod tests {
             assert!(validate(query).is_err(), "query should reject: {query:?}");
         }
     }
+
+    #[test]
+    fn empty_and_single_assets_have_zero_neighbor_semantics() {
+        let ids = vec![StablePointId(9)];
+        let single = model(&[[f32::from_bits(0x8000_0000), 0., 0.]]);
+        let visible = vec![true];
+        let result = select_cpu(&single, &visible, &ids, OutlierQuery::new(1., 1.)).unwrap();
+        assert_eq!(
+            result.stats(),
+            [NeighborhoodStat {
+                id: StablePointId(9),
+                neighbor_count: 0,
+            }]
+        );
+        assert_eq!(result.count(), 1);
+        assert_eq!(result.words(), [1]);
+
+        let empty = model(&[]);
+        let result = select_cpu(&empty, &[], &[], OutlierQuery::new(1., 1.)).unwrap();
+        assert_eq!(result.rows(), 0);
+        assert_eq!(result.count(), 0);
+        assert!(result.words().is_empty());
+        assert!(result.stats().is_empty());
+    }
 }

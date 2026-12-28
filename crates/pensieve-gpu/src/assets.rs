@@ -249,6 +249,58 @@ impl Gpu {
         })
     }
 
+    /// Read back the packed resident parameter allocation for diagnostics.
+    /// This is intentionally separate from the host point snapshot so tests
+    /// can prove that selection publication did not mutate renderer storage.
+    pub fn read_asset_bytes(&self, id: AssetId) -> Result<Vec<u8>, AssetError> {
+        let hold = {
+            let table = self.assets.parameters.lock().unwrap();
+            let parameters = table.get(&id).ok_or(AssetError::Missing(id))?;
+            if parameters.retiring {
+                return Err(AssetError::Retiring(id));
+            }
+            parameters.buffer.clone()
+        };
+        let Storage::Packed(buffer) = &*hold else {
+            return Err(AssetError::Upload(
+                "resident byte readback is unavailable for adapter storage".into(),
+            ));
+        };
+        let size = buffer.resource().size();
+        let mapped = std::sync::Arc::new(
+            self.create_buffer(&BufferDescriptor {
+                label: Some("Pensieve asset parameter readback"),
+                size,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .map_err(AssetError::Allocation)?,
+        );
+        let mut encoder = self
+            .handles()
+            .device()
+            .create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(buffer.resource(), 0, mapped.resource(), 0, size);
+        let keep = (hold, mapped.clone());
+        let submission = self
+            .handles()
+            .submit_tracked(vec![encoder.finish()], move || drop(keep));
+        let raw = mapped.resource();
+        let (tx, rx) = std::sync::mpsc::channel();
+        raw.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = tx.send(result);
+        });
+        self.handles()
+            .wait(Some(submission))
+            .map_err(|e| AssetError::Upload(e.to_string()))?;
+        rx.try_recv()
+            .map_err(|e| AssetError::Upload(e.to_string()))?
+            .map_err(|e| AssetError::Upload(e.to_string()))?;
+        let bytes = raw.get_mapped_range(..).map_err(AssetError::Map)?.to_vec();
+        raw.unmap();
+        Ok(bytes)
+    }
+
     pub fn release_asset(&self, id: AssetId) -> Result<(), AssetError> {
         if self.assets.references(id) != 0 {
             return Err(AssetError::Referenced(id));
