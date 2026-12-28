@@ -5,6 +5,7 @@ use burn::{
     module::Param,
     tensor::{Gradients, Tensor, TensorData},
 };
+use pensieve_engine::retrain::{Plane, Planes};
 use pensieve_engine::{LearningRates, PackedGaussians, StepError};
 use pollster::block_on;
 
@@ -68,36 +69,34 @@ impl Adam {
         sh_square: Tensor<3>,
         rates: LearningRates,
         step: u32,
+        capture: Option<&mut Option<(Planes, Plane)>>,
     ) -> Result<(Splats, Self), StepError> {
         let device = model.device().inner();
         let [n, k, _] = model.sh_coeffs.val().dims();
         if sh_square.dims() != [n, 1, 1] {
             return Err(StepError::MissingGradient);
         }
-        let transform = Moments::advance::<AUDIT>(
-            self.transform.as_ref(),
-            model
-                .transforms
-                .grad_remove(&mut gradients)
-                .ok_or(StepError::MissingGradient)?,
-            None,
-        )?;
-        let color = Moments::advance::<AUDIT>(
-            self.color.as_ref(),
-            model
-                .sh_coeffs
-                .grad_remove(&mut gradients)
-                .ok_or(StepError::MissingGradient)?,
-            Some(sh_square),
-        )?;
-        let opacity = Moments::advance::<AUDIT>(
-            self.opacity.as_ref(),
-            model
-                .raw_opacities
-                .grad_remove(&mut gradients)
-                .ok_or(StepError::MissingGradient)?,
-            None,
-        )?;
+        let t = model
+            .transforms
+            .grad_remove(&mut gradients)
+            .ok_or(StepError::MissingGradient)?;
+        let c = model
+            .sh_coeffs
+            .grad_remove(&mut gradients)
+            .ok_or(StepError::MissingGradient)?;
+        let o = model
+            .raw_opacities
+            .grad_remove(&mut gradients)
+            .ok_or(StepError::MissingGradient)?;
+        if t.dims() != [n, 10] || c.dims() != [n, k, 3] || o.dims() != [n] {
+            return Err(StepError::MissingGradient);
+        }
+        if let Some(input) = capture {
+            *input = Some(([read(&t)?, read(&c)?, read(&o)?], read(&sh_square)?));
+        }
+        let transform = Moments::advance::<AUDIT>(self.transform.as_ref(), t, None)?;
+        let color = Moments::advance::<AUDIT>(self.color.as_ref(), c, Some(sh_square))?;
+        let opacity = Moments::advance::<AUDIT>(self.opacity.as_ref(), o, None)?;
 
         let mut columns = [rates.position as f32; 10];
         columns[3..7].fill(rates.rotation as f32);
@@ -153,4 +152,11 @@ pub(crate) fn snapshot(splats: &Splats) -> Result<PackedGaussians, StepError> {
         checked(&splats.raw_opacities.val(), error)?,
     )
     .map_err(|_| StepError::InvalidModel)
+}
+
+pub(super) fn read<const D: usize>(tensor: &Tensor<D>) -> Result<Plane, StepError> {
+    Ok(Plane {
+        shape: tensor.dims().to_vec(),
+        values: checked(tensor, StepError::InvalidModel)?,
+    })
 }

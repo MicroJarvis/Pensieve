@@ -654,6 +654,28 @@ impl EditFrame {
     }
 }
 
+impl EditScheduler<(), (), ()> {
+    /// A read-only edit projection of a committed fixed-topology GPU run.
+    /// The caller pins the actual optimizer and statistics for its lifetime.
+    pub(crate) fn checkpoint_view(
+        config: TrainingConfig,
+        points: AssetPoints,
+        step: u32,
+    ) -> Result<Self, EditError> {
+        let generation = u64::from(step);
+        let rows = TrainingRows {
+            rows: vec![Default::default(); points.parameters().len()],
+            optimizer_generation: generation,
+            statistics_generation: generation,
+        };
+        let mut view = Self::start(config, points, rows)?;
+        let session = view.queue.session_mut();
+        session.completed_steps = step;
+        session.worker_revision = Some(ModelRevision(generation));
+        Ok(view)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
