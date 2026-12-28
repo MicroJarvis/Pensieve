@@ -12,7 +12,9 @@ pub use command_history::{
     EditCommandError, EditCommandHistory, EditCommandState, EditCommandTarget, ModifierAdjustment,
     TransformAdjustment,
 };
-pub use spatial_delta::{DeltaOperation, MaskDelta, SpatialDelta, TransformDelta};
+pub use spatial_delta::{
+    DeltaOperation, MaskDelta, ModifierNodeSnapshot, ScopeDelta, SpatialDelta, TransformDelta,
+};
 
 pub use pensieve_application::editing::{
     CoalesceResult, Command, CommandHistory, HistoryError, HistoryMove, HistoryOperation,

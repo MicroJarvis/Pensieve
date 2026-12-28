@@ -1,7 +1,8 @@
 //! Sparse, stable-ID deltas retained by editor history.
 //!
-//! The payload deliberately contains modifier metadata and changed IDs only.
-//! Point parameters and masks remain in the shared `PointSnapshot`/GPU source.
+//! A history entry stores modifier parameters and only the changed scope IDs.
+//! It never stores an editor-state checkpoint, point table, selection bitmap,
+//! evaluated parameters, or GPU resource.
 
 use crate::command_history::EditCommandTarget;
 use pensieve_scene::{
@@ -12,6 +13,7 @@ use pensieve_scene::{
     },
 };
 use std::collections::BTreeSet;
+use std::mem::size_of;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeltaOperation {
@@ -32,6 +34,107 @@ pub struct TransformDelta {
     pub after_matrix: [f32; 16],
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModifierNodeSnapshot {
+    pub id: ModifierId,
+    pub enabled: bool,
+    pub modifier: Modifier,
+}
+
+impl ModifierNodeSnapshot {
+    pub fn from_node(node: &ModifierNode) -> Self {
+        Self {
+            id: node.id,
+            enabled: node.enabled,
+            modifier: node.modifier.clone(),
+        }
+    }
+    pub fn with_scope(&self, scope: ModifierScope) -> ModifierNode {
+        ModifierNode {
+            id: self.id,
+            enabled: self.enabled,
+            scope,
+            modifier: self.modifier.clone(),
+        }
+    }
+}
+
+/// A scope transition. When both scopes are ID sets, only the changed IDs are
+/// retained. Full scope values are used only when the scope kind changes or a
+/// new/deleted node has no existing scope to patch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ScopeDelta {
+    Same,
+    Ids {
+        added: Vec<StablePointId>,
+        removed: Vec<StablePointId>,
+    },
+    Replace {
+        before: ModifierScope,
+        after: ModifierScope,
+    },
+}
+
+impl ScopeDelta {
+    pub fn between(before: Option<&ModifierScope>, after: Option<&ModifierScope>) -> Self {
+        match (before, after) {
+            (Some(a), Some(b)) if a == b => Self::Same,
+            (Some(ModifierScope::Ids(a)), Some(ModifierScope::Ids(b))) => Self::Ids {
+                added: b.difference(a).copied().collect(),
+                removed: a.difference(b).copied().collect(),
+            },
+            (Some(a), Some(b)) => Self::Replace {
+                before: a.clone(),
+                after: b.clone(),
+            },
+            (None, Some(after)) => Self::Replace {
+                before: ModifierScope::All,
+                after: after.clone(),
+            },
+            (Some(before), None) => Self::Replace {
+                before: before.clone(),
+                after: ModifierScope::All,
+            },
+            (None, None) => Self::Same,
+        }
+    }
+
+    pub fn apply(&self, current: &ModifierScope, forward: bool) -> Result<ModifierScope, String> {
+        match self {
+            Self::Same => Ok(current.clone()),
+            Self::Replace { before, after } => {
+                let expected = if forward { before } else { after };
+                if current != expected {
+                    return Err("scope binding changed during delta replay".into());
+                }
+                Ok(if forward {
+                    after.clone()
+                } else {
+                    before.clone()
+                })
+            }
+            Self::Ids { added, removed } => {
+                let ModifierScope::Ids(ids) = current else {
+                    return Err("scope kind changed during ID delta replay".into());
+                };
+                let mut next = ids.clone();
+                let (insert, delete) = if forward {
+                    (added, removed)
+                } else {
+                    (removed, added)
+                };
+                for id in insert {
+                    next.insert(*id);
+                }
+                for id in delete {
+                    next.remove(id);
+                }
+                Ok(ModifierScope::Ids(next))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MaskDelta {
     pub added_ids: Vec<StablePointId>,
@@ -44,8 +147,7 @@ impl MaskDelta {
     pub fn is_empty(&self) -> bool {
         self.added_ids.is_empty() && self.removed_ids.is_empty()
     }
-
-    fn coalesce(&self, next: &Self) -> Self {
+    pub fn coalesce(&self, next: &Self) -> Self {
         let mut added: BTreeSet<_> = self.added_ids.iter().copied().collect();
         let mut removed: BTreeSet<_> = self.removed_ids.iter().copied().collect();
         for id in &next.added_ids {
@@ -72,17 +174,28 @@ pub struct SpatialDelta {
     pub target: EditCommandTarget,
     pub operation: DeltaOperation,
     pub modifier: Option<ModifierId>,
-    pub before: Option<ModifierNode>,
-    pub after: Option<ModifierNode>,
+    pub before: Option<ModifierNodeSnapshot>,
+    pub after: Option<ModifierNodeSnapshot>,
+    pub scope: ScopeDelta,
     pub before_index: Option<usize>,
     pub after_index: Option<usize>,
     pub transform: Option<TransformDelta>,
     pub mask: MaskDelta,
+    pub selection: MaskDelta,
+    pub before_stack_enabled: bool,
+    pub after_stack_enabled: bool,
+    pub before_stack_version: u64,
+    pub after_stack_version: u64,
+    pub before_mode: u8,
+    pub after_mode: u8,
 }
 
 impl SpatialDelta {
     pub fn coalesce(&self, next: &Self) -> Option<Self> {
-        if self.target != next.target || self.modifier != next.modifier {
+        if self.target != next.target
+            || self.modifier != next.modifier
+            || self.operation != next.operation
+        {
             return None;
         }
         let transform = match (&self.transform, &next.transform) {
@@ -101,15 +214,21 @@ impl SpatialDelta {
             modifier: self.modifier,
             before: self.before.clone(),
             after: next.after.clone(),
+            scope: coalesce_scope(&self.scope, &next.scope),
             before_index: self.before_index,
             after_index: next.after_index,
             transform,
             mask: self.mask.coalesce(&next.mask),
+            selection: self.selection.coalesce(&next.selection),
+            before_stack_enabled: self.before_stack_enabled,
+            after_stack_enabled: next.after_stack_enabled,
+            before_stack_version: self.before_stack_version,
+            after_stack_version: next.after_stack_version,
+            before_mode: self.before_mode,
+            after_mode: next.after_mode,
         })
     }
 
-    /// Canonical bytes used by the history budget and evidence report.
-    /// This is a compact encoding of the delta, never a point-table snapshot.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         push_u64(&mut out, self.target.document_id);
@@ -127,8 +246,9 @@ impl SpatialDelta {
         push_opt_u64(&mut out, self.modifier.map(|id| id.0));
         push_opt_usize(&mut out, self.before_index);
         push_opt_usize(&mut out, self.after_index);
-        push_node(&mut out, self.before.as_ref());
-        push_node(&mut out, self.after.as_ref());
+        push_snapshot(&mut out, self.before.as_ref());
+        push_snapshot(&mut out, self.after.as_ref());
+        push_scope_delta(&mut out, &self.scope);
         match &self.transform {
             Some(value) => {
                 out.push(1);
@@ -140,15 +260,80 @@ impl SpatialDelta {
             }
             None => out.push(0),
         }
-        push_ids(&mut out, &self.mask.added_ids);
-        push_ids(&mut out, &self.mask.removed_ids);
-        push_positions(&mut out, &self.mask.before_positions);
-        push_positions(&mut out, &self.mask.after_positions);
+        push_mask(&mut out, &self.mask);
+        push_mask(&mut out, &self.selection);
+        out.push(self.before_stack_enabled as u8);
+        out.push(self.after_stack_enabled as u8);
+        push_u64(&mut out, self.before_stack_version);
+        push_u64(&mut out, self.after_stack_version);
+        out.push(self.before_mode);
+        out.push(self.after_mode);
         out
     }
-
     pub fn encoded_len(&self) -> usize {
         self.to_bytes().len()
+    }
+
+    /// Retained bytes for the delta object and its dynamic members. This is
+    /// measured from the actual vectors held by the history entry, while the
+    /// canonical encoding remains available through `encoded_len`.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.mask.added_ids.capacity() * size_of::<StablePointId>()
+            + self.mask.removed_ids.capacity() * size_of::<StablePointId>()
+            + self.mask.before_positions.capacity() * size_of::<(StablePointId, usize)>()
+            + self.mask.after_positions.capacity() * size_of::<(StablePointId, usize)>()
+            + self.selection.added_ids.capacity() * size_of::<StablePointId>()
+            + self.selection.removed_ids.capacity() * size_of::<StablePointId>()
+            + self.selection.before_positions.capacity() * size_of::<(StablePointId, usize)>()
+            + self.selection.after_positions.capacity() * size_of::<(StablePointId, usize)>()
+            + match &self.scope {
+                ScopeDelta::Ids { added, removed } => {
+                    (added.capacity() + removed.capacity()) * size_of::<StablePointId>()
+                }
+                _ => 0,
+            }
+    }
+}
+
+fn coalesce_scope(a: &ScopeDelta, b: &ScopeDelta) -> ScopeDelta {
+    match (a, b) {
+        (ScopeDelta::Same, other) => other.clone(),
+        (other, ScopeDelta::Same) => other.clone(),
+        (
+            ScopeDelta::Ids {
+                added: aa,
+                removed: ar,
+            },
+            ScopeDelta::Ids {
+                added: ba,
+                removed: br,
+            },
+        ) => {
+            let mut added: BTreeSet<_> = aa.iter().copied().collect();
+            let mut removed: BTreeSet<_> = ar.iter().copied().collect();
+            for id in ba {
+                if !removed.remove(id) {
+                    added.insert(*id);
+                }
+            }
+            for id in br {
+                if !added.remove(id) {
+                    removed.insert(*id);
+                }
+            }
+            ScopeDelta::Ids {
+                added: added.into_iter().collect(),
+                removed: removed.into_iter().collect(),
+            }
+        }
+        (ScopeDelta::Replace { before, .. }, ScopeDelta::Replace { after, .. }) => {
+            ScopeDelta::Replace {
+                before: before.clone(),
+                after: after.clone(),
+            }
+        }
+        _ => b.clone(),
     }
 }
 
@@ -240,13 +425,27 @@ fn push_modifier(out: &mut Vec<u8>, value: &Modifier) {
         Modifier::LogicalDelete => out.push(7),
     }
 }
-fn push_node(out: &mut Vec<u8>, value: Option<&ModifierNode>) {
+fn push_snapshot(out: &mut Vec<u8>, value: Option<&ModifierNodeSnapshot>) {
     out.push(value.is_some() as u8);
     if let Some(value) = value {
         push_u64(out, value.id.0);
         out.push(value.enabled as u8);
-        push_scope(out, &value.scope);
         push_modifier(out, &value.modifier);
+    }
+}
+fn push_scope_delta(out: &mut Vec<u8>, value: &ScopeDelta) {
+    match value {
+        ScopeDelta::Same => out.push(0),
+        ScopeDelta::Ids { added, removed } => {
+            out.push(1);
+            push_ids(out, added);
+            push_ids(out, removed);
+        }
+        ScopeDelta::Replace { before, after } => {
+            out.push(2);
+            push_scope(out, before);
+            push_scope(out, after);
+        }
     }
 }
 fn push_ids(out: &mut Vec<u8>, values: &[StablePointId]) {
@@ -262,6 +461,12 @@ fn push_positions(out: &mut Vec<u8>, values: &[(StablePointId, usize)]) {
         push_u64(out, *row as u64);
     }
 }
+fn push_mask(out: &mut Vec<u8>, value: &MaskDelta) {
+    push_ids(out, &value.added_ids);
+    push_ids(out, &value.removed_ids);
+    push_positions(out, &value.before_positions);
+    push_positions(out, &value.after_positions);
+}
 
 pub(crate) fn transform_matrix(value: Transform) -> [f32; 16] {
     glam::Mat4::from_scale_rotation_translation(
@@ -276,7 +481,6 @@ pub(crate) fn transform_matrix(value: Transform) -> [f32; 16] {
 mod tests {
     use super::*;
     use pensieve_scene::{AssetId, SceneNodeId};
-
     fn target() -> EditCommandTarget {
         EditCommandTarget {
             document_id: 7,
@@ -284,14 +488,12 @@ mod tests {
             instance: SceneNodeId(11),
         }
     }
-
     fn transform(x: f32) -> Transform {
         Transform {
             translation: [x, 0., 0.],
             ..Transform::default()
         }
     }
-
     #[test]
     fn transform_delta_has_both_trs_and_matrix_payloads() {
         let before = transform(1.);
@@ -302,6 +504,7 @@ mod tests {
             modifier: Some(ModifierId(3)),
             before: None,
             after: None,
+            scope: ScopeDelta::Same,
             before_index: Some(0),
             after_index: Some(0),
             transform: Some(TransformDelta {
@@ -316,6 +519,13 @@ mod tests {
                 before_positions: vec![(StablePointId(2), 1)],
                 after_positions: vec![(StablePointId(1), 1)],
             },
+            selection: MaskDelta::default(),
+            before_stack_enabled: true,
+            after_stack_enabled: true,
+            before_stack_version: 0,
+            after_stack_version: 1,
+            before_mode: 0,
+            after_mode: 1,
         };
         assert_ne!(
             delta.transform.as_ref().unwrap().before_matrix,
@@ -324,23 +534,22 @@ mod tests {
         assert!(delta.encoded_len() > 0);
         assert_eq!(delta.encoded_len(), delta.to_bytes().len());
     }
-
     #[test]
-    fn sparse_mask_coalesce_cancels_transient_ids() {
-        let first = MaskDelta {
-            added_ids: vec![StablePointId(1), StablePointId(2)],
-            removed_ids: vec![StablePointId(4)],
-            before_positions: vec![(StablePointId(4), 3)],
-            after_positions: vec![(StablePointId(1), 0)],
+    fn sparse_scope_coalesce_cancels_transient_ids() {
+        let first = ScopeDelta::Ids {
+            added: vec![StablePointId(1), StablePointId(2)],
+            removed: vec![StablePointId(4)],
         };
-        let second = MaskDelta {
-            added_ids: vec![StablePointId(4)],
-            removed_ids: vec![StablePointId(1)],
-            before_positions: vec![(StablePointId(1), 0)],
-            after_positions: vec![(StablePointId(4), 3)],
+        let second = ScopeDelta::Ids {
+            added: vec![StablePointId(4)],
+            removed: vec![StablePointId(1)],
         };
-        let merged = first.coalesce(&second);
-        assert_eq!(merged.added_ids, vec![StablePointId(2)]);
-        assert!(merged.removed_ids.is_empty());
+        assert_eq!(
+            coalesce_scope(&first, &second),
+            ScopeDelta::Ids {
+                added: vec![StablePointId(2)],
+                removed: vec![]
+            }
+        );
     }
 }

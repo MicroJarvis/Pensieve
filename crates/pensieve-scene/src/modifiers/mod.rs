@@ -367,6 +367,13 @@ impl ModifierEvaluator {
     pub fn stack_version(&self) -> u64 {
         self.stack_version
     }
+
+    /// Restore the published stack version while replaying an already
+    /// validated editor delta. The command history owns the monotonic version
+    /// allocation, so replay must preserve the original version identity.
+    pub fn restore_stack_version(&mut self, version: u64) {
+        self.stack_version = version;
+    }
     pub fn stack_enabled(&self) -> bool {
         self.enabled
     }
