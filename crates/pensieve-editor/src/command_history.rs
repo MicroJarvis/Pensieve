@@ -7,7 +7,8 @@
 //! target and snapshot checks have passed.
 
 use crate::{
-    Modifier, ModifierError, ModifierEvaluator, ModifierId, ModifierNode, Transform,
+    AttributeChanges, Modifier, ModifierError, ModifierEvaluator, ModifierId, ModifierNode,
+    Transform,
     selection::SelectionSet,
     spatial_delta::{
         DeltaOperation, MaskDelta, ModifierNodeSnapshot, ScopeDelta, SpatialDelta, TransformDelta,
@@ -23,15 +24,12 @@ use pensieve_application::{
 };
 use pensieve_gpu::Gpu;
 use pensieve_scene::{AssetId, SceneNodeId, StablePointId, modifiers::ModifierScope};
-use std::{
-    any::Any,
-    collections::BTreeSet,
-    fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
+use std::{any::Any, collections::BTreeSet, fmt};
 
 /// The document and concrete scene instance an editor history may mutate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +88,11 @@ pub enum ModifierAdjustment {
         index: usize,
         merge_key: Option<u64>,
     },
+    /// Stable §6.1 stage order. A single record even when several nodes move.
+    SortDefault {
+        target: EditCommandTarget,
+        merge_key: Option<u64>,
+    },
     SetStackEnabled {
         target: EditCommandTarget,
         enabled: bool,
@@ -106,6 +109,7 @@ impl ModifierAdjustment {
             | Self::SetEnabled { target, .. }
             | Self::SetScope { target, .. }
             | Self::Reorder { target, .. }
+            | Self::SortDefault { target, .. }
             | Self::SetStackEnabled { target, .. } => *target,
         }
     }
@@ -118,6 +122,7 @@ impl ModifierAdjustment {
             | Self::SetEnabled { merge_key, .. }
             | Self::SetScope { merge_key, .. }
             | Self::Reorder { merge_key, .. }
+            | Self::SortDefault { merge_key, .. }
             | Self::SetStackEnabled { merge_key, .. } => *merge_key,
         }
     }
@@ -175,16 +180,14 @@ impl From<ModifierError> for EditCommandError {
 }
 
 struct EditorCommand {
-    #[cfg(test)]
-    before: EditCommandState,
-    #[cfg(test)]
-    after: EditCommandState,
     key: Option<u64>,
     label: &'static str,
+    #[cfg(test)]
     failures: FailurePlan,
     delta: SpatialDelta,
 }
 
+#[cfg(test)]
 #[derive(Clone, Default)]
 struct FailurePlan {
     apply: Option<Arc<AtomicBool>>,
@@ -193,6 +196,7 @@ struct FailurePlan {
     redo: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(test)]
 impl FailurePlan {
     fn take(slot: &Option<Arc<AtomicBool>>) -> bool {
         slot.as_ref()
@@ -202,12 +206,8 @@ impl FailurePlan {
 
 impl Command<EditCommandState> for EditorCommand {
     fn apply(&self, state: &mut EditCommandState) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            *state = self.after.clone();
-        }
-        #[cfg(not(test))]
         apply_delta(state, &self.delta, true)?;
+        #[cfg(test)]
         if FailurePlan::take(&self.failures.apply) {
             state.application_mode = 0xa1;
             return Err("injected editor apply failure".into());
@@ -216,12 +216,8 @@ impl Command<EditCommandState> for EditorCommand {
     }
 
     fn undo(&self, state: &mut EditCommandState) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            *state = self.before.clone();
-        }
-        #[cfg(not(test))]
         apply_delta(state, &self.delta, false)?;
+        #[cfg(test)]
         if FailurePlan::take(&self.failures.undo) {
             state.application_mode = 0xa2;
             return Err("injected editor undo failure".into());
@@ -230,12 +226,8 @@ impl Command<EditCommandState> for EditorCommand {
     }
 
     fn redo(&self, state: &mut EditCommandState) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            *state = self.after.clone();
-        }
-        #[cfg(not(test))]
         apply_delta(state, &self.delta, true)?;
+        #[cfg(test)]
         if FailurePlan::take(&self.failures.redo) {
             state.application_mode = 0xa3;
             return Err("injected editor redo failure".into());
@@ -259,27 +251,65 @@ impl Command<EditCommandState> for EditorCommand {
         let Some(next) = next.as_any().downcast_ref::<Self>() else {
             return CoalesceResult::NotApplicable;
         };
-        // The delta owns the identity: None denotes the stack, Some(0) a real node.
-        let Some(delta) = self.delta.coalesce(&next.delta) else {
-            return CoalesceResult::NotApplicable;
-        };
-        if FailurePlan::take(&next.failures.merge) {
-            return CoalesceResult::Failed("injected editor merge failure".into());
-        }
-        CoalesceResult::Merged(Box::new(Self {
-            #[cfg(test)]
-            before: self.before.clone(),
-            #[cfg(test)]
-            after: next.after.clone(),
-            key: self.key,
-            label: self.label,
-            failures: next.failures.clone(),
-            delta,
-        }))
+        self.merge(next, None)
     }
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+fn editor(command: &dyn Command<EditCommandState>) -> &EditorCommand {
+    command
+        .as_any()
+        .downcast_ref()
+        .expect("private editor history")
+}
+
+impl EditorCommand {
+    fn merge(
+        &self,
+        next: &Self,
+        changes: Option<AttributeChanges>,
+    ) -> CoalesceResult<EditCommandState> {
+        if self.label != next.label {
+            return CoalesceResult::NotApplicable;
+        }
+        // The delta owns the identity: None denotes the stack, Some(0) a real node.
+        let Some(delta) = self.delta.compose(&next.delta, changes) else {
+            return CoalesceResult::NotApplicable;
+        };
+        #[cfg(test)]
+        if FailurePlan::take(&next.failures.merge) {
+            return CoalesceResult::Failed("injected editor merge failure".into());
+        }
+        CoalesceResult::Merged(Box::new(Self {
+            key: self.key,
+            label: self.label,
+            #[cfg(test)]
+            failures: next.failures.clone(),
+            delta,
+        }))
+    }
+}
+
+/// Capacity accounting for reachable commands (including redo) and their
+/// public delta mirror. Excludes the live editor, the bound source, allocator
+/// bookkeeping and temporary evaluation. Tree storage is a separate estimate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryStorage {
+    pub containers: usize,
+    pub entries: usize,
+    pub commands: usize,
+    pub labels: usize,
+    pub mirror: usize,
+    pub nested: usize,
+    pub trees_estimate: usize,
+}
+
+impl HistoryStorage {
+    pub fn capacity_bytes(self) -> usize {
+        self.containers + self.entries + self.commands + self.labels + self.mirror + self.nested
     }
 }
 
@@ -352,6 +382,29 @@ impl EditCommandHistory {
     /// Sparse payloads in the same order as `records()`.
     pub fn deltas(&self) -> &[SpatialDelta] {
         &self.deltas
+    }
+
+    pub fn command_deltas(&self) -> impl Iterator<Item = &SpatialDelta> {
+        self.history.commands().map(|(c, _)| &editor(c).delta)
+    }
+
+    pub fn storage(&self) -> HistoryStorage {
+        let mut bytes = HistoryStorage {
+            containers: size_of_val(&self.history) + size_of_val(&self.deltas),
+            entries: self.history.entry_capacity_bytes(),
+            mirror: self.deltas.capacity() * size_of::<SpatialDelta>(),
+            ..Default::default()
+        };
+        for (c, r) in self.history.commands() {
+            bytes.commands += size_of_val(c);
+            bytes.labels += r.label.capacity();
+        }
+        for d in self.command_deltas().chain(&self.deltas) {
+            let b = d.retained_breakdown();
+            bytes.nested += b.dynamic_bytes;
+            bytes.trees_estimate += b.scope_bytes;
+        }
+        bytes
     }
 
     pub fn delta_bytes(&self) -> usize {
@@ -467,14 +520,13 @@ impl EditCommandHistory {
             &after.modifiers,
             &source,
         )?;
-        let staged_selection =
-            Self::stage_selection(&self.selection, gpu, &source, &after.selected)?;
         self.execute_state(
             after,
-            staged_selection,
+            gpu,
             adjustment.merge_key,
             "transform",
             delta,
+            &source,
         )
     }
 
@@ -534,6 +586,10 @@ impl EditCommandHistory {
                 after.modifiers.reorder(modifier, index)?;
                 (Some(modifier), DeltaOperation::Reorder, "modifier-reorder")
             }
+            ModifierAdjustment::SortDefault { .. } => {
+                after.modifiers.sort_default()?;
+                (None, DeltaOperation::SortDefault, "stack-sort")
+            }
             ModifierAdjustment::SetStackEnabled { enabled, .. } => {
                 after.modifiers.set_stack_enabled(enabled)?;
                 (None, DeltaOperation::SetStackEnabled, "stack-enabled")
@@ -547,47 +603,72 @@ impl EditCommandHistory {
             &after.modifiers,
             &source,
         )?;
-        let staged_selection =
-            Self::stage_selection(&self.selection, gpu, &source, &after.selected)?;
-        self.execute_state(after, staged_selection, merge_key, label, delta)
+        self.execute_state(after, gpu, merge_key, label, delta, &source)
     }
 
     fn execute_state(
         &mut self,
         after: EditCommandState,
-        staged_selection: SelectionSet,
+        gpu: &Gpu,
         key: Option<u64>,
         label: &'static str,
         delta: SpatialDelta,
+        source: &LockedInstance<'_>,
     ) -> Result<u64, EditCommandError> {
-        let cursor = self.history.cursor();
-        let at_tip = cursor == self.history.len();
         let mut delta = delta;
         delta.selection = id_delta(&self.state.selected, &after.selected);
         delta.before_mode = self.state.application_mode;
         delta.after_mode = after.application_mode;
         let command = EditorCommand {
-            #[cfg(test)]
-            before: self.state.clone(),
-            #[cfg(test)]
-            after: after.clone(),
             key,
             label,
+            #[cfg(test)]
             failures: FailurePlan::default(),
-            delta: delta.clone(),
+            delta,
         };
-        let version = self.history.execute(&mut self.state, command)?;
-        // Replacing the last redo entry also leaves the total length unchanged.
-        // Only an uninterrupted merge at the tip keeps the old cursor and length.
-        if at_tip && self.history.len() == cursor {
-            let last = &mut self.deltas[cursor - 1];
-            *last = last
-                .coalesce(&delta)
-                .expect("history merged these same deltas");
-        } else {
-            self.deltas.truncate(cursor);
-            self.deltas.push(delta);
-        }
+        let (version, staged_selection) = self.history.execute_boxed_with(
+            &mut self.state,
+            Box::new(command),
+            |previous, next| {
+                let a = editor(previous);
+                let b = editor(next);
+                if a.label != b.label
+                    || a.delta.operation != b.delta.operation
+                    || a.delta.modifier != b.delta.modifier
+                {
+                    return CoalesceResult::NotApplicable;
+                }
+                if a.delta.attributes().is_none() || b.delta.attributes().is_none() {
+                    return a.coalesce(b);
+                }
+                // A middle change can be cancelled, clipped or overwritten by a
+                // downstream modifier. Union or XOR of touched IDs is insufficient.
+                let mut first = after.clone();
+                let endpoints = || -> Result<_, String> {
+                    apply_delta(&mut first, &b.delta, false)?;
+                    apply_delta(&mut first, &a.delta, false)?;
+                    let evaluate = |mut evaluator: ModifierEvaluator| {
+                        evaluator
+                            .evaluate(source.input().points)
+                            .map_err(|e| e.to_string())
+                    };
+                    Ok(AttributeChanges::between(
+                        &evaluate(first.modifiers)?,
+                        &evaluate(after.modifiers)?,
+                    ))
+                };
+                match endpoints() {
+                    Ok(changes) => a.merge(b, Some(changes)),
+                    Err(message) => CoalesceResult::Failed(message),
+                }
+            },
+            |state| Self::stage_selection(&self.selection, gpu, source, &state.selected),
+        )?;
+        // Copy the exact accepted payload, including a coalesced replacement.
+        // Truncating to the new cursor also drops a single replaced redo entry.
+        self.deltas.truncate(self.history.cursor() - 1);
+        let (last, _) = self.history.commands().next_back().unwrap();
+        self.deltas.push(editor(last).delta.clone());
         self.selection = staged_selection;
         Ok(version)
     }
@@ -705,6 +786,7 @@ impl EditCommandHistory {
         movement: HistoryMove,
     ) -> Result<bool, EditCommandError> {
         let staged = self.history.navigate(&mut self.state, movement, |state| {
+            state.modifiers.clone().evaluate(source.input().points)?;
             Self::stage_selection(&self.selection, gpu, source, &state.selected)
         })?;
         let Some(selection) = staged else {
@@ -757,50 +839,97 @@ impl EditCommandHistory {
             }
             (None, None) => None,
         };
-        let before_scene = before
-            .clone()
-            .evaluate(source.input().points)
-            .map_err(EditCommandError::Modifier)?;
-        let after_scene = after
-            .clone()
-            .evaluate(source.input().points)
-            .map_err(EditCommandError::Modifier)?;
-        let before_visible = visible_ids(&before_scene)?;
-        let after_visible = visible_ids(&after_scene)?;
-        let added_ids = after_visible
-            .difference(&before_visible)
-            .copied()
-            .collect::<Vec<_>>();
-        let removed_ids = before_visible
-            .difference(&after_visible)
-            .copied()
-            .collect::<Vec<_>>();
-        let changed_ids = added_ids
-            .iter()
-            .chain(&removed_ids)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let before_positions = positions(&before_scene, &changed_ids);
-        let after_positions = positions(&after_scene, &changed_ids);
+        let is_attribute = [before_node, after_node].into_iter().flatten().any(|n| {
+            matches!(
+                n.modifier,
+                Modifier::ColorCorrection(_) | Modifier::OpacityAdjustment(_)
+            )
+        }) && matches!(
+            operation,
+            DeltaOperation::Add
+                | DeltaOperation::Remove
+                | DeltaOperation::Update
+                | DeltaOperation::SetScope
+        );
+        // Pure parameter stacks cannot change visibility. A switch or move in
+        // such a stack needs only the new evaluation for admission.
+        let visibility = before.nodes().iter().chain(after.nodes()).any(|n| {
+            matches!(
+                n.modifier,
+                Modifier::Hide
+                    | Modifier::LogicalDelete
+                    | Modifier::Crop(_)
+                    | Modifier::NoiseRemoval(_)
+            )
+        });
+        let points = source.input().points;
+        let after_scene = after.clone().evaluate(points)?;
+        let mut mask = MaskDelta::default();
+        let mut changes = None;
+        if is_attribute || visibility {
+            let before_scene = before.clone().evaluate(points)?;
+            if visibility {
+                mask = visibility_changes(&before_scene, &after_scene);
+            }
+            if is_attribute {
+                changes = Some(AttributeChanges::between(&before_scene, &after_scene));
+            }
+        }
+        let mut scope =
+            ScopeDelta::between(before_node.map(|n| &n.scope), after_node.map(|n| &n.scope));
+        let mut snapshots = true;
+        match operation {
+            DeltaOperation::SortDefault => {
+                let mut ids: Vec<_> = before.nodes().iter().map(|node| node.id).collect();
+                let mut moves = Vec::new();
+                for (to, node) in after.nodes().iter().enumerate() {
+                    if ids[to] != node.id {
+                        let from = ids
+                            .iter()
+                            .position(|id| *id == node.id)
+                            .expect("sort preserves IDs");
+                        moves.push((node.id, from, to));
+                        ids.remove(from);
+                        ids.insert(to, node.id);
+                    }
+                }
+                scope = ScopeDelta::Order(moves);
+            }
+            DeltaOperation::SetEnabled => {
+                snapshots = false;
+                scope = ScopeDelta::NodeEnabled {
+                    before: before_node.unwrap().enabled,
+                    after: after_node.unwrap().enabled,
+                };
+            }
+            DeltaOperation::Reorder => snapshots = false,
+            _ => {
+                if let Some(changes) = changes {
+                    scope = ScopeDelta::Attributes {
+                        patch: Box::new(scope),
+                        changes: Box::new(changes),
+                    };
+                }
+                if operation == DeltaOperation::SetScope {
+                    snapshots = false;
+                }
+            }
+        }
         Ok(SpatialDelta {
             target,
             operation,
             modifier,
-            before: before_node.map(ModifierNodeSnapshot::from_node),
-            after: after_node.map(ModifierNodeSnapshot::from_node),
-            scope: ScopeDelta::between(
-                before_node.map(|node| &node.scope),
-                after_node.map(|node| &node.scope),
-            ),
+            before: before_node
+                .filter(|_| snapshots)
+                .map(ModifierNodeSnapshot::from_node),
+            after: after_node
+                .filter(|_| snapshots)
+                .map(ModifierNodeSnapshot::from_node),
+            scope,
             before_index,
             after_index,
-            transform,
-            mask: MaskDelta {
-                added_ids,
-                removed_ids,
-                before_positions,
-                after_positions,
-            },
+            transform: transform.filter(|_| snapshots),
+            mask,
             selection: MaskDelta::default(),
             before_stack_enabled: before.stack_enabled(),
             after_stack_enabled: after.stack_enabled(),
@@ -833,7 +962,6 @@ fn id_delta(before: &BTreeSet<StablePointId>, after: &BTreeSet<StablePointId>) -
     }
 }
 
-#[cfg(not(test))]
 fn apply_ids(
     selected: &mut BTreeSet<StablePointId>,
     delta: &MaskDelta,
@@ -859,13 +987,12 @@ fn apply_ids(
     Ok(())
 }
 
-#[cfg(not(test))]
 fn node_from(
     snapshot: &ModifierNodeSnapshot,
     scope: &ScopeDelta,
     forward: bool,
 ) -> Result<ModifierNode, String> {
-    let scope = match scope {
+    let scope = match scope.patch() {
         ScopeDelta::Replace { before, after } => {
             if forward {
                 after.clone()
@@ -873,12 +1000,11 @@ fn node_from(
                 before.clone()
             }
         }
-        ScopeDelta::Same | ScopeDelta::Ids { .. } => ModifierScope::All,
+        _ => ModifierScope::All,
     };
     Ok(snapshot.with_scope(scope))
 }
 
-#[cfg(not(test))]
 fn apply_delta(
     state: &mut EditCommandState,
     delta: &SpatialDelta,
@@ -948,6 +1074,20 @@ fn apply_delta(
                     .remove(modifier.ok_or("update delta has no modifier")?)
                     .map_err(|e| e.to_string())?;
             }
+            // The original fault fixtures replace a single node with a
+            // different ID. The ordinary editor never emits that operation.
+            #[cfg(test)]
+            (Some(a), Some(b)) if a.id != b.id => {
+                let (remove, insert) = if forward { (a, b) } else { (b, a) };
+                state
+                    .modifiers
+                    .remove(remove.id)
+                    .map_err(|e| e.to_string())?;
+                state
+                    .modifiers
+                    .add(insert.with_scope(ModifierScope::All))
+                    .map_err(|e| e.to_string())?;
+            }
             (Some(node), Some(_)) => {
                 let value = if forward {
                     delta.after.as_ref().unwrap()
@@ -960,22 +1100,21 @@ fn apply_delta(
                     .iter()
                     .position(|entry| entry.id == value.id)
                     .ok_or("updated modifier disappeared")?;
-                let current = state.modifiers.nodes()[index].clone();
-                if current.modifier != value.modifier {
-                    state
-                        .modifiers
-                        .set_modifier(value.id, value.modifier.clone())
-                        .map_err(|e| e.to_string())?;
-                }
-                let current_scope = state.modifiers.nodes()[index].scope.clone();
-                let next_scope = delta.scope.apply(&current_scope, forward)?;
-                if current_scope != next_scope {
+                let enabled = state.modifiers.nodes()[index].enabled;
+                // PartialEq treats signed zeros as equal. Always restore the bits.
+                state
+                    .modifiers
+                    .set_modifier(value.id, value.modifier.clone())
+                    .map_err(|e| e.to_string())?;
+                if !matches!(delta.scope.patch(), ScopeDelta::Same) {
+                    let current_scope = &state.modifiers.nodes()[index].scope;
+                    let next_scope = delta.scope.apply(current_scope, forward)?;
                     state
                         .modifiers
                         .set_scope(value.id, next_scope)
                         .map_err(|e| e.to_string())?;
                 }
-                if current.enabled != value.enabled {
+                if enabled != value.enabled {
                     state
                         .modifiers
                         .set_enabled(value.id, value.enabled)
@@ -985,15 +1124,24 @@ fn apply_delta(
             _ => return Err("invalid update delta node pair".into()),
         },
         DeltaOperation::SetEnabled => {
-            let node = if forward {
-                delta.after.as_ref()
+            let (id, enabled) = if let ScopeDelta::NodeEnabled { before, after } = delta.scope {
+                (
+                    modifier.ok_or("enabled delta has no ID")?,
+                    if forward { after } else { before },
+                )
             } else {
-                delta.before.as_ref()
-            }
-            .ok_or("enabled delta has no node")?;
+                // Entries produced by the original spatial encoder.
+                let node = if forward {
+                    delta.after.as_ref()
+                } else {
+                    delta.before.as_ref()
+                }
+                .ok_or("enabled delta has no node")?;
+                (node.id, node.enabled)
+            };
             state
                 .modifiers
-                .set_enabled(node.id, node.enabled)
+                .set_enabled(id, enabled)
                 .map_err(|e| e.to_string())?;
         }
         DeltaOperation::SetScope => {
@@ -1004,10 +1152,10 @@ fn apply_delta(
                 .iter()
                 .position(|node| node.id == id)
                 .ok_or("scoped modifier disappeared")?;
-            let current = state.modifiers.nodes()[index].scope.clone();
+            let current = &state.modifiers.nodes()[index].scope;
             state
                 .modifiers
-                .set_scope(id, delta.scope.apply(&current, forward)?)
+                .set_scope(id, delta.scope.apply(current, forward)?)
                 .map_err(|e| e.to_string())?;
         }
         DeltaOperation::Reorder => {
@@ -1022,6 +1170,26 @@ fn apply_delta(
                 .modifiers
                 .reorder(id, index)
                 .map_err(|e| e.to_string())?;
+        }
+        DeltaOperation::SortDefault => {
+            let ScopeDelta::Order(moves) = &delta.scope else {
+                return Err("missing sort moves".into());
+            };
+            let mut move_node = |id, from: usize, to| {
+                if state.modifiers.nodes().get(from).is_none_or(|n| n.id != id) {
+                    return Err("sort node binding changed".to_string());
+                }
+                state.modifiers.reorder(id, to).map_err(|e| e.to_string())
+            };
+            if forward {
+                for &(id, from, to) in moves {
+                    move_node(id, from, to)?;
+                }
+            } else {
+                for &(id, from, to) in moves.iter().rev() {
+                    move_node(id, to, from)?;
+                }
+            }
         }
         DeltaOperation::SetStackEnabled => {
             state
@@ -1052,7 +1220,6 @@ fn apply_delta(
 /// undo and redo. This is intentionally a narrow public seam for integration
 /// tests and audit tools that need to replay a record against an equivalent
 /// stable-ID row permutation.
-#[cfg(not(test))]
 pub fn replay_spatial_delta(
     state: &mut EditCommandState,
     delta: &SpatialDelta,
@@ -1069,28 +1236,29 @@ fn node_transform(node: &ModifierNode) -> Option<Transform> {
     }
 }
 
-fn visible_ids(
-    scene: &pensieve_scene::EvaluatedScene,
-) -> Result<BTreeSet<StablePointId>, EditCommandError> {
-    Ok(scene
-        .ids()
-        .iter()
-        .enumerate()
-        .filter_map(|(row, id)| scene.is_visible(row).then_some(id))
-        .copied()
-        .collect())
-}
-
-fn positions(
-    scene: &pensieve_scene::EvaluatedScene,
-    ids: &BTreeSet<StablePointId>,
-) -> Vec<(StablePointId, usize)> {
-    scene
-        .ids()
-        .iter()
-        .enumerate()
-        .filter_map(|(row, id)| ids.contains(id).then_some((*id, row)))
-        .collect()
+fn visibility_changes(
+    before: &pensieve_scene::EvaluatedScene,
+    after: &pensieve_scene::EvaluatedScene,
+) -> MaskDelta {
+    let mut delta = MaskDelta::default();
+    if !before.has_visibility() && !after.has_visibility() {
+        return delta;
+    }
+    for (row, &id) in before.ids().iter().enumerate() {
+        let visible = after.is_visible(row);
+        if before.is_visible(row) != visible {
+            if visible {
+                delta.added_ids.push(id);
+            } else {
+                delta.removed_ids.push(id);
+            }
+            delta.before_positions.push((id, row));
+            delta.after_positions.push((id, row));
+        }
+    }
+    delta.added_ids.sort_unstable();
+    delta.removed_ids.sort_unstable();
+    delta
 }
 
 #[cfg(test)]
@@ -1144,10 +1312,9 @@ mod tests {
         modifier: ModifierId,
     ) -> EditorCommand {
         EditorCommand {
-            before: before.clone(),
-            after: after.clone(),
             key: Some(0x159),
             label: "test-transform",
+            #[cfg(test)]
             failures: FailurePlan::default(),
             delta: SpatialDelta {
                 target: EditCommandTarget {
@@ -1157,20 +1324,28 @@ mod tests {
                 },
                 operation: DeltaOperation::Update,
                 modifier: Some(modifier),
-                before: None,
-                after: None,
+                before: before
+                    .modifiers
+                    .nodes()
+                    .first()
+                    .map(ModifierNodeSnapshot::from_node),
+                after: after
+                    .modifiers
+                    .nodes()
+                    .first()
+                    .map(ModifierNodeSnapshot::from_node),
                 scope: ScopeDelta::Same,
                 before_index: None,
                 after_index: None,
                 transform: None,
                 mask: MaskDelta::default(),
-                selection: MaskDelta::default(),
+                selection: id_delta(&before.selected, &after.selected),
                 before_stack_enabled: true,
                 after_stack_enabled: true,
-                before_stack_version: 0,
-                after_stack_version: 0,
-                before_mode: 0,
-                after_mode: 0,
+                before_stack_version: before.modifiers.stack_version(),
+                after_stack_version: after.modifiers.stack_version(),
+                before_mode: before.application_mode,
+                after_mode: after.application_mode,
             },
         }
     }

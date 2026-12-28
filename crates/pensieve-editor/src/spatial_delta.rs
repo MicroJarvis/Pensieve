@@ -4,7 +4,7 @@
 //! It never stores an editor-state checkpoint, point table, selection bitmap,
 //! evaluated parameters, or GPU resource.
 
-use crate::command_history::EditCommandTarget;
+use crate::{AttributeChanges, command_history::EditCommandTarget};
 use pensieve_scene::{
     StablePointId,
     modifiers::{
@@ -37,6 +37,7 @@ pub enum DeltaOperation {
     SetScope,
     Reorder,
     SetStackEnabled,
+    SortDefault,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +79,19 @@ impl ModifierNodeSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ScopeDelta {
     Same,
+    /// Affected points and the underlying scope patch. Keep the original
+    /// SpatialDelta layout usable by existing struct-literal callers.
+    Attributes {
+        patch: Box<ScopeDelta>,
+        changes: Box<AttributeChanges>,
+    },
+    /// Stack-scoped edits carry only the switch or the displaced nodes.
+    NodeEnabled {
+        before: bool,
+        after: bool,
+    },
+    /// (stable node, index before move, index after move), in execution order.
+    Order(Vec<(ModifierId, usize, usize)>),
     Ids {
         added: Vec<StablePointId>,
         removed: Vec<StablePointId>,
@@ -114,7 +128,8 @@ impl ScopeDelta {
 
     pub fn apply(&self, current: &ModifierScope, forward: bool) -> Result<ModifierScope, String> {
         match self {
-            Self::Same => Ok(current.clone()),
+            Self::Attributes { patch, .. } => patch.apply(current, forward),
+            Self::NodeEnabled { .. } | Self::Order(_) | Self::Same => Ok(current.clone()),
             Self::Replace { before, after } => {
                 let expected = if forward { before } else { after };
                 if current != expected {
@@ -221,10 +236,18 @@ pub struct SpatialDelta {
 }
 
 impl SpatialDelta {
+    /// Overlapping attribute edits need an evaluation of the endpoints.
+    /// Without it the safe result is to retain both records.
     pub fn coalesce(&self, next: &Self) -> Option<Self> {
+        self.compose(next, None)
+    }
+
+    pub(crate) fn compose(&self, next: &Self, changes: Option<AttributeChanges>) -> Option<Self> {
         if self.target != next.target
             || self.modifier != next.modifier
             || self.operation != next.operation
+            || self.after_stack_version != next.before_stack_version
+            || (self.operation == DeltaOperation::Update && !compatible_updates(self, next))
         {
             return None;
         }
@@ -244,7 +267,16 @@ impl SpatialDelta {
             modifier: self.modifier,
             before: self.before.clone(),
             after: next.after.clone(),
-            scope: coalesce_scope(&self.scope, &next.scope)?,
+            scope: match (&self.scope, &next.scope) {
+                (
+                    ScopeDelta::Attributes { patch: a, .. },
+                    ScopeDelta::Attributes { patch: b, .. },
+                ) => ScopeDelta::Attributes {
+                    patch: Box::new(coalesce_scope(a, b)?),
+                    changes: Box::new(changes?),
+                },
+                _ => coalesce_scope(&self.scope, &next.scope)?,
+            },
             before_index: self.before_index,
             after_index: next.after_index,
             transform,
@@ -272,6 +304,7 @@ impl SpatialDelta {
             DeltaOperation::SetScope => 5,
             DeltaOperation::Reorder => 6,
             DeltaOperation::SetStackEnabled => 7,
+            DeltaOperation::SortDefault => 8,
         });
         push_opt_u64(&mut out, self.modifier.map(|id| id.0));
         push_opt_usize(&mut out, self.before_index);
@@ -320,18 +353,8 @@ impl SpatialDelta {
             + self.selection.removed_ids.capacity() * size_of::<StablePointId>()
             + self.selection.before_positions.capacity() * size_of::<(StablePointId, usize)>()
             + self.selection.after_positions.capacity() * size_of::<(StablePointId, usize)>()
-            + match &self.scope {
-                ScopeDelta::Ids { added, removed } => {
-                    (added.capacity() + removed.capacity()) * size_of::<StablePointId>()
-                }
-                _ => 0,
-            };
-        let scope_bytes = match &self.scope {
-            ScopeDelta::Replace { before, after } => {
-                scope_heap_upper_bound(before) + scope_heap_upper_bound(after)
-            }
-            _ => 0,
-        };
+            + self.scope.heap_bytes().0;
+        let scope_bytes = self.scope.heap_bytes().1;
         let fixed_bytes = size_of::<Self>();
         RetainedBreakdown {
             fixed_bytes,
@@ -342,12 +365,61 @@ impl SpatialDelta {
     }
 }
 
+fn compatible_updates(a: &SpatialDelta, b: &SpatialDelta) -> bool {
+    let kind = |node: &ModifierNodeSnapshot| std::mem::discriminant(&node.modifier);
+    let expected = a.after.as_ref().map(kind);
+    a.after == b.before
+        && expected == b.after.as_ref().map(kind)
+        && a.before
+            .as_ref()
+            .is_none_or(|node| Some(kind(node)) == expected)
+}
+
+impl ScopeDelta {
+    pub(crate) fn patch(&self) -> &Self {
+        if let Self::Attributes { patch, .. } = self {
+            patch
+        } else {
+            self
+        }
+    }
+    fn heap_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Attributes { patch, changes } => {
+                let (dynamic, tree) = patch.heap_bytes();
+                (
+                    size_of::<Self>()
+                        + size_of::<AttributeChanges>()
+                        + dynamic
+                        + changes.color.heap_bytes()
+                        + changes.opacity.heap_bytes(),
+                    tree,
+                )
+            }
+            Self::Ids { added, removed } => (
+                (added.capacity() + removed.capacity()) * size_of::<StablePointId>(),
+                0,
+            ),
+            Self::Replace { before, after } => (
+                0,
+                scope_heap_upper_bound(before) + scope_heap_upper_bound(after),
+            ),
+            Self::Order(moves) => (
+                moves.capacity() * size_of::<(ModifierId, usize, usize)>(),
+                0,
+            ),
+            _ => (0, 0),
+        }
+    }
+}
+
 fn scope_heap_upper_bound(scope: &ModifierScope) -> usize {
     match scope {
         ModifierScope::Ids(ids) => {
             // A BTreeSet node stores keys and child links. This is a
             // conservative per-item accounting bound, not a size_of shell.
-            ids.len() * (size_of::<StablePointId>() + 2 * size_of::<usize>())
+            // Allow even a nearly empty root plus internal links.
+            (ids.len() + 1) * 2 * 128
         }
         _ => 0,
     }
@@ -356,6 +428,27 @@ fn scope_heap_upper_bound(scope: &ModifierScope) -> usize {
 fn coalesce_scope(a: &ScopeDelta, b: &ScopeDelta) -> Option<ScopeDelta> {
     use ScopeDelta::{Ids, Replace, Same};
     Some(match (a, b) {
+        (
+            ScopeDelta::NodeEnabled { before, after },
+            ScopeDelta::NodeEnabled {
+                before: mid,
+                after: end,
+            },
+        ) if after == mid => ScopeDelta::NodeEnabled {
+            before: *before,
+            after: *end,
+        },
+        (ScopeDelta::Order(a), ScopeDelta::Order(b)) if b.is_empty() => {
+            ScopeDelta::Order(a.clone())
+        }
+        (
+            ScopeDelta::NodeEnabled { .. } | ScopeDelta::Order(_) | ScopeDelta::Attributes { .. },
+            _,
+        )
+        | (
+            _,
+            ScopeDelta::NodeEnabled { .. } | ScopeDelta::Order(_) | ScopeDelta::Attributes { .. },
+        ) => return None,
         (Same, other) | (other, Same) => other.clone(),
         (
             Ids {
@@ -532,6 +625,24 @@ fn push_snapshot(out: &mut Vec<u8>, value: Option<&ModifierNodeSnapshot>) {
 }
 fn push_scope_delta(out: &mut Vec<u8>, value: &ScopeDelta) {
     match value {
+        ScopeDelta::Attributes { patch, changes } => {
+            out.push(3);
+            push_scope_delta(out, patch);
+            push_u64(out, changes.topology);
+            push_u64(out, changes.data);
+            changes.color.encode(out);
+            changes.opacity.encode(out);
+        }
+        ScopeDelta::NodeEnabled { before, after } => out.extend([4, *before as u8, *after as u8]),
+        ScopeDelta::Order(moves) => {
+            out.push(5);
+            push_u64(out, moves.len() as u64);
+            for (id, from, to) in moves {
+                push_u64(out, id.0);
+                push_u64(out, *from as u64);
+                push_u64(out, *to as u64);
+            }
+        }
         ScopeDelta::Same => out.push(0),
         ScopeDelta::Ids { added, removed } => {
             out.push(1);
@@ -683,5 +794,64 @@ mod tests {
         ] {
             assert_eq!(coalesce_scope(first, second), None);
         }
+    }
+}
+
+#[test]
+fn legacy_modifier_tags_1_through_9_keep_native_field_order() {
+    use crate::{ColorCorrection, CropVolume, OpacityAdjustment};
+    let trs = Transform {
+        translation: [1., 2., 3.],
+        rotation_xyzw: [0., 0., 0., 1.],
+        scale: [4., 5., 6.],
+    };
+    let triple = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect::<Vec<_>>()
+    };
+    let matrix = triple(&[1., 2., 3., 0., 0., 0., 1., 4., 5., 6.]);
+    let mut crop = matrix.clone();
+    crop.push(1);
+    crop.extend_from_slice(&7_f32.to_ne_bytes());
+    crop.push(1);
+    let cases = [
+        (
+            Modifier::Translate {
+                offset: [-1., -0., 2.],
+            },
+            triple(&[-1., -0., 2.]),
+        ),
+        (
+            Modifier::Scale {
+                factor: [2., 3., 4.],
+            },
+            triple(&[2., 3., 4.]),
+        ),
+        (Modifier::Transform(trs), matrix),
+        (
+            Modifier::Crop(CropVolume::sphere(trs, 7., CropKeep::KeepOutside).unwrap()),
+            crop,
+        ),
+        (Modifier::noise_removal(2., 3.).unwrap(), triple(&[2., 3.])),
+        (Modifier::Hide, vec![]),
+        (Modifier::LogicalDelete, vec![]),
+        (
+            Modifier::ColorCorrection(ColorCorrection::new([1., 2., 3.], -0.25, 4., 5.).unwrap()),
+            triple(&[1., 2., 3., -0.25, 4., 5.]),
+        ),
+        (
+            Modifier::OpacityAdjustment(OpacityAdjustment::new(0.75, -0.5).unwrap()),
+            triple(&[0.75, -0.5]),
+        ),
+    ];
+    for (i, (value, body)) in cases.into_iter().enumerate() {
+        let mut expected = vec![(i + 1) as u8];
+        expected.extend(body);
+        let mut actual = Vec::new();
+        push_modifier(&mut actual, &value);
+        assert_eq!(actual, expected);
+        eprintln!("legacy tag={} bytes={}", i + 1, actual.len());
     }
 }
