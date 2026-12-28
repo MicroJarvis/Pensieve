@@ -1,7 +1,10 @@
 use super::*;
 use pensieve_gpu::picking::{Identity, Picks, composite};
-use pensieve_scene::{EvaluatedScene, Mask};
-use pensieve_viewport::picking::{PickInstance, PickQuery};
+use pensieve_scene::{EvaluatedScene, Mask, PointRef, camera::Camera};
+use pensieve_viewport::click::PixelRect;
+use pensieve_viewport::picking::{
+    PickInstance, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl BrushViewer {
@@ -25,10 +28,7 @@ impl BrushViewer {
         instances: &[(PickInstance<'_>, Option<&EvaluatedScene>)],
     ) -> Result<Picks, Failure> {
         let camera = query.camera();
-        let size = camera.intrinsics.size();
-        let render = RenderCamera::try_from(camera)?;
         let depth = axial_depth(camera);
-        let limits = gpu.handles().device().limits();
         let mut nodes = BTreeSet::new();
         let mut assets = BTreeMap::new();
         let mut total = 0usize;
@@ -91,9 +91,6 @@ impl BrushViewer {
         if n == 0 {
             return Ok(query.region().empty());
         }
-        if n as u64 * 40 > limits.max_storage_buffer_binding_size || n > (u32::MAX / 10) as usize {
-            return Err("pick projection exceeds device limits".into());
-        }
         order.sort_unstable_by(|&(az, an, ap, _, _), &(bz, bn, bp, _, _)| {
             az.total_cmp(&bz)
                 .then_with(|| an.cmp(&bn))
@@ -115,6 +112,88 @@ impl BrushViewer {
             });
         }
 
+        self.project_picks(gpu, camera, &transforms, &logits, |projection| {
+            composite(gpu, query.region(), projection, &ids)
+        })
+    }
+
+    /// Single-instance rectangle query. The caller holds the same edit
+    /// lease through projection, readback and publication of the PointRefs.
+    pub fn pick_rectangle(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        rect: PixelRect,
+        instance: PickInstance<'_>,
+        mode: PickingMode,
+    ) -> Result<Vec<PointRef>, Failure> {
+        let model = instance.points.parameters();
+        let store = gpu.asset_store();
+        let _host = store.cpu_ledger().reserve(
+            (model.len() as u64)
+                .checked_mul(160)
+                .ok_or("rectangle size overflow")?,
+        )?;
+        let mut points = instance.rectangle_points(camera, rect)?;
+        let point_ref = |id| PointRef {
+            version: instance.version,
+            id,
+        };
+        if mode == PickingMode::Through || points.is_empty() {
+            return Ok(points.into_iter().map(|p| point_ref(p.id)).collect());
+        }
+        points.sort_unstable_by(|a, b| {
+            a.pixel
+                .cmp(&b.pixel)
+                .then_with(|| a.depth.total_cmp(&b.depth))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let n = points.len();
+        let mut cells = Vec::new();
+        let mut transforms = Vec::with_capacity(10 * n);
+        let mut logits = Vec::with_capacity(n);
+        for stack in points.chunk_by(|a, b| a.pixel == b.pixel) {
+            let [x, y] = stack[0].pixel;
+            let start = u32::try_from(logits.len())?;
+            for p in stack {
+                let offset = p.row * 10;
+                transforms.extend_from_slice(&model.transforms()[offset..offset + 10]);
+                logits.push(model.opacity_logits()[p.row]);
+            }
+            cells.push([x, y, start, u32::try_from(logits.len())?]);
+        }
+        let words = self.project_picks(gpu, camera, &transforms, &logits, |projection| {
+            pensieve_gpu::picking::rectangle_winners(
+                gpu,
+                projection,
+                &cells,
+                mode == PickingMode::Dominant,
+                VISIBLE_CONTRIBUTION_THRESHOLD,
+            )
+        })?;
+        Ok(points
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| words[i / 32] & (1 << (i % 32)) != 0)
+            .map(|(_, p)| point_ref(p.id))
+            .collect())
+    }
+
+    fn project_picks<T>(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        transforms: &[f32],
+        logits: &[f32],
+        consume: impl FnOnce(BindGroupEntry<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let n = logits.len();
+        let limits = gpu.handles().device().limits();
+        if n as u64 * 40 > limits.max_storage_buffer_binding_size || n > (u32::MAX / 10) as usize {
+            return Err("pick projection exceeds device limits".into());
+        }
+        let size = camera.intrinsics.size();
+        let render = RenderCamera::try_from(camera)?;
         // Degree-zero dummy coefficients: the shared projection kernel also
         // computes color, but the picking shader never reads lanes 6..9.
         let device = &self.device;
@@ -128,9 +207,9 @@ impl BrushViewer {
             k: 1,
             order: OnceLock::new(),
             params: [
-                create_tensor_from_slice(&transforms, device, float),
+                create_tensor_from_slice(transforms, device, float),
                 create_tensor_from_slice(&vec![0f32; 3 * n], device, float),
-                create_tensor_from_slice(&logits, device, float),
+                create_tensor_from_slice(logits, device, float),
             ],
             inverse: create_tensor([1], device, uint),
             projected: create_tensor([n, 9], device, float),
@@ -148,11 +227,6 @@ impl BrushViewer {
         let lease = device
             .client()
             .get_resource::<WgpuServer<AutoCompiler>>(model.projected.handle.clone())?;
-        composite(
-            gpu,
-            query.region(),
-            binding(lease.resource(), 0, 36 * n as u64)?,
-            &ids,
-        )
+        consume(binding(lease.resource(), 0, 36 * n as u64)?)
     }
 }

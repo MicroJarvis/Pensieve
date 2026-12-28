@@ -484,9 +484,9 @@ impl eframe::App for Studio {
                     self.error = Some(e.to_string());
                 }
                 ui.checkbox(&mut self.guides, "Axes (G)");
-                ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Click to select points. Drag to orbit.");
+                ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Click a point or drag a rectangle to select.");
                 ui.label("Navigation").on_hover_text(
-                    "Left drag to orbit, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop.",
+                    "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop.",
                 );
                 if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::G)) {
                     self.guides = !self.guides;
@@ -544,7 +544,11 @@ impl eframe::App for Studio {
                 if self.active.replace(asset) != Some(asset) {
                     self.controls.reset_view();
                 }
-                request.with_navigation(self.controls.update(ui.ctx(), rect))
+                request.with_navigation(if editing.is_some() {
+                    self.controls.update_selecting(ui.ctx(), rect)
+                } else {
+                    self.controls.update(ui.ctx(), rect)
+                })
             } else {
                 self.controls.cancel();
                 request

@@ -1,5 +1,5 @@
 //! Query-local composition of depth-ordered Brush projections. Both GPU
-//! dispatches share a bitset. Only the bounded hit table is copyable.
+//! click dispatches share a bitset. Rectangle selection reads a compact winner bitmap.
 use crate::Gpu;
 use pensieve_scene::{AssetId, SceneNodeId, StablePointId};
 use wgpu::*;
@@ -37,6 +37,37 @@ impl Region {
             frame_bytes,
         };
         (region.bytes() <= frame_bytes / 16).then_some(region)
+    }
+
+    /// Build a local query from an arbitrary half-open rectangle. Coordinates
+    /// outside the viewport are clipped before allocation, and degenerate
+    /// rectangles are rejected without touching the GPU.
+    pub fn clipped(size: [u32; 2], min: [i64; 2], max: [i64; 2], slots: u32) -> Option<Self> {
+        let lo = [min[0].max(0), min[1].max(0)];
+        let hi = [
+            max[0].min(i64::from(size[0])),
+            max[1].min(i64::from(size[1])),
+        ];
+        if hi[0] <= lo[0] || hi[1] <= lo[1] {
+            return None;
+        }
+        Self::new(
+            size,
+            [u32::try_from(lo[0]).ok()?, u32::try_from(lo[1]).ok()?],
+            [
+                u32::try_from(hi[0] - lo[0]).ok()?,
+                u32::try_from(hi[1] - lo[1]).ok()?,
+            ],
+            slots,
+        )
+    }
+
+    pub fn origin(self) -> [u32; 2] {
+        self.origin
+    }
+
+    pub fn extent(self) -> [u32; 2] {
+        self.extent
     }
 
     fn pixels(self) -> u32 {
@@ -268,6 +299,121 @@ pub fn composite(
     drop(data);
     mapped.unmap();
     Ok(result)
+}
+
+/// Reduce sparse, depth-ordered center stacks, without allocating any
+/// viewport-sized attachment or a per-pixel hit table. Each cell is
+/// [x, y, first, end) in the projection. Read one bit per projected row.
+pub fn rectangle_winners(
+    gpu: &Gpu,
+    projection: BindGroupEntry<'_>,
+    cells: &[[u32; 4]],
+    dominant: bool,
+    threshold: f32,
+) -> Result<Vec<u32>, Failure> {
+    use crate::selection::{buffer, read, staging};
+    let device = gpu.handles().device();
+    let limits = device.limits();
+    let mut rows = 0;
+    for &[_, _, start, end] in cells {
+        if start != rows || end <= start {
+            return Err("invalid rectangle partition".into());
+        }
+        rows = end;
+    }
+    let projection_bytes = u64::from(rows) * 36;
+    let limit = limits.max_compute_workgroups_per_dimension;
+    let groups = u32::try_from(cells.len())?.div_ceil(64);
+    if groups == 0
+        || groups.div_ceil(limit) > limit
+        || projection_bytes > limits.max_storage_buffer_binding_size
+        || projection.binding != 0
+        || !matches!(&projection.resource, BindingResource::Buffer(b) if b.size == BufferSize::new(projection_bytes))
+    {
+        return Err("invalid rectangle projection or device limit".into());
+    }
+    let input = buffer(
+        gpu,
+        "rectangle cells",
+        16 + cells.len() as u64 * 16,
+        BufferUsages::STORAGE,
+        true,
+    )?;
+    {
+        let mut data = input.resource().get_mapped_range_mut(..)?;
+        data.slice(..16).copy_from_slice(bytemuck::cast_slice(&[
+            u32::from(dominant),
+            threshold.to_bits(),
+            0,
+            0,
+        ]));
+        data.slice(16..)
+            .copy_from_slice(bytemuck::cast_slice(cells));
+    }
+    input.resource().unmap();
+    let bytes = u64::from(rows.div_ceil(32)) * 4;
+    let output = buffer(
+        gpu,
+        "rectangle winners",
+        bytes,
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        false,
+    )?;
+    let mapped = staging(gpu, bytes)?;
+    let pipeline = gpu.rectangle.get_or_init(|| {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("rectangle picking"),
+            source: ShaderSource::Wgsl(include_str!("picking.wgsl").into()),
+        });
+        device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("rectangle"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("rectangle"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    });
+    let group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("rectangle inputs"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            projection,
+            BindGroupEntry {
+                binding: 5,
+                resource: input.resource().as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: output.resource().as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.clear_buffer(output.resource(), 0, None);
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(groups.min(limit), groups.div_ceil(limit), 1);
+    }
+    encoder.copy_buffer_to_buffer(output.resource(), 0, mapped.resource(), 0, bytes);
+    read(gpu, encoder, mapped, (input, output))
+}
+
+#[test]
+fn clipped_regions_normalize_edges_and_reject_empty() {
+    let size = [640, 480];
+    assert_eq!(
+        Region::clipped(size, [-4, -3], [8, 7], 1).map(|r| (r.origin(), r.extent())),
+        Some(([0, 0], [8, 7]))
+    );
+    assert_eq!(
+        Region::clipped(size, [632, 474], [700, 500], 1).map(|r| (r.origin(), r.extent())),
+        Some(([632, 474], [8, 6]))
+    );
+    assert!(Region::clipped(size, [640, 0], [641, 1], 1).is_none());
+    assert!(Region::clipped(size, [0, 0], [0, 4], 1).is_none());
 }
 
 #[test]

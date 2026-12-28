@@ -1,8 +1,9 @@
 //! Physical pixel queries on the same calibrated camera as ModelRequest.
+use crate::{Frustum, click::PixelRect};
 use glam::DVec3;
 use pensieve_gpu::picking::{Hit, Identity, Picks, Region};
 use pensieve_scene::{
-    AssetId, AssetPoints, PointVersion, SceneNodeId, StablePointId, camera::Camera,
+    AssetId, AssetPoints, Mask, PointVersion, SceneNodeId, StablePointId, camera::Camera,
 };
 use std::{cmp::Ordering, collections::HashSet};
 
@@ -14,7 +15,7 @@ pub const VISIBLE_CONTRIBUTION_THRESHOLD: f32 = 1.0 / 255.0;
 pub enum PickingMode {
     /// Select the nearest candidate whose contribution reaches the threshold.
     VisibleOnly,
-    /// Select every candidate in the projected region, up to the per-pixel slot limit.
+    /// Select all projected centers for a rectangle, or all occupied slots for a click.
     Through,
     /// Select the highest-contribution candidate in each pixel.
     Dominant,
@@ -139,6 +140,76 @@ pub struct PickInstance<'a> {
     pub points: &'a AssetPoints,
 }
 
+/// A rectangle owns a point exactly when it contains its projected center.
+/// A footprint crossing the boundary never moves the point to another cell.
+#[derive(Debug)]
+pub struct RectanglePoint {
+    pub pixel: [u32; 2],
+    pub depth: f32,
+    pub id: StablePointId,
+    pub row: usize,
+}
+
+impl PickInstance<'_> {
+    /// Filter before sampling opacity. Through uses this complete list, and
+    /// the visible modes composite the rows sharing each occupied cell.
+    pub fn rectangle_points(
+        self,
+        camera: Camera,
+        rect: PixelRect,
+    ) -> Result<Vec<RectanglePoint>, &'static str> {
+        let size = camera.intrinsics.size().to_array();
+        if self.version != self.points.version()
+            || rect.is_empty()
+            || (0..2).any(|i| {
+                rect.origin[i]
+                    .checked_add(rect.extent[i])
+                    .is_none_or(|end| end > size[i])
+            })
+        {
+            return Err("stale point table or invalid rectangle");
+        }
+        let mut points = Vec::new();
+        let end = rect.end();
+        for (row, t) in self
+            .points
+            .parameters()
+            .transforms()
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if !self
+                .points
+                .masks()
+                .get(Mask::Visibility, row)
+                .map_err(|_| "invalid visibility mask")?
+            {
+                continue;
+            }
+            let world = DVec3::new(t[0].into(), t[1].into(), t[2].into());
+            let Ok(projected) = Frustum(camera).project(world) else {
+                continue;
+            };
+            let pixel = projected.pixel.floor().as_uvec2().to_array();
+            if (0..2).all(|i| (rect.origin[i]..end[i]).contains(&pixel[i])) {
+                points.push(RectanglePoint {
+                    pixel,
+                    depth: projected.camera.z as f32,
+                    id: self
+                        .points
+                        .point_at(self.version, row)
+                        .map_err(|_| "invalid rectangle row")?
+                        .id,
+                    row,
+                });
+            }
+        }
+        Ok(points)
+    }
+}
+
 /// Camera-space Z, including the view translation, for clipping and sorting.
 pub fn axial_depth(camera: Camera) -> impl Fn(&[f32; 10]) -> f64 {
     let view = camera.pose.world_to_camera();
@@ -228,4 +299,84 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn rectangle_projection_resolves_live_ids_and_clips_before_sampling() {
+    use pensieve_engine::PackedGaussians;
+    use pensieve_scene::{
+        EditMasks,
+        camera::{ClipPlanes, Intrinsics, Pose},
+    };
+    let camera = Camera {
+        pose: Pose::from_colmap([1., 0., 0., 0.], [0.; 3].into()).unwrap(),
+        clip: ClipPlanes::new(1., 4.).unwrap(),
+        intrinsics: Intrinsics::from_colmap([8, 8].into(), "PINHOLE", &[4., 4., 4., 4.]).unwrap(),
+    };
+    // x=4+4*X/Z with integral image boundaries. Only the left edge and
+    // last fractional cell are inside [2,6), even with tiny opacities.
+    let samples = [
+        (-0.5, 1.),
+        (1.75, 4.),
+        (1., 2.),
+        (-1.25, 2.),
+        (0., -2.),
+        (0., 0.5),
+        (0., 5.),
+        (0., 2.),
+    ];
+    let n = samples.len();
+    let model = PackedGaussians::from_parts(
+        n,
+        1,
+        samples
+            .into_iter()
+            .flat_map(|(x, z)| [x, 0., z, 1., 0., 0., 0., -4., -4., -4.])
+            .collect(),
+        vec![0.; 3 * n],
+        vec![-12.; n],
+    )
+    .unwrap();
+    let mut masks = EditMasks::new(n).unwrap();
+    masks.set_many(Mask::Visibility, &[7], false).unwrap();
+    let mut points = AssetPoints::new(AssetId(143), model, masks, 1 << 40).unwrap();
+    let old = points.version();
+    let ids = [0, 1].map(|row| points.point_at(old, row).unwrap().id);
+    points
+        .permute(old, &(0..n).rev().collect::<Vec<_>>())
+        .unwrap();
+    let instance = PickInstance {
+        node: SceneNodeId(1),
+        version: points.version(),
+        points: &points,
+    };
+    let rect = PixelRect {
+        origin: [2, 4],
+        extent: [4, 1],
+    };
+    let result = instance.rectangle_points(camera, rect).unwrap();
+    assert_eq!(
+        result.iter().map(|p| (p.pixel, p.id)).collect::<Vec<_>>(),
+        [([5, 4], ids[1]), ([2, 4], ids[0])]
+    );
+    assert!(
+        PickInstance {
+            version: old,
+            ..instance
+        }
+        .rectangle_points(camera, rect)
+        .is_err()
+    );
+    assert!(instance.rectangle_points(camera, PixelRect::EMPTY).is_err());
+    assert!(
+        instance
+            .rectangle_points(
+                camera,
+                PixelRect {
+                    origin: [u32::MAX, 0],
+                    extent: [1, 1]
+                }
+            )
+            .is_err()
+    );
 }
