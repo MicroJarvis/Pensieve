@@ -319,6 +319,9 @@ impl Model {
         // fit order immutable and only stream indices for a moving camera.
         let (indices, visible, charge) = if request.navigation() == Default::default()
             && !request.uses_authored_camera()
+            && !request
+                .evaluated()
+                .is_some_and(|scene| scene.has_visibility())
         {
             (order.indices.clone(), self.n as u32, None)
         } else {
@@ -334,7 +337,12 @@ impl Model {
             let z = axial_depth(scene);
             let depth = |id: u32| z(&rows[id as usize]);
             let mut ids = Vec::with_capacity(self.n);
-            ids.extend((0..self.n as u32).filter(|&i| scene.clip.ndc_depth(depth(i)).is_some()));
+            ids.extend((0..self.n as u32).filter(|&i| {
+                request
+                    .evaluated()
+                    .is_none_or(|evaluated| evaluated.is_visible(i as usize))
+                    && scene.clip.ndc_depth(depth(i)).is_some()
+            }));
             if ids.is_empty() {
                 return draw(image, None);
             }

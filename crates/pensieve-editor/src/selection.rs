@@ -320,6 +320,7 @@ fn stable_ids_are_resolved_in_the_current_order_only() {
         node: SceneNodeId(7),
         points: &points,
         version: points.version(),
+        visibility: None,
     };
     let live = PointRef {
         version: input.version,

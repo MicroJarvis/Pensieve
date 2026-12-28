@@ -392,7 +392,8 @@ fn headless_metal_matches_cpu_per_pixel() {
                 &[PickInstance {
                     node: LEFT,
                     version,
-                    points
+                    points,
+                    visibility: None,
                 }]
             )
             .is_err()

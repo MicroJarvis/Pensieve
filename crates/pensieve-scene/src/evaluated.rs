@@ -41,6 +41,7 @@ pub struct EvaluatedScene {
     source: Arc<PointSnapshot>,
     stack_version: u64,
     evaluated: Option<Arc<PackedGaussians>>,
+    visibility: Option<Arc<[bool]>>,
 }
 
 impl EvaluatedScene {
@@ -48,11 +49,15 @@ impl EvaluatedScene {
         source: Arc<PointSnapshot>,
         stack_version: u64,
         evaluated: Option<Arc<PackedGaussians>>,
+        visibility: Option<Arc<[bool]>>,
     ) -> Result<Self, PointError> {
         if source.ids.len() != source.parameters.len()
             || evaluated.as_ref().is_some_and(|p| {
                 p.len() != source.ids.len() || p.sh_count() != source.parameters.sh_count()
             })
+            || visibility
+                .as_ref()
+                .is_some_and(|visible| visible.len() != source.ids.len())
         {
             return Err(PointError::LengthMismatch);
         }
@@ -60,6 +65,7 @@ impl EvaluatedScene {
             source,
             stack_version,
             evaluated,
+            visibility,
         })
     }
 
@@ -86,6 +92,19 @@ impl EvaluatedScene {
     }
     pub fn is_bypassed(&self) -> bool {
         self.evaluated.is_none()
+    }
+    pub fn has_visibility(&self) -> bool {
+        self.visibility.is_some()
+    }
+    pub fn is_visible(&self, row: usize) -> bool {
+        self.visibility
+            .as_ref()
+            .and_then(|visible| visible.get(row))
+            .copied()
+            .unwrap_or(true)
+    }
+    pub fn visibility(&self) -> Option<&[bool]> {
+        self.visibility.as_deref()
     }
     pub fn matches_source(&self, points: &AssetPoints) -> bool {
         self.source.matches(points)

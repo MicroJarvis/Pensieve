@@ -330,4 +330,5 @@ fn empty_asset_supports_evaluation_and_rejects_nonempty_scope() {
     assert!(evaluate(&mut s, &p, 0, 0).is_empty());
 }
 
+mod crop;
 mod transform;

@@ -2,10 +2,13 @@
 //! snapshots. The evaluator owns no source asset memory and never mutates the
 //! `AssetPoints` supplied to it.
 
+mod crop;
 mod transform;
+pub use crop::{CropKeep, CropShape, CropVolume};
 pub use transform::Transform;
 
 use crate::{AssetPoints, EvaluatedScene, Mask, PointSnapshot, PointVersion, StablePointId};
+use glam::DVec3;
 use pensieve_engine::PackedGaussians;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -74,6 +77,7 @@ pub enum Modifier {
     Translate { offset: [f32; 3] },
     Scale { factor: [f32; 3] },
     Transform(Transform),
+    Crop(CropVolume),
 }
 
 impl Modifier {
@@ -91,6 +95,7 @@ impl Modifier {
     pub fn validate(&self) -> Result<(), ModifierError> {
         match self {
             Self::Transform(value) => value.validate(),
+            Self::Crop(value) => value.validate(),
             Self::Translate { offset } if offset.iter().all(|v| v.is_finite()) => Ok(()),
             Self::Scale { factor }
                 if factor
@@ -111,6 +116,7 @@ impl Modifier {
             .ok_or(ModifierError::InvalidIndex(row))?;
         match self {
             Self::Transform(value) => value.apply(transform)?,
+            Self::Crop(_) => return Ok(()),
             Self::Translate { offset } => {
                 for (dst, delta) in transform[..3].iter_mut().zip(offset) {
                     *dst += *delta;
@@ -177,6 +183,7 @@ pub enum ModifierError {
     UnknownPoint(StablePointId),
     NonFiniteParameter,
     InvalidScale,
+    InvalidVolume,
     InvalidTranslation,
     InvalidRotation,
     InvalidRotationMatrix,
@@ -203,6 +210,7 @@ pub struct ModifierEvaluator {
     nodes: Vec<ModifierNode>,
     stack_version: u64,
     cache: Vec<Option<Arc<PackedGaussians>>>,
+    visibility_cache: Vec<Option<Arc<[bool]>>>,
     last_stats: CacheStats,
 }
 
@@ -227,6 +235,7 @@ impl ModifierEvaluator {
             nodes: Vec::new(),
             stack_version: 0,
             cache: Vec::new(),
+            visibility_cache: Vec::new(),
             last_stats: CacheStats::default(),
         }
     }
@@ -267,6 +276,7 @@ impl ModifierEvaluator {
             .map_err(|_| ModifierError::InvalidSnapshot)?;
         self.source = Arc::new(source);
         self.cache.clear();
+        self.visibility_cache.clear();
         self.last_stats = CacheStats::default();
         Ok(())
     }
@@ -303,6 +313,7 @@ impl ModifierEvaluator {
         self.bump_version()?;
         self.nodes.push(node);
         self.cache.truncate(self.nodes.len() - 1);
+        self.visibility_cache.truncate(self.nodes.len() - 1);
         Ok(())
     }
 
@@ -311,6 +322,7 @@ impl ModifierEvaluator {
         self.bump_version()?;
         let node = self.nodes.remove(index);
         self.cache.truncate(index);
+        self.visibility_cache.truncate(index);
         Ok(node)
     }
 
@@ -321,6 +333,7 @@ impl ModifierEvaluator {
         self.bump_version()?;
         self.nodes.clear();
         self.cache.clear();
+        self.visibility_cache.clear();
         Ok(())
     }
 
@@ -330,6 +343,7 @@ impl ModifierEvaluator {
             self.bump_version()?;
             self.nodes[index].enabled = enabled;
             self.cache.truncate(index);
+            self.visibility_cache.truncate(index);
         }
         Ok(())
     }
@@ -341,6 +355,7 @@ impl ModifierEvaluator {
             self.bump_version()?;
             self.nodes[index].scope = scope;
             self.cache.truncate(index);
+            self.visibility_cache.truncate(index);
         }
         Ok(())
     }
@@ -355,6 +370,7 @@ impl ModifierEvaluator {
         self.bump_version()?;
         self.nodes[index].modifier = modifier;
         self.cache.truncate(index);
+        self.visibility_cache.truncate(index);
         Ok(())
     }
 
@@ -370,6 +386,7 @@ impl ModifierEvaluator {
         let node = self.nodes.remove(old_index);
         self.nodes.insert(new_index, node);
         self.cache.truncate(old_index.min(new_index));
+        self.visibility_cache.truncate(old_index.min(new_index));
         Ok(())
     }
 
@@ -377,32 +394,75 @@ impl ModifierEvaluator {
         self.refresh_source(points)?;
         let prefix = self.cache.len();
         let mut output = None;
+        let mut visibility = None;
         let mut staged = Vec::new();
+        let mut staged_visibility = Vec::new();
         if self.enabled {
             output = self.cache.last().cloned().flatten();
+            visibility = self.visibility_cache.last().cloned().flatten();
             for node in &self.nodes[prefix..] {
                 if node.enabled {
                     node.validate(&self.source)?;
                     let mut candidate =
                         output.as_deref().unwrap_or(&self.source.parameters).clone();
-                    for row in 0..candidate.len() {
+                    let mut candidate_visibility = visibility.as_deref().map_or_else(
+                        || {
+                            (0..candidate.len())
+                                .map(|row| {
+                                    self.source
+                                        .masks()
+                                        .get(Mask::Visibility, row)
+                                        .unwrap_or(false)
+                                })
+                                .collect()
+                        },
+                        ToOwned::to_owned,
+                    );
+                    for (row, visible) in candidate_visibility.iter_mut().enumerate() {
                         if node.scope.includes(&self.source, row)? {
-                            node.modifier.apply(&mut candidate, row)?;
+                            match &node.modifier {
+                                Modifier::Crop(volume) => {
+                                    let transform = candidate
+                                        .transforms()
+                                        .get(row * 10..row * 10 + 10)
+                                        .ok_or(ModifierError::InvalidIndex(row))?;
+                                    let center = DVec3::new(
+                                        f64::from(transform[0]),
+                                        f64::from(transform[1]),
+                                        f64::from(transform[2]),
+                                    );
+                                    if !center.is_finite() {
+                                        return Err(ModifierError::InvalidGaussian);
+                                    }
+                                    *visible &= volume.keeps(center);
+                                }
+                                _ => node.modifier.apply(&mut candidate, row)?,
+                            }
                         }
                     }
                     output = Some(Arc::new(candidate));
+                    if matches!(node.modifier, Modifier::Crop(_)) {
+                        visibility = Some(candidate_visibility.into());
+                    }
                 }
                 staged.push(output.clone());
+                staged_visibility.push(visibility.clone());
             }
         }
-        let result = EvaluatedScene::new(self.source.clone(), self.stack_version, output)
-            .map_err(|_| ModifierError::InvalidSnapshot)?;
+        let result = EvaluatedScene::new(
+            self.source.clone(),
+            self.stack_version,
+            output,
+            visibility.clone(),
+        )
+        .map_err(|_| ModifierError::InvalidSnapshot)?;
         self.last_stats = CacheStats {
             recomputed_nodes: staged.len(),
             reused_nodes: if self.enabled { prefix } else { 0 },
             invalidated_from: (!staged.is_empty()).then_some(prefix),
         };
         self.cache.extend(staged);
+        self.visibility_cache.extend(staged_visibility);
         Ok(result)
     }
 

@@ -36,6 +36,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
                 node,
                 version: frame.snapshot.point_version,
                 points: self.points()?,
+                visibility: None,
             },
             frame,
         })

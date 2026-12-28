@@ -53,6 +53,7 @@ impl BrushViewer {
                     .masks()
                     .get(Mask::Visibility, row)
                     .map_err(|_| "invalid mask")?
+                    || !instance.visible(row)
                 {
                     continue;
                 }
