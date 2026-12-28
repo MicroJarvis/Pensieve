@@ -4,10 +4,16 @@
 mod support;
 
 use egui::Event;
+use pensieve_application::editing::{EditKind, EditScheduler};
 use pensieve_editor::selection::{Operation, PickingMode};
 use pensieve_engine::PackedGaussians;
+use pensieve_scene::{
+    EvaluatedScene,
+    camera::{Camera, ClipPlanes, Intrinsics, Pose},
+};
 use pensieve_ui::selection::{ClickAction, ClickRecord};
-use support::{Harness, button};
+use std::sync::Arc;
+use support::{A, ASSET, Harness, SMALL, button};
 
 #[derive(Clone, Copy)]
 struct Sample(f32, f32, f32);
@@ -292,5 +298,58 @@ fn headless_metal_lasso_polygon_and_replay() {
     h.node = support::A;
     h.ready();
     h.assert_ids(support::A, &[1, 2, 3, 4]);
+    let host = h.gpu.asset_store().get(ASSET).unwrap();
+    let mut run = EditScheduler::<(), (), ()>::published(host).unwrap();
+    let request = run.request_edit(EditKind::Select).unwrap();
+    run.confirm_pause(request).unwrap();
+    let lease = run.acquire(request).unwrap();
+    let frame = run.preview().unwrap();
+    let snapshot = Arc::new(
+        run.points()
+            .unwrap()
+            .snapshot_at(run.points().unwrap().version())
+            .unwrap(),
+    );
+    let scene = Arc::new(EvaluatedScene::new(snapshot.clone(), 0, None).unwrap());
+    let instance = run
+        .pick_instance(lease, &frame, A)
+        .unwrap()
+        .with_evaluated(scene.clone())
+        .unwrap();
+    let camera = Camera {
+        pose: Pose::from_colmap([1., 0., 0., 0.], [0.; 3].into()).unwrap(),
+        clip: ClipPlanes::new(0.1, 10.).unwrap(),
+        intrinsics: Intrinsics::from_colmap(SMALL.into(), "PINHOLE", &[128., 128., 64.5, 64.5])
+            .unwrap(),
+    };
+    let polygon = pensieve_viewport::click::PixelPolygon::new(vec![
+        [55., 55.],
+        [73., 55.],
+        [73., 73.],
+        [55., 73.],
+    ])
+    .unwrap();
+    let hits = h
+        .brush
+        .pick_lasso_evaluated(
+            &h.gpu,
+            camera,
+            &polygon,
+            instance.input(),
+            &scene,
+            PickingMode::Through,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 4);
+    let mut stale = (*snapshot).clone();
+    stale.last_issued += 1;
+    let stale_scene = Arc::new(EvaluatedScene::new(Arc::new(stale), 0, None).unwrap());
+    assert!(
+        run.pick_instance(lease, &frame, A)
+            .unwrap()
+            .with_evaluated(stale_scene)
+            .is_err()
+    );
+    drop(run);
     h.finish();
 }
