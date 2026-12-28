@@ -14,6 +14,7 @@ pub mod color_select;
 mod layout;
 mod ledger;
 mod managed;
+pub mod opacity_select;
 pub mod picking;
 pub mod scheduling;
 pub mod selection;
@@ -27,6 +28,7 @@ pub use color_select::{
 pub use layout::GaussianLayout;
 pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
+pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};
 pub use scheduling::{Dispatch, DispatchToken, Priority, Scheduler, Work};
 
 /// A factory with no constructor accepting external adapters or instances.
@@ -215,6 +217,7 @@ pub struct Gpu {
     lasso: OnceLock<wgpu::ComputePipeline>,
     selection: OnceLock<wgpu::ComputePipeline>,
     color_select: OnceLock<wgpu::ComputePipeline>,
+    pub(crate) opacity_select: OnceLock<wgpu::ComputePipeline>,
     highlights: OnceLock<wgpu::RenderPipeline>,
 }
 
@@ -250,6 +253,7 @@ impl Gpu {
             lasso: OnceLock::new(),
             selection: OnceLock::new(),
             color_select: OnceLock::new(),
+            opacity_select: OnceLock::new(),
             highlights: OnceLock::new(),
         })
     }

@@ -580,6 +580,9 @@ fn headless_metal_selection_bitmap() {
     negatives(&gpu, &viewer);
     gpu.handles().wait(None).unwrap();
     let ledger = gpu.ledger().snapshot();
+    let host = gpu.asset_store().cpu_ledger().snapshot();
+    assert_eq!((host.active, host.reserved), (0, 0));
+    eprintln!("host_active=0 host_reserved=0");
     assert_eq!((ledger.active, ledger.reserved), (0, 0));
     eprintln!(
         "ledger active=0 reserved=0 peak_active={} creates={}",

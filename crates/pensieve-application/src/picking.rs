@@ -25,8 +25,9 @@ impl LockedInstance<'_> {
         Ok(self)
     }
 
-    /// A scheduler borrow pins the CPU table but cannot prevent GPU asset
-    /// retirement or replacement. Owned training tables need no publication.
+    /// Recheck the GPU asset identity for a selection-only published session.
+    /// A CPU lease can outlive GPU retirement or replacement, so publication
+    /// must be rejected before any allocation or queue write.
     pub fn validate_publication(&self, gpu: &Gpu) -> Result<(), EditError> {
         if self.published {
             let host = gpu
@@ -63,6 +64,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         node: SceneNodeId,
     ) -> Result<LockedInstance<'a>, EditError> {
         self.validate_result(lease, frame)?;
+        let published = self.is_published()?;
         Ok(LockedInstance {
             input: PickInstance {
                 node,
@@ -71,7 +73,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             },
             frame,
             evaluated: None,
-            published: self.is_published()?,
+            published,
         })
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod colmap;
 pub mod dataset;
+pub mod delivery;
 pub mod loopmap;
 pub mod media;
 pub mod ply;

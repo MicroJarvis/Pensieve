@@ -271,8 +271,10 @@ fn crop_volume_viewport() {
     frames.close();
     drop(frames);
     drop(preview);
+    drop(host);
     finish(&h);
     gpu.release_asset(asset).unwrap();
+    check_release(&gpu);
     assert!(store.get(asset).is_none());
     let ledger = gpu.ledger().snapshot();
     eprintln!("crop ledger={ledger:?}");

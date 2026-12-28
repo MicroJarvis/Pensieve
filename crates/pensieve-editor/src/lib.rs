@@ -27,4 +27,8 @@ pub use pensieve_gpu::color_select::{
     ColorDistance, ColorSelectError, ColorSelectQuery, ColorSelection, ColorSpace, ReplayRecord,
     ShDegree, ShEvaluation,
 };
+pub use pensieve_gpu::opacity_select::{
+    OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection,
+};
 pub use pensieve_scene::modifiers::*;
+pub mod delivery;

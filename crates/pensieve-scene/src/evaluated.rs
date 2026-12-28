@@ -40,6 +40,7 @@ impl PointSnapshot {
 pub struct EvaluatedScene {
     source: Arc<PointSnapshot>,
     stack_version: u64,
+    pub(crate) revision: Option<Arc<()>>,
     evaluated: Option<Arc<PackedGaussians>>,
     pub(crate) visibility: Option<Arc<[bool]>>,
     pub(crate) crops: Vec<crate::modifiers::CropVolume>,
@@ -61,6 +62,7 @@ impl EvaluatedScene {
         Ok(Self {
             source,
             stack_version,
+            revision: None,
             evaluated,
             visibility: None,
             crops: Vec::new(),

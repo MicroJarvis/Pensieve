@@ -2,10 +2,14 @@
 //! snapshots. The evaluator owns no source asset memory and never mutates the
 //! `AssetPoints` supplied to it.
 
+mod color;
 mod crop;
+mod opacity;
 pub mod outlier;
 mod transform;
+pub use color::ColorCorrection;
 pub use crop::{CropKeep, CropShape, CropVolume};
+pub use opacity::OpacityAdjustment;
 pub use outlier::OutlierQuery;
 pub use transform::Transform;
 
@@ -101,9 +105,25 @@ pub enum Modifier {
     Hide,
     /// Logically delete the points selected by the node scope while preserving the source.
     LogicalDelete,
+    /// Replace only scoped SH coefficients, preserving geometry and visibility.
+    ColorCorrection(ColorCorrection),
+    /// Replace only scoped opacity logits, preserving geometry, SH and visibility.
+    OpacityAdjustment(OpacityAdjustment),
 }
 
 impl Modifier {
+    // Architecture §6.1. Hide and LogicalDelete share the Visibility Mask stage.
+    fn stage(&self) -> u8 {
+        match self {
+            Self::Translate { .. } | Self::Scale { .. } | Self::Transform(_) => 0,
+            Self::Crop(_) => 1,
+            Self::Hide | Self::LogicalDelete => 2,
+            Self::NoiseRemoval(_) => 3,
+            Self::ColorCorrection(_) => 4,
+            Self::OpacityAdjustment(_) => 5,
+        }
+    }
+
     pub fn translate(offset: [f32; 3]) -> Result<Self, ModifierError> {
         let value = Self::Translate { offset };
         value.validate()?;
@@ -131,6 +151,8 @@ impl Modifier {
 
     pub fn validate(&self) -> Result<(), ModifierError> {
         match self {
+            Self::OpacityAdjustment(value) => value.validate(),
+            Self::ColorCorrection(value) => value.validate(),
             Self::Transform(value) => value.validate(),
             Self::Crop(value) => value.validate(),
             Self::NoiseRemoval(query) => {
@@ -157,6 +179,8 @@ impl Modifier {
             .ok_or(ModifierError::InvalidIndex(row))?;
         match self {
             Self::Transform(value) => value.apply(transform)?,
+            Self::OpacityAdjustment(_) => unreachable!("opacity adjustment only writes logits"),
+            Self::ColorCorrection(_) => unreachable!("color correction only writes SH"),
             Self::Crop(_) => unreachable!("crop only writes visibility"),
             Self::Translate { offset } => {
                 for (dst, delta) in transform[..3].iter_mut().zip(offset) {
@@ -228,6 +252,8 @@ pub enum ModifierError {
     NonFiniteParameter,
     InvalidScale,
     InvalidVolume,
+    InvalidColorCorrection,
+    InvalidOpacityAdjustment,
     NoiseRemoval(outlier::OutlierError),
     InvalidTranslation,
     InvalidRotation,
@@ -257,7 +283,31 @@ impl Prefix {
         node.validate(source)?;
         let input = self.parameters.as_deref().unwrap_or(&source.parameters);
         let mask = self.visibility.as_deref();
-        if let Modifier::Crop(volume) = node.modifier {
+        if let Modifier::ColorCorrection(color) = node.modifier {
+            if color.is_identity() {
+                return Ok(());
+            }
+            let correct = color.prepare();
+            let mut output = input.clone();
+            let rows = output.sh_mut().chunks_exact_mut(input.sh_count() * 3);
+            for (row, sh) in rows.enumerate() {
+                if node.scope.includes(source, row, mask)? {
+                    correct(sh)?;
+                }
+            }
+            self.parameters = Some(Arc::new(output));
+        } else if let Modifier::OpacityAdjustment(adjustment) = node.modifier {
+            if adjustment.is_identity() {
+                return Ok(());
+            }
+            let mut output = input.clone();
+            for (row, raw) in output.opacity_logits_mut().iter_mut().enumerate() {
+                if node.scope.includes(source, row, mask)? {
+                    *raw = adjustment.apply(*raw)?;
+                }
+            }
+            self.parameters = Some(Arc::new(output));
+        } else if let Modifier::Crop(volume) = node.modifier {
             let keeps = volume.predicate();
             let mut output = Vec::with_capacity(input.len());
             for (row, values) in input.transforms().as_chunks::<10>().0.iter().enumerate() {
@@ -333,6 +383,7 @@ pub struct ModifierEvaluator {
     enabled: bool,
     nodes: Vec<ModifierNode>,
     stack_version: u64,
+    revision: Arc<()>,
     cache: Vec<Option<Arc<Prefix>>>,
     last_stats: CacheStats,
 }
@@ -357,6 +408,7 @@ impl ModifierEvaluator {
             enabled: true,
             nodes: Vec::new(),
             stack_version: 0,
+            revision: Arc::new(()),
             cache: Vec::new(),
             last_stats: CacheStats::default(),
         }
@@ -380,12 +432,43 @@ impl ModifierEvaluator {
     pub fn restore_stack_version(&mut self, version: u64) {
         self.stack_version = version;
     }
-    pub fn stack_enabled(&self) -> bool {
-        self.enabled
-    }
     pub fn nodes(&self) -> &[ModifierNode] {
         &self.nodes
     }
+    pub fn stack_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Opt in to §6.1 order. Stable within a stage, including legacy transforms.
+    /// Ordinary add, reorder and evaluate never sort the user's stack.
+    pub fn sort_default(&mut self) -> Result<(), ModifierError> {
+        if !self.nodes.is_sorted_by_key(|node| node.modifier.stage()) {
+            self.bump_version()?;
+            self.nodes.sort_by_key(|node| node.modifier.stage());
+            self.cache.clear();
+        }
+        Ok(())
+    }
+
+    /// Numeric revisions alone can collide across instances and history branches.
+    pub fn validate_result(
+        &self,
+        points: &AssetPoints,
+        result: &EvaluatedScene,
+    ) -> Result<(), ModifierError> {
+        if !result
+            .revision
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &self.revision))
+            || self.source_version() != result.source_version()
+            || self.stack_version != result.stack_version()
+            || !result.matches_source(points)
+        {
+            return Err(ModifierError::InvalidSnapshot);
+        }
+        Ok(())
+    }
+
     pub fn cache_stats(&self) -> CacheStats {
         self.last_stats
     }
@@ -413,6 +496,7 @@ impl ModifierEvaluator {
             .snapshot_at(actual)
             .map_err(|_| ModifierError::InvalidSnapshot)?;
         self.source = Arc::new(source);
+        self.revision = Arc::new(());
         self.cache.clear();
         self.last_stats = CacheStats::default();
         Ok(())
@@ -542,6 +626,7 @@ impl ModifierEvaluator {
             output.as_ref().and_then(|p| p.parameters.clone()),
         )
         .map_err(|_| ModifierError::InvalidSnapshot)?;
+        result.revision = Some(self.revision.clone());
         if let Some(output) = output {
             result.visibility = output.visibility.clone();
             result.crops = self
@@ -573,6 +658,7 @@ impl ModifierEvaluator {
             .stack_version
             .checked_add(1)
             .ok_or(ModifierError::VersionExhausted)?;
+        self.revision = Arc::new(());
         Ok(())
     }
 }

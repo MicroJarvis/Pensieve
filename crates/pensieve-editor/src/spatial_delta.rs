@@ -506,6 +506,20 @@ fn push_modifier(out: &mut Vec<u8>, value: &Modifier) {
         }
         Modifier::Hide => out.push(6),
         Modifier::LogicalDelete => out.push(7),
+        Modifier::ColorCorrection(value) => {
+            out.push(8);
+            for gain in value.gain {
+                out.extend_from_slice(&gain.to_ne_bytes());
+            }
+            out.extend_from_slice(&value.bias.to_ne_bytes());
+            out.extend_from_slice(&value.saturation.to_ne_bytes());
+            out.extend_from_slice(&value.contrast.to_ne_bytes());
+        }
+        Modifier::OpacityAdjustment(value) => {
+            out.push(9);
+            out.extend_from_slice(&value.scale.to_ne_bytes());
+            out.extend_from_slice(&value.offset.to_ne_bytes());
+        }
     }
 }
 fn push_snapshot(out: &mut Vec<u8>, value: Option<&ModifierNodeSnapshot>) {

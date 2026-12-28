@@ -356,7 +356,11 @@ fn color_select_metal() {
     selection_set_color_operations_empty_hits_and_multi_instance_isolation(&gpu);
     color_select_cpu_gpu_boundaries_nonfinite_and_all_modes_match(&gpu);
     color_select_visibility_modifiers_and_stale_evaluated_scene_are_gated(&gpu);
+    gpu.handles().wait(None).unwrap();
+    let host = gpu.asset_store().cpu_ledger().snapshot();
+    assert_eq!((host.active, host.reserved), (0, 0));
     drop(gpu);
     let ledger = Gpu::global_ledger().unwrap().snapshot();
     assert_eq!((ledger.active, ledger.reserved), (0, 0));
+    eprintln!("editor GPU active=0 reserved=0 host_active=0 host_reserved=0");
 }

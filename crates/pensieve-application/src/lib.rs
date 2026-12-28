@@ -33,5 +33,6 @@ pub fn run_job<T>(
 
 pub mod viewer;
 
+pub mod delivery;
 pub mod handoff;
 pub mod pipeline;

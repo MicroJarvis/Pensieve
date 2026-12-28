@@ -15,8 +15,10 @@ eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[dev-dependencies]
 pensieve-engine.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 pollster.workspace = true
 wgpu = { workspace = true, features = ["metal"] }
 

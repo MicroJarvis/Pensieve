@@ -59,18 +59,7 @@ impl BrushViewer {
         options: PlyExportOptions,
         cancellation: &Cancellation,
     ) -> Result<PlyExportReport, BrushPlyExportError> {
-        let options = validate_snapshot(snapshot, options)?;
-        cancellation
-            .check()
-            .map_err(|_| BrushPlyExportError::Contract(PlyExportError::Cancelled))?;
-        validate_parameters(snapshot)?;
-        let bytes = encode_snapshot(snapshot, options);
-        cancellation
-            .check()
-            .map_err(|_| BrushPlyExportError::Contract(PlyExportError::Cancelled))?;
-        let bytes = decorate_ply(bytes, snapshot, options)?;
-        write_atomically(path, &bytes, cancellation).map_err(BrushPlyExportError::Contract)?;
-        Ok(PlyExportReport::for_snapshot(snapshot, options))
+        BrushPly::write_snapshot(snapshot, path, options, cancellation)
     }
 
     pub fn export_asset(
@@ -85,6 +74,29 @@ impl BrushViewer {
             .snapshot_at(version)
             .map_err(BrushPlyExportError::Snapshot)?;
         self.export_ply(&snapshot, path, options, cancellation)
+    }
+}
+
+impl BrushPly {
+    /// Host-only #135 path shared by the viewer and evaluated deliveries.
+    pub fn write_snapshot(
+        snapshot: &PointSnapshot,
+        path: &std::path::Path,
+        options: PlyExportOptions,
+        cancellation: &Cancellation,
+    ) -> Result<PlyExportReport, BrushPlyExportError> {
+        let options = validate_snapshot(snapshot, options)?;
+        cancellation
+            .check()
+            .map_err(|_| BrushPlyExportError::Contract(PlyExportError::Cancelled))?;
+        validate_parameters(snapshot)?;
+        let bytes = encode_snapshot(snapshot, options);
+        cancellation
+            .check()
+            .map_err(|_| BrushPlyExportError::Contract(PlyExportError::Cancelled))?;
+        let bytes = decorate_ply(bytes, snapshot, options)?;
+        write_atomically(path, &bytes, cancellation).map_err(BrushPlyExportError::Contract)?;
+        Ok(PlyExportReport::for_snapshot(snapshot, options))
     }
 }
 

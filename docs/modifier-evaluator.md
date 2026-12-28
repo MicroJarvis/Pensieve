@@ -177,3 +177,99 @@ for profile in '' '--release'; do
   RUST_TEST_THREADS=1 cargo test -p pensieve-ui --test noise_removal_metal --offline --locked $profile -- noise_removal_metal --exact --nocapture || exit 1
 done
 ~~~
+
+## P3-E3-S7 Opacity Adjustment
+
+Create `Modifier::OpacityAdjustment(OpacityAdjustment::new(scale, offset)?)`.
+The editor re-exports the scene types. The wire form is
+`{"OpacityAdjustment":{"scale":0.5,"offset":0.125}}`. Both fields are
+required. Construction, deserialization, addition and replacement require
+finite f32 values, scale in [0, 8] and offset in [-1, 1]. Scale zero
+produces a constant. Only scale exactly 1 and offset exactly +0 or -0
+bypass the conversion, sharing the incoming parameters bit for bit, even
+for signed zero and extreme logits.
+
+For each scoped row, read the **preceding** node's raw f32 opacity logit x.
+A non-identity edit rejects a nonfinite scoped input without publishing a
+partial result. Evaluate in f64 in the user-visible opacity space of
+[opacity selection](opacity-select.md). Selection's f32 membership tolerance
+does not apply to the arithmetic.
+
+~~~text
+t = exp(-abs(x))
+a = (x < 0 ? t : 1) / (1 + t)
+e = 2^-24
+p = clamp(scale * a + offset, e, 1 - e)
+stored = f32(ln(p) - log1p(-p))
+~~~
+
+The guard is the gap from 1 to its preceding f32 value. Both ends have
+finite inverse logits even when the sigmoid rounds to 0 or 1. Replay
+each node separately, including its clamp and f32 rounding. For instance,
+doubling then halving an opacity of 0.75 gives about 0.5. Reversing the
+order gives about 0.75. Epsilon is a storage guard only. Brush separately
+discards contributions below 1/255 and caps per-pixel alpha at 0.999.
+
+Use one evaluator per instance. After `SelectionSet::apply_opacity_select`,
+assign `selection.modifier_scope(&locked)?` to the node to freeze the
+instance's selected stable IDs. Later selections leave that scope intact.
+All, IDs and Selection target their rows even if hidden. Visibility targets
+the incoming visible subset. No opacity edit changes visibility, transforms,
+SH, IDs or source masks. A hidden row therefore stays hidden.
+
+On each edit call `set_modifier`, evaluate, then bind the same result Arc to
+`LockedInstance::with_evaluated` and `ModelRequest::with_evaluated`. Brush
+uploads a transient model for active edits. The headless Metal test compares
+the numbered viewport attachments and RGB exports with an independent
+back-to-front blend and checks resident GPU bytes after every render.
+
+~~~sh
+for profile in '' '--release'; do
+  RUST_TEST_THREADS=1 cargo test -p pensieve-scene --lib --offline --locked $profile modifiers::tests::opacity:: -- --nocapture || exit 1
+  RUST_TEST_THREADS=1 cargo test -p pensieve-ui --test opacity_adjustment_metal --offline --locked $profile -- --nocapture || exit 1
+done
+~~~
+
+## P3-E3-S8 Bake and delivery
+
+Call `ModifierEvaluator::sort_default()` explicitly to apply architecture §6.1.
+The stages are Transform (including Translate and Scale), Crop Volume, Visibility
+Mask (Hide and LogicalDelete), Noise Removal, Color Correction and Opacity
+Adjustment. Equal stages retain their incoming order. Evaluation preserves
+subsequent user reordering.
+
+For a published edit, bind the viewport result to the same `LockedInstance`
+with `with_evaluated` and call `pensieve_editor::delivery::deliver_locked`.
+The host-only entry is `delivery::deliver`. Both check the exact source and
+evaluator revision. Callers choose a new destination directory under an
+existing parent and a format. The caller allocates a fresh ID for
+`Format::Bake { asset }`. An empty final visibility mask is rejected.
+
+The directory contains `provenance.json` and one of the following files.
+
+* `gaussians.f32` holds the three packed little-endian FP32 arrays in transform,
+  SH and opacity-logit order. The row count is the length of the source ID list.
+* `model.ply` follows #135 with default scene units and normalized rotations.
+* `model.sog` follows #136 v2 or v3. The encoder sorts codebook values and
+  emits points in input order.
+
+In schema 1, `source` gives the original asset, topology and data generations.
+`source_stable_ids[baked_row]` is the source stable ID for a zero-based stored
+row. The ordered nodes and global enable flag are hashed as a JSON pair with
+SHA-256. The lineage digest binds the row list, source, format, SH count and
+stack revision to the stack and payload hashes. These checks detect accidental
+changes. Keep the entire directory for #162. The separate manifest avoids the
+64 KiB PLY header limit. Publication uses one no-replace directory rename
+after both files are synced. The parent must support that operation.
+
+`delivery::reopen(directory, id)` checks the manifest and reads a fresh
+`AssetPoints` with default masks. Supply the recorded ID for a bake or a new
+local ID for an export. Upload the returned parameters unchanged and render
+with an empty stack. The saved nodes describe provenance and are never replayed.
+These artifacts do not carry optimizer or training history.
+
+The host regression is `pensieve-ui --test bake_deliver`. The standalone
+macOS `bake_deliver_metal` test compares every channel of the 256 × 192
+viewport with the original evaluated frame. Bake and PLY require an exact
+match. The additional SOG fixture gate is one 8-bit level per channel.
+The #136 parameter and appearance limits remain in [sog.md](sog.md).

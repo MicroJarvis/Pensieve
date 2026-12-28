@@ -472,6 +472,9 @@ fn hide_delete_restore_metal() {
     gpu.handles().wait(None).unwrap();
     assert!(gpu.asset_store().get(ASSET).is_none());
     let ledger = gpu.ledger().snapshot();
+    let host = gpu.asset_store().cpu_ledger().snapshot();
+    assert_eq!((host.active, host.reserved), (0, 0));
+    eprintln!("host_active=0 host_reserved=0");
     assert_eq!((ledger.active, ledger.reserved), (0, 0));
     eprintln!(
         "#154 Metal PASS device={} active=0 reserved=0 peak_active={}",
