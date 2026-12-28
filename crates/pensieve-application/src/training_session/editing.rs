@@ -165,7 +165,8 @@ pub struct EditScheduler<T, A, S> {
     gate: Gate,
     epoch: u64,
     frame: u64,
-    camera: Option<u64>,
+    requested_camera: Option<u64>,
+    rendered_camera: Option<u64>,
 }
 
 impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
@@ -189,7 +190,8 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             gate: Gate::Observing,
             epoch: 0,
             frame: 0,
-            camera: None,
+            requested_camera: None,
+            rendered_camera: None,
         })
     }
 
@@ -236,7 +238,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     pub fn request_camera(&mut self, sequence: u64, pose: T) -> Option<u64> {
         let discarded = self.queue.request_camera(sequence, pose);
         if discarded != Some(sequence) {
-            self.camera = Some(sequence);
+            self.requested_camera = Some(sequence);
         }
         discarded
     }
@@ -275,8 +277,13 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             .queue
             .complete_checked(work, success)
             .ok_or(SessionError::StaleTask)?;
-        if matches!(work.work(),Work::Render { sequence, .. } if Some(*sequence) != self.camera) {
-            return Err(EditError::StaleFrame);
+        if let Work::Render { sequence, .. } = work.work() {
+            if Some(*sequence) != self.requested_camera {
+                return Err(EditError::StaleFrame);
+            }
+            if accepted {
+                self.rendered_camera = Some(*sequence);
+            }
         }
         Ok(accepted)
     }
@@ -428,11 +435,21 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         Ok(lease)
     }
 
-    pub fn preview(&mut self) -> Result<EditFrame, EditError> {
-        let snapshot = self.snapshot()?;
-        if self.state().camera {
+    fn confirmed_camera(&self) -> Result<Option<u64>, EditError> {
+        let state = self.state();
+        if state.camera || state.in_flight == Some(Priority::Camera) {
             return Err(EditError::InFlight);
         }
+        // A failed render frees the ticket but leaves the request unconfirmed.
+        if self.requested_camera != self.rendered_camera {
+            return Err(EditError::StaleFrame);
+        }
+        Ok(self.rendered_camera)
+    }
+
+    pub fn preview(&mut self) -> Result<EditFrame, EditError> {
+        let camera = self.confirmed_camera()?;
+        let snapshot = self.snapshot()?;
         let lease = match &self.gate {
             Gate::Locked(lease, locked) => {
                 if *locked != snapshot {
@@ -446,7 +463,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         Ok(EditFrame {
             serial: self.frame,
             lease,
-            camera: self.camera,
+            camera,
             snapshot,
         })
     }
@@ -460,7 +477,8 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         if *active != lease {
             return Err(EditError::StaleLease);
         }
-        if frame.serial != self.frame || frame.lease != Some(lease) || frame.camera != self.camera {
+        let camera = self.confirmed_camera()?;
+        if frame.serial != self.frame || frame.lease != Some(lease) || frame.camera != camera {
             return Err(EditError::StaleFrame);
         }
         if frame.snapshot != *snapshot || self.snapshot()? != *snapshot {

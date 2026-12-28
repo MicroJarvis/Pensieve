@@ -451,6 +451,85 @@ fn cancellation_errors_and_epoch_replay_leave_both_tables_untouched() {
 }
 
 #[test]
+fn in_flight_camera_blocks_preview_callbacks_and_deletion() {
+    let mut run = start(17);
+    let (lease, frame) = lock(&mut run, EditKind::Delete);
+    let selection = [point(&run, 0)];
+    run.request_camera(1, 1);
+    let render = run.dispatch_boundary().unwrap();
+    assert!(matches!(render.work(), Work::Render { sequence: 1, .. }));
+    assert!(!run.state().camera);
+    assert_eq!(run.state().in_flight, Some(Priority::Camera));
+    assert_eq!(run.preview(), Err(InFlight));
+    assert_eq!(run.validate_result(lease, &frame), Err(InFlight));
+    assert_eq!(
+        run.commit(lease, &frame, &selection, &Cancellation::default()),
+        Err(InFlight)
+    );
+    assert_eq!(run.points().unwrap().parameters().len(), 3);
+    assert_eq!(
+        run.points().unwrap().version(),
+        frame.snapshot.point_version
+    );
+    assert_eq!(run.phase(), EditPhase::Locked);
+    assert_eq!(run.complete_preview_or_io(&render, true), Ok(true));
+    assert_eq!(run.validate_result(lease, &frame), Err(StaleFrame));
+    let fresh = run.preview().unwrap();
+    assert_eq!(fresh.snapshot, frame.snapshot);
+    run.commit(lease, &fresh, &selection, &Cancellation::default())
+        .unwrap();
+    assert_eq!(run.points().unwrap().parameters().len(), 2);
+    run.release(lease).unwrap();
+}
+
+#[test]
+fn failed_camera_blocks_preview_callbacks_and_deletion_until_success() {
+    let mut run = start(17);
+    run.request_camera(1, 1);
+    let first = run.dispatch_boundary().unwrap();
+    assert_eq!(run.complete_preview_or_io(&first, true), Ok(true));
+    let (lease, frame) = lock(&mut run, EditKind::Delete);
+    let selection = [point(&run, 0)];
+    let cancel = Cancellation::default();
+    run.request_camera(2, 2);
+    let failed = run.dispatch_boundary().unwrap();
+    assert_eq!(run.complete_preview_or_io(&failed, false), Ok(false));
+    assert_eq!(run.state(), Default::default());
+    assert_eq!(run.preview(), Err(StaleFrame));
+    assert_eq!(run.validate_result(lease, &frame), Err(StaleFrame));
+    assert_eq!(
+        run.commit(lease, &frame, &selection, &cancel),
+        Err(StaleFrame)
+    );
+    assert_eq!(run.points().unwrap().parameters().len(), 3);
+    assert_eq!(
+        run.points().unwrap().version(),
+        frame.snapshot.point_version
+    );
+    assert_eq!(run.points().unwrap().history().len(), 1);
+    assert_eq!(run.training_rows().unwrap().rows, [row(1), row(2), row(3)]);
+    assert_eq!(run.phase(), EditPhase::Locked);
+
+    assert_eq!(
+        run.complete_preview_or_io(&failed, true),
+        Err(Session(SessionError::StaleTask))
+    );
+    assert_eq!(run.preview(), Err(StaleFrame));
+    run.request_camera(3, 2);
+    let retry = run.dispatch_boundary().unwrap();
+    assert_eq!(run.preview(), Err(InFlight));
+    assert_eq!(run.complete_preview_or_io(&retry, true), Ok(true));
+    assert_eq!(run.validate_result(lease, &frame), Err(StaleFrame));
+    let fresh = run.preview().unwrap();
+    assert_eq!(fresh.snapshot, frame.snapshot);
+    run.validate_result(lease, &fresh).unwrap();
+    run.commit(lease, &fresh, &selection, &cancel).unwrap();
+    assert_eq!(run.points().unwrap().parameters().len(), 2);
+    assert_eq!(run.training_rows().unwrap().rows, [row(2), row(3)]);
+    run.release(lease).unwrap();
+}
+
+#[test]
 fn superseded_camera_and_cross_session_tickets_cannot_authorize_a_write() {
     let mut run = start(17);
     let mut other = start(17);
