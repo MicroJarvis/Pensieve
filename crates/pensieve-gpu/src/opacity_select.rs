@@ -3,7 +3,7 @@
 //! Stored values are raw opacity logits. The public value is the numerically
 //! stable sigmoid described by [`sigmoid`]. NaN logits are scrubbed to zero
 //! opacity. Positive and negative infinity map to one and zero respectively.
-//! Query intervals are closed, so both endpoints are selected.
+//! Queries include both endpoints and four adjacent f32 values on each side.
 
 use crate::{Gpu, Managed};
 use pensieve_engine::PackedGaussians;
@@ -12,7 +12,7 @@ use wgpu;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 const WORKGROUP_SIZE: u32 = 64;
 
-/// A closed user-visible opacity interval.
+/// A closed opacity interval with four outward f32 steps of tolerance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpacitySelectQuery {
     pub min: f32,
@@ -73,9 +73,8 @@ impl OpacitySelection {
 /// Numerically stable opacity conversion from the raw stored logit.
 ///
 /// The nonnegative branch is `1 / (1 + exp(-x))`. The negative branch is
-/// `e / (1 + e)` with `e = exp(x)`. NaN is defined as opacity zero so invalid
-/// stored values cannot create a visible or selected point, while infinities
-/// retain their natural zero and one limits.
+/// `e / (1 + e)` with `e = exp(x)`. NaN maps to opacity zero and can match
+/// an interval containing zero. Infinities retain their zero and one limits.
 pub fn sigmoid(logit: f32) -> f32 {
     if logit.is_nan() {
         0.0
@@ -88,7 +87,10 @@ pub fn sigmoid(logit: f32) -> f32 {
         if e < f32::MIN_POSITIVE {
             0.0
         } else {
-            e / (1.0 + e)
+            // A rounded f32 denominator can reverse adjacent values near
+            // -ln(2). Round the quotient only once to preserve monotonicity.
+            let e = f64::from(e);
+            (e / (1.0 + e)) as f32
         }
     }
 }
@@ -120,15 +122,41 @@ pub fn validate(query: OpacitySelectQuery) -> Result<(), OpacitySelectError> {
 }
 
 fn lower_bound(value: f32) -> f32 {
-    f32::from_bits(value.to_bits().saturating_sub(4))
+    f32::from_bits(value.abs().to_bits().saturating_sub(4))
 }
 
 fn upper_bound(value: f32) -> f32 {
-    f32::from_bits(value.to_bits().saturating_add(4).min(1.0f32.to_bits()))
+    f32::from_bits(
+        value
+            .abs()
+            .to_bits()
+            .saturating_add(4)
+            .min(1.0f32.to_bits()),
+    )
 }
 
 fn within_interval(opacity: f32, query: OpacitySelectQuery) -> bool {
     opacity >= lower_bound(query.min) && opacity <= upper_bound(query.max)
+}
+
+// Find the first logit whose scalar opacity reaches the requested boundary.
+// Negative encodings are inverted and positive encodings have their sign bit
+// flipped, so the key interval [-inf, +inf] is sorted and contains no NaNs.
+// This costs at most 32 scalar probes per endpoint, independent of row count.
+// The shader only needs these keys where native exp rounding can change a hit.
+fn first_logit_key(bound: f32) -> u32 {
+    let mut low = !f32::NEG_INFINITY.to_bits();
+    let mut high = (f32::INFINITY.to_bits() ^ (1 << 31)) + 1;
+    while low < high {
+        let mid = low.midpoint(high);
+        let bits = if mid < 1 << 31 { !mid } else { mid ^ (1 << 31) };
+        if sigmoid(f32::from_bits(bits)) < bound {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
 }
 
 fn tail_mask(rows: usize) -> u32 {
@@ -195,6 +223,21 @@ fn buffer(
     })?)
 }
 
+fn check_limits(
+    limits: &wgpu::Limits,
+    groups: u32,
+    sizes: [u64; 4],
+) -> Result<(), OpacitySelectError> {
+    if groups > limits.max_compute_workgroups_per_dimension
+        || sizes
+            .into_iter()
+            .any(|bytes| bytes > limits.max_storage_buffer_binding_size)
+    {
+        return Err(OpacitySelectError::StorageLimit);
+    }
+    Ok(())
+}
+
 /// Evaluate opacity on the registered device. All validation and device-limit
 /// checks happen before the first allocation or queue write.
 pub fn select_gpu(
@@ -230,14 +273,11 @@ pub fn select_gpu(
         .checked_mul(std::mem::size_of::<u32>() as u64)
         .ok_or(OpacitySelectError::StorageLimit)?;
     let groups = rows_u32.div_ceil(WORKGROUP_SIZE);
-    let limits = gpu.handles().device().limits();
-    if groups > limits.max_compute_workgroups_per_dimension
-        || [logits_bytes, visibility_bytes, output_bytes, 32]
-            .into_iter()
-            .any(|bytes| bytes > limits.max_storage_buffer_binding_size)
-    {
-        return Err(OpacitySelectError::StorageLimit.into());
-    }
+    check_limits(
+        &gpu.handles().device().limits(),
+        groups,
+        [logits_bytes, visibility_bytes, output_bytes, 32],
+    )?;
 
     let logits = buffer(
         gpu,
@@ -282,13 +322,15 @@ pub fn select_gpu(
         0,
         bytemuck::cast_slice(&visible_words),
     );
+    // Validated endpoints are nonnegative. Remove the sign of -0 only
+    // for arithmetic and keep the original query bits for replay.
     let params_data = [
-        query.min.to_bits(),
-        query.max.to_bits(),
+        query.min.abs().to_bits(),
+        query.max.abs().to_bits(),
         rows_u32,
-        0,
+        first_logit_key(lower_bound(query.min)),
+        first_logit_key(upper_bound(query.max).next_up()),
         tail_mask(rows),
-        0,
         0,
         0,
     ];
@@ -358,6 +400,35 @@ pub fn select_gpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_and_dispatch_limits_are_inclusive_and_independent() {
+        let limits = wgpu::Limits {
+            max_compute_workgroups_per_dimension: 2,
+            max_storage_buffer_binding_size: 512,
+            ..Default::default()
+        };
+        let sizes = [512, 512, 16, 32];
+        assert_eq!(check_limits(&limits, 2, sizes), Ok(()));
+        assert_eq!(
+            check_limits(&limits, 3, sizes),
+            Err(OpacitySelectError::StorageLimit)
+        );
+        for i in 0..sizes.len() {
+            let mut larger = sizes;
+            larger[i] = 513;
+            assert_eq!(
+                check_limits(&limits, 2, larger),
+                Err(OpacitySelectError::StorageLimit)
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_logits_do_not_reverse_at_a_rounded_denominator() {
+        let x = -0.693_147_36_f32;
+        assert!(sigmoid(x) <= sigmoid(x.next_up()));
+    }
 
     #[test]
     fn sigmoid_boundaries_and_interval_validation() {

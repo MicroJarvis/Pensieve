@@ -217,9 +217,9 @@ impl SelectionSet {
     }
 
     /// Select visible points by the sigmoid of their raw opacity logits, then
-    /// publish through the existing bitmap operation contract. The interval is
-    /// closed at both endpoints and evaluated visibility is part of the query
-    /// domain.
+    /// publish through the existing bitmap operation contract. The closed
+    /// bounds include four outward f32 steps. Both source and evaluated
+    /// visibility restrict the query domain.
     pub fn apply_opacity_select(
         &mut self,
         gpu: &Gpu,
