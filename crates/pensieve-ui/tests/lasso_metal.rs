@@ -10,15 +10,15 @@ use pensieve_ui::selection::{ClickAction, ClickRecord};
 use support::{Harness, button};
 
 #[derive(Clone, Copy)]
-struct Sample(i32, i32, f32);
+struct Sample(f32, f32, f32);
 
 fn model(samples: &[Sample]) -> PackedGaussians {
     let transforms = samples
         .iter()
         .flat_map(|&Sample(x, y, z)| {
             [
-                (x as f32 - 64.5) * z / 128.,
-                (y as f32 - 64.5) * z / 128.,
+                (x - 64.5) * z / 128.,
+                (y - 64.5) * z / 128.,
                 z,
                 1.,
                 0.,
@@ -39,7 +39,6 @@ fn model(samples: &[Sample]) -> PackedGaussians {
     )
     .unwrap()
 }
-
 fn lasso(
     h: &mut Harness,
     path: &[[f32; 2]],
@@ -74,15 +73,28 @@ fn lasso(
 #[test]
 fn headless_metal_lasso_polygon_and_replay() {
     let mut samples = vec![
-        Sample(60, 60, 2.),
-        Sample(68, 60, 2.),
-        Sample(68, 68, 2.),
-        Sample(60, 68, 2.),
-        Sample(96, 96, 2.),
-        Sample(128, 64, 2.),
+        Sample(60., 60., 2.),
+        Sample(68., 60., 2.),
+        Sample(68., 68., 2.),
+        Sample(60., 68., 2.),
+        Sample(96., 96., 2.),
+        Sample(128., 64., 2.),
     ];
-    samples.extend((0..68).map(|_| Sample(128, 64, 2.)));
+    samples.extend((0..68).map(|_| Sample(128., 64., 2.)));
+    samples.extend([
+        Sample(240., 60., 2.),
+        Sample(240., 100., 2.),
+        Sample(240., 80., 2.),
+        Sample(300., 60., 2.),
+        Sample(84., 96., 2.),
+        Sample(108., 96., 2.),
+        Sample(96., 84., 2.),
+    ]);
+    samples.extend((0..5).map(|_| Sample(40.2, 40.5, 1.)));
+    samples.push(Sample(40.8, 40.5, 2.));
+    samples.extend([Sample(22., 24., 2.), Sample(30., 29., 2.)]);
     let mut h = Harness::new(&model(&samples));
+    h.control("Lasso");
     for mode in [
         PickingMode::VisibleOnly,
         PickingMode::Dominant,
@@ -102,6 +114,60 @@ fn headless_metal_lasso_polygon_and_replay() {
         assert_eq!(h.tool.last_record(), Some(&record));
         h.assert_ids(h.node, &[1, 2, 3, 4]);
     }
+    h.control("Through");
+    h.control("Replace");
+    lasso(
+        &mut h,
+        &[[280., 120.], [200., 120.], [280., 40.], [200., 40.]],
+        PickingMode::Through,
+        Operation::Replace,
+    );
+    h.assert_ids(h.node, &[75, 76, 77]);
+    let same_cell_path = [[40.5, 40.0], [41.5, 40.0], [41.5, 41.0], [40.5, 41.0]];
+    for mode in [PickingMode::VisibleOnly, PickingMode::Dominant] {
+        h.control(match mode {
+            PickingMode::VisibleOnly => "Visible",
+            PickingMode::Dominant => "Dominant",
+            PickingMode::Through => unreachable!(),
+        });
+        h.control("Replace");
+        lasso(&mut h, &same_cell_path, mode, Operation::Replace);
+        h.assert_ids(h.node, &[]);
+    }
+    h.control("Through");
+    h.control("Replace");
+    lasso(
+        &mut h,
+        &same_cell_path,
+        PickingMode::Through,
+        Operation::Replace,
+    );
+    h.assert_ids(h.node, &[87]);
+    let triangle = [[20.3, 20.7], [33.9, 31.1], [20.3, 31.1]];
+    h.control("Through");
+    h.control("Replace");
+    lasso(&mut h, &triangle, PickingMode::Through, Operation::Replace);
+    h.assert_ids(h.node, &[88, 89]);
+    let mut reversed = triangle;
+    reversed.reverse();
+    h.control("Through");
+    h.control("Replace");
+    lasso(&mut h, &reversed, PickingMode::Through, Operation::Replace);
+    h.assert_ids(h.node, &[88, 89]);
+    let concave = [
+        [80., 80.],
+        [112., 80.],
+        [112., 112.],
+        [104., 112.],
+        [104., 88.],
+        [88., 88.],
+        [88., 112.],
+        [80., 112.],
+    ];
+    h.control("Through");
+    h.control("Replace");
+    lasso(&mut h, &concave, PickingMode::Through, Operation::Replace);
+    h.assert_ids(h.node, &[79, 80, 81]);
     let stack_ids: Vec<_> = (6..=74).collect();
     h.control("Through");
     h.control("Replace");
@@ -154,6 +220,20 @@ fn headless_metal_lasso_polygon_and_replay() {
         Operation::Intersect,
     );
     h.assert_ids(h.node, &[]);
+    for scale in [1.25, 1.5, 2.0, 2.5] {
+        h.scale = scale;
+        h.control("Lasso");
+        h.control("Through");
+        h.control("Replace");
+        lasso(
+            &mut h,
+            &[[200., 40.], [280., 40.], [200., 120.], [280., 120.]],
+            PickingMode::Through,
+            Operation::Replace,
+        );
+        h.assert_ids(h.node, &[75, 76, 77]);
+    }
+    h.control("Visible");
     h.control("Replace");
     let valid = lasso(
         &mut h,
@@ -175,5 +255,42 @@ fn headless_metal_lasso_polygon_and_replay() {
         operation: Operation::Replace,
     };
     assert!(h.tool.replay(&h.gpu, &h.brush, &invalid).is_err());
+    for (name, raw) in [
+        ("outside AABB", vec![[-60., 10.], [10., -60.], [-60., -60.]]),
+        (
+            "left boundary tangent",
+            vec![[-20., 10.], [0., 10.], [0., 50.], [-20., 50.]],
+        ),
+        (
+            "right boundary tangent",
+            vec![[256., 10.], [276., 10.], [276., 50.], [256., 50.]],
+        ),
+    ] {
+        let logical: Vec<_> = raw.iter().map(|&[x, y]| h.pos(x, y).into()).collect();
+        let mut rejected = valid.clone();
+        rejected.action = ClickAction::Lasso {
+            path: logical,
+            polygon: pensieve_viewport::click::PixelPolygon {
+                vertices: raw.to_vec(),
+            },
+            mode: PickingMode::VisibleOnly,
+            operation: Operation::Replace,
+        };
+        h.reject(&rejected, name);
+    }
+    h.node = support::B;
+    h.control("Lasso");
+    h.control("Visible");
+    h.control("Replace");
+    lasso(
+        &mut h,
+        &[[55., 55.], [73., 55.], [73., 73.], [55., 73.]],
+        PickingMode::VisibleOnly,
+        Operation::Replace,
+    );
+    h.assert_ids(support::B, &[1, 2, 3, 4]);
+    h.node = support::A;
+    h.ready();
+    h.assert_ids(support::A, &[1, 2, 3, 4]);
     h.finish();
 }

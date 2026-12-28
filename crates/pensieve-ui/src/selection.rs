@@ -11,13 +11,22 @@ pub use click::{ClickAction, ClickRecord, ClickViewport};
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct SelectionPanel {
+    pub tool: SelectionTool,
     pub mode: PickingMode,
     operation: Operation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionTool {
+    Click,
+    Rectangle,
+    Lasso,
 }
 
 impl Default for SelectionPanel {
     fn default() -> Self {
         Self {
+            tool: SelectionTool::Click,
             mode: PickingMode::VisibleOnly,
             operation: Operation::Replace,
         }
@@ -57,6 +66,14 @@ impl SelectionPanel {
 
     fn controls(&mut self, ui: &mut egui::Ui, count: usize) -> bool {
         ui.horizontal_wrapped(|ui| {
+            for (tool, label) in [
+                (SelectionTool::Click, "Click"),
+                (SelectionTool::Rectangle, "Rectangle"),
+                (SelectionTool::Lasso, "Lasso"),
+            ] {
+                ui.selectable_value(&mut self.tool, tool, label);
+            }
+            ui.separator();
             for (mode, label) in [
                 (PickingMode::VisibleOnly, "Visible"),
                 (PickingMode::Through, "Through"),

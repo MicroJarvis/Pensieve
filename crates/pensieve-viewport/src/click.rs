@@ -35,15 +35,7 @@ impl PixelPolygon {
         if self.vertices.len() < 3 || self.vertices.iter().flatten().any(|v| !v.is_finite()) {
             return false;
         }
-        let area = self
-            .vertices
-            .iter()
-            .zip(self.vertices.iter().cycle().skip(1))
-            .map(|([ax, ay], [bx, by])| {
-                f64::from(*ax) * f64::from(*by) - f64::from(*bx) * f64::from(*ay)
-            })
-            .sum::<f64>();
-        area != 0.0
+        self.has_non_collinear_vertices() && self.has_even_odd_interior()
     }
 
     pub fn bounds(&self) -> Option<([f32; 2], [f32; 2])> {
@@ -66,6 +58,75 @@ impl PixelPolygon {
         if !self.is_valid() || point.iter().any(|v| !v.is_finite()) {
             return false;
         }
+        self.contains_unchecked(point)
+    }
+
+    fn has_non_collinear_vertices(&self) -> bool {
+        let Some(first) = self.vertices.first().copied() else {
+            return false;
+        };
+        let Some(second) = self.vertices.iter().copied().find(|point| *point != first) else {
+            return false;
+        };
+        self.vertices.iter().copied().any(|point| {
+            let cross = (second[0] - first[0]) * (point[1] - first[1])
+                - (second[1] - first[1]) * (point[0] - first[0]);
+            cross != 0.0
+        })
+    }
+
+    fn has_even_odd_interior(&self) -> bool {
+        // A valid polygon always has an open region adjacent to at least one
+        // non-zero edge. Probe both sides at progressively smaller offsets so
+        // retraced edges cancel while bow-tie lobes remain discoverable.
+        for (a, b) in self
+            .vertices
+            .iter()
+            .copied()
+            .zip(self.vertices.iter().copied().cycle().skip(1))
+            .take(self.vertices.len())
+        {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let length = dx.hypot(dy);
+            if length == 0.0 {
+                continue;
+            }
+            let midpoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            let normal = [-dy / length, dx / length];
+            for fraction in [1.0e-2, 1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8] {
+                let offset = length * fraction;
+                for sign in [-1.0, 1.0] {
+                    let point = [
+                        midpoint[0] + normal[0] * offset * sign,
+                        midpoint[1] + normal[1] * offset * sign,
+                    ];
+                    if self.contains_unchecked(point) && !self.on_boundary(point) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn on_boundary(&self, point: [f32; 2]) -> bool {
+        self.vertices
+            .iter()
+            .copied()
+            .zip(self.vertices.iter().copied().cycle().skip(1))
+            .take(self.vertices.len())
+            .any(|(a, b)| {
+                let cross = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]);
+                cross == 0.0
+                    && point[0] >= a[0].min(b[0])
+                    && point[0] <= a[0].max(b[0])
+                    && point[1] >= a[1].min(b[1])
+                    && point[1] <= a[1].max(b[1])
+            })
+    }
+
+    fn contains_unchecked(&self, point: [f32; 2]) -> bool {
         let [px, py] = point;
         let mut inside = false;
         for ([ax, ay], [bx, by]) in self
@@ -74,25 +135,31 @@ impl PixelPolygon {
             .zip(self.vertices.iter().cycle().skip(1))
             .take(self.vertices.len())
         {
-            let cross = (f64::from(*bx) - f64::from(*ax)) * (f64::from(py) - f64::from(*ay))
-                - (f64::from(*by) - f64::from(*ay)) * (f64::from(px) - f64::from(*ax));
-            let within = f64::from(px) >= f64::from((*ax).min(*bx))
-                && f64::from(px) <= f64::from((*ax).max(*bx))
-                && f64::from(py) >= f64::from((*ay).min(*by))
-                && f64::from(py) <= f64::from((*ay).max(*by));
+            let (lo, hi) = ordered_edge([*ax, *ay], [*bx, *by]);
+            let cross = (hi[0] - lo[0]) * (py - lo[1]) - (hi[1] - lo[1]) * (px - lo[0]);
+            let within = px >= lo[0].min(hi[0])
+                && px <= lo[0].max(hi[0])
+                && py >= lo[1].min(hi[1])
+                && py <= lo[1].max(hi[1]);
             if cross == 0.0 && within {
                 return true;
             }
-            if (*ay > py) != (*by > py) {
-                let x = f64::from(*ax)
-                    + (f64::from(py) - f64::from(*ay)) * (f64::from(*bx) - f64::from(*ax))
-                        / (f64::from(*by) - f64::from(*ay));
-                if f64::from(px) < x {
+            if lo[1] <= py && py < hi[1] {
+                let x = lo[0] + (py - lo[1]) * (hi[0] - lo[0]) / (hi[1] - lo[1]);
+                if px < x {
                     inside = !inside;
                 }
             }
         }
         inside
+    }
+}
+
+fn ordered_edge(a: [f32; 2], b: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    if (a[1], a[0]) <= (b[1], b[0]) {
+        (a, b)
+    } else {
+        (b, a)
     }
 }
 
@@ -203,13 +270,56 @@ impl PixelViewport {
             })
             .collect::<Vec<_>>();
         let polygon = PixelPolygon::new(vertices)?;
-        let ([min_x, min_y], [max_x, max_y]) = polygon.bounds()?;
-        (max_x >= 0.0
-            && max_y >= 0.0
-            && min_x <= (max[0] - origin[0]) as f32
-            && min_y <= (max[1] - origin[1]) as f32)
-            .then_some(polygon)
+        let extent = [max[0] - origin[0], max[1] - origin[1]];
+        polygon_intersects_open_rect(&polygon, extent).then_some(polygon)
     }
+}
+
+fn polygon_intersects_open_rect(polygon: &PixelPolygon, extent: [f64; 2]) -> bool {
+    let samples = [
+        [extent[0] * 0.5, extent[1] * 0.5],
+        [extent[0] * 0.25, extent[1] * 0.25],
+        [extent[0] * 0.75, extent[1] * 0.25],
+        [extent[0] * 0.25, extent[1] * 0.75],
+        [extent[0] * 0.75, extent[1] * 0.75],
+    ];
+    if samples.into_iter().any(|[x, y]| {
+        let point = [x as f32, y as f32];
+        polygon.contains_unchecked(point) && !polygon.on_boundary(point)
+    }) {
+        return true;
+    }
+    polygon
+        .vertices
+        .iter()
+        .copied()
+        .zip(polygon.vertices.iter().copied().cycle().skip(1))
+        .take(polygon.vertices.len())
+        .any(|(a, b)| segment_intersects_open_rect(a, b, extent))
+}
+
+fn segment_intersects_open_rect(a: [f32; 2], b: [f32; 2], extent: [f64; 2]) -> bool {
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for axis in 0..2 {
+        let start = f64::from(a[axis]);
+        let delta = f64::from(b[axis]) - start;
+        let upper = extent[axis];
+        if delta == 0.0 {
+            if start <= 0.0 || start >= upper {
+                return false;
+            }
+            continue;
+        }
+        let first = (0.0 - start) / delta;
+        let second = (upper - start) / delta;
+        lo = lo.max(first.min(second));
+        hi = hi.min(first.max(second));
+        if hi <= lo {
+            return false;
+        }
+    }
+    hi > lo && hi > 0.0 && lo < 1.0
 }
 
 #[test]
@@ -342,6 +452,7 @@ fn polygons_use_even_odd_edges_and_reject_degenerate_paths() {
     assert!(square.contains([4., 4.]));
     assert!(!square.contains([8.1, 4.]));
     assert!(PixelPolygon::new(vec![[0., 0.], [1., 1.], [2., 2.]]).is_none());
+    assert!(PixelPolygon::new(vec![[0., 0.], [10., 0.], [0., 0.], [0., 10.], [0., 0.]]).is_none());
     assert!(PixelPolygon::new(vec![[f32::NAN, 0.], [1., 1.], [2., 2.]]).is_none());
 }
 
@@ -384,4 +495,41 @@ fn polygon_reference_covers_concave_and_repeated_edge_cases() {
     for point in [[0., 0.], [10., 5.], [5., 10.], [5., 5.]] {
         assert!(point_in_polygon(point, &repeated));
     }
+}
+
+#[test]
+fn symmetric_bowtie_uses_even_odd_interior_instead_of_signed_area() {
+    let bowtie = vec![[200., 40.], [280., 40.], [200., 120.], [280., 120.]];
+    let polygon = PixelPolygon::new(bowtie.clone()).expect("bowtie has two parity lobes");
+    assert!(polygon.contains([240., 60.]));
+    assert!(polygon.contains([240., 100.]));
+    assert!(polygon.contains([240., 80.]));
+    assert!(point_in_polygon([240., 60.], &bowtie));
+    assert!(PixelPolygon::new(vec![[0., 0.], [10., 0.], [0., 10.], [10., 0.]]).is_none());
+}
+
+#[test]
+fn polygon_viewport_rejects_outside_and_boundary_only_paths() {
+    let view = PixelViewport {
+        min: [0., 0.],
+        max: [100., 100.],
+        pixels_per_point: 1.,
+        size: [100, 100],
+    };
+    assert!(
+        view.polygon(&[[-60., 10.], [10., -60.], [-60., -60.]])
+            .is_none()
+    );
+    assert!(
+        view.polygon(&[[-20., 10.], [0., 10.], [0., 50.], [-20., 50.]])
+            .is_none()
+    );
+    assert!(
+        view.polygon(&[[100., 10.], [120., 10.], [120., 50.], [100., 50.]])
+            .is_none()
+    );
+    assert!(
+        view.polygon(&[[-20., 10.], [20., 10.], [20., 50.], [-20., 50.]])
+            .is_some()
+    );
 }

@@ -417,7 +417,8 @@ pub fn lasso_winners(
     use crate::selection::{buffer, read, staging};
     if vertices.len() < 3
         || vertices.iter().flatten().any(|v| !v.is_finite())
-        || polygon_area(vertices) == 0.0
+        || !polygon_has_non_collinear_vertices(vertices)
+        || !polygon_has_even_odd_interior(vertices)
     {
         return Err("invalid lasso polygon".into());
     }
@@ -544,14 +545,91 @@ pub fn lasso_winners(
     read(gpu, encoder, mapped, (input, polygon, output))
 }
 
-fn polygon_area(vertices: &[[f32; 2]]) -> f64 {
-    vertices
-        .iter()
-        .zip(vertices.iter().cycle().skip(1))
-        .map(|([ax, ay], [bx, by])| {
-            f64::from(*ax) * f64::from(*by) - f64::from(*bx) * f64::from(*ay)
-        })
-        .sum()
+fn polygon_has_non_collinear_vertices(vertices: &[[f32; 2]]) -> bool {
+    let Some(first) = vertices.first().copied() else {
+        return false;
+    };
+    let Some(second) = vertices.iter().copied().find(|point| *point != first) else {
+        return false;
+    };
+    vertices.iter().copied().any(|point| {
+        (second[0] - first[0]) * (point[1] - first[1])
+            - (second[1] - first[1]) * (point[0] - first[0])
+            != 0.0
+    })
+}
+
+fn polygon_has_even_odd_interior(vertices: &[[f32; 2]]) -> bool {
+    for i in 0..vertices.len() {
+        let a = vertices[i];
+        let b = vertices[(i + 1) % vertices.len()];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let length = dx.hypot(dy);
+        if length == 0.0 {
+            continue;
+        }
+        let midpoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let normal = [-dy / length, dx / length];
+        for fraction in [1.0e-2, 1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8] {
+            let offset = length * fraction;
+            for sign in [-1.0, 1.0] {
+                let point = [
+                    midpoint[0] + normal[0] * offset * sign,
+                    midpoint[1] + normal[1] * offset * sign,
+                ];
+                if polygon_contains_unchecked(vertices, point)
+                    && !polygon_on_boundary(vertices, point)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn polygon_contains_unchecked(vertices: &[[f32; 2]], point: [f32; 2]) -> bool {
+    let mut inside = false;
+    for i in 0..vertices.len() {
+        let (lo, hi) = ordered_edge(vertices[i], vertices[(i + 1) % vertices.len()]);
+        let cross = (hi[0] - lo[0]) * (point[1] - lo[1]) - (hi[1] - lo[1]) * (point[0] - lo[0]);
+        let within = point[0] >= lo[0].min(hi[0])
+            && point[0] <= lo[0].max(hi[0])
+            && point[1] >= lo[1].min(hi[1])
+            && point[1] <= lo[1].max(hi[1]);
+        if cross == 0.0 && within {
+            return true;
+        }
+        if lo[1] <= point[1] && point[1] < hi[1] {
+            let x = lo[0] + (point[1] - lo[1]) * (hi[0] - lo[0]) / (hi[1] - lo[1]);
+            if point[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn polygon_on_boundary(vertices: &[[f32; 2]], point: [f32; 2]) -> bool {
+    (0..vertices.len()).any(|i| {
+        let a = vertices[i];
+        let b = vertices[(i + 1) % vertices.len()];
+        let cross = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]);
+        cross == 0.0
+            && point[0] >= a[0].min(b[0])
+            && point[0] <= a[0].max(b[0])
+            && point[1] >= a[1].min(b[1])
+            && point[1] <= a[1].max(b[1])
+    })
+}
+
+fn ordered_edge(a: [f32; 2], b: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    if (a[1], a[0]) <= (b[1], b[0]) {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 #[test]
@@ -582,5 +660,36 @@ fn reject_overflow_and_frame_sized_queries() {
         ([0, 0], [1, 1], 65),
     ] {
         assert!(Region::new(size, origin, extent, k).is_none());
+    }
+}
+
+#[test]
+fn lasso_polygon_validation_preserves_even_odd_bowties() {
+    let bowtie = [[200., 40.], [280., 40.], [200., 120.], [280., 120.]];
+    assert!(polygon_has_non_collinear_vertices(&bowtie));
+    assert!(polygon_has_even_odd_interior(&bowtie));
+    assert!(polygon_contains_unchecked(&bowtie, [240., 60.]));
+    assert!(polygon_contains_unchecked(&bowtie, [240., 100.]));
+
+    let retraced = [[0., 0.], [10., 0.], [0., 0.], [0., 10.], [0., 0.]];
+    assert!(polygon_has_non_collinear_vertices(&retraced));
+    assert!(!polygon_has_even_odd_interior(&retraced));
+}
+
+#[test]
+fn lasso_polygon_edge_rule_is_winding_symmetric() {
+    let ccw = [[100.3, 40.7], [213.9, 131.1], [100.3, 131.1]];
+    let mut cw = ccw;
+    cw.reverse();
+    for point in [
+        [100.3, 40.7],
+        [138.16667, 70.833336],
+        [150., 100.],
+        [220., 80.],
+    ] {
+        assert_eq!(
+            polygon_contains_unchecked(&ccw, point),
+            polygon_contains_unchecked(&cw, point)
+        );
     }
 }
