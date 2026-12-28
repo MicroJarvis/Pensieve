@@ -17,6 +17,90 @@ pub struct PixelRect {
     pub extent: [u32; 2],
 }
 
+/// A polygon in viewport-relative physical pixels. Polygon membership uses
+/// the even-odd rule with boundary points included. The vertices remain
+/// outside the viewport when the pointer path crosses its edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PixelPolygon {
+    pub vertices: Vec<[f32; 2]>,
+}
+
+impl PixelPolygon {
+    pub fn new(vertices: Vec<[f32; 2]>) -> Option<Self> {
+        let polygon = Self { vertices };
+        polygon.is_valid().then_some(polygon)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        if self.vertices.len() < 3 || self.vertices.iter().flatten().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let area = self
+            .vertices
+            .iter()
+            .zip(self.vertices.iter().cycle().skip(1))
+            .map(|([ax, ay], [bx, by])| {
+                f64::from(*ax) * f64::from(*by) - f64::from(*bx) * f64::from(*ay)
+            })
+            .sum::<f64>();
+        area != 0.0
+    }
+
+    pub fn bounds(&self) -> Option<([f32; 2], [f32; 2])> {
+        self.is_valid().then(|| {
+            self.vertices.iter().fold(
+                ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]),
+                |([min_x, min_y], [max_x, max_y]), [x, y]| {
+                    (
+                        [min_x.min(*x), min_y.min(*y)],
+                        [max_x.max(*x), max_y.max(*y)],
+                    )
+                },
+            )
+        })
+    }
+
+    /// Even-odd inclusion with an inclusive boundary. Horizontal edges,
+    /// repeated vertices and a repeated first/last vertex are all harmless.
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        if !self.is_valid() || point.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let [px, py] = point;
+        let mut inside = false;
+        for ([ax, ay], [bx, by]) in self
+            .vertices
+            .iter()
+            .zip(self.vertices.iter().cycle().skip(1))
+            .take(self.vertices.len())
+        {
+            let cross = (f64::from(*bx) - f64::from(*ax)) * (f64::from(py) - f64::from(*ay))
+                - (f64::from(*by) - f64::from(*ay)) * (f64::from(px) - f64::from(*ax));
+            let within = f64::from(px) >= f64::from((*ax).min(*bx))
+                && f64::from(px) <= f64::from((*ax).max(*bx))
+                && f64::from(py) >= f64::from((*ay).min(*by))
+                && f64::from(py) <= f64::from((*ay).max(*by));
+            if cross == 0.0 && within {
+                return true;
+            }
+            if (*ay > py) != (*by > py) {
+                let x = f64::from(*ax)
+                    + (f64::from(py) - f64::from(*ay)) * (f64::from(*bx) - f64::from(*ax))
+                        / (f64::from(*by) - f64::from(*ay));
+                if f64::from(px) < x {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+}
+
+/// Independent CPU reference for the GPU lasso fill rule.
+pub fn point_in_polygon(point: [f32; 2], vertices: &[[f32; 2]]) -> bool {
+    PixelPolygon::new(vertices.to_vec()).is_some_and(|polygon| polygon.contains(point))
+}
+
 impl PixelRect {
     pub const EMPTY: Self = Self {
         origin: [0, 0],
@@ -99,6 +183,32 @@ impl PixelViewport {
             rect.extent[i] = (hi.ceil() - lo.floor()) as u32;
         }
         Some(rect)
+    }
+
+    /// Convert a logical pointer path to viewport-relative physical pixels.
+    /// A valid polygon with no intersection with the viewport is rejected so
+    /// callers can preserve the existing selection without dispatching work.
+    pub fn polygon(self, path: &[[f32; 2]]) -> Option<PixelPolygon> {
+        let (origin, max) = self.physical_bounds()?;
+        if path.len() < 3 || path.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let vertices = path
+            .iter()
+            .map(|[x, y]| {
+                [
+                    (self.physical(*x) - origin[0]) as f32,
+                    (self.physical(*y) - origin[1]) as f32,
+                ]
+            })
+            .collect::<Vec<_>>();
+        let polygon = PixelPolygon::new(vertices)?;
+        let ([min_x, min_y], [max_x, max_y]) = polygon.bounds()?;
+        (max_x >= 0.0
+            && max_y >= 0.0
+            && min_x <= (max[0] - origin[0]) as f32
+            && min_y <= (max[1] - origin[1]) as f32)
+            .then_some(polygon)
     }
 }
 
@@ -221,5 +331,57 @@ fn fractional_cells_and_exact_edges_in_all_directions() {
             }
         }
         assert!(view.rectangle(view.min, [f32::NAN, 1.]).is_none());
+    }
+}
+
+#[test]
+fn polygons_use_even_odd_edges_and_reject_degenerate_paths() {
+    let square = PixelPolygon::new(vec![[0., 0.], [8., 0.], [8., 8.], [0., 8.], [0., 0.]]).unwrap();
+    assert!(square.contains([0., 0.]));
+    assert!(square.contains([8., 4.]));
+    assert!(square.contains([4., 4.]));
+    assert!(!square.contains([8.1, 4.]));
+    assert!(PixelPolygon::new(vec![[0., 0.], [1., 1.], [2., 2.]]).is_none());
+    assert!(PixelPolygon::new(vec![[f32::NAN, 0.], [1., 1.], [2., 2.]]).is_none());
+}
+
+#[test]
+fn polygon_reference_covers_concave_and_repeated_edge_cases() {
+    let u = [
+        [0., 0.],
+        [10., 0.],
+        [10., 10.],
+        [7., 10.],
+        [7., 3.],
+        [3., 3.],
+        [3., 10.],
+        [0., 10.],
+    ];
+    assert!(point_in_polygon([1., 5.], &u));
+    assert!(!point_in_polygon([5., 5.], &u));
+    assert!(point_in_polygon([5., 1.], &u));
+    let c = [
+        [0., 0.],
+        [10., 0.],
+        [10., 3.],
+        [3., 3.],
+        [3., 7.],
+        [10., 7.],
+        [10., 10.],
+        [0., 10.],
+    ];
+    assert!(point_in_polygon([1., 5.], &c));
+    assert!(!point_in_polygon([6., 5.], &c));
+    assert!(point_in_polygon([5., 1.], &c));
+    let repeated = [
+        [0., 0.],
+        [10., 0.],
+        [10., 0.],
+        [10., 10.],
+        [0., 10.],
+        [0., 0.],
+    ];
+    for point in [[0., 0.], [10., 5.], [5., 10.], [5., 5.]] {
+        assert!(point_in_polygon(point, &repeated));
     }
 }

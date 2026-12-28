@@ -3,7 +3,8 @@ use crate::{Frustum, click::PixelRect};
 use glam::DVec3;
 use pensieve_gpu::picking::{Hit, Identity, Picks, Region};
 use pensieve_scene::{
-    AssetId, AssetPoints, Mask, PointVersion, SceneNodeId, StablePointId, camera::Camera,
+    AssetId, AssetPoints, EvaluatedScene, Mask, PointVersion, SceneNodeId, StablePointId,
+    camera::Camera,
 };
 use std::{cmp::Ordering, collections::HashSet};
 
@@ -150,6 +151,17 @@ pub struct RectanglePoint {
     pub row: usize,
 }
 
+/// A projected point retained for polygon membership on the GPU. The center
+/// is kept in physical pixels, while row and depth retain the live snapshot
+/// identity and depth ordering.
+#[derive(Debug)]
+pub struct LassoPoint {
+    pub pixel: [f32; 2],
+    pub depth: f32,
+    pub id: StablePointId,
+    pub row: usize,
+}
+
 impl PickInstance<'_> {
     /// Filter before sampling opacity. Through uses this complete list, and
     /// the visible modes composite the rows sharing each occupied cell.
@@ -205,6 +217,90 @@ impl PickInstance<'_> {
                     row,
                 });
             }
+        }
+        Ok(points)
+    }
+
+    pub fn lasso_points(self, camera: Camera) -> Result<Vec<LassoPoint>, &'static str> {
+        if self.version != self.points.version() {
+            return Err("stale point table");
+        }
+        let mut points = Vec::new();
+        for (row, t) in self
+            .points
+            .parameters()
+            .transforms()
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if !self
+                .points
+                .masks()
+                .get(Mask::Visibility, row)
+                .map_err(|_| "invalid visibility mask")?
+            {
+                continue;
+            }
+            let world = DVec3::new(t[0].into(), t[1].into(), t[2].into());
+            let Ok(projected) = Frustum(camera).project(world) else {
+                continue;
+            };
+            points.push(LassoPoint {
+                pixel: projected.pixel.as_vec2().to_array(),
+                depth: projected.camera.z as f32,
+                id: self
+                    .points
+                    .point_at(self.version, row)
+                    .map_err(|_| "invalid lasso row")?
+                    .id,
+                row,
+            });
+        }
+        Ok(points)
+    }
+
+    pub fn lasso_points_evaluated(
+        self,
+        camera: Camera,
+        scene: &EvaluatedScene,
+    ) -> Result<Vec<LassoPoint>, &'static str> {
+        if self.version != self.points.version() || !scene.matches_source(self.points) {
+            return Err("stale evaluated point table");
+        }
+        let mut points = Vec::new();
+        for (row, t) in scene
+            .parameters()
+            .transforms()
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if !self
+                .points
+                .masks()
+                .get(Mask::Visibility, row)
+                .map_err(|_| "invalid visibility mask")?
+                || !scene.is_visible(row)
+            {
+                continue;
+            }
+            let world = DVec3::new(t[0].into(), t[1].into(), t[2].into());
+            let Ok(projected) = Frustum(camera).project(world) else {
+                continue;
+            };
+            points.push(LassoPoint {
+                pixel: projected.pixel.as_vec2().to_array(),
+                depth: projected.camera.z as f32,
+                id: self
+                    .points
+                    .point_at(self.version, row)
+                    .map_err(|_| "invalid lasso row")?
+                    .id,
+                row,
+            });
         }
         Ok(points)
     }

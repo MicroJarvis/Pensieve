@@ -1,9 +1,9 @@
 use super::*;
 use pensieve_gpu::picking::{Identity, Picks, composite};
 use pensieve_scene::{EvaluatedScene, Mask, PointRef, camera::Camera};
-use pensieve_viewport::click::PixelRect;
+use pensieve_viewport::click::{PixelPolygon, PixelRect};
 use pensieve_viewport::picking::{
-    PickInstance, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD,
+    LassoPoint, PickInstance, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,6 +168,120 @@ impl BrushViewer {
                 projection,
                 &cells,
                 mode == PickingMode::Dominant,
+                VISIBLE_CONTRIBUTION_THRESHOLD,
+            )
+        })?;
+        Ok(points
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| words[i / 32] & (1 << (i % 32)) != 0)
+            .map(|(_, p)| point_ref(p.id))
+            .collect())
+    }
+
+    /// Single-instance polygon query. Polygon membership is evaluated by the
+    /// GPU against projected centers, while visibility and depth use the same
+    /// sparse center-stack partition as rectangle selection.
+    pub fn pick_lasso(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        polygon: &PixelPolygon,
+        instance: PickInstance<'_>,
+        mode: PickingMode,
+    ) -> Result<Vec<PointRef>, Failure> {
+        if !polygon.is_valid() {
+            return Err("invalid lasso polygon".into());
+        }
+        let model = instance.points.parameters();
+        let points = instance.lasso_points(camera)?;
+        self.pick_lasso_projected(gpu, camera, polygon, instance, model, points, mode)
+    }
+
+    /// Evaluated counterpart used when crop or modifier visibility is part of
+    /// the published frame. The source snapshot and evaluated publication are
+    /// checked before any CPU or GPU allocation.
+    pub fn pick_lasso_evaluated(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        polygon: &PixelPolygon,
+        instance: PickInstance<'_>,
+        scene: &EvaluatedScene,
+        mode: PickingMode,
+    ) -> Result<Vec<PointRef>, Failure> {
+        if !polygon.is_valid() || !scene.matches_source(instance.points) {
+            return Err("stale evaluated lasso source".into());
+        }
+        let model = scene.parameters();
+        let points = instance.lasso_points_evaluated(camera, scene)?;
+        self.pick_lasso_projected(gpu, camera, polygon, instance, model, points, mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_lasso_projected(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        polygon: &PixelPolygon,
+        instance: PickInstance<'_>,
+        model: &pensieve_engine::PackedGaussians,
+        mut points: Vec<LassoPoint>,
+        mode: PickingMode,
+    ) -> Result<Vec<PointRef>, Failure> {
+        let point_ref = |id| PointRef {
+            version: instance.version,
+            id,
+        };
+        if points.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = gpu.asset_store();
+        let _host = store.cpu_ledger().reserve(
+            (model.len() as u64)
+                .checked_mul(160)
+                .ok_or("lasso size overflow")?,
+        )?;
+        points.sort_unstable_by(|a, b| {
+            let ap = [a.pixel[0].floor(), a.pixel[1].floor()];
+            let bp = [b.pixel[0].floor(), b.pixel[1].floor()];
+            ap[0]
+                .total_cmp(&bp[0])
+                .then_with(|| ap[1].total_cmp(&bp[1]))
+                .then_with(|| a.depth.total_cmp(&b.depth))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let n = points.len();
+        let mut cells = Vec::new();
+        let mut transforms = Vec::with_capacity(10 * n);
+        let mut logits = Vec::with_capacity(n);
+        for stack in points.chunk_by(|a, b| {
+            a.pixel[0].floor() == b.pixel[0].floor() && a.pixel[1].floor() == b.pixel[1].floor()
+        }) {
+            let x = stack[0].pixel[0].floor();
+            let y = stack[0].pixel[1].floor();
+            let start = u32::try_from(logits.len())?;
+            for p in stack {
+                let offset = p.row * 10;
+                transforms.extend_from_slice(&model.transforms()[offset..offset + 10]);
+                logits.push(model.opacity_logits()[p.row]);
+            }
+            cells.push([
+                u32::try_from(x as i64)?,
+                u32::try_from(y as i64)?,
+                start,
+                u32::try_from(logits.len())?,
+            ]);
+        }
+        let vertices = polygon.vertices.as_slice();
+        let words = self.project_picks(gpu, camera, &transforms, &logits, |projection| {
+            pensieve_gpu::picking::lasso_winners(
+                gpu,
+                projection,
+                &cells,
+                vertices,
+                mode == PickingMode::Dominant,
+                mode == PickingMode::Through,
                 VISIBLE_CONTRIBUTION_THRESHOLD,
             )
         })?;
