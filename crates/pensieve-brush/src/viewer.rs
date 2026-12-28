@@ -18,6 +18,7 @@ use cubecl::wgpu::{AutoCompiler, WgpuServer, wgpu::*};
 use glam::{DVec3, Mat4, UVec2};
 use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{Allocation, AssetError, AssetStore, Gpu, Handles, PlyStorage};
+use pensieve_scene::Mask;
 use pensieve_viewport::picking::{axial_depth, draw_order};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, NativeImage};
 use std::sync::OnceLock;
@@ -341,18 +342,28 @@ impl Model {
         let scene = request.camera(order.min, order.max)?;
         let camera = RenderCamera::try_from(scene)?.raw;
         let lines = request.crop_lines(scene);
+        let asset = request.asset().ok_or("hidden asset")?;
+        let store = gpu.asset_store();
+        let host = store.get(asset).ok_or("missing asset")?;
+        let source_all_visible = host
+            .points()
+            .masks()
+            .words(Mask::Visibility)
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>()
+            == self.n;
+        let all_visible = request
+            .evaluated()
+            .map_or(source_all_visible, |evaluated| evaluated.all_visible());
         // project_visible expects pre-culled, depth-ordered indices. Keep the
         // fit order immutable and only stream indices for a moving camera.
         let (indices, visible, charge) = if request.navigation() == Default::default()
             && !request.uses_authored_camera()
-            && request.evaluated().is_none_or(|s| s.all_visible())
+            && all_visible
         {
             (order.indices.clone(), self.n as u32, None)
         } else {
-            let store = gpu.asset_store();
-            let host = store
-                .get(request.asset().ok_or("hidden asset")?)
-                .ok_or("missing asset")?;
             let parameters = request
                 .evaluated()
                 .map_or_else(|| host.points().parameters(), |scene| scene.parameters());
@@ -362,10 +373,10 @@ impl Model {
             let depth = |id: u32| z(&rows[id as usize]);
             let mut ids = Vec::with_capacity(self.n);
             ids.extend((0..self.n as u32).filter(|&i| {
-                request
-                    .evaluated()
-                    .is_none_or(|evaluated| evaluated.is_visible(i as usize))
-                    && scene.clip.ndc_depth(depth(i)).is_some()
+                request.evaluated().map_or_else(
+                    || host.points().masks().get(Mask::Visibility, i as usize) == Ok(true),
+                    |evaluated| evaluated.is_visible(i as usize),
+                ) && scene.clip.ndc_depth(depth(i)).is_some()
             }));
             if ids.is_empty() {
                 return Ok((draw(gpu, image, None, &lines)?, scene));

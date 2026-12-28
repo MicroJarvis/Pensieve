@@ -359,7 +359,8 @@ fn headless_metal_matches_cpu_per_pixel() {
     let q = query(CENTER, [1, 1], 3);
     {
         use pensieve_scene::modifiers::{
-            CropKeep, CropVolume, Modifier, ModifierEvaluator, ModifierId, ModifierNode, Transform,
+            CropKeep, CropVolume, Modifier, ModifierEvaluator, ModifierId, ModifierNode,
+            ModifierScope, Transform,
         };
         let points = a.run.points().unwrap();
         let mut stack = ModifierEvaluator::new(points);
@@ -387,6 +388,47 @@ fn headless_metal_matches_cpu_per_pixel() {
             b.source().with_evaluated(scene),
             Err(EditError::StaleFrame)
         ));
+
+        let points = a.run.points().unwrap();
+        let hidden_id = reference(&[&a], CENTER, 1)[0].id.stable_id;
+        let mut hide_stack = ModifierEvaluator::new(points);
+        hide_stack
+            .add(ModifierNode::new(ModifierId(154), Modifier::Hide))
+            .unwrap();
+        hide_stack
+            .set_scope(ModifierId(154), ModifierScope::ids([hidden_id]))
+            .unwrap();
+        let hidden_scene = std::sync::Arc::new(hide_stack.evaluate(points).unwrap());
+        let hidden_source = a.source().with_evaluated(hidden_scene.clone()).unwrap();
+        let hidden_picks = pick(&viewer, &gpu, q, &[hidden_source]).unwrap();
+        let hidden_accept_source = a.source().with_evaluated(hidden_scene).unwrap();
+        let accepted = hidden_picks.accept(q, &[hidden_accept_source]).unwrap();
+        for mode in [
+            PickingMode::Through,
+            PickingMode::VisibleOnly,
+            PickingMode::Dominant,
+        ] {
+            let selection = select(&accepted, mode);
+            assert!(
+                selection
+                    .points
+                    .iter()
+                    .all(|point| point.stable_id != hidden_id)
+            );
+        }
+        hide_stack.set_enabled(ModifierId(154), false).unwrap();
+        let restored_scene = std::sync::Arc::new(hide_stack.evaluate(points).unwrap());
+        let restored_source = a.source().with_evaluated(restored_scene.clone()).unwrap();
+        let restored_picks = pick(&viewer, &gpu, q, &[restored_source]).unwrap();
+        let restored_accept_source = a.source().with_evaluated(restored_scene).unwrap();
+        let restored = restored_picks.accept(q, &[restored_accept_source]).unwrap();
+        assert!(
+            restored
+                .pixels
+                .iter()
+                .flatten()
+                .any(|hit| hit.id.stable_id == hidden_id)
+        );
     }
     let shared = [
         a.source(),

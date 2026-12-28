@@ -85,10 +85,18 @@ impl ModifierScope {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Modifier {
-    Translate { offset: [f32; 3] },
-    Scale { factor: [f32; 3] },
+    Translate {
+        offset: [f32; 3],
+    },
+    Scale {
+        factor: [f32; 3],
+    },
     Transform(Transform),
     Crop(CropVolume),
+    /// Hide the points selected by the node scope while preserving the source.
+    Hide,
+    /// Logically delete the points selected by the node scope while preserving the source.
+    LogicalDelete,
 }
 
 impl Modifier {
@@ -101,6 +109,14 @@ impl Modifier {
         let value = Self::Scale { factor };
         value.validate()?;
         Ok(value)
+    }
+
+    pub fn hide() -> Self {
+        Self::Hide
+    }
+
+    pub fn logical_delete() -> Self {
+        Self::LogicalDelete
     }
 
     pub fn validate(&self) -> Result<(), ModifierError> {
@@ -117,6 +133,7 @@ impl Modifier {
             }
             Self::Translate { .. } => Err(ModifierError::NonFiniteParameter),
             Self::Scale { .. } => Err(ModifierError::InvalidScale),
+            Self::Hide | Self::LogicalDelete => Ok(()),
         }
     }
 
@@ -140,6 +157,9 @@ impl Modifier {
                 for (dst, scale) in transform[7..10].iter_mut().zip(factor) {
                     *dst += scale.ln();
                 }
+            }
+            Self::Hide | Self::LogicalDelete => {
+                unreachable!("visibility modifier only writes visibility")
             }
         }
         if transform[..3].iter().all(|v| v.is_finite())
@@ -244,6 +264,19 @@ impl Prefix {
                     visible
                 };
                 output.push(keep);
+            }
+            self.visibility = Some(output.into());
+        } else if matches!(node.modifier, Modifier::Hide | Modifier::LogicalDelete) {
+            let mut output = Vec::with_capacity(input.len());
+            for row in 0..input.len() {
+                let visible = match mask {
+                    Some(v) => v[row],
+                    None => source
+                        .masks()
+                        .get(Mask::Visibility, row)
+                        .map_err(|_| ModifierError::InvalidIndex(row))?,
+                };
+                output.push(visible && !node.scope.includes(source, row, mask)?);
             }
             self.visibility = Some(output.into());
         } else {

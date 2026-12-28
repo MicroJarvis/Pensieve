@@ -250,7 +250,8 @@ fn pixels(gpu: &Gpu, viewer: &BrushViewer) {
     // A cropped selection remains selected but contributes no highlight.
     {
         use pensieve_editor::{
-            CropKeep, CropVolume, Modifier, ModifierEvaluator, ModifierId, ModifierNode, Transform,
+            CropKeep, CropVolume, Modifier, ModifierEvaluator, ModifierId, ModifierNode,
+            ModifierScope, Transform,
         };
         let points = sources[0].input().points;
         let mut stack = ModifierEvaluator::new(points);
@@ -275,6 +276,32 @@ fn pixels(gpu: &Gpu, viewer: &BrushViewer) {
         }
         assert_eq!(set.read_words(gpu, A).unwrap(), [1]);
         assert_eq!(draw(gpu, &base, &set, &sources), after);
+
+        // Hide keeps the selection bit published while suppressing the same
+        // point from the highlight pass.
+        let mut hide_stack = ModifierEvaluator::new(points);
+        hide_stack
+            .add(ModifierNode::new(ModifierId(154), Modifier::Hide))
+            .unwrap();
+        hide_stack
+            .set_scope(ModifierId(154), ModifierScope::All)
+            .unwrap();
+        let hidden = [
+            run.pick_instance(lease, &frame, A)
+                .unwrap()
+                .with_evaluated(hide_stack.evaluate(points).unwrap().into())
+                .unwrap(),
+            run.pick_instance(lease, &frame, B).unwrap(),
+        ];
+        let hidden_highlight = draw(gpu, &base, &set, &hidden);
+        for (i, rgba) in hidden_highlight.as_chunks::<4>().0.iter().enumerate() {
+            if i % 256 < 128 {
+                assert_eq!(rgba[3], 0);
+            } else {
+                assert_eq!(rgba, &after.as_chunks::<4>().0[i]);
+            }
+        }
+        assert_eq!(set.read_words(gpu, A).unwrap(), [1]);
     }
     // Drive Clear through the same egui panel that accepted the real pick.
     let ctx = egui::Context::default();

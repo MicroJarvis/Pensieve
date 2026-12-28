@@ -332,3 +332,146 @@ fn empty_asset_supports_evaluation_and_rejects_nonempty_scope() {
 
 mod crop;
 mod transform;
+
+#[test]
+fn hide_and_logical_delete_are_distinct_visibility_nodes_with_stable_scopes() {
+    let mut p = points();
+    let original = p.snapshot_at(p.version()).unwrap();
+    let raw = bytes(&original.parameters);
+    let ids = original.ids().to_vec();
+    p.set_mask(p.point_at(p.version(), 1).unwrap(), Mask::Selection, true)
+        .unwrap();
+
+    let mut stack = ModifierEvaluator::new(&p);
+    stack.add(ModifierNode::new(A, Modifier::hide())).unwrap();
+    stack.set_scope(A, ModifierScope::ids([ids[0]])).unwrap();
+    stack
+        .add(ModifierNode::new(B, Modifier::logical_delete()))
+        .unwrap();
+    stack
+        .set_scope(B, ModifierScope::Mask(ModifierMask::Selection))
+        .unwrap();
+
+    let hidden = evaluate(&mut stack, &p, 0, 2);
+    assert_eq!(hidden.visibility(), Some(&[false, false][..]));
+    assert_eq!(hidden.ids(), ids);
+    assert_eq!(hidden.parameter_bytes(), raw);
+    assert_eq!(hidden.parameters().len(), p.parameters().len());
+    assert_eq!(
+        serde_json::from_slice::<Vec<ModifierNode>>(&serde_json::to_vec(stack.nodes()).unwrap())
+            .unwrap(),
+        stack.nodes()
+    );
+
+    stack.set_enabled(A, false).unwrap();
+    let delete_only = evaluate(&mut stack, &p, 0, 2);
+    assert_eq!(delete_only.visibility(), Some(&[true, false][..]));
+    stack.set_enabled(A, true).unwrap();
+    assert_eq!(
+        evaluate(&mut stack, &p, 0, 2).visibility(),
+        Some(&[false, false][..])
+    );
+
+    stack.remove(B).unwrap();
+    let hide_only = evaluate(&mut stack, &p, 1, 0);
+    assert_eq!(hide_only.visibility(), Some(&[false, true][..]));
+    stack.clear().unwrap();
+    let restored = evaluate(&mut stack, &p, 0, 0);
+    assert!(restored.is_bypassed());
+    assert_eq!(restored.parameter_bytes(), raw);
+    assert_eq!(restored.ids(), ids);
+
+    stack
+        .add(ModifierNode::new(A, Modifier::logical_delete()))
+        .unwrap();
+    stack.set_scope(A, ModifierScope::ids([ids[1]])).unwrap();
+    p.swap(p.version(), 0, 1).unwrap();
+    let reordered = evaluate(&mut stack, &p, 0, 1);
+    assert_eq!(reordered.ids(), [ids[1], ids[0]]);
+    assert_eq!(reordered.visibility(), Some(&[false, true][..]));
+    assert_eq!(reordered.parameter_bytes(), bytes(p.parameters()));
+}
+
+#[test]
+fn hide_scope_rejects_unknown_ids_atomically_and_preserves_cache() {
+    let p = points();
+    let mut stack = ModifierEvaluator::new(&p);
+    stack.add(ModifierNode::new(A, Modifier::Hide)).unwrap();
+    let previous = evaluate(&mut stack, &p, 0, 1);
+    let cache = stack.cache[0].clone().unwrap();
+    let version = stack.stack_version();
+    let unknown = StablePointId(999);
+    assert_eq!(
+        stack.set_scope(A, ModifierScope::ids([unknown])),
+        Err(ModifierError::UnknownPoint(unknown))
+    );
+    assert_eq!(stack.stack_version(), version);
+    assert_eq!(stack.nodes()[0].modifier, Modifier::Hide);
+    assert!(std::sync::Arc::ptr_eq(
+        &cache,
+        stack.cache[0].as_ref().unwrap()
+    ));
+    let current = evaluate(&mut stack, &p, 1, 0);
+    assert_eq!(current.visibility(), previous.visibility());
+    assert_eq!(current.parameter_bytes(), previous.parameter_bytes());
+}
+
+#[test]
+fn hide_delete_large_overlapping_ids_preserve_locked_publication() {
+    const N: usize = 65_537;
+    let model =
+        PackedGaussians::from_parts(N, 1, vec![0.; N * 10], vec![0.; N * 3], vec![1.; N]).unwrap();
+    let mut p = AssetPoints::new(
+        AssetId(154),
+        model,
+        crate::EditMasks::new(N).unwrap(),
+        u32::MAX.into(),
+    )
+    .unwrap();
+    let snapshot = p.snapshot_at(p.version()).unwrap();
+    let mut stack = ModifierEvaluator::from_snapshot(snapshot.clone());
+    for (id, modifier, stride) in [(A, Modifier::Hide, 2), (B, Modifier::LogicalDelete, 3)] {
+        let mut node = ModifierNode::new(id, modifier);
+        node.scope = ModifierScope::ids(snapshot.ids().iter().copied().step_by(stride));
+        stack.add(node).unwrap();
+    }
+    let published = evaluate(&mut stack, &p, 0, 2);
+    let cached = stack.cache.clone();
+    let unchanged = |current: &ModifierEvaluator| {
+        assert_eq!(current.source_version(), snapshot.version);
+        assert_eq!(current.stack_version(), published.stack_version());
+        assert_eq!(current.cache.len(), cached.len());
+        for (a, b) in current.cache.iter().zip(&cached) {
+            assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        }
+    };
+    let retired = StablePointId(u32::MAX.into());
+    assert_eq!(
+        stack.set_scope(B, ModifierScope::ids([snapshot.ids()[N - 1], retired])),
+        Err(UnknownPoint(retired))
+    );
+    unchanged(&stack);
+    stack.set_enabled(A, false).unwrap();
+    let restored = evaluate(&mut stack, &p, 0, 2);
+    for row in 0..N {
+        assert_eq!(published.is_visible(row), row % 2 != 0 && row % 3 != 0);
+        assert_eq!(restored.is_visible(row), row % 3 != 0);
+    }
+    assert_eq!(published.parameter_bytes(), bytes(p.parameters()));
+    let cache = stack.cache.clone();
+    p.swap(p.version(), 0, N - 1).unwrap();
+    assert_eq!(
+        stack.evaluate(&p).unwrap_err(),
+        SourceChanged {
+            expected: snapshot.version,
+            actual: p.version()
+        }
+    );
+    assert_eq!(stack.stack_version(), restored.stack_version());
+    assert_eq!(stack.source_version(), snapshot.version);
+    assert!(Arc::ptr_eq(
+        stack.cache[1].as_ref().unwrap(),
+        cache[1].as_ref().unwrap()
+    ));
+    assert_eq!(restored.ids(), snapshot.ids());
+}

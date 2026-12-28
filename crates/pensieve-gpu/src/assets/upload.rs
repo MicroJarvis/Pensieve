@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{Allocation, AllocationError, Handles, Reservation};
 use pensieve_engine::PackedGaussians;
-use pensieve_scene::AssetPoints;
+use pensieve_scene::{AssetPoints, EditMasks, PointError};
 use std::sync::Arc;
 use wgpu::ErrorFilter;
 
@@ -228,13 +228,26 @@ impl PendingUpload {
 
     /// Preserve the training step in the published point version.
     pub fn finish_at(self, step: u32) -> Result<StagedAsset, AssetError> {
+        self.finish_points(|id, model| AssetPoints::trained(id, model, step))
+    }
+
+    /// Import original editing masks with a fresh asset. Validate the row
+    /// count before publication and keep the initial history in sync.
+    pub fn finish_with_masks(self, masks: EditMasks) -> Result<StagedAsset, AssetError> {
+        self.finish_points(|id, model| AssetPoints::new(id, model, masks, 0))
+    }
+
+    fn finish_points(
+        self,
+        build: impl FnOnce(AssetId, PackedGaussians) -> Result<AssetPoints, PointError>,
+    ) -> Result<StagedAsset, AssetError> {
         if self.model.len() != self.count {
             return Err(AssetError::InvalidSize(self.model.len() as u64));
         }
         if let Storage::Adapter { data, .. } = &*self.buffer {
             data.finish(&self.model)?;
         }
-        let points = AssetPoints::trained(self.id, self.model, step).map_err(AssetError::Points)?;
+        let points = build(self.id, self.model).map_err(AssetError::Points)?;
         Ok(StagedAsset {
             table: self.store.table,
             buffer: self.buffer,
