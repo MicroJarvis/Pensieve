@@ -7,6 +7,7 @@ use pensieve_application::{
 pub use pensieve_gpu::selection::Operation;
 use pensieve_gpu::{
     Gpu,
+    color_select::{self, ColorSelectQuery, ColorSelection},
     selection::{self, Bitmap, Layer},
 };
 use pensieve_scene::{
@@ -147,6 +148,63 @@ impl SelectionSet {
 
     pub fn clear(&mut self, gpu: &Gpu, source: &LockedInstance<'_>) -> Result<(), Failure> {
         self.apply(gpu, source, Operation::Clear, &[])
+    }
+
+    /// Select points whose Brush-evaluated color is within the query's
+    /// Euclidean threshold, then publish through the same bitmap operation
+    /// contract as rectangle and lasso selection. The source borrow is the
+    /// lease and snapshot gate. An evaluated scene is checked against the
+    /// source again before any GPU allocation, and its visibility plus the
+    /// source visibility mask are both applied to the query domain.
+    pub fn apply_color_select(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        query: ColorSelectQuery,
+        op: Operation,
+    ) -> Result<ColorSelection, Failure> {
+        let entry = self.current(source)?;
+        let input = source.input();
+        let evaluated = source.evaluated();
+        if evaluated.is_some_and(|scene| !scene.matches_source(input.points)) {
+            return Err(EditError::StaleFrame.into());
+        }
+        let parameters =
+            evaluated.map_or_else(|| input.points.parameters(), |scene| scene.parameters());
+        color_select::validate_query(parameters, query)?;
+        let visible: Vec<bool> = (0..parameters.len())
+            .map(|row| {
+                input.points.masks().get(Mask::Visibility, row) == Ok(true)
+                    && evaluated.is_none_or(|scene| scene.is_visible(row))
+            })
+            .collect();
+        let selection = color_select::select_gpu(gpu, parameters, &visible, query)?;
+        let mut ids = Ids::new();
+        for row in 0..parameters.len() {
+            if selection
+                .words()
+                .get(row / 32)
+                .is_some_and(|word| word & (1 << (row % 32)) != 0)
+            {
+                ids.insert(
+                    input
+                        .points
+                        .point_at(input.version, row)
+                        .map_err(EditError::Points)?
+                        .id,
+                );
+            }
+        }
+        let next = stage(
+            gpu,
+            source,
+            Some(&entry.bitmap),
+            op,
+            selection.words().to_vec(),
+            ids,
+        )?;
+        self.instances.insert(input.node, next);
+        Ok(selection)
     }
 
     /// Operate on the query's exact instance domain. A miss is an empty
