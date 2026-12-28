@@ -229,3 +229,47 @@ for profile in '' '--release'; do
   RUST_TEST_THREADS=1 cargo test -p pensieve-ui --test opacity_adjustment_metal --offline --locked $profile -- --nocapture || exit 1
 done
 ~~~
+
+## P3-E3-S8 Bake and delivery
+
+Call `ModifierEvaluator::sort_default()` explicitly to apply architecture §6.1.
+The stages are Transform (including Translate and Scale), Crop Volume, Visibility
+Mask (Hide and LogicalDelete), Noise Removal, Color Correction and Opacity
+Adjustment. Equal stages retain their incoming order. Evaluation preserves
+subsequent user reordering.
+
+For a published edit, bind the viewport result to the same `LockedInstance`
+with `with_evaluated` and call `pensieve_editor::delivery::deliver_locked`.
+The host-only entry is `delivery::deliver`. Both check the exact source and
+evaluator revision. Callers choose a new destination directory under an
+existing parent and a format. The caller allocates a fresh ID for
+`Format::Bake { asset }`. An empty final visibility mask is rejected.
+
+The directory contains `provenance.json` and one of the following files.
+
+* `gaussians.f32` holds the three packed little-endian FP32 arrays in transform,
+  SH and opacity-logit order. The row count is the length of the source ID list.
+* `model.ply` follows #135 with default scene units and normalized rotations.
+* `model.sog` follows #136 v2 or v3. The encoder sorts codebook values and
+  emits points in input order.
+
+In schema 1, `source` gives the original asset, topology and data generations.
+`source_stable_ids[baked_row]` is the source stable ID for a zero-based stored
+row. The ordered nodes and global enable flag are hashed as a JSON pair with
+SHA-256. The lineage digest binds the row list, source, format, SH count and
+stack revision to the stack and payload hashes. These checks detect accidental
+changes. Keep the entire directory for #162. The separate manifest avoids the
+64 KiB PLY header limit. Publication uses one no-replace directory rename
+after both files are synced. The parent must support that operation.
+
+`delivery::reopen(directory, id)` checks the manifest and reads a fresh
+`AssetPoints` with default masks. Supply the recorded ID for a bake or a new
+local ID for an export. Upload the returned parameters unchanged and render
+with an empty stack. The saved nodes describe provenance and are never replayed.
+These artifacts do not carry optimizer or training history.
+
+The host regression is `pensieve-ui --test bake_deliver`. The standalone
+macOS `bake_deliver_metal` test compares every channel of the 256 × 192
+viewport with the original evaluated frame. Bake and PLY require an exact
+match. The additional SOG fixture gate is one 8-bit level per channel.
+The #136 parameter and appearance limits remain in [sog.md](sog.md).

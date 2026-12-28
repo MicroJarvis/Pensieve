@@ -112,6 +112,18 @@ pub enum Modifier {
 }
 
 impl Modifier {
+    // Architecture §6.1. Hide and LogicalDelete share the Visibility Mask stage.
+    fn stage(&self) -> u8 {
+        match self {
+            Self::Translate { .. } | Self::Scale { .. } | Self::Transform(_) => 0,
+            Self::Crop(_) => 1,
+            Self::Hide | Self::LogicalDelete => 2,
+            Self::NoiseRemoval(_) => 3,
+            Self::ColorCorrection(_) => 4,
+            Self::OpacityAdjustment(_) => 5,
+        }
+    }
+
     pub fn translate(offset: [f32; 3]) -> Result<Self, ModifierError> {
         let value = Self::Translate { offset };
         value.validate()?;
@@ -371,6 +383,7 @@ pub struct ModifierEvaluator {
     enabled: bool,
     nodes: Vec<ModifierNode>,
     stack_version: u64,
+    revision: Arc<()>,
     cache: Vec<Option<Arc<Prefix>>>,
     last_stats: CacheStats,
 }
@@ -395,6 +408,7 @@ impl ModifierEvaluator {
             enabled: true,
             nodes: Vec::new(),
             stack_version: 0,
+            revision: Arc::new(()),
             cache: Vec::new(),
             last_stats: CacheStats::default(),
         }
@@ -408,6 +422,40 @@ impl ModifierEvaluator {
     pub fn nodes(&self) -> &[ModifierNode] {
         &self.nodes
     }
+    pub fn stack_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Opt in to §6.1 order. Stable within a stage, including legacy transforms.
+    /// Ordinary add, reorder and evaluate never sort the user's stack.
+    pub fn sort_default(&mut self) -> Result<(), ModifierError> {
+        if !self.nodes.is_sorted_by_key(|node| node.modifier.stage()) {
+            self.bump_version()?;
+            self.nodes.sort_by_key(|node| node.modifier.stage());
+            self.cache.clear();
+        }
+        Ok(())
+    }
+
+    /// Numeric revisions alone can collide across instances and history branches.
+    pub fn validate_result(
+        &self,
+        points: &AssetPoints,
+        result: &EvaluatedScene,
+    ) -> Result<(), ModifierError> {
+        if !result
+            .revision
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &self.revision))
+            || self.source_version() != result.source_version()
+            || self.stack_version != result.stack_version()
+            || !result.matches_source(points)
+        {
+            return Err(ModifierError::InvalidSnapshot);
+        }
+        Ok(())
+    }
+
     pub fn cache_stats(&self) -> CacheStats {
         self.last_stats
     }
@@ -435,6 +483,7 @@ impl ModifierEvaluator {
             .snapshot_at(actual)
             .map_err(|_| ModifierError::InvalidSnapshot)?;
         self.source = Arc::new(source);
+        self.revision = Arc::new(());
         self.cache.clear();
         self.last_stats = CacheStats::default();
         Ok(())
@@ -564,6 +613,7 @@ impl ModifierEvaluator {
             output.as_ref().and_then(|p| p.parameters.clone()),
         )
         .map_err(|_| ModifierError::InvalidSnapshot)?;
+        result.revision = Some(self.revision.clone());
         if let Some(output) = output {
             result.visibility = output.visibility.clone();
             result.crops = self
@@ -595,6 +645,7 @@ impl ModifierEvaluator {
             .stack_version
             .checked_add(1)
             .ok_or(ModifierError::VersionExhausted)?;
+        self.revision = Arc::new(());
         Ok(())
     }
 }

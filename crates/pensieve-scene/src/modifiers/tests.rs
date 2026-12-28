@@ -479,3 +479,64 @@ fn hide_delete_large_overlapping_ids_preserve_locked_publication() {
 mod color;
 mod noise_removal;
 mod opacity;
+
+#[test]
+fn default_order_is_stable_and_explicit() {
+    let p = points();
+    let mut s = ModifierEvaluator::new(&p);
+    for (id, op) in [
+        (
+            7,
+            Modifier::OpacityAdjustment(OpacityAdjustment::new(0.8, 0.).unwrap()),
+        ),
+        (
+            6,
+            Modifier::ColorCorrection(ColorCorrection::new([0.9; 3], 0., 1., 1.).unwrap()),
+        ),
+        (5, Modifier::noise_removal(0.2, 1.).unwrap()),
+        (4, Modifier::LogicalDelete),
+        (3, Modifier::Hide),
+        (
+            2,
+            Modifier::Crop(
+                CropVolume::sphere(Default::default(), 1., CropKeep::KeepInside).unwrap(),
+            ),
+        ),
+        (9, Modifier::Transform(Default::default())),
+        (8, Modifier::Transform(Default::default())),
+        (1, Modifier::translate(OFFSET).unwrap()),
+    ] {
+        s.add(ModifierNode::new(ModifierId(id), op)).unwrap();
+    }
+    let before = s.evaluate(&p).unwrap();
+    s.sort_default().unwrap();
+    assert_eq!(
+        s.nodes().iter().map(|n| n.id.0).collect::<Vec<_>>(),
+        [9, 8, 1, 2, 4, 3, 5, 6, 7]
+    );
+    assert!(s.validate_result(&p, &before).is_err());
+    let sorted = s.evaluate(&p).unwrap();
+    assert_eq!(s.cache_stats().recomputed_nodes, 9);
+    s.sort_default().unwrap();
+    s.validate_result(&p, &sorted).unwrap();
+}
+
+#[test]
+fn user_reorder_survives_evaluation_and_default_sort_keeps_equal_stages() {
+    let p = points();
+    let mut s = stack(&p);
+    s.add(ModifierNode::new(C, Modifier::Hide)).unwrap();
+    s.sort_default().unwrap();
+    s.reorder(B, 0).unwrap();
+    s.reorder(C, 0).unwrap();
+    s.evaluate(&p).unwrap();
+    assert_eq!(
+        s.nodes().iter().map(|n| n.id).collect::<Vec<_>>(),
+        [C, B, A]
+    );
+    s.sort_default().unwrap();
+    assert_eq!(
+        s.nodes().iter().map(|n| n.id).collect::<Vec<_>>(),
+        [B, A, C]
+    );
+}

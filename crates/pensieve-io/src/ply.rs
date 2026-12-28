@@ -5,7 +5,7 @@ use pensieve_scene::{AssetId, AssetPoints, PointError, PointVersion};
 use std::collections::HashMap;
 
 mod parse;
-pub use parse::{Batches, HEADER_LIMIT, Window, dimensions};
+pub use parse::{Batches, HEADER_LIMIT, Window, dimensions, read};
 
 /// Bound the temporary PLY supplied to the adapter independently of N.
 pub const BATCH_ROWS: usize = 4096;

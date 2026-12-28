@@ -349,7 +349,7 @@ impl Window<'_> {
     }
 }
 
-pub(super) fn read(bytes: &[u8], decoder: &impl PlyDecoder) -> Result<PackedGaussians, PlyError> {
+pub fn read(bytes: &[u8], decoder: &impl PlyDecoder) -> Result<PackedGaussians, PlyError> {
     let mut batches = Batches::new(bytes)?;
     let mut staged: Option<PackedGaussians> = None;
     while let Some((left, right)) = batches.pair() {
