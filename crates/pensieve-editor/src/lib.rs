@@ -8,6 +8,7 @@ pub use command_history::{
 };
 
 pub use pensieve_application::editing::{
-    CoalesceResult, Command, CommandHistory, HistoryError, HistoryOperation, HistoryRecord,
+    CoalesceResult, Command, CommandHistory, HistoryError, HistoryMove, HistoryOperation,
+    HistoryRecord,
 };
 pub use pensieve_scene::modifiers::*;

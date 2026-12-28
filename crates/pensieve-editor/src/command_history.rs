@@ -13,7 +13,7 @@ use crate::{
 use pensieve_application::{
     editing::{
         CoalesceResult, Command, CommandHistory, EditError, EditFrame, EditLease, EditScheduler,
-        HistoryError, HistoryRecord,
+        EditSnapshot, HistoryError, HistoryMove, HistoryRecord,
     },
     picking::LockedInstance,
 };
@@ -187,6 +187,7 @@ impl Command<EditCommandState> for EditorCommand {
 /// A concrete command-history facade for one document/asset instance.
 pub struct EditCommandHistory {
     target: EditCommandTarget,
+    snapshot: EditSnapshot,
     history: CommandHistory<EditCommandState>,
     state: EditCommandState,
     selection: SelectionSet,
@@ -224,6 +225,7 @@ impl EditCommandHistory {
             .map_err(|error| EditCommandError::Selection(error.to_string()))?;
         Ok(Self {
             target,
+            snapshot: frame.snapshot.clone(),
             history: CommandHistory::new(),
             state,
             selection,
@@ -252,6 +254,14 @@ impl EditCommandHistory {
 
     pub fn next_version(&self) -> u64 {
         self.history.next_version()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.history.generation()
+    }
+
+    pub fn transaction_group(&self) -> Option<u64> {
+        self.history.transaction_group()
     }
 
     pub fn cursor(&self) -> usize {
@@ -339,7 +349,8 @@ impl EditCommandHistory {
         }
         after.selected = selected;
         after.application_mode = 1;
-        let staged_selection = self.stage_selection(gpu, &source, &after.selected)?;
+        let staged_selection =
+            Self::stage_selection(&self.selection, gpu, &source, &after.selected)?;
         let command = EditorCommand {
             before: self.state.clone(),
             after,
@@ -366,20 +377,7 @@ impl EditCommandHistory {
         S: Clone + Default,
     {
         let source = self.validate_target(scheduler, lease, frame, target)?;
-        let before = self.history.current_version();
-        let changed = self.history.undo(&mut self.state)?;
-        if !changed {
-            return Ok(false);
-        }
-        let staged = match self.stage_selection(gpu, &source, &self.state.selected) {
-            Ok(selection) => selection,
-            Err(error) => {
-                self.history.seek(&mut self.state, before)?;
-                return Err(error);
-            }
-        };
-        self.selection = staged;
-        Ok(true)
+        self.navigate(gpu, &source, HistoryMove::Undo)
     }
 
     pub fn redo<T, A, S>(
@@ -395,20 +393,7 @@ impl EditCommandHistory {
         S: Clone + Default,
     {
         let source = self.validate_target(scheduler, lease, frame, target)?;
-        let before = self.history.current_version();
-        let changed = self.history.redo(&mut self.state)?;
-        if !changed {
-            return Ok(false);
-        }
-        let staged = match self.stage_selection(gpu, &source, &self.state.selected) {
-            Ok(selection) => selection,
-            Err(error) => {
-                self.history.seek(&mut self.state, before)?;
-                return Err(error);
-            }
-        };
-        self.selection = staged;
-        Ok(true)
+        self.navigate(gpu, &source, HistoryMove::Redo)
     }
 
     pub fn seek<T, A, S>(
@@ -425,17 +410,8 @@ impl EditCommandHistory {
         S: Clone + Default,
     {
         let source = self.validate_target(scheduler, lease, frame, target)?;
-        let before = self.history.current_version();
-        self.history.seek(&mut self.state, version)?;
-        let staged = match self.stage_selection(gpu, &source, &self.state.selected) {
-            Ok(selection) => selection,
-            Err(error) => {
-                self.history.seek(&mut self.state, before)?;
-                return Err(error);
-            }
-        };
-        self.selection = staged;
-        Ok(())
+        self.navigate(gpu, &source, HistoryMove::Seek(version))
+            .map(|_| ())
     }
 
     pub fn checkout<T, A, S>(
@@ -465,6 +441,9 @@ impl EditCommandHistory {
         A: Clone + Default,
         S: Clone + Default,
     {
+        if frame.snapshot != self.snapshot {
+            return Err(EditError::SnapshotChanged.into());
+        }
         if target != self.target {
             return Err(EditCommandError::WrongTarget);
         }
@@ -491,13 +470,29 @@ impl EditCommandHistory {
         Ok(source)
     }
 
+    fn navigate(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        movement: HistoryMove,
+    ) -> Result<bool, EditCommandError> {
+        let staged = self.history.navigate(&mut self.state, movement, |state| {
+            Self::stage_selection(&self.selection, gpu, source, &state.selected)
+        })?;
+        let Some(selection) = staged else {
+            return Ok(false);
+        };
+        self.selection = selection;
+        Ok(true)
+    }
+
     fn stage_selection(
-        &self,
+        selection: &SelectionSet,
         gpu: &Gpu,
         source: &LockedInstance<'_>,
         selected: &BTreeSet<StablePointId>,
     ) -> Result<SelectionSet, EditCommandError> {
-        let mut staged = self.selection.clone();
+        let mut staged = selection.clone();
         staged
             .replace_ids(gpu, source, selected.iter().copied())
             .map_err(|error| EditCommandError::Selection(error.to_string()))?;

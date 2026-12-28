@@ -18,6 +18,14 @@ pub enum HistoryOperation {
     Seek,
 }
 
+/// A cursor movement that closes the current interaction on success.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryMove {
+    Undo,
+    Redo,
+    Seek(u64),
+}
+
 /// An error returned by a command history operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HistoryError {
@@ -184,6 +192,15 @@ impl<S: 'static> CommandHistory<S> {
         self.next_version
     }
 
+    /// Interaction boundary shared by the implicit key and explicit group.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn transaction_group(&self) -> Option<u64> {
+        self.transaction_group
+    }
+
     pub fn records(&self) -> Vec<HistoryRecord> {
         self.entries
             .iter()
@@ -200,7 +217,7 @@ impl<S: 'static> CommandHistory<S> {
     /// Start a named transaction group. Commands in the same group may merge
     /// even when they have no interaction key.
     pub fn begin_transaction(&mut self, group: u64) -> Result<(), HistoryError> {
-        self.bump_generation()?;
+        self.generation = self.next_generation()?;
         self.transaction_group = Some(group);
         Ok(())
     }
@@ -208,7 +225,7 @@ impl<S: 'static> CommandHistory<S> {
     /// End the current explicit group and prevent the next command from
     /// merging with the previous command.
     pub fn end_transaction(&mut self) -> Result<(), HistoryError> {
-        self.bump_generation()?;
+        self.generation = self.next_generation()?;
         self.transaction_group = None;
         Ok(())
     }
@@ -252,17 +269,18 @@ impl<S: 'static> CommandHistory<S> {
             transaction_group: self.transaction_group,
         };
         let previous_index = self.cursor.checked_sub(1);
-        let can_merge = previous_index.is_some_and(|index| {
-            let previous = &self.entries[index];
-            previous.generation == self.generation
-                && if self.transaction_group.is_some() {
-                    previous.record.transaction_group == self.transaction_group
-                } else {
-                    previous.record.transaction_group.is_none()
-                        && record.merge_key.is_some()
-                        && previous.record.merge_key == record.merge_key
-                }
-        });
+        let can_merge = self.cursor == self.entries.len()
+            && previous_index.is_some_and(|index| {
+                let previous = &self.entries[index];
+                previous.generation == self.generation
+                    && if self.transaction_group.is_some() {
+                        previous.record.transaction_group == self.transaction_group
+                    } else {
+                        previous.record.transaction_group.is_none()
+                            && record.merge_key.is_some()
+                            && previous.record.merge_key == record.merge_key
+                    }
+            });
 
         let replacement = if let Some(index) = previous_index.filter(|_| can_merge) {
             match self.entries[index].command.coalesce(command.as_ref()) {
@@ -282,9 +300,6 @@ impl<S: 'static> CommandHistory<S> {
         };
 
         if let Some((index, merged)) = replacement {
-            // A successful command from a historical cursor starts a new
-            // branch even when it coalesces with the cursor's last entry.
-            self.entries.truncate(self.cursor);
             self.entries[index] = Entry {
                 command: merged,
                 record,
@@ -311,87 +326,86 @@ impl<S: 'static> CommandHistory<S> {
     where
         S: Clone,
     {
-        let Some(index) = self.cursor.checked_sub(1) else {
-            return Ok(false);
-        };
-        let checkpoint = state.clone();
-        if let Err(message) = self.entries[index].command.undo(state) {
-            *state = checkpoint;
-            return Err(HistoryError::Command {
-                operation: HistoryOperation::Undo,
-                index,
-                message,
-            });
-        }
-        self.cursor = index;
-        Ok(true)
+        self.navigate(state, HistoryMove::Undo, |_| Ok(()))
+            .map(|result| result.is_some())
     }
 
     pub fn redo(&mut self, state: &mut S) -> Result<bool, HistoryError>
     where
         S: Clone,
     {
-        let Some(index) = (self.cursor < self.entries.len()).then_some(self.cursor) else {
-            return Ok(false);
-        };
-        let checkpoint = state.clone();
-        if let Err(message) = self.entries[index].command.redo(state) {
-            *state = checkpoint;
-            return Err(HistoryError::Command {
-                operation: HistoryOperation::Redo,
-                index,
-                message,
-            });
-        }
-        self.cursor = index + 1;
-        Ok(true)
+        self.navigate(state, HistoryMove::Redo, |_| Ok(()))
+            .map(|result| result.is_some())
     }
 
-    /// Seek to any currently reachable version. The whole seek is atomic even
-    /// if one of its intermediate undo or redo operations fails.
     pub fn seek(&mut self, state: &mut S, version: u64) -> Result<(), HistoryError>
     where
         S: Clone,
     {
-        let target = self
+        self.navigate(state, HistoryMove::Seek(version), |_| Ok(()))
+            .map(|_| ())
+    }
+
+    /// Replay on one private checkpoint and stage any dependent resource
+    /// (such as a GPU selection) before publishing the new state and cursor.
+    /// A no-op returns None without calling stage or closing the interaction.
+    pub fn navigate<R, E>(
+        &mut self,
+        state: &mut S,
+        movement: HistoryMove,
+        stage: impl FnOnce(&S) -> Result<R, E>,
+    ) -> Result<Option<R>, E>
+    where
+        S: Clone,
+        E: From<HistoryError>,
+    {
+        let (target, operation) = match movement {
+            HistoryMove::Undo if self.can_undo() => (self.cursor - 1, HistoryOperation::Undo),
+            HistoryMove::Redo if self.can_redo() => (self.cursor + 1, HistoryOperation::Redo),
+            HistoryMove::Undo | HistoryMove::Redo => return Ok(None),
+            HistoryMove::Seek(version) if version == self.current_version() => return Ok(None),
+            HistoryMove::Seek(0) => (0, HistoryOperation::Seek),
+            HistoryMove::Seek(version) => {
+                let index = self
+                    .entries
+                    .binary_search_by_key(&version, |entry| entry.record.version)
+                    .map_err(|_| HistoryError::UnknownVersion(version))?;
+                (index + 1, HistoryOperation::Seek)
+            }
+        };
+        let generation = self.next_generation()?;
+        let mut staged = state.clone();
+        for index in (target..self.cursor).rev() {
+            self.entries[index]
+                .command
+                .undo(&mut staged)
+                .map_err(|message| HistoryError::Command {
+                    operation,
+                    index,
+                    message,
+                })?;
+        }
+        for (index, entry) in self
             .entries
             .iter()
-            .position(|entry| entry.record.version == version)
-            .map_or_else(|| (version == 0).then_some(0), |index| Some(index + 1))
-            .ok_or(HistoryError::UnknownVersion(version))?;
-        if target == self.cursor {
-            return Ok(());
-        }
-
-        let checkpoint = state.clone();
-        let original_cursor = self.cursor;
-        while self.cursor > target {
-            let index = self.cursor - 1;
-            if let Err(message) = self.entries[index].command.undo(state) {
-                *state = checkpoint;
-                self.cursor = original_cursor;
-                return Err(HistoryError::Command {
-                    operation: HistoryOperation::Seek,
+            .enumerate()
+            .take(target)
+            .skip(self.cursor)
+        {
+            entry
+                .command
+                .redo(&mut staged)
+                .map_err(|message| HistoryError::Command {
+                    operation,
                     index,
                     message,
-                });
-            }
-            self.cursor -= 1;
+                })?;
         }
-        while self.cursor < target {
-            let index = self.cursor;
-            if let Err(message) = self.entries[index].command.redo(state) {
-                *state = checkpoint;
-                self.cursor = original_cursor;
-                return Err(HistoryError::Command {
-                    operation: HistoryOperation::Seek,
-                    index,
-                    message,
-                });
-            }
-            self.cursor += 1;
-        }
-        Ok(())
+        let resource = stage(&staged)?;
+        *state = staged;
+        self.cursor = target;
+        self.generation = generation;
+        Ok(Some(resource))
     }
 
     pub fn checkout(&mut self, state: &mut S, version: u64) -> Result<(), HistoryError>
@@ -401,12 +415,10 @@ impl<S: 'static> CommandHistory<S> {
         self.seek(state, version)
     }
 
-    fn bump_generation(&mut self) -> Result<(), HistoryError> {
-        self.generation = self
-            .generation
+    fn next_generation(&self) -> Result<u64, HistoryError> {
+        self.generation
             .checked_add(1)
-            .ok_or(HistoryError::VersionExhausted)?;
-        Ok(())
+            .ok_or(HistoryError::VersionExhausted)
     }
 }
 
@@ -583,28 +595,90 @@ mod tests {
     }
 
     #[test]
-    fn coalescing_from_a_cursor_also_prunes_redo() {
+    fn same_key_after_two_undos_preserves_branch_base() {
         let mut history = CommandHistory::new();
         let mut state = initial_state();
-        let a = history
-            .execute(&mut state, Delta::new(0, 1, Some(7)))
-            .unwrap();
-        history
-            .execute(&mut state, Delta::new(1, 2, Some(8)))
-            .unwrap();
-        let c = history
-            .execute(&mut state, Delta::new(2, 3, Some(9)))
-            .unwrap();
-        history.seek(&mut state, a).unwrap();
-        let d = history
-            .execute(&mut state, Delta::new(1, 4, Some(7)))
-            .unwrap();
-        assert_eq!(state.value, 4);
-        assert_eq!(history.redo_len(), 0);
-        assert_eq!(history.valid_versions(), vec![0, d]);
-        assert!(d > c);
+        for key in 1..=3 {
+            let before = state.value;
+            let mut command = Delta::new(before, before + 10, Some(key));
+            // Calling A's merge callback after undo would fail the new branch.
+            command.fail_merge = key == 1;
+            history.execute(&mut state, command).unwrap();
+        }
         history.undo(&mut state).unwrap();
-        assert_eq!(state.value, 0);
+        history.undo(&mut state).unwrap();
+        assert_eq!((history.generation(), history.redo_len()), (2, 2));
+        let records = history.records();
+        let mut failed = Delta::new(10, 40, Some(1));
+        failed.fail_apply = true;
+        assert!(history.execute(&mut state, failed).is_err());
+        assert_eq!(history.records(), records);
+        assert_eq!(
+            (history.next_version(), history.generation(), state.value),
+            (4, 2, 10)
+        );
+        history
+            .execute(&mut state, Delta::new(10, 40, Some(1)))
+            .unwrap();
+        assert_eq!(history.valid_versions(), [0, 1, 4]);
+        assert_eq!((history.redo_len(), state.value), (0, 40));
+        history.undo(&mut state).unwrap();
+        assert_eq!((history.current_version(), state.value), (1, 10));
+    }
+
+    #[test]
+    fn same_key_after_round_trip_starts_new_interaction() {
+        for seek in [false, true] {
+            let mut history = CommandHistory::new();
+            let mut state = initial_state();
+            history
+                .execute(&mut state, Delta::new(0, 10, Some(1)))
+                .unwrap();
+            if seek {
+                history.seek(&mut state, 0).unwrap();
+                history.checkout(&mut state, 1).unwrap();
+            } else {
+                history.undo(&mut state).unwrap();
+                history.redo(&mut state).unwrap();
+            }
+            assert_eq!(history.generation(), 2);
+            history
+                .execute(&mut state, Delta::new(10, 40, Some(1)))
+                .unwrap();
+            assert_eq!(history.valid_versions(), [0, 1, 2]);
+            history.undo(&mut state).unwrap();
+            assert_eq!((history.current_version(), state.value), (1, 10));
+        }
+    }
+
+    #[test]
+    fn generation_exhaustion_rejects_moves_but_allows_noops() {
+        let mut history = CommandHistory::new();
+        let mut state = initial_state();
+        history.begin_transaction(42).unwrap();
+        history
+            .execute(&mut state, Delta::new(0, 10, None))
+            .unwrap();
+        history.generation = u64::MAX;
+        assert!(!history.redo(&mut state).unwrap());
+        history.seek(&mut state, 1).unwrap();
+        assert_eq!(
+            history.undo(&mut state),
+            Err(HistoryError::VersionExhausted)
+        );
+        assert_eq!(
+            history.checkout(&mut state, 0),
+            Err(HistoryError::VersionExhausted)
+        );
+        assert_eq!(
+            history.end_transaction(),
+            Err(HistoryError::VersionExhausted)
+        );
+        assert_eq!((history.current_version(), state.value), (1, 10));
+        assert_eq!(
+            (history.generation(), history.transaction_group()),
+            (u64::MAX, Some(42))
+        );
     }
 
     #[test]
@@ -674,6 +748,7 @@ mod tests {
         ));
         assert_eq!(state, before);
         assert_eq!(history.current_version(), 3);
+        assert_eq!(history.generation(), 0);
 
         let before = state.clone();
         assert!(matches!(
@@ -685,6 +760,7 @@ mod tests {
         ));
         assert_eq!(state, before);
 
+        assert_eq!(history.generation(), 0);
         let mut redo_history = CommandHistory::new();
         let mut redo_state = initial_state();
         let first = redo_history
@@ -712,6 +788,7 @@ mod tests {
         ));
         assert_eq!(redo_state, before);
         assert_eq!(redo_history.current_version(), first);
+        assert_eq!(redo_history.generation(), 1);
     }
 
     #[test]
