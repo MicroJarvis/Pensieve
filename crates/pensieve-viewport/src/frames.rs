@@ -292,6 +292,21 @@ impl ReadFrame {
         self.slot
     }
 
+    /// Finalize a freshly acquired frame before handing it to the UI. The
+    /// exclusive borrow excludes concurrent sampling. Both passes use the
+    /// same queue, and the completion retains the image even on UI discard.
+    pub fn overlay(
+        &mut self,
+        encode: impl FnOnce(&NativeImage) -> Result<CommandBuffer, Error>,
+    ) -> Result<(), Error> {
+        let pair = self.pair.clone();
+        let command = encode(&pair.images[self.slot])?;
+        self.pair
+            .owner
+            .submit_tracked(vec![command], move || drop(pair));
+        Ok(())
+    }
+
     /// Native eframe owns submission. Keep this lease alive in the actual
     /// paint pass completion callback for each use of the registration.
     pub fn registration<T: Send + Sync + 'static>(

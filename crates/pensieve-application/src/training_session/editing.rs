@@ -37,6 +37,7 @@ pub struct EditFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditKind {
+    Select,
     Delete,
     Reorder,
 }
@@ -108,8 +109,24 @@ impl From<PointError> for EditError {
     }
 }
 
+// Share the ledger-backed table without forking the stable ID namespace.
+enum Points {
+    Owned(Box<AssetPoints>),
+    Published(std::sync::Arc<pensieve_gpu::HostPoints>),
+}
+
+impl std::ops::Deref for Points {
+    type Target = AssetPoints;
+    fn deref(&self) -> &AssetPoints {
+        match self {
+            Self::Owned(points) => points,
+            Self::Published(host) => host.points(),
+        }
+    }
+}
+
 pub struct EditWorker<A, S> {
-    points: AssetPoints,
+    points: Points,
     state: TrainingRows<A, S>,
     prepared: Option<Optimized<A, S>>,
 }
@@ -142,11 +159,14 @@ impl<A: Clone + Default, S: Clone + Default> TrainingWorker for EditWorker<A, S>
             .map_err(|e| failure(format!("invalid training state: {e:?}")))?;
         // No observer can borrow the worker during this commit. Any error
         // terminates the task and drops the unpublished worker as a unit.
-        self.points
-            .replace_parameters(self.points.version(), update.parameters)
+        let Points::Owned(points) = &mut self.points else {
+            return Err(failure("published asset is immutable".into()));
+        };
+        points
+            .replace_parameters(points.version(), update.parameters)
             .map_err(|e| failure(format!("optimizer parameters: {e:?}")))?;
         if let Some(refinement) = refinement {
-            self.points
+            points
                 .apply_refinement(&refinement)
                 .map_err(|e| failure(format!("refinement source: {e:?}")))?;
         }
@@ -178,6 +198,14 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         if points.parameters().len() != state.rows.len() {
             return Err(EditError::Rows(RowError::InvalidSource));
         }
+        Self::with_points(config, Points::Owned(Box::new(points)), state)
+    }
+
+    fn with_points(
+        config: TrainingConfig,
+        points: Points,
+        state: TrainingRows<A, S>,
+    ) -> Result<Self, EditError> {
         let worker = EditWorker {
             points,
             state,
@@ -252,7 +280,9 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     }
 
     pub fn request_training(&mut self) -> Result<(), EditError> {
-        if self.phase() != EditPhase::Observing {
+        if self.phase() != EditPhase::Observing
+            || matches!(self.worker()?.points, Points::Published(_))
+        {
             return Err(EditError::Busy);
         }
         self.queue.request_training();
@@ -338,6 +368,12 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
 
     fn snapshot(&self) -> Result<EditSnapshot, EditError> {
         let worker = self.worker()?;
+        if matches!(worker.points, Points::Published(_))
+            && let Gate::Paused(_, snapshot) | Gate::Locked(_, snapshot) = &self.gate
+        {
+            // The published host is immutable. Avoid hashing it every UI pass.
+            return Ok(snapshot.clone());
+        }
         let points = &worker.points;
         let version = points.version();
         let revision = ModelRevision(version.data);
@@ -368,6 +404,9 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     pub fn request_edit(&mut self, kind: EditKind) -> Result<PauseRequest, EditError> {
         if self.phase() != EditPhase::Observing {
             return Err(EditError::Busy);
+        }
+        if kind != EditKind::Select && matches!(self.worker()?.points, Points::Published(_)) {
+            return Err(EditError::InvalidSelection);
         }
         self.epoch = self.epoch.checked_add(1).ok_or(EditError::Exhausted)?;
         let request = PauseRequest {
@@ -521,6 +560,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             }
         }
         match lease.0.kind {
+            EditKind::Select => return Err(EditError::InvalidSelection),
             EditKind::Delete => keep.extend((0..n).filter(|&i| !selected[i])),
             EditKind::Reorder if keep.len() != n || keep.iter().copied().eq(0..n) => {
                 return Err(EditError::InvalidSelection);
@@ -539,7 +579,10 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             .ok_or(SessionError::WorkerReleased)?;
         // compact stages all scene tables before swapping them. Only
         // infallible moves follow that publication under this exclusive borrow.
-        worker.points.compact(frame.snapshot.point_version, &keep)?;
+        let Points::Owned(points) = &mut worker.points else {
+            return Err(EditError::InvalidSelection);
+        };
+        points.compact(frame.snapshot.point_version, &keep)?;
         worker.state = state;
         session.worker_revision = Some(ModelRevision(worker.points.version().data));
         self.gate = Gate::Committed(lease);
@@ -577,6 +620,24 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         self.queue.cancel_pending(Priority::Training);
         self.gate = Gate::Observing;
         Ok(())
+    }
+}
+
+impl<T> EditScheduler<T, (), ()> {
+    /// Selection-only session on a published asset. Unit rows are zero-sized.
+    pub fn published(host: std::sync::Arc<pensieve_gpu::HostPoints>) -> Result<Self, EditError> {
+        let state = TrainingRows {
+            rows: vec![Default::default(); host.points().parameters().len()],
+            optimizer_generation: 0,
+            statistics_generation: 0,
+        };
+        Self::with_points(TrainingConfig::default(), Points::Published(host), state)
+    }
+}
+
+impl EditFrame {
+    pub fn rendered_camera(&self) -> Option<u64> {
+        self.camera
     }
 }
 

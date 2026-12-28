@@ -98,6 +98,30 @@ impl BrushViewer {
         })
     }
 
+    /// Only use this camera after the corresponding DoubleBuffer read lease
+    /// is ready. An evaluated preview does not match the host point table.
+    pub fn render_pickable(
+        &self,
+        gpu: &Gpu,
+        frames: &mut DoubleBuffer,
+        id: u64,
+        request: ModelRequest,
+    ) -> Result<pensieve_scene::camera::Camera, Failure> {
+        let asset = request.asset().ok_or("hidden asset")?;
+        if request.evaluated().is_some() {
+            return Err("selection requires the original point table".into());
+        }
+        let mut camera = None;
+        frames.render(gpu, request.size(), id, |image| {
+            gpu.encode_asset(asset, |model: &Model| {
+                let (command, scene) = model.encode(&self.device, request, image, gpu)?;
+                camera = Some(scene);
+                Ok(command)
+            })
+        })?;
+        camera.ok_or_else(|| "missing viewport camera".into())
+    }
+
     fn encode(
         &self,
         gpu: &Gpu,
@@ -128,12 +152,12 @@ impl BrushViewer {
                             0,
                             fields.map(brush_cube::bytemuck::cast_slice),
                         )?;
-                        let command = preview.encode(&self.device, request, image, gpu)?;
+                        let (command, _) = preview.encode(&self.device, request, image, gpu)?;
                         command.on_submitted_work_done(move || drop((preview, charge)));
                         return Ok(command);
                     }
                 }
-                model.encode(&self.device, request, image, gpu)
+                Ok(model.encode(&self.device, request, image, gpu)?.0)
             })
         } else {
             draw(image, None)
@@ -310,7 +334,7 @@ impl Model {
         request: ModelRequest,
         image: &NativeImage,
         gpu: &Gpu,
-    ) -> Result<CommandBuffer, Failure> {
+    ) -> Result<(CommandBuffer, pensieve_scene::camera::Camera), Failure> {
         let order = self.order.get().ok_or("unfinished asset")?;
         let size = UVec2::from(request.size());
         let scene = request.camera(order.min, order.max)?;
@@ -336,7 +360,7 @@ impl Model {
             let mut ids = Vec::with_capacity(self.n);
             ids.extend((0..self.n as u32).filter(|&i| scene.clip.ndc_depth(depth(i)).is_some()));
             if ids.is_empty() {
-                return draw(image, None);
+                return Ok((draw(image, None)?, scene));
             }
             ids.sort_unstable_by(|&a, &b| draw_order((depth(a), a), (depth(b), b)));
             let charge = Gpu::global_ledger()
@@ -366,7 +390,7 @@ impl Model {
             Some((binding(lease.resource(), 0, 36 * u64::from(n))?, visible)),
         )?;
         command.on_submitted_work_done(move || drop((lease, charge)));
-        Ok(command)
+        Ok((command, scene))
     }
 
     // Shared by the viewer and edit picking. Only the index order and
