@@ -11,6 +11,7 @@ pub struct LockedInstance<'a> {
     input: PickInstance<'a>,
     frame: &'a EditFrame,
     evaluated: Option<Arc<EvaluatedScene>>,
+    published: bool,
 }
 
 impl LockedInstance<'_> {
@@ -22,6 +23,22 @@ impl LockedInstance<'_> {
         }
         self.evaluated = Some(scene);
         Ok(self)
+    }
+
+    /// Recheck the GPU asset identity for a selection-only published session.
+    /// A CPU lease can outlive GPU retirement or replacement, so publication
+    /// must be rejected before any allocation or queue write.
+    pub fn validate_publication(&self, gpu: &Gpu) -> Result<(), EditError> {
+        if self.published {
+            let host = gpu
+                .asset_store()
+                .get(self.input.version.asset)
+                .ok_or(EditError::StaleFrame)?;
+            if !std::ptr::eq(host.points(), self.input.points) {
+                return Err(EditError::SnapshotChanged);
+            }
+        }
+        Ok(())
     }
 
     pub fn evaluated(&self) -> Option<&EvaluatedScene> {
@@ -47,6 +64,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         node: SceneNodeId,
     ) -> Result<LockedInstance<'a>, EditError> {
         self.validate_result(lease, frame)?;
+        let published = self.is_published()?;
         Ok(LockedInstance {
             input: PickInstance {
                 node,
@@ -55,6 +73,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             },
             frame,
             evaluated: None,
+            published,
         })
     }
 }

@@ -8,6 +8,7 @@ pub use pensieve_gpu::selection::Operation;
 use pensieve_gpu::{
     Gpu,
     color_select::{self, ColorSelectQuery, ColorSelection},
+    opacity_select::{self, OpacitySelectQuery, OpacitySelection},
     selection::{self, Bitmap, Layer},
 };
 use pensieve_scene::{
@@ -186,6 +187,63 @@ impl SelectionSet {
             })
             .collect();
         let selection = color_select::select_gpu(gpu, parameters, &visible, query)?;
+        let mut ids = Ids::new();
+        for row in 0..parameters.len() {
+            if selection
+                .words()
+                .get(row / 32)
+                .is_some_and(|word| word & (1 << (row % 32)) != 0)
+            {
+                ids.insert(
+                    input
+                        .points
+                        .point_at(input.version, row)
+                        .map_err(EditError::Points)?
+                        .id,
+                );
+            }
+        }
+        let ids = combine(&entry.ids, op, ids);
+        let next = stage(
+            gpu,
+            source,
+            Some(&entry.bitmap),
+            op,
+            selection.words().to_vec(),
+            ids,
+        )?;
+        self.instances.insert(input.node, next);
+        Ok(selection)
+    }
+
+    /// Select visible points by the sigmoid of their raw opacity logits, then
+    /// publish through the existing bitmap operation contract. The interval is
+    /// closed at both endpoints and evaluated visibility is part of the query
+    /// domain.
+    pub fn apply_opacity_select(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        query: OpacitySelectQuery,
+        op: Operation,
+    ) -> Result<OpacitySelection, Failure> {
+        opacity_select::validate(query)?;
+        let entry = self.current(source)?;
+        source.validate_publication(gpu)?;
+        let input = source.input();
+        let evaluated = source.evaluated();
+        if evaluated.is_some_and(|scene| !scene.matches_source(input.points)) {
+            return Err(EditError::StaleFrame.into());
+        }
+        let parameters =
+            evaluated.map_or_else(|| input.points.parameters(), |scene| scene.parameters());
+        let visible: Vec<bool> = (0..parameters.len())
+            .map(|row| {
+                input.points.masks().get(Mask::Visibility, row) == Ok(true)
+                    && evaluated.is_none_or(|scene| scene.is_visible(row))
+            })
+            .collect();
+        let selection = opacity_select::select_gpu(gpu, parameters, &visible, query)?;
         let mut ids = Ids::new();
         for row in 0..parameters.len() {
             if selection
