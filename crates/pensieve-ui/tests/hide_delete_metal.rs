@@ -14,15 +14,16 @@ use pensieve_editor::{
 };
 use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{AssetError, Gpu, Source};
-use pensieve_scene::{
-    AssetId, EditMasks, Mask, PointError, PointRef, SceneNodeId, StablePointId,
-    camera::{Camera, ClipPlanes, Intrinsics, Pose},
-};
+use pensieve_scene::{AssetId, EditMasks, Mask, PointError, PointRef, SceneNodeId, StablePointId};
 use pensieve_viewport::{
-    ModelRequest, NativeImage,
+    ModelRequest,
     picking::{PickPoint, PickQuery, PickingMode, select},
 };
 use std::sync::Arc;
+
+#[path = "support/modifier.rs"]
+mod support;
+use support::{HEIGHT, WIDTH, bytes, camera, highlights};
 
 const ASSET: AssetId = AssetId(154);
 const A: SceneNodeId = SceneNodeId(0x1_0000_0001);
@@ -31,24 +32,9 @@ const SHIFT: ModifierId = ModifierId(1);
 const CROP: ModifierId = ModifierId(2);
 const SKY: ModifierId = ModifierId(3);
 const GROUND: ModifierId = ModifierId(4);
-const WIDTH: usize = 256;
-const HEIGHT: usize = 192;
 const N: usize = 12 + 4096;
 const SELECTED: [u64; 8] = [1, 3, 4, 5, 6, 9, 10, 12];
 const ORIGINAL: &[u64] = &[1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12];
-
-fn camera() -> Camera {
-    Camera {
-        pose: Pose::from_colmap([1., 0., 0., 0.], [0.; 3].into()).unwrap(),
-        clip: ClipPlanes::new(0.1, 10.).unwrap(),
-        intrinsics: Intrinsics::from_colmap(
-            [WIDTH as u32, HEIGHT as u32].into(),
-            "PINHOLE",
-            &[128., 128., 128.5, 96.5],
-        )
-        .unwrap(),
-    }
-}
 
 // Twelve isolated 64 x 64 cells. The remaining rows span 128 more bitmap
 // words beyond the far plane, so the full visibility oracle also tests IDs
@@ -70,16 +56,6 @@ fn grid(count: usize, dx: f32) -> PackedGaussians {
     PackedGaussians::from_parts(count, 1, rows, sh, opacity).unwrap()
 }
 
-fn bytes(model: &PackedGaussians) -> Vec<u8> {
-    model
-        .transforms()
-        .iter()
-        .chain(model.sh())
-        .chain(model.opacity_logits())
-        .flat_map(|v| v.to_ne_bytes())
-        .collect()
-}
-
 fn reference(gpu: &Gpu, brush: &BrushViewer, id: AssetId, dx: f32) -> Vec<u8> {
     let store = brush.assets(gpu);
     let mut upload = store.begin(id, 12, 1, 12).unwrap();
@@ -90,47 +66,6 @@ fn reference(gpu: &Gpu, brush: &BrushViewer, id: AssetId, dx: f32) -> Vec<u8> {
         .unwrap();
     gpu.release_asset(id).unwrap();
     rgb
-}
-
-// Only the #141 overlay is drawn. A fresh texture has transparent black
-// contents, so an unselected visible center must stay transparent.
-fn highlights(gpu: &Gpu, set: &SelectionSet, locked: &LockedInstance<'_>) -> Vec<u8> {
-    let image = NativeImage::export(gpu, WIDTH as u32, HEIGHT as u32).unwrap();
-    let markers = set
-        .render(gpu, &image, camera(), &[(locked, Default::default())], true)
-        .unwrap();
-    let h = gpu.handles();
-    let buffer = gpu
-        .create_buffer(&wgpu::BufferDescriptor {
-            label: Some("#154 highlights"),
-            size: (WIDTH * HEIGHT * 4) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-        .unwrap();
-    let raw = buffer.resource();
-    let mut copy = h.device().create_command_encoder(&Default::default());
-    let texture = image.view().texture();
-    copy.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: raw,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some((WIDTH * 4) as u32),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
-    let sub = h.queue().submit([markers, copy.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    raw.map_async(wgpu::MapMode::Read, .., move |r| tx.send(r).unwrap());
-    h.wait(Some(sub)).unwrap();
-    rx.try_recv().unwrap().unwrap();
-    let bytes = raw.get_mapped_range(..).unwrap().to_vec();
-    raw.unmap();
-    bytes
 }
 
 fn query(id: u64, moved: bool) -> PickQuery {

@@ -3,8 +3,10 @@
 //! `AssetPoints` supplied to it.
 
 mod crop;
+pub mod outlier;
 mod transform;
 pub use crop::{CropKeep, CropShape, CropVolume};
+pub use outlier::OutlierQuery;
 pub use transform::Transform;
 
 use crate::{AssetPoints, EvaluatedScene, Mask, PointSnapshot, PointVersion, StablePointId};
@@ -93,6 +95,8 @@ pub enum Modifier {
     },
     Transform(Transform),
     Crop(CropVolume),
+    /// Hide in-scope outliers using all visible rows entering this node.
+    NoiseRemoval(OutlierQuery),
     /// Hide the points selected by the node scope while preserving the source.
     Hide,
     /// Logically delete the points selected by the node scope while preserving the source.
@@ -111,6 +115,12 @@ impl Modifier {
         Ok(value)
     }
 
+    pub fn noise_removal(radius: f32, min_neighbors: f32) -> Result<Self, ModifierError> {
+        let value = Self::NoiseRemoval(OutlierQuery::new(radius, min_neighbors));
+        value.validate()?;
+        Ok(value)
+    }
+
     pub fn hide() -> Self {
         Self::Hide
     }
@@ -123,6 +133,9 @@ impl Modifier {
         match self {
             Self::Transform(value) => value.validate(),
             Self::Crop(value) => value.validate(),
+            Self::NoiseRemoval(query) => {
+                outlier::validate(*query).map_err(ModifierError::NoiseRemoval)
+            }
             Self::Translate { offset } if offset.iter().all(|v| v.is_finite()) => Ok(()),
             Self::Scale { factor }
                 if factor
@@ -158,7 +171,7 @@ impl Modifier {
                     *dst += scale.ln();
                 }
             }
-            Self::Hide | Self::LogicalDelete => {
+            Self::Hide | Self::LogicalDelete | Self::NoiseRemoval(_) => {
                 unreachable!("visibility modifier only writes visibility")
             }
         }
@@ -215,6 +228,7 @@ pub enum ModifierError {
     NonFiniteParameter,
     InvalidScale,
     InvalidVolume,
+    NoiseRemoval(outlier::OutlierError),
     InvalidTranslation,
     InvalidRotation,
     InvalidRotationMatrix,
@@ -264,6 +278,25 @@ impl Prefix {
                     visible
                 };
                 output.push(keep);
+            }
+            self.visibility = Some(output.into());
+        } else if let Modifier::NoiseRemoval(query) = node.modifier {
+            let visibility = ModifierScope::Mask(ModifierMask::Visibility);
+            let mut output = (0..input.len())
+                .map(|row| visibility.includes(source, row, mask))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Freeze the entire neighborhood before changing any visibility.
+            // Scope gates writes only, so outside points can support a neighbor.
+            if query.min_neighbors > 0. {
+                let hits = outlier::outlier_words(input, &output, source.ids(), query, |_| {})
+                    .map_err(ModifierError::NoiseRemoval)?;
+                for (row, visible) in output.iter_mut().enumerate() {
+                    if hits[row / 32] & (1 << (row % 32)) != 0
+                        && node.scope.includes(source, row, mask)?
+                    {
+                        *visible = false;
+                    }
+                }
             }
             self.visibility = Some(output.into());
         } else if matches!(node.modifier, Modifier::Hide | Modifier::LogicalDelete) {

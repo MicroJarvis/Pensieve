@@ -475,3 +475,5 @@ fn hide_delete_large_overlapping_ids_preserve_locked_publication() {
     ));
     assert_eq!(restored.ids(), snapshot.ids());
 }
+
+mod noise_removal;

@@ -1,7 +1,11 @@
 //! Editing commands, selections and non-destructive modifiers.
 
 pub mod command_history;
+pub mod outlier;
 pub mod selection;
+
+pub use outlier::{NeighborhoodStat, OutlierError, OutlierQuery, OutlierReplay, OutlierSelection};
+pub use selection::{Operation, SelectionSet};
 
 pub use command_history::{
     EditCommandError, EditCommandHistory, EditCommandState, EditCommandTarget, TransformAdjustment,

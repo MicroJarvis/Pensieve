@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 pensieve-application = { path = "../pensieve-application" }
+pensieve-engine.workspace = true
 pensieve-gpu.workspace = true
 wgpu.workspace = true
 pensieve-scene = { path = "../pensieve-scene" }
@@ -13,7 +14,6 @@ pensieve-viewport = { path = "../pensieve-viewport" }
 
 [dev-dependencies]
 pensieve-core.workspace = true
-pensieve-engine.workspace = true
 pollster.workspace = true
 wgpu = { workspace = true, features = ["metal"] }
 
