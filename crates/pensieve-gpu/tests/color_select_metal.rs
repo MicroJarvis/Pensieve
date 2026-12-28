@@ -184,7 +184,11 @@ fn color_select_gpu_matches_cpu_and_replays() {
     drop(subtract);
     drop(union);
     drop(selected);
+    gpu.handles().wait(None).unwrap();
+    let host = gpu.asset_store().cpu_ledger().snapshot();
+    assert_eq!((host.active, host.reserved), (0, 0));
     drop(gpu);
     let after = pensieve_gpu::Gpu::global_ledger().unwrap().snapshot();
     assert_eq!((after.active, after.reserved), (0, 0));
+    eprintln!("color select GPU active=0 reserved=0 host_active=0 host_reserved=0");
 }

@@ -101,7 +101,7 @@ fn gizmo_metal() {
         return;
     }
     let (h, ui, gpu) = setup();
-    let (brush, _preview) = BrushViewer::attach(&gpu).unwrap();
+    let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
     let store = brush.assets(&gpu);
     let assets = [AssetId(152), AssetId(153)];
     let mut packed = PackedGaussians::from_parts(
@@ -251,6 +251,11 @@ fn gizmo_metal() {
     assert_eq!(baseline[0], baseline[1]);
     assert_ne!(baseline[0], baseline[2]);
     frames.close();
+    drop((frames, preview, hosts));
     finish(&h);
+    for asset in assets {
+        gpu.release_asset(asset).unwrap();
+    }
+    check_release(&gpu);
     eprintln!("transform Metal PASS frames={id}");
 }

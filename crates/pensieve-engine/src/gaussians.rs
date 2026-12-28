@@ -90,6 +90,11 @@ impl PackedGaussians {
         &self.sh
     }
 
+    /// Mutable `[N, K, 3]` storage on an exclusively owned model.
+    pub fn sh_mut(&mut self) -> &mut [f32] {
+        &mut self.sh
+    }
+
     /// `[N]`, before sigmoid.
     pub fn opacity_logits(&self) -> &[f32] {
         &self.opacity_logits

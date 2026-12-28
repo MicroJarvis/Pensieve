@@ -39,7 +39,7 @@ fn evaluated_viewport() {
         return;
     }
     let (h, ui, gpu) = setup();
-    let (brush, _preview) = BrushViewer::attach(&gpu).unwrap();
+    let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
     let asset = AssetId(151);
     let packed = PackedGaussians::from_parts(
         2,
@@ -170,8 +170,21 @@ fn evaluated_viewport() {
     assert_eq!(err.to_string(), "evaluated scene source is stale");
     assert!(frames.ready().is_none());
     frames.close();
+    drop((frames, preview, host));
     finish(&h);
+    gpu.release_asset(asset).unwrap();
+    check_release(&gpu);
     eprintln!("modifier Metal PASS stale=rejected");
+}
+
+fn check_release(gpu: &Gpu) {
+    let host = gpu.asset_store().cpu_ledger().snapshot();
+    let device = gpu.ledger().snapshot();
+    assert_eq!(
+        (device.active, device.reserved, host.active, host.reserved),
+        (0, 0, 0, 0)
+    );
+    eprintln!("modifier GPU active=0 reserved=0 host_active=0 host_reserved=0");
 }
 
 mod crop;

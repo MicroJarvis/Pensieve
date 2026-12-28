@@ -2,9 +2,11 @@
 //! snapshots. The evaluator owns no source asset memory and never mutates the
 //! `AssetPoints` supplied to it.
 
+mod color;
 mod crop;
 pub mod outlier;
 mod transform;
+pub use color::ColorCorrection;
 pub use crop::{CropKeep, CropShape, CropVolume};
 pub use outlier::OutlierQuery;
 pub use transform::Transform;
@@ -101,6 +103,8 @@ pub enum Modifier {
     Hide,
     /// Logically delete the points selected by the node scope while preserving the source.
     LogicalDelete,
+    /// Replace only scoped SH coefficients, preserving geometry and visibility.
+    ColorCorrection(ColorCorrection),
 }
 
 impl Modifier {
@@ -131,6 +135,7 @@ impl Modifier {
 
     pub fn validate(&self) -> Result<(), ModifierError> {
         match self {
+            Self::ColorCorrection(value) => value.validate(),
             Self::Transform(value) => value.validate(),
             Self::Crop(value) => value.validate(),
             Self::NoiseRemoval(query) => {
@@ -157,6 +162,7 @@ impl Modifier {
             .ok_or(ModifierError::InvalidIndex(row))?;
         match self {
             Self::Transform(value) => value.apply(transform)?,
+            Self::ColorCorrection(_) => unreachable!("color correction only writes SH"),
             Self::Crop(_) => unreachable!("crop only writes visibility"),
             Self::Translate { offset } => {
                 for (dst, delta) in transform[..3].iter_mut().zip(offset) {
@@ -228,6 +234,7 @@ pub enum ModifierError {
     NonFiniteParameter,
     InvalidScale,
     InvalidVolume,
+    InvalidColorCorrection,
     NoiseRemoval(outlier::OutlierError),
     InvalidTranslation,
     InvalidRotation,
@@ -257,7 +264,20 @@ impl Prefix {
         node.validate(source)?;
         let input = self.parameters.as_deref().unwrap_or(&source.parameters);
         let mask = self.visibility.as_deref();
-        if let Modifier::Crop(volume) = node.modifier {
+        if let Modifier::ColorCorrection(color) = node.modifier {
+            if color.is_identity() {
+                return Ok(());
+            }
+            let correct = color.prepare();
+            let mut output = input.clone();
+            let rows = output.sh_mut().chunks_exact_mut(input.sh_count() * 3);
+            for (row, sh) in rows.enumerate() {
+                if node.scope.includes(source, row, mask)? {
+                    correct(sh)?;
+                }
+            }
+            self.parameters = Some(Arc::new(output));
+        } else if let Modifier::Crop(volume) = node.modifier {
             let keeps = volume.predicate();
             let mut output = Vec::with_capacity(input.len());
             for (row, values) in input.transforms().as_chunks::<10>().0.iter().enumerate() {

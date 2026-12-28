@@ -81,6 +81,15 @@ impl SelectionSet {
         Ok(&self.current(source)?.ids)
     }
 
+    /// Freeze this instance's current selection (including color-query hits)
+    /// for deterministic modifier replay after the live selection changes.
+    pub fn modifier_scope(
+        &self,
+        source: &LockedInstance<'_>,
+    ) -> Result<crate::ModifierScope, EditError> {
+        Ok(crate::ModifierScope::Ids(self.selected(source)?.clone()))
+    }
+
     pub fn outlier_stats(&self, node: SceneNodeId) -> Option<&[NeighborhoodStat]> {
         self.instances
             .get(&node)
