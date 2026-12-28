@@ -5827,11 +5827,18 @@ version = "0.1.0"
 dependencies = [
  "image",
  "pensieve-application",
+ "pensieve-brush",
  "pensieve-core",
+ "pensieve-editor",
  "pensieve-engine",
+ "pensieve-gpu",
  "pensieve-io",
+ "pensieve-scene",
+ "pensieve-studio",
+ "pollster 1.0.1",
  "serde_json",
  "tempfile",
+ "wgpu",
 ]
 
 [[package]]
@@ -5851,6 +5858,9 @@ dependencies = [
  "pensieve-scene",
  "pensieve-viewport",
  "pollster 1.0.1",
+ "serde",
+ "serde_json",
+ "sha2",
  "wgpu",
 ]
 
@@ -5931,13 +5941,16 @@ dependencies = [
  "pensieve-application",
  "pensieve-brush",
  "pensieve-core",
+ "pensieve-editor",
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-io",
+ "pensieve-scene",
  "pensieve-ui",
  "pensieve-viewport",
  "pollster 1.0.1",
  "serde_json",
+ "tempfile",
  "winit",
 ]
 
@@ -5956,6 +5969,7 @@ dependencies = [
  "pensieve-scene",
  "pensieve-viewport",
  "pollster 1.0.1",
+ "serde_json",
  "wgpu",
 ]
 

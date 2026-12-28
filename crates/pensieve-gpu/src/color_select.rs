@@ -288,6 +288,27 @@ fn eval_color(
     })
 }
 
+/// Display a projected centre using the same SH convention as color selection.
+pub fn preview_srgb(model: &PackedGaussians, row: usize, camera: [f32; 3]) -> Option<[f32; 3]> {
+    let t = model.transforms().as_chunks::<10>().0.get(row)?;
+    let degree = match model.sh_count() {
+        1 => 0,
+        4 => 1,
+        9 => 2,
+        16 | 25 => 3,
+        _ => return None,
+    };
+    Some(eval_color(
+        model.sh(),
+        row,
+        model.sh_count(),
+        degree,
+        [t[0], t[1], t[2]],
+        camera,
+        ColorSpace::Srgb,
+    ))
+}
+
 fn query_words(
     parameters: &PackedGaussians,
     visible: &[bool],

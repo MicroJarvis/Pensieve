@@ -173,6 +173,10 @@ impl<'a> RunStore<'a> {
         })
     }
 
+    pub fn resources(&self) -> (&Path, &Gpu, &BrushViewer) {
+        (&self.root, self.gpu, self.brush)
+    }
+
     pub fn path(&self, id: TrainingRunId) -> PathBuf {
         self.root.join(format!("run-{}", id.0))
     }
@@ -399,7 +403,12 @@ fn mapping_digest(rows: &[usize], ids: &[pensieve_scene::StablePointId]) -> Resu
     Ok(sha(&serde_json::to_vec(&(rows, ids))?))
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    /// Borrow the same catalog and device that own this resident trainer.
+    pub fn store(&self) -> &RunStore<'a> {
+        self.store
+    }
+
     pub fn record(&self) -> &Record {
         &self.record
     }
@@ -429,6 +438,12 @@ impl Run<'_> {
             return Err("run changed".into());
         }
         Ok(self.store.path(id))
+    }
+
+    /// Fingerprint the resident parameters, optimizer and statistics without publishing a file.
+    pub fn checkpoint_sha256(&self) -> Result<String, Error> {
+        let state = self.trainer.checkpoint().map_err(training_error)?;
+        Ok(sha(&checkpoint::encode(&self.record, &state)?))
     }
 
     pub fn save(&self) -> Result<String, Error> {
@@ -503,14 +518,43 @@ impl<'a> RunEdit<'a> {
     pub fn scheduler(&self) -> &EditScheduler<(), (), ()> {
         &self.scheduler
     }
-    pub fn lock(&mut self) -> Result<(EditLease, EditFrame), Error> {
+    pub fn pause(&mut self) -> Result<crate::editing::PauseRequest, Error> {
         let request = self.scheduler.request_edit(EditKind::Select)?;
-        self.scheduler.confirm_pause(request)?;
+        if let Err(error) = self.scheduler.confirm_pause(request) {
+            self.scheduler.cancel_request(request)?;
+            return Err(error.into());
+        }
+        Ok(request)
+    }
+    pub fn cancel_pause(&mut self, request: crate::editing::PauseRequest) -> Result<(), Error> {
+        Ok(self.scheduler.cancel_request(request)?)
+    }
+    pub fn acquire(
+        &mut self,
+        request: crate::editing::PauseRequest,
+    ) -> Result<(EditLease, EditFrame), Error> {
         let lease = self.scheduler.acquire(request)?;
-        Ok((lease, self.scheduler.preview()?))
+        match self.scheduler.preview() {
+            Ok(frame) => Ok((lease, frame)),
+            Err(error) => {
+                self.scheduler.release(lease)?;
+                Err(error.into())
+            }
+        }
+    }
+    pub fn lock(&mut self) -> Result<(EditLease, EditFrame), Error> {
+        let request = self.pause()?;
+        self.acquire(request)
     }
     pub fn preview(&mut self) -> Result<EditFrame, Error> {
         Ok(self.scheduler.preview()?)
+    }
+    pub fn unlock_completed(
+        &mut self,
+        lease: EditLease,
+        frame: &EditFrame,
+    ) -> Result<crate::editing::PauseRequest, Error> {
+        Ok(self.scheduler.unlock_completed(lease, frame)?)
     }
     pub fn release(&mut self, lease: EditLease) -> Result<(), Error> {
         Ok(self.scheduler.release(lease)?)

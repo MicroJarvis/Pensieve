@@ -38,6 +38,7 @@ pub enum DeltaOperation {
     Reorder,
     SetStackEnabled,
     SortDefault,
+    Selection,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -305,6 +306,7 @@ impl SpatialDelta {
             DeltaOperation::Reorder => 6,
             DeltaOperation::SetStackEnabled => 7,
             DeltaOperation::SortDefault => 8,
+            DeltaOperation::Selection => 9,
         });
         push_opt_u64(&mut out, self.modifier.map(|id| id.0));
         push_opt_usize(&mut out, self.before_index);

@@ -365,6 +365,44 @@ impl EditCommandHistory {
         })
     }
 
+    /// Reissue the bitmap under a fresh lease on the same session and snapshot.
+    pub fn relock(
+        &mut self,
+        scheduler: &EditScheduler<(), (), ()>,
+        lease: EditLease,
+        frame: &EditFrame,
+        gpu: &Gpu,
+    ) -> Result<(), EditCommandError> {
+        let source = self.validate_target(scheduler, lease, frame, self.target)?;
+        self.selection =
+            Self::stage_selection(&self.selection, gpu, &source, &self.state.selected)?;
+        self.bound_lease = lease;
+        Ok(())
+    }
+
+    /// Only stable ID differences survive in the reversible command.
+    pub fn execute_selection(
+        &mut self,
+        scheduler: &EditScheduler<(), (), ()>,
+        lease: EditLease,
+        frame: &EditFrame,
+        gpu: &Gpu,
+        staged: &SelectionSet,
+    ) -> Result<u64, EditCommandError> {
+        let source = self.validate_target(scheduler, lease, frame, self.target)?;
+        let mut after = self.state.clone();
+        after.selected = staged.selected(&source)?.clone();
+        let delta = Self::make_delta(
+            self.target,
+            DeltaOperation::Selection,
+            None,
+            &self.state.modifiers,
+            &after.modifiers,
+            &source,
+        )?;
+        self.execute_state(after, gpu, None, "selection", delta, &source)
+    }
+
     pub fn target(&self) -> EditCommandTarget {
         self.target
     }
@@ -1193,6 +1231,7 @@ fn apply_delta(
                 }
             }
         }
+        DeltaOperation::Selection => {}
         DeltaOperation::SetStackEnabled => {
             state
                 .modifiers

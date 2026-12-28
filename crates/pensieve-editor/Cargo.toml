@@ -13,10 +13,14 @@ pensieve-scene = { path = "../pensieve-scene" }
 pensieve-viewport = { path = "../pensieve-viewport" }
 glam.workspace = true
 
-[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
 pensieve-brush.workspace = true
 pensieve-core.workspace = true
 pollster.workspace = true
+
+[dev-dependencies]
 wgpu = { workspace = true, features = ["metal"] }
 
 [lints]

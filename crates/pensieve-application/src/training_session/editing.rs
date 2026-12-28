@@ -655,6 +655,28 @@ impl EditFrame {
 }
 
 impl EditScheduler<(), (), ()> {
+    /// Relinquish the lease but keep the completed checkpoint pinned. A
+    /// normal release on the last step would dispose of the session, and
+    /// with it the identity that makes the existing history safe to reuse.
+    pub(crate) fn unlock_completed(
+        &mut self,
+        lease: EditLease,
+        frame: &EditFrame,
+    ) -> Result<PauseRequest, EditError> {
+        self.validate_result(lease, frame)?;
+        if self.session().completed_steps() != self.session().config().max_steps {
+            return Err(EditError::Busy);
+        }
+        self.epoch = self.epoch.checked_add(1).ok_or(EditError::Exhausted)?;
+        let request = PauseRequest {
+            epoch: self.epoch,
+            ..lease.0
+        };
+        self.queue.request_edit(request.epoch);
+        self.gate = Gate::Paused(request, frame.snapshot.clone());
+        Ok(request)
+    }
+
     /// A read-only edit projection of a committed fixed-topology GPU run.
     /// The caller pins the actual optimizer and statistics for its lifetime.
     pub(crate) fn checkpoint_view(

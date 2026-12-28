@@ -128,14 +128,26 @@ impl BrushViewer {
         instance: PickInstance<'_>,
         mode: PickingMode,
     ) -> Result<Vec<PointRef>, Failure> {
-        let model = instance.points.parameters();
+        self.pick_rectangle_evaluated(gpu, camera, rect, instance, None, mode)
+    }
+
+    pub fn pick_rectangle_evaluated(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        rect: PixelRect,
+        instance: PickInstance<'_>,
+        scene: Option<&EvaluatedScene>,
+        mode: PickingMode,
+    ) -> Result<Vec<PointRef>, Failure> {
+        let model = scene.map_or_else(|| instance.points.parameters(), |s| s.parameters());
         let store = gpu.asset_store();
         let _host = store.cpu_ledger().reserve(
             (model.len() as u64)
                 .checked_mul(160)
                 .ok_or("rectangle size overflow")?,
         )?;
-        let mut points = instance.rectangle_points(camera, rect)?;
+        let mut points = instance.rectangle_points_evaluated(camera, rect, scene)?;
         let point_ref = |id| PointRef {
             version: instance.version,
             id,

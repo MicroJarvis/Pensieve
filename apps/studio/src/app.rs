@@ -91,6 +91,7 @@ pub(crate) struct Studio {
     save_sog_as: String,
     sog_version: u32,
     export_status: Option<String>,
+    editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
@@ -143,6 +144,7 @@ impl Studio {
             save_sog_as: String::new(),
             sog_version: 3,
             export_status: None,
+            editor: None,
             training: None,
             controls: Default::default(),
             active: None,
@@ -229,7 +231,7 @@ impl Studio {
             ),
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
-                if ui.available_width() > 480. {
+                if ui.available_width() > 580. {
                     ui.label("Drop a 3DGS PLY, SOG, or photo folder");
                 }
                 if ui
@@ -244,6 +246,10 @@ impl Studio {
                     .clicked()
                 {
                     self.inspection = Some(Default::default());
+                }
+                if ui.add_enabled(!busy, egui::Link::new("Edit Run")).clicked() {
+                    self.editor = Some(Default::default());
+                    ui.ctx().request_repaint();
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Training")).clicked() {
                     self.training = Some(Default::default());
@@ -419,6 +425,15 @@ impl eframe::App for Studio {
             self.sampled = None;
             self.sampled_request = None;
             self.sampled_training = None;
+        }
+        if let Some(mut editor) = self.editor.take() {
+            self.suspend_selection();
+            self.controls.cancel();
+            self.viewport.suspend();
+            if editor.show(ui, self.viewer.share_gpu(), &self.brush) {
+                self.editor = Some(editor);
+            }
+            return;
         }
         if self.photos.is_some() || self.training.is_some() || self.inspection.is_some() {
             self.suspend_selection();
@@ -833,11 +848,16 @@ impl Viewport {
                 self.id = sequence;
                 return Err(error);
             }
-            let previous = self
-                .shown
-                .take()
-                .zip(self.shown_request.take())
-                .filter(|(_, previous_request)| *previous_request == request);
+            let previous =
+                self.shown
+                    .take()
+                    .zip(self.shown_request.take())
+                    .filter(|(_, previous)| {
+                        *previous == request
+                            || (!previous.uses_authored_camera()
+                                && previous.clone().with_navigation(request.navigation())
+                                    == request)
+                    });
             self.last = Some(pose);
             self.last_id = Some(sequence);
             self.id = sequence;

@@ -4,10 +4,16 @@ mod app;
 
 pub fn run() -> eframe::Result {
     let source = pollster::block_on(pensieve_gpu::Source::request(
-        eframe::wgpu::Backends::PRIMARY,
+        if cfg!(target_os = "macos") {
+            eframe::wgpu::Backends::METAL
+        } else {
+            eframe::wgpu::Backends::PRIMARY
+        },
     ))
     .map_err(|err| eframe::Error::AppCreation(err.into()))?;
     let owner =
         pollster::block_on(source.open()).map_err(|err| eframe::Error::AppCreation(err.into()))?;
     app::launch(Default::default(), owner, std::convert::identity)
 }
+pub mod editor;
+extern crate self as pensieve_studio;

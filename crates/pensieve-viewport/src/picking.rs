@@ -177,6 +177,15 @@ impl PickInstance<'_> {
         camera: Camera,
         rect: PixelRect,
     ) -> Result<Vec<RectanglePoint>, &'static str> {
+        self.rectangle_points_evaluated(camera, rect, None)
+    }
+
+    pub fn rectangle_points_evaluated(
+        self,
+        camera: Camera,
+        rect: PixelRect,
+        scene: Option<&EvaluatedScene>,
+    ) -> Result<Vec<RectanglePoint>, &'static str> {
         let size = camera.intrinsics.size().to_array();
         if self.version != self.points.version()
             || rect.is_empty()
@@ -188,43 +197,15 @@ impl PickInstance<'_> {
         {
             return Err("stale point table or invalid rectangle");
         }
-        let mut points = Vec::new();
         let end = rect.end();
-        for (row, t) in self
-            .points
-            .parameters()
-            .transforms()
-            .as_chunks::<10>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            if !self
-                .points
-                .masks()
-                .get(Mask::Visibility, row)
-                .map_err(|_| "invalid visibility mask")?
-            {
-                continue;
-            }
-            let world = DVec3::new(t[0].into(), t[1].into(), t[2].into());
-            let Ok(projected) = Frustum(camera).project(world) else {
-                continue;
-            };
-            let pixel = projected.pixel.floor().as_uvec2().to_array();
-            if (0..2).all(|i| (rect.origin[i]..end[i]).contains(&pixel[i])) {
-                points.push(RectanglePoint {
-                    pixel,
-                    depth: projected.camera.z as f32,
-                    id: self
-                        .points
-                        .point_at(self.version, row)
-                        .map_err(|_| "invalid rectangle row")?
-                        .id,
-                    row,
-                });
-            }
-        }
+        let mut points =
+            self.project_centers(camera, scene, |projected, row, id| RectanglePoint {
+                pixel: projected.pixel.floor().as_uvec2().to_array(),
+                depth: projected.camera.z as f32,
+                id,
+                row,
+            })?;
+        points.retain(|p| (0..2).all(|i| (rect.origin[i]..end[i]).contains(&p.pixel[i])));
         Ok(points)
     }
 

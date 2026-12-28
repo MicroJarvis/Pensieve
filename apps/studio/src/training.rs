@@ -367,6 +367,7 @@ impl Workspace {
         brush: &BrushViewer,
     ) -> Result<Option<(egui::Rect, egui::TextureId, Image)>, ()> {
         let mut status = RunState::Configured;
+        let mut session_id = None;
         let mut pending = false;
         let mut error = self.error.clone();
         if let Some(worker) = &mut self.worker {
@@ -377,6 +378,7 @@ impl Workspace {
                 run.fail("Training worker terminated unexpectedly".into());
             }
             status = run.state();
+            session_id = Some(run.scheduler.session().session_id());
             if let Some(frame) = run.frames.take() {
                 #[cfg(test)]
                 eprintln!(
@@ -431,6 +433,9 @@ impl Workspace {
                 }
             }
             ui.ctx().request_repaint();
+        }
+        if let Some(id) = session_id {
+            ui.label(format!("Training session {id} · read-only preview"));
         }
         let area = ui.available_rect_before_wrap();
         if !area.is_positive() {

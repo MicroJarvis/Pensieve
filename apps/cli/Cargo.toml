@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pensieve-editor = { path = "../../crates/pensieve-editor" }
 pensieve-application = { path = "../../crates/pensieve-application" }
 serde_json.workspace = true
 
@@ -12,6 +13,12 @@ serde_json.workspace = true
 workspace = true
 
 [dev-dependencies]
+pensieve-studio = { path = "../studio" }
+pensieve-brush.workspace = true
+pensieve-gpu.workspace = true
+pensieve-scene = { path = "../../crates/pensieve-scene" }
+pollster.workspace = true
+wgpu.workspace = true
 pensieve-core.workspace = true
 pensieve-engine.workspace = true
 pensieve-io = { path = "../../crates/pensieve-io" }

@@ -1,0 +1,684 @@
+//! Checkpoint controls. Each widget edits a bounded draft. Project state is
+//! published by the command channel, never by egui during text entry.
+use egui::{Color32, DragValue, Ui};
+use pensieve_editor::{
+    ColorCorrection, CropKeep, CropVolume, Modifier, ModifierNode, OpacityAdjustment, OutlierQuery,
+    Transform,
+    delivery::Format,
+    workspace::{Action, Center, Mode, Scope, SelectionOp, Tool},
+};
+use serde_json::Value;
+use std::ops::RangeInclusive;
+
+fn finite(text: &str) -> Option<f64> {
+    text.trim()
+        .replace('−', "-")
+        .parse::<f32>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .map(f64::from)
+}
+fn number(ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>) {
+    let mut draft = *value;
+    if ui
+        .add(
+            DragValue::new(&mut draft)
+                .speed(0.01)
+                .prefix(label)
+                .range(range.clone())
+                .custom_parser(finite)
+                .update_while_editing(false),
+        )
+        .changed()
+        && draft.is_finite()
+        && range.contains(&draft)
+    {
+        *value = draft;
+    }
+}
+fn triple(ui: &mut Ui, label: &str, values: &mut [f32; 3], min: f32, max: f32) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        for v in values {
+            number(ui, "", v, min..=max);
+        }
+    });
+}
+fn integer(ui: &mut Ui, label: &str, value: &mut u64, min: u64) {
+    let mut draft = *value;
+    let range = min..=u64::from(u32::MAX);
+    if ui
+        .add(
+            DragValue::new(&mut draft)
+                .prefix(label)
+                .range(range.clone())
+                .custom_parser(|s| s.trim().parse::<u32>().ok().map(f64::from))
+                .update_while_editing(false),
+        )
+        .changed()
+        && range.contains(&draft)
+    {
+        *value = draft;
+    }
+}
+const TOOLS: [&str; 9] = [
+    "Click",
+    "Rectangle",
+    "Lasso",
+    "Brush",
+    "Sphere",
+    "Box",
+    "Color",
+    "Opacity",
+    "Outlier",
+];
+const NODES: [&str; 7] = [
+    "Transform",
+    "Crop Volume",
+    "Hide",
+    "LogicalDelete",
+    "NoiseRemoval",
+    "ColorCorrection",
+    "OpacityAdjustment",
+];
+fn choices(ui: &mut Ui, labels: &[&str], index: &mut usize) {
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in labels.iter().enumerate() {
+            ui.selectable_value(index, i, *label);
+        }
+    });
+}
+
+/// Open a checkpoint without requiring a script. Scripts additionally allow
+/// a fully calibrated pose, asymmetric focal lengths and custom clip planes.
+pub struct CheckpointForm {
+    run: u64,
+    step: u64,
+    instance: u64,
+    focal: f32,
+    translation: [f32; 3],
+}
+impl Default for CheckpointForm {
+    fn default() -> Self {
+        Self {
+            run: 1,
+            step: 1,
+            instance: 1,
+            focal: 480.,
+            translation: [0.; 3],
+        }
+    }
+}
+impl CheckpointForm {
+    pub fn show(&mut self, ui: &mut Ui) {
+        integer(ui, "Run ", &mut self.run, 1);
+        integer(ui, "Saved step ", &mut self.step, 1);
+        integer(ui, "Instance ", &mut self.instance, 1);
+        number(ui, "Focal length (px) ", &mut self.focal, 1.0..=1e6);
+        triple(
+            ui,
+            "World to camera translation",
+            &mut self.translation,
+            -1e6,
+            1e6,
+        );
+    }
+    pub fn script(&self) -> pensieve_editor::workspace::Script {
+        let f = f64::from(self.focal);
+        pensieve_editor::workspace::Script {
+            run: self.run,
+            step: self.step as u32,
+            instance: self.instance,
+            view: pensieve_editor::workspace::View {
+                size: [640, 480],
+                pinhole: [f, f, 320., 240.],
+                rotation_wxyz: [1., 0., 0., 0.],
+                translation: self.translation.map(f64::from),
+                clip: [0.001, 1e6],
+            },
+            commands: vec![],
+        }
+    }
+}
+
+pub struct Panel {
+    size: [u32; 2],
+    tool: usize,
+    mode: Mode,
+    op: SelectionOp,
+    path: Vec<[f32; 2]>,
+    center: [f32; 3],
+    corner: [f32; 3],
+    radius: f32,
+    brush: f32,
+    rgb: [f32; 3],
+    threshold: f32,
+    opacity: [f32; 2],
+    neighbors: u64,
+    node: usize,
+    id: u64,
+    index: u64,
+    scope: Scope,
+    transform: Transform,
+    crop: CropVolume,
+    color: ColorCorrection,
+    adjust: OpacityAdjustment,
+    version: u64,
+    name: String,
+    asset: u64,
+    run: u64,
+    steps: u64,
+    format: usize,
+}
+impl Panel {
+    pub fn new(size: [u32; 2]) -> Self {
+        Self {
+            size,
+            tool: 0,
+            mode: Mode::VisibleFrontmost,
+            op: SelectionOp::Replace,
+            path: Vec::new(),
+            center: [0.; 3],
+            corner: [1.; 3],
+            radius: 1.,
+            brush: 8.,
+            rgb: [0.5; 3],
+            threshold: 0.2,
+            opacity: [0., 1.],
+            neighbors: 1,
+            node: 0,
+            id: 1,
+            index: 0,
+            scope: Scope::Selected,
+            transform: Transform::default(),
+            crop: CropVolume::boxed(Transform::default(), [1.; 3], CropKeep::KeepInside).unwrap(),
+            color: Default::default(),
+            adjust: Default::default(),
+            version: 0,
+            name: "baked".into(),
+            asset: 2,
+            run: 2,
+            steps: 100,
+            format: 0,
+        }
+    }
+    fn parameters(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
+        choices(ui, &TOOLS, &mut self.tool);
+        if self.tool < 4 {
+            ui.horizontal_wrapped(|ui| {
+                for m in [
+                    Mode::VisibleFrontmost,
+                    Mode::DepthFiltered,
+                    Mode::AllProjected,
+                ] {
+                    ui.selectable_value(&mut self.mode, m, format!("{m:?}"));
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            for op in [
+                SelectionOp::Replace,
+                SelectionOp::Add,
+                SelectionOp::Subtract,
+                SelectionOp::Intersect,
+                SelectionOp::Toggle,
+            ] {
+                ui.selectable_value(&mut self.op, op, format!("{op:?}"));
+            }
+        });
+        ui.push_id(self.tool, |ui| match self.tool {
+            3 => number(ui, "Brush px ", &mut self.brush, 0.1..=512.),
+            4 | 5 => {
+                triple(ui, "XYZ", &mut self.center, -1e6, 1e6);
+                if self.tool == 4 {
+                    number(ui, "Radius ", &mut self.radius, 0.0001..=1e6);
+                } else {
+                    triple(ui, "Other corner", &mut self.corner, -1e6, 1e6);
+                }
+            }
+            6 => {
+                triple(ui, "Linear RGB", &mut self.rgb, 0., 1.);
+                number(ui, "Distance ", &mut self.threshold, 0.0..=1.73205);
+            }
+            7 => {
+                let [mut low, mut high] = self.opacity;
+                number(ui, "Min opacity ", &mut low, 0.0..=1.);
+                number(ui, "Max opacity ", &mut high, 0.0..=1.);
+                if low <= high {
+                    self.opacity = [low, high];
+                }
+            }
+            8 => self.noise(ui),
+            _ => {}
+        });
+        if self.tool >= 4 && ui.button("Apply selection").clicked() {
+            let tool = match self.tool {
+                4 => Tool::Sphere {
+                    center: self.center,
+                    radius: self.radius,
+                },
+                5 => Tool::Box {
+                    a: self.center,
+                    b: self.corner,
+                },
+                6 => Tool::Color {
+                    rgb: self.rgb,
+                    threshold: self.threshold,
+                },
+                7 => Tool::Opacity {
+                    min: self.opacity[0],
+                    max: self.opacity[1],
+                },
+                _ => Tool::Outlier(self.query()),
+            };
+            *action = Some(Action::Select { tool, op: self.op });
+        }
+    }
+    fn query(&self) -> OutlierQuery {
+        OutlierQuery::new(self.radius, self.neighbors as f32)
+    }
+    fn noise(&mut self, ui: &mut Ui) {
+        number(ui, "Neighborhood ", &mut self.radius, 0.0001..=1e6);
+        integer(ui, "Neighbors ", &mut self.neighbors, 0);
+        self.neighbors = self.neighbors.min(1 << 24);
+    }
+    fn stack(&mut self, ui: &mut Ui, state: &Value, action: &mut Option<Action>) {
+        ui.heading("Modifiers");
+        for node in state["nodes"].as_array().unwrap() {
+            let id = node["id"].as_u64().unwrap();
+            let mut enabled = node["enabled"] == true;
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut enabled, format!("#{id}")).changed() {
+                    *action = Some(Action::Enable { id, enabled });
+                }
+                let kind = node["modifier"]
+                    .as_str()
+                    .or_else(|| {
+                        node["modifier"]
+                            .as_object()?
+                            .keys()
+                            .next()
+                            .map(String::as_str)
+                    })
+                    .unwrap_or("Node");
+                if ui
+                    .selectable_label(id == self.id, kind)
+                    .on_hover_text(node.to_string())
+                    .clicked()
+                {
+                    self.id = id;
+                    if let Ok(node) = serde_json::from_value::<ModifierNode>(node.clone()) {
+                        self.load(node.modifier);
+                    }
+                }
+                if ui.button("Remove").clicked() {
+                    *action = Some(Action::Remove { id });
+                }
+            });
+        }
+        let mut enabled = state["enabled"] == true;
+        if ui.checkbox(&mut enabled, "Stack enabled").changed() {
+            *action = Some(Action::Stack { enabled });
+        }
+        if ui.button("Sort by stage (§6.1)").clicked() {
+            *action = Some(Action::SortDefault);
+        }
+        integer(ui, "Node ID ", &mut self.id, 1);
+        integer(ui, "Index ", &mut self.index, 0);
+        let id = self.id;
+        if ui.button("Move to index").clicked() {
+            *action = Some(Action::Reorder {
+                id,
+                index: self.index as usize,
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.scope, Scope::All, "All");
+            ui.selectable_value(&mut self.scope, Scope::Selected, "Selected");
+            if ui.button("Set scope").clicked() {
+                *action = Some(Action::Scope {
+                    id,
+                    scope: self.scope.clone(),
+                });
+            }
+        });
+        choices(ui, &NODES, &mut self.node);
+        let value = ui
+            .push_id(("modifier", self.node), |ui| match self.node {
+                0 => {
+                    triple(
+                        ui,
+                        "Translation",
+                        &mut self.transform.translation,
+                        -1e6,
+                        1e6,
+                    );
+                    triple(ui, "Scale", &mut self.transform.scale, 1e-6, 1e6);
+                    Modifier::Transform(self.transform)
+                }
+                1 => {
+                    triple(
+                        ui,
+                        "Center",
+                        &mut self.crop.transform.translation,
+                        -1e6,
+                        1e6,
+                    );
+                    match &mut self.crop.shape {
+                        pensieve_editor::CropShape::Box { half_extents } => {
+                            triple(ui, "Half extents", half_extents, 1e-6, 1e6)
+                        }
+                        pensieve_editor::CropShape::Sphere { radius } => {
+                            number(ui, "Crop radius ", radius, 1e-6..=1e6)
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Box crop").clicked() {
+                            self.crop.shape = pensieve_editor::CropShape::Box {
+                                half_extents: [1.; 3],
+                            };
+                        }
+                        if ui.button("Sphere crop").clicked() {
+                            self.crop.shape = pensieve_editor::CropShape::Sphere { radius: 1. };
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.crop.keep, CropKeep::KeepInside, "Inside");
+                        ui.selectable_value(&mut self.crop.keep, CropKeep::KeepOutside, "Outside");
+                    });
+                    Modifier::Crop(self.crop)
+                }
+                2 => Modifier::Hide,
+                3 => Modifier::LogicalDelete,
+                4 => {
+                    self.noise(ui);
+                    Modifier::NoiseRemoval(self.query())
+                }
+                5 => {
+                    triple(ui, "Gain", &mut self.color.gain, 0., 8.);
+                    number(ui, "Bias ", &mut self.color.bias, -1.0..=1.);
+                    number(ui, "Saturation ", &mut self.color.saturation, 0.0..=8.);
+                    number(ui, "Contrast ", &mut self.color.contrast, 0.0..=8.);
+                    Modifier::ColorCorrection(self.color)
+                }
+                _ => {
+                    number(ui, "Scale ", &mut self.adjust.scale, 0.0..=8.);
+                    number(ui, "Offset ", &mut self.adjust.offset, -1.0..=1.);
+                    Modifier::OpacityAdjustment(self.adjust)
+                }
+            })
+            .inner;
+        ui.horizontal(|ui| {
+            if ui.button("Add node").clicked() {
+                *action = Some(Action::Add {
+                    id,
+                    value: value.clone(),
+                    scope: self.scope.clone(),
+                });
+            }
+            if ui.button("Update").clicked() {
+                *action = Some(Action::Update { id, value });
+            }
+        });
+    }
+    fn load(&mut self, value: Modifier) {
+        self.node = match value {
+            Modifier::Transform(t) => {
+                self.transform = t;
+                0
+            }
+            Modifier::Crop(c) => {
+                self.crop = c;
+                1
+            }
+            Modifier::Hide => 2,
+            Modifier::LogicalDelete => 3,
+            Modifier::NoiseRemoval(q) => {
+                self.radius = q.radius;
+                self.neighbors = q.min_neighbors as u64;
+                4
+            }
+            Modifier::ColorCorrection(c) => {
+                self.color = c;
+                5
+            }
+            Modifier::OpacityAdjustment(o) => {
+                self.adjust = o;
+                6
+            }
+            _ => 0,
+        };
+    }
+    fn delivery(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
+        ui.heading("Delivery");
+        integer(ui, "New asset ", &mut self.asset, 1);
+        choices(ui, &["Bake", "PLY", "SOG v2", "SOG v3"], &mut self.format);
+        ui.label("New folder");
+        ui.text_edit_singleline(&mut self.name);
+        if ui.button("Publish").clicked() {
+            let format = [
+                Format::Bake { asset: self.asset },
+                Format::Ply,
+                Format::SogV2,
+                Format::SogV3,
+            ][self.format];
+            *action = Some(Action::Deliver {
+                format,
+                name: self.name.clone(),
+            });
+        }
+        integer(ui, "New Run ", &mut self.run, 1);
+        integer(ui, "Steps ", &mut self.steps, 1);
+        if ui.button("Retrain").clicked() {
+            *action = Some(Action::Retrain {
+                run: self.run,
+                asset: self.asset,
+                steps: self.steps as u32,
+            });
+        }
+    }
+    fn viewport(
+        &mut self,
+        ui: &mut Ui,
+        centers: &[Center],
+        locked: bool,
+        action: &mut Option<Action>,
+    ) {
+        let [w, h] = self.size.map(|n| n as f32);
+        let scale = (ui.available_width() / w).min(ui.available_height() / h);
+        if !scale.is_finite() || scale <= 0. {
+            self.path.clear();
+            return;
+        }
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(w, h) * scale, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0., Color32::from_rgb(18, 24, 32));
+        let to_screen = |p: [f32; 2]| rect.min + egui::Vec2::from(p) * scale;
+        let local = |pos: egui::Pos2| {
+            let v = (pos - rect.min) / scale;
+            [v.x, v.y]
+        };
+        for center in centers {
+            let [r, g, b, a] = center.rgba;
+            painter.circle_filled(
+                to_screen(center.pixel),
+                2.5,
+                Color32::from_rgba_unmultiplied(r, g, b, a),
+            );
+            if center.selected {
+                painter.circle_stroke(
+                    to_screen(center.pixel),
+                    4.,
+                    egui::Stroke::new(1., Color32::GOLD),
+                );
+            }
+        }
+        if !locked
+            || self.tool >= 4
+            || ui.input(|i| {
+                !i.focused || i.key_pressed(egui::Key::Escape) || i.pointer.secondary_down()
+            })
+        {
+            self.path.clear();
+            return;
+        }
+        let mode = self.mode;
+        if self.tool == 0 {
+            if response.clicked()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                *action = Some(Action::Select {
+                    tool: Tool::Click {
+                        pixel: local(pos),
+                        mode,
+                    },
+                    op: self.op,
+                });
+            }
+            return;
+        }
+        if response.drag_started()
+            && let Some(start) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.path = vec![local(start)];
+        }
+        if response.dragged() || response.drag_stopped() {
+            if let Some(pos) = response.interact_pointer_pos()
+                && !self.path.is_empty()
+                && self.path.last() != Some(&local(pos))
+            {
+                self.path.push(local(pos));
+            }
+            if self.path.len() >= 2 {
+                let start = self.path[0];
+                let end = *self.path.last().unwrap();
+                let stroke = egui::Stroke::new(1.5, Color32::GOLD);
+                if self.tool == 1 {
+                    painter.rect_stroke(
+                        egui::Rect::from_two_pos(to_screen(start), to_screen(end)),
+                        0.,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    for pair in self.path.windows(2) {
+                        painter.line_segment([to_screen(pair[0]), to_screen(pair[1])], stroke);
+                    }
+                }
+                if response.drag_stopped() {
+                    let path = std::mem::take(&mut self.path);
+                    let tool = match self.tool {
+                        1 => Tool::Rectangle {
+                            first: start,
+                            second: end,
+                            mode,
+                        },
+                        2 => Tool::Lasso { path, mode },
+                        _ => Tool::Brush {
+                            path,
+                            radius: self.brush,
+                            mode,
+                        },
+                    };
+                    *action = Some(Action::Select { tool, op: self.op });
+                }
+            }
+        } else {
+            self.path.clear();
+        }
+    }
+    pub fn show(&mut self, ui: &mut Ui, state: &Value, centers: &[Center]) -> Option<Action> {
+        let mut action = None;
+        let locked = state["phase"] == "Locked";
+        let paused = state["phase"] == "Paused";
+        let status = if state["completed"] == true {
+            "Completed"
+        } else {
+            state["training"].as_str().unwrap_or("Unavailable")
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "Run {} · step {} · {status}",
+                state["run"], state["step"]
+            ));
+            if locked {
+                ui.label(format!(
+                    "Edit locked #{} · snapshot {}",
+                    state["epoch"],
+                    &state["snapshot"]["parameters"].as_str().unwrap()[..12]
+                ));
+            } else if paused {
+                ui.label("Read-only · lock snapshot to edit");
+                if ui.button("Lock snapshot").clicked() {
+                    action = Some(Action::Lock);
+                }
+            } else {
+                ui.label("Read-only · pause training before editing");
+                if ui.button("Pause").clicked() {
+                    action = Some(Action::Pause);
+                }
+            }
+            if (locked || paused && state["completed"] != true) && ui.button("Return").clicked() {
+                action = Some(Action::Return);
+            }
+        });
+        ui.label(format!(
+            "Instance {} · {} selected · version {}",
+            state["instance"],
+            state["selected"].as_array().unwrap().len(),
+            state["version"]
+        ));
+        let before = (self.tool, self.op, self.mode);
+        let narrow = ui.available_width() < 500.;
+        let layout = if narrow {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Min)
+        };
+        ui.with_layout(layout, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(
+                    310.,
+                    if narrow {
+                        ui.available_height() * 0.55
+                    } else {
+                        ui.available_height()
+                    },
+                ),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_width(290.);
+                        ui.push_id((state["epoch"].as_u64(), locked), |ui| {
+                            ui.add_enabled_ui(locked, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Undo").clicked() {
+                                        action = Some(Action::Undo);
+                                    }
+                                    if ui.button("Redo").clicked() {
+                                        action = Some(Action::Redo);
+                                    }
+                                    integer(ui, "Version ", &mut self.version, 0);
+                                    if ui.button("Seek").clicked() {
+                                        action = Some(Action::Seek {
+                                            version: self.version,
+                                        });
+                                    }
+                                });
+                                self.parameters(ui, &mut action);
+                                self.stack(ui, state, &mut action);
+                                self.delivery(ui, &mut action);
+                            });
+                        });
+                    });
+                },
+            );
+            if before != (self.tool, self.op, self.mode) || action.is_some() {
+                self.path.clear();
+            }
+            self.viewport(ui, centers, locked && action.is_none(), &mut action);
+        });
+        action
+    }
+}

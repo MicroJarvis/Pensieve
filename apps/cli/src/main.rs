@@ -4,7 +4,7 @@ use pensieve_application::pipeline::{BatchConfig, read_config, run_queue};
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
 
-const USAGE: &str = "run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
+const USAGE: &str = "edit TRAINING_DIR --script FILE.json | run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
 type Error = (&'static str, String);
 
 fn run(args: &[String]) -> Result<Value, Error> {
@@ -12,6 +12,16 @@ fn run(args: &[String]) -> Result<Value, Error> {
     let [command, input, rest @ ..] = args else {
         return Err(usage());
     };
+    if command == "edit" {
+        let [flag, path] = rest else {
+            return Err(usage());
+        };
+        if flag != "--script" {
+            return Err(usage());
+        }
+        return pensieve_editor::workspace::run_cli(Path::new(input), Path::new(path))
+            .map_err(|e| ("edit", e.to_string()));
+    }
     if matches!(command.as_str(), "run" | "batch") {
         let [path] = rest else { return Err(usage()) };
         if input != "--config" {

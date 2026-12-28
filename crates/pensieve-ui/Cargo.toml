@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 pensieve-brush.workspace = true
 pensieve-scene = { path = "../pensieve-scene" }
 pensieve-editor = { path = "../pensieve-editor" }

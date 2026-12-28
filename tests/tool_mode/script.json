@@ -1,0 +1,618 @@
+{
+  "run": 10,
+  "step": 1,
+  "instance": 7,
+  "view": {
+    "size": [
+      32,
+      32
+    ],
+    "pinhole": [
+      29,
+      31,
+      16,
+      16
+    ],
+    "rotation_wxyz": [
+      1,
+      0,
+      0,
+      0
+    ],
+    "translation": [
+      0,
+      0,
+      0
+    ],
+    "clip": [
+      0.1,
+      10
+    ]
+  },
+  "commands": [
+    "State",
+    "Pause",
+    "Lock",
+    {
+      "Select": {
+        "tool": {
+          "Click": {
+            "mode": "VisibleFrontmost",
+            "pixel": [
+              9.5,
+              10.5
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Click": {
+            "mode": "DepthFiltered",
+            "pixel": [
+              9.5,
+              10.5
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Click": {
+            "mode": "AllProjected",
+            "pixel": [
+              9.5,
+              10.5
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Rectangle": {
+            "mode": "VisibleFrontmost",
+            "first": [
+              6,
+              6
+            ],
+            "second": [
+              26,
+              26
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Rectangle": {
+            "mode": "DepthFiltered",
+            "first": [
+              6,
+              6
+            ],
+            "second": [
+              26,
+              26
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Rectangle": {
+            "mode": "AllProjected",
+            "first": [
+              6,
+              6
+            ],
+            "second": [
+              26,
+              26
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Lasso": {
+            "mode": "VisibleFrontmost",
+            "path": [
+              [
+                5,
+                5
+              ],
+              [
+                27,
+                5
+              ],
+              [
+                27,
+                27
+              ],
+              [
+                5,
+                27
+              ]
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Lasso": {
+            "mode": "DepthFiltered",
+            "path": [
+              [
+                5,
+                5
+              ],
+              [
+                27,
+                5
+              ],
+              [
+                27,
+                27
+              ],
+              [
+                5,
+                27
+              ]
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Lasso": {
+            "mode": "AllProjected",
+            "path": [
+              [
+                5,
+                5
+              ],
+              [
+                27,
+                5
+              ],
+              [
+                27,
+                27
+              ],
+              [
+                5,
+                27
+              ]
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Brush": {
+            "mode": "VisibleFrontmost",
+            "path": [
+              [
+                8,
+                10
+              ],
+              [
+                24,
+                12
+              ]
+            ],
+            "radius": 4
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Brush": {
+            "mode": "DepthFiltered",
+            "path": [
+              [
+                8,
+                10
+              ],
+              [
+                24,
+                12
+              ]
+            ],
+            "radius": 4
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Brush": {
+            "mode": "AllProjected",
+            "path": [
+              [
+                8,
+                10
+              ],
+              [
+                24,
+                12
+              ]
+            ],
+            "radius": 4
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Sphere": {
+            "center": [
+              -0.44,
+              -0.37,
+              2
+            ],
+            "radius": 0.24
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Box": {
+            "a": [
+              0,
+              -1,
+              1
+            ],
+            "b": [
+              1,
+              1,
+              3
+            ]
+          }
+        },
+        "op": "Add"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Color": {
+            "rgb": [
+              0.5,
+              0.5,
+              0.5
+            ],
+            "threshold": 0.5
+          }
+        },
+        "op": "Intersect"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Opacity": {
+            "min": 0,
+            "max": 0.4
+          }
+        },
+        "op": "Subtract"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Outlier": {
+            "radius": 0.05,
+            "min_neighbors": 1
+          }
+        },
+        "op": "Toggle"
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Sphere": {
+            "center": [
+              -0.44,
+              -0.37,
+              2
+            ],
+            "radius": 0.24
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    {
+      "Add": {
+        "id": 1,
+        "scope": "All",
+        "value": {
+          "ColorCorrection": {
+            "gain": [
+              1.2,
+              1,
+              1
+            ],
+            "bias": 0.1,
+            "saturation": 1,
+            "contrast": 1
+          }
+        }
+      }
+    },
+    {
+      "Add": {
+        "id": 2,
+        "scope": "All",
+        "value": {
+          "Transform": {
+            "translation": [
+              0.02,
+              0,
+              0
+            ],
+            "rotation_xyzw": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        }
+      }
+    },
+    {
+      "Add": {
+        "id": 3,
+        "scope": "All",
+        "value": {
+          "Crop": {
+            "transform": {
+              "translation": [
+                0.02,
+                0,
+                0
+              ],
+              "rotation_xyzw": [
+                0,
+                0,
+                0,
+                1
+              ],
+              "scale": [
+                1,
+                1,
+                1
+              ]
+            },
+            "shape": {
+              "Box": {
+                "half_extents": [
+                  2,
+                  2,
+                  4
+                ]
+              }
+            },
+            "keep": "KeepInside"
+          }
+        }
+      }
+    },
+    {
+      "Add": {
+        "id": 4,
+        "scope": "Selected",
+        "value": "Hide"
+      }
+    },
+    {
+      "Add": {
+        "id": 5,
+        "scope": {
+          "Ids": [
+            2
+          ]
+        },
+        "value": "LogicalDelete"
+      }
+    },
+    {
+      "Add": {
+        "id": 6,
+        "scope": "All",
+        "value": {
+          "NoiseRemoval": {
+            "radius": 3,
+            "min_neighbors": 1
+          }
+        }
+      }
+    },
+    {
+      "Add": {
+        "id": 7,
+        "scope": "All",
+        "value": {
+          "OpacityAdjustment": {
+            "scale": 0.8,
+            "offset": 0.01
+          }
+        }
+      }
+    },
+    {
+      "Update": {
+        "id": 7,
+        "value": {
+          "OpacityAdjustment": {
+            "scale": 0.9,
+            "offset": 0.02
+          }
+        }
+      }
+    },
+    {
+      "Scope": {
+        "id": 1,
+        "scope": {
+          "Ids": [
+            3,
+            4
+          ]
+        }
+      }
+    },
+    {
+      "Enable": {
+        "id": 5,
+        "enabled": false
+      }
+    },
+    {
+      "Enable": {
+        "id": 5,
+        "enabled": true
+      }
+    },
+    {
+      "Stack": {
+        "enabled": false
+      }
+    },
+    {
+      "Stack": {
+        "enabled": true
+      }
+    },
+    {
+      "Reorder": {
+        "id": 7,
+        "index": 0
+      }
+    },
+    "SortDefault",
+    {
+      "Remove": {
+        "id": 5
+      }
+    },
+    "Undo",
+    "Redo",
+    "Undo",
+    {
+      "Seek": {
+        "version": 1
+      }
+    },
+    {
+      "Seek": {
+        "version": 33
+      }
+    },
+    {
+      "Select": {
+        "tool": {
+          "Rectangle": {
+            "mode": "AllProjected",
+            "first": [
+              0,
+              0
+            ],
+            "second": [
+              32,
+              32
+            ]
+          }
+        },
+        "op": "Replace"
+      }
+    },
+    "Undo",
+    "Redo",
+    "Return",
+    "Pause",
+    "Lock",
+    {
+      "Deliver": {
+        "name": "bake",
+        "format": {
+          "Bake": {
+            "asset": 200
+          }
+        }
+      }
+    },
+    {
+      "Deliver": {
+        "name": "ply",
+        "format": "Ply"
+      }
+    },
+    {
+      "Deliver": {
+        "name": "v2",
+        "format": "SogV2"
+      }
+    },
+    {
+      "Deliver": {
+        "name": "v3",
+        "format": "SogV3"
+      }
+    },
+    {
+      "Retrain": {
+        "run": 20,
+        "asset": 300,
+        "steps": 5
+      }
+    },
+    "State"
+  ]
+}
