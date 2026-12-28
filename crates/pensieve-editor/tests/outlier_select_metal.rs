@@ -10,7 +10,9 @@ use pensieve_editor::{
 };
 use pensieve_engine::{PackedGaussians, editing::TrainingRows};
 use pensieve_gpu::{Gpu, Source};
+use pensieve_scene::EvaluatedScene;
 use pensieve_scene::{AssetId, AssetPoints, Mask, SceneNodeId, StablePointId};
+use std::sync::Arc;
 
 type Run = EditScheduler<(), (), ()>;
 const ASSET: AssetId = AssetId(150);
@@ -26,6 +28,26 @@ fn model(count: usize) -> PackedGaussians {
             1 => 0.5,
             2 => 1.,
             _ => row as f32 * 2.,
+        };
+        transforms.extend([x, 0., 0., 1., 0., 0., 0., 0., 0., 0.]);
+        sh.extend([0.; 3]);
+    }
+    PackedGaussians::from_parts(count, 1, transforms, sh, vec![0.; count]).unwrap()
+}
+
+fn evaluated_model_with_last_cluster_point(count: usize) -> PackedGaussians {
+    let mut transforms = Vec::with_capacity(count * 10);
+    let mut sh = Vec::with_capacity(count * 3);
+    for row in 0..count {
+        let x = if row + 1 == count {
+            0.25
+        } else {
+            match row {
+                0 => 0.,
+                1 => 0.5,
+                2 => 1.,
+                _ => row as f32 * 2.,
+            }
         };
         transforms.extend([x, 0., 0., 1., 0., 0., 0., 0., 0., 0.]);
         sh.extend([0.; 3]);
@@ -128,7 +150,18 @@ fn outlier_selection_metal_replays_and_combines_real_bitmaps() {
         .collect();
     let (lease, frame) = lock(&mut run);
     let source_a = run.pick_instance(lease, &frame, NODE_A).unwrap();
-    let source_b = run.pick_instance(lease, &frame, NODE_B).unwrap();
+    let snapshot = run.points().unwrap().snapshot_at(original_version).unwrap();
+    let evaluated = EvaluatedScene::new(
+        Arc::new(snapshot),
+        1,
+        Some(Arc::new(evaluated_model_with_last_cluster_point(4097))),
+    )
+    .unwrap();
+    let source_b = run
+        .pick_instance(lease, &frame, NODE_B)
+        .unwrap()
+        .with_evaluated(Arc::new(evaluated))
+        .unwrap();
     let mut set = SelectionSet::default();
     set.replace_ids(&gpu, &source_a, []).unwrap();
     set.replace_ids(&gpu, &source_b, []).unwrap();
@@ -173,6 +206,14 @@ fn outlier_selection_metal_replays_and_combines_real_bitmaps() {
         )
         .unwrap();
     assert!(peer.count() > 0);
+    assert_eq!(
+        peer.stats()
+            .iter()
+            .find(|stat| stat.id == StablePointId(4097))
+            .unwrap()
+            .neighbor_count,
+        2
+    );
     let before_words = set.read_words(&gpu, NODE_B).unwrap();
     assert_eq!(before_words, peer.words());
     let before_ledger = gpu.ledger().snapshot();
