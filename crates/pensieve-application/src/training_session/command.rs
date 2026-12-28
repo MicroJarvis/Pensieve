@@ -215,6 +215,18 @@ impl<S: 'static> CommandHistory<S> {
             .collect()
     }
 
+    /// Includes unused entry slots. Commands and label allocations are separate.
+    pub fn entry_capacity_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry<S>>()
+    }
+
+    /// Read-only inspection of actual payloads, including reachable redo entries.
+    pub fn commands(&self) -> impl DoubleEndedIterator<Item = (&dyn Command<S>, &HistoryRecord)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.command.as_ref(), &entry.record))
+    }
+
     pub fn valid_versions(&self) -> Vec<u64> {
         std::iter::once(0)
             .chain(self.entries.iter().map(|entry| entry.record.version))
@@ -255,8 +267,31 @@ impl<S: 'static> CommandHistory<S> {
     where
         S: Clone,
     {
+        self.execute_boxed_with(
+            state,
+            command,
+            |previous, next| previous.coalesce(next),
+            |_| Ok(()),
+        )
+        .map(|(v, ())| v)
+    }
+
+    /// Use an ephemeral merge context (for example a locked evaluator).
+    /// The callback runs only after the ordinary interaction and branch checks.
+    /// Stage dependent resources after the merge succeeds, before publishing
+    /// the version, replacing an entry, or truncating a branch.
+    pub fn execute_boxed_with<R, E: From<HistoryError>>(
+        &mut self,
+        state: &mut S,
+        command: Box<dyn Command<S>>,
+        merge: impl FnOnce(&dyn Command<S>, &dyn Command<S>) -> CoalesceResult<S>,
+        stage: impl FnOnce(&S) -> Result<R, E>,
+    ) -> Result<(u64, R), E>
+    where
+        S: Clone,
+    {
         if self.next_version == u64::MAX {
-            return Err(HistoryError::VersionExhausted);
+            return Err(HistoryError::VersionExhausted.into());
         }
         let checkpoint = state.clone();
         if let Err(message) = command.apply(state) {
@@ -265,7 +300,8 @@ impl<S: 'static> CommandHistory<S> {
                 operation: HistoryOperation::Execute,
                 index: self.cursor,
                 message,
-            });
+            }
+            .into());
         }
 
         let version = self.next_version;
@@ -291,7 +327,7 @@ impl<S: 'static> CommandHistory<S> {
             });
 
         let replacement = if let Some(index) = previous_index.filter(|_| can_merge) {
-            match self.entries[index].command.coalesce(command.as_ref()) {
+            match merge(self.entries[index].command.as_ref(), command.as_ref()) {
                 CoalesceResult::Merged(merged) => Some((index, merged)),
                 CoalesceResult::NotApplicable => None,
                 CoalesceResult::Failed(message) => {
@@ -300,13 +336,21 @@ impl<S: 'static> CommandHistory<S> {
                         operation: HistoryOperation::Coalesce,
                         index,
                         message,
-                    });
+                    }
+                    .into());
                 }
             }
         } else {
             None
         };
 
+        let resource = match stage(state) {
+            Ok(resource) => resource,
+            Err(error) => {
+                *state = checkpoint;
+                return Err(error);
+            }
+        };
         if let Some((index, merged)) = replacement {
             let mut record = record;
             record.payload_bytes = merged.payload_bytes();
@@ -316,7 +360,7 @@ impl<S: 'static> CommandHistory<S> {
                 generation: self.generation,
             };
             self.next_version += 1;
-            return Ok(version);
+            return Ok((version, resource));
         }
 
         // Redo entries are discarded only after the new command has fully
@@ -329,7 +373,7 @@ impl<S: 'static> CommandHistory<S> {
         });
         self.cursor = self.entries.len();
         self.next_version += 1;
-        Ok(version)
+        Ok((version, resource))
     }
 
     pub fn undo(&mut self, state: &mut S) -> Result<bool, HistoryError>

@@ -5843,6 +5843,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "pensieve-application",
+ "pensieve-brush",
  "pensieve-core",
  "pensieve-engine",
  "pensieve-gpu",
