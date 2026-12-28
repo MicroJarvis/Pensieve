@@ -5767,6 +5767,7 @@ dependencies = [
  "image",
  "pensieve-brush",
  "pensieve-core",
+ "pensieve-editor",
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-io",

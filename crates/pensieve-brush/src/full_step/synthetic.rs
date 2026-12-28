@@ -4,12 +4,12 @@ use super::*;
 use glam::{DQuat, DVec3};
 use pensieve_scene::camera::{ClipPlanes, Intrinsics, Pose};
 
-pub(super) const SIDE: usize = 32;
+pub(crate) const SIDE: usize = 32;
 pub(super) const IDS: [u64; 4] = [41, 93, 17, 3];
 pub(super) const STEPS: u32 = 8;
 pub(super) const SEED: u64 = 128;
 
-pub(super) fn config() -> TrainConfig {
+pub(crate) fn config() -> TrainConfig {
     TrainConfig {
         total_train_iters: STEPS,
         lpips_loss_weight: 0.0,
@@ -67,7 +67,7 @@ fn camera(id: u64) -> Camera {
     }
 }
 
-pub(super) fn unpack(
+pub(crate) fn unpack(
     sample: TrainingSample,
     batch: &dyn HostBatch<Camera>,
 ) -> Result<(RenderCamera, TensorData), StepError> {

@@ -47,7 +47,7 @@ fn lineage_hash(meta: &Provenance) -> Result<String, Error> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn validate_model(model: &PackedGaussians) -> Result<(), Error> {
+pub(crate) fn validate_model(model: &PackedGaussians) -> Result<(), Error> {
     if model
         .transforms()
         .iter()
@@ -74,7 +74,7 @@ fn write_file(
     out.get_ref().sync_all()
 }
 
-fn commit(stage: &Path, root: &Path) -> io::Result<()> {
+pub(crate) fn commit(stage: &Path, root: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};

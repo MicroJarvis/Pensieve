@@ -31,11 +31,11 @@ impl BrushViewer {
     pub fn photo_trainer(&self, session: u64, fields: SplatFields) -> Result<PhotoTrainer, Error> {
         let n = fields.opacity_logits.len();
         if n == 0
-            || fields.sh_count != 1
+            || !matches!(fields.sh_count, 1 | 4 | 9 | 16 | 25)
             || fields.positions.len() != n * 3
             || fields.log_scales.len() != n * 3
             || fields.rotations_wxyz.len() != n * 4
-            || fields.sh.len() != n * 3
+            || fields.sh.len() != n * 3 * fields.sh_count
             || fields
                 .positions
                 .iter()
@@ -48,7 +48,7 @@ impl BrushViewer {
             return Err("invalid initial Gaussians".into());
         }
         let charge = Gpu::global_ledger().ok_or("no GPU")?.reserve(
-            GaussianLayout::estimate(n as u64, 0)
+            GaussianLayout::estimate(n as u64, fields.sh_count.isqrt() as u32 - 1)
                 .ok_or("model too large")?
                 .total,
         )?;
@@ -66,6 +66,20 @@ impl BrushViewer {
             lo = lo.min(p - radius);
             hi = hi.max(p + radius);
         }
+        #[cfg(feature = "internal-training")]
+        let model = brush_train::to_init_splats(
+            brush_serde::SplatData {
+                means: fields.positions,
+                rotations: Some(fields.rotations_wxyz),
+                log_scales: Some(fields.log_scales),
+                sh_coeffs: Some(fields.sh),
+                raw_opacities: Some(fields.opacity_logits),
+            },
+            SplatRenderMode::Default,
+            &self.device.clone().into(),
+        )
+        .train();
+        #[cfg(not(feature = "internal-training"))]
         let model = Splats::from_raw(
             fields.positions,
             fields.rotations_wxyz,
@@ -120,7 +134,7 @@ impl PhotoTrainer {
         let step = self.step + 1;
         let (model, adam) = self
             .adam
-            .update::<false>(self.model.clone(), gradients, square, rates, step)
+            .update::<false>(self.model.clone(), gradients, square, rates, step, None)
             .map_err(|e| format!("Adam: {e:?}"))?;
         self.model = model;
         self.adam = adam;
@@ -162,3 +176,6 @@ impl PhotoTrainer {
         )
     }
 }
+
+mod fixed;
+pub use fixed::FixedTrainer;

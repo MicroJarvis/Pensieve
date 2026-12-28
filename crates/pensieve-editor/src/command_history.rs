@@ -315,6 +315,7 @@ impl HistoryStorage {
 
 /// A concrete command-history facade for one document/asset instance.
 pub struct EditCommandHistory {
+    bound_lease: EditLease,
     target: EditCommandTarget,
     snapshot: EditSnapshot,
     history: CommandHistory<EditCommandState>,
@@ -355,6 +356,7 @@ impl EditCommandHistory {
             .map_err(|error| EditCommandError::Selection(error.to_string()))?;
         Ok(Self {
             target,
+            bound_lease: lease,
             snapshot: frame.snapshot.clone(),
             history: CommandHistory::new(),
             state,
@@ -1259,6 +1261,73 @@ fn visibility_changes(
     delta.added_ids.sort_unstable();
     delta.removed_ids.sort_unstable();
     delta
+}
+
+impl pensieve_application::retrain::RetrainHistory for EditCommandHistory {
+    fn lease(&self) -> EditLease {
+        self.bound_lease
+    }
+    fn snapshot(&self) -> &EditSnapshot {
+        &self.snapshot
+    }
+    fn stack(&self) -> &ModifierEvaluator {
+        &self.state.modifiers
+    }
+    fn version(&self) -> u64 {
+        self.current_version()
+    }
+    fn cursor(&self) -> usize {
+        self.cursor()
+    }
+
+    fn write_history(
+        &self,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), pensieve_application::delivery::Error> {
+        out.write_all(b"pensieve-edit-history-v1")?;
+        for n in [
+            self.target.document_id,
+            self.target.asset.0,
+            self.target.instance.0,
+            self.current_version(),
+            self.next_version(),
+            self.generation(),
+            self.cursor() as u64,
+            self.state.modifiers.stack_version(),
+            self.state.selected.len() as u64,
+        ] {
+            out.write_all(&n.to_le_bytes())?;
+        }
+        out.write_all(&[
+            self.state.application_mode,
+            u8::from(self.state.modifiers.stack_enabled()),
+        ])?;
+        for id in &self.state.selected {
+            out.write_all(&id.0.to_le_bytes())?;
+        }
+        fn optional(out: &mut dyn std::io::Write, n: Option<u64>) -> std::io::Result<()> {
+            out.write_all(&[u8::from(n.is_some())])?;
+            out.write_all(&n.unwrap_or_default().to_le_bytes())
+        }
+        optional(out, self.transaction_group())?;
+        for ((command, record), mirror) in self.history.commands().zip(&self.deltas) {
+            let delta = &editor(command).delta;
+            if delta != mirror {
+                return Err("inconsistent command payload".into());
+            }
+            out.write_all(&record.version.to_le_bytes())?;
+            optional(out, record.merge_key)?;
+            optional(out, record.transaction_group)?;
+            for bytes in [record.label.as_bytes(), delta.to_bytes().as_slice()] {
+                out.write_all(&(bytes.len() as u64).to_le_bytes())?;
+                out.write_all(bytes)?;
+            }
+        }
+        if self.deltas.len() != self.history.len() {
+            return Err("inconsistent command count".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

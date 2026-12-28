@@ -26,7 +26,7 @@ use pollster::block_on;
 use crate::adam::{self, checked, snapshot};
 mod refinement;
 pub use refinement::RefineError;
-mod synthetic;
+pub(crate) mod synthetic;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -167,17 +167,7 @@ impl TrainingStep<Camera> for Trainer<'_> {
             glam::UVec2::splat(synthetic::SIDE as u32),
             Vec3::ZERO,
         ));
-        let objective = image_loss(
-            output.img,
-            gt,
-            ImageLossConfig {
-                l1_weight: 1.,
-                ssim_weight: 0.,
-                mask,
-                composite_bg: None,
-                alpha_weight: 0.,
-            },
-        );
+        let objective = rgb_loss(output.img, gt, mask);
         let scalar = objective.clone().inner();
         let mut gradients = block_on(self.model.bwd_validate(objective));
         let loss: f32 = scalar.try_into_scalar().map_err(|_| StepError::Readback)?;
@@ -189,9 +179,14 @@ impl TrainingStep<Camera> for Trainer<'_> {
             .grad_remove(&mut gradients)
             .ok_or(StepError::MissingGradient)?
             .without_autodiff();
-        let (model, adam) =
-            self.adam
-                .update::<true>(self.model.clone(), gradients, sh_square, rates, step)?;
+        let (model, adam) = self.adam.update::<true>(
+            self.model.clone(),
+            gradients,
+            sh_square,
+            rates,
+            step,
+            None,
+        )?;
         #[cfg(test)]
         let model = tests::inject_parameter(model);
         let parameters = snapshot(&model)?;
@@ -209,4 +204,18 @@ impl TrainingStep<Camera> for Trainer<'_> {
             rates,
         })
     }
+}
+
+pub(crate) fn rgb_loss(image: Tensor<3>, gt: Tensor<2, Int>, mask: bool) -> Tensor<1> {
+    image_loss(
+        image,
+        gt,
+        ImageLossConfig {
+            l1_weight: 1.,
+            ssim_weight: 0.,
+            mask,
+            composite_bg: None,
+            alpha_weight: 0.,
+        },
+    )
 }
