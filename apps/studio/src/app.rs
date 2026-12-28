@@ -81,6 +81,8 @@ pub(crate) struct Studio {
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
     guides: bool,
+    selecting: bool,
+    selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     compact_scene: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
     photos: Option<photos::Workspace>,
@@ -131,6 +133,8 @@ impl Studio {
             pending: Default::default(),
             viewport: Default::default(),
             guides: false,
+            selecting: false,
+            selections: Default::default(),
             compact_scene: false,
             inspection: None,
             photos: None,
@@ -158,6 +162,14 @@ impl Studio {
             image,
             completed: Arc::default(),
         })
+    }
+
+    fn suspend_selection(&mut self) {
+        if let Some(asset) = self.active
+            && let Some(tool) = self.selections.get_mut(&asset)
+        {
+            tool.suspend();
+        }
     }
 
     fn import_ui(&mut self, ui: &mut egui::Ui) {
@@ -408,6 +420,9 @@ impl eframe::App for Studio {
             self.sampled_request = None;
             self.sampled_training = None;
         }
+        if self.photos.is_some() || self.training.is_some() || self.inspection.is_some() {
+            self.suspend_selection();
+        }
         if let Some(mut photos) = self.photos.take() {
             self.controls.cancel();
             self.viewport.suspend();
@@ -469,6 +484,7 @@ impl eframe::App for Studio {
                     self.error = Some(e.to_string());
                 }
                 ui.checkbox(&mut self.guides, "Axes (G)");
+                ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Click to select points. Drag to orbit.");
                 ui.label("Navigation").on_hover_text(
                     "Left drag to orbit, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop.",
                 );
@@ -481,10 +497,39 @@ impl eframe::App for Studio {
             {
                 self.error = Some(error);
             }
+            let node = self.viewer.preview().expect("visible preview");
+            let editing = self
+                .viewer
+                .request([1, 1])
+                .and_then(|r| r.asset())
+                .filter(|_| self.selecting);
+            if editing != self.active {
+                self.suspend_selection();
+            }
+            if let Some(asset) = editing {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.selections.entry(asset)
+                {
+                    let Some(host) = self.assets.get(asset) else {
+                        return;
+                    };
+                    match pensieve_ui::selection::ClickViewport::new(host) {
+                        Ok(tool) => {
+                            slot.insert(tool);
+                        }
+                        Err(e) => {
+                            ui.label(e.to_string());
+                            return;
+                        }
+                    }
+                }
+                self.selections.get_mut(&asset).unwrap().controls(ui, node);
+            }
             let ppp = ui.ctx().pixels_per_point();
             let rect = ui.available_rect_before_wrap();
             let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
             let Some(request) = self.viewer.request(size) else {
+                self.suspend_selection();
                 self.controls.cancel();
                 self.viewport.suspend();
                 return;
@@ -504,26 +549,36 @@ impl eframe::App for Studio {
                 self.controls.cancel();
                 request
             };
-            let (frame, displayed) =
-                match self
-                    .viewport
+            let sample = if let Some(asset) = editing {
+                self.viewport.suspend();
+                self.selections.get_mut(&asset).unwrap().show(
+                    ui,
+                    self.viewer.gpu(),
+                    &self.brush,
+                    node,
+                    request.clone(),
+                    rect,
+                )
+            } else {
+                self.viewport
                     .update(&self.viewer, &self.brush, request.clone())
-                {
-                    Ok(Some(sample)) => {
-                        if sample.1 != request {
-                            ui.ctx().request_repaint();
-                        }
-                        sample
-                    }
-                    Ok(None) => {
+            };
+            let (frame, displayed) = match sample {
+                Ok(Some(sample)) => {
+                    if sample.1 != request {
                         ui.ctx().request_repaint();
-                        return;
                     }
-                    Err(e) => {
-                        ui.label(e.to_string());
-                        return;
-                    }
-                };
+                    sample
+                }
+                Ok(None) => {
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                Err(e) => {
+                    ui.label(e.to_string());
+                    return;
+                }
+            };
             #[cfg(test)]
             {
                 self.sampled_request = Some(displayed.clone());

@@ -5,6 +5,9 @@ use pensieve_editor::selection::{Operation, PickingMode, SelectionSet};
 use pensieve_gpu::Gpu;
 use pensieve_viewport::picking::PickQuery;
 
+mod click;
+pub use click::{ClickAction, ClickRecord, ClickViewport};
+
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct SelectionPanel {
