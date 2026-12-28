@@ -8,12 +8,15 @@ pub mod spatial_delta;
 pub use outlier::{NeighborhoodStat, OutlierError, OutlierQuery, OutlierReplay, OutlierSelection};
 pub use selection::{Operation, SelectionSet};
 
+#[cfg(not(test))]
+pub use command_history::replay_spatial_delta;
 pub use command_history::{
     EditCommandError, EditCommandHistory, EditCommandState, EditCommandTarget, ModifierAdjustment,
     TransformAdjustment,
 };
 pub use spatial_delta::{
-    DeltaOperation, MaskDelta, ModifierNodeSnapshot, ScopeDelta, SpatialDelta, TransformDelta,
+    DeltaOperation, MaskDelta, ModifierNodeSnapshot, RetainedBreakdown, ScopeDelta, SpatialDelta,
+    TransformDelta,
 };
 
 pub use pensieve_application::editing::{

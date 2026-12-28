@@ -1052,6 +1052,19 @@ fn apply_delta(
     Ok(())
 }
 
+/// Apply one persisted spatial delta through the same replay function used by
+/// undo and redo. This is intentionally a narrow public seam for integration
+/// tests and audit tools that need to replay a record against an equivalent
+/// stable-ID row permutation.
+#[cfg(not(test))]
+pub fn replay_spatial_delta(
+    state: &mut EditCommandState,
+    delta: &SpatialDelta,
+    forward: bool,
+) -> Result<(), String> {
+    apply_delta(state, delta, forward)
+}
+
 fn node_transform(node: &ModifierNode) -> Option<Transform> {
     match &node.modifier {
         Modifier::Transform(value) => Some(*value),

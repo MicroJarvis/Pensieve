@@ -15,6 +15,19 @@ use pensieve_scene::{
 use std::collections::BTreeSet;
 use std::mem::size_of;
 
+/// Memory retained by one history delta. `dynamic_bytes` includes the actual
+/// capacities of every sparse vector. `scope_bytes` is exact for sparse ID
+/// patches and a conservative allocator-accounting upper bound for a full
+/// `BTreeSet` replacement, whose node capacity is not exposed by the standard
+/// collection API.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetainedBreakdown {
+    pub fixed_bytes: usize,
+    pub dynamic_bytes: usize,
+    pub scope_bytes: usize,
+    pub total_bytes: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeltaOperation {
     Add,
@@ -278,8 +291,11 @@ impl SpatialDelta {
     /// measured from the actual vectors held by the history entry, while the
     /// canonical encoding remains available through `encoded_len`.
     pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.mask.added_ids.capacity() * size_of::<StablePointId>()
+        self.retained_breakdown().total_bytes
+    }
+
+    pub fn retained_breakdown(&self) -> RetainedBreakdown {
+        let dynamic_bytes = self.mask.added_ids.capacity() * size_of::<StablePointId>()
             + self.mask.removed_ids.capacity() * size_of::<StablePointId>()
             + self.mask.before_positions.capacity() * size_of::<(StablePointId, usize)>()
             + self.mask.after_positions.capacity() * size_of::<(StablePointId, usize)>()
@@ -292,7 +308,31 @@ impl SpatialDelta {
                     (added.capacity() + removed.capacity()) * size_of::<StablePointId>()
                 }
                 _ => 0,
+            };
+        let scope_bytes = match &self.scope {
+            ScopeDelta::Replace { before, after } => {
+                scope_heap_upper_bound(before) + scope_heap_upper_bound(after)
             }
+            _ => 0,
+        };
+        let fixed_bytes = size_of::<Self>();
+        RetainedBreakdown {
+            fixed_bytes,
+            dynamic_bytes,
+            scope_bytes,
+            total_bytes: fixed_bytes + dynamic_bytes + scope_bytes,
+        }
+    }
+}
+
+fn scope_heap_upper_bound(scope: &ModifierScope) -> usize {
+    match scope {
+        ModifierScope::Ids(ids) => {
+            // A BTreeSet node stores keys and child links. This is a
+            // conservative per-item accounting bound, not a size_of shell.
+            ids.len() * (size_of::<StablePointId>() + 2 * size_of::<usize>())
+        }
+        _ => 0,
     }
 }
 
