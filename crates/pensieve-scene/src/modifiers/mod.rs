@@ -367,6 +367,9 @@ impl ModifierEvaluator {
     pub fn stack_version(&self) -> u64 {
         self.stack_version
     }
+    pub fn stack_enabled(&self) -> bool {
+        self.enabled
+    }
     pub fn nodes(&self) -> &[ModifierNode] {
         &self.nodes
     }

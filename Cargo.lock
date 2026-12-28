@@ -5841,6 +5841,7 @@ version = "0.1.0"
 name = "pensieve-editor"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "pensieve-application",
  "pensieve-core",
  "pensieve-engine",

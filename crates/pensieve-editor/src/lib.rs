@@ -3,13 +3,16 @@
 pub mod command_history;
 pub mod outlier;
 pub mod selection;
+pub mod spatial_delta;
 
 pub use outlier::{NeighborhoodStat, OutlierError, OutlierQuery, OutlierReplay, OutlierSelection};
 pub use selection::{Operation, SelectionSet};
 
 pub use command_history::{
-    EditCommandError, EditCommandHistory, EditCommandState, EditCommandTarget, TransformAdjustment,
+    EditCommandError, EditCommandHistory, EditCommandState, EditCommandTarget, ModifierAdjustment,
+    TransformAdjustment,
 };
+pub use spatial_delta::{DeltaOperation, MaskDelta, SpatialDelta, TransformDelta};
 
 pub use pensieve_application::editing::{
     CoalesceResult, Command, CommandHistory, HistoryError, HistoryMove, HistoryOperation,
