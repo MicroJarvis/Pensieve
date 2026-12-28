@@ -5841,11 +5841,14 @@ version = "0.1.0"
 name = "pensieve-editor"
 version = "0.1.0"
 dependencies = [
+ "pensieve-application",
  "pensieve-engine",
+ "pensieve-gpu",
  "pensieve-scene",
  "pensieve-viewport",
  "serde",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -5942,7 +5945,14 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "pensieve-application",
+ "pensieve-brush",
+ "pensieve-editor",
+ "pensieve-engine",
+ "pensieve-gpu",
+ "pensieve-scene",
  "pensieve-viewport",
+ "pollster 1.0.1",
+ "wgpu",
 ]
 
 [[package]]

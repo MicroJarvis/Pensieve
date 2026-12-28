@@ -3,14 +3,7 @@
 //! snapshots. The evaluator owns no source asset memory and never mutates the
 //! `AssetPoints` supplied to it.
 
-/// The editor consumes the viewport's bounded hit table through this narrow
-/// selection contract. Modifier evaluation stays in this crate's future
-/// modules and does not become a picking dependency.
-pub mod selection {
-    pub use pensieve_viewport::picking::{
-        PickPoint, PickSelection, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD, select,
-    };
-}
+pub mod selection;
 
 use pensieve_engine::PackedGaussians;
 use pensieve_scene::{

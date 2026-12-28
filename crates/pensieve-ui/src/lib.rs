@@ -81,3 +81,5 @@ mod inspection;
 pub use inspection::ReconstructionPanel;
 
 pub mod training;
+
+pub mod selection;

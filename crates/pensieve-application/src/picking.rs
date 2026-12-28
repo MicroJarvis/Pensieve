@@ -11,6 +11,17 @@ pub struct LockedInstance<'a> {
     frame: &'a EditFrame,
 }
 
+impl LockedInstance<'_> {
+    /// Read-only views of the same scheduler borrow used for pick acceptance.
+    pub fn input(&self) -> PickInstance<'_> {
+        self.input
+    }
+
+    pub fn frame(&self) -> &EditFrame {
+        self.frame
+    }
+}
+
 impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     /// The borrow prevents even a preview change during submission.
     pub fn pick_instance<'a>(

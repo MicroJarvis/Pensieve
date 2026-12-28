@@ -6,7 +6,16 @@
 2. 把当前 `ModelRequest::camera` 的结果传给 `PickQuery::new`。矩形左上角和宽高以物理像素计。光心、相机姿态、近远面和分辨率沿用整幅视口。单点查询的宽高为 1×1。
 3. 调用 [application::picking::pick](../crates/pensieve-application/src/picking.rs)。返回值暂存所有来源的完整 `EditFrame`。接收时调用 `EditPicks::accept` 或 `EditPicks::accept_mode`，按原次序提交当前来源和查询。查询、节点、编辑帧、快照点版本或点表版本有任何变化都会拒收旧结果。写入仍走 #138 的 commit 校验。
 
-`pensieve-editor::selection` 只转发 `pensieve-viewport` 的选择契约。修改器求值器保持独立边界，不参与 GPU 拾取资源或快照校验。
+`pensieve-editor::selection` 保留 `pensieve-viewport` 的选择契约。修改器求值器保持独立边界，不参与 GPU 拾取资源或快照校验。
+
+## 实例选择与高亮（#141）
+
+1. 在编辑会话中持有 [SelectionSet](../crates/pensieve-editor/src/selection.rs)。每次取得最新锁定帧后，对每个参与实例调用一次 `sync`。实例键沿用 `SceneNodeId`。换帧时只保留同一会话、同一资产中仍存活的稳定 ID，重新按当前行号打包。选择不改变共享资产的编辑侧表，子点也不会继承父点或复用行的实例选择。
+2. [SelectionPanel](../crates/pensieve-ui/src/selection.rs) 的 `accept` 接收原始 `EditPicks`、查询和当前锁定来源。`apply_picks` 先用 #140 的 `accept_mode` 校验全部来源。运算范围是查询涉及的实例，未命中按空集处理，范围外实例不变。手工操作用 `apply` 传带完整版本的 `PointRef`。面板的 `show` 显示当前实例的数量，清空只作用于该实例。
+3. [计算通道](../crates/pensieve-gpu/src/selection.wgsl) 对每个实例独立生成候选位图，每字 32 行，最低位对应首行。原子累加有效位的置位数，只回读 4 字节核对计数。所有候选成功后一起发布，任一失败保留原集。`read_words` 和 `published` 只用于诊断，当前锁内通过 `selected` 取稳定 ID。
+4. 在 `DoubleBuffer::render` 的编码闭包中调用 `SelectionSet::render` 可绘制独立点中心预览。已有颜色附件可用 `overlay=true` 在原画面上叠加高亮。按实例局部变换及视锥投影，跳过隐藏行，[顶点着色器](../crates/pensieve-gpu/src/selection/highlight.wgsl) 直接读取原始行的 GPU 选择位。#140 的输入仍是世界坐标点表，调用方负责拾取与显示坐标一致。
+
+在 macOS 运行 `cargo test -p pensieve-ui --test selection_metal --offline --locked -- --nocapture`，另在 `--` 前加 `--release` 复验优化构建。该测试断言真实 Metal 后端、逐字及逐位结果、独立实例、清空前后完整 RGBA、失败原子性与账本归零。
 
 ## 三种模式
 
