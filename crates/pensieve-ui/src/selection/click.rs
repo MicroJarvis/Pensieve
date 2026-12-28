@@ -118,6 +118,17 @@ pub struct ClickViewport {
     last: Option<ClickRecord>,
 }
 
+// DragValue clamps parsed NaN and infinities to finite endpoints before
+// returning them. Reject those inputs first, preserving egui's minus sign
+// and whitespace handling for ordinary numbers.
+fn sphere_number(text: &str) -> Option<f64> {
+    text.replace(char::is_whitespace, "")
+        .replace('−', "-")
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
 impl ClickViewport {
     pub fn new(host: Arc<HostPoints>) -> Result<Self, Failure> {
         let run = EditScheduler::published(host)?;
@@ -207,13 +218,25 @@ impl ClickViewport {
         let controls = ui.scope(|ui| self.panel.toolbar(ui, count, true));
         self.apply_sphere = false;
         if self.panel.tool == SelectionTool::Sphere {
+            let mut draft = self.sphere;
             ui.horizontal_wrapped(|ui| {
                 ui.label("World center");
-                for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(&mut self.sphere.center) {
-                    ui.add(egui::DragValue::new(value).prefix(axis).speed(0.01));
+                for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(&mut draft.center) {
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .prefix(axis)
+                            .speed(0.01)
+                            .range(-f32::MAX..=f32::MAX)
+                            .custom_parser(sphere_number),
+                    );
                 }
                 ui.label("Radius");
-                ui.add(egui::DragValue::new(&mut self.sphere.radius).speed(0.01));
+                ui.add(
+                    egui::DragValue::new(&mut draft.radius)
+                        .speed(0.01)
+                        .range(0.0..=f32::MAX)
+                        .custom_parser(sphere_number),
+                );
                 ui.checkbox(&mut self.wireframe, "Wireframe");
                 self.apply_sphere = ui
                     .add_enabled(
@@ -230,6 +253,9 @@ impl ClickViewport {
                     self.apply_sphere = false;
                 }
             });
+            if let Ok(valid) = draft.normalized() {
+                self.sphere = valid;
+            }
         }
         if self.panel.tool != SelectionTool::Sphere || self.locked {
             self.wireframe = false;

@@ -205,6 +205,7 @@ fn world_sphere() {
     stack(&h);
     wrong_lease(&h.gpu);
     pixels(&mut h);
+    sphere_inputs(&mut h);
     operations(&mut h);
     scene_route(&mut h);
     rejection(h, &raw);
@@ -436,14 +437,101 @@ fn pixels(h: &mut Harness) {
 
 fn apply(h: &mut Harness, q: Query) -> pensieve_ui::selection::ClickRecord {
     h.tool.set_sphere(q).unwrap();
+    apply_current(h, q)
+}
+
+fn apply_current(h: &mut Harness, q: Query) -> pensieve_ui::selection::ClickRecord {
     // Controls run before show publishes the newly completed frame.
     h.ready();
     let pos = support::label(&h.ready().0, "Apply sphere");
+    let frame = h.tool.selection().published(h.node).unwrap().0.clone();
     h.draw(support::click(pos)).unwrap();
     let record = h.tool.last_record().unwrap().clone();
+    assert_eq!(record.frame, frame);
     assert!(matches!(record.action,ClickAction::Sphere{query,..} if query==q));
     record
 }
+
+// Each draw runs the real toolbar and show(). Any error, including a
+// single invalid drag or focus-loss frame, fails before the next event.
+fn sphere_inputs(h: &mut Harness) {
+    use egui::{Event, Key, PointerButton, vec2};
+
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let initial = query([0., 0., 2.], 0.3);
+    h.tool.set_sphere(initial).unwrap();
+    let start = support::label(&h.ready().0, "0.30");
+    let end = start - vec2(100., 0.);
+    h.draw(vec![
+        Event::PointerMoved(start),
+        support::button(start, true),
+    ])
+    .unwrap();
+    h.draw(vec![Event::PointerMoved(end)]).unwrap();
+    h.draw(vec![support::button(end, false)]).unwrap();
+    let zero = query(initial.center, 0.);
+    apply_current(h, zero);
+    h.verify(&[1]);
+    println!("SPHERE_UI drag=0.30 delta_pt=-100 radius=0 show=ok");
+    for exit in ["Cancel", "Escape", "Secondary"] {
+        match exit {
+            "Cancel" => h.control("Cancel"),
+            "Escape" => {
+                h.draw(vec![key(Key::Escape, true), key(Key::Escape, false)])
+                    .unwrap();
+            }
+            _ => {
+                let pos = h.pos(40., 40.);
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Secondary,
+                    modifiers: Default::default(),
+                };
+                h.draw(vec![Event::PointerMoved(pos), button(true), button(false)])
+                    .unwrap();
+            }
+        }
+        support::label(&h.ready().0, "Through");
+        h.control("Sphere");
+        apply_current(h, zero);
+        h.verify(&[1]);
+        println!("SPHERE_UI exit={exit} reenter=ok drag_radius=0 show=ok");
+    }
+
+    // Distinct displayed values identify the four DragValues. Check the
+    // actual committed query without setting it again after the edit.
+    let seed = query([0.1, 0.2, 2.], 0.3);
+    for (field, label) in ["0.10", "0.20", "2.00", "0.30"].into_iter().enumerate() {
+        for text in ["-1.25", "NaN", "+Inf", "-Inf"] {
+            h.tool.set_sphere(seed).unwrap();
+            let pos = support::label(&h.ready().0, label);
+            h.draw(support::click(pos)).unwrap();
+            h.draw(vec![]).unwrap();
+            let (editing, _) = h.draw(vec![Event::Text(text.into())]).unwrap();
+            support::label(&editing, text);
+            h.draw(vec![key(Key::Enter, true), key(Key::Enter, false)])
+                .unwrap();
+            let mut expected = seed;
+            if text == "-1.25" {
+                if field == 3 {
+                    expected.radius = 0.;
+                } else {
+                    expected.center[field] = -1.25;
+                }
+            }
+            apply_current(h, expected);
+            println!("SPHERE_UI field={field} input={text} result={expected:?} show=ok");
+        }
+    }
+}
+
 fn operations(h: &mut Harness) {
     let seed = query([0., 0., 2.], 0.5);
     let overlap = query([1., 0., 2.], 0.5);
