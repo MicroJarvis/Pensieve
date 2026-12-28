@@ -4,6 +4,7 @@
 //! configuration in [`TaskHandle`], so updates accepted while that step is in
 //! flight can only become visible at the following boundary.
 
+pub mod command;
 pub mod editing;
 
 use pensieve_engine::{Engine, EngineError, LearningRates, ModelRevision, TrainingSample};

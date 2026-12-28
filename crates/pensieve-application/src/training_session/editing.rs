@@ -11,6 +11,11 @@ use pensieve_engine::editing::{Optimized, RowError, TrainingRows};
 use pensieve_scene::{AssetPoints, PointError, PointRef, PointVersion};
 use sha2::{Digest, Sha256};
 
+pub use super::command::{
+    CoalesceResult, Command, CommandHistory, HistoryError, HistoryMove, HistoryOperation,
+    HistoryRecord,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditSnapshot {
     pub session_id: u64,
