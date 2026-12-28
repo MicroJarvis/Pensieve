@@ -76,14 +76,30 @@ impl Fixture {
         hidden: &[usize],
     ) -> Self {
         // Each layer gives camera Z, projected horizontal offset and alpha.
+        Self::from_world_y(
+            asset,
+            node,
+            layers.iter().map(|&(z, dx, alpha)| (z - 0.5, dx, alpha)),
+            hidden,
+        )
+    }
+
+    // Allow adjacent world Y values whose camera Z would round to the same f32.
+    fn from_world_y(
+        asset: AssetId,
+        node: SceneNodeId,
+        layers: impl IntoIterator<Item = (f32, f32, f32)>,
+        hidden: &[usize],
+    ) -> Self {
         // Insert then retire row 1, reversing the other rows so stable IDs
         // cannot accidentally be reconstructed from depth or buffer offsets.
         let mut transforms = Vec::new();
         let mut logits = Vec::new();
-        for &(z, dx, alpha) in layers {
+        for (wy, dx, alpha) in layers {
+            let z = wy + 0.5;
             transforms.extend([
                 0.25,
-                z - 0.5,
+                wy,
                 z * dx / 256. - 0.125,
                 0.9238795,
                 0.,
@@ -95,7 +111,7 @@ impl Fixture {
             ]);
             logits.push((alpha / (1. - alpha)).ln());
         }
-        let n = layers.len();
+        let n = logits.len();
         let model = PackedGaussians::from_parts(n, 1, transforms, vec![0.; 3 * n], logits).unwrap();
         let mut masks = EditMasks::new(n).unwrap();
         masks.set_many(Mask::Visibility, hidden, false).unwrap();

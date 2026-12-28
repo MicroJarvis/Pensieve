@@ -44,7 +44,19 @@ run revision git show -s --format='%H %P %s' HEAD
 run system sw_vers
 run rustc rustc -Vv
 run cargo cargo -V
-run diff-check git diff --check "$base..HEAD"
+run diff-check git diff --check
+# Archived runs can also be replayed in a clean tree without remote refs.
+main=$(git rev-parse --verify -q origin/main || true)
+if [[ -f "$script_dir/main.log" ]]; then
+    base=$(cat "$script_dir/main.log")
+elif [[ -n "$main" ]]; then
+    base=$main
+fi
+if [[ "$main" == "$base" ]]; then
+    base=origin/main
+fi
+run main git rev-parse "$base"
+run diff-main git diff --check "$base..HEAD"
 run fmt cargo fmt --all -- --check
 run clippy cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 run test-debug cargo test --workspace --offline --locked
@@ -54,6 +66,8 @@ run metal-release cargo test -p pensieve-application --test picking --offline --
 for profile in debug release; do
     grep -q 'backend: Metal' "$out/metal-$profile.log"
     grep -q 'deep projected=64 retained=64' "$out/metal-$profile.log"
+    grep -q 'rounded-depth rounded-instance' "$out/metal-$profile.log"
+    grep -q 'rounded-depth rounded-stable' "$out/metal-$profile.log"
     grep -q 'test headless_metal_matches_cpu_per_pixel ... ok' "$out/metal-$profile.log"
 done
 check_tree

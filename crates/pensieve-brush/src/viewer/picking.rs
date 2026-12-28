@@ -62,7 +62,9 @@ impl BrushViewer {
                         .points
                         .point_at(instance.version, row)
                         .map_err(|_| "invalid pick row")?;
-                    order.push((z, instance.node, point.id, row, source));
+                    // Sort at the same precision as Identity.depth so that
+                    // compositing and contribution ties use the same order.
+                    order.push((z as f32, instance.node, point.id, row, source));
                 }
             }
         }
@@ -81,7 +83,7 @@ impl BrushViewer {
         let mut transforms = Vec::with_capacity(10 * n);
         let mut logits = Vec::with_capacity(n);
         let mut ids = Vec::with_capacity(n);
-        for (z, node, stable_id, row, source) in order {
+        for (depth, node, stable_id, row, source) in order {
             let instance = instances[source];
             let model = instance.points.parameters();
             transforms.extend_from_slice(&model.transforms()[10 * row..10 * row + 10]);
@@ -90,7 +92,7 @@ impl BrushViewer {
                 asset: instance.version.asset,
                 instance: node,
                 stable_id,
-                depth: z as f32,
+                depth,
             });
         }
 

@@ -69,6 +69,7 @@ pub(super) fn check(viewer: &BrushViewer, gpu: &Gpu) {
     deep(viewer, gpu);
     boundaries(viewer, gpu);
     ties(viewer, gpu);
+    rounded_depth_ties(viewer, gpu);
     reject_stale(viewer, gpu);
 }
 
@@ -192,6 +193,58 @@ fn ties(viewer: &BrushViewer, gpu: &Gpu) {
         &raw,
         [&[winner], &[winner, id(A, LEFT, 3)], &[winner]],
     );
+}
+
+fn rounded_depth_ties(viewer: &BrushViewer, gpu: &Gpu) {
+    // The smaller ID is farther in f64 and must composite first in f32.
+    // Assign alpha in the corrected order so both contributions really tie.
+    let near = (1.5_f32, 0., 0.25);
+    let far = (near.0.next_up(), 0., 0.2);
+    let right = Fixture::from_world_y(A, RIGHT, [near, RETIRE], &[]);
+    let left = Fixture::from_world_y(B, LEFT, [far, RETIRE], &[]);
+    let same = Fixture::from_world_y(A, LEFT, [far, RETIRE, near], &[]);
+    let depth = pensieve_viewport::picking::axial_depth(query(CENTER, [1, 1], 4).camera());
+    let check = |case: &str, fixtures: &[&Fixture], winner: PickPoint, other: PickPoint| {
+        // Both the submitted instances and the compacted rows of the single
+        // instance put the larger ID first. Check the actual model transforms.
+        let z: Vec<_> = fixtures
+            .iter()
+            .flat_map(|f| {
+                f.run
+                    .points()
+                    .unwrap()
+                    .parameters()
+                    .transforms()
+                    .as_chunks::<10>()
+                    .0
+                    .iter()
+                    .map(&depth)
+            })
+            .collect();
+        assert_eq!(z, [2.0, 2.0 + f64::from(f32::EPSILON)]);
+        assert!(z[0] < z[1]);
+        assert_eq!(z[0] as f32, z[1] as f32);
+        assert!((winner.instance, winner.stable_id) < (other.instance, other.stable_id));
+
+        let raw = compare(viewer, gpu, fixtures, CENTER, [1, 1], 4);
+        assert_eq!(raw.metrics.readback_bytes, 144);
+        let hits = &raw.pixels[0];
+        assert_eq!(hits.len(), 2);
+        for (hit, expected) in hits.iter().zip([winner, other]) {
+            assert_eq!(PickPoint::from(hit.id), expected);
+            assert_eq!(hit.id.depth, 2.0);
+            assert_eq!(hit.contribution, 0.2);
+        }
+        println!("rounded-depth {case} z_f64={z:?} hits={hits:?}");
+        expect(case, &raw, [&[winner], &[winner, other], &[winner]]);
+    };
+    check(
+        "rounded-instance",
+        &[&right, &left],
+        id(B, LEFT, 1),
+        id(A, RIGHT, 1),
+    );
+    check("rounded-stable", &[&same], id(A, LEFT, 1), id(A, LEFT, 3));
 }
 
 fn reject_stale(viewer: &BrushViewer, gpu: &Gpu) {
