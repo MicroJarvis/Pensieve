@@ -478,3 +478,4 @@ fn hide_delete_large_overlapping_ids_preserve_locked_publication() {
 
 mod color;
 mod noise_removal;
+mod opacity;

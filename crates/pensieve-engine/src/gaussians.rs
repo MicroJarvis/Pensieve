@@ -100,6 +100,11 @@ impl PackedGaussians {
         &self.opacity_logits
     }
 
+    /// Mutable raw logits on an exclusively owned model.
+    pub fn opacity_logits_mut(&mut self) -> &mut [f32] {
+        &mut self.opacity_logits
+    }
+
     pub fn point(&self, index: usize) -> Option<Gaussian<'_>> {
         let row = self.transforms.as_chunks::<10>().0.get(index)?;
         let (position, rest) = row.split_first_chunk::<3>()?;

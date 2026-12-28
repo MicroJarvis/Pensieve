@@ -177,3 +177,55 @@ for profile in '' '--release'; do
   RUST_TEST_THREADS=1 cargo test -p pensieve-ui --test noise_removal_metal --offline --locked $profile -- noise_removal_metal --exact --nocapture || exit 1
 done
 ~~~
+
+## P3-E3-S7 Opacity Adjustment
+
+Create `Modifier::OpacityAdjustment(OpacityAdjustment::new(scale, offset)?)`.
+The editor re-exports the scene types. The wire form is
+`{"OpacityAdjustment":{"scale":0.5,"offset":0.125}}`. Both fields are
+required. Construction, deserialization, addition and replacement require
+finite f32 values, scale in [0, 8] and offset in [-1, 1]. Scale zero
+produces a constant. Only scale exactly 1 and offset exactly +0 or -0
+bypass the conversion, sharing the incoming parameters bit for bit, even
+for signed zero and extreme logits.
+
+For each scoped row, read the **preceding** node's raw f32 opacity logit x.
+A non-identity edit rejects a nonfinite scoped input without publishing a
+partial result. Evaluate in f64 in the user-visible opacity space of
+[opacity selection](opacity-select.md). Selection's f32 membership tolerance
+does not apply to the arithmetic.
+
+~~~text
+t = exp(-abs(x))
+a = (x < 0 ? t : 1) / (1 + t)
+e = 2^-24
+p = clamp(scale * a + offset, e, 1 - e)
+stored = f32(ln(p) - log1p(-p))
+~~~
+
+The guard is the gap from 1 to its preceding f32 value. Both ends have
+finite inverse logits even when the sigmoid rounds to 0 or 1. Replay
+each node separately, including its clamp and f32 rounding. For instance,
+doubling then halving an opacity of 0.75 gives about 0.5. Reversing the
+order gives about 0.75. Epsilon is a storage guard only. Brush separately
+discards contributions below 1/255 and caps per-pixel alpha at 0.999.
+
+Use one evaluator per instance. After `SelectionSet::apply_opacity_select`,
+assign `selection.modifier_scope(&locked)?` to the node to freeze the
+instance's selected stable IDs. Later selections leave that scope intact.
+All, IDs and Selection target their rows even if hidden. Visibility targets
+the incoming visible subset. No opacity edit changes visibility, transforms,
+SH, IDs or source masks. A hidden row therefore stays hidden.
+
+On each edit call `set_modifier`, evaluate, then bind the same result Arc to
+`LockedInstance::with_evaluated` and `ModelRequest::with_evaluated`. Brush
+uploads a transient model for active edits. The headless Metal test compares
+the numbered viewport attachments and RGB exports with an independent
+back-to-front blend and checks resident GPU bytes after every render.
+
+~~~sh
+for profile in '' '--release'; do
+  RUST_TEST_THREADS=1 cargo test -p pensieve-scene --lib --offline --locked $profile modifiers::tests::opacity:: -- --nocapture || exit 1
+  RUST_TEST_THREADS=1 cargo test -p pensieve-ui --test opacity_adjustment_metal --offline --locked $profile -- --nocapture || exit 1
+done
+~~~

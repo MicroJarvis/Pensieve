@@ -4,10 +4,12 @@
 
 mod color;
 mod crop;
+mod opacity;
 pub mod outlier;
 mod transform;
 pub use color::ColorCorrection;
 pub use crop::{CropKeep, CropShape, CropVolume};
+pub use opacity::OpacityAdjustment;
 pub use outlier::OutlierQuery;
 pub use transform::Transform;
 
@@ -105,6 +107,8 @@ pub enum Modifier {
     LogicalDelete,
     /// Replace only scoped SH coefficients, preserving geometry and visibility.
     ColorCorrection(ColorCorrection),
+    /// Replace only scoped opacity logits, preserving geometry, SH and visibility.
+    OpacityAdjustment(OpacityAdjustment),
 }
 
 impl Modifier {
@@ -135,6 +139,7 @@ impl Modifier {
 
     pub fn validate(&self) -> Result<(), ModifierError> {
         match self {
+            Self::OpacityAdjustment(value) => value.validate(),
             Self::ColorCorrection(value) => value.validate(),
             Self::Transform(value) => value.validate(),
             Self::Crop(value) => value.validate(),
@@ -162,6 +167,7 @@ impl Modifier {
             .ok_or(ModifierError::InvalidIndex(row))?;
         match self {
             Self::Transform(value) => value.apply(transform)?,
+            Self::OpacityAdjustment(_) => unreachable!("opacity adjustment only writes logits"),
             Self::ColorCorrection(_) => unreachable!("color correction only writes SH"),
             Self::Crop(_) => unreachable!("crop only writes visibility"),
             Self::Translate { offset } => {
@@ -235,6 +241,7 @@ pub enum ModifierError {
     InvalidScale,
     InvalidVolume,
     InvalidColorCorrection,
+    InvalidOpacityAdjustment,
     NoiseRemoval(outlier::OutlierError),
     InvalidTranslation,
     InvalidRotation,
@@ -274,6 +281,17 @@ impl Prefix {
             for (row, sh) in rows.enumerate() {
                 if node.scope.includes(source, row, mask)? {
                     correct(sh)?;
+                }
+            }
+            self.parameters = Some(Arc::new(output));
+        } else if let Modifier::OpacityAdjustment(adjustment) = node.modifier {
+            if adjustment.is_identity() {
+                return Ok(());
+            }
+            let mut output = input.clone();
+            for (row, raw) in output.opacity_logits_mut().iter_mut().enumerate() {
+                if node.scope.includes(source, row, mask)? {
+                    *raw = adjustment.apply(*raw)?;
                 }
             }
             self.parameters = Some(Arc::new(output));
