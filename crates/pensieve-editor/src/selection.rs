@@ -24,13 +24,14 @@ use std::collections::{BTreeMap, BTreeSet};
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 type Ids = BTreeSet<StablePointId>;
 
+#[derive(Clone)]
 struct Entry {
     frame: EditFrame,
     ids: Ids,
     bitmap: Bitmap,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SelectionSet {
     instances: BTreeMap<SceneNodeId, Entry>,
 }

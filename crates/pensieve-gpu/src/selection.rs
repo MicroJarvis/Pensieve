@@ -21,6 +21,7 @@ pub enum Operation {
     Clear = 4,
 }
 
+#[derive(Clone)]
 pub struct Bitmap {
     rows: u32,
     bits: Option<Storage>,
