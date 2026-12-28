@@ -97,6 +97,12 @@ pub trait Command<S>: 'static {
         "command"
     }
 
+    /// Serialized delta bytes retained by this command. Large source assets
+    /// and GPU resources must stay outside the command object.
+    fn payload_bytes(&self) -> usize {
+        0
+    }
+
     /// Build one replacement command from two already-applied commands.
     /// Implementations must leave `self` unchanged when returning `Failed`.
     fn coalesce(&self, _next: &dyn Command<S>) -> CoalesceResult<S> {
@@ -115,6 +121,7 @@ pub struct HistoryRecord {
     pub label: String,
     pub merge_key: Option<u64>,
     pub transaction_group: Option<u64>,
+    pub payload_bytes: usize,
 }
 
 struct Entry<S> {
@@ -267,6 +274,7 @@ impl<S: 'static> CommandHistory<S> {
             label: command.label().to_owned(),
             merge_key: command.merge_key(),
             transaction_group: self.transaction_group,
+            payload_bytes: command.payload_bytes(),
         };
         let previous_index = self.cursor.checked_sub(1);
         let can_merge = self.cursor == self.entries.len()
@@ -300,6 +308,8 @@ impl<S: 'static> CommandHistory<S> {
         };
 
         if let Some((index, merged)) = replacement {
+            let mut record = record;
+            record.payload_bytes = merged.payload_bytes();
             self.entries[index] = Entry {
                 command: merged,
                 record,

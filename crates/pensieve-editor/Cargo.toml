@@ -11,6 +11,7 @@ pensieve-gpu.workspace = true
 wgpu.workspace = true
 pensieve-scene = { path = "../pensieve-scene" }
 pensieve-viewport = { path = "../pensieve-viewport" }
+glam.workspace = true
 
 [dev-dependencies]
 pensieve-core.workspace = true
