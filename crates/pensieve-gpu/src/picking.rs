@@ -311,6 +311,30 @@ pub fn rectangle_winners(
     dominant: bool,
     threshold: f32,
 ) -> Result<Vec<u32>, Failure> {
+    center_winners(gpu, projection, cells, dominant, threshold, None)
+}
+
+/// One row index (or cell.end for a miss) per occupied brush cell.
+/// Rows outside the sweep still attenuate the deeper candidates.
+pub fn brush_winners(
+    gpu: &Gpu,
+    projection: BindGroupEntry<'_>,
+    cells: &[[u32; 4]],
+    dominant: bool,
+    threshold: f32,
+    mask: &[[u32; 4]],
+) -> Result<Vec<u32>, Failure> {
+    center_winners(gpu, projection, cells, dominant, threshold, Some(mask))
+}
+
+fn center_winners(
+    gpu: &Gpu,
+    projection: BindGroupEntry<'_>,
+    cells: &[[u32; 4]],
+    dominant: bool,
+    threshold: f32,
+    brush_mask: Option<&[[u32; 4]]>,
+) -> Result<Vec<u32>, Failure> {
     use crate::selection::{buffer, read, staging};
     let device = gpu.handles().device();
     let limits = device.limits();
@@ -320,6 +344,12 @@ pub fn rectangle_winners(
             return Err("invalid rectangle partition".into());
         }
         rows = end;
+    }
+    let count = u32::try_from(cells.len())?;
+    if let Some(mask) = brush_mask
+        && (count > 4096 || mask.len() != rows.div_ceil(128) as usize)
+    {
+        return Err("invalid brush partition".into());
     }
     let projection_bytes = u64::from(rows) * 36;
     let limit = limits.max_compute_workgroups_per_dimension;
@@ -332,10 +362,12 @@ pub fn rectangle_winners(
     {
         return Err("invalid rectangle projection or device limit".into());
     }
+    // Packed vec4 words follow the cell table only for brush queries.
+    let mask = brush_mask.unwrap_or_default();
     let input = buffer(
         gpu,
         "rectangle cells",
-        16 + cells.len() as u64 * 16,
+        16 + (cells.len() + mask.len()) as u64 * 16,
         BufferUsages::STORAGE,
         true,
     )?;
@@ -344,14 +376,23 @@ pub fn rectangle_winners(
         data.slice(..16).copy_from_slice(bytemuck::cast_slice(&[
             u32::from(dominant),
             threshold.to_bits(),
-            0,
-            0,
+            count,
+            u32::from(brush_mask.is_some()),
         ]));
-        data.slice(16..)
+        let end = 16 + cells.len() * 16;
+        data.slice(16..end)
             .copy_from_slice(bytemuck::cast_slice(cells));
+        if !mask.is_empty() {
+            data.slice(end..)
+                .copy_from_slice(bytemuck::cast_slice(mask));
+        }
     }
     input.resource().unmap();
-    let bytes = u64::from(rows.div_ceil(32)) * 4;
+    let bytes = u64::from(if brush_mask.is_some() {
+        count
+    } else {
+        rows.div_ceil(32)
+    }) * 4;
     let output = buffer(
         gpu,
         "rectangle winners",

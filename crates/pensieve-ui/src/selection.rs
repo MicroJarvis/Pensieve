@@ -10,10 +10,12 @@ pub use click::{ClickAction, ClickRecord, ClickViewport};
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Copy, PartialEq)]
 pub struct SelectionPanel {
     pub tool: SelectionTool,
     pub mode: PickingMode,
     operation: Operation,
+    radius: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub enum SelectionTool {
     Click,
     Rectangle,
     Lasso,
+    Brush,
 }
 
 impl Default for SelectionPanel {
@@ -29,6 +32,7 @@ impl Default for SelectionPanel {
             tool: SelectionTool::Click,
             mode: PickingMode::VisibleOnly,
             operation: Operation::Replace,
+            radius: 8.,
         }
     }
 }
@@ -70,8 +74,18 @@ impl SelectionPanel {
                 (SelectionTool::Click, "Click"),
                 (SelectionTool::Rectangle, "Rectangle"),
                 (SelectionTool::Lasso, "Lasso"),
+                (SelectionTool::Brush, "Brush"),
             ] {
                 ui.selectable_value(&mut self.tool, tool, label);
+            }
+            if self.tool == SelectionTool::Brush {
+                ui.label("Radius");
+                ui.add(
+                    egui::DragValue::new(&mut self.radius)
+                        .range(0.1..=512.)
+                        .speed(0.25)
+                        .suffix(" pt"),
+                );
             }
             ui.separator();
             for (mode, label) in [
@@ -87,8 +101,14 @@ impl SelectionPanel {
                 Operation::Union,
                 Operation::Intersect,
                 Operation::Subtract,
+                Operation::Toggle,
             ] {
-                ui.selectable_value(&mut self.operation, op, format!("{op:?}"));
+                let label = if self.tool == SelectionTool::Brush && op == Operation::Union {
+                    "Add".to_string()
+                } else {
+                    format!("{op:?}")
+                };
+                ui.selectable_value(&mut self.operation, op, label);
             }
             ui.label(format!("Selected {count}"));
             ui.add_enabled(count != 0, egui::Button::new("Clear"))

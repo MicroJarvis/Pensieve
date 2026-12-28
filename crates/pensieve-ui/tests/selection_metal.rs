@@ -82,6 +82,7 @@ fn boundaries(gpu: &Gpu, n: usize) {
         (Union, vec![1, 30, 31, 34, 62, 65, n - 1]),
         (Intersect, vec![0, 1, 2, 31, 32, 33, 63, 64, 65, n - 1]),
         (Subtract, vec![1, 31, 33, 62, 64]),
+        (Toggle, vec![0, 0, 31, 32, 63, 64, n - 1]),
         (Clear, vec![]),
     ] {
         let refs: Vec<_> = rows.iter().map(|&i| point(&a, i)).collect();
@@ -91,6 +92,7 @@ fn boundaries(gpu: &Gpu, n: usize) {
             Union => reference.extend(rows),
             Intersect => reference.retain(|r| rows.contains(r)),
             Subtract => reference.retain(|r| !rows.contains(r)),
+            Toggle => reference = &reference ^ &rows.into_iter().collect(),
             Clear => reference.clear(),
         }
         let words = set.read_words(gpu, A).unwrap();

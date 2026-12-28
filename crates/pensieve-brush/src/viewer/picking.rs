@@ -1,3 +1,4 @@
+mod stroke;
 use super::*;
 use pensieve_gpu::picking::{Identity, Picks, composite};
 use pensieve_scene::{EvaluatedScene, Mask, PointRef, camera::Camera};

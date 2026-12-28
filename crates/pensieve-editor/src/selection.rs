@@ -510,6 +510,7 @@ fn combine(old: &Ids, op: Operation, operand: Ids) -> Ids {
         Operation::Intersect => old & &operand,
         Operation::Subtract => old - &operand,
         Operation::Clear => Ids::new(),
+        Operation::Toggle => old ^ &operand,
     }
 }
 

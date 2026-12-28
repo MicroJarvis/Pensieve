@@ -12,7 +12,7 @@ use pensieve_gpu::{Gpu, HostPoints};
 use pensieve_scene::{SceneNodeId, camera::Camera};
 use pensieve_viewport::{
     DoubleBuffer, ModelRequest, ReadFrame,
-    click::{PixelPolygon, PixelRect, PixelViewport},
+    click::{PixelBrush, PixelPolygon, PixelRect, PixelViewport},
 };
 use std::sync::Arc;
 
@@ -48,10 +48,18 @@ pub enum ClickAction {
         mode: PickingMode,
         operation: Operation,
     },
+    /// Logical path/radius plus a checked physical sweep for replay.
+    Brush {
+        path: Vec<[f32; 2]>,
+        radius: f32,
+        stroke: PixelBrush,
+        mode: PickingMode,
+        operation: Operation,
+    },
     Clear,
 }
 
-/// Replay resolves the pixel or rectangle from its original logical input
+/// Replay resolves the physical geometry from its original logical input
 /// and queries the locked point table again under the original camera.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClickRecord {
@@ -91,6 +99,9 @@ pub struct ClickViewport {
     shown: Option<Display>,
     panel: SelectionPanel,
     selection: SelectionSet,
+    hover: Option<Pos2>,
+    skip_pointer: bool,
+    locked: bool,
     pressed: Option<Pos2>,
     dragged: bool,
     clear: bool,
@@ -111,6 +122,9 @@ impl ClickViewport {
             shown: None,
             panel: Default::default(),
             selection: Default::default(),
+            hover: None,
+            skip_pointer: false,
+            locked: false,
             pressed: None,
             dragged: false,
             clear: false,
@@ -120,12 +134,17 @@ impl ClickViewport {
         })
     }
 
-    /// Keep the per-instance sets across hide/show and workspace changes.
-    pub fn suspend(&mut self) {
+    fn cancel_gesture(&mut self) {
         self.pressed = None;
         self.dragged = false;
-        self.clear = false;
+        self.hover = None;
         self.path.clear();
+    }
+
+    /// Keep the per-instance sets across hide/show and workspace changes.
+    pub fn suspend(&mut self) {
+        self.cancel_gesture();
+        self.clear = false;
         self.shown = None;
         self.frames.suspend();
         if let Some(lease) = self.lease.take() {
@@ -143,12 +162,40 @@ impl ClickViewport {
         self.last.as_ref()
     }
 
+    /// A read-only selection still displays its published bitmap. Locking
+    /// invalidates any held pointer so unlocking cannot commit an old drag.
+    pub fn set_locked(&mut self, locked: bool) {
+        if self.locked != locked {
+            self.cancel_gesture();
+            self.clear = false;
+            self.locked = locked;
+        }
+    }
+
     pub fn controls(&mut self, ui: &mut Ui, node: SceneNodeId) {
         let count = self
             .selection
             .published(node)
             .map_or(0, |(_, ids)| ids.len());
-        self.clear = self.panel.controls(ui, count);
+        let before = self.panel;
+        let controls = ui.scope(|ui| self.panel.controls(ui, count));
+        self.clear = controls.inner;
+        // Do not reinterpret a toolbar press as an outside brush sample,
+        // even when the selected radius reaches into the viewport.
+        self.skip_pointer = self.locked
+            || self.clear
+            || self.panel != before
+            || (self.panel.tool == SelectionTool::Brush
+                && ui.input(|i| {
+                    i.events.iter().any(|event| {
+                        matches!(event, Event::PointerButton {
+                            button: PointerButton::Primary, pressed: true, pos, ..
+                        } if controls.response.rect.contains(*pos))
+                    })
+                }));
+        if self.skip_pointer {
+            self.cancel_gesture();
+        }
     }
 
     fn validate_host(&self, gpu: &Gpu) -> Result<(), Failure> {
@@ -171,6 +218,9 @@ impl ClickViewport {
         brush: &BrushViewer,
         record: &ClickRecord,
     ) -> Result<(), Failure> {
+        if self.locked {
+            return Err(EditError::Busy.into());
+        }
         self.validate_host(gpu)?;
         let shown = self.shown.as_ref().ok_or(EditError::StaleFrame)?;
         if record.viewport != shown.viewport
@@ -232,6 +282,33 @@ impl ClickViewport {
                     brush.pick_rectangle(gpu, record.camera, rect, active.input(), mode)?;
                 self.selection.apply(gpu, &active, operation, &points)?;
             }
+            ClickAction::Brush {
+                ref path,
+                radius,
+                ref stroke,
+                mode,
+                operation,
+            } => {
+                if operation == Operation::Clear
+                    || record.viewport.brush(path, radius).as_ref() != Some(stroke)
+                {
+                    return Err(EditError::InvalidSelection.into());
+                }
+                let active = match shown.request.evaluated() {
+                    Some(scene) => active.with_evaluated(scene.clone())?,
+                    None => active,
+                };
+                let points = brush.pick_brush(
+                    gpu,
+                    record.camera,
+                    stroke,
+                    active.input(),
+                    active.evaluated(),
+                    mode,
+                )?;
+                active.validate_publication(gpu)?;
+                self.selection.apply(gpu, &active, operation, &points)?;
+            }
             ClickAction::Lasso {
                 ref path,
                 ref polygon,
@@ -247,6 +324,7 @@ impl ClickViewport {
                 self.selection.apply(gpu, &active, operation, &points)?;
             }
         }
+        self.cancel_gesture();
         self.dirty = true;
         self.last = Some(record.clone());
         Ok(())
@@ -297,8 +375,7 @@ impl ClickViewport {
             return Ok(Some((s.image.clone(), request)));
         }
         self.shown = None;
-        self.pressed = None;
-        self.path.clear();
+        self.cancel_gesture();
         self.dirty = false;
         if request.asset() != Some(self.run.points()?.version().asset) {
             return Err(EditError::SnapshotChanged.into());
@@ -373,7 +450,7 @@ impl ClickViewport {
         request: ModelRequest,
         rect: Rect,
     ) -> Result<Option<Sample>, Failure> {
-        let clear = std::mem::take(&mut self.clear);
+        let clear = std::mem::take(&mut self.clear) && !self.locked;
         let viewport = PixelViewport {
             min: rect.min.into(),
             max: rect.max.into(),
@@ -385,7 +462,11 @@ impl ClickViewport {
             ui.id().with("point selection"),
             egui::Sense::click_and_drag(),
         );
-        self.validate_host(gpu)?;
+        if let Err(error) = self.validate_host(gpu) {
+            self.cancel_gesture();
+            return Err(error);
+        }
+        let skip_pointer = std::mem::take(&mut self.skip_pointer);
         let was_ready = self.shown.is_some();
         let sample = self.update(gpu, brush, request, node, viewport)?;
         let Some(display) = self.shown.as_ref() else {
@@ -393,14 +474,36 @@ impl ClickViewport {
             return Ok(sample);
         };
         if was_ready && ui.ctx().current_pass_index() == 0 {
-            let clicked = pointer_click(
-                &response,
-                &mut self.pressed,
-                &mut self.dragged,
-                &mut self.path,
-                viewport,
-                self.panel.tool,
-            );
+            let clicked = if skip_pointer || self.locked {
+                None
+            } else {
+                if self.panel.tool == SelectionTool::Brush {
+                    ui.input(|input| {
+                        if !input.focused {
+                            self.hover = None;
+                        } else {
+                            for event in &input.events {
+                                match event {
+                                    Event::PointerMoved(p) => {
+                                        self.hover = rect.contains(*p).then_some(*p)
+                                    }
+                                    Event::PointerButton { .. } => self.hover = None,
+                                    e if cancels(e) => self.hover = None,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    });
+                }
+                pointer_click(
+                    &response,
+                    &mut self.pressed,
+                    &mut self.dragged,
+                    &mut self.path,
+                    viewport,
+                    self.panel.tool,
+                )
+            };
             let action = if clear {
                 Some(ClickAction::Clear)
             } else {
@@ -419,6 +522,17 @@ impl ClickViewport {
                             first,
                             second,
                             rect,
+                            mode: self.panel.mode,
+                            operation: self.panel.operation(),
+                        })
+                    }
+                    PointerGesture::Brush { path } => {
+                        let radius = self.panel.radius;
+                        let stroke = viewport.brush(&path, radius)?;
+                        Some(ClickAction::Brush {
+                            path,
+                            radius,
+                            stroke,
                             mode: self.panel.mode,
                             operation: self.panel.operation(),
                         })
@@ -446,7 +560,27 @@ impl ClickViewport {
                 ui.ctx().request_repaint();
             }
         }
-        if self.path.len() >= 2 {
+        if self.panel.tool == SelectionTool::Brush {
+            // Studio paints the native image after show(). Draw above it.
+            let painter = ui
+                .ctx()
+                .layer_painter(egui::LayerId::new(egui::Order::Foreground, response.id))
+                .with_clip_rect(rect.intersect(ui.clip_rect()));
+            if let Some(&center) = self.path.last().or(self.hover.as_ref())
+                && center.is_finite()
+                && self.path.iter().all(|p| p.is_finite())
+            {
+                let r = self.panel.radius;
+                let tint = egui::Color32::from_rgba_unmultiplied(90, 180, 255, 50);
+                for segment in self.path.windows(2) {
+                    painter.line_segment([segment[0], segment[1]], (2. * r, tint));
+                }
+                for &p in &self.path {
+                    painter.circle_filled(p, r, tint);
+                }
+                painter.circle_stroke(center, r, (1.5, egui::Color32::LIGHT_BLUE));
+            }
+        } else if self.path.len() >= 2 {
             let points = self.path.to_vec();
             let painter = ui.painter();
             painter.line(
@@ -470,6 +604,26 @@ enum PointerGesture {
     Click { logical: [f32; 2], pixel: [u32; 2] },
     Rectangle { first: [f32; 2], second: [f32; 2] },
     Lasso { path: Vec<[f32; 2]> },
+    Brush { path: Vec<[f32; 2]> },
+}
+
+fn cancels(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerGone
+            | Event::WindowFocused(false)
+            | Event::Zoom(_)
+            | Event::MouseWheel { .. }
+            | Event::PointerButton {
+                button: PointerButton::Secondary,
+                pressed: true,
+                ..
+            }
+            | Event::Key {
+                key: egui::Key::Escape,
+                ..
+            }
+    )
 }
 
 fn pointer_click(
@@ -520,8 +674,11 @@ fn pointer_click(
                         if path.last().is_none_or(|last| *last != pos) {
                             path.push(pos);
                         }
-                        if *dragged || start != pos {
+                        if tool == SelectionTool::Brush || *dragged || start != pos {
                             release = match tool {
+                                SelectionTool::Brush => Some(PointerGesture::Brush {
+                                    path: path.iter().map(|p| (*p).into()).collect(),
+                                }),
                                 SelectionTool::Rectangle => Some(PointerGesture::Rectangle {
                                     first: start.into(),
                                     second: pos.into(),
@@ -543,14 +700,8 @@ fn pointer_click(
                     *dragged = false;
                     path.clear();
                 }
-                Event::PointerGone
-                | Event::WindowFocused(false)
-                | Event::Zoom(_)
-                | Event::MouseWheel { .. }
-                | Event::Key {
-                    key: egui::Key::Escape,
-                    ..
-                } => {
+                ref event if cancels(event) => {
+                    release = None;
                     *pressed = None;
                     *dragged = false;
                     path.clear();

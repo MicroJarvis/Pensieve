@@ -19,6 +19,7 @@ pub enum Operation {
     Intersect = 2,
     Subtract = 3,
     Clear = 4,
+    Toggle = 5,
 }
 
 #[derive(Clone)]
