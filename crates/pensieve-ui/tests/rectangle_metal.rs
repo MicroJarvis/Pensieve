@@ -160,6 +160,7 @@ impl Harness {
 }
 
 fn regions(h: &mut Harness, rows: &[Sample]) {
+    h.control("Rectangle");
     for (text, mode) in [
         ("Visible", VisibleOnly),
         ("Dominant", Dominant),

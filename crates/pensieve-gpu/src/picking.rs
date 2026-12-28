@@ -401,6 +401,237 @@ pub fn rectangle_winners(
     read(gpu, encoder, mapped, (input, output))
 }
 
+/// Select projected centers inside an even-odd polygon. The sparse cell
+/// partition is the same one used by rectangle selection, while the polygon
+/// test runs on the GPU against the exact projected center. Through writes all
+/// matching rows and therefore has no slot limit.
+pub fn lasso_winners(
+    gpu: &Gpu,
+    projection: BindGroupEntry<'_>,
+    cells: &[[u32; 4]],
+    vertices: &[[f32; 2]],
+    dominant: bool,
+    through: bool,
+    threshold: f32,
+) -> Result<Vec<u32>, Failure> {
+    use crate::selection::{buffer, read, staging};
+    if vertices.len() < 3
+        || vertices.iter().flatten().any(|v| !v.is_finite())
+        || !polygon_has_non_collinear_vertices(vertices)
+        || !polygon_has_even_odd_interior(vertices)
+    {
+        return Err("invalid lasso polygon".into());
+    }
+    let device = gpu.handles().device();
+    let limits = device.limits();
+    let mut rows = 0;
+    for &[_, _, start, end] in cells {
+        if start != rows || end <= start {
+            return Err("invalid lasso partition".into());
+        }
+        rows = end;
+    }
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let projection_bytes = u64::from(rows) * 36;
+    let groups = u32::try_from(cells.len())?.div_ceil(64);
+    let polygon_bytes = 8u64
+        .checked_add(
+            u64::try_from(vertices.len())?
+                .checked_mul(8)
+                .ok_or("lasso size overflow")?,
+        )
+        .ok_or("lasso size overflow")?;
+    if groups == 0
+        || groups.div_ceil(limits.max_compute_workgroups_per_dimension)
+            > limits.max_compute_workgroups_per_dimension
+        || projection_bytes > limits.max_storage_buffer_binding_size
+        || polygon_bytes > limits.max_storage_buffer_binding_size
+        || projection.binding != 0
+        || !matches!(&projection.resource, BindingResource::Buffer(b) if b.size == BufferSize::new(projection_bytes))
+    {
+        return Err("invalid lasso projection or device limit".into());
+    }
+    let input = buffer(
+        gpu,
+        "lasso cells",
+        16 + cells.len() as u64 * 16,
+        BufferUsages::STORAGE,
+        true,
+    )?;
+    {
+        let mut data = input.resource().get_mapped_range_mut(..)?;
+        data.slice(..16).copy_from_slice(bytemuck::cast_slice(&[
+            u32::from(dominant),
+            u32::from(through),
+            threshold.to_bits(),
+            0,
+        ]));
+        data.slice(16..)
+            .copy_from_slice(bytemuck::cast_slice(cells));
+    }
+    input.resource().unmap();
+    let polygon = buffer(
+        gpu,
+        "lasso polygon",
+        polygon_bytes,
+        BufferUsages::STORAGE,
+        true,
+    )?;
+    {
+        let mut data = polygon.resource().get_mapped_range_mut(..)?;
+        data.slice(..8)
+            .copy_from_slice(bytemuck::cast_slice(&[u32::try_from(vertices.len())?, 0]));
+        data.slice(8..)
+            .copy_from_slice(bytemuck::cast_slice(vertices));
+    }
+    polygon.resource().unmap();
+    let bytes = u64::from(rows.div_ceil(32)) * 4;
+    let output = buffer(
+        gpu,
+        "lasso winners",
+        bytes,
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        false,
+    )?;
+    let mapped = staging(gpu, bytes)?;
+    let pipeline = gpu.lasso.get_or_init(|| {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("lasso picking"),
+            source: ShaderSource::Wgsl(include_str!("picking.wgsl").into()),
+        });
+        device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("lasso"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("lasso"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    });
+    let group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("lasso inputs"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            projection,
+            BindGroupEntry {
+                binding: 5,
+                resource: input.resource().as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: output.resource().as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 7,
+                resource: polygon.resource().as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.clear_buffer(output.resource(), 0, None);
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(
+            groups.min(limits.max_compute_workgroups_per_dimension),
+            groups.div_ceil(limits.max_compute_workgroups_per_dimension),
+            1,
+        );
+    }
+    encoder.copy_buffer_to_buffer(output.resource(), 0, mapped.resource(), 0, bytes);
+    read(gpu, encoder, mapped, (input, polygon, output))
+}
+
+fn polygon_has_non_collinear_vertices(vertices: &[[f32; 2]]) -> bool {
+    let Some(first) = vertices.first().copied() else {
+        return false;
+    };
+    let Some(second) = vertices.iter().copied().find(|point| *point != first) else {
+        return false;
+    };
+    vertices.iter().copied().any(|point| {
+        (second[0] - first[0]) * (point[1] - first[1])
+            - (second[1] - first[1]) * (point[0] - first[0])
+            != 0.0
+    })
+}
+
+fn polygon_has_even_odd_interior(vertices: &[[f32; 2]]) -> bool {
+    for i in 0..vertices.len() {
+        let a = vertices[i];
+        let b = vertices[(i + 1) % vertices.len()];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let length = dx.hypot(dy);
+        if length == 0.0 {
+            continue;
+        }
+        let midpoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let normal = [-dy / length, dx / length];
+        for fraction in [1.0e-2, 1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8] {
+            let offset = length * fraction;
+            for sign in [-1.0, 1.0] {
+                let point = [
+                    midpoint[0] + normal[0] * offset * sign,
+                    midpoint[1] + normal[1] * offset * sign,
+                ];
+                if polygon_contains_unchecked(vertices, point)
+                    && !polygon_on_boundary(vertices, point)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn polygon_contains_unchecked(vertices: &[[f32; 2]], point: [f32; 2]) -> bool {
+    let mut inside = false;
+    for i in 0..vertices.len() {
+        let (lo, hi) = ordered_edge(vertices[i], vertices[(i + 1) % vertices.len()]);
+        let cross = (hi[0] - lo[0]) * (point[1] - lo[1]) - (hi[1] - lo[1]) * (point[0] - lo[0]);
+        let within = point[0] >= lo[0].min(hi[0])
+            && point[0] <= lo[0].max(hi[0])
+            && point[1] >= lo[1].min(hi[1])
+            && point[1] <= lo[1].max(hi[1]);
+        if cross == 0.0 && within {
+            return true;
+        }
+        if lo[1] <= point[1] && point[1] < hi[1] {
+            let x = lo[0] + (point[1] - lo[1]) * (hi[0] - lo[0]) / (hi[1] - lo[1]);
+            if point[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn polygon_on_boundary(vertices: &[[f32; 2]], point: [f32; 2]) -> bool {
+    (0..vertices.len()).any(|i| {
+        let a = vertices[i];
+        let b = vertices[(i + 1) % vertices.len()];
+        let cross = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0]);
+        cross == 0.0
+            && point[0] >= a[0].min(b[0])
+            && point[0] <= a[0].max(b[0])
+            && point[1] >= a[1].min(b[1])
+            && point[1] <= a[1].max(b[1])
+    })
+}
+
+fn ordered_edge(a: [f32; 2], b: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    if (a[1], a[0]) <= (b[1], b[0]) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
 #[test]
 fn clipped_regions_normalize_edges_and_reject_empty() {
     let size = [640, 480];
@@ -429,5 +660,36 @@ fn reject_overflow_and_frame_sized_queries() {
         ([0, 0], [1, 1], 65),
     ] {
         assert!(Region::new(size, origin, extent, k).is_none());
+    }
+}
+
+#[test]
+fn lasso_polygon_validation_preserves_even_odd_bowties() {
+    let bowtie = [[200., 40.], [280., 40.], [200., 120.], [280., 120.]];
+    assert!(polygon_has_non_collinear_vertices(&bowtie));
+    assert!(polygon_has_even_odd_interior(&bowtie));
+    assert!(polygon_contains_unchecked(&bowtie, [240., 60.]));
+    assert!(polygon_contains_unchecked(&bowtie, [240., 100.]));
+
+    let retraced = [[0., 0.], [10., 0.], [0., 0.], [0., 10.], [0., 0.]];
+    assert!(polygon_has_non_collinear_vertices(&retraced));
+    assert!(!polygon_has_even_odd_interior(&retraced));
+}
+
+#[test]
+fn lasso_polygon_edge_rule_is_winding_symmetric() {
+    let ccw = [[100.3, 40.7], [213.9, 131.1], [100.3, 131.1]];
+    let mut cw = ccw;
+    cw.reverse();
+    for point in [
+        [100.3, 40.7],
+        [138.16667, 70.833336],
+        [150., 100.],
+        [220., 80.],
+    ] {
+        assert_eq!(
+            polygon_contains_unchecked(&ccw, point),
+            polygon_contains_unchecked(&cw, point)
+        );
     }
 }

@@ -1,4 +1,6 @@
-use super::{Failure, Operation, PickQuery, PickingMode, SelectionPanel, SelectionSet};
+use super::{
+    Failure, Operation, PickQuery, PickingMode, SelectionPanel, SelectionSet, SelectionTool,
+};
 use egui::{Event, PointerButton, Pos2, Rect, Ui};
 use pensieve_application::{
     editing::{EditError, EditFrame, EditKind, EditLease, EditScheduler},
@@ -10,7 +12,7 @@ use pensieve_gpu::{Gpu, HostPoints};
 use pensieve_scene::{SceneNodeId, camera::Camera};
 use pensieve_viewport::{
     DoubleBuffer, ModelRequest, ReadFrame,
-    click::{PixelRect, PixelViewport},
+    click::{PixelPolygon, PixelRect, PixelViewport},
 };
 use std::sync::Arc;
 
@@ -36,6 +38,13 @@ pub enum ClickAction {
         first: [f32; 2],
         second: [f32; 2],
         rect: PixelRect,
+        mode: PickingMode,
+        operation: Operation,
+    },
+    /// A deterministic logical pointer path plus its physical polygon.
+    Lasso {
+        path: Vec<[f32; 2]>,
+        polygon: PixelPolygon,
         mode: PickingMode,
         operation: Operation,
     },
@@ -85,6 +94,7 @@ pub struct ClickViewport {
     pressed: Option<Pos2>,
     dragged: bool,
     clear: bool,
+    path: Vec<Pos2>,
     dirty: bool,
     last: Option<ClickRecord>,
 }
@@ -104,6 +114,7 @@ impl ClickViewport {
             pressed: None,
             dragged: false,
             clear: false,
+            path: Vec::new(),
             dirty: false,
             last: None,
         })
@@ -114,6 +125,7 @@ impl ClickViewport {
         self.pressed = None;
         self.dragged = false;
         self.clear = false;
+        self.path.clear();
         self.shown = None;
         self.frames.suspend();
         if let Some(lease) = self.lease.take() {
@@ -220,6 +232,20 @@ impl ClickViewport {
                     brush.pick_rectangle(gpu, record.camera, rect, active.input(), mode)?;
                 self.selection.apply(gpu, &active, operation, &points)?;
             }
+            ClickAction::Lasso {
+                ref path,
+                ref polygon,
+                mode,
+                operation,
+            } => {
+                if operation == Operation::Clear
+                    || record.viewport.polygon(path) != Some(polygon.clone())
+                {
+                    return Err(EditError::InvalidSelection.into());
+                }
+                let points = brush.pick_lasso(gpu, record.camera, polygon, active.input(), mode)?;
+                self.selection.apply(gpu, &active, operation, &points)?;
+            }
         }
         self.dirty = true;
         self.last = Some(record.clone());
@@ -272,6 +298,7 @@ impl ClickViewport {
         }
         self.shown = None;
         self.pressed = None;
+        self.path.clear();
         self.dirty = false;
         if request.asset() != Some(self.run.points()?.version().asset) {
             return Err(EditError::SnapshotChanged.into());
@@ -366,7 +393,14 @@ impl ClickViewport {
             return Ok(sample);
         };
         if was_ready && ui.ctx().current_pass_index() == 0 {
-            let clicked = pointer_click(&response, &mut self.pressed, &mut self.dragged, viewport);
+            let clicked = pointer_click(
+                &response,
+                &mut self.pressed,
+                &mut self.dragged,
+                &mut self.path,
+                viewport,
+                self.panel.tool,
+            );
             let action = if clear {
                 Some(ClickAction::Clear)
             } else {
@@ -389,6 +423,15 @@ impl ClickViewport {
                             operation: self.panel.operation(),
                         })
                     }
+                    PointerGesture::Lasso { path } => {
+                        let polygon = viewport.polygon(&path)?;
+                        Some(ClickAction::Lasso {
+                            path,
+                            polygon,
+                            mode: self.panel.mode,
+                            operation: self.panel.operation(),
+                        })
+                    }
                 })
             };
             if let Some(action) = action {
@@ -403,6 +446,20 @@ impl ClickViewport {
                 ui.ctx().request_repaint();
             }
         }
+        if self.path.len() >= 2 {
+            let points = self.path.to_vec();
+            let painter = ui.painter();
+            painter.line(
+                points.clone(),
+                egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE),
+            );
+            if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                painter.line(
+                    vec![*last, *first],
+                    egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE),
+                );
+            }
+        }
         Ok(sample)
     }
 }
@@ -412,13 +469,16 @@ impl ClickViewport {
 enum PointerGesture {
     Click { logical: [f32; 2], pixel: [u32; 2] },
     Rectangle { first: [f32; 2], second: [f32; 2] },
+    Lasso { path: Vec<[f32; 2]> },
 }
 
 fn pointer_click(
     response: &egui::Response,
     pressed: &mut Option<Pos2>,
     dragged: &mut bool,
+    path: &mut Vec<Pos2>,
     view: PixelViewport,
+    tool: SelectionTool,
 ) -> Option<PointerGesture> {
     let clicked = response.clicked_by(PointerButton::Primary) && response.contains_pointer();
     response.ctx.input(|input| {
@@ -426,6 +486,7 @@ fn pointer_click(
         if !input.focused {
             *pressed = None;
             *dragged = false;
+            path.clear();
             return None;
         }
         for event in &input.events {
@@ -438,10 +499,15 @@ fn pointer_click(
                 } => {
                     *pressed = Some(pos);
                     *dragged = false;
+                    path.clear();
+                    path.push(pos);
                 }
                 Event::PointerMoved(pos) => {
                     if let Some(start) = *pressed {
                         *dragged |= start != pos;
+                        if path.last().is_none_or(|last| *last != pos) {
+                            path.push(pos);
+                        }
                     }
                 }
                 Event::PointerButton {
@@ -451,12 +517,23 @@ fn pointer_click(
                     ..
                 } => {
                     if let Some(start) = pressed.take() {
+                        if path.last().is_none_or(|last| *last != pos) {
+                            path.push(pos);
+                        }
                         if *dragged || start != pos {
-                            release = Some(PointerGesture::Rectangle {
-                                first: start.into(),
-                                second: pos.into(),
-                            });
-                        } else if clicked {
+                            release = match tool {
+                                SelectionTool::Rectangle => Some(PointerGesture::Rectangle {
+                                    first: start.into(),
+                                    second: pos.into(),
+                                }),
+                                SelectionTool::Lasso if path.len() >= 3 => {
+                                    Some(PointerGesture::Lasso {
+                                        path: path.iter().map(|p| (*p).into()).collect(),
+                                    })
+                                }
+                                SelectionTool::Click | SelectionTool::Lasso => None,
+                            };
+                        } else if clicked && tool == SelectionTool::Click {
                             release = view.pixel(pos.into()).map(|pixel| PointerGesture::Click {
                                 logical: pos.into(),
                                 pixel,
@@ -464,6 +541,7 @@ fn pointer_click(
                         }
                     }
                     *dragged = false;
+                    path.clear();
                 }
                 Event::PointerGone
                 | Event::WindowFocused(false)
@@ -475,10 +553,159 @@ fn pointer_click(
                 } => {
                     *pressed = None;
                     *dragged = false;
+                    path.clear();
                 }
                 _ => (),
             }
         }
         release
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Id, Key, MouseWheelUnit, RawInput, Rect, Sense, vec2};
+
+    fn cancellation_clears_path(cancel: Event) {
+        let ctx = Context::default();
+        let mut path = Vec::new();
+        let mut pressed = None;
+        let mut dragged = false;
+        let mut output = ctx.run_ui(
+            RawInput {
+                events: vec![
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pos: Pos2::new(10., 10.),
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    Event::PointerMoved(Pos2::new(20., 20.)),
+                    cancel,
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let response = ui.interact(
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(100., 100.)),
+                    Id::new("lasso cancellation"),
+                    Sense::click_and_drag(),
+                );
+                pointer_click(
+                    &response,
+                    &mut pressed,
+                    &mut dragged,
+                    &mut path,
+                    PixelViewport {
+                        min: [0., 0.],
+                        max: [100., 100.],
+                        pixels_per_point: 1.,
+                        size: [100, 100],
+                    },
+                    SelectionTool::Lasso,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        assert!(path.is_empty());
+        assert!(pressed.is_none());
+        assert!(!dragged);
+    }
+
+    #[test]
+    fn escape_clears_lasso_preview() {
+        cancellation_clears_path(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+    }
+
+    #[test]
+    fn pointer_gone_clears_lasso_preview() {
+        cancellation_clears_path(Event::PointerGone);
+    }
+
+    #[test]
+    fn mouse_wheel_clears_lasso_preview() {
+        cancellation_clears_path(Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., 1.),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+        });
+    }
+
+    #[test]
+    fn zoom_clears_lasso_preview() {
+        cancellation_clears_path(Event::Zoom(1.1));
+    }
+
+    #[test]
+    fn window_focus_loss_clears_lasso_preview() {
+        cancellation_clears_path(Event::WindowFocused(false));
+    }
+
+    fn dragged_gesture(tool: SelectionTool) -> Option<PointerGesture> {
+        let ctx = Context::default();
+        let mut path = Vec::new();
+        let mut pressed = None;
+        let mut dragged = false;
+        let mut gesture = None;
+        let mut output = ctx.run_ui(
+            RawInput {
+                events: vec![
+                    Event::PointerMoved(Pos2::new(10., 10.)),
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pos: Pos2::new(10., 10.),
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                    Event::PointerMoved(Pos2::new(20., 20.)),
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pos: Pos2::new(20., 20.),
+                        pressed: false,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let response = ui.interact(
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(100., 100.)),
+                    Id::new("tool routing"),
+                    Sense::click_and_drag(),
+                );
+                gesture = pointer_click(
+                    &response,
+                    &mut pressed,
+                    &mut dragged,
+                    &mut path,
+                    PixelViewport {
+                        min: [0., 0.],
+                        max: [100., 100.],
+                        pixels_per_point: 1.,
+                        size: [100, 100],
+                    },
+                    tool,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        gesture
+    }
+
+    #[test]
+    fn explicit_tool_mode_keeps_two_point_drag_out_of_lasso() {
+        assert!(matches!(
+            dragged_gesture(SelectionTool::Rectangle),
+            Some(PointerGesture::Rectangle { .. })
+        ));
+        assert!(dragged_gesture(SelectionTool::Lasso).is_none());
+    }
 }

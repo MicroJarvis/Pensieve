@@ -131,3 +131,80 @@ fn rectangle(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
         atomicOr(&winners[winner / 32u], 1u << (winner % 32u));
     }
 }
+
+// Polygon membership is shared with pensieve-viewport's CPU reference. The
+// boundary is inclusive and the crossing test is half-open, which makes
+// horizontal edges, vertices and repeated closure points deterministic.
+struct LassoPolygon {
+    count: u32,
+    _padding: u32,
+    vertices: array<vec2f>,
+}
+@group(0) @binding(7) var<storage, read> lasso_polygon: LassoPolygon;
+
+fn lasso_contains(point: vec2f) -> bool {
+    var inside = false;
+    let count = lasso_polygon.count;
+    for (var i = 0u; i < count; i++) {
+        let j = (i + count - 1u) % count;
+        let first = lasso_polygon.vertices[i];
+        let second = lasso_polygon.vertices[j];
+        let forward = (first.y < second.y)
+            || (first.y == second.y && first.x <= second.x);
+        let a = select(second, first, forward);
+        let b = select(first, second, forward);
+        let cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+        let within = point.x >= min(a.x, b.x) && point.x <= max(a.x, b.x)
+            && point.y >= min(a.y, b.y) && point.y <= max(a.y, b.y);
+        if cross == 0. && within { return true; }
+        if a.y <= point.y && point.y < b.y {
+            let x = a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if point.x < x { inside = !inside; }
+        }
+    }
+    return inside;
+}
+
+struct LassoCells {
+    dominant: u32,
+    through: u32,
+    threshold: f32,
+    _padding: u32,
+    cells: array<vec4u>,
+}
+@group(0) @binding(5) var<storage, read> lasso_bins: LassoCells;
+@group(0) @binding(6) var<storage, read_write> lasso_winners: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn lasso(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
+    let index = id.y * groups.x * 64u + id.x;
+    if index >= arrayLength(&lasso_bins.cells) { return; }
+    let cell = lasso_bins.cells[index];
+    var t = 1.;
+    var best = 0.;
+    var winner = cell.w;
+    for (var i = cell.z; i < cell.w; i++) {
+        let b = 9u * i;
+        let in_polygon = lasso_contains(vec2f(splats[b], splats[b + 1u]));
+        if lasso_bins.through != 0u {
+            if in_polygon {
+                atomicOr(&lasso_winners[i / 32u], 1u << (i % 32u));
+            }
+            continue;
+        }
+        let a = sample_alpha(i, vec2f(cell.xy) + 0.5);
+        if a < 1. / 255. { continue; }
+        let next_t = t * (1. - a);
+        if next_t <= 1.e-4 { break; }
+        let contribution = t * a;
+        if in_polygon && contribution >= lasso_bins.threshold && contribution > best {
+            winner = i;
+            best = contribution;
+            if lasso_bins.dominant == 0u { break; }
+        }
+        t = next_t;
+    }
+    if winner < cell.w {
+        atomicOr(&lasso_winners[winner / 32u], 1u << (winner % 32u));
+    }
+}
