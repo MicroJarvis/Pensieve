@@ -13,6 +13,7 @@ mod assets;
 mod layout;
 mod ledger;
 mod managed;
+pub mod picking;
 pub mod scheduling;
 pub use assets::{
     AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
@@ -203,6 +204,7 @@ pub struct Gpu {
     handles: &'static Handles,
     assets: assets::AssetManager,
     host: AllocationLedger,
+    picking: OnceLock<[wgpu::ComputePipeline; 2]>,
 }
 
 static OWNER: OnceLock<(Handles, AllocationLedger)> = OnceLock::new();
@@ -232,6 +234,7 @@ impl Gpu {
             handles: owner,
             assets: Default::default(),
             host: AllocationLedger::host(host_bytes),
+            picking: OnceLock::new(),
         })
     }
 

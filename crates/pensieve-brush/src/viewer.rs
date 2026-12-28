@@ -18,8 +18,11 @@ use cubecl::wgpu::{AutoCompiler, WgpuServer, wgpu::*};
 use glam::{DVec3, Mat4, UVec2};
 use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{Allocation, AssetError, AssetStore, Gpu, Handles, PlyStorage};
+use pensieve_viewport::picking::{axial_depth, draw_order};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, NativeImage};
 use std::sync::OnceLock;
+
+mod picking;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 fn upload(error: impl std::fmt::Display) -> AssetError {
@@ -298,19 +301,14 @@ impl Model {
                 .ok_or("missing asset")?;
             let rows = host.points().parameters().transforms().as_chunks::<10>().0;
             let _scratch = store.cpu_ledger().reserve(self.n as u64 * 4)?;
-            let view = scene.pose.world_to_camera();
-            let forward = view.matrix3.row(2);
-            let depth = |id: u32| {
-                let row = rows[id as usize];
-                forward.dot(DVec3::new(row[0].into(), row[1].into(), row[2].into()))
-                    + view.translation.z
-            };
+            let z = axial_depth(scene);
+            let depth = |id: u32| z(&rows[id as usize]);
             let mut ids = Vec::with_capacity(self.n);
             ids.extend((0..self.n as u32).filter(|&i| scene.clip.ndc_depth(depth(i)).is_some()));
             if ids.is_empty() {
                 return draw(image, None);
             }
-            ids.sort_unstable_by(|&a, &b| depth(b).total_cmp(&depth(a)).then(a.cmp(&b)));
+            ids.sort_unstable_by(|&a, &b| draw_order((depth(a), a), (depth(b), b)));
             let charge = Gpu::global_ledger()
                 .unwrap()
                 .reserve(ids.len() as u64 * 4)?;
@@ -321,6 +319,37 @@ impl Model {
                 Some(charge.commit()),
             )
         };
+        self.project(
+            device,
+            camera,
+            size,
+            indices,
+            visible,
+            image.device().limits().max_compute_workgroups_per_dimension,
+        )?;
+        let n = self.n as u32;
+        let client = device.client();
+        let lease =
+            client.get_resource::<WgpuServer<AutoCompiler>>(self.projected.handle.clone())?;
+        let command = draw(
+            image,
+            Some((binding(lease.resource(), 0, 36 * u64::from(n))?, visible)),
+        )?;
+        command.on_submitted_work_done(move || drop((lease, charge)));
+        Ok(command)
+    }
+
+    // Shared by the viewer and edit picking. Only the index order and
+    // consumer differ. Both receive Brush's exact xy, conic and opacity.
+    fn project(
+        &self,
+        device: &CubeDevice,
+        camera: brush_render::camera::Camera,
+        size: UVec2,
+        indices: CubeTensor,
+        visible: u32,
+        limit: u32,
+    ) -> Result<(), Failure> {
         let pinhole = camera.build_pinhole_params(size);
         let degree = self.k.isqrt() as u32 - 1;
         let n = self.n as u32;
@@ -348,7 +377,6 @@ impl Model {
         }
         let [transforms, sh, opacity] = self.params.clone();
         let groups = visible.div_ceil(project_visible::WG_SIZE);
-        let limit = image.device().limits().max_compute_workgroups_per_dimension;
         let y = groups.div_ceil(limit);
         project_visible::project_visible_kernel::launch(
             &client,
@@ -369,14 +397,7 @@ impl Model {
             camera.camera_model,
         );
         client.flush()?;
-        let lease =
-            client.get_resource::<WgpuServer<AutoCompiler>>(self.projected.handle.clone())?;
-        let command = draw(
-            image,
-            Some((binding(lease.resource(), 0, 36 * u64::from(n))?, visible)),
-        )?;
-        command.on_submitted_work_done(move || drop((lease, charge)));
-        Ok(command)
+        Ok(())
     }
 }
 
