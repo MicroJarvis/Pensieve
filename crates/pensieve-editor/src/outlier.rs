@@ -140,9 +140,9 @@ fn coordinate(transforms: &[f32], row: usize) -> [f64; 3] {
     ]
 }
 
-fn cell_for(point: [f64; 3], radius: f64) -> Cell {
+fn cell_for(point: [f64; 3], cell_size: f64) -> Cell {
     let index = |value: f64| {
-        let value = (value / radius).floor();
+        let value = (value / cell_size).floor();
         if value <= i64::MIN as f64 {
             i64::MIN
         } else if value >= i64::MAX as f64 {
@@ -222,10 +222,15 @@ pub fn select_cpu(
         .collect();
     let radius = f64::from(query.radius);
     let radius_squared = radius * radius;
+    // For (-epsilon, radius), f64 subtraction can round to radius. Keep
+    // these points in adjacent cells without widening the distance test.
+    let cell_size = radius.next_up();
     let mut grid: HashMap<Cell, Vec<usize>> = HashMap::new();
     for (row, point) in points.iter().enumerate() {
         if let Some(point) = point {
-            grid.entry(cell_for(*point, radius)).or_default().push(row);
+            grid.entry(cell_for(*point, cell_size))
+                .or_default()
+                .push(row);
         }
     }
 
@@ -235,7 +240,7 @@ pub fn select_cpu(
         let Some(point) = point else {
             continue;
         };
-        let cell = cell_for(*point, radius);
+        let cell = cell_for(*point, cell_size);
         let mut count = 0u32;
         for dx in -1..=1 {
             let Some(x) = neighbor_cell(cell.0, dx) else {

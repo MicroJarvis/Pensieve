@@ -20,9 +20,11 @@ the evaluated scene visibility. Hidden, logically deleted, and cropped rows
 therefore cannot be hits or neighbors. Non-finite coordinates are omitted from
 the spatial index and receive no hit.
 
-The implementation uses a radius-sized spatial hash and checks only the 27
-neighboring cells. Distances use `f64` squared arithmetic, with the inclusive
-boundary `distance_squared <= radius_squared`. Cell coordinates saturate at
+The spatial hash checks the current cell and its 26 neighbors. Cell width
+is the next `f64` above the promoted radius so points across zero remain
+candidates when their `f64` separation rounds to the radius. The inclusive
+test `distance_squared <= radius_squared` uses the original radius and
+`f64` arithmetic. Cell coordinates saturate at
 the `i64` limits so legal extreme floating-point inputs do not overflow an
 integer conversion.
 

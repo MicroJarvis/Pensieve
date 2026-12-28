@@ -428,3 +428,106 @@ fn two_clusters_match_independent_pairs_and_parameter_replay() {
     run.release(lease).unwrap();
     check_release(&gpu);
 }
+
+#[test]
+fn rounded_radius_matches_f64_pairs_under_reflection() {
+    let gpu = gpu();
+    let tiny = f32::from_bits(1);
+    let cases = [
+        ("unit-x", [-5.551115e-17, 0., 0.], [1., 0., 0.], 1., true),
+        (
+            "large-x",
+            [-4.768372e-7, 0., 0.],
+            [1e10, 0., 0.],
+            1e10,
+            true,
+        ),
+        ("subnormal-y", [0., -tiny, 0.], [0., 1., 0.], 1., true),
+        ("three-d-z", [-1e-20; 3], [0., 0., 1.], 1., true),
+        ("min-radius", [0.; 3], [tiny, 0., 0.], tiny, true),
+        (
+            "max-radius",
+            [-tiny, 0., 0.],
+            [f32::MAX, 0., 0.],
+            f32::MAX,
+            true,
+        ),
+        // The distance is exactly the next f64 above 1. Both rows are
+        // candidates, but widening the final distance test would be wrong.
+        (
+            "outside",
+            [-(f64::EPSILON as f32), 0., 0.],
+            [1., 0., 0.],
+            1.,
+            false,
+        ),
+    ];
+    for (label, a, b, radius, within) in cases {
+        for reflected in [false, true] {
+            let points = if reflected {
+                [a, b].map(|p| p.map(|x| -x))
+            } else {
+                [a, b]
+            };
+            let transforms = points
+                .into_iter()
+                .flat_map(|[x, y, z]| [x, y, z, 1., 0., 0., 0., 0., 0., 0.])
+                .collect();
+            let model =
+                PackedGaussians::from_parts(2, 1, transforms, vec![0.; 6], vec![0.; 2]).unwrap();
+            let mut run = Run::start(
+                TrainingConfig::default(),
+                AssetPoints::fresh(ASSET, model).unwrap(),
+                TrainingRows {
+                    optimizer_generation: 0,
+                    statistics_generation: 0,
+                    rows: vec![Default::default(); 2],
+                },
+            )
+            .unwrap();
+            let (lease, frame) = lock(&mut run);
+            let source = run.pick_instance(lease, &frame, NODE_A).unwrap();
+            let ids = ids_for(&source);
+            let (words, stats) = reference_3d(
+                source.input().points.parameters(),
+                &[true; 2],
+                &ids,
+                f64::from(radius),
+                1,
+            );
+            let hits = stats
+                .iter()
+                .filter(|s| s.neighbor_count < 1)
+                .map(|s| s.id)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(words, [if within { 0 } else { 3 }]);
+            assert_eq!(stats.len(), 2);
+            assert!(stats.iter().all(|s| s.neighbor_count == u32::from(within)));
+
+            let mut set = SelectionSet::default();
+            set.sync(&gpu, &source).unwrap();
+            let query = OutlierQuery::new(radius, 1.);
+            let actual = set
+                .apply_outlier_select(&gpu, &source, query, Operation::Replace)
+                .unwrap();
+            let selected = set.selected(&source).unwrap();
+            let gpu_words = set.read_words(&gpu, NODE_A).unwrap();
+            eprintln!(
+                "boundary={label} reflected={reflected} points={points:?} radius={radius:e} stats={:?} hits={selected:?} words={:?} gpu={gpu_words:?} stat_diff={} hit_diff={} gpu_bit_diff={}",
+                actual.stats(),
+                actual.words(),
+                differences(&stats, actual.stats()),
+                hits.symmetric_difference(selected).count(),
+                (words[0] ^ gpu_words[0]).count_ones()
+            );
+            assert_eq!(actual.stats(), stats);
+            assert_eq!(selected, &hits);
+            assert_eq!(actual.words(), words);
+            assert_eq!(gpu_words, words);
+            assert_eq!(replay_query(&actual), query);
+            drop((source, set));
+            run.release(lease).unwrap();
+        }
+    }
+    check_release(&gpu);
+}
