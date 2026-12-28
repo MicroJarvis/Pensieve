@@ -7,9 +7,9 @@ through the existing GPU `SelectionSet` bitmap.
 ## Query contract
 
 `OutlierQuery` contains a finite, strictly positive `radius` and a finite,
-non-negative integer `min_neighbors`. A point is selected when it has fewer
-than `min_neighbors` other visible points whose Euclidean distance is less than
-or equal to `radius`. The point itself is excluded by row identity. Different
+non-negative integer `min_neighbors` representable as a `u32`. A point is
+selected when fewer than `min_neighbors` other visible points lie within
+Euclidean distance `<= radius`. The point itself is excluded by row identity. Different
 stable IDs at the same coordinate are counted independently. A zero-neighbor
 point is selected whenever `min_neighbors` is greater than zero.
 
@@ -25,6 +25,11 @@ neighboring cells. Distances use `f64` squared arithmetic, with the inclusive
 boundary `distance_squared <= radius_squared`. Cell coordinates saturate at
 the `i64` limits so legal extreme floating-point inputs do not overflow an
 integer conversion.
+
+For a scheduler created with `EditScheduler::published`, the GPU asset
+store must still contain the very same host point table when the query
+starts. Release and re-publication invalidate the old source even if all
+numeric versions match. An owned training table has no such dependency.
 
 ## Results and replay
 

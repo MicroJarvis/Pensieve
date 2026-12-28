@@ -260,6 +260,10 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         Ok(&self.worker()?.points)
     }
 
+    pub(crate) fn is_published(&self) -> Result<bool, EditError> {
+        Ok(matches!(self.worker()?.points, Points::Published(_)))
+    }
+
     pub fn training_rows(&self) -> Result<&TrainingRows<A, S>, EditError> {
         Ok(&self.worker()?.state)
     }

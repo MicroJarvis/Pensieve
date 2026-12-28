@@ -11,6 +11,7 @@ pub struct LockedInstance<'a> {
     input: PickInstance<'a>,
     frame: &'a EditFrame,
     evaluated: Option<Arc<EvaluatedScene>>,
+    published: bool,
 }
 
 impl LockedInstance<'_> {
@@ -22,6 +23,21 @@ impl LockedInstance<'_> {
         }
         self.evaluated = Some(scene);
         Ok(self)
+    }
+
+    /// A scheduler borrow pins the CPU table but cannot prevent GPU asset
+    /// retirement or replacement. Owned training tables need no publication.
+    pub fn validate_publication(&self, gpu: &Gpu) -> Result<(), EditError> {
+        if self.published {
+            let host = gpu
+                .asset_store()
+                .get(self.input.version.asset)
+                .ok_or(EditError::StaleFrame)?;
+            if !std::ptr::eq(host.points(), self.input.points) {
+                return Err(EditError::SnapshotChanged);
+            }
+        }
+        Ok(())
     }
 
     pub fn evaluated(&self) -> Option<&EvaluatedScene> {
@@ -55,6 +71,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             },
             frame,
             evaluated: None,
+            published: self.is_published()?,
         })
     }
 }

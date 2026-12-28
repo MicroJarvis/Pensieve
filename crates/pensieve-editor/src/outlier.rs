@@ -111,7 +111,8 @@ fn validate_query(query: OutlierQuery) -> Result<u32, OutlierError> {
     if !query.min_neighbors.is_finite()
         || query.min_neighbors < 0.
         || query.min_neighbors.fract() != 0.
-        || query.min_neighbors > u32::MAX as f32
+        // u32::MAX rounds up to 2^32 in f32. Check before the saturating cast.
+        || f64::from(query.min_neighbors) > f64::from(u32::MAX)
     {
         return Err(OutlierError::InvalidMinNeighbors);
     }

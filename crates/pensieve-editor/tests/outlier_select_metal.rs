@@ -820,3 +820,6 @@ fn outlier_selection_rejects_invalid_and_stale_requests_before_gpu_publish() {
     let ledger = gpu.ledger().snapshot();
     assert_eq!((ledger.active, ledger.reserved), (0, 0));
 }
+
+#[path = "outlier_select_metal/focused.rs"]
+mod focused;

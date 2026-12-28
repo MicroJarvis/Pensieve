@@ -217,6 +217,7 @@ impl SelectionSet {
     ) -> Result<OutlierSelection, Failure> {
         outlier::validate(query)?;
         let entry = self.current(source)?;
+        source.validate_publication(gpu)?;
         let input = source.input();
         let evaluated = source.evaluated();
         if evaluated.is_some_and(|scene| !scene.matches_source(input.points)) {
