@@ -27,7 +27,7 @@ pub struct Bitmap {
     count: u32,
 }
 
-fn buffer(
+pub(crate) fn buffer(
     gpu: &Gpu,
     name: &str,
     size: u64,
@@ -42,7 +42,7 @@ fn buffer(
     })?))
 }
 
-fn staging(gpu: &Gpu, size: u64) -> Result<Storage, Failure> {
+pub(crate) fn staging(gpu: &Gpu, size: u64) -> Result<Storage, Failure> {
     buffer(
         gpu,
         "selection readback",
@@ -52,7 +52,7 @@ fn staging(gpu: &Gpu, size: u64) -> Result<Storage, Failure> {
     )
 }
 
-fn read(
+pub(crate) fn read(
     gpu: &Gpu,
     encoder: CommandEncoder,
     mapped: Storage,

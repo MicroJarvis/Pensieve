@@ -411,3 +411,24 @@ fn navigation_ordered_input() {
         println!("ordered dpi_scale={dpi} repeat_idle=10 fresh=raw,gone rapid=D zoom=wheel,pinch");
     }
 }
+
+#[test]
+fn selection_drag_keeps_the_camera_still_but_pan_remains_available() {
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(10., 30.), vec2(480., 240.));
+    let mut controls = CameraControls::default();
+    let start = controls.view;
+    for button in [PointerButton::Primary, PointerButton::Secondary] {
+        let input = RawInput {
+            screen_rect: Some(rect),
+            events: drag(button, pos2(150., 160.)),
+            ..Default::default()
+        };
+        controls.capture(&input);
+        let mut output = ctx.run_ui(input, |ui| {
+            controls.update_selecting(ui.ctx(), rect);
+        });
+        output.textures_delta.clear();
+        assert_eq!(controls.view == start, button == PointerButton::Primary);
+    }
+}

@@ -30,6 +30,15 @@ fn conic(b: u32) -> vec3f {
     return vec3f(splats[b+2u], splats[b+3u], splats[b+4u]);
 }
 
+fn sample_alpha(i: u32, pixel: vec2f) -> f32 {
+    let b = 9u*i;
+    let d = pixel - vec2f(splats[b], splats[b+1u]);
+    let q = conic(b);
+    let sigma = 0.5*dot(d*d,q.xz) + d.x*d.y*q.y;
+    let a = min(0.999, splats[b+5u]*exp(-sigma));
+    return select(0., a, sigma >= 0.);
+}
+
 // One word per 32 depth-ordered rows. Parallel writes preserve that order
 // without a global append counter, sorting pass, or CPU candidate readback.
 @compute @workgroup_size(64)
@@ -69,12 +78,8 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
         while mask != 0u {
             let i = word * 32u + countTrailingZeros(mask);
             mask &= mask - 1u;
-            let b = 9u*i;
-            let d = pixel - vec2f(splats[b], splats[b+1u]);
-            let q = conic(b);
-            let sigma = 0.5*dot(d*d,q.xz) + d.x*d.y*q.y;
-            let a = min(0.999, splats[b+5u]*exp(-sigma));
-            if sigma >= 0. && a >= 1./255. {
+            let a = sample_alpha(i, pixel);
+            if a >= 1./255. {
                 // Brush stops before the crossing sample. Mark it and all
                 // later samples, but keep traversing for Through.
                 let next_t = t * (1. - a);
@@ -86,5 +91,43 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
                 t = next_t;
             }
         }
+    }
+}
+
+// Each sparse cell spans every projected center assigned to that pixel,
+// sorted by increasing depth and stable ID. No K or frame-area budget.
+struct RectangleCells {
+    dominant: u32,
+    threshold: f32,
+    cells: array<vec4u>,
+}
+@group(0) @binding(5) var<storage, read> bins: RectangleCells;
+@group(0) @binding(6) var<storage, read_write> winners: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn rectangle(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
+    let index = id.y * groups.x * 64u + id.x;
+    if index >= arrayLength(&bins.cells) { return; }
+    let cell = bins.cells[index];
+    let pixel = vec2f(cell.xy) + 0.5;
+    var t = 1.;
+    var best = 0.;
+    var winner = cell.w;
+    for (var i = cell.z; i < cell.w; i++) {
+        let a = sample_alpha(i, pixel);
+        if a < 1./255. { continue; }
+        let next_t = t * (1. - a);
+        if next_t <= 1.e-4 { break; }
+        let contribution = t * a;
+        // Strict comparison preserves the earlier depth/ID on ties.
+        if contribution >= bins.threshold && contribution > best {
+            winner = i;
+            best = contribution;
+            if bins.dominant == 0u { break; }
+        }
+        t = next_t;
+    }
+    if winner < cell.w {
+        atomicOr(&winners[winner / 32u], 1u << (winner % 32u));
     }
 }

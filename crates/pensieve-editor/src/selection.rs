@@ -149,26 +149,6 @@ impl SelectionSet {
         self.apply(gpu, source, Operation::Clear, &[])
     }
 
-    /// Apply an empty rectangle operand without dispatching a picking query.
-    /// Replace and Intersect clear the current set. Union and Subtract leave it
-    /// unchanged while still validating the locked snapshot before any write.
-    pub fn apply_empty(
-        &mut self,
-        gpu: &Gpu,
-        source: &LockedInstance<'_>,
-        op: Operation,
-    ) -> Result<(), Failure> {
-        if op == Operation::Clear {
-            return Err(EditError::InvalidSelection.into());
-        }
-        let entry = self.current(source)?;
-        let ids = combine(&entry.ids, op, Ids::new());
-        let words = vec![0; source.input().points.parameters().len().div_ceil(32)];
-        let next = stage(gpu, source, Some(&entry.bitmap), op, words, ids)?;
-        self.instances.insert(source.input().node, next);
-        Ok(())
-    }
-
     /// Operate on the query's exact instance domain. A miss is an empty
     /// operand. Validate every contributor before dispatching the first one,
     /// then publish together even when several instances share one asset.

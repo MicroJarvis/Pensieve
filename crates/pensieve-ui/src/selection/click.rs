@@ -42,8 +42,8 @@ pub enum ClickAction {
     Clear,
 }
 
-/// In-session input, not a cached set of hits. Replay resolves the pixel and
-/// performs a new GPU query under the original camera and edit lease.
+/// Replay resolves the pixel or rectangle from its original logical input
+/// and queries the locked point table again under the original camera.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClickRecord {
     pub viewport: PixelViewport,
@@ -210,25 +210,15 @@ impl ClickViewport {
                 mode,
                 operation,
             } => {
-                if record.viewport.rectangle(first, second) != Some(rect)
+                if rect.is_empty()
+                    || record.viewport.rectangle(first, second) != Some(rect)
                     || operation == Operation::Clear
                 {
                     return Err(EditError::InvalidSelection.into());
                 }
-                let sources = [active];
-                if rect.is_empty() {
-                    self.selection.apply_empty(gpu, &sources[0], operation)?;
-                } else {
-                    let query = (1..=64)
-                        .rev()
-                        .find_map(|slots| {
-                            PickQuery::new(record.camera, rect.origin, rect.extent, slots)
-                        })
-                        .ok_or(EditError::InvalidSelection)?;
-                    let hits = pick(brush, gpu, query, &sources)?;
-                    self.selection
-                        .apply_picks(gpu, &sources, query, hits, mode, operation)?;
-                }
+                let points =
+                    brush.pick_rectangle(gpu, record.camera, rect, active.input(), mode)?;
+                self.selection.apply(gpu, &active, operation, &points)?;
             }
         }
         self.dirty = true;
@@ -417,9 +407,8 @@ impl ClickViewport {
     }
 }
 
-// CameraControls orbits on the first motion, before egui's drag threshold.
-// A drag starting in the image is a rectangle gesture. A press and release at
-// the same position remains a click, preserving #142 replay records.
+// Preserve both endpoints until release, including presses outside the
+// image. Only clicks require egui hit testing. Drags are clipped geometrically.
 enum PointerGesture {
     Click { logical: [f32; 2], pixel: [u32; 2] },
     Rectangle { first: [f32; 2], second: [f32; 2] },
@@ -447,10 +436,8 @@ fn pointer_click(
                     pressed: true,
                     ..
                 } => {
-                    if view.pixel(pos.into()).is_some() {
-                        *pressed = Some(pos);
-                        *dragged = false;
-                    }
+                    *pressed = Some(pos);
+                    *dragged = false;
                 }
                 Event::PointerMoved(pos) => {
                     if let Some(start) = *pressed {
@@ -464,7 +451,7 @@ fn pointer_click(
                     ..
                 } => {
                     if let Some(start) = pressed.take() {
-                        if *dragged {
+                        if *dragged || start != pos {
                             release = Some(PointerGesture::Rectangle {
                                 first: start.into(),
                                 second: pos.into(),

@@ -54,6 +54,23 @@ impl CameraControls {
         self.drag = None;
     }
 
+    /// Selection owns primary drags. Keep pan, zoom and keyboard navigation.
+    pub fn update_selecting(&mut self, ctx: &Context, rect: Rect) -> Navigation {
+        if matches!(self.drag, Some((PointerButton::Primary, _))) {
+            self.drag = None;
+        }
+        self.events.retain(|e| {
+            !matches!(
+                e,
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    ..
+                }
+            )
+        });
+        self.update(ctx, rect)
+    }
+
     pub fn update(&mut self, ctx: &Context, rect: Rect) -> Navigation {
         if ctx.current_pass_index() != 0 {
             return self.view;

@@ -206,6 +206,7 @@ pub struct Gpu {
     assets: assets::AssetManager,
     host: AllocationLedger,
     picking: OnceLock<[wgpu::ComputePipeline; 2]>,
+    rectangle: OnceLock<wgpu::ComputePipeline>,
     selection: OnceLock<wgpu::ComputePipeline>,
     highlights: OnceLock<wgpu::RenderPipeline>,
 }
@@ -238,6 +239,7 @@ impl Gpu {
             assets: Default::default(),
             host: AllocationLedger::host(host_bytes),
             picking: OnceLock::new(),
+            rectangle: OnceLock::new(),
             selection: OnceLock::new(),
             highlights: OnceLock::new(),
         })
