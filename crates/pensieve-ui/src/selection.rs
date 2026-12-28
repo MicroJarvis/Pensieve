@@ -25,6 +25,13 @@ pub enum SelectionTool {
     Lasso,
     Brush,
     Sphere,
+    Box,
+}
+
+impl SelectionTool {
+    fn is_world(self) -> bool {
+        matches!(self, Self::Sphere | Self::Box)
+    }
 }
 
 impl Default for SelectionPanel {
@@ -85,6 +92,7 @@ impl SelectionPanel {
             }
             if world_tools {
                 ui.selectable_value(&mut self.tool, SelectionTool::Sphere, "Sphere");
+                ui.selectable_value(&mut self.tool, SelectionTool::Box, "Box");
             }
             if self.tool == SelectionTool::Brush {
                 ui.label("Radius");
@@ -96,7 +104,7 @@ impl SelectionPanel {
                 );
             }
             ui.separator();
-            if self.tool != SelectionTool::Sphere {
+            if !self.tool.is_world() {
                 for (mode, label) in [
                     (PickingMode::VisibleOnly, "Visible"),
                     (PickingMode::Through, "Through"),
@@ -113,7 +121,7 @@ impl SelectionPanel {
                 Operation::Subtract,
                 Operation::Toggle,
             ] {
-                let label = if matches!(self.tool, SelectionTool::Brush | SelectionTool::Sphere)
+                let label = if (self.tool == SelectionTool::Brush || self.tool.is_world())
                     && op == Operation::Union
                 {
                     "Add".to_string()

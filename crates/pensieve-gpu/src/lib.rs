@@ -10,6 +10,7 @@ use std::{
 };
 
 mod assets;
+pub mod box_select;
 pub mod color_select;
 mod layout;
 mod ledger;
@@ -19,9 +20,11 @@ pub mod picking;
 pub mod scheduling;
 pub mod selection;
 pub mod sphere_select;
+mod world_select;
 pub use assets::{
     AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
 };
+pub use box_select::{BoxSelectError, BoxSelectQuery, BoxSelection};
 pub use color_select::{
     ColorDistance, ColorSelectError, ColorSelectQuery, ColorSelection, ColorSpace, ReplayRecord,
     ShDegree, ShEvaluation,
@@ -218,6 +221,7 @@ pub struct Gpu {
     rectangle: OnceLock<wgpu::ComputePipeline>,
     lasso: OnceLock<wgpu::ComputePipeline>,
     selection: OnceLock<wgpu::ComputePipeline>,
+    box_select: OnceLock<wgpu::ComputePipeline>,
     sphere_select: OnceLock<wgpu::ComputePipeline>,
     color_select: OnceLock<wgpu::ComputePipeline>,
     pub(crate) opacity_select: OnceLock<wgpu::ComputePipeline>,
@@ -255,6 +259,7 @@ impl Gpu {
             rectangle: OnceLock::new(),
             lasso: OnceLock::new(),
             selection: OnceLock::new(),
+            box_select: OnceLock::new(),
             sphere_select: OnceLock::new(),
             color_select: OnceLock::new(),
             opacity_select: OnceLock::new(),

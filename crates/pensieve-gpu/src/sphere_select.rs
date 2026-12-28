@@ -2,11 +2,10 @@
 //! comparison and why neither side needs a floating-point tolerance.
 use crate::{
     Gpu,
-    selection::{buffer, read, staging},
+    world_select::{dispatch, positions},
 };
 use pensieve_engine::PackedGaussians;
 use pensieve_scene::InstanceState;
-use wgpu::*;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -57,29 +56,6 @@ impl SphereSelection {
     }
 }
 
-fn positions<'a>(
-    points: &'a PackedGaussians,
-    visible: &'a [bool],
-    state: InstanceState,
-) -> Result<impl Iterator<Item = Option<[f64; 3]>> + 'a, SphereSelectError> {
-    if visible.len() != points.len() {
-        return Err(SphereSelectError::VisibilityLength);
-    }
-    let matrix = state.local.matrix().as_dmat4();
-    Ok(points
-        .transforms()
-        .as_chunks::<10>()
-        .0
-        .iter()
-        .zip(visible)
-        .map(move |(row, &show)| {
-            let [x, y, z, ..] = *row;
-            let world = matrix.transform_point3([x.into(), y.into(), z.into()].into());
-            (show && state.visible && state.opacity != 0 && world.is_finite())
-                .then(|| world.to_array())
-        }))
-}
-
 // Independent scalar reference. Grow a non-overlapping expansion with
 // error-free TwoSum and fused product residuals. All nonzero products
 // and residuals are normal f64 in this input domain.
@@ -125,7 +101,7 @@ pub fn select_cpu(
     query: SphereSelectQuery,
 ) -> Result<SphereSelection, SphereSelectError> {
     let query = query.normalized()?;
-    let positions = positions(points, visible, state)?;
+    let positions = positions(points, visible, state, SphereSelectError::VisibilityLength)?;
     let mut words = vec![0; points.len().div_ceil(32)];
     for (row, p) in positions.enumerate() {
         if p.is_some_and(|world| contains(query, world)) {
@@ -161,92 +137,30 @@ pub fn select_gpu(
 ) -> Result<SphereSelection, Failure> {
     use SphereSelectError::StorageLimit;
     let query = query.normalized()?;
-    let positions = positions(points, visible, state)?;
-    let rows = u32::try_from(points.len()).map_err(|_| StorageLimit)?;
-    if rows == 0 {
-        return Ok(SphereSelection {
-            query,
-            words: vec![],
-        });
-    }
-    let device = gpu.handles().device();
-    let limits = device.limits();
-    let groups = rows.div_ceil(64);
-    let size = 48 + u64::from(rows) * 40;
-    let bytes = u64::from(rows.div_ceil(32)) * 4;
-    if groups > limits.max_compute_workgroups_per_dimension
-        || size > limits.max_storage_buffer_binding_size
-        || size > limits.max_buffer_size
-    {
-        return Err(StorageLimit.into());
-    }
-    let input = buffer(
-        gpu,
-        "sphere world centers",
-        size,
-        BufferUsages::STORAGE,
-        true,
-    )?;
-    {
-        let mut data = input.resource().get_mapped_range_mut(..)?;
-        let header = [
-            query.center[0],
-            query.center[1],
-            query.center[2],
-            query.radius,
-        ]
-        .map(|x| encode(x.into()));
-        data.slice(..48)
-            .copy_from_slice(bytemuck::cast_slice(&header));
-        for (row, p) in positions.enumerate() {
-            let mut encoded = [0u32; 10];
-            if let Some(world) = p {
-                encoded[..9].copy_from_slice(world.map(encode).as_flattened());
-                encoded[9] = 1;
-            }
-            let start = 48 + row * 40;
-            data.slice(start..start + 40)
-                .copy_from_slice(bytemuck::cast_slice(&encoded));
+    let positions = positions(points, visible, state, SphereSelectError::VisibilityLength)?;
+    let header = [
+        query.center[0],
+        query.center[1],
+        query.center[2],
+        query.radius,
+    ]
+    .map(|x| encode(x.into()));
+    let encoded = positions.map(|p| {
+        let mut encoded = [0u32; 10];
+        if let Some(world) = p {
+            encoded[..9].copy_from_slice(world.map(encode).as_flattened());
+            encoded[9] = 1;
         }
-    }
-    input.resource().unmap();
-    let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
-    let output = buffer(gpu, "sphere hits", bytes, usage, false)?;
-    let mapped = staging(gpu, bytes)?;
-    let pipeline = gpu.sphere_select.get_or_init(|| {
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("world sphere"),
-            source: ShaderSource::Wgsl(include_str!("sphere_select.wgsl").into()),
-        });
-        device.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: Some("world sphere"),
-            layout: None,
-            module: &shader,
-            entry_point: None,
-            compilation_options: Default::default(),
-            cache: None,
-        })
+        encoded
     });
-    let entries = [0, 1].map(|binding| BindGroupEntry {
-        binding,
-        resource: [&input, &output][binding as usize]
-            .resource()
-            .as_entire_binding(),
-    });
-    let group = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("world sphere"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &entries,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.clear_buffer(output.resource(), 0, None);
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(output.resource(), 0, mapped.resource(), 0, bytes);
-    let words = read(gpu, encoder, mapped, (input, output))?;
+    let words = dispatch(
+        gpu,
+        &gpu.sphere_select,
+        "world sphere",
+        include_str!("sphere_select.wgsl"),
+        header.as_flattened(),
+        encoded,
+        StorageLimit,
+    )?;
     Ok(SphereSelection { query, words })
 }

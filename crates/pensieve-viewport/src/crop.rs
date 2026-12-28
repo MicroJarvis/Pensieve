@@ -63,37 +63,55 @@ impl CropGeometry {
         match volume.shape {
             CropShape::Box { half_extents } => {
                 let e = DVec3::from_array(half_extents.map(f64::from));
-                let vertices: Vec<_> = [
-                    DVec3::new(-e.x, -e.y, -e.z),
-                    DVec3::new(e.x, -e.y, -e.z),
-                    DVec3::new(e.x, e.y, -e.z),
-                    DVec3::new(-e.x, e.y, -e.z),
-                    DVec3::new(-e.x, -e.y, e.z),
-                    DVec3::new(e.x, -e.y, e.z),
-                    DVec3::new(e.x, e.y, e.z),
-                    DVec3::new(-e.x, e.y, e.z),
-                ]
-                .into_iter()
-                .map(world)
-                .collect();
-                let edges = vec![
-                    [0, 1],
-                    [1, 2],
-                    [2, 3],
-                    [3, 0],
-                    [4, 5],
-                    [5, 6],
-                    [6, 7],
-                    [7, 4],
-                    [0, 4],
-                    [1, 5],
-                    [2, 6],
-                    [3, 7],
-                ];
-                Self { vertices, edges }
+                Self::cuboid(-e, e, world)
             }
             CropShape::Sphere { radius } => Self::rings(radius, world),
         }
+    }
+
+    fn cuboid(lo: DVec3, hi: DVec3, world: impl Fn(DVec3) -> [f64; 3]) -> Self {
+        let vertices: Vec<_> = [
+            DVec3::new(lo.x, lo.y, lo.z),
+            DVec3::new(hi.x, lo.y, lo.z),
+            DVec3::new(hi.x, hi.y, lo.z),
+            DVec3::new(lo.x, hi.y, lo.z),
+            DVec3::new(lo.x, lo.y, hi.z),
+            DVec3::new(hi.x, lo.y, hi.z),
+            DVec3::new(hi.x, hi.y, hi.z),
+            DVec3::new(lo.x, hi.y, hi.z),
+        ]
+        .into_iter()
+        .map(world)
+        .collect();
+        let edges = vec![
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [7, 4],
+            [0, 4],
+            [1, 5],
+            [2, 6],
+            [3, 7],
+        ];
+        Self { vertices, edges }
+    }
+
+    pub(crate) fn append_box(
+        query: pensieve_gpu::BoxSelectQuery,
+        camera: pensieve_scene::camera::Camera,
+        lines: &mut Vec<[f32; 2]>,
+    ) {
+        // Do not draw coincident or zero-length segments for flat queries.
+        if (0..3).any(|i| query.corner_a[i] == query.corner_b[i]) {
+            return;
+        }
+        let [lo, hi] =
+            [query.corner_a, query.corner_b].map(|p| DVec3::from_array(p.map(f64::from)));
+        Self::cuboid(lo, hi, |p| p.to_array()).append_lines(camera, lines);
     }
 
     pub(crate) fn append_sphere(

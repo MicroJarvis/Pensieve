@@ -19,6 +19,7 @@ pub struct ModelRequest {
     state: InstanceState,
     world_preview: bool,
     sphere: Option<pensieve_gpu::SphereSelectQuery>,
+    box_guide: Option<pensieve_gpu::BoxSelectQuery>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +43,7 @@ impl PartialEq for ModelRequest {
             && self.state == other.state
             && self.world_preview == other.world_preview
             && self.sphere == other.sphere
+            && self.box_guide == other.box_guide
             && self.crop_overlay == other.crop_overlay
             && self.navigation == other.navigation
             && self.camera == other.camera
@@ -76,6 +78,7 @@ impl ModelRequest {
             state,
             world_preview: false,
             sphere: None,
+            box_guide: None,
         })
     }
 
@@ -94,6 +97,7 @@ impl ModelRequest {
             state: InstanceState::default(),
             world_preview: false,
             sphere: None,
+            box_guide: None,
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -109,6 +113,7 @@ impl ModelRequest {
             state: InstanceState::default(),
             world_preview: false,
             sphere: None,
+            box_guide: None,
         }
     }
 
@@ -150,11 +155,34 @@ impl ModelRequest {
         guide: Option<pensieve_gpu::SphereSelectQuery>,
     ) -> Result<Self, pensieve_gpu::SphereSelectError> {
         self.world_preview = active && self.state != InstanceState::default();
+        self.box_guide = None;
         self.sphere = guide
             .filter(|_| active)
             .map(|s| s.normalized())
             .transpose()?;
         Ok(self)
+    }
+
+    pub fn with_box_tool(
+        mut self,
+        active: bool,
+        guide: Option<pensieve_gpu::BoxSelectQuery>,
+    ) -> Result<Self, pensieve_gpu::BoxSelectError> {
+        self.world_preview = active && self.state != InstanceState::default();
+        self.sphere = None;
+        self.box_guide = guide
+            .filter(|_| active)
+            .map(|s| s.normalized())
+            .transpose()?;
+        Ok(self)
+    }
+
+    /// Restore the scene request used for navigation comparisons.
+    pub fn without_world_tool(mut self) -> Self {
+        self.world_preview = false;
+        self.sphere = None;
+        self.box_guide = None;
+        self
     }
 
     pub fn preview_state(&self) -> InstanceState {
@@ -169,10 +197,17 @@ impl ModelRequest {
         self.sphere
     }
 
+    pub fn box_overlay(&self) -> Option<pensieve_gpu::BoxSelectQuery> {
+        self.box_guide
+    }
+
     pub fn guide_lines(&self, camera: Camera) -> Vec<[f32; 2]> {
         let mut lines = self.crop_lines(camera);
         if let Some(query) = self.sphere {
             crate::crop::CropGeometry::append_sphere(query, camera, &mut lines);
+        }
+        if let Some(query) = self.box_guide {
+            crate::crop::CropGeometry::append_box(query, camera, &mut lines);
         }
         lines
     }

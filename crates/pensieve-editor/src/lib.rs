@@ -31,6 +31,9 @@ pub use pensieve_gpu::color_select::{
 pub use pensieve_gpu::opacity_select::{
     OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection,
 };
-pub use pensieve_gpu::{SphereSelectError, SphereSelectQuery, SphereSelection};
+pub use pensieve_gpu::{
+    BoxSelectError, BoxSelectQuery, BoxSelection, SphereSelectError, SphereSelectQuery,
+    SphereSelection,
+};
 pub use pensieve_scene::modifiers::*;
 pub mod delivery;

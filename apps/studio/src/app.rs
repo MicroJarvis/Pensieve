@@ -484,7 +484,7 @@ impl eframe::App for Studio {
                     self.error = Some(e.to_string());
                 }
                 ui.checkbox(&mut self.guides, "Axes (G)");
-                ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush or Sphere. Esc or right-click cancels the stroke or sphere preview.");
+                ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview.");
                 ui.label("Navigation").on_hover_text(
                     "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop.",
                 );

@@ -8,6 +8,7 @@ use pensieve_application::{
 pub use pensieve_gpu::selection::Operation;
 use pensieve_gpu::{
     Gpu,
+    box_select::{self, BoxSelectQuery, BoxSelection},
     color_select::{self, ColorSelectQuery, ColorSelection},
     opacity_select::{self, OpacitySelectQuery, OpacitySelection},
     selection::{self, Bitmap, Layer},
@@ -309,6 +310,41 @@ impl SelectionSet {
         op: Operation,
     ) -> Result<SphereSelection, Failure> {
         let query = query.normalized()?;
+        self.apply_world(
+            gpu,
+            source,
+            op,
+            |points, visible| sphere_select::select_gpu(gpu, points, visible, state, query),
+            SphereSelection::words,
+        )
+    }
+
+    pub fn apply_box_select(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        state: InstanceState,
+        query: BoxSelectQuery,
+        op: Operation,
+    ) -> Result<BoxSelection, Failure> {
+        let query = query.normalized()?;
+        self.apply_world(
+            gpu,
+            source,
+            op,
+            |points, visible| box_select::select_gpu(gpu, points, visible, state, query),
+            BoxSelection::words,
+        )
+    }
+
+    fn apply_world<T>(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        op: Operation,
+        classify: impl FnOnce(&pensieve_engine::PackedGaussians, &[bool]) -> Result<T, Failure>,
+        words: fn(&T) -> &[u32],
+    ) -> Result<T, Failure> {
         if source.frame().edit_kind() != Some(EditKind::Select) {
             return Err(EditError::StaleLease.into());
         }
@@ -330,21 +366,15 @@ impl SelectionSet {
                     && evaluated.is_none_or(|scene| scene.is_visible(row))
             })
             .collect();
-        let hits = sphere_select::select_gpu(gpu, parameters, &visible, state, query)?;
+        let hits = classify(parameters, &visible)?;
+        let bitmap = words(&hits);
         let operand = (0..parameters.len())
-            .filter(|&row| hits.words()[row / 32] & (1 << (row % 32)) != 0)
+            .filter(|&row| bitmap[row / 32] & (1 << (row % 32)) != 0)
             .map(|row| input.points.point_at(input.version, row).map(|p| p.id))
             .collect::<Result<Ids, _>>()
             .map_err(EditError::Points)?;
         let ids = combine(&entry.ids, op, operand);
-        let next = stage(
-            gpu,
-            source,
-            Some(&entry.bitmap),
-            op,
-            hits.words().to_vec(),
-            ids,
-        )?;
+        let next = stage(gpu, source, Some(&entry.bitmap), op, bitmap.to_vec(), ids)?;
         self.instances.insert(input.node, next);
         Ok(hits)
     }
