@@ -5,20 +5,61 @@ use pensieve_scene::modifiers::{CropShape, CropVolume};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CropGeometry {
-    pub vertices: Vec<[f32; 3]>,
+    pub vertices: Vec<[f64; 3]>,
     pub edges: Vec<[u32; 2]>,
 }
 
 impl CropGeometry {
-    pub fn from_volume(volume: CropVolume) -> Self {
+    // Clip before perspective division. Leave lateral clipping to the GPU
+    // so a segment can cross the screen even with both endpoints outside.
+    pub(crate) fn append_lines(
+        &self,
+        camera: pensieve_scene::camera::Camera,
+        lines: &mut Vec<[f32; 2]>,
+    ) {
+        let k = camera.intrinsics;
+        let project = |p: DVec3| {
+            let xy = crate::distort(k.distortion(), p.truncate() / p.z).ok()?.0;
+            let ndc = k.screen_ndc(k.focal() * xy + k.center()).as_vec2();
+            ndc.is_finite().then(|| ndc.to_array())
+        };
+        for edge in &self.edges {
+            let [mut a, mut b] = edge.map(|i| {
+                camera
+                    .pose
+                    .view_point(DVec3::from_array(self.vertices[i as usize]), camera.clip)
+            });
+            if a.z > b.z {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let (near, far) = (camera.clip.near(), camera.clip.far());
+            if b.z < near || a.z > far {
+                continue;
+            }
+            if a.z < near {
+                a = a.lerp(b, (near - a.z) / (b.z - a.z));
+            }
+            if b.z > far {
+                b = a.lerp(b, (far - a.z) / (b.z - a.z));
+            }
+            if let (Some(start), Some(end)) = (project(a), project(b)) {
+                lines.extend([start, end]);
+            }
+        }
+    }
+
+    pub fn from_volume(
+        volume: CropVolume,
+    ) -> Result<Self, pensieve_scene::modifiers::ModifierError> {
+        volume.validate()?;
+        Ok(Self::validated(volume))
+    }
+
+    pub(crate) fn validated(volume: CropVolume) -> Self {
         let translation = DVec3::from_array(volume.transform.translation.map(f64::from));
         let rotation = DQuat::from_array(volume.transform.rotation_xyzw.map(f64::from)).normalize();
         let scale = DVec3::from_array(volume.transform.scale.map(f64::from));
-        let world = |local: DVec3| {
-            (rotation * (scale * local) + translation)
-                .as_vec3()
-                .to_array()
-        };
+        let world = |local: DVec3| (rotation * (scale * local) + translation).to_array();
         match volume.shape {
             CropShape::Box { half_extents } => {
                 let e = DVec3::from_array(half_extents.map(f64::from));
@@ -98,16 +139,16 @@ mod tests {
             CropKeep::KeepInside,
         )
         .unwrap();
-        let geometry = CropGeometry::from_volume(volume);
+        let geometry = CropGeometry::from_volume(volume).unwrap();
         assert_eq!(geometry.vertices.len(), 8);
         assert_eq!(geometry.edges.len(), 12);
-        assert_eq!(geometry.vertices[0], [4., 2., 1.]);
+        assert!(DVec3::from_array(geometry.vertices[0]).abs_diff_eq(DVec3::new(4., 2., 1.), 1e-12));
     }
 
     #[test]
     fn sphere_overlay_is_closed_in_all_three_planes() {
         let volume = CropVolume::sphere(Transform::default(), 2., CropKeep::KeepOutside).unwrap();
-        let geometry = CropGeometry::from_volume(volume);
+        let geometry = CropGeometry::from_volume(volume).unwrap();
         assert_eq!(geometry.vertices.len(), 96);
         assert_eq!(geometry.edges.len(), 96);
         assert_eq!(geometry.edges[31], [31, 0]);

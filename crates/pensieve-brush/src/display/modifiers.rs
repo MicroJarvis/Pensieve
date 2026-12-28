@@ -2,12 +2,11 @@
 use super::*;
 use crate::BrushViewer;
 use glam::{DQuat, DVec2, DVec3};
-use pensieve_editor::{Modifier, ModifierEvaluator, ModifierId, ModifierNode, Transform};
+use pensieve_editor::{Modifier, ModifierEvaluator, ModifierId, ModifierNode};
 use pensieve_engine::PackedGaussians;
 use pensieve_scene::{
     AssetId, AssetPoints,
     camera::{Camera, ClipPlanes, Distortion, Intrinsics, Pose},
-    modifiers::{CropKeep, CropVolume},
 };
 use pensieve_viewport::{DoubleBuffer, ModelRequest};
 
@@ -175,114 +174,5 @@ fn evaluated_viewport() {
     eprintln!("modifier Metal PASS stale=rejected");
 }
 
-#[test]
-fn crop_volume_viewport() {
-    if std::env::var_os("PENSIEVE_CROP_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "display::modifiers::crop_volume_viewport",
-                "--nocapture",
-            ])
-            .env("PENSIEVE_CROP_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let (h, ui, gpu) = setup();
-    let (brush, _preview) = BrushViewer::attach(&gpu).unwrap();
-    let asset = AssetId(153);
-    let packed = PackedGaussians::from_parts(
-        2,
-        1,
-        vec![
-            -0.55, 0., 3., 1., 0., 0., 0., -2.4, -2.4, -2.4, 0.55, 0., 3., 1., 0., 0., 0., -2.4,
-            -2.4, -2.4,
-        ],
-        vec![1.5, -1., -1., -1., 1.5, -1.],
-        vec![2., 2.],
-    )
-    .unwrap();
-    let raw = bytes(&packed);
-    let store = brush.assets(&gpu);
-    let mut upload = store.begin(asset, 2, 1, 2).unwrap();
-    upload.write(&packed, || {}).unwrap();
-    let version = upload.finish_at(7).unwrap().publish().unwrap();
-    let host = store.get(asset).unwrap();
-    let points = host.points();
-    let camera = Camera {
-        intrinsics: Intrinsics::new(
-            uvec2(129, 97),
-            DVec2::splat(100.),
-            DVec2::new(64.5, 48.5),
-            Distortion::None,
-        )
-        .unwrap(),
-        pose: Pose::new(DQuat::IDENTITY, DVec3::ZERO).unwrap(),
-        clip: ClipPlanes::new(0.1, 20.).unwrap(),
-    };
-    let base = ModelRequest::from_camera(asset, camera);
-    let mut stack = ModifierEvaluator::new(points);
-    let inside =
-        CropVolume::boxed(Transform::default(), [0.2, 1., 1.], CropKeep::KeepInside).unwrap();
-    stack
-        .add(ModifierNode::new(ModifierId(1), Modifier::Crop(inside)))
-        .unwrap();
-    let scene = stack.evaluate(points).unwrap();
-    assert_eq!(scene.visibility(), Some(&[false, false][..]));
-    assert_eq!(scene.ids().len(), points.parameters().len());
-    let mut frames = DoubleBuffer::default();
-    let render = |id: u64, request: ModelRequest, frames: &mut DoubleBuffer| {
-        let submission = brush.render(&gpu, frames, id, request).unwrap();
-        h.wait(Some(submission)).unwrap();
-        let frame = frames.take(Some(id)).unwrap();
-        let screen = Screen::buffered(&h, &frame, "crop", uvec2(129, 97));
-        let (_, index) = pensieve_ui::sample_viewport(frame, &ui, |renderer, image| {
-            screen.encode(&h, renderer, image)
-        });
-        h.wait(Some(index)).unwrap();
-        screen.pixels(&h)
-    };
-    let baseline = render(1, base.clone(), &mut frames);
-    let cropped = render(
-        2,
-        base.clone().with_evaluated(scene.into()).unwrap(),
-        &mut frames,
-    );
-    assert!(baseline.iter().any(|p| p[..3] != [0; 3]));
-    assert!(cropped.iter().all(|p| p[..3] == [0; 3]));
-    let moved_volume = CropVolume::boxed(
-        Transform {
-            translation: [-0.55, 0., 3.],
-            ..Default::default()
-        },
-        [0.2, 1., 1.],
-        CropKeep::KeepInside,
-    )
-    .unwrap();
-    assert!(moved_volume.keeps(glam::DVec3::new(-0.55, 0., 3.)));
-    assert!(!moved_volume.keeps(glam::DVec3::new(0.55, 0., 3.)));
-    stack
-        .set_modifier(ModifierId(1), Modifier::Crop(moved_volume))
-        .unwrap();
-    let moved = stack.evaluate(points).unwrap();
-    assert_eq!(moved.visibility(), Some(&[true, false][..]));
-    let shifted = render(3, base.with_evaluated(moved.into()).unwrap(), &mut frames);
-    assert!(shifted.iter().any(|p| p[..3] != [0; 3]));
-    assert!(shifted.iter().any(|p| p[..3] == [0; 3]));
-    BrushViewer::check_parameters(&gpu, asset).unwrap();
-    assert_eq!(bytes(points.parameters()), raw);
-    assert_eq!(points.version(), version);
-    frames.close();
-    finish(&h);
-    eprintln!(
-        "crop Metal PASS source={version:?} raw_bytes={} baseline_nonzero={} cropped_nonzero={} shifted_nonzero={}",
-        raw.len(),
-        baseline.iter().filter(|p| p[..3] != [0; 3]).count(),
-        cropped.iter().filter(|p| p[..3] != [0; 3]).count(),
-        shifted.iter().filter(|p| p[..3] != [0; 3]).count()
-    );
-}
-
+mod crop;
 mod transform;

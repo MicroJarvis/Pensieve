@@ -137,23 +137,6 @@ pub struct PickInstance<'a> {
     pub node: SceneNodeId,
     pub version: PointVersion,
     pub points: &'a AssetPoints,
-    /// Optional evaluated-stack visibility. `None` preserves the source-only
-    /// picking contract, while `Some` excludes cropped rows before projection.
-    pub visibility: Option<&'a [bool]>,
-}
-
-impl<'a> PickInstance<'a> {
-    pub fn with_visibility(mut self, visibility: &'a [bool]) -> Self {
-        self.visibility = Some(visibility);
-        self
-    }
-
-    pub fn visible(&self, row: usize) -> bool {
-        self.visibility
-            .and_then(|visible| visible.get(row))
-            .copied()
-            .unwrap_or(true)
-    }
 }
 
 /// Camera-space Z, including the view translation, for clipping and sorting.

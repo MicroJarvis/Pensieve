@@ -22,6 +22,7 @@ use pensieve_viewport::picking::{axial_depth, draw_order};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, NativeImage};
 use std::sync::OnceLock;
 
+mod overlay;
 mod picking;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -112,7 +113,7 @@ impl BrushViewer {
                     if !scene.matches_source(host.points()) {
                         return Err("evaluated scene source is stale".into());
                     }
-                    if !scene.is_bypassed() {
+                    if scene.has_parameter_override() {
                         // Never write into a resident asset, even for one frame.
                         // The transient model owns its projections and depth order too.
                         let p = scene.parameters();
@@ -136,7 +137,7 @@ impl BrushViewer {
                 model.encode(&self.device, request, image, gpu)
             })
         } else {
-            draw(image, None)
+            draw(gpu, image, None, &[])
         }
     }
 
@@ -315,13 +316,12 @@ impl Model {
         let size = UVec2::from(request.size());
         let scene = request.camera(order.min, order.max)?;
         let camera = RenderCamera::try_from(scene)?.raw;
+        let lines = request.crop_lines(scene);
         // project_visible expects pre-culled, depth-ordered indices. Keep the
         // fit order immutable and only stream indices for a moving camera.
         let (indices, visible, charge) = if request.navigation() == Default::default()
             && !request.uses_authored_camera()
-            && !request
-                .evaluated()
-                .is_some_and(|scene| scene.has_visibility())
+            && request.evaluated().is_none_or(|s| s.all_visible())
         {
             (order.indices.clone(), self.n as u32, None)
         } else {
@@ -344,7 +344,7 @@ impl Model {
                     && scene.clip.ndc_depth(depth(i)).is_some()
             }));
             if ids.is_empty() {
-                return draw(image, None);
+                return draw(gpu, image, None, &lines);
             }
             ids.sort_unstable_by(|&a, &b| draw_order((depth(a), a), (depth(b), b)));
             let charge = Gpu::global_ledger()
@@ -370,8 +370,10 @@ impl Model {
         let lease =
             client.get_resource::<WgpuServer<AutoCompiler>>(self.projected.handle.clone())?;
         let command = draw(
+            gpu,
             image,
             Some((binding(lease.resource(), 0, 36 * u64::from(n))?, visible)),
+            &lines,
         )?;
         command.on_submitted_work_done(move || drop((lease, charge)));
         Ok(command)
@@ -440,8 +442,10 @@ impl Model {
 }
 
 fn draw(
+    gpu: &Gpu,
     image: &NativeImage,
     splats: Option<(BindGroupEntry<'_>, u32)>,
+    lines: &[[f32; 2]],
 ) -> Result<CommandBuffer, Failure> {
     let device = image.device();
     let view = image.view();
@@ -506,6 +510,13 @@ fn draw(
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..6, 0..n);
     }
+    if lines.is_empty() {
+        drop(pass);
+        return Ok(encoder.finish());
+    }
+    let vertices = overlay::draw(gpu, &mut pass, view.texture().format(), lines)?;
     drop(pass);
-    Ok(encoder.finish())
+    let command = encoder.finish();
+    command.on_submitted_work_done(move || drop(vertices));
+    Ok(command)
 }

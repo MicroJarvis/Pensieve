@@ -232,8 +232,9 @@ impl SelectionSet {
             }
             let points = source.input().points;
             let transform = state.local.matrix().as_dmat4();
-            let centers = points
-                .parameters()
+            let centers = source
+                .evaluated()
+                .map_or_else(|| points.parameters(), |scene| scene.parameters())
                 .transforms()
                 .as_chunks::<10>()
                 .0
@@ -244,6 +245,7 @@ impl SelectionSet {
                         [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])].into(),
                     );
                     if points.masks().get(Mask::Visibility, row) == Ok(true)
+                        && source.evaluated().is_none_or(|scene| scene.is_visible(row))
                         && let Ok(p) = Frustum(camera).project(world)
                     {
                         return p.ndc.truncate().as_vec2().to_array();
@@ -320,7 +322,6 @@ fn stable_ids_are_resolved_in_the_current_order_only() {
         node: SceneNodeId(7),
         points: &points,
         version: points.version(),
-        visibility: None,
     };
     let live = PointRef {
         version: input.version,

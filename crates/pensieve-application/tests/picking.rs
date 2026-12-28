@@ -357,6 +357,37 @@ fn headless_metal_matches_cpu_per_pixel() {
     assert_eq!(full.pixels[0][63].id.stable_id, StablePointId(RETIRED + 65));
 
     let q = query(CENTER, [1, 1], 3);
+    {
+        use pensieve_scene::modifiers::{
+            CropKeep, CropVolume, Modifier, ModifierEvaluator, ModifierId, ModifierNode, Transform,
+        };
+        let points = a.run.points().unwrap();
+        let mut stack = ModifierEvaluator::new(points);
+        let volume = CropVolume::sphere(Transform::default(), 0.01, CropKeep::KeepInside).unwrap();
+        stack
+            .add(ModifierNode::new(ModifierId(153), Modifier::Crop(volume)))
+            .unwrap();
+        let scene = std::sync::Arc::new(stack.evaluate(points).unwrap());
+        let bound = || a.source().with_evaluated(scene.clone()).unwrap();
+        let submit = || pick(&viewer, &gpu, q, &[bound()]).unwrap();
+        assert!(submit().accept(q, &[bound()]).unwrap().pixels[0].is_empty());
+        assert!(matches!(
+            submit().accept(q, &[a.source()]),
+            Err(EditError::StaleFrame)
+        ));
+        let other = a
+            .source()
+            .with_evaluated(stack.evaluate(points).unwrap().into())
+            .unwrap();
+        assert!(matches!(
+            submit().accept(q, &[other]),
+            Err(EditError::StaleFrame)
+        ));
+        assert!(matches!(
+            b.source().with_evaluated(scene),
+            Err(EditError::StaleFrame)
+        ));
+    }
     let shared = [
         a.source(),
         a.run.pick_instance(a.lease, &a.frame, RIGHT).unwrap(),
@@ -392,8 +423,7 @@ fn headless_metal_matches_cpu_per_pixel() {
                 &[PickInstance {
                     node: LEFT,
                     version,
-                    points,
-                    visibility: None,
+                    points
                 }]
             )
             .is_err()

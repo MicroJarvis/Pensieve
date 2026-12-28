@@ -107,3 +107,44 @@ instance, a shared-source control and a distinct-asset control. Compare each
 frame with that instance's unmounted frame. Every pixel and all four channels
 must match on bypass, clear and both controls. Each drag must change the
 nonempty edited frame, and re-enabling must reproduce the last active frame.
+
+## P3-E3-S3 Crop Volume
+
+Use `Modifier::Crop(CropVolume::boxed(pose, half_extents, keep)?)` or
+`CropVolume::sphere(pose, radius, keep)`. The scene crate owns the data and
+evaluator. The editor re-exports the same types. A crop tests each in-scope
+Gaussian **center** at its current stack position. It intersects the incoming
+visibility mask with the result. Stable IDs, source masks, row count, and
+parameter bytes survive unchanged. Subsequent visibility scopes use this
+intersection. Selection and ID scopes retain their original identities.
+
+The inverse in f64 subtracts translation, applies the conjugate of the
+normalized XYZW quaternion, then divides by positive axis scales. A sphere
+under nonuniform scale is an ellipsoid in asset space. Local half-extents
+and radii are finite in [1e-6, 1e6]. Each length d has inclusive tolerance
+1e-9 times max(1, d). The sphere compares squared distance with the square
+of the expanded radius. `KeepOutside` negates the same inclusive test.
+Invalid edits fail before changing the stack version or prefix cache.
+
+Pass the same immutable result to `ModelRequest::with_evaluated` and
+`LockedInstance::with_evaluated` for a given instance. Reuse the same Arc
+when accepting delayed picks. Replacing the publication invalidates them,
+even if a different stack reports the same generation. Hidden rows never
+enter the projection or picking list. Their selection bits survive bypass.
+Crop alone can reuse the resident parameters. Parameter overrides keep
+using the transient preview model.
+
+Call `with_crop_overlay(true)` on the viewport request to draw active
+crop guides in their authored asset coordinates. They use the current
+camera, stay visible when all rows are filtered, and are excluded from
+picking. The wireframe uses twelve box edges or three 32-segment rings.
+For a new frame, update the node with `set_modifier`, evaluate again,
+and bind the new result. Guides are off by default.
+
+Run the fixed-camera, shared-asset check on Metal in both profiles.
+
+~~~sh
+for profile in '' '--release'; do
+  RUST_TEST_THREADS=1 cargo test -p pensieve-brush --offline --locked $profile --lib display::modifiers::crop::crop_volume_viewport -- --exact --nocapture || exit 1
+done
+~~~

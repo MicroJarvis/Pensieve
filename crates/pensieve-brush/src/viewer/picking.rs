@@ -1,6 +1,6 @@
 use super::*;
 use pensieve_gpu::picking::{Identity, Picks, composite};
-use pensieve_scene::Mask;
+use pensieve_scene::{EvaluatedScene, Mask};
 use pensieve_viewport::picking::{PickInstance, PickQuery};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +13,17 @@ impl BrushViewer {
         query: PickQuery,
         instances: &[PickInstance<'_>],
     ) -> Result<Picks, Failure> {
+        let inputs: Vec<_> = instances.iter().map(|&input| (input, None)).collect();
+        self.pick_evaluated(gpu, query, &inputs)
+    }
+
+    /// Pair each instance with the exact publication used to draw it.
+    pub fn pick_evaluated(
+        &self,
+        gpu: &Gpu,
+        query: PickQuery,
+        instances: &[(PickInstance<'_>, Option<&EvaluatedScene>)],
+    ) -> Result<Picks, Failure> {
         let camera = query.camera();
         let size = camera.intrinsics.size();
         let render = RenderCamera::try_from(camera)?;
@@ -21,7 +32,10 @@ impl BrushViewer {
         let mut nodes = BTreeSet::new();
         let mut assets = BTreeMap::new();
         let mut total = 0usize;
-        for instance in instances {
+        for (instance, scene) in instances {
+            if scene.is_some_and(|s| !s.matches_source(instance.points)) {
+                return Err("stale evaluated picking source".into());
+            }
             if instance.points.version() != instance.version || !nodes.insert(instance.node) {
                 return Err("stale picking snapshot or duplicate instance".into());
             }
@@ -44,16 +58,20 @@ impl BrushViewer {
                 .ok_or("pick size overflow")?,
         )?;
         let mut order = Vec::with_capacity(total);
-        for (source, instance) in instances.iter().enumerate() {
+        for (source, (instance, scene)) in instances.iter().enumerate() {
             let points = instance.points;
-            let rows = points.parameters().transforms().as_chunks::<10>().0;
+            let rows = scene
+                .map_or_else(|| points.parameters(), |s| s.parameters())
+                .transforms()
+                .as_chunks::<10>()
+                .0;
             for (row, transform) in rows.iter().enumerate() {
                 // Hidden rows never enter the depth sort or either GPU pass.
                 if !points
                     .masks()
                     .get(Mask::Visibility, row)
                     .map_err(|_| "invalid mask")?
-                    || !instance.visible(row)
+                    || scene.is_some_and(|s| !s.is_visible(row))
                 {
                     continue;
                 }
@@ -85,8 +103,8 @@ impl BrushViewer {
         let mut logits = Vec::with_capacity(n);
         let mut ids = Vec::with_capacity(n);
         for (depth, node, stable_id, row, source) in order {
-            let instance = instances[source];
-            let model = instance.points.parameters();
+            let (instance, scene) = instances[source];
+            let model = scene.map_or_else(|| instance.points.parameters(), |s| s.parameters());
             transforms.extend_from_slice(&model.transforms()[10 * row..10 * row + 10]);
             logits.push(model.opacity_logits()[row]);
             ids.push(Identity {

@@ -3,15 +3,31 @@
 use crate::editing::{EditError, EditFrame, EditLease, EditScheduler};
 use pensieve_brush::BrushViewer;
 use pensieve_gpu::{Gpu, picking::Picks};
-use pensieve_scene::SceneNodeId;
+use pensieve_scene::{EvaluatedScene, SceneNodeId};
 use pensieve_viewport::picking::{PickInstance, PickQuery, PickSelection, PickingMode, select};
+use std::sync::Arc;
 
 pub struct LockedInstance<'a> {
     input: PickInstance<'a>,
     frame: &'a EditFrame,
+    evaluated: Option<Arc<EvaluatedScene>>,
 }
 
 impl LockedInstance<'_> {
+    /// Bind the same Arc as the viewport request. Two stacks can have equal
+    /// numeric versions even when their filters or transformations differ.
+    pub fn with_evaluated(mut self, scene: Arc<EvaluatedScene>) -> Result<Self, EditError> {
+        if !scene.matches_source(self.input.points) {
+            return Err(EditError::StaleFrame);
+        }
+        self.evaluated = Some(scene);
+        Ok(self)
+    }
+
+    pub fn evaluated(&self) -> Option<&EvaluatedScene> {
+        self.evaluated.as_deref()
+    }
+
     /// Read-only views of the same scheduler borrow used for pick acceptance.
     pub fn input(&self) -> PickInstance<'_> {
         self.input
@@ -36,16 +52,22 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
                 node,
                 version: frame.snapshot.point_version,
                 points: self.points()?,
-                visibility: None,
             },
             frame,
+            evaluated: None,
         })
     }
 }
 
+struct Observation {
+    node: SceneNodeId,
+    frame: EditFrame,
+    evaluated: Option<Arc<EvaluatedScene>>,
+}
+
 pub struct EditPicks {
     query: PickQuery,
-    sources: Vec<(SceneNodeId, EditFrame)>,
+    sources: Vec<Observation>,
     picks: Picks,
 }
 
@@ -55,13 +77,20 @@ pub fn pick(
     query: PickQuery,
     sources: &[LockedInstance<'_>],
 ) -> Result<EditPicks, Box<dyn std::error::Error + Send + Sync>> {
-    let inputs: Vec<_> = sources.iter().map(|s| s.input).collect();
-    let picks = viewer.pick(gpu, query, &inputs)?;
+    let inputs: Vec<_> = sources
+        .iter()
+        .map(|s| (s.input, s.evaluated.as_deref()))
+        .collect();
+    let picks = viewer.pick_evaluated(gpu, query, &inputs)?;
     Ok(EditPicks {
         query,
         sources: sources
             .iter()
-            .map(|s| (s.input.node, s.frame.clone()))
+            .map(|s| Observation {
+                node: s.input.node,
+                frame: s.frame.clone(),
+                evaluated: s.evaluated.clone(),
+            })
             .collect(),
         picks,
     })
@@ -77,16 +106,19 @@ impl EditPicks {
     ) -> Result<Picks, EditError> {
         if self.query != query
             || self.sources.len() != current.len()
-            || self
-                .sources
-                .iter()
-                .zip(current)
-                .any(|((node, frame), source)| {
-                    *node != source.input.node
-                        || frame != source.frame
-                        || frame.snapshot.point_version != source.input.version
-                        || source.input.points.version() != source.input.version
-                })
+            || self.sources.iter().zip(current).any(|(previous, source)| {
+                let frame = &previous.frame;
+                let changed = match (&previous.evaluated, &source.evaluated) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                    _ => true,
+                };
+                changed
+                    || previous.node != source.input.node
+                    || frame != source.frame
+                    || frame.snapshot.point_version != source.input.version
+                    || source.input.points.version() != source.input.version
+            })
         {
             return Err(EditError::StaleFrame);
         }

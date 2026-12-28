@@ -36,7 +36,12 @@ impl ModifierScope {
         Self::Ids(ids.into_iter().collect())
     }
 
-    fn includes(&self, snapshot: &PointSnapshot, row: usize) -> Result<bool, ModifierError> {
+    fn includes(
+        &self,
+        snapshot: &PointSnapshot,
+        row: usize,
+        visibility: Option<&[bool]>,
+    ) -> Result<bool, ModifierError> {
         match self {
             Self::All => Ok(true),
             Self::Ids(ids) => Ok(ids.contains(
@@ -46,6 +51,12 @@ impl ModifierScope {
                     .ok_or(ModifierError::InvalidIndex(row))?,
             )),
             Self::Mask(mask) => {
+                if let (ModifierMask::Visibility, Some(values)) = (mask, visibility) {
+                    return values
+                        .get(row)
+                        .copied()
+                        .ok_or(ModifierError::InvalidIndex(row));
+                }
                 let mask = match mask {
                     ModifierMask::Selection => Mask::Selection,
                     ModifierMask::Visibility => Mask::Visibility,
@@ -116,7 +127,7 @@ impl Modifier {
             .ok_or(ModifierError::InvalidIndex(row))?;
         match self {
             Self::Transform(value) => value.apply(transform)?,
-            Self::Crop(_) => return Ok(()),
+            Self::Crop(_) => unreachable!("crop only writes visibility"),
             Self::Translate { offset } => {
                 for (dst, delta) in transform[..3].iter_mut().zip(offset) {
                     *dst += *delta;
@@ -201,6 +212,53 @@ impl std::fmt::Display for ModifierError {
 }
 impl std::error::Error for ModifierError {}
 
+#[derive(Clone, Debug, Default)]
+struct Prefix {
+    parameters: Option<Arc<PackedGaussians>>,
+    visibility: Option<Arc<[bool]>>,
+}
+
+impl Prefix {
+    fn apply(&mut self, node: &ModifierNode, source: &PointSnapshot) -> Result<(), ModifierError> {
+        node.validate(source)?;
+        let input = self.parameters.as_deref().unwrap_or(&source.parameters);
+        let mask = self.visibility.as_deref();
+        if let Modifier::Crop(volume) = node.modifier {
+            let keeps = volume.predicate();
+            let mut output = Vec::with_capacity(input.len());
+            for (row, values) in input.transforms().as_chunks::<10>().0.iter().enumerate() {
+                let visible = match mask {
+                    Some(v) => v[row],
+                    None => source
+                        .masks()
+                        .get(Mask::Visibility, row)
+                        .map_err(|_| ModifierError::InvalidIndex(row))?,
+                };
+                let keep = if visible && node.scope.includes(source, row, mask)? {
+                    let center = DVec3::new(values[0].into(), values[1].into(), values[2].into());
+                    if !center.is_finite() {
+                        return Err(ModifierError::InvalidGaussian);
+                    }
+                    keeps(center)
+                } else {
+                    visible
+                };
+                output.push(keep);
+            }
+            self.visibility = Some(output.into());
+        } else {
+            let mut output = input.clone();
+            for row in 0..input.len() {
+                if node.scope.includes(source, row, mask)? {
+                    node.modifier.apply(&mut output, row)?;
+                }
+            }
+            self.parameters = Some(Arc::new(output));
+        }
+        Ok(())
+    }
+}
+
 /// A contiguous prefix of completed nodes. Disabled steps share their input.
 #[derive(Clone, Debug)]
 pub struct ModifierEvaluator {
@@ -209,8 +267,7 @@ pub struct ModifierEvaluator {
     enabled: bool,
     nodes: Vec<ModifierNode>,
     stack_version: u64,
-    cache: Vec<Option<Arc<PackedGaussians>>>,
-    visibility_cache: Vec<Option<Arc<[bool]>>>,
+    cache: Vec<Option<Arc<Prefix>>>,
     last_stats: CacheStats,
 }
 
@@ -235,7 +292,6 @@ impl ModifierEvaluator {
             nodes: Vec::new(),
             stack_version: 0,
             cache: Vec::new(),
-            visibility_cache: Vec::new(),
             last_stats: CacheStats::default(),
         }
     }
@@ -276,7 +332,6 @@ impl ModifierEvaluator {
             .map_err(|_| ModifierError::InvalidSnapshot)?;
         self.source = Arc::new(source);
         self.cache.clear();
-        self.visibility_cache.clear();
         self.last_stats = CacheStats::default();
         Ok(())
     }
@@ -313,7 +368,6 @@ impl ModifierEvaluator {
         self.bump_version()?;
         self.nodes.push(node);
         self.cache.truncate(self.nodes.len() - 1);
-        self.visibility_cache.truncate(self.nodes.len() - 1);
         Ok(())
     }
 
@@ -322,7 +376,6 @@ impl ModifierEvaluator {
         self.bump_version()?;
         let node = self.nodes.remove(index);
         self.cache.truncate(index);
-        self.visibility_cache.truncate(index);
         Ok(node)
     }
 
@@ -333,7 +386,6 @@ impl ModifierEvaluator {
         self.bump_version()?;
         self.nodes.clear();
         self.cache.clear();
-        self.visibility_cache.clear();
         Ok(())
     }
 
@@ -343,7 +395,6 @@ impl ModifierEvaluator {
             self.bump_version()?;
             self.nodes[index].enabled = enabled;
             self.cache.truncate(index);
-            self.visibility_cache.truncate(index);
         }
         Ok(())
     }
@@ -355,7 +406,6 @@ impl ModifierEvaluator {
             self.bump_version()?;
             self.nodes[index].scope = scope;
             self.cache.truncate(index);
-            self.visibility_cache.truncate(index);
         }
         Ok(())
     }
@@ -370,7 +420,6 @@ impl ModifierEvaluator {
         self.bump_version()?;
         self.nodes[index].modifier = modifier;
         self.cache.truncate(index);
-        self.visibility_cache.truncate(index);
         Ok(())
     }
 
@@ -386,7 +435,6 @@ impl ModifierEvaluator {
         let node = self.nodes.remove(old_index);
         self.nodes.insert(new_index, node);
         self.cache.truncate(old_index.min(new_index));
-        self.visibility_cache.truncate(old_index.min(new_index));
         Ok(())
     }
 
@@ -394,75 +442,41 @@ impl ModifierEvaluator {
         self.refresh_source(points)?;
         let prefix = self.cache.len();
         let mut output = None;
-        let mut visibility = None;
         let mut staged = Vec::new();
-        let mut staged_visibility = Vec::new();
         if self.enabled {
             output = self.cache.last().cloned().flatten();
-            visibility = self.visibility_cache.last().cloned().flatten();
             for node in &self.nodes[prefix..] {
                 if node.enabled {
-                    node.validate(&self.source)?;
-                    let mut candidate =
-                        output.as_deref().unwrap_or(&self.source.parameters).clone();
-                    let mut candidate_visibility = visibility.as_deref().map_or_else(
-                        || {
-                            (0..candidate.len())
-                                .map(|row| {
-                                    self.source
-                                        .masks()
-                                        .get(Mask::Visibility, row)
-                                        .unwrap_or(false)
-                                })
-                                .collect()
-                        },
-                        ToOwned::to_owned,
-                    );
-                    for (row, visible) in candidate_visibility.iter_mut().enumerate() {
-                        if node.scope.includes(&self.source, row)? {
-                            match &node.modifier {
-                                Modifier::Crop(volume) => {
-                                    let transform = candidate
-                                        .transforms()
-                                        .get(row * 10..row * 10 + 10)
-                                        .ok_or(ModifierError::InvalidIndex(row))?;
-                                    let center = DVec3::new(
-                                        f64::from(transform[0]),
-                                        f64::from(transform[1]),
-                                        f64::from(transform[2]),
-                                    );
-                                    if !center.is_finite() {
-                                        return Err(ModifierError::InvalidGaussian);
-                                    }
-                                    *visible &= volume.keeps(center);
-                                }
-                                _ => node.modifier.apply(&mut candidate, row)?,
-                            }
-                        }
-                    }
+                    let mut candidate = output.as_deref().cloned().unwrap_or_default();
+                    candidate.apply(node, &self.source)?;
                     output = Some(Arc::new(candidate));
-                    if matches!(node.modifier, Modifier::Crop(_)) {
-                        visibility = Some(candidate_visibility.into());
-                    }
                 }
                 staged.push(output.clone());
-                staged_visibility.push(visibility.clone());
             }
         }
-        let result = EvaluatedScene::new(
+        let mut result = EvaluatedScene::new(
             self.source.clone(),
             self.stack_version,
-            output,
-            visibility.clone(),
+            output.as_ref().and_then(|p| p.parameters.clone()),
         )
         .map_err(|_| ModifierError::InvalidSnapshot)?;
+        if let Some(output) = output {
+            result.visibility = output.visibility.clone();
+            result.crops = self
+                .nodes
+                .iter()
+                .filter_map(|node| match node.modifier {
+                    Modifier::Crop(volume) if node.enabled => Some(volume),
+                    _ => None,
+                })
+                .collect();
+        }
         self.last_stats = CacheStats {
             recomputed_nodes: staged.len(),
             reused_nodes: if self.enabled { prefix } else { 0 },
             invalidated_from: (!staged.is_empty()).then_some(prefix),
         };
         self.cache.extend(staged);
-        self.visibility_cache.extend(staged_visibility);
         Ok(result)
     }
 
