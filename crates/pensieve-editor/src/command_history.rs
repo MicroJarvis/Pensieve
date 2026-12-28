@@ -179,7 +179,6 @@ struct EditorCommand {
     before: EditCommandState,
     #[cfg(test)]
     after: EditCommandState,
-    modifier: ModifierId,
     key: Option<u64>,
     label: &'static str,
     failures: FailurePlan,
@@ -260,9 +259,10 @@ impl Command<EditCommandState> for EditorCommand {
         let Some(next) = next.as_any().downcast_ref::<Self>() else {
             return CoalesceResult::NotApplicable;
         };
-        if self.modifier != next.modifier {
+        // The delta owns the identity: None denotes the stack, Some(0) a real node.
+        let Some(delta) = self.delta.coalesce(&next.delta) else {
             return CoalesceResult::NotApplicable;
-        }
+        };
         if FailurePlan::take(&next.failures.merge) {
             return CoalesceResult::Failed("injected editor merge failure".into());
         }
@@ -271,14 +271,10 @@ impl Command<EditCommandState> for EditorCommand {
             before: self.before.clone(),
             #[cfg(test)]
             after: next.after.clone(),
-            modifier: self.modifier,
             key: self.key,
             label: self.label,
             failures: next.failures.clone(),
-            delta: self
-                .delta
-                .coalesce(&next.delta)
-                .unwrap_or_else(|| self.delta.clone()),
+            delta,
         }))
     }
 
@@ -463,8 +459,6 @@ impl EditCommandHistory {
         }
         after.selected = selected;
         after.application_mode = 1;
-        let staged_selection =
-            Self::stage_selection(&self.selection, gpu, &source, &after.selected)?;
         let delta = Self::make_delta(
             adjustment.target,
             DeltaOperation::Update,
@@ -473,15 +467,15 @@ impl EditCommandHistory {
             &after.modifiers,
             &source,
         )?;
-        let version = self.execute_state(
+        let staged_selection =
+            Self::stage_selection(&self.selection, gpu, &source, &after.selected)?;
+        self.execute_state(
             after,
             staged_selection,
-            adjustment.modifier,
             adjustment.merge_key,
             "transform",
             delta,
-        )?;
-        Ok(version)
+        )
     }
 
     /// Execute an add, update, remove, scope, enable, reorder, or stack-enable
@@ -506,68 +500,68 @@ impl EditCommandHistory {
             ModifierAdjustment::Add { node, .. } => {
                 let modifier = node.id;
                 after.modifiers.add(node)?;
-                (modifier, DeltaOperation::Add, "modifier-add")
+                (Some(modifier), DeltaOperation::Add, "modifier-add")
             }
             ModifierAdjustment::Update {
                 modifier, value, ..
             } => {
                 after.modifiers.set_modifier(modifier, value)?;
-                (modifier, DeltaOperation::Update, "modifier-update")
+                (Some(modifier), DeltaOperation::Update, "modifier-update")
             }
             ModifierAdjustment::Remove { modifier, .. } => {
                 after.modifiers.remove(modifier)?;
-                (modifier, DeltaOperation::Remove, "modifier-remove")
+                (Some(modifier), DeltaOperation::Remove, "modifier-remove")
             }
             ModifierAdjustment::SetEnabled {
                 modifier, enabled, ..
             } => {
                 after.modifiers.set_enabled(modifier, enabled)?;
-                (modifier, DeltaOperation::SetEnabled, "modifier-enabled")
+                (
+                    Some(modifier),
+                    DeltaOperation::SetEnabled,
+                    "modifier-enabled",
+                )
             }
             ModifierAdjustment::SetScope {
                 modifier, scope, ..
             } => {
                 after.modifiers.set_scope(modifier, scope)?;
-                (modifier, DeltaOperation::SetScope, "modifier-scope")
+                (Some(modifier), DeltaOperation::SetScope, "modifier-scope")
             }
             ModifierAdjustment::Reorder {
                 modifier, index, ..
             } => {
                 after.modifiers.reorder(modifier, index)?;
-                (modifier, DeltaOperation::Reorder, "modifier-reorder")
+                (Some(modifier), DeltaOperation::Reorder, "modifier-reorder")
             }
             ModifierAdjustment::SetStackEnabled { enabled, .. } => {
                 after.modifiers.set_stack_enabled(enabled)?;
-                (
-                    ModifierId(0),
-                    DeltaOperation::SetStackEnabled,
-                    "stack-enabled",
-                )
+                (None, DeltaOperation::SetStackEnabled, "stack-enabled")
             }
         };
         let delta = Self::make_delta(
             target,
             operation,
-            (operation != DeltaOperation::SetStackEnabled).then_some(modifier),
+            modifier,
             &self.state.modifiers,
             &after.modifiers,
             &source,
         )?;
         let staged_selection =
             Self::stage_selection(&self.selection, gpu, &source, &after.selected)?;
-        self.execute_state(after, staged_selection, modifier, merge_key, label, delta)
+        self.execute_state(after, staged_selection, merge_key, label, delta)
     }
 
     fn execute_state(
         &mut self,
         after: EditCommandState,
         staged_selection: SelectionSet,
-        modifier: ModifierId,
         key: Option<u64>,
         label: &'static str,
         delta: SpatialDelta,
     ) -> Result<u64, EditCommandError> {
-        let before_records = self.history.records();
+        let cursor = self.history.cursor();
+        let at_tip = cursor == self.history.len();
         let mut delta = delta;
         delta.selection = id_delta(&self.state.selected, &after.selected);
         delta.before_mode = self.state.application_mode;
@@ -577,19 +571,21 @@ impl EditCommandHistory {
             before: self.state.clone(),
             #[cfg(test)]
             after: after.clone(),
-            modifier,
             key,
             label,
             failures: FailurePlan::default(),
             delta: delta.clone(),
         };
         let version = self.history.execute(&mut self.state, command)?;
-        let after_records = self.history.records();
-        if after_records.len() == before_records.len() && !self.deltas.is_empty() {
-            let last = self.deltas.len() - 1;
-            self.deltas[last] = self.deltas[last].coalesce(&delta).unwrap_or(delta);
+        // Replacing the last redo entry also leaves the total length unchanged.
+        // Only an uninterrupted merge at the tip keeps the old cursor and length.
+        if at_tip && self.history.len() == cursor {
+            let last = &mut self.deltas[cursor - 1];
+            *last = last
+                .coalesce(&delta)
+                .expect("history merged these same deltas");
         } else {
-            self.deltas.truncate(after_records.len().saturating_sub(1));
+            self.deltas.truncate(cursor);
             self.deltas.push(delta);
         }
         self.selection = staged_selection;
@@ -1150,7 +1146,6 @@ mod tests {
         EditorCommand {
             before: before.clone(),
             after: after.clone(),
-            modifier,
             key: Some(0x159),
             label: "test-transform",
             failures: FailurePlan::default(),
@@ -1178,6 +1173,26 @@ mod tests {
                 after_mode: 0,
             },
         }
+    }
+
+    #[test]
+    fn incompatible_delta_leaves_merge_failure_armed() {
+        let points = points();
+        let a = state(&points, ModifierId(0), 1., 1);
+        let b = state(&points, ModifierId(0), 2., 2);
+        let first = command(&a, &b, ModifierId(0));
+        let mut second = command(&b, &a, ModifierId(0));
+        let flag = Arc::new(AtomicBool::new(true));
+        second.failures.merge = Some(flag.clone());
+        second.delta.operation = DeltaOperation::Remove;
+        assert!(matches!(
+            first.coalesce(&second),
+            CoalesceResult::NotApplicable
+        ));
+        assert!(flag.load(Ordering::SeqCst));
+        second.delta.operation = DeltaOperation::Update;
+        assert!(matches!(first.coalesce(&second), CoalesceResult::Failed(_)));
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]

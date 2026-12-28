@@ -137,10 +137,14 @@ impl ScopeDelta {
                     (removed, added)
                 };
                 for id in insert {
-                    next.insert(*id);
+                    if !next.insert(*id) {
+                        return Err("scope ID already present during delta replay".into());
+                    }
                 }
                 for id in delete {
-                    next.remove(id);
+                    if !ids.contains(id) || !next.remove(id) {
+                        return Err("scope ID missing during delta replay".into());
+                    }
                 }
                 Ok(ModifierScope::Ids(next))
             }
@@ -173,11 +177,24 @@ impl MaskDelta {
                 removed.insert(*id);
             }
         }
+        // A surviving change may come from either step. Rows are fixed during
+        // a gesture, and a transient ID that cancelled needs no position.
+        let positions = |first: &[_], second: &[_]| {
+            let mut rows: Vec<(StablePointId, usize)> = first
+                .iter()
+                .chain(second)
+                .filter(|(id, _)| added.contains(id) || removed.contains(id))
+                .copied()
+                .collect();
+            rows.sort_unstable_by_key(|&(_, row)| row);
+            rows.dedup();
+            rows
+        };
         Self {
+            before_positions: positions(&self.before_positions, &next.before_positions),
+            after_positions: positions(&self.after_positions, &next.after_positions),
             added_ids: added.into_iter().collect(),
             removed_ids: removed.into_iter().collect(),
-            before_positions: self.before_positions.clone(),
-            after_positions: next.after_positions.clone(),
         }
     }
 }
@@ -227,7 +244,7 @@ impl SpatialDelta {
             modifier: self.modifier,
             before: self.before.clone(),
             after: next.after.clone(),
-            scope: coalesce_scope(&self.scope, &next.scope),
+            scope: coalesce_scope(&self.scope, &next.scope)?,
             before_index: self.before_index,
             after_index: next.after_index,
             transform,
@@ -336,45 +353,71 @@ fn scope_heap_upper_bound(scope: &ModifierScope) -> usize {
     }
 }
 
-fn coalesce_scope(a: &ScopeDelta, b: &ScopeDelta) -> ScopeDelta {
-    match (a, b) {
-        (ScopeDelta::Same, other) => other.clone(),
-        (other, ScopeDelta::Same) => other.clone(),
+fn coalesce_scope(a: &ScopeDelta, b: &ScopeDelta) -> Option<ScopeDelta> {
+    use ScopeDelta::{Ids, Replace, Same};
+    Some(match (a, b) {
+        (Same, other) | (other, Same) => other.clone(),
         (
-            ScopeDelta::Ids {
+            Ids {
                 added: aa,
                 removed: ar,
             },
-            ScopeDelta::Ids {
+            Ids {
                 added: ba,
                 removed: br,
             },
         ) => {
+            // Compose only the changed IDs, even for a multi-million point scope.
             let mut added: BTreeSet<_> = aa.iter().copied().collect();
             let mut removed: BTreeSet<_> = ar.iter().copied().collect();
+            if added.len() != aa.len() || removed.len() != ar.len() || !added.is_disjoint(&removed)
+            {
+                return None;
+            }
+            let mut seen = BTreeSet::new();
             for id in ba {
-                if !removed.remove(id) {
-                    added.insert(*id);
+                if !seen.insert(*id) || (!removed.remove(id) && !added.insert(*id)) {
+                    return None;
                 }
             }
             for id in br {
-                if !added.remove(id) {
-                    removed.insert(*id);
+                if !seen.insert(*id) || (!added.remove(id) && !removed.insert(*id)) {
+                    return None;
                 }
             }
-            ScopeDelta::Ids {
-                added: added.into_iter().collect(),
-                removed: removed.into_iter().collect(),
+            if added.is_empty() && removed.is_empty() {
+                Same
+            } else {
+                Ids {
+                    added: added.into_iter().collect(),
+                    removed: removed.into_iter().collect(),
+                }
             }
         }
-        (ScopeDelta::Replace { before, .. }, ScopeDelta::Replace { after, .. }) => {
-            ScopeDelta::Replace {
-                before: before.clone(),
-                after: after.clone(),
-            }
+        (Replace { before, after }, Ids { .. }) => {
+            let end = b.apply(after, true).ok()?;
+            ScopeDelta::between(Some(before), Some(&end))
         }
-        _ => b.clone(),
-    }
+        (Ids { .. }, Replace { before, after }) => {
+            let start = a.apply(before, false).ok()?;
+            ScopeDelta::between(Some(&start), Some(after))
+        }
+        (
+            Replace {
+                before,
+                after: middle,
+            },
+            Replace {
+                before: expected,
+                after,
+            },
+        ) => {
+            if middle != expected {
+                return None;
+            }
+            ScopeDelta::between(Some(before), Some(after))
+        }
+    })
 }
 
 fn push_u64(out: &mut Vec<u8>, value: u64) {
@@ -585,11 +628,46 @@ mod tests {
             removed: vec![StablePointId(1)],
         };
         assert_eq!(
-            coalesce_scope(&first, &second),
+            coalesce_scope(&first, &second).unwrap(),
             ScopeDelta::Ids {
                 added: vec![StablePointId(2)],
                 removed: vec![]
             }
         );
+    }
+
+    #[test]
+    fn scope_composition_respects_boundaries_and_rejects_invalid_transitions() {
+        let lo = StablePointId(0);
+        let hi = StablePointId(u64::MAX);
+        let a = ModifierScope::ids([lo]);
+        let b = ModifierScope::ids([lo, hi]);
+        let all = ModifierScope::All;
+        let between = |from, to| ScopeDelta::between(Some(from), Some(to));
+        let add = between(&a, &b);
+        let del = between(&b, &a);
+        let to_all = between(&a, &all);
+        let from_all = between(&all, &a);
+        for (first, second, result) in [
+            (&to_all, &between(&all, &b), add.clone()),
+            (&to_all, &from_all, ScopeDelta::Same),
+            (&add, &del, ScopeDelta::Same),
+            (&from_all, &add, between(&all, &b)),
+            (&del, &to_all, between(&b, &all)),
+            (&ScopeDelta::Same, &add, add.clone()),
+        ] {
+            assert_eq!(coalesce_scope(first, second), Some(result));
+        }
+        for (first, second) in [
+            (&to_all, &to_all),
+            (&add, &add),
+            (&del, &del),
+            (&to_all, &add),
+            (&add, &from_all),
+            (&from_all, &del),
+            (&add, &to_all),
+        ] {
+            assert_eq!(coalesce_scope(first, second), None);
+        }
     }
 }

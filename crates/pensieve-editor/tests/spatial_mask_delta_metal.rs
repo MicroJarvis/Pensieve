@@ -88,8 +88,12 @@ fn transform(target: EditCommandTarget, x: f32) -> TransformAdjustment {
 }
 
 fn canonical_state(history: &EditCommandHistory, run: &Run, gpu: &Gpu) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let state = history.state();
+    let words = history.selection().read_words(gpu, NODE).unwrap();
+    state_bytes(history.state(), run, &words)
+}
+
+fn state_bytes(state: &EditCommandState, run: &Run, words: &[u32]) -> Vec<u8> {
+    let mut bytes = vec![state.application_mode];
     let scene = state
         .modifiers
         .clone()
@@ -130,15 +134,9 @@ fn canonical_state(history: &EditCommandHistory, run: &Run, gpu: &Gpu) -> Vec<u8
     for id in &state.selected {
         bytes.extend_from_slice(&id.0.to_ne_bytes());
     }
-    bytes.extend_from_slice(
-        &history
-            .selection()
-            .read_words(gpu, NODE)
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|word| word.to_ne_bytes())
-            .collect::<Vec<_>>(),
-    );
+    for word in words {
+        bytes.extend_from_slice(&word.to_ne_bytes());
+    }
     bytes
 }
 
@@ -501,6 +499,7 @@ fn spatial_selection_failure_retry(gpu: &Gpu) {
 #[test]
 fn sparse_spatial_delta_replays_and_stays_stable_across_undo_redo() {
     let gpu = gpu();
+    adversarial_replay(&gpu);
     double_permutation_replay(&gpu);
     binding_rejection_evidence(&gpu);
     spatial_selection_failure_retry(&gpu);
@@ -1269,4 +1268,384 @@ fn one_id_delta_bytes_do_not_scale_with_point_count(gpu: &Gpu) {
         );
     }
     assert_eq!(patch_sizes[0], patch_sizes[1]);
+}
+
+// Use the production command implementation and the same registered Metal device
+// as the other scenarios in this binary. Only the test owns per-version snapshots.
+struct Audit<'a> {
+    h: EditCommandHistory,
+    run: &'a Run,
+    gpu: &'a Gpu,
+    lease: EditLease,
+    frame: EditFrame,
+    baseline: EditCommandState,
+    versions: BTreeMap<u64, Vec<u8>>,
+}
+
+impl<'a> Audit<'a> {
+    fn new(run: &'a Run, gpu: &'a Gpu, lease: EditLease, frame: EditFrame) -> Self {
+        let h = EditCommandHistory::bind(run, lease, &frame, gpu, target()).unwrap();
+        let mut audit = Self {
+            baseline: h.state().clone(),
+            h,
+            run,
+            gpu,
+            lease,
+            frame,
+            versions: BTreeMap::new(),
+        };
+        audit.check();
+        audit
+    }
+
+    fn check(&mut self) {
+        let h = &self.h;
+        let records = h.records();
+        assert_eq!(records.len(), h.deltas().len());
+        assert_eq!(h.current_version(), h.valid_versions()[h.cursor()]);
+        assert_eq!(
+            h.selection().selected_ids(NODE).as_ref(),
+            Some(&h.state().selected)
+        );
+        let bytes = canonical_state(h, self.run, self.gpu);
+        let expected = self
+            .versions
+            .entry(h.current_version())
+            .or_insert_with(|| bytes.clone());
+        assert_eq!(fnv1a(&bytes), fnv1a(expected));
+        assert_eq!(&bytes, expected);
+
+        let mut state = self.baseline.clone();
+        let mut version = 0;
+        // Audit the redo suffix too. Rebuild words independently from stable IDs.
+        for i in 0..=records.len() {
+            let scene = state
+                .modifiers
+                .clone()
+                .evaluate(self.run.points().unwrap())
+                .unwrap();
+            let mut words = vec![0_u32; scene.ids().len().div_ceil(32)];
+            for (row, id) in scene.ids().iter().enumerate() {
+                if state.selected.contains(id) {
+                    words[row / 32] |= 1 << (row % 32);
+                }
+            }
+            let replay = state_bytes(&state, self.run, &words);
+            assert_eq!(replay, self.versions[&version]);
+            if i == h.cursor() {
+                assert_eq!(version, h.current_version());
+                assert_eq!(replay, bytes);
+            }
+            let Some(record) = records.get(i) else { break };
+            let delta = &h.deltas()[i];
+            assert_eq!(delta.target, target());
+            assert_eq!(record.payload_bytes, delta.encoded_len());
+            assert_eq!(delta.before_stack_version, state.modifiers.stack_version());
+            assert!(record.version > version);
+            version = record.version;
+            replay_spatial_delta(&mut state, delta, true).unwrap();
+        }
+    }
+
+    fn edit(&mut self, change: ModifierAdjustment) {
+        self.h
+            .execute_modifier(self.run, self.lease, &self.frame, self.gpu, change)
+            .unwrap();
+        self.check();
+    }
+    fn tx(&mut self, modifier: u64, x: f32, selected: u64, merge_key: Option<u64>) {
+        let adjustment = TransformAdjustment {
+            modifier: ModifierId(modifier),
+            selected: vec![StablePointId(selected)],
+            merge_key,
+            ..transform(target(), x)
+        };
+        self.h
+            .execute_transform(self.run, self.lease, &self.frame, self.gpu, adjustment)
+            .unwrap();
+        self.check();
+    }
+    fn undo(&mut self) {
+        assert!(
+            self.h
+                .undo(self.run, self.lease, &self.frame, self.gpu, target())
+                .unwrap()
+        );
+        self.check();
+    }
+    fn round_trip(&mut self, case: &str, versions: &[u64]) {
+        assert_eq!(self.h.valid_versions(), versions);
+        let before = self.h.records();
+        let deltas = self.h.deltas().to_vec();
+        let top = canonical_state(&self.h, self.run, self.gpu);
+        for &version in versions.iter().rev().skip(1) {
+            self.undo();
+            assert_eq!(self.h.current_version(), version);
+        }
+        for &version in &versions[1..] {
+            assert!(
+                self.h
+                    .redo(self.run, self.lease, &self.frame, self.gpu, target())
+                    .unwrap()
+            );
+            assert_eq!(self.h.current_version(), version);
+            self.check();
+        }
+        assert_eq!(before, self.h.records());
+        assert_eq!(deltas, self.h.deltas());
+        assert_eq!(top, canonical_state(&self.h, self.run, self.gpu));
+        let last = deltas.last().unwrap();
+        let sizes: Vec<_> = before
+            .iter()
+            .zip(&deltas)
+            .map(|(r, d)| (r.payload_bytes, d.encoded_len()))
+            .collect();
+        let hashes: Vec<_> = versions.iter().map(|v| fnv1a(&self.versions[v])).collect();
+        eprintln!(
+            "R2 case={case} versions={versions:?} record_delta_bytes={sizes:?} hashes={hashes:x?} selected={:?} nodes={:?} stack={} scope={:?} mask_removed={:?} roundtrip_and_replay=PASS",
+            self.h.state().selected,
+            self.h.state().modifiers.nodes(),
+            self.h.state().modifiers.stack_enabled(),
+            last.scope,
+            last.mask.removed_ids
+        );
+    }
+}
+
+fn adversarial_replay(gpu: &Gpu) {
+    use pensieve_editor::{EditCommandError, ModifierError, ScopeDelta};
+    let target = target();
+    let ids = |values: &[u64]| ModifierScope::ids(values.iter().copied().map(StablePointId));
+    let add = |id, value, scope, merge_key| ModifierAdjustment::Add {
+        target,
+        node: ModifierNode {
+            id: ModifierId(id),
+            modifier: value,
+            enabled: true,
+            scope,
+        },
+        merge_key,
+    };
+    let scope = |id, scope, merge_key| ModifierAdjustment::SetScope {
+        target,
+        modifier: ModifierId(id),
+        scope,
+        merge_key,
+    };
+    for case in [
+        "1a",
+        "1b",
+        "1c",
+        "2a",
+        "2b",
+        "2c",
+        "2d",
+        "3a",
+        "3b",
+        "evaluation",
+    ] {
+        let mut run = start();
+        let (lease, frame) = lock(&mut run);
+        let mut a = Audit::new(&run, gpu, lease, frame);
+        match case {
+            "1a" | "1b" | "1c" => {
+                match case {
+                    "1a" => {
+                        a.tx(1, 1., 1, Some(0x160));
+                        a.tx(1, 2., 2, Some(0x200));
+                    }
+                    "1b" => {
+                        a.edit(add(2, Modifier::Hide, ids(&[1]), None));
+                        a.edit(scope(2, ids(&[1, 2]), None));
+                    }
+                    _ => a.tx(1, 1., 1, Some(1)),
+                }
+                let dead = a.h.current_version();
+                a.undo();
+                assert_eq!(a.h.redo_len(), 1);
+                match case {
+                    "1a" => a.tx(1, 5., 3, Some(0x160)),
+                    "1b" => a.edit(scope(2, ids(&[1, 3]), None)),
+                    _ => a.tx(1, 9., 9, Some(1)),
+                }
+                let last = a.h.deltas().last().unwrap();
+                if case == "1b" {
+                    assert_eq!(
+                        last.scope,
+                        ScopeDelta::Ids {
+                            added: vec![StablePointId(3)],
+                            removed: vec![]
+                        }
+                    );
+                    assert_eq!(last.mask.removed_ids, [StablePointId(3)]);
+                    assert_eq!(a.h.state().modifiers.nodes()[0].scope, ids(&[1, 3]));
+                } else {
+                    let (id, x) = if case == "1a" { (3, 5.) } else { (9, 9.) };
+                    assert_eq!(last.selection.added_ids, [StablePointId(id)]);
+                    assert_eq!(a.h.state().selected, BTreeSet::from([StablePointId(id)]));
+                    assert_eq!(last.transform.as_ref().unwrap().after.translation[0], x);
+                }
+                assert_eq!(a.h.redo_len(), 0);
+                assert!(a.h.seek(&run, lease, &a.frame, gpu, target, dead).is_err());
+                a.check();
+                a.round_trip(case, if case == "1c" { &[0, 2] } else { &[0, 1, 3] });
+            }
+            "2a" => {
+                let boxed =
+                    CropVolume::boxed(Transform::default(), [5.; 3], CropKeep::KeepInside).unwrap();
+                let sphere =
+                    CropVolume::sphere(Transform::default(), 1.5, CropKeep::KeepOutside).unwrap();
+                a.edit(add(10, Modifier::Crop(boxed), ModifierScope::All, Some(42)));
+                a.edit(ModifierAdjustment::Update {
+                    target,
+                    modifier: ModifierId(10),
+                    value: Modifier::Crop(sphere),
+                    merge_key: Some(42),
+                });
+                assert_eq!(
+                    a.h.state().modifiers.nodes()[0].modifier,
+                    Modifier::Crop(sphere)
+                );
+                a.round_trip(case, &[0, 1, 2]);
+            }
+            "2b" | "2c" | "2d" => {
+                let group = match case {
+                    "2b" => 42,
+                    "2c" => {
+                        a.edit(add(10, Modifier::Hide, ModifierScope::All, None));
+                        99
+                    }
+                    _ => 55,
+                };
+                a.h.begin_transaction(&run, lease, &a.frame, target, group)
+                    .unwrap();
+                match case {
+                    "2b" => {
+                        a.edit(add(
+                            10,
+                            Modifier::Transform(transform(target, 1.).transform),
+                            ModifierScope::All,
+                            None,
+                        ));
+                        a.tx(10, 5., 1, None);
+                        assert_eq!(
+                            a.h.state().modifiers.nodes()[0].modifier,
+                            Modifier::Transform(transform(target, 5.).transform)
+                        );
+                        assert_eq!(a.h.state().selected, BTreeSet::from([StablePointId(1)]));
+                    }
+                    "2c" => {
+                        a.edit(ModifierAdjustment::SetEnabled {
+                            target,
+                            modifier: ModifierId(10),
+                            enabled: false,
+                            merge_key: None,
+                        });
+                        assert!(!a.h.state().modifiers.nodes()[0].enabled);
+                        a.edit(ModifierAdjustment::Remove {
+                            target,
+                            modifier: ModifierId(10),
+                            merge_key: None,
+                        });
+                        assert!(a.h.state().modifiers.nodes().is_empty());
+                    }
+                    _ => {
+                        a.edit(add(0, Modifier::Hide, ModifierScope::All, None));
+                        a.edit(ModifierAdjustment::SetStackEnabled {
+                            target,
+                            enabled: false,
+                            merge_key: None,
+                        });
+                        assert_eq!(a.h.deltas()[0].modifier, Some(ModifierId(0)));
+                        assert_eq!(a.h.deltas()[1].modifier, None);
+                        assert!(!a.h.state().modifiers.stack_enabled());
+                        assert_eq!(a.h.state().modifiers.nodes()[0].id, ModifierId(0));
+                    }
+                }
+                a.h.end_transaction(&run, lease, &a.frame, target).unwrap();
+                a.round_trip(
+                    case,
+                    if case == "2c" {
+                        &[0, 1, 2, 3]
+                    } else {
+                        &[0, 1, 2]
+                    },
+                );
+            }
+            "3a" | "3b" => {
+                let (id, key, first, middle, last) = if case == "3a" {
+                    (
+                        20,
+                        Some(77),
+                        ModifierScope::All,
+                        ids(&[1, 2]),
+                        ids(&[1, 2, 3]),
+                    )
+                } else {
+                    (
+                        21,
+                        Some(88),
+                        ids(&[1, 2]),
+                        ids(&[1, 2, 3]),
+                        ModifierScope::All,
+                    )
+                };
+                a.edit(add(id, Modifier::Hide, first.clone(), None));
+                a.edit(scope(id, middle, key));
+                a.edit(scope(id, last.clone(), key));
+                let delta = &a.h.deltas()[1];
+                assert_eq!(delta.scope, ScopeDelta::between(Some(&first), Some(&last)));
+                assert_eq!(a.h.state().modifiers.nodes()[0].scope, last);
+                let changed = if case == "3a" {
+                    &delta.mask.added_ids
+                } else {
+                    &delta.mask.removed_ids
+                };
+                let expected: Vec<_> = (if case == "3a" { 4..=16 } else { 3..=16 })
+                    .map(StablePointId)
+                    .collect();
+                assert_eq!(changed, &expected);
+                for positions in [&delta.mask.before_positions, &delta.mask.after_positions] {
+                    assert_eq!(
+                        positions,
+                        &expected
+                            .iter()
+                            .map(|&id| (id, id.0 as usize - 1))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                a.round_trip(case, &[0, 1, 3]);
+            }
+            _ => {
+                // Each scale is valid. The seventh cumulative scale overflows f32.
+                for i in 1..=7 {
+                    let mut step = transform(target, 0.);
+                    step.modifier = ModifierId(i);
+                    step.transform.scale = [1e6; 3];
+                    let calls = gpu.ledger().snapshot().create_calls;
+                    let result = a.h.execute_transform(&run, lease, &a.frame, gpu, step);
+                    if i == 7 {
+                        assert!(matches!(
+                            result,
+                            Err(EditCommandError::Modifier(ModifierError::EvaluationFailed))
+                        ));
+                        assert_eq!(calls, gpu.ledger().snapshot().create_calls);
+                        assert_eq!(a.h.current_version(), 6);
+                        eprintln!("R2 evaluation error={result:?} delta_creates=0");
+                    } else {
+                        result.unwrap();
+                    }
+                    a.check();
+                }
+            }
+        }
+        drop(a);
+        run.release(lease).unwrap();
+    }
+    gpu.handles().wait(None).unwrap();
+    let host = gpu.asset_store().cpu_ledger().snapshot();
+    let device = gpu.ledger().snapshot();
+    let ledger = [device.active, device.reserved, host.active, host.reserved];
+    assert_eq!(ledger, [0; 4]);
+    eprintln!("R2 adversarial cases=9 gpu_host={ledger:?}");
 }
