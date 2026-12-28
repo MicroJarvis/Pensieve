@@ -73,9 +73,10 @@ fn composite(@builtin(global_invocation_id) id: vec3u) {
             let sigma = 0.5*dot(d*d,q.xz) + d.x*d.y*q.y;
             let a = min(0.999, splats[b+5u]*exp(-sigma));
             if sigma >= 0. && a >= 1./255. {
-                // Match Brush rasterize: stop before the crossing sample.
+                // Keep the complete bounded candidate list. VisibleOnly and
+                // Dominant apply their threshold after this local readback.
+                // Through must retain points behind a fully opaque front point.
                 let next_t = t * (1. - a);
-                if next_t <= 1.e-4 { return; }
                 hits[first+n] = Hit(identities[i], t, t*a);
                 n++;
                 if n == region.slots { return; }

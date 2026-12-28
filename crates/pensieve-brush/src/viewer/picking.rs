@@ -58,7 +58,11 @@ impl BrushViewer {
                 }
                 let z = depth(transform);
                 if camera.clip.ndc_depth(z).is_some() {
-                    order.push((z, instance.node, row, source));
+                    let point = instance
+                        .points
+                        .point_at(instance.version, row)
+                        .map_err(|_| "invalid pick row")?;
+                    order.push((z, instance.node, point.id, row, source));
                 }
             }
         }
@@ -69,25 +73,23 @@ impl BrushViewer {
         if n as u64 * 40 > limits.max_storage_buffer_binding_size || n > (u32::MAX / 10) as usize {
             return Err("pick projection exceeds device limits".into());
         }
-        order.sort_unstable_by(|&(az, an, ar, _), &(bz, bn, br, _)| {
-            draw_order((bz, (bn, br)), (az, (an, ar)))
+        order.sort_unstable_by(|&(az, an, ap, _, _), &(bz, bn, bp, _, _)| {
+            az.total_cmp(&bz)
+                .then_with(|| an.cmp(&bn))
+                .then_with(|| ap.cmp(&bp))
         });
         let mut transforms = Vec::with_capacity(10 * n);
         let mut logits = Vec::with_capacity(n);
         let mut ids = Vec::with_capacity(n);
-        for (z, node, row, source) in order {
+        for (z, node, stable_id, row, source) in order {
             let instance = instances[source];
             let model = instance.points.parameters();
             transforms.extend_from_slice(&model.transforms()[10 * row..10 * row + 10]);
             logits.push(model.opacity_logits()[row]);
-            let point = instance
-                .points
-                .point_at(instance.version, row)
-                .map_err(|_| "invalid pick row")?;
             ids.push(Identity {
-                asset: point.version.asset,
+                asset: instance.version.asset,
                 instance: node,
-                stable_id: point.id,
+                stable_id,
                 depth: z as f32,
             });
         }

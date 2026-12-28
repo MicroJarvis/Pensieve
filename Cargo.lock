@@ -5839,6 +5839,9 @@ version = "0.1.0"
 [[package]]
 name = "pensieve-editor"
 version = "0.1.0"
+dependencies = [
+ "pensieve-viewport",
+]
 
 [[package]]
 name = "pensieve-engine"

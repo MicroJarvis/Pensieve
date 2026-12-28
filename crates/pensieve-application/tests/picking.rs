@@ -19,7 +19,7 @@ use pensieve_scene::{
 };
 use pensieve_viewport::{
     ModelRequest,
-    picking::{PickInstance, PickQuery},
+    picking::{PickInstance, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD, select},
 };
 
 const A: AssetId = AssetId(0x1_0000_0001);
@@ -173,16 +173,14 @@ fn reference(fixtures: &[&Fixture], [x, y]: [u32; 2], k: usize) -> Vec<Hit> {
     samples.sort_by(|(a, i, _), (b, j, _)| {
         a.depth
             .total_cmp(&b.depth)
-            .then(b.instance.cmp(&a.instance))
-            .then(j.cmp(i))
+            .then(a.instance.cmp(&b.instance))
+            .then(a.stable_id.cmp(&b.stable_id))
+            .then(i.cmp(j))
     });
     let mut hits = vec![];
     let mut t = 1.;
     for (id, _, alpha) in samples.into_iter().take(k) {
         let remaining = t * (1. - alpha);
-        if remaining <= 1e-4 {
-            break;
-        }
         hits.push(Hit {
             id,
             transmittance: t as f32,
@@ -294,15 +292,38 @@ fn headless_metal_matches_cpu_per_pixel() {
     );
     assert_eq!(center.pixels[0], rect.pixels[71]);
     let front = &center.pixels[0];
-    // T before depth 6 is 0.219375. Depth 8 crosses the cutoff and
-    // neither it nor the far-plane layer may be reported.
+    // Through keeps candidates behind the local transmittance cutoff. Mode
+    // selection later excludes them when their contribution is below the
+    // public threshold.
     assert_eq!(
         front.iter().map(|h| h.id.depth).collect::<Vec<_>>(),
-        [1., 2., 4., 6.]
+        [1., 2., 4., 6., 8., 10.]
     );
     assert_eq!(front[0].id.stable_id, StablePointId(RETIRED + 3));
     assert_eq!(front[2].id.stable_id, StablePointId(RETIRED + 1));
     assert!((front[3].transmittance - 0.219375).abs() < 1e-6);
+    assert!(front[4].contribution < VISIBLE_CONTRIBUTION_THRESHOLD);
+    assert!(front[5].contribution < VISIBLE_CONTRIBUTION_THRESHOLD);
+    let source = [&a, &b];
+    let sources: Vec<_> = source.iter().map(|f| f.source()).collect();
+    let picked = pick(&viewer, &gpu, query(CENTER, [1, 1], 10), &sources)
+        .unwrap()
+        .accept(query(CENTER, [1, 1], 10), &sources)
+        .unwrap();
+    assert_eq!(
+        select(&picked, PickingMode::VisibleOnly).per_pixel[0]
+            .iter()
+            .map(|id| id.stable_id)
+            .collect::<Vec<_>>(),
+        [front[0].id.stable_id]
+    );
+    assert_eq!(select(&picked, PickingMode::Through).per_pixel[0].len(), 6);
+    assert_eq!(
+        select(&picked, PickingMode::Dominant).per_pixel[0]
+            .first()
+            .map(|id| id.stable_id),
+        Some(front[1].id.stable_id)
+    );
     let short = compare(&viewer, &gpu, &both, CENTER, [1, 1], 2);
     assert_eq!(short.pixels[0], front[..2]);
     let empty = compare(&viewer, &gpu, &both, [639, 479], [1, 1], 4);
@@ -314,8 +335,8 @@ fn headless_metal_matches_cpu_per_pixel() {
     assert_eq!(none.metrics.projected, 0);
     assert!(none.pixels[0].is_empty());
 
-    // More than two candidate words. At equal Z the highest row is
-    // foremost, exactly reversing the viewer's drawing order.
+    // More than two candidate words. Equal depth uses instance ID and then
+    // stable point ID in ascending order.
     let tied = Fixture::new(A, LEFT, &[(2., 0., 0.01); 70], &[]);
     let full = compare(&viewer, &gpu, &[&tied], CENTER, [1, 1], 64);
     assert_eq!(full.metrics.projected, 69);
@@ -332,7 +353,7 @@ fn headless_metal_matches_cpu_per_pixel() {
         .accept(q, &shared)
         .unwrap();
     let first = &repeated.pixels[0][..2];
-    assert_eq!([first[0].id.instance, first[1].id.instance], [RIGHT, LEFT]);
+    assert_eq!([first[0].id.instance, first[1].id.instance], [LEFT, RIGHT]);
     assert_eq!(first[0].id.stable_id, first[1].id.stable_id);
     assert!((first[1].transmittance - 0.75).abs() < 1e-6);
     let different = tied
