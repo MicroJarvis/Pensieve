@@ -204,3 +204,5 @@ mod navigation;
 pub use navigation::Navigation;
 
 pub mod inspection;
+
+pub mod picking;

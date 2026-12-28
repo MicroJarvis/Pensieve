@@ -1,0 +1,281 @@
+//! Query-local composition of depth-ordered Brush projections. Both GPU
+//! dispatches share a bitset. Only the bounded hit table is copyable.
+use crate::Gpu;
+use pensieve_scene::{AssetId, SceneNodeId, StablePointId};
+use wgpu::*;
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+const HIT_BYTES: u64 = 9 * 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    origin: [u32; 2],
+    extent: [u32; 2],
+    slots: u32,
+    frame_bytes: u64,
+}
+
+impl Region {
+    /// Physical, half-open rectangle. Limit both absolute work and its
+    /// readback cost relative to a single RGBA8 attachment.
+    pub fn new(size: [u32; 2], origin: [u32; 2], extent: [u32; 2], slots: u32) -> Option<Self> {
+        let pixels = extent[0].checked_mul(extent[1])?;
+        let frame_bytes = (u64::from(size[0]) * u64::from(size[1])).checked_mul(4)?;
+        if !(1..=4096).contains(&pixels)
+            || !(1..=64).contains(&slots)
+            || origin[0].checked_add(extent[0])? > size[0]
+            || origin[1].checked_add(extent[1])? > size[1]
+        {
+            return None;
+        }
+        let region = Self {
+            origin,
+            extent,
+            slots,
+            frame_bytes,
+        };
+        (region.bytes() <= frame_bytes / 16).then_some(region)
+    }
+
+    fn pixels(self) -> u32 {
+        self.extent[0] * self.extent[1]
+    }
+
+    fn bytes(self) -> u64 {
+        u64::from(self.pixels() * self.slots) * HIT_BYTES
+    }
+
+    pub fn empty(self) -> Picks {
+        Picks {
+            pixels: vec![Vec::new(); self.pixels() as usize],
+            metrics: Metrics {
+                projected: 0,
+                readback_bytes: 0,
+                frame_bytes: self.frame_bytes,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Identity {
+    pub asset: AssetId,
+    pub instance: SceneNodeId,
+    pub stable_id: StablePointId,
+    pub depth: f32,
+}
+
+impl Identity {
+    fn words(self) -> [u32; 7] {
+        let [a, i, p] = [self.asset.0, self.instance.0, self.stable_id.0];
+        [
+            a as u32,
+            (a >> 32) as u32,
+            i as u32,
+            (i >> 32) as u32,
+            p as u32,
+            (p >> 32) as u32,
+            self.depth.to_bits(),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub id: Identity,
+    /// Incoming transmittance, before this Gaussian.
+    pub transmittance: f32,
+    pub contribution: f32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Metrics {
+    pub projected: u32,
+    pub readback_bytes: u64,
+    pub frame_bytes: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Picks {
+    /// Row-major pixels within the rectangle, each nearest first.
+    pub pixels: Vec<Vec<Hit>>,
+    pub metrics: Metrics,
+}
+
+/// The caller keeps the CubeCL resource lease alive across both dispatches.
+pub fn composite(
+    gpu: &Gpu,
+    region: Region,
+    projection: BindGroupEntry<'_>,
+    rows: &[Identity],
+) -> Result<Picks, Failure> {
+    let count = u32::try_from(rows.len())?;
+    let handles = gpu.handles();
+    let device = handles.device();
+    let limit = device.limits();
+    let groups = count.div_ceil(32 * 64);
+    let projection_size = u64::from(count) * 36;
+    if count == 0
+        || groups > limit.max_compute_workgroups_per_dimension
+        || projection_size.max(region.bytes()) > limit.max_storage_buffer_binding_size
+        || projection.binding != 0
+        || !matches!(&projection.resource, BindingResource::Buffer(b) if b.size == BufferSize::new(projection_size))
+    {
+        return Err("invalid picking projection or storage limit".into());
+    }
+    let buffer = |name, size, usage| {
+        gpu.create_buffer(&BufferDescriptor {
+            label: Some(name),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let [x, y] = region.origin;
+    let [w, h] = region.extent;
+    let params = buffer(
+        "pick region",
+        24,
+        BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    )?;
+    let bits = buffer(
+        "pick candidates",
+        u64::from(count.div_ceil(32)) * 4,
+        BufferUsages::STORAGE,
+    )?;
+    let ids = buffer(
+        "pick identities",
+        u64::from(count) * 28,
+        BufferUsages::STORAGE | BufferUsages::COPY_DST,
+    )?;
+    let output = buffer(
+        "pick hits",
+        region.bytes(),
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+    )?;
+    let staging = buffer(
+        "pick readback",
+        region.bytes(),
+        BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+    )?;
+    handles.queue().write_buffer(
+        params.resource(),
+        0,
+        bytemuck::cast_slice(&[x, y, w, h, region.slots, count]),
+    );
+    let words: Vec<_> = rows.iter().map(|r| r.words()).collect();
+    handles
+        .queue()
+        .write_buffer(ids.resource(), 0, bytemuck::cast_slice(&words));
+
+    let [bounds, composite] = gpu.picking.get_or_init(|| {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("pick footprints"),
+            source: ShaderSource::Wgsl(include_str!("picking.wgsl").into()),
+        });
+        ["bounds", "composite"].map(|name| {
+            device.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some(name),
+                layout: None,
+                module: &shader,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
+    });
+    let entries = [
+        projection,
+        BindGroupEntry {
+            binding: 1,
+            resource: params.resource().as_entire_binding(),
+        },
+        BindGroupEntry {
+            binding: 2,
+            resource: bits.resource().as_entire_binding(),
+        },
+        BindGroupEntry {
+            binding: 3,
+            resource: ids.resource().as_entire_binding(),
+        },
+        BindGroupEntry {
+            binding: 4,
+            resource: output.resource().as_entire_binding(),
+        },
+    ];
+    let mut encoder = device.create_command_encoder(&Default::default());
+    // Unused slots have zero contribution. A real hit is strictly positive.
+    encoder.clear_buffer(output.resource(), 0, None);
+    for (pipeline, bindings, nx, ny) in [
+        (bounds, 3, groups, 1),
+        (composite, 5, w.div_ceil(8), h.div_ceil(8)),
+    ] {
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("pick inputs"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries[..bindings],
+        });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(nx, ny, 1);
+    }
+    let mapped = staging.resource();
+    encoder.copy_buffer_to_buffer(output.resource(), 0, mapped, 0, region.bytes());
+    let submission = handles.queue().submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    mapped.map_async(MapMode::Read, .., move |result| {
+        let _ = tx.send(result);
+    });
+    handles.wait(Some(submission))?;
+    rx.try_recv()??;
+    let data = mapped.get_mapped_range(..)?;
+    let readback_bytes = data.len() as u64;
+    assert_eq!(readback_bytes, region.bytes());
+    assert!(readback_bytes <= region.frame_bytes / 16);
+    let mut result = region.empty();
+    result.metrics.projected = count;
+    result.metrics.readback_bytes = readback_bytes;
+    for (pixel, bytes) in result
+        .pixels
+        .iter_mut()
+        .zip(data.chunks_exact(region.slots as usize * HIT_BYTES as usize))
+    {
+        for record in bytes.as_chunks::<{ HIT_BYTES as usize }>().0 {
+            let [a, ah, i, ih, p, ph, z, t, c] = bytemuck::pod_read_unaligned::<[u32; 9]>(record);
+            if c == 0 {
+                break;
+            }
+            let join = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+            pixel.push(Hit {
+                id: Identity {
+                    asset: AssetId(join(a, ah)),
+                    instance: SceneNodeId(join(i, ih)),
+                    stable_id: StablePointId(join(p, ph)),
+                    depth: f32::from_bits(z),
+                },
+                transmittance: f32::from_bits(t),
+                contribution: f32::from_bits(c),
+            });
+        }
+    }
+    drop(data);
+    mapped.unmap();
+    Ok(result)
+}
+
+#[test]
+fn reject_overflow_and_frame_sized_queries() {
+    let size = [640, 480];
+    for (origin, extent, k) in [
+        ([0, 0], [1, 0], 4),
+        ([640, 0], [1, 1], 4),
+        ([u32::MAX, 0], [2, 1], 4),
+        ([0, 0], size, 1),
+        ([0, 0], [64, 64], 1),
+        ([0, 0], [1, 1], 0),
+        ([0, 0], [1, 1], 65),
+    ] {
+        assert!(Region::new(size, origin, extent, k).is_none());
+    }
+}
