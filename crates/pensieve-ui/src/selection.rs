@@ -24,6 +24,7 @@ pub enum SelectionTool {
     Rectangle,
     Lasso,
     Brush,
+    Sphere,
 }
 
 impl Default for SelectionPanel {
@@ -69,6 +70,10 @@ impl SelectionPanel {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, count: usize) -> bool {
+        self.toolbar(ui, count, false)
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, count: usize, world_tools: bool) -> bool {
         ui.horizontal_wrapped(|ui| {
             for (tool, label) in [
                 (SelectionTool::Click, "Click"),
@@ -77,6 +82,9 @@ impl SelectionPanel {
                 (SelectionTool::Brush, "Brush"),
             ] {
                 ui.selectable_value(&mut self.tool, tool, label);
+            }
+            if world_tools {
+                ui.selectable_value(&mut self.tool, SelectionTool::Sphere, "Sphere");
             }
             if self.tool == SelectionTool::Brush {
                 ui.label("Radius");
@@ -88,14 +96,16 @@ impl SelectionPanel {
                 );
             }
             ui.separator();
-            for (mode, label) in [
-                (PickingMode::VisibleOnly, "Visible"),
-                (PickingMode::Through, "Through"),
-                (PickingMode::Dominant, "Dominant"),
-            ] {
-                ui.selectable_value(&mut self.mode, mode, label);
+            if self.tool != SelectionTool::Sphere {
+                for (mode, label) in [
+                    (PickingMode::VisibleOnly, "Visible"),
+                    (PickingMode::Through, "Through"),
+                    (PickingMode::Dominant, "Dominant"),
+                ] {
+                    ui.selectable_value(&mut self.mode, mode, label);
+                }
+                ui.separator();
             }
-            ui.separator();
             for op in [
                 Operation::Replace,
                 Operation::Union,
@@ -103,7 +113,9 @@ impl SelectionPanel {
                 Operation::Subtract,
                 Operation::Toggle,
             ] {
-                let label = if self.tool == SelectionTool::Brush && op == Operation::Union {
+                let label = if matches!(self.tool, SelectionTool::Brush | SelectionTool::Sphere)
+                    && op == Operation::Union
+                {
                     "Add".to_string()
                 } else {
                     format!("{op:?}")

@@ -645,6 +645,10 @@ impl<T> EditScheduler<T, (), ()> {
 }
 
 impl EditFrame {
+    pub fn edit_kind(&self) -> Option<EditKind> {
+        self.lease.map(|lease| lease.0.kind)
+    }
+
     pub fn rendered_camera(&self) -> Option<u64> {
         self.camera
     }

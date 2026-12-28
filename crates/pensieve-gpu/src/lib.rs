@@ -18,6 +18,7 @@ pub mod opacity_select;
 pub mod picking;
 pub mod scheduling;
 pub mod selection;
+pub mod sphere_select;
 pub use assets::{
     AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
 };
@@ -30,6 +31,7 @@ pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, 
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};
 pub use scheduling::{Dispatch, DispatchToken, Priority, Scheduler, Work};
+pub use sphere_select::{SphereSelectError, SphereSelectQuery, SphereSelection};
 
 /// A factory with no constructor accepting external adapters or instances.
 pub struct Source {
@@ -216,6 +218,7 @@ pub struct Gpu {
     rectangle: OnceLock<wgpu::ComputePipeline>,
     lasso: OnceLock<wgpu::ComputePipeline>,
     selection: OnceLock<wgpu::ComputePipeline>,
+    sphere_select: OnceLock<wgpu::ComputePipeline>,
     color_select: OnceLock<wgpu::ComputePipeline>,
     pub(crate) opacity_select: OnceLock<wgpu::ComputePipeline>,
     highlights: OnceLock<wgpu::RenderPipeline>,
@@ -252,6 +255,7 @@ impl Gpu {
             rectangle: OnceLock::new(),
             lasso: OnceLock::new(),
             selection: OnceLock::new(),
+            sphere_select: OnceLock::new(),
             color_select: OnceLock::new(),
             opacity_select: OnceLock::new(),
             highlights: OnceLock::new(),

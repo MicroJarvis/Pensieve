@@ -1,7 +1,7 @@
 use crate::Navigation;
 use glam::DVec3;
 use pensieve_scene::{
-    AssetId, EvaluatedScene, NodeKind, Project, SceneNodeId,
+    AssetId, EvaluatedScene, InstanceState, NodeKind, Project, SceneNodeId,
     camera::{Camera, CameraError},
 };
 use std::sync::Arc;
@@ -15,6 +15,10 @@ pub struct ModelRequest {
     camera: Option<Camera>,
     evaluated: Option<Arc<EvaluatedScene>>,
     crop_overlay: bool,
+    node: Option<SceneNodeId>,
+    state: InstanceState,
+    world_preview: bool,
+    sphere: Option<pensieve_gpu::SphereSelectQuery>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +38,10 @@ impl PartialEq for ModelRequest {
     fn eq(&self, other: &Self) -> bool {
         self.asset == other.asset
             && self.size == other.size
+            && self.node == other.node
+            && self.state == other.state
+            && self.world_preview == other.world_preview
+            && self.sphere == other.sphere
             && self.crop_overlay == other.crop_overlay
             && self.navigation == other.navigation
             && self.camera == other.camera
@@ -56,13 +64,18 @@ impl ModelRequest {
         if size.contains(&0) {
             return None;
         }
+        let state = *project.instance(node).ok()?;
         Some(Self {
-            asset: project.instance(node).ok()?.visible.then_some(asset),
+            asset: state.visible.then_some(asset),
             size,
             navigation: Navigation::default(),
             camera: None,
             evaluated: None,
             crop_overlay: false,
+            node: Some(node),
+            state,
+            world_preview: false,
+            sphere: None,
         })
     }
 
@@ -77,6 +90,10 @@ impl ModelRequest {
             camera: Some(camera),
             evaluated: None,
             crop_overlay: false,
+            node: None,
+            state: InstanceState::default(),
+            world_preview: false,
+            sphere: None,
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -88,6 +105,10 @@ impl ModelRequest {
             camera: None,
             evaluated: None,
             crop_overlay: false,
+            node: None,
+            state: InstanceState::default(),
+            world_preview: false,
+            sphere: None,
         }
     }
 
@@ -115,6 +136,45 @@ impl ModelRequest {
     pub fn with_crop_overlay(mut self, show: bool) -> Self {
         self.crop_overlay = show;
         self
+    }
+
+    pub fn instance(&self) -> (Option<SceneNodeId>, InstanceState) {
+        (self.node, self.state)
+    }
+
+    /// Legacy screen picks use asset coordinates. Only a world tool opts
+    /// into a transformed transient preview and a world-space guide.
+    pub fn with_sphere_tool(
+        mut self,
+        active: bool,
+        guide: Option<pensieve_gpu::SphereSelectQuery>,
+    ) -> Result<Self, pensieve_gpu::SphereSelectError> {
+        self.world_preview = active && self.state != InstanceState::default();
+        self.sphere = guide
+            .filter(|_| active)
+            .map(|s| s.normalized())
+            .transpose()?;
+        Ok(self)
+    }
+
+    pub fn preview_state(&self) -> InstanceState {
+        if self.world_preview {
+            self.state
+        } else {
+            InstanceState::default()
+        }
+    }
+
+    pub fn sphere_overlay(&self) -> Option<pensieve_gpu::SphereSelectQuery> {
+        self.sphere
+    }
+
+    pub fn guide_lines(&self, camera: Camera) -> Vec<[f32; 2]> {
+        let mut lines = self.crop_lines(camera);
+        if let Some(query) = self.sphere {
+            crate::crop::CropGeometry::append_sphere(query, camera, &mut lines);
+        }
+        lines
     }
 
     pub fn crop_lines(&self, camera: Camera) -> Vec<[f32; 2]> {

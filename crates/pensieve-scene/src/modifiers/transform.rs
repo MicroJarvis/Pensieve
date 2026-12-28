@@ -107,25 +107,59 @@ impl Transform {
                 radii.map(f64::ln),
             )
         };
-        let stored = log_radii.as_vec3();
-        if !valid_logs(stored.as_dvec3())
-            || !position.as_vec3().is_finite()
-            || !orientation.is_finite()
-        {
-            return Err(ModifierError::EvaluationFailed);
+        store(row, position, orientation, log_radii)
+    }
+}
+
+impl crate::LocalTransform {
+    /// Apply the instance affine to a disposable preview. Decompose its
+    /// covariance factor even for reflections, keeping a proper quaternion.
+    pub fn transform_preview(
+        self,
+        preview: &mut pensieve_engine::PackedGaussians,
+    ) -> Result<(), ModifierError> {
+        let matrix = self.matrix().as_dmat4();
+        let linear = DMat3::from_mat4(matrix);
+        for row in preview.transforms_mut().as_chunks_mut::<10>().0 {
+            let p = glam::Vec3::from_slice(row).as_dvec3();
+            let rotation = DQuat::from_array([row[4], row[5], row[6], row[3]].map(f64::from));
+            let logs = glam::Vec3::from_slice(&row[7..]).as_dvec3();
+            let factor =
+                linear * DMat3::from_quat(rotation.normalize()) * DMat3::from_diagonal(logs.exp());
+            let (axes, radii) = principal_axes(factor)?;
+            store(
+                row,
+                matrix.transform_point3(p),
+                DQuat::from_mat3(&axes).normalize(),
+                radii.map(f64::ln),
+            )?;
         }
-        let [x, y, z, w] = (if orientation.w < 0. {
-            -orientation
-        } else {
-            orientation
-        })
-        .as_quat()
-        .to_array();
-        row[..3].copy_from_slice(&position.as_vec3().to_array());
-        row[3..7].copy_from_slice(&[w, x, y, z]);
-        row[7..].copy_from_slice(&stored.to_array());
         Ok(())
     }
+}
+
+fn store(
+    row: &mut [f32],
+    position: DVec3,
+    orientation: DQuat,
+    log_radii: DVec3,
+) -> Result<(), ModifierError> {
+    let stored = log_radii.as_vec3();
+    if !valid_logs(stored.as_dvec3()) || !position.as_vec3().is_finite() || !orientation.is_finite()
+    {
+        return Err(ModifierError::EvaluationFailed);
+    }
+    let [x, y, z, w] = (if orientation.w < 0. {
+        -orientation
+    } else {
+        orientation
+    })
+    .as_quat()
+    .to_array();
+    row[..3].copy_from_slice(&position.as_vec3().to_array());
+    row[3..7].copy_from_slice(&[w, x, y, z]);
+    row[7..].copy_from_slice(&stored.to_array());
+    Ok(())
 }
 
 fn valid_logs(logs: DVec3) -> bool {
