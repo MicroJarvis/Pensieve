@@ -8,7 +8,10 @@ use pensieve_application::{
 use pensieve_brush::BrushViewer;
 use pensieve_gpu::{Gpu, HostPoints};
 use pensieve_scene::{SceneNodeId, camera::Camera};
-use pensieve_viewport::{DoubleBuffer, ModelRequest, ReadFrame, click::PixelViewport};
+use pensieve_viewport::{
+    DoubleBuffer, ModelRequest, ReadFrame,
+    click::{PixelRect, PixelViewport},
+};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +19,23 @@ pub enum ClickAction {
     Pick {
         logical: [f32; 2],
         pixel: [u32; 2],
+        mode: PickingMode,
+        operation: Operation,
+    },
+    /// A normalized physical-pixel rectangle derived from the two logical
+    /// endpoints. The duplicate endpoint data makes replay deterministic.
+    Rectangle {
+        first: [f32; 2],
+        second: [f32; 2],
+        rect: PixelRect,
+        mode: PickingMode,
+        operation: Operation,
+    },
+    /// Compatibility spelling for callers that used the short action name.
+    RectPick {
+        first: [f32; 2],
+        second: [f32; 2],
+        rect: PixelRect,
         mode: PickingMode,
         operation: Operation,
     },
@@ -63,6 +83,7 @@ pub struct ClickViewport {
     panel: SelectionPanel,
     selection: SelectionSet,
     pressed: Option<Pos2>,
+    dragged: bool,
     clear: bool,
     dirty: bool,
     last: Option<ClickRecord>,
@@ -81,6 +102,7 @@ impl ClickViewport {
             panel: Default::default(),
             selection: Default::default(),
             pressed: None,
+            dragged: false,
             clear: false,
             dirty: false,
             last: None,
@@ -90,6 +112,7 @@ impl ClickViewport {
     /// Keep the per-instance sets across hide/show and workspace changes.
     pub fn suspend(&mut self) {
         self.pressed = None;
+        self.dragged = false;
         self.clear = false;
         self.shown = None;
         self.frames.suspend();
@@ -172,6 +195,40 @@ impl ClickViewport {
                 let hits = pick(brush, gpu, query, &sources)?;
                 self.selection
                     .apply_picks(gpu, &sources, query, hits, mode, operation)?;
+            }
+            ClickAction::Rectangle {
+                first,
+                second,
+                rect,
+                mode,
+                operation,
+            }
+            | ClickAction::RectPick {
+                first,
+                second,
+                rect,
+                mode,
+                operation,
+            } => {
+                if record.viewport.rectangle(first, second) != Some(rect)
+                    || operation == Operation::Clear
+                {
+                    return Err(EditError::InvalidSelection.into());
+                }
+                let sources = [active];
+                if rect.is_empty() {
+                    self.selection.apply_empty(gpu, &sources[0], operation)?;
+                } else {
+                    let query = (1..=64)
+                        .rev()
+                        .find_map(|slots| {
+                            PickQuery::new(record.camera, rect.origin, rect.extent, slots)
+                        })
+                        .ok_or(EditError::InvalidSelection)?;
+                    let hits = pick(brush, gpu, query, &sources)?;
+                    self.selection
+                        .apply_picks(gpu, &sources, query, hits, mode, operation)?;
+                }
             }
         }
         self.dirty = true;
@@ -319,15 +376,29 @@ impl ClickViewport {
             return Ok(sample);
         };
         if was_ready && ui.ctx().current_pass_index() == 0 {
-            let clicked = pointer_click(&response, &mut self.pressed, viewport);
+            let clicked = pointer_click(&response, &mut self.pressed, &mut self.dragged, viewport);
             let action = if clear {
                 Some(ClickAction::Clear)
             } else {
-                clicked.map(|(logical, pixel)| ClickAction::Pick {
-                    logical,
-                    pixel,
-                    mode: self.panel.mode,
-                    operation: self.panel.operation(),
+                clicked.and_then(|gesture| match gesture {
+                    PointerGesture::Click { logical, pixel } => Some(ClickAction::Pick {
+                        logical,
+                        pixel,
+                        mode: self.panel.mode,
+                        operation: self.panel.operation(),
+                    }),
+                    PointerGesture::Rectangle { first, second } => {
+                        let rect = viewport
+                            .rectangle(first, second)
+                            .unwrap_or(PixelRect::EMPTY);
+                        (rect != PixelRect::EMPTY).then_some(ClickAction::Rectangle {
+                            first,
+                            second,
+                            rect,
+                            mode: self.panel.mode,
+                            operation: self.panel.operation(),
+                        })
+                    }
                 })
             };
             if let Some(action) = action {
@@ -347,18 +418,25 @@ impl ClickViewport {
 }
 
 // CameraControls orbits on the first motion, before egui's drag threshold.
-// A returning drag, including one batched with both button events, must never
-// turn into a click. egui still owns hit testing against panels and popups.
+// A drag starting in the image is a rectangle gesture. A press and release at
+// the same position remains a click, preserving #142 replay records.
+enum PointerGesture {
+    Click { logical: [f32; 2], pixel: [u32; 2] },
+    Rectangle { first: [f32; 2], second: [f32; 2] },
+}
+
 fn pointer_click(
     response: &egui::Response,
     pressed: &mut Option<Pos2>,
+    dragged: &mut bool,
     view: PixelViewport,
-) -> Option<([f32; 2], [u32; 2])> {
+) -> Option<PointerGesture> {
     let clicked = response.clicked_by(PointerButton::Primary) && response.contains_pointer();
     response.ctx.input(|input| {
         let mut release = None;
         if !input.focused {
             *pressed = None;
+            *dragged = false;
             return None;
         }
         for event in &input.events {
@@ -369,7 +447,15 @@ fn pointer_click(
                     pressed: true,
                     ..
                 } => {
-                    *pressed = view.pixel(pos.into()).map(|_| pos);
+                    if view.pixel(pos.into()).is_some() {
+                        *pressed = Some(pos);
+                        *dragged = false;
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    if let Some(start) = *pressed {
+                        *dragged |= start != pos;
+                    }
                 }
                 Event::PointerButton {
                     button: PointerButton::Primary,
@@ -377,21 +463,32 @@ fn pointer_click(
                     pressed: false,
                     ..
                 } => {
-                    if pressed.take() == Some(pos) && clicked {
-                        release = view.pixel(pos.into()).map(|pixel| (pos.into(), pixel));
+                    if let Some(start) = pressed.take() {
+                        if *dragged {
+                            release = Some(PointerGesture::Rectangle {
+                                first: start.into(),
+                                second: pos.into(),
+                            });
+                        } else if clicked {
+                            release = view.pixel(pos.into()).map(|pixel| PointerGesture::Click {
+                                logical: pos.into(),
+                                pixel,
+                            });
+                        }
                     }
+                    *dragged = false;
                 }
-                Event::PointerMoved(pos) if *pressed == Some(pos) => (),
-                Event::PointerMoved(_)
-                | Event::PointerButton { .. }
-                | Event::PointerGone
+                Event::PointerGone
                 | Event::WindowFocused(false)
                 | Event::Zoom(_)
                 | Event::MouseWheel { .. }
                 | Event::Key {
                     key: egui::Key::Escape,
                     ..
-                } => *pressed = None,
+                } => {
+                    *pressed = None;
+                    *dragged = false;
+                }
                 _ => (),
             }
         }

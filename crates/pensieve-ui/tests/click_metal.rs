@@ -136,6 +136,24 @@ impl Harness {
         label(&self.ready().0, &format!("Selected {}", ids.len()));
         self.assert_ids(self.node, ids);
     }
+    fn rectangle(&mut self, first: [f32; 2], second: [f32; 2], ids: &[u64]) -> ClickRecord {
+        self.ready();
+        let first = self.pos(first[0], first[1]);
+        let second = self.pos(second[0], second[1]);
+        let (_, frame) = self
+            .draw(vec![
+                Event::PointerMoved(first),
+                button(first, true),
+                Event::PointerMoved(second),
+                button(second, false),
+            ])
+            .unwrap();
+        let record = self.tool.last_record().unwrap().clone();
+        assert_eq!(record.frame.rendered_camera(), Some(frame.unwrap().id()));
+        assert!(matches!(record.action, ClickAction::Rectangle { .. }));
+        self.assert_ids(self.node, ids);
+        record
+    }
     fn hit(&mut self, pixel: [u32; 2], ids: &[u64]) -> ClickRecord {
         self.ready();
         let pos = self.pos(pixel[0] as f32 + 0.5, pixel[1] as f32 + 0.5);
@@ -257,6 +275,13 @@ fn headless_metal_click_pick() {
             h.verify(&[]);
         }
     }
+    let forward = h.rectangle([60., 60.], [68., 68.], &[2]);
+    let reverse = h.rectangle([68., 68.], [60., 60.], &[2]);
+    let (a, b) = match (forward.action, reverse.action) {
+        (ClickAction::Rectangle { rect: a, .. }, ClickAction::Rectangle { rect: b, .. }) => (a, b),
+        _ => panic!("expected rectangle replay records"),
+    };
+    assert_eq!(a, b);
     h.control("Dominant");
     h.hit(CENTER, &[1]);
     h.control("Through");
@@ -285,6 +310,11 @@ fn headless_metal_click_pick() {
     let ledger = h.gpu.ledger().snapshot();
     assert_eq!((ledger.active, ledger.reserved), (0, 0));
     println!("ledger active=0 reserved=0 creates={}", ledger.create_calls);
+}
+
+#[test]
+fn headless_metal_rectangle_selection() {
+    headless_metal_click_pick();
 }
 
 // Diagnostic textureLoad on the completed UI attachment. Display slots never

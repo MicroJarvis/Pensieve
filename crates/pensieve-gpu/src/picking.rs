@@ -39,6 +39,37 @@ impl Region {
         (region.bytes() <= frame_bytes / 16).then_some(region)
     }
 
+    /// Build a local query from an arbitrary half-open rectangle. Coordinates
+    /// outside the viewport are clipped before allocation, and degenerate
+    /// rectangles are rejected without touching the GPU.
+    pub fn clipped(size: [u32; 2], min: [i64; 2], max: [i64; 2], slots: u32) -> Option<Self> {
+        let lo = [min[0].max(0), min[1].max(0)];
+        let hi = [
+            max[0].min(i64::from(size[0])),
+            max[1].min(i64::from(size[1])),
+        ];
+        if hi[0] <= lo[0] || hi[1] <= lo[1] {
+            return None;
+        }
+        Self::new(
+            size,
+            [u32::try_from(lo[0]).ok()?, u32::try_from(lo[1]).ok()?],
+            [
+                u32::try_from(hi[0] - lo[0]).ok()?,
+                u32::try_from(hi[1] - lo[1]).ok()?,
+            ],
+            slots,
+        )
+    }
+
+    pub fn origin(self) -> [u32; 2] {
+        self.origin
+    }
+
+    pub fn extent(self) -> [u32; 2] {
+        self.extent
+    }
+
     fn pixels(self) -> u32 {
         self.extent[0] * self.extent[1]
     }
@@ -268,6 +299,21 @@ pub fn composite(
     drop(data);
     mapped.unmap();
     Ok(result)
+}
+
+#[test]
+fn clipped_regions_normalize_edges_and_reject_empty() {
+    let size = [640, 480];
+    assert_eq!(
+        Region::clipped(size, [-4, -3], [8, 7], 1).map(|r| (r.origin(), r.extent())),
+        Some(([0, 0], [8, 7]))
+    );
+    assert_eq!(
+        Region::clipped(size, [632, 474], [700, 500], 1).map(|r| (r.origin(), r.extent())),
+        Some(([632, 474], [8, 6]))
+    );
+    assert!(Region::clipped(size, [640, 0], [641, 1], 1).is_none());
+    assert!(Region::clipped(size, [0, 0], [0, 4], 1).is_none());
 }
 
 #[test]
