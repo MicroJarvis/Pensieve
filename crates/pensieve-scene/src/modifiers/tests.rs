@@ -332,3 +332,86 @@ fn empty_asset_supports_evaluation_and_rejects_nonempty_scope() {
 
 mod crop;
 mod transform;
+
+#[test]
+fn hide_and_logical_delete_are_distinct_visibility_nodes_with_stable_scopes() {
+    let mut p = points();
+    let original = p.snapshot_at(p.version()).unwrap();
+    let raw = bytes(&original.parameters);
+    let ids = original.ids().to_vec();
+    p.set_mask(p.point_at(p.version(), 1).unwrap(), Mask::Selection, true)
+        .unwrap();
+
+    let mut stack = ModifierEvaluator::new(&p);
+    stack.add(ModifierNode::new(A, Modifier::hide())).unwrap();
+    stack.set_scope(A, ModifierScope::ids([ids[0]])).unwrap();
+    stack
+        .add(ModifierNode::new(B, Modifier::logical_delete()))
+        .unwrap();
+    stack
+        .set_scope(B, ModifierScope::Mask(ModifierMask::Selection))
+        .unwrap();
+
+    let hidden = evaluate(&mut stack, &p, 0, 2);
+    assert_eq!(hidden.visibility(), Some(&[false, false][..]));
+    assert_eq!(hidden.ids(), ids);
+    assert_eq!(hidden.parameter_bytes(), raw);
+    assert_eq!(hidden.parameters().len(), p.parameters().len());
+    assert_eq!(
+        serde_json::from_slice::<Vec<ModifierNode>>(&serde_json::to_vec(stack.nodes()).unwrap())
+            .unwrap(),
+        stack.nodes()
+    );
+
+    stack.set_enabled(A, false).unwrap();
+    let delete_only = evaluate(&mut stack, &p, 0, 2);
+    assert_eq!(delete_only.visibility(), Some(&[true, false][..]));
+    stack.set_enabled(A, true).unwrap();
+    assert_eq!(
+        evaluate(&mut stack, &p, 0, 2).visibility(),
+        Some(&[false, false][..])
+    );
+
+    stack.remove(B).unwrap();
+    let hide_only = evaluate(&mut stack, &p, 1, 0);
+    assert_eq!(hide_only.visibility(), Some(&[false, true][..]));
+    stack.clear().unwrap();
+    let restored = evaluate(&mut stack, &p, 0, 0);
+    assert!(restored.is_bypassed());
+    assert_eq!(restored.parameter_bytes(), raw);
+    assert_eq!(restored.ids(), ids);
+
+    stack
+        .add(ModifierNode::new(A, Modifier::logical_delete()))
+        .unwrap();
+    stack.set_scope(A, ModifierScope::ids([ids[1]])).unwrap();
+    p.swap(p.version(), 0, 1).unwrap();
+    let reordered = evaluate(&mut stack, &p, 0, 1);
+    assert_eq!(reordered.ids(), [ids[1], ids[0]]);
+    assert_eq!(reordered.visibility(), Some(&[false, true][..]));
+    assert_eq!(reordered.parameter_bytes(), bytes(p.parameters()));
+}
+
+#[test]
+fn hide_scope_rejects_unknown_ids_atomically_and_preserves_cache() {
+    let p = points();
+    let mut stack = ModifierEvaluator::new(&p);
+    stack.add(ModifierNode::new(A, Modifier::Hide)).unwrap();
+    let previous = evaluate(&mut stack, &p, 0, 1);
+    let cache = stack.cache[0].clone().unwrap();
+    let version = stack.stack_version();
+    let unknown = StablePointId(999);
+    assert_eq!(
+        stack.set_scope(A, ModifierScope::ids([unknown])),
+        Err(ModifierError::UnknownPoint(unknown))
+    );
+    assert_eq!(stack.stack_version(), version);
+    assert_eq!(stack.nodes()[0].modifier, Modifier::Hide);
+    assert!(std::sync::Arc::ptr_eq(
+        &cache,
+        stack.cache[0].as_ref().unwrap()
+    ));
+    let current = evaluate(&mut stack, &p, 1, 0);
+    assert_eq!(current.visibility(), previous.visibility());
+    assert_eq!(current.parameter_bytes(), previous.parameter_bytes());
+}
