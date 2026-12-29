@@ -22,7 +22,8 @@ pub mod selection;
 pub mod sphere_select;
 mod world_select;
 pub use assets::{
-    AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
+    AssetError, AssetPin, AssetStatus, AssetStore, Holder, Holders, HostPoints, PendingUpload,
+    PlyStorage, StagedAsset,
 };
 pub use box_select::{BoxSelectError, BoxSelectQuery, BoxSelection};
 pub use color_select::{

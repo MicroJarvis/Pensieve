@@ -76,6 +76,8 @@ pub use navigation::CameraControls;
 
 mod scene;
 pub use scene::scene_panels;
+mod assets;
+pub use assets::AssetPanel;
 
 mod inspection;
 pub use inspection::ReconstructionPanel;

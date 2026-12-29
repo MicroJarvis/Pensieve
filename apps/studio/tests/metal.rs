@@ -1,6 +1,8 @@
 //! Automatic offscreen Metal regression on macOS. Explicit modes use the Studio event loop.
 #[path = "../src/app.rs"]
 mod app;
+#[path = "metal/assets.rs"]
+mod assets;
 #[path = "metal/handoff.rs"]
 mod handoff;
 #[path = "metal/identity.rs"]
@@ -235,6 +237,7 @@ fn headless() -> eframe::Result {
     identity::check(&mut studio, &mut frame, &cases);
     identity::stress(&studio.owner, &cases);
     offscreen(&mut studio, &mut frame);
+    assets::exercise(&mut studio, &mut frame);
     assert_eq!(REQUESTS.load(SeqCst), 3);
     eprintln!("PASS headless Metal 4 replacement cases");
     Ok(())

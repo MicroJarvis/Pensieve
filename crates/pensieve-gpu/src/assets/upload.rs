@@ -3,18 +3,38 @@ use super::{
     AssetError, AssetId, Buffer, BufferDescriptor, BufferUsages, Gpu, Parameters, PlyStorage,
     Storage, Table,
 };
+use super::{AssetPin, Holder};
 use crate::{Allocation, AllocationError, Handles, Reservation};
 use pensieve_engine::PackedGaussians;
 use pensieve_scene::{AssetPoints, EditMasks, PointError};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 use wgpu::ErrorFilter;
 
+static HOST_SOURCES: AtomicU64 = AtomicU64::new(0);
+
 pub struct HostPoints {
+    table: Weak<super::Catalog>,
     points: AssetPoints,
     _charge: Allocation,
 }
 
 impl HostPoints {
+    pub fn pin(&self, holder: Holder) -> Result<AssetPin, AssetError> {
+        let id = self.points.version().asset;
+        let table = self.table.upgrade().ok_or(AssetError::Missing(id))?;
+        let guard = table.lock().unwrap();
+        let p = guard.get(&id).ok_or(AssetError::Missing(id))?;
+        if p.retiring || !p.host.as_deref().is_some_and(|h| std::ptr::eq(h, self)) {
+            return Err(AssetError::Missing(id));
+        }
+        Ok(AssetPin {
+            _token: p.tokens[holder as usize].clone(),
+        })
+    }
+
     pub fn points(&self) -> &AssetPoints {
         &self.points
     }
@@ -43,6 +63,11 @@ impl Gpu {
 }
 
 impl AssetStore {
+    /// Successful host parameter set allocations, including unpublished uploads.
+    pub fn source_allocations(&self) -> u64 {
+        HOST_SOURCES.load(Ordering::Relaxed)
+    }
+
     /// Select an adapter destination before starting a job. The packed
     /// fallback and adapter path share admission, batching and publication.
     pub fn with_storage(
@@ -114,6 +139,7 @@ impl AssetStore {
         };
         let model = PackedGaussians::from_parts(0, k, empty(10)?, empty(3 * k)?, empty(1)?)
             .map_err(|_| AssetError::InvalidSize(size))?;
+        HOST_SOURCES.fetch_add(1, Ordering::Relaxed);
         let mut host = host;
         let order = host.split_off(order_bytes);
         let scratch = Arc::new(reservation.split_off(staging));
@@ -275,9 +301,12 @@ impl StagedAsset {
         table.insert(
             version.asset,
             Parameters {
+                detached: false,
+                tokens: Default::default(),
                 retiring: false,
                 buffer: self.buffer,
                 host: Some(Arc::new(HostPoints {
+                    table: Arc::downgrade(&self.table),
                     points: self.points,
                     _charge: self.host.commit(),
                 })),

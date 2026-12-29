@@ -1,6 +1,12 @@
 //! A session previews one instance at a time. Group switches belong to the
 //! session, while each model keeps its own visibility on the live Project.
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+mod versions;
+use pensieve_scene::AssetId;
+pub use versions::{Origin, Target, Version};
 
 use pensieve_gpu::{AssetError, Gpu};
 use pensieve_scene::{
@@ -13,6 +19,9 @@ const ROOT: SceneNodeId = SceneNodeId(1);
 const IMPORTS: SceneNodeId = SceneNodeId(2);
 
 pub struct Viewer {
+    versions: BTreeMap<AssetId, Version>,
+    next_node: u64,
+    replacements: BTreeMap<SceneNodeId, u64>,
     gpu: Arc<Gpu>,
     active: Option<SceneId>,
     selected: Option<SceneNodeId>,
@@ -40,6 +49,9 @@ impl Viewer {
     pub fn new(gpu: Gpu) -> Self {
         Self {
             gpu: Arc::new(gpu),
+            versions: Default::default(),
+            next_node: 3,
+            replacements: Default::default(),
             active: None,
             selected: None,
             preview: None,
@@ -78,19 +90,17 @@ impl Viewer {
     /// scene edges. Repeated progress polls must never reset a user's choice.
     pub fn import(&mut self, version: PointVersion, name: String) -> Result<(), AssetError> {
         let asset = version.asset;
-        if self
-            .gpu
-            .asset_store()
-            .get(asset)
-            .is_none_or(|h| h.points().version() != version)
-        {
-            return Err(AssetError::Missing(asset));
+        if self.versions.contains_key(&asset) {
+            self.resolve(version)?;
+            return Ok(());
         }
+        let source = Version::new(self.gpu(), version, None, Origin::Import)?;
+        if name.trim().is_empty() {
+            return Err(AssetError::Upload("empty asset name".into()));
+        }
+        let next = self.advance()?;
         let id = if let Some(scene) = self.active {
             let project = self.gpu.scene(scene)?;
-            if project.assets().contains_key(&asset) {
-                return Ok(());
-            }
             let (id, parent) = self.insertion(project);
             self.edit()?.add_model(scene, id, parent, asset, name)?;
             id
@@ -113,10 +123,12 @@ impl Viewer {
             self.active = Some(scene);
             id
         };
+        self.versions.insert(asset, source);
+        self.next_node = next;
         self.select(id)
     }
 
-    // IDs are dense and session-owned. Insert into the selected group or
+    // IDs are monotonic across deletion. Insert into the selected group or
     // alongside the selected model.
     fn insertion(&self, project: &Project) -> (SceneNodeId, SceneNodeId) {
         let selected = self.selected.expect("active scene has a selection");
@@ -126,14 +138,16 @@ impl Viewer {
         } else {
             node.parent.unwrap_or(ROOT)
         };
-        (SceneNodeId(project.nodes().len() as u64 + 1), parent)
+        (SceneNodeId(self.next_node), parent)
     }
 
     pub fn add_group(&mut self) -> Result<(), AssetError> {
         if let Some(scene) = self.active {
+            let next = self.advance()?;
             let (id, parent) = self.insertion(self.gpu.scene(scene)?);
             self.edit()?
                 .add_node(scene, id, group(&format!("Group {}", id.0), Some(parent)))?;
+            self.next_node = next;
             self.select(id)?;
         }
         Ok(())
