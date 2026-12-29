@@ -15,8 +15,20 @@ use std::{
     path::Path,
 };
 
+// The extra boundaries exist only in the unit-test executable. No runtime
+// environment switch, observer API change or production error path.
+macro_rules! fault_point {
+    ($step:expr, $path:expr) => {
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+        fault_matrix::cut($step, $path)?;
+    };
+}
+
 mod adapter;
 mod collection;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "../../tests/fault_matrix/mod.rs"]
+mod fault_matrix;
 mod recovery;
 pub use collection::Collection;
 pub use recovery::{Diagnosis, Fallback, Startup};
@@ -436,6 +448,7 @@ fn preflight(
     drop((a, b));
     observe(PublishStep::ProbeSync, root)?;
     anchor.sync_all()?;
+    fault_point!("ProbeDirectorySync", root);
     directory.sync_all()?;
     Ok(())
 }
@@ -683,11 +696,15 @@ impl SaveSession {
 }
 
 pub(super) fn stage(root: &Path, kind: &str, id: &str) -> Result<tempfile::TempDir> {
+    fault_point!(&format!("{kind}Create"), root);
     let stage = tempfile::Builder::new().prefix(kind).tempdir_in(root)?;
     let seal = collection::stage_seal(stage.path(), id)?;
     let mut file = File::create_new(stage.path().join(".owner"))?;
+    fault_point!(&format!("{kind}Write"), stage.path());
     file.write_all(&seal)?;
+    fault_point!(&format!("{kind}FileSync"), stage.path());
     file.sync_all()?;
+    fault_point!(&format!("{kind}DirectorySync"), stage.path());
     File::open(stage.path())?.sync_all()?;
     Ok(stage)
 }

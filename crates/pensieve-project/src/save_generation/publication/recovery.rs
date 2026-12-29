@@ -394,6 +394,7 @@ pub(super) fn replace(
 ) -> Result<()> {
     let entry = root.join(MANIFEST);
     let bytes = encode(pointer)?;
+    fault_point!("PointerCreate", root);
     let raw = tempfile::NamedTempFile::new_in(root)?;
     let path = root.join(pending_name(
         &raw.as_file().metadata()?,
@@ -426,15 +427,18 @@ pub(super) fn replace(
         if p.project_id != pointer.project_id {
             return Err(Invalid("foreign publication evidence"));
         }
+        fault_point!("WitnessRemove", &witness);
         fs::remove_file(witness)?;
     }
     let commit = || -> Result<()> {
         if prior.is_some() {
+            fault_point!("WitnessRemovalSync", root);
             lock.sync_all()?;
         }
         if expected.is_none() {
             storage::publish(temp.path(), &entry, false)?;
         } else {
+            fault_point!("AtomicRename", &entry);
             fs::rename(temp.path(), &entry)?;
         }
         Ok(())
@@ -452,11 +456,16 @@ pub(super) fn replace(
 pub(super) fn confirm(root: &Path, lock: &File, p: &Pointer) -> Result<()> {
     let bytes = evidence(p)?;
     let write = || -> io::Result<()> {
+        fault_point!("ConfirmCreate", root);
         let mut t = tempfile::NamedTempFile::new_in(root)?;
+        fault_point!("ConfirmWrite", t.path());
         t.write_all(&bytes)?;
+        fault_point!("ConfirmFileSync", t.path());
         t.as_file().sync_all()?;
+        fault_point!("ConfirmPersist", t.path());
         t.persist_noclobber(root.join(CONFIRMED))
             .map_err(|e| e.error)?;
+        fault_point!("ConfirmRootSync", root);
         lock.sync_all()
     };
     write().map_err(ProjectError::PublishedSyncFailed)
