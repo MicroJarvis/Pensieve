@@ -13,8 +13,9 @@ pub fn run() -> eframe::Result {
     .map_err(|err| eframe::Error::AppCreation(err.into()))?;
     let owner =
         pollster::block_on(source.open()).map_err(|err| eframe::Error::AppCreation(err.into()))?;
-    app::launch(Default::default(), owner, std::convert::identity)
+    app::launch(Default::default(), owner, input::activate)
 }
 pub mod editor;
+pub mod input;
 pub mod project_actions;
 extern crate self as pensieve_studio;

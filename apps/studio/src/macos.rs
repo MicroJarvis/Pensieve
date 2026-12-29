@@ -1,4 +1,4 @@
-//! Preserve navigation repeats before egui-winit 0.36.1 discards them.
+//! Preserve command key metadata before egui-winit 0.36.1 discards them.
 //! Studio has one native window. Its handler and App run on the main thread.
 use eframe::{UserEvent, egui};
 use std::{cell::RefCell, rc::Rc};
@@ -11,55 +11,140 @@ use winit::{
     window::WindowId,
 };
 
-// Match egui-winit's logical key first, with a physical fallback for layouts
-// without Latin characters. Only retain navigation presses, never typed text.
-fn navigation_key(logical: &Key, physical: PhysicalKey) -> Option<egui::Key> {
+// egui-winit collapses keypad digits and drops the native repeat bit.
+// Keep metadata only, including releases to distinguish the two digit rows.
+fn command_key(logical: &Key, physical: PhysicalKey) -> Option<egui::Key> {
     use egui::Key as K;
-    let key = match logical {
+    let logical = match logical {
         Key::Character(c) => K::from_name(c),
         Key::Named(NamedKey::Home) => Some(K::Home),
+        Key::Named(NamedKey::Escape) => Some(K::Escape),
+        Key::Named(NamedKey::Delete) => Some(K::Delete),
+        Key::Named(NamedKey::Backspace) => Some(K::Backspace),
+        Key::Named(NamedKey::Enter) => Some(K::Enter),
+        Key::Named(NamedKey::Tab) => Some(K::Tab),
+        Key::Named(NamedKey::Space) => Some(K::Space),
+        Key::Named(NamedKey::F2) => Some(K::F2),
         Key::Named(_) => return None,
         _ => None,
     };
-    match key {
-        Some(k @ (K::W | K::A | K::S | K::D | K::F | K::Home)) => Some(k),
-        Some(_) => None,
-        None => match physical {
-            PhysicalKey::Code(KeyCode::KeyW) => Some(K::W),
-            PhysicalKey::Code(KeyCode::KeyA) => Some(K::A),
-            PhysicalKey::Code(KeyCode::KeyS) => Some(K::S),
-            PhysicalKey::Code(KeyCode::KeyD) => Some(K::D),
-            PhysicalKey::Code(KeyCode::KeyF) => Some(K::F),
-            PhysicalKey::Code(KeyCode::Home) => Some(K::Home),
-            _ => None,
-        },
-    }
+    logical
+        .or_else(|| {
+            Some(match physical {
+                PhysicalKey::Code(code) => match code {
+                    KeyCode::KeyW => K::W,
+                    KeyCode::KeyA => K::A,
+                    KeyCode::KeyS => K::S,
+                    KeyCode::KeyD => K::D,
+                    KeyCode::KeyQ => K::Q,
+                    KeyCode::KeyE => K::E,
+                    KeyCode::KeyF => K::F,
+                    KeyCode::Home => K::Home,
+                    KeyCode::KeyR => K::R,
+                    KeyCode::KeyM => K::M,
+                    KeyCode::KeyG => K::G,
+                    KeyCode::KeyN => K::N,
+                    KeyCode::KeyV => K::V,
+                    KeyCode::KeyB => K::B,
+                    KeyCode::KeyL => K::L,
+                    KeyCode::KeyH => K::H,
+                    KeyCode::KeyI => K::I,
+                    KeyCode::KeyZ => K::Z,
+                    KeyCode::KeyK => K::K,
+                    KeyCode::KeyT => K::T,
+                    _ => return None,
+                },
+                _ => return None,
+            })
+        })
+        .filter(|&key| {
+            matches!(key, K::Enter | K::Questionmark)
+                || pensieve_ui::commands::COMMANDS
+                    .iter()
+                    .any(|entry| entry.shortcuts.iter().any(|shortcut| shortcut.key == key))
+        })
+}
+
+#[derive(Default)]
+struct Pending {
+    keys: Vec<(egui::Key, bool, bool, bool)>,
+    focus: Vec<bool>,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Presses(Rc<RefCell<Vec<(egui::Key, bool)>>>);
+pub(super) struct Presses(Rc<RefCell<Pending>>);
 
 impl Presses {
-    pub(super) fn restore(&self, input: &mut egui::RawInput) {
+    fn record(&self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Focused(gain) => self.0.borrow_mut().focus.push(*gain),
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } => {
+                if let Some(k) = command_key(&key.logical_key, key.physical_key) {
+                    self.0.borrow_mut().keys.push((
+                        k,
+                        key.state == ElementState::Pressed,
+                        key.repeat,
+                        key.location == winit::keyboard::KeyLocation::Numpad,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn restore_in(&self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }
-        // The adapter neither filters nor reorders these keys on macOS.
-        // Keep each press distinct, including multiple W events in one batch.
-        let mut pending = self.0.borrow_mut();
-        let mut presses = pending.drain(..).peekable();
-        for event in &mut input.events {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat,
-                ..
-            } = event
-                && let Some((_, native)) = presses.next_if(|(k, _)| k == key)
-            {
-                *repeat |= native;
+        let pad = self.restore(input);
+        ctx.data_mut(|data| data.insert_temp(pensieve_studio::input::numpad_id(), pad));
+    }
+
+    fn restore(&self, input: &mut egui::RawInput) -> Vec<usize> {
+        let mut pending = self.0.take();
+        let mut pad = vec![];
+        let mut focus = pending.focus.into_iter();
+        for (index, event) in input.events.iter_mut().enumerate() {
+            match event {
+                // On macOS egui-winit re-queries has_focus(). Preserve a
+                // rapid loss/gain even if both queries return the final state.
+                egui::Event::WindowFocused(value) => {
+                    if let Some(native) = focus.next() {
+                        *value = native;
+                        input.focused = native;
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    ..
+                } => {
+                    // Clipboard commands may have become Copy/Cut/Paste.
+                    if let Some(i) = pending
+                        .keys
+                        .iter()
+                        .position(|(k, p, _, _)| k == key && p == pressed)
+                    {
+                        let (_, _, native, numpad) = pending.keys.remove(i);
+                        *repeat |= native;
+                        if numpad {
+                            pad.push(index);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        for gain in focus {
+            input.events.push(egui::Event::WindowFocused(gain));
+            input.focused = gain;
+        }
+        pad
     }
 }
 
@@ -74,18 +159,7 @@ impl ApplicationHandler<UserEvent> for Desktop<'_> {
         if let WindowEvent::Focused(focused) = &event {
             eprintln!("WINIT focused={focused}");
         }
-        if let WindowEvent::KeyboardInput {
-            event: key,
-            is_synthetic: false,
-            ..
-        } = &event
-            && key.state == ElementState::Pressed
-            && let Some(k) = navigation_key(&key.logical_key, key.physical_key)
-        {
-            #[cfg(test)]
-            eprintln!("WINIT key={k:?} pressed=true repeat={}", key.repeat);
-            self.presses.0.borrow_mut().push((k, key.repeat));
-        }
+        self.presses.record(&event);
         self.app.window_event(el, id, event);
     }
 
@@ -156,7 +230,7 @@ mod tests {
             ("ц", Some(egui::Key::W)),
         ] {
             assert_eq!(
-                navigation_key(&Key::Character(name.into()), physical),
+                command_key(&Key::Character(name.into()), physical),
                 expected
             );
         }
@@ -167,10 +241,9 @@ mod tests {
         use super::*;
         use egui::Key::{D, W, X};
         let presses = Presses::default();
-        presses
-            .0
-            .borrow_mut()
-            .extend([(W, false), (W, true), (D, false), (W, false)]);
+        presses.0.borrow_mut().keys.extend(
+            [(W, false), (W, true), (D, false), (W, false)].map(|(k, r)| (k, true, r, false)),
+        );
         let key = |key, pressed, repeat| egui::Event::Key {
             key,
             pressed,
@@ -195,9 +268,88 @@ mod tests {
         expected[4] = key(W, true, true);
         presses.restore(&mut raw);
         assert_eq!(raw.events, expected);
-        assert!(presses.0.borrow().is_empty());
+        assert!(presses.0.borrow().keys.is_empty());
         // Offscreen or already tagged input retains its original flags.
         presses.restore(&mut raw);
         assert_eq!(raw.events, expected);
+    }
+
+    #[test]
+    fn scoped_native_focus_pair_repeat_and_keypad() {
+        use super::*;
+        use pensieve_studio::input::{Action, Dispatcher};
+        use pensieve_ui::commands::Command;
+        let presses = Presses::default();
+        let mut d = Dispatcher::default();
+        d.context.model = true;
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let draw = |d: &mut Dispatcher, events: Vec<egui::Event>| {
+            let n = ctx.cumulative_frame_nr();
+            let mut raw = egui::RawInput {
+                events,
+                time: Some(n as f64 / 16.),
+                ..Default::default()
+            };
+            presses.restore_in(&ctx, &mut raw);
+            let input = raw.events.clone();
+            d.raw_input_hook(&ctx, &mut raw);
+            let mut output = ctx.run_ui(raw, |ui| {
+                d.viewport(ui.ctx(), rect);
+            });
+            output.textures_delta.clear();
+            println!(
+                "macos frame={n} restored={input:?} deliveries={:?} held={:?} velocity={:?} camera={:?}",
+                d.deliveries,
+                d.held(),
+                d.velocity(),
+                d.camera()
+            );
+            d.camera()
+        };
+        let home = draw(&mut d, vec![]);
+        d.set_fly(true);
+        let moved = draw(
+            &mut d,
+            vec![egui::Event::PointerMoved(rect.center()), key(egui::Key::W)],
+        );
+        assert_ne!(moved, home);
+        presses.record(&WindowEvent::Focused(false));
+        presses.record(&WindowEvent::Focused(true));
+        presses
+            .0
+            .borrow_mut()
+            .keys
+            .push((egui::Key::W, true, true, false));
+        let gain = egui::Event::WindowFocused(true);
+        assert_eq!(
+            draw(&mut d, vec![gain.clone(), gain, key(egui::Key::W)]),
+            moved
+        );
+        assert!(!d.flying() && d.held().is_empty());
+        assert_eq!(d.velocity(), [0.; 3]);
+        for _ in 0..6 {
+            assert_eq!(draw(&mut d, vec![]), moved);
+        }
+        presses.0.borrow_mut().keys.extend([
+            (egui::Key::Num5, true, false, true),
+            (egui::Key::Num5, true, false, false),
+        ]);
+        draw(&mut d, vec![key(egui::Key::Num5), key(egui::Key::Num5)]);
+        for (delivery, command) in d
+            .deliveries
+            .iter()
+            .zip([Command::Projection, Command::Animate])
+        {
+            assert!(matches!(&delivery.action, Some(Action::Command(i)) if i.command==command));
+        }
+        assert_eq!(d.deliveries.len(), 2);
     }
 }

@@ -71,6 +71,7 @@ pub fn native_viewport(
     binding.id
 }
 
+pub mod commands;
 mod navigation;
 pub use navigation::CameraControls;
 

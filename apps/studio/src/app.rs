@@ -141,6 +141,7 @@ pub(crate) struct Studio {
     export_status: Option<String>,
     editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
+    pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
@@ -202,6 +203,7 @@ impl Studio {
             export_status: None,
             editor: None,
             training: None,
+            input: None,
             controls: Default::default(),
             active: None,
             #[cfg(test)]
@@ -337,7 +339,12 @@ impl Studio {
             return;
         }
         if busy {
-            if ui.button("Cancel (Esc)").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            let cancel = ui.button("Cancel (Esc)");
+            if let Some(dispatch) = &mut self.input {
+                dispatch.load_focused = cancel.has_focus();
+            }
+            if cancel.clicked()
+                || (self.input.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
             {
                 self.load.as_ref().unwrap().cancel();
             }
@@ -346,8 +353,15 @@ impl Studio {
         }
         let dropped = self.pending.pop_front();
         let reopen = self.path.is_some()
-            && (ui.button("Reopen (R)").clicked()
-                || (!ui.ctx().egui_wants_keyboard_input()
+            && (ui
+                .button(if self.input.is_some() {
+                    "Reopen"
+                } else {
+                    "Reopen (R)"
+                })
+                .clicked()
+                || (self.input.is_none()
+                    && !ui.ctx().egui_wants_keyboard_input()
                     && ui.input(|i| i.key_pressed(egui::Key::R))));
         if let Some(path) = dropped.or_else(|| self.path.clone().filter(|_| reopen)) {
             match classify_drop(&path) {
@@ -459,7 +473,7 @@ impl<A> Native<A> {
 impl<A: eframe::App> eframe::App for Native<A> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         #[cfg(target_os = "macos")]
-        self.presses.restore(input);
+        self.presses.restore_in(ctx, input);
         self.app.raw_input_hook(ctx, input);
         if !self.ready() || !self.startup.is_empty() {
             for file in input.dropped_files.drain(..) {
@@ -495,7 +509,27 @@ impl<A: eframe::App> eframe::App for Native<A> {
 }
 
 impl eframe::App for Studio {
-    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(dispatch) = &mut self.input {
+            let covered = self.actions.is_some()
+                || self.editor.is_some()
+                || self.project.is_some()
+                || self.inspection.is_some()
+                || self.photos.is_some()
+                || self.training.is_some();
+            if covered {
+                dispatch.suspend();
+            } else {
+                dispatch.sync_scene(&self.viewer, self.selecting, self.load.is_some());
+                dispatch.raw_input_hook(ctx, input);
+                if dispatch.cancel_load()
+                    && let Some(load) = &self.load
+                {
+                    load.cancel();
+                }
+                return;
+            }
+        }
         if let Some(photos) = &mut self.photos {
             photos.controls.capture(input)
         } else if let Some(training) = &mut self.training {
@@ -628,8 +662,8 @@ impl eframe::App for Studio {
                 if compact {
                     ui.toggle_value(&mut self.compact_scene, "Scene");
                 }
-                let clicked = ui.checkbox(&mut visible, "Visible (V)").changed();
-                let toggle = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::V));
+                let clicked = ui.checkbox(&mut visible, if self.input.is_some() { "Visible" } else { "Visible (V)" }).changed();
+                let toggle = self.input.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::V));
                 if toggle && !clicked {
                     visible = !visible;
                 }
@@ -638,12 +672,14 @@ impl eframe::App for Studio {
                 {
                     self.error = Some(e.to_string());
                 }
-                ui.checkbox(&mut self.guides, "Axes (G)");
+                ui.checkbox(&mut self.guides, if self.input.is_some() { "Axes" } else { "Axes (G)" });
                 ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview.");
-                ui.label("Navigation").on_hover_text(
-                    "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop.",
-                );
-                if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::G)) {
+                ui.label("Navigation").on_hover_text(if self.input.is_some() {
+                    "Left drag to orbit, middle drag to pan, scroll to zoom.\nHold right to fly with WASDQE, Shift to speed up, scroll to adjust speed. F to fit, Home to reset."
+                } else {
+                    "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop."
+                });
+                if self.input.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::G)) {
                     self.guides = !self.guides;
                 }
             });
@@ -692,6 +728,9 @@ impl eframe::App for Studio {
             }) else {
                 self.suspend_selection();
                 self.controls.cancel();
+                if let Some(dispatch) = &mut self.input {
+                    dispatch.suspend();
+                }
                 self.viewport.suspend();
                 return;
             };
@@ -707,14 +746,22 @@ impl eframe::App for Studio {
             let request = if let Some(asset) = navigation_asset {
                 if self.active.replace(asset) != Some(asset) {
                     self.controls.reset_view();
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.reset_view();
+                    }
                 }
-                request.with_navigation(if editing.is_some() {
+                request.with_navigation(if let Some(dispatch) = &mut self.input {
+                    dispatch.viewport(ui.ctx(), rect)
+                } else if editing.is_some() {
                     self.controls.update_selecting(ui.ctx(), rect)
                 } else {
                     self.controls.update(ui.ctx(), rect)
                 })
             } else {
                 self.controls.cancel();
+                if let Some(dispatch) = &mut self.input {
+                    dispatch.suspend();
+                }
                 request
             };
             let sample = if let Some(asset) = editing {
@@ -780,6 +827,9 @@ impl eframe::App for Studio {
         } else {
             self.viewport.suspend();
             self.controls.cancel();
+            if let Some(dispatch) = &mut self.input {
+                dispatch.suspend();
+            }
             self.active = None;
             (
                 ui.image((self.image, egui::vec2(60., 100.))).rect,

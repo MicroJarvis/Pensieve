@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # 530: 1194c251 plus the Studio viewport probe. See docs/attribution.md.
 lock_sha256 = "73bf49f99e5c1c7b2b37da7a55ad1263c7d0806b1955c79563f81e7b1e9bd321"
-inputs_sha256 = "6ce6c85e1e687acc2f7d604d4ef7e5bb6ebff69c5b35fd011eed6398f2dd0bd9"
+inputs_sha256 = "3417071f9695b313746c0be847d89222aff34b0cc48c05f523687231f105c5dd"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -22,9 +22,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "efdeda392200a6b116dd9d9835ba998584d63c8f6ebc868188faa96b4945c623"
-all = "ad7bd59b00914a70e06d3ba7653ed44094901a04d6f8fb43cf892403b2108153"
-test = "ad7bd59b00914a70e06d3ba7653ed44094901a04d6f8fb43cf892403b2108153"
-clippy = "ad7bd59b00914a70e06d3ba7653ed44094901a04d6f8fb43cf892403b2108153"
+all = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
+test = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
+clippy = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
 
 [code]
 internal = "workspace-checks"
@@ -148,9 +148,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "0f32e487fde41e55c6fc8a728979a8faee37d0c4a72e8e22777e2981c248820b"
-test = "0f32e487fde41e55c6fc8a728979a8faee37d0c4a72e8e22777e2981c248820b"
-clippy = "0f32e487fde41e55c6fc8a728979a8faee37d0c4a72e8e22777e2981c248820b"
+all = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
+test = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
+clippy = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
 
 [validation.replay]
 sample = "synthetic-105"
