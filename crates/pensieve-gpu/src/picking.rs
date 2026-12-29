@@ -1,7 +1,9 @@
 //! Query-local composition of depth-ordered Brush projections. Both GPU
 //! click dispatches share a bitset. Rectangle selection reads a compact winner bitmap.
 use crate::Gpu;
+mod scene;
 use pensieve_scene::{AssetId, SceneNodeId, StablePointId};
+pub use scene::ScenePass;
 use wgpu::*;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -99,6 +101,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Near first. The reported FP32 axial depth, then two persistent IDs.
+    pub fn depth_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.depth
+            .total_cmp(&other.depth)
+            .then(self.instance.cmp(&other.instance))
+            .then(self.stable_id.cmp(&other.stable_id))
+    }
+
     fn words(self) -> [u32; 7] {
         let [a, i, p] = [self.asset.0, self.instance.0, self.stable_id.0];
         [
@@ -204,22 +214,7 @@ pub fn composite(
         .queue()
         .write_buffer(ids.resource(), 0, bytemuck::cast_slice(&words));
 
-    let [bounds, composite] = gpu.picking.get_or_init(|| {
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("pick footprints"),
-            source: ShaderSource::Wgsl(include_str!("picking.wgsl").into()),
-        });
-        ["bounds", "composite"].map(|name| {
-            device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some(name),
-                layout: None,
-                module: &shader,
-                entry_point: Some(name),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        })
-    });
+    let [bounds, composite] = pipelines(gpu);
     let entries = [
         projection,
         BindGroupEntry {
@@ -733,4 +728,24 @@ fn lasso_polygon_edge_rule_is_winding_symmetric() {
             polygon_contains_unchecked(&cw, point)
         );
     }
+}
+
+fn pipelines(gpu: &Gpu) -> &[ComputePipeline; 2] {
+    let device = gpu.handles().device();
+    gpu.picking.get_or_init(|| {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("pick footprints"),
+            source: ShaderSource::Wgsl(include_str!("picking.wgsl").into()),
+        });
+        ["bounds", "composite"].map(|name| {
+            device.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some(name),
+                layout: None,
+                module: &shader,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
+    })
 }

@@ -84,7 +84,16 @@ impl BrushViewer {
                         .map_err(|_| "invalid pick row")?;
                     // Sort at the same precision as Identity.depth so that
                     // compositing and contribution ties use the same order.
-                    order.push((z as f32, instance.node, point.id, row, source));
+                    order.push((
+                        Identity {
+                            depth: z as f32,
+                            instance: instance.node,
+                            stable_id: point.id,
+                            asset: instance.version.asset,
+                        },
+                        row,
+                        source,
+                    ));
                 }
             }
         }
@@ -92,25 +101,16 @@ impl BrushViewer {
         if n == 0 {
             return Ok(query.region().empty());
         }
-        order.sort_unstable_by(|&(az, an, ap, _, _), &(bz, bn, bp, _, _)| {
-            az.total_cmp(&bz)
-                .then_with(|| an.cmp(&bn))
-                .then_with(|| ap.cmp(&bp))
-        });
+        order.sort_unstable_by(|(a, ..), (b, ..)| a.depth_order(b));
         let mut transforms = Vec::with_capacity(10 * n);
         let mut logits = Vec::with_capacity(n);
         let mut ids = Vec::with_capacity(n);
-        for (depth, node, stable_id, row, source) in order {
+        for (identity, row, source) in order {
             let (instance, scene) = instances[source];
             let model = scene.map_or_else(|| instance.points.parameters(), |s| s.parameters());
             transforms.extend_from_slice(&model.transforms()[10 * row..10 * row + 10]);
             logits.push(model.opacity_logits()[row]);
-            ids.push(Identity {
-                asset: instance.version.asset,
-                instance: node,
-                stable_id,
-                depth,
-            });
+            ids.push(identity);
         }
 
         self.project_picks(gpu, camera, &transforms, &logits, |projection| {

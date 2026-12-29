@@ -14,7 +14,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[path = "existing.rs"]
 mod existing;
@@ -26,6 +29,47 @@ mod photos;
 #[path = "training.rs"]
 mod training;
 pub(crate) use existing::setup;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropTarget {
+    TrainingWorkspace,
+    Sog,
+    Ply,
+    Unsupported,
+}
+
+pub(crate) fn classify_drop(path: &Path) -> DropTarget {
+    if path.is_dir()
+        || path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+        || pensieve_application::pipeline::is_video_path(path)
+    {
+        DropTarget::TrainingWorkspace
+    } else if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+    {
+        DropTarget::Sog
+    } else if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ply"))
+    {
+        DropTarget::Ply
+    } else {
+        DropTarget::Unsupported
+    }
+}
+
+pub(crate) fn unsupported_drop_message(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    format!(
+        "Unsupported file \"{name}\". Drop a .ply, .sog, photo folder, job.json, or video (.mp4, .mov, .m4v, .mkv, .webm, .avi). / 不支持的文件格式，请拖入 .ply、.sog、照片文件夹、job.json 或常见视频文件。"
+    )
+}
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
 // NativeOptions or supply the CreationContext from which the renderer comes.
@@ -84,6 +128,8 @@ pub(crate) struct Studio {
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     compact_scene: bool,
+    asset_panel: pensieve_ui::AssetPanel,
+    assets_open: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
     photos: Option<photos::Workspace>,
     pub(crate) result: Option<pensieve_application::pipeline::Report>,
@@ -137,6 +183,8 @@ impl Studio {
             selecting: false,
             selections: Default::default(),
             compact_scene: false,
+            asset_panel: Default::default(),
+            assets_open: false,
             inspection: None,
             photos: None,
             result: None,
@@ -206,6 +254,9 @@ impl Studio {
                 } else {
                     format!("Loading {file}")
                 }),
+                Some(Ok(v)) if self.viewer.versions().contains_key(&v.asset) => {
+                    Ok(format!("Loaded asset {}", v.asset.0))
+                }
                 Some(Ok(v)) => self
                     .viewer
                     .import(*v, file.to_string())
@@ -231,11 +282,14 @@ impl Studio {
             ),
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
-                if ui.available_width() > 580. {
-                    ui.label("Drop a 3DGS PLY, SOG, or photo folder");
+                if self.viewer.project().is_some() {
+                    ui.toggle_value(&mut self.assets_open, "Assets");
+                }
+                if ui.available_width() > 680. {
+                    ui.label("Drop a 3DGS PLY, SOG, photo folder, or video");
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Train photos"))
+                    .add_enabled(!busy, egui::Link::new("Train photos / video"))
                     .clicked()
                 {
                     self.photos = Some(Default::default());
@@ -277,44 +331,62 @@ impl Studio {
                 || (!ui.ctx().egui_wants_keyboard_input()
                     && ui.input(|i| i.key_pressed(egui::Key::R))));
         if let Some(path) = dropped.or_else(|| self.path.clone().filter(|_| reopen)) {
-            if path.is_dir()
-                || path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("json"))
-            {
-                let mut photos = photos::Workspace::default();
-                photos.drop_path(&path);
-                self.photos = Some(photos);
-                ui.ctx().request_repaint();
-                return;
-            }
-            self.path = Some(path.clone());
-            let load = if path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
-            {
-                Load::start_sog(self.assets.clone(), AssetId(self.next), path, self.interval)
-            } else {
-                Load::start(
-                    self.assets.clone(),
-                    AssetId(self.next),
-                    path,
-                    BrushPly,
-                    self.interval,
-                )
-            };
-            match load {
-                Ok(load) => {
-                    self.next += 1;
-                    self.load = Some(load);
+            match classify_drop(&path) {
+                DropTarget::TrainingWorkspace => {
                     self.error = None;
+                    let mut photos = photos::Workspace::default();
+                    photos.drop_path(&path);
+                    self.photos = Some(photos);
+                    ui.ctx().request_repaint();
                 }
-                Err(e) => {
-                    self.load = None;
-                    self.error = Some(e.to_string());
+                DropTarget::Unsupported => {
+                    self.error = Some(unsupported_drop_message(&path));
+                    ui.ctx().request_repaint();
+                }
+                DropTarget::Sog => {
+                    self.path = Some(path.clone());
+                    let load = Load::start_sog(
+                        self.assets.clone(),
+                        AssetId(self.next),
+                        path,
+                        self.interval,
+                    );
+                    match load {
+                        Ok(load) => {
+                            self.next += 1;
+                            self.load = Some(load);
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.load = None;
+                            self.error = Some(e.to_string());
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                DropTarget::Ply => {
+                    self.path = Some(path.clone());
+                    let load = Load::start(
+                        self.assets.clone(),
+                        AssetId(self.next),
+                        path,
+                        BrushPly,
+                        self.interval,
+                    );
+                    match load {
+                        Ok(load) => {
+                            self.next += 1;
+                            self.load = Some(load);
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.load = None;
+                            self.error = Some(e.to_string());
+                        }
+                    }
+                    ui.ctx().request_repaint();
                 }
             }
-            ui.ctx().request_repaint();
         }
     }
 
@@ -482,6 +554,26 @@ impl eframe::App for Studio {
             return;
         }
         self.import_ui(ui);
+        if self.assets_open {
+            egui::Window::new("Scene assets")
+                .default_pos(egui::pos2(252., 90.))
+                .default_height(640.)
+                .open(&mut self.assets_open)
+                .vscroll(true)
+                .show(ui.ctx(), |ui| {
+                    self.asset_panel
+                        .show(ui, &mut self.viewer, &self.brush, &mut self.next);
+                });
+        }
+        self.selections.retain(|id, _| {
+            self.viewer
+                .gpu()
+                .asset_status(*id)
+                .is_ok_and(|s| s.references > 0)
+        });
+        if let Err(e) = self.viewer.collect() {
+            self.error = Some(e.to_string());
+        }
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
             let compact = ui.available_width() < 720.;
             ui.horizontal(|ui| {
@@ -543,7 +635,13 @@ impl eframe::App for Studio {
             let ppp = ui.ctx().pixels_per_point();
             let rect = ui.available_rect_before_wrap();
             let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
-            let Some(request) = self.viewer.request(size) else {
+            let local_tool =
+                editing.is_some_and(|asset| !self.selections[&asset].uses_scene_click());
+            let Some(request) = (if local_tool {
+                self.viewer.request(size)
+            } else {
+                self.viewer.viewport_request(size)
+            }) else {
                 self.suspend_selection();
                 self.controls.cancel();
                 self.viewport.suspend();
@@ -555,7 +653,10 @@ impl eframe::App for Studio {
             );
             let rect =
                 egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
-            let request = if let Some(asset) = request.asset() {
+            let navigation_asset = request
+                .asset()
+                .or_else(|| request.instances()?.first().map(|i| i.asset));
+            let request = if let Some(asset) = navigation_asset {
                 if self.active.replace(asset) != Some(asset) {
                     self.controls.reset_view();
                 }
@@ -629,6 +730,9 @@ impl eframe::App for Studio {
             }
             (rect, image, Some(frame))
         } else {
+            self.viewport.suspend();
+            self.controls.cancel();
+            self.active = None;
             (
                 ui.image((self.image, egui::vec2(60., 100.))).rect,
                 self.image,
@@ -870,5 +974,56 @@ impl Viewport {
             .clone()
             .zip(self.shown_request.clone())
             .filter(|(_, shown_request)| *shown_request == request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn classify_drop_routes_videos_folders_json_ply_sog_and_rejects_unknown() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(classify_drop(dir.path()), DropTarget::TrainingWorkspace);
+
+        for video in [
+            "clip.mp4",
+            "clip.MP4",
+            "clip.mov",
+            "clip.MOV",
+            "clip.m4v",
+            "clip.mkv",
+            "clip.webm",
+            "clip.avi",
+            "clip.AVI",
+        ] {
+            assert_eq!(
+                classify_drop(Path::new(video)),
+                DropTarget::TrainingWorkspace,
+                "{video}"
+            );
+        }
+        assert_eq!(
+            classify_drop(Path::new("job.json")),
+            DropTarget::TrainingWorkspace
+        );
+        assert_eq!(
+            classify_drop(Path::new("JOB.JSON")),
+            DropTarget::TrainingWorkspace
+        );
+        assert_eq!(classify_drop(Path::new("scene.ply")), DropTarget::Ply);
+        assert_eq!(classify_drop(Path::new("scene.PLY")), DropTarget::Ply);
+        assert_eq!(classify_drop(Path::new("scene.sog")), DropTarget::Sog);
+        assert_eq!(classify_drop(Path::new("scene.SOG")), DropTarget::Sog);
+
+        for unknown in ["notes.txt", "README", "image.png", "archive.zip"] {
+            assert_eq!(
+                classify_drop(Path::new(unknown)),
+                DropTarget::Unsupported,
+                "{unknown}"
+            );
+        }
+        let msg = unsupported_drop_message(Path::new("/tmp/notes.txt"));
+        assert!(msg.contains("notes.txt"));
+        assert!(msg.contains(".ply") && msg.contains(".sog") && msg.contains(".mp4"));
     }
 }

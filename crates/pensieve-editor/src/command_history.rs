@@ -315,6 +315,7 @@ impl HistoryStorage {
 
 /// A concrete command-history facade for one document/asset instance.
 pub struct EditCommandHistory {
+    _source: Option<pensieve_gpu::AssetPin>,
     bound_lease: EditLease,
     target: EditCommandTarget,
     snapshot: EditSnapshot,
@@ -357,6 +358,7 @@ impl EditCommandHistory {
         Ok(Self {
             target,
             bound_lease: lease,
+            _source: scheduler.pin_history(lease, frame)?,
             snapshot: frame.snapshot.clone(),
             history: CommandHistory::new(),
             state,

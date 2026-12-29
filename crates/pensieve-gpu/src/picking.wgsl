@@ -45,8 +45,12 @@ fn sample_alpha(i: u32, pixel: vec2f) -> f32 {
 fn bounds(@builtin(global_invocation_id) id: vec3u) {
     let start = id.x * 32u;
     if start >= region.count { return; }
-    let lo = vec2f(region.origin) + 0.5;
-    let hi = vec2f(region.origin + region.extent) - 0.5;
+    // Picking dispatches a single region. The display dispatches a 16x16
+    // grid of regions with the same conservative coverage test.
+    let tile = vec2u(id.y % 16u, id.y / 16u);
+    let origin = region.origin + tile * region.extent;
+    let lo = vec2f(origin) + 0.5;
+    let hi = vec2f(origin + region.extent) - 0.5;
     var mask = 0u;
     for (var i = start; i < min(start + 32u, region.count); i++) {
         let b = 9u*i;
@@ -63,7 +67,7 @@ fn bounds(@builtin(global_invocation_id) id: vec3u) {
             }
         }
     }
-    candidates[id.x] = mask;
+    candidates[id.y * ((region.count + 31u) / 32u) + id.x] = mask;
 }
 
 @compute @workgroup_size(8, 8)
@@ -216,4 +220,35 @@ fn lasso(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grou
     if winner < cell.w {
         atomicOr(&lasso_winners[winner / 32u], 1u << (winner % 32u));
     }
+}
+
+@vertex fn screen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3))[i], 0., 1.);
+}
+
+// Same front-to-back traversal as composite, without the click slot limit.
+// Keep T in FP32 until the final RGBA8 write, including on dense stacks.
+@fragment fn scene(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let tile = vec2u(pos.xy) / region.extent;
+    let words = (region.count + 31u) / 32u;
+    let start = (tile.y * 16u + tile.x) * words;
+    var rgb = vec3f(0.);
+    var t = 1.;
+    for (var word = 0u; word < words; word++) {
+        var mask = candidates[start + word];
+        while mask != 0u {
+            let i = word * 32u + countTrailingZeros(mask);
+            mask &= mask - 1u;
+            let a = sample_alpha(i, pos.xy);
+            if a >= 1./255. {
+                let next_t = t * (1. - a);
+                if next_t <= 1.e-4 { return vec4f(rgb, 1.-t); }
+                let b = 9u * i;
+                let color = vec3f(splats[b+6u], splats[b+7u], splats[b+8u]);
+                rgb += (t * a) * clamp(color, vec3f(0), vec3f(1));
+                t = next_t;
+            }
+        }
+    }
+    return vec4f(rgb, 1.-t);
 }

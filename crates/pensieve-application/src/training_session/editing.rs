@@ -8,6 +8,7 @@ use crate::{
 };
 use pensieve_core::Cancellation;
 use pensieve_engine::editing::{Optimized, RowError, TrainingRows};
+use pensieve_gpu::{AssetPin, Holder, HostPoints};
 use pensieve_scene::{AssetPoints, PointError, PointRef, PointVersion};
 use sha2::{Digest, Sha256};
 
@@ -188,6 +189,8 @@ impl<A: Clone + Default, S: Clone + Default> TrainingWorker for EditWorker<A, S>
 pub struct EditScheduler<T, A, S> {
     queue: TrainingScheduler<T, EditWorker<A, S>>,
     gate: Gate,
+    checkpoint_source: Option<std::sync::Weak<HostPoints>>,
+    snapshot_pin: Option<AssetPin>,
     epoch: u64,
     frame: u64,
     requested_camera: Option<u64>,
@@ -221,6 +224,8 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         Ok(Self {
             queue: TrainingScheduler::new(session),
             gate: Gate::Observing,
+            checkpoint_source: None,
+            snapshot_pin: None,
             epoch: 0,
             frame: 0,
             requested_camera: None,
@@ -454,6 +459,28 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         Ok(())
     }
 
+    fn pin(&self, holder: Holder) -> Result<Option<AssetPin>, EditError> {
+        let host = match &self.worker()?.points {
+            Points::Published(host) => Some(host.clone()),
+            Points::Owned(_) => self
+                .checkpoint_source
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade),
+        };
+        host.map(|host| host.pin(holder).map_err(|_| EditError::SnapshotChanged))
+            .transpose()
+    }
+
+    /// A bound history outlives the edit gate (including when only redo remains).
+    pub fn pin_history(
+        &self,
+        lease: EditLease,
+        frame: &EditFrame,
+    ) -> Result<Option<AssetPin>, EditError> {
+        self.validate_result(lease, frame)?;
+        self.pin(Holder::History)
+    }
+
     pub fn acquire(&mut self, request: PauseRequest) -> Result<EditLease, EditError> {
         let Gate::Paused(current, snapshot) = &self.gate else {
             return Err(
@@ -473,12 +500,14 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         if self.session().state() != RunState::Paused || self.snapshot()? != *snapshot {
             return Err(EditError::SnapshotChanged);
         }
+        let pin = self.pin(Holder::Snapshot)?;
         let ticket = self.queue.dispatch_boundary().ok_or(EditError::InFlight)?;
         let valid = matches!(ticket.work(), Work::Edit { sequence } if *sequence == request.epoch);
         if self.queue.complete_checked(&ticket, valid) != Some(true) {
             return Err(EditError::StaleRequest);
         }
         let lease = EditLease(request);
+        self.snapshot_pin = pin;
         self.gate = Gate::Locked(lease, snapshot.clone());
         Ok(lease)
     }
@@ -609,6 +638,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     }
 
     fn end_edit(&mut self) {
+        self.snapshot_pin = None;
         let session = self.queue.session_mut();
         session.edit_pending = false;
         if session.completed_steps == session.config.max_steps {
@@ -625,6 +655,7 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
             return Err(EditError::InFlight);
         }
         self.queue.session_mut().stop()?;
+        self.snapshot_pin = None;
         self.queue.cancel_pending(Priority::Edit);
         self.queue.cancel_pending(Priority::Training);
         self.gate = Gate::Observing;
@@ -673,6 +704,7 @@ impl EditScheduler<(), (), ()> {
             ..lease.0
         };
         self.queue.request_edit(request.epoch);
+        self.snapshot_pin = None;
         self.gate = Gate::Paused(request, frame.snapshot.clone());
         Ok(request)
     }
@@ -683,6 +715,7 @@ impl EditScheduler<(), (), ()> {
         config: TrainingConfig,
         points: AssetPoints,
         step: u32,
+        source: Option<std::sync::Weak<HostPoints>>,
     ) -> Result<Self, EditError> {
         let generation = u64::from(step);
         let rows = TrainingRows {
@@ -691,6 +724,7 @@ impl EditScheduler<(), (), ()> {
             statistics_generation: generation,
         };
         let mut view = Self::start(config, points, rows)?;
+        view.checkpoint_source = source;
         let session = view.queue.session_mut();
         session.completed_steps = step;
         session.worker_revision = Some(ModelRevision(generation));

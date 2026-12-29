@@ -22,7 +22,8 @@ pub mod selection;
 pub mod sphere_select;
 mod world_select;
 pub use assets::{
-    AssetError, AssetStatus, AssetStore, HostPoints, PendingUpload, PlyStorage, StagedAsset,
+    AssetError, AssetPin, AssetStatus, AssetStore, Holder, Holders, HostPoints, PendingUpload,
+    PlyStorage, StagedAsset,
 };
 pub use box_select::{BoxSelectError, BoxSelectQuery, BoxSelection};
 pub use color_select::{
@@ -218,6 +219,7 @@ pub struct Gpu {
     assets: assets::AssetManager,
     host: AllocationLedger,
     picking: OnceLock<[wgpu::ComputePipeline; 2]>,
+    scene_pipeline: OnceLock<wgpu::RenderPipeline>,
     rectangle: OnceLock<wgpu::ComputePipeline>,
     lasso: OnceLock<wgpu::ComputePipeline>,
     selection: OnceLock<wgpu::ComputePipeline>,
@@ -256,6 +258,7 @@ impl Gpu {
             assets: Default::default(),
             host: AllocationLedger::host(host_bytes),
             picking: OnceLock::new(),
+            scene_pipeline: OnceLock::new(),
             rectangle: OnceLock::new(),
             lasso: OnceLock::new(),
             selection: OnceLock::new(),

@@ -143,7 +143,21 @@ pub struct RunStore<'a> {
     brush: &'a BrushViewer,
 }
 
+/// A live branch owns its verified resident source. Serialized lineage
+/// and detached baseline metadata are deliberately non-owning.
+pub struct LineageSource {
+    baseline: Baseline,
+    _pin: pensieve_gpu::AssetPin,
+}
+
+impl LineageSource {
+    pub fn baseline(&self) -> &Baseline {
+        &self.baseline
+    }
+}
+
 pub struct Run<'a> {
+    source: Option<LineageSource>,
     store: &'a RunStore<'a>,
     record: Record,
     trainer: FixedTrainer,
@@ -285,12 +299,43 @@ impl<'a> RunStore<'a> {
         self.restore(TrainingRunId(seal.source_run), seal.step)
     }
 
+    fn resident(
+        &self,
+        seal: &Baseline,
+    ) -> Result<Option<std::sync::Arc<pensieve_gpu::HostPoints>>, Error> {
+        let Some(host) = self.gpu.asset_store().get(seal.version.asset) else {
+            return Ok(None);
+        };
+        let points = host.points();
+        if points.version() != seal.version {
+            return Ok(None);
+        }
+        if parameter_digest(points.parameters()) != seal.parameter_sha256
+            || id_digest(points)? != seal.ids_sha256
+        {
+            return Err("resident source conflicts with sealed version".into());
+        }
+        Ok(Some(host))
+    }
+
+    fn pin_source(&self, baseline: Baseline) -> Result<Option<LineageSource>, Error> {
+        let Some(host) = self.resident(&baseline)? else {
+            return Ok(None);
+        };
+        Ok(Some(LineageSource {
+            baseline,
+            _pin: host.pin(pensieve_gpu::Holder::Lineage)?,
+        }))
+    }
+
     pub fn restore(&self, id: TrainingRunId, step: u32) -> Result<Run<'_>, Error> {
         let record = self.record(id)?;
         let model = self.asset(&record)?;
-        if record.lineage.is_some() {
-            self.verify_baseline(id)?;
-        }
+        let source = if record.lineage.is_some() {
+            self.pin_source(self.verify_baseline(id)?)?
+        } else {
+            None
+        };
         let trainer = if step == 0 {
             self.brush.fixed_trainer(model, record.schedule())?
         } else {
@@ -298,6 +343,7 @@ impl<'a> RunStore<'a> {
             self.brush.restore_fixed(state, record.schedule())?
         };
         Ok(Run {
+            source,
             store: self,
             record,
             trainer,
@@ -349,9 +395,13 @@ impl<'a> RunStore<'a> {
         dest: Destination,
         model: PackedGaussians,
         asset_sha256: String,
-        lineage: Option<Lineage>,
+        branch: Option<(Lineage, Baseline)>,
     ) -> Result<Run<'_>, Error> {
         delivery::validate_model(&model)?;
+        let (lineage, source) = match branch {
+            Some((lineage, baseline)) => (Some(lineage), self.pin_source(baseline)?),
+            None => (None, None),
+        };
         let r = dest.schedule.initial;
         let record = Record {
             schema: 1,
@@ -381,6 +431,7 @@ impl<'a> RunStore<'a> {
         delivery::commit(stage.path(), &self.path(dest.run))?;
         let _ = stage.keep();
         Ok(Run {
+            source,
             store: self,
             record,
             trainer,
@@ -404,6 +455,11 @@ fn mapping_digest(rows: &[usize], ids: &[pensieve_scene::StablePointId]) -> Resu
 }
 
 impl<'a> Run<'a> {
+    /// Keep a verified source available after closing the trainer and store.
+    pub fn into_lineage_source(self) -> Option<LineageSource> {
+        self.source
+    }
+
     /// Borrow the same catalog and device that own this resident trainer.
     pub fn store(&self) -> &RunStore<'a> {
         self.store
@@ -536,7 +592,12 @@ impl<'a> Run<'a> {
             rates: schedule.initial,
             ..Default::default()
         };
-        let scheduler = EditScheduler::checkpoint_view(config, points, seal.step)?;
+        let source = self
+            .store
+            .resident(&seal)?
+            .as_ref()
+            .map(std::sync::Arc::downgrade);
+        let scheduler = EditScheduler::checkpoint_view(config, points, seal.step, source)?;
         Ok(RunEdit {
             run: self,
             scheduler,
@@ -668,7 +729,7 @@ impl<'a> RunEdit<'a> {
             dest,
             initial.parameters().clone(),
             meta.model_sha256,
-            Some(lineage),
+            Some((lineage, seal)),
         )
     }
 }

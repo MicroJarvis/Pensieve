@@ -12,7 +12,7 @@ use std::time::Duration;
 #[cfg(unix)]
 mod process;
 #[cfg(unix)]
-pub(crate) use process::monitor_solver;
+pub(crate) use process::{monitor_solver, monitor_tool};
 #[cfg(all(test, unix))]
 mod tests;
 

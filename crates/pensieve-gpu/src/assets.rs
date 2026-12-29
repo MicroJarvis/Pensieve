@@ -87,13 +87,52 @@ impl Storage {
     }
 }
 
+/// Each live consumer owns one token, irrespective of how many commands,
+/// previews or metadata copies it contains. Admission shares the retirement lock.
+#[derive(Clone, Copy)]
+pub enum Holder {
+    Snapshot,
+    History,
+    Lineage,
+}
+
+#[must_use]
+pub struct AssetPin {
+    _token: Arc<()>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Holders {
+    pub snapshots: usize,
+    pub histories: usize,
+    pub lineages: usize,
+}
+
+impl Holders {
+    pub fn total(self) -> usize {
+        self.snapshots + self.histories + self.lineages
+    }
+}
+
 struct Parameters {
+    tokens: [Arc<()>; 3],
+    detached: bool,
     buffer: Arc<Storage>,
     retiring: bool,
     host: Option<Arc<HostPoints>>,
 }
 
 impl Parameters {
+    fn holders(&self) -> Holders {
+        let [snapshots, histories, lineages] =
+            self.tokens.each_ref().map(|t| Arc::strong_count(t) - 1);
+        Holders {
+            snapshots,
+            histories,
+            lineages,
+        }
+    }
+
     fn pending(&self) -> usize {
         // The manager owns one strong reference. No raw handle or Arc escapes.
         Arc::strong_count(&self.buffer) - 1
@@ -130,17 +169,28 @@ impl AssetManager {
 
     fn retire_if_unused(&mut self, id: AssetId) {
         if self.references(id) == 0 {
-            self.retire(id).expect("validated live edge");
+            match self.retire(id, true) {
+                Ok(()) | Err(AssetError::Referenced(_)) => (),
+                _ => unreachable!("validated live edge"),
+            }
         }
     }
 
     /// A worker can release an unreferenced training upload via a shared
     /// GPU borrow. Check and retire under one lock, even on competing drops.
-    fn retire(&self, id: AssetId) -> Result<(), AssetError> {
+    fn retire(&self, id: AssetId, detached: bool) -> Result<(), AssetError> {
         let mut table = self.parameters.lock().unwrap();
         let parameters = table.get_mut(&id).ok_or(AssetError::Missing(id))?;
         if parameters.retiring {
             return Err(AssetError::Retiring(id));
+        }
+        // Standalone staging/selection uploads retain their explicit eviction
+        // contract. Once an edge leaves the live graph, preserve the version
+        // for every active reader, including across later release requests.
+        let holders = parameters.holders();
+        parameters.detached |= detached || holders.histories > 0 || holders.lineages > 0;
+        if parameters.detached && holders.total() > 0 {
+            return Err(AssetError::Referenced(id));
         }
         if parameters.pending() == 0 {
             table.remove(&id);
@@ -181,6 +231,8 @@ impl Gpu {
             .copy_from_slice(data);
         buffer.resource().unmap();
         let parameters = Parameters {
+            tokens: Default::default(),
+            detached: false,
             buffer: Arc::new(Storage::Packed(buffer)),
             retiring: false,
             host: None,
@@ -236,6 +288,16 @@ impl Gpu {
         let command = encode(data.downcast_ref::<T>().ok_or("wrong asset backend")?)?;
         command.on_submitted_work_done(move || drop(hold));
         Ok(command)
+    }
+
+    pub fn asset_holders(&self, id: AssetId) -> Result<Holders, AssetError> {
+        self.assets
+            .parameters
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(Parameters::holders)
+            .ok_or(AssetError::Missing(id))
     }
 
     pub fn asset_status(&self, id: AssetId) -> Result<AssetStatus, AssetError> {
@@ -305,7 +367,7 @@ impl Gpu {
         if self.assets.references(id) != 0 {
             return Err(AssetError::Referenced(id));
         }
-        self.assets.retire(id)
+        self.assets.retire(id, false)
     }
 
     /// Call after polling or waiting on the registered device. A failed wait or
@@ -313,7 +375,16 @@ impl Gpu {
     pub fn collect_assets(&mut self) -> usize {
         let mut table = self.assets.parameters.lock().unwrap();
         let before = table.len();
-        table.retain(|_, p| !p.retiring || p.pending() != 0);
+        table.retain(|&id, p| {
+            if p.detached
+                && !p.retiring
+                && p.holders().total() == 0
+                && self.assets.references(id) == 0
+            {
+                p.retiring = true;
+            }
+            !p.retiring || p.pending() != 0
+        });
         before - table.len()
     }
 
@@ -389,6 +460,32 @@ impl Gpu {
         Ok(())
     }
 
+    pub fn reparent(
+        &mut self,
+        scene: SceneId,
+        id: SceneNodeId,
+        parent: SceneNodeId,
+    ) -> Result<(), AssetError> {
+        self.assets.scene_mut(scene)?.reparent(id, Some(parent))?;
+        Ok(())
+    }
+
+    pub fn replace_instance(
+        &mut self,
+        scene: SceneId,
+        node: SceneNodeId,
+        expected: AssetId,
+        asset: AssetId,
+        name: String,
+    ) -> Result<(), AssetError> {
+        self.assets.live(asset)?;
+        self.assets
+            .scene_mut(scene)?
+            .replace_instance(node, expected, asset, name)?;
+        self.assets.retire_if_unused(expected);
+        Ok(())
+    }
+
     pub fn set_instance(
         &mut self,
         scene: SceneId,
@@ -436,7 +533,8 @@ impl Gpu {
     }
 }
 
-type Table = Arc<Mutex<BTreeMap<AssetId, Parameters>>>;
+type Catalog = Mutex<BTreeMap<AssetId, Parameters>>;
+type Table = Arc<Catalog>;
 mod upload;
 pub use upload::{AssetStore, HostPoints, PendingUpload, StagedAsset};
 

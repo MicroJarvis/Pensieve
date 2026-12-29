@@ -76,9 +76,7 @@ pub(super) fn advance(
         return Err(Rejection::Refinement);
     }
 
-    let viewer = BrushViewer {
-        device: fixed.trainer.device.clone(),
-    };
+    let viewer = BrushViewer::from_device(fixed.trainer.device.clone());
     let mut staged = viewer
         .restore_fixed(
             fixed.checkpoint().map_err(|_| Rejection::Readback)?,

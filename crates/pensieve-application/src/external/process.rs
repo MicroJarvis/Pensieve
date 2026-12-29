@@ -427,6 +427,53 @@ fn prepare_and_run(
     })
 }
 
+/// Bounded captured output from an application-owned helper tool.
+#[derive(Debug, Default)]
+pub(crate) struct CommandOutput {
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
+}
+
+/// Reuse the same bounded pipes, process group cleanup and deadline for
+/// application-owned media tools such as `ffmpeg` and `ffprobe`.
+pub(crate) fn monitor_tool(
+    command: &mut Command,
+    timeout: Duration,
+    cancellation: &Cancellation,
+    max_lines: usize,
+) -> Result<CommandOutput, (Problem, CommandOutput)> {
+    let mut output = CommandOutput::default();
+    let result = Monitor {
+        started: Instant::now(),
+        timeout,
+        #[cfg(test)]
+        source: None,
+        cancellation,
+        observe: &mut |event| {
+            if let Event::Log { stream, text, .. } = event {
+                let target = match stream {
+                    Stream::Stdout => &mut output.stdout,
+                    Stream::Stderr => &mut output.stderr,
+                };
+                if target.len() < max_lines {
+                    target.push(text);
+                } else if stream == Stream::Stderr && max_lines > 0 {
+                    target.remove(0);
+                    target.push(text);
+                }
+            }
+        },
+        stage: Stage::Run,
+        version: None,
+        progress: 0,
+    }
+    .invoke(command);
+    match result {
+        Ok(()) => Ok(output),
+        Err(problem) => Err((problem, output)),
+    }
+}
+
 /// Reuse the same bounded pipes, process group cleanup and deadline for the
 /// application-owned local photo adapter. No executable comes from job JSON.
 pub(crate) fn monitor_solver(
