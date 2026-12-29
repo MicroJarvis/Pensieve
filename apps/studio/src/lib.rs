@@ -13,7 +13,11 @@ pub fn run() -> eframe::Result {
     .map_err(|err| eframe::Error::AppCreation(err.into()))?;
     let owner =
         pollster::block_on(source.open()).map_err(|err| eframe::Error::AppCreation(err.into()))?;
-    app::launch(Default::default(), owner, input::activate)
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1440., 900.]),
+        ..Default::default()
+    };
+    app::launch(options, owner, input::activate)
 }
 pub mod editor;
 pub mod input;

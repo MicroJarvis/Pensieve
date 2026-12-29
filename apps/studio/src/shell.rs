@@ -1,0 +1,790 @@
+//! The scoped desktop and the diagnostic inspector share one Studio and
+//! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
+use super::{Studio, egui, egui_wgpu, photos};
+use egui::{Button, Event, Key, Rect, ScrollArea, Ui};
+use pensieve_studio::input::Action;
+use pensieve_ui::{
+    chrome::{self, Chrome, Side, tool},
+    commands::{Command, Disabled, Mode},
+    drawer::Drawer,
+    icons::Icon,
+    theme,
+};
+
+const MODES: [(Mode, Icon, &str, &str); 5] = [
+    (Mode::Inspect, Icon::Eye, "Inspect", "mode.inspect"),
+    (Mode::Clean, Icon::Clean, "Clean", "mode.clean"),
+    (Mode::Edit, Icon::Edit, "Edit", "mode.edit"),
+    (Mode::Train, Icon::Train, "Train", "mode.train"),
+    (Mode::Animate, Icon::Animate, "Replay", "mode.animate"),
+];
+
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+enum Page {
+    #[default]
+    Scene,
+    Assets,
+    History,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+enum Dialog {
+    #[default]
+    None,
+    Import,
+    Export,
+    Commands,
+}
+
+#[derive(Default)]
+pub(super) struct Shell {
+    pub(super) diagnostic: bool,
+    chrome: Chrome,
+    mode: Mode,
+    playing: bool,
+    playhead: f64,
+    page: Page,
+    filter: String,
+    dialog: Dialog,
+    queued: Option<&'static str>,
+    path: String,
+    busy: bool,
+    center: Option<Rect>,
+    overlay: Option<Rect>,
+}
+
+impl Shell {
+    pub(super) fn covered(&self) -> bool {
+        self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
+    }
+}
+
+impl Studio {
+    fn populated(&self) -> bool {
+        !self.viewer.versions().is_empty()
+    }
+
+    // The dispatcher owns keyboard scope, repeats, IME and pointer capture.
+    // Don't let a panel edge grab or dismiss click start an orbit underneath.
+    pub(super) fn guard_docks(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.shell.diagnostic || self.input.is_none() {
+            return;
+        }
+        if let Some(rect) = self.shell.center {
+            let overlay = self.shell.overlay;
+            let mut dismiss = false;
+            for event in &input.events {
+                if let Event::PointerButton {
+                    pos, pressed: true, ..
+                } = event
+                {
+                    if rect.contains(*pos) && !rect.shrink(5.).contains(*pos) {
+                        self.input.as_mut().unwrap().suspend();
+                    }
+                    if rect.contains(*pos) && overlay.is_some_and(|r| !r.contains(*pos)) {
+                        dismiss = true;
+                    }
+                }
+            }
+            if dismiss {
+                self.shell.chrome.layout.overlay = None;
+                input
+                    .events
+                    .retain(|e| !matches!(e, Event::PointerButton { .. }));
+            }
+        }
+        if !ctx.text_edit_focused()
+            && !egui::Popup::is_any_open(ctx)
+            && self.shell.chrome.layout.overlay.is_some()
+            && let Some(i) = input.events.iter().position(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        {
+            input.events.remove(i);
+            self.shell.chrome.layout.overlay = None;
+        }
+    }
+
+    fn sync_shell(&mut self) {
+        let d = self.input.as_mut().unwrap();
+        d.context.mode = self.shell.mode;
+        d.selecting = self.selecting;
+        d.zen = self.shell.chrome.focused();
+        let tray = self.shell.chrome.layout.tray;
+        d.context.timeline = tray.open && tray.tab == Drawer::Timeline;
+    }
+
+    pub(super) fn dispatch_shell(&mut self) {
+        if self.shell.diagnostic {
+            return;
+        }
+        let populated = self.populated();
+        let d = self.input.as_mut().unwrap();
+        let mut commands = Vec::new();
+        for delivery in &mut d.deliveries {
+            if let Some(Action::Command(intent)) = &delivery.action {
+                if !populated && intent.command == Command::Train {
+                    // Phase 1 welcome screen is stricter than TOP-06.
+                    delivery.action = Some(Action::Disabled(Command::Train, Disabled::EmptyScene));
+                } else {
+                    commands.push(intent.command);
+                }
+            }
+        }
+        for c in commands {
+            self.execute_shell(c);
+        }
+        self.sync_shell();
+    }
+
+    // Buttons and the palette invoke the same registry and availability
+    // checks as the raw hook. Never accept an empty-scene Train shortcut.
+    fn invoke_shell(&mut self, id: &str) {
+        let d = self.input.as_mut().unwrap();
+        d.sync_scene(&self.viewer, self.selecting, self.shell.busy);
+        if let Some(Action::Command(intent)) = d.invoke(id) {
+            self.execute_shell(intent.command);
+        }
+        self.sync_shell();
+    }
+
+    fn execute_shell(&mut self, command: Command) {
+        use Command::*;
+        if !self.populated() {
+            return;
+        }
+        let next = match command {
+            Inspect => Mode::Inspect,
+            Clean | Pick | Rectangle | Lasso | Brush => Mode::Clean,
+            Edit | Translate | Rotate | Scale => Mode::Edit,
+            Train => Mode::Train,
+            Animate => Mode::Animate,
+            _ => {
+                match command {
+                    Zen => self.shell.chrome.focus(),
+                    Timeline => self.shell.chrome.toggle_drawer(Drawer::Timeline),
+                    Histogram => self.shell.chrome.toggle_drawer(Drawer::Histogram),
+                    Export => self.shell.dialog = Dialog::Export,
+                    Palette => self.shell.dialog = Dialog::Commands,
+                    Play if self.shell.mode == Mode::Animate => {
+                        self.shell.playing = !self.shell.playing
+                    }
+                    Grid => self.guides = !self.guides,
+                    _ => {}
+                }
+                return;
+            }
+        };
+        if next == self.shell.mode {
+            return;
+        }
+        self.suspend_selection();
+        self.input.as_mut().unwrap().suspend();
+        self.shell.playing = false;
+        self.selecting = next == Mode::Clean;
+        self.shell.mode = next;
+        if !self.shell.chrome.focused() {
+            let tray = &mut self.shell.chrome.layout.tray;
+            match next {
+                Mode::Train => {
+                    tray.tab = Drawer::Tasks;
+                    tray.open = true;
+                }
+                Mode::Animate => {
+                    tray.tab = Drawer::Timeline;
+                    tray.open = true;
+                }
+                _ => tray.open = false,
+            }
+        }
+    }
+
+    fn menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(theme::MENU_WIDTH);
+        ui.add_enabled_ui(!self.shell.busy, |ui| {
+            if ui.button("Import model").clicked() {
+                self.shell.dialog = Dialog::Import;
+                ui.close();
+            }
+            if ui.button("Project").clicked() {
+                self.project = Some(Default::default());
+                ui.close();
+            }
+            if ui.button("Project actions").clicked() {
+                self.actions = Some(Default::default());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Train photos / video").clicked() {
+                self.photos = Some(Default::default());
+                ui.close();
+            }
+            if ui.button("Inspect reconstruction").clicked() {
+                self.inspection = Some(Default::default());
+                ui.close();
+            }
+            if ui.button("Training").clicked() {
+                self.training = Some(Default::default());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Edit Run").clicked() {
+                self.editor = Some(Default::default());
+                ui.close();
+            }
+            ui.weak("Developer");
+            if ui.button("Replay Edit Script").clicked() {
+                self.editor = Some(Default::default());
+                ui.close();
+            }
+            if ui.button("Scene diagnostics").clicked() {
+                self.shell.diagnostic = true;
+                ui.close();
+            }
+        });
+        if ui.button("Reset panel sizes").clicked() {
+            if self.shell.chrome.focused() {
+                self.shell.chrome.focus();
+            }
+            self.shell.chrome.layout.widths = [None; 2];
+            self.shell.chrome.layout.tray.height = None;
+            ui.close();
+        }
+    }
+
+    fn top(&mut self, ui: &mut Ui, width: f32) {
+        let compact = width < 960.;
+        let loaded = self.populated();
+        ui.menu_button(if width < 520. { "P" } else { "Pensieve" }, |ui| {
+            self.menu(ui)
+        });
+        ui.add_enabled_ui(loaded, |ui| {
+            self.side_toggle(ui, Side::Left, compact);
+            for (i, (mode, icon, label, id)) in MODES.iter().enumerate() {
+                let enabled = *mode != Mode::Edit || self.viewer.visible() == Some(true);
+                ui.add_enabled_ui(enabled, |ui| {
+                    if tool(
+                        ui,
+                        *icon,
+                        label,
+                        compact,
+                        self.shell.mode == *mode,
+                        &format!("{label} ({})", i + 1),
+                    )
+                    .clicked()
+                    {
+                        self.invoke_shell(id);
+                    }
+                });
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(4.);
+            ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
+            if ui
+                .add_enabled(
+                    loaded || self.result.is_some(),
+                    Button::new(egui::RichText::new("Export").color(egui::Color32::WHITE))
+                        .fill(theme::ACCENT),
+                )
+                .clicked()
+            {
+                self.shell.dialog = Dialog::Export;
+            }
+            if self.path.is_some()
+                && !self.shell.busy
+                && width >= 740.
+                && ui.button("Reopen").clicked()
+            {
+                self.pending.push_back(self.path.clone().unwrap());
+            }
+        });
+    }
+
+    fn side_toggle(&mut self, ui: &mut Ui, side: Side, compact: bool) {
+        let layout = &self.shell.chrome.layout;
+        let active = if compact {
+            layout.overlay == Some(side)
+        } else {
+            !layout.collapsed[side as usize]
+        };
+        let (icon, text) = if side == Side::Left {
+            (Icon::LeftPanel, "Navigation")
+        } else {
+            (Icon::RightPanel, "Inspector")
+        };
+        if tool(ui, icon, text, true, active, text).clicked() {
+            self.shell.chrome.toggle_side(side, compact);
+        }
+    }
+
+    fn bottom(&mut self, ui: &mut Ui, width: f32) {
+        let tray = self.shell.chrome.layout.tray;
+        let loaded = self.populated();
+        ui.add_enabled_ui(loaded, |ui| {
+            for (tab, icon, name) in Drawer::TABS {
+                if tool(
+                    ui,
+                    icon,
+                    name,
+                    width < 740.,
+                    tray.open && tray.tab == tab,
+                    name,
+                )
+                .clicked()
+                {
+                    self.shell.chrome.toggle_drawer(tab);
+                }
+            }
+            if tool(
+                ui,
+                if tray.open { Icon::Down } else { Icon::Up },
+                "Toggle",
+                true,
+                false,
+                "Toggle drawer",
+            )
+            .clicked()
+            {
+                self.shell.chrome.toggle_drawer(tray.tab);
+            }
+        });
+        if self.shell.busy {
+            ui.colored_label(theme::SUCCESS, "1 active");
+            let cancel = ui.small_button("Cancel");
+            self.input.as_mut().unwrap().load_focused = cancel.has_focus();
+            if cancel.clicked()
+                && let Some(load) = &self.load
+            {
+                load.cancel();
+            }
+        } else if (self.error.is_some()
+            || self
+                .load
+                .as_ref()
+                .is_some_and(|l| matches!(l.progress().result, Some(Err(_)))))
+            && ui
+                .small_button(egui::RichText::new("1 error").color(theme::DANGER))
+                .on_hover_text(self.error.as_deref().unwrap_or("See Tasks"))
+                .clicked()
+        {
+            self.shell.chrome.toggle_drawer(Drawer::Tasks);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(4.);
+            ui.add_enabled_ui(loaded, |ui| {
+                if tool(
+                    ui,
+                    Icon::Zen,
+                    "Focus",
+                    width < 740.,
+                    self.shell.chrome.focused(),
+                    "Focus (Tab)",
+                )
+                .clicked()
+                {
+                    self.invoke_shell("view.zen");
+                }
+                if tool(ui, Icon::Command, "Commands", true, false, "Commands").clicked() {
+                    self.shell.dialog = Dialog::Commands;
+                }
+            });
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, side: Side) {
+        if side == Side::Right {
+            ScrollArea::vertical().id_salt("properties").show(ui, |ui| {
+                ui.heading(MODES.iter().find(|m| m.0 == self.shell.mode).unwrap().2);
+                ui.separator();
+                if let Some(mut visible) = self.viewer.visible()
+                    && ui.checkbox(&mut visible, "Visible").changed()
+                    && let Err(e) = self.viewer.set_visible(visible)
+                {
+                    self.error = Some(e.to_string());
+                }
+                ui.checkbox(&mut self.guides, "Axes");
+                if let Some(asset) = self.viewer.selected_asset() {
+                    ui.strong(asset.name);
+                    ui.monospace(format!(
+                        "{} points\n{} SH coefficients\n{} bytes",
+                        asset.points, asset.sh_count, asset.bytes
+                    ));
+                }
+                ui.separator();
+                match self.shell.mode {
+                    Mode::Inspect => {
+                        ui.label("Drag to orbit · scroll to zoom\nRight drag to fly · F to fit");
+                    }
+                    Mode::Clean => {
+                        if let Some(node) = self.viewer.preview()
+                            && let Some(asset) = self.viewer.request([1, 1]).and_then(|r| r.asset())
+                            && let Some(tool) = self.selections.get_mut(&asset)
+                        {
+                            tool.controls(ui, node);
+                        }
+                    }
+                    Mode::Edit => {
+                        if ui.button("Edit Run").clicked() {
+                            self.editor = Some(Default::default());
+                        }
+                    }
+                    Mode::Train => {
+                        ui.add_enabled_ui(!self.shell.busy, |ui| {
+                            if ui.button("Train photos / video").clicked() {
+                                self.photos = Some(Default::default());
+                            }
+                            if ui.button("Training").clicked() {
+                                self.training = Some(Default::default());
+                            }
+                        });
+                    }
+                    Mode::Animate => {
+                        if ui.button("Timeline").clicked() {
+                            self.shell.chrome.toggle_drawer(Drawer::Timeline);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            ui.spacing_mut().button_padding.x = 3.;
+            for (page, label) in [
+                (Page::Scene, "Scene"),
+                (Page::Assets, "Assets"),
+                (Page::History, "History"),
+            ] {
+                ui.selectable_value(&mut self.shell.page, page, label);
+            }
+        });
+        ui.separator();
+        ScrollArea::vertical()
+            .id_salt(self.shell.page as u8)
+            .show(ui, |ui| match self.shell.page {
+                Page::Scene => {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.shell.filter)
+                            .id(egui::Id::new("studio.filter"))
+                            .hint_text("Filter scene")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("+ Group").clicked()
+                        && let Err(e) = self.viewer.add_group()
+                    {
+                        self.error = Some(e.to_string());
+                    }
+                    let mut select = None;
+                    let mut toggle = None;
+                    let filter = self.shell.filter.to_lowercase();
+                    for row in self.viewer.rows() {
+                        if !row.node.name.to_lowercase().contains(&filter) {
+                            continue;
+                        }
+                        ui.push_id(row.id, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space((row.depth as f32 * 10.).min(48.));
+                                let mut visible = row.visible;
+                                if ui.add(egui::Checkbox::without_text(&mut visible)).changed() {
+                                    toggle = Some((row.id, visible));
+                                }
+                                let name = format!("#{}  {}", row.id.0, row.node.name);
+                                let label = egui::RichText::new(&name);
+                                let label = if row.effective { label } else { label.weak() };
+                                if ui
+                                    .add(
+                                        Button::selectable(
+                                            self.viewer.selected() == Some(row.id),
+                                            label,
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(name)
+                                    .clicked()
+                                {
+                                    select = Some(row.id);
+                                }
+                            })
+                        });
+                    }
+                    if let Some(id) = select
+                        && let Err(e) = self.viewer.select(id)
+                    {
+                        self.error = Some(e.to_string());
+                    }
+                    if let Some((id, visible)) = toggle
+                        && let Err(e) = self.viewer.set_node_visible(id, visible)
+                    {
+                        self.error = Some(e.to_string());
+                    }
+                }
+                Page::Assets => {
+                    self.asset_panel
+                        .show(ui, &mut self.viewer, &self.brush, &mut self.next)
+                }
+                Page::History => {
+                    if ui.button("Project history").clicked() {
+                        self.project = Some(Default::default());
+                    }
+                    if ui.button("Edit Run").clicked() {
+                        self.editor = Some(Default::default());
+                    }
+                }
+            });
+    }
+
+    fn tray(&mut self, ui: &mut Ui, tab: Drawer, report: Option<&(String, egui::RichText)>) {
+        ScrollArea::vertical().show(ui, |ui| match tab {
+            Drawer::Tasks => {
+                ui.heading("Tasks");
+                if let Some((detail, status)) = report {
+                    ui.label(status.clone());
+                    ui.monospace(detail);
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(theme::DANGER, error);
+                }
+                if report.is_none() && self.error.is_none() && self.result.is_none() {
+                    ui.weak("No tasks");
+                }
+                if photos::summary(ui, self) {
+                    self.result = None;
+                }
+            }
+            Drawer::Timeline => {
+                ui.heading("Timeline");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.shell.mode == Mode::Animate,
+                            Button::new(if self.shell.playing { "Pause" } else { "Play" }),
+                        )
+                        .clicked()
+                    {
+                        self.invoke_shell("timeline.play");
+                    }
+                    ui.monospace(format!("Frame {}", self.shell.playhead as u64));
+                });
+            }
+            Drawer::Histogram => {
+                ui.heading("Histogram");
+                if let Some(asset) = self.viewer.selected_asset() {
+                    ui.monospace(format!("{} points", asset.points));
+                }
+                ui.weak("No distribution computed");
+            }
+        });
+    }
+
+    fn dialogs(&mut self, ui: &Ui) {
+        let dialog = self.shell.dialog;
+        if dialog == Dialog::None {
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::new("studio.dialog")).show(ui.ctx(), |ui| {
+            ui.set_max_width(460.);
+            match dialog {
+                Dialog::Import => {
+                    ui.heading("Import model");
+                    ui.label("Path to PLY or SOG");
+                    ui.text_edit_singleline(&mut self.shell.path);
+                    if ui.button("Open").clicked() {
+                        self.pending.push_back(self.shell.path.trim().into());
+                        ui.close();
+                    }
+                }
+                Dialog::Export => {
+                    ui.heading("Export");
+                    if self.result.is_some() {
+                        if photos::summary(ui, self) {
+                            self.result = None;
+                            ui.close();
+                        }
+                    } else if let Some(version) = self
+                        .viewer
+                        .preview()
+                        .and_then(|id| self.viewer.target(id).ok())
+                        .map(|t| t.expected)
+                    {
+                        ui.label("PLY path");
+                        ui.text_edit_singleline(&mut self.save_as);
+                        ui.label("SOG path");
+                        ui.text_edit_singleline(&mut self.save_sog_as);
+                        let ply = ui.button("Export PLY").clicked();
+                        if ui.button("Export SOG").clicked() || ply {
+                            let path = if ply {
+                                &self.save_as
+                            } else {
+                                &self.save_sog_as
+                            };
+                            let saved = if ply {
+                                pensieve_application::pipeline::export_model(
+                                    self.viewer.gpu(),
+                                    &self.brush,
+                                    version,
+                                    std::path::Path::new(path),
+                                    &pensieve_core::Cancellation::default(),
+                                )
+                            } else {
+                                pensieve_application::pipeline::export_model_version(
+                                    self.viewer.gpu(),
+                                    &self.brush,
+                                    version,
+                                    std::path::Path::new(path),
+                                    Some(pensieve_io::sog::SogVersion::V3),
+                                    &pensieve_core::Cancellation::default(),
+                                )
+                            };
+                            self.export_status = Some(match saved {
+                                Ok(()) => format!("Saved {path}"),
+                                Err(e) => format!("Export failed · {e}"),
+                            });
+                        }
+                        if let Some(s) = &self.export_status {
+                            ui.label(s);
+                        }
+                    }
+                }
+                Dialog::Commands => {
+                    ui.heading("Commands");
+                    for (_, _, label, id) in MODES {
+                        if ui.button(label).clicked() {
+                            self.shell.queued = Some(id);
+                            ui.close();
+                        }
+                    }
+                }
+                Dialog::None => {}
+            }
+            if ui.button("Close").clicked() {
+                ui.close();
+            }
+        });
+        if response.should_close() {
+            self.shell.dialog = Dialog::None;
+        }
+    }
+
+    pub(super) fn workspace(&mut self, ui: &mut Ui, current: &egui_wgpu::RenderState) {
+        let screen = ui.available_rect_before_wrap();
+        let width = screen.width();
+        let narrow = width < 960.;
+        let (busy, report) = self.imports(ui);
+        self.shell.busy = busy;
+        if busy {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        } else if let Some(path) = self.pending.pop_front() {
+            self.open_path(ui, path);
+            self.shell.busy = self
+                .load
+                .as_ref()
+                .is_some_and(|l| l.progress().result.is_none());
+        }
+        self.collect_scene();
+        let loaded = self.populated();
+        if !loaded {
+            self.shell.chrome = Chrome::default();
+            self.shell.mode = Mode::Inspect;
+            self.shell.playing = false;
+            self.selecting = false;
+        }
+        if !narrow {
+            self.shell.chrome.layout.overlay = None;
+        }
+        if !ui.memory(|m| m.top_modal_layer().is_some())
+            && let Some(id) = self.shell.queued.take()
+        {
+            self.invoke_shell(id);
+        }
+        chrome::bar(ui, true, |ui| self.top(ui, width));
+        chrome::bar(ui, false, |ui| self.bottom(ui, width));
+        let (layout, fraction) = self.shell.chrome.reveal(ui);
+        if loaded && !narrow && fraction > 0. {
+            for side in [Side::Left, Side::Right] {
+                let index = side as usize;
+                if layout.collapsed[index] {
+                    continue;
+                }
+                let mut preference = layout.widths[index];
+                chrome::dock(ui, side, width, &mut preference, fraction, |ui| {
+                    self.sidebar(ui, side)
+                });
+                self.shell.chrome.layout.widths[index] = preference;
+            }
+        }
+        if loaded && layout.tray.open && fraction > 0. && ui.available_height() > 40. {
+            let mut height = layout.tray.height;
+            chrome::drawer(ui, screen, &mut height, fraction, |ui| {
+                self.tray(ui, layout.tray.tab, report.as_ref())
+            });
+            self.shell.chrome.layout.tray.height = height;
+        }
+        if self.shell.playing && ui.ctx().current_pass_index() == 0 {
+            self.shell.playhead += f64::from(ui.input(|i| i.stable_dt)) * 30.;
+            ui.ctx().request_repaint();
+        }
+        let center = ui.available_rect_before_wrap();
+        self.shell.center = Some(center);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::CANVAS))
+            .show(ui, |ui| {
+                if !loaded {
+                    ui.heading("Drop a 3DGS PLY, SOG, photo folder, or video");
+                    if let Some((detail, status)) = &report {
+                        ui.label(status.clone());
+                        ui.monospace(detail);
+                    }
+                    if let Some(error) = &self.error {
+                        ui.colored_label(theme::DANGER, error);
+                    }
+                }
+                self.draw_view(ui, current, false);
+            });
+        self.shell.overlay = self
+            .shell
+            .chrome
+            .layout
+            .overlay
+            .map(|side| chrome::overlay(ui, center, side, |ui| self.sidebar(ui, side)));
+        self.dialogs(ui);
+        self.sync_shell();
+    }
+}
+
+// The standalone legacy Metal binary also imports app.rs without a
+// libtest harness. Keep the offscreen fixture local to this test.
+#[cfg(target_os = "macos")]
+#[test]
+fn fixed_layout_mode_shell_metal() {
+    #[path = "shell/tests.rs"]
+    mod tests;
+    // Gpu::register pins one owner for the process lifetime. The scoped
+    // desktop test owns a different device in the parent libtest process.
+    if std::env::var_os("PENSIEVE_SHELL_METAL_CHILD").is_some() {
+        tests::exercise();
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::shell::fixed_layout_mode_shell_metal",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PENSIEVE_SHELL_METAL_CHILD", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    println!("{stdout}");
+    eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+    assert!(result.status.success() && stdout.contains("SHELL METAL Existing"));
+}

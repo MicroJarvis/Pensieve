@@ -26,6 +26,8 @@ mod existing;
 mod macos;
 #[path = "photos.rs"]
 mod photos;
+#[path = "shell.rs"]
+mod shell;
 #[path = "training.rs"]
 mod training;
 pub(crate) use existing::setup;
@@ -100,6 +102,7 @@ pub(crate) fn launch<A: eframe::App + 'static>(
         owner.record("eframe RenderState Existing");
         eprintln!("eframe format={:?}", state.target_format);
         let renderer = state.renderer.clone();
+        pensieve_ui::apply_darkroom_theme(&cc.egui_ctx);
         let studio = Studio::new(owner.clone(), renderer.clone())?;
         let native = Native::new(owner, renderer, wrap(studio));
         #[cfg(target_os = "macos")]
@@ -127,6 +130,7 @@ pub(crate) struct Studio {
     guides: bool,
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
+    shell: shell::Shell,
     compact_scene: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
@@ -185,6 +189,7 @@ impl Studio {
             guides: false,
             selecting: false,
             selections: Default::default(),
+            shell: Default::default(),
             compact_scene: false,
             actions: None,
             project: std::env::args_os()
@@ -232,7 +237,7 @@ impl Studio {
         }
     }
 
-    fn import_ui(&mut self, ui: &mut egui::Ui) {
+    fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {
         let progress = self.load.as_ref().map(Load::progress);
         // Drain raw events once, even on an egui discard/re-layout pass.
         for file in ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)) {
@@ -244,13 +249,10 @@ impl Studio {
             }
         }
         let busy = progress.as_ref().is_some_and(|p| p.result.is_none());
-        if let Some(p) = &progress {
-            ui.add(
-                egui::Label::new(format!(
-                    "{:?}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
-                    p.stage, p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
-                ))
-                .truncate(),
+        let report = progress.as_ref().map(|p| {
+            let detail = format!(
+                "{:?}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
+                p.stage, p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
             );
             let file = self
                 .path
@@ -279,6 +281,15 @@ impl Studio {
                 Err(error) => egui::RichText::new(format!("{file} — {error}"))
                     .color(ui.visuals().error_fg_color),
             };
+            (detail, text)
+        });
+        (busy, report)
+    }
+
+    fn import_ui(&mut self, ui: &mut egui::Ui) {
+        let (busy, report) = self.imports(ui);
+        if let Some((detail, text)) = report {
+            ui.add(egui::Label::new(detail).truncate());
             ui.add(egui::Label::new(text).truncate());
         }
         if let Some(error) = &self.error {
@@ -364,61 +375,61 @@ impl Studio {
                     && !ui.ctx().egui_wants_keyboard_input()
                     && ui.input(|i| i.key_pressed(egui::Key::R))));
         if let Some(path) = dropped.or_else(|| self.path.clone().filter(|_| reopen)) {
-            match classify_drop(&path) {
-                DropTarget::TrainingWorkspace => {
-                    self.error = None;
-                    let mut photos = photos::Workspace::default();
-                    photos.drop_path(&path);
-                    self.photos = Some(photos);
-                    ui.ctx().request_repaint();
-                }
-                DropTarget::Unsupported => {
-                    self.error = Some(unsupported_drop_message(&path));
-                    ui.ctx().request_repaint();
-                }
-                DropTarget::Sog => {
-                    self.path = Some(path.clone());
-                    let load = Load::start_sog(
-                        self.assets.clone(),
-                        AssetId(self.next),
-                        path,
-                        self.interval,
-                    );
-                    match load {
-                        Ok(load) => {
-                            self.next += 1;
-                            self.load = Some(load);
-                            self.error = None;
-                        }
-                        Err(e) => {
-                            self.load = None;
-                            self.error = Some(e.to_string());
-                        }
+            self.open_path(ui, path);
+        }
+    }
+
+    fn open_path(&mut self, ui: &mut egui::Ui, path: PathBuf) {
+        match classify_drop(&path) {
+            DropTarget::TrainingWorkspace => {
+                self.error = None;
+                let mut photos = photos::Workspace::default();
+                photos.drop_path(&path);
+                self.photos = Some(photos);
+                ui.ctx().request_repaint();
+            }
+            DropTarget::Unsupported => {
+                self.error = Some(unsupported_drop_message(&path));
+                ui.ctx().request_repaint();
+            }
+            DropTarget::Sog => {
+                self.path = Some(path.clone());
+                let load =
+                    Load::start_sog(self.assets.clone(), AssetId(self.next), path, self.interval);
+                match load {
+                    Ok(load) => {
+                        self.next += 1;
+                        self.load = Some(load);
+                        self.error = None;
                     }
-                    ui.ctx().request_repaint();
-                }
-                DropTarget::Ply => {
-                    self.path = Some(path.clone());
-                    let load = Load::start(
-                        self.assets.clone(),
-                        AssetId(self.next),
-                        path,
-                        BrushPly,
-                        self.interval,
-                    );
-                    match load {
-                        Ok(load) => {
-                            self.next += 1;
-                            self.load = Some(load);
-                            self.error = None;
-                        }
-                        Err(e) => {
-                            self.load = None;
-                            self.error = Some(e.to_string());
-                        }
+                    Err(e) => {
+                        self.load = None;
+                        self.error = Some(e.to_string());
                     }
-                    ui.ctx().request_repaint();
                 }
+                ui.ctx().request_repaint();
+            }
+            DropTarget::Ply => {
+                self.path = Some(path.clone());
+                let load = Load::start(
+                    self.assets.clone(),
+                    AssetId(self.next),
+                    path,
+                    BrushPly,
+                    self.interval,
+                );
+                match load {
+                    Ok(load) => {
+                        self.next += 1;
+                        self.load = Some(load);
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.load = None;
+                        self.error = Some(e.to_string());
+                    }
+                }
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -510,6 +521,7 @@ impl<A: eframe::App> eframe::App for Native<A> {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.guard_docks(ctx, input);
         if let Some(dispatch) = &mut self.input {
             let covered = self.actions.is_some()
                 || self.editor.is_some()
@@ -520,13 +532,20 @@ impl eframe::App for Studio {
             if covered {
                 dispatch.suspend();
             } else {
-                dispatch.sync_scene(&self.viewer, self.selecting, self.load.is_some());
+                dispatch.sync_scene(
+                    &self.viewer,
+                    self.selecting,
+                    self.load
+                        .as_ref()
+                        .is_some_and(|l| l.progress().result.is_none()),
+                );
                 dispatch.raw_input_hook(ctx, input);
                 if dispatch.cancel_load()
                     && let Some(load) = &self.load
                 {
                     load.cancel();
                 }
+                self.dispatch_shell();
                 return;
             }
         }
@@ -635,6 +654,21 @@ impl eframe::App for Studio {
             }
             return;
         }
+        if self.input.is_some() && !self.shell.diagnostic {
+            self.workspace(ui, current);
+        } else {
+            self.diagnostics(ui, current);
+        }
+    }
+}
+
+impl Studio {
+    // The original inspector remains accessible via Developer. Embedders
+    // without a scoped dispatcher also use its native camera bindings.
+    fn diagnostics(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState) {
+        if self.input.is_some() && ui.button("Back to Studio").clicked() {
+            self.shell.diagnostic = false;
+        }
         self.import_ui(ui);
         if self.assets_open {
             egui::Window::new("Scene assets")
@@ -647,6 +681,11 @@ impl eframe::App for Studio {
                         .show(ui, &mut self.viewer, &self.brush, &mut self.next);
                 });
         }
+        self.collect_scene();
+        self.draw_view(ui, current, true);
+    }
+
+    fn collect_scene(&mut self) {
         self.selections.retain(|id, _| {
             self.viewer
                 .gpu()
@@ -656,9 +695,13 @@ impl eframe::App for Studio {
         if let Err(e) = self.viewer.collect() {
             self.error = Some(e.to_string());
         }
+    }
+
+    fn draw_view(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState, diagnostic: bool) {
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
-            let compact = ui.available_width() < 720.;
-            ui.horizontal(|ui| {
+            if diagnostic {
+                let compact = ui.available_width() < 720.;
+                ui.horizontal(|ui| {
                 if compact {
                     ui.toggle_value(&mut self.compact_scene, "Scene");
                 }
@@ -683,17 +726,18 @@ impl eframe::App for Studio {
                     self.guides = !self.guides;
                 }
             });
-            if let Err(error) =
-                pensieve_ui::scene_panels(ui, &mut self.viewer, &mut self.compact_scene)
-            {
-                self.error = Some(error);
+                if let Err(error) =
+                    pensieve_ui::scene_panels(ui, &mut self.viewer, &mut self.compact_scene)
+                {
+                    self.error = Some(error);
+                }
             }
             let node = self.viewer.preview().expect("visible preview");
             let editing = self
                 .viewer
                 .request([1, 1])
                 .and_then(|r| r.asset())
-                .filter(|_| self.selecting);
+                .filter(|_| self.selecting && (diagnostic || !self.shell.covered()));
             if editing != self.active {
                 self.suspend_selection();
             }
@@ -714,11 +758,17 @@ impl eframe::App for Studio {
                         }
                     }
                 }
-                self.selections.get_mut(&asset).unwrap().controls(ui, node);
+                if diagnostic {
+                    self.selections.get_mut(&asset).unwrap().controls(ui, node);
+                }
             }
             let ppp = ui.ctx().pixels_per_point();
             let rect = ui.available_rect_before_wrap();
             let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
+            if size.contains(&0) {
+                self.viewport.suspend();
+                return;
+            }
             let local_tool =
                 editing.is_some_and(|asset| !self.selections[&asset].uses_scene_click());
             let Some(request) = (if local_tool {
@@ -740,9 +790,15 @@ impl eframe::App for Studio {
             );
             let rect =
                 egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
-            let navigation_asset = request
-                .asset()
-                .or_else(|| request.instances()?.first().map(|i| i.asset));
+            // Switching between a composite view and a local selection tool
+            // must not silently change the camera owner to the first instance.
+            let navigation_asset = if diagnostic {
+                request
+                    .asset()
+                    .or_else(|| request.instances()?.first().map(|i| i.asset))
+            } else {
+                self.viewer.target(node).ok().map(|t| t.expected.asset)
+            };
             let request = if let Some(asset) = navigation_asset {
                 if self.active.replace(asset) != Some(asset) {
                     self.controls.reset_view();
@@ -751,7 +807,12 @@ impl eframe::App for Studio {
                     }
                 }
                 request.with_navigation(if let Some(dispatch) = &mut self.input {
-                    dispatch.viewport(ui.ctx(), rect)
+                    if self.shell.covered() && !diagnostic {
+                        dispatch.suspend();
+                        dispatch.camera()
+                    } else {
+                        dispatch.viewport(ui.ctx(), rect)
+                    }
                 } else if editing.is_some() {
                     self.controls.update_selecting(ui.ctx(), rect)
                 } else {
