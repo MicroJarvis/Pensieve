@@ -1,6 +1,14 @@
 //! Versioned .pensieve directories. See docs/project-format.md for the disk contract.
 //! A Project owns the exclusive writer lock until dropped. Opening never migrates.
 
+mod datasets;
+mod records;
+mod runs;
+pub use datasets::{
+    Dataset, DatasetIndex, FileReference, ImageReference, MediaKind, MediaProblem, MissingMedia,
+    Sampling,
+};
+pub use runs::{Evaluation, Metric, Run, RunConfig};
 mod index;
 mod storage;
 

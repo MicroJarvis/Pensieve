@@ -112,18 +112,20 @@ pub enum ScalePolicy {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reconstruction(Manifest);
 
-impl Reconstruction {
-    /// For formats that also store the point at each image keypoint. Both
-    /// dimensions follow manifest order. None denotes an unmatched keypoint.
-    /// Only discard those redundant links after proving exact agreement.
-    pub fn new_with_point_links(
-        input: Manifest,
-        mut links: Vec<Vec<Option<PointId>>>,
-        root: &Path,
+impl Manifest {
+    /// Validate both directions of a sparse graph even when media are offline.
+    /// This does not admit the manifest for use as a Reconstruction.
+    pub fn validate_linked_graph(
+        &self,
+        links: Vec<Vec<Option<PointId>>>,
         policy: ScalePolicy,
-    ) -> Result<Self, Diagnostic> {
-        let model = Self::new(input, root, policy)?;
-        let images = &model.0.images;
+    ) -> Result<(), Diagnostic> {
+        self.validate_graph(policy)?;
+        self.check_links(links)
+    }
+
+    fn check_links(&self, mut links: Vec<Vec<Option<PointId>>>) -> Result<(), Diagnostic> {
+        let images = &self.images;
         if links.len() != images.len() {
             return Err(Diagnostic::new("images", Code::PointLinkMismatch));
         }
@@ -144,7 +146,7 @@ impl Reconstruction {
             )
         };
         // Validation above guarantees unique observations and valid indices.
-        for point in &model.0.points {
+        for point in &self.points {
             for obs in &point.observations {
                 let i = indices[&obs.image_id];
                 let k = obs.keypoint_index as usize;
@@ -158,6 +160,22 @@ impl Reconstruction {
                 return Err(mismatch(i, k));
             }
         }
+        Ok(())
+    }
+}
+
+impl Reconstruction {
+    /// For formats that also store the point at each image keypoint. Both
+    /// dimensions follow manifest order. None denotes an unmatched keypoint.
+    /// Only discard those redundant links after proving exact agreement.
+    pub fn new_with_point_links(
+        input: Manifest,
+        links: Vec<Vec<Option<PointId>>>,
+        root: &Path,
+        policy: ScalePolicy,
+    ) -> Result<Self, Diagnostic> {
+        let model = Self::new(input, root, policy)?;
+        model.0.check_links(links)?;
         Ok(model)
     }
 

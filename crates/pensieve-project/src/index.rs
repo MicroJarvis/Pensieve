@@ -41,8 +41,8 @@ fn invalid_json(_: serde_json::Error) -> ProjectError {
     ProjectError::Invalid("invalid project.json")
 }
 
-fn sqlite(error: rusqlite::Error) -> ProjectError {
-    ProjectError::Io(std::io::Error::other(format!("project.db: {error}")))
+pub(super) fn sqlite(error: rusqlite::Error) -> ProjectError {
+    ProjectError::Io(std::io::Error::other(format!("SQLite: {error}")))
 }
 
 // The format specifies a small, closed DDL grammar. Compare its tokens, not
@@ -80,19 +80,10 @@ fn check_schema(conn: &Connection, version: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn read(root: &Path) -> Result<Metadata> {
-    let manifest = root.join(JSON);
-    let db = root.join(DB);
-    if !manifest.symlink_metadata()?.is_file() {
-        return Err(ProjectError::Invalid("expected regular project.json"));
-    }
-    let bytes = fs::read(manifest)?;
-    let json = serde_json::from_slice::<Header>(&bytes)
-        .map_err(invalid_json)?
-        .format_version;
-    supported(json)?;
+pub(super) fn standalone(root: &Path, name: &str) -> Result<Connection> {
+    let db = root.join(name);
     if !db.symlink_metadata()?.is_file() {
-        return Err(ProjectError::Invalid("expected regular project.db"));
+        return Err(ProjectError::Invalid("expected regular SQLite file"));
     }
     // Even a read-only SQLite connection can create WAL sidecars. Require a
     // standalone rollback-mode file before opening it, including on refusal.
@@ -101,14 +92,35 @@ pub(super) fn read(root: &Path) -> Result<Metadata> {
     if &header[..16] != b"SQLite format 3\0" || header[18..] != [1, 1] {
         return Err(ProjectError::Invalid("expected standalone SQLite index"));
     }
-    for sidecar in ["project.db-wal", "project.db-shm", "project.db-journal"] {
-        match root.join(sidecar).symlink_metadata() {
+    for sidecar in ["-wal", "-shm", "-journal"] {
+        match root.join(format!("{name}{sidecar}")).symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
             Ok(_) => return Err(ProjectError::Invalid("unexpected SQLite sidecar")),
         }
     }
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sqlite)?;
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(sqlite)?;
+    if check != "ok" {
+        return Err(ProjectError::Invalid("SQLite integrity check failed"));
+    }
+    Ok(conn)
+}
+
+pub(super) fn read(root: &Path) -> Result<Metadata> {
+    let manifest = root.join(JSON);
+
+    if !manifest.symlink_metadata()?.is_file() {
+        return Err(ProjectError::Invalid("expected regular project.json"));
+    }
+    let bytes = fs::read(manifest)?;
+    let json = serde_json::from_slice::<Header>(&bytes)
+        .map_err(invalid_json)?
+        .format_version;
+    supported(json)?;
+    let conn = standalone(root, DB)?;
     let database: u64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(sqlite)?;
@@ -134,12 +146,6 @@ pub(super) fn read(root: &Path) -> Result<Metadata> {
         }
     }
     check_schema(&conn, json)?;
-    let check: String = conn
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .map_err(sqlite)?;
-    if check != "ok" {
-        return Err(ProjectError::Invalid("SQLite integrity check failed"));
-    }
     let mut statement = conn.prepare("SELECT * FROM project").map_err(sqlite)?;
     let columns = ["singleton", "project_id", "name", "revision"];
     if statement.column_names() != columns[..if json == 1 { 3 } else { 4 }] {

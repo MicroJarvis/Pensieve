@@ -54,3 +54,38 @@ v1 的两个版本标记均为 1，JSON 和表均无 revision，其余列同上�
 仅在本机 aarch64-apple-darwin 验证。需要本地文件系统支持目录锁、同步和原子交换。需要可读的祖先目录，每层常驻一个描述符，打开时遍历后代目录。锁只约束使用同一协议的写者，外部程序直接移动目录或改写内容不受此锁保护。Linux 使用相同 rustix 接口，未实机验证，其他平台拒绝操作。复制保证工程目录结构和普通文件内容，未承诺 ACL、扩展属性或链接拓扑。迁移峰值可能需要额外两份工程容量，普通元数据编辑也会复制整树。此步骤未实现 P4-E3 的增量代次、回收、掉电实测或跨网络存储恢复。
 
 使用已缓存的 [SQLite 依赖](dependencies.md) 与系统 SQLite 开发库。无需 SQLite 命令行。执行 `cargo test --locked --offline -p pensieve-project -- --nocapture` 可复验空工程、真实库行值、迁移、备份失败、提交后注入失败、重试与恢复、未知版本、目录切换前后多线程及独立进程竞争。夹具只含自建文本和字节，子进程仅运行本包锁探针。
+
+## P4-E2-S2 数据集与运行记录（#168）
+
+v2 沿用上述根索引。目录名就是记录索引，根修订号仍由工程元数据编辑维护。调用
+`Project::open` 后按需使用 `dataset_ids()`、`run_ids()` 枚举和
+`dataset(id)`、`run(id)` 分别加载。空工程无需创建任何附加文件。ID 是 1 至
+255 字节的 ASCII 字母、数字、连字符或下划线。磁盘 ID 必须与记录一致。
+
+- `save_dataset(id, &model, root, sampling)` 接受 P2 的 `Reconstruction`。
+  `datasets/<id>/` 保存 [COLMAP 3.11 三表](colmap-import.md)和 `dataset.json`。
+  三表保留原始精度、观测顺序和未匹配标记。写入图像名时只剥离一个
+  `images/` 前缀。索引保存三表摘要、来源、原始尺度、帧序、图像缩放、
+  训练与验证集、按训练样本序号排列的训练图像 ID、外部根绝对路径及每张
+  图像和可选 Mask 的相对路径与 SHA-256。拆分完整且互斥，映射是训练集的排列。
+- `missing_media()` 逐项返回数据集、ImageId、图像或 Mask、完整路径和原因。
+  离线时仍可读 `Dataset::manifest()`。调用
+  `reconnect_dataset(id, new_root, renamed)` 可将整组文件迁往新根；
+  空映射保留相对路径，改名项用 `(ImageId, MediaKind)` 指定新相对路径。
+  重连只调整外部定位，保留原始 COLMAP 名称。所有候选都须在根内且逐字节匹配。
+  `Dataset::reconstruction()` 再核验指纹、尺寸、解码和 Mask 类型。
+  调用方负责授权，并保证外部文件在检查和使用期间稳定。
+- `save_run(&run)` 在 `training/runs/<id>/` 一次保存完整快照。`config.json`
+  记录数据集、尺度、分辨率、采样映射、初始样本、最大步号、六种学习率、
+  分支和可选父 Run。父记录须存在，禁止循环和改写既有 Run 的来源。
+  被引用的数据集调整来源或拆分需使用新 ID，媒体迁移可直接重连。
+  `metrics.db` 的 snapshot 表绑定配置文件 SHA-256，metrics 和 evaluations
+  各自按步号递增，允许跳步和跨表同一步。训练从 1 计数，评估可含第 0 步。
+  实数采用 SQLite REAL，要求有限。点数不超过有符号 64 位上限，时间戳为非负毫秒。
+- 写入沿用工程排他锁，在同级暂存目录准备目标记录，保留记录内其他普通文件。
+  事务提交、关闭、同步和重读比对后原子发布。首次连同 runs 目录发布。
+  其他记录不复制。失败时按上文区分发布前拒收和 PublishedSyncFailed。
+  只保证单条记录原子性。文件摘要用于检测误配，不提供防伪签名。
+
+在 macOS 上用 `RUST_TEST_THREADS=1 cargo test -p pensieve-project --test datasets_runs_io --offline --locked -- --nocapture`
+复验。测试使用系统 lsof 检查夹具文件描述符释放。
