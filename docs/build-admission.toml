@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "b0556cc03fdeee163c17b97a82887a9b97f95825d59c1beba286229f44fb5c08"
-inputs_sha256 = "bd1c4b9d91662b664468e60b8f83c302dad57776ce8ed8831217aa306a664f8d"
+inputs_sha256 = "586f09f73a258f280f8925a0d5f77b72cdfca416054d4d4297f4b577bc70576c"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]

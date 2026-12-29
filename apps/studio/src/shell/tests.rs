@@ -1,0 +1,798 @@
+//! Offscreen Metal. Only the composited destination is readable.
+use super::super::{Native, setup};
+use super::*;
+use eframe::{App, wgpu::*};
+use egui::{Id, Modifiers, PointerButton, Pos2, pos2, vec2};
+use pensieve_gpu::{Handles, Source};
+use pensieve_studio::input::{Owner, Text};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Debug)]
+struct File(PathBuf);
+impl egui::DroppedFile for File {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        panic!("unexpected UI read")
+    }
+}
+
+fn fixture(root: &Path) -> Arc<File> {
+    let path = root.join("shell.ply");
+    let mut header = "ply\nformat binary_little_endian 1.0\nelement vertex 1\n".to_owned();
+    for field in
+        "x y z rot_0 rot_1 rot_2 rot_3 scale_0 scale_1 scale_2 opacity f_dc_0 f_dc_1 f_dc_2"
+            .split_whitespace()
+    {
+        header.push_str(&format!("property float {field}\n"));
+    }
+    let mut data = (header + "end_header\n").into_bytes();
+    for value in [0f32, 0., 0., 1., 0., 0., 0., -2., -2., -2., 1., 1., 0., 0.] {
+        data.extend(value.to_le_bytes());
+    }
+    std::fs::write(&path, data).unwrap();
+    Arc::new(File(path))
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+struct Desktop {
+    ctx: egui::Context,
+    native: Native<Studio>,
+    frame: eframe::Frame,
+    size: egui::Vec2,
+    dpi: f32,
+    zoom: f32,
+    labels: Vec<(String, Pos2)>,
+    drop: Option<Arc<File>>,
+    target: Option<Texture>,
+}
+
+impl Desktop {
+    fn new(h: Handles) -> Self {
+        let config = egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup(&h),
+            ..Default::default()
+        };
+        let egui_wgpu::WgpuSetup::Existing(source) = &config.wgpu_setup else {
+            panic!("expected Existing")
+        };
+        assert_eq!(
+            (
+                &source.instance,
+                &source.adapter,
+                &source.device,
+                &source.queue
+            ),
+            (h.instance(), h.adapter(), h.device(), h.queue())
+        );
+        let state = pollster::block_on(egui_wgpu::RenderState::create(
+            &config,
+            h.instance(),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
+        assert_eq!((&state.device, &state.queue), (h.device(), h.queue()));
+        assert_eq!(pensieve_gpu::VIEWPORT_FORMAT, TextureFormat::Rgba8Unorm);
+        let mut studio = Studio::new(h.clone(), state.renderer.clone()).unwrap();
+        h.verify(studio.viewer.gpu().handles()).unwrap();
+        studio.input = Some(Default::default());
+        let native = Native::new(h, state.renderer.clone(), studio);
+        let mut frame = eframe::Frame::_new_kittest();
+        frame.wgpu_render_state = Some(state);
+        let ctx = egui::Context::default();
+        pensieve_ui::apply_darkroom_theme(&ctx);
+        Self {
+            ctx,
+            native,
+            frame,
+            size: vec2(960., 640.),
+            dpi: 1.,
+            zoom:1.,
+            labels: vec![],
+            drop: None,
+            target: None,
+        }
+    }
+    fn draw(&mut self, events: Vec<Event>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.ctx.cumulative_frame_nr() as f64 * 0.16),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(self.dpi/self.zoom);
+        if let Some(file) = self.drop.take() {
+            input.dropped_files.push(file);
+        }
+        self.native.raw_input_hook(&self.ctx, &mut input);
+        let mut output = self
+            .ctx
+            .run_ui(input, |ui| self.native.ui(ui, &mut self.frame));
+        assert_eq!(output.pixels_per_point, self.dpi);
+        self.labels = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if s.clip_rect.contains(t.visual_bounding_rect().center()) => {
+                    Some((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let h = &self.native.app.owner;
+        let state = self.frame.wgpu_render_state().unwrap();
+        let device = h.device();
+        let queue = h.queue();
+        let size = [self.size.x * self.dpi, self.size.y * self.dpi].map(|v| v as u32);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: size,
+            pixels_per_point: self.dpi,
+        };
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|t| [t.width(), t.height()] != size)
+        {
+            self.target = Some(device.create_texture(&TextureDescriptor {
+                label: Some("shell composite"),
+                size: Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: state.target_format,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+        }
+        let view = self
+            .target
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let mut renderer = state.renderer.write();
+        if let Some((rect, ..)) = self.native.app.sampled {
+            let mut images = 0;
+            for job in &jobs {
+                if let egui::epaint::Primitive::Mesh(m) = &job.primitive
+                    && matches!(m.texture_id, egui::TextureId::User(_))
+                {
+                    assert!(renderer.texture(&m.texture_id).unwrap().texture.is_none());
+                    assert_eq!(m.calc_bounds(), rect);
+                    assert!(job.clip_rect.contains_rect(rect));
+                    images += 1;
+                }
+            }
+            assert_eq!(images, 1);
+            assert_eq!(
+                self.native.app.sampled_request.as_ref().unwrap().size(),
+                [rect.width() * self.dpi, rect.height() * self.dpi].map(|x| x as u32)
+            );
+        }
+        for (id, deltas) in output.textures_delta.set.drain() {
+            for delta in deltas {
+                renderer.update_texture(device, queue, id, &delta);
+            }
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut commands = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+        let mut pass = encoder
+            .begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.render(&mut pass, &jobs, &screen);
+        drop(pass);
+        drop(renderer);
+        commands.push(encoder.finish());
+        let index = queue.submit(commands);
+        h.wait(Some(index)).unwrap();
+        for id in output.textures_delta.free.drain() {
+            state.renderer.write().free_texture(&id);
+        }
+    }
+
+    fn snapshot(&self, name: &str) {
+        let Some(root) = std::env::var_os("PENSIEVE_SHELL_CAPTURE") else {
+            return;
+        };
+        let target = self.target.as_ref().unwrap();
+        let h = &self.native.app.owner;
+        let pitch = (target.width() * 4).next_multiple_of(256);
+        let buffer = h.device().create_buffer(&BufferDescriptor {
+            label: Some("composite only"),
+            size: u64::from(pitch) * u64::from(target.height()),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = h.device().create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        let index = h.queue().submit([encoder.finish()]);
+        buffer.map_async(MapMode::Read, .., |r| r.unwrap());
+        h.wait(Some(index)).unwrap();
+        let data = buffer.get_mapped_range(..).unwrap();
+        let mut ppm = format!("P6\n{} {}\n255\n", target.width(), target.height()).into_bytes();
+        let red = match target.format() {
+            TextureFormat::Bgra8Unorm => 2,
+            TextureFormat::Rgba8Unorm => 0,
+            f => panic!("{f:?}"),
+        };
+        for row in data.chunks_exact(pitch as usize) {
+            for px in row.as_chunks::<4>().0.iter().take(target.width() as usize) {
+                ppm.extend([px[red], px[1], px[2 - red]]);
+            }
+        }
+        std::fs::write(
+            PathBuf::from(root).join(format!("{}-{}x-{name}.ppm", self.size.x, self.dpi)),
+            ppm,
+        )
+        .unwrap();
+    }
+    fn sample(&mut self) -> Rect {
+        for _ in 0..12 {
+            self.draw(vec![]);
+            if let Some((rect, ..)) = self.native.app.sampled {
+                return rect;
+            }
+        }
+        panic!("no model sample {:?}", self.labels);
+    }
+    fn label(&self, s: &str) -> Pos2 {
+        self.labels
+            .iter()
+            .find(|(name, _)| name == s)
+            .unwrap_or_else(|| panic!("missing {s} in {:?}", self.labels))
+            .1
+    }
+    fn click(&mut self, p: Pos2) {
+        self.draw(vec![
+            Event::PointerMoved(p),
+            button(p, true),
+            button(p, false),
+        ]);
+    }
+    fn press(&mut self, key: Key, primary: bool) {
+        let modifiers = Modifiers {
+            command: primary,
+            ..Default::default()
+        };
+        self.draw(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    modifiers,
+                    repeat: false,
+                })
+                .to_vec(),
+        );
+    }
+    fn tool(&mut self, label: &str) {
+        let rect = self
+            .ctx
+            .read_response(Id::new(("studio.tool", label)))
+            .unwrap()
+            .rect;
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, self.size).contains_rect(rect),
+            "{label} {rect:?}"
+        );
+        self.click(rect.center());
+    }
+    fn drag(&mut self, p: Pos2, q: Pos2) {
+        self.draw(vec![Event::PointerMoved(p)]);
+        self.draw(vec![button(p, true)]);
+        self.draw(vec![Event::PointerMoved(q)]);
+        self.draw(vec![button(q, false)]);
+    }
+    fn shell(&self) -> &Shell {
+        &self.native.app.shell
+    }
+    fn panel(&self, id: Id) -> Rect {
+        egui::containers::panel::PanelState::load(&self.ctx, id)
+            .unwrap()
+            .outer_rect
+    }
+    fn measure(&mut self, name: &str) {
+        let rect = self.sample();
+        let screen = Rect::from_min_size(Pos2::ZERO, self.size);
+        let top = self.panel(Id::new("studio.top"));
+        let bottom = self.panel(Id::new("studio.status"));
+        let dock = |side: Option<usize>| self.panel(Id::new(("studio.dock", side)));
+        let left = (rect.left() > 0.).then(|| dock(Some(0)));
+        let right = (rect.right() < self.size.x).then(|| dock(Some(1)));
+        let tray = (rect.bottom() < bottom.top()).then(|| dock(None));
+        let overlay = self.shell().overlay;
+        assert_eq!(top.height(), 40.);
+        assert_eq!(bottom.height(), 28.);
+        let mut regions = vec![top, bottom, rect];
+        regions.extend([left, right, tray].into_iter().flatten());
+        for (i, r) in regions.iter().enumerate() {
+            assert!(r.is_positive() && screen.contains_rect(*r), "{regions:?}");
+            for other in &regions[..i] {
+                assert!(!r.intersect(*other).is_positive(), "{regions:?}");
+            }
+        }
+        assert_eq!(regions.iter().map(Rect::area).sum::<f32>(), screen.area());
+        let occlusion = overlay.map_or(0., |o| {
+            assert!(rect.contains_rect(o));
+            o.area()
+        });
+        let net = rect.area() - occlusion;
+        assert!(net > 0.);
+        println!(
+            "AREA {}x{} @{} {name} top={top:?} bottom={bottom:?} left={left:?} right={right:?} drawer={tray:?} viewport={rect:?} overlay={overlay:?} subtract={occlusion} net={net}/{} ratio={:.5}%",
+            self.size.x,
+            self.size.y,
+            self.dpi,
+            screen.area(),
+            net * 100. / screen.area()
+        );
+        self.snapshot(name);
+    }
+
+    fn empty(&mut self) {
+        self.draw(vec![]);
+        self.draw(vec![]);
+        for (i, key) in [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Tab,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.press(key, false);
+            assert!(matches!(
+                self.native.app.input.as_ref().unwrap().deliveries[0].action,
+                Some(Action::Disabled(..))
+            ));
+            if i < 5 {
+                self.native.app.invoke_shell(MODES[i].3);
+            }
+            assert_eq!(self.shell().mode, Mode::Inspect);
+            assert_eq!(
+                self.native.app.input.as_ref().unwrap().context.mode,
+                Mode::Inspect
+            );
+            assert!(!self.shell().chrome.focused());
+        }
+        self.click(self.label("Train"));
+        assert_eq!(self.shell().mode, Mode::Inspect);
+        self.click(self.label("Pensieve"));
+        self.draw(vec![]);
+        self.draw(vec![]);
+        for name in [
+            "Project",
+            "Project actions",
+            "Import model",
+            "Inspect reconstruction",
+            "Train photos / video",
+            "Edit Run",
+            "Replay Edit Script",
+            "Training",
+            "Scene diagnostics",
+        ] {
+            self.label(name);
+        }
+        self.click(self.label("Training"));
+        self.draw(vec![]);
+        self.label("Configured");
+        self.label("Start");
+        assert!(self.native.app.training.is_some());
+        assert_eq!(self.shell().mode, Mode::Inspect);
+        assert!(self.native.app.sampled_training.is_none());
+        self.click(self.label("Close"));
+        assert!(self.native.app.training.is_none());
+        println!(
+            "EMPTY disabled=1,2,3,4,5,Tab commands=5 Train button=disabled menu=Configured start=false mode=Inspect"
+        );
+    }
+
+    fn entries(&mut self, root: &Path) {
+        self.size = vec2(1440., 900.);
+        for (entry, heading, back) in [
+            ("Project", "Open project", "Cancel"),
+            ("Project actions", "Project directory (.pensieve)", "Back"),
+            ("Train photos / video", "Train from photos / video", "Close"),
+            ("Inspect reconstruction", "Reconstruction", "Cancel"),
+            ("Edit Run", "Open checkpoint", "Back to viewer"),
+            (
+                "Replay Edit Script",
+                "Optional JSON script with Run, step, instance and camera",
+                "Back to viewer",
+            ),
+            ("Scene diagnostics", "Assets", "Back to Studio"),
+            ("Import model", "Path to PLY or SOG", "Close"),
+        ] {
+            self.sample();
+            self.click(self.label("Pensieve"));
+            self.draw(vec![]);
+            self.draw(vec![]);
+            self.click(self.label(entry));
+            self.draw(vec![]);
+            self.draw(vec![]);
+            self.label(heading);
+            self.click(self.label(back));
+            self.draw(vec![]);
+            self.draw(vec![]);
+            println!("ENTRY {entry} -> {heading} -> {back}");
+        }
+        self.sample();
+        self.click(self.label("History"));
+        self.draw(vec![]);
+        self.click(self.label("Project history"));
+        self.draw(vec![]);
+        self.label("Open project");
+        self.click(self.label("Cancel"));
+        self.sample();
+        self.click(self.label("Scene"));
+        self.draw(vec![]);
+        self.click(self.label("Export"));
+        self.draw(vec![]);
+        self.draw(vec![]);
+        self.press(Key::Tab, false);
+        assert!(!self.shell().chrome.focused());
+        let ply = root.join("export.ply");
+        let sog = root.join("export.sog");
+        self.native.app.save_as = ply.display().to_string();
+        self.native.app.save_sog_as = sog.display().to_string();
+        for (label, path) in [("Export PLY", ply), ("Export SOG", sog)] {
+            self.draw(vec![]);
+            self.click(self.label(label));
+            assert!(path.exists(), "{:?}", self.native.app.export_status);
+            println!("ENTRY {label} bytes={}", path.metadata().unwrap().len());
+        }
+        self.draw(vec![]);
+        self.click(self.label("Close"));
+        self.draw(vec![]);
+        self.draw(vec![]);
+        self.tool("Commands");
+        self.draw(vec![]);
+        self.draw(vec![]);
+        let pos = self
+            .labels
+            .iter()
+            .find(|(l, p)| l == "Train" && p.y > 40.)
+            .unwrap()
+            .1;
+        self.click(pos);
+        for _ in 0..4 {
+            self.draw(vec![]);
+        }
+        assert_eq!(self.shell().mode, Mode::Train);
+        self.press(Key::Num1, false);
+        println!("ENTRY history=Project palette=Train modalTab=blocked");
+    }
+
+    fn matrix(&mut self) {
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+        let selected = self.native.app.viewer.selected().unwrap();
+        let camera = self.native.app.input.as_ref().unwrap().camera();
+        assert_ne!(camera, pensieve_viewport::Navigation::default());
+        let ids = |s: &Studio| {
+            s.selections[&pensieve_core::AssetId(1)]
+                .selection()
+                .published(selected)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let confirmed = ids(&self.native.app);
+        assert_eq!(confirmed.len(), 1);
+        for (a, from) in MODES.iter().enumerate() {
+            for (b, to) in MODES.iter().enumerate() {
+                self.press(keys[a], false);
+                assert_eq!(self.shell().mode, from.0);
+                if a == 4 && !self.shell().playing {
+                    self.press(Key::Space, false);
+                }
+                assert_eq!(self.shell().playing, a == 4);
+                let frame = self.shell().playhead;
+                self.press(keys[b], false);
+                self.sample();
+                assert_eq!(self.shell().mode, to.0);
+                assert_eq!(self.shell().playing, a == 4 && b == 4);
+                if a == 4 && b != 4 {
+                    assert!(frame > 0.);
+                    assert_eq!(frame, self.shell().playhead);
+                }
+                let studio = &self.native.app;
+                assert_eq!(studio.viewer.selected(), Some(selected));
+                assert_eq!(ids(studio), confirmed);
+                assert_eq!(
+                    studio.sampled_request.as_ref().unwrap().navigation(),
+                    camera
+                );
+                assert_eq!(studio.input.as_ref().unwrap().context.mode, to.0);
+                println!(
+                    "MODE {}x{} @{} {} -> {} camera=preserved selected={confirmed:?} playing={} frame={}",
+                    self.size.x,
+                    self.size.y,
+                    self.dpi,
+                    from.2,
+                    to.2,
+                    self.shell().playing,
+                    self.shell().playhead
+                );
+            }
+        }
+        self.press(Key::Num1, false);
+    }
+
+    fn zoom_and_resize(&mut self) {
+        let rect=self.sample();
+        self.drag(rect.left_center(),rect.left_center()+vec2(48.5,0.));
+        self.drag(rect.right_center(),rect.right_center()-vec2(26.5,0.));
+        let resized=self.sample();
+        assert_eq!((resized.left(),resized.right()),(276.5,1137.5));
+        self.tool("Inspector"); self.sample();
+        let saved=self.shell().chrome.layout;
+        self.tool("Focus");
+        self.sample();
+        self.zoom=2.;
+        self.ctx.set_zoom_factor(self.zoom);
+        self.size=vec2(720.,450.);
+        self.dpi=4.;
+        self.draw(vec![]);
+        assert_eq!(self.sample(),Rect::from_min_max(pos2(0.,40.),pos2(720.,422.)));
+        self.press(Key::Tab,false);
+        self.draw(vec![]);
+        assert_eq!(self.shell().chrome.layout,saved);
+        self.zoom=1.;
+        self.ctx.set_zoom_factor(self.zoom);
+        self.size=vec2(1440.,900.);
+        self.dpi=2.;
+        self.draw(vec![]);
+        let returned=self.sample();
+        assert_eq!((returned.left(),returned.right()),(276.5,1440.));
+        self.tool("Inspector"); assert_eq!(self.sample(),resized);
+        self.size=vec2(960.,640.);
+        let rect=self.sample();
+        self.drag(rect.left_center(),pos2(520.,200.));
+        let max=self.sample();
+        assert_eq!(max.left(),307.);
+        self.drag(max.left_center(),pos2(10.,250.));
+        assert_eq!(self.sample().left(),180.);
+        println!("ZOOM 1->2->1 half-point restore={resized:?} collapsed-right={returned:?} 960 left clamp=180..307");
+    }
+
+    fn layout(&mut self) {
+        let w = self.size.x;
+        let h = self.size.y;
+        let narrow = w < 960.;
+        let (l, r) = if narrow {
+            (0., 0.)
+        } else if w < 1440. {
+            (204., 252.)
+        } else {
+            (228., 276.)
+        };
+        let rect = self.sample();
+        assert_eq!(rect, Rect::from_min_max(pos2(l, 40.), pos2(w - r, h - 28.)));
+        self.measure("default");
+        self.tool("Train");
+        assert_eq!(self.shell().mode, Mode::Train);
+        self.tool("Inspect");
+        assert_eq!(self.shell().mode, Mode::Inspect);
+        self.tool("Tasks");
+        assert!(self.shell().chrome.layout.tray.open);
+        self.tool("Timeline");
+        assert_eq!(self.shell().chrome.layout.tray.tab, Drawer::Timeline);
+        self.tool("Timeline");
+        assert!(!self.shell().chrome.layout.tray.open);
+        self.sample();
+        if narrow {
+            self.tool("Navigation");
+            self.measure("left");
+            assert_eq!(self.shell().overlay.unwrap().width(), 240.);
+            self.tool("Inspector");
+            self.measure("right");
+            assert_eq!(self.shell().overlay.unwrap().width(), 260.);
+            self.press(Key::Escape, false);
+            assert!(self.shell().overlay.is_none());
+            self.tool("Navigation");
+            self.sample();
+            self.click(rect.center());
+            assert!(self.shell().overlay.is_none());
+            self.tool("Navigation");
+            self.sample();
+        } else {
+            self.drag(rect.left_center(), rect.left_center() + vec2(22., 0.));
+            self.drag(rect.right_center(), rect.right_center() - vec2(18., 0.));
+            let adjusted = self.sample();
+            assert_eq!(adjusted.left(), l + 22.);
+            assert_eq!(adjusted.right(), w - r - 18.);
+        }
+        let filter = Id::new("studio.filter");
+        self.click(self.label("Filter scene"));
+        self.draw(vec![]);
+        assert_eq!(self.ctx.memory(|m| m.focused()), Some(filter));
+        assert!(self.ctx.text_edit_focused());
+        self.press(Key::Tab, false);
+        let d = &self.native.app.input.as_ref().unwrap().deliveries[0];
+        assert_eq!(d.owner, Owner::Text(Text::Other));
+        assert!(d.forwarded);
+        self.draw(vec![]);
+        let next = self.ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(filter, next);
+        assert!(!self.shell().chrome.focused());
+        if narrow && self.shell().overlay.is_some() {
+            self.press(Key::Escape, false);
+        }
+        self.press(Key::T, true);
+        assert_eq!(self.shell().chrome.layout.tray.tab, Drawer::Timeline);
+        self.press(Key::D, true);
+        assert_eq!(self.shell().chrome.layout.tray.tab, Drawer::Histogram);
+        assert!(self.shell().chrome.layout.tray.open);
+        self.press(Key::D, true);
+        assert!(!self.shell().chrome.layout.tray.open);
+        self.press(Key::T, true);
+        let initial = self.sample();
+        assert_eq!(
+            h - 28. - initial.bottom(),
+            if narrow {
+                150.
+            } else if w < 1440. {
+                152.
+            } else {
+                200.
+            }
+        );
+        self.drag(initial.center_bottom(), pos2(initial.center().x, 44.));
+        let max = self.sample();
+        assert_eq!(h - 28. - max.bottom(), (h * 0.42).min(320.).floor());
+        self.drag(max.center_bottom(), pos2(max.center().x, h - 30.));
+        let min = self.sample();
+        assert_eq!(h - 28. - min.bottom(), 130.);
+        self.drag(min.center_bottom(), min.center_bottom() - vec2(41., 41.));
+        let adjusted = self.sample();
+        assert_eq!(h - 28. - adjusted.bottom(), 171.);
+        if narrow {
+            self.tool("Navigation");
+            self.sample();
+        }
+        let saved = self.shell().chrome.layout;
+        self.measure("adjusted");
+        self.press(Key::Tab, false);
+        assert!(self.shell().chrome.focused());
+        self.draw(vec![]);
+        self.measure("focus");
+        assert_eq!(
+            self.shell().center.unwrap(),
+            Rect::from_min_max(pos2(0., 40.), pos2(w, h - 28.))
+        );
+        assert!(self.shell().overlay.is_none());
+        self.press(Key::Tab, false);
+        self.draw(vec![]);
+        assert_eq!(self.sample(), adjusted);
+        assert_eq!(self.shell().chrome.layout, saved);
+        self.press(Key::Tab, false);
+        self.press(Key::D, true);
+        assert!(!self.shell().chrome.focused());
+        assert_eq!(self.shell().chrome.layout.tray.tab, Drawer::Histogram);
+        assert!(self.shell().chrome.layout.tray.open);
+        self.press(Key::D, true);
+        self.press(Key::Tab, false);
+        self.press(Key::Tab, false);
+        assert!(!self.shell().chrome.layout.tray.open);
+        println!(
+            "LAYOUT {w}x{h} @{} focus={filter:?}->{next:?} textTab=forwarded zen=restored drawer=exclusive saved={saved:?}",
+            self.dpi
+        );
+        self.native.app.shell.chrome = Chrome::default();
+        self.draw(vec![]);
+    }
+}
+
+pub(super) fn exercise() {
+    let source = pollster::block_on(Source::request(Backends::METAL)).unwrap();
+    let h = pollster::block_on(source.open()).unwrap();
+    assert_eq!(h.adapter().get_info().backend, Backend::Metal);
+    let mut d = Desktop::new(h.clone());
+    let cpu = d.native.app.assets.cpu_ledger().clone();
+    let gpu = d.native.app.viewer.gpu().ledger().clone();
+    d.empty();
+    let root = tempfile::tempdir().unwrap();
+    d.drop = Some(fixture(root.path()));
+    d.draw(vec![]);
+    let start = std::time::Instant::now();
+    while d
+        .native
+        .app
+        .load
+        .as_ref()
+        .unwrap()
+        .progress()
+        .result
+        .is_none()
+    {
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    d.entries(root.path());
+    let rect = d.sample();
+    d.drag(rect.center(), rect.center() + vec2(15., 0.));
+    d.press(Key::Num2, false);
+    d.sample();
+    d.draw(vec![]);
+    d.click(rect.center());
+    d.sample();
+    let p = rect.center() + vec2(30., 10.);
+    d.draw(vec![Event::PointerMoved(p), button(p, true)]);
+    assert_eq!(
+        d.native.app.input.as_ref().unwrap().capture,
+        Some(pensieve_studio::input::Capture::Stroke)
+    );
+    d.native.app.execute_shell(Command::Inspect);
+    assert_eq!(d.native.app.input.as_ref().unwrap().capture, None);
+    d.draw(vec![button(p, false)]);
+    println!("STROKE cancelled on leave Clean");
+    for (w, height) in [(959., 640.), (960., 640.), (1280., 720.), (1440., 900.)] {
+        for dpi in [1., 2.] {
+            d.size = vec2(w, height);
+            d.dpi = dpi;
+            d.layout();
+            d.matrix();
+        }
+    }
+    d.zoom_and_resize();
+    assert!(d.native.app.completed() > 200);
+    drop(d);
+    h.wait(None).unwrap();
+    let (host, gpu) = (cpu.snapshot(), gpu.snapshot());
+    println!("SHELL METAL Existing native texture single mesh host={host:?} gpu={gpu:?}");
+    assert!(host.peak_active > 0 && gpu.peak_active > 0);
+    assert_eq!(
+        (host.active, host.reserved, gpu.active, gpu.reserved),
+        (0, 0, 0, 0)
+    );
+}

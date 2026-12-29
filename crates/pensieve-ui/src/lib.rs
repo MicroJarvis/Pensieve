@@ -92,3 +92,6 @@ pub mod selection;
 pub mod icons;
 pub mod theme;
 pub use theme::apply_darkroom_theme;
+
+pub mod chrome;
+pub mod drawer;
