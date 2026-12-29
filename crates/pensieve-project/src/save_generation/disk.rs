@@ -1,0 +1,386 @@
+use super::*;
+use crate::{Workspace, records, storage};
+use rusqlite::OptionalExtension;
+use std::{collections::BTreeSet, fs::File};
+
+const FILES: &str =
+    "CREATE TABLE generation_files(path TEXT PRIMARY KEY NOT NULL, sha256 BLOB NOT NULL)";
+
+fn sealed(db: &Connection) -> Result<bool> {
+    let schema: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name='generation_files' COLLATE NOCASE",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite)?;
+    match schema.as_deref() {
+        None => Ok(false),
+        Some(FILES) => Ok(true),
+        _ => Err(Invalid("generation index schema")),
+    }
+}
+
+impl Project {
+    // A completed generation can be the source of a new session but cannot
+    // be modified through the older per-record publication APIs.
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        self.revalidate()?;
+        if sealed(&index::standalone(&self.root, "project.db")?)? {
+            return Err(Invalid("sealed generation"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prepare_live(db: &Connection) -> Result<()> {
+    if sealed(db)? {
+        db.execute("DROP TABLE generation_files", [])
+            .map_err(sqlite)?;
+    }
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+        PRAGMA wal_autocheckpoint=0;
+        DROP TABLE IF EXISTS scene_snapshot;",
+    )
+    .map_err(sqlite)
+}
+
+type Inventory = BTreeMap<String, [u8; 32]>;
+
+fn inventory(root: &Path) -> Result<Inventory> {
+    let mut files = Inventory::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(Invalid("unsafe generation entry"));
+            }
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .ok_or(Invalid("generation file name"))?;
+            if name != "project.db" && name != "project.db-journal" {
+                files.insert(name.to_owned(), records::hash_file(&path)?);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn index_files(root: &Path, tx: &Connection) -> Result<()> {
+    tx.execute(FILES, []).map_err(sqlite)?;
+    let mut insert = tx
+        .prepare("INSERT INTO generation_files VALUES(?1,?2)")
+        .map_err(sqlite)?;
+    for (name, hash) in inventory(root)? {
+        insert
+            .execute(rusqlite::params![name, hash])
+            .map_err(sqlite)?;
+    }
+    Ok(())
+}
+
+fn integrity(root: &Path, name: &str) -> Result<Connection> {
+    let db = index::standalone(root, name)?;
+    let result: String = db
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(sqlite)?;
+    if result != "ok" {
+        return Err(Invalid("generation integrity"));
+    }
+    Ok(db)
+}
+
+/// Use the receipt's digest, even when verifying an isolated copy at a different path.
+/// All database connections in this path are read-only.
+pub fn verify(path: impl AsRef<Path>, database_sha256: [u8; 32]) -> Result<Workspace> {
+    let (project, workspace) = Project::open_workspace(path)?;
+    check(&project, database_sha256)?;
+    workspace.ok_or(Invalid("missing generation scene"))
+}
+
+fn check(project: &Project, expected: [u8; 32]) -> Result<Catalog> {
+    let root = &project.root;
+    if records::hash_file(&root.join("project.db"))? != expected {
+        return Err(Invalid("generation database digest"));
+    }
+    let db = integrity(root, "project.db")?;
+    if !sealed(&db)? {
+        return Err(Invalid("missing generation index"));
+    }
+    let files = db
+        .prepare("SELECT path,sha256 FROM generation_files")
+        .map_err(sqlite)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sqlite)?
+        .collect::<rusqlite::Result<Inventory>>()
+        .map_err(sqlite)?;
+    if files != inventory(root)? {
+        return Err(Invalid("generation file inventory"));
+    }
+
+    for id in project.run_ids()? {
+        integrity(&project.record(records::RUNS, &id)?, "metrics.db")?;
+    }
+    let mut blocks = BTreeSet::new();
+    for v in project.gaussian_versions()? {
+        for chunk in project.gaussian_asset(v)?.index.chunks {
+            blocks.insert(format!(
+                "assets/{}/{}",
+                gaussian::name(chunk.owner),
+                chunk.file
+            ));
+        }
+    }
+    let actual = files
+        .into_keys()
+        .filter(|s| s.starts_with("assets/") && s.ends_with(".bin"))
+        .collect();
+    if blocks != actual {
+        return Err(Invalid("generation block closure"));
+    }
+    Catalog::pin(project)
+}
+
+// Resolve the source exactly once under its writer lock. Later I/O can only
+// consume files in this inventory. #169 already seals block bytes in each manifest.
+pub(super) struct Catalog {
+    root: PathBuf,
+    pub(super) assets: BTreeMap<PointVersion, AssetIndex>,
+    records: Inventory,
+}
+impl Catalog {
+    pub(super) fn pin(p: &Project) -> Result<Self> {
+        let mut records = Inventory::new();
+        let mut remember = |dir: &str, names: &[&str]| -> Result<()> {
+            for name in names {
+                let key = format!("{dir}/{name}");
+                records.insert(key.clone(), records::hash_file(&p.root.join(key))?);
+            }
+            Ok(())
+        };
+        for id in p.dataset_ids()? {
+            p.dataset(&id)?;
+            remember(
+                &format!("datasets/{id}"),
+                &["dataset.json", "cameras.bin", "images.bin", "points3D.bin"],
+            )?;
+        }
+        for id in p.run_ids()? {
+            p.run(&id)?;
+            remember(
+                &format!("training/runs/{id}"),
+                &["config.json", "metrics.db"],
+            )?;
+        }
+        let mut assets = BTreeMap::new();
+        for v in p.gaussian_versions()? {
+            assets.insert(v, gaussian::manifest(&p.root, v)?);
+            remember(
+                &format!("assets/{}", gaussian::name(v)),
+                &["manifest.json", "manifest.sha256"],
+            )?;
+        }
+        Ok(Self {
+            root: p.root.to_owned(),
+            assets,
+            records,
+        })
+    }
+}
+
+struct Batches<F> {
+    batch: usize,
+    progress: Progress,
+    observer: F,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<F: FnMut(Progress) -> bool> Batches<F> {
+    fn poll(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Invalid("save cancelled"));
+        }
+        Ok(())
+    }
+
+    fn report(&mut self) -> Result<()> {
+        if !(self.observer)(self.progress) {
+            return Err(Invalid("save cancelled"));
+        }
+        self.poll()
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        self.progress.completed_units += 1;
+        if self.progress.completed_units.is_multiple_of(self.batch) {
+            self.report()?;
+        }
+        self.poll()
+    }
+
+    // Only #169 payloads are shared. No subsequent writer opens one for mutation.
+    fn copy_catalog(&mut self, base: &Catalog, root: &Path) -> Result<()> {
+        for dir in ["assets", "training", "datasets", "scenes", "history"] {
+            fs::create_dir(root.join(dir))?;
+        }
+        let mut dirs = BTreeSet::new();
+        for (name, expected) in &base.records {
+            self.poll()?;
+            let from = base.root.join(name);
+            let to = root.join(name);
+            let dir = to.parent().unwrap();
+            if dirs.insert(dir.to_owned()) {
+                fs::create_dir_all(dir)?;
+            }
+            if !from.symlink_metadata()?.is_file() {
+                return Err(Invalid("unsafe record"));
+            }
+            fs::copy(from, &to)?;
+            if records::hash_file(&to)? != *expected {
+                return Err(ProjectError::Changed);
+            }
+            File::open(to)?.sync_all()?;
+            self.advance()?;
+        }
+        for (v, index) in &base.assets {
+            let dir = Path::new("assets").join(gaussian::name(*v));
+            for i in &index.dirty_chunks {
+                self.poll()?;
+                let name = dir.join(&index.chunks[*i].file);
+                fs::hard_link(base.root.join(&name), root.join(name))?;
+                self.progress.linked_blocks += 1;
+                self.advance()?;
+            }
+        }
+        for dir in dirs {
+            File::open(dir)?.sync_all()?;
+        }
+        for dir in ["assets", "training/runs", "training", "datasets"] {
+            let dir = root.join(dir);
+            if dir.try_exists()? {
+                File::open(dir)?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Frozen {
+    pub(super) fn write(
+        self,
+        batch: usize,
+        observer: impl FnMut(Progress) -> bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Generation, Catalog)> {
+        let id = self.metadata.revision;
+        let mut batches = Batches {
+            batch,
+            observer,
+            cancel,
+            progress: Progress {
+                generation: id,
+                ..Default::default()
+            },
+        };
+        batches.poll()?;
+        let stage = tempfile::Builder::new()
+            .prefix(".writing-")
+            .tempdir_in(&self.root)?;
+        let path = stage.path().join("snapshot.pensieve");
+        let root = storage::destination(&path)?;
+        fs::create_dir(&path)?;
+        let lock = storage::lock(&root)?;
+        batches.copy_catalog(&self.base, &root)?;
+        // No fresh source connection here. A later commit may already be in the WAL.
+        let scratch = stage.path().join("backup.db");
+        self.reader
+            .backup(DatabaseName::Main, &scratch, None)
+            .map_err(sqlite)?;
+        drop(self.reader);
+        let conn = Connection::open(&scratch).map_err(sqlite)?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+            .map_err(sqlite)?;
+        if mode != "delete" {
+            return Err(Invalid("backup journal mode"));
+        }
+        conn.close().map_err(|(_, e)| sqlite(e))?;
+        // Some VFS implementations retain empty sidecars after the mode
+        // change. Only the closed rollback-mode output enters the generation.
+        let db = root.join("project.db");
+        fs::rename(scratch, &db)?;
+        records::write_json(&root.join("project.json"), &self.metadata)?;
+        batches.advance()?;
+        let mut project = Project {
+            root,
+            lock,
+            metadata: self.metadata,
+        };
+        project.revalidate()?;
+        for asset in self.assets {
+            let index = &asset.index;
+            let written = project.write_asset(
+                &asset.points,
+                index.lineage.clone(),
+                index.chunk_size,
+                |bytes| {
+                    batches.progress.new_blocks += 1;
+                    batches.progress.new_block_bytes += bytes;
+                    batches.advance()
+                },
+            )?;
+            if written != **index {
+                return Err(ProjectError::Changed);
+            }
+            batches.advance()?;
+        }
+        let mut runs = self.runs;
+        while !runs.is_empty() {
+            let id = runs
+                .iter()
+                .find(|(_, run)| {
+                    run.config
+                        .parent_run
+                        .as_ref()
+                        .is_none_or(|parent| !runs.contains_key(parent))
+                })
+                .map(|(key, _)| key.clone())
+                .ok_or(Invalid("cyclic run lineage"))?;
+            let run = runs.remove(&id).unwrap();
+            project.save_run(&run)?;
+            batches.advance()?;
+        }
+        project.stage_scene(&path, &self.document, &self.workflow, |tx| {
+            index_files(&path, tx)
+        })?;
+        let database_sha256 = records::hash_file(&db)?;
+        let mut base = check(&project, database_sha256)?;
+        project.lock.sync_all()?;
+        // The final scene/history/index transaction is one indivisible unit.
+        batches.progress.completed_units += 1;
+        batches.report()?;
+        let dest = self.root.join(format!("{id}.pensieve"));
+        storage::publish(&path, &dest, false)?;
+        base.root = dest.clone();
+        Ok((
+            Generation {
+                path: dest,
+                database_sha256,
+                progress: batches.progress,
+                revision: self.revision,
+            },
+            base,
+        ))
+    }
+}

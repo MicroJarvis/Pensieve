@@ -141,7 +141,14 @@ pub(super) fn read(root: &Path) -> Result<Metadata> {
     };
     metadata.validate()?;
     for name in DIRECTORIES {
-        if !root.join(name).symlink_metadata()?.is_dir() {
+        let entry = root.join(name).symlink_metadata();
+        if json == FORMAT_VERSION
+            && matches!(name, "cache" | "exports")
+            && matches!(&entry, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        if !entry?.is_dir() {
             return Err(ProjectError::Invalid("expected real project subdirectory"));
         }
     }

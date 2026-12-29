@@ -32,10 +32,13 @@ use std::sync::{
 use std::{any::Any, collections::BTreeSet, fmt};
 
 /// The document and concrete scene instance an editor history may mutate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditCommandTarget {
     pub document_id: u64,
+    #[serde(with = "AssetNumber")]
     pub asset: AssetId,
+    #[serde(with = "NodeNumber")]
     pub instance: SceneNodeId,
 }
 
@@ -101,7 +104,7 @@ pub enum ModifierAdjustment {
 }
 
 impl ModifierAdjustment {
-    fn target(&self) -> EditCommandTarget {
+    pub(crate) fn target(&self) -> EditCommandTarget {
         match self {
             Self::Add { target, .. }
             | Self::Update { target, .. }
@@ -323,6 +326,7 @@ pub struct EditCommandHistory {
     state: EditCommandState,
     selection: SelectionSet,
     deltas: Vec<SpatialDelta>,
+    pub(crate) document_position: Option<(usize, usize, usize)>,
 }
 
 impl EditCommandHistory {
@@ -364,6 +368,7 @@ impl EditCommandHistory {
             state,
             selection,
             deltas: Vec::new(),
+            document_position: None,
         })
     }
 
@@ -425,7 +430,7 @@ impl EditCommandHistory {
             None,
             &self.state.modifiers,
             &after.modifiers,
-            &source,
+            source.input().points,
         )?;
         self.execute_state(after, gpu, None, "selection", delta, &source)
     }
@@ -585,7 +590,7 @@ impl EditCommandHistory {
             Some(adjustment.modifier),
             &self.state.modifiers,
             &after.modifiers,
-            &source,
+            source.input().points,
         )?;
         self.execute_state(
             after,
@@ -611,10 +616,20 @@ impl EditCommandHistory {
         A: Clone + Default,
         S: Clone + Default,
     {
+        let source = self.validate_target(scheduler, lease, frame, adjustment.target())?;
+        let key = adjustment.key();
+        let (after, delta, label) =
+            Self::prepare_modifier(&self.state, source.input().points, adjustment)?;
+        self.execute_state(after, gpu, key, label, delta, &source)
+    }
+
+    pub(crate) fn prepare_modifier(
+        state: &EditCommandState,
+        points: &pensieve_scene::AssetPoints,
+        adjustment: ModifierAdjustment,
+    ) -> Result<(EditCommandState, SpatialDelta, &'static str), EditCommandError> {
         let target = adjustment.target();
-        let merge_key = adjustment.key();
-        let source = self.validate_target(scheduler, lease, frame, target)?;
-        let mut after = self.state.clone();
+        let mut after = state.clone();
         let (modifier, operation, label) = match adjustment {
             ModifierAdjustment::Add { node, .. } => {
                 let modifier = node.id;
@@ -666,11 +681,68 @@ impl EditCommandHistory {
             target,
             operation,
             modifier,
-            &self.state.modifiers,
+            &state.modifiers,
             &after.modifiers,
-            &source,
+            points,
         )?;
-        self.execute_state(after, gpu, merge_key, label, delta, &source)
+        Ok((after, delta, label))
+    }
+
+    /// Rebuild a contiguous, already validated instance segment. Do not
+    /// coalesce across the lease boundary or upload intermediate bitmaps.
+    pub(crate) fn restore_segment(
+        &mut self,
+        mut state: EditCommandState,
+        deltas: &[&SpatialDelta],
+        cursor: usize,
+    ) -> Result<(), EditCommandError> {
+        for delta in deltas[..cursor].iter().rev() {
+            apply_delta(&mut state, delta, false).map_err(EditCommandError::Selection)?;
+        }
+        for &delta in deltas {
+            let command = EditorCommand {
+                label: match delta.operation {
+                    DeltaOperation::Selection => "selection",
+                    DeltaOperation::Add => "modifier-add",
+                    DeltaOperation::Update
+                        if delta.after_mode == 1 && delta.transform.is_some() =>
+                    {
+                        "transform"
+                    }
+                    DeltaOperation::Update => "modifier-update",
+                    DeltaOperation::Remove => "modifier-remove",
+                    DeltaOperation::SetScope => "modifier-scope",
+                    DeltaOperation::SetEnabled => "modifier-enabled",
+                    DeltaOperation::Reorder => "modifier-reorder",
+                    DeltaOperation::SortDefault => "stack-sort",
+                    DeltaOperation::SetStackEnabled => "stack-enabled",
+                },
+                key: None,
+                delta: delta.clone(),
+                #[cfg(test)]
+                failures: FailurePlan::default(),
+            };
+            self.history.execute(&mut state, command)?;
+            self.deltas.push(delta.clone());
+        }
+        self.history.seek(&mut state, cursor as u64)?;
+        self.state = state;
+        Ok(())
+    }
+
+    pub(crate) fn restore_state(
+        &mut self,
+        scheduler: &EditScheduler<(), (), ()>,
+        frame: &EditFrame,
+        gpu: &Gpu,
+    ) -> Result<(), EditCommandError> {
+        let source = self.validate_target(scheduler, self.bound_lease, frame, self.target)?;
+        let points = source.input().points;
+        let state = &self.state;
+        let evaluated = state.modifiers.clone().evaluate(points)?;
+        state.modifiers.validate_result(points, &evaluated)?;
+        self.selection = Self::stage_selection(&self.selection, gpu, &source, &state.selected)?;
+        Ok(())
     }
 
     fn execute_state(
@@ -863,13 +935,13 @@ impl EditCommandHistory {
         Ok(true)
     }
 
-    fn make_delta(
+    pub(crate) fn make_delta(
         target: EditCommandTarget,
         operation: DeltaOperation,
         modifier: Option<ModifierId>,
         before: &ModifierEvaluator,
         after: &ModifierEvaluator,
-        source: &LockedInstance<'_>,
+        points: &pensieve_scene::AssetPoints,
     ) -> Result<SpatialDelta, EditCommandError> {
         let before_index =
             modifier.and_then(|id| before.nodes().iter().position(|node| node.id == id));
@@ -929,7 +1001,6 @@ impl EditCommandHistory {
                     | Modifier::NoiseRemoval(_)
             )
         });
-        let points = source.input().points;
         let after_scene = after.clone().evaluate(points)?;
         let mut mask = MaskDelta::default();
         let mut changes = None;
@@ -1021,7 +1092,10 @@ impl EditCommandHistory {
     }
 }
 
-fn id_delta(before: &BTreeSet<StablePointId>, after: &BTreeSet<StablePointId>) -> MaskDelta {
+pub(crate) fn id_delta(
+    before: &BTreeSet<StablePointId>,
+    after: &BTreeSet<StablePointId>,
+) -> MaskDelta {
     MaskDelta {
         added_ids: after.difference(before).copied().collect(),
         removed_ids: before.difference(after).copied().collect(),
@@ -1671,3 +1745,11 @@ mod tests {
         assert_eq!(live.source_version(), checkpoint.source_version());
     }
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "AssetId")]
+struct AssetNumber(u64);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "SceneNodeId")]
+struct NodeNumber(u64);

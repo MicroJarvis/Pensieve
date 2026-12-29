@@ -2,12 +2,16 @@
 //! A Project owns the exclusive writer lock until dropped. Opening never migrates.
 
 mod datasets;
+mod scene;
+pub use scene::{Retrain, Stage, Workflow, Workspace};
+mod gaussian;
 mod records;
 mod runs;
 pub use datasets::{
     Dataset, DatasetIndex, FileReference, ImageReference, MediaKind, MediaProblem, MissingMedia,
     Sampling,
 };
+pub use gaussian::{AssetIndex, AssetLineage, AssetSource, Chunk, GaussianAsset};
 pub use runs::{Evaluation, Metric, Run, RunConfig};
 mod index;
 mod storage;
@@ -124,15 +128,27 @@ impl Project {
 
     /// Open either supported version. Version 1 permits only restore and migration.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_workspace(path).map(|(project, _)| project)
+    }
+
+    /// Open and return the validated editor in one pass. Empty and legacy
+    /// projects have no scene. An indexed but incomplete scene is an error.
+    pub fn open_workspace(path: impl AsRef<Path>) -> Result<(Self, Option<Workspace>)> {
         let root = storage::root(path.as_ref())?;
         let lock = storage::lock(&root)?;
         storage::check_descendants(&root)?;
         let metadata = index::read(&root)?;
-        Ok(Self {
+        let project = Self {
             root,
             lock,
             metadata,
-        })
+        };
+        let workspace = if project.metadata.format_version == FORMAT_VERSION {
+            project.load_scene()?
+        } else {
+            None
+        };
+        Ok((project, workspace))
     }
 
     pub fn metadata(&self) -> &Metadata {
@@ -174,7 +190,7 @@ impl Project {
 
     /// Update both representations of the name and increment the revision.
     pub fn rename(&mut self, name: &str) -> Result<()> {
-        self.revalidate()?;
+        self.require_writable()?;
         if self.metadata.format_version != FORMAT_VERSION {
             return Err(ProjectError::Invalid("migrate before editing"));
         }
@@ -192,6 +208,10 @@ impl Project {
         let stage = storage::stage(&self.root)?;
         storage::copy_tree(&self.root, stage.path())?;
         index::write(stage.path(), &next, change)?;
+        self.exchange(stage, next)
+    }
+
+    fn exchange(&mut self, stage: tempfile::TempDir, next: Metadata) -> Result<()> {
         let lock = storage::seal(stage.path(), &next)?;
         self.revalidate()?;
         // Both inodes are locked across the single publication point.
@@ -222,3 +242,5 @@ impl Metadata {
 
 #[cfg(test)]
 mod tests;
+
+pub mod save_generation;

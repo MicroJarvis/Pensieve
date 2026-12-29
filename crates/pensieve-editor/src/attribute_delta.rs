@@ -7,7 +7,8 @@ use crate::{EditCommandState, SpatialDelta, replay_spatial_delta};
 use pensieve_scene::{AssetPoints, EvaluatedScene, StablePointId};
 
 /// Stable IDs, never row numbers. All means every ID of this bound asset.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ChangedIds {
     All,
     Sparse(Vec<StablePointId>),
@@ -104,7 +105,8 @@ impl ChangedIds {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttributeChanges {
     pub topology: u64,
     pub data: u64,

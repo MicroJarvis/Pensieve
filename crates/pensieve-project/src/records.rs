@@ -103,7 +103,7 @@ impl Project {
         files: &[&str],
         prepare: impl FnOnce(&Self, Option<&Path>, &Path) -> Result<()>,
     ) -> Result<()> {
-        self.revalidate()?;
+        self.require_writable()?;
         if self.metadata.format_version != FORMAT_VERSION {
             return Err(ProjectError::Invalid("migrate before editing"));
         }

@@ -89,3 +89,193 @@ v2 沿用上述根索引。目录名就是记录索引，根修订号仍由工�
 
 在 macOS 上用 `RUST_TEST_THREADS=1 cargo test -p pensieve-project --test datasets_runs_io --offline --locked -- --nocapture`
 复验。测试使用系统 lsof 检查夹具文件描述符释放。
+
+## P4-E2-S3 高斯资产块（#169）
+
+v2 工程使用 `Project::gaussian_versions()` 枚举版本键，按需调用
+`gaussian_asset(version)` 获取校验完成的索引和可继续编辑的 `AssetPoints`。
+`save_gaussian_asset(&points, lineage, chunk_size)` 以当前快照发布一个新版本。
+首存可传默认来源。同一资产后续保存须传上次保存的 `parent_version`，数据代次递增，
+拓扑代次不得回退。另开资产命名空间可引用旧版本为父版，例如重导入或烘焙。
+`sources` 分别记录精确来源版本和若干（目标稳定 ID，来源稳定 ID）对。
+允许一源多子，每个目标至多有一个直接来源。同资产幸存点沿用原号，分裂点引用
+直接父号。未列出的点不声明额外来源。加载单个版本以它作为新编辑会话的起点，
+已发布历史可按版本分别读取。未保存的中间事件和撤销栈不在此格式中。
+
+每个 `assets/gaussian-资产号-拓扑代次-数据代次/` 自成不可变目录索引，
+沿用工程写锁和记录暂存、刷盘、复读、原子发布协议，保留相同的发布后同步错误语义。
+`manifest.sha256` 是 `manifest.json` 原始字节的 64 位小写十六进制摘要。
+清单格式 1 记录版本、来源、含退役号的分配高水位、下一号（耗尽时为 null）、
+总行数、SH 阶数、每块行数、脏块序号及顺序块表。空资产没有块。
+每项记录原始拥有版本、文件名、从零起的首行、行数、字节数和整个文件的 SHA-256。
+块名只能是零起十进制序号加 `.bin`。除尾块外必须满块。与父版同序号且编码
+摘要相同的块直接沿用原表项，脏块只写入新目录。读取检查来源闭包及跨版身份，
+不会依清单中的任意相对路径寻址。摘要用于检测损坏，不提供来源认证。
+
+块内使用小端。36 字节头依次为 ASCII `PNSVGAUS`、格式号 u32、首行与行数
+两个 u64、SH 阶数和每通道系数数目两个 u32。阶数 0 至 4，系数数目为阶数加一
+的平方。行按以下顺序连续存储，无填充。
+
+- 稳定 ID 与同资产父 ID 各 u64，父为零代表无父。掩码 u8 的低两位依次为可见和选中。
+- FP32 原始位模式依次为 XYZ、WXYZ、三轴对数尺度、DC 在前的所有 SH RGB 三元组、透明度 logit。
+- 局部属性 i64、实例覆盖数 u64，随后为对应数量的节点号 u64 和属性 i64。
+
+增量只减少写入量，仍需扫描编码当前快照，校验时读取传递依赖的各版数据。
+与其他记录一样，约定写者遵守工程锁，外部程序不得在操作中移动或改写目录。
+跨记录代次发布、孤块回收和掉电恢复另行处理。
+
+专项复验可运行 `RUST_TEST_THREADS=1 cargo test --locked --offline -p pensieve-project --test chunked_gaussian_assets -- --nocapture`
+和 `cargo test --locked --offline -p pensieve-project --lib chunked_gaussian_rollback -- --nocapture`。
+
+## P4-E2-S4 场景、工作流和分支历史（#170）
+
+### 入口与发布
+
+`Project::open_workspace(path)` 在持有工程锁时返回工程与可选的
+`Workspace`。普通 `open` 执行相同检查，需要在已有句柄上重新读取时用
+`load_scene()`。旧 v2 没有场景索引且两个文件均不存在时返回 None。
+v1 仍须迁移后才能编辑。新建空工程的目录结构不变。
+
+`save_scene(&document, &workflow)` 将以下三项和递增的根修订号一起发布。
+
+- `scenes/main.json` 格式 1 保存工程 ID、工作流、初始场景 root 与游标所在的 current。
+- `history/commands.json` 格式 1 保存 timeline。两个文件都用紧凑 UTF-8 JSON，字段顺序及缺省省略规则由对应的 Rust 类型规定。读回要求再编码逐字节相等。
+- `project.db` 的 `CREATE TABLE scene_snapshot (scene BLOB NOT NULL, history BLOB NOT NULL)` 有且仅有一行，两个字段分别是上述文件的 SHA-256 原始字节。摘要用于检测误配和损坏，不提供真实性认证。
+
+沿用 #167 的同级整树暂存、同步、双锁交换和 PublishedSyncFailed 语义。
+在暂存副本写入文件和事务，检查两份摘要，从未改变的工程目录解析原有记录和资产，
+验证所有分支和当前场景，并核对调用方同版资产的实际内容。交换前失败保留旧版本。
+打开不创建缺件。文件路径是常量，资产只用 #169 的版本键，工作流只用 #168 的记录 ID。
+拒绝链接指向的场景、历史、资产和记录。仍要求外部写者遵守工程锁。
+
+### 编辑与历史
+
+`pensieve_editor::document::Document::new(scene, points)` 以不可变资产版本为输入。
+节点数组保持用户顺序，父组须在子节点之前。每个节点记录本地 TRS、可见性与锁，
+`live().world(id)` 返回父子矩阵乘积、继承显隐与锁。实例的 tint、opacity、
+有序修改器栈、栈版本、整体开关、各节点开关和作用域、当前选区及命名选集独立。
+同一版本的多个实例共用求值源。相机按 COLMAP 模型、原始参数、WXYZ 位姿和裁剪面重建。
+动画允许重复访问相机，活动相机必须已标定。场景图由 pensieve-scene 校验，
+求值继续使用 ModifierEvaluator，既不排序修改器也不保存中间求值结果。
+
+`select` 和 `modify` 对独立文档各提交一个命令。已有 GPU 编辑器用 `bind`
+在新租约中恢复当前实例的连续命令段与位图，完成一次交互后用 `record` 提交其真实
+SpatialDelta，包括已合并的手势和可重做部分。切换实例或合并时由文档导航，
+新租约不继续上次交互的合并键。每次交互提交后重新绑定。历史以 0 为根，
+记录号从 1 递增，parent 必须更小。tips 按分支创建顺序保存叶子，
+branch 是选中分支的零起索引，cursor 是该路径上的记录号。撤销后编辑保留原叶并
+分配新分支，`checkout(branch, cursor)` 只能定位到对应路径。挂载时逐边验证来源、
+稳定 ID、矩阵、掩码行号、属性变化和逆向重放，再与 current 对照。
+
+#166 的 `MergeHistory::execute` 成功后可用 `record_merge(&viewer)` 捕获合并边。
+也可以用 `merge` 附加已有的合并版本。记录只保存按节点号升序的输入版本和输出节点信息。
+按可见点、稳定 ID、原深度键和实例烘焙规则重建 MergeMap，核对输出及 #169
+`AssetLineage.sources` 中各版的（新 ID，来源 ID）映射。发布工程前应先保存这些
+不可变版本。文档的 `references()` 分别统计实例和所有分支的命令引用，单命令按版本
+去重。内存 `collect()` 只释放无引用项。挂载时的 `Workspace.protected` 包含依赖闭包，
+`lineage_pins` 另计每个依赖版本的来源引用和再训练基线。此处不删除磁盘块。
+
+### 工作流与派生物
+
+Workflow 保存阶段、数据集与活动 Run。Workspace.runs 按活动 Run 到祖先的顺序
+返回完整 #168 记录。对于 #162 再训练，用编辑器的 `branch_lineage` 在 RunStore
+持锁期间核验原记录及检查点，取出 Baseline 和 Lineage，写入 Workflow.retrain。
+该绑定使用十进制的 #168 子、父 Run ID，父检查点须另存为 #169 版本。冷读核对父子关系、
+步号、封存摘要、参数、稳定 ID 和来源行映射。冷读不依赖外部训练目录，不恢复优化器，
+也不重新认证外部源文件。一般 #168 Run 仍可使用原有字符串 ID。
+
+v2 允许缺少 `cache/`、`exports/`。存在时它们必须为真实目录，仍遵循 #167 的
+嵌套工程限制。打开、求值和撤销均不读取其中的文件作为状态。
+`rebuild_scene_cache()` 从已发布场景重新求值，原子替换 `cache/draw.json`
+中的有序绘制列表（实例、版本、世界矩阵、可见点数）。`exports/` 只供对外交付使用。
+
+在 macOS 用下列命令串联两个独立测试程序。传递目录只存自建的小样本与命令，
+不得放进工程。第一次 Metal 实跑产生真实的编辑、合并与再训练输入，工程专项执行
+冷重开，第二次 Metal 实跑将磁盘结果重新绑定并对照。Release 在各命令加入 `--release`。
+
+```sh
+export RUST_TEST_THREADS=1
+transfer=$(mktemp -d)
+PENSIEVE_SCENE_WRITE="$transfer" cargo test --workspace --offline --locked --test scene_history_metal -- --nocapture
+PENSIEVE_SCENE_WRITE="$transfer" cargo test --workspace --offline --locked --test scene_workflow_history -- --nocapture
+PENSIEVE_SCENE_READ="$transfer" cargo test --workspace --offline --locked --test scene_history_metal -- --nocapture
+cargo test --workspace --offline --locked --lib scene_exchange_rollback -- --nocapture
+```
+
+## P4-E3-S1 冻结保存代次（#171）
+
+### 保存会话
+
+调用 `Project::into_save_session(document, workflow)` 移交 v2 写锁及当前编辑状态。
+会话接受尚未发布的场景，初始视为脏。通过 `edit()` 修改文档和工作流，
+`rename` 提交显示名，`queue_run` 替换完整 Run，`queue_asset` 按依赖顺序
+登记新的不可变 `Arc<AssetPoints>`。场景及各历史边继续按版本引用资产，
+不会自动重定向已有实例。每次取得可变编辑权都增加修订，即使没有实质改动
+或撤销又重做。调用方可用 `is_dirty`、`dirty_assets` 和 `dirty_runs` 观察待存状态。
+
+初始化时在写锁内固定数据集、Run、资产版本和文件摘要。数据集保留三表及
+dataset.json，外部媒体可离线。会话内不调整媒体位置，重连仍用 #168 入口。
+每次登记资产时复用 #169 编码器计算逐块摘要和脏块，后台按同一规则重算并比对。
+未登记的资产版本若被文档引用，校验失败。每个版本只需登记一次。
+
+`start(batch, observer)` 取得递增代号，并将共享的只读文档、工作流、资产和 Run
+快照交给后台线程。前台第一次再次编辑文档时按需复制。代号写入新代的
+project.json 与 project.db 的 revision，从原工程和同级已有代次的最大值继续。
+同会话失败和取消可跳号。若关闭会话，只保留成功落盘的代号。
+同一工程在 `finish()` 之前再次开始返回 Busy。后台每累计 batch 个工作单元
+以及末批报告一次 Progress。单元为一份编目文件、一个块、一次记录写入或最终
+场景索引事务。`new_block_bytes` 只统计新写入的高斯数据。回调在写线程执行，
+应及时返回，可返回 false 取消。前台也可调用 `cancel()`，在工作单元之间生效。
+正在执行的事务、校验或回调可延迟取消。末次检查后成功完成的结果仍有效。
+退出会话时请求取消并等待线程退出。
+
+应用层和存储层用回调衔接，保持 #170 的依赖方向。上层持有两个 crate 时可用
+
+```rust,ignore
+let (monitor, observer) = pensieve_application::save_generation::SaveMonitor::channel();
+let generation = session.start(16, observer)?;
+// 在事件循环中取最近一次进度，用户中止时调用 monitor.cancel()。
+let progress = monitor.take_progress();
+if session.is_finished() {
+    let receipt = session.finish()?;
+    assert_eq!(receipt.progress.generation, generation);
+}
+```
+
+成功回收结果时只确认已冻结的修订、资产队列前缀和对应 Run。后续同块修改有新的
+版本键，后续覆盖的 Run 有新的修订，两者均保留。取消和错误不确认任何变更。
+重试继续使用最近的成功代或原工程。工程根始终保持原发布版本。
+
+### 独立校验
+
+会话在私有临时目录用 SQLite 在线备份建立工作索引，保留工程元数据和扩展表，
+移除旧场景与旧代清单。写连接开启 WAL。触发时提交代号，用另一个只读连接
+执行 BEGIN 并实际读取工程行以固定快照。后台只从这条读事务在线备份，
+在独立暂存位置切换目标库为 DELETE 模式，关闭目标后仅移动其主文件。
+在同一事务中写入 #170 场景和历史摘要及以下表。
+
+```sql
+CREATE TABLE generation_files(path TEXT PRIMARY KEY NOT NULL, sha256 BLOB NOT NULL)
+```
+
+每行绑定一份相对路径文件和 32 字节 SHA-256，覆盖除 project.db 自身外的全部文件。
+project.db 的 SHA-256 在 Generation 回执中。暂存完成后复核全表、所有数据库的
+integrity_check、#168 记录、全部 #169 块及依赖闭包、#170 场景与各历史分支。
+使用 `pensieve_project::save_generation::verify(path, receipt.database_sha256)`
+只读校验原代或完整独立副本。文件摘要用于检错，不提供签名认证。
+
+对 `Scene.pensieve`，验证通过的目录只以不覆盖方式落到同级
+`Scene.pensieve.generations/<代号>.pensieve`。保留 #167 读取入口，
+封存代拒绝旧接口原地写入，可以作为新会话输入。仅高斯块使用同文件系统硬链接，
+写者须遵守 #167 锁和 #169 不可变约定。实测或交付副本应逐文件复制，避免改写
+共享 inode。缓存、导出、外部媒体及其他扩展附件不纳入本代。登记资产需扫描编码，
+验证仍读取所有块，写入省量不代表常数时间或恒定内存。此处不切换正式发布点，
+不处理断电恢复、孤代回收或长期日志管理。
+
+在 macOS 运行以下专项，Release 另加 `--release`。前一项使用前后台栅栏和两个
+独立只读子进程，不要求 GPU 或外部数据。后一项验证应用层进度合并和取消隔离。
+
+```sh
+RUST_TEST_THREADS=1 cargo test --workspace --locked --offline --test freeze_generation -- --test-threads=1 --nocapture
+RUST_TEST_THREADS=1 cargo test --workspace --locked --offline --test save_monitor -- --test-threads=1 --nocapture
+```
