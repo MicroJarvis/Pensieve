@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check the P0-E1-S2 baseline. Python 3.11+, no third-party modules."""
 import argparse
-from collections import Counter
+from collections import Counter, deque
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -37,6 +38,16 @@ SQLITE = {
     ("fallible-streaming-iterator", "0.1.9"): "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a",
     ("vcpkg", "0.2.15"): "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
 }
+# Additional registry packages beyond Brush and SQLite (pensieve-io's ZIP reader).
+ZIP = {
+    ("zip", "6.0.0"): "eb2a05c7c36fde6c09b08576c9f7fb4cda705990f73b58fe011abf7dfb24168b",
+    ("derive_arbitrary", "1.4.2"): "1e567bd82dcff979e4b03460c307b3cdc9e96fde3d73bed1496d2bc75d9dd62a",
+    ("zlib-rs", "0.6.10"): "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14",
+    ("zopfli", "0.8.3"): "f05cd8797d63865425ff89b5c4a48804f35ba0ce8d125800027ad6017d2b5249",
+}
+# Reviewed identities from 00087bf0, independent of row order and checkout paths.
+LOCK_SHA = "f41144ad7a141d0135f0e93055d616331ca5b6ddd338a4bfdf44e03c1cfd1d47"
+DEFAULT_SHA = "7fd55c5b99720297600b8b086c38edde72cf9e61fe74ebd0cbdd63f93e43235b"
 TRAIN_FEATURE = "pensieve-brush/internal-training"
 BRUSH_AUX = {"lpips", "rrfd", "colmap-reader"}
 GPU_PATCH = {"wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"}
@@ -83,7 +94,7 @@ def check_pin(name, spec):
 
 def check_manifest(root):
     ws = root["workspace"]
-    require(ws["lints"]["rust"]["unsafe_code"] == "forbid", "unsafe_code must be forbidden")
+    require(ws.get("lints", {}).get("rust", {}).get("unsafe_code") == "forbid", "unsafe_code must be forbidden")
     check_pin("burn", ws["metadata"]["burn"])
     deps = ws["dependencies"]
     # Same package identity as Brush. check_packages enforces the single
@@ -166,21 +177,110 @@ def compare_brush(path, root, lock):
 
     expected = {identity(p) for p in upstream("Cargo.lock")["package"]}
     external = [p for p in lock if p.get("source")]
-    additions = {(name, version, REGISTRY, "", sha) for (name, version), sha in SQLITE.items()}
+    additions = {(name, version, REGISTRY, "", sha) for (name, version), sha in (SQLITE | ZIP).items()}
     actual = {identity(p) for p in external}
     require(len(actual) == len(external) == 836 + len(additions) and actual - expected == additions,
-            f"drift from Brush lock plus SQLite pins: {(actual - expected) ^ additions}")
-    print(f"OK: {len(actual & expected)} packages match Brush {rev}, {len(additions)} SQLite pins")
+            f"drift from Brush lock plus SQLite/ZIP pins: {(actual - expected) ^ additions}")
+    print(f"OK: {len(actual & expected)} packages match Brush {rev}, {len(additions)} SQLite/ZIP pins")
+
+
+def digest(rows):
+    return sha256(json.dumps(sorted(rows)).encode()).hexdigest()
+
+
+def check_workspace(members, nodes=None):
+    """Cargo expands inheritance and aliases. Join declarations by path and resolution by ID.
+
+    Take the union over targets and possible optional activations, including
+    forwarding features outside the two builds. Keep dev separate per kind.
+    """
+    by_path = {Path(p["manifest_path"]).parent.resolve(): p for p in members.values()}
+    graph = {p["name"]: {} for p in members.values()}
+    dev, active, required = set(), set(), set()
+    for pkg_id, package in members.items():
+        left = package["name"]
+        for dep in package["dependencies"]:
+            if not dep.get("path"):
+                continue
+            target = by_path.get(Path(dep["path"]).resolve())
+            require(target and target["name"] == dep["name"], f'{left}: unknown path {dep["path"]}')
+            right = target["name"]
+            kind = dep["kind"] or "normal"
+            label = (f'{kind} alias={dep["rename"] or right} '
+                     f'target={dep["target"] or "all"} optional={dep["optional"]}')
+            edge = (left, right, kind, dep["target"])
+            if not dep["optional"]:
+                required.add(edge)
+            if kind == "dev":
+                dev.add(edge)
+            else:
+                graph[left].setdefault(right, []).append(label)
+        if nodes is None:
+            continue
+        for dep in nodes[pkg_id]["deps"]:
+            if dep["pkg"] not in members:
+                continue
+            right = members[dep["pkg"]]["name"]
+            for entry in dep["dep_kinds"]:
+                kind = entry["kind"] or "normal"
+                active.add((left, right, kind, entry["target"]))
+                if kind != "dev":
+                    graph[left].setdefault(right, []).append(
+                        f'resolved {kind} {dep["name"]} target={entry["target"] or "all"}')
+
+    def describe(path):
+        details = [f'{a} -> {b} ({", ".join(graph[a][b])})' for a, b in zip(path, path[1:])]
+        return ' -> '.join(path) + ': ' + '; '.join(details)
+
+    viewport = "pensieve-viewport"
+    allowed = {"pensieve-gpu", "pensieve-scene"}
+    seen = {viewport}
+    pending = deque([[viewport]])
+    while pending:
+        path = pending.popleft()
+        for dep in sorted(graph[path[-1]]):
+            chain = path + [dep]
+            if dep in {"pensieve-editor", "pensieve-project"}:
+                raise ValueError("forbidden viewport production path " + describe(chain))
+            if dep in {"pensieve-studio", "pensieve-ui", "pensieve-application", "pensieve-brush"}:
+                raise ValueError("forbidden viewport production detour " + describe(chain))
+            if dep not in seen:
+                seen.add(dep)
+                pending.append(chain)
+    for dep in graph[viewport].keys() - allowed:
+        raise ValueError("unexpected viewport production edge " + describe([viewport, dep]))
+    require(graph[viewport].keys() == allowed, "viewport requires gpu and scene")
+    if nodes is not None:
+        require(required <= active, f"missing resolved workspace edges {required - active}")
+        require(dev == {edge for edge in active if edge[2] == "dev"}, "workspace dev edges differ")
+
+    done = set()
+
+    def visit(name, path):
+        if name in path:
+            raise ValueError("production cycle " + describe(path + [name]))
+        if name not in done:
+            for dep in graph[name]:
+                visit(dep, path + [name])
+            done.add(name)
+
+    for name in graph:
+        visit(name, [])
+    return sorted(seen - {viewport}), sorted(dev, key=str), sorted(active, key=str)
 
 
 def check_graph(data, lock, *, training=True):
     packages = data["packages"]
     check_packages(packages, locked=False)
     actual, locked = Counter(map(key, packages)), Counter(map(key, lock))
+    require(digest((*key(p), p.get("checksum")) for p in lock) == LOCK_SHA,
+            "reviewed lock identity or checksum drift")
+    external = [key(p) for p in packages if p["source"]]
     if training:
-        require(actual == locked, "metadata differs from Cargo.lock")
+        require(actual == locked and len(external) == 846, "metadata differs from Cargo.lock")
     else:
-        require(actual <= locked and len(packages) == 817, "default metadata differs from reviewed lock")
+        require(actual <= locked and len(external) == 807 and digest(external) == DEFAULT_SHA,
+                "default metadata differs from reviewed lock")
         require(not any(p["name"] in {"lpips", "brush-train", "brush-loss", "brush-dataset"} for p in packages),
                 "training dependencies enabled by default")
     by_id = {p["id"]: p for p in packages}
@@ -188,6 +288,8 @@ def check_graph(data, lock, *, training=True):
     members = data["workspace_members"]
     require(len(members) == 14, "expected 14 members")
     require({p["id"] for p in packages if not p["source"]} == set(members), "unexpected path dependency")
+    require(nodes.keys() == by_id.keys(), "incomplete resolution")
+    closure, dev, active = check_workspace({i: by_id[i] for i in members}, nodes)
     for pkg_id in members:
         p = by_id[pkg_id]
         manifest = read_toml(Path(p["manifest_path"]))
@@ -208,6 +310,9 @@ def check_graph(data, lock, *, training=True):
                         f'{p["name"]}: {name} must inherit its workspace pin')
 
     ids = {p["name"]: p["id"] for p in packages}
+    for pkg_id in members:
+        name = by_id[pkg_id]["name"]
+        require(sum(p["name"] == name for p in packages) == 1, f"ambiguous member {name}")
     adapter = by_id[ids["pensieve-brush"]]
     require(adapter["features"] == {"internal-training": [
         "dep:brush-train", "dep:brush-dataset", "dep:brush-loss", "dep:burn", "pensieve-gpu/compute-limits"]},
@@ -216,6 +321,12 @@ def check_graph(data, lock, *, training=True):
             "unexpected training feature resolution")
     for name in ("brush-train", "brush-dataset", "brush-loss", "burn"):
         deps = [dep for dep in adapter["dependencies"] if dep["name"] == name]
+        if name == "burn":
+            # The adapter also uses Burn unconditionally for inference.
+            base = [d for d in deps if d["target"] is None]
+            require(len(base) == 1 and base[0]["kind"] is None and not base[0]["optional"],
+                    "burn: inference guard missing")
+            deps = [d for d in deps if d["target"] is not None]
         require(len(deps) == 1 and deps[0]["optional"] and deps[0]["kind"] is None
                 and deps[0]["target"] == 'cfg(all(target_os = "macos", target_arch = "aarch64"))',
                 f"{name}: optional target guard missing")
@@ -223,7 +334,7 @@ def check_graph(data, lock, *, training=True):
         trainer = by_id[ids["brush-train"]]
         require(any(d["name"] == "lpips" and not d["optional"] and d["kind"] is None
                     for d in trainer["dependencies"]), "expected mandatory lpips")
-    require(not nodes[ids["rusqlite"]]["features"] and
+    require(nodes[ids["rusqlite"]]["features"] == ["backup"] and
             set(nodes[ids["libsqlite3-sys"]]["features"]) ==
             {"default", "min_sqlite_version_3_14_0", "pkg-config", "vcpkg"},
             "unreviewed SQLite features")
@@ -236,6 +347,8 @@ def check_graph(data, lock, *, training=True):
     for chain in (
         *(("pensieve-brush brush-train lpips", "pensieve-brush brush-dataset",
            "pensieve-brush brush-loss", "pensieve-brush burn") if training else ()),
+        "pensieve-viewport pensieve-gpu",
+        "pensieve-viewport pensieve-scene",
         "pensieve-project rusqlite libsqlite3-sys",
         "pensieve-brush brush-serde serde-ply",
         "pensieve-brush brush-render burn cubecl cubecl-wgpu wgpu naga",
@@ -254,6 +367,8 @@ def check_graph(data, lock, *, training=True):
             require(any(dep["pkg"] == ids[right] and any(k["kind"] is None for k in dep["dep_kinds"])
                         for dep in deps), f"missing edge {left} -> {right}")
 
+    print(f"OK: external={len(external)} identity_sha256={digest(external)} production DAG "
+          f"viewport closure={closure} dev={len(dev)} resolved={len(active)}")
     # Normalize checkout-specific path IDs, preserving package identity and every resolved edge.
     return sorted((key(p), sorted(nodes[p["id"]]["features"]),
                    sorted(key(by_id[d]) for d in nodes[p["id"]]["dependencies"])) for p in packages)
@@ -278,6 +393,12 @@ def main():
     check_packages(lock, locked=True)
     if args.brush:
         compare_brush(args.brush, root, lock)
+    # Report the offending declaration even if a new edge would prevent
+    # resolution (for example, editor already depends on viewport).
+    cmd = ["cargo", "metadata", "--no-deps", "--locked", "--offline", "--format-version", "1"]
+    print("+", *cmd, flush=True)
+    declarations = json.loads(subprocess.check_output(cmd, cwd=ROOT))
+    check_workspace({p["id"]: p for p in declarations["packages"]})
     default = []
     for i in (1, 2):
         graph = metadata(training=False)
@@ -288,7 +409,7 @@ def main():
             (args.output / f"default-snapshot-{i}.jsonl").write_text(
                 "".join(json.dumps(row) + "\n" for row in default[-1]))
     require(default[0] == default[1], "default graph drift between runs")
-    print("OK: default metadata 817 packages, no training feature or dependencies")
+    print("OK: default metadata 821 packages (807 external), no training feature or dependencies")
     snapshots = []
     for i in (1, 2):
         data = metadata()
@@ -299,7 +420,7 @@ def main():
             (args.output / f"metadata-{i}.json").write_text(json.dumps(data))
             (args.output / f"snapshot-{i}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in snapshot))
     require(snapshots[0] == snapshots[1], "package, feature or edge drift between runs")
-    print(f"OK: 14 members, {len(lock)} identical packages, one shared wgpu and naga")
+    print(f"OK: 14 members, {len(lock)} identical packages (846 external), one shared wgpu and naga")
     for (name, version, source), features, _ in snapshot:
         if name in {*CRATES, *GIT, "brush-cube", "brush-render", "burn-wgpu", "cubecl-wgpu", "naga"}:
             print(name, version, source, ",".join(features))
