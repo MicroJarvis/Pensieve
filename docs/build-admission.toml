@@ -4,8 +4,9 @@ bundle = false
 pose_tools_sha256 = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-lock_sha256 = "2f99c9b0d17b388112fca86366d4d27ccccea4039eec1c065dd3f0b175600e3d"
-inputs_sha256 = "f5affdf8d020fecc63cc1d6e64de24e7adf184ecf136abc08d12544a0142580a"
+# 530: 1194c251 plus the Studio viewport probe. See docs/attribution.md.
+lock_sha256 = "73bf49f99e5c1c7b2b37da7a55ad1263c7d0806b1955c79563f81e7b1e9bd321"
+inputs_sha256 = "fe7dbcb7f49bedba14557e2bc94cad3f019f49fc2ab5e50b9080313f975da608"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -16,14 +17,14 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "6ee7f89d866e0a322d35b99500a608cdf309042ad42ffd73091e5f6660154514"
-"normal,build,dev" = "bd5af5055ae3730ec601266e69933d026bbdf3c187eb1c1813847cd8b9dd8438"
+"normal,build" = "afd495825ddf6d8f84271e19e3be0dedb4826d3c670b3a1468359519e452835b"
+"normal,build,dev" = "4e7cba6081c4a74622a7a8978c477df35dff922e04c2d7ee46f07c836f229905"
 
 [units]
-check = "38ed87dc988a9b3ce8a305610b01277351b815a9130763c8d356aa7a4ff99eb7"
-all = "d227573a4ad3cdd7b4a3862cb7fa9d0a286a00b21d3bcfbc0b5c4ded86c1701c"
-test = "62f50c466806a875f9ed0c2d5135e3cf9977c5616145d57fcbbef3c8c205ecbe"
-clippy = "d227573a4ad3cdd7b4a3862cb7fa9d0a286a00b21d3bcfbc0b5c4ded86c1701c"
+check = "efdeda392200a6b116dd9d9835ba998584d63c8f6ebc868188faa96b4945c623"
+all = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
+test = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
+clippy = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
 
 [code]
 internal = "workspace-checks"
@@ -31,7 +32,7 @@ bundle = false
 # Brush root LICENSE and normalized per-package Cargo declarations / license files.
 sources_sha256 = "6c51298a115f69031728253cab191819942564c4cc926475257ebc2d449f4f30"
 apache_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-licenses_sha256 = "a086eac8c0a2963e7e123827fac098a504c98628bec9bf9a0fb1252c96325275"
+licenses_sha256 = "40db86b6f7cc1991482a04053c9de677c366cbe40d4377ce406544ecbfb10f9a"
 
 # Versions and exact sources checked against S2 GIT/CRATES, including patches.
 [code.declarations]
@@ -142,29 +143,32 @@ sha256 = "ddcfac42bb4ab2e94fba8d157d22c29f4b5464ac9c092e1f5cfef280f7ea3ac2"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "f66a3a31e50d89d06ca178c540b65552ae367351f9e519be0cacbee3d2a8c579"
-"normal,build,dev" = "74b0147beaee200dcb8266c45561f611a99faeb0f6d026ff4f0dc7730bc36616"
+"normal,build" = "0800075b9b7c001258568bf28fd1609b4e83ffe2217ebb89c9fd22f59a618682"
+"normal,build,dev" = "d93af548687d7e1c207b3461179795ccbc2f0d608506cfc643ceece076ad418d"
 
 [validation.units]
-check = "b90bb4677ef9875fc145599aeaff38cf9ae303ae63d735798d0be184642021ce"
-all = "20c4112093985e431994ac162b93a990b7e4bf21a485930a0e576bda337ead76"
-test = "42010cc7f9c3314accd2a6fab128c69804f87540c882e511e06e42684c9c3580"
-clippy = "20c4112093985e431994ac162b93a990b7e4bf21a485930a0e576bda337ead76"
+check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
+all = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
+test = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
+clippy = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
 
 [validation.replay]
 sample = "synthetic-105"
 source = "benchmarks/yield_scheduling.rs"
 sha256 = "e961dc0a0dee518e6b9c1446f165959232e0fa781120e1f26bfdd403404843e9"
 
+# Shared Adam, RGB loss and refinement entry points from #137, #162 and #176.
 [validation.steps]
 sample = "synthetic-128"
 source = "crates/pensieve-brush/src/full_step.rs"
-sha256 = "f37edd36803500fcea831bd6d70dcd4fad457e70e689ae5cf8ec55d7be1c60f7"
+sha256 = "76363f8776b647eb1a8b7268296c881b96b284e70ecacd3b1506bd8e916abfe1"
 
 [validation.fixtures]
+# Local full_step changes since 77a791f: #137 tests (48c9be0, reviewed at 18b912f),
+# then #162 synthetic (1a70ced), #176 refinement and synthetic (49ea591).
 "crates/pensieve-brush/src/full_step/refinement/tests.rs" = "79eb8a86c2e37ecd526b7ee6d5848dabdc26cbb24b3d7bc74a716e81e59fb519"
-"crates/pensieve-brush/src/full_step/refinement.rs" = "1ea5b040f0ecb900d473fcaa8b33408135c5ace512ec1dc34c1efcf3962e8be1"
-"crates/pensieve-brush/src/full_step/synthetic.rs" = "80f642dc85f6e3e105488112c0e0c0e91a332be8d36a93f7dd138d8d01ff02e1"
-"crates/pensieve-brush/src/full_step/tests.rs" = "50851c396a1fde886c5734efe3f00d9c9b3938968d53ae210e1614c020fd0759"
+"crates/pensieve-brush/src/full_step/refinement.rs" = "dab775e9d65b1120c6d5e35fad588da8d2db9b57cff302c2ee8245ca3d475902"
+"crates/pensieve-brush/src/full_step/synthetic.rs" = "2009557146a160e97c2bc02f0274a0559b6beb880810395e0752d3f0f6ff35b1"
+"crates/pensieve-brush/src/full_step/tests.rs" = "526223cd5bc942727a6072831f59cd7b71eb416cb965d8d244d81799e67a2ed7"
 "benchmarks/million.rs" = "06ee6c42db06b2baccff664599f942debd27120498d77788ef369269321b4e57"
 "crates/pensieve-brush/src/training/synthetic.rs" = "4b95d61f6c1f5e06e0b21c72045cb0f6a2d80e0be73dc2553a371289080f722b"

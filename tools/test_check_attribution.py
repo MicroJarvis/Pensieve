@@ -26,7 +26,7 @@ def run(folder, reason=None):
                 and reason in result.stderr, f'expected {reason!r}, got {result}')
         print(f'exit=1 unchanged | {result.stderr.strip()}', flush=True)
     else:
-        require(result.returncode == 0 and '856 packages individually matched' in result.stdout,
+        require(result.returncode == 0 and '860 packages individually matched' in result.stdout,
                 f'positive control failed: {result}')
         print('exit=0 unchanged', result.stdout, flush=True)
 
@@ -68,12 +68,18 @@ def main():
                 count += 1
             else:
                 raise ValueError(f'accepted missing {i}')
-    require(count == 842, 'incomplete omission coverage')
+    require(count == 846, 'incomplete omission coverage')
     print(f'OK: {count} individual external package omissions rejected in memory')
     for name in ('Brush-LICENSE', 'Brush-ATTRIBUTION', 'Brush-CHANGES'):
         reject('missing or invalid ' + name, name)
         reject(name + ': incomplete or changed', name, lambda data: data[:80])
     file = 'packages.jsonl'
+    reject("missing ['zip@6.0.0']", file, lambda rows: rows.pop('zip@6.0.0'))
+    reject('zlib-rs@0.6.10: missing or changed checksum', file,
+           lambda rows: rows['zlib-rs@0.6.10'].update(checksum='0'*64))
+    sha = packages['zopfli@0.8.3']['materials']['CONTRIBUTORS']
+    reject('license text changed', 'texts.jsonl', lambda rows: rows[sha].update(text='short'))
+    reject('materials', file, lambda rows: rows['derive_arbitrary@1.4.2']['materials'].pop('LICENSE-MIT'))
     i = 'unicode-ident@1.0.24'
     reject(f"missing ['{i}']", file, lambda rows: rows.pop(i))
     reject('missing or changed source', file, lambda rows: rows[i].update(source='registry+other'))

@@ -141,6 +141,14 @@ class PoseTests(unittest.TestCase):
         reviewed = manifest.read_text()
         manifest.write_text(reviewed.replace('"tiff"', '"gif"'))
         self.cli(reason="pensieve-io: unreviewed image features", script="tools/check_pose_tools.py")
+        manifest.write_text(reviewed.replace(', "webp"', ''))
+        self.cli(reason="pensieve-io: unreviewed image features", script="tools/check_pose_tools.py")
+        manifest.write_text(reviewed)
+        manifest = self.root / "crates/pensieve-reconstruction/Cargo.toml"
+        reviewed = manifest.read_text()
+        manifest.write_text(reviewed.replace('"tiff"', '"tiff", "webp"'))
+        self.cli(reason="pensieve-reconstruction: unreviewed image features",
+                 script="tools/check_pose_tools.py")
         manifest.write_text(reviewed)
         texts = self.root / "docs/attribution/texts.jsonl"
         digest = self.rows["png"]["evidence_sha256"]
