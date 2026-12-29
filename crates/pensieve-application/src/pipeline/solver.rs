@@ -113,6 +113,14 @@ fn photos(folder: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(paths)
 }
 
+pub fn stage_photos(
+    folder: &Path,
+    images: &Path,
+    cancel: &Cancellation,
+) -> Result<Vec<[u8; 32]>, Error> {
+    stage(folder, images, cancel)
+}
+
 fn stage(folder: &Path, images: &Path, cancel: &Cancellation) -> Result<Vec<[u8; 32]>, Error> {
     fs::create_dir(images)?;
     let mut hashes = Vec::new();

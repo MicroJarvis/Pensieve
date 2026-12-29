@@ -2,6 +2,7 @@
 //! what to do with the published version (import into Studio or release).
 mod config;
 mod solver;
+mod video;
 use crate::{
     RunState, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
     offline_eval::{self, BrushHeldOutRenderer, EvaluationConfig, EvaluationSummary, Metric},
@@ -16,11 +17,16 @@ use pensieve_io::sog::{self, SogWriteOptions};
 use pensieve_scene::{AssetId, PointVersion};
 use pensieve_viewport::{Navigation, live::Telemetry};
 use serde::Serialize;
-pub use solver::{LocalSolver, Solver};
+pub use solver::{LocalSolver, Solver, stage_photos};
 use std::{
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
+};
+pub use video::{
+    DEFAULT_MAX_FRAMES, ExtractedFrames, MAX_VIDEO_FRAMES, MIN_VIDEO_FRAMES,
+    SUPPORTED_VIDEO_EXTENSIONS, VideoTools, extract_video_frames, extract_video_frames_in,
+    extract_video_frames_with_tools, is_video_path, validate_max_frames,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -29,6 +35,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Config,
+    ExtractingFrames,
     Preparing,
     Solving,
     Inspecting,
@@ -130,7 +137,12 @@ pub struct Pipeline<'a> {
 }
 
 pub fn headless() -> Result<(Gpu, BrushViewer), Error> {
-    let source = pollster::block_on(Source::request(wgpu::Backends::PRIMARY))?;
+    let backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::PRIMARY
+    };
+    let source = pollster::block_on(Source::request(backends))?;
     let gpu = Gpu::register(pollster::block_on(source.open())?)?;
     let (brush, _) = BrushViewer::attach(&gpu)?;
     Ok((gpu, brush))
@@ -488,11 +500,32 @@ impl Pipeline<'_> {
     fn execute(&self, asset: AssetId, job: &mut Job<'_>) -> Result<(), Error> {
         job.check()?;
         let config = job.config.validate()?;
+        let max_frames = job.config.max_frames()?;
         job.report.solver = Some(self.solver.name());
+        let extracted = if !job.config.photos.is_dir() && video::is_video_path(&job.config.photos) {
+            job.stage(Stage::ExtractingFrames);
+            Some(video::extract_video_frames(
+                &job.config.photos,
+                max_frames,
+                job.cancel,
+            )?)
+        } else {
+            if !job.config.photos.is_dir() && job.config.photos.is_file() {
+                return Err(format!(
+                    "{}: expected a photo folder or supported video file (.mp4, .mov, .m4v, .mkv, .webm, .avi)",
+                    job.config.photos.display()
+                )
+                .into());
+            }
+            None
+        };
+        let input_dir = extracted
+            .as_ref()
+            .map(video::ExtractedFrames::dir)
+            .unwrap_or(&job.config.photos);
         job.stage(Stage::Preparing);
-        let data = solver::prepare(&job.config.photos, self.solver, job.cancel, |s| {
-            job.stage(s)
-        })?;
+        let data = solver::prepare(input_dir, self.solver, job.cancel, |s| job.stage(s))?;
+        drop(extracted);
         job.report.inspection = Some(data.digest.clone());
         let (queue, trainer) = train(self.brush, &data, config, job)?;
         job.check()?;
