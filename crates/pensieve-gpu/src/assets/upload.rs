@@ -6,7 +6,7 @@ use super::{
 use super::{AssetPin, Holder};
 use crate::{Allocation, AllocationError, Handles, Reservation};
 use pensieve_engine::PackedGaussians;
-use pensieve_scene::{AssetPoints, EditMasks, PointError};
+use pensieve_scene::{AssetPoints, EditMasks, MergeMap, PointError};
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
@@ -19,9 +19,14 @@ pub struct HostPoints {
     table: Weak<super::Catalog>,
     points: AssetPoints,
     _charge: Allocation,
+    merge: Option<(MergeMap, Allocation)>,
 }
 
 impl HostPoints {
+    pub fn merge_map(&self) -> Option<&MergeMap> {
+        self.merge.as_ref().map(|(map, _)| map)
+    }
+
     pub fn pin(&self, holder: Holder) -> Result<AssetPin, AssetError> {
         let id = self.points.version().asset;
         let table = self.table.upgrade().ok_or(AssetError::Missing(id))?;
@@ -263,6 +268,24 @@ impl PendingUpload {
         self.finish_points(|id, model| AssetPoints::new(id, model, masks, 0))
     }
 
+    /// Charge provenance for exactly the lifetime of the published host.
+    pub fn finish_merged(self, map: MergeMap) -> Result<StagedAsset, AssetError> {
+        if map.count() != self.count {
+            return Err(AssetError::InvalidSize(self.count as u64));
+        }
+        let charge = self
+            .store
+            .host
+            .reserve(map.storage_bytes() as u64)
+            .map_err(AssetError::HostBudget)?;
+        let masks =
+            EditMasks::new(self.count).map_err(|e| AssetError::Points(PointError::Masks(e)))?;
+        let mut asset =
+            self.finish_points(|id, model| AssetPoints::new(id, model, masks, map.retired()))?;
+        asset.merge = Some((map, charge));
+        Ok(asset)
+    }
+
     fn finish_points(
         self,
         build: impl FnOnce(AssetId, PackedGaussians) -> Result<AssetPoints, PointError>,
@@ -275,6 +298,7 @@ impl PendingUpload {
         }
         let points = build(self.id, self.model).map_err(AssetError::Points)?;
         Ok(StagedAsset {
+            merge: None,
             table: self.store.table,
             buffer: self.buffer,
             points,
@@ -285,6 +309,7 @@ impl PendingUpload {
 
 /// All decoding, queue waits, masks and indexing are complete before commit.
 pub struct StagedAsset {
+    merge: Option<(MergeMap, Reservation)>,
     table: Table,
     buffer: Arc<Storage>,
     points: AssetPoints,
@@ -308,6 +333,7 @@ impl StagedAsset {
                 host: Some(Arc::new(HostPoints {
                     table: Arc::downgrade(&self.table),
                     points: self.points,
+                    merge: self.merge.map(|(m, r)| (m, r.commit())),
                     _charge: self.host.commit(),
                 })),
             },

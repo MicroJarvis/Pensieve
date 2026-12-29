@@ -20,6 +20,32 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+impl crate::InstanceState {
+    /// Match the scene projector's affine and world-space SH convention.
+    /// Fold instance gains into the same SH and logit representations used
+    /// by the modifier stack, without applying that stack a second time.
+    pub fn bake_instance(self, model: &mut PackedGaussians) -> Result<(), ModifierError> {
+        if self.local != Default::default() {
+            self.local.transform_preview(model)?;
+        }
+        if self.tint != [255; 3] {
+            let gain = self.tint.map(|v| f32::from(v) / 255.);
+            let apply = ColorCorrection::new(gain, 0., 1., 1.)?.prepare();
+            let width = model.sh_count() * 3;
+            for row in model.sh_mut().chunks_exact_mut(width) {
+                apply(row)?;
+            }
+        }
+        if self.opacity != 255 {
+            let adjustment = OpacityAdjustment::new(f32::from(self.opacity) / 255., 0.)?;
+            for logit in model.opacity_logits_mut() {
+                *logit = adjustment.apply(*logit)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ModifierId(pub u64);
 

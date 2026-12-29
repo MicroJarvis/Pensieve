@@ -215,6 +215,11 @@ impl<S: 'static> CommandHistory<S> {
             .collect()
     }
 
+    /// Live entry slots, including the redo branch. Excludes spare capacity.
+    pub fn entry_bytes(&self) -> usize {
+        std::mem::size_of_val(self.entries.as_slice())
+    }
+
     /// Includes unused entry slots. Commands and label allocations are separate.
     pub fn entry_capacity_bytes(&self) -> usize {
         self.entries.capacity() * size_of::<Entry<S>>()

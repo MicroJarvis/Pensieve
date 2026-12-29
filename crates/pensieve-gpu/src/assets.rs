@@ -408,6 +408,25 @@ impl Gpu {
             .ok_or(AssetError::MissingScene(id))
     }
 
+    /// Validate all incoming edges before swapping a staged graph. No
+    /// temporary unreferenced interval for assets common to both graphs.
+    pub fn replace_scene(&mut self, project: Project) -> Result<(), AssetError> {
+        let scene = project.scene_id();
+        let old = self
+            .scene(scene)?
+            .referenced_assets()
+            .collect::<BTreeSet<_>>();
+        let new = project.referenced_assets().collect::<BTreeSet<_>>();
+        for &asset in new.difference(&old) {
+            self.assets.live(asset)?;
+        }
+        self.assets.scenes.insert(scene, project);
+        for &asset in old.difference(&new) {
+            self.assets.retire_if_unused(asset);
+        }
+        Ok(())
+    }
+
     pub fn remove_scene(&mut self, id: SceneId) -> Result<Project, AssetError> {
         let scene = self
             .assets

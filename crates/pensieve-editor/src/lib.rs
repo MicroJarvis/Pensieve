@@ -24,6 +24,7 @@ pub use pensieve_application::editing::{
     CoalesceResult, Command, CommandHistory, HistoryError, HistoryMove, HistoryOperation,
     HistoryRecord,
 };
+pub use pensieve_application::viewer::{MergeHistory, MergeInput, MergeStorage, MergeTarget};
 pub use pensieve_gpu::color_select::{
     ColorDistance, ColorSelectError, ColorSelectQuery, ColorSelection, ColorSpace, ReplayRecord,
     ShDegree, ShEvaluation,

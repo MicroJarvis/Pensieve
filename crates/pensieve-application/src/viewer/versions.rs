@@ -13,6 +13,7 @@ use std::{path::PathBuf, sync::Weak, time::Duration};
 #[derive(Debug)]
 pub enum Origin {
     Import,
+    Merge { sources: Vec<PointVersion> },
     Reimport(PathBuf),
     Bake { lineage_sha256: String },
 }
@@ -156,6 +157,16 @@ impl Viewer {
             self.selected = self.preview.or(old.parent);
         }
         Ok(())
+    }
+
+    /// Apply a complete instance override, including reflected local axes.
+    pub fn set_instance(
+        &mut self,
+        target: Target,
+        state: pensieve_scene::InstanceState,
+    ) -> Result<(), AssetError> {
+        let scene = self.validate(target)?;
+        self.edit()?.set_instance(scene, target.node, state)
     }
 
     pub fn set_transform(

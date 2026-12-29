@@ -99,6 +99,7 @@ pub enum PointError {
     Masks(MaskError),
     Refinement(pensieve_engine::refinement::Error),
     InvalidRefinement,
+    InvalidMergeMap,
 }
 
 /// Single owner of the parameters, masks and index for an asset. Instances

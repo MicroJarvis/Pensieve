@@ -93,6 +93,15 @@ pub(crate) fn commit(stage: &Path, root: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn gather(scene: &EvaluatedScene, rows: &[usize]) -> Result<PackedGaussians, Error> {
+    let model = scene
+        .parameters()
+        .gather(rows)
+        .map_err(|e| format!("gather failed: {e:?}"))?;
+    validate_model(&model)?;
+    Ok(model)
+}
+
 /// Deliver an already evaluated, current edit. The caller allocates a fresh
 /// ID for Bake. No hidden row or editing mask enters the new asset.
 pub fn deliver(
@@ -119,11 +128,7 @@ pub fn deliver(
     if rows.is_empty() {
         return Err("cannot deliver an empty visibility mask".into());
     }
-    let model = scene
-        .parameters()
-        .gather(&rows)
-        .map_err(|e| format!("gather failed: {e:?}"))?;
-    validate_model(&model)?;
+    let model = gather(scene, &rows)?;
     let parent = root
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

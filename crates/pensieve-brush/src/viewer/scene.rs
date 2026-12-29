@@ -195,7 +195,23 @@ impl BrushViewer {
         }
         // Clip in f64, then use the f32 reported by the hit table. Source
         // and row are addresses only, never tie breakers.
-        order.sort_unstable_by(|(a, ..), (b, ..)| a.depth_order(b));
+        // Resolve original tie keys lazily. Merged rows retain their live
+        // pick identity and their old order relative to unmerged siblings.
+        let key = |(id, source, i): &(Identity, usize, usize)| {
+            let mut key = *id;
+            let batch = &batches[*source];
+            if let Some(map) = batch.host.merge_map() {
+                (key.instance, key.stable_id) =
+                    map.depth_key(id.instance, batch.rows[*i] as usize, id.stable_id);
+            }
+            key
+        };
+        order.sort_unstable_by(|a, b| {
+            a.0.depth
+                .total_cmp(&b.0.depth)
+                .then_with(|| key(a).depth_order(&key(b)))
+                .then_with(|| a.0.depth_order(&b.0))
+        });
         let device = gpu.handles().device();
         let bytes = u64::from(u32::try_from(order.len())?) * 36;
         if bytes > device.limits().max_storage_buffer_binding_size

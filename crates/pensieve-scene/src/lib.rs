@@ -39,6 +39,8 @@ pub mod reconstruction;
 use camera::Camera;
 mod instance;
 mod masks;
+mod merge;
+pub use merge::{MergeMap, SourcePoint};
 mod points;
 pub use evaluated::EvaluatedScene;
 pub use instance::{InstanceState, LocalTransform};
