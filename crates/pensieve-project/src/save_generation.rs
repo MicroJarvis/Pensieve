@@ -2,7 +2,7 @@
 mod disk;
 mod publication;
 
-pub use publication::PublishStep;
+pub use publication::{Collection, Diagnosis, Fallback, PublishStep, Startup};
 pub(crate) use publication::{Entry, open};
 
 use crate::{
@@ -113,17 +113,24 @@ impl Project {
         }
         let directory = publication::directory(&root, anchor)?;
         let mut metadata = self.metadata.clone();
+        metadata.revision = self.high_water();
         for entry in fs::read_dir(&root)? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             if let Some(id) = Path::new(&name)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .and_then(|s| s.parse::<i64>().ok())
+                && id > metadata.revision
+                && name.to_str() == Some(&format!("{id}.pensieve"))
+                && entry.file_type()?.is_dir()
+                && index::read(&entry.path())
+                    .is_ok_and(|m| m.revision == id && m.project_id == metadata.project_id)
             {
                 metadata.revision = metadata.revision.max(id);
             }
         }
-        let live = tempfile::tempdir_in(&root)?;
+        let live = publication::stage(&root, ".live-", &metadata.project_id)?;
         let db = live.path().join("project.db");
         index::standalone(&self.root, "project.db")?
             .backup(DatabaseName::Main, &db, None)
@@ -256,11 +263,17 @@ impl SaveSession {
         if batch == 0 {
             return Err(Invalid("zero save batch"));
         }
-        let id = self
-            .metadata
-            .revision
-            .checked_add(1)
-            .ok_or(Invalid("generation overflow"))?;
+        // Untrusted directory names cannot raise the allocation watermark.
+        // Still skip *any* occupied destination, including dangling links.
+        let mut id = self.metadata.revision;
+        loop {
+            id = id.checked_add(1).ok_or(Invalid("generation overflow"))?;
+            match self.root.join(format!("{id}.pensieve")).symlink_metadata() {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
         let tx = self.writer.transaction().map_err(sqlite)?;
         tx.execute("UPDATE project SET revision=?1 WHERE singleton=1", [id])
             .map_err(sqlite)?;

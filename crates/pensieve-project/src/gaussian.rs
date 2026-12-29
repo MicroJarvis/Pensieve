@@ -259,3 +259,30 @@ pub(super) fn plan(
 pub(super) fn manifest(root: &Path, version: PointVersion) -> Result<AssetIndex> {
     verify::manifest(&root.join(CATALOG).join(name(version)), version)
 }
+
+// Only recognized, complete #169 payloads can be swept outside a seal.
+pub(crate) fn validate_loose(path: &Path, index: &AssetIndex, number: usize) -> Result<()> {
+    let bytes = records::file_bytes(path)?;
+    let field = |offset| -> Result<usize> {
+        let b = bytes
+            .get(offset..offset + 8)
+            .ok_or(Invalid("truncated orphan block"))?;
+        usize::try_from(u64::from_le_bytes(b.try_into().unwrap()))
+            .map_err(|_| Invalid("invalid orphan range"))
+    };
+    let start = field(12)?;
+    let count = field(20)?;
+    if Some(start) != number.checked_mul(index.chunk_size) || count == 0 || count > index.chunk_size
+    {
+        return Err(Invalid("invalid orphan range"));
+    }
+    let chunk = Chunk {
+        owner: index.version,
+        file: format!("{number}.bin"),
+        start,
+        count,
+        bytes: bytes.len() as u64,
+        sha256: digest(&bytes),
+    };
+    binary::Rows::default().decode(&bytes, &chunk, index.sh_degree)
+}

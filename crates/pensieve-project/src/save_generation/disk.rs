@@ -101,6 +101,78 @@ fn index_files(root: &Path, tx: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn indexed(db: &Connection) -> Result<Inventory> {
+    let files = db
+        .prepare("SELECT path,sha256 FROM generation_files")
+        .map_err(sqlite)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sqlite)?
+        .collect::<rusqlite::Result<Inventory>>()
+        .map_err(sqlite)?;
+    Ok(files)
+}
+
+pub(super) fn diagnose(root: &Path, digest: [u8; 32]) -> Result<()> {
+    let db = integrity(root, "project.db")
+        .map_err(|e| std::io::Error::other(format!("project.db: {e}")))?;
+    if records::hash_file(&root.join("project.db"))? != digest {
+        return Err(Invalid("project.db digest"));
+    }
+    let actual = inventory(root)?;
+    for (name, expected) in indexed(&db)? {
+        if actual.get(&name) != Some(&expected) {
+            let problem = if actual.contains_key(&name) {
+                "digest"
+            } else {
+                "missing"
+            };
+            return Err(std::io::Error::other(format!("{name}: {problem}")).into());
+        }
+    }
+    Ok(())
+}
+
+// Also used for stale-choice detection, where project.db may be absent.
+// Include directory names: even an empty extension directory is user data.
+pub(super) fn tree_digest(root: &Path) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut files = inventory(root)?;
+    for name in ["project.db", "project.db-journal"] {
+        let path = root.join(name);
+        if path.try_exists()? {
+            files.insert(name.to_owned(), records::hash_file(&path)?);
+        }
+    }
+    let mut dirs = BTreeSet::new();
+    let mut todo = vec![root.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let path = entry.path();
+                dirs.insert(path.strip_prefix(root).unwrap().to_owned());
+                todo.push(path);
+            }
+        }
+    }
+    Ok(
+        Sha256::digest(serde_json::to_vec(&(dirs, files)).map_err(|_| Invalid("tree inventory"))?)
+            .into(),
+    )
+}
+
+pub(super) fn check_flat(p: &Project) -> Result<()> {
+    integrity(&p.root, "project.db")?;
+    for id in p.run_ids()? {
+        integrity(&p.record(records::RUNS, &id)?, "metrics.db")?;
+    }
+    Catalog::pin(p)?;
+    for v in p.gaussian_versions()? {
+        p.gaussian_asset(v)?;
+    }
+    Ok(())
+}
+
 fn integrity(root: &Path, name: &str) -> Result<Connection> {
     let db = index::standalone(root, name)?;
     let result: String = db
@@ -129,13 +201,7 @@ pub(super) fn check(project: &Project, expected: [u8; 32]) -> Result<Catalog> {
     if !sealed(&db)? {
         return Err(Invalid("missing generation index"));
     }
-    let files = db
-        .prepare("SELECT path,sha256 FROM generation_files")
-        .map_err(sqlite)?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(sqlite)?
-        .collect::<rusqlite::Result<Inventory>>()
-        .map_err(sqlite)?;
+    let files = indexed(&db)?;
     if files != inventory(root)? {
         return Err(Invalid("generation file inventory"));
     }
@@ -307,9 +373,7 @@ impl Frozen {
         };
         batches.poll()?;
         storage::verify_lock(&self.root, &self.directory)?;
-        let stage = tempfile::Builder::new()
-            .prefix(".writing-")
-            .tempdir_in(&self.root)?;
+        let stage = publication::stage(&self.root, ".writing-", &self.metadata.project_id)?;
         let staging = publication::directory(stage.path(), &self.root)?;
         let path = stage.path().join("snapshot.pensieve");
         let root = storage::destination(&path)?;

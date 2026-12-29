@@ -238,6 +238,12 @@ fn scene() -> Scene {
 }
 
 pub fn fixture(path: &Path) -> (Project, Document, Workflow, Vec<Run>) {
+    let (mut p, d, w, runs) = unsaved_fixture(path);
+    p.save_scene(&d, &w).unwrap();
+    (p, d, w, runs)
+}
+
+pub fn unsaved_fixture(path: &Path) -> (Project, Document, Workflow, Vec<Run>) {
     let mut p = Project::create(path, "case", "Case").unwrap();
     assert!(p.load_scene().unwrap().is_none());
     let points = Arc::new(AssetPoints::trained(SOURCE.asset, model(8), 2).unwrap());
@@ -394,7 +400,6 @@ pub fn fixture(path: &Path) -> (Project, Document, Workflow, Vec<Run>) {
         }
     );
     assert_eq!(d.collect(), 0);
-    p.save_scene(&d, &w).unwrap();
     (p, d, w, runs)
 }
 

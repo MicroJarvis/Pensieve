@@ -14,6 +14,10 @@ use std::{
     path::Path,
 };
 
+mod collection;
+mod recovery;
+pub use collection::Collection;
+pub use recovery::{Diagnosis, Fallback, Startup};
 const MANIFEST: &str = "project.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,17 +33,104 @@ enum Previous {
     Snapshot(Target),
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Pointer {
     publication: u8,
     project_id: String,
     current: Target,
-    previous: Previous,
+    previous: Option<Previous>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<Lineage>,
     checksum: [u8; 32],
 }
 
+// Only former publication targets can become collection candidates. The
+// original flat copy has no generation_files of its own, so bind its whole tree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Lineage {
+    high_water: i64,
+    legacy: Option<(String, [u8; 32])>,
+    retired: Vec<Target>,
+}
+
+fn legacy_name(name: &str) -> bool {
+    name.strip_prefix("legacy-")
+        .and_then(|s| s.strip_suffix(".pensieve"))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+}
+
 impl Pointer {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let p: Self = records::decode(bytes).map_err(|_| Invalid("invalid publication pointer"))?;
+        let id = p.current.generation;
+        let valid = match (p.publication, &p.recovery) {
+            (1, None) => id > 0 && p.previous.is_some(),
+            (2, Some(r)) => {
+                r.high_water >= id
+                    && r.high_water > 0
+                    && r.legacy.as_ref().is_none_or(|(s, _)| legacy_name(s))
+                    && (id > 0
+                        || (id == 0
+                            && p.previous.is_none()
+                            && r.legacy
+                                .as_ref()
+                                .is_some_and(|(_, d)| *d == p.current.database_sha256)))
+                    && r.retired
+                        .iter()
+                        .all(|t| t.generation > 0 && t.generation < id)
+                    && r.retired
+                        .windows(2)
+                        .all(|w| w[0].generation < w[1].generation)
+            }
+            _ => false,
+        };
+        let prior = match &p.previous {
+            Some(Previous::Snapshot(old)) => {
+                old.generation > 0
+                    && old.generation < id
+                    && p.recovery
+                        .as_ref()
+                        .and_then(|r| r.retired.last())
+                        .is_none_or(|t| t.generation < old.generation)
+            }
+            Some(Previous::Legacy(name)) => {
+                legacy_name(name)
+                    && p.recovery
+                        .as_ref()
+                        .is_none_or(|r| r.legacy.as_ref().is_some_and(|(n, _)| n == name))
+            }
+            None => true,
+        };
+        if !valid
+            || !prior
+            || p.project_id.trim().is_empty()
+            || p.checksum()? != p.checksum
+            || encode(&p)? != bytes
+        {
+            return Err(Invalid("invalid publication pointer"));
+        }
+        Ok(p)
+    }
+
+    fn as_target(&self) -> Previous {
+        if self.current.generation == 0 {
+            Previous::Legacy(
+                self.recovery
+                    .as_ref()
+                    .unwrap()
+                    .legacy
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .clone(),
+            )
+        } else {
+            Previous::Snapshot(self.current.clone())
+        }
+    }
+
     fn checksum(&self) -> Result<[u8; 32]> {
         let fields = (
             self.publication,
@@ -47,7 +138,12 @@ impl Pointer {
             &self.current,
             &self.previous,
         );
-        let bytes = serde_json::to_vec(&fields).map_err(|_| Invalid("publication encoding"))?;
+        let bytes = if let Some(extra) = &self.recovery {
+            serde_json::to_vec(&(fields, extra))
+        } else {
+            serde_json::to_vec(&fields)
+        }
+        .map_err(|_| Invalid("publication encoding"))?;
         Ok(Sha256::digest(bytes).into())
     }
 }
@@ -57,6 +153,7 @@ pub(crate) struct Entry {
     anchor: storage::Root,
     lock: File,
     pointer: Pointer,
+    previous_error: Option<ProjectError>,
 }
 
 fn encode(pointer: &Pointer) -> Result<Vec<u8>> {
@@ -92,6 +189,18 @@ impl Project {
         let guard = File::open(self.root.join(MANIFEST))?;
         guard.try_lock().map_err(lock_error)?;
         Ok(guard)
+    }
+
+    /// A good current generation stays usable even if its predecessor is lost.
+    pub fn previous_error(&self) -> Option<&ProjectError> {
+        self.entry.as_ref()?.previous_error.as_ref()
+    }
+
+    pub(super) fn high_water(&self) -> i64 {
+        self.entry
+            .as_ref()
+            .and_then(|e| e.pointer.recovery.as_ref())
+            .map_or(self.metadata.revision, |r| r.high_water)
     }
 
     pub(super) fn anchor(&self) -> &storage::Root {
@@ -146,26 +255,15 @@ pub(crate) fn open(path: &Path, reader: bool) -> Result<(Project, Option<Workspa
         storage::lock(&root)?
     };
     let (file, bytes) = manifest(&root, reader)?;
-    if let Ok(pointer) = serde_json::from_slice::<Pointer>(&bytes) {
-        let id = pointer.current.generation;
-        let valid_previous = match &pointer.previous {
-            Previous::Snapshot(old) => old.generation > 0 && old.generation < id,
-            Previous::Legacy(name) => name
-                .strip_prefix("legacy-")
-                .and_then(|s| s.strip_suffix(".pensieve"))
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric())),
-        };
-        if pointer.publication != 1
-            || id <= 0
-            || !valid_previous
-            || pointer.checksum()? != pointer.checksum
-            || encode(&pointer)? != bytes
-        {
-            return Err(Invalid("invalid publication pointer"));
-        }
+    if serde_json::from_slice::<Pointer>(&bytes).is_ok() {
+        let pointer = Pointer::parse(&bytes)?;
         let dir = root.with_extension("pensieve.generations");
         let held = directory(&dir, &root)?;
-        let (mut project, ws) = snapshot(&dir, &pointer.current, &pointer.project_id, reader)?;
+        let (mut project, ws) = recovery::resolve(&dir, &pointer, &pointer.as_target(), reader)?;
+        let previous_error = pointer
+            .previous
+            .as_ref()
+            .and_then(|old| recovery::resolve(&dir, &pointer, old, true).err());
         storage::verify_lock(&dir, &held)?;
         root.verify_ancestors()?;
         storage::verify_lock(&root, &lock)?;
@@ -173,8 +271,17 @@ pub(crate) fn open(path: &Path, reader: bool) -> Result<(Project, Option<Workspa
             anchor: root,
             lock,
             pointer,
+            previous_error,
         }));
-        return Ok((project, Some(ws)));
+        return Ok((project, ws));
+    }
+    // Don't reinterpret a damaged pointer replaced by stale flat JSON.
+    // A concurrent reader can still be holding the original manifest inode.
+    if root.join(recovery::CONFIRMED).try_exists()?
+        && recovery::identity(&file.metadata()?)
+            == recovery::identity(&root.join(MANIFEST).symlink_metadata()?)
+    {
+        return Err(Invalid("expected publication pointer"));
     }
     // Only an independently valid #167 pair can be opened as a flat project.
     let metadata = index::read_manifest(&root, &bytes)?;
@@ -284,10 +391,12 @@ fn preflight(
     observe(PublishStep::Volume, root)?;
     same_volume(anchor, directory)?;
     let entry = root.join(MANIFEST);
-    if !entry.symlink_metadata()?.is_file() {
-        return Err(Invalid("unsafe publication point"));
+    if let Some(m) = recovery::regular(&entry)? {
+        if m.permissions().readonly() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        same_volume(anchor, &File::open(entry)?)?;
     }
-    same_volume(anchor, &File::open(entry)?)?;
     same_volume(anchor, &File::open(root.parent().unwrap())?)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -304,10 +413,8 @@ fn preflight(
             .into());
         }
     }
-    for path in [root.to_owned(), root.join(MANIFEST)] {
-        if path.symlink_metadata()?.permissions().readonly() {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
-        }
+    if root.symlink_metadata()?.permissions().readonly() {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
     observe(PublishStep::ProbeReplace, root)?;
     let a = tempfile::NamedTempFile::new_in(root)?;
@@ -399,9 +506,44 @@ impl SaveSession {
         let (next, _) = snapshot(&self.root, &target, &project_id, false)?;
         same_volume(lock, &next.lock)?;
         let mut legacy = None;
+        let mut lineage = self
+            .published
+            .entry
+            .as_ref()
+            .and_then(|e| e.pointer.recovery.clone())
+            .unwrap_or(Lineage {
+                high_water: 0,
+                legacy: None,
+                retired: vec![],
+            });
+        lineage.high_water = target.generation;
+        lineage.retired.retain(|t| {
+            self.root
+                .join(format!("{}.pensieve", t.generation))
+                .symlink_metadata()
+                .is_ok()
+        });
         let previous = if let Some(e) = &self.published.entry {
-            disk::check(&self.published, e.pointer.current.database_sha256)?;
-            Previous::Snapshot(e.pointer.current.clone())
+            recovery::resolve(&self.root, &e.pointer, &e.pointer.as_target(), true)?;
+            if let Some(Previous::Snapshot(old)) = &e.pointer.previous
+                && e.previous_error.is_none()
+            {
+                lineage.retired.push(old.clone());
+            }
+            if let Some(Previous::Legacy(name)) = &e.pointer.previous {
+                if e.previous_error.is_some() {
+                    lineage.legacy = None;
+                } else if e.pointer.publication == 1 {
+                    let (old, _) = recovery::resolve(
+                        &self.root,
+                        &e.pointer,
+                        e.pointer.previous.as_ref().unwrap(),
+                        true,
+                    )?;
+                    lineage.legacy = Some((name.clone(), disk::tree_digest(&old.root)?));
+                }
+            }
+            e.pointer.as_target()
         } else {
             if self.published.retained_legacy()
                 || disk::sealed(&index::standalone(anchor, "project.db")?)?
@@ -418,10 +560,7 @@ impl SaveSession {
             if old.metadata != self.published.metadata {
                 return Err(ProjectError::Changed);
             }
-            disk::Catalog::pin(&old)?;
-            for version in old.gaussian_versions()? {
-                old.gaussian_asset(version)?;
-            }
+            disk::check_flat(&old)?;
             let name = backup
                 .path()
                 .file_name()
@@ -429,49 +568,45 @@ impl SaveSession {
                 .to_str()
                 .unwrap()
                 .to_owned();
+            lineage.legacy = Some((name.clone(), disk::tree_digest(backup.path())?));
             legacy = Some(backup);
             Previous::Legacy(name)
         };
         let mut pointer = Pointer {
-            publication: 1,
+            publication: 2,
             project_id,
             current: target,
-            previous,
+            previous: Some(previous),
+            recovery: Some(lineage),
             checksum: [0; 32],
         };
         pointer.checksum = pointer.checksum()?;
+        Pointer::parse(&encode(&pointer)?)?;
         sync_tree(&next.root, lock, &mut observe)?;
         for dir in [self.root.as_path(), self.root.parent().unwrap()] {
             observe(PublishStep::DirectorySync, dir)?;
             self.check_destination()?;
             directory(dir, anchor)?.sync_all()?;
         }
-        let bytes = encode(&pointer)?;
-        let mut temp = tempfile::NamedTempFile::new_in(&**anchor)?;
-        temp.as_file()
-            .set_permissions(entry.symlink_metadata()?.permissions())?;
-        same_volume(lock, temp.as_file())?;
-        observe(PublishStep::PointerWrite, temp.path())?;
-        temp.write_all(&bytes)?;
-        observe(PublishStep::PointerSync, temp.path())?;
-        temp.as_file().sync_all()?;
-        observe(PublishStep::Replace, &entry)?;
-        // No callbacks between the last identity/content checks and rename.
-        self.check_destination()?;
-        next.revalidate()?;
-        disk::check(&next, receipt.database_sha256)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let actual = temp.path().symlink_metadata()?;
-            if actual.ino() != temp.as_file().metadata()?.ino() || actual.nlink() != 1 {
-                return Err(ProjectError::Changed);
-            }
-        }
-        if records::file_bytes(temp.path())? != bytes || records::file_bytes(&entry)? != expected {
-            return Err(ProjectError::Changed);
-        }
-        fs::rename(temp.path(), &entry)?;
+        recovery::replace(
+            anchor,
+            lock,
+            &pointer,
+            Some(&expected),
+            &mut observe,
+            || {
+                self.check_destination()?;
+                next.revalidate()?;
+                disk::check(&next, receipt.database_sha256)?;
+                recovery::resolve(
+                    &self.root,
+                    &pointer,
+                    pointer.previous.as_ref().unwrap(),
+                    true,
+                )?;
+                Ok(())
+            },
+        )?;
         // Commit point. Never roll back, retry, or discard the old tree.
         self.uncertain = true;
         if let Some(backup) = legacy {
@@ -487,11 +622,27 @@ impl SaveSession {
             anchor,
             lock,
             pointer,
+            previous_error: None,
         }));
         observe(PublishStep::RootSync, self.published.anchor())
             .and_then(|()| final_lock.sync_all())
             .map_err(ProjectError::PublishedSyncFailed)?;
+        recovery::confirm(
+            self.published.anchor(),
+            &final_lock,
+            &self.published.entry.as_ref().unwrap().pointer,
+        )?;
         self.uncertain = false;
         Ok(())
     }
+}
+
+pub(super) fn stage(root: &Path, kind: &str, id: &str) -> Result<tempfile::TempDir> {
+    let stage = tempfile::Builder::new().prefix(kind).tempdir_in(root)?;
+    let seal = collection::stage_seal(stage.path(), id)?;
+    let mut file = File::create_new(stage.path().join(".owner"))?;
+    file.write_all(&seal)?;
+    file.sync_all()?;
+    File::open(stage.path())?.sync_all()?;
+    Ok(stage)
 }
