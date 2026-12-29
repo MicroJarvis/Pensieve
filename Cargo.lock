@@ -5902,6 +5902,7 @@ name = "pensieve-project"
 version = "0.1.0"
 dependencies = [
  "image",
+ "pensieve-editor",
  "pensieve-engine",
  "pensieve-io",
  "pensieve-reconstruction",

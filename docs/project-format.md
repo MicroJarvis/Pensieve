@@ -126,3 +126,78 @@ v2 工程使用 `Project::gaussian_versions()` 枚举版本键，按需调用
 
 专项复验可运行 `RUST_TEST_THREADS=1 cargo test --locked --offline -p pensieve-project --test chunked_gaussian_assets -- --nocapture`
 和 `cargo test --locked --offline -p pensieve-project --lib chunked_gaussian_rollback -- --nocapture`。
+
+## P4-E2-S4 场景、工作流和分支历史（#170）
+
+### 入口与发布
+
+`Project::open_workspace(path)` 在持有工程锁时返回工程与可选的
+`Workspace`。普通 `open` 执行相同检查，需要在已有句柄上重新读取时用
+`load_scene()`。旧 v2 没有场景索引且两个文件均不存在时返回 None。
+v1 仍须迁移后才能编辑。新建空工程的目录结构不变。
+
+`save_scene(&document, &workflow)` 将以下三项和递增的根修订号一起发布。
+
+- `scenes/main.json` 格式 1 保存工程 ID、工作流、初始场景 root 与游标所在的 current。
+- `history/commands.json` 格式 1 保存 timeline。两个文件都用紧凑 UTF-8 JSON，字段顺序及缺省省略规则由对应的 Rust 类型规定。读回要求再编码逐字节相等。
+- `project.db` 的 `CREATE TABLE scene_snapshot (scene BLOB NOT NULL, history BLOB NOT NULL)` 有且仅有一行，两个字段分别是上述文件的 SHA-256 原始字节。摘要用于检测误配和损坏，不提供真实性认证。
+
+沿用 #167 的同级整树暂存、同步、双锁交换和 PublishedSyncFailed 语义。
+在暂存副本写入文件和事务，检查两份摘要，从未改变的工程目录解析原有记录和资产，
+验证所有分支和当前场景，并核对调用方同版资产的实际内容。交换前失败保留旧版本。
+打开不创建缺件。文件路径是常量，资产只用 #169 的版本键，工作流只用 #168 的记录 ID。
+拒绝链接指向的场景、历史、资产和记录。仍要求外部写者遵守工程锁。
+
+### 编辑与历史
+
+`pensieve_editor::document::Document::new(scene, points)` 以不可变资产版本为输入。
+节点数组保持用户顺序，父组须在子节点之前。每个节点记录本地 TRS、可见性与锁，
+`live().world(id)` 返回父子矩阵乘积、继承显隐与锁。实例的 tint、opacity、
+有序修改器栈、栈版本、整体开关、各节点开关和作用域、当前选区及命名选集独立。
+同一版本的多个实例共用求值源。相机按 COLMAP 模型、原始参数、WXYZ 位姿和裁剪面重建。
+动画允许重复访问相机，活动相机必须已标定。场景图由 pensieve-scene 校验，
+求值继续使用 ModifierEvaluator，既不排序修改器也不保存中间求值结果。
+
+`select` 和 `modify` 对独立文档各提交一个命令。已有 GPU 编辑器用 `bind`
+在新租约中恢复当前实例的连续命令段与位图，完成一次交互后用 `record` 提交其真实
+SpatialDelta，包括已合并的手势和可重做部分。切换实例或合并时由文档导航，
+新租约不继续上次交互的合并键。每次交互提交后重新绑定。历史以 0 为根，
+记录号从 1 递增，parent 必须更小。tips 按分支创建顺序保存叶子，
+branch 是选中分支的零起索引，cursor 是该路径上的记录号。撤销后编辑保留原叶并
+分配新分支，`checkout(branch, cursor)` 只能定位到对应路径。挂载时逐边验证来源、
+稳定 ID、矩阵、掩码行号、属性变化和逆向重放，再与 current 对照。
+
+#166 的 `MergeHistory::execute` 成功后可用 `record_merge(&viewer)` 捕获合并边。
+也可以用 `merge` 附加已有的合并版本。记录只保存按节点号升序的输入版本和输出节点信息。
+按可见点、稳定 ID、原深度键和实例烘焙规则重建 MergeMap，核对输出及 #169
+`AssetLineage.sources` 中各版的（新 ID，来源 ID）映射。发布工程前应先保存这些
+不可变版本。文档的 `references()` 分别统计实例和所有分支的命令引用，单命令按版本
+去重。内存 `collect()` 只释放无引用项。挂载时的 `Workspace.protected` 包含依赖闭包，
+`lineage_pins` 另计每个依赖版本的来源引用和再训练基线。此处不删除磁盘块。
+
+### 工作流与派生物
+
+Workflow 保存阶段、数据集与活动 Run。Workspace.runs 按活动 Run 到祖先的顺序
+返回完整 #168 记录。对于 #162 再训练，用编辑器的 `branch_lineage` 在 RunStore
+持锁期间核验原记录及检查点，取出 Baseline 和 Lineage，写入 Workflow.retrain。
+该绑定使用十进制的 #168 子、父 Run ID，父检查点须另存为 #169 版本。冷读核对父子关系、
+步号、封存摘要、参数、稳定 ID 和来源行映射。冷读不依赖外部训练目录，不恢复优化器，
+也不重新认证外部源文件。一般 #168 Run 仍可使用原有字符串 ID。
+
+v2 允许缺少 `cache/`、`exports/`。存在时它们必须为真实目录，仍遵循 #167 的
+嵌套工程限制。打开、求值和撤销均不读取其中的文件作为状态。
+`rebuild_scene_cache()` 从已发布场景重新求值，原子替换 `cache/draw.json`
+中的有序绘制列表（实例、版本、世界矩阵、可见点数）。`exports/` 只供对外交付使用。
+
+在 macOS 用下列命令串联两个独立测试程序。传递目录只存自建的小样本与命令，
+不得放进工程。第一次 Metal 实跑产生真实的编辑、合并与再训练输入，工程专项执行
+冷重开，第二次 Metal 实跑将磁盘结果重新绑定并对照。Release 在各命令加入 `--release`。
+
+```sh
+export RUST_TEST_THREADS=1
+transfer=$(mktemp -d)
+PENSIEVE_SCENE_WRITE="$transfer" cargo test --workspace --offline --locked --test scene_history_metal -- --nocapture
+PENSIEVE_SCENE_WRITE="$transfer" cargo test --workspace --offline --locked --test scene_workflow_history -- --nocapture
+PENSIEVE_SCENE_READ="$transfer" cargo test --workspace --offline --locked --test scene_history_metal -- --nocapture
+cargo test --workspace --offline --locked --lib scene_exchange_rollback -- --nocapture
+```

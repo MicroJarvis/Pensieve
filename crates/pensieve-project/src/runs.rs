@@ -266,9 +266,12 @@ impl Project {
         run.validate(id)?;
         self.revalidate()?;
         self.check_lineage(&run.config)?;
-        self.save_record(RUNS, id, &[CONFIG, DB], |_, old, dir| {
+        self.save_record(RUNS, id, &[CONFIG, DB], |project, old, dir| {
             if let Some(old) = old {
                 let previous = read(old, id)?.config;
+                if run.config.max_steps < previous.max_steps {
+                    project.validate_run_update(run)?;
+                }
                 if previous.dataset_id != run.config.dataset_id
                     || previous.parent_run != run.config.parent_run
                 {

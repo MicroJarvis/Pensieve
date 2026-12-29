@@ -28,7 +28,8 @@ pub struct RetainedBreakdown {
     pub total_bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DeltaOperation {
     Add,
     Update,
@@ -41,7 +42,8 @@ pub enum DeltaOperation {
     Selection,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransformDelta {
     pub before: Transform,
     pub after: Transform,
@@ -49,7 +51,8 @@ pub struct TransformDelta {
     pub after_matrix: [f32; 16],
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModifierNodeSnapshot {
     pub id: ModifierId,
     pub enabled: bool,
@@ -77,7 +80,8 @@ impl ModifierNodeSnapshot {
 /// A scope transition. When both scopes are ID sets, only the changed IDs are
 /// retained. Full scope values are used only when the scope kind changes or a
 /// new/deleted node has no existing scope to patch.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ScopeDelta {
     Same,
     /// Affected points and the underlying scope patch. Keep the original
@@ -168,11 +172,16 @@ impl ScopeDelta {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaskDelta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_ids: Vec<StablePointId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_ids: Vec<StablePointId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before_positions: Vec<(StablePointId, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after_positions: Vec<(StablePointId, usize)>,
 }
 
@@ -215,18 +224,27 @@ impl MaskDelta {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpatialDelta {
     pub target: EditCommandTarget,
     pub operation: DeltaOperation,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub modifier: Option<ModifierId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<ModifierNodeSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<ModifierNodeSnapshot>,
     pub scope: ScopeDelta,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub before_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub after_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transform: Option<TransformDelta>,
+    #[serde(default, skip_serializing_if = "MaskDelta::is_empty")]
     pub mask: MaskDelta,
+    #[serde(default, skip_serializing_if = "MaskDelta::is_empty")]
     pub selection: MaskDelta,
     pub before_stack_enabled: bool,
     pub after_stack_enabled: bool,

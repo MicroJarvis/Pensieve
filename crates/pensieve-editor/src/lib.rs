@@ -38,4 +38,5 @@ pub use pensieve_gpu::{
 };
 pub use pensieve_scene::modifiers::*;
 pub mod delivery;
+pub mod document;
 pub mod workspace;

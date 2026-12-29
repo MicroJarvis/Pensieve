@@ -556,3 +556,40 @@ fn competing_threads_and_processes_across_swap_and_release() {
     probe(&path, false);
     assert_eq!(Project::open(path).unwrap().metadata(), &expected);
 }
+
+#[test]
+fn scene_exchange_rollback() {
+    use pensieve_editor::document::{Document, Scene};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rollback.pensieve");
+    let mut p = Project::create(&path, "rollback", "Rollback").unwrap();
+    let doc = Document::new(Scene::default(), []).unwrap();
+    let a = Workflow::default();
+    let b = Workflow {
+        stage: Stage::Edit,
+        ..Default::default()
+    };
+    p.save_scene(&doc, &a).unwrap();
+    for probe in [&scene::FAIL_AFTER_SCENE, &FAIL_AFTER_DB] {
+        let before = snapshot(tmp.path());
+        probe.set(true);
+        let e = p.save_scene(&doc, &b).unwrap_err();
+        println!("ROLLBACK {e}");
+        assert!(e.to_string().contains("injected"));
+        assert_eq!(snapshot(tmp.path()), before);
+        drop(p);
+        p = Project::open(&path).unwrap();
+        assert_eq!(p.load_scene().unwrap().unwrap().workflow, a);
+    }
+    p.save_scene(&doc, &b).unwrap();
+    drop(p);
+    assert_eq!(
+        Project::open(path)
+            .unwrap()
+            .load_scene()
+            .unwrap()
+            .unwrap()
+            .workflow,
+        b
+    );
+}
