@@ -122,7 +122,7 @@ impl Headless {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         let request = self
             .viewer
-            .request(shot.size)
+            .viewport_request(shot.size)
             .ok_or("missing preview")?
             .with_navigation(shot.navigation);
         let rgb = self.brush.export_rgb(self.viewer.gpu(), request)?;

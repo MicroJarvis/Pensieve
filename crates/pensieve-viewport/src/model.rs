@@ -6,10 +6,33 @@ use pensieve_scene::{
 };
 use std::sync::Arc;
 
+/// A visible node and the exact modifier publication used for this frame.
+#[derive(Clone, Debug)]
+pub struct SceneInstance {
+    pub node: SceneNodeId,
+    pub asset: AssetId,
+    pub state: InstanceState,
+    pub evaluated: Option<Arc<EvaluatedScene>>,
+}
+
+impl PartialEq for SceneInstance {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.asset == other.asset
+            && self.state == other.state
+            && match (&self.evaluated, &other.evaluated) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
 /// Physical pixels. Hidden instances still request a new cleared attachment.
 #[derive(Clone, Debug)]
 pub struct ModelRequest {
     asset: Option<AssetId>,
+    scene: Option<Arc<[SceneInstance]>>,
     size: [u32; 2],
     navigation: Navigation,
     camera: Option<Camera>,
@@ -38,6 +61,7 @@ impl std::error::Error for ModelRequestError {}
 impl PartialEq for ModelRequest {
     fn eq(&self, other: &Self) -> bool {
         self.asset == other.asset
+            && self.scene == other.scene
             && self.size == other.size
             && self.node == other.node
             && self.state == other.state
@@ -70,6 +94,7 @@ impl ModelRequest {
         Some(Self {
             asset: state.visible.then_some(asset),
             size,
+            scene: None,
             navigation: Navigation::default(),
             camera: None,
             evaluated: None,
@@ -82,6 +107,81 @@ impl ModelRequest {
         })
     }
 
+    /// Freeze the effective instance traversal supplied by the scene owner.
+    /// Group visibility is session state. Local visibility is checked here too.
+    /// The active node identifies the edit target, never the draw order.
+    pub fn from_instances(
+        project: &Project,
+        active: Option<SceneNodeId>,
+        nodes: impl IntoIterator<Item = SceneNodeId>,
+        size: [u32; 2],
+    ) -> Option<Self> {
+        if size.contains(&0) {
+            return None;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut instances = Vec::new();
+        for node in nodes {
+            if !seen.insert(node) {
+                return None;
+            }
+            let NodeKind::Instance(asset) = project.nodes().get(&node)?.kind else {
+                return None;
+            };
+            let state = *project.instance(node).ok()?;
+            if state.visible {
+                instances.push(SceneInstance {
+                    node,
+                    asset,
+                    state,
+                    evaluated: None,
+                });
+            }
+        }
+        let selected = instances.iter().find(|i| Some(i.node) == active);
+        Some(Self {
+            asset: selected.map(|i| i.asset),
+            state: selected.map(|i| i.state).unwrap_or_default(),
+            node: active,
+            size,
+            scene: Some(instances.into()),
+            camera: None,
+            navigation: Navigation::default(),
+            evaluated: None,
+            crop_overlay: false,
+            world_preview: true,
+            sphere: None,
+            box_guide: None,
+        })
+    }
+
+    pub fn instances(&self) -> Option<&[SceneInstance]> {
+        self.scene.as_deref()
+    }
+
+    pub fn with_instance_evaluated(
+        mut self,
+        node: SceneNodeId,
+        evaluated: Arc<EvaluatedScene>,
+    ) -> Result<Self, ModelRequestError> {
+        let scene = self.scene.as_mut().ok_or(ModelRequestError::WrongAsset)?;
+        let instance = Arc::make_mut(scene)
+            .iter_mut()
+            .find(|i| i.node == node && i.asset == evaluated.asset())
+            .ok_or(ModelRequestError::WrongAsset)?;
+        if self.node == Some(node) {
+            self.evaluated = Some(evaluated.clone());
+        }
+        instance.evaluated = Some(evaluated);
+        Ok(self)
+    }
+
+    pub fn with_camera(mut self, camera: Camera) -> Self {
+        self.size = camera.intrinsics.size().to_array();
+        self.camera = Some(camera);
+        self
+    }
+
     /// Construct an immutable render request for an authored camera. Offline
     /// evaluation uses this path so the held-out view is rendered at its own
     /// calibrated pose and extent instead of being fitted to the viewport.
@@ -89,6 +189,7 @@ impl ModelRequest {
         Self {
             asset: Some(asset),
             size: camera.intrinsics.size().to_array(),
+            scene: None,
             navigation: Navigation::default(),
             camera: Some(camera),
             evaluated: None,
@@ -105,6 +206,7 @@ impl ModelRequest {
         Self {
             asset: None,
             size: self.size,
+            scene: None,
             navigation: Navigation::default(),
             camera: None,
             evaluated: None,
@@ -132,6 +234,10 @@ impl ModelRequest {
         let asset = self.asset.ok_or(ModelRequestError::WrongAsset)?;
         if evaluated.asset() != asset {
             return Err(ModelRequestError::WrongAsset);
+        }
+        if self.scene.is_some() {
+            let node = self.node.ok_or(ModelRequestError::WrongAsset)?;
+            return self.with_instance_evaluated(node, evaluated);
         }
         self.evaluated = Some(evaluated);
         Ok(self)
@@ -179,7 +285,7 @@ impl ModelRequest {
 
     /// Restore the scene request used for navigation comparisons.
     pub fn without_world_tool(mut self) -> Self {
-        self.world_preview = false;
+        self.world_preview = self.scene.is_some();
         self.sphere = None;
         self.box_guide = None;
         self
@@ -227,7 +333,7 @@ impl ModelRequest {
         self.size
     }
     pub fn with_navigation(mut self, navigation: Navigation) -> Self {
-        if self.asset.is_some() {
+        if self.asset.is_some() || self.scene.is_some() {
             self.navigation = navigation;
             self.camera = None;
         }

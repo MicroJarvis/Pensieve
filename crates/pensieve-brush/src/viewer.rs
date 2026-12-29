@@ -29,6 +29,7 @@ static SOURCE_SLICES: AtomicU64 = AtomicU64::new(0);
 
 mod overlay;
 mod picking;
+mod scene;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 fn upload(error: impl std::fmt::Display) -> AssetError {
@@ -38,6 +39,7 @@ fn upload(error: impl std::fmt::Display) -> AssetError {
 #[derive(Clone)]
 pub struct BrushViewer {
     pub(crate) device: CubeDevice,
+    scatter_pipeline: std::sync::Arc<OnceLock<ComputePipeline>>,
 }
 
 impl BrushViewer {
@@ -47,7 +49,13 @@ impl BrushViewer {
             return Err("internal-training requires Metal".into());
         }
         let (device, preview) = with_scalar(gpu, |scalar| scalar.render())?;
-        Ok((Self { device }, preview))
+        Ok((
+            Self {
+                device,
+                scatter_pipeline: Default::default(),
+            },
+            preview,
+        ))
     }
 
     pub fn assets(&self, gpu: &Gpu) -> AssetStore {
@@ -169,7 +177,7 @@ impl BrushViewer {
         request: ModelRequest,
         image: &NativeImage,
     ) -> Result<CommandBuffer, Failure> {
-        if request.asset().is_some() {
+        if request.asset().is_some() || request.instances().is_some() {
             self.encode_visible(gpu, request, image, &mut None)
         } else {
             draw(gpu, image, None, &[])
@@ -183,6 +191,9 @@ impl BrushViewer {
         image: &NativeImage,
         camera: &mut Option<pensieve_scene::camera::Camera>,
     ) -> Result<CommandBuffer, Failure> {
+        if request.instances().is_some() {
+            return self.encode_scene(gpu, &request, image, camera);
+        }
         let asset = request.asset().ok_or("hidden asset")?;
         gpu.encode_asset(asset, |model: &Model| {
             let store = gpu.asset_store();
@@ -551,10 +562,31 @@ fn draw(
     splats: Option<(BindGroupEntry<'_>, u32)>,
     lines: &[[f32; 2]],
 ) -> Result<CommandBuffer, Failure> {
+    draw_frame(gpu, image, splats, None, lines)
+}
+
+fn draw_frame(
+    gpu: &Gpu,
+    image: &NativeImage,
+    splats: Option<(BindGroupEntry<'_>, u32)>,
+    scene: Option<pensieve_gpu::Managed<Buffer>>,
+    lines: &[[f32; 2]],
+) -> Result<CommandBuffer, Failure> {
     let device = image.device();
     let view = image.view();
     let size = view.texture().size();
     let mut encoder = device.create_command_encoder(&Default::default());
+    let coverage = scene
+        .as_ref()
+        .map(|projection| {
+            pensieve_gpu::picking::ScenePass::prepare(
+                gpu,
+                &mut encoder,
+                projection.resource(),
+                [size.width, size.height],
+            )
+        })
+        .transpose()?;
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("PLY viewport"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -570,8 +602,11 @@ fn draw(
     });
     eprintln!(
         "model attachment visible={} native={view:?}",
-        splats.is_some()
+        splats.is_some() || coverage.is_some()
     );
+    if let Some(tiles) = &coverage {
+        tiles.draw(&mut pass);
+    }
     if let Some((entry, n)) = splats {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("PLY footprints"),
@@ -614,13 +649,13 @@ fn draw(
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..6, 0..n);
     }
-    if lines.is_empty() {
-        drop(pass);
-        return Ok(encoder.finish());
-    }
-    let vertices = overlay::draw(gpu, &mut pass, view.texture().format(), lines)?;
+    let vertices = (!lines.is_empty())
+        .then(|| overlay::draw(gpu, &mut pass, view.texture().format(), lines))
+        .transpose()?;
     drop(pass);
     let command = encoder.finish();
-    command.on_submitted_work_done(move || drop(vertices));
+    if coverage.is_some() || vertices.is_some() {
+        command.on_submitted_work_done(move || drop((scene, coverage, vertices)));
+    }
     Ok(command)
 }

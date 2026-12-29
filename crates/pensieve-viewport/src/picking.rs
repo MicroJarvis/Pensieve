@@ -109,9 +109,7 @@ fn select_pixel(hits: &[Hit], mode: PickingMode) -> Vec<Hit> {
 fn dominant_order(a: Hit, b: Hit) -> Ordering {
     b.contribution
         .total_cmp(&a.contribution)
-        .then_with(|| a.id.depth.total_cmp(&b.id.depth))
-        .then_with(|| a.id.instance.cmp(&b.id.instance))
-        .then_with(|| a.id.stable_id.cmp(&b.id.stable_id))
+        .then_with(|| a.id.depth_order(&b.id))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

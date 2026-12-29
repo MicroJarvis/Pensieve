@@ -573,7 +573,13 @@ impl eframe::App for Studio {
             let ppp = ui.ctx().pixels_per_point();
             let rect = ui.available_rect_before_wrap();
             let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
-            let Some(request) = self.viewer.request(size) else {
+            let local_tool =
+                editing.is_some_and(|asset| !self.selections[&asset].uses_scene_click());
+            let Some(request) = (if local_tool {
+                self.viewer.request(size)
+            } else {
+                self.viewer.viewport_request(size)
+            }) else {
                 self.suspend_selection();
                 self.controls.cancel();
                 self.viewport.suspend();
@@ -585,7 +591,10 @@ impl eframe::App for Studio {
             );
             let rect =
                 egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
-            let request = if let Some(asset) = request.asset() {
+            let navigation_asset = request
+                .asset()
+                .or_else(|| request.instances()?.first().map(|i| i.asset));
+            let request = if let Some(asset) = navigation_asset {
                 if self.active.replace(asset) != Some(asset) {
                     self.controls.reset_view();
                 }

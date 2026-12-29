@@ -203,6 +203,10 @@ impl ClickViewport {
         }
     }
 
+    pub fn uses_scene_click(&self) -> bool {
+        self.panel.tool == SelectionTool::Click
+    }
+
     pub fn selection(&self) -> &SelectionSet {
         &self.selection
     }
@@ -385,9 +389,11 @@ impl ClickViewport {
         if !matches!(
             record.action,
             ClickAction::Sphere { .. } | ClickAction::Box { .. } | ClickAction::Clear
-        ) && (shown.request.preview_state() != InstanceState::default()
-            || (shown.request.evaluated().is_some()
-                && !matches!(record.action, ClickAction::Brush { .. })))
+        ) && !(matches!(record.action, ClickAction::Pick { .. })
+            && shown.request.instances().is_some())
+            && (shown.request.preview_state() != InstanceState::default()
+                || (shown.request.evaluated().is_some()
+                    && !matches!(record.action, ClickAction::Brush { .. })))
         {
             return Err(EditError::InvalidSelection.into());
         }
@@ -448,10 +454,27 @@ impl ClickViewport {
                     .rev()
                     .find_map(|slots| PickQuery::new(record.camera, pixel, [1, 1], slots))
                     .ok_or(EditError::InvalidSelection)?;
-                let sources = [active];
-                let hits = pick(brush, gpu, query, &sources)?;
-                self.selection
-                    .apply_picks(gpu, &sources, query, hits, mode, operation)?;
+                if shown.request.instances().is_some() {
+                    // All visible peers occlude. Only the locked instance can be edited.
+                    let hits = brush.pick_scene(gpu, &shown.request, query)?;
+                    let input = active.input();
+                    let points = pensieve_viewport::picking::select(&hits, mode)
+                        .points
+                        .into_iter()
+                        .filter(|p| p.instance == input.node && p.asset == input.version.asset)
+                        .map(|p| pensieve_scene::PointRef {
+                            version: input.version,
+                            id: p.stable_id,
+                        })
+                        .collect::<Vec<_>>();
+                    active.validate_publication(gpu)?;
+                    self.selection.apply(gpu, &active, operation, &points)?;
+                } else {
+                    let sources = [active];
+                    let hits = pick(brush, gpu, query, &sources)?;
+                    self.selection
+                        .apply_picks(gpu, &sources, query, hits, mode, operation)?;
+                }
             }
             ClickAction::Rectangle {
                 first,

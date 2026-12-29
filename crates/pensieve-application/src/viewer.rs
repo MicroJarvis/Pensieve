@@ -1,4 +1,4 @@
-//! A session previews one instance at a time. Group switches belong to the
+//! A session owns the scene and its active edit target. Group switches belong to the
 //! session, while each model keeps its own visibility on the live Project.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -242,6 +242,34 @@ impl Viewer {
         })
     }
 
+    /// Include all effective nodes, even if the active edit target is hidden.
+    pub fn scene_request(&self, size: [u32; 2]) -> Option<ModelRequest> {
+        let nodes = self.rows().into_iter().filter_map(|row| {
+            (row.effective && matches!(row.node.kind, NodeKind::Instance(_))).then_some(row.id)
+        });
+        ModelRequest::from_instances(self.project()?, self.preview, nodes, size)
+    }
+
+    /// Keep the original resident fast path for one unmodified instance.
+    pub fn viewport_request(&self, size: [u32; 2]) -> Option<ModelRequest> {
+        let request = self.scene_request(size)?;
+        if let [only] = request.instances()?
+            && only.state == Default::default()
+            && Some(only.node) == self.preview
+            && self
+                .project()?
+                .nodes()
+                .values()
+                .filter(|n| matches!(n.kind, NodeKind::Instance(_)))
+                .count()
+                == 1
+        {
+            return self.request(size);
+        }
+        Some(request)
+    }
+
+    /// Isolated active-node preview for version comparisons and local tools.
     pub fn request(&self, size: [u32; 2]) -> Option<ModelRequest> {
         let project = self.project()?;
         let id = self.preview?;
