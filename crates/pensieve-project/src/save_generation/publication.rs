@@ -6,6 +6,7 @@ use crate::{
     ProjectError::{self, Invalid},
     Result, Workspace, index, records, storage,
 };
+use pensieve_application::save_generation::{Source, Stamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,7 +15,20 @@ use std::{
     path::Path,
 };
 
+// The extra boundaries exist only in the unit-test executable. No runtime
+// environment switch, observer API change or production error path.
+macro_rules! fault_point {
+    ($step:expr, $path:expr) => {
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+        fault_matrix::cut($step, $path)?;
+    };
+}
+
+mod adapter;
 mod collection;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "../../tests/fault_matrix/mod.rs"]
+mod fault_matrix;
 mod recovery;
 pub use collection::Collection;
 pub use recovery::{Diagnosis, Fallback, Startup};
@@ -53,6 +67,11 @@ struct Lineage {
     high_water: i64,
     legacy: Option<(String, [u8; 32])>,
     retired: Vec<Target>,
+    // Optional so existing v2 checksum inputs and canonical bytes stay identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_save: Option<Stamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_save: Option<Stamp>,
 }
 
 fn legacy_name(name: &str) -> bool {
@@ -68,7 +87,10 @@ impl Pointer {
         let valid = match (p.publication, &p.recovery) {
             (1, None) => id > 0 && p.previous.is_some(),
             (2, Some(r)) => {
-                r.high_water >= id
+                (r.current_save.is_none() || id > 0)
+                    && (r.previous_save.is_none()
+                        || matches!(p.previous, Some(Previous::Snapshot(_))))
+                    && r.high_water >= id
                     && r.high_water > 0
                     && r.legacy.as_ref().is_none_or(|(s, _)| legacy_name(s))
                     && (id > 0
@@ -90,10 +112,13 @@ impl Pointer {
             Some(Previous::Snapshot(old)) => {
                 old.generation > 0
                     && old.generation < id
-                    && p.recovery
-                        .as_ref()
-                        .and_then(|r| r.retired.last())
-                        .is_none_or(|t| t.generation < old.generation)
+                    && p.recovery.as_ref().is_none_or(|r| {
+                        r.retired.iter().all(|t| {
+                            t.generation < old.generation
+                                || (r.previous_save.is_some_and(|s| s.source == Source::Manual)
+                                    && t.generation > old.generation)
+                        })
+                    })
             }
             Some(Previous::Legacy(name)) => {
                 legacy_name(name)
@@ -423,6 +448,7 @@ fn preflight(
     drop((a, b));
     observe(PublishStep::ProbeSync, root)?;
     anchor.sync_all()?;
+    fault_point!("ProbeDirectorySync", root);
     directory.sync_all()?;
     Ok(())
 }
@@ -475,6 +501,15 @@ impl SaveSession {
     pub fn publish_with(
         &mut self,
         receipt: &Generation,
+        observe: impl FnMut(PublishStep, &Path) -> io::Result<()>,
+    ) -> Result<()> {
+        self.publish_stamped(receipt, None, observe)
+    }
+
+    fn publish_stamped(
+        &mut self,
+        receipt: &Generation,
+        stamp: Option<Stamp>,
         mut observe: impl FnMut(PublishStep, &Path) -> io::Result<()>,
     ) -> Result<()> {
         if self.job.is_some() {
@@ -515,6 +550,8 @@ impl SaveSession {
                 high_water: 0,
                 legacy: None,
                 retired: vec![],
+                current_save: None,
+                previous_save: None,
             });
         lineage.high_water = target.generation;
         lineage.retired.retain(|t| {
@@ -525,7 +562,18 @@ impl SaveSession {
         });
         let previous = if let Some(e) = &self.published.entry {
             recovery::resolve(&self.root, &e.pointer, &e.pointer.as_target(), true)?;
-            if let Some(Previous::Snapshot(old)) = &e.pointer.previous
+            // Keep the last stable version in the normal #173 protected slot.
+            // Only the superseded automatic/close snapshot becomes collectible.
+            let pin = lineage
+                .current_save
+                .is_some_and(|s| s.source != Source::Manual)
+                && lineage
+                    .previous_save
+                    .is_some_and(|s| s.source == Source::Manual)
+                && e.previous_error.is_none();
+            if pin {
+                lineage.retired.push(e.pointer.current.clone());
+            } else if let Some(Previous::Snapshot(old)) = &e.pointer.previous
                 && e.previous_error.is_none()
             {
                 lineage.retired.push(old.clone());
@@ -543,7 +591,15 @@ impl SaveSession {
                     lineage.legacy = Some((name.clone(), disk::tree_digest(&old.root)?));
                 }
             }
-            e.pointer.as_target()
+            if pin {
+                e.pointer
+                    .previous
+                    .clone()
+                    .ok_or(Invalid("missing stable version"))?
+            } else {
+                lineage.previous_save = lineage.current_save;
+                e.pointer.as_target()
+            }
         } else {
             if self.published.retained_legacy()
                 || disk::sealed(&index::standalone(anchor, "project.db")?)?
@@ -572,6 +628,8 @@ impl SaveSession {
             legacy = Some(backup);
             Previous::Legacy(name)
         };
+        lineage.current_save = stamp;
+        lineage.retired.sort_unstable_by_key(|t| t.generation);
         let mut pointer = Pointer {
             publication: 2,
             project_id,
@@ -638,11 +696,15 @@ impl SaveSession {
 }
 
 pub(super) fn stage(root: &Path, kind: &str, id: &str) -> Result<tempfile::TempDir> {
+    fault_point!(&format!("{kind}Create"), root);
     let stage = tempfile::Builder::new().prefix(kind).tempdir_in(root)?;
     let seal = collection::stage_seal(stage.path(), id)?;
     let mut file = File::create_new(stage.path().join(".owner"))?;
+    fault_point!(&format!("{kind}Write"), stage.path());
     file.write_all(&seal)?;
+    fault_point!(&format!("{kind}FileSync"), stage.path());
     file.sync_all()?;
+    fault_point!(&format!("{kind}DirectorySync"), stage.path());
     File::open(stage.path())?.sync_all()?;
     Ok(stage)
 }

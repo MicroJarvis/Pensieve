@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pensieve-application = { path = "../pensieve-application" }
 pensieve-editor = { path = "../pensieve-editor" }
 pensieve-io = { path = "../pensieve-io" }
 pensieve-scene = { path = "../pensieve-scene" }

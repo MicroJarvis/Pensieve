@@ -128,6 +128,7 @@ pub(crate) struct Studio {
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     compact_scene: bool,
+    project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
     asset_panel: pensieve_ui::AssetPanel,
     assets_open: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
@@ -183,6 +184,11 @@ impl Studio {
             selecting: false,
             selections: Default::default(),
             compact_scene: false,
+            project: std::env::args_os()
+                .skip(1)
+                .map(PathBuf::from)
+                .find(|p| p.extension().is_some_and(|ext| ext == "pensieve"))
+                .map(|p| pensieve_ui::project::Desktop::startup(&p)),
             asset_panel: Default::default(),
             assets_open: false,
             inspection: None,
@@ -285,7 +291,11 @@ impl Studio {
                 if self.viewer.project().is_some() {
                     ui.toggle_value(&mut self.assets_open, "Assets");
                 }
-                if ui.available_width() > 680. {
+                if ui.add_enabled(!busy, egui::Link::new("Project")).clicked() {
+                    self.project = Some(Default::default());
+                    ui.ctx().request_repaint();
+                }
+                if ui.available_width() > 760. {
                     ui.label("Drop a 3DGS PLY, SOG, photo folder, or video");
                 }
                 if ui
@@ -550,6 +560,26 @@ impl eframe::App for Studio {
             self.viewport.suspend();
             if !panel.show(ui) {
                 self.inspection = None;
+            }
+            return;
+        }
+        if self.project.is_none() {
+            self.project = ui.input_mut(|input| {
+                let files = &mut input.raw.dropped_files;
+                let index = files
+                    .iter()
+                    .position(|f| f.path().extension().is_some_and(|ext| ext == "pensieve"))?;
+                Some(pensieve_ui::project::Desktop::startup(
+                    files.remove(index).path(),
+                ))
+            });
+        }
+        if let Some(mut project) = self.project.take() {
+            self.suspend_selection();
+            self.controls.cancel();
+            self.viewport.suspend();
+            if project.show(ui) {
+                self.project = Some(project);
             }
             return;
         }
