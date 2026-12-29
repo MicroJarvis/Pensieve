@@ -59,6 +59,7 @@ struct Job {
 }
 
 struct Frozen {
+    checkpoint: Option<crate::checkpoint::Checkpoint>,
     directory: fs::File,
     base: Arc<disk::Catalog>,
     root: PathBuf,
@@ -256,6 +257,15 @@ impl SaveSession {
         batch: usize,
         observer: impl FnMut(Progress) -> bool + Send + 'static,
     ) -> Result<i64> {
+        self.start_with_checkpoint(batch, observer, None)
+    }
+
+    pub(crate) fn start_with_checkpoint(
+        &mut self,
+        batch: usize,
+        observer: impl FnMut(Progress) -> bool + Send + 'static,
+        checkpoint: Option<crate::checkpoint::Checkpoint>,
+    ) -> Result<i64> {
         if self.job.is_some() {
             return Err(ProjectError::Busy);
         }
@@ -295,6 +305,7 @@ impl SaveSession {
             return Err(ProjectError::Changed);
         }
         let frozen = Frozen {
+            checkpoint,
             directory: self.directory.try_clone()?,
             base: self.base.clone(),
             root: self.root.clone(),

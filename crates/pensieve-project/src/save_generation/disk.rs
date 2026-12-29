@@ -268,6 +268,7 @@ impl Catalog {
                 &["manifest.json", "manifest.sha256"],
             )?;
         }
+        crate::checkpoint::pin(p, &mut records)?;
         Ok(Self {
             root: p.root.to_owned(),
             assets,
@@ -446,6 +447,9 @@ impl Frozen {
         #[cfg(unix)]
         if std::os::unix::fs::MetadataExt::nlink(&db.symlink_metadata()?) != 1 {
             return Err(Invalid("shared working database"));
+        }
+        if let Some(checkpoint) = self.checkpoint {
+            checkpoint.write(&project, || batches.advance())?;
         }
         project.stage_scene(&path, &self.document, &self.workflow, |tx| {
             index_files(&path, tx)

@@ -1,0 +1,346 @@
+//! Immutable runs/<id>/checkpoints/step_<n> directories, reachable only
+//! through the project publication pointer. The directory is the index.
+//! PCTX remains the adapter format: concatenation is byte-for-byte exact.
+use crate::{
+    Project,
+    ProjectError::{self, Invalid},
+    Result, RunConfig, Workflow, records,
+    save_generation::{Progress, PublishStep},
+};
+use pensieve_editor::document::{Document, Scene};
+use pensieve_engine::{
+    checkpoint::{Binding, Contract, ENGINE, Lineage, Path as TrainingPath, Snapshot, VERSION},
+    retrain::Schedule,
+};
+use pensieve_scene::{AssetId, PointVersion, camera::ClipPlanes};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+mod directory;
+pub(crate) use directory::{initial_versions, pin, stage_entry};
+
+type Hash = [u8; 32];
+const FILES: [&str; 3] = ["context.bin", "parameters.bin", "optimizer.bin"];
+const MANIFEST: &str = "manifest.json";
+const SEAL: &str = "manifest.sha256";
+
+fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|_| Invalid("checkpoint encoding"))
+}
+fn digest(v: &impl Serialize) -> Result<Hash> {
+    Ok(Sha256::digest(encode(v)?).into())
+}
+
+/// #176 canonical fingerprint, including decoded masks, held-out views and
+/// clipping planes. Recheck the external media against #168 before decoding.
+impl crate::Dataset {
+    pub fn checkpoint_fingerprint(&self, clip: ClipPlanes) -> Result<Hash> {
+        let model = self.reconstruction()?;
+        let mut hash = Sha256::new();
+        hash.update(encode(model.manifest())?);
+        let views = pensieve_io::dataset::synthetic_views(&model, &self.index().root, clip)
+            .map_err(|_| Invalid("checkpoint views"))?;
+        for view in views {
+            hash.update(
+                view.decode()
+                    .map_err(|_| Invalid("checkpoint media"))?
+                    .into_rgba8()
+                    .into_raw(),
+            );
+        }
+        hash.update(clip.near().to_le_bytes());
+        hash.update(clip.far().to_le_bytes());
+        for id in &self.index().sampling.validation {
+            hash.update(id.0.to_le_bytes());
+        }
+        Ok(hash.finalize().into())
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Layout {
+    path: u8,
+    seed: Option<u64>,
+    split_step: Option<u32>,
+    end_bits: u64,
+    initial_count: u64,
+    degree: u32,
+    bounds_bits: [[u64; 3]; 2],
+    clip_bits: [u64; 2],
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    project: String,
+    run: String,
+    branch: String,
+    parent: Option<String>,
+    source: Option<(u64, u32, Hash)>,
+    dataset: String,
+    fingerprint: Hash,
+    asset: u64,
+    engine: String,
+    backend: String,
+    version: u32,
+    layout: Layout,
+    run_sha256: Hash,
+    config_sha256: Hash,
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Block {
+    file: String,
+    length: u64,
+    sha256: Hash,
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    identity: Identity,
+    step: u32,
+    blocks: [Block; 3],
+}
+
+fn check_payload(
+    c: &Contract,
+    step: u32,
+    bytes: &[u8],
+    state: Option<&Snapshot>,
+) -> Result<[Block; 3]> {
+    let parts = c.payload_blocks(step, bytes, state).map_err(|e| {
+        use pensieve_engine::checkpoint::Rejection::*;
+        Invalid(match e {
+            Step => "checkpoint step",
+            Branch => "checkpoint branch",
+            Dataset => "checkpoint dataset",
+            Version => "checkpoint version",
+            Engine => "checkpoint engine",
+            Backend => "checkpoint backend",
+            Configuration => "checkpoint configuration",
+            _ => "checkpoint state",
+        })
+    })?;
+    let (data, checksum) = bytes.split_at(bytes.len() - 32);
+    if Sha256::digest(data)[..] != *checksum {
+        return Err(Invalid("checkpoint payload checksum"));
+    }
+    Ok(std::array::from_fn(|i| Block {
+        file: FILES[i].into(),
+        length: parts[i].len() as u64,
+        sha256: Sha256::digest(parts[i]).into(),
+    }))
+}
+
+/// Private fields prevent substituting a different payload after preflight.
+pub struct Checkpoint {
+    index: Index,
+    bytes: Vec<u8>,
+}
+
+impl Project {
+    fn identity(&self, c: &Contract, clip: ClipPlanes) -> Result<Identity> {
+        c.check().map_err(|_| Invalid("checkpoint contract"))?;
+        let b = &c.binding;
+        let run = b.run.to_string();
+        let config = self.run(&run)?.config;
+        let data = self.dataset(&config.dataset_id)?;
+        if config.max_steps != c.schedule.steps
+            || config.rates != c.schedule.initial
+            || data
+                .manifest()
+                .images
+                .iter()
+                .any(|v| [v.original.width, v.original.height] != config.resolution)
+        {
+            return Err(Invalid("checkpoint configuration"));
+        }
+        if !config
+            .sample_to_image
+            .iter()
+            .map(|i| i.0)
+            .eq(c.split.iter().copied())
+            || data.checkpoint_fingerprint(clip)? != b.dataset
+        {
+            return Err(Invalid("checkpoint dataset"));
+        }
+        let source = b
+            .lineage
+            .as_ref()
+            .map(|l| (l.source_run, l.source_step, l.record));
+        let retrain = if let Some(parent) = &config.parent_run {
+            let r = self
+                .load_scene()?
+                .and_then(|w| w.workflow.retrain)
+                .ok_or(Invalid("checkpoint lineage"))?;
+            if r.run != b.run
+                || *parent != r.baseline.source_run.to_string()
+                || source.map(|(run, step, _)| (run, step))
+                    != Some((r.baseline.source_run, r.baseline.step))
+                || b.asset == r.baseline.version.asset.0
+                || c.initial_count != r.lineage.source_rows.len() as u64
+            {
+                return Err(Invalid("checkpoint lineage"));
+            }
+            Some((r, self.run(parent)?.config))
+        } else {
+            if source.is_some() {
+                return Err(Invalid("checkpoint lineage"));
+            }
+            None
+        };
+        let run_sha256 = digest(&config)?;
+        // A RunStore child binds the verified bake through its sealed record.
+        // A root instead starts from the immutable project asset at generation 0.
+        let initial = if retrain.is_none() {
+            let index = crate::gaussian::manifest(
+                &self.root,
+                PointVersion {
+                    asset: AssetId(b.asset),
+                    topology: 0,
+                    data: 0,
+                },
+            )?;
+            if index.point_count as u64 != c.initial_count || index.sh_degree != c.degree {
+                return Err(Invalid("checkpoint initial asset"));
+            }
+            Some(digest(&index)?)
+        } else {
+            None
+        };
+        let layout = Layout {
+            path: c.path as u8,
+            seed: c.seed,
+            split_step: c.split_step,
+            end_bits: c.schedule.position_end.to_bits(),
+            initial_count: c.initial_count,
+            degree: c.degree,
+            bounds_bits: c.bounds.map(|v| v.map(f64::to_bits)),
+            clip_bits: [clip.near().to_bits(), clip.far().to_bits()],
+        };
+        let config_sha256 = digest(&(run_sha256, &retrain, initial, &layout))?;
+        Ok(Identity {
+            project: self.metadata.project_id.clone(),
+            run,
+            branch: config.branch,
+            parent: config.parent_run,
+            source,
+            dataset: config.dataset_id,
+            fingerprint: b.dataset,
+            asset: b.asset,
+            engine: c.engine.clone(),
+            backend: c.backend.clone(),
+            version: VERSION,
+            layout,
+            run_sha256,
+            config_sha256,
+        })
+    }
+
+    /// The gate and clip come from the resource owner, never the directory.
+    pub fn prepare_checkpoint(
+        &self,
+        c: &Contract,
+        clip: ClipPlanes,
+        state: &Snapshot,
+        bytes: Vec<u8>,
+    ) -> Result<Checkpoint> {
+        let step = state.manifest.step;
+        let identity = self.identity(c, clip)?;
+        let blocks = check_payload(c, step, &bytes, Some(state))?;
+        Ok(Checkpoint {
+            index: Index {
+                identity,
+                step,
+                blocks,
+            },
+            bytes,
+        })
+    }
+
+    /// A sealed directory alone (including an orphaned freeze) is not proof
+    /// of publication. Readers must have resolved the logical anchor.
+    pub fn checkpoint_steps(&self, run: &str) -> Result<Vec<u32>> {
+        let config = self.run(run)?.config;
+        let steps = directory::steps(self, run)?;
+        if !steps.is_empty() && self.entry.is_none() {
+            return Err(Invalid("unpublished checkpoint"));
+        }
+        for &step in &steps {
+            directory::read(self, &config, step)?;
+        }
+        Ok(steps)
+    }
+
+    /// None means a valid but absent target. Zero, invalid and damaged
+    /// targets are errors. Pass the result to #178 Inputs::restore so only
+    /// the privately staged and verified trainer/producer can become live.
+    pub fn load_checkpoint(
+        &self,
+        c: &Contract,
+        clip: ClipPlanes,
+        step: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        if step == 0 || step > c.schedule.steps {
+            return Err(Invalid("checkpoint step"));
+        }
+        let expected = self.identity(c, clip)?;
+        if !directory::steps(self, &expected.run)?.contains(&step) {
+            return Ok(None);
+        }
+        if self.entry.is_none() {
+            return Err(Invalid("unpublished checkpoint"));
+        }
+        let config = self.run(&expected.run)?.config;
+        let Checkpoint { index, bytes } = directory::read(self, &config, step)?;
+        index.identity.matches(&expected)?;
+        Ok(Some(bytes))
+    }
+
+    /// Consume this writer. A cancelled freeze or pre-commit failure must
+    /// reopen from the anchor, never from the unpublished session base.
+    pub fn publish_checkpoint(self, checkpoint: Checkpoint) -> Result<()> {
+        self.publish_checkpoint_with(checkpoint, |_| true, |_, _| Ok(()))
+    }
+
+    pub fn publish_checkpoint_with(
+        self,
+        checkpoint: Checkpoint,
+        progress: impl FnMut(Progress) -> bool + Send + 'static,
+        observe: impl FnMut(PublishStep, &Path) -> io::Result<()>,
+    ) -> Result<()> {
+        let id = &checkpoint.index.identity;
+        let config = self.run(&id.run)?.config;
+        let [near, far] = id.layout.clip_bits.map(f64::from_bits);
+        let clip = ClipPlanes::new(near, far).map_err(|_| Invalid("checkpoint clip"))?;
+        id.matches(&self.identity(&id.contract(&config)?, clip)?)?;
+        let steps = self.checkpoint_steps(&id.run)?;
+        if steps.contains(&checkpoint.index.step) {
+            return Err(Invalid("checkpoint already exists"));
+        }
+        if let Some(&old) = steps.first() {
+            directory::read(&self, &config, old)?
+                .index
+                .identity
+                .matches(id)?;
+        }
+        let (document, workflow) = match self.load_scene()? {
+            Some(ws) => (ws.document, ws.workflow),
+            None => (
+                Document::new(Scene::default(), []).map_err(Invalid)?,
+                Workflow::default(),
+            ),
+        };
+        let mut session = self.into_save_session(document, workflow)?;
+        session.start_with_checkpoint(1, progress, Some(checkpoint))?;
+        let receipt = session.finish()?;
+        session.publish_with(&receipt, observe)
+    }
+}

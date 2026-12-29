@@ -1,0 +1,329 @@
+//! Headless, independently bound v1 continuation. Only publish can write.
+//! A zero FROM starts a new run from its independent #169 initial asset.
+//! For a retrain branch require the sealed #162 store and match #170 too.
+use super::Error;
+use pensieve_application::{
+    dataset::{Dataset, context::Inputs},
+    retrain::RunStore,
+};
+use pensieve_brush::{BrushLoader, BrushViewer, StepBoundary};
+use pensieve_engine::{
+    checkpoint::{Binding, Cursor},
+    retrain::Schedule,
+};
+use pensieve_gpu::{Gpu, Source};
+use pensieve_project::{Project, ProjectError};
+use pensieve_scene::{AssetId, PointVersion, TrainingRunId, camera::ClipPlanes};
+use pollster::block_on;
+use serde_json::{Value, json};
+use std::{fmt::Debug, path::Path};
+
+fn usage() -> Error {
+    (
+        "usage",
+        concat!(
+            "checkpoint list PROJECT RUN | checkpoint publish|resume PROJECT RUN ASSET FROM TO ",
+            "[--seed N] [--split STEP] [--end RATE] [--store TRAINING_DIR] [--trace] ",
+            "(publish FROM=0 starts from the initial asset, retrain requires --store)"
+        )
+        .into(),
+    )
+}
+fn invalid(e: impl Debug) -> Error {
+    ("checkpoint_invalid", format!("{e:?}"))
+}
+fn storage(e: ProjectError) -> Error {
+    (
+        match e {
+            ProjectError::Busy => "checkpoint_busy",
+            ProjectError::PublishedSyncFailed(_) => "checkpoint_published_uncertain",
+            ProjectError::Invalid("checkpoint already exists") => "checkpoint_exists",
+            ProjectError::Invalid("missing or changed media" | "checkpoint dataset") => {
+                "checkpoint_dataset"
+            }
+            ProjectError::Invalid("checkpoint configuration" | "checkpoint backend") => {
+                "checkpoint_incompatible"
+            }
+            ProjectError::Invalid("checkpoint lineage" | "checkpoint branch") => {
+                "checkpoint_branch"
+            }
+            _ => "checkpoint_invalid",
+        },
+        e.to_string(),
+    )
+}
+fn number<T: std::str::FromStr + ToString>(s: &str) -> Result<T, Error> {
+    s.parse::<T>()
+        .ok()
+        .filter(|n| n.to_string() == s)
+        .ok_or_else(usage)
+}
+
+struct Request<'a> {
+    publish: bool,
+    run: u64,
+    asset: u64,
+    from: u32,
+    to: u32,
+    seed: u64,
+    split: Option<u32>,
+    end: Option<f64>,
+    store: Option<&'a Path>,
+    trace: bool,
+}
+impl<'a> Request<'a> {
+    fn parse(action: &str, run: &str, args: &'a [String]) -> Result<Self, Error> {
+        let [asset, from, to, options @ ..] = args else {
+            return Err(usage());
+        };
+        let publish = match action {
+            "publish" => true,
+            "resume" => false,
+            _ => return Err(usage()),
+        };
+        let mut r = Self {
+            publish,
+            run: number(run)?,
+            asset: number(asset)?,
+            from: number(from)?,
+            to: number(to)?,
+            seed: 128,
+            split: None,
+            end: None,
+            store: None,
+            trace: false,
+        };
+        if r.run == 0
+            || r.asset == 0
+            || r.to == 0
+            || r.from > r.to
+            || (!publish && r.from == 0)
+            || (publish && r.from == r.to)
+        {
+            return Err(usage());
+        }
+        let mut args = options.iter();
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(key) = args.next() {
+            if !seen.insert(key) {
+                return Err(usage());
+            }
+            if key == "--trace" {
+                r.trace = true;
+                continue;
+            }
+            let value = args.next().ok_or_else(usage)?;
+            match key.as_str() {
+                "--seed" => r.seed = number(value)?,
+                "--split" => r.split = Some(number(value)?),
+                "--end" => r.end = Some(value.parse().map_err(|_| usage())?),
+                "--store" => r.store = Some(Path::new(value)),
+                _ => return Err(usage()),
+            }
+        }
+        Ok(r)
+    }
+
+    fn train(&self, path: &Path, gpu: &Gpu) -> Result<Value, Error> {
+        let p = if self.publish {
+            Project::open(path)
+        } else {
+            Project::open_read_only(path)
+        }
+        .map_err(storage)?;
+        let run = self.run.to_string();
+        let cfg = p.run(&run).map_err(storage)?.config;
+        if self.to > cfg.max_steps {
+            return Err(usage());
+        }
+        let clip = ClipPlanes::new(0.1, 10.).map_err(invalid)?;
+        let data = p.dataset(&cfg.dataset_id).map_err(storage)?;
+        let fingerprint = data.checkpoint_fingerprint(clip).map_err(storage)?;
+        let idx = data.index();
+        let dataset = Dataset::synthetic(
+            &data.reconstruction().map_err(storage)?,
+            &idx.root,
+            clip,
+            &idx.sampling.validation,
+        )
+        .map_err(invalid)?;
+        if !dataset
+            .training_ids()
+            .eq(cfg.sample_to_image.iter().copied())
+        {
+            return Err(invalid("dataset split"));
+        }
+        let mut stream = dataset
+            .prefetch(
+                Cursor {
+                    seed: self.seed,
+                    position: 0,
+                },
+                2,
+                Box::new(BrushLoader),
+            )
+            .map_err(invalid)?;
+        let (viewer, preview) = BrushViewer::attach(gpu).map_err(invalid)?;
+        drop(preview);
+        let inputs = Inputs::Shuffled(&dataset);
+        if let Some(dir) = self.store {
+            if cfg.parent_run.is_none() || self.split.is_some() || self.end.is_some() {
+                return Err(usage());
+            }
+            let store = RunStore::open(dir, gpu, &viewer).map_err(invalid)?;
+            let mut owner = store.restore(TrainingRunId(self.run), 0).map_err(invalid)?;
+            let record = owner.record();
+            let retrain = p
+                .load_scene()
+                .map_err(storage)?
+                .and_then(|s| s.workflow.retrain)
+                .filter(|r| r.run == self.run);
+            if record.asset != self.asset
+                || record.schedule().steps != cfg.max_steps
+                || record.schedule().initial != cfg.rates
+                || record.lineage.as_ref() != retrain.as_ref().map(|r| &r.lineage)
+                || record.lineage.is_some() != cfg.parent_run.is_some()
+                || retrain.is_some_and(|r| {
+                    store.verify_baseline(TrainingRunId(self.run)).ok() != Some(r.baseline)
+                })
+            {
+                return Err(storage(ProjectError::Invalid("checkpoint lineage")));
+            }
+            let gate = owner
+                .step_boundary(fingerprint, &mut stream)
+                .map_err(invalid)?;
+            self.advance(p, clip, inputs, gate)
+        } else {
+            if cfg.parent_run.is_some() {
+                return Err(storage(ProjectError::Invalid("checkpoint lineage")));
+            }
+            let points = p
+                .gaussian_asset(PointVersion {
+                    asset: AssetId(self.asset),
+                    topology: 0,
+                    data: 0,
+                })
+                .map_err(storage)?
+                .points;
+            let schedule = Schedule {
+                initial: cfg.rates,
+                position_end: self.end.unwrap_or(cfg.rates.position),
+                steps: cfg.max_steps,
+            };
+            let binding = Binding {
+                dataset: fingerprint,
+                run: self.run,
+                asset: self.asset,
+                lineage: None,
+            };
+            let mut trainer = viewer
+                .fixed_trainer(points.parameters().clone(), schedule)
+                .map_err(invalid)?;
+            let gate = trainer
+                .owned_step_boundary(gpu, binding, Box::new(stream), self.split)
+                .map_err(invalid)?;
+            self.advance(p, clip, inputs, gate)
+        }
+    }
+
+    fn advance(
+        &self,
+        p: Project,
+        clip: ClipPlanes,
+        inputs: Inputs<'_>,
+        mut gate: StepBoundary<'_>,
+    ) -> Result<Value, Error> {
+        let mut trace = vec![];
+        if self.from != 0 {
+            let bytes = p
+                .load_checkpoint(gate.contract(), clip, self.from)
+                .map_err(storage)?
+                .ok_or_else(|| {
+                    (
+                        "checkpoint_absent",
+                        format!("no published step {}", self.from),
+                    )
+                })?;
+            inputs.restore(&mut gate, &bytes, 5).map_err(invalid)?;
+            if self.trace {
+                trace.push(report(&gate, &inputs.capture(&gate).map_err(invalid)?)?);
+            }
+        }
+        for step in self.from + 1..=self.to {
+            gate.begin_step().map_err(invalid)?;
+            gate.finish_step().map_err(invalid)?;
+            if self.trace && step != self.to {
+                gate.flush().map_err(invalid)?;
+                trace.push(report(&gate, &inputs.capture(&gate).map_err(invalid)?)?);
+            }
+        }
+        if self.from < self.to {
+            gate.flush().map_err(invalid)?;
+        }
+        let bytes = inputs.capture(&gate).map_err(invalid)?;
+        let result = report(&gate, &bytes)?;
+        if self.trace && self.from < self.to {
+            trace.push(result.clone());
+        }
+        if self.publish {
+            let checkpoint = p
+                .prepare_checkpoint(
+                    gate.contract(),
+                    clip,
+                    &gate.capture().map_err(invalid)?,
+                    bytes,
+                )
+                .map_err(storage)?;
+            p.publish_checkpoint(checkpoint).map_err(storage)?;
+        }
+        Ok(
+            json!({"status":"ok","run":self.run,"from":self.from,"published":self.publish,"result":result,"trace":trace}),
+        )
+    }
+}
+
+// PCTX ends with the SHA-256 of all preceding bytes, including shape,
+// sampler and split history. No rounded JSON floats are used as evidence.
+fn report(gate: &StepBoundary<'_>, bytes: &[u8]) -> Result<Value, Error> {
+    let r = gate.last_report().map_err(invalid)?;
+    let c = gate.contract();
+    let rates = |v: pensieve_engine::LearningRates| v.named().map(|(_, r)| r.to_bits());
+    Ok(
+        json!({"step":r.step,"sample":r.sample.0,"loss_bits":r.loss.to_bits(),"visible":r.visible,
+        "rates":rates(r.rates),"next_rates":c.schedule.rates(r.step).ok().map(rates),
+        "pctx_sha256":&bytes[bytes.len()-32..]}),
+    )
+}
+
+pub(super) fn run(action: &str, args: &[String]) -> Result<Value, Error> {
+    let [path, run, rest @ ..] = args else {
+        return Err(usage());
+    };
+    let path = Path::new(path);
+    if action == "list" && rest.is_empty() {
+        let p = Project::open_read_only(path).map_err(storage)?;
+        let steps = p.checkpoint_steps(run).map_err(storage)?;
+        return Ok(
+            json!({"schema":1,"status":"ok","command":"checkpoint","action":action,"run":run,"steps":steps}),
+        );
+    }
+    let request = Request::parse(action, run, rest)?;
+    let source = block_on(Source::request(wgpu::Backends::METAL)).map_err(invalid)?;
+    let gpu = Gpu::register(block_on(source.open()).map_err(invalid)?).map_err(invalid)?;
+    let result = request.train(path, &gpu);
+    gpu.handles().wait(None).map_err(invalid)?;
+    let h = gpu.asset_store().cpu_ledger().snapshot();
+    let g = gpu.ledger().snapshot();
+    let mut output = match result {
+        Ok(value) => value,
+        Err((code, message)) => {
+            json!({"status":"error","code":code,"message":message,"exit_code":1})
+        }
+    };
+    output["schema"] = json!(1);
+    output["command"] = json!("checkpoint");
+    output["action"] = json!(action);
+    output["adapter"] = json!(gpu.handles().adapter().get_info().name);
+    output["host_gpu"] = json!([h.active, h.reserved, g.active, g.reserved]);
+    Ok(output)
+}

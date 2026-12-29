@@ -1,5 +1,6 @@
 //! v1 logical state, independent of a file format and of device handles.
 mod fields;
+mod payload;
 mod sampling;
 pub use fields::*;
 pub use sampling::*;

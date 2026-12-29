@@ -1,6 +1,7 @@
 //! Versioned .pensieve directories. See docs/project-format.md for the disk contract.
 //! Writer handles own the exclusive project lock. Opening never migrates.
 
+pub mod checkpoint;
 mod datasets;
 mod scene;
 pub use scene::{Retrain, Stage, Workflow, Workspace};

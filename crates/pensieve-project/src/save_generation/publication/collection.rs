@@ -151,6 +151,12 @@ fn check_stage(path: &Path, tree: &Tree) -> Result<()> {
         let relative = file.strip_prefix(path).unwrap();
         let leaf = name(file)?;
         let parts = relative.components().count();
+        if let Some(valid) = crate::checkpoint::stage_entry(relative, item.digest.is_some()) {
+            if live || !valid {
+                return Err(Invalid("unknown checkpoint stage contents"));
+            }
+            continue;
+        }
         let valid = if parts == 1 {
             match leaf {
                 ".owner" => item.digest.is_some(),
@@ -220,6 +226,8 @@ impl Roots {
         if let Some(ws) = ws {
             self.versions.extend(&ws.protected);
         }
+        self.versions
+            .extend(crate::checkpoint::initial_versions(p)?);
         let mut paths = BTreeSet::new();
         for v in p.gaussian_versions()? {
             let index = gaussian::manifest(&p.root, v)?;
