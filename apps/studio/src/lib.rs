@@ -15,6 +15,7 @@ pub fn run() -> eframe::Result {
         pollster::block_on(source.open()).map_err(|err| eframe::Error::AppCreation(err.into()))?;
     app::launch(Default::default(), owner, input::activate)
 }
+pub mod dialogs;
 pub mod editor;
 pub mod input;
 pub mod project_actions;

@@ -21,6 +21,7 @@ GIT = {
     "wgpu": ("ArthurBrussee/wgpu", "de4d137a5303486913156e094ccf68491fe745af", "30.0.1"),
 }
 CRATES = {
+    "rfd": ("0.17.2", "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"),
     "winit": ("0.30.13", "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"),
     "eframe": ("0.36.1", "2afc0cbcdb6896b7bfb1dbbebaf7b9af9635ff38fd01e89bdd0174c1717b1857"),
     "egui": ("0.36.1", "c977ac91dfaa651633fd9722e4ce9ccb32cda4c748b89a5cb57e504036e37c13"),
@@ -45,9 +46,14 @@ ZIP = {
     ("zlib-rs", "0.6.10"): "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14",
     ("zopfli", "0.8.3"): "f05cd8797d63865425ff89b5c4a48804f35ba0ce8d125800027ad6017d2b5249",
 }
-# Reviewed identities from 00087bf0, independent of row order and checkout paths.
+DIALOG_PACKAGES = {"rfd", "rrfd", "native-dialog", "tinyfiledialogs", "nfd", "nfd2", "ashpd"}
+RFD_TARGETS = {
+    'cfg(any(target_os = "macos", target_os = "windows"))': set(),
+    'cfg(target_os = "linux")': {"xdg-portal", "wayland"},
+}
+# The lock identities are unchanged. #203 activates rfd and pollster 0.4 by default.
 LOCK_SHA = "f41144ad7a141d0135f0e93055d616331ca5b6ddd338a4bfdf44e03c1cfd1d47"
-DEFAULT_SHA = "7fd55c5b99720297600b8b086c38edde72cf9e61fe74ebd0cbdd63f93e43235b"
+DEFAULT_SHA = "676344c5ea0d7b780c5b983ebacd6d4281166a8ffa35d78566e58a84218ca977"
 TRAIN_FEATURE = "pensieve-brush/internal-training"
 BRUSH_AUX = {"lpips", "rrfd", "colmap-reader"}
 GPU_PATCH = {"wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"}
@@ -108,7 +114,8 @@ def check_manifest(root):
                     f"{name}: missing git/rev")
     for name in ("brush-render", "brush-cube", "brush-serde", "brush-train", "brush-dataset", "brush-loss", "cubecl", "cubek"):
         check_pin(name, deps[name])
-    for name in (*CRATES, "wgpu", "naga"):
+    require("rfd" not in deps, "rfd must be pinned locally in Studio")
+    for name in (CRATES.keys() - {"rfd"}) | {"wgpu", "naga"}:
         version = CRATES[name][0] if name in CRATES else GIT["wgpu"][2]
         spec = deps[name]
         req = spec if isinstance(spec, str) else spec["version"]
@@ -200,6 +207,10 @@ def check_workspace(members, nodes=None):
     for pkg_id, package in members.items():
         left = package["name"]
         for dep in package["dependencies"]:
+            if dep["name"] in DIALOG_PACKAGES:
+                require(left == "pensieve-studio" and dep["name"] == "rfd",
+                        f'forbidden dialog edge {left} -> {dep["name"]} alias={dep["rename"]} '
+                        f'target={dep["target"]} optional={dep["optional"]} kind={dep["kind"] or "normal"}')
             if not dep.get("path"):
                 continue
             target = by_path.get(Path(dep["path"]).resolve())
@@ -269,6 +280,66 @@ def check_workspace(members, nodes=None):
     return sorted(seen - {viewport}), sorted(dev, key=str), sorted(active, key=str)
 
 
+def check_dialogs(packages, nodes, training):
+    """Follow real package IDs, including target-specific and build edges.
+
+    In the training union only, UI already reaches rrfd through Brush. Audit
+    the entire path to that backend, not just a first/shortest path. Never
+    exempt Brush itself or allow viewport to reach a picker.
+    """
+    names = {i: p["name"] for i, p in packages.items()}
+    edges = {i: {d["pkg"] for d in node["deps"]
+                 if any(k["kind"] != "dev" for k in d["dep_kinds"])}
+             for i, node in nodes.items()}
+    members = {name: i for i, name in names.items() if not packages[i]["source"]}
+    for i in members.values():
+        for dep in packages[i]["dependencies"]:
+            if dep["name"] in members and dep["kind"] != "dev":
+                edges[i].add(members[dep["name"]])  # even inactive optional bridges
+    rfd, = [i for i, name in names.items() if name == "rfd"]
+    expected = {"xdg-portal", "pollster", "wayland", "wayland-client", "wayland-backend", "wayland-protocols"}
+    if training:
+        expected.add("default")  # rrfd's pre-existing default feature
+    require(set(nodes[rfd]["features"]) == expected, "unreviewed rfd features")
+
+    legacy = {
+        "pensieve-ui": {"pensieve-application", "pensieve-editor", "pensieve-brush"},
+        "pensieve-editor": {"pensieve-application", "pensieve-brush"},
+        "pensieve-application": {"pensieve-brush"},
+        "pensieve-brush": {"brush-train", "brush-dataset"},
+        "brush-train": {"brush-dataset"},
+        "brush-dataset": {"brush-vfs"},
+        "brush-vfs": {"rrfd"},
+        "rrfd": {"rfd"},
+    } if training else {}
+    # Keep a concrete suffix to the backend for diagnostics on indirect paths.
+    services = {i: [i] for i, name in names.items() if name in DIALOG_PACKAGES or name == "pensieve-studio"}
+    parents = {i: [] for i in nodes}
+    for left, deps in edges.items():
+        for right in deps:
+            parents[right].append(left)
+    pending = deque(services)
+    while pending:
+        right = pending.popleft()
+        for left in parents[right]:
+            if left not in services:
+                services[left] = [left, *services[right]]
+                pending.append(left)
+    for root in ("pensieve-ui", "pensieve-viewport"):
+        pending = deque([[members[root]]])
+        visited = set()
+        while pending:
+            path = pending.popleft()
+            left = path[-1]
+            if left in visited or names[left] == "rfd":
+                continue
+            visited.add(left)
+            for right in sorted(edges[left] & services.keys()):
+                require(names[right] in legacy.get(names[left], ()),
+                        "forbidden dialog path " + " -> ".join(names[i] for i in path + services[right]))
+                pending.append(path + [right])
+
+
 def check_graph(data, lock, *, training=True):
     packages = data["packages"]
     check_packages(packages, locked=False)
@@ -279,7 +350,7 @@ def check_graph(data, lock, *, training=True):
     if training:
         require(actual == locked and len(external) == 846, "metadata differs from Cargo.lock")
     else:
-        require(actual <= locked and len(external) == 807 and digest(external) == DEFAULT_SHA,
+        require(actual <= locked and len(external) == 809 and digest(external) == DEFAULT_SHA,
                 "default metadata differs from reviewed lock")
         require(not any(p["name"] in {"lpips", "brush-train", "brush-loss", "brush-dataset"} for p in packages),
                 "training dependencies enabled by default")
@@ -302,6 +373,11 @@ def check_graph(data, lock, *, training=True):
                         f'{p["name"]}: unexpected SQLite dependency')
             if family(name) == "brush" or "ArthurBrussee/brush" in (dep["source"] or ""):
                 require(p["name"] == "pensieve-brush", f'{p["name"]}: direct Brush dependency')
+            if name == "rfd":
+                require(dep["source"] == REGISTRY and dep["req"] == "=" + CRATES[name][0]
+                        and not (dep["rename"] or dep["kind"] or dep["optional"] or dep["uses_default_features"])
+                        and set(dep["features"]) == RFD_TARGETS.get(dep["target"]), "unreviewed Studio rfd pin")
+                continue
             if family(name) or name in CRATES:
                 table = manifest["target"][dep["target"]] if dep["target"] else manifest
                 section = (dep["kind"] + "-" if dep["kind"] else "") + "dependencies"
@@ -313,6 +389,9 @@ def check_graph(data, lock, *, training=True):
     for pkg_id in members:
         name = by_id[pkg_id]["name"]
         require(sum(p["name"] == name for p in packages) == 1, f"ambiguous member {name}")
+    studio = by_id[ids["pensieve-studio"]]
+    require({d["target"] for d in studio["dependencies"] if d["name"] == "rfd"} == RFD_TARGETS.keys(),
+            "missing Studio rfd platform")
     adapter = by_id[ids["pensieve-brush"]]
     require(adapter["features"] == {"internal-training": [
         "dep:brush-train", "dep:brush-dataset", "dep:brush-loss", "dep:burn", "pensieve-gpu/compute-limits"]},
@@ -359,6 +438,7 @@ def check_graph(data, lock, *, training=True):
         "pensieve-gpu naga",
         "eframe egui",
         "pensieve-studio winit",
+        "pensieve-studio rfd",
         "egui-wgpu egui",
     ):
         names = chain.split()
@@ -367,6 +447,7 @@ def check_graph(data, lock, *, training=True):
             require(any(dep["pkg"] == ids[right] and any(k["kind"] is None for k in dep["dep_kinds"])
                         for dep in deps), f"missing edge {left} -> {right}")
 
+    check_dialogs(by_id, nodes, training)
     print(f"OK: external={len(external)} identity_sha256={digest(external)} production DAG "
           f"viewport closure={closure} dev={len(dev)} resolved={len(active)}")
     # Normalize checkout-specific path IDs, preserving package identity and every resolved edge.
@@ -409,7 +490,7 @@ def main():
             (args.output / f"default-snapshot-{i}.jsonl").write_text(
                 "".join(json.dumps(row) + "\n" for row in default[-1]))
     require(default[0] == default[1], "default graph drift between runs")
-    print("OK: default metadata 821 packages (807 external), no training feature or dependencies")
+    print("OK: default metadata 823 packages (809 external), no training feature or dependencies")
     snapshots = []
     for i in (1, 2):
         data = metadata()
