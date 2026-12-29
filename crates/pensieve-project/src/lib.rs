@@ -1,5 +1,5 @@
 //! Versioned .pensieve directories. See docs/project-format.md for the disk contract.
-//! A Project owns the exclusive writer lock until dropped. Opening never migrates.
+//! Writer handles own the exclusive project lock. Opening never migrates.
 
 mod datasets;
 mod scene;
@@ -87,6 +87,8 @@ pub struct Project {
     root: storage::Root,
     lock: File,
     metadata: Metadata,
+    entry: Option<Box<save_generation::Entry>>,
+    reader: Option<(File, Vec<u8>)>,
 }
 
 impl Project {
@@ -123,6 +125,8 @@ impl Project {
             root,
             lock,
             metadata,
+            entry: None,
+            reader: None,
         })
     }
 
@@ -134,21 +138,17 @@ impl Project {
     /// Open and return the validated editor in one pass. Empty and legacy
     /// projects have no scene. An indexed but incomplete scene is an error.
     pub fn open_workspace(path: impl AsRef<Path>) -> Result<(Self, Option<Workspace>)> {
-        let root = storage::root(path.as_ref())?;
-        let lock = storage::lock(&root)?;
-        storage::check_descendants(&root)?;
-        let metadata = index::read(&root)?;
-        let project = Self {
-            root,
-            lock,
-            metadata,
-        };
-        let workspace = if project.metadata.format_version == FORMAT_VERSION {
-            project.load_scene()?
-        } else {
-            None
-        };
-        Ok((project, workspace))
+        save_generation::open(path.as_ref(), false)
+    }
+
+    /// Pin one snapshot without taking the writer lock, even during publication.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_workspace_read_only(path).map(|(p, _)| p)
+    }
+
+    /// As open_workspace, but the returned handle cannot edit or start a save.
+    pub fn open_workspace_read_only(path: impl AsRef<Path>) -> Result<(Self, Option<Workspace>)> {
+        save_generation::open(path.as_ref(), true)
     }
 
     pub fn metadata(&self) -> &Metadata {
@@ -156,10 +156,18 @@ impl Project {
     }
 
     fn revalidate(&self) -> Result<()> {
+        self.verify_anchor()?;
         self.root.verify_ancestors()?;
         storage::verify_lock(&self.root, &self.lock)?;
         storage::check_descendants(&self.root)?;
-        if index::read(&self.root)? != self.metadata {
+        // A reader of the initial flat layout can outlive the first switch.
+        // Its manifest descriptor still names the old inode.
+        let actual = if let Some((_, bytes)) = &self.reader {
+            index::read_manifest(&self.root, bytes)?
+        } else {
+            index::read(&self.root)?
+        };
+        if actual != self.metadata {
             return Err(ProjectError::Changed);
         }
         Ok(())
@@ -181,6 +189,7 @@ impl Project {
         if self.metadata.format_version == FORMAT_VERSION {
             return Ok(None);
         }
+        self.require_writable()?;
         let backup = storage::backup(&self.root, &self.metadata)?;
         let mut next = self.metadata.clone();
         next.format_version = FORMAT_VERSION;
@@ -212,6 +221,7 @@ impl Project {
     }
 
     fn exchange(&mut self, stage: tempfile::TempDir, next: Metadata) -> Result<()> {
+        let _guard = self.guard_legacy_write()?;
         let lock = storage::seal(stage.path(), &next)?;
         self.revalidate()?;
         // Both inodes are locked across the single publication point.

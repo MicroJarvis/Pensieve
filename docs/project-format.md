@@ -279,3 +279,69 @@ integrity_check、#168 记录、全部 #169 块及依赖闭包、#170 场景与�
 RUST_TEST_THREADS=1 cargo test --workspace --locked --offline --test freeze_generation -- --test-threads=1 --nocapture
 RUST_TEST_THREADS=1 cargo test --workspace --locked --offline --test save_monitor -- --test-threads=1 --nocapture
 ```
+
+## P4-E3-S2 唯一发布点（#172）
+
+### 入口与兼容
+
+根目录的 `project.json` 是唯一入口。没有发布过代次的工程继续使用 #167 的
+v1/v2 清单与根 SQLite 配对。第一次发布以单次 rename 将此文件替换为指针。
+v2 仍是代内格式。指针使用紧凑 UTF-8 JSON，字段按下列顺序编码，拒绝多余字段、
+重复字段、非规范字节、未知协议或校验失败。
+
+| 字段 | 内容 |
+| --- | --- |
+| publication | 整数 1 |
+| project_id | 与目标工程相同的非空 ID |
+| current | 按序含 generation（正 i64）和 database_sha256（32 字节整数数组）的对象 |
+| previous | 单键对象。Snapshot 的值是上一已发布目标，代号严格更小。首次使用 Legacy，值是保留的旧工程目录名 `legacy-<随机字母数字>.pensieve` |
+| checksum | 以上四个字段的值按序组成紧凑 JSON 数组，以 serde_json 编码后计算 SHA-256，表示为 32 字节整数数组 |
+
+对 `Scene.pensieve`，仅由代号生成同级 `Scene.pensieve.generations/<代号>.pensieve`。
+首次发布在该容器另存可独立打开的旧工程完整副本。旧工程的其他根文件仍保留供
+已有读者使用。后续保留所有代，包括未发布的冻结结果，故不能以最大目录号推算
+当前或前代。复制或移动已发布工程须同时保留同名代次容器。恢复、回退提示及
+回收留给 #173。旧软件无法识别新指针。摘要用于检错，不防止外部伪造或重放。
+
+`Project::open` 和 `open_workspace` 继续独占逻辑工程写锁。并发读取用
+`Project::open_read_only` 或 `open_workspace_read_only`，可在保存期间调用。
+这些入口打开一次根清单，固定相应代目录并核对目录身份。读取代内清单时不递归解析
+指针。缺失、损坏、越界、代号不符或引用校验失败均报错，不扫描旧根文件拼接状态。
+平铺工程读者还持有原清单共享锁，#167–170 的原地编辑路径需取得清单排他锁。
+只读句柄不可开启保存会话。已发布工程的编辑需从逻辑工程开启新会话，禁止直接
+修改封存代或把该代自身变成指针。
+
+### 发布顺序与结果
+
+```rust,ignore
+let generation = session.start(16, observer)?;
+let receipt = session.finish()?;
+assert_eq!(generation, receipt.progress.generation);
+session.publish(&receipt)?;
+```
+
+`finish` 和 `is_dirty` 仍只表示 #171 的冻结结果及其后的编辑。需另行等待
+`publish` 成功才可报告持久发布。只接受本会话最近成功冻结的原回执，代号须大于
+当前代。保存线程未回收时拒绝发布。可用 `publish_with` 在各 PublishStep 操作前
+同步观察，返回 `io::ErrorKind::Interrupted` 请求取消。回调不得改动工程或暂存树。
+
+1. 继承 #167 的祖先锁、目录身份检查和根写锁。检查暂存、代次容器、目标、入口、
+   临时指针及父目录的设备和卷。拒绝非预期链接，macOS 的 /var、/tmp 和 /etc
+   仅允许对应的 /private 系统映射。在真实根目录以两个私有文件试替换，并预检
+   目录同步和写权限。只接受本地 APFS 或 Linux ext 系列、XFS、Btrfs 且支持所用
+   锁、原子改名和同步操作的卷。仅在本机 macOS APFS 实测。
+2. 重开候选代，核验工程 ID、修订、独立回滚模式 SQLite、无日志旁件、
+   integrity_check、数据库与清单摘要、文件全集、数据集与 Run、全部高斯块
+   和来源、场景与分支历史。只有不可变高斯块允许共享硬链接。写者只新建脏块，
+   不原地改写共享内容。所有写者须遵守锁协议，外部绕过锁直接改写不受保障。
+3. 对候选代全部文件（含共享块）逐个 sync_all，再自底向上同步所有目录、
+   代次容器及其父目录。在工程根新建临时指针，写完 sync_all。最后复核入口、
+   目录身份和候选摘要，在同目录一次 rename 覆盖根清单，随即 sync_all 工程根。
+   任何替换前取消或错误均保留旧发布点，修正问题后可用同一回执重试。
+4. rename 成功即对新打开者可见。此后 RootSync 失败返回 PublishedSyncFailed，
+   新代已经生效，掉电持久性未知。会话禁止再次开始保存或覆盖入口。关闭后重开
+   核对当前代和上一代再决定后续操作。此处未做断电、网络卷或跨平台持久性认证。
+
+专项可用 `cargo test --workspace --test atomic_publish -- --test-threads=1 --nocapture`
+复验，Release 在双横线前加入 `--release`。测试包括真实文件故障、替换前各同步点
+注入、替换后同步错误注入，以及多线程和独立进程跨首存与连续切换读回。

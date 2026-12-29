@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, fs::File};
 const FILES: &str =
     "CREATE TABLE generation_files(path TEXT PRIMARY KEY NOT NULL, sha256 BLOB NOT NULL)";
 
-fn sealed(db: &Connection) -> Result<bool> {
+pub(super) fn sealed(db: &Connection) -> Result<bool> {
     let schema: Option<String> = db
         .query_row(
             "SELECT sql FROM sqlite_master WHERE name='generation_files' COLLATE NOCASE",
@@ -27,6 +27,9 @@ impl Project {
     // be modified through the older per-record publication APIs.
     pub(crate) fn require_writable(&self) -> Result<()> {
         self.revalidate()?;
+        if self.reader.is_some() || self.entry.is_some() || self.retained_legacy() {
+            return Err(Invalid("read-only project"));
+        }
         if sealed(&index::standalone(&self.root, "project.db")?)? {
             return Err(Invalid("sealed generation"));
         }
@@ -69,6 +72,14 @@ fn inventory(root: &Path) -> Result<Inventory> {
                 .unwrap()
                 .to_str()
                 .ok_or(Invalid("generation file name"))?;
+            // #171 only shares immutable Gaussian payloads. In particular,
+            // SQLite and manifests must never alias a writable external file.
+            #[cfg(unix)]
+            if !(name.starts_with("assets/gaussian-") && name.ends_with(".bin"))
+                && std::os::unix::fs::MetadataExt::nlink(&entry.metadata()?) != 1
+            {
+                return Err(Invalid("shared generation record"));
+            }
             if name != "project.db" && name != "project.db-journal" {
                 files.insert(name.to_owned(), records::hash_file(&path)?);
             }
@@ -104,12 +115,12 @@ fn integrity(root: &Path, name: &str) -> Result<Connection> {
 /// Use the receipt's digest, even when verifying an isolated copy at a different path.
 /// All database connections in this path are read-only.
 pub fn verify(path: impl AsRef<Path>, database_sha256: [u8; 32]) -> Result<Workspace> {
-    let (project, workspace) = Project::open_workspace(path)?;
+    let (project, workspace) = Project::open_workspace_read_only(path)?;
     check(&project, database_sha256)?;
     workspace.ok_or(Invalid("missing generation scene"))
 }
 
-fn check(project: &Project, expected: [u8; 32]) -> Result<Catalog> {
+pub(super) fn check(project: &Project, expected: [u8; 32]) -> Result<Catalog> {
     let root = &project.root;
     if records::hash_file(&root.join("project.db"))? != expected {
         return Err(Invalid("generation database digest"));
@@ -246,11 +257,12 @@ impl<F: FnMut(Progress) -> bool> Batches<F> {
             if !from.symlink_metadata()?.is_file() {
                 return Err(Invalid("unsafe record"));
             }
-            fs::copy(from, &to)?;
+            let mut output = File::create_new(&to)?;
+            std::io::copy(&mut File::open(from)?, &mut output)?;
             if records::hash_file(&to)? != *expected {
                 return Err(ProjectError::Changed);
             }
-            File::open(to)?.sync_all()?;
+            output.sync_all()?;
             self.advance()?;
         }
         for (v, index) in &base.assets {
@@ -294,9 +306,11 @@ impl Frozen {
             },
         };
         batches.poll()?;
+        storage::verify_lock(&self.root, &self.directory)?;
         let stage = tempfile::Builder::new()
             .prefix(".writing-")
             .tempdir_in(&self.root)?;
+        let staging = publication::directory(stage.path(), &self.root)?;
         let path = stage.path().join("snapshot.pensieve");
         let root = storage::destination(&path)?;
         fs::create_dir(&path)?;
@@ -304,6 +318,7 @@ impl Frozen {
         batches.copy_catalog(&self.base, &root)?;
         // No fresh source connection here. A later commit may already be in the WAL.
         let scratch = stage.path().join("backup.db");
+        File::create_new(&scratch)?;
         self.reader
             .backup(DatabaseName::Main, &scratch, None)
             .map_err(sqlite)?;
@@ -326,6 +341,8 @@ impl Frozen {
             root,
             lock,
             metadata: self.metadata,
+            reader: None,
+            entry: None,
         };
         project.revalidate()?;
         for asset in self.assets {
@@ -361,6 +378,11 @@ impl Frozen {
             project.save_run(&run)?;
             batches.advance()?;
         }
+        project.revalidate()?;
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&db.symlink_metadata()?) != 1 {
+            return Err(Invalid("shared working database"));
+        }
         project.stage_scene(&path, &self.document, &self.workflow, |tx| {
             index_files(&path, tx)
         })?;
@@ -371,6 +393,9 @@ impl Frozen {
         batches.progress.completed_units += 1;
         batches.report()?;
         let dest = self.root.join(format!("{id}.pensieve"));
+        storage::verify_lock(&self.root, &self.directory)?;
+        storage::verify_lock(stage.path(), &staging)?;
+        project.revalidate()?;
         storage::publish(&path, &dest, false)?;
         base.root = dest.clone();
         Ok((
