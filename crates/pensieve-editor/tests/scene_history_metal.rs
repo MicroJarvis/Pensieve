@@ -320,6 +320,9 @@ fn merge(v: &mut Viewer, b: &BrushViewer) {
     v.remove(c).unwrap();
 }
 
+// Keep the camera and masked pixels in sync with the #128 synthetic base view.
+const SAMPLE_ID: u8 = 41;
+
 struct Batch(Vec<u8>);
 impl pensieve_engine::HostBatch<pensieve_scene::camera::Camera> for Batch {
     fn camera(&self) -> pensieve_scene::camera::Camera {
@@ -327,7 +330,11 @@ impl pensieve_engine::HostBatch<pensieve_scene::camera::Camera> for Batch {
         Camera {
             intrinsics: Intrinsics::from_colmap([32, 32].into(), "PINHOLE", &[29., 31., 16., 16.])
                 .unwrap(),
-            pose: Pose::new(Default::default(), Default::default()).unwrap(),
+            pose: Pose::new(
+                Default::default(),
+                [f64::from(SAMPLE_ID) / 1024., 0., 0.].into(),
+            )
+            .unwrap(),
             clip: ClipPlanes::new(0.1, 10.).unwrap(),
         }
     }
@@ -335,7 +342,7 @@ impl pensieve_engine::HostBatch<pensieve_scene::camera::Camera> for Batch {
         &self.0
     }
     fn masked(&self) -> bool {
-        false
+        true
     }
     fn has_alpha(&self) -> bool {
         true
@@ -357,10 +364,17 @@ fn retrain(gpu: &Gpu, b: &BrushViewer) {
     {
         let store = RunStore::open(&path, gpu, b).unwrap();
         let mut source = store.create(dest(10), model()).unwrap();
+        let mut pixels = Vec::with_capacity(32 * 32 * 4);
+        for y in 0..32 {
+            for x in 0..32 {
+                let alpha = if x + y / 4 >= 19 { 255 } else { 0 };
+                pixels.extend([SAMPLE_ID, 2 * x + y, y + 9, alpha]);
+            }
+        }
         let report = source
             .step(
-                pensieve_engine::TrainingSample(0),
-                &Batch([30, 60, 90, 255].repeat(32 * 32)),
+                pensieve_engine::TrainingSample(SAMPLE_ID.into()),
+                &Batch(pixels),
             )
             .unwrap();
         assert_eq!(report.step, 1);
