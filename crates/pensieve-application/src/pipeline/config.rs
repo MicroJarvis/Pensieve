@@ -1,4 +1,4 @@
-use super::{Error, TrainingConfig, check_format};
+use super::{Error, TrainingConfig, check_format, video};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
@@ -49,6 +49,10 @@ pub struct JobConfig {
     /// An external controller may touch this file to cancel one queue entry.
     #[serde(default)]
     pub cancel_file: Option<PathBuf>,
+    /// Maximum number of uniformly sampled frames when `photos` points to a
+    /// video file. Defaults to 32 and must be in 2..=64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frames: Option<u32>,
 }
 
 impl JobConfig {
@@ -87,12 +91,17 @@ impl JobConfig {
             .map_err(|e| format!("sog_version: {e}").into())
     }
 
+    pub fn max_frames(&self) -> Result<u32, Error> {
+        video::validate_max_frames(self.max_frames.unwrap_or(video::DEFAULT_MAX_FRAMES))
+    }
+
     pub fn validate(&self) -> Result<TrainingConfig, Error> {
         let config = TrainingConfig {
             max_steps: self.steps,
             ..Default::default()
         };
         config.validate().map_err(|e| format!("steps: {e:?}"))?;
+        self.max_frames()?;
         if self.output_dir.as_os_str().is_empty() || self.photos.as_os_str().is_empty() {
             return Err("photos and output_dir are required".into());
         }

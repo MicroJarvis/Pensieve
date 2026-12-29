@@ -14,7 +14,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[path = "existing.rs"]
 mod existing;
@@ -26,6 +29,47 @@ mod photos;
 #[path = "training.rs"]
 mod training;
 pub(crate) use existing::setup;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropTarget {
+    TrainingWorkspace,
+    Sog,
+    Ply,
+    Unsupported,
+}
+
+pub(crate) fn classify_drop(path: &Path) -> DropTarget {
+    if path.is_dir()
+        || path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+        || pensieve_application::pipeline::is_video_path(path)
+    {
+        DropTarget::TrainingWorkspace
+    } else if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+    {
+        DropTarget::Sog
+    } else if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ply"))
+    {
+        DropTarget::Ply
+    } else {
+        DropTarget::Unsupported
+    }
+}
+
+pub(crate) fn unsupported_drop_message(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    format!(
+        "Unsupported file \"{name}\". Drop a .ply, .sog, photo folder, job.json, or video (.mp4, .mov, .m4v, .mkv, .webm, .avi). / 不支持的文件格式，请拖入 .ply、.sog、照片文件夹、job.json 或常见视频文件。"
+    )
+}
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
 // NativeOptions or supply the CreationContext from which the renderer comes.
@@ -232,10 +276,10 @@ impl Studio {
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
                 if ui.available_width() > 580. {
-                    ui.label("Drop a 3DGS PLY, SOG, or photo folder");
+                    ui.label("Drop a 3DGS PLY, SOG, photo folder, or video");
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Train photos"))
+                    .add_enabled(!busy, egui::Link::new("Train photos / video"))
                     .clicked()
                 {
                     self.photos = Some(Default::default());
@@ -277,44 +321,62 @@ impl Studio {
                 || (!ui.ctx().egui_wants_keyboard_input()
                     && ui.input(|i| i.key_pressed(egui::Key::R))));
         if let Some(path) = dropped.or_else(|| self.path.clone().filter(|_| reopen)) {
-            if path.is_dir()
-                || path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("json"))
-            {
-                let mut photos = photos::Workspace::default();
-                photos.drop_path(&path);
-                self.photos = Some(photos);
-                ui.ctx().request_repaint();
-                return;
-            }
-            self.path = Some(path.clone());
-            let load = if path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
-            {
-                Load::start_sog(self.assets.clone(), AssetId(self.next), path, self.interval)
-            } else {
-                Load::start(
-                    self.assets.clone(),
-                    AssetId(self.next),
-                    path,
-                    BrushPly,
-                    self.interval,
-                )
-            };
-            match load {
-                Ok(load) => {
-                    self.next += 1;
-                    self.load = Some(load);
+            match classify_drop(&path) {
+                DropTarget::TrainingWorkspace => {
                     self.error = None;
+                    let mut photos = photos::Workspace::default();
+                    photos.drop_path(&path);
+                    self.photos = Some(photos);
+                    ui.ctx().request_repaint();
                 }
-                Err(e) => {
-                    self.load = None;
-                    self.error = Some(e.to_string());
+                DropTarget::Unsupported => {
+                    self.error = Some(unsupported_drop_message(&path));
+                    ui.ctx().request_repaint();
+                }
+                DropTarget::Sog => {
+                    self.path = Some(path.clone());
+                    let load = Load::start_sog(
+                        self.assets.clone(),
+                        AssetId(self.next),
+                        path,
+                        self.interval,
+                    );
+                    match load {
+                        Ok(load) => {
+                            self.next += 1;
+                            self.load = Some(load);
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.load = None;
+                            self.error = Some(e.to_string());
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                DropTarget::Ply => {
+                    self.path = Some(path.clone());
+                    let load = Load::start(
+                        self.assets.clone(),
+                        AssetId(self.next),
+                        path,
+                        BrushPly,
+                        self.interval,
+                    );
+                    match load {
+                        Ok(load) => {
+                            self.next += 1;
+                            self.load = Some(load);
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.load = None;
+                            self.error = Some(e.to_string());
+                        }
+                    }
+                    ui.ctx().request_repaint();
                 }
             }
-            ui.ctx().request_repaint();
         }
     }
 
@@ -870,5 +932,56 @@ impl Viewport {
             .clone()
             .zip(self.shown_request.clone())
             .filter(|(_, shown_request)| *shown_request == request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn classify_drop_routes_videos_folders_json_ply_sog_and_rejects_unknown() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(classify_drop(dir.path()), DropTarget::TrainingWorkspace);
+
+        for video in [
+            "clip.mp4",
+            "clip.MP4",
+            "clip.mov",
+            "clip.MOV",
+            "clip.m4v",
+            "clip.mkv",
+            "clip.webm",
+            "clip.avi",
+            "clip.AVI",
+        ] {
+            assert_eq!(
+                classify_drop(Path::new(video)),
+                DropTarget::TrainingWorkspace,
+                "{video}"
+            );
+        }
+        assert_eq!(
+            classify_drop(Path::new("job.json")),
+            DropTarget::TrainingWorkspace
+        );
+        assert_eq!(
+            classify_drop(Path::new("JOB.JSON")),
+            DropTarget::TrainingWorkspace
+        );
+        assert_eq!(classify_drop(Path::new("scene.ply")), DropTarget::Ply);
+        assert_eq!(classify_drop(Path::new("scene.PLY")), DropTarget::Ply);
+        assert_eq!(classify_drop(Path::new("scene.sog")), DropTarget::Sog);
+        assert_eq!(classify_drop(Path::new("scene.SOG")), DropTarget::Sog);
+
+        for unknown in ["notes.txt", "README", "image.png", "archive.zip"] {
+            assert_eq!(
+                classify_drop(Path::new(unknown)),
+                DropTarget::Unsupported,
+                "{unknown}"
+            );
+        }
+        let msg = unsupported_drop_message(Path::new("/tmp/notes.txt"));
+        assert!(msg.contains("notes.txt"));
+        assert!(msg.contains(".ply") && msg.contains(".sog") && msg.contains(".mp4"));
     }
 }
