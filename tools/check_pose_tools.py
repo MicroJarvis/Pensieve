@@ -45,10 +45,12 @@ def check_decisions(row):
 
 
 def check_libraries(rows):
-    for crate in (CRATE, ROOT / "crates/pensieve-io"):
+    # Only the IO manifest requests WebP for lossless SOG textures.
+    raster = ["png", "jpeg", "tiff"]
+    for crate, features in ((CRATE, raster), (ROOT / "crates/pensieve-io", [*raster, "webp"])):
         image = read_toml(crate / "Cargo.toml")["dependencies"]["image"]
-        require(image == {"version": "=" + rows["image"]["version"], "default-features": False,
-                          "features": ["png", "jpeg", "tiff"]},
+        require(rows["image"]["version"] == "0.25.10" and
+                image == {"version": "=0.25.10", "default-features": False, "features": features},
                 f"{crate.name}: unreviewed image features or version")
     lock = read_toml(ROOT / "Cargo.lock")["package"]
     attribution = ROOT / "docs/attribution"

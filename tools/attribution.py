@@ -89,7 +89,7 @@ def audit_inputs():
     check_boundary(graph, lock)
     packages = {identifier(p): p for p in graph['packages']}
     # cargo tree abbreviates sources. Refuse ambiguous name+version keys before joining.
-    require(len(packages) == len(lock) == 856, 'ambiguous or unreviewed lock identity')
+    require(len(packages) == len(lock) == 860, 'ambiguous or unreviewed lock identity')
     ids = {p['id']: identifier(p) for p in packages.values()}
     nodes = {ids[n['id']]: n for n in graph['resolve']['nodes']}
     require(nodes.keys() == packages.keys(), 'incomplete resolution')
@@ -213,7 +213,7 @@ def registry_files(p, checksum, references):
                 continue
             path = Path(member.name).relative_to(root.name)
             if not (legal(path) or str(path) in ('Cargo.toml', '.cargo_vcs_info.json', p['license_file'])
-                    or str(path) in headers):
+                    or str(path) in headers or (p['name'] == 'zopfli' and str(path) == 'CONTRIBUTORS')):
                 continue
             data = source.extractfile(member).read()
             require((root / path).read_bytes() == data, f'{root}/{path}: extracted file drift')

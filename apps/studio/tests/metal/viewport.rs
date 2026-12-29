@@ -93,6 +93,35 @@ fn reference(w: usize, h: usize, x: usize, y: usize, visible: bool, reverse: boo
     [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, 255]
 }
 
+// Keep the full import toolbar on one line in the compact test windows.
+// The navigation oracle expects 96 points of controls above the image.
+fn compact(style: &mut egui::Style) {
+    style
+        .text_styles
+        .get_mut(&egui::TextStyle::Body)
+        .unwrap()
+        .size = 9.5;
+    style.spacing.item_spacing = egui::vec2(4., 4.);
+}
+
+fn sample_bounds(rect: egui::Rect, ppp: f32, extent: [u32; 2]) -> [usize; 4] {
+    assert!(ppp.is_finite() && ppp > 0. && rect.is_finite());
+    let [left, top, right, bottom] =
+        [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|v| (v * ppp).round());
+    assert!(
+        rect.left() >= 0.
+            && rect.top() >= 0.
+            && left < right
+            && top < bottom
+            && right - left == (rect.width() * ppp).round()
+            && bottom - top == (rect.height() * ppp).round()
+            && right <= extent[0] as f32
+            && bottom <= extent[1] as f32,
+        "invalid sample rect={rect:?} ppp={ppp} pixels=({left},{top})..({right},{bottom}) attachment={extent:?}"
+    );
+    [left, top, right - left, bottom - top].map(|v| v as usize)
+}
+
 fn read(
     h: &Handles,
     target: &Texture,
@@ -102,9 +131,12 @@ fn read(
     axes: bool,
     reverse: bool,
 ) -> Vec<[u8; 4]> {
-    let w = (rect.width() * ppp).round() as usize;
-    let height = (rect.height() * ppp).round() as usize;
-    let pitch = (target.width() * 4).next_multiple_of(256);
+    let extent = [target.width(), target.height()];
+    let [left, top, w, height] = sample_bounds(rect, ppp, extent);
+    let pitch = (target.width() * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
+    eprintln!(
+        "read attachment={extent:?} ppp={ppp} origin=({left},{top}) size={w}x{height} pitch={pitch}"
+    );
     let buffer = h.device().create_buffer(&BufferDescriptor {
         label: Some("diagnostic UI only"),
         size: u64::from(pitch) * u64::from(target.height()),
@@ -132,8 +164,7 @@ fn read(
     let mut pixels = Vec::new();
     for y in 0..height {
         for x in 0..w {
-            let offset = (y + (rect.top() * ppp).round() as usize) * pitch as usize
-                + 4 * (x + (rect.left() * ppp).round() as usize);
+            let offset = (y + top) * pitch as usize + 4 * (x + left);
             let mut actual: [u8; 4] = data[offset..offset + 4].try_into().unwrap();
             if target.format() == TextureFormat::Bgra8Unorm {
                 actual.swap(0, 2);
@@ -336,6 +367,8 @@ fn offscreen(mode: &str) -> eframe::Result {
     .unwrap();
     let studio = Studio::new(h.clone(), state.renderer.clone()).unwrap();
     assert!(pensieve_brush::BrushViewer::attach(studio.viewer.gpu()).is_err());
+    let host = studio.assets.cpu_ledger().clone();
+    let gpu = studio.viewer.gpu().ledger().clone();
     let mut native = app::Native::new(h.clone(), state.renderer.clone(), studio);
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(state);
@@ -344,6 +377,7 @@ fn offscreen(mode: &str) -> eframe::Result {
         ppp: 1.,
         size: [420, 320],
     };
+    screen.ctx.global_style_mut(compact);
     let file = fixture();
     let file = if mode == "reference" {
         let run = std::env::var("PENSIEVE_REFERENCE_RUN").unwrap();
@@ -559,8 +593,19 @@ fn offscreen(mode: &str) -> eframe::Result {
             std::env::var("PENSIEVE_REFERENCE_RUN").unwrap()
         );
     }
+    drained(host, gpu);
     eprintln!("PASS viewport {mode}");
     Ok(())
+}
+
+fn drained(host: pensieve_gpu::AllocationLedger, gpu: pensieve_gpu::AllocationLedger) {
+    let (host, gpu) = (host.snapshot(), gpu.snapshot());
+    eprintln!("viewport drained host={host:?} gpu={gpu:?}");
+    assert!(host.peak_active > 0 && gpu.peak_active > 0);
+    assert_eq!(
+        (host.active, host.reserved, gpu.active, gpu.reserved),
+        (0, 0, 0, 0)
+    );
 }
 
 struct Window {
@@ -587,6 +632,7 @@ impl App for Window {
             self.start.elapsed() < Duration::from_secs(30),
             "window timeout"
         );
+        compact(ui.style_mut());
         self.studio.ui(ui, frame);
         ui.ctx().request_repaint_after(Duration::from_millis(30));
         let step = self.stage.load(SeqCst);
@@ -624,7 +670,11 @@ impl App for Window {
             ..Default::default()
         };
         let h = &self.studio.owner;
+        let completed = self.studio.completed();
         let target = self.screen.paint(output, frame, h, false, false);
+        let after = self.studio.completed();
+        assert!(after > completed);
+        eprintln!("independent attachment GPU callbacks={completed}->{after}");
         eprintln!("window step={step} points={size:?} ppp={ppp} sample={sample:?}");
         let pixels = read(h, &target, sample.0, ppp, step != 1, false, false);
         match step {
@@ -660,25 +710,36 @@ pub fn run(mode: &str) -> eframe::Result {
     };
     let original = options.wgpu_options.on_surface_status.clone();
     options.wgpu_options.on_surface_status = Arc::new(move |s| {
+        eprintln!("window surface={s:?}");
         if matches!(s, CurrentSurfaceTexture::Occluded) {
             super::OCCLUDED.store(true, SeqCst);
         }
         original(s)
     });
     let done = Arc::new(std::sync::atomic::AtomicUsize::default());
-    app::launch(options, owner, |studio| Window {
-        studio,
-        screen: Screen {
-            ctx: Default::default(),
-            ppp: 1.,
-            size: [420, 320],
-        },
-        file: Some(fixture()),
-        start: Instant::now(),
-        key: None,
-        stage: done.clone(),
-        first: None,
+    let mut ledgers = None;
+    app::launch(options, owner.clone(), |studio| {
+        ledgers = Some((
+            studio.assets.cpu_ledger().clone(),
+            studio.viewer.gpu().ledger().clone(),
+        ));
+        Window {
+            studio,
+            screen: Screen {
+                ctx: Default::default(),
+                ppp: 1.,
+                size: [420, 320],
+            },
+            file: Some(fixture()),
+            start: Instant::now(),
+            key: None,
+            stage: done.clone(),
+            first: None,
+        }
     })?;
+    owner.wait(None).unwrap();
+    let (host, gpu) = ledgers.unwrap();
+    drained(host, gpu);
     assert_eq!(done.load(SeqCst), 4);
     eprintln!(
         "PASS window occluded={} independent egui attachment",

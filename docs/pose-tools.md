@@ -22,11 +22,12 @@
 
 ## 进程内图像路径
 
-[重建](../crates/pensieve-reconstruction/Cargo.toml)与 [IO](../crates/pensieve-io/Cargo.toml) 清单均关闭 image 默认特性，只启用 png、jpeg、tiff。逐个核对锁内发布包的 Cargo 声明和原件。每项 evidence 链接到该版源码包中的 MIT 文本，摘要对应 [E3 署名清单](attribution/packages.jsonl) 中的材料，原文由 [texts.jsonl](attribution/texts.jsonl) 按摘要索引。选用 MIT 作为本次内部依据，复制时须保留版权及许可声明。未批准含这些库的成品发行，也未引入上游测试图。
+[重建](../crates/pensieve-reconstruction/Cargo.toml)与 [IO](../crates/pensieve-io/Cargo.toml) 均锁定 image =0.25.10 并关闭默认特性。重建清单精确请求 png、jpeg、tiff，IO 清单另请求 webp 用于 SOG 无损纹理。Cargo 可在同一构建中合并特性。门禁分别核对两个清单，IO 的扩展不扩大重建输入或外部工具权限。逐个核对锁内发布包的 Cargo 声明和原件。每项 evidence 链接到该版源码包中的 MIT 文本，摘要对应 [E3 署名清单](attribution/packages.jsonl) 中的材料，原文由 [texts.jsonl](attribution/texts.jsonl) 按摘要索引。选用 MIT 作为本次内部依据，复制时须保留版权及许可声明。未批准含这些库的成品发行，也未引入上游测试图。
 
 | 精确发布包 | 代码许可选项 | 所在路径 |
 | --- | --- | --- |
 | image 0.25.10、png 0.18.1 | MIT 或 Apache-2.0 | 格式、尺寸、像素、EXIF 方向，合成照片、帧和 Mask 的写入与复核 |
+| image-webp 0.2.4 | MIT 或 Apache-2.0 | IO 的 SOG 无损 WebP 读写，双份许可原文见 E3 清单 |
 | tiff 0.11.3、fax 0.2.7 | MIT | TIFF 目录、方向、首图像素及 CCITT 依赖 |
 | zune-jpeg 0.5.15、zune-core 0.5.3 | MIT、Apache-2.0 或 Zlib | JPEG 头、EXIF、字节与像素解码，TIFF 也依赖 JPEG |
 | weezl 0.1.12、fdeflate 0.3.7、flate2 1.1.9 | MIT 或 Apache-2.0 | TIFF LZW、PNG DEFLATE 和共享压缩流 |
