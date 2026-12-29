@@ -84,6 +84,16 @@ impl Dataset {
         capacity: usize,
         loader: Box<Loader>,
     ) -> Result<Prefetch, LoadError> {
+        self.start(cursor, capacity, loader, None)
+    }
+
+    fn start(
+        &self,
+        cursor: Cursor,
+        capacity: usize,
+        loader: Box<Loader>,
+        order: Option<Vec<usize>>,
+    ) -> Result<Prefetch, LoadError> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&capacity) {
             return Err(LoadError::InvalidCapacity);
         }
@@ -91,7 +101,7 @@ impl Dataset {
         let (sender, receiver) = mpsc::channel(capacity);
         let worker = thread::Builder::new()
             .name("training-views".into())
-            .spawn(move || produce(&views, cursor, sender, loader))
+            .spawn(move || produce(&views, cursor, sender, loader, order))
             .map_err(|e| LoadError::Spawn(e.kind()))?;
         Ok(Prefetch {
             views: self.training.clone(),
@@ -102,6 +112,7 @@ impl Dataset {
     }
 }
 
+pub mod context;
 pub use pensieve_engine::checkpoint::Cursor;
 use pensieve_engine::checkpoint::{SampleStream, permutation};
 
@@ -131,9 +142,16 @@ fn produce(
     cursor: Cursor,
     sender: mpsc::Sender<Result<Sample, LoadError>>,
     mut loader: Box<Loader>,
+    order: Option<Vec<usize>>,
 ) {
-    let mut order = vec![0; views.len()];
     let len = views.len() as u64;
+    // A cold producer consumes the validated permutation directly, even
+    // at offset zero. Only subsequent epochs require a new shuffle.
+    let mut order = order.unwrap_or_else(|| {
+        let mut initial = vec![0; views.len()];
+        permutation(&mut initial, cursor.seed, cursor.position / len);
+        initial
+    });
     for position in cursor.position..u64::MAX {
         // Reserve BEFORE opening either file. Closing the receiver wakes a
         // producer waiting on a full queue, even with no further consumption.
@@ -141,7 +159,7 @@ fn produce(
             break;
         };
         let offset = (position % len) as usize;
-        if offset == 0 || position == cursor.position {
+        if offset == 0 && position != cursor.position {
             permutation(&mut order, cursor.seed, position / len);
         }
         let view = &views[order[offset]];

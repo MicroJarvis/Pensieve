@@ -10,8 +10,32 @@ use pensieve_scene::{AssetId, AssetPoints};
 #[cfg(feature = "internal-training")]
 mod split;
 
+// A restored lease owns its new producer and joins it on replacement/drop.
+// Existing callers can still lend a stream for the duration of a lease.
+enum Feed<'a> {
+    Lent(&'a mut dyn SampleStream<Camera>),
+    Owned(Box<dyn SampleStream<Camera>>),
+}
+impl<'a> std::ops::Deref for Feed<'a> {
+    type Target = dyn SampleStream<Camera> + 'a;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Lent(s) => *s,
+            Self::Owned(s) => s.as_ref(),
+        }
+    }
+}
+impl std::ops::DerefMut for Feed<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Lent(s) => *s,
+            Self::Owned(s) => s.as_mut(),
+        }
+    }
+}
+
 enum Source<'a> {
-    Fixed(&'a mut FixedTrainer, &'a mut dyn SampleStream<Camera>),
+    Fixed(&'a mut FixedTrainer, Feed<'a>),
     Photo(&'a mut PhotoTrainer, &'a [View]),
 }
 
@@ -37,6 +61,32 @@ pub struct StepBoundary<'a> {
 }
 
 impl FixedTrainer {
+    /// Own the producer across restores so replacing the stream also joins
+    /// its old worker. The optional trigger is only legal for the separately
+    /// admitted synthetic model. A Run exposes no mutable trainer handle.
+    pub fn owned_step_boundary<'a>(
+        &'a mut self,
+        gpu: &'a Gpu,
+        binding: Binding,
+        stream: Box<dyn SampleStream<Camera>>,
+        synthetic_split: Option<u32>,
+    ) -> Result<StepBoundary<'a>, Rejection> {
+        let schedule = self.schedule;
+        let gate = StepBoundary::bind(
+            Source::Fixed(self, Feed::Owned(stream)),
+            gpu,
+            binding,
+            schedule,
+        )?;
+        match synthetic_split {
+            None => Ok(gate),
+            #[cfg(feature = "internal-training")]
+            Some(step) => gate.with_split(step),
+            #[cfg(not(feature = "internal-training"))]
+            Some(_) => Err(Rejection::Configuration),
+        }
+    }
+
     pub fn step_boundary<'a>(
         &'a mut self,
         gpu: &'a Gpu,
@@ -44,7 +94,12 @@ impl FixedTrainer {
         stream: &'a mut dyn SampleStream<Camera>,
     ) -> Result<StepBoundary<'a>, Rejection> {
         let schedule = self.schedule;
-        StepBoundary::bind(Source::Fixed(self, stream), gpu, binding, schedule)
+        StepBoundary::bind(
+            Source::Fixed(self, Feed::Lent(stream)),
+            gpu,
+            binding,
+            schedule,
+        )
     }
 }
 
@@ -409,3 +464,6 @@ impl<'a> StepBoundary<'a> {
         Ok((ids, points.last_issued(), v.topology, v.data))
     }
 }
+
+mod resume;
+pub use resume::SplitHistory;

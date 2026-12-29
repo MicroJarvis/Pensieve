@@ -18,17 +18,22 @@ impl FixedTrainer {
         stream: &'a mut dyn SampleStream<Camera>,
         step: u32,
     ) -> Result<StepBoundary<'a>, Rejection> {
-        let mut gate = self.step_boundary(gpu, binding, stream)?;
+        self.step_boundary(gpu, binding, stream)?.with_split(step)
+    }
+}
+
+impl StepBoundary<'_> {
+    pub(super) fn with_split(mut self, step: u32) -> Result<Self, Rejection> {
         let model =
-            adam::snapshot(&gate.source.trainer().model).map_err(|_| Rejection::Readback)?;
+            adam::snapshot(&self.source.trainer().model).map_err(|_| Rejection::Readback)?;
         if model.into_parts() != synthetic::model().into_parts() {
             return Err(Rejection::Configuration);
         }
 
-        gate.contract.split_step = Some(step);
-        gate.contract.check()?;
+        self.contract.split_step = Some(step);
+        self.contract.check()?;
 
-        Ok(gate)
+        Ok(self)
     }
 }
 

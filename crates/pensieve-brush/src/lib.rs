@@ -130,4 +130,4 @@ pub use live::{LiveTrainer, SYNTHETIC_SAMPLE};
 
 mod adam;
 mod photo;
-pub use photo::{FixedTrainer, PhotoTrainer, StepBoundary};
+pub use photo::{FixedTrainer, PhotoTrainer, SplitHistory, StepBoundary};
