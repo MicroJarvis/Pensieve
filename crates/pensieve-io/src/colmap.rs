@@ -15,6 +15,9 @@ use pensieve_reconstruction::{
 
 use crate::media;
 
+mod write;
+pub use write::write_sparse;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Masks {
     /// Explicitly opt out for a dataset with no masks.
@@ -160,12 +163,7 @@ impl Table {
             bytes.push(byte);
         }
         let name = String::from_utf8(bytes).map_err(|_| self.error(Failure::InvalidName))?;
-        if name.contains(['\\', ':'])
-            || name.chars().any(char::is_control)
-            || name
-                .split('/')
-                .any(|part| matches!(part.trim(), "" | "." | ".."))
-        {
+        if !valid_name(&name) {
             return Err(self.error(Failure::InvalidName));
         }
         Ok(name)
@@ -177,6 +175,15 @@ impl Table {
         }
         Ok(())
     }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= 4096
+        && !(name.contains(['\\', ':'])
+            || name.chars().any(char::is_control)
+            || name
+                .split('/')
+                .any(|part| matches!(part.trim(), "" | "." | "..")))
 }
 
 fn cameras(dir: &Path) -> Result<Vec<Camera>, Error> {
@@ -323,6 +330,28 @@ pub fn read(
     scale: Scale,
     policy: ScalePolicy,
 ) -> Result<Reconstruction, Error> {
+    let (manifest, links) = tables(model, masks, source_version, scale)?;
+    import_linked(manifest, links, root, policy)
+}
+
+/// Read geometry when referenced rasters may be offline. Names resolve under
+/// images/ as in read(). No masks are inferred. This is not media admission.
+pub fn read_sparse(model: &Path, source_version: &str, scale: Scale) -> Result<Manifest, Error> {
+    let (manifest, links) = tables(model, Masks::None, source_version, scale)?;
+    manifest
+        .validate_linked_graph(links, ScalePolicy::AllowUnknown)
+        .map_err(Error::Contract)?;
+    Ok(manifest)
+}
+
+type LinkedTables = (Manifest, Vec<Vec<Option<PointId>>>);
+
+fn tables(
+    model: &Path,
+    masks: Masks,
+    source_version: &str,
+    scale: Scale,
+) -> Result<LinkedTables, Error> {
     let mut manifest = Manifest {
         version: VERSION,
         source: Source::Colmap,
@@ -336,7 +365,7 @@ pub fn read(
     };
     let links = images(model, masks, &mut manifest)?;
     manifest.points = points(model)?;
-    import_linked(manifest, links, root, policy)
+    Ok((manifest, links))
 }
 
 /// Common final validation for existing-data adapters with reverse links.
@@ -351,6 +380,12 @@ pub fn import_linked(
         .map_err(Error::Contract)?;
     // Contract checks paths and stored dimensions. Decode one raster at a
     // time as well, so a valid header cannot hide a truncated payload.
+    check_media(&result, root)?;
+    Ok(result)
+}
+
+/// Decode one raster at a time, including the optional masks.
+pub fn check_media(result: &Reconstruction, root: &Path) -> Result<(), Error> {
     for image in &result.manifest().images {
         for (raster, is_mask) in std::iter::once((&image.original, false))
             .chain(image.mask.iter().map(|mask| (mask, true)))
@@ -365,7 +400,7 @@ pub fn import_linked(
             }
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]
