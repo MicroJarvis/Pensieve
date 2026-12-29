@@ -201,3 +201,81 @@ PENSIEVE_SCENE_WRITE="$transfer" cargo test --workspace --offline --locked --tes
 PENSIEVE_SCENE_READ="$transfer" cargo test --workspace --offline --locked --test scene_history_metal -- --nocapture
 cargo test --workspace --offline --locked --lib scene_exchange_rollback -- --nocapture
 ```
+
+## P4-E3-S1 冻结保存代次（#171）
+
+### 保存会话
+
+调用 `Project::into_save_session(document, workflow)` 移交 v2 写锁及当前编辑状态。
+会话接受尚未发布的场景，初始视为脏。通过 `edit()` 修改文档和工作流，
+`rename` 提交显示名，`queue_run` 替换完整 Run，`queue_asset` 按依赖顺序
+登记新的不可变 `Arc<AssetPoints>`。场景及各历史边继续按版本引用资产，
+不会自动重定向已有实例。每次取得可变编辑权都增加修订，即使没有实质改动
+或撤销又重做。调用方可用 `is_dirty`、`dirty_assets` 和 `dirty_runs` 观察待存状态。
+
+初始化时在写锁内固定数据集、Run、资产版本和文件摘要。数据集保留三表及
+dataset.json，外部媒体可离线。会话内不调整媒体位置，重连仍用 #168 入口。
+每次登记资产时复用 #169 编码器计算逐块摘要和脏块，后台按同一规则重算并比对。
+未登记的资产版本若被文档引用，校验失败。每个版本只需登记一次。
+
+`start(batch, observer)` 取得递增代号，并将共享的只读文档、工作流、资产和 Run
+快照交给后台线程。前台第一次再次编辑文档时按需复制。代号写入新代的
+project.json 与 project.db 的 revision，从原工程和同级已有代次的最大值继续。
+同会话失败和取消可跳号。若关闭会话，只保留成功落盘的代号。
+同一工程在 `finish()` 之前再次开始返回 Busy。后台每累计 batch 个工作单元
+以及末批报告一次 Progress。单元为一份编目文件、一个块、一次记录写入或最终
+场景索引事务。`new_block_bytes` 只统计新写入的高斯数据。回调在写线程执行，
+应及时返回，可返回 false 取消。前台也可调用 `cancel()`，在工作单元之间生效。
+正在执行的事务、校验或回调可延迟取消。末次检查后成功完成的结果仍有效。
+退出会话时请求取消并等待线程退出。
+
+应用层和存储层用回调衔接，保持 #170 的依赖方向。上层持有两个 crate 时可用
+
+```rust,ignore
+let (monitor, observer) = pensieve_application::save_generation::SaveMonitor::channel();
+let generation = session.start(16, observer)?;
+// 在事件循环中取最近一次进度，用户中止时调用 monitor.cancel()。
+let progress = monitor.take_progress();
+if session.is_finished() {
+    let receipt = session.finish()?;
+    assert_eq!(receipt.progress.generation, generation);
+}
+```
+
+成功回收结果时只确认已冻结的修订、资产队列前缀和对应 Run。后续同块修改有新的
+版本键，后续覆盖的 Run 有新的修订，两者均保留。取消和错误不确认任何变更。
+重试继续使用最近的成功代或原工程。工程根始终保持原发布版本。
+
+### 独立校验
+
+会话在私有临时目录用 SQLite 在线备份建立工作索引，保留工程元数据和扩展表，
+移除旧场景与旧代清单。写连接开启 WAL。触发时提交代号，用另一个只读连接
+执行 BEGIN 并实际读取工程行以固定快照。后台只从这条读事务在线备份，
+在独立暂存位置切换目标库为 DELETE 模式，关闭目标后仅移动其主文件。
+在同一事务中写入 #170 场景和历史摘要及以下表。
+
+```sql
+CREATE TABLE generation_files(path TEXT PRIMARY KEY NOT NULL, sha256 BLOB NOT NULL)
+```
+
+每行绑定一份相对路径文件和 32 字节 SHA-256，覆盖除 project.db 自身外的全部文件。
+project.db 的 SHA-256 在 Generation 回执中。暂存完成后复核全表、所有数据库的
+integrity_check、#168 记录、全部 #169 块及依赖闭包、#170 场景与各历史分支。
+使用 `pensieve_project::save_generation::verify(path, receipt.database_sha256)`
+只读校验原代或完整独立副本。文件摘要用于检错，不提供签名认证。
+
+对 `Scene.pensieve`，验证通过的目录只以不覆盖方式落到同级
+`Scene.pensieve.generations/<代号>.pensieve`。保留 #167 读取入口，
+封存代拒绝旧接口原地写入，可以作为新会话输入。仅高斯块使用同文件系统硬链接，
+写者须遵守 #167 锁和 #169 不可变约定。实测或交付副本应逐文件复制，避免改写
+共享 inode。缓存、导出、外部媒体及其他扩展附件不纳入本代。登记资产需扫描编码，
+验证仍读取所有块，写入省量不代表常数时间或恒定内存。此处不切换正式发布点，
+不处理断电恢复、孤代回收或长期日志管理。
+
+在 macOS 运行以下专项，Release 另加 `--release`。前一项使用前后台栅栏和两个
+独立只读子进程，不要求 GPU 或外部数据。后一项验证应用层进度合并和取消隔离。
+
+```sh
+RUST_TEST_THREADS=1 cargo test --workspace --locked --offline --test freeze_generation -- --test-threads=1 --nocapture
+RUST_TEST_THREADS=1 cargo test --workspace --locked --offline --test save_monitor -- --test-threads=1 --nocapture
+```

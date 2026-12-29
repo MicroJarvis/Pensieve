@@ -73,7 +73,7 @@ pub struct GaussianAsset {
     pub points: AssetPoints,
 }
 
-fn name(v: PointVersion) -> String {
+pub(super) fn name(v: PointVersion) -> String {
     format!("gaussian-{}-{}-{}", v.asset.0, v.topology, v.data)
 }
 
@@ -141,9 +141,16 @@ impl Project {
         lineage: AssetLineage,
         chunk_size: usize,
     ) -> Result<AssetIndex> {
-        if chunk_size == 0 {
-            return Err(Invalid("zero Gaussian chunk size"));
-        }
+        self.write_asset(points, lineage, chunk_size, |_| Ok(()))
+    }
+
+    pub(super) fn write_asset(
+        &mut self,
+        points: &AssetPoints,
+        lineage: AssetLineage,
+        chunk_size: usize,
+        mut written: impl FnMut(usize) -> Result<()>,
+    ) -> Result<AssetIndex> {
         let version = points.version();
         let versions = self.gaussian_versions()?;
         if versions
@@ -152,73 +159,103 @@ impl Project {
         {
             return Err(Invalid("stale or duplicate Gaussian version"));
         }
-        let snapshot = points
-            .history()
-            .last()
-            .filter(|s| s.version == version)
-            .ok_or(Invalid("missing current snapshot"))?;
-        let sh_degree = snapshot.parameters.sh_count().isqrt() as u32 - 1;
         let parent = lineage
             .parent_version
             .map(|v| verify::manifest(&self.record(CATALOG, &name(v))?, v))
             .transpose()?;
-        let mut index = AssetIndex {
-            format_version: FORMAT,
-            version,
-            lineage,
-            last_issued: points.last_issued(),
-            next_stable_id: points.last_issued().checked_add(1),
-            point_count: snapshot.ids.len(),
-            chunk_size,
-            sh_degree,
-            chunks: Vec::new(),
-            dirty_chunks: Vec::new(),
-        };
+        let mut result = None;
         self.save_record(CATALOG, &name(version), &[], |project, old, dir| {
             if old.is_some() {
                 return Err(Invalid("duplicate Gaussian version"));
             }
-            for (i, rows) in snapshot.ids.chunks(chunk_size).enumerate() {
-                let start = i * chunk_size;
-                let bytes = binary::encode(snapshot, start, rows.len(), sh_degree)?;
-                let sha256 = digest(&bytes);
-                if let Some(shared) = parent
-                    .as_ref()
-                    .and_then(|p| p.chunks.get(i))
-                    .filter(|c| c.sha256 == sha256)
-                {
-                    index.chunks.push(shared.clone());
-                    continue;
-                }
-                let file = format!("{i}.bin");
-                write(&dir.join(&file), &bytes)?;
-                index.chunks.push(Chunk {
-                    owner: version,
-                    file,
-                    start,
-                    count: rows.len(),
-                    bytes: bytes.len() as u64,
-                    sha256,
-                });
-                index.dirty_chunks.push(i);
-                #[cfg(test)]
-                if FAIL_AFTER_CHUNK.take() {
-                    return Err(Invalid("injected after Gaussian chunk"));
-                }
-            }
+            let index = plan(
+                points,
+                lineage,
+                chunk_size,
+                parent.as_ref(),
+                |file, bytes| {
+                    write(&dir.join(file), bytes)?;
+                    written(bytes.len())?;
+                    #[cfg(test)]
+                    if FAIL_AFTER_CHUNK.take() {
+                        return Err(Invalid("injected after Gaussian chunk"));
+                    }
+                    Ok(())
+                },
+            )?;
             let bytes = records::write_json(&dir.join(MANIFEST), &index)?;
             write(&dir.join(CHECKSUM), digest(&bytes).as_bytes())?;
             let (checked, _) = verify::read(project, &versions, version, dir)?;
             if checked != index {
                 return Err(Invalid("staged Gaussian index changed"));
             }
+            result = Some(index);
             Ok(())
         })?;
-        Ok(index)
+        result.ok_or(Invalid("missing Gaussian index"))
     }
 }
 
 #[cfg(test)]
 thread_local! {
     pub(super) static FAIL_AFTER_CHUNK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn plan(
+    points: &AssetPoints,
+    lineage: AssetLineage,
+    chunk_size: usize,
+    parent: Option<&AssetIndex>,
+    mut emit: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<AssetIndex> {
+    if chunk_size == 0 {
+        return Err(Invalid("zero Gaussian chunk size"));
+    }
+    let version = points.version();
+    let snapshot = points
+        .history()
+        .last()
+        .filter(|s| s.version == version)
+        .ok_or(Invalid("missing current snapshot"))?;
+    let sh_degree = snapshot.parameters.sh_count().isqrt() as u32 - 1;
+    let mut index = AssetIndex {
+        format_version: FORMAT,
+        version,
+        lineage,
+        last_issued: points.last_issued(),
+        next_stable_id: points.last_issued().checked_add(1),
+        point_count: snapshot.ids.len(),
+        chunk_size,
+        sh_degree,
+        chunks: Vec::new(),
+        dirty_chunks: Vec::new(),
+    };
+    for (i, rows) in snapshot.ids.chunks(chunk_size).enumerate() {
+        let start = i * chunk_size;
+        let bytes = binary::encode(snapshot, start, rows.len(), sh_degree)?;
+        let sha256 = digest(&bytes);
+        if let Some(shared) = parent
+            .and_then(|p| p.chunks.get(i))
+            .filter(|c| c.sha256 == sha256)
+        {
+            index.chunks.push(shared.clone());
+            continue;
+        }
+        let file = format!("{i}.bin");
+        emit(&file, &bytes)?;
+        index.chunks.push(Chunk {
+            owner: version,
+            file,
+            start,
+            count: rows.len(),
+            bytes: bytes.len() as u64,
+            sha256,
+        });
+        index.dirty_chunks.push(i);
+    }
+    Ok(index)
+}
+
+pub(super) fn manifest(root: &Path, version: PointVersion) -> Result<AssetIndex> {
+    verify::manifest(&root.join(CATALOG).join(name(version)), version)
 }

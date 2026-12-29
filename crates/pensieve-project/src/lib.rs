@@ -190,7 +190,7 @@ impl Project {
 
     /// Update both representations of the name and increment the revision.
     pub fn rename(&mut self, name: &str) -> Result<()> {
-        self.revalidate()?;
+        self.require_writable()?;
         if self.metadata.format_version != FORMAT_VERSION {
             return Err(ProjectError::Invalid("migrate before editing"));
         }
@@ -242,3 +242,5 @@ impl Metadata {
 
 #[cfg(test)]
 mod tests;
+
+pub mod save_generation;
