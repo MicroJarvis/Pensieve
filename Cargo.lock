@@ -5905,6 +5905,7 @@ dependencies = [
  "pensieve-engine",
  "pensieve-io",
  "pensieve-reconstruction",
+ "pensieve-scene",
  "rusqlite",
  "rustix 1.1.4",
  "serde",

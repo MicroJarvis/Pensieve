@@ -26,6 +26,60 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     files
 }
 
+#[test]
+fn chunked_gaussian_rollback_after_first_dirty_write() {
+    use pensieve_engine::PackedGaussians;
+    use pensieve_scene::{AssetId, AssetPoints, Mask};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rollback.pensieve");
+    let mut project = Project::create(&path, "rollback", "Rollback").unwrap();
+    let model =
+        PackedGaussians::from_parts(10, 1, vec![1.; 100], vec![0.; 30], vec![0.; 10]).unwrap();
+    let mut points = AssetPoints::fresh(AssetId(7), model).unwrap();
+    let old = project
+        .save_gaussian_asset(&points, Default::default(), 3)
+        .unwrap();
+    let before = snapshot(tmp.path());
+    for row in [4, 9] {
+        points
+            .set_mask(
+                points.point_at(points.version(), row).unwrap(),
+                Mask::Visibility,
+                false,
+            )
+            .unwrap();
+    }
+    let lineage = AssetLineage {
+        parent_version: Some(old.version),
+        ..Default::default()
+    };
+    gaussian::FAIL_AFTER_CHUNK.set(true);
+    assert!(matches!(
+        project.save_gaussian_asset(&points, lineage.clone(), 3),
+        Err(ProjectError::Invalid("injected after Gaussian chunk"))
+    ));
+    assert_eq!(snapshot(tmp.path()), before);
+    assert_eq!(project.gaussian_versions().unwrap(), [old.version]);
+    assert_eq!(project.gaussian_asset(old.version).unwrap().index, old);
+    drop(project);
+    let mut project = Project::open(&path).unwrap();
+    assert_eq!(snapshot(tmp.path()), before);
+    let new = project.save_gaussian_asset(&points, lineage, 3).unwrap();
+    assert_eq!(new.dirty_chunks, [1, 3]);
+    drop(project);
+    let project = Project::open(&path).unwrap();
+    assert_eq!(project.gaussian_asset(old.version).unwrap().index, old);
+    assert_eq!(
+        project.gaussian_asset(new.version).unwrap().points.masks(),
+        points.masks()
+    );
+    println!(
+        "\nROLLBACK first_dirty=1 planned=2 tree_entries={} differences=0 stale_versions=0 reopen=ok retry={:?} old=ok",
+        before.len(),
+        new.dirty_chunks
+    );
+}
+
 fn legacy(path: &Path) {
     fs::create_dir(path).unwrap();
     for dir in DIRECTORIES {

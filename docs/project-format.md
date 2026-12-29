@@ -89,3 +89,40 @@ v2 沿用上述根索引。目录名就是记录索引，根修订号仍由工�
 
 在 macOS 上用 `RUST_TEST_THREADS=1 cargo test -p pensieve-project --test datasets_runs_io --offline --locked -- --nocapture`
 复验。测试使用系统 lsof 检查夹具文件描述符释放。
+
+## P4-E2-S3 高斯资产块（#169）
+
+v2 工程使用 `Project::gaussian_versions()` 枚举版本键，按需调用
+`gaussian_asset(version)` 获取校验完成的索引和可继续编辑的 `AssetPoints`。
+`save_gaussian_asset(&points, lineage, chunk_size)` 以当前快照发布一个新版本。
+首存可传默认来源。同一资产后续保存须传上次保存的 `parent_version`，数据代次递增，
+拓扑代次不得回退。另开资产命名空间可引用旧版本为父版，例如重导入或烘焙。
+`sources` 分别记录精确来源版本和若干（目标稳定 ID，来源稳定 ID）对。
+允许一源多子，每个目标至多有一个直接来源。同资产幸存点沿用原号，分裂点引用
+直接父号。未列出的点不声明额外来源。加载单个版本以它作为新编辑会话的起点，
+已发布历史可按版本分别读取。未保存的中间事件和撤销栈不在此格式中。
+
+每个 `assets/gaussian-资产号-拓扑代次-数据代次/` 自成不可变目录索引，
+沿用工程写锁和记录暂存、刷盘、复读、原子发布协议，保留相同的发布后同步错误语义。
+`manifest.sha256` 是 `manifest.json` 原始字节的 64 位小写十六进制摘要。
+清单格式 1 记录版本、来源、含退役号的分配高水位、下一号（耗尽时为 null）、
+总行数、SH 阶数、每块行数、脏块序号及顺序块表。空资产没有块。
+每项记录原始拥有版本、文件名、从零起的首行、行数、字节数和整个文件的 SHA-256。
+块名只能是零起十进制序号加 `.bin`。除尾块外必须满块。与父版同序号且编码
+摘要相同的块直接沿用原表项，脏块只写入新目录。读取检查来源闭包及跨版身份，
+不会依清单中的任意相对路径寻址。摘要用于检测损坏，不提供来源认证。
+
+块内使用小端。36 字节头依次为 ASCII `PNSVGAUS`、格式号 u32、首行与行数
+两个 u64、SH 阶数和每通道系数数目两个 u32。阶数 0 至 4，系数数目为阶数加一
+的平方。行按以下顺序连续存储，无填充。
+
+- 稳定 ID 与同资产父 ID 各 u64，父为零代表无父。掩码 u8 的低两位依次为可见和选中。
+- FP32 原始位模式依次为 XYZ、WXYZ、三轴对数尺度、DC 在前的所有 SH RGB 三元组、透明度 logit。
+- 局部属性 i64、实例覆盖数 u64，随后为对应数量的节点号 u64 和属性 i64。
+
+增量只减少写入量，仍需扫描编码当前快照，校验时读取传递依赖的各版数据。
+与其他记录一样，约定写者遵守工程锁，外部程序不得在操作中移动或改写目录。
+跨记录代次发布、孤块回收和掉电恢复另行处理。
+
+专项复验可运行 `RUST_TEST_THREADS=1 cargo test --locked --offline -p pensieve-project --test chunked_gaussian_assets -- --nocapture`
+和 `cargo test --locked --offline -p pensieve-project --lib chunked_gaussian_rollback -- --nocapture`。

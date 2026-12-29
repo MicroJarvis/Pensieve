@@ -13,7 +13,8 @@ pub struct StablePointId(pub u64);
 struct AssetIdRepr(u64);
 
 /// Both generations are checked, even for a lookup by stable ID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PointVersion {
     #[serde(with = "AssetIdRepr")]
     pub asset: AssetId,
@@ -118,6 +119,47 @@ pub struct AssetPoints {
 }
 
 impl AssetPoints {
+    /// Start a new editing session at a persisted revision. Retired IDs below
+    /// the watermark stay retired even when the last row was removed.
+    pub fn restore(snapshot: PointSnapshot) -> Result<Self, PointError> {
+        let n = snapshot.ids.len();
+        if snapshot.parameters.len() != n
+            || snapshot.attributes.len() != n
+            || snapshot.masks.len() != n
+            || snapshot.parents.len() != n
+        {
+            return Err(PointError::LengthMismatch);
+        }
+        let mut rows = HashMap::new();
+        rows.try_reserve(n)
+            .map_err(|_| PointError::AllocationFailed)?;
+        for (i, &id) in snapshot.ids.iter().enumerate() {
+            if id.0 == 0
+                || id.0 > snapshot.last_issued
+                || snapshot.parents[i].is_some_and(|parent| parent.0 == 0 || parent >= id)
+            {
+                return Err(PointError::InvalidRefinement);
+            }
+            if rows.insert(id, i).is_some() {
+                return Err(PointError::DuplicateIndex(i));
+            }
+        }
+        let mut points = Self {
+            version: snapshot.version,
+            last_issued: snapshot.last_issued,
+            ids: snapshot.ids,
+            rows,
+            parameters: snapshot.parameters,
+            masks: snapshot.masks,
+            parents: snapshot.parents,
+            attributes: snapshot.attributes,
+            history: Vec::new(),
+            mappings: Vec::new(),
+        };
+        points.record_history();
+        Ok(points)
+    }
+
     /// Unpublished, fresh identity namespace with the default masks.
     pub fn fresh(asset: AssetId, model: PackedGaussians) -> Result<Self, PointError> {
         let masks = EditMasks::new(model.len()).map_err(PointError::Masks)?;

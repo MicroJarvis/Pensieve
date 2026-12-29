@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 pensieve-io = { path = "../pensieve-io" }
+pensieve-scene = { path = "../pensieve-scene" }
 pensieve-reconstruction = { path = "../pensieve-reconstruction" }
 pensieve-engine.workspace = true
 sha2 = "=0.10.9"

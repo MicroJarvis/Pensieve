@@ -2,12 +2,14 @@
 //! A Project owns the exclusive writer lock until dropped. Opening never migrates.
 
 mod datasets;
+mod gaussian;
 mod records;
 mod runs;
 pub use datasets::{
     Dataset, DatasetIndex, FileReference, ImageReference, MediaKind, MediaProblem, MissingMedia,
     Sampling,
 };
+pub use gaussian::{AssetIndex, AssetLineage, AssetSource, Chunk, GaussianAsset};
 pub use runs::{Evaluation, Metric, Run, RunConfig};
 mod index;
 mod storage;
