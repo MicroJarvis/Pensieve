@@ -251,7 +251,12 @@ fn read_pair(root: &Path) -> Result<Option<(Main, Timeline)>> {
     Ok(Some((main, commands.timeline)))
 }
 
-fn write_pair(root: &Path, main: &Main, history: &History) -> Result<()> {
+fn write_pair(
+    root: &Path,
+    main: &Main,
+    history: &History,
+    index_files: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
     let mut conn =
         Connection::open_with_flags(root.join("project.db"), OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(sqlite)?;
@@ -283,6 +288,7 @@ fn write_pair(root: &Path, main: &Main, history: &History) -> Result<()> {
         [&digests[0], &digests[1]],
     )
     .map_err(sqlite)?;
+    index_files(&tx)?;
     tx.commit().map_err(sqlite)?;
     conn.close().map_err(|(_, e)| sqlite(e))?;
     File::open(root.join("project.db"))?.sync_all()?;
@@ -416,11 +422,30 @@ impl Project {
     }
 
     pub fn save_scene(&mut self, document: &Document, workflow: &Workflow) -> Result<()> {
-        self.revalidate()?;
+        self.require_writable()?;
         if self.metadata.format_version != FORMAT_VERSION {
             return Err(Invalid("migrate before editing"));
         }
         read_pair(&self.root)?;
+        let stage = storage::stage(&self.root)?;
+        storage::copy_tree(&self.root, stage.path())?;
+        self.stage_scene(stage.path(), document, workflow, |_| Ok(()))?;
+        let mut next = self.metadata.clone();
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(Invalid("revision overflow"))?;
+        index::write(stage.path(), &next, index::Change::Rename)?;
+        self.exchange(stage, next)
+    }
+
+    pub(super) fn stage_scene(
+        &self,
+        path: &Path,
+        document: &Document,
+        workflow: &Workflow,
+        index_files: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<()> {
         let main = Main {
             format_version: VERSION,
             project_id: self.metadata.project_id.clone(),
@@ -432,10 +457,8 @@ impl Project {
             format_version: VERSION,
             timeline: document.history().clone(),
         };
-        let stage = storage::stage(&self.root)?;
-        storage::copy_tree(&self.root, stage.path())?;
-        write_pair(stage.path(), &main, &history)?;
-        let (main, timeline) = read_pair(stage.path())?.ok_or(Invalid("missing staged scene"))?;
+        write_pair(path, &main, &history, index_files)?;
+        let (main, timeline) = read_pair(path)?.ok_or(Invalid("missing staged scene"))?;
         let restored = self.mount(main, timeline)?;
         for &v in document.references().keys() {
             let p = document.points(v).map_err(Invalid)?;
@@ -448,18 +471,13 @@ impl Project {
                 return Err(Invalid("asset content differs from publication"));
             }
         }
-        let mut next = self.metadata.clone();
-        next.revision = next
-            .revision
-            .checked_add(1)
-            .ok_or(Invalid("revision overflow"))?;
-        index::write(stage.path(), &next, index::Change::Rename)?;
-        self.exchange(stage, next)
+        Ok(())
     }
 
     /// Regenerate a derived draw list (instance, world matrix, visible count).
     /// Cache bytes are never used to reconstruct authoritative editor state.
     pub fn rebuild_scene_cache(&self) -> Result<()> {
+        self.require_writable()?;
         let mut workspace = self.load_scene()?.ok_or(Invalid("no scene"))?;
         let doc = &mut workspace.document;
         let mut draw = vec![];

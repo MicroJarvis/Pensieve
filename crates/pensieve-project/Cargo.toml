@@ -13,7 +13,7 @@ pensieve-engine.workspace = true
 sha2 = "=0.10.9"
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 tempfile = "=3.27.0"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
