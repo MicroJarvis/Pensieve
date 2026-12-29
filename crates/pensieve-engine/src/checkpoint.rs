@@ -5,7 +5,7 @@ pub use fields::*;
 pub use sampling::*;
 
 use crate::{
-    PackedGaussians,
+    LearningRates, PackedGaussians,
     retrain::{AdamState, Planes, Schedule},
 };
 use std::collections::BTreeSet;
@@ -89,6 +89,18 @@ pub struct Snapshot {
     pub statistics: Option<Planes>,
 }
 
+/// Read-only projection of a validated v1 update. All parameter groups
+/// share the independent Adam counter, including newly reset split rows.
+/// Only Schedule and Step are stored for rate progression. There is no
+/// mutable rate cache or second scheduler to checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OptimizerProgress {
+    pub step: u32,
+    pub updates: u32,
+    pub applied: LearningRates,
+    pub next: Option<LearningRates>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     NotReady,
@@ -97,6 +109,8 @@ pub enum Rejection {
     Synchronization,
     OutOfSync,
     Readback,
+    Upload,
+    UploadMismatch(Field),
     Refinement,
     Version,
     Engine,
@@ -202,6 +216,13 @@ impl Contract {
 
     /// Validate metadata and all typed blocks before any upload or publication.
     pub fn validate(&self, snapshot: &Snapshot) -> Result<(), Rejection> {
+        self.optimizer_progress(snapshot).map(|_| ())
+    }
+
+    /// Validate the complete snapshot against this independently bound
+    /// contract. Use the training scheduler itself for both sides of the
+    /// cut, including the final update (which has no successor).
+    pub fn optimizer_progress(&self, snapshot: &Snapshot) -> Result<OptimizerProgress, Rejection> {
         use Rejection::*;
         let m = &snapshot.manifest;
         let c = &m.contract;
@@ -353,6 +374,14 @@ impl Contract {
                 }
             }
         }
-        Ok(())
+        let rates = |completed| self.schedule.rates(completed).map_err(|_| Configuration);
+        Ok(OptimizerProgress {
+            step: m.step,
+            updates: m.adam_count,
+            applied: rates(m.step - 1)?,
+            next: (m.step < self.schedule.steps)
+                .then(|| rates(m.step))
+                .transpose()?,
+        })
     }
 }

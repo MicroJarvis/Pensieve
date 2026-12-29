@@ -1,6 +1,7 @@
 //! Upload into a private trainer. The caller supplies a separately staged
 //! stream at the *consumer* position. Neither live object is advanced here.
 use super::*;
+use pensieve_engine::checkpoint::{Field, OptimizerProgress};
 use pensieve_engine::refinement::{Model, Operation, Refinement, Version};
 
 /// Historical parameters immediately before and after the native operation.
@@ -85,6 +86,107 @@ fn history(m: &Manifest, h: Option<SplitHistory>) -> Result<Option<Refinement>, 
     .map_err(|_| Rejection::Refinement)
 }
 
+// Compare actual device storage one tensor at a time. as_slice rejects
+// dtype conversion. IEEE comparisons alone would miss a lost sign of zero.
+fn verify<const D: usize>(
+    field: Field,
+    tensor: Tensor<D>,
+    shape: &[usize],
+    expected: &[f32],
+) -> Result<(), Rejection> {
+    if tensor.dims() != shape {
+        return Err(Rejection::Dimensions);
+    }
+    let data = block_on(tensor.into_data_async()).map_err(|_| Rejection::Readback)?;
+    let values = data.as_slice::<f32>().map_err(|_| Rejection::Dtype)?;
+    if !values
+        .iter()
+        .map(|v| v.to_bits())
+        .eq(expected.iter().map(|v| v.to_bits()))
+    {
+        return Err(Rejection::UploadMismatch(field));
+    }
+    Ok(())
+}
+
+fn verify_moments<const D: usize>(
+    group: &Option<Moments<D>>,
+    fields: [Field; 2],
+    adam: &AdamState,
+    index: usize,
+) -> Result<(), Rejection> {
+    let group = group.as_ref().ok_or(Rejection::OutOfSync)?;
+    let first = &adam.first[index];
+    let second = &adam.second[index];
+    verify(fields[0], group.first.clone(), &first.shape, &first.values)?;
+    verify(
+        fields[1],
+        group.second.clone(),
+        &second.shape,
+        &second.values,
+    )
+}
+
+impl StepBoundary<'_> {
+    // Only called on an unpublished trainer. The same Adam upload and
+    // barrier apply to Photo and to both fixed paths, before/after a split.
+    fn install_optimizer(
+        &mut self,
+        state: &Snapshot,
+        progress: OptimizerProgress,
+    ) -> Result<(), Rejection> {
+        use Field::*;
+        let t = match &mut self.source {
+            Source::Fixed(f, _) => &mut f.trainer,
+            Source::Photo(p, _) => *p,
+        };
+        t.step = progress.step;
+        t.adam = Adam::upload(&state.adam, progress.updates, t);
+        self.flush()?;
+
+        let t = self.source.trainer();
+        let p = &state.model;
+        let n = p.len();
+        verify(
+            Transform,
+            t.model.transforms.val(),
+            &[n, 10],
+            p.transforms(),
+        )?;
+        verify(Sh, t.model.sh_coeffs.val(), &[n, p.sh_count(), 3], p.sh())?;
+        verify(
+            Opacity,
+            t.model.raw_opacities.val(),
+            &[n],
+            p.opacity_logits(),
+        )?;
+        verify_moments(
+            &t.adam.transform,
+            [MeanTransform, VarianceTransform],
+            &state.adam,
+            0,
+        )?;
+        verify_moments(&t.adam.color, [MeanSh, VarianceSh], &state.adam, 1)?;
+        verify_moments(
+            &t.adam.opacity,
+            [MeanOpacity, VarianceOpacity],
+            &state.adam,
+            2,
+        )?;
+        if let Source::Fixed(f, _) = &self.source {
+            let stats = state.statistics.as_ref().ok_or(Rejection::Dimensions)?;
+            for ((field, tensor), plane) in [Weight, Visibility, Radius]
+                .into_iter()
+                .zip(&f.stats)
+                .zip(stats)
+            {
+                verify(field, tensor.clone(), &plane.shape, &plane.values)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<'a> StepBoundary<'a> {
     pub fn last_report(&self) -> Result<StepReport, Rejection> {
         self.ready()?;
@@ -102,6 +204,11 @@ impl<'a> StepBoundary<'a> {
         None
     }
 
+    /// The PCTX v1 reader calls this after decoding a single snapshot,
+    /// report and split history. Check the independently persisted Adam
+    /// count before installing it and compare the staged device tensors
+    /// against those exact decoded planes before publishing either side.
+    ///
     /// Replace a fresh or flushed lease. On failure the original trainer,
     /// phase, event and consumer are all still owned by the original lease.
     /// For an initially borrowed stream the lender remains responsible for
@@ -117,7 +224,7 @@ impl<'a> StepBoundary<'a> {
             Phase::Initial => self.consistent()?,
             _ => self.ready()?,
         }
-        self.contract.validate(&snapshot)?;
+        let progress = self.contract.optimizer_progress(&snapshot)?;
         let m = &snapshot.manifest;
         let event = history(m, split)?;
         if let Some(event) = &event
@@ -132,7 +239,7 @@ impl<'a> StepBoundary<'a> {
             || report.sample != self.sample_at(m.step - 1)
             || !report.loss.is_finite()
             || report.loss < 0.
-            || self.contract.schedule.rates(m.step - 1) != Ok(report.rates)
+            || progress.applied != report.rates
             || u64::from(report.visible)
                 > self.contract.initial_count
                     + u64::from(self.contract.split_step.is_some_and(|s| s < m.step))
@@ -160,19 +267,15 @@ impl<'a> StepBoundary<'a> {
                     return Err(Rejection::OutOfSync);
                 }
                 let mut candidate = viewer
-                    .restore_fixed(
-                        Checkpoint {
-                            model: snapshot.model,
-                            completed: step,
-                            adam: Some(snapshot.adam),
-                            statistics: snapshot.statistics.ok_or(Rejection::Dimensions)?,
-                        },
-                        self.contract.schedule,
-                    )
-                    .map_err(|_| Rejection::Readback)?;
+                    .fixed_trainer(snapshot.model.clone(), self.contract.schedule)
+                    .map_err(|_| Rejection::Upload)?;
+                candidate.install_statistics(
+                    snapshot.statistics.clone().ok_or(Rejection::Dimensions)?,
+                    step,
+                );
                 candidate.trainer.bounds = bounds;
                 let mut staged = stage(Source::Fixed(&mut candidate, Feed::Lent(&mut *next)));
-                staged.flush()?;
+                staged.install_optimizer(&snapshot, progress)?;
                 #[cfg(feature = "internal-training")]
                 {
                     self.event = staged.event.take();
@@ -183,13 +286,11 @@ impl<'a> StepBoundary<'a> {
             }
             (Source::Photo(current, views), None) => {
                 let mut candidate = viewer
-                    .photo_trainer(current.session, snapshot.model.into())
-                    .map_err(|_| Rejection::Readback)?;
+                    .photo_trainer(current.session, snapshot.model.clone().into())
+                    .map_err(|_| Rejection::Upload)?;
                 candidate.bounds = bounds;
-                candidate.step = step;
-                candidate.adam = Adam::upload(snapshot.adam, step, &candidate);
                 let mut staged = stage(Source::Photo(&mut candidate, views));
-                staged.flush()?;
+                staged.install_optimizer(&snapshot, progress)?;
                 drop(staged);
                 **current = candidate;
             }
