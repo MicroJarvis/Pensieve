@@ -32,6 +32,8 @@ mod branch;
 mod fixture;
 #[path = "checkpoint_publish_metal/reject.rs"]
 mod reject;
+#[path = "checkpoint_publish_metal/setup.rs"]
+mod setup;
 
 fn cli(path: &Path, action: &str, run: &str, args: &[&str], error: Option<&str>) -> Value {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pensieve-cli"));
@@ -255,7 +257,7 @@ fn checkpoint_metal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.pensieve");
     branch::branch(&dir.path().join("branch.pensieve"), &gpu, &brush);
-    fixture::create(&path);
+    fixture::create(&path, fixture::model());
     with_gate(&path, &gpu, &brush, |g, i| exercise(&path, g, i));
     atomic::post_crash(&dir.path().join("post.pensieve"), &gpu, &brush);
     drop(brush);

@@ -259,7 +259,7 @@ pub fn after(path: &Path, g: &StepBoundary<'_>, inputs: Inputs<'_>) {
 }
 
 pub fn post_crash(path: &Path, gpu: &Gpu, brush: &BrushViewer) {
-    fixture::create(path);
+    fixture::create(path, fixture::model());
     cli(path, "publish", "10", &["100", "0", "3"], None);
     let old = contents(&directory(path, 3));
     interrupt(path, "RootSync");

@@ -58,6 +58,11 @@ pub(super) fn encode(
     w.put(b"PERM", &words(order.into_iter().map(|i| i as u64)));
     w.put(b"GENS", &words([m.topology, m.data, m.last_issued]));
     w.put(b"PIDS", &words(m.ids.iter().copied()));
+    if c.path == Path::Replacement && m.split_parent.is_some() {
+        // The validated endpoint comes from the actual tagged device rows.
+        let retired = (1..=c.initial_count).filter(|id| !m.ids.contains(id));
+        w.put(b"RETI", &words(retired));
+    }
     w.put(b"SAMP", &r.sample.0.to_le_bytes());
     w.put(b"LOSS", &r.loss.to_le_bytes());
     w.put(b"SEEN", &r.visible.to_le_bytes());
@@ -204,7 +209,7 @@ pub(super) fn decode(views: &[View], c: &Contract, bytes: &[u8]) -> Result<Decod
         return Err(Error::Permutation);
     }
     // The local gate was validated when bound. N <= u32::MAX, K <= 25.
-    let n = c.initial_count as usize + usize::from(grown);
+    let n = c.rows_at(step) as usize;
     let k = (c.degree as usize + 1).pow(2);
     let gens = r.words(b"GENS", 3)?;
     let manifest = Manifest {
@@ -221,6 +226,9 @@ pub(super) fn decode(views: &[View], c: &Contract, bytes: &[u8]) -> Result<Decod
         last_issued: gens[2],
         ids: r.words(b"PIDS", n)?,
     };
+    if c.path == Path::Replacement && grown && r.u64(b"RETI")? != 2 {
+        return Err(Rejection::Identity.into());
+    }
     let report = StepReport {
         step,
         sample: TrainingSample(r.u64(b"SAMP")?),
@@ -253,7 +261,7 @@ pub(super) fn decode(views: &[View], c: &Contract, bytes: &[u8]) -> Result<Decod
     let split = if grown {
         Some(SplitHistory {
             before: r.model(BEFORE, 4, 4)?,
-            after: r.model(AFTER, 5, 4)?,
+            after: r.model(AFTER, n, 4)?,
         })
     } else {
         None

@@ -275,6 +275,7 @@ impl<'a> StepBoundary<'a> {
                         *id,
                         batch.as_ref(),
                         self.contract.binding.asset,
+                        self.contract.path == Path::Replacement,
                         audit.then_some(&mut input),
                     )?;
                     self.event = Some(event);

@@ -1,6 +1,7 @@
 //! Headless, independently bound v1 continuation. Only publish can write.
 //! A zero FROM starts a new run from its independent #169 initial asset.
 //! For a retrain branch require the sealed #162 store and match #170 too.
+mod audit;
 use super::Error;
 use pensieve_application::{
     dataset::{Dataset, context::Inputs},
@@ -23,7 +24,7 @@ fn usage() -> Error {
         "usage",
         concat!(
             "checkpoint list PROJECT RUN | checkpoint publish|resume PROJECT RUN ASSET FROM TO ",
-            "[--seed N] [--split STEP] [--end RATE] [--store TRAINING_DIR] [--trace] ",
+            "[--seed N] [--split STEP | --replace STEP] [--end RATE] [--store TRAINING_DIR] [--trace | --audit] ",
             "(publish FROM=0 starts from the initial asset, retrain requires --store)"
         )
         .into(),
@@ -70,6 +71,8 @@ struct Request<'a> {
     end: Option<f64>,
     store: Option<&'a Path>,
     trace: bool,
+    audit: bool,
+    replace: Option<u32>,
 }
 impl<'a> Request<'a> {
     fn parse(action: &str, run: &str, args: &'a [String]) -> Result<Self, Error> {
@@ -92,6 +95,8 @@ impl<'a> Request<'a> {
             end: None,
             store: None,
             trace: false,
+            audit: false,
+            replace: None,
         };
         if r.run == 0
             || r.asset == 0
@@ -108,18 +113,25 @@ impl<'a> Request<'a> {
             if !seen.insert(key) {
                 return Err(usage());
             }
-            if key == "--trace" {
+            if key == "--audit" || key == "--trace" {
+                r.audit |= key == "--audit";
                 r.trace = true;
                 continue;
             }
             let value = args.next().ok_or_else(usage)?;
             match key.as_str() {
                 "--seed" => r.seed = number(value)?,
+                "--replace" if cfg!(feature = "internal-training") => {
+                    r.replace = Some(number(value)?)
+                }
                 "--split" => r.split = Some(number(value)?),
                 "--end" => r.end = Some(value.parse().map_err(|_| usage())?),
                 "--store" => r.store = Some(Path::new(value)),
                 _ => return Err(usage()),
             }
+        }
+        if r.replace.is_some() && r.split.is_some() {
+            return Err(usage());
         }
         Ok(r)
     }
@@ -171,28 +183,70 @@ impl<'a> Request<'a> {
                 return Err(usage());
             }
             let store = RunStore::open(dir, gpu, &viewer).map_err(invalid)?;
-            let mut owner = store.restore(TrainingRunId(self.run), 0).map_err(invalid)?;
-            let record = owner.record();
-            let retrain = p
-                .load_scene()
-                .map_err(storage)?
-                .and_then(|s| s.workflow.retrain)
-                .filter(|r| r.run == self.run);
-            if record.asset != self.asset
-                || record.schedule().steps != cfg.max_steps
-                || record.schedule().initial != cfg.rates
-                || record.lineage.as_ref() != retrain.as_ref().map(|r| &r.lineage)
-                || record.lineage.is_some() != cfg.parent_run.is_some()
-                || retrain.is_some_and(|r| {
-                    store.verify_baseline(TrainingRunId(self.run)).ok() != Some(r.baseline)
-                })
-            {
-                return Err(storage(ProjectError::Invalid("checkpoint lineage")));
+            // An audit pins the verified #164 source while the independent
+            // #162 branch owns its optimizer. The parent is never trained here.
+            let id = TrainingRunId(self.run);
+            let source = if self.audit || self.replace.is_some() {
+                let seal = store.verify_baseline(id).map_err(invalid)?;
+                let asset = p.gaussian_asset(seal.version).map_err(storage)?;
+                let m = asset.points.parameters();
+                let mut upload = viewer
+                    .assets(gpu)
+                    .begin(seal.version.asset, m.len(), m.sh_count(), m.len())
+                    .map_err(invalid)?;
+                upload.write(m, || {}).map_err(invalid)?;
+                Some(
+                    upload
+                        .finish_at(seal.step)
+                        .map_err(invalid)?
+                        .publish()
+                        .map_err(invalid)?,
+                )
+            } else {
+                None
+            };
+            let result = (|| {
+                let mut owner = store.restore(TrainingRunId(self.run), 0).map_err(invalid)?;
+                if let Some(version) = source
+                    && gpu.asset_holders(version.asset).map_err(invalid)?.lineages != 1
+                {
+                    return Err(invalid("missing lineage pin"));
+                }
+                let record = owner.record();
+                let retrain = p
+                    .load_scene()
+                    .map_err(storage)?
+                    .and_then(|s| s.workflow.retrain)
+                    .filter(|r| r.run == self.run);
+                if record.asset != self.asset
+                    || record.schedule().steps != cfg.max_steps
+                    || record.schedule().initial != cfg.rates
+                    || record.lineage.as_ref() != retrain.as_ref().map(|r| &r.lineage)
+                    || record.lineage.is_some() != cfg.parent_run.is_some()
+                    || retrain.is_some_and(|r| {
+                        store.verify_baseline(TrainingRunId(self.run)).ok() != Some(r.baseline)
+                    })
+                {
+                    return Err(storage(ProjectError::Invalid("checkpoint lineage")));
+                }
+                #[cfg(feature = "internal-training")]
+                if let Some(step) = self.replace {
+                    return owner
+                        .with_replacement(fingerprint, stream, step, |gate| {
+                            self.advance(p, clip, inputs, gate)
+                        })
+                        .map_err(invalid)?;
+                }
+                let gate = owner
+                    .step_boundary(fingerprint, &mut stream)
+                    .map_err(invalid)?;
+                self.advance(p, clip, inputs, gate)
+            })();
+            if let Some(version) = source {
+                gpu.handles().wait(None).map_err(invalid)?;
+                gpu.release_asset(version.asset).map_err(invalid)?;
             }
-            let gate = owner
-                .step_boundary(fingerprint, &mut stream)
-                .map_err(invalid)?;
-            self.advance(p, clip, inputs, gate)
+            result
         } else {
             if cfg.parent_run.is_some() {
                 return Err(storage(ProjectError::Invalid("checkpoint lineage")));
@@ -219,6 +273,13 @@ impl<'a> Request<'a> {
             let mut trainer = viewer
                 .fixed_trainer(points.parameters().clone(), schedule)
                 .map_err(invalid)?;
+            #[cfg(feature = "internal-training")]
+            if let Some(step) = self.replace {
+                let gate = trainer
+                    .synthetic_replacement_boundary(gpu, binding, Box::new(stream), step, None)
+                    .map_err(invalid)?;
+                return self.advance(p, clip, inputs, gate);
+            }
             let gate = trainer
                 .owned_step_boundary(gpu, binding, Box::new(stream), self.split)
                 .map_err(invalid)?;
@@ -234,6 +295,14 @@ impl<'a> Request<'a> {
         mut gate: StepBoundary<'_>,
     ) -> Result<Value, Error> {
         let mut trace = vec![];
+        let mut updates = vec![];
+        let observe = |gate: &StepBoundary<'_>, bytes: &[u8]| {
+            let mut value = report(gate, bytes)?;
+            if self.audit {
+                audit::state(gate, bytes, &mut value);
+            }
+            Ok::<_, Error>(value)
+        };
         if self.from != 0 {
             let bytes = p
                 .load_checkpoint(gate.contract(), clip, self.from)
@@ -246,22 +315,29 @@ impl<'a> Request<'a> {
                 })?;
             inputs.restore(&mut gate, &bytes, 5).map_err(invalid)?;
             if self.trace {
-                trace.push(report(&gate, &inputs.capture(&gate).map_err(invalid)?)?);
+                trace.push(observe(&gate, &inputs.capture(&gate).map_err(invalid)?)?);
             }
         }
         for step in self.from + 1..=self.to {
             gate.begin_step().map_err(invalid)?;
-            gate.finish_step().map_err(invalid)?;
+            if self.audit {
+                let (_, planes) = gate.audited_step().map_err(invalid)?;
+                updates.push(json!({"step":step, "planes": planes.iter().map(|p| json!({
+                    "shape":p.shape, "bits":p.values.iter().map(|v|v.to_bits()).collect::<Vec<_>>()
+                })).collect::<Vec<_>>()}));
+            } else {
+                gate.finish_step().map_err(invalid)?;
+            }
             if self.trace && step != self.to {
                 gate.flush().map_err(invalid)?;
-                trace.push(report(&gate, &inputs.capture(&gate).map_err(invalid)?)?);
+                trace.push(observe(&gate, &inputs.capture(&gate).map_err(invalid)?)?);
             }
         }
         if self.from < self.to {
             gate.flush().map_err(invalid)?;
         }
         let bytes = inputs.capture(&gate).map_err(invalid)?;
-        let result = report(&gate, &bytes)?;
+        let result = observe(&gate, &bytes)?;
         if self.trace && self.from < self.to {
             trace.push(result.clone());
         }
@@ -276,9 +352,13 @@ impl<'a> Request<'a> {
                 .map_err(storage)?;
             p.publish_checkpoint(checkpoint).map_err(storage)?;
         }
-        Ok(
-            json!({"status":"ok","run":self.run,"from":self.from,"published":self.publish,"result":result,"trace":trace}),
-        )
+        let mut output = json!({"status":"ok","run":self.run,"from":self.from,"published":self.publish,"result":result,"trace":trace});
+        if self.audit {
+            output["updates"] = json!(updates);
+            output["pid"] = json!(std::process::id());
+            output["lineage_pinned"] = json!(self.store.is_some());
+        }
+        Ok(output)
     }
 }
 

@@ -43,7 +43,7 @@ impl<'a> Inputs<'a> {
     fn views(self, c: &Contract) -> Result<&'a [View], Error> {
         let views = match (self, c.path) {
             (Self::Photo(v), Path::Photo) => v,
-            (Self::Shuffled(d), Path::Internal | Path::Fixed) => &d.training,
+            (Self::Shuffled(d), Path::Internal | Path::Replacement | Path::Fixed) => &d.training,
             _ => return Err(Rejection::Configuration.into()),
         };
         if !views.iter().map(|v| v.id().0).eq(c.split.iter().copied()) {
@@ -191,38 +191,7 @@ fn binding(c: &Contract, views: &[View]) -> Vec<Block> {
 fn progress(c: &Contract, step: u32, parent: Option<u64>) -> Vec<Block> {
     let trigger = c.split_step.unwrap_or_default();
     let done = trigger != 0 && step >= trigger;
-    let phase = if trigger == 0 {
-        0
-    } else if !done {
-        1
-    } else if trigger == step {
-        2
-    } else {
-        3
-    };
-    let last = if done { trigger } else { 0 };
-    // Single native pass. Pruning is evaluated but a deletion is outside
-    // v1. No recurrent interval, cooldown, clone or gradient-growth stream.
-    let refine = words([
-        phase, // disabled / waiting / reset / accumulating
-        trigger.into(),
-        last.into(),
-        (step - last).into(),
-        0,           // repeat interval
-        0,           // cooldown
-        done as u64, // refinement operations
-        done as u64, // densifications (all splits)
-        0,           // clones
-        0,           // pruned rows
-        parent.unwrap_or_default(),
-        if done { 5 } else { 0 }, // issued child
-        if trigger == 0 {
-            0
-        } else {
-            0.1_f32.to_bits().into()
-        }, // screen threshold
-        if trigger == 0 { 0 } else { c.initial_count + 1 }, // point cap
-    ]);
+    let refine = words(c.refinement_state(step, parent.unwrap_or_default()));
     let position = u64::from(step);
     let n = c.split.len() as u64;
     let mut blocks: Vec<Block> = vec![

@@ -5,7 +5,7 @@ use pensieve_engine::checkpoint::{Field, OptimizerProgress};
 use pensieve_engine::refinement::{Model, Operation, Refinement, Version};
 
 /// Historical parameters immediately before and after the native operation.
-/// These are tiny (4 and 5 rows) and preserve the reversible event even
+/// These are tiny (4 or 5 rows) and preserve the reversible event even
 /// when the current model has since received additional updates.
 pub struct SplitHistory {
     pub before: PackedGaussians,
@@ -23,7 +23,8 @@ fn history(m: &Manifest, h: Option<SplitHistory>) -> Result<Option<Refinement>, 
     let c = &m.contract;
     let step = u64::from(c.split_step.ok_or(Rejection::Refinement)?);
     let h = h.ok_or(Rejection::Refinement)?;
-    for (model, n) in [(&h.before, 4), (&h.after, 5)] {
+    let replace = c.path == Path::Replacement;
+    for (model, n) in [(&h.before, 4), (&h.after, c.rows_at(m.step) as usize)] {
         if model.len() != n
             || model.sh_count() != 4
             || model
@@ -36,11 +37,16 @@ fn history(m: &Manifest, h: Option<SplitHistory>) -> Result<Option<Refinement>, 
             return Err(Rejection::Refinement);
         }
     }
-    // The order is child first followed by original IDs. Both writes
+    // Both policies place the child first. Find the parent by ID. Both writes
     // share the new scale and opacity. The retained rotation is raw.
     let retained = h
         .after
-        .point(parent as usize)
+        .point(
+            m.ids
+                .iter()
+                .position(|&id| id == parent)
+                .ok_or(Rejection::Identity)?,
+        )
         .ok_or(Rejection::Refinement)?;
     let original = h
         .before
@@ -58,9 +64,18 @@ fn history(m: &Manifest, h: Option<SplitHistory>) -> Result<Option<Refinement>, 
         topology,
         data,
     };
+    let (kept, order): (&[usize], &[usize]) = if replace {
+        (&[0, 2, 3], &[3, 2, 0, 1])
+    } else {
+        (&[0, 1, 2, 3], &[4, 0, 1, 2, 3])
+    };
+    let mut inverse = vec![0; order.len()];
+    for (row, &slot) in order.iter().enumerate() {
+        inverse[slot] = row;
+    }
     let intermediate = h
         .after
-        .gather(&[1, 2, 3, 4, 0])
+        .gather(&inverse)
         .map_err(|_| Rejection::Refinement)?;
     Refinement::capture(
         Model {
@@ -70,13 +85,13 @@ fn history(m: &Manifest, h: Option<SplitHistory>) -> Result<Option<Refinement>, 
             parameters: h.before,
         },
         Operation {
-            kept: &[0, 1, 2, 3],
+            kept,
             parents: &[parent as usize - 1],
             parameters: &intermediate,
-            order: &[4, 0, 1, 2, 3],
+            order,
         },
         Model {
-            version: version(2, step + 3),
+            version: version(m.topology, step + 3 + u64::from(replace)),
             ids: m.ids.clone(),
             last_issued: m.last_issued,
             parameters: h.after,
@@ -240,9 +255,7 @@ impl<'a> StepBoundary<'a> {
             || !report.loss.is_finite()
             || report.loss < 0.
             || progress.applied != report.rates
-            || u64::from(report.visible)
-                > self.contract.initial_count
-                    + u64::from(self.contract.split_step.is_some_and(|s| s < m.step))
+            || u64::from(report.visible) > self.contract.rows_at(m.step - 1)
         {
             return Err(Rejection::OutOfSync);
         }

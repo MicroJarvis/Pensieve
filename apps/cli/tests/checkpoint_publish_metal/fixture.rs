@@ -29,7 +29,7 @@ pub fn model() -> PackedGaussians {
 }
 
 // The #128 synthetic formula with independent project and media records.
-pub fn create(path: &Path) {
+pub fn create(path: &Path, initial: PackedGaussians) {
     let side = 32;
     let stride = 1;
     let ratio = 1.;
@@ -129,7 +129,7 @@ pub fn create(path: &Path) {
         .unwrap();
     }
     for asset in [100, 101] {
-        let points = AssetPoints::fresh(AssetId(asset), self::model()).unwrap();
+        let points = AssetPoints::fresh(AssetId(asset), initial.clone()).unwrap();
         p.save_gaussian_asset(&points, Default::default(), 2)
             .unwrap();
     }

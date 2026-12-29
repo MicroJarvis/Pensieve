@@ -24,6 +24,9 @@ pub enum Path {
     Photo,
     Fixed,
     Internal,
+    /// Synthetic-128 only: retire ID 2, split one survivor, then repack.
+    /// Persisted in CONF and the project layout, including before the trigger.
+    Replacement = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +138,78 @@ pub enum Rejection {
 }
 
 impl Contract {
+    /// Replacement consumes one issued ID without increasing the row count.
+    pub fn rows_at(&self, step: u32) -> u64 {
+        self.initial_count
+            + u64::from(self.path == Path::Internal && self.split_step.is_some_and(|s| s <= step))
+    }
+
+    fn generations(&self, step: u32) -> [u64; 3] {
+        let pos = u64::from(step);
+        if !self.split_step.is_some_and(|s| s <= step) {
+            [0, pos, self.initial_count]
+        } else if self.path == Path::Replacement {
+            [3, pos + 4, 5]
+        } else {
+            [2, pos + 3, 5]
+        }
+    }
+
+    fn row_ids(&self, step: u32) -> impl Iterator<Item = u64> {
+        let mut count = self.initial_count;
+        let mut reordered: &[u64] = &[];
+        if self.split_step.is_some_and(|s| s <= step) {
+            count = 0;
+            reordered = if self.path == Path::Replacement {
+                &[5, 4, 1, 3]
+            } else {
+                &[5, 1, 2, 3, 4]
+            };
+        }
+        (1..=count).chain(reordered.iter().copied())
+    }
+
+    /// Canonical REFN block, derived from the trusted policy and validated parent.
+    pub fn refinement_state(&self, step: u32, parent: u64) -> [u64; 14] {
+        let trigger = self.split_step.unwrap_or_default();
+        let done = trigger != 0 && step >= trigger;
+        let phase = if trigger == 0 {
+            0
+        } else if !done {
+            1
+        } else if trigger == step {
+            2
+        } else {
+            3
+        };
+        let last = if done { trigger } else { 0 };
+        let replacement = self.path == Path::Replacement;
+        [
+            phase, // disabled / waiting / reset / accumulating
+            trigger.into(),
+            last.into(),
+            (step - last).into(),
+            0,                              // repeat interval
+            0,                              // cooldown
+            done as u64,                    // refinement operations
+            done as u64,                    // densifications (all splits)
+            0,                              // clones
+            u64::from(done && replacement), // pruned rows
+            parent,
+            if done { 5 } else { 0 }, // issued child
+            if trigger == 0 || replacement {
+                0
+            } else {
+                0.1_f32.to_bits().into()
+            }, // screen threshold
+            if trigger == 0 {
+                0
+            } else {
+                self.initial_count + u64::from(!replacement)
+            }, // point cap
+        ]
+    }
+
     pub fn fields(&self) -> BTreeSet<Field> {
         FIELDS
             .iter()
@@ -180,8 +255,9 @@ impl Contract {
             || self.seed.is_none() != (self.path == Path::Photo)
             || (self.path == Path::Photo
                 && self.schedule.initial.position != self.schedule.position_end)
+            || (self.path == Path::Replacement && self.split_step.is_none())
             || self.split_step.is_some_and(|s| {
-                self.path != Path::Internal
+                !matches!(self.path, Path::Internal | Path::Replacement)
                     || s == 0
                     || s > self.schedule.steps
                     || self.initial_count != 4
@@ -280,26 +356,19 @@ impl Contract {
             return Err(AdamCount);
         }
         let split = c.split_step.is_some_and(|s| m.step >= s);
-        // The only admitted growth event appends one and rotates it to row zero.
         let n = snapshot.model.len();
-        if n as u64 != c.initial_count + u64::from(split) || m.ids.len() != n {
+        if n as u64 != c.rows_at(m.step) || m.ids.len() != n {
             return Err(Dimensions);
         }
-        if m.topology != 2 * u64::from(split) || m.data != m.cursor + 3 * u64::from(split) {
+        let [topology, data, issued] = c.generations(m.step);
+        if m.topology != topology || m.data != data {
             return Err(Generation);
         }
-        if m.last_issued != n as u64
-            || !m.ids.iter().copied().eq((1..=m.last_issued)
-                .cycle()
-                .skip(if split { n - 1 } else { 0 })
-                .take(n))
-        {
-            return Err(Identity);
-        }
-
-        if m.split_parent.is_some() != split
+        if m.last_issued != issued
+            || !m.ids.iter().copied().eq(c.row_ids(m.step))
+            || m.split_parent.is_some() != split
             || m.split_parent
-                .is_some_and(|id| id == 0 || id > c.initial_count)
+                .is_some_and(|id| id == 0 || id > c.initial_count || !m.ids.contains(&id))
         {
             return Err(Identity);
         }

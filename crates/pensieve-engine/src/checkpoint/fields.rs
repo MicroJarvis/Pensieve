@@ -45,7 +45,7 @@ schema! {
     Seed Persisted Shuffled "u64" "C.sampling.Cursor" "C.sampling.permutation" "Epoch key, paired with position";
     Cursor Persisted All "u64=completed" "D.Prefetch.next / L.train" "B.StepBoundary.sample_at" "First undelivered position, never the producer head";
     Schedule Persisted All "7xf64 positive + u32 steps" "F.FixedTrainer.schedule / L.train" "E.Schedule.rates" "Six initial rates and position end, constant for photo";
-    Path Persisted All "enum Photo,Fixed,Internal + optional split step" "B.StepBoundary.bind" "C.Contract.validate" "Lock loss, mask semantics, refinement policy and sampler";
+    Path Persisted All "enum Photo,Fixed,Internal,Replacement + optional split step" "B.StepBoundary.bind" "C.Contract.validate" "Lock loss, mask semantics, refinement policy and sampler";
     Degree Persisted All "u32 0..4" "R.Splats.sh_degree" "C.Contract.validate" "Require K=(degree+1)^2";
     Dtype Persisted All "enum F32" "O.checked" "C.Contract.validate" "No conversion or quantization";
     InitialCount Persisted All "u64>0" "B.StepBoundary.bind" "C.Contract.validate" "Initial topology constrains future point count";

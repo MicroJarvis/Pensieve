@@ -96,45 +96,16 @@ impl Contract {
         let parent = u64::from_le_bytes(r.block(b"PARN", 8)?.try_into().unwrap());
         if (parent != 0) != grown
             || parent > self.initial_count
+            || (self.path == Path::Replacement && parent == 2)
             || capture.is_some_and(|s| s.manifest.split_parent.unwrap_or_default() != parent)
         {
             return Err(Identity);
         }
-        let n = self.initial_count + u64::from(grown);
-        let trigger = u64::from(self.split_step.unwrap_or_default());
-        let last = if grown { trigger } else { 0 };
-        let phase = match (self.split_step, grown) {
-            (None, _) => 0,
-            (_, false) => 1,
-            (_, true) if last == pos => 2,
-            _ => 3,
-        };
+        let n = self.rows_at(step);
+        let trigger = self.split_step.unwrap_or_default();
         r.expect(
             b"REFN",
-            &words([
-                phase,
-                trigger,
-                last,
-                pos - last,
-                0,
-                0,
-                grown as u64,
-                grown as u64,
-                0,
-                0,
-                parent,
-                if grown { 5 } else { 0 },
-                if trigger == 0 {
-                    0
-                } else {
-                    0.1f32.to_bits().into()
-                },
-                if trigger == 0 {
-                    0
-                } else {
-                    self.initial_count + 1
-                },
-            ]),
+            &words(self.refinement_state(step, parent)),
             Refinement,
         )?;
         let size = len as u64;
@@ -154,31 +125,21 @@ impl Contract {
             Configuration,
         )?;
         r.expect(b"PERM", &words(order.into_iter().map(|i| i as u64)), Cursor)?;
-        r.expect(
-            b"GENS",
-            &words([2 * grown as u64, pos + 3 * grown as u64, n]),
-            Generation,
-        )?;
+        r.expect(b"GENS", &words(self.generations(step)), Generation)?;
         let ids = r.block(b"PIDS", n as usize * 8)?;
-        for (i, id) in ids.as_chunks::<8>().0.iter().enumerate() {
-            let index = i as u64;
-            let expected = if grown {
-                if i == 0 { n } else { index }
-            } else {
-                index + 1
-            };
+        for (id, expected) in ids.as_chunks::<8>().0.iter().zip(self.row_ids(step)) {
             if *id != expected.to_le_bytes() {
                 return Err(Identity);
             }
+        }
+        if self.path == Path::Replacement && grown {
+            r.expect(b"RETI", &2_u64.to_le_bytes(), Identity)?;
         }
         let sample = self.epoch_order(pos - 1)[(step - 1) as usize % len];
         r.expect(b"SAMP", &sample.to_le_bytes(), Cursor)?;
         let loss = f32::from_le_bytes(r.block(b"LOSS", 4)?.try_into().unwrap());
         let seen = u32::from_le_bytes(r.block(b"SEEN", 4)?.try_into().unwrap());
-        if !loss.is_finite()
-            || loss < 0.
-            || u64::from(seen) > n - u64::from(self.split_step == Some(step))
-        {
+        if !loss.is_finite() || loss < 0. || u64::from(seen) > self.rows_at(step - 1) {
             return Err(OutOfSync);
         }
         let context = bytes.len() - r.0.len();
@@ -228,7 +189,7 @@ impl Contract {
         if grown {
             for (rows, tags) in [
                 (4, [b"PRET", b"PREC", b"PREO"]),
-                (5, [b"POST", b"POSC", b"POSO"]),
+                (n, [b"POST", b"POSC", b"POSO"]),
             ] {
                 for (tag, width) in tags.into_iter().zip([10, k, 1]) {
                     r.plane(tag, rows * width, None, false)?;

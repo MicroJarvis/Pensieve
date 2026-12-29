@@ -9,8 +9,34 @@ use brush_train::train::{BOUND_PERCENTILE, SplatTrainer, get_splat_bounds};
 use pensieve_engine::refinement::{Refinement, Role};
 
 impl FixedTrainer {
-    /// Separate validation entry point. In particular a RunStore lease
-    /// cannot enable a topology change on a fixed-topology branch.
+    /// One seeded replacement on the calibrated synthetic views. The weak
+    /// point is part of the initial asset, never edited into a trained step.
+    pub fn synthetic_replacement_boundary<'a>(
+        &'a mut self,
+        gpu: &'a Gpu,
+        binding: Binding,
+        stream: Box<dyn SampleStream<Camera>>,
+        step: u32,
+        parent_initial: Option<PackedGaussians>,
+    ) -> Result<StepBoundary<'a>, Rejection> {
+        let mut gate = self.owned_step_boundary(gpu, binding, stream, None)?;
+        let model =
+            adam::snapshot(&gate.source.trainer().model).map_err(|_| Rejection::Readback)?;
+        let mut expected = synthetic::model().into_parts();
+        expected.2[1] = -9.;
+        if gate.contract.binding.lineage.is_some() != parent_initial.is_some()
+            || model.opacity_logits().get(1).is_none_or(|&v| v >= -6.)
+            || parent_initial.unwrap_or(model).into_parts() != expected
+        {
+            return Err(Rejection::Configuration);
+        }
+        gate.contract.path = Path::Replacement;
+        gate.contract.split_step = Some(step);
+        gate.contract.check()?;
+        Ok(gate)
+    }
+
+    /// Separate validation entry point for the original growth-only policy.
     pub fn synthetic_split_boundary<'a>(
         &'a mut self,
         gpu: &'a Gpu,
@@ -48,6 +74,7 @@ pub(super) fn advance(
     id: TrainingSample,
     batch: &dyn HostBatch<Camera>,
     asset: u64,
+    replace: bool,
     audit: Option<&mut Option<StepInput>>,
 ) -> Result<(StepReport, Refinement), Rejection> {
     let (camera, img_packed) =
@@ -58,8 +85,8 @@ pub(super) fn advance(
     let mut config = synthetic::config();
     config.growth_stop_iter = 0;
     config.opac_decay = 0.;
-    config.split_at_screen_size = 0.1;
-    config.max_splats = model.num_splats() + 1;
+    config.split_at_screen_size = if replace { 0. } else { 0.1 };
+    config.max_splats = model.num_splats() + u32::from(!replace);
     let device = model.device();
     device.seed(synthetic::SEED);
     let bounds = block_on(get_splat_bounds(model.clone(), BOUND_PERCENTILE));
@@ -98,10 +125,18 @@ pub(super) fn advance(
     updated.transforms = updated.transforms.map(|v| v.inner());
     updated.sh_coeffs = updated.sh_coeffs.map(|v| v.inner());
     updated.raw_opacities = updated.raw_opacities.map(|v| v.inner());
-    let observed = trace(native, updated, points, report.step, &[4, 0, 1, 2, 3])
-        .map_err(|_| Rejection::Refinement)?;
+    let order: &[usize] = if replace {
+        &[3, 2, 0, 1]
+    } else {
+        &[4, 0, 1, 2, 3]
+    };
+    let observed =
+        trace(native, updated, points, report.step, order).map_err(|_| Rejection::Refinement)?;
     let event = observed.event();
-    if event.splits.len() != 1 || !event.deleted.is_empty() {
+    if event.splits.len() != 1
+        || event.deleted.len() != usize::from(replace)
+        || event.deleted.first().is_some_and(|d| d.source.id != 2)
+    {
         return Err(Rejection::Refinement);
     }
 

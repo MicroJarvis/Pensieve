@@ -46,6 +46,7 @@ impl Identity {
             0 => TrainingPath::Photo,
             1 => TrainingPath::Fixed,
             2 => TrainingPath::Internal,
+            3 => TrainingPath::Replacement,
             _ => return Err(Invalid("checkpoint training path")),
         };
         Ok(Contract {

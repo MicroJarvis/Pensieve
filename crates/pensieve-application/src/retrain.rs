@@ -475,6 +475,46 @@ impl<'a> Run<'a> {
         dataset: [u8; 32],
         stream: &'b mut crate::dataset::Prefetch,
     ) -> Result<pensieve_brush::StepBoundary<'b>, Error> {
+        let binding = self.verified_binding(dataset)?;
+        self.trainer
+            .step_boundary(self.store.gpu, binding, stream)
+            .map_err(|e| format!("step boundary: {e:?}").into())
+    }
+
+    /// Consume the verified branch so a repacked trainer cannot subsequently
+    /// be saved as a legacy fixed-topology Run. Keep the source pinned until
+    /// the boundary and its producer have been dropped.
+    #[cfg(feature = "internal-training")]
+    pub fn with_replacement<T>(
+        mut self,
+        dataset: [u8; 32],
+        stream: crate::dataset::Prefetch,
+        step: u32,
+        train: impl FnOnce(pensieve_brush::StepBoundary<'_>) -> T,
+    ) -> Result<T, Error> {
+        let binding = self.verified_binding(dataset)?;
+        let source = self.source.as_ref().ok_or("missing resident lineage")?;
+        let seal = source.baseline();
+        let original = self
+            .store
+            .asset(&self.store.record(TrainingRunId(seal.source_run))?)?;
+        let gate = self
+            .trainer
+            .synthetic_replacement_boundary(
+                self.store.gpu,
+                binding,
+                Box::new(stream),
+                step,
+                Some(original),
+            )
+            .map_err(|e| format!("replacement boundary: {e:?}"))?;
+        Ok(train(gate))
+    }
+
+    fn verified_binding(
+        &self,
+        dataset: [u8; 32],
+    ) -> Result<pensieve_engine::checkpoint::Binding, Error> {
         use pensieve_engine::checkpoint::{Binding, Lineage};
         self.validated_path()?;
         let run = self.record.run;
@@ -488,15 +528,12 @@ impl<'a> Run<'a> {
         } else {
             None
         };
-        let binding = Binding {
+        Ok(Binding {
             dataset,
             run,
             asset: self.record.asset,
             lineage,
-        };
-        self.trainer
-            .step_boundary(self.store.gpu, binding, stream)
-            .map_err(|e| format!("step boundary: {e:?}").into())
+        })
     }
 
     pub fn trainer(&self) -> &FixedTrainer {
