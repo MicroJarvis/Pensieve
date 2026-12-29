@@ -367,6 +367,31 @@ impl EditCommandHistory {
         })
     }
 
+    /// Bind a merge to the exact evaluation used by this instance's
+    /// viewport. Borrowing the editor prevents edits until submission.
+    pub fn merge_input<'a>(
+        &'a self,
+        scheduler: &'a EditScheduler<(), (), ()>,
+        lease: EditLease,
+        frame: &'a EditFrame,
+        expected: crate::MergeTarget,
+        scene: std::sync::Arc<pensieve_scene::EvaluatedScene>,
+    ) -> Result<crate::MergeInput<'a>, EditCommandError> {
+        if lease != self.bound_lease {
+            return Err(EditError::StaleLease.into());
+        }
+        let locked = self
+            .validate_target(scheduler, lease, frame, self.target)?
+            .with_evaluated(scene)?;
+        let stack = &self.state.modifiers;
+        stack.validate_result(locked.input().points, locked.evaluated().unwrap())?;
+        Ok(crate::MergeInput {
+            expected,
+            locked,
+            stack,
+        })
+    }
+
     /// Reissue the bitmap under a fresh lease on the same session and snapshot.
     pub fn relock(
         &mut self,

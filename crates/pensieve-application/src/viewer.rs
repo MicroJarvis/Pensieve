@@ -4,7 +4,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+mod merge;
 mod versions;
+pub use merge::{MergeHistory, MergeInput, MergeStorage, MergeTarget};
 use pensieve_scene::AssetId;
 pub use versions::{Origin, Target, Version};
 
@@ -19,6 +21,8 @@ const ROOT: SceneNodeId = SceneNodeId(1);
 const IMPORTS: SceneNodeId = SceneNodeId(2);
 
 pub struct Viewer {
+    identity: Arc<()>,
+    last_merged: u64,
     versions: BTreeMap<AssetId, Version>,
     next_node: u64,
     replacements: BTreeMap<SceneNodeId, u64>,
@@ -49,6 +53,9 @@ impl Viewer {
     pub fn new(gpu: Gpu) -> Self {
         Self {
             gpu: Arc::new(gpu),
+            identity: Arc::new(()),
+            // Regular uploads start at 1 and are limited to u32::MAX rows.
+            last_merged: u32::MAX as u64,
             versions: Default::default(),
             next_node: 3,
             replacements: Default::default(),
@@ -255,6 +262,7 @@ impl Viewer {
         let request = self.scene_request(size)?;
         if let [only] = request.instances()?
             && only.state == Default::default()
+            && !matches!(self.versions.get(&only.asset)?.origin, Origin::Merge { .. })
             && Some(only.node) == self.preview
             && self
                 .project()?
