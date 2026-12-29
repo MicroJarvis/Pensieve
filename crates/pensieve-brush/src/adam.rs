@@ -9,8 +9,11 @@ use pensieve_engine::retrain::{Plane, Planes};
 use pensieve_engine::{LearningRates, PackedGaussians, StepError};
 use pollster::block_on;
 
+pub(super) type Capture = Option<(Planes, Plane)>;
+
 #[derive(Default)]
 pub(super) struct Adam {
+    pub(super) updates: u32,
     pub(super) transform: Option<Moments<2>>,
     pub(super) color: Option<Moments<3>>,
     pub(super) opacity: Option<Moments<1>>,
@@ -69,7 +72,7 @@ impl Adam {
         sh_square: Tensor<3>,
         rates: LearningRates,
         step: u32,
-        capture: Option<&mut Option<(Planes, Plane)>>,
+        capture: Option<&mut Capture>,
     ) -> Result<(Splats, Self), StepError> {
         let device = model.device().inner();
         let [n, k, _] = model.sh_coeffs.val().dims();
@@ -121,6 +124,7 @@ impl Adam {
         Ok((
             model,
             Self {
+                updates: self.updates.checked_add(1).ok_or(StepError::Finished)?,
                 transform: Some(transform),
                 color: Some(color),
                 opacity: Some(opacity),

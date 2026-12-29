@@ -94,6 +94,7 @@ impl Dataset {
             .spawn(move || produce(&views, cursor, sender, loader))
             .map_err(|e| LoadError::Spawn(e.kind()))?;
         Ok(Prefetch {
+            views: self.training.clone(),
             cursor,
             receiver,
             worker: Some(worker),
@@ -101,29 +102,22 @@ impl Dataset {
     }
 }
 
-/// Resume against the same ordered split. Position counts successfully
-/// delivered samples across epochs, with u64::MAX denoting exhaustion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cursor {
-    pub seed: u64,
-    pub position: u64,
-}
+pub use pensieve_engine::checkpoint::Cursor;
+use pensieve_engine::checkpoint::{SampleStream, permutation};
 
-// Fisher-Yates with a fixed SplitMix64 stream per epoch. Multiply-high avoids
-// selecting from just the low bits and uses the same arithmetic on all hosts.
-fn permutation(order: &mut [usize], seed: u64, epoch: u64) {
-    for (index, slot) in order.iter_mut().enumerate() {
-        *slot = index;
+impl SampleStream<Camera> for Prefetch {
+    fn cursor(&self) -> Cursor {
+        self.cursor()
     }
-    let mut state = seed ^ epoch.wrapping_mul(0xd1342543de82ef95);
-    for i in (1..order.len()).rev() {
-        state = state.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^= z >> 31;
-        let index = ((u128::from(z) * (i as u128 + 1)) >> 64) as usize;
-        order.swap(i, index);
+
+    fn training_ids(&self) -> Vec<u64> {
+        self.views.iter().map(|view| view.id().0).collect()
+    }
+
+    fn receive(&mut self) -> Option<(pensieve_engine::TrainingSample, Box<dyn HostBatch<Camera>>)> {
+        self.next()?
+            .ok()
+            .map(|sample| (pensieve_engine::TrainingSample(sample.id.0), sample.batch))
     }
 }
 
@@ -163,6 +157,7 @@ fn produce(
 }
 
 pub struct Prefetch {
+    views: Arc<[View]>,
     cursor: Cursor,
     receiver: mpsc::Receiver<Result<Sample, LoadError>>,
     worker: Option<JoinHandle<()>>,

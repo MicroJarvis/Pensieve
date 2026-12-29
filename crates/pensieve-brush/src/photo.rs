@@ -104,6 +104,15 @@ impl BrushViewer {
 
 impl PhotoTrainer {
     pub fn step(&mut self, view: &View, rates: LearningRates) -> Result<StepMetrics, Error> {
+        self.advance_photo(view, rates, None)
+    }
+
+    fn advance_photo(
+        &mut self,
+        view: &View,
+        rates: LearningRates,
+        capture: Option<&mut adam::Capture>,
+    ) -> Result<StepMetrics, Error> {
         rates.validate().map_err(|e| format!("{e:?}"))?;
         let scene = view.camera();
         let camera = RenderCamera::try_from(scene)?;
@@ -134,7 +143,7 @@ impl PhotoTrainer {
         let step = self.step + 1;
         let (model, adam) = self
             .adam
-            .update::<false>(self.model.clone(), gradients, square, rates, step, None)
+            .update::<false>(self.model.clone(), gradients, square, rates, step, capture)
             .map_err(|e| format!("Adam: {e:?}"))?;
         self.model = model;
         self.adam = adam;
@@ -178,4 +187,4 @@ impl PhotoTrainer {
 }
 
 mod fixed;
-pub use fixed::FixedTrainer;
+pub use fixed::{FixedTrainer, StepBoundary};

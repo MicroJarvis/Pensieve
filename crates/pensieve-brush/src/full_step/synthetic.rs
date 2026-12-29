@@ -7,7 +7,7 @@ use pensieve_scene::camera::{ClipPlanes, Intrinsics, Pose};
 pub(crate) const SIDE: usize = 32;
 pub(super) const IDS: [u64; 4] = [41, 93, 17, 3];
 pub(super) const STEPS: u32 = 8;
-pub(super) const SEED: u64 = 128;
+pub(crate) const SEED: u64 = 128;
 
 pub(crate) fn config() -> TrainConfig {
     TrainConfig {
@@ -29,7 +29,7 @@ pub(super) fn points() -> Vec<f32> {
     ]
 }
 
-pub(super) fn model() -> PackedGaussians {
+pub(crate) fn model() -> PackedGaussians {
     // An anisotropic SH1 asset exercises rotation, DC and higher-band rates.
     PackedGaussians::try_from(SplatFields {
         positions: points(),

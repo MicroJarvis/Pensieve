@@ -49,13 +49,14 @@ impl BrushViewer {
             return Err("internal-training requires Metal".into());
         }
         let (device, preview) = with_scalar(gpu, |scalar| scalar.render())?;
-        Ok((
-            Self {
-                device,
-                scatter_pipeline: Default::default(),
-            },
-            preview,
-        ))
+        Ok((Self::from_device(device), preview))
+    }
+
+    pub(crate) fn from_device(device: CubeDevice) -> Self {
+        Self {
+            device,
+            scatter_pipeline: Default::default(),
+        }
     }
 
     pub fn assets(&self, gpu: &Gpu) -> AssetStore {

@@ -64,7 +64,7 @@ impl Checkpoint {
 
 /// Only the position rate decays, as in the P2 fixed-topology step.
 /// The checkpoint step is the sole cursor for Adam and scheduling.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Schedule {
     pub initial: LearningRates,
     pub position_end: f64,
