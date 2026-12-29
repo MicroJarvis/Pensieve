@@ -139,6 +139,23 @@ impl Raster {
 
 impl Manifest {
     pub fn validate(&self, root: &Path, policy: ScalePolicy) -> Result<(), Diagnostic> {
+        self.validate_graph(policy)?;
+        let root = root
+            .canonicalize()
+            .map_err(|_| Diagnostic::new("root", Code::UnreadableFile))?;
+        for (i, image) in self.images.iter().enumerate() {
+            image
+                .original
+                .check_file(&root, &format!("images[{i}].original"))?;
+            if let Some(mask) = &image.mask {
+                mask.check_file(&root, &format!("images[{i}].mask"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check in-memory geometry independently of external file availability.
+    pub(crate) fn validate_graph(&self, policy: ScalePolicy) -> Result<(), Diagnostic> {
         if self.version != VERSION {
             return Err(Diagnostic::new(
                 "version",
@@ -181,17 +198,6 @@ impl Manifest {
         self.check_frames(&images)?;
         self.check_points(&images)?;
 
-        let root = root
-            .canonicalize()
-            .map_err(|_| Diagnostic::new("root", Code::UnreadableFile))?;
-        for (i, image) in self.images.iter().enumerate() {
-            image
-                .original
-                .check_file(&root, &format!("images[{i}].original"))?;
-            if let Some(mask) = &image.mask {
-                mask.check_file(&root, &format!("images[{i}].mask"))?;
-            }
-        }
         Ok(())
     }
 
