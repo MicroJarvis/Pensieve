@@ -54,34 +54,41 @@ impl BrushViewer {
         }
         let mut run = self.fixed_trainer(state.model, schedule)?;
         let device = run.trainer.model.device().inner();
-        fn data(p: Plane) -> TensorData {
-            TensorData::new(p.values, p.shape)
-        }
         run.stats = state
             .statistics
-            .map(|p| Tensor::from_data(data(p), &device));
+            .map(|p| Tensor::from_data(plane_data(p), &device));
         if let Some(moments) = state.adam {
-            let [t, c, o] = moments.first.map(data);
-            let [tt, cc, oo] = moments.second.map(data);
-            run.trainer.adam = Adam {
-                updates: state.completed,
-                transform: Some(Moments {
-                    first: Tensor::from_data(t, &device),
-                    second: Tensor::from_data(tt, &device),
-                }),
-                color: Some(Moments {
-                    first: Tensor::from_data(c, &device),
-                    second: Tensor::from_data(cc, &device),
-                }),
-                opacity: Some(Moments {
-                    first: Tensor::from_data(o, &device),
-                    second: Tensor::from_data(oo, &device),
-                }),
-            };
+            run.trainer.adam = Adam::upload(moments, state.completed, &run.trainer);
         }
         run.stats_step = state.completed;
         run.trainer.step = state.completed;
         Ok(run)
+    }
+}
+
+fn plane_data(p: Plane) -> TensorData {
+    TensorData::new(p.values, p.shape)
+}
+impl Adam {
+    fn upload(moments: AdamState, updates: u32, trainer: &PhotoTrainer) -> Self {
+        let device = trainer.model.device().inner();
+        let [t, c, o] = moments.first.map(plane_data);
+        let [tt, cc, oo] = moments.second.map(plane_data);
+        Adam {
+            updates,
+            transform: Some(Moments {
+                first: Tensor::from_data(t, &device),
+                second: Tensor::from_data(tt, &device),
+            }),
+            color: Some(Moments {
+                first: Tensor::from_data(c, &device),
+                second: Tensor::from_data(cc, &device),
+            }),
+            opacity: Some(Moments {
+                first: Tensor::from_data(o, &device),
+                second: Tensor::from_data(oo, &device),
+            }),
+        }
     }
 }
 
@@ -368,4 +375,4 @@ impl Adam {
 }
 
 mod boundary;
-pub use boundary::StepBoundary;
+pub use boundary::{SplitHistory, StepBoundary};

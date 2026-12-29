@@ -187,4 +187,4 @@ impl PhotoTrainer {
 }
 
 mod fixed;
-pub use fixed::{FixedTrainer, StepBoundary};
+pub use fixed::{FixedTrainer, SplitHistory, StepBoundary};
