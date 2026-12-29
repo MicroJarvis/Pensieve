@@ -115,8 +115,11 @@ pub(super) fn read(root: &Path) -> Result<Metadata> {
     if !manifest.symlink_metadata()?.is_file() {
         return Err(ProjectError::Invalid("expected regular project.json"));
     }
-    let bytes = fs::read(manifest)?;
-    let json = serde_json::from_slice::<Header>(&bytes)
+    read_manifest(root, &fs::read(manifest)?)
+}
+
+pub(super) fn read_manifest(root: &Path, bytes: &[u8]) -> Result<Metadata> {
+    let json = serde_json::from_slice::<Header>(bytes)
         .map_err(invalid_json)?
         .format_version;
     supported(json)?;
@@ -129,7 +132,7 @@ pub(super) fn read(root: &Path) -> Result<Metadata> {
         return Err(ProjectError::VersionMismatch { json, database });
     }
     let metadata: Metadata = if json == 1 {
-        let old: Legacy = serde_json::from_slice(&bytes).map_err(invalid_json)?;
+        let old: Legacy = serde_json::from_slice(bytes).map_err(invalid_json)?;
         Metadata {
             format_version: old.format_version,
             project_id: old.project_id,
@@ -137,7 +140,7 @@ pub(super) fn read(root: &Path) -> Result<Metadata> {
             revision: 0,
         }
     } else {
-        serde_json::from_slice(&bytes).map_err(invalid_json)?
+        serde_json::from_slice(bytes).map_err(invalid_json)?
     };
     metadata.validate()?;
     for name in DIRECTORIES {

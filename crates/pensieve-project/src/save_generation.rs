@@ -1,5 +1,9 @@
-//! Prepare an immutable sibling generation. Nothing here switches the published root.
+//! Freeze an immutable sibling generation, then explicitly publish its receipt.
 mod disk;
+mod publication;
+
+pub use publication::PublishStep;
+pub(crate) use publication::{Entry, open};
 
 use crate::{
     AssetIndex, AssetLineage, FORMAT_VERSION, Metadata, Project,
@@ -34,7 +38,7 @@ pub struct Progress {
     pub new_block_bytes: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Generation {
     pub path: PathBuf,
     pub database_sha256: [u8; 32],
@@ -55,6 +59,7 @@ struct Job {
 }
 
 struct Frozen {
+    directory: fs::File,
     base: Arc<disk::Catalog>,
     root: PathBuf,
     metadata: Metadata,
@@ -69,7 +74,10 @@ struct Frozen {
 /// One owner of the editor, the locked published root and the live WAL writer.
 /// The writer is independent of the read-only, rollback-mode published index.
 pub struct SaveSession {
-    _published: Project,
+    published: Project,
+    directory: fs::File,
+    pending: Option<Generation>,
+    uncertain: bool,
     base: Arc<disk::Catalog>,
     root: PathBuf,
     metadata: Metadata,
@@ -91,7 +99,11 @@ impl Project {
         if self.metadata.format_version != FORMAT_VERSION {
             return Err(Invalid("migrate before saving"));
         }
-        let root = self.root.with_extension("pensieve.generations");
+        if self.reader.is_some() {
+            return Err(Invalid("read-only project"));
+        }
+        let anchor = self.anchor();
+        let root = anchor.with_extension("pensieve.generations");
         match fs::create_dir(&root) {
             Ok(()) => (),
             Err(e)
@@ -99,6 +111,7 @@ impl Project {
                     && root.symlink_metadata()?.is_dir() => {}
             Err(e) => return Err(e.into()),
         }
+        let directory = publication::directory(&root, anchor)?;
         let mut metadata = self.metadata.clone();
         for entry in fs::read_dir(&root)? {
             let name = entry?.file_name();
@@ -119,7 +132,10 @@ impl Project {
         disk::prepare_live(&writer)?;
         Ok(SaveSession {
             base: Arc::new(disk::Catalog::pin(&self)?),
-            _published: self,
+            published: self,
+            directory,
+            pending: None,
+            uncertain: false,
             root,
             metadata,
             writer,
@@ -236,6 +252,7 @@ impl SaveSession {
         if self.job.is_some() {
             return Err(ProjectError::Busy);
         }
+        self.check_destination()?;
         if batch == 0 {
             return Err(Invalid("zero save batch"));
         }
@@ -265,6 +282,7 @@ impl SaveSession {
             return Err(ProjectError::Changed);
         }
         let frozen = Frozen {
+            directory: self.directory.try_clone()?,
             base: self.base.clone(),
             root: self.root.clone(),
             metadata: self.metadata.clone(),
@@ -315,6 +333,7 @@ impl SaveSession {
             .retain(|_, (revision, _)| *revision > generation.revision);
         self.saved = Some(generation.revision);
         self.base = Arc::new(base);
+        self.pending = Some(generation.clone());
         Ok(generation)
     }
 }

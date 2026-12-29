@@ -477,7 +477,7 @@ impl Project {
     /// Regenerate a derived draw list (instance, world matrix, visible count).
     /// Cache bytes are never used to reconstruct authoritative editor state.
     pub fn rebuild_scene_cache(&self) -> Result<()> {
-        self.require_writable()?;
+        let _guard = self.guard_legacy_write()?;
         let mut workspace = self.load_scene()?.ok_or(Invalid("no scene"))?;
         let doc = &mut workspace.document;
         let mut draw = vec![];

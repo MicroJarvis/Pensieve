@@ -97,6 +97,26 @@ pub(super) fn root(path: &Path) -> Result<Root> {
     } else {
         base.canonicalize()?
     };
+    // Do not silently canonicalize a user-controlled alias to a second
+    // publication namespace. macOS exposes the system temp roots as links.
+    for component in std::path::absolute(if base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base
+    })?
+    .ancestors()
+    {
+        #[cfg(target_os = "macos")]
+        if matches!(component.to_str(), Some("/var" | "/tmp" | "/etc"))
+            && component.canonicalize()?
+                == Path::new("/private").join(component.file_name().unwrap())
+        {
+            continue;
+        }
+        if component.symlink_metadata()?.is_symlink() {
+            return Err(ProjectError::Invalid("symlink in project path"));
+        }
+    }
     let mut ancestors = Vec::new();
     for dir in absolute.ancestors() {
         let file = File::open(dir)?;
