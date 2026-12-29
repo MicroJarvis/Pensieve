@@ -708,3 +708,5 @@ pub(super) fn stage(root: &Path, kind: &str, id: &str) -> Result<tempfile::TempD
     File::open(stage.path())?.sync_all()?;
     Ok(stage)
 }
+
+mod save_as;

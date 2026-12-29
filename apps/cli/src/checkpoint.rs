@@ -30,10 +30,10 @@ fn usage() -> Error {
         .into(),
     )
 }
-fn invalid(e: impl Debug) -> Error {
+pub(crate) fn invalid(e: impl Debug) -> Error {
     ("checkpoint_invalid", format!("{e:?}"))
 }
-fn storage(e: ProjectError) -> Error {
+pub(crate) fn storage(e: ProjectError) -> Error {
     (
         match e {
             ProjectError::Busy => "checkpoint_busy",
@@ -61,6 +61,7 @@ fn number<T: std::str::FromStr + ToString>(s: &str) -> Result<T, Error> {
 }
 
 struct Request<'a> {
+    project: Option<(&'a crate::training::Training, crate::Observer)>,
     publish: bool,
     run: u64,
     asset: u64,
@@ -85,6 +86,7 @@ impl<'a> Request<'a> {
             _ => return Err(usage()),
         };
         let mut r = Self {
+            project: None,
             publish,
             run: number(run)?,
             asset: number(asset)?,
@@ -136,7 +138,7 @@ impl<'a> Request<'a> {
         Ok(r)
     }
 
-    fn train(&self, path: &Path, gpu: &Gpu) -> Result<Value, Error> {
+    fn train(&self, path: &Path, gpu: &Gpu, viewer: &BrushViewer) -> Result<Value, Error> {
         let p = if self.publish {
             Project::open(path)
         } else {
@@ -175,18 +177,27 @@ impl<'a> Request<'a> {
                 Box::new(BrushLoader),
             )
             .map_err(invalid)?;
-        let (viewer, preview) = BrushViewer::attach(gpu).map_err(invalid)?;
-        drop(preview);
+
         let inputs = Inputs::Shuffled(&dataset);
-        if let Some(dir) = self.store {
+        let managed = if let Some((t, _)) = self.project {
+            t.validate(&p, &cfg)?;
+            if cfg.parent_run.is_some() {
+                Some(p.lineage_directory().map_err(storage)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(dir) = self.store.or(managed.as_deref()) {
             if cfg.parent_run.is_none() || self.split.is_some() || self.end.is_some() {
                 return Err(usage());
             }
-            let store = RunStore::open(dir, gpu, &viewer).map_err(invalid)?;
+            let store = RunStore::open(dir, gpu, viewer).map_err(invalid)?;
             // An audit pins the verified #164 source while the independent
             // #162 branch owns its optimizer. The parent is never trained here.
             let id = TrainingRunId(self.run);
-            let source = if self.audit || self.replace.is_some() {
+            let source = if self.project.is_some() || self.audit || self.replace.is_some() {
                 let seal = store.verify_baseline(id).map_err(invalid)?;
                 let asset = p.gaussian_asset(seal.version).map_err(storage)?;
                 let m = asset.points.parameters();
@@ -320,16 +331,22 @@ impl<'a> Request<'a> {
         }
         for step in self.from + 1..=self.to {
             gate.begin_step().map_err(invalid)?;
-            if self.audit {
+            // The project and its #162 replay use identical step barriers.
+            // Only the diagnostic output is optional.
+            if self.audit || self.project.is_some() {
                 let (_, planes) = gate.audited_step().map_err(invalid)?;
-                updates.push(json!({"step":step, "planes": planes.iter().map(|p| json!({
+                if self.audit {
+                    updates.push(json!({"step":step, "planes": planes.iter().map(|p| json!({
                     "shape":p.shape, "bits":p.values.iter().map(|v|v.to_bits()).collect::<Vec<_>>()
                 })).collect::<Vec<_>>()}));
+                }
             } else {
                 gate.finish_step().map_err(invalid)?;
             }
-            if self.trace && step != self.to {
+            if (self.trace || self.project.is_some()) && step != self.to {
                 gate.flush().map_err(invalid)?;
+            }
+            if self.trace && step != self.to {
                 trace.push(observe(&gate, &inputs.capture(&gate).map_err(invalid)?)?);
             }
         }
@@ -341,22 +358,35 @@ impl<'a> Request<'a> {
         if self.trace && self.from < self.to {
             trace.push(result.clone());
         }
+        let mut generation = None;
         if self.publish {
-            let checkpoint = p
-                .prepare_checkpoint(
-                    gate.contract(),
-                    clip,
-                    &gate.capture().map_err(invalid)?,
-                    bytes,
-                )
-                .map_err(storage)?;
-            p.publish_checkpoint(checkpoint).map_err(storage)?;
+            let state = gate.capture().map_err(invalid)?;
+            if let Some((plan, observe)) = self.project {
+                let frame = p
+                    .training_frame(
+                        gate.contract(),
+                        clip,
+                        state,
+                        gate.last_report().map_err(invalid)?,
+                        bytes,
+                    )
+                    .map_err(storage)?;
+                generation = Some(plan.publish(p, frame, observe)?);
+            } else {
+                let checkpoint = p
+                    .prepare_checkpoint(gate.contract(), clip, &state, bytes)
+                    .map_err(storage)?;
+                p.publish_checkpoint(checkpoint).map_err(storage)?;
+            }
         }
         let mut output = json!({"status":"ok","run":self.run,"from":self.from,"published":self.publish,"result":result,"trace":trace});
+        if let Some(id) = generation {
+            output["generation"] = json!(id);
+        }
         if self.audit {
             output["updates"] = json!(updates);
             output["pid"] = json!(std::process::id());
-            output["lineage_pinned"] = json!(self.store.is_some());
+            output["lineage_pinned"] = json!(gate.contract().binding.lineage.is_some());
         }
         Ok(output)
     }
@@ -375,7 +405,7 @@ fn report(gate: &StepBoundary<'_>, bytes: &[u8]) -> Result<Value, Error> {
     )
 }
 
-pub(super) fn run(action: &str, args: &[String]) -> Result<Value, Error> {
+pub fn run(action: &str, args: &[String]) -> Result<Value, Error> {
     let [path, run, rest @ ..] = args else {
         return Err(usage());
     };
@@ -390,20 +420,46 @@ pub(super) fn run(action: &str, args: &[String]) -> Result<Value, Error> {
     let request = Request::parse(action, run, rest)?;
     let source = block_on(Source::request(wgpu::Backends::METAL)).map_err(invalid)?;
     let gpu = Gpu::register(block_on(source.open()).map_err(invalid)?).map_err(invalid)?;
-    let result = request.train(path, &gpu);
-    gpu.handles().wait(None).map_err(invalid)?;
-    let h = gpu.asset_store().cpu_ledger().snapshot();
-    let g = gpu.ledger().snapshot();
-    let mut output = match result {
-        Ok(value) => value,
-        Err((code, message)) => {
-            json!({"status":"error","code":code,"message":message,"exit_code":1})
-        }
+    let result = {
+        let (viewer, preview) = BrushViewer::attach(&gpu).map_err(invalid)?;
+        drop(preview);
+        request.train(path, &gpu, &viewer)
     };
+    let mut output = crate::finish(&gpu, result)?;
     output["schema"] = json!(1);
     output["command"] = json!("checkpoint");
     output["action"] = json!(action);
-    output["adapter"] = json!(gpu.handles().adapter().get_info().name);
-    output["host_gpu"] = json!([h.active, h.reserved, g.active, g.reserved]);
     Ok(output)
+}
+
+pub(crate) fn train_project(
+    t: &crate::training::Training,
+    path: &Path,
+    gpu: &Gpu,
+    viewer: &BrushViewer,
+    observe: crate::Observer,
+) -> Result<Value, Error> {
+    if t.to == 0
+        || t.to < t.from
+        || (t.to == t.from && !t.preview)
+        || (!cfg!(feature = "internal-training") && t.replace.is_some())
+    {
+        return Err(usage());
+    }
+    Request {
+        project: Some((t, observe)),
+        publish: !t.preview,
+        run: t.run,
+        asset: t.asset,
+        from: t.from,
+        to: t.to,
+        seed: t.seed,
+        split: None,
+        end: t.end,
+        store: None,
+        trace: t.audit,
+        audit: t.audit,
+        replace: t.replace,
+    }
+    .train(path, gpu, viewer)
 }

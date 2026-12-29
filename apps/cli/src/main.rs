@@ -2,11 +2,11 @@
 mod project;
 use pensieve_application::headless::{Headless, Shot, ShotError};
 use pensieve_application::pipeline::{BatchConfig, read_config, run_queue};
+use pensieve_cli::checkpoint;
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
-mod checkpoint;
 
-const USAGE: &str = "project check PATH | project recover PATH --generation N | edit TRAINING_DIR --script FILE.json | run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
+const USAGE: &str = "project apply PATH ACTION.json [--interactive] | project check PATH | project recover PATH --generation N | edit TRAINING_DIR --script FILE.json | run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
 type Error = (&'static str, String);
 
 fn run(args: &[String]) -> Result<Value, Error> {
@@ -28,6 +28,33 @@ fn run(args: &[String]) -> Result<Value, Error> {
             .map_err(|e| ("edit", e.to_string()));
     }
     if command == "project" {
+        if input == "apply" {
+            let [path, file, flags @ ..] = rest else {
+                return Err(usage());
+            };
+            let interactive = match flags {
+                [] => false,
+                [flag] if flag == "--interactive" => true,
+                _ => return Err(usage()),
+            };
+            let action = pensieve_cli::Action::read(Path::new(file))?;
+            if interactive && !matches!(action, pensieve_cli::Action::Train(_)) {
+                return Err(usage());
+            }
+            let result = pensieve_cli::execute(
+                Path::new(path),
+                &action,
+                if interactive { batch } else { |_| true },
+            )?;
+            if interactive && result["status"] == "ok" && result["published"] == true {
+                eprintln!(
+                    "{}",
+                    json!({"saved":result["generation"],"pid":std::process::id()})
+                );
+                proceed();
+            }
+            return Ok(result);
+        }
         return project::run::<pensieve_project::Project>(input, rest);
     }
     if matches!(command.as_str(), "run" | "batch") {
@@ -131,4 +158,21 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+// Allow an interactive client to cancel a long write at the first physical
+// batch, and to inspect the durable receipt before ending the session.
+fn proceed() -> bool {
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "continue"
+}
+fn batch(p: pensieve_project::save_generation::Progress) -> bool {
+    if p.completed_units != 1 {
+        return true;
+    }
+    eprintln!(
+        "{}",
+        json!({"writing":p.generation,"units":p.completed_units,"pid":std::process::id()})
+    );
+    proceed()
 }

@@ -91,6 +91,13 @@ pub(super) fn root(path: &Path) -> Result<Root> {
     if path.extension().is_none_or(|ext| ext != "pensieve") {
         return Err(ProjectError::Invalid("expected a .pensieve directory"));
     }
+    container(path)
+}
+
+pub(super) fn container(path: &Path) -> Result<Root> {
+    if path.file_name().is_none() {
+        return Err(ProjectError::Overlap);
+    }
     let base = parent(path);
     let absolute = if base.as_os_str().is_empty() {
         std::env::current_dir()?
@@ -127,7 +134,7 @@ pub(super) fn root(path: &Path) -> Result<Root> {
         ancestors.push(file);
     }
     let root = Root {
-        path: absolute.join(path.file_name().expect("extension checked")),
+        path: absolute.join(path.file_name().expect("file name checked")),
         ancestors,
     };
     root.verify_ancestors()?;

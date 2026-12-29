@@ -151,6 +151,12 @@ fn check_stage(path: &Path, tree: &Tree) -> Result<()> {
         let relative = file.strip_prefix(path).unwrap();
         let leaf = name(file)?;
         let parts = relative.components().count();
+        if let Ok(tail) = relative.strip_prefix("snapshot.pensieve/training/lineage") {
+            if live || !crate::save_generation::lineage::valid(tail, item.digest.is_some()) {
+                return Err(Invalid("unknown lineage stage contents"));
+            }
+            continue;
+        }
         if let Some(valid) = crate::checkpoint::stage_entry(relative, item.digest.is_some()) {
             if live || !valid {
                 return Err(Invalid("unknown checkpoint stage contents"));

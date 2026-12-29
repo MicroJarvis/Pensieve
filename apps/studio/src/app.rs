@@ -128,6 +128,7 @@ pub(crate) struct Studio {
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     compact_scene: bool,
+    actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
     asset_panel: pensieve_ui::AssetPanel,
     assets_open: bool,
@@ -184,6 +185,7 @@ impl Studio {
             selecting: false,
             selections: Default::default(),
             compact_scene: false,
+            actions: None,
             project: std::env::args_os()
                 .skip(1)
                 .map(PathBuf::from)
@@ -293,6 +295,13 @@ impl Studio {
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Project")).clicked() {
                     self.project = Some(Default::default());
+                    ui.ctx().request_repaint();
+                }
+                if ui
+                    .add_enabled(!busy, egui::Link::new("Project actions"))
+                    .clicked()
+                {
+                    self.actions = Some(Default::default());
                     ui.ctx().request_repaint();
                 }
                 if ui.available_width() > 760. {
@@ -507,6 +516,15 @@ impl eframe::App for Studio {
             self.sampled = None;
             self.sampled_request = None;
             self.sampled_training = None;
+        }
+        if let Some(mut panel) = self.actions.take() {
+            self.suspend_selection();
+            self.controls.cancel();
+            self.viewport.suspend();
+            if panel.show(ui, self.viewer.gpu(), &self.brush, |_| true) {
+                self.actions = Some(panel);
+            }
+            return;
         }
         if let Some(mut editor) = self.editor.take() {
             self.suspend_selection();

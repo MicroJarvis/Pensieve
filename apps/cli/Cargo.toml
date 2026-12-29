@@ -8,6 +8,10 @@ publish.workspace = true
 internal-training = ["pensieve-application/internal-training"]
 
 [dependencies]
+serde.workspace = true
+pensieve-core.workspace = true
+pensieve-reconstruction = { path = "../../crates/pensieve-reconstruction" }
+tempfile = "=3.27.0"
 pensieve-project = { path = "../../crates/pensieve-project" }
 pensieve-editor = { path = "../../crates/pensieve-editor" }
 pensieve-application = { path = "../../crates/pensieve-application" }
@@ -26,7 +30,4 @@ workspace = true
 
 [dev-dependencies]
 pensieve-studio = { path = "../studio" }
-pensieve-core.workspace = true
-pensieve-reconstruction = { path = "../../crates/pensieve-reconstruction" }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
-tempfile = "=3.27.0"

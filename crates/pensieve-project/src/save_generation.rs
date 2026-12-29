@@ -1,5 +1,6 @@
 //! Freeze an immutable sibling generation, then explicitly publish its receipt.
 mod disk;
+mod lineage;
 mod publication;
 
 pub use publication::{Collection, Diagnosis, Fallback, PublishStep, Startup};
@@ -59,7 +60,8 @@ struct Job {
 }
 
 struct Frozen {
-    checkpoint: Option<crate::checkpoint::Checkpoint>,
+    lineage: Option<Arc<tempfile::TempDir>>,
+    checkpoint: Option<Arc<crate::checkpoint::Checkpoint>>,
     directory: fs::File,
     base: Arc<disk::Catalog>,
     root: PathBuf,
@@ -75,6 +77,8 @@ struct Frozen {
 /// One owner of the editor, the locked published root and the live WAL writer.
 /// The writer is independent of the read-only, rollback-mode published index.
 pub struct SaveSession {
+    lineage: Option<Arc<tempfile::TempDir>>,
+    pub(crate) checkpoint: Option<Arc<crate::checkpoint::Checkpoint>>,
     published: Project,
     directory: fs::File,
     pending: Option<Generation>,
@@ -139,6 +143,8 @@ impl Project {
         let writer = Connection::open(&db).map_err(sqlite)?;
         disk::prepare_live(&writer)?;
         Ok(SaveSession {
+            lineage: None,
+            checkpoint: None,
             base: Arc::new(disk::Catalog::pin(&self)?),
             published: self,
             directory,
@@ -257,15 +263,6 @@ impl SaveSession {
         batch: usize,
         observer: impl FnMut(Progress) -> bool + Send + 'static,
     ) -> Result<i64> {
-        self.start_with_checkpoint(batch, observer, None)
-    }
-
-    pub(crate) fn start_with_checkpoint(
-        &mut self,
-        batch: usize,
-        observer: impl FnMut(Progress) -> bool + Send + 'static,
-        checkpoint: Option<crate::checkpoint::Checkpoint>,
-    ) -> Result<i64> {
         if self.job.is_some() {
             return Err(ProjectError::Busy);
         }
@@ -305,7 +302,8 @@ impl SaveSession {
             return Err(ProjectError::Changed);
         }
         let frozen = Frozen {
-            checkpoint,
+            lineage: self.lineage.clone(),
+            checkpoint: self.checkpoint.clone(),
             directory: self.directory.try_clone()?,
             base: self.base.clone(),
             root: self.root.clone(),
@@ -352,6 +350,8 @@ impl SaveSession {
             .map_err(|_| Invalid("save worker panicked"))??;
         // Only the frozen prefix is acknowledged. A later edit can change the
         // same block or replace the same run while the disk writer is paused.
+        self.lineage = None;
+        self.checkpoint = None;
         self.assets.drain(..job.assets);
         self.runs
             .retain(|_, (revision, _)| *revision > generation.revision);

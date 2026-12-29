@@ -186,7 +186,11 @@ pub(super) fn read(p: &Project, config: &RunConfig, step: u32) -> Result<Checkpo
 }
 
 impl Checkpoint {
-    pub(crate) fn write(self, p: &Project, mut progress: impl FnMut() -> Result<()>) -> Result<()> {
+    pub(crate) fn write(
+        &self,
+        p: &Project,
+        mut progress: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let run = &self.index.identity.run;
         let root = base(p, run)?;
         if !directory(&root)? {

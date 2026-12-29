@@ -16,4 +16,5 @@ pub fn run() -> eframe::Result {
     app::launch(Default::default(), owner, std::convert::identity)
 }
 pub mod editor;
+pub mod project_actions;
 extern crate self as pensieve_studio;

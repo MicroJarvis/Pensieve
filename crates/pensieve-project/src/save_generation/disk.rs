@@ -269,6 +269,7 @@ impl Catalog {
             )?;
         }
         crate::checkpoint::pin(p, &mut records)?;
+        lineage::pin(p, &mut records)?;
         Ok(Self {
             root: p.root.to_owned(),
             assets,
@@ -447,6 +448,12 @@ impl Frozen {
         #[cfg(unix)]
         if std::os::unix::fs::MetadataExt::nlink(&db.symlink_metadata()?) != 1 {
             return Err(Invalid("shared working database"));
+        }
+        if let Some(store) = self.lineage {
+            let dest = path.join("training/lineage");
+            fs::create_dir(&dest)?;
+            storage::copy_tree(store.path(), &dest)?;
+            batches.advance()?;
         }
         if let Some(checkpoint) = self.checkpoint {
             checkpoint.write(&project, || batches.advance())?;

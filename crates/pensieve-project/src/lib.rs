@@ -113,6 +113,26 @@ impl Project {
         Self::publish_new(root, stage, metadata)
     }
 
+    /// Populate a new flat project privately. A rejected import cannot leave
+    /// an empty or partial destination that blocks a corrected retry.
+    pub fn create_populated(
+        path: &Path,
+        project_id: &str,
+        name: &str,
+        import: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        let dest = storage::destination(path)?;
+        let stage = tempfile::tempdir_in(dest.parent().unwrap())?;
+        let mut p = Self::create(stage.path().join("import.pensieve"), project_id, name)?;
+        import(&mut p)?;
+        p.require_writable()?;
+        dest.verify_ancestors()?;
+        storage::publish(&p.root, &dest, false)?;
+        storage::sync_parent(&dest)?;
+        p.root = dest;
+        Ok(p)
+    }
+
     fn publish_new(
         root: storage::Root,
         stage: tempfile::TempDir,

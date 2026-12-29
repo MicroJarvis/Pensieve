@@ -12,9 +12,12 @@ use pensieve_engine::{
     checkpoint::{Binding, Contract, ENGINE, Lineage, Path as TrainingPath, Snapshot, VERSION},
     retrain::Schedule,
 };
-use pensieve_scene::{AssetId, PointVersion, camera::ClipPlanes};
+use pensieve_scene::{
+    AssetId, AssetPoints, EditMasks, PointSnapshot, PointVersion, StablePointId, camera::ClipPlanes,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -104,9 +107,23 @@ struct Block {
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Index {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<Position>,
     identity: Identity,
     step: u32,
     blocks: [Block; 3],
+}
+
+/// Editor and published Gaussian paired with this precise training step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    pub branch: usize,
+    pub cursor: usize,
+    pub version: PointVersion,
+    pub training_step: u32,
+    pub sample: u64,
+    pub loss_bits: u32,
 }
 
 fn check_payload(
@@ -257,6 +274,7 @@ impl Project {
         let blocks = check_payload(c, step, &bytes, Some(state))?;
         Ok(Checkpoint {
             index: Index {
+                position: None,
                 identity,
                 step,
                 blocks,
@@ -316,6 +334,80 @@ impl Project {
         progress: impl FnMut(Progress) -> bool + Send + 'static,
         observe: impl FnMut(PublishStep, &Path) -> io::Result<()>,
     ) -> Result<()> {
+        self.check_publication(&checkpoint)?;
+        let (document, workflow) = match self.load_scene()? {
+            Some(ws) => (ws.document, ws.workflow),
+            None => (
+                Document::new(Scene::default(), []).map_err(Invalid)?,
+                Workflow::default(),
+            ),
+        };
+        let mut session = self.into_save_session(document, workflow)?;
+        session.checkpoint = Some(Arc::new(checkpoint));
+        session.start(1, progress)?;
+        let receipt = session.finish()?;
+        session.publish_with(&receipt, observe)
+    }
+}
+
+/// A verified optimizer payload and its one matching immutable scene asset.
+pub struct TrainingFrame {
+    checkpoint: Checkpoint,
+    points: Arc<AssetPoints>,
+    report: pensieve_engine::StepReport,
+}
+impl TrainingFrame {
+    pub fn points(&self) -> &Arc<AssetPoints> {
+        &self.points
+    }
+}
+
+impl Project {
+    pub fn training_frame(
+        &self,
+        c: &Contract,
+        clip: ClipPlanes,
+        state: Snapshot,
+        report: pensieve_engine::StepReport,
+        bytes: Vec<u8>,
+    ) -> Result<TrainingFrame> {
+        let checkpoint = self.prepare_checkpoint(c, clip, &state, bytes)?;
+        let m = state.manifest;
+        let version = PointVersion {
+            asset: AssetId(c.binding.asset),
+            topology: m.topology,
+            data: m.data,
+        };
+        let ids: Vec<_> = m.ids.into_iter().map(StablePointId).collect();
+        let points = Arc::new(
+            AssetPoints::restore(PointSnapshot {
+                version,
+                last_issued: m.last_issued,
+                parents: ids
+                    .iter()
+                    .map(|id| {
+                        if id.0 > c.initial_count {
+                            m.split_parent.map(StablePointId)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                attributes: vec![Default::default(); ids.len()],
+                masks: EditMasks::new(ids.len()).map_err(|_| Invalid("training asset"))?,
+                ids,
+                parameters: state.model,
+            })
+            .map_err(|_| Invalid("training asset"))?,
+        );
+        Ok(TrainingFrame {
+            checkpoint,
+            points,
+            report,
+        })
+    }
+
+    fn check_publication(&self, checkpoint: &Checkpoint) -> Result<()> {
         let id = &checkpoint.index.identity;
         let config = self.run(&id.run)?.config;
         let [near, far] = id.layout.clip_bits.map(f64::from_bits);
@@ -326,21 +418,115 @@ impl Project {
             return Err(Invalid("checkpoint already exists"));
         }
         if let Some(&old) = steps.first() {
-            directory::read(&self, &config, old)?
+            directory::read(self, &config, old)?
                 .index
                 .identity
                 .matches(id)?;
         }
-        let (document, workflow) = match self.load_scene()? {
-            Some(ws) => (ws.document, ws.workflow),
-            None => (
-                Document::new(Scene::default(), []).map_err(Invalid)?,
-                Workflow::default(),
-            ),
+        Ok(())
+    }
+
+    /// Compare the fixed #162 source against the selected #179 payload,
+    /// including Adam and refinement statistics. Before a scheduled replacement
+    /// the internal trainer performs ordinary fixed steps. This comparison
+    /// never authorizes restoring one contract into another trainer.
+    pub fn verify_edit_source(&self, mut source: Snapshot, clip: ClipPlanes) -> Result<()> {
+        let m = &mut source.manifest;
+        let run = m.contract.binding.run.to_string();
+        let config = self.run(&run)?.config;
+        if self.entry.is_none() || m.topology != 0 || config.parent_run.is_some() {
+            return Err(Invalid("expected published fixed source"));
+        }
+        let Checkpoint { index, bytes } = directory::read(self, &config, m.step)?;
+        let expected = index.identity.contract(&config)?;
+        if expected.path == TrainingPath::Replacement
+            && m.contract.path == TrainingPath::Internal
+            && expected.split_step.is_some_and(|s| s > m.step)
+        {
+            m.contract.path = expected.path;
+            m.contract.split_step = expected.split_step;
+        }
+        index.identity.matches(&self.identity(&m.contract, clip)?)?;
+        check_payload(&expected, m.step, &bytes, Some(&source))?;
+        Ok(())
+    }
+
+    pub fn checkpoint_position(&self, run: &str, step: u32) -> Result<Position> {
+        if self.entry.is_none() || step == 0 {
+            return Err(Invalid("unpublished checkpoint"));
+        }
+        let index = directory::read(self, &self.run(run)?.config, step)?.index;
+        let pos = index.position.ok_or(Invalid("no editor position"))?;
+        if pos.training_step != step || pos.version.asset.0 != index.identity.asset {
+            return Err(Invalid("checkpoint position"));
+        }
+        self.gaussian_asset(pos.version)?;
+        Ok(pos)
+    }
+
+    /// Queue editor, training payload and output asset for a single stamped
+    /// publication through the application save coordinator.
+    pub fn training_session(
+        self,
+        frame: TrainingFrame,
+        document: Document,
+        workflow: Workflow,
+        detached_from: Option<u32>,
+    ) -> Result<crate::save_generation::SaveSession> {
+        let TrainingFrame {
+            mut checkpoint,
+            points,
+            report,
+        } = frame;
+        self.check_publication(&checkpoint)?;
+        let version = points.version();
+        if report.step != checkpoint.index.step
+            || version.asset.0 != checkpoint.index.identity.asset
+        {
+            return Err(Invalid("checkpoint position"));
+        }
+        let id = &checkpoint.index.identity;
+        let (branch, cursor) = if let Some(step) = detached_from {
+            // Preserve the active edit branch, even when publishing a new
+            // historical parent step. No live edit can enter that training.
+            if workflow
+                .retrain
+                .as_ref()
+                .is_none_or(|r| r.baseline.source_run.to_string() != id.run)
+            {
+                return Err(Invalid("not the sealed parent"));
+            }
+            let pos = self.checkpoint_position(&id.run, step)?;
+            (pos.branch, pos.cursor)
+        } else {
+            if workflow.active_run.as_ref() != Some(&id.run) {
+                return Err(Invalid("wrong active run"));
+            }
+            (document.history().branch, document.history().cursor)
         };
+        checkpoint.index.position = Some(Position {
+            branch,
+            cursor,
+            version,
+            training_step: report.step,
+            sample: report.sample.0,
+            loss_bits: report.loss.to_bits(),
+        });
+        let prior = self
+            .gaussian_versions()?
+            .into_iter()
+            .filter(|v| v.asset == version.asset)
+            .max_by_key(|v| v.data);
         let mut session = self.into_save_session(document, workflow)?;
-        session.start_with_checkpoint(1, progress, Some(checkpoint))?;
-        let receipt = session.finish()?;
-        session.publish_with(&receipt, observe)
+        session.queue_asset(
+            points,
+            crate::AssetLineage {
+                parent_version: prior,
+                sources: vec![],
+            },
+            65536,
+        )?;
+        session.checkpoint = Some(Arc::new(checkpoint));
+        Ok(session)
     }
 }
