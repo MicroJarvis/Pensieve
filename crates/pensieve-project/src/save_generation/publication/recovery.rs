@@ -51,6 +51,7 @@ pub struct Fallback {
     pub path: PathBuf,
     root: PathBuf,
     pointer: Pointer,
+    pub(super) healthy_current: Option<Metadata>,
     entry: Option<Vec<u8>>,
     confirmed: Option<Vec<u8>>,
     identities: Vec<(u64, u64)>,
@@ -151,7 +152,16 @@ fn reason(dir: &Path, t: &Previous, error: &ProjectError) -> String {
 impl Project {
     /// Inspect without creating locks, journals, caches, stages or repairs.
     pub fn startup(path: impl AsRef<Path>) -> Result<Startup> {
-        let path = path.as_ref();
+        Self::diagnose(path.as_ref(), false, &mut None)
+    }
+
+    // An explicit user selection can also roll back a healthy current
+    // version. Bind that choice to the same evidence as a damaged current.
+    pub(super) fn diagnose(
+        path: &Path,
+        offer_previous: bool,
+        observed: &mut Option<Pointer>,
+    ) -> Result<Startup> {
         if path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -197,6 +207,7 @@ impl Project {
                 (proof, Some(format!("project.json: {e}")))
             }
         };
+        *observed = Some(p.clone());
         let dir = root.with_extension("pensieve.generations");
         let held = match directory(&dir, &root) {
             Ok(f) => f,
@@ -210,7 +221,16 @@ impl Project {
         storage::verify_lock(&root, &anchor)?;
         storage::verify_lock(&dir, &held)?;
         root.verify_ancestors()?;
+        let mut healthy_current = None;
         let why = match (entry_error, current) {
+            (None, Ok((cur, _)))
+                if offer_previous
+                    && matches!(previous, Some(Ok(_)))
+                    && (confirmed.is_none() || confirmed.as_ref() == Some(&evidence(&p)?)) =>
+            {
+                healthy_current = Some(cur.metadata);
+                "explicit rollback".to_owned()
+            }
             (None, Ok((cur, _))) => {
                 let (old, err) = match previous {
                     Some(Ok((old, _))) => (Some(old.metadata), None),
@@ -269,6 +289,7 @@ impl Project {
             path: old.root.to_owned(),
             root: root.to_owned(),
             pointer: p,
+            healthy_current,
             entry,
             confirmed,
             identities,
@@ -279,7 +300,8 @@ impl Project {
 
 impl Fallback {
     fn validate(&self) -> Result<()> {
-        if matches!(Project::startup(&self.root)?,Startup::Fallback(v) if *v==*self) {
+        let now = Project::diagnose(&self.root, self.healthy_current.is_some(), &mut None)?;
+        if matches!(now, Startup::Fallback(v) if *v == *self) {
             Ok(())
         } else {
             Err(ProjectError::Changed)
@@ -303,6 +325,8 @@ impl Fallback {
             high_water: self.pointer.current.generation,
             legacy: None,
             retired: vec![],
+            current_save: None,
+            previous_save: None,
         });
         let current = match old {
             Previous::Snapshot(t) => t.clone(),
@@ -315,6 +339,10 @@ impl Fallback {
                 }
             }
         };
+        lineage.current_save = lineage.previous_save.take();
+        lineage
+            .retired
+            .retain(|t| t.generation < current.generation);
         let mut next = Pointer {
             publication: 2,
             project_id: self.pointer.project_id.clone(),

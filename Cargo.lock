@@ -5833,6 +5833,7 @@ dependencies = [
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-io",
+ "pensieve-project",
  "pensieve-scene",
  "pensieve-studio",
  "pollster 1.0.1",
@@ -5902,6 +5903,7 @@ name = "pensieve-project"
 version = "0.1.0"
 dependencies = [
  "image",
+ "pensieve-application",
  "pensieve-editor",
  "pensieve-engine",
  "pensieve-io",
@@ -5952,6 +5954,7 @@ dependencies = [
  "pensieve-engine",
  "pensieve-gpu",
  "pensieve-io",
+ "pensieve-project",
  "pensieve-scene",
  "pensieve-ui",
  "pensieve-viewport",
