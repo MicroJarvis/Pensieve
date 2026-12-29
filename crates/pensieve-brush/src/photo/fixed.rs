@@ -53,46 +53,48 @@ impl BrushViewer {
             return Err("step beyond schedule".into());
         }
         let mut run = self.fixed_trainer(state.model, schedule)?;
-        let device = run.trainer.model.device().inner();
-        run.stats = state
-            .statistics
-            .map(|p| Tensor::from_data(plane_data(p), &device));
+        run.install_statistics(state.statistics, state.completed);
         if let Some(moments) = state.adam {
-            run.trainer.adam = Adam::upload(moments, state.completed, &run.trainer);
+            run.trainer.adam = Adam::upload(&moments, state.completed, &run.trainer);
         }
-        run.stats_step = state.completed;
         run.trainer.step = state.completed;
         Ok(run)
     }
 }
 
-fn plane_data(p: Plane) -> TensorData {
-    TensorData::new(p.values, p.shape)
-}
 impl Adam {
-    fn upload(moments: AdamState, updates: u32, trainer: &PhotoTrainer) -> Self {
+    fn upload(moments: &AdamState, updates: u32, trainer: &PhotoTrainer) -> Self {
         let device = trainer.model.device().inner();
-        let [t, c, o] = moments.first.map(plane_data);
-        let [tt, cc, oo] = moments.second.map(plane_data);
+        // Keep the original host planes available for byte verification.
+        // Stage a single plane at a time, never broadcast SH variance.
+        let data = |p: &Plane| TensorData::new(p.values.clone(), p.shape.clone());
+        let [t, c, o] = &moments.first;
+        let [tt, cc, oo] = &moments.second;
         Adam {
             updates,
             transform: Some(Moments {
-                first: Tensor::from_data(t, &device),
-                second: Tensor::from_data(tt, &device),
+                first: Tensor::from_data(data(t), &device),
+                second: Tensor::from_data(data(tt), &device),
             }),
             color: Some(Moments {
-                first: Tensor::from_data(c, &device),
-                second: Tensor::from_data(cc, &device),
+                first: Tensor::from_data(data(c), &device),
+                second: Tensor::from_data(data(cc), &device),
             }),
             opacity: Some(Moments {
-                first: Tensor::from_data(o, &device),
-                second: Tensor::from_data(oo, &device),
+                first: Tensor::from_data(data(o), &device),
+                second: Tensor::from_data(data(oo), &device),
             }),
         }
     }
 }
 
 impl FixedTrainer {
+    fn install_statistics(&mut self, planes: [Plane; 3], completed: u32) {
+        let device = self.trainer.model.device().inner();
+        self.stats = planes.map(|p| Tensor::from_data(TensorData::new(p.values, p.shape), &device));
+        self.stats_step = completed;
+    }
+
     pub fn completed(&self) -> u32 {
         self.trainer.step
     }

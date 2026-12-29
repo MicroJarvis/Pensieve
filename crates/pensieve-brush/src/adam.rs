@@ -146,7 +146,15 @@ pub(crate) fn checked<const D: usize>(
 }
 
 pub(crate) fn snapshot(splats: &Splats) -> Result<PackedGaussians, StepError> {
-    let [n, k, _] = splats.sh_coeffs.val().dims();
+    let [n, k, channels] = splats.sh_coeffs.val().dims();
+    // PackedGaussians checks element counts. Check the actual axes as well
+    // before flattening, including on Photo which has no FixedTrainer guard.
+    if channels != 3
+        || splats.transforms.val().dims() != [n, 10]
+        || splats.raw_opacities.val().dims() != [n]
+    {
+        return Err(StepError::InvalidModel);
+    }
     let error = StepError::NonFiniteParameter;
     PackedGaussians::from_parts(
         n,
