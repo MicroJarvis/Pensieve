@@ -1,6 +1,8 @@
 //! Owned, row-major FP32 parameters for a single model revision.
 //! No normalization, activation or conversion is applied to stored values.
 
+use std::sync::Arc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
     UnsupportedShCount(usize),
@@ -23,13 +25,14 @@ pub struct Gaussian<'a> {
     pub opacity_logit: f32,
 }
 
-/// Three contiguous buffers. Empty models retain their SH count.
+/// Three contiguous buffers. Immutable source snapshots share their backing
+/// allocations. Detach only the fields actually edited by a writer.
 #[derive(Debug, Clone)]
 pub struct PackedGaussians {
     k: usize,
-    transforms: Vec<f32>,
-    sh: Vec<f32>,
-    opacity_logits: Vec<f32>,
+    transforms: Arc<Vec<f32>>,
+    sh: Arc<Vec<f32>>,
+    opacity_logits: Arc<Vec<f32>>,
 }
 
 impl PackedGaussians {
@@ -58,9 +61,9 @@ impl PackedGaussians {
         }
         Ok(Self {
             k,
-            transforms,
-            sh,
-            opacity_logits,
+            transforms: Arc::new(transforms),
+            sh: Arc::new(sh),
+            opacity_logits: Arc::new(opacity_logits),
         })
     }
 
@@ -82,7 +85,7 @@ impl PackedGaussians {
     }
 
     pub fn transforms_mut(&mut self) -> &mut [f32] {
-        &mut self.transforms
+        Arc::make_mut(&mut self.transforms).as_mut_slice()
     }
 
     /// `[N, K, 3]`, RGB innermost.
@@ -92,7 +95,7 @@ impl PackedGaussians {
 
     /// Mutable `[N, K, 3]` storage on an exclusively owned model.
     pub fn sh_mut(&mut self) -> &mut [f32] {
-        &mut self.sh
+        Arc::make_mut(&mut self.sh).as_mut_slice()
     }
 
     /// `[N]`, before sigmoid.
@@ -102,7 +105,7 @@ impl PackedGaussians {
 
     /// Mutable raw logits on an exclusively owned model.
     pub fn opacity_logits_mut(&mut self) -> &mut [f32] {
-        &mut self.opacity_logits
+        Arc::make_mut(&mut self.opacity_logits).as_mut_slice()
     }
 
     pub fn point(&self, index: usize) -> Option<Gaussian<'_>> {
@@ -140,9 +143,9 @@ impl PackedGaussians {
         };
         Ok(Self {
             k: self.k,
-            transforms: gather(&self.transforms, 10)?,
-            sh: gather(&self.sh, self.k * 3)?,
-            opacity_logits: gather(&self.opacity_logits, 1)?,
+            transforms: Arc::new(gather(&self.transforms, 10)?),
+            sh: Arc::new(gather(&self.sh, self.k * 3)?),
+            opacity_logits: Arc::new(gather(&self.opacity_logits, 1)?),
         })
     }
 
@@ -157,11 +160,12 @@ impl PackedGaussians {
         self.check_index(a)?;
         self.check_index(b)?;
         for (buffer, width) in [(&mut self.transforms, 10), (&mut self.sh, self.k * 3)] {
+            let buffer = Arc::make_mut(buffer);
             for j in 0..width {
                 buffer.swap(a * width + j, b * width + j);
             }
         }
-        self.opacity_logits.swap(a, b);
+        Arc::make_mut(&mut self.opacity_logits).swap(a, b);
         Ok(())
     }
 
@@ -175,24 +179,50 @@ impl PackedGaussians {
             (&mut self.sh, &other.sh),
             (&mut self.opacity_logits, &other.opacity_logits),
         ] {
-            dst.try_reserve(src.len())
+            Arc::make_mut(dst)
+                .try_reserve(src.len())
                 .map_err(|_| LayoutError::AllocationFailed)?;
         }
-        self.transforms.extend_from_slice(&other.transforms);
-        self.sh.extend_from_slice(&other.sh);
-        self.opacity_logits.extend_from_slice(&other.opacity_logits);
+        Arc::make_mut(&mut self.transforms).extend_from_slice(&other.transforms);
+        Arc::make_mut(&mut self.sh).extend_from_slice(&other.sh);
+        Arc::make_mut(&mut self.opacity_logits).extend_from_slice(&other.opacity_logits);
         Ok(())
     }
 
     /// Return transforms, SH and opacity logits in storage order.
     pub fn into_parts(self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        (self.transforms, self.sh, self.opacity_logits)
+        (
+            Arc::unwrap_or_clone(self.transforms),
+            Arc::unwrap_or_clone(self.sh),
+            Arc::unwrap_or_clone(self.opacity_logits),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{LayoutError::*, PackedGaussians};
+
+    #[test]
+    fn snapshots_share_until_written() {
+        let original =
+            PackedGaussians::from_parts(1, 1, vec![1.; 10], vec![2.; 3], vec![3.]).unwrap();
+        let mut edit = original.clone();
+        assert_eq!(edit.transforms().as_ptr(), original.transforms().as_ptr());
+        edit.transforms_mut()[0] = 4.;
+        assert_ne!(edit.transforms().as_ptr(), original.transforms().as_ptr());
+        assert_eq!(edit.sh().as_ptr(), original.sh().as_ptr());
+        assert_eq!(
+            edit.opacity_logits().as_ptr(),
+            original.opacity_logits().as_ptr()
+        );
+        edit.append(&original).unwrap();
+        edit.swap(0, 1).unwrap();
+        edit.opacity_logits_mut()[0] = 5.;
+        edit.sh_mut()[1] = 6.;
+        assert_eq!(edit.transforms()[10], 4.);
+        assert_eq!(original.into_parts(), (vec![1.; 10], vec![2.; 3], vec![3.]));
+    }
 
     #[test]
     fn row_edits_reject_invalid_sources_before_writing() {

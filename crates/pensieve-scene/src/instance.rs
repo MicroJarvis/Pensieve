@@ -22,6 +22,11 @@ impl LocalTransform {
         matrix.is_finite().then_some(Self(matrix))
     }
 
+    pub fn with_position(mut self, position: [f32; 3]) -> Option<Self> {
+        self.0.w_axis = Vec3::from_array(position).extend(1.);
+        self.0.is_finite().then_some(self)
+    }
+
     pub fn matrix(self) -> Mat4 {
         self.0
     }

@@ -1,0 +1,322 @@
+//! Every publication gets a fresh asset namespace. Lineage is retained as
+//! metadata after eviction. Never resolve an ID against a recycled upload.
+use super::*;
+use crate::{
+    delivery::{self, Error},
+    loading::Load,
+};
+use pensieve_brush::{BrushPly, BrushViewer};
+use pensieve_gpu::HostPoints;
+use pensieve_scene::{LocalTransform, modifiers::ModifierEvaluator};
+use std::{path::PathBuf, sync::Weak, time::Duration};
+
+#[derive(Debug)]
+pub enum Origin {
+    Import,
+    Reimport(PathBuf),
+    Bake { lineage_sha256: String },
+}
+
+pub struct Version {
+    pub version: PointVersion,
+    pub parent_version: Option<PointVersion>,
+    pub origin: Origin,
+    host: Weak<HostPoints>,
+}
+
+impl Version {
+    pub(super) fn new(
+        gpu: &Gpu,
+        version: PointVersion,
+        parent_version: Option<PointVersion>,
+        origin: Origin,
+    ) -> Result<Self, AssetError> {
+        let host = gpu
+            .asset_store()
+            .get(version.asset)
+            .filter(|h| h.points().version() == version)
+            .ok_or(AssetError::Missing(version.asset))?;
+        Ok(Self {
+            version,
+            parent_version,
+            origin,
+            host: Arc::downgrade(&host),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub node: SceneNodeId,
+    pub expected: PointVersion,
+    generation: u64,
+}
+
+impl Viewer {
+    pub fn versions(&self) -> &BTreeMap<AssetId, Version> {
+        &self.versions
+    }
+
+    pub(super) fn advance(&self) -> Result<u64, AssetError> {
+        self.next_node
+            .checked_add(1)
+            .ok_or_else(|| AssetError::Upload("node IDs exhausted".into()))
+    }
+
+    pub fn resolve(&self, version: PointVersion) -> Result<Arc<HostPoints>, AssetError> {
+        let id = version.asset;
+        self.gpu
+            .asset_store()
+            .get(id)
+            .filter(|h| {
+                self.versions.get(&id).is_some_and(|v| {
+                    v.version == version && std::ptr::eq(v.host.as_ptr(), Arc::as_ptr(h))
+                })
+            })
+            .ok_or(AssetError::Missing(id))
+    }
+
+    pub fn target(&self, node: SceneNodeId) -> Result<Target, AssetError> {
+        let NodeKind::Instance(asset) = self.node(node)?.kind else {
+            return Err(GraphError::ExpectedInstance(node).into());
+        };
+        let expected = self
+            .versions
+            .get(&asset)
+            .ok_or(AssetError::Missing(asset))?
+            .version;
+        self.resolve(expected)?;
+        Ok(Target {
+            node,
+            expected,
+            generation: self.replacements.get(&node).copied().unwrap_or(0),
+        })
+    }
+
+    fn validate(&self, target: Target) -> Result<SceneId, AssetError> {
+        if self.target(target.node)? != target {
+            return Err(GraphError::StaleInstance(target.node).into());
+        }
+        Ok(self.active.unwrap())
+    }
+
+    pub fn instantiate(
+        &mut self,
+        version: PointVersion,
+        parent: SceneNodeId,
+    ) -> Result<SceneNodeId, AssetError> {
+        self.resolve(version)?;
+        let scene = self.active.unwrap();
+        let id = SceneNodeId(self.next_node);
+        let next = self.advance()?;
+        let name = self.project().unwrap().assets()[&version.asset]
+            .name
+            .clone();
+        self.edit()?.add_node(
+            scene,
+            id,
+            SceneNode {
+                name,
+                kind: NodeKind::Instance(version.asset),
+                parent: Some(parent),
+            },
+        )?;
+        self.next_node = next;
+        self.select(id)?;
+        Ok(id)
+    }
+
+    fn editable_node(&self, id: SceneNodeId) -> Result<SceneId, AssetError> {
+        self.node(id)?;
+        if matches!(id, ROOT | IMPORTS) {
+            return Err(AssetError::Upload("system group is fixed".into()));
+        }
+        Ok(self.active.unwrap())
+    }
+
+    pub fn reparent(&mut self, id: SceneNodeId, parent: SceneNodeId) -> Result<(), AssetError> {
+        let scene = self.editable_node(id)?;
+        self.edit()?.reparent(scene, id, parent)
+    }
+
+    pub fn remove(&mut self, id: SceneNodeId) -> Result<(), AssetError> {
+        let scene = self.editable_node(id)?;
+        let old = self.edit()?.remove_node(scene, id)?;
+        self.replacements.remove(&id);
+        self.hidden_groups.remove(&id);
+        if self.preview == Some(id) {
+            self.preview = self
+                .project()
+                .unwrap()
+                .nodes()
+                .iter()
+                .find_map(|(&id, n)| matches!(n.kind, NodeKind::Instance(_)).then_some(id));
+        }
+        if self.selected == Some(id) {
+            self.selected = self.preview.or(old.parent);
+        }
+        Ok(())
+    }
+
+    pub fn set_transform(
+        &mut self,
+        target: Target,
+        transform: pensieve_scene::modifiers::Transform,
+    ) -> Result<(), AssetError> {
+        let scene = self.validate(target)?;
+        transform
+            .validate()
+            .map_err(|e| AssetError::Upload(e.to_string()))?;
+        let mut state = *self.gpu.scene(scene)?.instance(target.node)?;
+        state.local = LocalTransform::from_trs(
+            transform.translation,
+            transform.rotation_xyzw,
+            transform.scale,
+        )
+        .ok_or_else(|| AssetError::Upload("invalid transform".into()))?;
+        self.edit()?.set_instance(scene, target.node, state)
+    }
+
+    pub fn set_position(&mut self, target: Target, position: [f32; 3]) -> Result<(), AssetError> {
+        let scene = self.validate(target)?;
+        if !position.iter().all(|x| x.abs() <= 1e6) {
+            return Err(AssetError::Upload(
+                "position must be finite and within ±1000000".into(),
+            ));
+        }
+        let mut state = *self.gpu.scene(scene)?.instance(target.node)?;
+        state.local = state
+            .local
+            .with_position(position)
+            .ok_or_else(|| AssetError::Upload("invalid position".into()))?;
+        self.edit()?.set_instance(scene, target.node, state)
+    }
+
+    pub fn replace(&mut self, target: Target, version: PointVersion) -> Result<(), AssetError> {
+        let scene = self.validate(target)?;
+        self.resolve(version)?;
+        if target.expected == version {
+            return Err(AssetError::Duplicate(version.asset));
+        }
+        let name = self.gpu.scene(scene)?.assets()[&version.asset].name.clone();
+        self.redirect(scene, target, version.asset, name)
+    }
+
+    // Reject stale work even after the same node cycles from A to B and back.
+    fn redirect(
+        &mut self,
+        scene: SceneId,
+        target: Target,
+        id: AssetId,
+        name: String,
+    ) -> Result<(), AssetError> {
+        let next = target
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| AssetError::Upload("reference generation exhausted".into()))?;
+        self.edit()?
+            .replace_instance(scene, target.node, target.expected.asset, id, name)?;
+        self.replacements.insert(target.node, next);
+        Ok(())
+    }
+
+    fn prepare(&mut self, target: Target, id: AssetId) -> Result<(), AssetError> {
+        self.validate(target)?;
+        if self.versions.contains_key(&id) || self.gpu.asset_status(id).is_ok() {
+            return Err(AssetError::Duplicate(id));
+        }
+        self.edit()?;
+        Ok(())
+    }
+
+    // No fallible work after the scene edge commits. On rejection the new
+    // publication belongs to this operation alone and can be discarded.
+    fn install(
+        &mut self,
+        target: Target,
+        version: PointVersion,
+        origin: Origin,
+    ) -> Result<PointVersion, Error> {
+        let commit = || -> Result<(), AssetError> {
+            let scene = self.validate(target)?;
+            let record = Version::new(self.gpu(), version, Some(target.expected), origin)?;
+            let name = self.gpu.scene(scene)?.assets()[&target.expected.asset]
+                .name
+                .clone();
+            self.redirect(scene, target, version.asset, name)?;
+            self.versions.insert(version.asset, record);
+            Ok(())
+        };
+        if let Err(e) = commit() {
+            self.gpu.release_asset(version.asset)?;
+            return Err(e.into());
+        }
+        Ok(version)
+    }
+
+    pub fn reimport(
+        &mut self,
+        brush: &BrushViewer,
+        target: Target,
+        id: AssetId,
+        path: PathBuf,
+    ) -> Result<PointVersion, Error> {
+        self.prepare(target, id)?;
+        let store = brush.assets(self.gpu());
+        let load = if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("sog"))
+        {
+            Load::start_sog(store, id, path.clone(), Duration::ZERO)?
+        } else {
+            Load::start(store, id, path.clone(), BrushPly, Duration::ZERO)?
+        };
+        self.install(target, load.wait()?, Origin::Reimport(path))
+    }
+
+    /// Use the same validated gather, mapping and sealed payload as delivery.
+    /// The instance transform stays on the node and is never applied twice.
+    pub fn bake(
+        &mut self,
+        brush: &BrushViewer,
+        target: Target,
+        id: AssetId,
+        mut stack: ModifierEvaluator,
+    ) -> Result<PointVersion, Error> {
+        self.prepare(target, id)?;
+        let host = self.resolve(target.expected)?;
+        let points = host.points();
+        let evaluated = stack.evaluate(points)?;
+        let stage = tempfile::tempdir()?;
+        let path = stage.path().join("bake");
+        let meta = delivery::deliver(
+            points,
+            &stack,
+            &evaluated,
+            delivery::Format::Bake { asset: id.0 },
+            &path,
+            &Default::default(),
+        )?;
+        let (baked, reopened) = delivery::reopen(&path, id)?;
+        if reopened != meta {
+            return Err("bake changed".into());
+        }
+        let p = baked.parameters();
+        let mut upload = brush
+            .assets(self.gpu())
+            .begin(id, p.len(), p.sh_count(), p.len())?;
+        upload.write(p, || {})?;
+        let version = upload.finish()?.publish()?;
+        self.install(
+            target,
+            version,
+            Origin::Bake {
+                lineage_sha256: meta.lineage_sha256,
+            },
+        )
+    }
+
+    pub fn collect(&mut self) -> Result<usize, AssetError> {
+        Ok(self.edit()?.collect_assets())
+    }
+}

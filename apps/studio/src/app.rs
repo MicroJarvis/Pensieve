@@ -128,6 +128,8 @@ pub(crate) struct Studio {
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     compact_scene: bool,
+    asset_panel: pensieve_ui::AssetPanel,
+    assets_open: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
     photos: Option<photos::Workspace>,
     pub(crate) result: Option<pensieve_application::pipeline::Report>,
@@ -181,6 +183,8 @@ impl Studio {
             selecting: false,
             selections: Default::default(),
             compact_scene: false,
+            asset_panel: Default::default(),
+            assets_open: false,
             inspection: None,
             photos: None,
             result: None,
@@ -250,6 +254,9 @@ impl Studio {
                 } else {
                     format!("Loading {file}")
                 }),
+                Some(Ok(v)) if self.viewer.versions().contains_key(&v.asset) => {
+                    Ok(format!("Loaded asset {}", v.asset.0))
+                }
                 Some(Ok(v)) => self
                     .viewer
                     .import(*v, file.to_string())
@@ -275,7 +282,10 @@ impl Studio {
             ),
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
-                if ui.available_width() > 580. {
+                if self.viewer.project().is_some() {
+                    ui.toggle_value(&mut self.assets_open, "Assets");
+                }
+                if ui.available_width() > 680. {
                     ui.label("Drop a 3DGS PLY, SOG, photo folder, or video");
                 }
                 if ui
@@ -544,6 +554,26 @@ impl eframe::App for Studio {
             return;
         }
         self.import_ui(ui);
+        if self.assets_open {
+            egui::Window::new("Scene assets")
+                .default_pos(egui::pos2(252., 90.))
+                .default_height(640.)
+                .open(&mut self.assets_open)
+                .vscroll(true)
+                .show(ui.ctx(), |ui| {
+                    self.asset_panel
+                        .show(ui, &mut self.viewer, &self.brush, &mut self.next);
+                });
+        }
+        self.selections.retain(|id, _| {
+            self.viewer
+                .gpu()
+                .asset_status(*id)
+                .is_ok_and(|s| s.references > 0)
+        });
+        if let Err(e) = self.viewer.collect() {
+            self.error = Some(e.to_string());
+        }
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
             let compact = ui.available_width() < 720.;
             ui.horizontal(|ui| {
@@ -691,6 +721,9 @@ impl eframe::App for Studio {
             }
             (rect, image, Some(frame))
         } else {
+            self.viewport.suspend();
+            self.controls.cancel();
+            self.active = None;
             (
                 ui.image((self.image, egui::vec2(60., 100.))).rect,
                 self.image,

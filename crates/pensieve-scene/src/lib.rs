@@ -104,6 +104,7 @@ pub enum GraphError {
     ExpectedGroup(SceneNodeId),
     ExpectedCamera(SceneNodeId),
     ExpectedInstance(SceneNodeId),
+    StaleInstance(SceneNodeId),
     SelfParent(SceneNodeId),
     Cycle {
         node: SceneNodeId,
@@ -304,6 +305,23 @@ impl Project {
             self.instances.insert(id, InstanceState::default());
         }
         self.nodes.insert(id, node);
+        Ok(())
+    }
+
+    /// A replacement changes one edge only. Keep the node's name, parent and overrides.
+    pub fn replace_instance(
+        &mut self,
+        id: SceneNodeId,
+        expected: AssetId,
+        asset: AssetId,
+        name: String,
+    ) -> Result<(), GraphError> {
+        self.instance(id)?;
+        if self.require_node(id)?.kind != NodeKind::Instance(expected) {
+            return Err(GraphError::StaleInstance(id));
+        }
+        self.assets.entry(asset).or_insert(Asset { name });
+        self.nodes.get_mut(&id).unwrap().kind = NodeKind::Instance(asset);
         Ok(())
     }
 
