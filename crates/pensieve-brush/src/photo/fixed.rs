@@ -12,6 +12,7 @@ pub struct FixedTrainer {
     trainer: PhotoTrainer,
     schedule: Schedule,
     stats: [Tensor<1>; 3],
+    stats_step: u32,
     _statistics: Allocation,
 }
 
@@ -37,6 +38,7 @@ impl BrushViewer {
             trainer,
             schedule,
             stats,
+            stats_step: 0,
             _statistics: reservation.commit(),
         })
     }
@@ -62,6 +64,7 @@ impl BrushViewer {
             let [t, c, o] = moments.first.map(data);
             let [tt, cc, oo] = moments.second.map(data);
             run.trainer.adam = Adam {
+                updates: state.completed,
                 transform: Some(Moments {
                     first: Tensor::from_data(t, &device),
                     second: Tensor::from_data(tt, &device),
@@ -76,6 +79,7 @@ impl BrushViewer {
                 }),
             };
         }
+        run.stats_step = state.completed;
         run.trainer.step = state.completed;
         Ok(run)
     }
@@ -100,7 +104,9 @@ impl FixedTrainer {
         let [n, k, channels] = t.model.sh_coeffs.val().dims();
         let transforms = [n, 10];
         let opacity = [n];
-        if channels != 3
+        if self.stats_step != t.step
+            || t.adam.updates != t.step
+            || channels != 3
             || t.model.transforms.val().dims() != transforms
             || t.model.raw_opacities.val().dims() != opacity
             || self.stats.iter().any(|p| p.dims() != opacity)
@@ -127,14 +133,7 @@ impl FixedTrainer {
     pub fn checkpoint(&self) -> Result<Checkpoint, StepError> {
         self.validate_layout()?;
         let t = &self.trainer;
-        let adam = match (&t.adam.transform, &t.adam.color, &t.adam.opacity) {
-            (None, None, None) => None,
-            (Some(a), Some(b), Some(c)) => Some(AdamState {
-                first: [read(&a.first)?, read(&b.first)?, read(&c.first)?],
-                second: [read(&a.second)?, read(&b.second)?, read(&c.second)?],
-            }),
-            _ => return Err(StepError::InvalidModel),
-        };
+        let adam = t.adam.readback()?;
         let [w, v, r] = &self.stats;
         let state = Checkpoint {
             completed: t.step,
@@ -251,6 +250,7 @@ impl FixedTrainer {
         ];
         self.trainer.model = model;
         self.trainer.adam = adam;
+        self.stats_step = step;
         self.trainer.step = step;
         Ok(StepReport {
             step,
@@ -352,3 +352,20 @@ fn rgb_loss(
     }
     Ok(diff.mean())
 }
+
+impl Adam {
+    fn readback(&self) -> Result<Option<AdamState>, StepError> {
+        let state = match (&self.transform, &self.color, &self.opacity) {
+            (None, None, None) => None,
+            (Some(a), Some(b), Some(c)) => Some(AdamState {
+                first: [read(&a.first)?, read(&b.first)?, read(&c.first)?],
+                second: [read(&a.second)?, read(&b.second)?, read(&c.second)?],
+            }),
+            _ => return Err(StepError::InvalidModel),
+        };
+        Ok(state)
+    }
+}
+
+mod boundary;
+pub use boundary::StepBoundary;

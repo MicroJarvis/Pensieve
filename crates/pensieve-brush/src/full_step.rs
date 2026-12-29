@@ -24,7 +24,7 @@ use pensieve_scene::{AssetId, AssetPoints, EditMasks, camera::Camera};
 use pollster::block_on;
 
 use crate::adam::{self, checked, snapshot};
-mod refinement;
+pub(crate) mod refinement;
 pub use refinement::RefineError;
 pub(crate) mod synthetic;
 #[cfg(test)]

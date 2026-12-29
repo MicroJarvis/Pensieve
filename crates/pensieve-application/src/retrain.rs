@@ -412,6 +412,37 @@ impl<'a> Run<'a> {
     pub fn record(&self) -> &Record {
         &self.record
     }
+    /// Opt in at the start of a run. The dataset owner supplies its immutable
+    /// input digest. Resolve the branch exclusively from the verified store.
+    pub fn step_boundary<'b>(
+        &'b mut self,
+        dataset: [u8; 32],
+        stream: &'b mut crate::dataset::Prefetch,
+    ) -> Result<pensieve_brush::StepBoundary<'b>, Error> {
+        use pensieve_engine::checkpoint::{Binding, Lineage};
+        self.validated_path()?;
+        let run = self.record.run;
+        let lineage = if self.record.lineage.is_some() {
+            let seal = self.store.verify_baseline(TrainingRunId(run))?;
+            Some(Lineage {
+                source_run: seal.source_run,
+                source_step: seal.step,
+                record: Sha256::digest(serde_json::to_vec(&self.record)?).into(),
+            })
+        } else {
+            None
+        };
+        let binding = Binding {
+            dataset,
+            run,
+            asset: self.record.asset,
+            lineage,
+        };
+        self.trainer
+            .step_boundary(self.store.gpu, binding, stream)
+            .map_err(|e| format!("step boundary: {e:?}").into())
+    }
+
     pub fn trainer(&self) -> &FixedTrainer {
         &self.trainer
     }

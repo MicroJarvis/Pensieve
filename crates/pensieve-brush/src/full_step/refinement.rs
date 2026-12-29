@@ -159,55 +159,65 @@ impl SyntheticDevice<'_> {
         batch: &dyn HostBatch<Camera>,
         order: &[usize],
     ) -> Result<Refinement, RefineError> {
-        let (mut trainer, mut model, mut points) = self.prepare_refine(asset, sample, batch)?;
-        let before = observed(&points, &model)?;
-        tag(&mut model)?;
-        let (model, stats) = block_on(trainer.refine(1, model));
-        let (mut model, sources) = untag(model, before.ids.len())?;
-        let kept_count = before
-            .ids
-            .len()
-            .checked_sub(stats.num_pruned as usize)
-            .ok_or(RefineError::Trace)?;
-        if sources.len() != stats.total_splats as usize
-            || sources.len() != kept_count + stats.num_added as usize
-        {
-            return Err(RefineError::Trace);
-        }
-        let (kept, parents) = sources.split_at(kept_count);
-        let intermediate = snapshot(&model)?;
-        // Stage identity changes on this private asset. No intermediate
-        // version is published, and no ID is inferred from parameter values.
-        points.compact(points.version(), kept)?;
-        let range = |rows: std::ops::Range<usize>| {
-            intermediate
-                .gather(&rows.collect::<Vec<_>>())
-                .map_err(|_| StepError::InvalidModel)
-        };
-        points.replace_parameters(points.version(), range(0..kept_count)?)?;
-        points.append(points.version(), &range(kept_count..sources.len())?)?;
-
-        // Mark the *slots* again. Parent and child now have distinct tags,
-        // even if their final positions or coefficients happen to coincide.
-        tag(&mut model)?;
-        let (model, actual) = untag(permute(model, order)?, sources.len())?;
-        if actual != order {
-            return Err(RefineError::Trace);
-        }
-        points.permute(points.version(), order)?;
-        let after = observed(&points, &model)?;
-        Refinement::capture(
-            before,
-            Operation {
-                kept,
-                parents,
-                parameters: &intermediate,
-                order: &actual,
-            },
-            after,
-        )
-        .map_err(RefineError::Event)
+        let (trainer, model, points) = self.prepare_refine(asset, sample, batch)?;
+        trace(trainer, model, points, 1, order)
     }
+}
+
+pub(crate) fn trace(
+    mut trainer: SplatTrainer,
+    mut model: Splats,
+    mut points: AssetPoints,
+    step: u32,
+    order: &[usize],
+) -> Result<Refinement, RefineError> {
+    let before = observed(&points, &model)?;
+    tag(&mut model)?;
+    let (model, stats) = block_on(trainer.refine(step, model));
+    let (mut model, sources) = untag(model, before.ids.len())?;
+    let kept_count = before
+        .ids
+        .len()
+        .checked_sub(stats.num_pruned as usize)
+        .ok_or(RefineError::Trace)?;
+    if sources.len() != stats.total_splats as usize
+        || sources.len() != kept_count + stats.num_added as usize
+    {
+        return Err(RefineError::Trace);
+    }
+    let (kept, parents) = sources.split_at(kept_count);
+    let intermediate = snapshot(&model)?;
+    // Stage identity changes on this private asset. No intermediate
+    // version is published, and no ID is inferred from parameter values.
+    points.compact(points.version(), kept)?;
+    let range = |rows: std::ops::Range<usize>| {
+        intermediate
+            .gather(&rows.collect::<Vec<_>>())
+            .map_err(|_| StepError::InvalidModel)
+    };
+    points.replace_parameters(points.version(), range(0..kept_count)?)?;
+    points.append(points.version(), &range(kept_count..sources.len())?)?;
+
+    // Mark the *slots* again. Parent and child now have distinct tags,
+    // even if their final positions or coefficients happen to coincide.
+    tag(&mut model)?;
+    let (model, actual) = untag(permute(model, order)?, sources.len())?;
+    if actual != order {
+        return Err(RefineError::Trace);
+    }
+    points.permute(points.version(), order)?;
+    let after = observed(&points, &model)?;
+    Refinement::capture(
+        before,
+        Operation {
+            kept,
+            parents,
+            parameters: &intermediate,
+            order: &actual,
+        },
+        after,
+    )
+    .map_err(RefineError::Event)
 }
 
 #[cfg(test)]
