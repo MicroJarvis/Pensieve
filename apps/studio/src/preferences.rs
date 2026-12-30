@@ -46,6 +46,33 @@ pub struct PreferenceLoad {
 
 impl UiPreferences {
     pub fn load(path: &Path) -> PreferenceLoad {
+        let preflight = match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Missing),
+                };
+            }
+            Err(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+        };
+        if preflight.len() > MAX_PREFERENCE_BYTES {
+            return PreferenceLoad {
+                preferences: Self::default(),
+                issue: Some(PreferenceIssue::Invalid),
+            };
+        }
         let mut file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -287,5 +314,32 @@ mod tests {
         let loaded = UiPreferences::load(&directory);
         assert_eq!(loaded.preferences, UiPreferences::default());
         assert_eq!(loaded.issue, Some(PreferenceIssue::Unreadable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_preferences_fall_back_before_open() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("preferences.fifo");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _cleanup = Cleanup(fifo.clone());
+        let started = std::time::Instant::now();
+        let loaded = UiPreferences::load(&fifo);
+        assert_eq!(loaded.preferences, UiPreferences::default());
+        assert_eq!(loaded.issue, Some(PreferenceIssue::Unreadable));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

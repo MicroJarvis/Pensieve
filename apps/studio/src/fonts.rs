@@ -251,6 +251,19 @@ fn read_trusted_bounded(root: &Path, path: &Path) -> Result<Vec<u8>, FontIssue> 
     if !canonical_path.starts_with(&canonical_root) {
         return Err(FontIssue::UntrustedPath);
     }
+    let preflight = fs::metadata(&canonical_path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            FontIssue::Missing
+        } else {
+            FontIssue::ReadFailed
+        }
+    })?;
+    if !preflight.is_file() {
+        return Err(FontIssue::NotRegularFile);
+    }
+    if preflight.len() > MAX_FONT_BYTES {
+        return Err(FontIssue::TooLarge);
+    }
     let mut file = File::open(&canonical_path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             FontIssue::Missing
@@ -564,5 +577,33 @@ mod tests {
         );
         assert!(FontRef::from_index(TTC_BYTES, 99).is_err());
         assert!(FontRef::from_index(TTC_BYTES, u32::MAX).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_font_candidate_is_rejected_before_open() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("font.fifo");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _cleanup = Cleanup(fifo.clone());
+        let started = std::time::Instant::now();
+        assert_eq!(
+            read_trusted_bounded(dir.path(), &fifo),
+            Err(FontIssue::NotRegularFile)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }
