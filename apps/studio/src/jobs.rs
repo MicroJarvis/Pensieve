@@ -28,6 +28,10 @@ impl Tasks {
         self.panel.covered()
     }
 
+    pub(super) fn floating_rect(&self) -> Option<egui::Rect> {
+        self.panel.floating_rect()
+    }
+
     pub(super) fn badge(&mut self, ui: &mut Ui, chrome: &mut Chrome, loaded: bool) {
         if self.panel.badge(ui, &self.queue) {
             if loaded {
@@ -43,6 +47,25 @@ impl Tasks {
 
     pub(super) fn dialog(&mut self, ui: &Ui) {
         self.panel.dialog(ui.ctx(), &self.queue);
+    }
+
+    pub(super) fn floating(
+        &mut self,
+        ctx: &egui::Context,
+        load: Option<&Load>,
+        language: &mut pensieve_ui::i18n::Language,
+    ) {
+        let Some(action) = self
+            .panel
+            .floating(ctx, &self.queue, Instant::now(), language)
+        else {
+            return;
+        };
+        if let Action::Cancel(id) = action
+            && self.import == Some(id)
+        {
+            self.queue.cancel(id, || load.is_some_and(Load::cancel));
+        }
     }
 
     fn fail(&mut self, id: Id, error: Diagnostic) {
@@ -115,6 +138,10 @@ impl Tasks {
 }
 
 impl Studio {
+    pub(crate) fn floating_rect(&self) -> Option<egui::Rect> {
+        self.shell.jobs.floating_rect()
+    }
+
     pub(super) fn job_frame(&mut self, ui: &mut Ui) {
         self.input.as_mut().unwrap().load_focused = false;
         let (busy, report) = self.imports(ui);
@@ -168,11 +195,19 @@ impl Studio {
                 self.shell.busy = true;
             }
         }
+        self.shell
+            .jobs
+            .floating(ui.ctx(), self.load.as_ref(), &mut self.preferences.language);
     }
 
     pub(super) fn job_cards(&mut self, ui: &mut Ui) {
         let tasks = &mut self.shell.jobs;
-        match tasks.panel.show(ui, &mut tasks.queue, Instant::now()) {
+        match tasks.panel.show_with_language(
+            ui,
+            &mut tasks.queue,
+            Instant::now(),
+            self.preferences.language,
+        ) {
             Some(Action::Cancel(id)) if tasks.import == Some(id) => {
                 tasks
                     .queue

@@ -14,7 +14,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[path = "existing.rs"]
 mod existing;
@@ -44,6 +47,38 @@ fn preview_hover(paths: Vec<PathBuf>) -> Option<intent::DropPreview> {
 
 fn drop_blocked_state(blockers: [bool; 8]) -> bool {
     blockers.into_iter().any(|blocked| blocked)
+}
+
+fn pointer_event_position(event: &egui::Event) -> Option<egui::Pos2> {
+    match event {
+        egui::Event::PointerMoved(pos) => Some(*pos),
+        egui::Event::PointerButton { pos, .. } => Some(*pos),
+        egui::Event::Touch { pos, .. } => Some(*pos),
+        _ => None,
+    }
+}
+
+fn take_floating_events(
+    input: &mut egui::RawInput,
+    floating_rect: Option<egui::Rect>,
+) -> Vec<egui::Event> {
+    let Some(rect) = floating_rect else {
+        return Vec::new();
+    };
+    let mut floating = Vec::new();
+    input.events.retain(|event| {
+        if pointer_event_position(event).is_some_and(|pos| rect.contains(pos)) {
+            floating.push(event.clone());
+            false
+        } else {
+            true
+        }
+    });
+    floating
+}
+
+fn restore_floating_events(input: &mut egui::RawInput, floating: Vec<egui::Event>) {
+    input.events.extend(floating);
 }
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
@@ -136,6 +171,7 @@ pub(crate) struct Studio {
     next: u64,
     error: Option<String>,
     notice: Option<String>,
+    toast: Option<(String, Instant)>,
     dialogs: pensieve_studio::dialogs::Dialogs,
     dialog_active: bool,
     dialog_card: Option<pensieve_ui::WelcomeCard>,
@@ -144,6 +180,7 @@ pub(crate) struct Studio {
     welcome_action: Option<pensieve_ui::WelcomeAction>,
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
+    preferences: pensieve_studio::preferences::UiPreferences,
 }
 
 impl Studio {
@@ -208,6 +245,7 @@ impl Studio {
             next: 1,
             error: None,
             notice: None,
+            toast: None,
             dialogs: Default::default(),
             dialog_active: false,
             dialog_card: None,
@@ -216,6 +254,7 @@ impl Studio {
             welcome_action: None,
             image,
             completed: Arc::default(),
+            preferences: Default::default(),
         })
     }
 
@@ -228,6 +267,7 @@ impl Studio {
     }
 
     fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {
+        let language = self.preferences.language;
         let progress = self.load.as_ref().map(Load::progress);
         // Drain raw events once, then classify the whole drop before any task
         // is queued. This keeps mixed and unsupported drops observable.
@@ -282,9 +322,25 @@ impl Studio {
         }
         let busy = progress.as_ref().is_some_and(|p| p.result.is_none());
         let report = progress.as_ref().map(|p| {
+            let stage = match p.stage {
+                pensieve_application::loading::Stage::Reading => {
+                    pensieve_ui::i18n::text("loading.reading", language).unwrap_or("Reading")
+                }
+                pensieve_application::loading::Stage::Converting => {
+                    pensieve_ui::i18n::text("loading.converting", language).unwrap_or("Converting")
+                }
+                pensieve_application::loading::Stage::Uploading => {
+                    pensieve_ui::i18n::text("loading.uploading", language).unwrap_or("Uploading")
+                }
+                pensieve_application::loading::Stage::Indexing => {
+                    pensieve_ui::i18n::text("loading.indexing", language).unwrap_or("Indexing")
+                }
+                pensieve_application::loading::Stage::Finalizing => "Finalizing",
+                pensieve_application::loading::Stage::Finished => "Finished",
+            };
             let detail = format!(
-                "{:?}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
-                p.stage, p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
+                "{stage}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
+                p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
             );
             let file = self
                 .path
@@ -294,18 +350,35 @@ impl Studio {
                 .to_string_lossy();
             let status = match &p.result {
                 None => Ok(if p.cancelling {
-                    "Cancelling…".into()
+                    pensieve_ui::i18n::text("loading.cancelling", language)
+                        .unwrap_or("Cancelling safely…")
+                        .into()
                 } else {
-                    format!("Loading {file}")
+                    format!(
+                        "{} {file}",
+                        pensieve_ui::i18n::text("state.loading", language).unwrap_or("Loading…")
+                    )
                 }),
-                Some(Ok(v)) if self.viewer.versions().contains_key(&v.asset) => {
-                    Ok(format!("Loaded asset {}", v.asset.0))
-                }
+                Some(Ok(v)) if self.viewer.versions().contains_key(&v.asset) => Ok(format!(
+                    "{} {}",
+                    pensieve_ui::i18n::text("loading.completed", language)
+                        .unwrap_or("Import complete"),
+                    v.asset.0
+                )),
                 Some(Ok(v)) => self
                     .viewer
                     .import(*v, file.to_string())
                     .map(|()| {
                         self.fit_after_load = true;
+                        let points = self.viewer.selected_asset().map_or(0, |asset| asset.points);
+                        self.toast = Some((
+                            format!(
+                                "{} {file} · {points} points",
+                                pensieve_ui::i18n::text("loading.completed", language)
+                                    .unwrap_or("Import complete")
+                            ),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
                         format!("Loaded asset {}", v.asset.0)
                     })
                     .map_err(|e| e.to_string()),
@@ -320,6 +393,20 @@ impl Studio {
         });
         if let Some(notice) = &self.notice {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
+        if let Some((message, until)) = &self.toast
+            && Instant::now() < *until
+        {
+            egui::Area::new(egui::Id::new("studio-import-toast"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16., 8.))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(message);
+                    });
+                });
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         (busy, report)
     }
@@ -688,6 +775,10 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // The floating import card is rendered in the foreground, but it must
+        // not become a viewport navigation owner. Keep its previous-frame
+        // pointer events away from the dispatcher and restore them for egui.
+        let floating_events = take_floating_events(input, self.floating_rect());
         self.guard_docks(ctx, input);
         let escape = input.events.iter().any(|event| {
             matches!(
@@ -757,6 +848,7 @@ impl eframe::App for Studio {
                     load.cancel();
                 }
                 self.dispatch_shell();
+                restore_floating_events(input, floating_events);
                 return;
             }
         }
@@ -767,6 +859,7 @@ impl eframe::App for Studio {
         } else {
             self.controls.capture(input);
         }
+        restore_floating_events(input, floating_events);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1145,19 +1238,22 @@ impl Studio {
             }
             (rect, image, Some(frame))
         } else {
-            self.viewport.suspend();
-            self.controls.cancel();
-            if let Some(dispatch) = &mut self.input {
-                dispatch.suspend();
-            }
-            self.active = None;
-            let canvas_rect = ui.available_rect_before_wrap();
             let busy = self
                 .load
                 .as_ref()
                 .is_some_and(|load| load.progress().result.is_none());
+            self.viewport.suspend();
+            self.controls.cancel();
+            if !busy && let Some(dispatch) = &mut self.input {
+                dispatch.suspend();
+            }
+            self.active = None;
+            let canvas_rect = ui.available_rect_before_wrap();
             if busy {
-                ui.label("正在加载…");
+                ui.label(
+                    pensieve_ui::i18n::text("state.loading", self.preferences.language)
+                        .unwrap_or("Loading…"),
+                );
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             } else {
                 let preview = self.drop_preview.as_ref().map(|p| p.message());

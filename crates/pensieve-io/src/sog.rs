@@ -106,10 +106,16 @@ pub enum SogError {
     LossyWebp(String),
     Layout(LayoutError),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadProgress {
+    Reading { bytes: u64, total: u64 },
+    Converting { points: usize, total: usize },
+}
 impl std::fmt::Display for SogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("SOG write cancelled"),
+            Self::Cancelled => f.write_str("SOG operation cancelled"),
             Self::Io(e) => write!(f, "SOG I/O failed: {e}"),
             Self::Json(e) => write!(f, "SOG metadata JSON failed: {e}"),
             Self::Zip(e) => write!(f, "SOG ZIP failed: {e}"),
@@ -128,7 +134,7 @@ impl std::fmt::Display for SogError {
             Self::UnsafeFileName(s) => write!(f, "unsafe SOG file name {s}"),
             Self::MissingFile(s) => write!(f, "missing SOG file {s}"),
             Self::LossyWebp(s) => write!(f, "SOG asset is not lossless WebP: {s}"),
-            Self::Layout(e) => write!(f, "SOG Gaussian layout failed: {e:?}"),
+            Self::Layout(_) => f.write_str("SOG Gaussian layout failed"),
         }
     }
 }
@@ -208,14 +214,50 @@ struct ShNMeta {
 
 /// Read a bundled `.sog` file or an unbundled directory containing `meta.json`.
 pub fn read(path: &Path) -> Result<SogRead, SogError> {
+    read_with(path, || Ok(()), |_| Ok(()))
+}
+
+pub fn read_with(
+    path: &Path,
+    mut check: impl FnMut() -> Result<(), SogError>,
+    mut progress: impl FnMut(ReadProgress) -> Result<(), SogError>,
+) -> Result<SogRead, SogError> {
     if path.is_dir() {
-        read_directory(path)
+        read_directory_with(path, &mut check, &mut progress)
     } else {
-        read_bytes(&fs::read(path)?)
+        let total = fs::metadata(path)?.len();
+        let mut file = File::open(path)?;
+        let capacity = usize::try_from(total).map_err(|_| SogError::CountOutOfRange)?;
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            check()?;
+            let read = file.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            progress(ReadProgress::Reading {
+                bytes: bytes.len() as u64,
+                total,
+            })?;
+        }
+        read_bytes_with(&bytes, &mut check, &mut progress)
     }
 }
 /// Read a standard bundled SOG ZIP from memory.
 pub fn read_bytes(bytes: &[u8]) -> Result<SogRead, SogError> {
+    let mut check = || Ok(());
+    let mut progress = |_| Ok(());
+    read_bytes_with(bytes, &mut check, &mut progress)
+}
+
+pub fn read_bytes_with(
+    bytes: &[u8],
+    check: &mut impl FnMut() -> Result<(), SogError>,
+    progress: &mut impl FnMut(ReadProgress) -> Result<(), SogError>,
+) -> Result<SogRead, SogError> {
+    check()?;
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     // zip 6 indexes entries by name, silently replacing earlier duplicates.
     // Compare the physical end-of-central-directory counts before using that
@@ -237,6 +279,7 @@ pub fn read_bytes(bytes: &[u8]) -> Result<SogRead, SogError> {
     }
     let mut files = Vec::new();
     for i in 0..archive.len() {
+        check()?;
         let entry = archive.by_index(i)?;
         let name = entry.name().to_owned();
         validate_name(&name)?;
@@ -250,17 +293,33 @@ pub fn read_bytes(bytes: &[u8]) -> Result<SogRead, SogError> {
     }
     let mut map = std::collections::BTreeMap::new();
     for (name, i) in files {
+        check()?;
         let mut entry = archive.by_index(i)?;
         let mut bytes = Vec::new();
-        entry
-            .read_to_end(&mut bytes)
-            .map_err(|_| SogError::Truncated)?;
+        let size = usize::try_from(entry.size()).map_err(|_| SogError::CountOutOfRange)?;
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| SogError::CountOutOfRange)?;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            check()?;
+            let read = entry.read(&mut chunk).map_err(|_| SogError::Truncated)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
         map.insert(name, bytes);
     }
-    decode_files(&map)
+    decode_files_with(&map, check, progress)
 }
 
-fn read_directory(path: &Path) -> Result<SogRead, SogError> {
+fn read_directory_with(
+    path: &Path,
+    check: &mut impl FnMut() -> Result<(), SogError>,
+    progress: &mut impl FnMut(ReadProgress) -> Result<(), SogError>,
+) -> Result<SogRead, SogError> {
+    check()?;
     let meta_path = path.join("meta.json");
     let meta_bytes = fs::read(&meta_path).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -275,14 +334,30 @@ fn read_directory(path: &Path) -> Result<SogRead, SogError> {
     let mut map = std::collections::BTreeMap::new();
     map.insert("meta.json".to_owned(), meta_bytes);
     let refs = referenced_files(&meta)?;
+    let total = refs
+        .iter()
+        .filter_map(|name| fs::metadata(path.join(name)).ok())
+        .map(|metadata| metadata.len())
+        .sum::<u64>()
+        .saturating_add(map["meta.json"].len() as u64);
+    let mut read_bytes = map["meta.json"].len() as u64;
+    progress(ReadProgress::Reading {
+        bytes: read_bytes,
+        total,
+    })?;
     for name in refs {
+        check()?;
         validate_name(&name)?;
         if !names.insert(name.clone()) {
             return Err(SogError::DuplicateFile(name));
         }
-        let bytes = fs::read(path.join(&name)).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
+        let bytes = read_checked(&path.join(&name), check).map_err(|e| {
+            if e.kind() == io::ErrorKind::Interrupted {
+                SogError::Cancelled
+            } else if e.kind() == io::ErrorKind::UnexpectedEof {
                 SogError::Truncated
+            } else if e.kind() == io::ErrorKind::InvalidData {
+                SogError::CountOutOfRange
             } else {
                 SogError::MissingFile(name.clone())
             }
@@ -290,39 +365,82 @@ fn read_directory(path: &Path) -> Result<SogRead, SogError> {
         if bytes.len() as u64 > MAX_ENTRY_BYTES {
             return Err(SogError::CountOutOfRange);
         }
+        read_bytes = read_bytes.saturating_add(bytes.len() as u64);
+        progress(ReadProgress::Reading {
+            bytes: read_bytes,
+            total,
+        })?;
         map.insert(name, bytes);
     }
-    decode_files_with_meta(&meta, &map)
+    decode_files_with_meta_with(&meta, &map, check, progress)
 }
 
-fn decode_files(files: &std::collections::BTreeMap<String, Vec<u8>>) -> Result<SogRead, SogError> {
+fn read_checked(
+    path: &Path,
+    check: &mut impl FnMut() -> Result<(), SogError>,
+) -> io::Result<Vec<u8>> {
+    let size = fs::metadata(path)?.len();
+    if size > MAX_ENTRY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SOG entry too large",
+        ));
+    }
+    let capacity = usize::try_from(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SOG entry too large"))?;
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        check().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "SOG read cancelled"))?;
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(bytes)
+}
+
+fn decode_files_with(
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+    check: &mut impl FnMut() -> Result<(), SogError>,
+    progress: &mut impl FnMut(ReadProgress) -> Result<(), SogError>,
+) -> Result<SogRead, SogError> {
+    check()?;
     let meta_bytes = files
         .get("meta.json")
         .ok_or_else(|| SogError::MissingFile("meta.json".into()))?;
     let meta: Meta = serde_json::from_slice(meta_bytes)?;
-    decode_files_with_meta(&meta, files)
+    decode_files_with_meta_with(&meta, files, check, progress)
 }
-fn decode_files_with_meta(
+fn decode_files_with_meta_with(
     meta: &Meta,
     files: &std::collections::BTreeMap<String, Vec<u8>>,
+    check: &mut impl FnMut() -> Result<(), SogError>,
+    progress: &mut impl FnMut(ReadProgress) -> Result<(), SogError>,
 ) -> Result<SogRead, SogError> {
+    check()?;
     let version = SogVersion::try_from(meta.version)?;
     validate_meta(meta, version)?;
     let refs = referenced_files(meta)?;
     let mut images = std::collections::BTreeMap::new();
     for name in refs {
+        check()?;
         let bytes = files
             .get(&name)
             .ok_or_else(|| SogError::MissingFile(name.clone()))?;
         images.insert(name.clone(), decode_image(&name, bytes)?);
     }
-    decode_model(meta, version, &images)
+    decode_model_with(meta, version, &images, check, progress)
 }
 
-fn decode_model(
+fn decode_model_with(
     meta: &Meta,
     version: SogVersion,
     images: &std::collections::BTreeMap<String, RgbaImage>,
+    check: &mut impl FnMut() -> Result<(), SogError>,
+    progress: &mut impl FnMut(ReadProgress) -> Result<(), SogError>,
 ) -> Result<SogRead, SogError> {
     let count = usize::try_from(meta.count).map_err(|_| SogError::CountOutOfRange)?;
     let means_l = image(meta.means.files.first().unwrap(), images)?;
@@ -383,6 +501,13 @@ fn decode_model(
     let mut sh = Vec::with_capacity(count.saturating_mul(sh_count).saturating_mul(3));
     let mut opacity = Vec::with_capacity(count);
     for i in 0..count {
+        if i.is_multiple_of(256) {
+            check()?;
+            progress(ReadProgress::Converting {
+                points: i,
+                total: count,
+            })?;
+        }
         let px = (i as u32 % width, i as u32 / width);
         let lo = means_l.get(px);
         let hi = means_u.get(px);
@@ -473,6 +598,10 @@ fn decode_model(
         }
         opacity.push(opacity_to_logit(linear));
     }
+    progress(ReadProgress::Converting {
+        points: count,
+        total: count,
+    })?;
     let model = PackedGaussians::from_parts(count, sh_count, transforms, sh, opacity)
         .map_err(SogError::Layout)?;
     Ok(SogRead {

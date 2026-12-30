@@ -1,4 +1,5 @@
 //! Background import of regular PLY files. Only a complete, drained job can publish.
+use pensieve_core::Cancellation;
 use pensieve_gpu::{
     AllocationError, AssetError, AssetStore, OverBudget, PendingUpload, Reservation, StagedAsset,
 };
@@ -43,6 +44,8 @@ pub struct Progress {
     pub points: usize,
     pub converted: usize,
     pub uploaded: usize,
+    pub indexed: usize,
+    pub gpu_reserved: u64,
     pub in_flight: bool,
     pub backpressure: usize,
     pub cancelling: bool,
@@ -78,7 +81,7 @@ impl std::fmt::Display for LoadError {
                 b.limit,
                 b.requested - b.available
             ),
-            Self::Read(e) => write!(f, "Cannot read PLY file. {e}"),
+            Self::Read(e) => write!(f, "Cannot read model file. {e}"),
             Self::Ply(e) => match e.as_ref() {
                 PlyError::Input {
                     field,
@@ -90,11 +93,21 @@ impl std::fmt::Display for LoadError {
                     match problem {
                         ply::Problem::Truncated => write!(f, "File ends early"),
                         ply::Problem::NonFinite => write!(f, "Non-finite value"),
-                        other => write!(f, "{other:?}"),
+                        ply::Problem::Header => f.write_str("Header"),
+                        ply::Problem::UnsupportedEncoding => f.write_str("Unsupported encoding"),
+                        ply::Problem::UnsupportedType => f.write_str("Unsupported type"),
+                        ply::Problem::UnsupportedProperty => f.write_str("Unsupported property"),
+                        ply::Problem::Duplicate => f.write_str("Duplicate field"),
+                        ply::Problem::Missing => f.write_str("Missing field"),
+                        ply::Problem::InvalidNumber => f.write_str("Invalid number"),
+                        ply::Problem::TrailingData => f.write_str("Trailing data"),
+                        ply::Problem::Decoder(_) => f.write_str("Decoder error"),
                     }?;
                     write!(f, " ({field}, byte {byte})")
                 }
-                other => write!(f, "Invalid PLY. {other:?}"),
+                PlyError::DuplicateAsset(_) => f.write_str("Invalid PLY. Duplicate asset"),
+                PlyError::UnknownAsset(_) => f.write_str("Invalid PLY. Unknown asset"),
+                PlyError::Points(_) => f.write_str("Invalid PLY. Point data is invalid"),
             },
             Self::Sog(e) => write!(f, "Invalid SOG. {e}"),
             Self::Upload(e) => write!(f, "GPU upload failed. {e}"),
@@ -134,11 +147,12 @@ struct State {
     progress: Mutex<Progress>,
     wake: Notify,
     finished: Condvar,
+    token: Cancellation,
 }
 
 impl State {
     fn check(&self) -> Result<(), LoadError> {
-        if self.progress.lock().unwrap().cancelling {
+        if self.token.is_cancelled() || self.progress.lock().unwrap().cancelling {
             Err(LoadError::Cancelled)
         } else {
             Ok(())
@@ -197,6 +211,7 @@ impl Load {
                     outcome.and_then(|asset| asset.publish().map_err(LoadError::from))
                 };
                 let mut p = shared.progress.lock().unwrap();
+                p.gpu_reserved = 0;
                 p.in_flight = false;
                 p.stage = Stage::Finished;
                 p.result = Some(result);
@@ -244,6 +259,7 @@ impl Load {
                     outcome.and_then(|asset| asset.publish().map_err(LoadError::from))
                 };
                 let mut p = shared.progress.lock().unwrap();
+                p.gpu_reserved = 0;
                 p.in_flight = false;
                 p.stage = Stage::Finished;
                 p.result = Some(result);
@@ -274,6 +290,7 @@ impl Load {
             return false;
         }
         p.cancelling = true;
+        self.0.token.cancel();
         self.0.wake.notify_one();
         true
     }
@@ -339,27 +356,69 @@ impl Job<'_> {
         self.state.progress.lock().unwrap().stage = Stage::Converting;
         self.pipeline(&input.bytes, &decoder, &mut input.upload)?;
         self.state.check()?;
+        let points = self.state.progress.lock().unwrap().points;
         self.state.progress.lock().unwrap().stage = Stage::Indexing;
-        Ok(input.upload.finish()?)
+        self.state.progress.lock().unwrap().indexed = 0;
+        self.state.check()?;
+        let staged = input.upload.finish()?;
+        self.state.progress.lock().unwrap().indexed = points;
+        Ok(staged)
     }
 
     fn prepare_sog(&self, path: PathBuf, interval: Duration) -> Result<StagedAsset, LoadError> {
         if !interval.is_zero() {
-            std::thread::sleep(interval);
+            let deadline = std::time::Instant::now() + interval;
+            while std::time::Instant::now() < deadline {
+                self.state.check()?;
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
         }
         self.state.check()?;
-        let decoded = if path.is_dir() {
-            sog::read(&path).map_err(|e| LoadError::Sog(e.to_string()))?
+        self.state.progress.lock().unwrap().stage = Stage::Reading;
+        let read_charge = if path.is_dir() {
+            None
         } else {
-            let bytes = std::fs::read(&path).map_err(LoadError::from)?;
-            self.state.progress.lock().unwrap().bytes = bytes.len() as u64;
-            self.state.progress.lock().unwrap().file_bytes = bytes.len() as u64;
-            sog::read_bytes(&bytes).map_err(|e| LoadError::Sog(e.to_string()))?
+            Some(self.reserve_cpu(std::fs::metadata(&path)?.len())?)
         };
+        let token = self.state.token.clone();
+        let decoded = sog::read_with(
+            &path,
+            || token.check().map_err(|_| sog::SogError::Cancelled),
+            |event| {
+                token.check().map_err(|_| sog::SogError::Cancelled)?;
+                let mut p = self.state.progress.lock().unwrap();
+                match event {
+                    sog::ReadProgress::Reading { bytes, total } => {
+                        p.stage = Stage::Reading;
+                        p.bytes = bytes;
+                        p.file_bytes = total;
+                    }
+                    sog::ReadProgress::Converting { points, total } => {
+                        p.stage = Stage::Converting;
+                        p.points = total;
+                        p.converted = points;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| match e {
+            sog::SogError::Cancelled => LoadError::Cancelled,
+            e => LoadError::Sog(e.to_string()),
+        })?;
+        drop(read_charge);
+        self.state.check()?;
         self.state.progress.lock().unwrap().points = decoded.count;
         let mut upload =
             self.store
                 .begin(self.id, decoded.count, decoded.model.sh_count(), BATCH_ROWS)?;
+        let stride = (11 + 3 * decoded.model.sh_count()) as u64 * 4;
+        self.state.progress.lock().unwrap().gpu_reserved =
+            decoded.count as u64 * stride + BATCH_ROWS.min(decoded.count) as u64 * stride;
         self.state.progress.lock().unwrap().stage = Stage::Uploading;
         for first in (0..decoded.count).step_by(BATCH_ROWS) {
             self.state.check()?;
@@ -377,7 +436,12 @@ impl Job<'_> {
             self.state.check()?;
         }
         self.state.check()?;
-        Ok(upload.finish()?)
+        self.state.progress.lock().unwrap().stage = Stage::Indexing;
+        self.state.progress.lock().unwrap().indexed = 0;
+        self.state.check()?;
+        let staged = upload.finish()?;
+        self.state.progress.lock().unwrap().indexed = decoded.count;
+        Ok(staged)
     }
 
     async fn read(&self, path: PathBuf, interval: Duration) -> Result<ReadFile, LoadError> {
@@ -415,6 +479,8 @@ impl Job<'_> {
                 + n.min(BATCH_ROWS as u64) * ((QUEUE as u64 + 1) * stride + 2 * 4 * (stride + 12)),
         )?;
         let upload = self.store.begin(self.id, count, k, BATCH_ROWS)?;
+        self.state.progress.lock().unwrap().gpu_reserved =
+            n * stride + BATCH_ROWS.min(count) as u64 * stride;
         bytes
             .try_reserve_exact(length - bytes.len())
             .map_err(|e| LoadError::Read(e.to_string()))?;

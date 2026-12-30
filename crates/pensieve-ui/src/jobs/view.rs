@@ -1,6 +1,6 @@
 use super::{Id, Job, Jobs, Kind, Level, State};
-use crate::{icons::Icon, theme};
-use egui::{Button, Context, Key, Modifiers, RichText, ScrollArea, Ui};
+use crate::{i18n, icons::Icon, theme};
+use egui::{Button, Context, Key, Modifiers, Rect, RichText, ScrollArea, Ui};
 use pensieve_application::loading::{Progress, Stage};
 use std::time::Instant;
 
@@ -12,6 +12,8 @@ pub struct Panel {
     keyword: String,
     show_quick: bool,
     cancel_focus: Option<Id>,
+    floating_rect: Option<Rect>,
+    floating_cancel_rect: Option<Rect>,
 }
 
 pub enum Action {
@@ -53,6 +55,16 @@ impl Panel {
     }
 
     pub fn show(&mut self, ui: &mut Ui, jobs: &mut Jobs, now: Instant) -> Option<Action> {
+        self.show_with_language(ui, jobs, now, i18n::Language::En)
+    }
+
+    pub fn show_with_language(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &mut Jobs,
+        now: Instant,
+        language: i18n::Language,
+    ) -> Option<Action> {
         self.cancel_focus = None;
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
@@ -87,7 +99,10 @@ impl Panel {
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let (icon, title) = match job.kind {
-                                Kind::Import => (Icon::Import, "Import"),
+                                Kind::Import => (
+                                    Icon::Import,
+                                    i18n::text("state.loading", language).unwrap_or("Loading…"),
+                                ),
                                 Kind::Export => (Icon::Export, "Export"),
                                 Kind::Runtime => (Icon::Tasks, "Operation"),
                             };
@@ -104,7 +119,14 @@ impl Panel {
                             ui.strong(format!("{title} #{}", job.id.0));
                             match &job.state {
                                 State::Succeeded(_) => {
-                                    ui.colored_label(theme::SUCCESS, "✓ Succeeded");
+                                    ui.colored_label(
+                                        theme::SUCCESS,
+                                        format!(
+                                            "✓ {}",
+                                            i18n::text("state.completed", language)
+                                                .unwrap_or("Completed")
+                                        ),
+                                    );
                                     if ui.small_button("Locate result").clicked() {
                                         action = Some(Action::Locate(job.id));
                                     }
@@ -116,19 +138,33 @@ impl Panel {
                                     }
                                 }
                                 State::Cancelled => {
-                                    ui.weak("Cancelled");
+                                    ui.weak(
+                                        i18n::text("state.canceled", language)
+                                            .unwrap_or("Canceled"),
+                                    );
                                 }
                                 State::Cancelling => {
-                                    ui.add_enabled(false, Button::new("Cancelling safely…"));
+                                    ui.add_enabled(
+                                        false,
+                                        Button::new(
+                                            i18n::text("loading.cancelling", language)
+                                                .unwrap_or("Cancelling safely…"),
+                                        ),
+                                    );
                                 }
                                 State::Running | State::Queued => {
                                     ui.label(if job.state == State::Queued {
                                         "Queued"
                                     } else {
-                                        "Running"
+                                        i18n::text("state.running", language).unwrap_or("Running")
                                     });
-                                    let cancel =
-                                        ui.add_enabled(job.cancellable(), Button::new("Cancel"));
+                                    let cancel = ui.add_enabled(
+                                        job.cancellable(),
+                                        Button::new(
+                                            i18n::text("loading.cancel", language)
+                                                .unwrap_or("Cancel"),
+                                        ),
+                                    );
                                     if cancel.has_focus() && job.cancellable() {
                                         self.cancel_focus = Some(job.id);
                                     }
@@ -139,12 +175,112 @@ impl Panel {
                             }
                         });
                         if let Some(p) = job.progress().filter(|_| !job.state.terminal()) {
-                            progress(ui, p);
+                            progress(ui, p, language);
                         }
                     });
             });
         }
         action
+    }
+
+    /// Draw only the delayed, still-running import card. The Area owns a
+    /// foreground interaction region, so clicks inside the card never reach
+    /// the viewport and drawing it does not change shell coverage.
+    pub fn floating(
+        &mut self,
+        ctx: &Context,
+        jobs: &Jobs,
+        now: Instant,
+        language: &mut i18n::Language,
+    ) -> Option<Action> {
+        self.floating_rect = None;
+        self.floating_cancel_rect = None;
+        let id = jobs
+            .records
+            .iter()
+            .rev()
+            .find(|job| !job.state.terminal() && job.visible(now))
+            .map(|job| job.id)?;
+        let mut action = None;
+        let area = egui::Area::new(egui::Id::new("jobs-floating-card"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16., -48.))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(328.);
+                    ui.set_max_width(328.);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(i18n::text("state.loading", *language).unwrap_or("Loading…"));
+                            if ui
+                                .small_button(
+                                    match *language {
+                                        i18n::Language::En => {
+                                            i18n::text("action.language_zh", *language)
+                                        }
+                                        i18n::Language::Zh => {
+                                            i18n::text("action.language_en", *language)
+                                        }
+                                    }
+                                    .unwrap_or("English"),
+                                )
+                                .clicked()
+                            {
+                                *language = match *language {
+                                    i18n::Language::En => i18n::Language::Zh,
+                                    i18n::Language::Zh => i18n::Language::En,
+                                };
+                            }
+                            let mut cancel_clicked = false;
+                            if let Some(job) = jobs.get(id) {
+                                match job.state() {
+                                    State::Cancelling => {
+                                        ui.weak(
+                                            i18n::text("loading.cancelling", *language)
+                                                .unwrap_or("Cancelling safely…"),
+                                        );
+                                    }
+                                    _ => {
+                                        ui.label(
+                                            i18n::text("state.running", *language)
+                                                .unwrap_or("Running"),
+                                        );
+                                        let cancel = ui.add_enabled(
+                                            job.cancellable(),
+                                            Button::new(
+                                                i18n::text("loading.cancel", *language)
+                                                    .unwrap_or("Cancel"),
+                                            ),
+                                        );
+                                        self.floating_cancel_rect = Some(cancel.rect);
+                                        if cancel.clicked() {
+                                            cancel_clicked = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if cancel_clicked {
+                                action = Some(Action::Cancel(id));
+                            }
+                        });
+                        if let Some(job) = jobs.get(id)
+                            && let Some(p) = job.progress()
+                        {
+                            progress(ui, p, *language);
+                        }
+                    });
+                });
+            });
+        self.floating_rect = Some(area.response.rect);
+        action
+    }
+
+    pub fn floating_rect(&self) -> Option<Rect> {
+        self.floating_rect
+    }
+
+    pub fn floating_cancel_rect(&self) -> Option<Rect> {
+        self.floating_cancel_rect
     }
 
     fn log(&mut self, ui: &mut Ui, jobs: &Jobs) {
@@ -218,22 +354,45 @@ impl Panel {
     }
 }
 
-fn progress(ui: &mut Ui, p: &Progress) {
+fn progress(ui: &mut Ui, p: &Progress, language: i18n::Language) {
     let (stage, done, total) = match p.stage {
-        Stage::Reading => ("Reading", p.bytes, p.file_bytes),
-        Stage::Converting => ("Converting", p.converted as u64, p.points as u64),
-        Stage::Uploading => ("Uploading", p.uploaded as u64, p.points as u64),
-        Stage::Indexing => ("Indexing", 0, 0),
+        Stage::Reading => (
+            i18n::text("loading.reading", language).unwrap_or("Reading"),
+            p.bytes,
+            p.file_bytes,
+        ),
+        Stage::Converting => (
+            i18n::text("loading.converting", language).unwrap_or("Converting"),
+            p.converted as u64,
+            p.points as u64,
+        ),
+        Stage::Uploading => (
+            i18n::text("loading.uploading", language).unwrap_or("Uploading"),
+            p.uploaded as u64,
+            p.points as u64,
+        ),
+        Stage::Indexing => (
+            i18n::text("loading.indexing", language).unwrap_or("Indexing"),
+            p.indexed as u64,
+            p.points as u64,
+        ),
         Stage::Finalizing => ("Finalizing", 0, 0),
         Stage::Finished => return,
     };
-    ui.monospace(format!(
-        "{stage} · {} bytes read · {} converted · {} uploaded",
-        p.bytes, p.converted, p.uploaded
-    ));
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!(
+                "{stage} · {} / {} bytes · {} / {} points · {} uploaded · {} GPU bytes reserved",
+                p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.gpu_reserved
+            ))
+            .monospace(),
+        )
+        .wrap(),
+    );
     if total > 0 {
         let fraction = done as f32 / total as f32;
-        ui.add(
+        ui.add_sized(
+            [ui.available_width(), 18.],
             egui::ProgressBar::new(fraction).text(
                 RichText::new(format!("{:.0}% · {done}/{total}", fraction * 100.)).monospace(),
             ),
