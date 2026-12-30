@@ -11,6 +11,9 @@ use pensieve_ui::{
     theme,
 };
 
+#[path = "jobs.rs"]
+mod jobs;
+
 const MODES: [(Mode, Icon, &str, &str); 5] = [
     (Mode::Inspect, Icon::Eye, "Inspect", "mode.inspect"),
     (Mode::Clean, Icon::Clean, "Clean", "mode.clean"),
@@ -49,13 +52,14 @@ pub(super) struct Shell {
     queued: Option<&'static str>,
     path: String,
     busy: bool,
+    jobs: jobs::Tasks,
     center: Option<Rect>,
     overlay: Option<Rect>,
 }
 
 impl Shell {
     pub(super) fn covered(&self) -> bool {
-        self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
+        self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
     }
 }
 
@@ -67,7 +71,7 @@ impl Studio {
     // The dispatcher owns keyboard scope, repeats, IME and pointer capture.
     // Don't let a panel edge grab or dismiss click start an orbit underneath.
     pub(super) fn guard_docks(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self.shell.diagnostic || self.input.is_none() {
+        if self.shell.diagnostic || self.shell.jobs.covered() || self.input.is_none() {
             return;
         }
         if let Some(rect) = self.shell.center {
@@ -356,27 +360,7 @@ impl Studio {
                 self.shell.chrome.toggle_drawer(tray.tab);
             }
         });
-        if self.shell.busy {
-            ui.colored_label(theme::SUCCESS, "1 active");
-            let cancel = ui.small_button("Cancel");
-            self.input.as_mut().unwrap().load_focused = cancel.has_focus();
-            if cancel.clicked()
-                && let Some(load) = &self.load
-            {
-                load.cancel();
-            }
-        } else if (self.error.is_some()
-            || self
-                .load
-                .as_ref()
-                .is_some_and(|l| matches!(l.progress().result, Some(Err(_)))))
-            && ui
-                .small_button(egui::RichText::new("1 error").color(theme::DANGER))
-                .on_hover_text(self.error.as_deref().unwrap_or("See Tasks"))
-                .clicked()
-        {
-            self.shell.chrome.toggle_drawer(Drawer::Tasks);
-        }
+        self.shell.jobs.badge(ui, &mut self.shell.chrome, loaded);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(4.);
             ui.add_enabled_ui(loaded, |ui| {
@@ -541,20 +525,10 @@ impl Studio {
             });
     }
 
-    fn tray(&mut self, ui: &mut Ui, tab: Drawer, report: Option<&(String, egui::RichText)>) {
+    fn tray(&mut self, ui: &mut Ui, tab: Drawer) {
         ScrollArea::vertical().show(ui, |ui| match tab {
             Drawer::Tasks => {
-                ui.heading("Tasks");
-                if let Some((detail, status)) = report {
-                    ui.label(status.clone());
-                    ui.monospace(detail);
-                }
-                if let Some(error) = &self.error {
-                    ui.colored_label(theme::DANGER, error);
-                }
-                if report.is_none() && self.error.is_none() && self.result.is_none() {
-                    ui.weak("No tasks");
-                }
+                self.job_cards(ui);
                 if photos::summary(ui, self) {
                     self.result = None;
                 }
@@ -625,6 +599,7 @@ impl Studio {
                             } else {
                                 &self.save_sog_as
                             };
+                            let job = self.shell.jobs.begin_export();
                             let saved = if ply {
                                 pensieve_application::pipeline::export_model(
                                     self.viewer.gpu(),
@@ -643,10 +618,7 @@ impl Studio {
                                     &pensieve_core::Cancellation::default(),
                                 )
                             };
-                            self.export_status = Some(match saved {
-                                Ok(()) => format!("Saved {path}"),
-                                Err(e) => format!("Export failed · {e}"),
-                            });
+                            self.export_status = Some(self.shell.jobs.exported(job, path, saved));
                         }
                         if let Some(s) = &self.export_status {
                             ui.label(s);
@@ -677,18 +649,7 @@ impl Studio {
         let screen = ui.available_rect_before_wrap();
         let width = screen.width();
         let narrow = width < 960.;
-        let (busy, report) = self.imports(ui);
-        self.shell.busy = busy;
-        if busy {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
-        } else if let Some(path) = self.pending.pop_front() {
-            self.open_path(ui, path);
-            self.shell.busy = self
-                .load
-                .as_ref()
-                .is_some_and(|l| l.progress().result.is_none());
-        }
+        self.job_frame(ui);
         self.collect_scene();
         let loaded = self.populated();
         if !loaded {
@@ -724,7 +685,7 @@ impl Studio {
         if loaded && layout.tray.open && fraction > 0. && ui.available_height() > 40. {
             let mut height = layout.tray.height;
             chrome::drawer(ui, screen, &mut height, fraction, |ui| {
-                self.tray(ui, layout.tray.tab, report.as_ref())
+                self.tray(ui, layout.tray.tab)
             });
             self.shell.chrome.layout.tray.height = height;
         }
@@ -739,13 +700,7 @@ impl Studio {
             .show(ui, |ui| {
                 if !loaded {
                     ui.heading("Drop a 3DGS PLY, SOG, photo folder, or video");
-                    if let Some((detail, status)) = &report {
-                        ui.label(status.clone());
-                        ui.monospace(detail);
-                    }
-                    if let Some(error) = &self.error {
-                        ui.colored_label(theme::DANGER, error);
-                    }
+                    self.welcome_jobs(ui);
                 }
                 self.draw_view(ui, current, false);
             });
@@ -755,7 +710,11 @@ impl Studio {
             .layout
             .overlay
             .map(|side| chrome::overlay(ui, center, side, |ui| self.sidebar(ui, side)));
-        self.dialogs(ui);
+        if self.shell.jobs.covered() {
+            self.shell.jobs.dialog(ui);
+        } else {
+            self.dialogs(ui);
+        }
         self.sync_shell();
     }
 }

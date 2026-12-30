@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # 530: 1194c251 plus the Studio viewport probe. See docs/attribution.md.
 lock_sha256 = "73bf49f99e5c1c7b2b37da7a55ad1263c7d0806b1955c79563f81e7b1e9bd321"
-inputs_sha256 = "fe7dbcb7f49bedba14557e2bc94cad3f019f49fc2ab5e50b9080313f975da608"
+inputs_sha256 = "56026d4358a31c2498dcf7912a4bc2e8f76b8a17b00985f54da5bcab281c6ffd"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
