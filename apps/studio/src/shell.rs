@@ -699,7 +699,6 @@ impl Studio {
             .frame(egui::Frame::NONE.fill(theme::CANVAS))
             .show(ui, |ui| {
                 if !loaded {
-                    ui.heading("Drop a 3DGS PLY, SOG, photo folder, or video");
                     self.welcome_jobs(ui);
                 }
                 self.draw_view(ui, current, false);

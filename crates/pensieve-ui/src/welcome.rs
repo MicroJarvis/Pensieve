@@ -6,6 +6,7 @@ use egui::{Align, Button, Color32, Frame, Layout, RichText, Stroke, Ui, vec2};
 pub enum WelcomeCard {
     Model,
     Media,
+    MediaVideo,
     Project,
 }
 
@@ -13,6 +14,7 @@ pub enum WelcomeCard {
 pub enum WelcomeAction {
     OpenFile,
     Card(WelcomeCard),
+    MediaVideo,
 }
 
 /// Draw the optical-darkroom empty canvas and return one action at most.
@@ -108,6 +110,13 @@ pub fn show(ui: &mut Ui, drop_preview: Option<&str>, drop_hovered: bool) -> Opti
                         );
                         if response.clicked() {
                             action = Some(WelcomeAction::Card(card));
+                        }
+                        if card == WelcomeCard::Media {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("视频文件").clicked() {
+                                    action = Some(WelcomeAction::MediaVideo);
+                                }
+                            });
                         }
                     }
                 });

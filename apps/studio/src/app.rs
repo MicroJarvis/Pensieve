@@ -129,6 +129,7 @@ pub(crate) struct Studio {
     path: Option<PathBuf>,
     next: u64,
     error: Option<String>,
+    notice: Option<String>,
     dialogs: pensieve_studio::dialogs::Dialogs,
     dialog_active: bool,
     dialog_card: Option<pensieve_ui::WelcomeCard>,
@@ -198,6 +199,7 @@ impl Studio {
             path: None,
             next: 1,
             error: None,
+            notice: None,
             dialogs: Default::default(),
             dialog_active: false,
             dialog_card: None,
@@ -230,21 +232,14 @@ impl Studio {
             let preview = self::intent::preview_drop(dropped);
             self.drop_preview = None;
             if preview.intent == self::intent::DropIntent::Unsupported {
-                if let Some(item) = preview.unsupported.first() {
-                    self.error = Some(self::intent::unsupported_drop_message(&item.path));
-                }
+                self.notice = Some(preview.message());
             } else {
-                if preview.mixed || !preview.unsupported.is_empty() {
-                    self.error = Some(format!(
-                        "{}；已识别 {} 项，忽略 {} 项",
-                        preview.message(),
-                        preview.accepted.len(),
-                        preview.ignored.len() + preview.unsupported.len()
-                    ));
+                if preview.mixed || !preview.unsupported.is_empty() || !preview.ignored.is_empty() {
+                    self.notice = Some(preview.message());
                 } else {
-                    self.error = None;
+                    self.notice = None;
                 }
-                let selected: Vec<&PathBuf> = match preview.intent {
+                let selected: Vec<&PathBuf> = match preview.route_intent() {
                     self::intent::DropIntent::OpenProject => preview
                         .accepted
                         .iter()
@@ -264,7 +259,9 @@ impl Studio {
                         .filter(|path| classify_drop(path) == DropTarget::TrainingWorkspace)
                         .take(1)
                         .collect(),
-                    _ => Vec::new(),
+                    self::intent::DropIntent::Mixed | self::intent::DropIntent::Unsupported => {
+                        Vec::new()
+                    }
                 };
                 for path in selected {
                     let in_flight = progress.as_ref().is_some_and(|p| p.result.is_none())
@@ -313,6 +310,9 @@ impl Studio {
             };
             (detail, text)
         });
+        if let Some(notice) = &self.notice {
+            ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
         (busy, report)
     }
 
@@ -321,9 +321,6 @@ impl Studio {
         if let Some((detail, text)) = report {
             ui.add(egui::Label::new(detail).truncate());
             ui.add(egui::Label::new(text).truncate());
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         // Keep the same single text row above the physical-pixel viewport.
         ui.allocate_ui_with_layout(
@@ -425,12 +422,12 @@ impl Studio {
                 ui.ctx().request_repaint();
             }
             DropTarget::TrainingWorkspace => {
-                self.error =
+                self.notice =
                     Some("照片/视频重建配置向导尚未接入（Phase 2），未创建任务或修改场景。".into());
                 ui.ctx().request_repaint();
             }
             DropTarget::Unsupported => {
-                self.error = Some(unsupported_drop_message(&path));
+                self.notice = Some(unsupported_drop_message(&path));
                 ui.ctx().request_repaint();
             }
             DropTarget::Sog => {
@@ -583,6 +580,7 @@ impl Studio {
         use pensieve_studio::dialogs::{Native, Operation};
         let operation = match card {
             Some(pensieve_ui::WelcomeCard::Media) => Operation::PickFolder,
+            Some(pensieve_ui::WelcomeCard::MediaVideo) => Operation::PickFile,
             Some(pensieve_ui::WelcomeCard::Model)
             | Some(pensieve_ui::WelcomeCard::Project)
             | None => Operation::PickFile,
@@ -593,6 +591,9 @@ impl Studio {
                 Some(("Pensieve project", &["pensieve", "json"][..]))
             }
             Some(pensieve_ui::WelcomeCard::Media) | None => None,
+            Some(pensieve_ui::WelcomeCard::MediaVideo) => {
+                Some(("Video", &["mp4", "mov", "m4v", "mkv", "webm", "avi"][..]))
+            }
         };
         let mut port = Native {
             frame,
@@ -618,20 +619,59 @@ impl Studio {
             let card = self.dialog_card.take();
             match outcome {
                 pensieve_studio::dialogs::Outcome::Selected(path) => {
-                    if card == Some(pensieve_ui::WelcomeCard::Media) {
-                        self.error = Some(
+                    let valid = match card {
+                        Some(pensieve_ui::WelcomeCard::Model) => {
+                            matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog)
+                        }
+                        Some(pensieve_ui::WelcomeCard::Project) => {
+                            classify_drop(&path) == DropTarget::Project
+                        }
+                        Some(pensieve_ui::WelcomeCard::Media) => {
+                            classify_drop(&path) == DropTarget::TrainingWorkspace && path.is_dir()
+                        }
+                        Some(pensieve_ui::WelcomeCard::MediaVideo) => {
+                            classify_drop(&path) == DropTarget::TrainingWorkspace
+                                && pensieve_application::pipeline::is_video_path(&path)
+                        }
+                        None => classify_drop(&path) != DropTarget::Unsupported,
+                    };
+                    if !valid {
+                        self.notice = Some(match card {
+                            Some(pensieve_ui::WelcomeCard::Model) => {
+                                "模型入口只接受 .ply 或 .sog 文件。".into()
+                            }
+                            Some(pensieve_ui::WelcomeCard::Project) => {
+                                "工程入口只接受 .pensieve、project.json 或含 project.json 的目录。"
+                                    .into()
+                            }
+                            Some(pensieve_ui::WelcomeCard::Media)
+                            | Some(pensieve_ui::WelcomeCard::MediaVideo) => {
+                                "媒体入口只接受照片目录或视频文件，当前选择已拒收。".into()
+                            }
+                            None => unsupported_drop_message(&path),
+                        });
+                    } else if card == Some(pensieve_ui::WelcomeCard::Media)
+                        || card == Some(pensieve_ui::WelcomeCard::MediaVideo)
+                    {
+                        self.notice = Some(
                             "照片/视频重建配置向导尚未接入（Phase 2），未创建任务或修改场景。"
                                 .into(),
                         );
                     } else {
+                        self.notice = None;
                         self.pending.push_back(path);
                     }
                     ctx.request_repaint();
                 }
                 pensieve_studio::dialogs::Outcome::Cancelled
                 | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {}
-                other => {
-                    self.error = Some(format!("文件选择器不可用：{other:?}"));
+                pensieve_studio::dialogs::Outcome::BackendUnavailable => {
+                    self.notice = Some("文件选择器当前不可用，请拖入受支持的文件或目录。".into());
+                    ctx.request_repaint();
+                }
+                pensieve_studio::dialogs::Outcome::PermissionDenied => {
+                    self.notice = Some("文件选择器被系统拒绝，请检查权限后重试。".into());
+                    ctx.request_repaint();
                 }
             }
         }
@@ -651,10 +691,24 @@ impl eframe::App for Studio {
                 }
             )
         });
+        let drop_active = self.drop_preview.is_some()
+            || !input.hovered_files.is_empty()
+            || !input.dropped_files.is_empty();
         if escape || self.drop_blocked() {
             input.hovered_files.clear();
             input.dropped_files.clear();
             self.drop_preview = None;
+            if drop_active && escape {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Escape,
+                            ..
+                        }
+                    )
+                });
+            }
         } else if !input.hovered_files.is_empty() {
             let paths = input
                 .hovered_files
@@ -666,13 +720,9 @@ impl eframe::App for Studio {
             self.drop_preview = None;
         }
         if self.fit_after_load {
-            input.events.push(egui::Event::Key {
-                key: egui::Key::F,
-                physical_key: Some(egui::Key::F),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
+            if let Some(dispatch) = &mut self.input {
+                dispatch.fit();
+            }
             self.fit_after_load = false;
         }
         if let Some(dispatch) = &mut self.input {
@@ -769,6 +819,11 @@ impl eframe::App for Studio {
                 pensieve_ui::WelcomeAction::Card(card) => {
                     self.begin_welcome_dialog(Some(card), frame, ui.ctx())
                 }
+                pensieve_ui::WelcomeAction::MediaVideo => self.begin_welcome_dialog(
+                    Some(pensieve_ui::WelcomeCard::MediaVideo),
+                    frame,
+                    ui.ctx(),
+                ),
             }
         }
         #[cfg(test)]
@@ -840,17 +895,6 @@ impl eframe::App for Studio {
                 self.inspection = None;
             }
             return;
-        }
-        if self.project.is_none() {
-            self.project = ui.input_mut(|input| {
-                let files = &mut input.raw.dropped_files;
-                let index = files
-                    .iter()
-                    .position(|f| f.path().extension().is_some_and(|ext| ext == "pensieve"))?;
-                Some(pensieve_ui::project::Desktop::startup(
-                    files.remove(index).path(),
-                ))
-            });
         }
         if let Some(mut project) = self.project.take() {
             self.suspend_selection();
@@ -1099,15 +1143,11 @@ impl Studio {
                 dispatch.suspend();
             }
             self.active = None;
-            let (busy, report) = self.imports(ui);
-            if let Some((detail, text)) = report {
-                ui.add(egui::Label::new(detail).truncate());
-                ui.add(egui::Label::new(text).truncate());
-            }
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
             let canvas_rect = ui.available_rect_before_wrap();
+            let busy = self
+                .load
+                .as_ref()
+                .is_some_and(|load| load.progress().result.is_none());
             if busy {
                 ui.label("正在加载…");
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -1125,16 +1165,18 @@ impl Studio {
             // placeholder image.
             // Keep the legacy 60x100 probe contract for the registered native
             // texture. The visible empty state is the welcome canvas above.
-            let rect = egui::Rect::from_min_size(canvas_rect.min, egui::vec2(60., 100.));
-            // Keep the registered native texture in the frame graph for the
-            // identity and zero-copy probes, with a transparent tint so the
-            // welcome canvas remains the only visible empty-state surface.
-            ui.painter().image(
-                self.image,
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                egui::Color32::WHITE,
-            );
+            let rect = if diagnostic {
+                let rect = egui::Rect::from_min_size(canvas_rect.min, egui::vec2(60., 100.));
+                ui.painter().image(
+                    self.image,
+                    rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    egui::Color32::WHITE,
+                );
+                rect
+            } else {
+                canvas_rect
+            };
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 Completion {
@@ -1413,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_drop_routes_videos_folders_json_ply_sog_and_rejects_unknown() {
+    fn classify_drop_routes_videos_folders_ply_sog_and_rejects_unknown_json() {
         use super::*;
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(classify_drop(dir.path()), DropTarget::TrainingWorkspace);
@@ -1437,11 +1479,11 @@ mod tests {
         }
         assert_eq!(
             classify_drop(Path::new("job.json")),
-            DropTarget::TrainingWorkspace
+            DropTarget::Unsupported
         );
         assert_eq!(
             classify_drop(Path::new("JOB.JSON")),
-            DropTarget::TrainingWorkspace
+            DropTarget::Unsupported
         );
         assert_eq!(classify_drop(Path::new("scene.ply")), DropTarget::Ply);
         assert_eq!(classify_drop(Path::new("scene.PLY")), DropTarget::Ply);

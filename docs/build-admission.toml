@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "b0556cc03fdeee163c17b97a82887a9b97f95825d59c1beba286229f44fb5c08"
-inputs_sha256 = "09075fbe96667e20ab09cce9b4c9d7304d9487b114dcdf07ae874a72e83b5004"
+inputs_sha256 = "db0dc52fe975fd81cca41c8c15759588dc830fb66b9435a7dbeb70ad7d5793e7"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -18,14 +18,21 @@ source_inputs = [
   "crates/pensieve-ui/src/lib.rs",
   "apps/studio/src/intent.rs",
   "apps/studio/src/app.rs",
+  "apps/studio/src/input/mod.rs",
   "apps/studio/src/lib.rs",
+  "apps/studio/src/shell.rs",
   "apps/studio/tests/welcome_routing.rs",
 ]
 tests = [
   "pensieve-studio app::intent::tests::project_manifest_wins_over_directory_and_json_training_rules",
   "pensieve-studio app::intent::tests::mixed_preview_exposes_precedence_and_unsupported_diagnostic_without_side_effects",
+  "pensieve-studio app::intent::tests::deterministic_route_keeps_project_authoritative_with_model_and_unknown",
+  "pensieve-studio app::intent::tests::deterministic_route_keeps_model_authoritative_with_unknown",
+  "pensieve-studio app::intent::tests::unrelated_json_is_rejected_without_media_route",
   "pensieve-studio welcome_routing::project_directory_is_authoritative_and_mixed_preview_is_explicit",
   "pensieve-studio welcome_routing::media_route_is_explicitly_phase_two_and_unknown_is_rejected",
+  "pensieve-studio welcome_routing::mixed_routes_have_one_dominant_action_and_non_blocking_rejections",
+  "pensieve-studio welcome_routing::job_json_is_rejected_as_a_non_task_input",
   "pensieve-studio welcome_routing::welcome_canvas_emits_three_entry_labels_without_native_window",
   "pensieve-studio app::tests::modal_or_blocking_state_suppresses_drop_delivery",
   "pensieve-studio app::tests::drag_leave_has_no_preview_or_route",

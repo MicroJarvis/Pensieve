@@ -39,6 +39,35 @@ fn media_route_is_explicitly_phase_two_and_unknown_is_rejected() {
 }
 
 #[test]
+fn mixed_routes_have_one_dominant_action_and_non_blocking_rejections() {
+    let project = PathBuf::from("demo.pensieve");
+    let model = PathBuf::from("asset.ply");
+    let unknown = PathBuf::from("notes.xyz");
+    let preview = preview_drop([project, model.clone(), unknown.clone()]);
+    assert_eq!(preview.intent, DropIntent::Mixed);
+    assert_eq!(preview.route_intent(), DropIntent::OpenProject);
+    assert_eq!(preview.ignored, vec![model]);
+    assert_eq!(preview.unsupported[0].path, unknown);
+    assert!(preview.message().contains("忽略"));
+    assert!(preview.message().contains("拒收"));
+
+    let model_preview = preview_drop([PathBuf::from("asset.ply"), PathBuf::from("notes.xyz")]);
+    assert_eq!(model_preview.intent, DropIntent::ImportModel);
+    assert_eq!(model_preview.route_intent(), DropIntent::ImportModel);
+    assert_eq!(model_preview.accepted.len(), 1);
+    assert_eq!(model_preview.unsupported.len(), 1);
+}
+
+#[test]
+fn job_json_is_rejected_as_a_non_task_input() {
+    let preview = preview_drop([PathBuf::from("job.json")]);
+    assert_eq!(preview.intent, DropIntent::Unsupported);
+    assert!(preview.accepted.is_empty());
+    assert_eq!(preview.unsupported.len(), 1);
+    assert!(preview.message().contains("job.json"));
+}
+
+#[test]
 fn welcome_canvas_emits_three_entry_labels_without_native_window() {
     let ctx = Context::default();
     let mut output = ctx.run_ui(

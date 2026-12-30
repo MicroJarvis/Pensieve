@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub enum DropTarget {
     /// A Pensieve project manifest or a directory containing one.
     Project,
-    /// A folder of source photos, a video, or a training job manifest.
+    /// A folder of source photos or a video.
     TrainingWorkspace,
     Sog,
     Ply,
@@ -40,33 +40,68 @@ pub struct DropPreview {
 }
 
 impl DropPreview {
-    pub fn message(&self) -> String {
-        if self.mixed {
-            let unknown = self
-                .unsupported
-                .first()
-                .map(|item| format!("；{}", item.code))
-                .unwrap_or_default();
-            return format!("检测到混合拖放内容，请确认工程、模型和媒体入口{unknown}");
-        }
-        if let Some(item) = self.unsupported.first() {
-            return format!(
-                "{}: {} ({})",
-                item.code,
-                item.reason,
-                item.path.file_name().unwrap_or_default().to_string_lossy()
-            );
-        }
-        match self.intent {
-            DropIntent::OpenProject => "打开 Pensieve 工程".into(),
-            DropIntent::ImportModel => "导入为当前场景新资产".into(),
-            DropIntent::ConfigureMedia => {
-                "照片/视频重建配置向导尚未接入（Phase 2），松手后不会创建任务".into()
-            }
-            DropIntent::Mixed => "检测到混合拖放内容，请确认工程、模型和媒体入口".into(),
-            DropIntent::Unsupported => "不支持的拖放格式".into(),
+    /// Return the route that wins when several supported kinds are dropped.
+    /// Projects take precedence over models, and models take precedence over
+    /// media. The preview and release path use this same decision.
+    pub fn route_intent(&self) -> DropIntent {
+        if self
+            .accepted
+            .iter()
+            .any(|path| classify_drop(path) == DropTarget::Project)
+        {
+            DropIntent::OpenProject
+        } else if self
+            .accepted
+            .iter()
+            .any(|path| matches!(classify_drop(path), DropTarget::Ply | DropTarget::Sog))
+        {
+            DropIntent::ImportModel
+        } else if self
+            .accepted
+            .iter()
+            .any(|path| classify_drop(path) == DropTarget::TrainingWorkspace)
+        {
+            DropIntent::ConfigureMedia
+        } else {
+            DropIntent::Unsupported
         }
     }
+
+    pub fn message(&self) -> String {
+        let primary = match self.route_intent() {
+            DropIntent::OpenProject => "松手后打开 Pensieve 工程",
+            DropIntent::ImportModel => "松手后导入模型为当前场景新资产",
+            DropIntent::ConfigureMedia => {
+                "照片/视频重建配置向导尚未接入（Phase 2），松手后不会创建任务"
+            }
+            DropIntent::Unsupported | DropIntent::Mixed => "不支持的拖放格式",
+        };
+        let ignored = self
+            .ignored
+            .iter()
+            .filter_map(|path| path_name(path))
+            .collect::<Vec<_>>();
+        let unsupported = self
+            .unsupported
+            .iter()
+            .filter_map(|item| path_name(&item.path))
+            .collect::<Vec<_>>();
+        let mut message = primary.to_owned();
+        if !ignored.is_empty() {
+            message.push_str("；将忽略 ");
+            message.push_str(&ignored.join("、"));
+        }
+        if !unsupported.is_empty() {
+            message.push_str("；拒收 ");
+            message.push_str(&unsupported.join("、"));
+            message.push_str(" (DROP_UNSUPPORTED_FORMAT)");
+        }
+        message
+    }
+}
+
+fn path_name(path: &Path) -> Option<String> {
+    Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
 /// Classify one path. Project manifests are checked before the generic
@@ -75,12 +110,7 @@ pub fn classify_drop(path: &Path) -> DropTarget {
     if is_project_path(path) {
         return DropTarget::Project;
     }
-    if path.is_dir()
-        || path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
-        || pensieve_application::pipeline::is_video_path(path)
-    {
+    if path.is_dir() || pensieve_application::pipeline::is_video_path(path) {
         return DropTarget::TrainingWorkspace;
     }
     if path
@@ -131,10 +161,10 @@ pub fn preview_drop(paths: impl IntoIterator<Item = PathBuf>) -> DropPreview {
         if target == DropTarget::Unsupported {
             unsupported.push(DropDiagnostic {
                 code: "DROP_UNSUPPORTED_FORMAT",
-                reason: "不支持的格式，支持 .ply、.sog、.pensieve、照片目录、视频或 job.json"
+                reason: "不支持的格式，支持 .ply、.sog、.pensieve、project.json、照片目录或视频"
                     .to_string(),
                 path,
-                supported: ".ply,.sog,.pensieve,photo-directory,video,job.json",
+                supported: ".ply,.sog,.pensieve,project.json,photo-directory,video",
             });
         } else {
             accepted.push(path);
@@ -211,7 +241,7 @@ mod tests {
         );
         assert_eq!(
             classify_drop(Path::new("job.json")),
-            DropTarget::TrainingWorkspace
+            DropTarget::Unsupported
         );
     }
 
@@ -230,5 +260,41 @@ mod tests {
         assert_eq!(preview.ignored, vec![PathBuf::from("model.ply")]);
         assert_eq!(preview.unsupported[0].code, "DROP_UNSUPPORTED_FORMAT");
         assert_eq!(classify_drop(&project), DropTarget::Project);
+    }
+
+    #[test]
+    fn deterministic_route_keeps_project_authoritative_with_model_and_unknown() {
+        let preview = preview_drop([
+            PathBuf::from("demo.pensieve"),
+            PathBuf::from("asset.ply"),
+            PathBuf::from("unknown.xyz"),
+        ]);
+        assert_eq!(preview.intent, DropIntent::Mixed);
+        assert_eq!(preview.route_intent(), DropIntent::OpenProject);
+        assert_eq!(preview.ignored, vec![PathBuf::from("asset.ply")]);
+        assert_eq!(preview.unsupported.len(), 1);
+        assert!(!preview.message().contains("demo.pensieve"));
+        assert!(preview.message().contains("打开 Pensieve"));
+        assert!(preview.message().contains("unknown.xyz"));
+    }
+
+    #[test]
+    fn deterministic_route_keeps_model_authoritative_with_unknown() {
+        let preview = preview_drop([PathBuf::from("asset.ply"), PathBuf::from("unknown.xyz")]);
+        assert_eq!(preview.intent, DropIntent::ImportModel);
+        assert_eq!(preview.route_intent(), DropIntent::ImportModel);
+        assert!(preview.ignored.is_empty());
+        assert_eq!(preview.unsupported.len(), 1);
+        assert!(preview.message().contains("导入模型"));
+        assert!(preview.message().contains("unknown.xyz"));
+    }
+
+    #[test]
+    fn unrelated_json_is_rejected_without_media_route() {
+        let preview = preview_drop([PathBuf::from("job.json")]);
+        assert_eq!(preview.intent, DropIntent::Unsupported);
+        assert!(preview.accepted.is_empty());
+        assert_eq!(preview.unsupported.len(), 1);
+        assert!(preview.message().contains("job.json"));
     }
 }
