@@ -177,6 +177,17 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+pub(super) fn validate_name(name: &str) -> std::result::Result<(), SceneEditError> {
+    let chars = name.chars().count();
+    if name.trim().is_empty() {
+        return Err(SceneEditError::InvalidName);
+    }
+    if chars > 128 {
+        return Err(SceneEditError::NameTooLong { chars, max: 128 });
+    }
+    Ok(())
+}
+
 impl Node {
     pub fn new(id: u64, parent: Option<u64>, name: impl Into<String>, kind: Kind) -> Self {
         Self {
@@ -330,13 +341,7 @@ impl Scene {
         id: u64,
         name: String,
     ) -> std::result::Result<(), SceneEditError> {
-        let chars = name.chars().count();
-        if name.trim().is_empty() {
-            return Err(SceneEditError::InvalidName);
-        }
-        if chars > 128 {
-            return Err(SceneEditError::NameTooLong { chars, max: 128 });
-        }
+        validate_name(&name)?;
         let index = self.node_index(id)?;
         let node = &mut self.nodes[index];
         if node.name == name {

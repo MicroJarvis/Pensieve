@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "af5d51130afe82bb9b3e177637c17816812e079befe58e7e880f037292498f4d"
+inputs_sha256 = "803de0f4b76e073b50047d2aa63f38418a8eeeb1fc5e14da920e66aec8585e26"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -52,7 +52,11 @@ source_inputs = [
 ]
 tests = [
   "pensieve-scene explicit_sibling_order_reorders_and_cross_group_moves_atomically",
+  "pensieve-scene reparent_to_the_same_parent_is_a_no_op_and_preserves_order",
+  "pensieve-scene removing_the_last_child_removes_empty_sibling_order_entry",
   "pensieve-editor document::scene_commands_tests::names_validate_unicode_scalar_boundaries_and_root_protection",
+  "pensieve-editor document::scene_commands_tests::scene_and_node_id_namespaces_are_distinct",
+  "pensieve-editor document::scene_commands_tests::scene_changes_validate_names_and_reorder_shape",
   "pensieve-editor document::scene_commands_tests::visibility_inherits_effectively_without_mutating_children_and_is_reversible",
   "pensieve-editor document::scene_commands_tests::reorder_and_cross_group_move_round_trip_exactly",
   "pensieve-editor document::scene_commands_tests::cycles_indices_and_no_ops_leave_history_and_state_untouched",

@@ -120,6 +120,7 @@ impl SceneChange {
         let mut visibility_changes = 0;
         let mut structure_changes = 0;
         let mut parent_changes = 0;
+        let mut renamed_id = None;
         for id in before.keys() {
             let left = before[id];
             let right = after[id];
@@ -131,6 +132,7 @@ impl SceneChange {
             }
             if left.name != right.name {
                 name_changes += 1;
+                renamed_id = Some(*id);
             }
             if left.visible != right.visible {
                 visibility_changes += 1;
@@ -141,14 +143,27 @@ impl SceneChange {
         }
         match self.operation {
             SceneOperation::Rename => {
-                name_changes == 1 && visibility_changes == 0 && structure_changes == 0
+                name_changes == 1
+                    && renamed_id.is_some_and(|id| scene::validate_name(&after[&id].name).is_ok())
+                    && visibility_changes == 0
+                    && structure_changes == 0
             }
             SceneOperation::Visibility => {
                 visibility_changes == 1 && name_changes == 0 && structure_changes == 0
             }
-            SceneOperation::Reparent
-            | SceneOperation::Reorder
-            | SceneOperation::ReparentWithIndex => {
+            SceneOperation::Reparent => {
+                structure_changes > 0
+                    && parent_changes == 1
+                    && name_changes == 0
+                    && visibility_changes == 0
+            }
+            SceneOperation::Reorder => {
+                structure_changes > 0
+                    && parent_changes == 0
+                    && name_changes == 0
+                    && visibility_changes == 0
+            }
+            SceneOperation::ReparentWithIndex => {
                 structure_changes > 0
                     && parent_changes <= 1
                     && name_changes == 0
@@ -546,6 +561,10 @@ impl Document {
         self.root.id
     }
 
+    fn is_virtual_root(&self, id: u64) -> bool {
+        id == self.scene_root_id() && self.live.node(id).is_err()
+    }
+
     fn stage_scene_change(
         &mut self,
         operation: SceneOperation,
@@ -577,7 +596,7 @@ impl Document {
         id: u64,
         name: impl Into<String>,
     ) -> std::result::Result<(), SceneEditError> {
-        if id == self.scene_root_id() {
+        if self.is_virtual_root(id) {
             return Err(SceneEditError::RootProtected);
         }
         let before = self.live.scene.clone();
@@ -591,6 +610,9 @@ impl Document {
         id: u64,
         visible: bool,
     ) -> std::result::Result<(), SceneEditError> {
+        if self.is_virtual_root(id) {
+            return Err(SceneEditError::RootProtected);
+        }
         let before = self.live.scene.clone();
         let mut after = before.clone();
         after.set_node_visible(id, visible)?;
@@ -610,10 +632,19 @@ impl Document {
         id: u64,
         parent: Option<u64>,
     ) -> std::result::Result<(), SceneEditError> {
-        if id == self.scene_root_id() || parent == Some(self.scene_root_id()) {
+        if self.is_virtual_root(id) || parent.is_some_and(|id| self.is_virtual_root(id)) {
             return Err(SceneEditError::RootProtected);
         }
         let before = self.live.scene.clone();
+        let current_parent = before
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .ok_or(SceneEditError::MissingNode(id))?
+            .parent;
+        if current_parent == parent {
+            return Err(SceneEditError::NoOp);
+        }
         let index = before
             .nodes
             .iter()
@@ -632,7 +663,7 @@ impl Document {
     }
 
     pub fn reorder(&mut self, id: u64, index: usize) -> std::result::Result<(), SceneEditError> {
-        if id == self.scene_root_id() {
+        if self.is_virtual_root(id) {
             return Err(SceneEditError::RootProtected);
         }
         let before = self.live.scene.clone();
@@ -653,7 +684,7 @@ impl Document {
         parent: Option<u64>,
         index: usize,
     ) -> std::result::Result<(), SceneEditError> {
-        if id == self.scene_root_id() || parent == Some(self.scene_root_id()) {
+        if self.is_virtual_root(id) || parent.is_some_and(|id| self.is_virtual_root(id)) {
             return Err(SceneEditError::RootProtected);
         }
         let before = self.live.scene.clone();
@@ -907,6 +938,10 @@ mod scene_commands_tests {
             Err(SceneEditError::RootProtected)
         );
         assert_eq!(
+            document.set_visible(100, false),
+            Err(SceneEditError::RootProtected)
+        );
+        assert_eq!(
             document.rename(1, " \u{3000} "),
             Err(SceneEditError::InvalidName)
         );
@@ -923,6 +958,88 @@ mod scene_commands_tests {
         assert_eq!(document.live().node(1).unwrap().name, "A");
         assert!(document.redo().unwrap());
         assert_eq!(document.live().node(1).unwrap().name, "中🙂".repeat(64));
+    }
+
+    fn colliding_scene_and_node_document() -> Document {
+        Document::new(
+            Scene {
+                id: 1,
+                nodes: vec![
+                    Node::new(1, None, "Node one", Kind::Group),
+                    Node::new(2, None, "Node two", Kind::Group),
+                    Node::new(3, Some(1), "Child", Kind::Group),
+                ],
+                ..Default::default()
+            },
+            [],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scene_and_node_id_namespaces_are_distinct() {
+        let mut document = colliding_scene_and_node_document();
+        document.rename(1, "Renamed node").unwrap();
+        document.set_visible(1, false).unwrap();
+        document.reorder(1, 1).unwrap();
+        document.reparent(2, Some(1)).unwrap();
+
+        assert_eq!(document.live().node(1).unwrap().name, "Renamed node");
+        assert!(!document.live().node(1).unwrap().visible);
+        assert_eq!(document.live().node(2).unwrap().parent, Some(1));
+        assert_eq!(
+            document
+                .live()
+                .scene()
+                .nodes
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn scene_changes_validate_names_and_reorder_shape() {
+        let document = document();
+        let before = document.root().clone();
+
+        for name in [" \t", &"🙂".repeat(129)] {
+            let mut after = before.clone();
+            after.nodes[0].name = name.to_string();
+            assert!(
+                !SceneChange {
+                    operation: SceneOperation::Rename,
+                    before: before.clone(),
+                    after,
+                }
+                .valid()
+            );
+        }
+
+        let mut after = before.clone();
+        after.reparent_node(5, Some(3), 0).unwrap();
+        let after = after.canonicalize().unwrap();
+        assert!(
+            SceneChange {
+                operation: SceneOperation::Reorder,
+                before: before.clone(),
+                after,
+            }
+            .valid()
+        );
+
+        let mut after = before.clone();
+        after.reparent_node(2, Some(3), 0).unwrap();
+        let after = after.canonicalize().unwrap();
+        assert!(
+            !SceneChange {
+                operation: SceneOperation::Reorder,
+                before,
+                after,
+            }
+            .valid()
+        );
     }
 
     #[test]

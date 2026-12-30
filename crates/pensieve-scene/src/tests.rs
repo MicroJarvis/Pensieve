@@ -151,6 +151,27 @@ fn explicit_sibling_order_reorders_and_cross_group_moves_atomically() {
 }
 
 #[test]
+fn reparent_to_the_same_parent_is_a_no_op_and_preserves_order() {
+    let mut p = project();
+    let before = order(&p);
+    rejected(&mut p, NoOp, |p| p.reparent(OTHER_TREE, Some(GROVE)));
+    assert_eq!(order(&p), before);
+}
+
+#[test]
+fn removing_the_last_child_removes_empty_sibling_order_entry() {
+    let mut p = Project::new(SceneId(1));
+    p.add_node(SceneNodeId(2), node("Group", Group, None))
+        .unwrap();
+    p.add_node(SceneNodeId(3), node("Child", Group, Some(SceneNodeId(2))))
+        .unwrap();
+    p.remove_node(SceneNodeId(3)).unwrap();
+    assert!(!p.order.contains_key(&Some(SceneNodeId(2))));
+    p.remove_node(SceneNodeId(2)).unwrap();
+    assert!(!p.order.contains_key(&None));
+}
+
+#[test]
 fn duplicate_ids_cannot_replace_any_record() {
     let mut p = project();
     rejected(&mut p, Duplicate(Dataset(DatasetId(1))), |p| {

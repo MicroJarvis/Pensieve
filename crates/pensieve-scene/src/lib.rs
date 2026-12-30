@@ -340,6 +340,14 @@ impl Project {
         id: SceneNodeId,
         parent: Option<SceneNodeId>,
     ) -> Result<(), GraphError> {
+        let old_parent = self
+            .nodes
+            .get(&id)
+            .ok_or(GraphError::Missing(ObjectId::Node(id)))?
+            .parent;
+        if old_parent == parent {
+            return Err(GraphError::NoOp);
+        }
         let index = self
             .order
             .get(&parent)
@@ -501,8 +509,14 @@ impl Project {
             });
         }
         let node = self.nodes.remove(&id).ok_or(GraphError::Missing(target))?;
-        if let Some(ids) = self.order.get_mut(&node.parent) {
+        let empty = if let Some(ids) = self.order.get_mut(&node.parent) {
             ids.retain(|candidate| *candidate != id);
+            ids.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.order.remove(&node.parent);
         }
         self.order.remove(&Some(id));
         self.instances.remove(&id);
