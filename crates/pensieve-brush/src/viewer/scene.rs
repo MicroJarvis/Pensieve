@@ -6,7 +6,9 @@ use pensieve_gpu::{
     picking::{Identity, Picks, composite},
 };
 use pensieve_scene::camera::Camera;
-use pensieve_viewport::{SceneInstance, picking::PickQuery};
+use pensieve_viewport::{
+    OrthographicProjection, ProjectionMode, SceneInstance, picking::PickQuery,
+};
 use std::sync::Arc;
 
 struct Batch<'a> {
@@ -40,6 +42,7 @@ impl BrushViewer {
             None,
             projection.buffer,
             &request.guide_lines(projection.camera),
+            request.projection() == ProjectionMode::Orthographic,
         )
     }
 
@@ -212,6 +215,47 @@ impl BrushViewer {
                 .then_with(|| key(a).depth_order(&key(b)))
                 .then_with(|| a.0.depth_order(&b.0))
         });
+        if request.projection() == ProjectionMode::Orthographic {
+            let center = (min + max) * 0.5;
+            let distance = if request.uses_authored_camera() {
+                camera.pose.center().distance(center)
+            } else {
+                request.navigation().focus_distance(Some((min, max)))
+            };
+            let focal = f64::from(request.size()[0].min(request.size()[1]).max(1));
+            let height = f64::from(request.size()[1].max(1));
+            let fov_y = 2.0 * (height / (2.0 * focal)).atan();
+            let ortho = OrthographicProjection::from_camera_with_fov(camera, distance, fov_y);
+            let mut packed = Vec::with_capacity(order.len() * 9);
+            let mut ids = Vec::with_capacity(order.len());
+            for (id, source, i) in &order {
+                let row = batches[*source].rows[*i];
+                packed.extend(super::project_orthographic(
+                    &batches[*source].world,
+                    &[row],
+                    camera,
+                    ortho,
+                ));
+                ids.push(*id);
+            }
+            let buffer = gpu.create_buffer(&BufferDescriptor {
+                label: Some("ordered orthographic scene projection"),
+                size: packed.len() as u64 * 4,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })?;
+            gpu.handles().queue().write_buffer(
+                buffer.resource(),
+                0,
+                brush_cube::bytemuck::cast_slice(&packed),
+            );
+            return Ok(Projection {
+                camera,
+                buffer: Some(buffer),
+                ids,
+                _host: host,
+            });
+        }
         let device = gpu.handles().device();
         let bytes = u64::from(u32::try_from(order.len())?) * 36;
         if bytes > device.limits().max_storage_buffer_binding_size

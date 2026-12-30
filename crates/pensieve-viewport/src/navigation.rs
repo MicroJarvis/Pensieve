@@ -29,6 +29,7 @@ impl Navigation {
     /// The physical orbit distance guard shared by every zoom input path.
     pub const MIN_DISTANCE: f64 = 0.05;
     pub const MAX_DISTANCE: f64 = 500.;
+    pub const DEFAULT_FOV_Y: f64 = std::f64::consts::FRAC_PI_4;
 
     fn orientation(self) -> DQuat {
         DQuat::from_rotation_y(self.yaw) * DQuat::from_rotation_x(self.pitch)
@@ -108,6 +109,33 @@ impl Navigation {
                 distance + (4. + self.pivot.length()) * radius,
             )?,
         })
+    }
+
+    /// The physical eye-to-focus distance for the current navigation and
+    /// bounds. This is the distance used when converting to orthographic.
+    pub fn focus_distance(self, bounds: Option<(DVec3, DVec3)>) -> f64 {
+        let (min, max) = bounds.unwrap_or_default();
+        let radius = (max - min).max_element() * 0.5;
+        let radius = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            1.0
+        };
+        (self.distance * radius).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE * radius.max(1.0))
+    }
+
+    /// Convert the current perspective fit to an orthographic half-height.
+    pub fn ortho_half_height(self, size: [u32; 2], bounds: Option<(DVec3, DVec3)>) -> f64 {
+        let height = f64::from(size[1].max(1));
+        let focal = f64::from(size[0].min(size[1]).max(1));
+        let fov_y = 2.0 * (height / (2.0 * focal)).atan();
+        let fov_y = if fov_y.is_finite() && fov_y > 0.0 && fov_y < std::f64::consts::PI {
+            fov_y
+        } else {
+            Self::DEFAULT_FOV_Y
+        };
+        let half = self.focus_distance(bounds) * (fov_y * 0.5).tan();
+        half.max(f64::MIN_POSITIVE)
     }
 
     /// World axes projected into screen coordinates for the UI overlay.

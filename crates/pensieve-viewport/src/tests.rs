@@ -184,3 +184,33 @@ fn corners_and_interior_round_trip_at_multiple_depths() {
     }
     println!("459 distorted grid round trips max_px={maximum:e}");
 }
+
+#[test]
+fn orthographic_projection_has_parallel_rays_and_constant_jacobian() {
+    let view = view(Distortion::None);
+    let ortho = OrthographicProjection::new(view.0, 2.0);
+    let a = ortho.project_point(DVec3::new(-1.0, 0.5, 1.5)).unwrap();
+    let b = ortho.project_point(DVec3::new(-1.0, 0.5, 3.5)).unwrap();
+    assert_eq!(a, b);
+    let r0 = ortho.ray(DVec2::new(128.0, 128.0)).unwrap();
+    let r1 = ortho.ray(DVec2::new(900.0, 400.0)).unwrap();
+    assert_eq!(r0.direction, r1.direction);
+    assert_eq!(ortho.jacobian()[0][2], 0.0);
+    assert_eq!(ortho.jacobian()[1][2], 0.0);
+}
+
+#[test]
+fn orthographic_invalid_fov_and_focus_are_finite() {
+    let ortho = OrthographicProjection::from_camera(view(Distortion::None).0, f64::NAN);
+    assert!(ortho.half_height().is_finite() && ortho.half_height() > 0.0);
+    assert!(ortho.matrix().is_finite());
+    for fov in [0.0, -1.0, f64::NAN, f64::INFINITY, std::f64::consts::PI] {
+        let fallback =
+            OrthographicProjection::from_camera_with_fov(view(Distortion::None).0, 2.0, fov);
+        assert_eq!(
+            fallback.half_height(),
+            2.0 * (std::f64::consts::FRAC_PI_8).tan()
+        );
+        assert!(fallback.matrix().is_finite());
+    }
+}
