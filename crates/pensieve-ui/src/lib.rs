@@ -99,3 +99,6 @@ pub mod drawer;
 /// Localized UI catalog shared by Studio surfaces.
 pub mod i18n;
 pub mod jobs;
+
+pub mod welcome;
+pub use welcome::{WelcomeAction, WelcomeCard, show as show_welcome};

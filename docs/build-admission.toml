@@ -6,7 +6,65 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "a8c6d8aa896e9e1dfc1b52881d093913efff1312dc1d164127eb9313018e896d"
+inputs_sha256 = "a03458846b8c51ecff798e2ef66675dde53734e3a98d97d8bbbed27f18c24cdd"
+
+
+# UI-P1-B2 (#209) source inputs and real regression summary.
+[ui_p1_b2]
+base_commit = "35ec2840c76b7a983bbe7850e517743c0f53be4f"
+branch = "ui-p1-b2-welcome-drop-routing"
+source_inputs = [
+  "crates/pensieve-ui/src/welcome.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "apps/studio/src/intent.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/lib.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/tests/welcome_routing.rs",
+]
+tests = [
+  "pensieve-studio app::intent::tests::project_manifest_wins_over_directory_and_json_training_rules",
+  "pensieve-studio app::intent::tests::mixed_preview_exposes_precedence_and_unsupported_diagnostic_without_side_effects",
+  "pensieve-studio app::intent::tests::deterministic_route_keeps_project_authoritative_with_model_and_unknown",
+  "pensieve-studio app::intent::tests::deterministic_route_keeps_model_authoritative_with_unknown",
+  "pensieve-studio app::intent::tests::unrelated_json_is_rejected_without_media_route",
+  "pensieve-studio welcome_routing::project_directory_is_authoritative_and_mixed_preview_is_explicit",
+  "pensieve-studio welcome_routing::media_route_is_explicitly_phase_two_and_unknown_is_rejected",
+  "pensieve-studio welcome_routing::mixed_routes_have_one_dominant_action_and_non_blocking_rejections",
+  "pensieve-studio welcome_routing::job_json_is_rejected_as_a_non_task_input",
+  "pensieve-studio welcome_routing::welcome_canvas_emits_three_entry_labels_without_native_window",
+  "pensieve-studio app::tests::modal_or_blocking_state_suppresses_drop_delivery",
+  "pensieve-studio app::tests::drag_leave_has_no_preview_or_route",
+  "pensieve-studio dialogs::native_rejects_headless_frame_before_rfd_construction",
+]
+
+# UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
+# inheritance, and legacy scene encoding compatibility.
+[ui_p1_c3]
+base_commit = "322ed8d878f4709611cfef387447639c03f90fc7"
+branch = "ui-p1-c3-scene-structure-ordering"
+source_inputs = [
+  "crates/pensieve-scene/src/lib.rs",
+  "crates/pensieve-editor/src/document/mod.rs",
+  "crates/pensieve-editor/src/document/scene.rs",
+  "crates/pensieve-project/src/scene.rs",
+]
+tests = [
+  "pensieve-scene explicit_sibling_order_reorders_and_cross_group_moves_atomically",
+  "pensieve-scene reparent_to_the_same_parent_is_a_no_op_and_preserves_order",
+  "pensieve-scene removing_the_last_child_removes_empty_sibling_order_entry",
+  "pensieve-scene reparenting_the_last_child_removes_empty_source_order_entry",
+  "pensieve-editor document::scene_commands_tests::names_validate_unicode_scalar_boundaries_and_root_protection",
+  "pensieve-editor document::scene_commands_tests::scene_and_node_id_namespaces_are_distinct",
+  "pensieve-editor document::scene_commands_tests::scene_changes_validate_names_and_reorder_shape",
+  "pensieve-editor document::scene_commands_tests::visibility_inherits_effectively_without_mutating_children_and_is_reversible",
+  "pensieve-editor document::scene_commands_tests::reorder_and_cross_group_move_round_trip_exactly",
+  "pensieve-editor document::scene_commands_tests::cycles_indices_and_no_ops_leave_history_and_state_untouched",
+  "pensieve-editor document::scene_commands_tests::legacy_zero_order_keeps_input_order_and_new_encoding_is_explicit",
+  "pensieve-editor document::scene_commands_tests::legacy_json_and_malformed_scene_graphs_are_handled_closed",
+  "pensieve-editor document::scene_commands_tests::composite_scene_commands_undo_and_redo_each_exact_snapshot",
+]
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -22,9 +80,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "048b27bd6891330d671be66c05fb4e10b694f3ddaaad0ba6612d350611b166f6"
-test = "048b27bd6891330d671be66c05fb4e10b694f3ddaaad0ba6612d350611b166f6"
-clippy = "048b27bd6891330d671be66c05fb4e10b694f3ddaaad0ba6612d350611b166f6"
+all = "924df652bdd047e2ea899eeb18ce152fb739690f805f8e239b36ce79c4138b06"
+test = "924df652bdd047e2ea899eeb18ce152fb739690f805f8e239b36ce79c4138b06"
+clippy = "924df652bdd047e2ea899eeb18ce152fb739690f805f8e239b36ce79c4138b06"
 
 [code]
 internal = "workspace-checks"
@@ -150,9 +208,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "386d10f1c2bb257236799dad2a5cef5e44b34800a61253331dbaeb7c4c44d701"
-test = "386d10f1c2bb257236799dad2a5cef5e44b34800a61253331dbaeb7c4c44d701"
-clippy = "386d10f1c2bb257236799dad2a5cef5e44b34800a61253331dbaeb7c4c44d701"
+all = "eeb41f465c65d7be5c05bafcdf6aea9a510e9901a799ff0ff134048dd264691f"
+test = "eeb41f465c65d7be5c05bafcdf6aea9a510e9901a799ff0ff134048dd264691f"
+clippy = "eeb41f465c65d7be5c05bafcdf6aea9a510e9901a799ff0ff134048dd264691f"
 
 [validation.replay]
 sample = "synthetic-105"

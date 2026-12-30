@@ -3,7 +3,7 @@ use super::{
     SceneNodeId, TrainingRunId,
 };
 use GraphError::{
-    Cycle, Duplicate, EmptyCameraPath, ExpectedCamera, ExpectedGroup, Missing, Referenced,
+    Cycle, Duplicate, EmptyCameraPath, ExpectedCamera, ExpectedGroup, Missing, NoOp, Referenced,
     SelfParent,
 };
 use NodeKind::{Camera, CropVolume, Group, Instance};
@@ -120,6 +120,83 @@ fn preorder_tracks_moves_of_entire_subtrees_and_detach_to_root() {
         order(&p),
         [GROVE, TREE, OTHER_TREE, ENV, FOREST, FAR, CROP, NEAR]
     );
+}
+
+#[test]
+fn explicit_sibling_order_reorders_and_cross_group_moves_atomically() {
+    let mut p = project();
+    assert_eq!(
+        order(&p),
+        [ENV, FOREST, GROVE, TREE, OTHER_TREE, FAR, CROP, NEAR]
+    );
+    p.reorder(OTHER_TREE, 0).unwrap();
+    assert_eq!(
+        order(&p),
+        [ENV, FOREST, GROVE, OTHER_TREE, TREE, FAR, CROP, NEAR]
+    );
+    p.reparent_with_index(NEAR, Some(ENV), 0).unwrap();
+    assert_eq!(
+        order(&p),
+        [ENV, NEAR, FOREST, GROVE, OTHER_TREE, TREE, FAR, CROP]
+    );
+    rejected(&mut p, NoOp, |p| p.reorder(NEAR, 0));
+    rejected(
+        &mut p,
+        Cycle {
+            node: ENV,
+            parent: GROVE,
+        },
+        |p| p.reparent_with_index(ENV, Some(GROVE), 0),
+    );
+}
+
+#[test]
+fn reparent_to_the_same_parent_is_a_no_op_and_preserves_order() {
+    let mut p = project();
+    let before = order(&p);
+    rejected(&mut p, NoOp, |p| p.reparent(OTHER_TREE, Some(GROVE)));
+    assert_eq!(order(&p), before);
+}
+
+#[test]
+fn removing_the_last_child_removes_empty_sibling_order_entry() {
+    let mut p = Project::new(SceneId(1));
+    p.add_node(SceneNodeId(2), node("Group", Group, None))
+        .unwrap();
+    p.add_node(SceneNodeId(3), node("Child", Group, Some(SceneNodeId(2))))
+        .unwrap();
+    p.remove_node(SceneNodeId(3)).unwrap();
+    assert!(!p.order.contains_key(&Some(SceneNodeId(2))));
+    p.remove_node(SceneNodeId(2)).unwrap();
+    assert!(!p.order.contains_key(&None));
+}
+
+#[test]
+fn reparenting_the_last_child_removes_empty_source_order_entry() {
+    let mut p = Project::new(SceneId(1));
+    p.add_node(SceneNodeId(2), node("Source", Group, None))
+        .unwrap();
+    p.add_node(SceneNodeId(3), node("Target", Group, None))
+        .unwrap();
+    p.add_node(SceneNodeId(4), node("Child", Group, Some(SceneNodeId(2))))
+        .unwrap();
+
+    let mut expected = Project::new(SceneId(1));
+    expected
+        .add_node(SceneNodeId(2), node("Source", Group, None))
+        .unwrap();
+    expected
+        .add_node(SceneNodeId(3), node("Target", Group, None))
+        .unwrap();
+    expected
+        .add_node(SceneNodeId(4), node("Child", Group, Some(SceneNodeId(3))))
+        .unwrap();
+
+    p.reparent_with_index(SceneNodeId(4), Some(SceneNodeId(3)), 0)
+        .unwrap();
+
+    assert!(!p.order.contains_key(&Some(SceneNodeId(2))));
+    assert_eq!(p, expected);
 }
 
 #[test]

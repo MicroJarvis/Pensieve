@@ -399,7 +399,8 @@ impl Project {
             Ok(())
         })
         .map_err(Invalid)?;
-        if encode(document.live().scene())? != encode(&main.current)? {
+        let current = main.current.canonicalize().map_err(Invalid)?;
+        if encode(document.live().scene())? != encode(&current)? {
             return Err(Invalid("scene differs from history cursor"));
         }
         Ok(Workspace {

@@ -197,6 +197,11 @@ impl Dispatcher {
         self.motion.view.reset();
     }
 
+    pub fn fit(&mut self) {
+        self.exit();
+        self.motion.view.focus();
+    }
+
     pub fn set_fly(&mut self, enabled: bool) {
         self.stop();
         self.motion.explicit = enabled;
