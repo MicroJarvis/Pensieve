@@ -100,7 +100,7 @@ impl Desktop {
             frame,
             size: vec2(960., 640.),
             dpi: 1.,
-            zoom:1.,
+            zoom: 1.,
             labels: vec![],
             drop: None,
             target: None,
@@ -117,7 +117,7 @@ impl Desktop {
             .viewports
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
-            .native_pixels_per_point = Some(self.dpi/self.zoom);
+            .native_pixels_per_point = Some(self.dpi / self.zoom);
         if let Some(file) = self.drop.take() {
             input.dropped_files.push(file);
         }
@@ -569,40 +569,47 @@ impl Desktop {
     }
 
     fn zoom_and_resize(&mut self) {
-        let rect=self.sample();
-        self.drag(rect.left_center(),rect.left_center()+vec2(48.5,0.));
-        self.drag(rect.right_center(),rect.right_center()-vec2(26.5,0.));
-        let resized=self.sample();
-        assert_eq!((resized.left(),resized.right()),(276.5,1137.5));
-        self.tool("Inspector"); self.sample();
-        let saved=self.shell().chrome.layout;
+        let rect = self.sample();
+        self.drag(rect.left_center(), rect.left_center() + vec2(48.5, 0.));
+        self.drag(rect.right_center(), rect.right_center() - vec2(26.5, 0.));
+        let resized = self.sample();
+        assert_eq!((resized.left(), resized.right()), (288.5, 1137.5));
+        self.tool("Inspector");
+        self.sample();
+        let saved = self.shell().chrome.layout;
         self.tool("Focus");
         self.sample();
-        self.zoom=2.;
+        self.zoom = 2.;
         self.ctx.set_zoom_factor(self.zoom);
-        self.size=vec2(720.,450.);
-        self.dpi=4.;
+        self.size = vec2(720., 450.);
+        self.dpi = 4.;
         self.draw(vec![]);
-        assert_eq!(self.sample(),Rect::from_min_max(pos2(0.,40.),pos2(720.,422.)));
-        self.press(Key::Tab,false);
+        assert_eq!(
+            self.sample(),
+            Rect::from_min_max(pos2(0., 40.), pos2(720., 422.))
+        );
+        self.press(Key::Tab, false);
         self.draw(vec![]);
-        assert_eq!(self.shell().chrome.layout,saved);
-        self.zoom=1.;
+        assert_eq!(self.shell().chrome.layout, saved);
+        self.zoom = 1.;
         self.ctx.set_zoom_factor(self.zoom);
-        self.size=vec2(1440.,900.);
-        self.dpi=2.;
+        self.size = vec2(1440., 900.);
+        self.dpi = 2.;
         self.draw(vec![]);
-        let returned=self.sample();
-        assert_eq!((returned.left(),returned.right()),(276.5,1440.));
-        self.tool("Inspector"); assert_eq!(self.sample(),resized);
-        self.size=vec2(960.,640.);
-        let rect=self.sample();
-        self.drag(rect.left_center(),pos2(520.,200.));
-        let max=self.sample();
-        assert_eq!(max.left(),307.);
-        self.drag(max.left_center(),pos2(10.,250.));
-        assert_eq!(self.sample().left(),180.);
-        println!("ZOOM 1->2->1 half-point restore={resized:?} collapsed-right={returned:?} 960 left clamp=180..307");
+        let returned = self.sample();
+        assert_eq!((returned.left(), returned.right()), (288.5, 1440.));
+        self.tool("Inspector");
+        assert_eq!(self.sample(), resized);
+        self.size = vec2(960., 640.);
+        let rect = self.sample();
+        self.drag(rect.left_center(), pos2(520., 200.));
+        let max = self.sample();
+        assert_eq!(max.left(), 307.);
+        self.drag(max.left_center(), pos2(10., 250.));
+        assert_eq!(self.sample().left(), 180.);
+        println!(
+            "ZOOM 1->2->1 half-point restore={resized:?} collapsed-right={returned:?} 960 left clamp=180..307"
+        );
     }
 
     fn layout(&mut self) {
@@ -612,9 +619,9 @@ impl Desktop {
         let (l, r) = if narrow {
             (0., 0.)
         } else if w < 1440. {
-            (204., 252.)
+            (240., 252.)
         } else {
-            (228., 276.)
+            (240., 276.)
         };
         let rect = self.sample();
         assert_eq!(rect, Rect::from_min_max(pos2(l, 40.), pos2(w - r, h - 28.)));
@@ -659,7 +666,7 @@ impl Desktop {
         assert!(self.ctx.text_edit_focused());
         self.press(Key::Tab, false);
         let d = &self.native.app.input.as_ref().unwrap().deliveries[0];
-        assert_eq!(d.owner, Owner::Text(Text::Other));
+        assert_eq!(d.owner, Owner::Text(Text::Search { nonempty: false }));
         assert!(d.forwarded);
         self.draw(vec![]);
         let next = self.ctx.memory(|m| m.focused()).unwrap();

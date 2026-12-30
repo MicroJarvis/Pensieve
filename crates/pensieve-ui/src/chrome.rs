@@ -169,10 +169,7 @@ pub fn dock(
 ) -> Rect {
     let wide = width >= 1440.;
     let (default, range) = match side {
-        Side::Left => (
-            if wide { 228. } else { 204. },
-            180.0..=(340.0_f32.min(width * 0.32)).floor(),
-        ),
+        Side::Left => (240., 180.0..=(340.0_f32.min(width * 0.32)).floor()),
         Side::Right => (if wide { 276. } else { 252. }, 240.0..=400.),
     };
     adjustable(ui, Some(side), preference, default, range, fraction, body)

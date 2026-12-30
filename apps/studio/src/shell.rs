@@ -2,7 +2,7 @@
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
 use super::telemetry::TelemetryReadout;
 use super::{Studio, egui, egui_wgpu, photos};
-use egui::{Button, Event, Key, Rect, ScrollArea, Ui};
+use egui::{Align2, Button, Event, Key, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
 use pensieve_studio::input::Action;
 use pensieve_ui::{
     chrome::{self, Chrome, Side, tool},
@@ -11,6 +11,7 @@ use pensieve_ui::{
     icons::Icon,
     theme,
 };
+use std::time::Duration;
 
 #[path = "jobs.rs"]
 mod jobs;
@@ -49,6 +50,8 @@ pub(super) struct Shell {
     playhead: f64,
     page: Page,
     filter: String,
+    pending_filter: String,
+    filter_since: Option<f64>,
     dialog: Dialog,
     queued: Option<&'static str>,
     path: String,
@@ -60,6 +63,34 @@ pub(super) struct Shell {
 }
 
 impl Shell {
+    pub(super) fn clear_filter(&mut self) {
+        self.filter.clear();
+        self.pending_filter.clear();
+        self.filter_since = None;
+    }
+
+    pub(super) fn search_nonempty(&self) -> bool {
+        !self.filter.is_empty() || !self.pending_filter.is_empty()
+    }
+
+    fn submit_filter_if_ready(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.filter_since else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        if now - since >= 0.05 {
+            self.filter.clone_from(&self.pending_filter);
+            self.filter_since = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    pub(super) fn filter_changed(&mut self, ctx: &egui::Context) {
+        self.filter_since = Some(ctx.input(|input| input.time));
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
     pub(super) fn covered(&self) -> bool {
         self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
     }
@@ -133,20 +164,31 @@ impl Studio {
             return;
         }
         let populated = self.populated();
-        let d = self.input.as_mut().unwrap();
         let mut commands = Vec::new();
-        for delivery in &mut d.deliveries {
-            if let Some(Action::Command(intent)) = &delivery.action {
-                if !populated && intent.command == Command::Train {
-                    // Phase 1 welcome screen is stricter than TOP-06.
-                    delivery.action = Some(Action::Disabled(Command::Train, Disabled::EmptyScene));
-                } else {
-                    commands.push(intent.command);
+        let mut clear_search = false;
+        {
+            let d = self.input.as_mut().unwrap();
+            for delivery in &mut d.deliveries {
+                match &delivery.action {
+                    Some(Action::ClearSearch) => clear_search = true,
+                    Some(Action::Command(intent)) => {
+                        if !populated && intent.command == Command::Train {
+                            // Phase 1 welcome screen is stricter than TOP-06.
+                            delivery.action =
+                                Some(Action::Disabled(Command::Train, Disabled::EmptyScene));
+                        } else {
+                            commands.push(intent.command);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         for c in commands {
             self.execute_shell(c);
+        }
+        if clear_search {
+            self.shell.clear_filter();
         }
         self.sync_shell();
     }
@@ -443,50 +485,136 @@ impl Studio {
             });
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            ui.spacing_mut().button_padding.x = 3.;
-            for (page, label) in [
-                (Page::Scene, "Scene"),
-                (Page::Assets, "Assets"),
-                (Page::History, "History"),
-            ] {
-                ui.selectable_value(&mut self.shell.page, page, label);
+        let language = self.preferences.language;
+        self.shell.submit_filter_if_ready(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            let tabs = [
+                (Page::Scene, "dock.scene"),
+                (Page::Assets, "dock.assets"),
+                (Page::History, "dock.history"),
+            ];
+            for (page, key) in tabs {
+                let label = pensieve_ui::i18n::text(key, language).unwrap_or(key);
+                let width = (ui.available_width() / 3.).max(1.);
+                let (id, rect) = ui.allocate_space(vec2(width, 30.));
+                let response = ui.interact(rect, id, Sense::click());
+                if response.clicked() {
+                    self.shell.page = page;
+                }
+                let active = self.shell.page == page;
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    if active {
+                        theme::PRIMARY
+                    } else {
+                        theme::SECONDARY
+                    },
+                );
+                if active {
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(rect.left(), rect.bottom() - 2.),
+                            egui::pos2(rect.right(), rect.bottom()),
+                        ),
+                        0.,
+                        theme::ACCENT,
+                    );
+                }
             }
         });
         ui.separator();
+        ui.horizontal(|ui| {
+            let clear_width =
+                if self.shell.pending_filter.is_empty() && self.shell.filter.is_empty() {
+                    0.
+                } else {
+                    28.
+                };
+            let edit_width = (ui.available_width() - clear_width - 4.).max(40.);
+            let response = ui.add_sized(
+                vec2(edit_width, theme::CONTROL_HEIGHT),
+                TextEdit::singleline(&mut self.shell.pending_filter)
+                    .id(egui::Id::new("studio.filter"))
+                    .hint_text(
+                        pensieve_ui::i18n::text("dock.search_placeholder", language)
+                            .unwrap_or("Search"),
+                    ),
+            );
+            if response.changed() {
+                self.shell.filter_changed(ui.ctx());
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    response.rect,
+                    theme::CONTROL_RADIUS,
+                    egui::Stroke::new(2., theme::FOCUS),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if clear_width > 0.
+                && ui
+                    .add_sized(
+                        vec2(clear_width, theme::CONTROL_HEIGHT),
+                        Button::new("×").sense(Sense::click()),
+                    )
+                    .on_hover_text(
+                        pensieve_ui::i18n::text("dock.clear_search", language)
+                            .unwrap_or("Clear search"),
+                    )
+                    .clicked()
+            {
+                self.shell.clear_filter();
+                ui.ctx().request_repaint();
+            }
+        });
+        let visible_filter = self.shell.filter.clone();
         ScrollArea::vertical()
             .id_salt(self.shell.page as u8)
             .show(ui, |ui| match self.shell.page {
                 Page::Scene => {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.shell.filter)
-                            .id(egui::Id::new("studio.filter"))
-                            .hint_text("Filter scene")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("+ Group").clicked()
+                    if ui
+                        .button(
+                            pensieve_ui::i18n::text("dock.add_group", language)
+                                .unwrap_or("Add group"),
+                        )
+                        .clicked()
                         && let Err(e) = self.viewer.add_group()
                     {
                         self.error = Some(e.to_string());
                     }
+                    let (visible, direct) =
+                        pensieve_ui::scene::filtered_scene_ids(&self.viewer, &visible_filter);
+                    if !visible_filter.trim().is_empty() && visible.is_empty() {
+                        self.search_empty(ui, language, &visible_filter);
+                        return;
+                    }
                     let mut select = None;
                     let mut toggle = None;
-                    let filter = self.shell.filter.to_lowercase();
                     for row in self.viewer.rows() {
-                        if !row.node.name.to_lowercase().contains(&filter) {
+                        if !visible.contains(&row.id) {
                             continue;
                         }
                         ui.push_id(row.id, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_space((row.depth as f32 * 10.).min(48.));
-                                let mut visible = row.visible;
-                                if ui.add(egui::Checkbox::without_text(&mut visible)).changed() {
-                                    toggle = Some((row.id, visible));
+                                let mut visible_state = row.visible;
+                                if ui
+                                    .add(egui::Checkbox::without_text(&mut visible_state))
+                                    .changed()
+                                {
+                                    toggle = Some((row.id, visible_state));
                                 }
                                 let name = format!("#{}  {}", row.id.0, row.node.name);
-                                let label = egui::RichText::new(&name);
-                                let label = if row.effective { label } else { label.weak() };
+                                let mut label = egui::RichText::new(&name);
+                                if direct.contains(&row.id) {
+                                    label = label.color(theme::FOCUS);
+                                } else if !row.effective {
+                                    label = label.weak();
+                                }
                                 if ui
                                     .add(
                                         Button::selectable(
@@ -500,7 +628,7 @@ impl Studio {
                                 {
                                     select = Some(row.id);
                                 }
-                            })
+                            });
                         });
                     }
                     if let Some(id) = select
@@ -508,25 +636,79 @@ impl Studio {
                     {
                         self.error = Some(e.to_string());
                     }
-                    if let Some((id, visible)) = toggle
-                        && let Err(e) = self.viewer.set_node_visible(id, visible)
+                    if let Some((id, visible_state)) = toggle
+                        && let Err(e) = self.viewer.set_node_visible(id, visible_state)
                     {
                         self.error = Some(e.to_string());
                     }
                 }
                 Page::Assets => {
-                    self.asset_panel
-                        .show(ui, &mut self.viewer, &self.brush, &mut self.next)
+                    if visible_filter.trim().is_empty() {
+                        self.asset_panel
+                            .show(ui, &mut self.viewer, &self.brush, &mut self.next);
+                    } else {
+                        let mut found = false;
+                        if let Some(project) = self.viewer.project() {
+                            for (&id, version) in self.viewer.versions() {
+                                let Some(asset) = project.assets().get(&id) else {
+                                    continue;
+                                };
+                                let lineage = format!("{} {:?}", asset.name, version.origin);
+                                if pensieve_ui::search::matches(&visible_filter, &lineage) {
+                                    found = true;
+                                    ui.strong(&asset.name);
+                                    ui.monospace(format!(
+                                        "#{} v{}.{}",
+                                        id.0, version.version.topology, version.version.data
+                                    ));
+                                }
+                            }
+                        }
+                        if !found {
+                            self.search_empty(ui, language, &visible_filter);
+                        }
+                    }
                 }
                 Page::History => {
-                    if ui.button("Project history").clicked() {
+                    ui.label(
+                        pensieve_ui::i18n::text("dock.history_empty", language)
+                            .unwrap_or("No history yet"),
+                    );
+                    if ui
+                        .button(
+                            pensieve_ui::i18n::text("dock.project_history", language)
+                                .unwrap_or("Project history"),
+                        )
+                        .clicked()
+                    {
                         self.project = Some(Default::default());
                     }
-                    if ui.button("Edit Run").clicked() {
+                    if ui
+                        .button(
+                            pensieve_ui::i18n::text("dock.edit_run", language)
+                                .unwrap_or("Edit Run"),
+                        )
+                        .clicked()
+                    {
                         self.editor = Some(Default::default());
                     }
                 }
             });
+    }
+
+    fn search_empty(&mut self, ui: &mut Ui, language: pensieve_ui::i18n::Language, query: &str) {
+        let text = pensieve_ui::i18n::format("dock.search_empty", language, &[("query", query)])
+            .unwrap_or_else(|| format!("No results for “{query}”"));
+        ui.label(text);
+        if ui
+            .button(
+                pensieve_ui::i18n::text("dock.clear_search", language).unwrap_or("Clear search"),
+            )
+            .clicked()
+        {
+            self.shell.clear_filter();
+            ui.ctx().request_repaint();
+        }
     }
 
     fn tray(&mut self, ui: &mut Ui, tab: Drawer) {
@@ -760,6 +942,7 @@ mod r2_vram_tests {
     use eframe::{App, egui_wgpu, wgpu};
     use egui::{Event, Key, PointerButton, Pos2, RawInput, Rect, vec2};
     use pensieve_studio::input::Action;
+    use std::time::Duration;
 
     #[test]
     fn native_studio_dispatcher_keeps_fly_through_vram_popup_dismissal() {

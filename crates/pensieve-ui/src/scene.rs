@@ -1,6 +1,36 @@
 //! The tree edits session state. The inspector only reads the resulting selection.
 use egui::{Button, Checkbox, Panel, RichText, ScrollArea, Ui};
+use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::viewer::{NodeKind, Row, Viewer};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Return matching scene rows plus every ancestor needed to keep the tree readable.
+pub fn filtered_scene_ids(
+    viewer: &Viewer,
+    query: &str,
+) -> (BTreeSet<SceneNodeId>, BTreeSet<SceneNodeId>) {
+    let rows = viewer.rows();
+    if query.trim().is_empty() {
+        let all = rows.iter().map(|row| row.id).collect();
+        return (all, BTreeSet::new());
+    }
+    let by_id: BTreeMap<SceneNodeId, Option<SceneNodeId>> =
+        rows.iter().map(|row| (row.id, row.node.parent)).collect();
+    let mut visible = BTreeSet::new();
+    let mut direct = BTreeSet::new();
+    for row in rows {
+        if crate::search::matches(query, &row.node.name) {
+            direct.insert(row.id);
+            visible.insert(row.id);
+            let mut parent = row.node.parent;
+            while let Some(id) = parent {
+                visible.insert(id);
+                parent = by_id.get(&id).copied().flatten();
+            }
+        }
+    }
+    (visible, direct)
+}
 
 pub fn scene_panels(
     ui: &mut Ui,
