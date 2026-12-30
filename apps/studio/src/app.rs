@@ -345,6 +345,7 @@ impl Studio {
             egui::Area::new(egui::Id::new("studio-import-toast"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16., 8.))
                 .order(egui::Order::Foreground)
+                .interactable(false)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.label(message);
