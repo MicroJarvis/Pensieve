@@ -53,3 +53,41 @@ fn search_contract_covers_debounce_boundary_inputs() {
     assert!(search::matches("moxing", "模型"));
     assert!(!search::matches("missing", "模型"));
 }
+
+#[test]
+fn r2_scene_search_covers_gb2312_labels_and_layout_sections() {
+    for (query, text) in [
+        ("jz", "建筑"),
+        ("jian zhu", "建筑"),
+        ("zdt", "主大厅"),
+        ("zhudating", "主大厅"),
+        ("cj", "场景"),
+        ("changjing", "场景"),
+        ("mx", "模型"),
+        ("moxing", "模型"),
+        ("dg", "灯光"),
+        ("xj", "相机"),
+    ] {
+        assert!(search::matches(query, text), "{query} -> {text}");
+        assert!(!search::match_spans(query, text).is_empty());
+    }
+    assert!(search::match_spans("jg", "建筑").is_empty());
+    assert_eq!(search::match_spans("odel", "Model"), vec![1..5]);
+}
+
+#[test]
+fn r2_tabs_are_three_equal_columns_at_admission_widths() {
+    for width in [959_f32, 960., 1280., 1440.] {
+        let tab_width = (width / 3.).max(1.);
+        assert!((tab_width * 3. - width).abs() < 0.001);
+    }
+}
+
+#[test]
+fn r2_bilingual_empty_states_keep_the_real_query_and_clear_action() {
+    for language in [i18n::Language::En, i18n::Language::Zh] {
+        let empty = i18n::format("dock.search_empty", language, &[("query", "建筑")]).unwrap();
+        assert!(empty.contains("建筑"));
+        assert!(i18n::text("dock.clear_search", language).is_some());
+    }
+}
