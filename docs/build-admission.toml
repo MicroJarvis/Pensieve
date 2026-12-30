@@ -39,6 +39,27 @@ tests = [
   "pensieve-studio dialogs::native_rejects_headless_frame_before_rfd_construction",
 ]
 
+# UI-P1-B7 (#214): cancellable four-stage PLY/SOG loading and non-blocking task card.
+[ui_p1_b7]
+base_commit = "9fe0a05f431050d6ca84177f2ac2afe057feee22"
+branch = "ui-p1-b7-four-stage-loading-cancel"
+source_inputs = [
+  "crates/pensieve-application/src/loading.rs",
+  "crates/pensieve-io/src/sog.rs",
+  "crates/pensieve-ui/src/jobs/view.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/jobs.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/tests/loading_stages.rs",
+]
+tests = [
+  "pensieve-studio loading_stages::four_stages_keep_point_and_byte_counters_and_card_delay",
+  "pensieve-studio loading_stages::valid_sog_reports_reading_and_converting_before_upload_contract",
+  "pensieve-studio loading_stages::failed_import_diagnostic_is_human_readable_and_debug_free",
+  "pensieve-application loading::tests::cancellation_failures_and_publication_on_metal",
+  "pensieve-ui jobs::tests::six_states_stages_delay_and_publication_race",
+]
+
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
 # inheritance, and legacy scene encoding compatibility.
 [ui_p1_c3]

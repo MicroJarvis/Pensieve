@@ -147,6 +147,50 @@ impl Panel {
         action
     }
 
+    /// Draw only the delayed, still-running import card. The Area owns a
+    /// foreground interaction region, so clicks inside the card never reach
+    /// the viewport and drawing it does not change shell coverage.
+    pub fn floating(&mut self, ctx: &Context, jobs: &Jobs, now: Instant) -> Option<Action> {
+        let id = jobs
+            .records
+            .iter()
+            .rev()
+            .find(|job| !job.state.terminal() && job.visible(now))
+            .map(|job| job.id)?;
+        let mut action = None;
+        egui::Area::new(egui::Id::new("jobs-floating-card"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16., -16.))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(300.);
+                    ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                    ui.horizontal(|ui| {
+                        ui.strong("Import");
+                        if let Some(job) = jobs.get(id) {
+                            match job.state() {
+                                State::Cancelling => {
+                                    ui.weak("Cancelling safely…");
+                                }
+                                _ => {
+                                    ui.label("Running");
+                                    let cancel =
+                                        ui.add_enabled(job.cancellable(), Button::new("Cancel"));
+                                    if cancel.clicked() {
+                                        action = Some(Action::Cancel(id));
+                                    }
+                                }
+                            }
+                            if let Some(p) = job.progress() {
+                                progress(ui, p);
+                            }
+                        }
+                    });
+                });
+            });
+        action
+    }
+
     fn log(&mut self, ui: &mut Ui, jobs: &Jobs) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.level, None, "All");
@@ -223,13 +267,13 @@ fn progress(ui: &mut Ui, p: &Progress) {
         Stage::Reading => ("Reading", p.bytes, p.file_bytes),
         Stage::Converting => ("Converting", p.converted as u64, p.points as u64),
         Stage::Uploading => ("Uploading", p.uploaded as u64, p.points as u64),
-        Stage::Indexing => ("Indexing", 0, 0),
+        Stage::Indexing => ("Indexing", p.indexed as u64, p.points as u64),
         Stage::Finalizing => ("Finalizing", 0, 0),
         Stage::Finished => return,
     };
     ui.monospace(format!(
-        "{stage} · {} bytes read · {} converted · {} uploaded",
-        p.bytes, p.converted, p.uploaded
+        "{stage} · {} / {} bytes · {} / {} points · {} uploaded · {} GPU bytes reserved",
+        p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.gpu_reserved
     ));
     if total > 0 {
         let fraction = done as f32 / total as f32;

@@ -45,6 +45,17 @@ impl Tasks {
         self.panel.dialog(ui.ctx(), &self.queue);
     }
 
+    pub(super) fn floating(&mut self, ctx: &egui::Context, load: Option<&Load>) {
+        let Some(action) = self.panel.floating(ctx, &self.queue, Instant::now()) else {
+            return;
+        };
+        if let Action::Cancel(id) = action
+            && self.import == Some(id)
+        {
+            self.queue.cancel(id, || load.is_some_and(Load::cancel));
+        }
+    }
+
     fn fail(&mut self, id: Id, error: Diagnostic) {
         if self.queue.finish(id, State::Failed(error), Instant::now()) {
             self.panel.inspect(id);
@@ -168,6 +179,7 @@ impl Studio {
                 self.shell.busy = true;
             }
         }
+        self.shell.jobs.floating(ui.ctx(), self.load.as_ref());
     }
 
     pub(super) fn job_cards(&mut self, ui: &mut Ui) {

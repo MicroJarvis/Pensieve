@@ -14,7 +14,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[path = "existing.rs"]
 mod existing;
@@ -136,6 +139,7 @@ pub(crate) struct Studio {
     next: u64,
     error: Option<String>,
     notice: Option<String>,
+    toast: Option<(String, Instant)>,
     dialogs: pensieve_studio::dialogs::Dialogs,
     dialog_active: bool,
     dialog_card: Option<pensieve_ui::WelcomeCard>,
@@ -208,6 +212,7 @@ impl Studio {
             next: 1,
             error: None,
             notice: None,
+            toast: None,
             dialogs: Default::default(),
             dialog_active: false,
             dialog_card: None,
@@ -282,9 +287,17 @@ impl Studio {
         }
         let busy = progress.as_ref().is_some_and(|p| p.result.is_none());
         let report = progress.as_ref().map(|p| {
+            let stage = match p.stage {
+                pensieve_application::loading::Stage::Reading => "Reading",
+                pensieve_application::loading::Stage::Converting => "Converting",
+                pensieve_application::loading::Stage::Uploading => "Uploading",
+                pensieve_application::loading::Stage::Indexing => "Indexing",
+                pensieve_application::loading::Stage::Finalizing => "Finalizing",
+                pensieve_application::loading::Stage::Finished => "Finished",
+            };
             let detail = format!(
-                "{:?}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
-                p.stage, p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
+                "{stage}   Read {}/{} bytes   Converted {}/{}   Uploaded {}/{}",
+                p.bytes, p.file_bytes, p.converted, p.points, p.uploaded, p.points
             );
             let file = self
                 .path
@@ -306,6 +319,11 @@ impl Studio {
                     .import(*v, file.to_string())
                     .map(|()| {
                         self.fit_after_load = true;
+                        let points = self.viewer.selected_asset().map_or(0, |asset| asset.points);
+                        self.toast = Some((
+                            format!("Loaded {file} · {points} points"),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
                         format!("Loaded asset {}", v.asset.0)
                     })
                     .map_err(|e| e.to_string()),
@@ -320,6 +338,19 @@ impl Studio {
         });
         if let Some(notice) = &self.notice {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
+        if let Some((message, until)) = &self.toast
+            && Instant::now() < *until
+        {
+            egui::Area::new(egui::Id::new("studio-import-toast"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16., -16.))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(message);
+                    });
+                });
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         (busy, report)
     }
@@ -1145,17 +1176,17 @@ impl Studio {
             }
             (rect, image, Some(frame))
         } else {
-            self.viewport.suspend();
-            self.controls.cancel();
-            if let Some(dispatch) = &mut self.input {
-                dispatch.suspend();
-            }
-            self.active = None;
-            let canvas_rect = ui.available_rect_before_wrap();
             let busy = self
                 .load
                 .as_ref()
                 .is_some_and(|load| load.progress().result.is_none());
+            self.viewport.suspend();
+            self.controls.cancel();
+            if !busy && let Some(dispatch) = &mut self.input {
+                dispatch.suspend();
+            }
+            self.active = None;
+            let canvas_rect = ui.available_rect_before_wrap();
             if busy {
                 ui.label("正在加载…");
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
