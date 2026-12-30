@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "4b078d0acc828ff334286cff31cdfcf94297a7358ad45ffa1c33906f1fd58f35"
+inputs_sha256 = "b66d91e6389bcea48a5a1d95297c8be1ccac0c6e79fa6fd4c2c544ea18d55f1e"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -174,9 +174,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "ff743022554c7b386af869632ce3b4b32021fdcc183c7ef2548ce1fdc6182894"
-test = "ff743022554c7b386af869632ce3b4b32021fdcc183c7ef2548ce1fdc6182894"
-clippy = "ff743022554c7b386af869632ce3b4b32021fdcc183c7ef2548ce1fdc6182894"
+all = "43f4ff7d77678c45ab40a4738018cbcd43f2f403973fa725ad7f6186b7d59f34"
+test = "43f4ff7d77678c45ab40a4738018cbcd43f2f403973fa725ad7f6186b7d59f34"
+clippy = "43f4ff7d77678c45ab40a4738018cbcd43f2f403973fa725ad7f6186b7d59f34"
 
 
 [code]
@@ -303,9 +303,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "0c0801e555aa3c26fd5b8e93e7a604d7abe55a9c7bbbe200963f5711a217e34c"
-test = "0c0801e555aa3c26fd5b8e93e7a604d7abe55a9c7bbbe200963f5711a217e34c"
-clippy = "0c0801e555aa3c26fd5b8e93e7a604d7abe55a9c7bbbe200963f5711a217e34c"
+all = "a810f2e1e7c6a1c87c56bf6674a67f4ba2a33f33babe142f18316b566de7042b"
+test = "a810f2e1e7c6a1c87c56bf6674a67f4ba2a33f33babe142f18316b566de7042b"
+clippy = "a810f2e1e7c6a1c87c56bf6674a67f4ba2a33f33babe142f18316b566de7042b"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
@@ -368,6 +368,31 @@ tests = [
   "pensieve-studio navigation_arbitration::headless_frame_fly_speed_hud_language_touchpad_and_orbit_modal_release",
   "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
   "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
+]
+
+# UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
+# including the real headless Metal replacement case and CPU/GPU ledger closure.
+[ui_p1_d3]
+base_commit = "4bff5fcd3544b0d4b2ad48fd061c2e94771c20f2"
+branch = "ui-p1-d3-orthographic-projection"
+spec = ["UI-P1-D3"]
+source_inputs = [
+  "crates/pensieve-viewport/src/lib.rs",
+  "crates/pensieve-viewport/src/model.rs",
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-brush/src/viewer.rs",
+  "crates/pensieve-brush/src/viewer/scene.rs",
+  "crates/pensieve-brush/src/viewer/orthographic.wgsl",
+  "crates/pensieve-brush/tests/orthographic_metal.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport tests::projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant",
+  "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
+  "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
+  "pensieve-viewport tests::orthographic_invalid_fov_and_focus_are_finite",
+  "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
 ]
 
 
