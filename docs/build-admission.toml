@@ -4,9 +4,9 @@ bundle = false
 pose_tools_sha256 = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-# 530: 1194c251 plus the Studio viewport probe. See docs/attribution.md.
-lock_sha256 = "73bf49f99e5c1c7b2b37da7a55ad1263c7d0806b1955c79563f81e7b1e9bd321"
-inputs_sha256 = "56026d4358a31c2498dcf7912a4bc2e8f76b8a17b00985f54da5bcab281c6ffd"
+# UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
+lock_sha256 = "b0556cc03fdeee163c17b97a82887a9b97f95825d59c1beba286229f44fb5c08"
+inputs_sha256 = "88ab4be4503d235d84df876e73fab3d45e76dde4fa2e0404107b03373b740607"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -17,14 +17,14 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "afd495825ddf6d8f84271e19e3be0dedb4826d3c670b3a1468359519e452835b"
-"normal,build,dev" = "4e7cba6081c4a74622a7a8978c477df35dff922e04c2d7ee46f07c836f229905"
+"normal,build" = "5835313ae1b6af11555a4653be21197dbe4f8f07d5f624226f0421f0371762f8"
+"normal,build,dev" = "be625a3a11ef6db432e6262d453a25985420d17f05d8ccac43ecf1f16386e25c"
 
 [units]
-check = "efdeda392200a6b116dd9d9835ba998584d63c8f6ebc868188faa96b4945c623"
-all = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
-test = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
-clippy = "1f15a52f34aba1a274443a47668d8a7ef89f654d4eda4cb7f92d93f1bfcfb0dc"
+check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
+all = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
+test = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
+clippy = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
 
 [code]
 internal = "workspace-checks"
@@ -47,6 +47,7 @@ brush-vfs = "Apache-2.0"
 colmap-reader = "Apache-2.0"
 lpips = "Apache-2.0"
 rrfd = "Apache-2.0"
+rfd = "MIT"
 rusqlite = "MIT"
 brush-cube = "Apache-2.0"
 brush-render = "Apache-2.0"
@@ -143,14 +144,14 @@ sha256 = "ddcfac42bb4ab2e94fba8d157d22c29f4b5464ac9c092e1f5cfef280f7ea3ac2"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "0800075b9b7c001258568bf28fd1609b4e83ffe2217ebb89c9fd22f59a618682"
-"normal,build,dev" = "d93af548687d7e1c207b3461179795ccbc2f0d608506cfc643ceece076ad418d"
+"normal,build" = "d870eba76cef98aebd89aba068f7af021e32fe06cfb72ca1e96789edd34bba5f"
+"normal,build,dev" = "b4b998006884b07db0cb63ce97eda90de6285af3f28e3905fd74c6a9e0268a23"
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
-test = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
-clippy = "bb26c1896a77aa57881987c46a4cd0a1c25d6dc7b4f5f8b7819a7e0d3dceada0"
+all = "ac92d49f210e98c94d38df3e00b73ec0a81769657f08cd6a0ca605769f8b2d0c"
+test = "ac92d49f210e98c94d38df3e00b73ec0a81769657f08cd6a0ca605769f8b2d0c"
+clippy = "ac92d49f210e98c94d38df3e00b73ec0a81769657f08cd6a0ca605769f8b2d0c"
 
 [validation.replay]
 sample = "synthetic-105"

@@ -56,7 +56,7 @@ class DependencyTests(unittest.TestCase):
             spec["rev"] = rev
 
     def test_registry_checksum(self):
-        for name in ("egui", "winit"):
+        for name in ("egui", "winit", "rfd"):
             lock = copy.deepcopy(self.lock)
             next(p for p in lock if p["name"] == name)["checksum"] = "0" * 64
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name + ": checksum drift"):
@@ -131,6 +131,27 @@ class DependencyTests(unittest.TestCase):
             reader["dep_kinds"] = [{"kind": "dev", "target": None}]
             with self.assertRaisesRegex(ValueError, "missing edge pensieve-brush -> brush-serde"):
                 guard.check_graph(graph, self.lock, training=training)
+
+    def test_dialog_pin_and_transitive_edges(self):
+        for field, value in (("req", "^0.17.2"), ("uses_default_features", True),
+                             ("features", ["gtk3"]), ("optional", True)):
+            graph = copy.deepcopy(self.graph)
+            studio = next(p for p in graph["packages"] if p["name"] == "pensieve-studio")
+            next(d for d in studio["dependencies"] if d["name"] == "rfd")[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "unreviewed Studio rfd pin"):
+                guard.check_graph(graph, self.lock)
+        graph = copy.deepcopy(self.graph)
+        ids = {p["name"]: p["id"] for p in graph["packages"]}
+        nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
+        nodes[ids["rfd"]]["features"].append("gtk3")
+        with self.assertRaisesRegex(ValueError, "unreviewed rfd features"):
+            guard.check_graph(graph, self.lock)
+        nodes[ids["rfd"]]["features"].pop()
+        # Exercise an external detour even when the legal training path exists.
+        nodes[ids["egui"]]["deps"].append({
+            "name": "alias", "pkg": ids["rfd"], "dep_kinds": [{"kind": "build", "target": "cfg(windows)"}]})
+        with self.assertRaisesRegex(ValueError, "forbidden dialog path pensieve-ui -> .*egui -> rfd"):
+            guard.check_graph(graph, self.lock)
 
     def test_disconnected_ui(self):
         graph = copy.deepcopy(self.graph)
@@ -267,6 +288,47 @@ class CargoTests(unittest.TestCase):
         result = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True)
         print("+", *cmd, "exit", result.returncode, result.stderr, flush=True)
         return result
+
+    def test_dialog_boundaries(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        script = shutil.copy(guard.ROOT / "tools/check_deps.py", tools)
+        for name, kind, edge, reason in [
+            ("ui", "dependencies", 'rfd = { version = "=0.17.2", default-features = false }',
+             "forbidden dialog edge pensieve-ui -> rfd"),
+            ("viewport", "dependencies",
+             'hidden = { package = "rfd", version = "=0.17.2", optional = true, default-features = false }',
+             "forbidden dialog edge pensieve-viewport -> rfd alias=hidden target=cfg(windows) optional=True"),
+            ("gpu", "build-dependencies", 'bridge = { package = "rfd", version = "=0.17.2" }',
+             "forbidden dialog edge pensieve-gpu -> rfd alias=bridge"),
+            ("ui", "dev-dependencies", 'picker = { package = "rfd", version = "=0.17.2" }',
+             "forbidden dialog edge pensieve-ui -> rfd alias=picker"),
+            # A second path to the training-only rrfd, even if never enabled.
+            ("ui", "dependencies",
+             'facade = { package = "pensieve-project", path = "../pensieve-project", optional = true }',
+             "forbidden dialog path pensieve-ui -> pensieve-project"),
+        ]:
+            with self.subTest(name=name, edge=edge):
+                path = self.root / f"crates/pensieve-{name}/Cargo.toml"
+                original = path.read_text()
+                path.write_text(original + f"\n[target.'cfg(windows)'.{kind}]\n{edge}\n")
+                subprocess.run(["cargo", "metadata", "--offline", "--format-version", "1"],
+                               cwd=self.root, check=True, stdout=subprocess.DEVNULL)
+                args = ["metadata", "--format-version", "1"]
+                if "optional" in edge:
+                    args.extend(["--features", f"pensieve-{name}/{edge.split()[0]}"])
+                resolved = self.cargo(*args)
+                self.assertEqual(resolved.returncode, 0, resolved.stderr)
+                data = json.loads(resolved.stdout)
+                owner = next(p["id"] for p in data["packages"] if p["name"] == "pensieve-" + name)
+                node = next(n for n in data["resolve"]["nodes"] if n["id"] == owner)
+                self.assertIn(edge.split()[0], {dep["name"] for dep in node["deps"]})
+                result = subprocess.run([sys.executable, "-B", script], capture_output=True, text=True)
+                print(f"{name} {kind} {edge} cargo=0 guard={result.returncode} {result.stderr}", flush=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stderr)
+                path.write_text(original)
+                shutil.copy(guard.ROOT / "Cargo.lock", self.root)
 
     def test_cli_controls(self):
         tools = self.root / "tools"

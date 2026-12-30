@@ -25,6 +25,14 @@ Brush 在清单中以 `branch = "main"` 引用 Burn。Cargo 拒绝同一 Git 地
 
 [#97 本机验证](build-admission.md#重放-97)保持 Burn 唯一传递来源，增加与上表相同提交的两个可选 Brush 依赖。仅 macOS arm64 指定组合启用，依赖链含原生必选 lpips。新增包、缓存和许可文本见[署名补录](attribution.md)。编译验证需要独立的目标目录，默认产物及其树不含训练特性。
 
+## Studio 原生选择器（#203）
+
+相对 `8de1ce4`，锁仅新增 Studio → rfd 一条依赖记录。860 个包的名称、版本、来源和校验值不变。跨目标默认解析由 821 包增至 823 包，新增锁内 rfd 0.17.2、pollster 0.4.0。后者仅供 Linux 的 XDG 后端使用，Studio 自用的 pollster 仍为 1.0.1。训练解析仍为 860 包。[归属核对](attribution.md)记录目标差异与许可依据。
+
+- 仅 `apps/studio` 按桌面目标直接精确锁定 rfd，两处声明均关闭默认特性。默认生产树中 macOS 和 Windows 的 rfd 无特性，Linux 仅显式请求 xdg-portal 与 wayland，由此带入 pollster、wayland-backend、wayland-client、wayland-protocols。无 gtk3 或 common-controls-v6。Linux 运行仍依赖可用的会话 D-Bus、libdbus 和桌面 Portal，rfd 的 Zenity 回退也可能不可用。三端特性解析不能证明真机选取可用。
+- 默认 UI 和 viewport 的生产闭包均不含 rfd。macOS arm64 内部训练下，UI 经 pensieve-brush、brush-dataset、brush-vfs、rrfd 已可到达 rfd，rrfd 合并开启 default。守卫逐边限制这条既有链及其已有上游路径，检查 normal、build、条件和可选工作区桥接，单独拒收含 dev 在内的跨层选择器直边。viewport 工作区生产直边仍只有 gpu 和 scene。用 `python3 -B tools/test_check_deps.py CargoTests.test_dialog_boundaries` 在临时副本复核禁边。
+- 仅在活动的 eframe UI 帧中发起请求。macOS 从活窗口重新取句柄，经 winit 主线程检查后创建 AsyncFileDialog 并调用选择方法，沿用运行中的 NSApplication 和父窗口。等待 future 与回传在工作线程进行。关闭或覆盖撤销结果接收，rfd 没有原生撤窗接口。Windows 和 Linux 可能把后端失败和取消合并为 None，保留不确定提示，可提供粘贴或拖放。选择器只转交 rfd 返回的原始路径，调用方另验扩展名、权限、覆盖确认和文档代次。
+
 ## 在干净检出中复验
 
 ```sh
@@ -47,6 +55,6 @@ git status --porcelain
 ```
 
 - `--brush` 只通过 git show 读取指定提交的两份文件，逐项对照补丁和共 836 个上游外部包，差集必须恰为独立固定的六个 SQLite 相关包及四个 ZIP 相关包。允许上游工作区成员成为 Git 包、分支选择器改为同一提交的 rev。无本地 Brush 时可省略该选项，仍检查独立基线和原四项和 SQLite、ZIP 的十项 registry 校验值。
-- 默认及 `--features pensieve-brush/internal-training` 分别两次执行 `cargo metadata --locked --offline --format-version 1`，应分别对应锁内子集及全集，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。默认 821 包，内部特性 860 包，两组各有一个 wgpu 和一个 naga。默认快照带 default- 前缀。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
+- 默认及 `--features pensieve-brush/internal-training` 分别两次执行 `cargo metadata --locked --offline --format-version 1`，应分别对应锁内子集及全集，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。默认 823 包，内部特性 860 包，两组各有一个 wgpu 和一个 naga。默认快照带 default- 前缀。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
 - 正常依赖路径从 pensieve-ui 经 eframe、egui-wgpu，以及从 pensieve-brush 经 Brush、Burn、CubeCL 进入同一 wgpu 和 naga。egui 由前两个 UI 包共享。常规编译检查 UI 入口、着色器 IR、Brush 设备与相机类型。shared_types 集成测试编译从 RenderState 到 WgpuSetup 的字段赋值，检查纹理视图和 Module 类型，无需初始化设备。
 - 负控在内存副本中注入 rev 缺失、源或校验值漂移、wgpu/naga 重复版本和同版本不同源、跨层改名依赖、断边和特性缺失。在临时工作区验证缺锁和过期锁，并分别向已能编译的 pensieve-core 注入局部 unsafe 块和只含 allow(unsafe_code) 的函数。预期前者被 forbid 拒绝，后者报 E0453。测试命令仅在所有预期拒绝均成立时返回 0。

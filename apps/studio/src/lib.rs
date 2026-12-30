@@ -19,6 +19,7 @@ pub fn run() -> eframe::Result {
     };
     app::launch(options, owner, input::activate)
 }
+pub mod dialogs;
 pub mod editor;
 pub mod input;
 pub mod project_actions;
