@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "029033db3d9245f54976b0522361065922c2622ef15278d835d66b620408a1cd"
+inputs_sha256 = "2aa0e75be424e1b50e93749ebbc2619faccd43a6c1d64d63472dba01f961dd03"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -103,9 +103,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "3442b494d53015c88240b880510996e5da81f34e58e79a0606ba800dfcb1d7fc"
-test = "3442b494d53015c88240b880510996e5da81f34e58e79a0606ba800dfcb1d7fc"
-clippy = "3442b494d53015c88240b880510996e5da81f34e58e79a0606ba800dfcb1d7fc"
+all = "a1512578f2214d8d19e9489982b70890bf4b372e0ebdc5b32f4b7b339da32ab8"
+test = "a1512578f2214d8d19e9489982b70890bf4b372e0ebdc5b32f4b7b339da32ab8"
+clippy = "a1512578f2214d8d19e9489982b70890bf4b372e0ebdc5b32f4b7b339da32ab8"
 
 [code]
 internal = "workspace-checks"
@@ -231,9 +231,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
-test = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
-clippy = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
+all = "addfb2e0cce59707ad7a96b3fc2bbde1bf59fca3f41adc820cdced5b91862bea"
+test = "addfb2e0cce59707ad7a96b3fc2bbde1bf59fca3f41adc820cdced5b91862bea"
+clippy = "addfb2e0cce59707ad7a96b3fc2bbde1bf59fca3f41adc820cdced5b91862bea"
 
 [validation.replay]
 sample = "synthetic-105"

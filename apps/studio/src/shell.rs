@@ -863,6 +863,9 @@ impl Studio {
                     continue;
                 }
                 let mut preference = layout.widths[index];
+                if side == Side::Left && preference.is_none() {
+                    preference = Some(240.);
+                }
                 chrome::dock(ui, side, width, &mut preference, fraction, |ui| {
                     self.sidebar(ui, side)
                 });

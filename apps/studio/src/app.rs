@@ -843,9 +843,16 @@ impl eframe::App for Studio {
                 );
                 let search_id = egui::Id::new("studio.filter");
                 let search_focused = ctx.memory(|memory| memory.focused() == Some(search_id));
-                dispatch.text = search_focused.then(|| pensieve_studio::input::Text::Search {
-                    nonempty: self.shell.search_nonempty(),
-                });
+                if search_focused {
+                    dispatch.text = Some(pensieve_studio::input::Text::Search {
+                        nonempty: self.shell.search_nonempty(),
+                    });
+                } else if matches!(
+                    dispatch.text,
+                    Some(pensieve_studio::input::Text::Search { .. })
+                ) {
+                    dispatch.text = None;
+                }
                 dispatch.raw_input_hook(ctx, input);
                 if dispatch.cancel_load()
                     && let Some(load) = &self.load
