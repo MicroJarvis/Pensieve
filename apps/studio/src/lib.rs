@@ -31,3 +31,5 @@ extern crate self as pensieve_studio;
 pub mod fonts;
 /// UI-only preferences.
 pub mod preferences;
+/// Frame-cached Host/GPU budget telemetry used by the Studio shell.
+pub mod telemetry;

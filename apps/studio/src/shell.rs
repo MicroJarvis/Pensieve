@@ -1,5 +1,6 @@
 //! The scoped desktop and the diagnostic inspector share one Studio and
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
+use super::telemetry::TelemetryReadout;
 use super::{Studio, egui, egui_wgpu, photos};
 use egui::{Button, Event, Key, Rect, ScrollArea, Ui};
 use pensieve_studio::input::Action;
@@ -55,6 +56,7 @@ pub(super) struct Shell {
     jobs: jobs::Tasks,
     center: Option<Rect>,
     overlay: Option<Rect>,
+    vram: pensieve_ui::budget::CapsuleState,
 }
 
 impl Shell {
@@ -71,6 +73,7 @@ impl Studio {
     // The dispatcher owns keyboard scope, repeats, IME and pointer capture.
     // Don't let a panel edge grab or dismiss click start an orbit underneath.
     pub(super) fn guard_docks(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.shell.vram.consume_dismissals(&mut input.events);
         if self.shell.diagnostic || self.shell.jobs.covered() || self.input.is_none() {
             return;
         }
@@ -263,7 +266,7 @@ impl Studio {
         }
     }
 
-    fn top(&mut self, ui: &mut Ui, width: f32) {
+    fn top(&mut self, ui: &mut Ui, width: f32, telemetry: TelemetryReadout) {
         let compact = width < 960.;
         let loaded = self.populated();
         ui.menu_button(if width < 520. { "P" } else { "Pensieve" }, |ui| {
@@ -290,6 +293,7 @@ impl Studio {
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.shell.vram.show(ui, telemetry, compact);
             ui.add_space(4.);
             ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
             if ui
@@ -666,7 +670,8 @@ impl Studio {
         {
             self.invoke_shell(id);
         }
-        chrome::bar(ui, true, |ui| self.top(ui, width));
+        let telemetry = self.telemetry.sample();
+        chrome::bar(ui, true, |ui| self.top(ui, width, telemetry));
         chrome::bar(ui, false, |ui| self.bottom(ui, width));
         let (layout, fraction) = self.shell.chrome.reveal(ui);
         if loaded && !narrow && fraction > 0. {
@@ -745,4 +750,109 @@ fn fixed_layout_mode_shell_metal() {
     println!("{stdout}");
     eprintln!("{}", String::from_utf8_lossy(&result.stderr));
     assert!(result.status.success() && stdout.contains("SHELL METAL Existing"));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(unused_imports)]
+mod r2_vram_tests {
+    use super::super::{Native, Studio, setup};
+    use super::egui;
+    use eframe::{App, egui_wgpu, wgpu};
+    use egui::{Event, Key, PointerButton, Pos2, RawInput, Rect, vec2};
+    use pensieve_studio::input::Action;
+
+    #[test]
+    fn native_studio_dispatcher_keeps_fly_through_vram_popup_dismissal() {
+        if std::env::var_os("PENSIEVE_VRAM_POPUP_METAL_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::shell::r2_vram_tests::native_studio_dispatcher_keeps_fly_through_vram_popup_dismissal",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("PENSIEVE_VRAM_POPUP_METAL_CHILD", "1")
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&result.stdout));
+            eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+            assert!(result.status.success());
+            return;
+        }
+        let source = pollster::block_on(pensieve_gpu::Source::request(wgpu::Backends::METAL))
+            .expect("Metal source");
+        let owner = pollster::block_on(source.open()).expect("Metal handles");
+        let config = egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup(&owner),
+            ..Default::default()
+        };
+        let state = pollster::block_on(egui_wgpu::RenderState::create(
+            &config,
+            owner.instance(),
+            None,
+            Default::default(),
+        ))
+        .expect("egui render state");
+        let mut studio = Studio::new(owner.clone(), state.renderer.clone()).expect("Studio");
+        studio.input = Some(Default::default());
+        let mut native = Native::new(owner, state.renderer.clone(), studio);
+        native.app.input.as_mut().unwrap().set_fly(true);
+        native.app.shell.vram.open = true;
+        native.app.shell.vram.capsule_rect =
+            Some(Rect::from_min_size(Pos2::new(700., 16.), vec2(168., 28.)));
+        native.app.shell.vram.popup_rect =
+            Some(Rect::from_min_size(Pos2::new(600., 52.), vec2(300., 180.)));
+
+        let ctx = egui::Context::default();
+        let popup = Pos2::new(700., 100.);
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 640.))),
+            events: vec![
+                Event::PointerMoved(popup),
+                Event::PointerButton {
+                    pos: popup,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: popup,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        native.raw_input_hook(&ctx, &mut raw);
+        assert!(raw.events.is_empty());
+        assert!(native.app.input.as_ref().unwrap().flying());
+        assert!(native.app.shell.vram.open);
+
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 640.))),
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        native.raw_input_hook(&ctx, &mut raw);
+        assert!(raw.events.is_empty());
+        assert!(!native.app.shell.vram.open);
+        assert!(native.app.input.as_ref().unwrap().flying());
+        assert!(
+            !native
+                .app
+                .input
+                .as_ref()
+                .unwrap()
+                .deliveries
+                .iter()
+                .any(|delivery| delivery.action == Some(Action::ClearSelection))
+        );
+    }
 }

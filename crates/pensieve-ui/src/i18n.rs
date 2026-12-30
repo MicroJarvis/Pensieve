@@ -76,6 +76,19 @@ entries![
     ("vram.std", "标准 4G", "Std 4G"),
     ("vram.pro", "专业 8G", "Pro 8G"),
     ("vram.custom", "自定义", "Custom"),
+    ("vram.lite_short", "轻", "Lite"),
+    ("vram.std_short", "标", "Std"),
+    ("vram.pro_short", "专", "Pro"),
+    ("vram.custom_short", "自", "Custom"),
+    ("top.vram_health", "显存健康", "VRAM health"),
+    ("top.vram_unavailable", "不可用", "Unavailable"),
+    ("top.vram_gpu", "GPU", "GPU"),
+    ("top.vram_host", "主机", "Host"),
+    (
+        "top.vram_reserved_b5b6",
+        "B5/B6 数据位预留",
+        "B5/B6 data slots reserved"
+    ),
     (
         "export.contract_notice",
         "PLY/SOG 为交付交换格式，不含稳定点 ID 与优化器动量；需断点续训请保存 `.pensieve` 工程。",
