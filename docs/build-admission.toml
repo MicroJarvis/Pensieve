@@ -6,7 +6,31 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "b0556cc03fdeee163c17b97a82887a9b97f95825d59c1beba286229f44fb5c08"
-inputs_sha256 = "88ab4be4503d235d84df876e73fab3d45e76dde4fa2e0404107b03373b740607"
+inputs_sha256 = "09075fbe96667e20ab09cce9b4c9d7304d9487b114dcdf07ae874a72e83b5004"
+
+
+# UI-P1-B2 (#209) source inputs and real regression summary.
+[ui_p1_b2]
+base_commit = "35ec2840c76b7a983bbe7850e517743c0f53be4f"
+branch = "ui-p1-b2-welcome-drop-routing"
+source_inputs = [
+  "crates/pensieve-ui/src/welcome.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "apps/studio/src/intent.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/lib.rs",
+  "apps/studio/tests/welcome_routing.rs",
+]
+tests = [
+  "pensieve-studio app::intent::tests::project_manifest_wins_over_directory_and_json_training_rules",
+  "pensieve-studio app::intent::tests::mixed_preview_exposes_precedence_and_unsupported_diagnostic_without_side_effects",
+  "pensieve-studio welcome_routing::project_directory_is_authoritative_and_mixed_preview_is_explicit",
+  "pensieve-studio welcome_routing::media_route_is_explicitly_phase_two_and_unknown_is_rejected",
+  "pensieve-studio welcome_routing::welcome_canvas_emits_three_entry_labels_without_native_window",
+  "pensieve-studio app::tests::modal_or_blocking_state_suppresses_drop_delivery",
+  "pensieve-studio app::tests::drag_leave_has_no_preview_or_route",
+  "pensieve-studio dialogs::native_rejects_headless_frame_before_rfd_construction",
+]
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -22,9 +46,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
-test = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
-clippy = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
+all = "038369ddb85e155f87ba7874afebc2f2c2f9afe0cb6936a64ad25ab290ba78fc"
+test = "038369ddb85e155f87ba7874afebc2f2c2f9afe0cb6936a64ad25ab290ba78fc"
+clippy = "038369ddb85e155f87ba7874afebc2f2c2f9afe0cb6936a64ad25ab290ba78fc"
 
 [code]
 internal = "workspace-checks"

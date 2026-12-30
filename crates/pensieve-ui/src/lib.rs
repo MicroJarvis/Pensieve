@@ -96,3 +96,6 @@ pub use theme::apply_darkroom_theme;
 pub mod chrome;
 pub mod drawer;
 pub mod jobs;
+
+pub mod welcome;
+pub use welcome::{WelcomeAction, WelcomeCard, show as show_welcome};

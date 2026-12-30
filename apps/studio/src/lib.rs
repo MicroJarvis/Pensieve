@@ -22,5 +22,6 @@ pub fn run() -> eframe::Result {
 pub mod dialogs;
 pub mod editor;
 pub mod input;
+pub use app::intent;
 pub mod project_actions;
 extern crate self as pensieve_studio;
