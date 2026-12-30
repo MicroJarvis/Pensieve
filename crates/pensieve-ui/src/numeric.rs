@@ -209,6 +209,9 @@ pub struct NumericOptions {
     pub range: RangeInclusive<f64>,
     pub speed: f64,
     pub snap: f64,
+    /// Apply the multiplicative-scale guard to user values and presets.
+    /// Translation and rotation controls leave zero untouched by default.
+    pub scale_guard: bool,
     pub read_only: bool,
     pub mixed: [bool; 3],
 }
@@ -219,6 +222,7 @@ impl Default for NumericOptions {
             range: -1_000_000.0..=1_000_000.0,
             speed: 0.01,
             snap: 0.1,
+            scale_guard: false,
             read_only: false,
             mixed: [false; 3],
         }
@@ -236,11 +240,15 @@ pub struct NumericResponse {
     pub menu_paste: bool,
     pub control_id: Option<Id>,
     pub control_ids: [Option<Id>; 3],
+    pub control_rects: [Option<Rect>; 3],
+    pub column_rects: [Option<Rect>; 3],
+    pub axis_strip_rects: [Option<Rect>; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FieldState {
     original: f64,
+    unsnapped: f64,
     active: bool,
 }
 
@@ -305,7 +313,12 @@ fn clear_xyz_state(ui: &Ui, id: Id) {
 }
 
 fn clamp_value(value: f64, options: &NumericOptions) -> f64 {
-    safe_scale(value).clamp(*options.range.start(), *options.range.end())
+    let value = if options.scale_guard {
+        safe_scale(value)
+    } else {
+        value
+    };
+    value.clamp(*options.range.start(), *options.range.end())
 }
 
 fn menu_text(key: &str) -> String {
@@ -334,23 +347,45 @@ fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> 
         .fixed_decimals(3);
     if options.mixed[axis.index()] {
         drag = drag.custom_formatter(|_, _| "—".to_owned());
+    } else {
+        drag = drag.custom_formatter(|value, _| {
+            if value.abs() >= 1_000_000.0 {
+                format!("{value:.2e}")
+            } else {
+                format!("{value:.3}")
+            }
+        });
     }
+    let budget_width = ui.available_width().max(0.0);
     let response = ui
         .add_enabled_ui(!options.read_only, |ui| {
-            ui.add_sized(
-                Vec2::new(ui.available_width(), ui.spacing().interact_size.y),
-                drag,
-            )
+            ui.set_width(budget_width);
+            ui.add_sized(Vec2::new(budget_width, ui.spacing().interact_size.y), drag)
         })
         .inner
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let response = if response.rect.width() < budget_width {
+        let budget_rect = Rect::from_min_size(
+            response.rect.min,
+            Vec2::new(budget_width, response.rect.height()),
+        );
+        response.union(ui.interact(
+            budget_rect,
+            response.id.with("budget"),
+            egui::Sense::hover(),
+        ))
+    } else {
+        response
+    };
     let id = response.id;
     let now = ui.input(|input| input.time);
     let mut state = field_state(ui, id).unwrap_or_default();
-    let started = response.drag_started() || response.gained_focus();
+    let pointer_start = response.is_pointer_button_down_on() && !state.active;
+    let started = response.drag_started() || response.gained_focus() || pointer_start;
     if started {
         state = FieldState {
             original: before,
+            unsnapped: before,
             active: true,
         };
         set_field_state(ui, id, Some(state));
@@ -373,12 +408,23 @@ fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> 
     }
 
     let modifiers = ui.input(|input| input.modifiers);
+    if response.is_pointer_button_down_on() && state.active {
+        let delta = ui.input(|input| input.pointer.delta().x - input.pointer.delta().y);
+        let speed = if modifiers.shift_only() {
+            options.speed / 10.0
+        } else {
+            options.speed
+        };
+        state.unsnapped += f64::from(delta) * speed;
+        if modifiers.command && options.snap.is_finite() && options.snap > 0.0 {
+            draft = (state.unsnapped / options.snap).round() * options.snap;
+        } else {
+            draft = state.unsnapped;
+        }
+        set_field_state(ui, id, Some(state));
+    }
     let mut changed = draft != before && draft.is_finite() && options.range.contains(&draft);
     if changed {
-        if response.dragged() && modifiers.command && options.snap.is_finite() && options.snap > 0.0
-        {
-            draft = (draft / options.snap).round() * options.snap;
-        }
         *value = draft;
         set_invalid(ui, id, None);
     }
@@ -501,19 +547,27 @@ pub fn xyz(
                 Vec2::new(column_rect.width(), column.spacing().interact_size.y),
                 Layout::left_to_right(Align::Center),
                 |column| {
-                    column.label(axis.label());
-                    column
+                    let (_, strip_rect) =
+                        column.allocate_space(Vec2::new(5.0, column.spacing().interact_size.y));
+                    column.add_sized(
+                        Vec2::new(14.0, column.spacing().interact_size.y),
+                        egui::Label::new(axis.label()),
+                    );
+                    let result = column
                         .push_id(id.with(axis), |column| {
                             field(column, axis, &mut values[index], &options)
                         })
-                        .inner
+                        .inner;
+                    (result, strip_rect)
                 },
             );
-            let result = inner.inner;
+            let (result, strip_rect) = inner.inner;
             let Some(response) = result.response else {
                 return;
             };
             output.control_ids[index] = Some(response.id);
+            output.control_rects[index] = Some(response.rect);
+            output.column_rects[index] = Some(column_rect);
             output.control_id = output.control_id.or(Some(response.id));
             output.changed |= result.changed;
             output.axis = output.axis.or(result.changed.then_some(axis));
@@ -524,9 +578,10 @@ pub fn xyz(
             }
 
             let strip = Rect::from_min_max(
-                column_rect.min,
-                pos2(column_rect.min.x + 3.0, column_rect.max.y),
+                pos2(strip_rect.left() + 1.0, response.rect.top()),
+                pos2(strip_rect.left() + 4.0, response.rect.bottom()),
             );
+            output.axis_strip_rects[index] = Some(strip);
             column.painter().rect_filled(strip, 0.0, axis.color());
             if response.has_focus() {
                 column.painter().rect_stroke(

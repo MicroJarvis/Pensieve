@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "b117e87a508debc7e0a32c207c3f8af06dbba95c13081abeaef6780216c66989"
+inputs_sha256 = "dfd136701eb82f0108aef6867a8e6718fdaadebd088d85e87074ad18ec0efd34"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -74,6 +74,18 @@ tests = [
   "pensieve-studio numeric_gesture::headless_drag_commits_only_on_release",
   "pensieve-studio numeric_gesture::headless_paste_without_focus_is_not_consumed",
   "pensieve-studio numeric_gesture::xyz_preview_links_preview_commit_and_cancel",
+]
+
+# UI-P1-A7 R4: explicit scale guard, bounded XYZ frame layout and cumulative
+# command snapping regressions, retained on the original seven-file write set.
+[ui_p1_a7_r4]
+base_commit = "e688d88280a2774a9b43c3f9fbffebbec7b1b9ba"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+tests = [
+  "pensieve-studio numeric_gesture::scale_guard_is_explicit_for_zero_reset_and_paste",
+  "pensieve-studio numeric_gesture::frame_layout_has_equal_columns_and_exact_strip_height",
+  "pensieve-studio numeric_gesture::command_snap_accumulates_twenty_one_pixel_frames",
 ]
 
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility

@@ -63,6 +63,7 @@ fn modifiers_and_scale_are_deterministic() {
     let normal_delta = scrub_value(1.0, 1.0, false, false, 0.1) - 1.0;
     let shift_delta = scrub_value(1.0, 1.0, true, false, 0.1) - 1.0;
     assert!((shift_delta / normal_delta - 0.1).abs() < f64::EPSILON * 2.0);
+    assert!(!NumericOptions::default().scale_guard);
 }
 
 fn headless_input(events: Vec<Event>) -> RawInput {
@@ -303,7 +304,7 @@ fn headless_focused_triple_paste_and_secondary_cancel() {
     });
     output.textures_delta.clear();
     assert!(paste_response.unwrap().changed);
-    assert_eq!(values, [0.001, 2.0, 3.0]);
+    assert_eq!(values, [0.0, 2.0, 3.0]);
 
     let mut transaction = GestureTransaction::begin(values);
     transaction.preview([9.0, 8.0, 7.0]);
@@ -321,6 +322,172 @@ fn headless_focused_triple_paste_and_secondary_cancel() {
     output.textures_delta.clear();
     assert_eq!(transaction.value(), &values);
     assert_eq!(transaction.cancel_count(), 1);
+}
+
+#[test]
+fn scale_guard_is_explicit_for_zero_reset_and_paste() {
+    let context = Context::default();
+    let mut values = [2.0_f64, 3.0, 4.0];
+    let mut ids = [None; 3];
+    let mut output = context.run_ui(headless_input(Vec::new()), |ui| {
+        ids = xyz(
+            ui,
+            "scale-guard",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        )
+        .control_ids;
+    });
+    output.textures_delta.clear();
+    let _ = context.run_ui(headless_input(Vec::new()), |ui| {
+        ui.memory_mut(|memory| memory.request_focus(ids[0].unwrap()));
+        let _ = xyz(
+            ui,
+            "scale-guard",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        );
+    });
+    let mut response = None;
+    let mut output = context.run_ui(headless_input(vec![Event::Paste("0, 3, 4".into())]), |ui| {
+        response = Some(xyz(
+            ui,
+            "scale-guard",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        ));
+    });
+    output.textures_delta.clear();
+    assert!(response.unwrap().changed);
+    assert_eq!(values[0], 0.0);
+
+    let guarded = NumericOptions {
+        scale_guard: true,
+        ..NumericOptions::default()
+    };
+    let mut guarded_ids = [None; 3];
+    let mut output = context.run_ui(headless_input(Vec::new()), |ui| {
+        guarded_ids = xyz(ui, "scale-guarded", &mut values, [0.0; 3], guarded.clone()).control_ids;
+    });
+    output.textures_delta.clear();
+    let mut output = context.run_ui(headless_input(Vec::new()), |ui| {
+        ui.memory_mut(|memory| memory.request_focus(guarded_ids[0].unwrap()));
+        let _ = xyz(ui, "scale-guarded", &mut values, [0.0; 3], guarded.clone());
+    });
+    output.textures_delta.clear();
+    let mut response = None;
+    let mut output = context.run_ui(headless_input(vec![Event::Paste("0, 3, 4".into())]), |ui| {
+        response = Some(xyz(
+            ui,
+            "scale-guarded",
+            &mut values,
+            [0.0; 3],
+            guarded.clone(),
+        ));
+    });
+    output.textures_delta.clear();
+    assert!(response.unwrap().changed);
+    assert_eq!(values[0], 0.001);
+}
+
+#[test]
+fn frame_layout_has_equal_columns_and_exact_strip_height() {
+    let context = Context::default();
+    let mut values = [1.23456789_f64, 123456789.0, -987654321.0];
+    let mut response = None;
+    let mut output = context.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 480.0))),
+            max_texture_side: Some(4096),
+            focused: true,
+            ..Default::default()
+        },
+        |ui| {
+            response = Some(xyz(
+                ui,
+                "layout-budget",
+                &mut values,
+                [0.0; 3],
+                NumericOptions::default(),
+            ));
+        },
+    );
+    output.textures_delta.clear();
+    let response = response.unwrap();
+    let widths: Vec<_> = response
+        .column_rects
+        .into_iter()
+        .flatten()
+        .map(|rect| rect.width())
+        .collect();
+    assert_eq!(widths.len(), 3);
+    let control_widths: Vec<_> = response
+        .control_rects
+        .into_iter()
+        .flatten()
+        .map(|rect| rect.width())
+        .collect();
+    assert!(control_widths.iter().all(|width| *width <= widths[0]));
+    assert!((widths[0] - widths[1]).abs() <= 1.0);
+    assert!((widths[1] - widths[2]).abs() <= 1.0);
+    for (control, strip) in response
+        .control_rects
+        .into_iter()
+        .zip(response.axis_strip_rects)
+    {
+        let (Some(control), Some(strip)) = (control, strip) else {
+            panic!("missing frame geometry");
+        };
+        assert_eq!(strip.height(), control.height());
+        assert_eq!(strip.width(), 3.0);
+    }
+}
+
+#[test]
+fn command_snap_accumulates_twenty_one_pixel_frames() {
+    let context = Context::default();
+    let mut values = [0.0_f64; 3];
+    let options = NumericOptions {
+        speed: 0.01,
+        snap: 0.1,
+        ..NumericOptions::default()
+    };
+    let frame = |events| RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    let mut ids = [None; 3];
+    let mut output = context.run_ui(frame(Vec::new()), |ui| {
+        ids = xyz(ui, "snap-frames", &mut values, [0.0; 3], options.clone()).control_ids;
+    });
+    output.textures_delta.clear();
+    for frame_index in 0..=20 {
+        let mut events = Vec::new();
+        if frame_index == 0 {
+            events.push(Event::PointerMoved(pos2(50.0, 10.0)));
+            events.push(Event::PointerButton {
+                pos: pos2(50.0, 10.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers {
+                    command: true,
+                    ..Modifiers::NONE
+                },
+            });
+        } else {
+            events.push(Event::PointerMoved(pos2(50.0 + frame_index as f32, 10.0)));
+        }
+        let mut output = context.run_ui(frame(events), |ui| {
+            let _ = xyz(ui, "snap-frames", &mut values, [0.0; 3], options.clone());
+        });
+        output.textures_delta.clear();
+    }
+    assert!((values[0] - 0.2).abs() < 1e-12);
 }
 
 #[test]
