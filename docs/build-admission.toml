@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "7dbfce304d018c2657f1f1a304ade3a129bb1f7013edde0e5346f1eecbf394bf"
+inputs_sha256 = "029033db3d9245f54976b0522361065922c2622ef15278d835d66b620408a1cd"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -110,6 +110,29 @@ tests = [
   "pensieve-studio numeric_gesture::scale_guard_clamps_drag_and_text_commit_writeback",
 ]
 
+# UI-P1-B7 (#214): cancellable four-stage PLY/SOG loading and non-blocking task card.
+[ui_p1_b7]
+base_commit = "9fe0a05f431050d6ca84177f2ac2afe057feee22"
+branch = "ui-p1-b7-four-stage-loading-cancel"
+source_inputs = [
+  "crates/pensieve-application/src/loading.rs",
+  "crates/pensieve-io/src/sog.rs",
+  "crates/pensieve-ui/src/jobs/view.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/jobs.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/tests/loading_stages.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio loading_stages::four_stages_keep_point_and_byte_counters_and_card_delay",
+  "pensieve-studio loading_stages::valid_sog_reports_reading_and_converting_before_upload_contract",
+  "pensieve-studio loading_stages::failed_import_diagnostic_is_human_readable_and_debug_free",
+  "pensieve-studio loading_stages::floating_card_stays_compact_on_both_studio_sizes_and_uses_bilingual_loading_labels",
+  "pensieve-application loading::tests::cancellation_failures_and_publication_on_metal",
+  "pensieve-ui jobs::tests::six_states_stages_delay_and_publication_race",
+]
+
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
 # inheritance, and legacy scene encoding compatibility.
 [ui_p1_c3]
@@ -151,9 +174,10 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "60be216c855d7bdd89ac417bd878bd40e4ee2e449a058227a11d186711762733"
-test = "60be216c855d7bdd89ac417bd878bd40e4ee2e449a058227a11d186711762733"
-clippy = "60be216c855d7bdd89ac417bd878bd40e4ee2e449a058227a11d186711762733"
+all = "3442b494d53015c88240b880510996e5da81f34e58e79a0606ba800dfcb1d7fc"
+test = "3442b494d53015c88240b880510996e5da81f34e58e79a0606ba800dfcb1d7fc"
+clippy = "3442b494d53015c88240b880510996e5da81f34e58e79a0606ba800dfcb1d7fc"
+
 
 [code]
 internal = "workspace-checks"
@@ -279,9 +303,10 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "2300d0f15633431dc8291394abb36d33b382704589d5d1b44b89797226865227"
-test = "2300d0f15633431dc8291394abb36d33b382704589d5d1b44b89797226865227"
-clippy = "2300d0f15633431dc8291394abb36d33b382704589d5d1b44b89797226865227"
+all = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
+test = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
+clippy = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
+
 
 [validation.replay]
 sample = "synthetic-105"

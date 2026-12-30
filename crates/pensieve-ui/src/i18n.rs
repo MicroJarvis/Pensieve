@@ -106,6 +106,13 @@ entries![
     ("state.completed", "已完成", "Completed"),
     ("state.canceled", "已取消", "Canceled"),
     ("state.retry", "重试", "Retry"),
+    ("loading.reading", "读取中", "Reading"),
+    ("loading.converting", "转换中", "Converting"),
+    ("loading.uploading", "上传中", "Uploading"),
+    ("loading.indexing", "建立索引中", "Indexing"),
+    ("loading.cancelling", "正在安全取消…", "Cancelling safely…"),
+    ("loading.cancel", "取消", "Cancel"),
+    ("loading.completed", "加载完成", "Import complete"),
     ("state.no_project", "尚未打开工程", "No project open"),
     ("state.empty_scene", "场景为空", "Scene is empty"),
     (
