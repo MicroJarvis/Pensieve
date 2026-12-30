@@ -704,7 +704,8 @@ impl Studio {
                             rows.iter().any(|child| child.node.parent == Some(row.id));
                         let group =
                             matches!(row.node.kind, pensieve_application::viewer::NodeKind::Group);
-                        let folded = self.shell.collapsed_groups.contains(&row.id);
+                        let folded = self.shell.collapsed_groups.contains(&row.id)
+                            && !expanded.contains(&row.id);
                         ui.push_id(row.id, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_space((row.depth as f32 * 10.).min(48.));
@@ -831,7 +832,17 @@ impl Studio {
                         }
                     }
                     if !found {
-                        self.search_empty(ui, language, &visible_filter);
+                        if visible_filter.trim().is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    pensieve_ui::i18n::text("dock.history_empty", language)
+                                        .unwrap_or("No history yet"),
+                                );
+                            });
+                        } else {
+                            self.search_empty(ui, language, &visible_filter);
+                            return;
+                        }
                     }
                     if ui
                         .button(

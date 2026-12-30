@@ -513,6 +513,68 @@ impl Desktop {
         println!("ENTRY history=Project palette=Train modalTab=blocked");
     }
 
+    fn r3_history_and_folded_search(&mut self) {
+        self.native.app.project = None;
+        self.native.app.shell.page = Page::History;
+        self.native.app.shell.clear_filter();
+        self.draw(vec![]);
+        assert!(self.labels.iter().any(|(label, _)| label == "No history yet"));
+        assert!(self.labels.iter().any(|(label, _)| label == "Project history"));
+        assert!(self.labels.iter().any(|(label, _)| label == "Edit Run"));
+
+        self.native.app.shell.filter = "history-missing".to_owned();
+        self.native.app.shell.pending_filter.clear();
+        self.draw(vec![]);
+        assert!(self
+            .labels
+            .iter()
+            .any(|(label, _)| label.contains("history-missing")));
+        assert!(!self.labels.iter().any(|(label, _)| label == "Project history"));
+        assert!(!self.labels.iter().any(|(label, _)| label == "Edit Run"));
+
+        self.native.app.viewer.add_group().unwrap();
+        let outer = self.native.app.viewer.selected().unwrap();
+        self.native.app.viewer.add_group().unwrap();
+        let inner = self.native.app.viewer.selected().unwrap();
+        assert_ne!(outer, inner);
+        self.native.app.shell.page = Page::Scene;
+        self.native.app.shell.clear_filter();
+        self.native.app.shell.collapsed_groups.insert(outer);
+        self.draw(vec![]);
+        let inner_name = format!("Group {}", inner.0);
+        assert!(!self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(self.labels.iter().any(|(label, _)| label == "▸"));
+
+        self.native.app.shell.filter = inner_name.clone();
+        self.native.app.shell.pending_filter.clear();
+        self.draw(vec![]);
+        assert!(self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(self.labels.iter().any(|(label, _)| label == "▾"));
+        assert!(self.native.app.shell.collapsed_groups.contains(&outer));
+
+        self.native.app.shell.clear_filter();
+        self.draw(vec![]);
+        assert!(!self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(self.labels.iter().any(|(label, _)| label == "▸"));
+        assert!(self.native.app.shell.collapsed_groups.contains(&outer));
+        let model = self
+            .native
+            .app
+            .viewer
+            .rows()
+            .into_iter()
+            .find(|row| {
+                matches!(
+                    row.node.kind,
+                    pensieve_application::viewer::NodeKind::Instance(_)
+                )
+            })
+            .unwrap()
+            .id;
+        self.native.app.viewer.select(model).unwrap();
+        println!("R3 HISTORY empty/search-return and folded-group search expansion verified");
+    }
+
     fn matrix(&mut self) {
         let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
         let selected = self.native.app.viewer.selected().unwrap();
@@ -766,6 +828,7 @@ pub(super) fn exercise() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     d.entries(root.path());
+    d.r3_history_and_folded_search();
     let rect = d.sample();
     d.drag(rect.center(), rect.center() + vec2(15., 0.));
     d.press(Key::Num2, false);
