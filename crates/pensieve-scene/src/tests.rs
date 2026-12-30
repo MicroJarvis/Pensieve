@@ -172,6 +172,34 @@ fn removing_the_last_child_removes_empty_sibling_order_entry() {
 }
 
 #[test]
+fn reparenting_the_last_child_removes_empty_source_order_entry() {
+    let mut p = Project::new(SceneId(1));
+    p.add_node(SceneNodeId(2), node("Source", Group, None))
+        .unwrap();
+    p.add_node(SceneNodeId(3), node("Target", Group, None))
+        .unwrap();
+    p.add_node(SceneNodeId(4), node("Child", Group, Some(SceneNodeId(2))))
+        .unwrap();
+
+    let mut expected = Project::new(SceneId(1));
+    expected
+        .add_node(SceneNodeId(2), node("Source", Group, None))
+        .unwrap();
+    expected
+        .add_node(SceneNodeId(3), node("Target", Group, None))
+        .unwrap();
+    expected
+        .add_node(SceneNodeId(4), node("Child", Group, Some(SceneNodeId(3))))
+        .unwrap();
+
+    p.reparent_with_index(SceneNodeId(4), Some(SceneNodeId(3)), 0)
+        .unwrap();
+
+    assert!(!p.order.contains_key(&Some(SceneNodeId(2))));
+    assert_eq!(p, expected);
+}
+
+#[test]
 fn duplicate_ids_cannot_replace_any_record() {
     let mut p = project();
     rejected(&mut p, Duplicate(Dataset(DatasetId(1))), |p| {

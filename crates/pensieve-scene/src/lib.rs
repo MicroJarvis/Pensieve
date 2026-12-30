@@ -398,7 +398,11 @@ impl Project {
             source_ids.insert(target_index, id);
             self.order.insert(old_parent, source_ids);
         } else {
-            self.order.insert(old_parent, source_ids);
+            if source_ids.is_empty() {
+                self.order.remove(&old_parent);
+            } else {
+                self.order.insert(old_parent, source_ids);
+            }
             self.order
                 .entry(parent)
                 .or_default()
