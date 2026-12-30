@@ -30,6 +30,8 @@ mod macos;
 mod photos;
 #[path = "shell.rs"]
 mod shell;
+#[path = "targets.rs"]
+mod targets;
 // The standalone Metal integration target imports app.rs directly. Keep its
 // local module while lib.rs exports the same API for normal Studio builds.
 #[allow(clippy::duplicate_mod)]
@@ -79,6 +81,32 @@ fn take_floating_events(
 
 fn restore_floating_events(input: &mut egui::RawInput, floating: Vec<egui::Event>) {
     input.events.extend(floating);
+}
+
+fn take_popup_events(ctx: &egui::Context, input: &mut egui::RawInput) -> Vec<egui::Event> {
+    if !egui::Popup::is_any_open(ctx) {
+        return Vec::new();
+    }
+    let mut captured = Vec::new();
+    input.events.retain(|event| {
+        let keep = matches!(
+            event,
+            egui::Event::PointerMoved(_)
+                | egui::Event::PointerButton { .. }
+                | egui::Event::Touch { .. }
+                | egui::Event::Key {
+                    key: egui::Key::Escape,
+                    ..
+                }
+        );
+        if keep {
+            captured.push(event.clone());
+            false
+        } else {
+            true
+        }
+    });
+    captured
 }
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
@@ -139,6 +167,7 @@ pub(crate) struct Studio {
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     shell: shell::Shell,
+    targets: targets::Targets,
     telemetry: telemetry::TelemetrySampler,
     compact_scene: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
@@ -209,6 +238,7 @@ impl Studio {
             selecting: false,
             selections: Default::default(),
             shell: Default::default(),
+            targets: Default::default(),
             telemetry,
             compact_scene: false,
             actions: None,
@@ -369,6 +399,7 @@ impl Studio {
                     .viewer
                     .import(*v, file.to_string())
                     .map(|()| {
+                        self.targets.adopt_viewer_selection(&self.viewer);
                         self.fit_after_load = true;
                         let points = self.viewer.selected_asset().map_or(0, |asset| asset.points);
                         self.toast = Some((
@@ -779,6 +810,8 @@ impl eframe::App for Studio {
         // not become a viewport navigation owner. Keep its previous-frame
         // pointer events away from the dispatcher and restore them for egui.
         let floating_events = take_floating_events(input, self.floating_rect());
+        let popup_events = take_popup_events(ctx, input);
+        let scene_events = take_floating_events(input, self.shell.scene_rect);
         self.guard_docks(ctx, input);
         let escape = input.events.iter().any(|event| {
             matches!(
@@ -841,6 +874,7 @@ impl eframe::App for Studio {
                         .as_ref()
                         .is_some_and(|l| l.progress().result.is_none()),
                 );
+                dispatch.context.selected_nodes = self.targets.selected().len();
                 let search_id = egui::Id::new("studio.filter");
                 let search_focused = ctx.memory(|memory| memory.focused() == Some(search_id));
                 if search_focused {
@@ -860,6 +894,8 @@ impl eframe::App for Studio {
                     load.cancel();
                 }
                 self.dispatch_shell();
+                restore_floating_events(input, scene_events);
+                restore_floating_events(input, popup_events);
                 restore_floating_events(input, floating_events);
                 return;
             }
@@ -871,6 +907,8 @@ impl eframe::App for Studio {
         } else {
             self.controls.capture(input);
         }
+        restore_floating_events(input, scene_events);
+        restore_floating_events(input, popup_events);
         restore_floating_events(input, floating_events);
     }
 
@@ -1090,10 +1128,23 @@ impl Studio {
                     self.guides = !self.guides;
                 }
             });
-                if let Err(error) =
-                    pensieve_ui::scene_panels(ui, &mut self.viewer, &mut self.compact_scene)
-                {
-                    self.error = Some(error);
+                let read_only = self
+                    .project
+                    .as_ref()
+                    .and_then(|project| project.report())
+                    .is_some_and(|report| report.read_only());
+                let actions = pensieve_ui::scene_panels(
+                    ui,
+                    &mut self.viewer,
+                    &mut self.compact_scene,
+                    self.targets.selected(),
+                    self.targets.active(),
+                    read_only,
+                    self.preferences.language,
+                );
+                match actions {
+                    Ok(actions) => self.apply_scene_actions(actions),
+                    Err(error) => self.error = Some(error),
                 }
             }
             let node = self.viewer.preview().expect("visible preview");
@@ -1314,6 +1365,77 @@ impl Studio {
                 lease: lease.map(|frame| frame as Arc<dyn Send + Sync>),
             },
         ));
+    }
+
+    pub(super) fn apply_scene_actions(&mut self, actions: Vec<pensieve_ui::scene::SceneAction>) {
+        let order: Vec<_> = self.viewer.rows().into_iter().map(|row| row.id).collect();
+        let read_only = self
+            .project
+            .as_ref()
+            .and_then(|project| project.report())
+            .is_some_and(|report| report.read_only());
+        for action in actions {
+            match action {
+                pensieve_ui::scene::SceneAction::Select { .. }
+                | pensieve_ui::scene::SceneAction::Clear => {
+                    self.targets.apply(&mut self.viewer, action, &order);
+                }
+                pensieve_ui::scene::SceneAction::Focus(_) => {
+                    self.controls.reset_view();
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.reset_view();
+                    }
+                }
+                pensieve_ui::scene::SceneAction::ToggleVisibility(id, visible) => {
+                    if let Err(error) = self.viewer.set_node_visible(id, visible) {
+                        self.error = Some(error.to_string());
+                    }
+                }
+                pensieve_ui::scene::SceneAction::ToggleFold(id) => self.shell.toggle_fold(id),
+                pensieve_ui::scene::SceneAction::Menu(menu) => {
+                    if let Ok(Some(menu)) = self.targets.dispatch_menu(&mut self.viewer, menu) {
+                        match menu {
+                            pensieve_ui::scene::MenuAction::Focus => {
+                                self.controls.reset_view();
+                                if let Some(dispatch) = &mut self.input {
+                                    dispatch.reset_view();
+                                }
+                            }
+                            pensieve_ui::scene::MenuAction::NewGroup if !read_only => {
+                                if let Err(error) = self.viewer.add_group() {
+                                    self.error = Some(error.to_string());
+                                }
+                                self.targets.adopt_viewer_selection(&self.viewer);
+                            }
+                            pensieve_ui::scene::MenuAction::Delete if !read_only => {}
+                            pensieve_ui::scene::MenuAction::ExportSelected => {
+                                self.shell.open_export()
+                            }
+                            pensieve_ui::scene::MenuAction::ImportModel if !read_only => {
+                                self.shell.open_import()
+                            }
+                            pensieve_ui::scene::MenuAction::ExpandAll => self.shell.expand_all(),
+                            pensieve_ui::scene::MenuAction::CollapseAll => {
+                                self.shell.collapse_all(&self.viewer)
+                            }
+                            pensieve_ui::scene::MenuAction::Duplicate
+                            | pensieve_ui::scene::MenuAction::Rename
+                            | pensieve_ui::scene::MenuAction::MergeSelected => {
+                                self.notice = Some(
+                                    pensieve_ui::i18n::text(
+                                        "scene.action_unavailable",
+                                        self.preferences.language,
+                                    )
+                                    .unwrap()
+                                    .into(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

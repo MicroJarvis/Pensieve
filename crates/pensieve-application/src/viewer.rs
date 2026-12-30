@@ -85,6 +85,11 @@ impl Viewer {
         self.selected
     }
 
+    /// Clear the edit target without changing scene data or the preview camera.
+    pub fn clear_selected(&mut self) {
+        self.selected = None;
+    }
+
     pub fn preview(&self) -> Option<SceneNodeId> {
         self.preview
     }
@@ -138,7 +143,7 @@ impl Viewer {
     // IDs are monotonic across deletion. Insert into the selected group or
     // alongside the selected model.
     fn insertion(&self, project: &Project) -> (SceneNodeId, SceneNodeId) {
-        let selected = self.selected.expect("active scene has a selection");
+        let selected = self.selected.unwrap_or(ROOT);
         let node = &project.nodes()[&selected];
         let parent = if node.kind == NodeKind::Group {
             selected

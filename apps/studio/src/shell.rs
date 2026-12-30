@@ -15,10 +15,7 @@ use pensieve_ui::{
     icons::Icon,
     theme,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 #[path = "jobs.rs"]
 mod jobs;
@@ -67,10 +64,38 @@ pub(super) struct Shell {
     jobs: jobs::Tasks,
     center: Option<Rect>,
     overlay: Option<Rect>,
+    pub(super) scene_rect: Option<Rect>,
     vram: pensieve_ui::budget::CapsuleState,
 }
 
 impl Shell {
+    pub(super) fn toggle_fold(&mut self, id: pensieve_application::viewer::SceneNodeId) {
+        if !self.collapsed_groups.insert(id) {
+            self.collapsed_groups.remove(&id);
+        }
+    }
+
+    pub(super) fn expand_all(&mut self) {
+        self.collapsed_groups.clear();
+    }
+
+    pub(super) fn collapse_all(&mut self, viewer: &pensieve_application::viewer::Viewer) {
+        self.collapsed_groups = viewer
+            .rows()
+            .into_iter()
+            .filter(|row| matches!(row.node.kind, pensieve_application::viewer::NodeKind::Group))
+            .map(|row| row.id)
+            .collect();
+    }
+
+    pub(super) fn open_export(&mut self) {
+        self.dialog = Dialog::Export;
+    }
+
+    pub(super) fn open_import(&mut self) {
+        self.dialog = Dialog::Import;
+    }
+
     pub(super) fn clear_filter(&mut self) {
         self.filter.clear();
         self.pending_filter.clear();
@@ -145,43 +170,6 @@ fn prefixed_highlighted_job(
         job.append(&body.text[start..end], 0., section.format);
     }
     job
-}
-
-fn collapsed_by_ancestor(
-    row: &pensieve_application::viewer::Row<'_>,
-    parents: &BTreeMap<
-        pensieve_application::viewer::SceneNodeId,
-        Option<pensieve_application::viewer::SceneNodeId>,
-    >,
-    collapsed: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
-    expanded: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
-) -> bool {
-    let mut parent = row.node.parent;
-    while let Some(id) = parent {
-        if collapsed.contains(&id) && !expanded.contains(&id) {
-            return true;
-        }
-        parent = parents.get(&id).copied().flatten();
-    }
-    false
-}
-
-fn matching_ancestors(
-    direct: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
-    parents: &BTreeMap<
-        pensieve_application::viewer::SceneNodeId,
-        Option<pensieve_application::viewer::SceneNodeId>,
-    >,
-) -> BTreeSet<pensieve_application::viewer::SceneNodeId> {
-    let mut expanded = BTreeSet::new();
-    for id in direct {
-        let mut parent = parents.get(id).copied().flatten();
-        while let Some(ancestor) = parent {
-            expanded.insert(ancestor);
-            parent = parents.get(&ancestor).copied().flatten();
-        }
-    }
-    expanded
 }
 
 impl Studio {
@@ -520,6 +508,14 @@ impl Studio {
     fn sidebar(&mut self, ui: &mut Ui, side: Side) {
         if side == Side::Right {
             ScrollArea::vertical().id_salt("properties").show(ui, |ui| {
+                pensieve_ui::scene::scene_properties(
+                    ui,
+                    &self.viewer,
+                    self.targets.selected(),
+                    self.targets.active(),
+                    self.preferences.language,
+                );
+                ui.separator();
                 ui.heading(MODES.iter().find(|m| m.0 == self.shell.mode).unwrap().2);
                 ui.separator();
                 if let Some(mut visible) = self.viewer.visible()
@@ -573,6 +569,7 @@ impl Studio {
             });
             return;
         }
+        self.shell.scene_rect = Some(ui.max_rect());
         let language = self.preferences.language;
         self.shell.submit_filter_if_ready(ui.ctx());
         ui.horizontal(|ui| {
@@ -666,105 +663,28 @@ impl Studio {
             .id_salt(self.shell.page as u8)
             .show(ui, |ui| match self.shell.page {
                 Page::Scene => {
-                    let (visible, direct) =
+                    let read_only = self
+                        .project
+                        .as_ref()
+                        .and_then(|project| project.report())
+                        .is_some_and(|report| report.read_only());
+                    let (visible, _) =
                         pensieve_ui::scene::filtered_scene_ids(&self.viewer, &visible_filter);
                     if !visible_filter.trim().is_empty() && visible.is_empty() {
                         self.search_empty(ui, language, &visible_filter);
                         return;
                     }
-                    if ui
-                        .button(
-                            pensieve_ui::i18n::text("dock.add_group", language)
-                                .unwrap_or("Add group"),
-                        )
-                        .clicked()
-                        && let Err(e) = self.viewer.add_group()
-                    {
-                        self.error = Some(e.to_string());
-                    }
-                    let rows = self.viewer.rows();
-                    let parents: BTreeMap<_, _> =
-                        rows.iter().map(|row| (row.id, row.node.parent)).collect();
-                    let expanded = matching_ancestors(&direct, &parents);
-                    let mut select = None;
-                    let mut toggle = None;
-                    let mut fold = None;
-                    for row in &rows {
-                        if !visible.contains(&row.id)
-                            || collapsed_by_ancestor(
-                                row,
-                                &parents,
-                                &self.shell.collapsed_groups,
-                                &expanded,
-                            )
-                        {
-                            continue;
-                        }
-                        let has_children =
-                            rows.iter().any(|child| child.node.parent == Some(row.id));
-                        let group =
-                            matches!(row.node.kind, pensieve_application::viewer::NodeKind::Group);
-                        let folded = self.shell.collapsed_groups.contains(&row.id)
-                            && !expanded.contains(&row.id);
-                        ui.push_id(row.id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space((row.depth as f32 * 10.).min(48.));
-                                if group && has_children {
-                                    if ui.small_button(if folded { "▸" } else { "▾" }).clicked()
-                                    {
-                                        fold = Some(row.id);
-                                    }
-                                } else {
-                                    ui.add_space(18.);
-                                }
-                                let mut visible_state = row.visible;
-                                if ui
-                                    .add(egui::Checkbox::without_text(&mut visible_state))
-                                    .changed()
-                                {
-                                    toggle = Some((row.id, visible_state));
-                                }
-                                let prefix = format!("#{}  ", row.id.0);
-                                if ui
-                                    .add(
-                                        Button::selectable(
-                                            self.viewer.selected() == Some(row.id),
-                                            prefixed_highlighted_job(
-                                                ui,
-                                                &prefix,
-                                                &row.node.name,
-                                                &visible_filter,
-                                                if row.effective {
-                                                    theme::PRIMARY
-                                                } else {
-                                                    theme::MUTED
-                                                },
-                                            ),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!("{prefix}{}", row.node.name))
-                                    .clicked()
-                                {
-                                    select = Some(row.id);
-                                }
-                            });
-                        });
-                    }
-                    if let Some(id) = fold
-                        && !self.shell.collapsed_groups.insert(id)
-                    {
-                        self.shell.collapsed_groups.remove(&id);
-                    }
-                    if let Some(id) = select
-                        && let Err(e) = self.viewer.select(id)
-                    {
-                        self.error = Some(e.to_string());
-                    }
-                    if let Some((id, visible_state)) = toggle
-                        && let Err(e) = self.viewer.set_node_visible(id, visible_state)
-                    {
-                        self.error = Some(e.to_string());
+                    match pensieve_ui::scene::scene_tree(
+                        ui,
+                        &mut self.viewer,
+                        self.targets.selected(),
+                        read_only,
+                        language,
+                        &visible_filter,
+                        &self.shell.collapsed_groups,
+                    ) {
+                        Ok(actions) => self.apply_scene_actions(actions),
+                        Err(error) => self.error = Some(error),
                     }
                 }
                 Page::Assets => {
