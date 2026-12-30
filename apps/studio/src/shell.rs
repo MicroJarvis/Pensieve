@@ -764,6 +764,22 @@ mod r2_vram_tests {
 
     #[test]
     fn native_studio_dispatcher_keeps_fly_through_vram_popup_dismissal() {
+        if std::env::var_os("PENSIEVE_VRAM_POPUP_METAL_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::shell::r2_vram_tests::native_studio_dispatcher_keeps_fly_through_vram_popup_dismissal",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("PENSIEVE_VRAM_POPUP_METAL_CHILD", "1")
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&result.stdout));
+            eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+            assert!(result.status.success());
+            return;
+        }
         let source = pollster::block_on(pensieve_gpu::Source::request(wgpu::Backends::METAL))
             .expect("Metal source");
         let owner = pollster::block_on(source.open()).expect("Metal handles");

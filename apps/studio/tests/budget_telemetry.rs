@@ -205,6 +205,21 @@ fn egui_frames_click_open_external_click_and_escape_consume() {
 }
 
 #[test]
+fn closed_popup_does_not_consume_escape() {
+    let mut state = CapsuleState::default();
+    let mut events = vec![Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    state.consume_dismissals(&mut events);
+    assert!(!state.open);
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
 fn popup_internal_pointer_is_consumed_and_capsule_toggle_is_queued() {
     let mut state = CapsuleState::default();
     state.open = true;

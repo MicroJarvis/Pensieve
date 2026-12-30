@@ -332,7 +332,7 @@ impl CapsuleState {
                     key: egui::Key::Escape,
                     pressed: true,
                     ..
-                } => {
+                } if was_open => {
                     dismiss = true;
                     consume_escape = true;
                 }
