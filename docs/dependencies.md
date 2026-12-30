@@ -58,3 +58,9 @@ git status --porcelain
 - 默认及 `--features pensieve-brush/internal-training` 分别两次执行 `cargo metadata --locked --offline --format-version 1`，应分别对应锁内子集及全集，归一化检出路径后逐包比较名称、版本、来源、特性和依赖边。默认 823 包，内部特性 860 包，两组各有一个 wgpu 和一个 naga。默认快照带 default- 前缀。保留原始 JSON 和 JSONL 快照，升级前后分别指定输出目录并比较快照与 features.txt。
 - 正常依赖路径从 pensieve-ui 经 eframe、egui-wgpu，以及从 pensieve-brush 经 Brush、Burn、CubeCL 进入同一 wgpu 和 naga。egui 由前两个 UI 包共享。常规编译检查 UI 入口、着色器 IR、Brush 设备与相机类型。shared_types 集成测试编译从 RenderState 到 WgpuSetup 的字段赋值，检查纹理视图和 Module 类型，无需初始化设备。
 - 负控在内存副本中注入 rev 缺失、源或校验值漂移、wgpu/naga 重复版本和同版本不同源、跨层改名依赖、断边和特性缺失。在临时工作区验证缺锁和过期锁，并分别向已能编译的 pensieve-core 注入局部 unsafe 块和只含 allow(unsafe_code) 的函数。预期前者被 forbid 拒绝，后者报 E0453。测试命令仅在所有预期拒绝均成立时返回 0。
+
+## UI-P1-A3 字体解析边界（#202）
+
+Studio 唯一新增直接依赖是 `skrifa = 0.44.0`，使用 `default-features = false` 与 `features = ["std"]`。`Cargo.lock` 中已有同源同版本记录，直接边不引入新的外部包或版本漂移。`skrifa` 的完整解析特性可能合并既有 `epaint` 的 `autohint_shaping`，这属于现有 eframe/egui 字体闭包，不是 pensieve-ui 或 pensieve-viewport 的新增边。
+
+`tools/check_deps.py` 逐项核验来源、精确版本、默认特性关闭、`std` 特性和 Studio 归属。负控把 `skrifa` 注入 UI 与 viewport 的普通、别名、target、optional 声明时，Cargo 能解析但守卫必须返回非零。三平台解析只记录 feature tree 和闭包事实，不宣称 Linux 或 Windows 真机字体结果。

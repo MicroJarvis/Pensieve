@@ -1,0 +1,246 @@
+//! Complete bilingual UI catalog and safe interpolation helpers.
+//!
+//! The catalog is deliberately data-only. Selecting a language changes the
+//! process-local UI preference and never touches a project document or history.
+
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Language {
+    #[default]
+    En,
+    Zh,
+}
+
+impl Language {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en-US",
+            Self::Zh => "zh-CN",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "en" | "en-US" | "EN" | "EN-US" => Some(Self::En),
+            "zh" | "zh-CN" | "ZH" | "ZH-CN" => Some(Self::Zh),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub key: &'static str,
+    pub zh: &'static str,
+    pub en: &'static str,
+}
+
+macro_rules! entries {
+    ($(($key:literal, $zh:literal, $en:literal)),+ $(,)?) => {
+        pub const CATALOG: &[Entry] = &[
+            $(Entry { key: $key, zh: $zh, en: $en }),+
+        ];
+    };
+}
+
+entries![
+    ("mode.inspect", "浏览", "Inspect"),
+    ("mode.clean", "清理", "Clean"),
+    ("mode.edit", "编辑", "Edit"),
+    ("mode.train", "训练", "Train"),
+    ("mode.animate", "运镜", "Animate"),
+    ("dock.scene", "场景", "Scene"),
+    ("dock.assets", "资产", "Assets"),
+    ("dock.history", "历史", "History"),
+    ("drawer.timeline", "时间轴", "Timeline"),
+    ("drawer.histogram", "数据直方图", "Splat Data"),
+    ("drawer.jobs", "任务与训练曲线", "Jobs & Curves"),
+    ("overlay.centers", "点中心模式", "Centers"),
+    ("overlay.xray", "穿透拾取", "X-Ray Pick"),
+    ("overlay.wipe", "前后对比", "Split Wipe"),
+    ("modifier.stack", "非破坏性修改器栈", "Modifier Stack"),
+    ("modifier.bake", "烘焙为新资产", "Bake Asset"),
+    ("modifier.retrain", "发起再训练分支", "Branch Retrain"),
+    ("project.saved", "已保存", "Saved"),
+    ("project.dirty", "未保存改动", "Unsaved"),
+    ("project.saving", "异步保存中…", "Saving…"),
+    ("project.readonly", "只读", "Read-Only"),
+    ("project.new", "新建工程", "New Project"),
+    ("project.open", "打开工程", "Open Project"),
+    ("project.save", "保存工程", "Save Project"),
+    ("project.save_as", "另存为", "Save As"),
+    ("project.recent", "最近打开", "Recent Projects"),
+    ("project.copy_path", "复制路径", "Copy Path"),
+    ("vram.lite", "轻量 2G", "Lite 2G"),
+    ("vram.std", "标准 4G", "Std 4G"),
+    ("vram.pro", "专业 8G", "Pro 8G"),
+    ("vram.custom", "自定义", "Custom"),
+    (
+        "export.contract_notice",
+        "PLY/SOG 为交付交换格式，不含稳定点 ID 与优化器动量；需断点续训请保存 `.pensieve` 工程。",
+        "PLY/SOG are delivery formats without stable point IDs or optimizer state. Save a `.pensieve` project to resume training."
+    ),
+    ("export.title", "导出", "Export"),
+    ("export.ply", "标准二进制 PLY", "Binary PLY"),
+    ("export.sog", "SOG 模型", "SOG Model"),
+    ("export.start", "开始导出", "Start Export"),
+    ("export.cancel", "取消导出", "Cancel Export"),
+    ("state.loading", "正在加载…", "Loading…"),
+    ("state.ready", "就绪", "Ready"),
+    ("state.paused", "已暂停", "Paused"),
+    ("state.running", "运行中", "Running"),
+    ("state.completed", "已完成", "Completed"),
+    ("state.canceled", "已取消", "Canceled"),
+    ("state.retry", "重试", "Retry"),
+    ("state.no_project", "尚未打开工程", "No project open"),
+    ("state.empty_scene", "场景为空", "Scene is empty"),
+    (
+        "error.generic",
+        "操作失败，请重试。",
+        "The operation failed. Try again."
+    ),
+    (
+        "error.open_project",
+        "无法打开工程：{path}",
+        "Could not open project: {path}"
+    ),
+    (
+        "error.save_project",
+        "无法保存工程：{path}",
+        "Could not save project: {path}"
+    ),
+    (
+        "error.font_unavailable",
+        "中文字体不可用，已回退到英文界面。",
+        "CJK font unavailable. Falling back to English UI."
+    ),
+    (
+        "error.font_invalid",
+        "系统字体无效，已安全忽略。",
+        "Invalid system font was safely ignored."
+    ),
+    (
+        "error.preference_invalid",
+        "界面偏好无效，已恢复默认值。",
+        "Invalid UI preferences. Defaults were restored."
+    ),
+    (
+        "error.preference_unreadable",
+        "无法读取界面偏好，已恢复默认值。",
+        "UI preferences could not be read. Defaults were restored."
+    ),
+    (
+        "error.path_unrenderable",
+        "路径包含无法直接显示的字符，请复制转义文本。",
+        "The path contains unrenderable characters. Copy the escaped text."
+    ),
+    (
+        "tooltip.language",
+        "切换界面语言，不修改工程内容。",
+        "Switch the UI language without changing project content."
+    ),
+    (
+        "tooltip.copy_path",
+        "复制原始路径的安全转义展示。",
+        "Copy a safe escaped rendering of the original path."
+    ),
+    (
+        "tooltip.unsaved",
+        "工程有未保存改动。",
+        "The project has unsaved changes."
+    ),
+    (
+        "tooltip.readonly",
+        "只读模式不会写入工程。",
+        "Read-only mode does not write to the project."
+    ),
+    (
+        "tooltip.font_fallback",
+        "按平台使用受信系统字体作为中文回退。",
+        "Use a trusted platform system font for CJK fallback."
+    ),
+    ("action.ok", "确定", "OK"),
+    ("action.close", "关闭", "Close"),
+    ("action.back", "返回", "Back"),
+    ("action.reset", "重置", "Reset"),
+    ("action.copy", "复制", "Copy"),
+    ("action.language_zh", "中文", "Chinese"),
+    ("action.language_en", "English", "English"),
+];
+
+pub fn entry(key: &str) -> Option<&'static Entry> {
+    CATALOG.iter().find(|entry| entry.key == key)
+}
+
+pub fn text(key: &str, language: Language) -> Option<&'static str> {
+    entry(key).map(|entry| match language {
+        Language::En => entry.en,
+        Language::Zh => entry.zh,
+    })
+}
+
+/// Substitute `{name}` placeholders without interpreting any other syntax.
+pub fn format(key: &str, language: Language, values: &[(&str, &str)]) -> Option<String> {
+    let mut output = text(key, language)?.to_owned();
+    for (name, value) in values {
+        output = output.replace(&format!("{{{name}}}"), value);
+    }
+    Some(output)
+}
+
+/// Verify the hard catalog invariants used by tests and admission tooling.
+pub fn validate_catalog() -> Result<(), String> {
+    let mut keys = BTreeSet::new();
+    for entry in CATALOG {
+        if !keys.insert(entry.key) {
+            return Err(format!("duplicate key {}", entry.key));
+        }
+        if placeholders(entry.zh) != placeholders(entry.en) {
+            return Err(format!("placeholder mismatch for {}", entry.key));
+        }
+    }
+    Ok(())
+}
+
+fn placeholders(value: &str) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else { break };
+        result.insert(after[..end].to_owned());
+        rest = &after[end + 1..];
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_and_placeholders_are_equal() {
+        validate_catalog().unwrap();
+        let keys: BTreeSet<_> = CATALOG.iter().map(|entry| entry.key).collect();
+        assert_eq!(keys.len(), CATALOG.len());
+        for entry in CATALOG {
+            assert_eq!(
+                placeholders(entry.zh),
+                placeholders(entry.en),
+                "{}",
+                entry.key
+            );
+        }
+    }
+
+    #[test]
+    fn interpolation_and_language_switch_are_local() {
+        assert_eq!(
+            format("error.open_project", Language::Zh, &[("path", "x")]),
+            Some("无法打开工程：x".into())
+        );
+        assert_eq!(text("project.dirty", Language::En), Some("Unsaved"));
+        assert_eq!(text("project.dirty", Language::Zh), Some("未保存改动"));
+    }
+}

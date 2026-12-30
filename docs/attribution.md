@@ -113,3 +113,9 @@ diff -ru docs/attribution "$review/candidate"
 - 846 个外部包全部关联条款，839 包另有来源特定材料。assoc 0.1.3、dispatch 0.2.0、genawaiter 和 genawaiter-macro 0.99.1、pack1 1.1.0、simd_helpers 0.1.0、utf8-chars 3.0.7 缺包专属材料。buildid、void、zune-inflate 及两项 winapi 架构包只找到说明或源码头。补核权利人、许可原文、署名和文件级条件后再审。
 - 重点复核 buildid 的 MPL 与 constparse.rs 改编许可、objc2 系列 Apple SDK 派生条件、epaint_default_fonts 各字体及保留名、Wayland 嵌套协议、ring 等第三方代码。文件名扫描覆盖常见 LICENSE、COPYING、NOTICE、AUTHORS、版权与专利文件和已识别的例外，不能排除未命名的嵌入内容或其他源码头。需结合实际发行物核对授权、必要声明、修改记录、源码提供和目标许可选择。
 - 清单仅覆盖锁定的 Rust 包及所列材料。项目本身的发行条款、系统 SDK、工具、数据与权重、二进制资源及解包结果仍需分别取证。按 P0-E3-S2、S3 与 P5-E4-S1 继续处理，缺证据即阻断。
+
+## UI-P1-A3 双语界面字体回退（#202）
+
+相对基线 `84035030504e0850cd032af5478d3f7b8ba2d23d`，仅在 `pensieve-studio` 直接使用锁内 `skrifa 0.44.0`。来源为 crates.io registry，校验和为 `819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68`，Cargo 许可声明为 `MIT OR Apache-2.0`，SPDX 选择保持原声明。Studio 关闭默认特性并启用 `std`，完整解析树因既有 `epaint` 传递边还会出现 `autohint_shaping`，没有新增版本或包身份。
+
+归属复核沿用锁内 `skrifa-0.44.0` 的 `LICENSE-APACHE` 与 `LICENSE-MIT` 原件，原件摘要已更新至 `packages.jsonl` 与 `texts.jsonl`。字体仅从受信系统路径读取，不复制进项目或安装包，也不通过网络取得。`pensieve-ui` 和 `pensieve-viewport` 的生产声明守卫拒绝直接边、别名、target、optional 与 build 变体。
