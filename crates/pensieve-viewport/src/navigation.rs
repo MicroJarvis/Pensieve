@@ -1,5 +1,6 @@
 //! Scene-relative orbit rig. The pivot and eye separation are measured in
 //! model radii, so input never needs to wait for an asset or query the GPU.
+use crate::OrthographicProjection;
 use glam::{DQuat, DVec2, DVec3, UVec2};
 use pensieve_scene::camera::{Camera, CameraError, ClipPlanes, Distortion, Intrinsics, Pose};
 
@@ -121,7 +122,7 @@ impl Navigation {
         } else {
             1.0
         };
-        (self.distance * radius).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE * radius.max(1.0))
+        (self.distance * radius).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE)
     }
 
     /// Convert the current perspective fit to an orthographic half-height.
@@ -134,8 +135,7 @@ impl Navigation {
         } else {
             Self::DEFAULT_FOV_Y
         };
-        let half = self.focus_distance(bounds) * (fov_y * 0.5).tan();
-        half.max(f64::MIN_POSITIVE)
+        OrthographicProjection::half_height_for(self.focus_distance(bounds), fov_y)
     }
 
     /// World axes projected into screen coordinates for the UI overlay.
@@ -204,5 +204,24 @@ mod tests {
             view.reset();
             assert_eq!(view.camera(size, bounds).unwrap(), home);
         }
+    }
+
+    #[test]
+    fn orthographic_focus_distance_is_clamped_and_uses_shared_scale_conversion() {
+        let view = Navigation::default();
+        assert_eq!(
+            view.focus_distance(Some((DVec3::ZERO, DVec3::splat(1.0e9)))),
+            500.0
+        );
+        assert_eq!(
+            view.focus_distance(Some((DVec3::splat(-1.0e9), DVec3::ZERO))),
+            500.0
+        );
+        let bounds = Some((DVec3::splat(-2.0), DVec3::splat(2.0)));
+        let size = [800, 400];
+        let fov_y = 2.0 * (400.0_f64 / 800.0).atan();
+        let expected = OrthographicProjection::half_height_for(view.focus_distance(bounds), fov_y);
+        assert_eq!(view.ortho_half_height(size, bounds), expected);
+        assert!(view.ortho_half_height(size, bounds).is_finite());
     }
 }

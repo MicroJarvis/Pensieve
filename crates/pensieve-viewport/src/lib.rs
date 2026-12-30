@@ -32,6 +32,16 @@ pub struct OrthographicProjection {
 
 impl OrthographicProjection {
     pub const DEFAULT_FOV_Y: f64 = std::f64::consts::FRAC_PI_4;
+    pub const MIN_DISTANCE: f64 = 0.05;
+    pub const MAX_DISTANCE: f64 = 500.0;
+
+    pub fn sanitize_distance(distance: f64) -> f64 {
+        if distance.is_finite() {
+            distance.clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE)
+        } else {
+            1.0
+        }
+    }
 
     pub fn sanitize_fov_y(fov_y: f64) -> f64 {
         if fov_y.is_finite()
@@ -46,11 +56,7 @@ impl OrthographicProjection {
     }
 
     pub fn half_height_for(distance: f64, fov_y: f64) -> f64 {
-        let distance = if distance.is_finite() && distance > 0.0 {
-            distance
-        } else {
-            1.0
-        };
+        let distance = Self::sanitize_distance(distance);
         let half_height = distance * (Self::sanitize_fov_y(fov_y) * 0.5).tan();
         if half_height.is_finite() {
             half_height.clamp(f64::MIN_POSITIVE, f64::MAX / 4.0)

@@ -200,11 +200,43 @@ fn orthographic_projection_has_parallel_rays_and_constant_jacobian() {
 }
 
 #[test]
+fn projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant() {
+    assert_eq!(ProjectionMode::default(), ProjectionMode::Perspective);
+    assert_ne!(ProjectionMode::Perspective, ProjectionMode::Orthographic);
+}
+
+#[test]
+fn orthographic_matrix_maps_camera_axes_and_preserves_focus_scale() {
+    let camera = view(Distortion::None).0;
+    let distance = 2.75;
+    let fov_y = 0.9;
+    let ortho = OrthographicProjection::from_camera_with_fov(camera, distance, fov_y);
+    let expected = distance * (fov_y * 0.5).tan();
+    assert!((ortho.half_height() - expected).abs() < 1e-14);
+    let matrix = ortho.matrix();
+    let center = matrix.transform_point3(DVec3::Z * distance);
+    assert!(center.x.abs() < 1e-12 && center.y.abs() < 1e-12);
+    let one_pixel = ortho.unproject(DVec2::new(512.5, 256.5), distance).unwrap();
+    let next_pixel = ortho.unproject(DVec2::new(513.5, 256.5), distance).unwrap();
+    let jacobian = ortho.jacobian();
+    assert!((next_pixel.x - one_pixel.x - 1.0 / jacobian[0][0]).abs() < 1e-12);
+    assert!((jacobian[0][2], jacobian[1][2]) == (0.0, 0.0));
+}
+
+#[test]
 fn orthographic_invalid_fov_and_focus_are_finite() {
     let ortho = OrthographicProjection::from_camera(view(Distortion::None).0, f64::NAN);
     assert!(ortho.half_height().is_finite() && ortho.half_height() > 0.0);
     assert!(ortho.matrix().is_finite());
-    for fov in [0.0, -1.0, f64::NAN, f64::INFINITY, std::f64::consts::PI] {
+    for fov in [
+        0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        1.0e-300,
+        1.0e300,
+        std::f64::consts::PI,
+    ] {
         let fallback =
             OrthographicProjection::from_camera_with_fov(view(Distortion::None).0, 2.0, fov);
         assert_eq!(
@@ -212,5 +244,18 @@ fn orthographic_invalid_fov_and_focus_are_finite() {
             2.0 * (std::f64::consts::FRAC_PI_8).tan()
         );
         assert!(fallback.matrix().is_finite());
+    }
+    for (input, expected) in [
+        (f64::NAN, 1.0),
+        (f64::INFINITY, 1.0),
+        (-1.0, 0.05),
+        (0.0, 0.05),
+        (0.01, 0.05),
+        (500.0, 500.0),
+        (501.0, 500.0),
+        (1.0e300, 500.0),
+    ] {
+        assert_eq!(OrthographicProjection::sanitize_distance(input), expected);
+        assert!(OrthographicProjection::half_height_for(input, f64::NAN).is_finite());
     }
 }
