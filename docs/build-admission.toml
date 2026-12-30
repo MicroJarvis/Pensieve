@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "eee265e3d4b5cd6a5c7a5756bce3b350317ca734b12189cb63420ea7a8c848fd"
+inputs_sha256 = "851d502688664970096f92dda4e40f0f614d2a6571b8dddfe9e432f5f7776982"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
