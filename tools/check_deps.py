@@ -370,10 +370,15 @@ def check_graph(data, lock, *, training=True):
         for dep in p["dependencies"]:
             name = dep["name"]
             if name == "skrifa":
-                require(p["name"] == "pensieve-studio" and dep["source"] == REGISTRY
-                        and dep["req"] == "=" + CRATES[name][0]
-                        and not (dep["rename"] or dep["kind"] or dep["optional"] or dep["uses_default_features"])
-                        and set(dep["features"]) == {"std"},
+                require(p["name"] == "pensieve-studio"
+                        and dep.get("source") == REGISTRY
+                        and dep.get("req") == "=" + CRATES[name][0]
+                        and dep.get("target") is None
+                        and dep.get("rename") is None
+                        and dep.get("kind") is None
+                        and dep.get("optional") is False
+                        and dep.get("uses_default_features") is False
+                        and dep.get("features") == ["std"],
                         f'{p["name"]}: unreviewed skrifa direct edge')
                 continue
             if name in {"rusqlite", "libsqlite3-sys"}:

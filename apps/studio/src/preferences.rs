@@ -3,10 +3,12 @@
 use pensieve_ui::i18n::Language;
 use serde_json::{Map, Value, json};
 use std::{
-    fs::{self, OpenOptions},
-    io,
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
+
+const MAX_PREFERENCE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiPreferences {
@@ -44,8 +46,8 @@ pub struct PreferenceLoad {
 
 impl UiPreferences {
     pub fn load(path: &Path) -> PreferenceLoad {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let mut file = match File::open(path) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return PreferenceLoad {
                     preferences: Self::default(),
@@ -59,6 +61,40 @@ impl UiPreferences {
                 };
             }
         };
+        let metadata = match file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+            Err(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+        };
+        if metadata.len() > MAX_PREFERENCE_BYTES {
+            return PreferenceLoad {
+                preferences: Self::default(),
+                issue: Some(PreferenceIssue::Invalid),
+            };
+        }
+        let mut bytes = Vec::new();
+        if file
+            .by_ref()
+            .take(MAX_PREFERENCE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_PREFERENCE_BYTES
+        {
+            return PreferenceLoad {
+                preferences: Self::default(),
+                issue: Some(PreferenceIssue::Unreadable),
+            };
+        }
         match Self::from_json(&bytes) {
             Some(preferences) => PreferenceLoad {
                 preferences,
@@ -235,5 +271,21 @@ mod tests {
         let rendered = escaped_path(path);
         assert!(rendered.contains("\\xFF"));
         assert!(rendered.contains("\\x00"));
+    }
+
+    #[test]
+    fn oversized_or_nonregular_preferences_fall_back_without_reading_unbounded_data() {
+        let dir = tempdir().unwrap();
+        let oversized = dir.path().join("oversized.json");
+        fs::write(&oversized, vec![b' '; MAX_PREFERENCE_BYTES as usize + 1]).unwrap();
+        let loaded = UiPreferences::load(&oversized);
+        assert_eq!(loaded.preferences, UiPreferences::default());
+        assert_eq!(loaded.issue, Some(PreferenceIssue::Invalid));
+
+        let directory = dir.path().join("directory.json");
+        fs::create_dir(&directory).unwrap();
+        let loaded = UiPreferences::load(&directory);
+        assert_eq!(loaded.preferences, UiPreferences::default());
+        assert_eq!(loaded.issue, Some(PreferenceIssue::Unreadable));
     }
 }

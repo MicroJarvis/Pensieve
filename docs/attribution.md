@@ -118,4 +118,4 @@ diff -ru docs/attribution "$review/candidate"
 
 相对基线 `84035030504e0850cd032af5478d3f7b8ba2d23d`，仅在 `pensieve-studio` 直接使用锁内 `skrifa 0.44.0`。来源为 crates.io registry，校验和为 `819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68`，Cargo 许可声明为 `MIT OR Apache-2.0`，SPDX 选择保持原声明。Studio 关闭默认特性并启用 `std`，完整解析树因既有 `epaint` 传递边还会出现 `autohint_shaping`，没有新增版本或包身份。
 
-归属复核沿用锁内 `skrifa-0.44.0` 的 `LICENSE-APACHE` 与 `LICENSE-MIT` 原件，原件摘要已更新至 `packages.jsonl` 与 `texts.jsonl`。字体仅从受信系统路径读取，不复制进项目或安装包，也不通过网络取得。`pensieve-ui` 和 `pensieve-viewport` 的生产声明守卫拒绝直接边、别名、target、optional 与 build 变体。
+归属复核沿用锁内 `skrifa-0.44.0` 的 `LICENSE-APACHE` 与 `LICENSE-MIT` 原件。两份原件已经存在于 `texts.jsonl`，本事项仅更新 `packages.jsonl` 对 Studio 直接边的依赖摘要，没有改写许可原文或新增包。字体仅从受信系统路径读取，不复制进项目或安装包，也不通过网络取得。`pensieve-ui` 和 `pensieve-viewport` 的生产声明守卫拒绝直接边、别名、target、optional 与 build 变体。

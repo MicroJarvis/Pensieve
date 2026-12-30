@@ -169,6 +169,23 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wgpu: missing features"):
             guard.check_graph(graph, self.lock)
 
+    def test_skrifa_pin_is_symmetric_and_targetless(self):
+        for field, value in (
+            ("source", None),
+            ("req", "^0.44.0"),
+            ("uses_default_features", True),
+            ("features", ["std", "variable-fonts"]),
+            ("target", 'cfg(target_os = "windows")'),
+        ):
+            with self.subTest(field=field):
+                graph = copy.deepcopy(self.graph)
+                studio = next(p for p in graph["packages"] if p["name"] == "pensieve-studio")
+                dependency = next(d for d in studio["dependencies"] if d["name"] == "skrifa")
+                dependency[field] = value
+                with self.assertRaisesRegex(ValueError, "unreviewed skrifa direct edge"):
+                    guard.check_graph(graph, self.lock)
+
+
 
 class WorkspaceTests(unittest.TestCase):
     """Resolve real Cargo declarations without the baseline's reverse edges.
