@@ -11,6 +11,7 @@ pub struct CameraControls {
     pointer: Option<Pos2>,
     events: Vec<Event>,
     unfocused: bool,
+    touchpad_scroll: bool,
 }
 
 impl CameraControls {
@@ -52,6 +53,7 @@ impl CameraControls {
     fn stop_motion(&mut self) {
         self.held.fill(false);
         self.drag = None;
+        self.touchpad_scroll = false;
     }
 
     /// Selection owns primary drags. Keep pan, zoom and keyboard navigation.
@@ -197,20 +199,34 @@ impl CameraControls {
                     unit, delta, phase, ..
                 } if self.pointer.is_some_and(|p| rect.contains(p)) => {
                     let short = rect.width().min(rect.height());
-                    if delta.x != 0. || phase != TouchPhase::Move {
-                        if short.is_finite() && short > 0. {
-                            self.view.pan(
-                                f64::from(delta.x) / f64::from(short),
-                                f64::from(delta.y) / f64::from(short),
-                            );
-                        }
-                        continue;
-                    }
                     let points = match unit {
                         MouseWheelUnit::Point => 1.,
                         MouseWheelUnit::Line => 40.,
                         MouseWheelUnit::Page => rect.height(),
                     };
+                    match phase {
+                        TouchPhase::Start => self.touchpad_scroll = true,
+                        TouchPhase::End | TouchPhase::Cancel => {
+                            if self.touchpad_scroll && short.is_finite() && short > 0. {
+                                self.view.pan(
+                                    f64::from(delta.x * points) / f64::from(short),
+                                    f64::from(delta.y * points) / f64::from(short),
+                                );
+                            }
+                            self.touchpad_scroll = false;
+                            continue;
+                        }
+                        TouchPhase::Move => {}
+                    }
+                    if self.touchpad_scroll || delta.x != 0. {
+                        if short.is_finite() && short > 0. {
+                            self.view.pan(
+                                f64::from(delta.x * points) / f64::from(short),
+                                f64::from(delta.y * points) / f64::from(short),
+                            );
+                        }
+                        continue;
+                    }
                     self.view.zoom(f64::from(delta.y * points) / 240.);
                 }
                 Event::Zoom(factor) if self.pointer.is_some_and(|p| rect.contains(p)) => {

@@ -3,6 +3,7 @@ use eframe::egui::{
 };
 use pensieve_studio::input::{Action, Capture, Dispatcher, Layer, LayerKind, Owner};
 use pensieve_ui::commands::Mode;
+use pensieve_ui::i18n::Language;
 use pensieve_viewport::Navigation;
 
 fn rect() -> Rect {
@@ -62,6 +63,31 @@ impl Replay {
         });
         output.textures_delta.clear();
         self.dispatcher.camera()
+    }
+
+    fn frame_texts(&mut self, events: Vec<Event>) -> Vec<String> {
+        self.time += 1. / 16.;
+        let mut raw = RawInput {
+            screen_rect: Some(rect()),
+            focused: true,
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        self.dispatcher.raw_input_hook(&self.ctx, &mut raw);
+        let mut output = self.ctx.run_ui(raw, |ui| {
+            self.dispatcher.viewport(ui.ctx(), rect());
+        });
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        texts
     }
 }
 
@@ -200,4 +226,86 @@ fn headless_frame_fly_hint_speed_focus_and_capture_ownership() {
         active_range_chars: None,
     })]);
     assert_eq!(replay.dispatcher.velocity(), [0.; 3]);
+}
+
+#[test]
+fn headless_frame_fly_speed_hud_language_touchpad_and_orbit_modal_release() {
+    let mut replay = Replay::new();
+    let center = rect().center();
+    replay.frame(vec![button(
+        PointerButton::Secondary,
+        center,
+        true,
+        Modifiers::NONE,
+    )]);
+    for _ in 0..49 {
+        replay.frame(vec![]);
+    }
+    assert!(!replay.dispatcher.fly_hint_visible(replay.time));
+    replay.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0., 1.),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    }]);
+    assert!(replay.dispatcher.fly_speed_hud_visible(replay.time));
+    assert!(!replay.dispatcher.fly_hint_visible(replay.time));
+
+    replay.dispatcher.set_fly(false);
+    replay.dispatcher.set_language(Language::En);
+    replay.dispatcher.set_fly(true);
+    let english = replay.frame_texts(vec![]);
+    assert!(english.iter().any(|text| text.starts_with("Fly:")));
+    assert!(
+        english
+            .iter()
+            .all(|text| !text.contains("飞行") && !text.contains("速度"))
+    );
+    replay.dispatcher.set_fly(false);
+    replay.dispatcher.set_language(Language::Zh);
+    replay.dispatcher.set_fly(true);
+    let chinese = replay.frame_texts(vec![]);
+    assert!(chinese.iter().any(|text| text.starts_with("飞行")));
+    assert!(
+        chinese
+            .iter()
+            .all(|text| !text.starts_with("Fly:") && !text.starts_with("Speed"))
+    );
+
+    replay.dispatcher.capture = Some(Capture::Orbit);
+    replay.dispatcher.open(Layer {
+        id: egui::Id::new("modal-orbit-release"),
+        kind: LayerKind::Modal,
+        rect: rect(),
+        child: None,
+    });
+    assert_eq!(replay.dispatcher.capture, None);
+    replay.frame(vec![Event::PointerMoved(center + vec2(80., 20.))]);
+    assert_eq!(replay.dispatcher.capture, None);
+
+    replay.dispatcher.set_fly(false);
+    let before = replay.dispatcher.camera();
+    replay.dispatcher.layers.clear();
+    replay.frame(vec![Event::PointerMoved(center)]);
+    replay.frame(vec![
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., 0.),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Start,
+        },
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., 1.),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        },
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., 0.),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::End,
+        },
+    ]);
+    assert_ne!(replay.dispatcher.camera(), before);
 }

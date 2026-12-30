@@ -28,6 +28,7 @@ pub(super) struct Motion {
     pub shift: bool,
     pub temporary: bool,
     pub explicit: bool,
+    pub touchpad_scroll: bool,
     stops: f64,
 }
 
@@ -40,6 +41,7 @@ impl Motion {
         self.temporary = false;
         self.shift = false;
         self.keys.clear();
+        self.touchpad_scroll = false;
     }
 
     pub fn exit(&mut self) {
@@ -114,11 +116,22 @@ impl Motion {
             MouseWheelUnit::Line => 40.,
             MouseWheelUnit::Page => rect.height(),
         };
+        match phase {
+            TouchPhase::Start => self.touchpad_scroll = true,
+            TouchPhase::End | TouchPhase::Cancel => {
+                if self.touchpad_scroll && !self.active() {
+                    self.pan_touchpad(delta * points, rect);
+                }
+                self.touchpad_scroll = false;
+                return;
+            }
+            TouchPhase::Move => {}
+        }
         // Trackpad scrolling carries a phase and commonly has a horizontal
         // component. Keep the legacy Point/Move vertical wheel contract while
         // allowing two-finger pan batches to move the camera in screen space.
-        if !self.active() && (delta.x != 0. || phase != TouchPhase::Move) {
-            self.pan_touchpad(delta / points, rect);
+        if !self.active() && (self.touchpad_scroll || delta.x != 0.) {
+            self.pan_touchpad(delta * points, rect);
             return;
         }
         let stops = f64::from(delta.y * points) / 240.;

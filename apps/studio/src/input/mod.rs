@@ -7,6 +7,7 @@ use motion::Motion;
 use pensieve_ui::commands::{
     COMMANDS, Command, Context, Disabled, Intent, Mode, Platform, Registry, Shortcut,
 };
+use pensieve_ui::i18n::Language;
 use pensieve_viewport::Navigation;
 use std::{collections::BTreeSet, time::Duration};
 
@@ -111,7 +112,10 @@ pub struct Dispatcher {
     last_serial: u64,
     integrated: Option<u64>,
     fly_hint_until: Option<f64>,
+    fly_speed_hud_until: Option<f64>,
     fly_hint_pending: bool,
+    fly_speed_hud_pending: bool,
+    language: Language,
     focused: bool,
     composing: bool,
     widget_text: bool,
@@ -142,7 +146,10 @@ impl Default for Dispatcher {
             last_serial: 0,
             integrated: None,
             fly_hint_until: None,
+            fly_speed_hud_until: None,
             fly_hint_pending: false,
+            fly_speed_hud_pending: false,
+            language: Language::En,
             focused: true,
             composing: false,
             widget_text: false,
@@ -170,6 +177,15 @@ impl Dispatcher {
                 .fly_hint_until
                 .is_some_and(|until| now.is_finite() && now < until)
     }
+    pub fn fly_speed_hud_visible(&self, now: f64) -> bool {
+        self.flying()
+            && self
+                .fly_speed_hud_until
+                .is_some_and(|until| now.is_finite() && now < until)
+    }
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+    }
     pub fn camera(&self) -> Navigation {
         self.motion.view
     }
@@ -194,6 +210,8 @@ impl Dispatcher {
         if temporary {
             self.fly_hint_pending = false;
             self.fly_hint_until = None;
+            self.fly_speed_hud_pending = false;
+            self.fly_speed_hud_until = None;
         }
         self.context.fly = self.flying();
     }
@@ -203,6 +221,8 @@ impl Dispatcher {
         self.stop();
         self.fly_hint_pending = false;
         self.fly_hint_until = None;
+        self.fly_speed_hud_pending = false;
+        self.fly_speed_hud_until = None;
     }
 
     pub fn suspend(&mut self) {
@@ -237,6 +257,9 @@ impl Dispatcher {
     }
 
     pub fn open(&mut self, layer: Layer) {
+        if self.capture == Some(Capture::Orbit) {
+            self.capture = None;
+        }
         self.stop();
         self.layers.push(layer);
     }
@@ -251,6 +274,9 @@ impl Dispatcher {
             self.scale = scale;
         }
         if ctx.text_edit_focused() || has_layer(ctx) || !ctx.input(|i| i.focused) {
+            if self.capture == Some(Capture::Orbit) {
+                self.capture = None;
+            }
             self.stop();
         }
         if ctx.current_pass_index() == 0 && self.integrated != self.frame {
@@ -270,6 +296,8 @@ impl Dispatcher {
         if !self.context.model || !rect.is_positive() || !self.flying() {
             self.fly_hint_pending = false;
             self.fly_hint_until = None;
+            self.fly_speed_hud_pending = false;
+            self.fly_speed_hud_until = None;
             return;
         }
         let now = ctx.input(|input| input.time);
@@ -277,35 +305,49 @@ impl Dispatcher {
             self.fly_hint_pending = false;
             self.fly_hint_until = Some(now + 3.);
         }
-        let Some(until) = self.fly_hint_until else {
-            return;
-        };
-        if !now.is_finite() || now >= until {
+        if self.fly_speed_hud_pending {
+            self.fly_speed_hud_pending = false;
+            self.fly_speed_hud_until = Some(now + 3.);
+        }
+        if let Some(until) = self.fly_hint_until
+            && (!now.is_finite() || now >= until)
+        {
             self.fly_hint_until = None;
+        }
+        if let Some(until) = self.fly_speed_hud_until
+            && (!now.is_finite() || now >= until)
+        {
+            self.fly_speed_hud_until = None;
+        }
+        let show_hint = self.fly_hint_until.is_some();
+        let show_speed = self.fly_speed_hud_until.is_some();
+        if !show_hint && !show_speed {
             return;
         }
         let speed = format!("{:.2}", self.fly_speed());
-        let zh = pensieve_ui::i18n::text("camera.fly_hint", pensieve_ui::i18n::Language::Zh)
-            .unwrap_or("飞行：WASD 移动，Q/E 升降，Shift 速度 ×3");
-        let en = pensieve_ui::i18n::text("camera.fly_hint", pensieve_ui::i18n::Language::En)
-            .unwrap_or("Fly: WASD move, Q/E rise/fall, Shift speed ×3");
-        let zh_speed = pensieve_ui::i18n::format(
-            "camera.speed",
-            pensieve_ui::i18n::Language::Zh,
-            &[("speed", &speed)],
-        )
-        .unwrap_or_else(|| format!("速度 {speed}×"));
-        let en_speed = pensieve_ui::i18n::format(
-            "camera.speed",
-            pensieve_ui::i18n::Language::En,
-            &[("speed", &speed)],
-        )
-        .unwrap_or_else(|| format!("Speed {speed}×"));
+        let hint = pensieve_ui::i18n::text("camera.fly_hint", self.language).unwrap_or(match self
+            .language
+        {
+            Language::En => "Fly: WASD move, Q/E rise/fall, Shift speed ×3",
+            Language::Zh => "飞行：WASD 移动，Q/E 升降，Shift 速度 ×3",
+        });
+        let speed_line =
+            pensieve_ui::i18n::format("camera.speed", self.language, &[("speed", &speed)])
+                .unwrap_or_else(|| match self.language {
+                    Language::En => format!("Speed {speed}×"),
+                    Language::Zh => format!("速度 {speed}×"),
+                });
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("pensieve.navigation.fly-hud"),
         ));
-        let lines = [zh, en, zh_speed.as_str(), en_speed.as_str()];
+        let mut lines = Vec::with_capacity(2);
+        if show_hint {
+            lines.push(hint);
+        }
+        if show_speed {
+            lines.push(speed_line.as_str());
+        }
         let font = egui::TextStyle::Body.resolve(&ctx.global_style());
         let widths = lines
             .iter()
@@ -335,7 +377,13 @@ impl Dispatcher {
                 egui::Color32::WHITE,
             );
         }
-        ctx.request_repaint_after(Duration::from_secs_f64((until - now).max(0.)));
+        let next = [self.fly_hint_until, self.fly_speed_hud_until]
+            .into_iter()
+            .flatten()
+            .fold(f64::INFINITY, f64::min);
+        if next.is_finite() {
+            ctx.request_repaint_after(Duration::from_secs_f64((next - now).max(0.)));
+        }
     }
 
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
@@ -389,6 +437,9 @@ impl Dispatcher {
             || !self.layers.is_empty()
             || self.composing
         {
+            if self.capture == Some(Capture::Orbit) {
+                self.capture = None;
+            }
             self.stop();
         }
         // Some backends deliver the confirming key before a standalone
@@ -559,6 +610,9 @@ impl Dispatcher {
         if let Some(capture) = self.capture {
             let owner = Owner::Capture(capture);
             if self.local_text().is_some() || self.widget_layer || !self.layers.is_empty() {
+                if capture == Capture::Orbit {
+                    self.capture = None;
+                }
                 return consume(owner);
             }
             let cancel = matches!(
@@ -669,10 +723,8 @@ impl Dispatcher {
                     if self.motion.explicit || self.motion.temporary {
                         return consume(Owner::Fly);
                     }
-                    if !self.motion.explicit {
-                        self.motion.temporary = true;
-                        self.fly_hint_pending = true;
-                    }
+                    self.motion.temporary = true;
+                    self.fly_hint_pending = true;
                     self.context.fly = true;
                     self.motion.shift = modifiers.shift;
                     return emit(Owner::Fly, Action::EnterFly);
@@ -699,6 +751,9 @@ impl Dispatcher {
                 unit, delta, phase, ..
             } if self.in_view() => {
                 self.motion.wheel(unit, delta, phase, self.rect);
+                if self.flying() && delta.y != 0. {
+                    self.fly_speed_hud_pending = true;
+                }
                 consume(if self.flying() {
                     Owner::Fly
                 } else {

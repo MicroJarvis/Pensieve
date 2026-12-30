@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "b881bdabef979ecfb5013ca57bc9814c1ca76d3a26dd2ee25d6eb4dd97209ba5"
+inputs_sha256 = "4b078d0acc828ff334286cff31cdfcf94297a7358ad45ffa1c33906f1fd58f35"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -333,6 +333,39 @@ tests = [
   "pensieve-ui navigation::tests::orbit_zoom_is_bounded_and_trackpad_pan_stays_in_the_viewport",
   "pensieve-studio navigation_arbitration::headless_frame_orbit_pan_zoom_and_clean_arbitration",
   "pensieve-studio navigation_arbitration::headless_frame_fly_hint_speed_focus_and_capture_ownership",
+  "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
+  "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
+]
+
+# UI-P1-D1 R2: independent Fly speed HUD lifetime, language-selected HUD,
+# phase-aware touchpad pan units and Orbit release when UI ownership appears.
+[ui_p1_d1_r2]
+base_commit = "f3c57bc01bd1994ad965b94af694f5a09207f6b4"
+branch = "ui-p1-d1-orbit-fly-arbitration"
+spec = ["VP-01", "VP-02", "VP-05"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation_tests.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/macos.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/input/desktop.rs",
+  "apps/studio/src/input/motion.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/tests/navigation_arbitration.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-ui navigation::tests::navigation_dpi_trace",
+  "pensieve-ui navigation::tests::navigation_interruptions_require_new_input",
+  "pensieve-ui navigation::tests::navigation_ordered_input",
+  "pensieve-ui navigation::tests::selection_drag_keeps_the_camera_still_but_pan_remains_available",
+  "pensieve-ui navigation::tests::orbit_zoom_is_bounded_and_trackpad_pan_stays_in_the_viewport",
+  "pensieve-ui navigation::tests::touchpad_phases_pan_without_zoom_and_convert_line_units",
+  "pensieve-studio navigation_arbitration::headless_frame_orbit_pan_zoom_and_clean_arbitration",
+  "pensieve-studio navigation_arbitration::headless_frame_fly_hint_speed_focus_and_capture_ownership",
+  "pensieve-studio navigation_arbitration::headless_frame_fly_speed_hud_language_touchpad_and_orbit_modal_release",
   "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
   "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
 ]

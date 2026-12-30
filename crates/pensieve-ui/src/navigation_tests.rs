@@ -484,3 +484,106 @@ fn orbit_zoom_is_bounded_and_trackpad_pan_stays_in_the_viewport() {
     ]);
     assert_ne!(controls.view, home);
 }
+
+#[test]
+fn touchpad_phases_pan_without_zoom_and_convert_line_units() {
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(10., 30.), vec2(480., 240.));
+    let run = |unit, delta| {
+        let mut controls = CameraControls::default();
+        let input = RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                Event::PointerMoved(rect.center()),
+                Event::MouseWheel {
+                    unit,
+                    delta: vec2(0., 0.),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Start,
+                },
+                Event::MouseWheel {
+                    unit,
+                    delta: vec2(0., delta),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                },
+                Event::MouseWheel {
+                    unit,
+                    delta: vec2(0., 0.),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::End,
+                },
+            ],
+            ..Default::default()
+        };
+        controls.capture(&input);
+        let mut output = ctx.run_ui(input, |ui| {
+            controls.update(ui.ctx(), rect);
+        });
+        output.textures_delta.clear();
+        controls.view
+    };
+    let home = Navigation::default();
+    let point = run(MouseWheelUnit::Point, 1.);
+    let line = run(MouseWheelUnit::Line, 1.);
+    let translation = |view: Navigation| {
+        view.camera([480, 240], None)
+            .unwrap()
+            .pose
+            .camera_to_world()
+            .translation
+    };
+    let point_offset = (translation(point) - translation(home)).length();
+    let line_offset = (translation(line) - translation(home)).length();
+    assert!(point_offset > 0.);
+    assert!((line_offset / point_offset - 40.).abs() < 1e-10);
+
+    let mut controls = CameraControls::default();
+    let input = RawInput {
+        screen_rect: Some(rect),
+        events: vec![
+            Event::PointerMoved(rect.center()),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., 0.),
+                modifiers: Default::default(),
+                phase: egui::TouchPhase::Start,
+            },
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., 12.),
+                modifiers: Default::default(),
+                phase: egui::TouchPhase::Move,
+            },
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., 0.),
+                modifiers: Default::default(),
+                phase: egui::TouchPhase::End,
+            },
+        ],
+        ..Default::default()
+    };
+    controls.capture(&input);
+    let mut output = ctx.run_ui(input, |ui| {
+        controls.update(ui.ctx(), rect);
+    });
+    output.textures_delta.clear();
+    let panned = controls.view;
+    let input = RawInput {
+        screen_rect: Some(rect),
+        events: vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., 240.),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+        }],
+        ..Default::default()
+    };
+    controls.capture(&input);
+    let mut output = ctx.run_ui(input, |ui| {
+        controls.update(ui.ctx(), rect);
+    });
+    output.textures_delta.clear();
+    assert_ne!(controls.view, panned);
+}
