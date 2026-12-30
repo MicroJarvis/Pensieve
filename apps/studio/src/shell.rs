@@ -61,10 +61,7 @@ pub(super) struct Shell {
 
 impl Shell {
     pub(super) fn covered(&self) -> bool {
-        self.jobs.covered()
-            || self.dialog != Dialog::None
-            || self.chrome.layout.overlay.is_some()
-            || self.vram.open
+        self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
     }
 }
 
@@ -754,4 +751,93 @@ fn fixed_layout_mode_shell_metal() {
     println!("{stdout}");
     eprintln!("{}", String::from_utf8_lossy(&result.stderr));
     assert!(result.status.success() && stdout.contains("SHELL METAL Existing"));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(unused_imports)]
+mod r2_vram_tests {
+    use super::super::{Native, Studio, setup};
+    use super::egui;
+    use eframe::{App, egui_wgpu, wgpu};
+    use egui::{Event, Key, PointerButton, Pos2, RawInput, Rect, vec2};
+    use pensieve_studio::input::Action;
+
+    #[test]
+    fn native_studio_dispatcher_keeps_fly_through_vram_popup_dismissal() {
+        let source = pollster::block_on(pensieve_gpu::Source::request(wgpu::Backends::METAL))
+            .expect("Metal source");
+        let owner = pollster::block_on(source.open()).expect("Metal handles");
+        let config = egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup(&owner),
+            ..Default::default()
+        };
+        let state = pollster::block_on(egui_wgpu::RenderState::create(
+            &config,
+            owner.instance(),
+            None,
+            Default::default(),
+        ))
+        .expect("egui render state");
+        let mut studio = Studio::new(owner.clone(), state.renderer.clone()).expect("Studio");
+        studio.input = Some(Default::default());
+        let mut native = Native::new(owner, state.renderer.clone(), studio);
+        native.app.input.as_mut().unwrap().set_fly(true);
+        native.app.shell.vram.open = true;
+        native.app.shell.vram.capsule_rect =
+            Some(Rect::from_min_size(Pos2::new(700., 16.), vec2(168., 28.)));
+        native.app.shell.vram.popup_rect =
+            Some(Rect::from_min_size(Pos2::new(600., 52.), vec2(300., 180.)));
+
+        let ctx = egui::Context::default();
+        let popup = Pos2::new(700., 100.);
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 640.))),
+            events: vec![
+                Event::PointerMoved(popup),
+                Event::PointerButton {
+                    pos: popup,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: popup,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        native.raw_input_hook(&ctx, &mut raw);
+        assert!(raw.events.is_empty());
+        assert!(native.app.input.as_ref().unwrap().flying());
+        assert!(native.app.shell.vram.open);
+
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 640.))),
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        native.raw_input_hook(&ctx, &mut raw);
+        assert!(raw.events.is_empty());
+        assert!(!native.app.shell.vram.open);
+        assert!(native.app.input.as_ref().unwrap().flying());
+        assert!(
+            !native
+                .app
+                .input
+                .as_ref()
+                .unwrap()
+                .deliveries
+                .iter()
+                .any(|delivery| delivery.action == Some(Action::ClearSelection))
+        );
+    }
 }

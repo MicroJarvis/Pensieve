@@ -271,27 +271,62 @@ pub struct CapsuleState {
     pub open: bool,
     pub capsule_rect: Option<Rect>,
     pub popup_rect: Option<Rect>,
+    capsule_pressed: bool,
+    toggle_requested: bool,
 }
 
 impl CapsuleState {
     /// Close on external pointer presses and consume Escape before the scene
     /// dispatcher sees either event.
     pub fn consume_dismissals(&mut self, events: &mut Vec<egui::Event>) {
-        if !self.open {
-            return;
-        }
         let capsule = self.capsule_rect;
         let popup = self.popup_rect;
+        let was_open = self.open;
+        let mut capsule_sequence = self.capsule_pressed;
         let mut dismiss = false;
         let mut consume_escape = false;
+        let mut consume_pointer = false;
+        let mut toggle_capsule = false;
         for event in events.iter() {
             match event {
                 egui::Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    ..
+                } if capsule.is_some_and(|rect| rect.contains(*pos)) => {
+                    self.capsule_pressed = true;
+                    capsule_sequence = true;
+                    consume_pointer = true;
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: false,
+                    button: egui::PointerButton::Primary,
+                    ..
+                } if self.capsule_pressed => {
+                    toggle_capsule = capsule.is_some_and(|rect| rect.contains(*pos));
+                    self.capsule_pressed = false;
+                    consume_pointer |= toggle_capsule;
+                }
+                egui::Event::PointerButton {
                     pos, pressed: true, ..
-                } if !capsule.is_some_and(|rect| rect.contains(*pos))
+                } if was_open
+                    && !capsule.is_some_and(|rect| rect.contains(*pos))
                     && !popup.is_some_and(|rect| rect.contains(*pos)) =>
                 {
                     dismiss = true;
+                    consume_pointer = true;
+                }
+                egui::Event::PointerButton { pos, .. }
+                    if was_open && popup.is_some_and(|rect| rect.contains(*pos)) =>
+                {
+                    consume_pointer = true;
+                }
+                egui::Event::PointerMoved(pos)
+                    if was_open && popup.is_some_and(|rect| rect.contains(*pos)) =>
+                {
+                    consume_pointer = true;
                 }
                 egui::Event::Key {
                     key: egui::Key::Escape,
@@ -305,10 +340,13 @@ impl CapsuleState {
             }
         }
         if !dismiss {
-            return;
+            if toggle_capsule {
+                self.toggle_requested = true;
+            }
+        } else {
+            self.open = false;
+            self.popup_rect = None;
         }
-        self.open = false;
-        self.popup_rect = None;
         events.retain(|event| {
             if consume_escape
                 && matches!(
@@ -322,17 +360,32 @@ impl CapsuleState {
             {
                 return false;
             }
-            if matches!(event, egui::Event::PointerButton { pressed: true, .. }) {
+            if consume_pointer {
                 return match event {
                     egui::Event::PointerButton { pos, .. } => {
-                        capsule.is_some_and(|rect| rect.contains(*pos))
-                            || popup.is_some_and(|rect| rect.contains(*pos))
+                        !(capsule_sequence
+                            && matches!(
+                                event,
+                                egui::Event::PointerButton {
+                                    button: egui::PointerButton::Primary,
+                                    ..
+                                }
+                            ))
+                            && !capsule.is_some_and(|rect| rect.contains(*pos))
+                            && !(was_open && popup.is_some_and(|rect| rect.contains(*pos)))
+                            && !dismiss
                     }
-                    _ => false,
+                    egui::Event::PointerMoved(pos) => {
+                        !(was_open && popup.is_some_and(|rect| rect.contains(*pos)))
+                    }
+                    _ => true,
                 };
             }
             true
         });
+        if dismiss {
+            self.capsule_pressed = false;
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, telemetry: TelemetryReadout, compact: bool) -> Response {
@@ -345,13 +398,29 @@ impl CapsuleState {
                 ui.label(
                     i18n::text("top.vram_health", i18n::Language::En).unwrap_or("VRAM health"),
                 );
-                ui.monospace(format!(
-                    "active={} B  reserved={} B",
-                    channel.reading().map_or(0, |r| r.active_bytes),
-                    channel.reading().map_or(0, |r| r.reserved_bytes)
-                ));
+                match channel {
+                    ChannelReading::Available(reading) if reading.budget_bytes > 0 => {
+                        ui.monospace(format!(
+                            "active={} B  reserved={} B",
+                            reading.active_bytes, reading.reserved_bytes
+                        ));
+                    }
+                    _ => {
+                        let unavailable = i18n::text("top.vram_unavailable", i18n::Language::En)
+                            .unwrap_or("Unavailable");
+                        let quota = channel.budget_bytes();
+                        if quota == 0 {
+                            ui.colored_label(theme::MUTED, unavailable);
+                        } else {
+                            ui.colored_label(
+                                theme::MUTED,
+                                format!("{unavailable} / {}", format_quota(quota)),
+                            );
+                        }
+                    }
+                }
             });
-        if response.clicked() {
+        if std::mem::take(&mut self.toggle_requested) || response.clicked() {
             self.open = !self.open;
         }
         self.capsule_rect = Some(response.rect);
@@ -377,7 +446,10 @@ impl CapsuleState {
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
-                            ui.set_min_width(298.);
+                            // The frame adds 10pt inner margin and a 1pt
+                            // stroke on both sides. Keep the measured outer
+                            // card at exactly 300pt across all window sizes.
+                            ui.set_width(278.);
                             ui.strong(
                                 i18n::text("top.vram_health", i18n::Language::En)
                                     .unwrap_or("VRAM health"),

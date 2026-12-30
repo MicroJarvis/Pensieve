@@ -91,20 +91,39 @@ fn sampler_cache_is_frame_stable_and_refreshes_at_500ms() {
 }
 
 fn frame(ctx: &egui::Context, state: &mut CapsuleState, time: f64, events: Vec<Event>) {
+    frame_at(
+        ctx,
+        state,
+        time,
+        events,
+        Vec2::new(640., 480.),
+        telemetry(available(1, 2, 4 * GIB)),
+    );
+}
+
+fn frame_at(
+    ctx: &egui::Context,
+    state: &mut CapsuleState,
+    time: f64,
+    events: Vec<Event>,
+    size: Vec2,
+    readout: TelemetryReadout,
+) -> egui::FullOutput {
     let mut output = ctx.run_ui(
         RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 480.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(time),
             events,
             ..Default::default()
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                state.show(ui, telemetry(available(1, 2, 4 * GIB)), false);
+                state.show(ui, readout, false);
             });
         },
     );
     output.textures_delta.clear();
+    output
 }
 
 #[test]
@@ -183,4 +202,188 @@ fn egui_frames_click_open_external_click_and_escape_consume() {
     state.consume_dismissals(&mut events);
     assert!(!state.open);
     assert!(events.is_empty());
+}
+
+#[test]
+fn popup_internal_pointer_is_consumed_and_capsule_toggle_is_queued() {
+    let mut state = CapsuleState::default();
+    state.open = true;
+    state.capsule_rect = Some(Rect::from_min_size(
+        Pos2::new(20., 20.),
+        Vec2::new(168., 28.),
+    ));
+    state.popup_rect = Some(Rect::from_min_size(
+        Pos2::new(12., 56.),
+        Vec2::new(300., 180.),
+    ));
+    let popup_pos = Pos2::new(100., 100.);
+    let mut popup_events = vec![
+        Event::PointerMoved(popup_pos),
+        Event::PointerButton {
+            pos: popup_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos: popup_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    state.consume_dismissals(&mut popup_events);
+    assert!(state.open);
+    assert!(popup_events.is_empty());
+
+    let capsule_pos = Pos2::new(80., 30.);
+    let mut capsule_events = vec![
+        Event::PointerButton {
+            pos: capsule_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos: capsule_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    state.consume_dismissals(&mut capsule_events);
+    assert!(capsule_events.is_empty());
+    assert!(state.open);
+
+    let mut cancelled_capsule_events = vec![
+        Event::PointerButton {
+            pos: capsule_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos: Pos2::new(400., 300.),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    state.consume_dismissals(&mut cancelled_capsule_events);
+    assert!(cancelled_capsule_events.is_empty());
+    assert!(state.open);
+
+    let ctx = egui::Context::default();
+    frame_at(
+        &ctx,
+        &mut state,
+        0.,
+        vec![],
+        Vec2::new(640., 480.),
+        telemetry(available(1, 2, 4 * GIB)),
+    );
+    assert!(!state.open);
+}
+
+#[test]
+fn popup_outer_width_stays_within_spec_at_all_breakpoints() {
+    for size in [
+        Vec2::new(1440., 900.),
+        Vec2::new(960., 640.),
+        Vec2::new(959., 640.),
+        Vec2::new(800., 600.),
+    ] {
+        let ctx = egui::Context::default();
+        let mut state = CapsuleState::default();
+        frame_at(
+            &ctx,
+            &mut state,
+            0.,
+            vec![],
+            size,
+            telemetry(available(1, 2, 4 * GIB)),
+        );
+        let center = state.capsule_rect.unwrap().center();
+        frame_at(
+            &ctx,
+            &mut state,
+            0.01,
+            vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            size,
+            telemetry(available(1, 2, 4 * GIB)),
+        );
+        frame_at(
+            &ctx,
+            &mut state,
+            0.02,
+            vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            size,
+            telemetry(available(1, 2, 4 * GIB)),
+        );
+        let width = state.popup_rect.unwrap().width();
+        assert!(
+            (280.0..=300.0).contains(&width),
+            "size={size:?} width={width}"
+        );
+    }
+}
+
+fn output_text(output: &egui::FullOutput) -> String {
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn unavailable_tooltip_never_fabricates_zero_byte_readings() {
+    for channel in [
+        ChannelReading::Unavailable { budget_bytes: 0 },
+        ChannelReading::Unavailable {
+            budget_bytes: 4 * GIB,
+        },
+        available(1, 2, 0),
+    ] {
+        let ctx = egui::Context::default();
+        let mut state = CapsuleState::default();
+        frame_at(
+            &ctx,
+            &mut state,
+            0.,
+            vec![],
+            Vec2::new(640., 480.),
+            telemetry(channel),
+        );
+        let center = state.capsule_rect.unwrap().center();
+        let output = frame_at(
+            &ctx,
+            &mut state,
+            1.,
+            vec![Event::PointerMoved(center)],
+            Vec2::new(640., 480.),
+            telemetry(channel),
+        );
+        let text = output_text(&output);
+        assert!(!text.contains("active=0 B"), "{text}");
+        assert!(!text.contains("reserved=0 B"), "{text}");
+        assert!(
+            text.contains("Unavailable") || text.contains("--"),
+            "{text}"
+        );
+    }
 }
