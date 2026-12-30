@@ -128,6 +128,14 @@ fn scoped_desktop_native_hook_to_submitted_camera() {
     };
     let moved = draw(&mut native, vec![right.clone(), key(Key::W, true)]);
     assert_ne!(moved, initial);
+    assert!(
+        native
+            .app
+            .input
+            .as_ref()
+            .unwrap()
+            .fly_hint_visible(ctx.input(|input| input.time))
+    );
     assert_eq!(
         draw(
             &mut native,

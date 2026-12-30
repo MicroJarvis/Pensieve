@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "362fc66d4c883a4ade5cc85d6eda29d78f1523fca043cd008de8cee441230ed6"
+inputs_sha256 = "b881bdabef979ecfb5013ca57bc9814c1ca76d3a26dd2ee25d6eb4dd97209ba5"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -174,9 +174,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "5ab51028865aad9fdb871e143aa3960a6b31e0014ee054cca2c44a8eebb14fbe"
-test = "5ab51028865aad9fdb871e143aa3960a6b31e0014ee054cca2c44a8eebb14fbe"
-clippy = "5ab51028865aad9fdb871e143aa3960a6b31e0014ee054cca2c44a8eebb14fbe"
+all = "ff743022554c7b386af869632ce3b4b32021fdcc183c7ef2548ce1fdc6182894"
+test = "ff743022554c7b386af869632ce3b4b32021fdcc183c7ef2548ce1fdc6182894"
+clippy = "ff743022554c7b386af869632ce3b4b32021fdcc183c7ef2548ce1fdc6182894"
 
 
 [code]
@@ -303,9 +303,39 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "623e6c1e8b26ea8a13215fc4679e137b0b13380eb5df3a8553a2f54c6abbe52e"
-test = "623e6c1e8b26ea8a13215fc4679e137b0b13380eb5df3a8553a2f54c6abbe52e"
-clippy = "623e6c1e8b26ea8a13215fc4679e137b0b13380eb5df3a8553a2f54c6abbe52e"
+all = "0c0801e555aa3c26fd5b8e93e7a604d7abe55a9c7bbbe200963f5711a217e34c"
+test = "0c0801e555aa3c26fd5b8e93e7a604d7abe55a9c7bbbe200963f5711a217e34c"
+clippy = "0c0801e555aa3c26fd5b8e93e7a604d7abe55a9c7bbbe200963f5711a217e34c"
+
+# UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
+# Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
+[ui_p1_d1]
+base_commit = "f7871bc984f84fe1957001d11fb10bdbed99c037"
+branch = "ui-p1-d1-orbit-fly-arbitration"
+spec = ["VP-01", "VP-02", "VP-05"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation_tests.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/macos.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/input/desktop.rs",
+  "apps/studio/src/input/motion.rs",
+  "apps/studio/tests/navigation_arbitration.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-ui navigation::tests::navigation_dpi_trace",
+  "pensieve-ui navigation::tests::navigation_interruptions_require_new_input",
+  "pensieve-ui navigation::tests::navigation_ordered_input",
+  "pensieve-ui navigation::tests::selection_drag_keeps_the_camera_still_but_pan_remains_available",
+  "pensieve-ui navigation::tests::orbit_zoom_is_bounded_and_trackpad_pan_stays_in_the_viewport",
+  "pensieve-studio navigation_arbitration::headless_frame_orbit_pan_zoom_and_clean_arbitration",
+  "pensieve-studio navigation_arbitration::headless_frame_fly_hint_speed_focus_and_capture_ownership",
+  "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
+  "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
+]
 
 
 [validation.replay]

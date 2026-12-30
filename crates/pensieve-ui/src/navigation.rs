@@ -1,4 +1,4 @@
-use egui::{Context, Event, Key, MouseWheelUnit, PointerButton, Pos2, Rect};
+use egui::{Context, Event, Key, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase};
 use pensieve_viewport::Navigation;
 
 /// Transient input belongs to the viewport, not to the loaded model.
@@ -91,6 +91,12 @@ impl CameraControls {
             self.apply(input, rect)
         });
         self.events.clear();
+        if self
+            .drag
+            .is_some_and(|(button, _)| button == PointerButton::Primary)
+        {
+            ctx.output_mut(|output| output.cursor_icon = egui::CursorIcon::Grabbing);
+        }
         if moving {
             ctx.request_repaint();
         }
@@ -187,9 +193,19 @@ impl CameraControls {
                         }
                     }
                 }
-                Event::MouseWheel { unit, delta, .. }
-                    if self.pointer.is_some_and(|p| rect.contains(p)) =>
-                {
+                Event::MouseWheel {
+                    unit, delta, phase, ..
+                } if self.pointer.is_some_and(|p| rect.contains(p)) => {
+                    let short = rect.width().min(rect.height());
+                    if delta.x != 0. || phase != TouchPhase::Move {
+                        if short.is_finite() && short > 0. {
+                            self.view.pan(
+                                f64::from(delta.x) / f64::from(short),
+                                f64::from(delta.y) / f64::from(short),
+                            );
+                        }
+                        continue;
+                    }
                     let points = match unit {
                         MouseWheelUnit::Point => 1.,
                         MouseWheelUnit::Line => 40.,

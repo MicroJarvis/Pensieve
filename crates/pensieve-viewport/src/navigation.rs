@@ -26,6 +26,10 @@ impl Default for Navigation {
 }
 
 impl Navigation {
+    /// The physical orbit distance guard shared by every zoom input path.
+    pub const MIN_DISTANCE: f64 = 0.05;
+    pub const MAX_DISTANCE: f64 = 500.;
+
     fn orientation(self) -> DQuat {
         DQuat::from_rotation_y(self.yaw) * DQuat::from_rotation_x(self.pitch)
     }
@@ -61,7 +65,8 @@ impl Navigation {
     /// Positive stops halve the distance. Bound it before building the pose.
     pub fn zoom(&mut self, stops: f64) {
         if stops.is_finite() {
-            self.distance = (self.distance * (-stops).exp2()).clamp(1e-5, 1e5);
+            self.distance =
+                (self.distance * (-stops).exp2()).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
         }
     }
 

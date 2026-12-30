@@ -106,6 +106,12 @@ entries![
     ("state.completed", "已完成", "Completed"),
     ("state.canceled", "已取消", "Canceled"),
     ("state.retry", "重试", "Retry"),
+    (
+        "camera.fly_hint",
+        "飞行：WASD 移动，Q/E 升降，Shift 速度 ×3",
+        "Fly: WASD move, Q/E rise/fall, Shift speed ×3"
+    ),
+    ("camera.speed", "速度 {speed}×", "Speed {speed}×"),
     ("loading.reading", "读取中", "Reading"),
     ("loading.converting", "转换中", "Converting"),
     ("loading.uploading", "上传中", "Uploading"),
