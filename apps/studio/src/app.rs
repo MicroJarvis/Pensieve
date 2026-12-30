@@ -28,6 +28,11 @@ mod macos;
 mod photos;
 #[path = "shell.rs"]
 mod shell;
+// The standalone Metal integration target imports app.rs directly. Keep its
+// local module while lib.rs exports the same API for normal Studio builds.
+#[allow(clippy::duplicate_mod)]
+#[path = "telemetry.rs"]
+pub(crate) mod telemetry;
 #[path = "training.rs"]
 mod training;
 pub(crate) use existing::setup;
@@ -131,6 +136,7 @@ pub(crate) struct Studio {
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     shell: shell::Shell,
+    telemetry: telemetry::TelemetrySampler,
     compact_scene: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
@@ -177,6 +183,7 @@ impl Studio {
             .insert(RendererOwner(owner.clone()));
         let (brush, preview) = BrushViewer::attach(&gpu)?;
         let assets = brush.assets(&gpu);
+        let telemetry = telemetry::sampler_for_gpu(&gpu);
         let image = pensieve_ui::register_viewport(&mut renderer.write(), preview.startup());
         eprintln!("egui register image={image:?}");
         Ok(Self {
@@ -190,6 +197,7 @@ impl Studio {
             selecting: false,
             selections: Default::default(),
             shell: Default::default(),
+            telemetry,
             compact_scene: false,
             actions: None,
             project: std::env::args_os()

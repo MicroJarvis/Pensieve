@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "d8e777a1edd349b7a30786d5269e043b9a71ad6fe629db6c830265e62885ec70"
+inputs_sha256 = "e2270f23e540739b60219dc77e6bb81d5be2f79bf26cc94a5b546f9bf46d307f"
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
@@ -22,9 +22,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
-test = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
-clippy = "0bebbff348eab3a0df15932030f19348cfd8eaf17db356a03b17a14aa9824719"
+all = "048b27bd6891330d671be66c05fb4e10b694f3ddaaad0ba6612d350611b166f6"
+test = "048b27bd6891330d671be66c05fb4e10b694f3ddaaad0ba6612d350611b166f6"
+clippy = "048b27bd6891330d671be66c05fb4e10b694f3ddaaad0ba6612d350611b166f6"
 
 [code]
 internal = "workspace-checks"

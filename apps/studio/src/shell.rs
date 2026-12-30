@@ -1,5 +1,6 @@
 //! The scoped desktop and the diagnostic inspector share one Studio and
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
+use super::telemetry::TelemetryReadout;
 use super::{Studio, egui, egui_wgpu, photos};
 use egui::{Button, Event, Key, Rect, ScrollArea, Ui};
 use pensieve_studio::input::Action;
@@ -55,11 +56,15 @@ pub(super) struct Shell {
     jobs: jobs::Tasks,
     center: Option<Rect>,
     overlay: Option<Rect>,
+    vram: pensieve_ui::budget::CapsuleState,
 }
 
 impl Shell {
     pub(super) fn covered(&self) -> bool {
-        self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
+        self.jobs.covered()
+            || self.dialog != Dialog::None
+            || self.chrome.layout.overlay.is_some()
+            || self.vram.open
     }
 }
 
@@ -71,6 +76,7 @@ impl Studio {
     // The dispatcher owns keyboard scope, repeats, IME and pointer capture.
     // Don't let a panel edge grab or dismiss click start an orbit underneath.
     pub(super) fn guard_docks(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.shell.vram.consume_dismissals(&mut input.events);
         if self.shell.diagnostic || self.shell.jobs.covered() || self.input.is_none() {
             return;
         }
@@ -263,7 +269,7 @@ impl Studio {
         }
     }
 
-    fn top(&mut self, ui: &mut Ui, width: f32) {
+    fn top(&mut self, ui: &mut Ui, width: f32, telemetry: TelemetryReadout) {
         let compact = width < 960.;
         let loaded = self.populated();
         ui.menu_button(if width < 520. { "P" } else { "Pensieve" }, |ui| {
@@ -290,6 +296,7 @@ impl Studio {
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.shell.vram.show(ui, telemetry, compact);
             ui.add_space(4.);
             ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
             if ui
@@ -666,7 +673,8 @@ impl Studio {
         {
             self.invoke_shell(id);
         }
-        chrome::bar(ui, true, |ui| self.top(ui, width));
+        let telemetry = self.telemetry.sample();
+        chrome::bar(ui, true, |ui| self.top(ui, width, telemetry));
         chrome::bar(ui, false, |ui| self.bottom(ui, width));
         let (layout, fraction) = self.shell.chrome.reveal(ui);
         if loaded && !narrow && fraction > 0. {

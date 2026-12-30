@@ -1,0 +1,526 @@
+//! Budget telemetry and the darkroom VRAM capsule.
+//!
+//! Sampling is deliberately separated from rendering. A frame can ask for the
+//! same readout from the capsule, tooltip, and floating card without touching a
+//! ledger more than once.
+
+use crate::{i18n, theme};
+use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2};
+use pensieve_gpu::{AllocationLedger, Budget};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub const SAMPLE_PERIOD: Duration = Duration::from_millis(500);
+pub const GIB: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerReading {
+    pub active_bytes: u64,
+    pub reserved_bytes: u64,
+    pub budget_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelReading {
+    Available(LedgerReading),
+    Unavailable { budget_bytes: u64 },
+}
+
+impl ChannelReading {
+    pub const fn budget_bytes(self) -> u64 {
+        match self {
+            Self::Available(reading) => reading.budget_bytes,
+            Self::Unavailable { budget_bytes } => budget_bytes,
+        }
+    }
+
+    pub const fn available(self) -> bool {
+        matches!(self, Self::Available(_))
+    }
+
+    pub const fn reading(self) -> Option<LedgerReading> {
+        match self {
+            Self::Available(reading) => Some(reading),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TelemetryReadout {
+    pub host: ChannelReading,
+    pub gpu: ChannelReading,
+}
+
+impl TelemetryReadout {
+    pub const fn unavailable() -> Self {
+        Self {
+            host: ChannelReading::Unavailable { budget_bytes: 0 },
+            gpu: ChannelReading::Unavailable { budget_bytes: 0 },
+        }
+    }
+
+    pub const fn gpu_reading(self) -> Option<LedgerReading> {
+        self.gpu.reading()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VramHealth {
+    Missing,
+    Healthy,
+    Warning,
+    Danger,
+}
+
+impl VramHealth {
+    pub fn from_reading(reading: ChannelReading) -> Self {
+        let Some(reading) = reading.reading() else {
+            return Self::Missing;
+        };
+        if reading.budget_bytes == 0 {
+            return Self::Missing;
+        }
+        let used = u128::from(reading.active_bytes.saturating_add(reading.reserved_bytes));
+        let budget = u128::from(reading.budget_bytes);
+        if used.saturating_mul(100) < budget.saturating_mul(75) {
+            Self::Healthy
+        } else if used.saturating_mul(100) <= budget.saturating_mul(90) {
+            Self::Warning
+        } else {
+            Self::Danger
+        }
+    }
+
+    pub const fn color(self) -> Color32 {
+        match self {
+            Self::Missing => theme::MUTED,
+            Self::Healthy => theme::SUCCESS,
+            Self::Warning => theme::WARNING,
+            Self::Danger => theme::DANGER,
+        }
+    }
+}
+
+pub fn reading_from_ledger(ledger: &AllocationLedger) -> ChannelReading {
+    let budget_bytes = ledger.budget().bytes();
+    if budget_bytes == 0 {
+        return ChannelReading::Unavailable { budget_bytes };
+    }
+    let snapshot = ledger.snapshot();
+    ChannelReading::Available(LedgerReading {
+        active_bytes: snapshot.active,
+        reserved_bytes: snapshot.reserved,
+        budget_bytes,
+        peak_bytes: snapshot.peak_total,
+    })
+}
+
+/// A source may return None when a channel is unavailable. The production
+/// source below directly invokes AllocationLedger::snapshot for both ledgers.
+pub type SampleSource = Arc<dyn Fn() -> Option<TelemetryReadout> + Send + Sync>;
+pub type ClockSource = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+#[derive(Clone)]
+struct CachedReadout {
+    at: Duration,
+    readout: TelemetryReadout,
+}
+
+pub struct TelemetrySampler {
+    clock: ClockSource,
+    source: SampleSource,
+    cached: Option<CachedReadout>,
+    samples: u64,
+}
+
+impl TelemetrySampler {
+    pub fn from_ledgers(host: AllocationLedger, gpu: AllocationLedger) -> Self {
+        let start = Instant::now();
+        Self::with_sources(
+            Arc::new(move || start.elapsed()),
+            Arc::new(move || {
+                Some(TelemetryReadout {
+                    host: reading_from_ledger(&host),
+                    gpu: reading_from_ledger(&gpu),
+                })
+            }),
+        )
+    }
+
+    pub fn with_sources(clock: ClockSource, source: SampleSource) -> Self {
+        Self {
+            clock,
+            source,
+            cached: None,
+            samples: 0,
+        }
+    }
+
+    pub fn sample(&mut self) -> TelemetryReadout {
+        let now = (self.clock)();
+        if let Some(cached) = &self.cached
+            && now.saturating_sub(cached.at) < SAMPLE_PERIOD
+        {
+            return cached.readout;
+        }
+        let readout = (self.source)().unwrap_or_else(TelemetryReadout::unavailable);
+        self.cached = Some(CachedReadout { at: now, readout });
+        self.samples = self.samples.saturating_add(1);
+        readout
+    }
+
+    pub const fn sample_count(&self) -> u64 {
+        self.samples
+    }
+
+    #[cfg(test)]
+    pub fn clear_cache(&mut self) {
+        self.cached = None;
+    }
+}
+
+pub fn format_gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / GIB as f64)
+}
+
+fn format_quota(bytes: u64) -> String {
+    format!("{} GB", format_gib(bytes))
+}
+
+fn short_budget(bytes: u64) -> &'static str {
+    if bytes == 2 * GIB {
+        i18n::text("vram.lite_short", i18n::Language::En).unwrap_or("Lite")
+    } else if bytes == 4 * GIB {
+        i18n::text("vram.std_short", i18n::Language::En).unwrap_or("Std")
+    } else if bytes == 8 * GIB {
+        i18n::text("vram.pro_short", i18n::Language::En).unwrap_or("Pro")
+    } else {
+        i18n::text("vram.custom_short", i18n::Language::En).unwrap_or("Custom")
+    }
+}
+
+fn used_bytes(channel: ChannelReading) -> Option<u64> {
+    channel
+        .reading()
+        .map(|reading| reading.active_bytes.saturating_add(reading.reserved_bytes))
+}
+
+pub fn format_capsule(channel: ChannelReading, compact: bool) -> String {
+    let quota = channel.budget_bytes();
+    let used = used_bytes(channel);
+    if compact {
+        match used {
+            Some(used) if quota != 0 => format!(
+                "{:.1}/{}G",
+                used as f64 / GIB as f64,
+                format_gib(quota).trim_end_matches(".0")
+            ),
+            _ => format!("--/{}G", format_gib(quota).trim_end_matches(".0")),
+        }
+    } else {
+        match used {
+            Some(used) if quota != 0 => format!(
+                "VRAM {:.1} / {} [{}]",
+                used as f64 / GIB as f64,
+                format_quota(quota),
+                short_budget(quota)
+            ),
+            _ => format!(
+                "VRAM -- / {} [{}]",
+                format_quota(quota),
+                short_budget(quota)
+            ),
+        }
+    }
+}
+
+fn paint_meter(ui: &Ui, rect: Rect, channel: ChannelReading) {
+    let health = VramHealth::from_reading(channel);
+    let pixels = 1. / ui.ctx().pixels_per_point();
+    let mut meter = rect.shrink2(vec2(6., 0.));
+    meter.min.y = meter.bottom() - 2. * pixels;
+    ui.painter().rect_filled(meter, 0., theme::BORDER);
+    let Some(used) = used_bytes(channel) else {
+        ui.painter().rect_filled(meter, 0., theme::MUTED);
+        return;
+    };
+    let budget = channel.budget_bytes();
+    if budget == 0 {
+        ui.painter().rect_filled(meter, 0., theme::MUTED);
+        return;
+    }
+    let ratio = (used as f64 / budget as f64).clamp(0., 1.) as f32;
+    meter.set_width(meter.width() * ratio);
+    ui.painter().rect_filled(meter, 0., health.color());
+    if health == VramHealth::Danger {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(pixels, theme::DANGER),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct CapsuleState {
+    pub open: bool,
+    pub capsule_rect: Option<Rect>,
+    pub popup_rect: Option<Rect>,
+}
+
+impl CapsuleState {
+    /// Close on external pointer presses and consume Escape before the scene
+    /// dispatcher sees either event.
+    pub fn consume_dismissals(&mut self, events: &mut Vec<egui::Event>) {
+        if !self.open {
+            return;
+        }
+        let capsule = self.capsule_rect;
+        let popup = self.popup_rect;
+        let mut dismiss = false;
+        let mut consume_escape = false;
+        for event in events.iter() {
+            match event {
+                egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                } if !capsule.is_some_and(|rect| rect.contains(*pos))
+                    && !popup.is_some_and(|rect| rect.contains(*pos)) =>
+                {
+                    dismiss = true;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    dismiss = true;
+                    consume_escape = true;
+                }
+                _ => {}
+            }
+        }
+        if !dismiss {
+            return;
+        }
+        self.open = false;
+        self.popup_rect = None;
+        events.retain(|event| {
+            if consume_escape
+                && matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            {
+                return false;
+            }
+            if matches!(event, egui::Event::PointerButton { pressed: true, .. }) {
+                return match event {
+                    egui::Event::PointerButton { pos, .. } => {
+                        capsule.is_some_and(|rect| rect.contains(*pos))
+                            || popup.is_some_and(|rect| rect.contains(*pos))
+                    }
+                    _ => false,
+                };
+            }
+            true
+        });
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, telemetry: TelemetryReadout, compact: bool) -> Response {
+        let channel = telemetry.gpu;
+        let health = VramHealth::from_reading(channel);
+        let label = format_capsule(channel, compact);
+        let response = ui
+            .allocate_response(vec2(if compact { 82. } else { 168. }, 28.), Sense::click())
+            .on_hover_ui(|ui| {
+                ui.label(
+                    i18n::text("top.vram_health", i18n::Language::En).unwrap_or("VRAM health"),
+                );
+                ui.monospace(format!(
+                    "active={} B  reserved={} B",
+                    channel.reading().map_or(0, |r| r.active_bytes),
+                    channel.reading().map_or(0, |r| r.reserved_bytes)
+                ));
+            });
+        if response.clicked() {
+            self.open = !self.open;
+        }
+        self.capsule_rect = Some(response.rect);
+        ui.painter()
+            .rect_filled(response.rect, CornerRadius::same(8), theme::ELEVATED);
+        ui.painter().text(
+            response.rect.center_top() + vec2(0., 7.),
+            egui::Align2::CENTER_TOP,
+            label,
+            egui::FontId::monospace(theme::NUMERIC_SIZE),
+            health.color(),
+        );
+        paint_meter(ui, response.rect, channel);
+        self.popup_rect = None;
+        if self.open {
+            let popup = egui::Area::new(egui::Id::new("studio.vram-card"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(response.rect.left_bottom() + vec2(-100., 8.))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(theme::FLOATING)
+                        .stroke(Stroke::new(1., theme::BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(298.);
+                            ui.strong(
+                                i18n::text("top.vram_health", i18n::Language::En)
+                                    .unwrap_or("VRAM health"),
+                            );
+                            ui.colored_label(
+                                health.color(),
+                                match health {
+                                    VramHealth::Healthy => {
+                                        i18n::text("state.ready", i18n::Language::En)
+                                            .unwrap_or("Ready")
+                                    }
+                                    VramHealth::Warning => "75–90%",
+                                    VramHealth::Danger => ">90%",
+                                    VramHealth::Missing => {
+                                        i18n::text("top.vram_unavailable", i18n::Language::En)
+                                            .unwrap_or("Unavailable")
+                                    }
+                                },
+                            );
+                            ui.separator();
+                            show_channel(
+                                ui,
+                                i18n::text("top.vram_gpu", i18n::Language::En).unwrap_or("GPU"),
+                                telemetry.gpu,
+                            );
+                            show_channel(
+                                ui,
+                                i18n::text("top.vram_host", i18n::Language::En).unwrap_or("Host"),
+                                telemetry.host,
+                            );
+                            ui.separator();
+                            ui.weak(
+                                i18n::text("top.vram_reserved_b5b6", i18n::Language::En)
+                                    .unwrap_or("B5/B6 data slots reserved"),
+                            );
+                        });
+                });
+            self.popup_rect = Some(popup.response.rect);
+        }
+        response
+    }
+}
+
+fn show_channel(ui: &mut Ui, label: &str, channel: ChannelReading) {
+    ui.strong(label);
+    match channel {
+        ChannelReading::Available(reading) => {
+            for (name, value) in [
+                ("active_bytes", reading.active_bytes),
+                ("reserved_bytes", reading.reserved_bytes),
+                ("budget_bytes", reading.budget_bytes),
+                ("peak_bytes", reading.peak_bytes),
+            ] {
+                ui.monospace(format!("{name} {value} B"));
+            }
+        }
+        ChannelReading::Unavailable { budget_bytes } => {
+            ui.colored_label(theme::MUTED, format!("-- / {}", format_quota(budget_bytes)));
+        }
+    }
+}
+
+pub fn budget_name(budget: Budget) -> &'static str {
+    short_budget(budget.bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    fn reading(active: u64, reserved: u64, budget: u64) -> ChannelReading {
+        ChannelReading::Available(LedgerReading {
+            active_bytes: active,
+            reserved_bytes: reserved,
+            budget_bytes: budget,
+            peak_bytes: active.max(reserved),
+        })
+    }
+
+    #[test]
+    fn exact_thresholds_and_over_budget_clamp() {
+        let budget = 100;
+        assert_eq!(
+            VramHealth::from_reading(reading(74, 0, budget)),
+            VramHealth::Healthy
+        );
+        assert_eq!(
+            VramHealth::from_reading(reading(75, 0, budget)),
+            VramHealth::Warning
+        );
+        assert_eq!(
+            VramHealth::from_reading(reading(90, 0, budget)),
+            VramHealth::Warning
+        );
+        assert_eq!(
+            VramHealth::from_reading(reading(91, 0, budget)),
+            VramHealth::Danger
+        );
+        assert_eq!(
+            VramHealth::from_reading(reading(101, 0, budget)),
+            VramHealth::Danger
+        );
+    }
+
+    #[test]
+    fn zero_budget_and_missing_are_unavailable() {
+        assert_eq!(
+            VramHealth::from_reading(ChannelReading::Unavailable { budget_bytes: 0 }),
+            VramHealth::Missing
+        );
+        assert_eq!(
+            VramHealth::from_reading(reading(1, 0, 0)),
+            VramHealth::Missing
+        );
+    }
+
+    #[test]
+    fn cache_samples_once_until_period_elapses() {
+        let now = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let clock_now = now.clone();
+        let source_calls = calls.clone();
+        let mut sampler = TelemetrySampler::with_sources(
+            Arc::new(move || Duration::from_millis(clock_now.load(Ordering::Relaxed))),
+            Arc::new(move || {
+                source_calls.fetch_add(1, Ordering::Relaxed);
+                Some(TelemetryReadout::unavailable())
+            }),
+        );
+        for _ in 0..4 {
+            sampler.sample();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        now.store(499, Ordering::Relaxed);
+        sampler.sample();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        now.store(500, Ordering::Relaxed);
+        sampler.sample();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(sampler.sample_count(), 2);
+    }
+}
