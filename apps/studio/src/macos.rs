@@ -234,6 +234,12 @@ mod tests {
                 expected
             );
         }
+        for (physical, expected) in [(KeyCode::KeyQ, egui::Key::Q), (KeyCode::KeyE, egui::Key::E)] {
+            assert_eq!(
+                command_key(&Key::Character("".into()), PhysicalKey::Code(physical)),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

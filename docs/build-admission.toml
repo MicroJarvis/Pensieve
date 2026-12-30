@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "58aaf403a9da4aabc122a22cd4003769b492d6fd17e175fc0aae3476007638a6"
+inputs_sha256 = "3f5ee778f618d35988d1b55b0381f2eb3a9e471b061f074b3b8d46ae7b7497aa"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -37,6 +37,77 @@ tests = [
   "pensieve-studio app::tests::modal_or_blocking_state_suppresses_drop_delivery",
   "pensieve-studio app::tests::drag_leave_has_no_preview_or_route",
   "pensieve-studio dialogs::native_rejects_headless_frame_before_rfd_construction",
+]
+
+# UI-P1-A7 (#206): headless XYZ preview transactions and gesture controls.
+[ui_p1_a7]
+base_commit = "0f6625c12c330364057dbd260530ab09c4d92ded"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+source_inputs = [
+  "crates/pensieve-ui/src/numeric.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/gesture.rs",
+  "apps/studio/src/lib.rs",
+  "apps/studio/tests/numeric_gesture.rs",
+]
+tests = [
+  "pensieve-studio numeric_gesture::one_hundred_previews_publish_once",
+  "pensieve-studio numeric_gesture::unchanged_and_cancelled_gestures_publish_nothing",
+  "pensieve-studio numeric_gesture::parser_rejects_invalid_and_accepts_three_value_clipboard",
+  "pensieve-studio numeric_gesture::modifiers_and_scale_are_deterministic",
+  "pensieve-studio numeric_gesture::headless_xyz_paste_and_read_only_are_frame_deterministic",
+  "pensieve-studio numeric_gesture::escape_is_consumed_and_rolls_back_exactly",
+]
+
+# UI-P1-A7 R2: real egui frame lifecycle, focus-isolated paste and closed
+# transaction invariants on the original seven-file write set.
+[ui_p1_a7_r2]
+base_commit = "3bdcc7301840ee4a52a336a38a57e4a6613b1016"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+tests = [
+  "pensieve-studio numeric_gesture::closed_transactions_are_strict_no_ops",
+  "pensieve-studio numeric_gesture::headless_control_ids_tab_and_invalid_entry_are_frame_deterministic",
+  "pensieve-studio numeric_gesture::headless_focused_triple_paste_and_secondary_cancel",
+  "pensieve-studio numeric_gesture::headless_drag_commits_only_on_release",
+  "pensieve-studio numeric_gesture::headless_paste_without_focus_is_not_consumed",
+  "pensieve-studio numeric_gesture::xyz_preview_links_preview_commit_and_cancel",
+]
+
+# UI-P1-A7 R4: explicit scale guard, bounded XYZ frame layout and cumulative
+# command snapping regressions, retained on the original seven-file write set.
+[ui_p1_a7_r4]
+base_commit = "e688d88280a2774a9b43c3f9fbffebbec7b1b9ba"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+tests = [
+  "pensieve-studio numeric_gesture::scale_guard_is_explicit_for_zero_reset_and_paste",
+  "pensieve-studio numeric_gesture::frame_layout_has_equal_columns_and_exact_strip_height",
+  "pensieve-studio numeric_gesture::command_snap_accumulates_twenty_one_pixel_frames",
+]
+
+# UI-P1-A7 R5: read-only context-menu hit targets and bounded long-value
+# DragValue geometry on the original seven-file write set.
+[ui_p1_a7_r5]
+base_commit = "3456cf0a885bb5c4e0296621032677bfb1bcc356"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+source_inputs = [
+  "crates/pensieve-ui/src/numeric.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/gesture.rs",
+  "apps/studio/src/lib.rs",
+  "apps/studio/tests/numeric_gesture.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio numeric_gesture::b1b_long_values_keep_real_drag_values_inside_equal_columns",
+  "pensieve-studio numeric_gesture::b8a_read_only_menu_has_copy_and_disabled_write_actions",
+  "pensieve-studio numeric_gesture::scale_guard_is_explicit_for_zero_reset_and_paste",
+  "pensieve-studio numeric_gesture::scale_guard_clamps_drag_and_text_commit_writeback",
 ]
 
 # UI-P1-B7 (#214): cancellable four-stage PLY/SOG loading and non-blocking task card.
@@ -103,9 +174,10 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "a1512578f2214d8d19e9489982b70890bf4b372e0ebdc5b32f4b7b339da32ab8"
-test = "a1512578f2214d8d19e9489982b70890bf4b372e0ebdc5b32f4b7b339da32ab8"
-clippy = "a1512578f2214d8d19e9489982b70890bf4b372e0ebdc5b32f4b7b339da32ab8"
+all = "430a44acae824f2fa0c31c9ad581e05fae6b8ba80f4a1b9b86639ab7a4cd9a03"
+test = "430a44acae824f2fa0c31c9ad581e05fae6b8ba80f4a1b9b86639ab7a4cd9a03"
+clippy = "430a44acae824f2fa0c31c9ad581e05fae6b8ba80f4a1b9b86639ab7a4cd9a03"
+
 
 [code]
 internal = "workspace-checks"
@@ -231,9 +303,73 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "addfb2e0cce59707ad7a96b3fc2bbde1bf59fca3f41adc820cdced5b91862bea"
-test = "addfb2e0cce59707ad7a96b3fc2bbde1bf59fca3f41adc820cdced5b91862bea"
-clippy = "addfb2e0cce59707ad7a96b3fc2bbde1bf59fca3f41adc820cdced5b91862bea"
+all = "75dbe624556c60f33db2ec42ff1019a4834ec7867ff897fe094a97b72a792d5a"
+test = "75dbe624556c60f33db2ec42ff1019a4834ec7867ff897fe094a97b72a792d5a"
+clippy = "75dbe624556c60f33db2ec42ff1019a4834ec7867ff897fe094a97b72a792d5a"
+
+# UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
+# Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
+[ui_p1_d1]
+base_commit = "f7871bc984f84fe1957001d11fb10bdbed99c037"
+branch = "ui-p1-d1-orbit-fly-arbitration"
+spec = ["VP-01", "VP-02", "VP-05"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation_tests.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/macos.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/input/desktop.rs",
+  "apps/studio/src/input/motion.rs",
+  "apps/studio/tests/navigation_arbitration.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-ui navigation::tests::navigation_dpi_trace",
+  "pensieve-ui navigation::tests::navigation_interruptions_require_new_input",
+  "pensieve-ui navigation::tests::navigation_ordered_input",
+  "pensieve-ui navigation::tests::selection_drag_keeps_the_camera_still_but_pan_remains_available",
+  "pensieve-ui navigation::tests::orbit_zoom_is_bounded_and_trackpad_pan_stays_in_the_viewport",
+  "pensieve-studio navigation_arbitration::headless_frame_orbit_pan_zoom_and_clean_arbitration",
+  "pensieve-studio navigation_arbitration::headless_frame_fly_hint_speed_focus_and_capture_ownership",
+  "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
+  "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
+]
+
+# UI-P1-D1 R2: independent Fly speed HUD lifetime, language-selected HUD,
+# phase-aware touchpad pan units and Orbit release when UI ownership appears.
+[ui_p1_d1_r2]
+base_commit = "f3c57bc01bd1994ad965b94af694f5a09207f6b4"
+branch = "ui-p1-d1-orbit-fly-arbitration"
+spec = ["VP-01", "VP-02", "VP-05"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation.rs",
+  "crates/pensieve-ui/src/navigation_tests.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/macos.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/input/desktop.rs",
+  "apps/studio/src/input/motion.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/tests/navigation_arbitration.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-ui navigation::tests::navigation_dpi_trace",
+  "pensieve-ui navigation::tests::navigation_interruptions_require_new_input",
+  "pensieve-ui navigation::tests::navigation_ordered_input",
+  "pensieve-ui navigation::tests::selection_drag_keeps_the_camera_still_but_pan_remains_available",
+  "pensieve-ui navigation::tests::orbit_zoom_is_bounded_and_trackpad_pan_stays_in_the_viewport",
+  "pensieve-ui navigation::tests::touchpad_phases_pan_without_zoom_and_convert_line_units",
+  "pensieve-studio navigation_arbitration::headless_frame_orbit_pan_zoom_and_clean_arbitration",
+  "pensieve-studio navigation_arbitration::headless_frame_fly_hint_speed_focus_and_capture_ownership",
+  "pensieve-studio navigation_arbitration::headless_frame_fly_speed_hud_language_touchpad_and_orbit_modal_release",
+  "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
+  "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
+]
+
 
 [validation.replay]
 sample = "synthetic-105"

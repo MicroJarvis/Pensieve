@@ -21,6 +21,7 @@ pub fn run() -> eframe::Result {
 }
 pub mod dialogs;
 pub mod editor;
+pub mod gesture;
 pub mod input;
 pub use app::intent;
 pub mod project_actions;

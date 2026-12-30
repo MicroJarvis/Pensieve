@@ -1,4 +1,4 @@
-use eframe::egui::{MouseWheelUnit, PointerButton, Pos2, Rect, Vec2};
+use eframe::egui::{MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase, Vec2};
 use pensieve_ui::commands::Command;
 use pensieve_viewport::Navigation;
 
@@ -28,6 +28,7 @@ pub(super) struct Motion {
     pub shift: bool,
     pub temporary: bool,
     pub explicit: bool,
+    pub touchpad_scroll: bool,
     stops: f64,
 }
 
@@ -40,6 +41,7 @@ impl Motion {
         self.temporary = false;
         self.shift = false;
         self.keys.clear();
+        self.touchpad_scroll = false;
     }
 
     pub fn exit(&mut self) {
@@ -100,12 +102,38 @@ impl Motion {
         }
     }
 
-    pub fn wheel(&mut self, unit: MouseWheelUnit, delta: Vec2, rect: Rect) {
+    pub fn pan_touchpad(&mut self, delta: Vec2, rect: Rect) {
+        let unit = f64::from(rect.width().min(rect.height()));
+        if unit.is_finite() && unit > 0. {
+            self.view
+                .pan(f64::from(delta.x) / unit, f64::from(delta.y) / unit);
+        }
+    }
+
+    pub fn wheel(&mut self, unit: MouseWheelUnit, delta: Vec2, phase: TouchPhase, rect: Rect) {
         let points = match unit {
             MouseWheelUnit::Point => 1.,
             MouseWheelUnit::Line => 40.,
             MouseWheelUnit::Page => rect.height(),
         };
+        match phase {
+            TouchPhase::Start => self.touchpad_scroll = true,
+            TouchPhase::End | TouchPhase::Cancel => {
+                if self.touchpad_scroll && !self.active() {
+                    self.pan_touchpad(delta * points, rect);
+                }
+                self.touchpad_scroll = false;
+                return;
+            }
+            TouchPhase::Move => {}
+        }
+        // Trackpad scrolling carries a phase and commonly has a horizontal
+        // component. Keep the legacy Point/Move vertical wheel contract while
+        // allowing two-finger pan batches to move the camera in screen space.
+        if !self.active() && (self.touchpad_scroll || delta.x != 0.) {
+            self.pan_touchpad(delta * points, rect);
+            return;
+        }
         let stops = f64::from(delta.y * points) / 240.;
         if stops.is_finite() {
             if self.active() {

@@ -117,6 +117,12 @@ entries![
     ("state.completed", "已完成", "Completed"),
     ("state.canceled", "已取消", "Canceled"),
     ("state.retry", "重试", "Retry"),
+    (
+        "camera.fly_hint",
+        "飞行：WASD 移动，Q/E 升降，Shift 速度 ×3",
+        "Fly: WASD move, Q/E rise/fall, Shift speed ×3"
+    ),
+    ("camera.speed", "速度 {speed}×", "Speed {speed}×"),
     ("loading.reading", "读取中", "Reading"),
     ("loading.converting", "转换中", "Converting"),
     ("loading.uploading", "上传中", "Uploading"),
@@ -198,6 +204,13 @@ entries![
     ("action.copy", "复制", "Copy"),
     ("action.language_zh", "中文", "Chinese"),
     ("action.language_en", "English", "English"),
+    ("numeric.mixed", "混合值", "Mixed values"),
+    ("numeric.invalid", "数值无效", "Invalid number"),
+    ("numeric.readonly", "只读值", "Read-only value"),
+    ("numeric.reset_default", "复位默认", "Reset default"),
+    ("numeric.copy_current", "复制当前值", "Copy current value"),
+    ("numeric.copy_xyz", "复制 XYZ", "Copy XYZ"),
+    ("numeric.paste_triple", "粘贴三元组", "Paste XYZ tuple"),
 ];
 
 pub fn entry(key: &str) -> Option<&'static Entry> {

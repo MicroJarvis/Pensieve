@@ -1175,6 +1175,7 @@ impl Studio {
                         dispatch.suspend();
                         dispatch.camera()
                     } else {
+                        dispatch.set_language(self.preferences.language);
                         dispatch.viewport(ui.ctx(), rect)
                     }
                 } else if editing.is_some() {
