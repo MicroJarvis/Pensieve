@@ -170,6 +170,10 @@ entries![
     ("numeric.mixed", "混合值", "Mixed values"),
     ("numeric.invalid", "数值无效", "Invalid number"),
     ("numeric.readonly", "只读值", "Read-only value"),
+    ("numeric.reset_default", "复位默认", "Reset default"),
+    ("numeric.copy_current", "复制当前值", "Copy current value"),
+    ("numeric.copy_xyz", "复制 XYZ", "Copy XYZ"),
+    ("numeric.paste_triple", "粘贴三元组", "Paste XYZ tuple"),
 ];
 
 pub fn entry(key: &str) -> Option<&'static Entry> {

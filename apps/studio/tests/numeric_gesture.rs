@@ -1,5 +1,5 @@
-use eframe::egui::{Context, Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
-use pensieve_studio::gesture::{GestureOutcome, GestureTransaction};
+use eframe::egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+use pensieve_studio::gesture::{GestureOutcome, GestureTransaction, xyz_preview};
 use pensieve_ui::numeric::{
     Axis, NumericOptions, PreviewTransaction, invalid_highlight_active, parse_finite, parse_triple,
     safe_scale, scrub_value, xyz,
@@ -60,6 +60,9 @@ fn modifiers_and_scale_are_deterministic() {
     assert_eq!(safe_scale(2.0), 2.0);
     assert_eq!(Axis::X.next(), Axis::Y);
     assert_eq!(Axis::X.previous(), Axis::Z);
+    let normal_delta = scrub_value(1.0, 1.0, false, false, 0.1) - 1.0;
+    let shift_delta = scrub_value(1.0, 1.0, true, false, 0.1) - 1.0;
+    assert!((shift_delta / normal_delta - 0.1).abs() < f64::EPSILON * 2.0);
 }
 
 fn headless_input(events: Vec<Event>) -> RawInput {
@@ -71,10 +74,26 @@ fn headless_input(events: Vec<Event>) -> RawInput {
     }
 }
 
+fn timed_input(time: f64, events: Vec<Event>) -> RawInput {
+    RawInput {
+        time: Some(time),
+        ..headless_input(events)
+    }
+}
+
 #[test]
 fn headless_xyz_paste_and_read_only_are_frame_deterministic() {
     let context = Context::default();
     let mut values = [0.0_f64; 3];
+    let mut ids = [None; 3];
+    let mut output = context.run_ui(headless_input(Vec::new()), |ui| {
+        ids = xyz(ui, "xyz", &mut values, [0.0; 3], NumericOptions::default()).control_ids;
+    });
+    output.textures_delta.clear();
+    let _ = context.run_ui(headless_input(Vec::new()), |ui| {
+        ui.memory_mut(|memory| memory.request_focus(ids[0].unwrap()));
+        let _ = xyz(ui, "xyz", &mut values, [0.0; 3], NumericOptions::default());
+    });
     let mut first = None;
     let mut output = context.run_ui(
         headless_input(vec![Event::Paste("1.5, 2.5, 3.5".into())]),
@@ -108,7 +127,8 @@ fn headless_xyz_paste_and_read_only_are_frame_deterministic() {
         ))
     });
     output.textures_delta.clear();
-    assert!(!second.unwrap().changed);
+    let second = second.unwrap();
+    assert!(!second.changed);
     assert_eq!(values, [1.5, 2.5, 3.5]);
 }
 
@@ -137,4 +157,370 @@ fn escape_is_consumed_and_rolls_back_exactly() {
         transaction.outcome_after_preview(false),
         GestureOutcome::Canceled
     );
+}
+
+#[test]
+fn closed_transactions_are_strict_no_ops() {
+    let mut preview = PreviewTransaction::begin(4_u32);
+    assert_eq!(preview.commit(), None);
+    assert!(!preview.preview(8));
+    assert_eq!(preview.cancel(), 4);
+    assert_eq!(preview.preview_count(), 0);
+    assert_eq!(preview.commit_count(), 0);
+
+    let mut gesture = GestureTransaction::begin([1.0, 2.0, 3.0]);
+    assert_eq!(gesture.commit(), None);
+    assert!(!gesture.preview([4.0, 5.0, 6.0]));
+    assert_eq!(gesture.cancel(), [1.0, 2.0, 3.0]);
+    assert_eq!(gesture.preview_count(), 0);
+    assert_eq!(gesture.commit_count(), 0);
+    assert_eq!(gesture.cancel_count(), 0);
+}
+
+#[test]
+fn headless_control_ids_tab_and_invalid_entry_are_frame_deterministic() {
+    let context = Context::default();
+    let mut values = [1.0_f64, 2.0, 3.0];
+    let mut ids = [None; 3];
+    let mut output = context.run_ui(headless_input(Vec::new()), |ui| {
+        let response = xyz(
+            ui,
+            "frame-controls",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        );
+        ids = response.control_ids;
+        assert!(ids.iter().all(Option::is_some));
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+    });
+    output.textures_delta.clear();
+
+    let _ = context.run_ui(headless_input(Vec::new()), |ui| {
+        ui.memory_mut(|memory| memory.request_focus(ids[0].unwrap()));
+        let _ = xyz(
+            ui,
+            "frame-controls",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        );
+    });
+    let mut focused = None;
+    let mut output = context.run_ui(
+        headless_input(vec![Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]),
+        |ui| {
+            let _ = xyz(
+                ui,
+                "frame-controls",
+                &mut values,
+                [0.0; 3],
+                NumericOptions::default(),
+            );
+            focused = ui.memory(|memory| memory.focused());
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(focused, ids[1]);
+
+    let mut invalid_response = None;
+    let mut output = context.run_ui(
+        timed_input(
+            0.0,
+            vec![
+                Event::Text("oops".into()),
+                Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ),
+        |ui| {
+            ui.memory_mut(|memory| memory.request_focus(ids[1].unwrap()));
+            invalid_response = Some(xyz(
+                ui,
+                "frame-controls",
+                &mut values,
+                [0.0; 3],
+                NumericOptions::default(),
+            ));
+        },
+    );
+    output.textures_delta.clear();
+    let invalid_response = invalid_response.unwrap();
+    assert!(!invalid_response.changed);
+    assert!(!invalid_response.committed);
+    assert_eq!(values, [1.0, 2.0, 3.0]);
+    assert!(invalid_highlight_active(0.299, 0.0));
+    assert!(!invalid_highlight_active(0.300, 0.0));
+}
+
+#[test]
+fn headless_focused_triple_paste_and_secondary_cancel() {
+    let context = Context::default();
+    let mut values = [1.0_f64, 2.0, 3.0];
+    let mut ids = [None; 3];
+    let mut output = context.run_ui(headless_input(Vec::new()), |ui| {
+        ids = xyz(
+            ui,
+            "focused-paste",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        )
+        .control_ids;
+    });
+    output.textures_delta.clear();
+    let _ = context.run_ui(headless_input(Vec::new()), |ui| {
+        ui.memory_mut(|memory| memory.request_focus(ids[0].unwrap()));
+        let _ = xyz(
+            ui,
+            "focused-paste",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        );
+    });
+    let mut paste_response = None;
+    let mut output = context.run_ui(headless_input(vec![Event::Paste("0, 2, 3".into())]), |ui| {
+        paste_response = Some(xyz(
+            ui,
+            "focused-paste",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        ));
+    });
+    output.textures_delta.clear();
+    assert!(paste_response.unwrap().changed);
+    assert_eq!(values, [0.001, 2.0, 3.0]);
+
+    let mut transaction = GestureTransaction::begin(values);
+    transaction.preview([9.0, 8.0, 7.0]);
+    let mut output = context.run_ui(
+        headless_input(vec![Event::PointerButton {
+            pos: pos2(20.0, 20.0),
+            button: PointerButton::Secondary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]),
+        |ui| {
+            assert!(transaction.handle_cancel(ui));
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(transaction.value(), &values);
+    assert_eq!(transaction.cancel_count(), 1);
+}
+
+#[test]
+fn headless_drag_commits_only_on_release() {
+    let context = Context::default();
+    let mut values = [0.0_f64; 3];
+    let frame = |events| RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    let mut output = context.run_ui(frame(Vec::new()), |ui| {
+        let _ = xyz(
+            ui,
+            "drag-lifecycle",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        );
+    });
+    output.textures_delta.clear();
+    let mut preview = None;
+    let mut output = context.run_ui(
+        frame(vec![
+            Event::PointerMoved(pos2(100.0, 10.0)),
+            Event::PointerButton {
+                pos: pos2(100.0, 10.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            preview = Some(xyz(
+                ui,
+                "drag-lifecycle",
+                &mut values,
+                [0.0; 3],
+                NumericOptions::default(),
+            ));
+        },
+    );
+    output.textures_delta.clear();
+    let mut moved = None;
+    let mut output = context.run_ui(frame(vec![Event::PointerMoved(pos2(130.0, 10.0))]), |ui| {
+        moved = Some(xyz(
+            ui,
+            "drag-lifecycle",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        ));
+    });
+    output.textures_delta.clear();
+    let mut release = None;
+    let mut output = context.run_ui(
+        frame(vec![Event::PointerButton {
+            pos: pos2(130.0, 10.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]),
+        |ui| {
+            release = Some(xyz(
+                ui,
+                "drag-lifecycle",
+                &mut values,
+                [0.0; 3],
+                NumericOptions::default(),
+            ));
+        },
+    );
+    output.textures_delta.clear();
+    assert!(!preview.unwrap().committed);
+    assert!(moved.unwrap().changed);
+    assert!(release.unwrap().committed);
+    assert_ne!(values, [0.0; 3]);
+}
+
+#[test]
+fn headless_paste_without_focus_is_not_consumed() {
+    let context = Context::default();
+    let mut values = [0.0_f64; 3];
+    let mut response = None;
+    let mut output = context.run_ui(headless_input(vec![Event::Paste("4, 5, 6".into())]), |ui| {
+        response = Some(xyz(
+            ui,
+            "paste-without-focus",
+            &mut values,
+            [0.0; 3],
+            NumericOptions::default(),
+        ));
+    });
+    output.textures_delta.clear();
+    let response = response.unwrap();
+    assert!(!response.changed);
+    assert_eq!(values, [0.0; 3]);
+}
+
+#[test]
+fn xyz_preview_links_preview_commit_and_cancel() {
+    let context = Context::default();
+    let values = [0.0_f64; 3];
+    let mut transaction = GestureTransaction::begin(values);
+    let frame = |events| RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    let mut output = context.run_ui(frame(Vec::new()), |ui| {
+        let _ = xyz_preview(
+            ui,
+            "linked-gesture",
+            &mut transaction,
+            [0.0; 3],
+            NumericOptions::default(),
+        );
+    });
+    output.textures_delta.clear();
+    let _ = context.run_ui(
+        frame(vec![
+            Event::PointerMoved(pos2(100.0, 10.0)),
+            Event::PointerButton {
+                pos: pos2(100.0, 10.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            let _ = xyz_preview(
+                ui,
+                "linked-gesture",
+                &mut transaction,
+                [0.0; 3],
+                NumericOptions::default(),
+            );
+        },
+    );
+    let mut outcome = GestureOutcome::Active;
+    let mut output = context.run_ui(frame(vec![Event::PointerMoved(pos2(130.0, 10.0))]), |ui| {
+        let (_, next) = xyz_preview(
+            ui,
+            "linked-gesture",
+            &mut transaction,
+            [0.0; 3],
+            NumericOptions::default(),
+        );
+        outcome = next;
+    });
+    output.textures_delta.clear();
+    assert_eq!(outcome, GestureOutcome::Previewed);
+    let mut output = context.run_ui(
+        frame(vec![Event::PointerButton {
+            pos: pos2(130.0, 10.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]),
+        |ui| {
+            let (_, next) = xyz_preview(
+                ui,
+                "linked-gesture",
+                &mut transaction,
+                [0.0; 3],
+                NumericOptions::default(),
+            );
+            outcome = next;
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(outcome, GestureOutcome::Committed);
+    assert_eq!(transaction.commit_count(), 1);
+    assert!(!transaction.is_active());
+
+    let mut canceled = GestureTransaction::begin([1.0, 2.0, 3.0]);
+    canceled.preview([4.0, 5.0, 6.0]);
+    let mut output = context.run_ui(
+        headless_input(vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]),
+        |ui| {
+            let (_, next) = xyz_preview(
+                ui,
+                "linked-cancel",
+                &mut canceled,
+                [0.0; 3],
+                NumericOptions::default(),
+            );
+            outcome = next;
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(outcome, GestureOutcome::Canceled);
+    assert_eq!(canceled.value(), &[1.0, 2.0, 3.0]);
+    assert_eq!(canceled.cancel_count(), 1);
 }

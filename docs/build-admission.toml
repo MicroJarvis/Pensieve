@@ -61,6 +61,21 @@ tests = [
   "pensieve-studio numeric_gesture::escape_is_consumed_and_rolls_back_exactly",
 ]
 
+# UI-P1-A7 R2: real egui frame lifecycle, focus-isolated paste and closed
+# transaction invariants on the original seven-file write set.
+[ui_p1_a7_r2]
+base_commit = "3bdcc7301840ee4a52a336a38a57e4a6613b1016"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+tests = [
+  "pensieve-studio numeric_gesture::closed_transactions_are_strict_no_ops",
+  "pensieve-studio numeric_gesture::headless_control_ids_tab_and_invalid_entry_are_frame_deterministic",
+  "pensieve-studio numeric_gesture::headless_focused_triple_paste_and_secondary_cancel",
+  "pensieve-studio numeric_gesture::headless_drag_commits_only_on_release",
+  "pensieve-studio numeric_gesture::headless_paste_without_focus_is_not_consumed",
+  "pensieve-studio numeric_gesture::xyz_preview_links_preview_commit_and_cancel",
+]
+
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
 # inheritance, and legacy scene encoding compatibility.
 [ui_p1_c3]

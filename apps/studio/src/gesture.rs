@@ -37,6 +37,9 @@ impl<T: Clone + PartialEq> GestureTransaction<T> {
     }
 
     pub fn preview(&mut self, value: T) -> bool {
+        if !self.is_active() {
+            return false;
+        }
         let changed = self.transaction.preview(value);
         self.preview_count = self.preview_count.saturating_add(1);
         changed
@@ -51,6 +54,9 @@ impl<T: Clone + PartialEq> GestureTransaction<T> {
     }
 
     pub fn cancel(&mut self) -> T {
+        if !self.is_active() {
+            return self.transaction.value().clone();
+        }
         self.cancel_count = self.cancel_count.saturating_add(1);
         self.transaction.cancel()
     }
@@ -102,7 +108,7 @@ impl<T: Clone + PartialEq> GestureTransaction<T> {
             return false;
         }
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
-        let secondary = ui.input(|input| input.pointer.secondary_clicked());
+        let secondary = ui.input(|input| input.pointer.secondary_pressed());
         if escape || secondary {
             self.cancel();
             true
@@ -144,10 +150,14 @@ pub fn xyz_preview(
 ) -> (NumericResponse, GestureOutcome) {
     let mut values = *transaction.value();
     let response = pensieve_ui::numeric::xyz(ui, id, &mut values, defaults, options);
-    let changed = response.changed && transaction.preview(values);
-    let canceled = transaction.handle_cancel(ui);
-    if canceled {
+    if response.canceled || transaction.handle_cancel(ui) {
+        transaction.cancel();
         return (response, GestureOutcome::Canceled);
+    }
+    let changed = response.changed && transaction.preview(values);
+    if response.committed {
+        transaction.commit();
+        return (response, GestureOutcome::Committed);
     }
     (response, transaction.outcome_after_preview(changed))
 }

@@ -4,7 +4,10 @@
 //! publication.  A preview only changes the value held by the control.  The
 //! caller decides when the value is committed to its document and history.
 
-use egui::{Color32, DragValue, Id, Key, Modifiers, Response, Stroke, StrokeKind, Ui};
+use egui::{
+    Align, Color32, CursorIcon, DragValue, Id, Key, Layout, Modifiers, Rect, Response, Stroke,
+    StrokeKind, Ui, Vec2, ViewportCommand, pos2,
+};
 use std::hash::Hash;
 use std::ops::RangeInclusive;
 
@@ -58,6 +61,9 @@ impl<T: Clone + PartialEq> PreviewTransaction<T> {
 
     /// Restore the exact starting value. Cancellation never publishes.
     pub fn cancel(&mut self) -> T {
+        if !self.active {
+            return self.value.clone();
+        }
         self.active = false;
         self.value = self.original.clone();
         self.value.clone()
@@ -228,63 +234,131 @@ pub struct NumericResponse {
     pub menu_reset: bool,
     pub menu_copy: bool,
     pub menu_paste: bool,
+    pub control_id: Option<Id>,
+    pub control_ids: [Option<Id>; 3],
 }
 
-fn invalid_until(ui: &Ui, id: Id) -> Option<f64> {
+#[derive(Clone, Copy, Debug, Default)]
+struct FieldState {
+    original: f64,
+    active: bool,
+}
+
+#[derive(Clone, Debug)]
+struct XyzState {
+    original: [f64; 3],
+    active: bool,
+    control_ids: [Option<Id>; 3],
+}
+
+impl XyzState {
+    fn new(values: [f64; 3]) -> Self {
+        Self {
+            original: values,
+            active: false,
+            control_ids: [None, None, None],
+        }
+    }
+}
+
+fn invalid_since(ui: &Ui, id: Id) -> Option<f64> {
     ui.ctx().data(|data| data.get_temp::<f64>(id))
 }
 
-fn set_invalid(ui: &Ui, id: Id, until: Option<f64>) {
+fn set_invalid(ui: &Ui, id: Id, since: Option<f64>) {
     ui.ctx().data_mut(|data| {
-        if let Some(until) = until {
-            data.insert_temp(id, until);
+        if let Some(since) = since {
+            data.insert_temp(id, since);
         } else {
             data.remove::<f64>(id);
         }
     });
 }
 
-fn field(
-    ui: &mut Ui,
-    id: Id,
-    axis: Axis,
-    value: &mut f64,
-    options: &NumericOptions,
-) -> (Response, bool) {
+fn field_state(ui: &Ui, id: Id) -> Option<FieldState> {
+    ui.ctx().data(|data| data.get_temp::<FieldState>(id))
+}
+
+fn set_field_state(ui: &Ui, id: Id, state: Option<FieldState>) {
+    ui.ctx().data_mut(|data| {
+        if let Some(state) = state {
+            data.insert_temp(id, state);
+        } else {
+            data.remove::<FieldState>(id);
+        }
+    });
+}
+
+fn xyz_state(ui: &Ui, id: Id) -> Option<XyzState> {
+    ui.ctx()
+        .data(|data| data.get_temp::<XyzState>(id.with("xyz_state")))
+}
+
+fn set_xyz_state(ui: &Ui, id: Id, state: XyzState) {
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(id.with("xyz_state"), state));
+}
+
+fn clear_xyz_state(ui: &Ui, id: Id) {
+    ui.ctx()
+        .data_mut(|data| data.remove::<XyzState>(id.with("xyz_state")));
+}
+
+fn clamp_value(value: f64, options: &NumericOptions) -> f64 {
+    safe_scale(value).clamp(*options.range.start(), *options.range.end())
+}
+
+fn menu_text(key: &str) -> String {
+    let en = crate::i18n::text(key, crate::i18n::Language::En).unwrap_or(key);
+    let zh = crate::i18n::text(key, crate::i18n::Language::Zh).unwrap_or(key);
+    format!("{en} / {zh}")
+}
+
+#[derive(Default)]
+struct FieldResult {
+    response: Option<Response>,
+    changed: bool,
+    committed: bool,
+    started: bool,
+}
+
+fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> FieldResult {
     let before = *value;
-    let mixed = options.mixed[axis.index()];
-    let modifiers = ui.input(|input| input.modifiers);
     let mut draft = before;
     let parser = |text: &str| parse_finite(text).filter(|value| options.range.contains(value));
     let mut drag = DragValue::new(&mut draft)
-        .speed(options.speed * if modifiers.shift { 0.1 } else { 1.0 })
+        .speed(options.speed)
         .range(options.range.clone())
         .custom_parser(parser)
         .update_while_editing(false)
         .fixed_decimals(3);
-    if mixed {
+    if options.mixed[axis.index()] {
         drag = drag.custom_formatter(|_, _| "—".to_owned());
     }
     let response = ui
-        .push_id(id, |ui| {
-            ui.add_enabled_ui(!options.read_only, |ui| ui.add(drag))
+        .add_enabled_ui(!options.read_only, |ui| {
+            ui.add_sized(
+                Vec2::new(ui.available_width(), ui.spacing().interact_size.y),
+                drag,
+            )
         })
         .inner
-        .inner;
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let id = response.id;
     let now = ui.input(|input| input.time);
-    let mut invalid = false;
-    if response.has_focus() {
-        let text_invalid = ui.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(event, egui::Event::Text(text) if !text.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E' | '−')))
-            })
-        });
-        if text_invalid {
-            set_invalid(ui, id, Some(now + INVALID_HIGHLIGHT_SECONDS));
-        }
+    let mut state = field_state(ui, id).unwrap_or_default();
+    let started = response.drag_started() || response.gained_focus();
+    if started {
+        state = FieldState {
+            original: before,
+            active: true,
+        };
+        set_field_state(ui, id, Some(state));
     }
-    if let Some(until) = invalid_until(ui, id) {
-        invalid = invalid_highlight_active(now, until - INVALID_HIGHLIGHT_SECONDS);
+
+    let mut invalid = false;
+    if let Some(since) = invalid_since(ui, id) {
+        invalid = invalid_highlight_active(now, since);
         if !invalid {
             set_invalid(ui, id, None);
         }
@@ -297,22 +371,71 @@ fn field(
             StrokeKind::Inside,
         );
     }
-    let dragging = response.dragged();
-    let changed = response.changed() && draft.is_finite() && options.range.contains(&draft);
+
+    let modifiers = ui.input(|input| input.modifiers);
+    let mut changed = draft != before && draft.is_finite() && options.range.contains(&draft);
     if changed {
-        if dragging && modifiers.command && options.snap.is_finite() && options.snap > 0.0 {
+        if response.dragged() && modifiers.command && options.snap.is_finite() && options.snap > 0.0
+        {
             draft = (draft / options.snap).round() * options.snap;
         }
         *value = draft;
         set_invalid(ui, id, None);
-    } else if response.has_focus()
-        && ui.input(|input| input.key_pressed(Key::Enter))
-        && let Some(until) = invalid_until(ui, id)
-        && now < until
-    {
-        *value = before;
     }
-    (response, changed)
+
+    let text = ui.ctx().data(|data| data.get_temp::<String>(id));
+    let enter = ui.input(|input| input.key_pressed(Key::Enter));
+    let text_commit = response.lost_focus() || (response.has_focus() && enter);
+    let drag_commit = response.drag_stopped();
+    let mut committed = false;
+    if text_commit {
+        let parsed = text
+            .as_deref()
+            .and_then(|text| parse_finite(text).filter(|value| options.range.contains(value)));
+        if text.is_some() && parsed.is_none() {
+            let original = if state.active { state.original } else { before };
+            *value = original;
+            set_invalid(ui, id, Some(now));
+            set_field_state(ui, id, None);
+            ui.painter().rect_stroke(
+                response.rect,
+                3.0,
+                Stroke::new(1.5, ui.visuals().error_fg_color),
+                StrokeKind::Inside,
+            );
+            return FieldResult {
+                response: Some(response),
+                changed: false,
+                committed: false,
+                started,
+            };
+        }
+        if let Some(parsed) = parsed {
+            *value = parsed;
+            changed = *value != before;
+        }
+        let substantive = state.active && *value != state.original;
+        committed = substantive;
+        set_field_state(ui, id, None);
+    } else if drag_commit {
+        let substantive = state.active && *value != state.original;
+        committed = substantive;
+        set_field_state(ui, id, None);
+    }
+    if invalid {
+        ui.painter().rect_stroke(
+            response.rect,
+            3.0,
+            Stroke::new(1.5, ui.visuals().error_fg_color),
+            StrokeKind::Inside,
+        );
+    }
+    FieldResult {
+        response: Some(response),
+        changed,
+        committed,
+        started,
+    }
 }
 
 /// Draw a three-column XYZ control with reset, copy and paste actions.
@@ -325,66 +448,184 @@ pub fn xyz(
 ) -> NumericResponse {
     let mut output = NumericResponse::default();
     let id = ui.make_persistent_id(id_source);
-    let paste = ui.input(|input| {
-        input.events.iter().find_map(|event| match event {
-            egui::Event::Paste(text) => parse_triple(text),
-            _ => None,
-        })
-    });
-    if !options.read_only
-        && let Some(paste) = paste
-    {
-        for (value, parsed) in values.iter_mut().zip(paste) {
-            *value = parsed;
+    let mut state = xyz_state(ui, id).unwrap_or_else(|| XyzState::new(*values));
+    let focused = ui.memory(|memory| memory.focused());
+    let focused_axis = state
+        .control_ids
+        .iter()
+        .position(|control_id| control_id.is_some() && *control_id == focused)
+        .map(|index| Axis::ALL[index]);
+    if !options.read_only {
+        let paste = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) if focused_axis.is_some() => Some(text.clone()),
+                _ => None,
+            })
+        });
+        if let Some(text) = paste {
+            let triple_intent = text.contains(',')
+                || text.contains(';')
+                || text.split_ascii_whitespace().count() != 1;
+            if triple_intent {
+                let paste_id = state.control_ids[focused_axis.unwrap().index()];
+                ui.input_mut(|input| {
+                    input.events.retain(|event| !matches!(event, egui::Event::Paste(candidate) if candidate == &text));
+                });
+                if let Some(parsed) = parse_triple(&text) {
+                    let original = *values;
+                    for (value, parsed) in values.iter_mut().zip(parsed) {
+                        *value = clamp_value(parsed, &options);
+                    }
+                    output.menu_paste = true;
+                    output.changed = *values != original;
+                    output.axis = output.changed.then_some(focused_axis.unwrap());
+                    if output.changed {
+                        state.original = original;
+                        state.active = false;
+                        output.committed = true;
+                    }
+                } else if let Some(paste_id) = paste_id {
+                    set_invalid(ui, paste_id, Some(ui.input(|input| input.time)));
+                }
+            }
         }
-        output.changed = true;
-        output.menu_paste = true;
     }
-    ui.horizontal(|ui| {
+
+    let xyz_before = *values;
+    ui.columns(3, |columns| {
         for axis in Axis::ALL {
-            let field_id = id.with(axis);
-            ui.colored_label(axis.color(), axis.label());
-            let (response, changed) =
-                field(ui, field_id, axis, &mut values[axis.index()], &options);
-            output.changed |= changed;
-            output.axis = output.axis.or(changed.then_some(axis));
-            let tab = response.has_focus() && ui.input(|input| input.key_pressed(Key::Tab));
+            let index = axis.index();
+            let column = &mut columns[index];
+            let column_rect = column.available_rect_before_wrap();
+            let inner = column.allocate_ui_with_layout(
+                Vec2::new(column_rect.width(), column.spacing().interact_size.y),
+                Layout::left_to_right(Align::Center),
+                |column| {
+                    column.label(axis.label());
+                    column
+                        .push_id(id.with(axis), |column| {
+                            field(column, axis, &mut values[index], &options)
+                        })
+                        .inner
+                },
+            );
+            let result = inner.inner;
+            let Some(response) = result.response else {
+                return;
+            };
+            output.control_ids[index] = Some(response.id);
+            output.control_id = output.control_id.or(Some(response.id));
+            output.changed |= result.changed;
+            output.axis = output.axis.or(result.changed.then_some(axis));
+            output.committed |= result.committed;
+            if result.started && !state.active {
+                state.original = xyz_before;
+                state.active = true;
+            }
+
+            let strip = Rect::from_min_max(
+                column_rect.min,
+                pos2(column_rect.min.x + 3.0, column_rect.max.y),
+            );
+            column.painter().rect_filled(strip, 0.0, axis.color());
+            if response.has_focus() {
+                column.painter().rect_stroke(
+                    response.rect,
+                    3.0,
+                    Stroke::new(1.0, Color32::from_rgb(76, 141, 255)),
+                    StrokeKind::Inside,
+                );
+            }
+
+            let xyz_snapshot = *values;
+            response.context_menu(|menu| {
+                if menu
+                    .add_enabled(
+                        !options.read_only,
+                        egui::Button::new(menu_text("numeric.reset_default")),
+                    )
+                    .clicked()
+                {
+                    let previous = values[index];
+                    values[index] = clamp_value(defaults[index], &options);
+                    output.menu_reset = true;
+                    output.changed |= values[index] != previous;
+                    output.axis = output.axis.or((values[index] != previous).then_some(axis));
+                    output.committed |= values[index] != previous;
+                    menu.close();
+                }
+                if menu.button(menu_text("numeric.copy_current")).clicked() {
+                    menu.ctx().copy_text(format!("{:.6}", values[index]));
+                    output.menu_copy = true;
+                    menu.close();
+                }
+                if menu.button(menu_text("numeric.copy_xyz")).clicked() {
+                    menu.ctx().copy_text(format!(
+                        "{:.6} {:.6} {:.6}",
+                        xyz_snapshot[0], xyz_snapshot[1], xyz_snapshot[2]
+                    ));
+                    output.menu_copy = true;
+                    menu.close();
+                }
+                if menu
+                    .add_enabled(
+                        !options.read_only,
+                        egui::Button::new(menu_text("numeric.paste_triple")),
+                    )
+                    .clicked()
+                {
+                    menu.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+                    output.menu_paste = true;
+                    menu.close();
+                }
+            });
+
+            let tab =
+                Some(response.id) == focused && column.input(|input| input.key_pressed(Key::Tab));
             if tab {
-                let next = if ui.input(|input| input.modifiers.shift) {
-                    axis.previous()
-                } else {
-                    axis.next()
-                };
-                ui.memory_mut(|memory| memory.request_focus(id.with(next)));
+                let shift = column.input(|input| input.modifiers.shift);
+                let consumed = column.input_mut(|input| {
+                    input.consume_key(
+                        if shift {
+                            Modifiers::SHIFT
+                        } else {
+                            Modifiers::NONE
+                        },
+                        Key::Tab,
+                    )
+                });
+                if consumed {
+                    let next = if shift { axis.previous() } else { axis.next() };
+                    column.memory_mut(|memory| {
+                        memory.request_focus(
+                            output.control_ids[next.index()]
+                                .or(state.control_ids[next.index()])
+                                .unwrap_or(response.id),
+                        )
+                    });
+                }
             }
         }
     });
-    ui.menu_button("⋯", |ui| {
-        if ui
-            .add_enabled(!options.read_only, egui::Button::new("Reset"))
-            .clicked()
-        {
-            *values = defaults;
-            output.changed = true;
-            output.menu_reset = true;
-            ui.close();
+
+    state.control_ids = output.control_ids;
+    let cancel = state.active
+        && (ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+            || ui.input(|input| input.pointer.secondary_pressed()));
+    if cancel {
+        *values = state.original;
+        output.changed = false;
+        output.committed = false;
+        output.canceled = true;
+        for control_id in state.control_ids.into_iter().flatten() {
+            set_field_state(ui, control_id, None);
         }
-        if ui.button("Copy").clicked() {
-            ui.ctx().copy_text(format!(
-                "{:.6} {:.6} {:.6}",
-                values[0], values[1], values[2]
-            ));
-            output.menu_copy = true;
-            ui.close();
-        }
-        if ui
-            .add_enabled(!options.read_only, egui::Button::new("Paste"))
-            .clicked()
-        {
-            output.menu_paste = true;
-            ui.close();
-        }
-    });
+        clear_xyz_state(ui, id);
+    } else if output.committed {
+        clear_xyz_state(ui, id);
+    } else {
+        set_xyz_state(ui, id, state);
+    }
     output
 }
 
