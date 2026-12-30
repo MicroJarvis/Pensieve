@@ -1,0 +1,345 @@
+//! UI-only preference persistence with safe defaults and path rendering.
+
+use pensieve_ui::i18n::Language;
+use serde_json::{Map, Value, json};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+const MAX_PREFERENCE_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiPreferences {
+    pub language: Language,
+    pub interface_scale: f32,
+    pub show_tooltips: bool,
+    pub left_panel_width: Option<f32>,
+    pub right_panel_width: Option<f32>,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            language: Language::En,
+            interface_scale: 1.0,
+            show_tooltips: true,
+            left_panel_width: None,
+            right_panel_width: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreferenceIssue {
+    Missing,
+    Unreadable,
+    Invalid,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreferenceLoad {
+    pub preferences: UiPreferences,
+    pub issue: Option<PreferenceIssue>,
+}
+
+impl UiPreferences {
+    pub fn load(path: &Path) -> PreferenceLoad {
+        let preflight = match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Missing),
+                };
+            }
+            Err(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+        };
+        if preflight.len() > MAX_PREFERENCE_BYTES {
+            return PreferenceLoad {
+                preferences: Self::default(),
+                issue: Some(PreferenceIssue::Invalid),
+            };
+        }
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Missing),
+                };
+            }
+            Err(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+        };
+        let metadata = match file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+            Err(_) => {
+                return PreferenceLoad {
+                    preferences: Self::default(),
+                    issue: Some(PreferenceIssue::Unreadable),
+                };
+            }
+        };
+        if metadata.len() > MAX_PREFERENCE_BYTES {
+            return PreferenceLoad {
+                preferences: Self::default(),
+                issue: Some(PreferenceIssue::Invalid),
+            };
+        }
+        let mut bytes = Vec::new();
+        if file
+            .by_ref()
+            .take(MAX_PREFERENCE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_PREFERENCE_BYTES
+        {
+            return PreferenceLoad {
+                preferences: Self::default(),
+                issue: Some(PreferenceIssue::Unreadable),
+            };
+        }
+        match Self::from_json(&bytes) {
+            Some(preferences) => PreferenceLoad {
+                preferences,
+                issue: None,
+            },
+            None => PreferenceLoad {
+                preferences: Self::default(),
+                issue: Some(PreferenceIssue::Invalid),
+            },
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "preference path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        let file_name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "preference path has no file name",
+            )
+        })?;
+        let temporary = (0..100)
+            .map(|suffix| parent.join(format!(".{}.{}.tmp", file_name.to_string_lossy(), suffix)))
+            .find(|candidate| !candidate.exists())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "preference temp path busy")
+            })?;
+        let bytes = self.to_json();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path).inspect_err(|_| {
+            let _ = fs::remove_file(&temporary);
+        })
+    }
+
+    pub fn to_json(&self) -> Vec<u8> {
+        json!({
+            "language": self.language.as_str(),
+            "interface_scale": self.interface_scale,
+            "show_tooltips": self.show_tooltips,
+            "left_panel_width": self.left_panel_width,
+            "right_panel_width": self.right_panel_width,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn from_json(bytes: &[u8]) -> Option<Self> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        let object = value.as_object()?;
+        let language = object.get("language")?.as_str().and_then(Language::parse)?;
+        let interface_scale = object.get("interface_scale")?.as_f64()? as f32;
+        if !interface_scale.is_finite() || !(0.5..=2.0).contains(&interface_scale) {
+            return None;
+        }
+        let show_tooltips = object.get("show_tooltips")?.as_bool()?;
+        let left_panel_width = optional_width(object, "left_panel_width")?;
+        let right_panel_width = optional_width(object, "right_panel_width")?;
+        Some(Self {
+            language,
+            interface_scale,
+            show_tooltips,
+            left_panel_width,
+            right_panel_width,
+        })
+    }
+}
+
+fn optional_width(object: &Map<String, Value>, key: &str) -> Option<Option<f32>> {
+    match object.get(key) {
+        Some(Value::Null) => Some(None),
+        Some(value) => {
+            let width = value.as_f64()? as f32;
+            (width.is_finite() && (120.0..=1200.0).contains(&width)).then_some(Some(width))
+        }
+        None => Some(None),
+    }
+}
+
+/// Preserve the original path bytes and produce a safe, copyable rendering.
+pub fn escaped_path(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        escape_bytes(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy()
+            .chars()
+            .flat_map(|ch| {
+                if ch.is_ascii_graphic() || ch == ' ' {
+                    ch.to_string()
+                } else {
+                    format!("\\u{{{:X}}}", ch as u32)
+                }
+                .chars()
+                .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+fn escape_bytes(bytes: &[u8]) -> String {
+    let mut output = String::new();
+    for byte in bytes {
+        match byte {
+            b' '..=b'~' if *byte != b'\\' => output.push(*byte as char),
+            b'\\' => output.push_str("\\\\"),
+            _ => output.push_str(&format!("\\x{byte:02X}")),
+        }
+    }
+    output
+}
+
+/// Construct a preference path without touching any project document path.
+pub fn preference_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("pensieve-ui.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::ffi::OsStrExt};
+    use tempfile::tempdir;
+
+    #[test]
+    fn preference_round_trip_and_invalid_fallback() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        let expected = UiPreferences {
+            language: Language::Zh,
+            interface_scale: 1.25,
+            show_tooltips: false,
+            left_panel_width: Some(320.0),
+            right_panel_width: None,
+        };
+        expected.save(&path).unwrap();
+        assert_eq!(UiPreferences::load(&path).preferences, expected);
+        fs::write(&path, br#"{"language":"xx","interface_scale":99}"#).unwrap();
+        assert_eq!(
+            UiPreferences::load(&path).issue,
+            Some(PreferenceIssue::Invalid)
+        );
+        assert_eq!(
+            UiPreferences::load(&path).preferences,
+            UiPreferences::default()
+        );
+    }
+
+    #[test]
+    fn unreadable_or_missing_preferences_fall_back_without_panic() {
+        let dir = tempdir().unwrap();
+        let missing = UiPreferences::load(&dir.path().join("missing.json"));
+        assert_eq!(missing.issue, Some(PreferenceIssue::Missing));
+        let directory = dir.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        let unreadable = UiPreferences::load(&directory);
+        assert_eq!(unreadable.issue, Some(PreferenceIssue::Unreadable));
+    }
+
+    #[test]
+    fn escaped_path_preserves_non_utf8_bytes() {
+        let raw = b"project-\xff\x00.pensieve";
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        let rendered = escaped_path(path);
+        assert!(rendered.contains("\\xFF"));
+        assert!(rendered.contains("\\x00"));
+    }
+
+    #[test]
+    fn oversized_or_nonregular_preferences_fall_back_without_reading_unbounded_data() {
+        let dir = tempdir().unwrap();
+        let oversized = dir.path().join("oversized.json");
+        fs::write(&oversized, vec![b' '; MAX_PREFERENCE_BYTES as usize + 1]).unwrap();
+        let loaded = UiPreferences::load(&oversized);
+        assert_eq!(loaded.preferences, UiPreferences::default());
+        assert_eq!(loaded.issue, Some(PreferenceIssue::Invalid));
+
+        let directory = dir.path().join("directory.json");
+        fs::create_dir(&directory).unwrap();
+        let loaded = UiPreferences::load(&directory);
+        assert_eq!(loaded.preferences, UiPreferences::default());
+        assert_eq!(loaded.issue, Some(PreferenceIssue::Unreadable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_preferences_fall_back_before_open() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("preferences.fifo");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _cleanup = Cleanup(fifo.clone());
+        let started = std::time::Instant::now();
+        let loaded = UiPreferences::load(&fifo);
+        assert_eq!(loaded.preferences, UiPreferences::default());
+        assert_eq!(loaded.issue, Some(PreferenceIssue::Unreadable));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+}

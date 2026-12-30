@@ -5,8 +5,8 @@ pose_tools_sha256 = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea037
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
-lock_sha256 = "b0556cc03fdeee163c17b97a82887a9b97f95825d59c1beba286229f44fb5c08"
-inputs_sha256 = "db0dc52fe975fd81cca41c8c15759588dc830fb66b9435a7dbeb70ad7d5793e7"
+lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
+inputs_sha256 = "02e16fb2c1674624b593a526476701f12fc930184b69432e0a22581312630511"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -48,8 +48,8 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "5835313ae1b6af11555a4653be21197dbe4f8f07d5f624226f0421f0371762f8"
-"normal,build,dev" = "be625a3a11ef6db432e6262d453a25985420d17f05d8ccac43ecf1f16386e25c"
+"normal,build" = "7d5a40e51f5944058dc8ab55e92bf6e3910f70799a07fd1f8b26745f6aa74ba4"
+"normal,build,dev" = "6533d6c68309ee811b545548c2aca28651d3017039d1d892e31f5a5805087777"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
@@ -93,6 +93,7 @@ glam = "MIT OR Apache-2.0"
 eframe = "MIT OR Apache-2.0"
 egui = "MIT OR Apache-2.0"
 egui-wgpu = "MIT OR Apache-2.0"
+skrifa = "MIT OR Apache-2.0"
 
 [sample]
 id = "mock-11"
@@ -175,8 +176,8 @@ sha256 = "ddcfac42bb4ab2e94fba8d157d22c29f4b5464ac9c092e1f5cfef280f7ea3ac2"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "d870eba76cef98aebd89aba068f7af021e32fe06cfb72ca1e96789edd34bba5f"
-"normal,build,dev" = "b4b998006884b07db0cb63ce97eda90de6285af3f28e3905fd74c6a9e0268a23"
+"normal,build" = "1ebfceacfcbe3ff7c0d17451d798eef3b4430e8110ea5b53bbc48dc44b0e28a9"
+"normal,build,dev" = "e41163e297b8fdb8178b07861c99e21ad8dc838c114fae9b345d2c5fb2929037"
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"

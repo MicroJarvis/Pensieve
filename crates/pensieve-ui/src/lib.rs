@@ -95,6 +95,8 @@ pub use theme::apply_darkroom_theme;
 
 pub mod chrome;
 pub mod drawer;
+/// Localized UI catalog shared by Studio surfaces.
+pub mod i18n;
 pub mod jobs;
 
 pub mod welcome;

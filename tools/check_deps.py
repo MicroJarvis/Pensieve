@@ -28,6 +28,7 @@ CRATES = {
     "egui-wgpu": ("0.36.1", "2fc362cc6bc8c1d7169c9cb0e7741ff1e03063681373d6e55cc3b25fd21213f3"),
     "glam": ("0.33.12", "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"),
     "rusqlite": ("0.32.1", "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"),
+    "skrifa": ("0.44.0", "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"),
 }
 # P4-E2-S1 additions outside Brush's lock. Pin full identities, including
 # hashbrown's version (other versions are still checked against Brush).
@@ -115,7 +116,7 @@ def check_manifest(root):
     for name in ("brush-render", "brush-cube", "brush-serde", "brush-train", "brush-dataset", "brush-loss", "cubecl", "cubek"):
         check_pin(name, deps[name])
     require("rfd" not in deps, "rfd must be pinned locally in Studio")
-    for name in (CRATES.keys() - {"rfd"}) | {"wgpu", "naga"}:
+    for name in (CRATES.keys() - {"rfd", "skrifa"}) | {"wgpu", "naga"}:
         version = CRATES[name][0] if name in CRATES else GIT["wgpu"][2]
         spec = deps[name]
         req = spec if isinstance(spec, str) else spec["version"]
@@ -368,6 +369,18 @@ def check_graph(data, lock, *, training=True):
         # Also cover renamed, optional, target-specific, build and dev dependencies.
         for dep in p["dependencies"]:
             name = dep["name"]
+            if name == "skrifa":
+                require(p["name"] == "pensieve-studio"
+                        and dep.get("source") == REGISTRY
+                        and dep.get("req") == "=" + CRATES[name][0]
+                        and dep.get("target") is None
+                        and dep.get("rename") is None
+                        and dep.get("kind") is None
+                        and dep.get("optional") is False
+                        and dep.get("uses_default_features") is False
+                        and dep.get("features") == ["std"],
+                        f'{p["name"]}: unreviewed skrifa direct edge')
+                continue
             if name in {"rusqlite", "libsqlite3-sys"}:
                 require(p["name"] == "pensieve-project" and name == "rusqlite",
                         f'{p["name"]}: unexpected SQLite dependency')
@@ -439,6 +452,7 @@ def check_graph(data, lock, *, training=True):
         "eframe egui",
         "pensieve-studio winit",
         "pensieve-studio rfd",
+        "pensieve-studio skrifa",
         "egui-wgpu egui",
     ):
         names = chain.split()

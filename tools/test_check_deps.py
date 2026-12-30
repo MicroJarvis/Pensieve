@@ -169,6 +169,23 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wgpu: missing features"):
             guard.check_graph(graph, self.lock)
 
+    def test_skrifa_pin_is_symmetric_and_targetless(self):
+        for field, value in (
+            ("source", None),
+            ("req", "^0.44.0"),
+            ("uses_default_features", True),
+            ("features", ["std", "variable-fonts"]),
+            ("target", 'cfg(target_os = "windows")'),
+        ):
+            with self.subTest(field=field):
+                graph = copy.deepcopy(self.graph)
+                studio = next(p for p in graph["packages"] if p["name"] == "pensieve-studio")
+                dependency = next(d for d in studio["dependencies"] if d["name"] == "skrifa")
+                dependency[field] = value
+                with self.assertRaisesRegex(ValueError, "unreviewed skrifa direct edge"):
+                    guard.check_graph(graph, self.lock)
+
+
 
 class WorkspaceTests(unittest.TestCase):
     """Resolve real Cargo declarations without the baseline's reverse edges.
@@ -329,6 +346,29 @@ class CargoTests(unittest.TestCase):
                 self.assertIn(reason, result.stderr)
                 path.write_text(original)
                 shutil.copy(guard.ROOT / "Cargo.lock", self.root)
+
+    def test_skrifa_only_studio_and_rejects_alias_target_optional_edges(self):
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        script = shutil.copy(guard.ROOT / "tools/check_deps.py", tools)
+        for package in ("ui", "viewport"):
+            path = self.root / f"crates/pensieve-{package}/Cargo.toml"
+            original = path.read_text()
+            for declaration in (
+                'skrifa = { version = "=0.44.0", default-features = false, features = ["std"] }',
+                'font_parser = { package = "skrifa", version = "=0.44.0", default-features = false, features = ["std"] }',
+                'skrifa_optional = { package = "skrifa", version = "=0.44.0", optional = true, default-features = false, features = ["std"] }',
+            ):
+                with self.subTest(package=package, declaration=declaration):
+                    path.write_text(original + f"\n[target.'cfg(windows)'.dependencies]\n{declaration}\n")
+                    subprocess.run(["cargo", "metadata", "--offline", "--format-version", "1"],
+                                   cwd=self.root, check=True, stdout=subprocess.DEVNULL)
+                    result = subprocess.run([sys.executable, "-B", script], cwd=self.root,
+                                            capture_output=True, text=True)
+                    print(f"skrifa {package} {declaration} guard={result.returncode} {result.stderr}", flush=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("unreviewed skrifa direct edge", result.stderr)
+                    path.write_text(original)
 
     def test_cli_controls(self):
         tools = self.root / "tools"

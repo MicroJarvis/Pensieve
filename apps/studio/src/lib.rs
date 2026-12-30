@@ -25,3 +25,8 @@ pub mod input;
 pub use app::intent;
 pub mod project_actions;
 extern crate self as pensieve_studio;
+
+/// System-font discovery and cached egui fallback installation.
+pub mod fonts;
+/// UI-only preferences.
+pub mod preferences;
